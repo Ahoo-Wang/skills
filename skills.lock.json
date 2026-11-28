@@ -51,7 +51,7 @@
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "76735158a49cd65f04f0117495bace38a521679b",
+      "commit": "4142740dbf737fe8c88c5f9944eefbbbb50cc8ce",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -103,7 +103,7 @@
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "1a5fe3ef8b51e02c1574b51ec8076fabbfe4ea09",
+      "commit": "d6089c8202dd15197daf9158541d1715f48ca35f",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -164,7 +164,7 @@
       "name": "CoSky",
       "url": "https://github.com/Ahoo-Wang/CoSky.git",
       "branch": "main",
-      "commit": "2723c4c3157c0eef6d8401c9384da34525c47d69",
+      "commit": "9b6df01759a4c7c132cf7916d4ad5172b87000f9",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -214,7 +214,7 @@
       "name": "CosId",
       "url": "https://github.com/Ahoo-Wang/CosId.git",
       "branch": "main",
-      "commit": "de79adca2311bcb698d0a1c35b80fd44af6ad57f",
+      "commit": "ae26001051093bd478bc104c7ec7b9a6933747c5",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -267,7 +267,7 @@
       "name": "FluentAssert",
       "url": "https://github.com/Ahoo-Wang/FluentAssert.git",
       "branch": "main",
-      "commit": "9550763e8af61d09f5b599fcd3d8157203d5a41e",
+      "commit": "f05849bf440f344eab0c20a50ce854f5b300aa3c",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -312,7 +312,7 @@
       "name": "Simba",
       "url": "https://github.com/Ahoo-Wang/Simba.git",
       "branch": "main",
-      "commit": "769e1beb97a5cf06f872c32e7794028fd4a1c8cb",
+      "commit": "e236dbcd3166605194d9ddb6022994604a8aedf3",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "9161671ceb92e132c9691df73f6c930fb1916d26",
+      "commit": "b14d9fd81a3b096c539b86cdc465d854115925bf",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -419,7 +419,7 @@
       "skills": {
         "wow-client": "f5afa9b98fb8febd8d5f0acf9432c46117a2bd754aeab72c663bcc44f627a176",
         "wow-data-query": "a6265c8282fcd6704a00d5228f55365cf3ba825c8a8223a7b889da5f74ef0c32",
-        "wow-develop": "593e71b4cd8983914b1c23bd99173bb272a460ad5d1d1815bf85bc6cfb8fe99c",
+        "wow-develop": "3b277af4bd70f993cbf5f162864133dc5f05c4cc39226f59186ce9457671a969",
         "wow-migrate": "f1a1b264820439e786b7228911a9fd4762a42395c177a38dc5e89f558b1a6de1",
         "wow-view-definition": "b1129be3b5732e8a2342b42d0a12092eb4004a5d067e9836f8bae5477ff5e185",
         "wow-view-host": "2868f6bf82eccdccff62dfcf774d9c2e4dd46a95df938245a43e9fd107c3d8e0"
@@ -429,7 +429,7 @@
       "name": "fetcher",
       "url": "https://github.com/Ahoo-Wang/fetcher.git",
       "branch": "main",
-      "commit": "9fa99b945050d6c7c1d9ffd9c377a702e89565b2",
+      "commit": "434da77f7ee0207603966210b76a1f152d96f18b",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
