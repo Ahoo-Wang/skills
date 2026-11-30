@@ -71,7 +71,7 @@ An application written against a V10 pre-release of wow-client renames these; wh
 
 ### `@ahoo-wang/wow-view-engine` type names (V10 pre-release)
 
-An application written against a V10 pre-release of the view engine renames these types; the values a config stores do not change. A type that holds a wow-client enum's values is named `<enum>Name`:
+An application written against a V10 pre-release of the view engine renames these types; the values a config stores do not change. A type that holds the values of a wow-client table is named `<table>Name`:
 
 | Before | After |
 | --- | --- |
@@ -83,8 +83,12 @@ An application written against a V10 pre-release of the view engine renames thes
 | `AnalysisExpressionOperator` | `AggregationExpressionOperatorName` |
 | `AnalysisWindowFunction` | `WindowFunctionName` |
 | `DurationComparison` | `ComparisonOperatorName` |
-| `SortDirection` (the engine's type) | `SortDirectionName`; wow-client's `SortDirection` enum is unchanged |
-| `PagingMode` (the engine's `'paged' \| 'cursor'`) | `RecordPagingMode`; wow-client's `PagingMode` enum is unchanged |
+| `SortDirection` (the engine's type) | `SortDirectionName`; wow-client's `SortDirection` is unchanged |
+| `PagingMode` (the engine's `'paged' \| 'cursor'`) | `RecordPagingMode`; wow-client's `PagingMode` is unchanged |
+
+### `@ahoo-wang/wow-client/dsl` tables (V10 pre-release)
+
+The `/dsl` entry's enums (`FilterOperator`, `SortDirection`, `DeletionState`, `PagingMode`, `QueryValueKind`, `SensitivityLevel`, `StringComparison`, `SearchMode`, `TimeUnit` and the aggregation ones) are each an `as const` object and a type of the same name, the union of its values, as the root entry's `Stage` and `FunctionKind` are. A member reads as its value (`FilterOperator.EQ` is `'eq'`) and a string literal is accepted where the type is asked, so code that reads members compiles as it did; a member named as a type, `type: FilterOperator.EQ`, becomes `type: typeof FilterOperator.EQ`, and `FilterOperator.EQ as const` drops its `as const` (TS1355). The requests do not change.
 
 ### The view engine's ports (V10 pre-release)
 
@@ -169,6 +173,19 @@ These were exported for the default UI's own use, and the default UI still uses 
 | `@ahoo-wang/wow-view-engine/ui`: `useSurfaceTokens`, `useSurfaceColorMode`, `useSurfaceFont`, `useSurfaceHostTokens`, `useSurfaceAttributes` | not exported: the surface hands its tokens, colour mode, font and attributes to its own charts and popups. `useSurfaceDisplay` stays: the language and zone a host's own cell writes values in |
 | root: `CARTESIAN_MISSING`, `DERIVED_KINDS`, `REFERENCE_STATISTICS`, `FIELD_METRIC_TYPES`, `DURATION_COMPARISONS`, `DASHBOARD_GRID_COLUMNS` | not exported. The types are written out as their literals: `CartesianMissing`, `DerivedKind`, `ReferenceStatistic`, `FieldMetricType`, `ComparisonOperatorName`; `DashboardViewConfig.columns` is the literal `24` |
 | root: `havingRows` | not exported: `AnalysisEditorController.having` is the rows (`HavingRow[] \| null`) |
+
+### The view engine's last renames (V10 pre-release)
+
+| Before | After |
+| --- | --- |
+| issue codes `dashboard.binding.global-duplicate`, `dashboard.binding.global-unknown` | `dashboard.binding.dashboard-field-duplicate`, `dashboard.binding.dashboard-field-unknown` |
+| a store's `NOT_FOUND` in a code: `view.open.failed.not_found`, `view.write.not_found`, … | `not-found`: `view.open.failed.not-found`, `view.write.not-found`, … |
+| `RecordExportController.scopes`; `progress.scope`, `outcome.scope` | `extents`; `progress.extent`, `outcome.extent` |
+| `SummaryCell.fn`, `AnalysisColumnView.fn` | `function` |
+| `AdmitFinding.definition` | `definitionId` |
+| `<EmbeddedDashboard filterModes={{ customer: 'locked' }} groupingMode="locked">` | `filterModes={{ filters: { customer: 'locked' }, grouping: 'locked' }}`, as `DashboardGrid`'s |
+| `MarkdownPanelProps.headingLevel: number`; `defaultRecordConfig` / `defaultAnalysisConfig` `limits: RuntimeLimits` | `PanelHeadingLevel` (2 to 6); `Partial<RuntimeLimits>` |
+| `/ui`: `WorkbenchShell`, `NewAnalysisDialog`, `NewAnalysis`, `FinalFocus`, `ChartImageSlot`, `AnalysisChartProps.image`, `CellField` | not exported; `CellField` is `DisplayField` |
 
 ## Behaviour that changes without a type error
 
