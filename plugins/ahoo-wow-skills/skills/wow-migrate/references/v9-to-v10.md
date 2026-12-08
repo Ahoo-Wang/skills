@@ -125,7 +125,7 @@ V10 annotations keep the package `me.ahoo.wow.api.annotation`, so kept names nee
 | `@EventProcessor` | `@Reactor` | Same. |
 | `@OnEvent(vararg aggregates)`, `@OnStateEvent`, `@OnMessage` | `@OnEvent` | One handler kind, taking a `StateEvent`. Another context's events are taken by type (`StateTypedEvent<<State>View, E>`: the api's event class and the state view its api generates), the aggregate found from its contract; `aggregates = [<Context>Contract.<Aggregate>.QUALIFIED_NAME]` names it for a handler of the whole stream; a saga's handler declares what it sends with `@Sends(derives = [Command::class], schedules = [...], calls = [...])`: command classes of its context or a peer's api, or a sealed type for its subclasses (decision D259); a returned `CommandRequest<S>` of a sealed `S` derives them without `derives`, a handler returning untyped requests (`CommandRequest<*>`) must declare them, and the service's build fails on a class neither the service nor a peer contract decides. A handler that sends nothing returns `Unit`. |
 | none | `@OnRejected` | A saga's handler for the rejection of a command it derived or called (`CommandReceipt.Rejected<C>`, or `CommandReceipt.Rejected<*>` for any), returning the commands that compensate, or `Unit` to accept the rejection whatever its code (`rejected.accept(code, …)` accepts only the codes it names, parking on any other; a catch-all is 9.x's going on after a failed derived command only for a saga whose functions do not depend on each other, since it accepts too the rejection of a step that reached its target before the step it depends on, and that step is lost, logged at INFO: see [Sagas, projections, reactors](#sagas-projections-reactors)) (decision D259; an `@OnCommitted` handler likewise, with `CommandReceipt.Committed<C>`; a handler of both carries both annotations and takes `CommandReceipt<C>`). Without one, a rejected derived or called command parks the aggregate at once; 9.x had no such outcome. |
-| `@Retry(maxRetries, minBackoff, executionTimeout)` | `@Retry(maxAttempts, initialBackoff, maxBackoff, multiplier, timeout)` and `wow.subscriptions.[<context>.<name>].parked.*` | V10's `@Retry`, on a processor or its `@OnEvent` handler, is the in-process budget before the aggregate parks. The 9.x settings are the parked entry's long-horizon retries: `wow.subscriptions.[<context>.<processor.function>].parked.max-retries`, `initial-backoff` (9.x `minBackoff`) and `claim-ttl` (9.x `executionTimeout`: how long a retry's claim on the entry holds before another retry may start). |
+| `@Retry(maxRetries, minBackoff, executionTimeout)` | `@Retry(maxAttempts, initialBackoff, maxBackoff, multiplier, timeout)` and `wow.subscriptions.[<context>.<name>].parked.*` | V10's `@Retry`, on a processor or its `@OnEvent` handler, is the in-process budget before the aggregate parks; an attempt runs at most 5 minutes unless its `timeout` says otherwise (`0` for none), so a 9.x handler or job that ran longer sets its own. The 9.x settings are the parked entry's long-horizon retries: `wow.subscriptions.[<context>.<processor.function>].parked.max-retries`, `initial-backoff` (9.x `minBackoff`) and `claim-ttl` (9.x `executionTimeout`: how long a retry's claim on the entry holds before another retry may start). |
 | `@Retry(recoverable, unrecoverable)`, `RecoverableExceptionProvider`, `RecoverableException`, `RecoverableType` | `@Retry(recoverable, unrecoverable)` and `FailureClassifier` (`me.ahoo.wow.spi.subscription`) | Same attributes; the nearer listed class decides. A `RecoverableExceptionProvider` becomes a `FailureClassifier` bean returning a `FailureClass`: 9.x `UNRECOVERABLE` → `UNRECOVERABLE` (parks at once, no automatic retries), `RECOVERABLE` and `UNKNOWN` → `RECOVERABLE` (retried within the budget, then parked). A store, broker or connection that is down is `SYSTEMIC` (V10 only): the subscription pauses the partition and retries until it is back, parking nothing (`wow.subscription.systemic.*`). `@Retry(enabled = false)` has no V10 form. |
 | `@OnError` | Removed | A 9.x `@OnError` that turned the framework's `DuplicateAggregateIdException` into a domain message has no V10 form: a creation of an existing aggregate (`@CreateAggregate`) is answered `wow.aggregate.exists` (409) before decide runs, so clients that matched the 9.x message match the code. Otherwise: return a rejection, with the events to record when the refusal should be kept (`reject(code, message, events = listOf(...))`); compensate in a `@Saga`'s `@OnRejected` handler. |
 | `@PreparableKey` | Removed | `DecideScope.reserve(namespace, key, tenancy)`; decide the tenancy of every key. See [Reserved keys](#reserved-keys-9x-preparekey). |
@@ -807,7 +807,7 @@ The TypeScript command client takes Kotlin's name and model (D356). Regenerate t
 | Before | After |
 |---|---|
 | `new CommandGateway(options, manifest)` | `new CommandClient(options, { manifest })`; without a Manifest it fetches the service's once (`GET /wow/manifest`) |
-| `resolveRejected: true`, then reading `result.status` and `result.error` | `try`/`catch`: a rejected command rejects with a `CommandRejectedError` (`code`, `result`, `problem`); anything else with a `WowProblemError` |
+| `resolveRejected: true`, then reading `result.status` and `result.error` | `try`/`catch`: a rejected command rejects with a `CommandRejectedError` (`code`, `error`, `violations`, `result`, `problem`); anything else with a `WowProblemError` |
 | A `WowProblemError` whose `result.status` is `rejected` | A `CommandRejectedError`, its `problem` set when the service answered one |
 | `wait: [wait.committed()]`, `wait: 'committed'` | `wait: WaitPlan.COMMITTED`, `WaitPlan.of(wait.committed())`, `parseWaitPlan('committed')`; `.within(ms)` for its timeout, `timeout` still overriding it |
 | A request's `routes` | The client's Manifest; a generated client carries its context's routes (`manifest.ts`) |
@@ -822,13 +822,13 @@ try {
   await orders.payOrder('order-1', { amount: '39.80', paymentId: 'pay-1' });
 } catch (error) {
   if (!(error instanceof CommandRejectedError)) throw error;
-  console.warn(error.code, error.result.error?.message);
+  console.warn(error.code, error.error.message);
 }
 ```
 
 ## Tests
 
-Rewrite `AggregateSpec<A, S>({ on { ... } })` to the functional DSL on the generated model: `given` events, `whenCommand` with an optional `scope`, request-fact `headers` (9.x `whenCommand(command, header, ownerId)`) and `operator`, then `expectEvents`, `expectRejected(code)`, `expectState`, `expectScope`. Keep every 9.x scenario; add one for each new rejection code, for the kernel's scope guard where an ownership policy was removed, and for each upgrade function. 9.x `givenState(state, version)` stays `givenState`; `expectError` by exception type is `expectError<T>()`, and an error code is `expectRejected(code)`. 9.x `SagaSpec` becomes `sagaSpec(<saga>Handlers(services…))) { whenEvent(stateEvent(…)) { expectCommand… } }`.
+Rewrite `AggregateSpec<A, S>({ on { ... } })` to the functional DSL on the generated model: `given` events, `whenCommand` with an optional `target` (`TargetScope`), request-fact `headers` (9.x `whenCommand(command, header, ownerId)`) and `operator`, then `expectEvents`, `expectRejected(code)`, `expectState`, `expectScope`. Keep every 9.x scenario; add one for each new rejection code, for the kernel's scope guard where an ownership policy was removed, and for each upgrade function. 9.x `givenState(state, version)` stays `givenState`; `expectError` by exception type is `expectError<T>()`, and an error code is `expectRejected(code)`. 9.x `SagaSpec` becomes `sagaSpec(<saga>Handlers(services…))) { whenEvent(stateEvent(…)) { expectCommand… } }`.
 
 9.x's chained verifier, `aggregateVerifier<A, S>()` (from Kotlin as from Java), maps stage by stage onto one `aggregateSpec`:
 
@@ -878,7 +878,9 @@ class CartSpec {
 
     @Test
     fun `a customer should not add to another customer's cart`() = aggregateSpec(model, id = CUSTOMER) {
-        whenCommand(AddCartItem("apple"), scope = Scope("mallory")) { expectRejected(FrameworkCodes.AGGREGATE_NOT_FOUND) }
+        whenCommand(AddCartItem("apple"), caller = Caller.of(scope = Scope("mallory"), subject = "mallory")) {
+            expectRejected(FrameworkCodes.AGGREGATE_NOT_FOUND)
+        }
     }
 }
 ```
@@ -926,7 +928,7 @@ A 9.x service whose peers stay on 9.x cannot move alone: V10 reads only V10 publ
 
 ## Clients of other services
 
-`wow-apiclient` (CoApi interfaces of a service's routes) is replaced by `wow-client` (`me.ahoo.wow.client`, decisions D257, D259): the same `CommandClient` and `QueryApi` as in process, over HTTP to a peer, named from the contract its `*-api` jar carries (decision D234): depend on the peer's `*-api` and write no path. With the Spring Boot host, list the peer under `wow.peers` and the host's `CommandClient` and `QueryApi` beans reach it over HTTP; without it, build one with `WowClient.builder()`. TypeScript clients are generated from the V10 Manifest (`wow-generator`, rewritten with the `wow-client` Skill). Report each 9.x `@CoApi` interface and what replaces it.
+`wow-apiclient` (CoApi interfaces of a service's routes) is replaced by `wow-client` (`me.ahoo.wow.client`, decisions D257, D259): the same `CommandClient` and `QueryApi` as in process, over HTTP to a peer, named from the contract its `*-api` jar carries (decision D234): depend on the peer's `*-api` and write no path. With the Spring Boot host, list the peer under `wow.peers` and the host's `CommandClient` and `QueryApi` beans reach it over HTTP; without it, open one with `WowClient.service(name, endpoints, options)` or `WowClient.user(credential, endpoints, options)`. TypeScript clients are generated from the V10 Manifest (`wow-generator`, rewritten with the `wow-client` Skill). Report each 9.x `@CoApi` interface and what replaces it.
 
 | 9.x `wow-apiclient` | V10 |
 |---|---|
