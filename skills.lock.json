@@ -51,7 +51,7 @@
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "8e72bf0cfd34227499c3993927b4e35f65d5695e",
+      "commit": "f94a986398cdd52d6b724d8d0d220c357cde8721",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -103,7 +103,7 @@
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "d3cc04052dfae9c28c6fe584a7cab24088bee66d",
+      "commit": "3d48c7d21bc2311562f7d425ecfd194194aec48d",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -157,7 +157,7 @@
         "cosec-extending": "0a9d032833f9f05a753e82cf6401f09f5c32414827819dab2e3d20c76db52cd9",
         "cosec-integration": "b103b5a964d06636c1990d46a84005d3246684ac22d77fb351a99dc141ad4d42",
         "cosec-policy-author": "9510c10011764bbdd77069ac6c87fc0afdc2338ae9819b587f72276e57e482ad",
-        "cosec-troubleshoot": "b704c9ab3099dc3a2cd1afb04c98706375b629e4647e65504f7311e7b64c3a05"
+        "cosec-troubleshoot": "6b839d4d1fc3d80ef63a8119eeb49ffc1cbc107475969d436f0942f16ff89f26"
       }
     },
     {
@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "37e1ca9a775c6fa3b941ab471d47695759d8dbbd",
+      "commit": "3461add7db05f9c1da96634a50b7ff8bcbfdf7f3",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
