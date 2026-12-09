@@ -51,7 +51,7 @@
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "61287661b8db4b4f1b792bcbc92b687cc1a14a51",
+      "commit": "73afaf483fd96b5bf5597afeb6cb7b9c604fbdef",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -103,7 +103,7 @@
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "4f2324180001bd10b46a154970bd823806fbc610",
+      "commit": "b2e6caba4166dd8aac131496f28c69541482735a",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -164,7 +164,7 @@
       "name": "CoSky",
       "url": "https://github.com/Ahoo-Wang/CoSky.git",
       "branch": "main",
-      "commit": "ac54bc34a2856648aa5f6c453005fb2ecaa2aaf9",
+      "commit": "ccbfe2a0fb1ccf73cb9aa762faca28802bbb333b",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -267,7 +267,7 @@
       "name": "FluentAssert",
       "url": "https://github.com/Ahoo-Wang/FluentAssert.git",
       "branch": "main",
-      "commit": "6b4fcfb30a7c4abb908898f41fb6022d5113de5a",
+      "commit": "6ce5e282eb8443190c0953d9e8bcf4bd1f609b82",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "345c7c0f9d47abf5f09e547639f217dd97b3de36",
+      "commit": "3ce3099c9d07cc387523a9a1a1143e2e13157b13",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -420,7 +420,7 @@
         "wow-client": "beacfabb2fa8023735a8546644043584082ca92acff52c49f4e51539c6ba90e9",
         "wow-data-query": "40fa9d2346fdb78511ea1f31c3122ca82b7bbf8bad52363753abb3e7ca71608c",
         "wow-develop": "cf3f8294b734eac94d9fc9d4fc468475035357b2540c96cbd6c0be869768f1df",
-        "wow-migrate": "7bc4937b1281065150f2f03f8a7465b226c68e60dd372ced727573e776e323a5",
+        "wow-migrate": "104ae0cd6e7decdef18f32f191bd513f1217481f43c279ea1d7a2493e9aee8eb",
         "wow-view-definition": "6c2abb86d3f4c3e60890bceb058ae1577222d1af931add9d7266581a21d48621",
         "wow-view-host": "2868f6bf82eccdccff62dfcf774d9c2e4dd46a95df938245a43e9fd107c3d8e0"
       }
