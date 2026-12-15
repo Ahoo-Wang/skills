@@ -362,17 +362,18 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "6c9c83ad1215853f48be8f6dc639463a8fd9bf82",
+      "commit": "7fea66b06d4e96565cb6631a1b5fbfa04c9b773d",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
         {
           "name": "ahoo-wow-skills",
           "version": "0.2.0",
-          "description": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing and debugging Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
+          "description": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
           "skills": {
             "include": [
               "wow-develop",
+              "wow-operate",
               "wow-migrate",
               "wow-client",
               "wow-data-query",
@@ -391,6 +392,8 @@
             "java",
             "spring-boot",
             "reactor",
+            "operations",
+            "ops",
             "migration",
             "typescript",
             "openapi",
@@ -408,7 +411,7 @@
             "capabilities": [
               "Skills"
             ],
-            "defaultPrompt": "Help me build, review, debug or migrate this downstream Wow application, or write its TypeScript clients, using verifiable evidence."
+            "defaultPrompt": "Help me build, review, debug, operate or migrate this downstream Wow application, or write its TypeScript clients, using verifiable evidence."
           },
           "policy": {
             "installation": "AVAILABLE",
@@ -421,6 +424,7 @@
         "wow-data-query": "ab4cf10a146f3ec6fc883a3fdbcb8dd94afab5e01e179284cd60413f48c5db8c",
         "wow-develop": "5ebc94d456883d92d1df6a3127dd006e167ee009a26cb151a9f723448a72348a",
         "wow-migrate": "d61333dfa87bc9bf120c149ae0dba8548138125374caf64cded0a2a949e889ec",
+        "wow-operate": "450b4f60870b3c799baa50fd11671c980bcd5c17a8fe52481ea056943a9d891b",
         "wow-view-definition": "c431092f86e802314d316aba960873f464d3a47fc401a93c8674425f0dd8aace",
         "wow-view-host": "5d76c8f0cf914deaec4b847f2dcb0a91dd2aedef97a28561488cf6a79621a9d0"
       }
