@@ -51,7 +51,7 @@
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "a26843490f9ff2e3d76ce32cabbf7d1e8122f946",
+      "commit": "d3bb433fcad44955f203887e58abdc3db93def03",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -95,7 +95,7 @@
         }
       ],
       "skills": {
-        "cocache-develop": "0b6c8b46bd10705168bd9a5065a7b2f835226af7a7b489cc1d8ca82342347848",
+        "cocache-develop": "8d89b3154eab2d880a73eb81473d6d7c45e04d1f24a011685337da3c3d3bb199",
         "cocache-extend": "ef6748476178034281e81c96332323c6f21c0018f789605d066cdf1851a65a14"
       }
     },
@@ -214,7 +214,7 @@
       "name": "CosId",
       "url": "https://github.com/Ahoo-Wang/CosId.git",
       "branch": "main",
-      "commit": "5bc77ef69c904ad3f7e687a68d816f82d6e8b97a",
+      "commit": "f7dd9c726e82c5510c574f2a2d3db1bf4e9a931b",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "790ceac4a5171fb065068e4b7d135fc62ba57ddb",
+      "commit": "dbadc61073c29d680944edfa20b266a7708d5260",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -433,7 +433,7 @@
       "name": "fetcher",
       "url": "https://github.com/Ahoo-Wang/fetcher.git",
       "branch": "main",
-      "commit": "4ed30eabd2db0a475cf2381aa79ff175dd03c3e7",
+      "commit": "2dbd9a381228962d028355ec236cace045bb88ee",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -483,7 +483,7 @@
         "fetcher-llm-streaming": "fb3c6d9bd6bce09f91631acecd0cb1d9d73462f4e71e6d5867924afe50d9cc7a",
         "fetcher-openai-client": "06db93739db0b3513723591727d3f1f9acda3654582687c212fdf943d4678266",
         "fetcher-openapi-types": "483a9ca640a3b97c601b4b25d2005b3d7f5b645003a4a9875bd764133ac58815",
-        "fetcher-react-hooks": "3e12e4feebe10887cc32c8793bc62382ca7df848886371890e45a91d47577a88",
+        "fetcher-react-hooks": "db42b490d30fab1a698f8c52a5863f75e42dc97c224bc416448ea4116cdc84b4",
         "fetcher-storage": "d88b5a7cd6c6539fc6e3e7f7d709f9e26e0636328180a78bb040ed0b94b59bfa",
         "fetcher-v6-migration": "13548b393f21972100e6003e92e778fa5547f27ec2221bd8d278570518360dc5"
       }
