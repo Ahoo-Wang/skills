@@ -214,7 +214,7 @@
       "name": "CosId",
       "url": "https://github.com/Ahoo-Wang/CosId.git",
       "branch": "main",
-      "commit": "f7dd9c726e82c5510c574f2a2d3db1bf4e9a931b",
+      "commit": "4ff14f1756dae7013cc6d880479d635ec9055415",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -362,13 +362,13 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "dbadc61073c29d680944edfa20b266a7708d5260",
+      "commit": "d13cff3270a6078ab996b3e1033a591f4b9ec6e5",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
         {
           "name": "ahoo-wow-skills",
-          "version": "0.2.0",
+          "version": "1.0.0",
           "description": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
           "skills": {
             "include": [
@@ -423,7 +423,7 @@
         "wow-client": "b84e64a9f1cad57b277fb2a763735d8dd6f244f9f4adcf063b9dfa328e8cc777",
         "wow-data-query": "d263ed2aa34b72a419c73d927b982d56624da7ebe4efdb740dcc0d9ceb4aea78",
         "wow-develop": "eb86efec37e5f9c4792cdedd4c72cacff5063c6a6006b59e0ce4015dc2188728",
-        "wow-migrate": "86cb07322421dbbf6128dd6bf0c831b5635a948ae0fdf4da73f232e279f12b1c",
+        "wow-migrate": "8b8d7c1f1bdbfef731ee3143eec5eaa71790073f572f0ac31f6f6eb38e7f086c",
         "wow-operate": "450b4f60870b3c799baa50fd11671c980bcd5c17a8fe52481ea056943a9d891b",
         "wow-view-definition": "53e6a10e53ee0ffd6573703cc87c66e1f5d6ef4c174177305cc7e54a00eaf5ea",
         "wow-view-host": "5d76c8f0cf914deaec4b847f2dcb0a91dd2aedef97a28561488cf6a79621a9d0"
