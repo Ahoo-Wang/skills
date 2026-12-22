@@ -67,7 +67,7 @@
             <p class="eyebrow"><span class="live-dot"></span>Plugins for Claude Code and Codex</p>
             <h1><span class="accent">Agent skills</span> for <span class="nowrap">Ahoo-Wang</span>&#39;s open source projects</h1>
             <p class="lead">Each project&#39;s maintainers write skills that teach coding agents how to use their library correctly. Install the plugin for a project and your agent knows its APIs, conventions and migrations.</p>
-            <ul class="stats" aria-label="Catalog size"><li><strong data-count="10">10</strong> plugins</li><li><strong data-count="34">34</strong> skills</li><li><strong data-count="9">9</strong> source projects</li></ul>
+            <ul class="stats" aria-label="Catalog size"><li><strong data-count="9">9</strong> plugins</li><li><strong data-count="33">33</strong> skills</li><li><strong data-count="9">9</strong> source projects</li></ul>
             <div class="actions">
               <a class="button primary" href="#install">Get started</a>
               <a class="button ghost" href="#plugins">Browse plugins</a>
@@ -78,7 +78,7 @@
             <div class="terminal-body" data-marketplace="ahoo-skills" data-plugins="[{&quot;name&quot;:&quot;ahoo-coapi-skills&quot;,&quot;skills&quot;:1},{&quot;name&quot;:&quot;ahoo-cocache-skills&quot;,&quot;skills&quot;:2},{&quot;name&quot;:&quot;ahoo-cosec-skills&quot;,&quot;skills&quot;:5},{&quot;name&quot;:&quot;ahoo-cosid-skills&quot;,&quot;skills&quot;:4},{&quot;name&quot;:&quot;ahoo-cosky-skills&quot;,&quot;skills&quot;:2},{&quot;name&quot;:&quot;ahoo-fetcher-skills&quot;,&quot;skills&quot;:9},{&quot;name&quot;:&quot;ahoo-fluent-assert-skills&quot;,&quot;skills&quot;:1},{&quot;name&quot;:&quot;ahoo-simba-skills&quot;,&quot;skills&quot;:2},{&quot;name&quot;:&quot;ahoo-wow-skills&quot;,&quot;skills&quot;:7}]">
               <span class="line t-comment"><span class="text"># add the marketplace once</span></span>
               <span class="line t-cmd"><span class="mark">❯</span> <span class="text">/plugin marketplace add https://github.com/Ahoo-Wang/skills</span></span>
-              <span class="line t-out"><span class="mark">✓</span> <span class="text">ahoo-skills · 10 plugins</span></span>
+              <span class="line t-out"><span class="mark">✓</span> <span class="text">ahoo-skills · 9 plugins</span></span>
               <span class="line t-comment"><span class="text"># install a plugin per project</span></span>
               <span class="line t-cmd t-install"><span class="mark">❯</span> <span class="text">/plugin install ahoo-wow-skills@ahoo-skills</span></span>
               <span class="line t-out t-result"><span class="mark">✓</span> <span class="text">ahoo-wow-skills · 7 skills</span></span>
@@ -123,28 +123,11 @@
             <p>One plugin per source project. Each skill links to its full instructions.</p>
           </div>
           <div class="toolbar">
-            <nav aria-label="Jump to a plugin"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
+            <nav aria-label="Jump to a plugin"><ul class="jump"><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
             <label class="filter" hidden><span class="visually-hidden">Filter by project, skill or keyword</span><input type="search" placeholder="Filter by project, skill or keyword" autocomplete="off"></label>
           </div>
           <p class="empty" role="status" hidden>No plugin matches that filter.</p>
           <div class="plugin-list">
-        <article class="plugin reveal" id="ahoo-agent-skills" data-search="ahoo-agent-skills general ahoo agent skills that are maintained directly in this repository agent prompt agent-system-prompt use this skill when the user needs to write the actual instructional text that defines how an ai agent behaves.">
-          <header class="plugin-head">
-            <div>
-              <h3><a href="#ahoo-agent-skills">ahoo-agent-skills</a></h3>
-              <p class="plugin-meta"><span class="source local">Maintained in this repository</span><span>1 skill</span></p>
-            </div>
-            <p class="plugin-desc" lang="en">General Ahoo agent skills that are maintained directly in this repository</p>
-          </header>
-          <ul class="skills">
-            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-agent-skills/skills/agent-system-prompt/SKILL.md"><code>agent-system-prompt</code></a><p lang="en">Use this skill when the user needs to write the actual instructional text that defines how an AI agent behaves.</p></li>
-          </ul>
-          <div class="plugin-install" role="group" aria-label="Install ahoo-agent-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-          </div>
-        </article>
-
         <article class="plugin reveal" id="ahoo-coapi-skills" data-search="ahoo-coapi-skills coapi coapi skills for building and testing spring http interface client proxies with reactive webclient, synchronous restclient, and spring cloud loadbalancer support. coapi spring http-interface webclient restclient load-balancer reactive kotlin coapi-developer help developers use and maintain coapi, a spring http interface client auto-configuration library for typed @httpexchange proxies backed by reactive webclient or synchronous restclient.">
           <header class="plugin-head">
             <div>
@@ -331,7 +314,7 @@
             <p class="kicker">03 / how it works</p>
             <h2 id="how-title">How it works</h2>
           </div>
-          <div class="pipeline reveal" role="img" aria-label="How skills reach your agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 source repos</strong><small>skills next to the code</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>Sync every 6h</strong><small>pinned to upstream commits</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>10 plugins</strong><small>versioned by content</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>Your agent</strong><small>Claude Code · Codex</small></div></div>
+          <div class="pipeline reveal" role="img" aria-label="How skills reach your agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 source repos</strong><small>skills next to the code</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>Sync every 6h</strong><small>pinned to upstream commits</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>9 plugins</strong><small>versioned by content</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>Your agent</strong><small>Claude Code · Codex</small></div></div>
           <ol class="facts">
           <li class="reveal"><span class="fact-index">01</span><h3>Maintained by each project</h3><p>Skills live in each project&#39;s own repository, next to the code they describe, and change in the same pull requests.</p></li>
           <li class="reveal"><span class="fact-index">02</span><h3>Synced every 6 hours</h3><p>This marketplace mirrors them on a schedule and pins every plugin to an exact upstream commit, so what you install is reproducible.</p></li>
