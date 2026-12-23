@@ -10,6 +10,9 @@ const SCRIPTS = fileURLToPath(new URL("..", import.meta.url));
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "publish-test-"));
 after(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
+// repos.json allows only GitHub, so git is told to find GitHub in this folder.
+Object.assign(process.env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${TMP}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/" });
+
 let counter = 0;
 const tmpDir = (name) => fs.mkdtempSync(path.join(TMP, `${name}-${counter++}-`));
 function write(file, content, options) {
@@ -46,7 +49,11 @@ function marketplace() {
   });
   const main = tmpDir("main");
   fs.cpSync(SCRIPTS, path.join(main, "scripts"), { recursive: true, filter: (file) => path.basename(file) !== "test" });
-  write(path.join(main, "repos.json"), JSON.stringify({ repos: sources.map((url) => ({ name: path.basename(url), url })) }));
+  fs.cpSync(path.join(SCRIPTS, "..", "schemas"), path.join(main, "schemas"), { recursive: true });
+  write(
+    path.join(main, "repos.json"),
+    JSON.stringify({ local: ["zulu-skills"], repos: sources.map((dir) => ({ name: path.basename(dir), url: `https://github.com/${path.relative(TMP, dir)}` })) }),
+  );
   write(
     path.join(main, "package.json"),
     JSON.stringify({ name: "test-skills", description: "Test", author: { name: "T" }, license: "MIT", scripts: { build: "node scripts/skills.mjs build", test: "node scripts/skills.mjs check" } }),
@@ -79,7 +86,7 @@ function publish(job, env = {}) {
   const { status, stdout, stderr } = spawnSync(process.execPath, [path.join(job, "scripts", "publish.mjs")], {
     cwd: job,
     encoding: "utf8",
-    env: { ...process.env, GITHUB_ACTIONS: "true", GITHUB_REF_NAME: "main", PAGES: "success", CODEX_PLUGIN_VALIDATOR: "", ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+    env: { ...process.env, GITHUB_ACTIONS: "true", GITHUB_REF_NAME: "main", PAGES: "success", ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
   });
   return { status, output: stdout + stderr, told: fs.existsSync(told) ? fs.readFileSync(told, "utf8") : "" };
 }

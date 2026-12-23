@@ -2,7 +2,7 @@
 // Ahoo Skills marketplace tool.
 //
 //   node scripts/skills.mjs sync    fetch upstream skills and regenerate what follows from them
-//   node scripts/skills.mjs build   regenerate manifests, marketplaces and README catalogs
+//   node scripts/skills.mjs build   regenerate manifests, marketplaces, README catalogs and the site's pages
 //   node scripts/skills.mjs check   fail if anything is stale, edited by hand, or malformed
 //
 // Options: --root <dir> (default: the repository containing this script).
