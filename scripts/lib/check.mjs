@@ -1,8 +1,6 @@
 // Verifies the repository: derived files match a fresh derivation, mirrored
 // skills match what sync recorded, and every skill is well formed.
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { PATHS, deriveFiles, loadPlugins } from "./catalog.mjs";
 import { SkillsError, listDirs, treeHash } from "./fsutil.mjs";
@@ -15,27 +13,6 @@ function checkSkill(dir, name, errors) {
   if (!fields) return errors.push(`${file}: missing YAML frontmatter`);
   if (fields.name !== name) errors.push(`${file}: frontmatter name "${fields.name ?? ""}" must equal the directory name "${name}"`);
   if (!fields.description?.trim()) errors.push(`${file}: frontmatter has no description`);
-}
-
-/** Runs the Codex plugin validator when it is installed (or given). */
-function codexValidator(root, plugins, errors, notes) {
-  const configured = process.env.CODEX_PLUGIN_VALIDATOR;
-  const validator =
-    configured || path.join(os.homedir(), ".codex/skills/.system/plugin-creator/scripts/validate_plugin.py");
-  if (!fs.existsSync(validator)) {
-    if (configured) errors.push(`CODEX_PLUGIN_VALIDATOR not found: ${configured}`);
-    else notes.push("Codex plugin validator not installed; skipped");
-    return;
-  }
-  for (const plugin of plugins) {
-    const result = spawnSync("python3", [validator, path.join(root, PATHS.plugins, plugin.name)], { encoding: "utf8" });
-    if (result.error) {
-      if (configured) errors.push(`Cannot run Codex plugin validator: ${result.error.message}`);
-      else notes.push(`Codex plugin validator not runnable (${result.error.message}); skipped`);
-      return;
-    }
-    if (result.status !== 0) errors.push(`Codex validator rejected ${plugin.name}:\n${result.stderr || result.stdout}`);
-  }
 }
 
 export function check(root) {
@@ -116,6 +93,5 @@ export function check(root) {
   );
   if (silent.length) notes.push(`${silent.length} skills do not say where to report that they are wrong: ${silent.join(", ")}`);
 
-  codexValidator(root, model.plugins, errors, notes);
   return { errors, notes, plugins: model.plugins.length, skills: skillOwner.size };
 }

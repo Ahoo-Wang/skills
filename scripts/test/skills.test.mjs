@@ -76,11 +76,8 @@ function localPlugin(root, name, skill) {
   write(path.join(dir, "skills", skill, "SKILL.md"), skillMd(skill));
 }
 
-function run(command, root, env = {}) {
-  const result = spawnSync(process.execPath, [CLI, command, "--root", root], {
-    encoding: "utf8",
-    env: { ...process.env, CODEX_PLUGIN_VALIDATOR: "", ...env },
-  });
+function run(command, root) {
+  const result = spawnSync(process.execPath, [CLI, command, "--root", root], { encoding: "utf8" });
   return { status: result.status, output: result.stdout + result.stderr };
 }
 function ok(command, root) {
