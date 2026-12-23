@@ -21,13 +21,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The merge commit and its first parent, the base it was made for.
+          persist-credentials: false
+          # The commit and its first parent: of a pull request, the base that
+          # the merge was made for.
           fetch-depth: 2
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -38,5 +40,9 @@ jobs:
         if: github.event_name == 'pull_request'
         run: node scripts/experiment.mjs added HEAD^1
 
+      # Between two commits, because nothing differs from a clean checkout. The
+      # bytes of mirrored plugins are upstream's.
       - name: Check whitespace errors
-        run: git diff --check
+        run: |
+          git diff --check HEAD^1 HEAD -- . ':(exclude)plugins'
+          git diff --check HEAD^1 HEAD -- plugins/ahoo-agent-skills

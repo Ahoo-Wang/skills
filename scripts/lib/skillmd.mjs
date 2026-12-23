@@ -1,53 +1,27 @@
-// Reads the YAML frontmatter of a SKILL.md: top-level scalar fields only,
-// which is all the Agent Skills format puts there that we need (name,
-// description). Handles plain, quoted and block (| and >) scalars.
+// Reads the YAML frontmatter of a SKILL.md, which is where Claude Code and
+// Codex find the name and the description of a skill.
 import fs from "node:fs";
+import { YamlError, parseYaml } from "./yaml.mjs";
 
-function unquote(value) {
-  if (value.startsWith('"')) {
-    try {
-      return JSON.parse(value);
-    } catch {
-      return value.slice(1, -1);
-    }
-  }
-  if (value.startsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
-  return value;
-}
-
-/** Parses frontmatter text into { field: string }, or null when absent. */
-export function parseFrontmatter(text) {
+/**
+ * The fields of the frontmatter in `text`, or null when it has none. `errors`
+ * says why a tool would drop them, `notes` what the tools have to repair.
+ */
+export function inspectFrontmatter(text) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(text);
   if (!match) return null;
-  const lines = match[1].split(/\r?\n/);
-  const fields = {};
-  for (let i = 0; i < lines.length; i++) {
-    const field = /^([A-Za-z_][\w-]*):(?:\s+(.*))?$/.exec(lines[i]);
-    if (!field) continue;
-    const [, key, rest = ""] = field;
-    const value = rest.trim();
-    // Indented continuation lines belong to this field.
-    const continuation = [];
-    while (i + 1 < lines.length && (lines[i + 1] === "" || /^\s/.test(lines[i + 1]))) continuation.push(lines[++i]);
-    while (continuation.length && continuation.at(-1).trim() === "") continuation.pop();
-
-    if (/^[|>][+-]?$/.test(value)) {
-      const indent = Math.min(...continuation.filter((l) => l.trim()).map((l) => /^\s*/.exec(l)[0].length));
-      const body = continuation.map((l) => l.slice(indent));
-      fields[key] = value.startsWith("|")
-        ? body.join("\n")
-        : body.join("\n").replace(/([^\n])\n(?=[^\n\s])/g, "$1 ");
-    } else {
-      const joined = [value, ...continuation.map((l) => l.trim())].filter(Boolean).join(" ");
-      fields[key] = unquote(joined);
-    }
+  try {
+    return { ...parseYaml(match[1], 2), errors: [] };
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return { fields: {}, notes: [], errors: [error.message] };
   }
-  return fields;
 }
 
-export function readFrontmatter(file) {
-  return parseFrontmatter(fs.readFileSync(file, "utf8"));
-}
+/** Only the fields: { field: value }, or null when absent. */
+export const parseFrontmatter = (text) => inspectFrontmatter(text)?.fields ?? null;
+
+export const readFrontmatter = (file) => parseFrontmatter(fs.readFileSync(file, "utf8"));
 
 /** One line for a catalog: the first sentence, cut at a word near `max`. */
 export function summarize(text, max = 220) {

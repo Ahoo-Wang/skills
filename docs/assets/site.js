@@ -25,6 +25,10 @@ async function copy(element) {
   }
 }
 
+// The label of a button names its command, so a screen reader does not hear the
+// text change to "Copied". This status says it.
+const copyStatus = document.querySelector("#copy-status");
+
 document.querySelectorAll(".cmd .copy").forEach((button) => {
   button.hidden = false;
   const label = button.textContent;
@@ -32,9 +36,11 @@ document.querySelectorAll(".cmd .copy").forEach((button) => {
     if (!(await copy(button.previousElementSibling))) return;
     button.textContent = button.dataset.copied;
     button.dataset.state = "copied";
+    copyStatus.textContent = button.dataset.copied;
     setTimeout(() => {
       button.textContent = label;
       delete button.dataset.state;
+      copyStatus.textContent = "";
     }, 1600);
   });
 });
@@ -124,7 +130,7 @@ async function runTerminal(body) {
   }
 }
 
-// Stats count up from zero.
+// Stats count up from zero. A page printed meanwhile gets the final number.
 function countUp(element) {
   const target = Number(element.dataset.count);
   const start = performance.now() + 450;
@@ -136,6 +142,7 @@ function countUp(element) {
     if (progress < 1) requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
+  addEventListener("beforeprint", () => (element.textContent = String(target)));
 }
 
 // Reveal: only elements below the fold are hidden, so nothing visible on load
@@ -163,15 +170,9 @@ function revealOnScroll() {
   }
 }
 
-if (motion) {
-  const terminal = document.querySelector(".terminal-body");
-  if (terminal) runTerminal(terminal);
-  document.querySelectorAll("[data-count]").forEach(countUp);
-  revealOnScroll();
-}
-
 // Cards glow where the pointer is.
-if (matchMedia("(hover: hover)").matches) {
+function glowAtPointer() {
+  if (!matchMedia("(hover: hover)").matches) return;
   for (const card of document.querySelectorAll(".panel, .plugin")) {
     card.addEventListener("pointermove", (event) => {
       const box = card.getBoundingClientRect();
@@ -179,4 +180,12 @@ if (matchMedia("(hover: hover)").matches) {
       card.style.setProperty("--my", `${event.clientY - box.top}px`);
     });
   }
+}
+
+if (motion) {
+  const terminal = document.querySelector(".terminal-body");
+  if (terminal) runTerminal(terminal);
+  document.querySelectorAll("[data-count]").forEach(countUp);
+  revealOnScroll();
+  glowAtPointer();
 }

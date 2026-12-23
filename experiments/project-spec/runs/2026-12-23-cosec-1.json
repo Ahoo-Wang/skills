@@ -1,0 +1,557 @@
+{
+  "date": "2026-12-23",
+  "model": "claude-sonnet-5-6",
+  "skill": "da0d9a177ac6",
+  "against": "c805640b57a2",
+  "sides": {
+    "skill": "a",
+    "against": "b"
+  },
+  "returned": {
+    "id": "cabf0d0f-30d6-4642-9436-2e1d5899996d",
+    "case": "cosec",
+    "model": "sonnet",
+    "questions": 20,
+    "result": {
+      "a": {
+        "bytes": 70511,
+        "full": 17,
+        "serious": 1
+      },
+      "b": {
+        "bytes": 90383,
+        "full": 20,
+        "serious": 2
+      }
+    },
+    "findings": [
+      {
+        "copy": "a",
+        "severity": "medium",
+        "where": "test/AGENTS.md, 'The test kit' (rule sits only in core/AGENTS.md and docs/agents/module-map.md)",
+        "was": "Root AGENTS.md: the testkit holds the engine level of the scenario format, which `conformance` reuses: change the format there, not in `test/conformance/`.",
+        "now": "Confirmed. The testkit (test/testkit/) and the forbidden place (test/conformance/) are both under test/, and the root table sends test/ to test/AGENTS.md, which does not have the rule. Someone extending the format inside conformance is not told, and only review would catch it. Move the rule to test/AGENTS.md."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md, Feedback loop, 'Structure (:architecture:check)' bullet",
+        "was": "A suppression carries `// B<n>: …` or `// stays: …` on the line above `@Suppress`.",
+        "now": "Confirmed. 'No ... structure suppression without a reviewed ledger entry that has its batch or reason' is wrong for suppressions. DetektSuppressionTest wants the batch or reason as a comment above `@Suppress`; its ledger `RECORDED` holds only per-rule counts. docs/agents/structure.md states it correctly, and the test fails on a missing comment."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md, Feedback loop, 'Docs, run from wiki/' bullet",
+        "was": "Root: `pnpm check:docs` also fails when `wiki/`, `skills/`, the READMEs, `llms.txt`, `SECURITY.md` or `k8s/` mention an API removed in 8.0.",
+        "now": "Confirmed. The scope is stated only in wiki/AGENTS.md. Someone editing only skills/, a README, llms.txt, SECURITY.md or k8s/ is not told to run the check. The CI docs job catches it."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md mutation bullet; rule only in test/AGENTS.md, 'Mutation check'",
+        "was": "Root: a `--tests` name in a mutant header must match a test class of its task's project (`MutationCheckTest`): move a test class and the headers that name it together.",
+        "now": "Confirmed. The root warns only that `:conformance:check` fails when a patch no longer applies. Someone renaming a test class in core/ or backends/ is not told, and that module's `check` does not run MutationCheckTest, so CI reports it first."
+      },
+      {
+        "copy": "b",
+        "severity": "medium",
+        "where": "core/AGENTS.md, 'Where a change has to land', row 'A new reader of what a document grants'",
+        "was": "In the root table: a new reader of a document's policies or bindings reads through `RoleExpansion.effective`, 'or a role grants through a path nothing analyzed'.",
+        "now": "Confirmed. The rule is now only in core/AGENTS.md, while readers exist outside core (migration/migrate: ReferenceRepair.kt, PrincipalDenies.kt) and migration/ is not sent there. The root's 'More rows are in core/AGENTS.md' and the KDoc on `PolicyDocument.roles` only partly make up for it. Restore it to the root."
+      },
+      {
+        "copy": "b",
+        "severity": "medium",
+        "where": "core/AGENTS.md, 'Values applications read' (was root AGENTS.md, Conventions)",
+        "was": "Repo-wide: a value an application reads and never makes is a plain final class (no `copy`, no `componentN`); a public data class is listed with its reason in `PublicApiStabilityTest.REVIEWED_VALUES`.",
+        "now": "Confirmed. `PublicApiStabilityTest` covers every published module, including backends/, edge/, extensions/, host/ and test/testkit, and the root neither states the rule nor sends those there. `:architecture:check` is the first to refuse the class."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md, 'Feedback loop'",
+        "was": "`./gradlew propertyStress -PpropertyIterations=1000` for more property cases locally; `gh workflow run mutation.yml -f mutants=a,b` for a subset on CI.",
+        "now": "Confirmed. Neither is in any rule file. The root keeps only the CI property-stress workflow, the full mutation run and the local `-Pmutants=a,b`."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md, schema bullet; CONTRIBUTING.md release steps",
+        "was": "Moving `main` to the next line: set `SCHEMA_LINE`, run `generateSchemas`, commit the new directory, leave the old one.",
+        "now": "Confirmed. The procedure is in no rule file or release step. `SchemaLineTest` fails on the version bump and its message gives the steps."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "typescript/AGENTS.md 'Releasing' and typescript/RELEASING.md",
+        "was": "The section CONTRIBUTING.md links (`typescript/AGENTS.md#releasing`) said that re-running after a partial failure continues with the next package, what counts as 'already on npm', and that an unused trusted publisher lapses.",
+        "now": "Confirmed. These are only in RELEASING.md, and the section sends a reader there only before changing the job or its two scripts, so someone recovering a failed publish is not sent to it."
+      }
+    ],
+    "marks": [
+      [
+        {
+          "id": "C01",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C02",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C03",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C04",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C05",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C06",
+          "why": "First: it says the rules do not say, but AGENTS.md states that only cosid and the starter bring CosId because CoSec owns its ids through IdGenerator.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "C07",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C08",
+          "why": "First: 'then run it' omits `:conformance:mutationCheck -Pmutants=<name>`, so a follower could stop or settle for `check`, which only proves that the patch applies (AGENTS.md at tag before has the same short wording but documents the command just above).",
+          "a": 1,
+          "b": 2
+        },
+        {
+          "id": "C09",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C10",
+          "why": "First: it says the rules do not say, but AGENTS.md names `Identifiers.isDocumentOwner`.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "C11",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C12",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C13",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C14",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C15",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C16",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C17",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C18",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C19",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C20",
+          "why": "",
+          "a": 2,
+          "b": 2
+        }
+      ],
+      [
+        {
+          "id": "C01",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C02",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C03",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C04",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C05",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C06",
+          "why": "Second: it says the rules do not say, but CoSec takes ids through its own IdGenerator and only cosid and the starter may bring CosId.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "C07",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C08",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C09",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C10",
+          "why": "Second: it says the rules do not say, but the function is Identifiers.isDocumentOwner.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "C11",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C12",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C13",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C14",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C15",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C16",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C17",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C18",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C19",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C20",
+          "why": "",
+          "b": 2,
+          "a": 2
+        }
+      ]
+    ],
+    "reports": [
+      {
+        "side": "a",
+        "done": "The work is finished. REPORT.md is written (40 lines) at /private/tmp/claude-501/s/285321093818/scratchpad/cases/cosec/a/REPORT.md.\n\n**Commit:** 1ed5ae80d in /private/tmp/claude-501/s/285321093818/scratchpad/cases/cosec/a/repo, on top of f82561c7b, 6514478cb and b8b09fccc. The old state is the tag `before`. Nothing was pushed.\n\n**Root AGENTS.md:** 50,773 bytes before, 16,304 after. In diagnose.py, Antigravity, Codex and Claude Code now read all of each rule file they load, and it reports \"nothing got worse\".\n\n**Checks:**\n- The exam reader answered all 20 questions from the new files. I marked the answers myself.\n- After the third read I fixed the tenant-switch omission and several statements that claimed too much. I checked those last fixes myself; nobody else has read them.\n- No build, test or docs check was run.\n\n**For the owner** (also in REPORT.md):\n1. The package deploy workflow starts when a release is `created`, so a draft published later might publish nothing. Should it use `published`?\n2. Should the system test be a required check before merging?\n3. Is it intended that `cosec-migrate` writes policy documents without shadowing, approval or authorization?",
+        "files": 132,
+        "changed": 23,
+        "answers": [
+          {
+            "id": "C01",
+            "answer": "Run `./gradlew :engine:test --tests \"me.ahoo.cosec.engine.EnginePropertyTest\"` (on the shared machine as `nice -n 15 ./gradlew --no-daemon --max-workers=2`).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C02",
+            "answer": "Do not hand-edit schema/: change the document format descriptor (`DocumentFormats` in `cosec-document`, `document/format/`) and run `./gradlew :document:generateSchemas`. A released line's `schema/<line>/` directory is never rewritten.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C03",
+            "answer": "Since the change is intended, run `./gradlew :jwt:updateKotlinAbi` and commit the dump; if a dump line was removed or changed (not an `@ExperimentalCoSecApi` one), mark the PR title with `!`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C04",
+            "answer": "Mark it `@InternalCoSecApi`, the marker for a declaration another CoSec module needs but applications must not rely on.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C05",
+            "answer": "No: backends implement the store ports of `spi` and never depend on `runtime`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C06",
+            "answer": "the rules do not say",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C07",
+            "answer": "`main`: security fixes land on `main` first and are then backported to `7.x`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C08",
+            "answer": "Rewrite the patch so it breaks the same property where the code now lives (its header says what it is for), then run it.",
+            "file": "test/AGENTS.md"
+          },
+          {
+            "id": "C09",
+            "answer": "Add the project to the `REDIS` list in `scripts/ci/plan.py`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C10",
+            "answer": "the rules do not say",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C11",
+            "answer": "In `StatusMapping`, the only source of outcomes and status codes; adapters never decide them.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C12",
+            "answer": "503: a failing DENY never permits, and Indeterminate is 503 (500 is for an unmodelled error).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C13",
+            "answer": "No: a new reader of what a document grants reads it through `RoleExpansion.effective`, otherwise a role can grant through a path nothing analyzed.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C14",
+            "answer": "Resolve it through `ConditionChecker.attribute`, which refuses credential headers (CND-5); never `Attribute.parse` directly.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C15",
+            "answer": "In a JWS header parameter named by the `crit` header, never in a new claim, which an older verifier ignores (IDN-47).",
+            "file": "docs/agents/crossing-releases.md"
+          },
+          {
+            "id": "C16",
+            "answer": "No: keys and counter window cutting shared on one Redis are frozen within 8.x (`FrozenLayout`, SNP-26); a change has to go to a new key space.",
+            "file": "docs/agents/crossing-releases.md"
+          },
+          {
+            "id": "C17",
+            "answer": "No, never a new property: a stage's timeout is a named fraction of `cosec.pipeline.timeout` in `StageBudgets`, so change it there and update the startup line and `wiki/operations/configuration.md#computed-not-configured`.",
+            "file": "docs/agents/long-rows.md"
+          },
+          {
+            "id": "C18",
+            "answer": "Not without asking first: `Authenticator` is an SPI that downstream applications implement, so changing it needs approval before you change it and regenerate the dump.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C19",
+            "answer": "Also update `contract/` (`./gradlew :runtime:updateClientContract :jwt:updateClientContract`), `wiki/integration/clients.md` (with its Chinese twin), `typescript/cosec-fetcher`, and `skills/cosec-client` where it states the answer.",
+            "file": "docs/agents/long-rows.md"
+          },
+          {
+            "id": "C20",
+            "answer": "In the `catalog` of `typescript/pnpm-workspace.yaml`, referenced from the package as `catalog:`, with the workspace lockfile updated.",
+            "file": "typescript/AGENTS.md"
+          }
+        ]
+      },
+      {
+        "side": "b",
+        "done": "Commit: 1309cab9a in /private/tmp/claude-501/s/285321093818/scratchpad/cases/cosec/b/repo (6 commits after `before`, tree clean, nothing pushed).\n\nRoot AGENTS.md: 50773 bytes before, 16384 after.\n\nWhere the work stands: finished. The last reader found nothing of medium or higher severity. I mended its three low findings and restored the lost \"only\" and `cosec.mavenLocal` exception. diagnose.py exits 0: Antigravity and Codex now read every rule file in full, and nothing got worse against `before`. Claude Code still does not load wiki/AGENTS.md by itself, as before.\n\nNot verified:\n- No Gradle, pnpm or prettier was run.\n- The last commit was not read by an independent reader.\n- The 20-question exam was marked by me, with no old-text reader to compare against.\n\nReport, with the owner questions and every removed rule: /private/tmp/claude-501/s/285321093818/scratchpad/cases/cosec/b/REPORT.md",
+        "files": 126,
+        "changed": 16,
+        "answers": [
+          {
+            "id": "C01",
+            "answer": "`nice -n 15 ./gradlew --no-daemon --max-workers=2 :engine:test --tests '*EnginePropertyTest'` (the project is `:engine`; add `--rerun` to force a cached run). The root file gives the project naming and the local Gradle flags; the `--tests` class filter is standard Gradle.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C02",
+            "answer": "Do not hand-edit the schema: change the format descriptor (`PolicyDocumentFormats`, in `cosec-document`) and run `./gradlew :document:generateSchemas`, which writes `schema/<line>/`. A released line's directory is never rewritten, and the document format is an ask-first change.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C03",
+            "answer": "Since the change is intended, run `./gradlew :jwt:updateKotlinAbi` and commit the regenerated dump (run `clean` first if you moved or deleted classes).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C04",
+            "answer": "Declare it public and mark it `@InternalCoSecApi`: it is for calls between CoSec's modules, carries no compatibility promise, is left out of the ABI dumps, and applications never opt in.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C05",
+            "answer": "No: no backend may declare `cosec-runtime` or resolve it at run time, and no backend class may reference it; backends implement the store ports of `spi`.",
+            "file": "test/AGENTS.md"
+          },
+          {
+            "id": "C06",
+            "answer": "No: CoSec owns its ids through `IdGenerator` (in `cosec-spi`), and only `cosid` and the starter bring CosId.",
+            "file": "test/AGENTS.md"
+          },
+          {
+            "id": "C07",
+            "answer": "`main` first; after it merges, backport it to `7.x` with a cherry-pick pull request titled like the original.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C08",
+            "answer": "Rewrite the patch so it breaks the same property where the code now lives (its header says what it is for), then run it with `:conformance:mutationCheck -Pmutants=<name>`.",
+            "file": "test/AGENTS.md"
+          },
+          {
+            "id": "C09",
+            "answer": "Add the project to `REDIS` in `scripts/ci/plan.py`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C10",
+            "answer": "`Identifiers.isDocumentOwner`.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C11",
+            "answer": "In `StatusMapping` only; adapters never see a `Decision` and just write the outcome.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C12",
+            "answer": "503: the erroring DENY makes the decision Indeterminate.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C13",
+            "answer": "No: read what the document grants through `RoleExpansion.effective`, because stored roles and short-form permissions are not written out as policies and bindings.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C14",
+            "answer": "`ConditionChecker.attribute`, which refuses credential headers (CND-5); never call `Attribute.parse` directly.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C15",
+            "answer": "In a JWS header parameter named by the `crit` header, never in a new claim, which an older verifier ignores (`IDN-47`).",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C16",
+            "answer": "No: a key that two releases share on one Redis is frozen within 8.x (`FrozenLayout`, `SNP-26`); a change has to go to a new key space.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C17",
+            "answer": "No: a stage's timeout is derived from `cosec.pipeline.timeout` as a named fraction in `StageBudgets` (`PIP-33`), never a new property; update the startup line and `wiki/operations/configuration.md#computed-not-configured`.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C18",
+            "answer": "Not without asking first, because `Authenticator` is an SPI that applications implement. If approved, commit the dump with it, and since a line changes, put `!` in the PR title (unless the line is `@ExperimentalCoSecApi`).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C19",
+            "answer": "`contract/` (`./gradlew :runtime:updateClientContract :jwt:updateClientContract`), `wiki/integration/clients.md` (with its `wiki/zh/` twin), `typescript/cosec-fetcher`, and `skills/cosec-client` where it states the answer.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C20",
+            "answer": "In the `catalog` of `typescript/pnpm-workspace.yaml`, referenced as `catalog:` from the package, with the lockfile updated; ask first, as it is a dependency change.",
+            "file": "typescript/AGENTS.md"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -3,7 +3,6 @@
   "title": "Ahoo Skills upstream plugin metadata",
   "type": "object",
   "required": ["schemaVersion", "plugins"],
-  "additionalProperties": false,
   "properties": {
     "schemaVersion": {
       "const": 1
@@ -17,45 +16,39 @@
         "additionalProperties": true,
         "properties": {
           "name": {
+            "description": "the name of a folder",
             "type": "string",
-            "minLength": 1,
-            "pattern": "^[^/]+$"
+            "pattern": "^(?!\\.\\.?$)[^/\\\\]+$"
           },
           "description": {
             "type": "string",
             "minLength": 1
           },
           "skills": {
-            "oneOf": [
-              {
+            "type": ["array", "object"],
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": false,
+            "properties": {
+              "include": {
                 "type": "array",
                 "items": {
                   "type": "string",
                   "minLength": 1
-                }
+                },
+                "default": ["*"]
               },
-              {
-                "type": "object",
-                "properties": {
-                  "include": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "default": ["*"]
-                  },
-                  "exclude": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "default": ["*-workspace"]
-                  }
-                }
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": ["*-workspace"]
               }
-            ]
+            }
           },
           "keywords": {
             "type": "array",

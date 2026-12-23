@@ -1,4 +1,5 @@
 {
+  "local": ["ahoo-agent-skills"],
   "repos": [
     {
       "name": "Wow",

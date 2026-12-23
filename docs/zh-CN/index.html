@@ -56,7 +56,7 @@
           <a href="#how">工作原理</a>
           <a href="https://github.com/Ahoo-Wang/skills">GitHub</a>
         </nav>
-        <div class="lang-switch" role="group" aria-label="语言"><a href="../" hreflang="en" lang="en" data-lang="en">EN</a><a href="./" hreflang="zh-CN" lang="zh-CN" data-lang="zh-CN" aria-current="page">中文</a></div>
+        <div class="lang-switch" role="group" aria-label="语言"><a href="../?lang=en" hreflang="en" lang="en">EN</a><a href="./?lang=zh-CN" hreflang="zh-CN" lang="zh-CN" aria-current="page">中文</a></div>
       </div>
     </header>
     <main id="main">
@@ -98,18 +98,18 @@
             <article class="panel reveal">
               <h3>Claude Code</h3>
               <ol class="steps">
-                <li><span>添加插件市场</span><div class="cmd"><code>/plugin marketplace add https://github.com/Ahoo-Wang/skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div></li>
-                <li><span>安装插件</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div></li>
+                <li><span>添加插件市场</span><div class="cmd"><code>/plugin marketplace add https://github.com/Ahoo-Wang/skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin marketplace add https://github.com/Ahoo-Wang/skills" hidden>复制</button></div></li>
+                <li><span>安装插件</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-wow-skills@ahoo-skills" hidden>复制</button></div></li>
               </ol>
-              <p class="hint">运行 <code>/plugin update</code> 获取新版本。</p>
+              <p class="hint">运行 <code>/plugin marketplace update ahoo-skills</code> 更新从这里安装的全部插件；正在运行的会话仍是旧版本时，再运行 <code>/reload-plugins</code>。自动更新默认关闭，可在 <code>/plugin</code> → Marketplaces → ahoo-skills 中打开。</p>
             </article>
             <article class="panel reveal">
               <h3>Codex</h3>
               <ol class="steps">
-                <li><span>添加插件市场</span><div class="cmd"><code>codex plugin marketplace add Ahoo-Wang/skills --ref main</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div></li>
-                <li><span>安装插件</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div></li>
+                <li><span>添加插件市场</span><div class="cmd"><code>codex plugin marketplace add Ahoo-Wang/skills --ref main</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin marketplace add Ahoo-Wang/skills --ref main" hidden>复制</button></div></li>
+                <li><span>安装插件</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-wow-skills@ahoo-skills" hidden>复制</button></div></li>
               </ol>
-              <p class="hint">把 <code>ahoo-wow-skills</code> 换成下方任意插件名。</p>
+              <p class="hint">把 <code>ahoo-wow-skills</code> 换成下方任意插件名。Codex 启动时会更新已安装的插件；运行 <code>codex plugin marketplace upgrade ahoo-skills</code> 可立即更新。新会话使用新版本。</p>
             </article>
           </div>
         </div>
@@ -120,7 +120,7 @@
           <div class="section-head reveal">
             <p class="kicker">02 / 插件</p>
             <h2 id="plugins-title">插件</h2>
-            <p>每个源项目对应一个插件。点击 skill 名称可查看完整说明。</p>
+            <p>每个源项目对应一个插件，另有本仓库维护的插件。点击 skill 名称可查看完整说明。</p>
           </div>
           <div class="toolbar">
             <nav aria-label="跳转到插件"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
@@ -140,8 +140,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-agent-skills/skills/project-spec/SKILL.md"><code>project-spec</code></a><p lang="en">Make a repository&#39;s rules work for the people and agents who follow them - AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a constitution or top-level spec.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-agent-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-agent-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-agent-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -157,8 +157,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-coapi-skills/skills/coapi-developer/SKILL.md"><code>coapi-developer</code></a><p lang="en">Help developers use and maintain CoApi, a Spring HTTP Interface client auto-configuration library for typed @HttpExchange proxies backed by reactive WebClient or synchronous RestClient.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-coapi-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-coapi-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-coapi-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -175,8 +175,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cocache-skills/skills/cocache-extend/SKILL.md"><code>cocache-extend</code></a><p lang="en">Implement or fix a CoCache CoherenceBackend (L1Store or FutureL1Store, plus InvalidationChannel) outside the CoCache repository: a new L1 store, a different invalidation transport, or a decorating backend, verified with…</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-cocache-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-cocache-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-cocache-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -196,8 +196,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cosec-skills/skills/cosec-troubleshoot/SKILL.md"><code>cosec-troubleshoot</code></a><p lang="en">Diagnose CoSec 8.0 failures - startup failures (unknown cosec.* keys, pipeline mode, Redis eviction check, missing TokenStore or revocation reader, route maps, actuator endpoints on a gateway), instances that stay not…</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-cosec-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-cosec-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-cosec-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -216,8 +216,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cosid-skills/skills/cosid-strategy-guide/SKILL.md"><code>cosid-strategy-guide</code></a><p lang="en">Choose a CosId 5 ID generation strategy for Java distributed systems.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-cosid-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-cosid-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-cosid-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -234,8 +234,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cosky-skills/skills/cosky-migration/SKILL.md"><code>cosky-migration</code></a><p lang="en">Move applications and data from CoSky 5.x/6.x to CoSky 8.0.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-cosky-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-cosky-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-cosky-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -259,8 +259,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-fetcher-skills/skills/fetcher-v6-migration/SKILL.md"><code>fetcher-v6-migration</code></a><p lang="en">Upgrade a project from Fetcher 5.x to 6.0.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-fetcher-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-fetcher-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-fetcher-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -276,8 +276,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-fluent-assert-skills/skills/fluent-assert/SKILL.md"><code>fluent-assert</code></a><p lang="en">Write and refactor Kotlin assertions with FluentAssert&#39;s AssertJ-backed <code>.assert()</code> extensions and <code>assertThrownBy</code>.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-fluent-assert-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-fluent-assert-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-fluent-assert-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -294,8 +294,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-simba-skills/skills/simba-testing/SKILL.md"><code>simba-testing</code></a><p lang="en">Guide for testing code built on Simba 5 (leader election and distributed locks).</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-simba-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-simba-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-simba-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
 
@@ -317,8 +317,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-wow-skills/skills/wow-view-host/SKILL.md"><code>wow-view-host</code></a><p lang="en">Wire the Wow View Engine into a host app over Wow V10 services: one engine with query-route sources, datasets and a view store (MemoryViewStore, WowViewStore), ViewHost, bind and routes, commands on records as declared…</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-wow-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令" hidden>复制</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-wow-skills@ahoo-skills" hidden>复制</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-wow-skills@ahoo-skills" hidden>复制</button></div>
           </div>
         </article>
           </div>
@@ -331,11 +331,11 @@
             <p class="kicker">03 / 工作原理</p>
             <h2 id="how-title">工作原理</h2>
           </div>
-          <div class="pipeline reveal" role="img" aria-label="Skills 如何到达你的 Agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 个源仓库</strong><small>skills 与代码放在一起</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>每 6 小时同步</strong><small>固定到上游 commit</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>10 个插件</strong><small>按内容生成版本号</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>你的 Agent</strong><small>Claude Code · Codex</small></div></div>
+          <div class="pipeline reveal" role="img" aria-label="Skills 如何到达你的 Agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 个源仓库</strong><small>skills 与代码放在一起</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>每 6 小时同步</strong><small>记录上游 commit</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>10 个插件</strong><small>按内容生成版本号</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>你的 Agent</strong><small>Claude Code · Codex</small></div></div>
           <ol class="facts">
-          <li class="reveal"><span class="fact-index">01</span><h3>由各项目维护</h3><p>Skills 存放在各项目自己的仓库里，紧挨着它所描述的代码，并随同一个 PR 一起修改。</p></li>
-          <li class="reveal"><span class="fact-index">02</span><h3>每 6 小时同步</h3><p>本插件市场定时镜像这些 skills，并把每个插件固定到确切的上游 commit，安装结果可复现。</p></li>
-          <li class="reveal"><span class="fact-index">03</span><h3>内容变化才更新</h3><p>插件版本号是其文件内容的哈希。只有该插件的 skills 变化时 Agent 才会收到更新，无关提交不会触发。</p></li>
+          <li class="reveal"><span class="fact-index">01</span><h3>由各项目维护</h3><p>项目的 skills 存放在它自己的仓库里，紧挨着所描述的代码，并随同一个 PR 一起修改。不属于单个项目的 skills 在本仓库维护。</p></li>
+          <li class="reveal"><span class="fact-index">02</span><h3>每 6 小时同步</h3><p>本插件市场定时镜像各项目的 skills，并记录它们各自来自哪个上游 commit。想在 Claude Code 中停留在某个状态，可以按本仓库的某个 commit 添加插件市场：<code>/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#&lt;commit&gt;</code>。</p></li>
+          <li class="reveal"><span class="fact-index">03</span><h3>内容变化才更新</h3><p>插件版本号是其文件与清单内容的哈希。只有这些内容变化时 Agent 才会收到更新，无关提交不会触发：Codex 在启动时更新，Claude Code 在你更新插件市场时更新，或在打开自动更新后自行更新。</p></li>
           </ol>
         </div>
       </section>
@@ -343,7 +343,7 @@
     <footer class="footer">
       <div class="wrap footer-inner">
         <span class="brand"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/logo/skills-mark-dark.svg"><img src="../assets/logo/skills-mark.svg" alt="" width="22" height="22"></picture><span>Ahoo Skills</span></span>
-        <nav class="footer-links" aria-label="Footer">
+        <nav class="footer-links" aria-label="页脚">
           <a href="https://github.com/Ahoo-Wang/skills">仓库</a>
           <a href="https://github.com/Ahoo-Wang/skills/blob/main/.claude-plugin/marketplace.json">Claude Code 插件市场</a>
           <a href="https://github.com/Ahoo-Wang/skills/blob/main/.agents/plugins/marketplace.json">Codex 插件市场</a>
@@ -351,5 +351,6 @@
         </nav>
       </div>
     </footer>
+    <p class="visually-hidden" id="copy-status" role="status"></p>
   </body>
 </html>

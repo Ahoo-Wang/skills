@@ -5,12 +5,22 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { pluginVersion } from "../lib/catalog.mjs";
-import { globMatch } from "../lib/fsutil.mjs";
+import { deriveFiles, pluginVersion, writeDerivedFiles } from "../lib/catalog.mjs";
+import { check } from "../lib/check.mjs";
+import { globMatch, treeHash } from "../lib/fsutil.mjs";
+import { violations } from "../lib/schema.mjs";
+import { inspectFrontmatter } from "../lib/skillmd.mjs";
+import { sync } from "../lib/sync.mjs";
 
-const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "skills.mjs");
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const CLI = path.join(ROOT, "scripts", "skills.mjs");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "skills-test-"));
 after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+// repos.json allows only GitHub, so git is told to find GitHub in this folder.
+const GITHUB = path.join(TMP, "github");
+Object.assign(process.env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${GITHUB}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/" });
+const urlOf = (dir) => `https://github.com/${path.relative(GITHUB, dir).split(path.sep).join("/")}`;
 
 let counter = 0;
 const tmpDir = (name) => fs.mkdtempSync(path.join(TMP, `${name}-${counter++}-`));
@@ -24,11 +34,12 @@ const skillMd = (name, body = "Body.\n") => `---\nname: ${name}\ndescription: ${
 const git = (dir, ...args) =>
   execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" });
 
-/** An upstream repository: skills/<name>/SKILL.md plus skills/plugins.json. */
-function upstream(name, { skills, plugins }) {
-  const dir = path.join(tmpDir("up"), name);
+/** An upstream repository: skills/<name>/SKILL.md plus skills/plugins.json, and what `change` does to it. */
+function upstream(name, { skills, plugins, change = () => {} }) {
+  const dir = path.join(GITHUB, `owner-${counter++}`, name);
   for (const [skill, body] of Object.entries(skills)) write(path.join(dir, "skills", skill, "SKILL.md"), skillMd(skill, body));
   write(path.join(dir, "skills", "plugins.json"), JSON.stringify({ schemaVersion: 1, plugins }));
+  change(dir);
   git(dir, "init", "-q", "-b", "main");
   commit(dir);
   return dir;
@@ -44,7 +55,7 @@ function aggregate(sources, { local = false } = {}) {
   const root = tmpDir("agg");
   write(
     path.join(root, "repos.json"),
-    JSON.stringify({ repos: Object.entries(sources).map(([name, url]) => ({ name, url, branch: "main" })) }),
+    JSON.stringify({ local: local ? ["local-plugin"] : [], repos: Object.entries(sources).map(([name, dir]) => ({ name, url: urlOf(dir), branch: "main" })) }),
   );
   write(
     path.join(root, "package.json"),
@@ -56,6 +67,31 @@ function aggregate(sources, { local = false } = {}) {
   );
   if (local) localPlugin(root, "local-plugin", "local-skill");
   return root;
+}
+const edit = (file, change) => {
+  const value = readJson(file);
+  change(value);
+  fs.writeFileSync(file, JSON.stringify(value, null, 2));
+};
+/** Gives the aggregate other sources, or other plugins of its own. */
+const sources = (root, all, local = ["local-plugin"]) =>
+  write(path.join(root, "repos.json"), JSON.stringify({ local, repos: Object.entries(all).map(([name, dir]) => ({ name, url: urlOf(dir) })) }));
+let first;
+/** A copy of an aggregate that was synced with one source, and that source. */
+function synced() {
+  if (!first) {
+    const up = upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("a-skills")] });
+    first = { root: aggregate({ A: up }, { local: true }), up };
+    sync(first.root);
+  }
+  const root = tmpDir("synced");
+  const up = path.join(GITHUB, `owner-${counter++}`, "A");
+  fs.cpSync(first.root, root, { recursive: true });
+  fs.cpSync(first.up, up, { recursive: true });
+  sources(root, { A: up });
+  edit(path.join(root, "skills.lock.json"), (lock) => (lock.sources[0].url = urlOf(up)));
+  writeDerivedFiles(root, deriveFiles(root));
+  return { root, up };
 }
 function localPlugin(root, name, skill) {
   const dir = path.join(root, "plugins", name);
@@ -76,11 +112,8 @@ function localPlugin(root, name, skill) {
   write(path.join(dir, "skills", skill, "SKILL.md"), skillMd(skill));
 }
 
-function run(command, root, env = {}) {
-  const result = spawnSync(process.execPath, [CLI, command, "--root", root], {
-    encoding: "utf8",
-    env: { ...process.env, CODEX_PLUGIN_VALIDATOR: "", ...env },
-  });
+function run(command, root) {
+  const result = spawnSync(process.execPath, [CLI, command, "--root", root], { encoding: "utf8" });
   return { status: result.status, output: result.stdout + result.stderr };
 }
 function ok(command, root) {
@@ -94,15 +127,14 @@ const version = (root, name, kind = "claude") =>
 describe("sync", () => {
   test("mirrors declared skills and derives manifests, marketplaces, lock and README", () => {
     const up = upstream("Alpha", {
-      skills: { "alpha-one": "Line\n  \n\t\nEnd\n", "alpha-two": "Two\n", "alpha-workspace": "Scratch\n" },
-      plugins: [plugin("alpha-skills", { include: ["*"], exclude: ["*-workspace"] }, { keywords: ["a"] })],
+      skills: { "alpha-one": "One\n", "alpha-two": "Two\n", "alpha-workspace": "Scratch\n" },
+      plugins: [plugin("alpha-skills", { include: ["*"], exclude: ["*-workspace"] }, { keywords: ["a"], category: "security" })],
     });
     const root = aggregate({ Alpha: up }, { local: true });
     ok("sync", root);
 
     const skills = path.join(root, "plugins", "alpha-skills", "skills");
     assert.deepEqual(fs.readdirSync(skills).sort(), ["alpha-one", "alpha-two"]);
-    assert.match(fs.readFileSync(path.join(skills, "alpha-one", "SKILL.md"), "utf8"), /Line\n\n\nEnd\n$/);
 
     const claude = readJson(path.join(root, "plugins", "alpha-skills", ".claude-plugin", "plugin.json"));
     const codex = readJson(path.join(root, "plugins", "alpha-skills", ".codex-plugin", "plugin.json"));
@@ -115,8 +147,10 @@ describe("sync", () => {
     const marketplace = readJson(path.join(root, ".claude-plugin", "marketplace.json"));
     assert.deepEqual(marketplace.plugins.map((p) => p.name), ["alpha-skills", "local-plugin"]);
     assert.ok(marketplace.plugins.every((p) => !("version" in p)));
+    assert.deepEqual(marketplace.plugins.map((p) => p.category), ["security", "development"]);
     const codexMarketplace = readJson(path.join(root, ".agents", "plugins", "marketplace.json"));
     assert.deepEqual(codexMarketplace.plugins[0].source, { source: "local", path: "./plugins/alpha-skills" });
+    assert.equal(codexMarketplace.plugins[0].category, "security");
 
     const lock = readJson(path.join(root, "skills.lock.json"));
     assert.equal(lock.sources[0].commit, git(up, "rev-parse", "HEAD").trim());
@@ -129,9 +163,31 @@ describe("sync", () => {
     ok("check", root);
   });
 
+  test("keeps the bytes of upstream, and sets the mode by them", () => {
+    const up = upstream("A", { skills: { "a-skill": "```\n  \n```\ntrailing \r\n\t\n\n\n" }, plugins: [plugin("a-skills")] });
+    const file = (dir, name) => path.join(dir, "skills", "a-skill", name);
+    write(file(up, "data.md"), Buffer.from([0x20, 0x0a, 0xff, 0x00, 0x20, 0x20, 0x0a]));
+    write(file(up, "scripts/run.sh"), "#!/bin/sh\n");
+    fs.chmodSync(file(up, "data.md"), 0o755);
+    commit(up);
+    const root = aggregate({ A: up });
+    ok("sync", root);
+    const modes = () => ["SKILL.md", "data.md", "scripts/run.sh"].map((name) => fs.statSync(file(path.join(root, "plugins", "a-skills"), name)).mode & 0o777);
+    for (const name of ["SKILL.md", "data.md", "scripts/run.sh"]) {
+      assert.deepEqual(fs.readFileSync(file(path.join(root, "plugins", "a-skills"), name)), fs.readFileSync(file(up, name)), name);
+    }
+    assert.deepEqual(modes(), [0o644, 0o644, 0o755]);
+
+    fs.chmodSync(file(up, "data.md"), 0o644);
+    fs.chmodSync(file(up, "SKILL.md"), 0o755);
+    commit(up);
+    assert.match(ok("sync", root), /no upstream content changes[\s\S]*Derived files are up to date/);
+    assert.deepEqual(modes(), [0o644, 0o644, 0o755]);
+  });
+
   test("changes nothing when any source fails", () => {
     const good = upstream("Good", { skills: { "good-skill": "x" }, plugins: [plugin("good-skills")] });
-    const root = aggregate({ Good: good, Missing: path.join(TMP, "does-not-exist") });
+    const root = aggregate({ Good: good, Missing: path.join(GITHUB, "nobody", "Missing") });
     const result = run("sync", root);
     assert.equal(result.status, 1);
     assert.match(result.output, /Missing: cannot clone/);
@@ -139,52 +195,164 @@ describe("sync", () => {
     assert.ok(!fs.existsSync(path.join(root, "skills.lock.json")));
   });
 
+  // Everything that can fail does so beside a source that has changed, in a
+  // repository that was synced before: neither may be touched.
+  const one = (skills, plugins = [plugin("b-skills")], change) => upstream("B", { skills, plugins, change });
+  const withLink = (target, at = "b-skill/link") => one({ "b-skill": "b" }, undefined, (dir) => fs.symlinkSync(target, path.join(dir, "skills", at)));
+  const withMetadata = (metadata) =>
+    one({ "b-skill": "b", "b-draft": "b" }, undefined, (dir) => write(path.join(dir, "skills", "plugins.json"), JSON.stringify(metadata)));
+  const selecting = (skills) => withMetadata({ schemaVersion: 1, plugins: [{ name: "b-skills", description: "x", skills }] });
   const failures = {
-    "a missing plugins.json": () => {
-      const dir = upstream("NoMeta", { skills: { "x-skill": "x" }, plugins: [] });
-      fs.rmSync(path.join(dir, "skills", "plugins.json"));
-      commit(dir);
-      return [{ NoMeta: dir }, /skills\/plugins\.json not found/];
-    },
-    "a skill name shared by two sources": () => [
-      {
-        A: upstream("A", { skills: { shared: "a" }, plugins: [plugin("a-skills")] }),
-        B: upstream("B", { skills: { shared: "b" }, plugins: [plugin("b-skills")] }),
-      },
-      /Skill shared is in both A and B/,
+    "a source that cannot be cloned": [() => path.join(GITHUB, "nobody", "B"), /B: cannot clone/],
+    "a missing plugins.json": [
+      () => one({ "b-skill": "b" }, undefined, (dir) => fs.rmSync(path.join(dir, "skills", "plugins.json"))),
+      /skills\/plugins\.json not found/,
     ],
-    "a plugin declared by two sources": () => [
-      {
-        A: upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("same")] }),
-        B: upstream("B", { skills: { "b-skill": "b" }, plugins: [plugin("same")] }),
-      },
-      /Plugin same is declared by both A and B/,
+    "a skill name shared by two sources": [() => one({ "a-skill": "b" }), /Skill a-skill is in both A and B/],
+    "a skill name that a local plugin has": [() => one({ "local-skill": "b" }), /Skill local-skill is in both plugins\/local-plugin and B/],
+    "a plugin declared by two sources": [() => one({ "b-skill": "b" }, [plugin("a-skills")]), /Plugin a-skills is declared by both A and B/],
+    "a plugin that clashes with a local plugin": [() => one({ "b-skill": "b" }, [plugin("local-plugin")]), /clashes with the local plugin plugins\/local-plugin/],
+    "a skill in two plugins of its source": [
+      () => one({ "b-skill": "b", "b-more": "b" }, [plugin("b-skills"), plugin("b-extra", ["b-more"])]),
+      /B\/b-more is in both b-skills and b-extra/,
     ],
-    "an upstream skill in no plugin": () => [
-      { A: upstream("A", { skills: { kept: "k", orphan: "o" }, plugins: [plugin("a-skills", ["kept"])] }) },
-      /A: skills not in any plugin: orphan/,
-    ],
-    "a plugin listing a skill that does not exist": () => [
-      { A: upstream("A", { skills: { real: "r" }, plugins: [plugin("a-skills", ["real", "ghost"])] }) },
-      /does not have: ghost/,
-    ],
+    "an upstream skill in no plugin": [() => one({ kept: "k", orphan: "o" }, [plugin("b-skills", ["kept"])]), /B: skills not in any plugin: orphan/],
+    "a plugin listing a skill that does not exist": [() => one({ real: "r" }, [plugin("b-skills", ["real", "ghost"])]), /does not have: ghost/],
+    "a plugin name that is a path": [() => one({ "b-skill": "b" }, [plugin("../x")]), /B: skills\/plugins\.json: plugins\[0\]\.name is "\.\.\/x", not the name of a folder/],
+    "a plugin name that is a parent folder": [() => one({ "b-skill": "b" }, [plugin("..")]), /plugins\[0\]\.name is "\.\."/],
+    "another version of the metadata": [() => withMetadata({ schemaVersion: 2, plugins: [plugin("b-skills")] }), /schemaVersion must be 1/],
+    "a plugin without skills": [() => selecting(undefined), /plugins\[0\] has no skills/],
+    "a misspelt selector": [() => selecting({ include: ["*"], exlude: ["b-draft"] }), /plugins\[0\]\.skills has the unknown key exlude/],
+    "a selector that is no list": [() => selecting({ include: "b-*" }), /plugins\[0\]\.skills\.include must be of type array, not string/],
+    "a skill without SKILL.md": [() => one({ "b-skill": "b" }, undefined, (dir) => write(path.join(dir, "skills", "shared", "notes.md"), "x\n")), /B: skills\/shared has no SKILL\.md/],
+    "a link to itself beside the skills": [() => withLink("b-link", "b-link"), /B: skills\/b-link is a symbolic link/],
+    "a link to nothing beside the skills": [() => withLink("gone", "b-link"), /B: skills\/b-link is a symbolic link/],
+    "a skill that is a link": [() => withLink("b-skill", "b-link"), /B: skills\/b-link is a symbolic link; a skill must be a folder there/],
+    "a link out of its skill": [() => withLink("../plugins.json"), /B: skills\/b-skill\/link is a symbolic link to \.\.\/plugins\.json; a link must stay within its skill/],
+    "a link to an absolute path": [() => withLink("/etc/hosts"), /link to \/etc\/hosts, which is an absolute path/],
+    "a link to nothing": [() => withLink("gone.md"), /link to gone\.md, which does not exist/],
   };
-  for (const [name, setup] of Object.entries(failures)) {
-    test(`fails on ${name}`, () => {
-      const [sources, message] = setup();
-      const result = run("sync", aggregate(sources));
-      assert.equal(result.status, 1);
-      assert.match(result.output, message);
+  for (const [name, [source, message]] of Object.entries(failures)) {
+    test(`changes nothing on ${name}`, () => {
+      const { root, up } = synced();
+      fs.appendFileSync(path.join(up, "skills", "a-skill", "SKILL.md"), "More.\n");
+      commit(up);
+      sources(root, { A: up, B: source() });
+      const before = treeHash(root);
+      assert.throws(() => sync(root), message);
+      assert.equal(treeHash(root), before);
     });
   }
 
-  test("refuses a source plugin that clashes with a local plugin", () => {
-    const root = aggregate({ A: upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("local-plugin")] }) }, { local: true });
-    const result = run("sync", root);
-    assert.equal(result.status, 1);
-    assert.match(result.output, /clashes with the local plugin plugins\/local-plugin/);
-    assert.ok(fs.existsSync(path.join(root, "plugins", "local-plugin", "skills", "local-skill")));
+  test("changes nothing when the result cannot be derived", () => {
+    const { root, up } = synced();
+    fs.appendFileSync(path.join(up, "skills", "a-skill", "SKILL.md"), "More.\n");
+    commit(up);
+    write(path.join(root, "README.md"), "# No markers\n");
+    const before = treeHash(root);
+    assert.throws(() => sync(root), /README\.md has no catalog markers/);
+    assert.equal(treeHash(root), before);
   });
+
+  test("takes what is no skill for no skill", () => {
+    const { root } = synced();
+    const up = one({ "b-skill": "b" }, undefined, (dir) => {
+      const skills = path.join(dir, "skills");
+      write(path.join(skills, "AGENTS.md"), "x\n");
+      fs.symlinkSync("AGENTS.md", path.join(skills, "CLAUDE.md"));
+      fs.symlinkSync("b-skill", path.join(skills, "try-workspace"));
+      write(path.join(skills, "b-skill", ".DS_Store"), "litter");
+      const file = path.join(skills, "plugins.json");
+      write(file, JSON.stringify({ $schema: "https://example.com/plugins.schema.json", ...readJson(file) }));
+    });
+    sources(root, { B: up });
+    sync(root);
+    assert.deepEqual(fs.readdirSync(path.join(root, "plugins", "b-skills", "skills"), { recursive: true }), ["b-skill", path.join("b-skill", "SKILL.md")]);
+    assert.deepEqual(check(root).errors, []);
+  });
+
+  test("mirrors the same bytes on a machine that converts line endings", () => {
+    const { root } = synced();
+    const text = "#!/bin/sh\nset -e\n";
+    const up = one({ "b-skill": "b" }, undefined, (dir) => {
+      write(path.join(dir, "skills", "b-skill", "run.sh"), text);
+      write(path.join(dir, "skills", "b-skill", "run.cmd"), text);
+      write(path.join(dir, ".gitattributes"), "*.cmd text eol=crlf\n");
+    });
+    sources(root, { B: up });
+    const config = path.join(tmpDir("home"), "gitconfig");
+    // Nor does a template of its own for new repositories change anything.
+    write(config, `[core]\n\tautocrlf = true\n[init]\n\ttemplateDir = ${tmpDir("template")}\n`);
+    process.env.GIT_CONFIG_GLOBAL = config;
+    try {
+      sync(root);
+    } finally {
+      delete process.env.GIT_CONFIG_GLOBAL;
+    }
+    for (const name of ["run.sh", "run.cmd"]) assert.equal(fs.readFileSync(path.join(root, "plugins", "b-skills", "skills", "b-skill", name), "utf8"), text, name);
+  });
+
+  test("keeps a link within its skill", () => {
+    const { root } = synced();
+    sources(root, { B: withLink("./SKILL.md") });
+    sync(root);
+    assert.equal(fs.readlinkSync(path.join(root, "plugins", "b-skills", "skills", "b-skill", "link")), "./SKILL.md");
+    assert.deepEqual(check(root).errors, []);
+  });
+
+  test("removes nothing that the lock names outside of plugins/", () => {
+    const { root } = synced();
+    write(path.join(root, "outside", "file"), "x\n");
+    edit(path.join(root, "skills.lock.json"), (lock) => (lock.sources[0].plugins[0].name = "../outside"));
+    assert.throws(() => sync(root), /Invalid plugin name: "\.\.\/outside"/);
+    assert.ok(fs.existsSync(path.join(root, "outside", "file")));
+  });
+
+  test("refuses a plugin folder that nobody names, until it is deleted or named", () => {
+    const { root, up } = synced();
+    localPlugin(root, "stray", "stray-skill");
+    for (const command of ["sync", "build", "check"]) {
+      const result = run(command, root);
+      assert.equal(result.status, 1);
+      assert.match(result.output, /Neither a source nor `local` in repos\.json names plugins\/stray; delete what is left over, or add it to `local`/);
+    }
+    assert.ok(fs.existsSync(path.join(root, "plugins", "stray", "skills", "stray-skill", "SKILL.md")));
+    sources(root, { A: up }, ["local-plugin", "stray"]);
+    sync(root);
+    assert.deepEqual(check(root).errors, []);
+  });
+
+  test("a plugin that moves here from its source is kept", () => {
+    const { root } = synced();
+    fs.rmSync(path.join(root, "plugins", "a-skills"), { recursive: true });
+    localPlugin(root, "a-skills", "a-skill");
+    sources(root, {}, ["local-plugin", "a-skills"]);
+    sync(root);
+    assert.match(fs.readFileSync(path.join(root, "README.md"), "utf8"), /`a-skills` \| This repository/);
+    assert.deepEqual(check(root).errors, []);
+  });
+
+  for (const side of ["ours", "theirs"]) {
+    test(`resolves a merge of two new sources with the generated files of ${side}`, () => {
+      const { root, up } = synced();
+      const added = (name) => upstream(name, { skills: { [`${name}-skill`]: "x" }, plugins: [plugin(`${name}-skills`)] });
+      const [b, c] = [added("b"), added("c")];
+      git(root, "init", "-q", "-b", "main");
+      commit(root);
+      for (const [branch, all] of [["theirs", { A: up, C: c }], ["ours", { A: up, B: b }]]) {
+        git(root, "checkout", "-q", "-b", branch, "main");
+        sources(root, all);
+        sync(root);
+        commit(root);
+      }
+      assert.throws(() => git(root, "merge", "-q", "theirs"));
+      git(root, "checkout", `--${side}`, "--", ...git(root, "diff", "--name-only", "--diff-filter=U").trim().split("\n"));
+      sources(root, { A: up, B: b, C: c });
+      sync(root);
+      assert.deepEqual(fs.readdirSync(path.join(root, "plugins")).sort(), ["a-skills", "b-skills", "c-skills", "local-plugin"]);
+      assert.deepEqual(check(root).errors, []);
+    });
+  }
 
   test("keeps the lock when only upstream commits moved, and versions follow content", () => {
     const a = upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("a-skills")] });
@@ -225,14 +393,6 @@ describe("sync", () => {
 });
 
 describe("check", () => {
-  function synced() {
-    const root = aggregate(
-      { A: upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("a-skills")] }) },
-      { local: true },
-    );
-    ok("sync", root);
-    return root;
-  }
   const fails = (root, message) => {
     const result = run("check", root);
     assert.equal(result.status, 1, result.output);
@@ -240,14 +400,14 @@ describe("check", () => {
   };
 
   test("rejects hand edits to generated skills, even after build", () => {
-    const root = synced();
+    const { root } = synced();
     fs.appendFileSync(path.join(root, "plugins", "a-skills", "skills", "a-skill", "SKILL.md"), "edit\n");
     ok("build", root);
     fails(root, /a-skills\/a-skill differs from upstream A/);
   });
 
   test("rejects a stale local plugin version until build restamps it", () => {
-    const root = synced();
+    const { root } = synced();
     const before = version(root, "local-plugin");
     fs.appendFileSync(path.join(root, "plugins", "local-plugin", "skills", "local-skill", "SKILL.md"), "more\n");
     fails(root, /local-plugin\/\.claude-plugin\/plugin\.json is out of date/);
@@ -257,7 +417,7 @@ describe("check", () => {
   });
 
   test("rejects an edited marketplace or README catalog", () => {
-    const root = synced();
+    const { root } = synced();
     write(path.join(root, ".claude-plugin", "marketplace.json"), "{}\n");
     const readme = path.join(root, "README.md");
     fs.writeFileSync(readme, fs.readFileSync(readme, "utf8").replace("a-skill", "b-skill"));
@@ -265,7 +425,7 @@ describe("check", () => {
   });
 
   test("rejects malformed skills", () => {
-    const root = synced();
+    const { root } = synced();
     write(path.join(root, "plugins", "local-plugin", "skills", "bad", "SKILL.md"), skillMd("not-bad"));
     write(path.join(root, "plugins", "local-plugin", "skills", "bare", "SKILL.md"), "No frontmatter\n");
     ok("build", root);
@@ -273,7 +433,7 @@ describe("check", () => {
   });
 
   test("generates the site when docs/CNAME exists and rejects edits to it", () => {
-    const root = synced();
+    const { root } = synced();
     write(path.join(root, "docs", "CNAME"), "skills.example.test\n");
     ok("build", root);
     const page = path.join(root, "docs", "zh-CN", "index.html");
@@ -284,9 +444,258 @@ describe("check", () => {
   });
 
   test("rejects a local plugin without both manifests", () => {
-    const root = synced();
+    const { root } = synced();
     fs.rmSync(path.join(root, "plugins", "local-plugin", ".codex-plugin"), { recursive: true });
     fails(root, /Local plugin local-plugin is missing \.codex-plugin\/plugin\.json/);
+  });
+});
+
+describe("check, one counterexample for each requirement", () => {
+  const LOCAL = "plugins/local-plugin";
+  const SKILL = `${LOCAL}/skills/local-skill/SKILL.md`;
+  const codex = (change) => (root) => edit(path.join(root, LOCAL, ".codex-plugin/plugin.json"), change);
+  const lock = (change) => (root) => edit(path.join(root, "skills.lock.json"), (value) => change(value.sources[0], value));
+  const repos = (change) => (root) => edit(path.join(root, "repos.json"), change);
+  const put = (rel, text = "x\n") => (root) => write(path.join(root, rel), text);
+  const frontmatter = (...lines) => put(SKILL, `---\n${lines.join("\n")}\n---\n\nBody\n`);
+  const LONG = "x".repeat(65);
+  const DIFFER = /repos\.json and skills\.lock\.json differ in A; run npm run sync/;
+
+  // What is wrong stays wrong after a build, and is the only thing that is said.
+  const wrong = {
+    "a skill without SKILL.md": [put(`${LOCAL}/skills/empty/notes.md`), /empty: missing SKILL\.md/],
+    "a skill without frontmatter": [put(SKILL, "Body\n"), /SKILL\.md: missing YAML frontmatter/],
+    "a frontmatter that a tool drops": [frontmatter("name: local-skill", 'description: "Use "x" now"'), /SKILL\.md: line 3: there is text after the closing "/],
+    "another name than that of the folder": [frontmatter("name: other", "description: x"), /frontmatter name "other" must equal the directory name "local-skill"/],
+    "no name": [frontmatter("description: x"), /frontmatter name "" must equal/],
+    "no description": [frontmatter("name: local-skill"), /frontmatter has no description/],
+    "an empty description": [frontmatter("name: local-skill", 'description: " "'), /frontmatter has no description/],
+    "a description that is null": [frontmatter("name: local-skill", "description: ~"), /frontmatter has no description/],
+    "a description that is a list": [frontmatter("name: local-skill", "description: [a, b]"), /frontmatter has no description/],
+    "metadata that is a text": [frontmatter("name: local-skill", "description: x", "metadata: y"), /metadata is not a mapping/],
+    "a name that Codex refuses": [put(`${LOCAL}/skills/${LONG}/SKILL.md`, skillMd(LONG)), /longer than 64 characters/],
+    "a skill name in two plugins": [put(`${LOCAL}/skills/a-skill/SKILL.md`, skillMd("a-skill")), /Skill a-skill is in both a-skills and local-plugin/],
+    "a local plugin without skills": [(root) => fs.rmSync(path.join(root, LOCAL, "skills"), { recursive: true }), /local-plugin: local plugin has no skills/],
+    "a Codex manifest without its skills": [codex((manifest) => delete manifest.skills), /Codex manifest must set skills to \.\/skills\//],
+    "a manifest of another name": [codex((manifest) => (manifest.name = "other")), /manifest name "other" must equal the directory name/],
+    ...Object.fromEntries(
+      ["displayName", "shortDescription", "longDescription", "defaultPrompt"].map((field) => [
+        `a Codex manifest without ${field}`,
+        [codex((manifest) => delete manifest.interface[field]), new RegExp(`Codex manifest is missing interface\\.${field}`)],
+      ]),
+    ),
+    "a changed file of a generated skill": [put("plugins/a-skills/skills/a-skill/more.md"), /a-skills\/a-skill differs from upstream A/],
+    "a skill of a generated plugin that is not in the lock": [put("plugins/a-skills/skills/more/SKILL.md", skillMd("more")), /skills on disk \[a-skill, more\] differ from the lock \[a-skill\]/],
+    "a hook in a generated plugin": [put("plugins/a-skills/hooks/hooks.json", "{}"), /a-skills: hooks\/hooks\.json is not from upstream; delete it, or run npm run sync/],
+    "a server in a generated plugin": [put("plugins/a-skills/.mcp.json", "{}"), /a-skills: \.mcp\.json is not from upstream/],
+    "a file beside the skills of a generated plugin": [put("plugins/a-skills/skills/loose.md"), /skills\/loose\.md is not from upstream/],
+    "a link beside the skills of a generated plugin": [(root) => fs.symlinkSync("a-skill", path.join(root, "plugins/a-skills/skills/link")), /skills\/link is not from upstream/],
+    "a file beside the manifest of a generated plugin": [put("plugins/a-skills/.claude-plugin/more.json"), /\.claude-plugin\/more\.json is not from upstream/],
+    "an upstream skill in no plugin": [lock((source) => ((source.skills.more = "0"), (source.plugins[0].skills = ["a-skill"]))), /A\/more is shipped by 0 plugins/],
+    "a source that the lock does not know": [repos((value) => value.repos.push({ name: "B", url: "https://github.com/o/B" })), /differ in B; run npm run sync/],
+    "a source that only the lock knows": [repos((value) => (value.repos = [])), DIFFER],
+    "another url than in the lock": [repos((value) => (value.repos[0].url += ".git")), DIFFER],
+    "another branch than in the lock": [repos((value) => (value.repos[0].branch = "next")), DIFFER],
+    "another skills_path than in the lock": [repos((value) => Object.assign(value.repos[0], { skills_path: "agent", plugins_path: "skills/plugins.json" })), DIFFER],
+    "another plugins_path than in the lock": [repos((value) => (value.repos[0].plugins_path = "plugins.json")), DIFFER],
+  };
+  for (const [name, [change, message]] of Object.entries(wrong)) {
+    test(name, () => {
+      const { root } = synced();
+      change(root);
+      writeDerivedFiles(root, deriveFiles(root));
+      const { errors } = check(root);
+      assert.equal(errors.length, 1, errors.join("\n"));
+      assert.match(errors[0], message);
+    });
+  }
+
+  // These leave nothing that could be derived.
+  const twice = (value) => value.sources.push({ ...value.sources[0], name: "B", skills: { "b-skill": "0" } });
+  const broken = {
+    "a plugin that two sources declare": [lock((source, value) => twice(value)), /Plugin a-skills is declared by both A and B/],
+    "a plugin in the lock without a description": [lock((source) => delete source.plugins[0].description), /Plugin a-skills from A has no description/],
+    "a plugin in the lock with a skill that is not there": [lock((source) => (source.plugins[0].skills = ["ghost"])), /does not have: ghost/],
+    "a plugin that is local and declared by a source": [repos((value) => value.local.push("a-skills")), /Plugin a-skills from A clashes with the local plugin plugins\/a-skills/],
+    "a local plugin that is not there": [repos((value) => value.local.push("ghost")), /Local plugin ghost is missing \.claude-plugin\/plugin\.json/],
+    "a README without markers": [put("README.md", "# Test\n"), /README\.md has no catalog markers/],
+    "no repos.json": [(root) => fs.rmSync(path.join(root, "repos.json")), /Cannot read .*repos\.json/],
+  };
+  for (const [name, [change, message]] of Object.entries(broken)) {
+    test(name, () => {
+      const { root } = synced();
+      change(root);
+      assert.match(check(root).errors.join("\n"), message);
+      assert.throws(() => deriveFiles(root), message);
+    });
+  }
+
+  // What the schema of repos.json does not allow stops a sync too.
+  const disallowed = {
+    "an unknown key in repos.json": [repos((value) => (value.repos[0].skill_path = "x")), /repos\.json: repos\[0\] has the unknown key skill_path/],
+    "a list of local plugins that is none": [repos((value) => (value.local = "local-plugin")), /local must be of type array, not string/],
+    "a source without a url": [repos((value) => delete value.repos[0].url), /repos\[0\] has no url/],
+    "a source that is not on GitHub": [repos((value) => (value.repos[0].url = "https://example.com/o/A")), /repos\[0\]\.url is "https:\/\/example\.com\/o\/A", not https:\/\/github\.com\/<owner>\/<name>/],
+    "a source url that goes on": [repos((value) => (value.repos[0].url = "https://github.com/o/A/tree/main")), /repos\[0\]\.url is/],
+    "a local plugin name that is a path": [repos((value) => value.local.push("../x")), /local\[1\] is "\.\.\/x", not the name of a folder/],
+  };
+  for (const [name, [change, message]] of Object.entries(disallowed)) {
+    test(name, () => {
+      const { root } = synced();
+      change(root);
+      assert.match(check(root).errors.join("\n"), message);
+      assert.throws(() => sync(root), message);
+    });
+  }
+
+  // The site reads every SKILL.md, so with a site nothing can be derived either.
+  test("a skill or a plugin that is not there, in a repository with a site", () => {
+    const gone = {
+      [`${LOCAL}/skills/empty/notes.md`]: [put(`${LOCAL}/skills/empty/notes.md`), /empty: missing SKILL\.md/],
+      "plugins/a-skills": [(root) => fs.rmSync(path.join(root, "plugins/a-skills"), { recursive: true }), /a-skills: skills on disk \[\] differ from the lock \[a-skill\]; run npm run sync/],
+    };
+    for (const [change, message] of Object.values(gone)) {
+      const { root } = synced();
+      put("docs/CNAME", "skills.example.test\n")(root);
+      change(root);
+      const { errors } = check(root);
+      assert.equal(errors.length, 1, errors.join("\n"));
+      assert.match(errors[0], message);
+    }
+  });
+
+  test("a derived file that is missing", () => {
+    const { root } = synced();
+    fs.rmSync(path.join(root, ".agents/plugins/marketplace.json"));
+    assert.deepEqual(check(root).errors, [".agents/plugins/marketplace.json is missing; run npm run build"]);
+  });
+
+  test("notes what is allowed but worth a look", () => {
+    const { root } = synced();
+    const LINK = "https://github.com/o/r/issues/new?template=skill.yml";
+    const skill = (head, body) => `---\nname: a-skill\n${head}\n---\n\n${body}\n`;
+    const notes = (text) => {
+      for (const file of [path.join(root, "plugins/a-skills/skills/a-skill/SKILL.md"), path.join(root, SKILL)]) write(file, file.includes("a-skills") ? text : text.replace("a-skill", "local-skill"));
+      const result = check(root);
+      assert.ok(!result.errors.some((error) => error.includes("SKILL.md")), result.errors.join("\n"));
+      return result.notes;
+    };
+    assert.deepEqual(notes(skill("description: x", LINK)), []);
+    assert.deepEqual(notes(skill("description: x", "Body")), ["2 skills do not say where to report that they are wrong: a-skill, local-skill"]);
+    assert.equal(notes(skill("description: a: b", LINK)).filter((note) => /SKILL\.md, line 3: .*Claude Code and Codex repair this/.test(note)).length, 2);
+    assert.equal(notes(skill("description: x", `${LINK}${"\nline".repeat(500)}`)).filter((note) => /has 506 lines/.test(note)).length, 2);
+    // A skill kept here is ours to judge in its review.
+    assert.deepEqual(notes(skill("description: x\nallowed-tools: Bash(*)", LINK)), ["a-skill: its frontmatter has allowed-tools"]);
+    assert.deepEqual(notes(skill("description: x\nhooks:\n  Stop:\n    - hooks:\n        - type: command", LINK)), ["a-skill: its frontmatter has hooks"]);
+    assert.deepEqual(notes(skill("description: x", `${LINK}\nNow: !\`git status\``)), ["a-skill: its SKILL.md runs a command when it is loaded"]);
+    assert.deepEqual(notes(skill("description: x", `${LINK}\nIn Kotlin \`a!!\` and \`b\` are no command`)), []);
+  });
+
+  test("a clone that converts line endings passes too", () => {
+    const { root } = synced();
+    fs.copyFileSync(path.join(ROOT, ".gitattributes"), path.join(root, ".gitattributes"));
+    git(root, "init", "-q", "-b", "main");
+    commit(root);
+    const clone = tmpDir("clone");
+    git(root, "-c", "core.autocrlf=true", "clone", "-q", root, clone);
+    assert.deepEqual(check(clone).errors, []);
+  });
+});
+
+describe("frontmatter", () => {
+  const read = (...lines) => inspectFrontmatter(["---", ...lines, "---", "", "Body"].join("\n"));
+
+  // What Claude Code, Codex and Ruby's YAML parser refuse, or read as something else.
+  const refused = {
+    "an unterminated quote": [['description: "Does x'], /line 2: the " is never closed/],
+    "an unterminated single quote": [["description: 'it''s"], /line 2: the ' is never closed/],
+    "a quote that goes on at the left edge": [['description: "Does', 'x"'], /line 2: the " is never closed/],
+    "text after a closing quote": [['description: "Does" x'], /line 2: there is text after the closing "/],
+    "an escape that is none": [['description: "\\d+"'], /line 2: \\d means nothing between double quotes/],
+    "a line of prose": [["description: x", "And some prose"], /line 3: "And some prose" is no key/],
+    "no space after the colon": [["description:x"], /line 2: "description:x" is no key/],
+    "a key that is there twice": [["name: a", "name: b"], /line 3: name is there a second time/],
+    "a colon at the end": [["description: Does x:"], /line 2: ": " cannot stand in a text/],
+    "a colon in a text of two lines": [["description: Does", "  this: x"], /line 3: ": " cannot stand in a text/],
+    "a colon in a nested text": [["metadata:", "  a: b: c"], /line 3: ": " cannot stand in a text/],
+    "a colon beside a block, which spoils the repair": [["description: >", "  x", "hint: a: b"], /line 4: ": " cannot stand in a text/],
+    "a colon beside metadata in braces, which spoils the repair": [["hint: a: b", "metadata: {a: b}"], /line 2: ": " cannot stand in a text/],
+    "an alias": [["description: **Does** x"], /line 2: a text cannot begin with \* unless/],
+    "a tag": [["description: !x"], /line 2: a text cannot begin with ! unless/],
+    "a block header that is none": [["description: |x", "  y"], /line 2: a text cannot begin with \| unless/],
+    "a block that loses its indentation": [["description: |", "    x", "  y"], /line 4: "y" is no key/],
+    "a tab as indentation": [["metadata:", "\ta: b"], /line 3: a tab cannot indent/],
+    "a nested quote that is never closed": [["metadata:", '  a: "b'], /line 3: the " is never closed/],
+    "a list of a mapping that is never closed": [["metadata:", "  a: [b", "name: x"], /line 3: the \[ is never closed/],
+    "a control character": [["description: a\u0007"], /line 2: holds a character that YAML does not allow/],
+    "a line that ends the frontmatter for Codex": [["description: |", "  a", "  ---", "  b"], /line 4: reads like the end of the frontmatter/],
+  };
+  for (const [name, [lines, message]] of Object.entries(refused)) {
+    test(`refuses ${name}`, () => {
+      const { errors } = read(...lines);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], message);
+    });
+  }
+
+  const held = {
+    "a plain text on several lines": [["description: Does x", "  and y", "", "  and z"], { description: "Does x and y and z" }],
+    "a text below its key": [["description:", "  Does x"], { description: "Does x" }],
+    "what looks special and is not": [["description: a:b c#d - e [f] it's \"g\" http://h.i"], { description: "a:b c#d - e [f] it's \"g\" http://h.i" }],
+    "double quotes": [['description: "a: \\"b\\" #c \\u00e9', '  d"  # e'], { description: 'a: "b" #c é d' }],
+    "single quotes": [["description: 'it''s: \\d'"], { description: "it's: \\d" }],
+    "a block with an indentation and no last line break": [["description: |2-", "    a", "  b", "name: x"], { description: "  a\nb", name: "x" }],
+    "a block that keeps its line breaks": [["description: >+1 # folded", " a", " b"], { description: "a b" }],
+    "comments and blank lines": [["# a", "name: x", "", "  # b", "license: MIT # c"], { name: "x", license: "MIT" }],
+    "a quoted key": [['"name": x'], { name: "x" }],
+    "nested mappings and lists": [
+      ["hooks:", "  Stop:", "  - matcher: B", "    hooks:", "    - type: command", '      command: "a: b"', "allowed-tools:", "- Read", "- Grep"],
+      { hooks: { Stop: [{ matcher: "B", hooks: [{ type: "command", command: "a: b" }] }] }, "allowed-tools": ["Read", "Grep"] },
+    ],
+    "lists and mappings in brackets": [
+      ["allowed-tools: [Bash(git add:*), 'Read', # why", "  Grep,", "]", "metadata: {a: b, c: [d, e: f], \"g\":h}"],
+      { "allowed-tools": ["Bash(git add:*)", "Read", "Grep"], metadata: { a: "b", c: ["d", { e: "f" }], g: "h" } },
+    ],
+    "null in every spelling": [["name: ~", "description:", "license: null"], { name: null, description: null, license: null }],
+  };
+  for (const [name, [lines, fields]] of Object.entries(held)) {
+    test(`reads ${name}`, () => assert.deepEqual(read(...lines), { fields, notes: [], errors: [] }));
+  }
+  test("notes a comment that cuts the description off, and no other", () => {
+    const of = (...lines) => {
+      const { fields, notes, errors } = read(...lines);
+      return [fields?.description, notes, errors];
+    };
+    const note = (line) => [`line ${line}: " #" begins a comment, so the description ends before it`];
+    assert.deepEqual(of("description: Fixes issue #5 and more"), ["Fixes issue", note(2), []]);
+    assert.deepEqual(of("description:", "  Fixes issue #5"), ["Fixes issue", note(2), []]);
+    assert.deepEqual(of("description:", "  # shown in the catalog", "  Does x."), ["Does x.", [], []]);
+    assert.deepEqual(of('description: "Fixes #5" # quoted'), ["Fixes #5", [], []]);
+    assert.deepEqual(read("name: a # the folder", "description: x"), { fields: { name: "a", description: "x" }, notes: [], errors: [] });
+  });
+  test("notes what both tools repair, and reads it as they do", () => {
+    for (const text of ["Use when: always", "`x` does: y", "[a] b", "@a does", "- a: b"]) {
+      const { fields, notes, errors } = read(`description: ${text}`);
+      assert.deepEqual([fields.description, notes.length, errors], [text, 1, []], text);
+    }
+  });
+
+  test("has to begin and end with three dashes", () => {
+    for (const text of ["Body\n", "---\nname: x\n", "\n---\nname: x\n---\n", "--- \nname: x\n---\n"]) assert.equal(inspectFrontmatter(text), null, text);
+    assert.deepEqual(inspectFrontmatter("---\r\nname: x\r\n---\r\nBody").fields, { name: "x" });
+  });
+});
+
+describe("schemas", () => {
+  test("allow what every source declares today", () => {
+    const schema = readJson(path.join(ROOT, "schemas", "plugins.schema.json"));
+    for (const { name, plugins } of readJson(path.join(ROOT, "skills.lock.json")).sources) {
+      assert.deepEqual(violations(schema, { schemaVersion: 1, plugins }), [], name);
+    }
+  });
+
+  test("use no keyword that nothing checks", () => {
+    assert.throws(() => violations({ type: "object", properties: { a: { enum: [1] } } }, { a: 2 }), /Schema keyword enum is not implemented/);
   });
 });
 

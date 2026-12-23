@@ -1,0 +1,17 @@
+# Keeps the actions of the workflows up to date. They are pinned to a commit,
+# because a tag can be moved; Dependabot changes the commit and the version in
+# the comment behind it. There is nothing else to update: the tool has no
+# dependencies.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      actions:
+        patterns:
+          - '*'

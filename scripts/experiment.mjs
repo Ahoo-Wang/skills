@@ -4,23 +4,30 @@
 //   node scripts/experiment.mjs state <skill>
 //   node scripts/experiment.mjs prepare <skill> <case> <new folder> [<git revision to compare with>]
 //   node scripts/experiment.mjs view <repository> <new folder>
+//   node scripts/experiment.mjs record <skill> <file with the result> <sides.json> <model>
 //   node scripts/experiment.mjs added <git revision>
+//   node scripts/experiment.mjs facts <git revision>
 //
 // `prepare` clones the repository of the case at its commit once for each
 // side, puts the skill beside it (as it is in this checkout, and as it was at
 // the revision, or no skill at all without one), and prints the arguments for
-// the workflow .claude/workflows/skill-experiment.js. The answers and which
-// side is which go into `<new folder>.key`, away from where the sides work.
-// `view` makes what readers get to see. `added` refuses results that were
-// changed or removed since the revision.
+// the workflow .claude/workflows/skill-experiment.js. The answers go into
+// `<new folder>.key` and which side is which into `<new folder>.sides`: away
+// from where the sides work, and apart, because the graders open the answers.
+// `view` makes what readers get to see. `record` keeps what the workflow
+// returned, and prints the row for the entry. `added` refuses results that were
+// changed or removed since the revision, and new ones that do not fit it.
+// `facts` refuses what a session may not merge itself (AGENTS.md, step 6), as
+// far as a machine can tell.
 import { execFileSync } from "node:child_process";
-import { randomInt } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, keepsCases, onlyAdds, skillDir, stateOf } from "./lib/experiments.mjs";
-import { SkillsError, fail, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { PATHS, deriveFiles, loadPlugins } from "./lib/catalog.mjs";
+import { EXPERIMENTS, changedParts, countOf, isSource, isWhole, keepsCases, onlyAdds, skillDir, stateOf, unaddable } from "./lib/experiments.mjs";
+import { SkillsError, fail, formatJson, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1 << 28 });
@@ -70,6 +77,38 @@ function ruleFiles(repository) {
   return [...seen];
 }
 
+const lines = (output) => String(output).split("\n").filter(Boolean);
+const show = (revision, rel) => String(git(root, "show", `${revision}:${rel}`));
+
+/** The entries of every skill, with how many of them stood at the revision, and the cases of that time. */
+function sinceThen(revision) {
+  const then = {};
+  for (const rel of lines(git(root, "ls-tree", "-r", "--name-only", revision, "--", EXPERIMENTS))) {
+    const [, skill, ...name] = rel.split("/");
+    if (rel.endsWith(".json")) (then[skill] ??= {})[name.join("/")] = JSON.parse(show(revision, rel));
+  }
+  const now = (skill, name) => {
+    const file = path.join(root, EXPERIMENTS, skill, name);
+    return fs.existsSync(file) ? readJson(file) : null;
+  };
+  const skills = listDirs(path.join(root, EXPERIMENTS));
+  const all = Object.fromEntries(skills.map((skill) => [skill, { entries: now(skill, "results.json") ?? [], stood: 0, cases: [] }]));
+  for (const [skill, files] of Object.entries(then)) {
+    const { "results.json": was = [], ...others } = files;
+    // A skill that got another name takes its folder along.
+    const moved = files["results.json"] && !now(skill, "results.json");
+    const here = moved ? skills.find((s) => !then[s] && onlyAdds(was, all[s].entries)) : skill;
+    if (!all[here] || !onlyAdds(was, all[here].entries)) fail(`${EXPERIMENTS}/${skill}/results.json: entries are only added, never changed or removed`);
+    for (const [name, old] of Object.entries(others)) {
+      const is = now(here, name);
+      if (is && (name === "cases.json" ? keepsCases(old, is) : isDeepStrictEqual(old, is))) continue;
+      fail(`${EXPERIMENTS}/${here}/${name}: ${name.startsWith("runs/") ? "runs are only added, never changed or removed" : "earlier results were measured with it; end the case with `until` and add another"}`);
+    }
+    all[here] = { entries: all[here].entries, stood: was.length, cases: others["cases.json"] ?? [] };
+  }
+  return all;
+}
+
 const commands = {
   state: (skill) => console.log(stateOf(skillDir(root, loadPlugins(root), skill))),
 
@@ -79,8 +118,11 @@ const commands = {
     const source = skillDir(root, loadPlugins(root), skill);
     const exam = readJson(path.join(root, EXPERIMENTS, skill, `${name}.json`));
     const out = fresh(target);
-    const secret = fresh(`${path.resolve(target)}.key`);
-    fs.writeFileSync(path.join(secret, "key.json"), JSON.stringify(exam, null, 1));
+    const key = path.join(fresh(`${out}.key`), "key.json");
+    fs.writeFileSync(key, JSON.stringify(exam, null, 1));
+    const sidesFile = path.join(fresh(`${out}.sides`), "sides.json");
+    // Ties a result to its sides: `record` refuses those of another preparation.
+    const id = randomUUID();
     const changedSide = ["a", "b"][randomInt(2)];
     const sides = {};
     for (const side of ["a", "b"]) {
@@ -103,10 +145,10 @@ const commands = {
         sides[side] = stateOf(path.join(dir, "skill"));
       } else sides[side] = "without";
     }
-    fs.writeFileSync(path.join(secret, "sides.json"), JSON.stringify(sides, null, 1));
+    fs.writeFileSync(sidesFile, JSON.stringify({ id, changed: changedSide, ...sides }, null, 1));
     const skills = Object.fromEntries(Object.entries(sides).map(([side, what]) => [side, what !== "without"]));
     const questions = exam.map(({ id, question }) => ({ id, question }));
-    console.log(JSON.stringify({ case: name, dir: out, key: path.join(secret, "key.json"), tool: fileURLToPath(import.meta.url), task: chosen.task, skills, questions }));
+    console.log(JSON.stringify({ id, case: name, dir: out, key, tool: fileURLToPath(import.meta.url), task: chosen.task, skills, questions }));
   },
 
   view(repository, target) {
@@ -122,6 +164,11 @@ const commands = {
     git(repo, "tag", "-f", "before", before);
     // For who answers from the rules alone: as much of each as every tool reads.
     const files = ruleFiles(repo);
+    // What is not committed would count as not done.
+    const rules = new Set([...files, ...ruleFiles(repository)]);
+    const open = String(git(repository, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")).split("\0").map((line) => line.slice(3));
+    const left = open.filter((file) => rules.has(`./${file}`));
+    if (left.length) fail(`not committed: ${left.join(", ")}`);
     for (const file of files) {
       const to = path.join(out, "rules", file);
       fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -132,29 +179,80 @@ const commands = {
     console.log(JSON.stringify({ files: files.length, changed, bytes }));
   },
 
+  record(skill, file, sidesFile, model) {
+    const home = path.join(root, EXPERIMENTS, skill);
+    if (!fs.existsSync(path.join(home, "cases.json"))) fail(`No cases of ${skill}`);
+    const given = readJson(file);
+    // The output file of the Workflow tool holds more than what the script returned.
+    const returned = given.marks || given.lost ? given : given.result;
+    if (returned?.lost) fail(`${file} holds no result, because it was lost: ${returned.lost.join("; ")}`);
+    if (!isWhole(returned)) fail(`${file} holds no whole result of the workflow`);
+    if (returned.model && !model.includes(returned.model)) fail(`${file} was made with ${returned.model}, not with ${model}`);
+    const { id, changed, ...states } = readJson(sidesFile);
+    if (!id || id !== returned.id) fail(`${sidesFile} belongs to another preparation than ${file}`);
+    const sides = { skill: changed, against: changed === "a" ? "b" : "a" };
+    const run = { date: new Date().toJSON().slice(0, 10), model, skill: states[sides.skill], against: states[sides.against], sides, returned };
+    const runs = path.join(home, "runs");
+    fs.mkdirSync(runs, { recursive: true });
+    const same = fs.readdirSync(runs).find((name) => name.endsWith(".json") && readJson(path.join(runs, name)).returned.id === id);
+    if (same) fail(`${file} is recorded already, as runs/${same}`);
+    let n = 1;
+    const name = () => `${run.date}-${returned.case}-${n}.json`;
+    while (fs.existsSync(path.join(runs, name()))) n++;
+    fs.writeFileSync(path.join(runs, name()), formatJson(run));
+    const row = { case: returned.case, questions: returned.questions, skill: countOf(returned, sides.skill), against: countOf(returned, sides.against), run: `runs/${name()}` };
+    console.log(JSON.stringify(row));
+  },
+
   added(revision) {
-    const at = (rel) => JSON.parse(git(root, "show", `${revision}:${rel}`));
-    const now = (rel) => (fs.existsSync(path.join(root, rel)) ? readJson(path.join(root, rel)) : null);
-    const results = listDirs(path.join(root, EXPERIMENTS)).map((skill) => now(`${EXPERIMENTS}/${skill}/results.json`) ?? []);
-    for (const rel of String(git(root, "ls-tree", "-r", "--name-only", revision, "--", EXPERIMENTS)).split("\n")) {
-      if (!rel.endsWith(".json")) continue;
-      const was = at(rel);
-      const is = now(rel);
-      if (rel.endsWith("/results.json")) {
-        // A skill that got another name takes its entries along.
-        if (!(is ? onlyAdds(was, is) : results.some((all) => onlyAdds(was, all)))) fail(`${rel}: entries are only added, never changed or removed`);
-      } else if (is && !(rel.endsWith("/cases.json") ? keepsCases(was, is) : JSON.stringify(was) === JSON.stringify(is))) {
-        fail(`${rel}: earlier results were measured with it; end the case with \`until\` and add another`);
+    for (const [skill, { entries, stood, cases }] of Object.entries(sinceThen(revision))) {
+      for (const [n, entry] of [...entries.entries()].slice(stood)) {
+        const reason = unaddable(entry, { n: n + 1, previous: entries[n - 1], cases });
+        if (reason) fail(`${EXPERIMENTS}/${skill}/results.json, entry ${n + 1}: ${reason}`);
       }
     }
     console.log("Results are only added");
   },
+
+  facts(revision) {
+    const reasons = [];
+    const added = Object.entries(sinceThen(revision)).flatMap(([skill, { entries, stood }]) => entries.slice(stood).map((entry) => [skill, entry]));
+    if (!added.length) reasons.push("no new entry says what is corrected");
+    for (const [skill, { change, shown }] of added) {
+      if (change !== "fact") reasons.push(`${skill}: a new entry is of the change "${change}"`);
+      else if (!isSource(shown)) reasons.push(`${skill}: ${shown} is neither GitHub at a full commit hash nor a page of a tool maker's documentation`);
+    }
+    const model = loadPlugins(root);
+    const derived = deriveFiles(root, model);
+    const local = model.plugins.filter((p) => p.kind === "local");
+    const isText = (rel) => rel.endsWith(".md") && local.some((p) => p.skills.some((skill) => rel.startsWith(`${PATHS.plugins}/${p.name}/skills/${skill}/`)));
+    const isManifest = (rel) => derived.has(rel) && local.some((p) => rel.startsWith(`${PATHS.plugins}/${p.name}/`));
+    const changes = [
+      ...lines(git(root, "diff", "--name-status", "--no-renames", revision)).map((line) => line.split("\t")),
+      ...lines(git(root, "ls-files", "--others", "--exclude-standard")).map((rel) => ["A", rel]),
+    ];
+    for (const [status, rel] of changes) {
+      if (/^experiments\/[^/]+\/results\.json$/.test(rel)) continue;
+      if (status !== "M") {
+        reasons.push(`${rel} is new, gone or of another kind`);
+        continue;
+      }
+      const [was, is] = [show(revision, rel), fs.readFileSync(path.join(root, rel), "utf8")];
+      const withoutVersion = (text) => ({ ...JSON.parse(text), version: "" });
+      if (isText(rel)) reasons.push(...changedParts(was, is).map((kind) => `${rel}: ${kind} is not the same as before`));
+      else if (isManifest(rel)) {
+        if (!isDeepStrictEqual(withoutVersion(was), withoutVersion(is))) reasons.push(`${rel}: more than the version changed`);
+      } else if (!derived.has(rel) || Object.hasOwn(PATHS.readmes, rel)) reasons.push(`${rel} is no Markdown of a skill kept here`);
+    }
+    if (reasons.length) fail(`the owner merges this, because\n- ${reasons.join("\n- ")}`);
+    console.log("As far as a machine can tell, only facts are corrected. Whether the sources are right, and neither a step nor a warning changed, a reader has to tell");
+  },
 };
 
 const [command, ...args] = process.argv.slice(2);
-const needed = { state: 1, prepare: 3, view: 2, added: 1 };
+const needed = { state: 1, prepare: 3, view: 2, record: 4, added: 1, facts: 1 };
 if (!Object.hasOwn(needed, command ?? "") || args.length < needed[command]) {
-  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [<revision>] | view <repository> <folder> | added <revision>");
+  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [<revision>] | view <repository> <folder> | record <skill> <file> <sides.json> <model> | added <revision> | facts <revision>");
   process.exit(2);
 }
 try {

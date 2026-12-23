@@ -1,53 +1,62 @@
 // Verifies the repository: derived files match a fresh derivation, mirrored
 // skills match what sync recorded, and every skill is well formed.
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { PATHS, deriveFiles, loadPlugins } from "./catalog.mjs";
-import { SkillsError, listDirs, treeHash } from "./fsutil.mjs";
-import { readFrontmatter } from "./skillmd.mjs";
+import { CLAUDE_MANIFEST, CODEX_MANIFEST, PATHS, deriveFiles, loadPlugins, readRepos } from "./catalog.mjs";
+import { SkillsError, listDirs, listTree, treeHash } from "./fsutil.mjs";
+import { inspectFrontmatter } from "./skillmd.mjs";
 
-function checkSkill(dir, name, errors) {
+/** Longer than this, and Claude Code advises to split a SKILL.md. */
+const MAX_LINES = 500;
+
+function checkSkill(dir, name, mirrored, errors, notes) {
   const file = path.join(dir, "SKILL.md");
   if (!fs.existsSync(file)) return errors.push(`${dir}: missing SKILL.md`);
-  const fields = readFrontmatter(file);
-  if (!fields) return errors.push(`${file}: missing YAML frontmatter`);
+  const text = fs.readFileSync(file, "utf8");
+  const lines = text.trimEnd().split("\n").length;
+  if (lines > MAX_LINES) notes.push(`${name}: SKILL.md has ${lines} lines; what is over ${MAX_LINES} belongs into files beside it`);
+  const frontmatter = inspectFrontmatter(text);
+  if (!frontmatter) return errors.push(`${file}: missing YAML frontmatter`);
+  if (frontmatter.errors.length) return errors.push(...frontmatter.errors.map((error) => `${file}: ${error}`));
+  notes.push(...frontmatter.notes.map((note) => `${name}: SKILL.md, ${note}`));
+
+  const { fields } = frontmatter;
   if (fields.name !== name) errors.push(`${file}: frontmatter name "${fields.name ?? ""}" must equal the directory name "${name}"`);
-  if (!fields.description?.trim()) errors.push(`${file}: frontmatter has no description`);
+  if (name.length > 64) errors.push(`${file}: Codex loads no skill whose name is longer than 64 characters`);
+  if (!fields.description?.trim?.()) errors.push(`${file}: frontmatter has no description`);
+  if (typeof fields.metadata === "string" || Array.isArray(fields.metadata)) errors.push(`${file}: Codex loads no skill whose metadata is not a mapping`);
+
+  // Upstream decides what a skill may run; here it is only said.
+  if (mirrored) {
+    for (const field of ["hooks", "allowed-tools"]) if (Object.hasOwn(fields, field)) notes.push(`${name}: its frontmatter has ${field}`);
+    if (/(?:^|\s)!`[^`]+`|^\s*```!/m.test(text)) notes.push(`${name}: its SKILL.md runs a command when it is loaded`);
+  }
 }
 
-/** Runs the Codex plugin validator when it is installed (or given). */
-function codexValidator(root, plugins, errors, notes) {
-  const configured = process.env.CODEX_PLUGIN_VALIDATOR;
-  const validator =
-    configured || path.join(os.homedir(), ".codex/skills/.system/plugin-creator/scripts/validate_plugin.py");
-  if (!fs.existsSync(validator)) {
-    if (configured) errors.push(`CODEX_PLUGIN_VALIDATOR not found: ${configured}`);
-    else notes.push("Codex plugin validator not installed; skipped");
-    return;
-  }
-  for (const plugin of plugins) {
-    const result = spawnSync("python3", [validator, path.join(root, PATHS.plugins, plugin.name)], { encoding: "utf8" });
-    if (result.error) {
-      if (configured) errors.push(`Cannot run Codex plugin validator: ${result.error.message}`);
-      else notes.push(`Codex plugin validator not runnable (${result.error.message}); skipped`);
-      return;
-    }
-    if (result.status !== 0) errors.push(`Codex validator rejected ${plugin.name}:\n${result.stderr || result.stdout}`);
-  }
+/** repos.json is what the lock was made from: whatever they both name must agree. */
+function checkSources(sources, lock) {
+  const locked = new Map(lock.sources.map((source) => [source.name, source]));
+  const names = new Set(sources.map((source) => source.name));
+  const differing = [
+    ...sources.filter((source) => Object.entries(source).some(([key, value]) => locked.get(source.name)?.[key] !== value)).map(({ name }) => name),
+    ...[...locked.keys()].filter((name) => !names.has(name)),
+  ];
+  return differing.length ? [`${PATHS.repos} and ${PATHS.lock} differ in ${differing.join(", ")}; run npm run sync`] : [];
 }
 
 export function check(root) {
   const errors = [];
   const notes = [];
+  let sources;
   let model;
   try {
+    ({ sources } = readRepos(root));
     model = loadPlugins(root);
   } catch (error) {
     if (error instanceof SkillsError) return { errors: [error.message], notes };
     throw error;
   }
+  errors.push(...checkSources(sources, model.lock));
 
   const skillOwner = new Map();
   for (const plugin of model.plugins) {
@@ -65,6 +74,11 @@ export function check(root) {
           errors.push(`${plugin.name}/${skill} differs from upstream ${plugin.source.name}; change it upstream, then run npm run sync`);
         }
       }
+      // A hook or a server beside the skills would ship, and build would stamp it.
+      const extra = (fs.existsSync(dir) ? listTree(dir) : []).filter(
+        (file) => ![`./${CLAUDE_MANIFEST}`, `./${CODEX_MANIFEST}`].includes(file) && !onDisk.some((skill) => file.startsWith(`./skills/${skill}/`)),
+      );
+      if (extra.length) errors.push(`${plugin.name}: ${extra.map((file) => file.slice(2)).join(", ")} is not from upstream; delete it, or run npm run sync`);
     } else if (onDisk.length === 0) {
       errors.push(`${plugin.name}: local plugin has no skills`);
     }
@@ -72,7 +86,7 @@ export function check(root) {
     for (const skill of onDisk) {
       if (skillOwner.has(skill)) errors.push(`Skill ${skill} is in both ${skillOwner.get(skill)} and ${plugin.name}`);
       skillOwner.set(skill, plugin.name);
-      checkSkill(path.join(dir, "skills", skill), skill, errors);
+      checkSkill(path.join(dir, "skills", skill), skill, plugin.kind === "generated", errors, notes);
     }
 
     const ui = plugin.codex.interface ?? {};
@@ -95,6 +109,10 @@ export function check(root) {
     }
   }
 
+  // Nothing can be derived from a skill that is not there.
+  const complete = ({ name, skills }) => skills.every((skill) => fs.existsSync(path.join(root, PATHS.plugins, name, "skills", skill, "SKILL.md")));
+  if (!model.plugins.every(complete)) return { errors, notes };
+
   let files;
   try {
     files = deriveFiles(root, model);
@@ -116,6 +134,5 @@ export function check(root) {
   );
   if (silent.length) notes.push(`${silent.length} skills do not say where to report that they are wrong: ${silent.join(", ")}`);
 
-  codexValidator(root, model.plugins, errors, notes);
   return { errors, notes, plugins: model.plugins.length, skills: skillOwner.size };
 }
