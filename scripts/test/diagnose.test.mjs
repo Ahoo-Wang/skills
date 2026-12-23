@@ -153,6 +153,41 @@ const CASES = [
     ['REFUSED: AGENTS.md is over', 'REFUSED: Antigravity'],
   ],
 
+  // Each file is small enough, and the last of the chain is cut all the same.
+  [
+    'a root that was read whole is split into a chain over 32 KiB',
+    [
+      { ...PAIR, 'AGENTS.md': big(750) },
+      {
+        'AGENTS.md': `a/: a/AGENTS.md\na/b/: a/b/AGENTS.md\n${big(350)}`,
+        'a/AGENTS.md': big(550).slice(big(350).length),
+        'a/CLAUDE.md': IMPORT,
+        'a/b/AGENTS.md': `${big(750).slice(big(550).length)}${big(200, 'new rule')}`,
+        'a/b/CLAUDE.md': IMPORT,
+      },
+    ],
+    CHANGE,
+    ['REFUSED: Codex, started in a/b, misses', 'bytes of the new a/b/AGENTS.md'],
+    ['REFUSED: Antigravity', 'REFUSED: Claude Code', 'is over 16384'],
+  ],
+  [
+    'a new file that is cut and holds nothing that was read before',
+    [
+      { ...PAIR, 'AGENTS.md': `a/: a/AGENTS.md\n${big(780)}` },
+      { 'a/AGENTS.md': big(200, 'new rule'), 'a/CLAUDE.md': IMPORT },
+    ],
+    CHANGE,
+    ['REFUSED: Codex, started in a, misses', 'bytes of the new a/AGENTS.md'],
+  ],
+  [
+    'a folder gets another name, and its file is cut as before',
+    [
+      { ...PAIR, 'AGENTS.md': `a/: a/AGENTS.md\nb/: b/AGENTS.md\n${big(780)}`, 'a/AGENTS.md': big(200, 'old rule'), 'a/CLAUDE.md': IMPORT },
+      { 'a/AGENTS.md': null, 'a/CLAUDE.md': null, 'b/AGENTS.md': big(200, 'old rule'), 'b/CLAUDE.md': IMPORT },
+    ],
+    CHANGE,
+    ['bytes of b/AGENTS.md', OK],
+  ],
   [
     'the first step of slimming a root over 32 KiB',
     [

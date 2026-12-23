@@ -312,6 +312,11 @@ def telling(body):
     return {line for line in lines if weight(line) >= 20 and weight(NAMES.sub(' ', line)) > 4}  # more than an "and"
 
 
+def cut(state, tool, start):
+    """Of the files that a tool loads, started in a folder, those it does not read to the end: what it says beyond."""
+    return {f: telling(state.body(f)[n:]) for f, n in TOOLS[tool](state, start).items() if n < len(state.body(f))}
+
+
 def strayed(before, after, tool):
     """Text that the tool read, started in the root, and that now stands only in rule files to which nothing leads from
     there: the file, and the lines. What went to any other file, or is gone, is for a reader to judge. So is a copy that
@@ -340,7 +345,12 @@ def worse(before, after):
             bad.append(f'{f} is over {TRIM} bytes and grew by {len(after.body(f)) - size.get(f, 0)}: take that much out in the same change')
     for tool, reads in TOOLS.items():
         less = {}
+        unread = set().union(*(lines for start in before.homes for lines in cut(before, tool, start).values()))
         for start in sorted({*before.homes, *after.homes}):
+            for f, lines in cut(after, tool, start).items():
+                if f not in before.files and lines - unread:  # what was not read before either may move to where it is not
+                    misses = len(after.body(f)) - reads(after, start)[f]
+                    less.setdefault(f'misses {misses} bytes of the new {f}', start or 'the root')
             now = {after.real(f): n for f, n in reads(after, start).items()}
             for f, n in reads(before, start).items():
                 if f in after.files and not blank(after.body(f)):
