@@ -259,15 +259,14 @@ const commands = {
     const older = Object.values(kept).find((take) => take.model !== model);
     if (older) fail(`${older.file} was made on ${older.model}, and this run on ${model}, so it tells nothing; make four new takes of the present text first, two at a time with \`itself\``);
     const sides = { skill: changed, against: changed === "a" ? "b" : "a" };
-    const run = { date: today(), model, tokens, seconds, skill: states[sides.skill], against: states[sides.against], sides, takes: { ...kept }, returned };
+    const at = new Date().toJSON();
+    const run = { date: at.slice(0, 10), at, model, tokens, seconds, skill: states[sides.skill], against: states[sides.against], sides, takes: { ...kept }, returned };
     const runs = path.join(home, "runs");
     fs.mkdirSync(runs, { recursive: true });
     const same = fs.readdirSync(runs).find((name) => name.endsWith(".json") && readJson(path.join(runs, name)).returned.id === id);
     if (same) fail(`${file} is recorded already, as runs/${same}`);
-    // Numbered as they come, and with a part of the id, or two branches would write the same file on one day.
-    const start = `${run.date}-${returned.case}-`;
-    const n = Math.max(0, ...fs.readdirSync(runs).filter((name) => name.startsWith(start)).map((name) => parseInt(name.slice(start.length), 10))) + 1;
-    const name = `${start}${n}-${id.slice(0, 8)}`;
+    // With a part of the id and no number, or two branches would write the same file on one day.
+    const name = `${run.date}-${returned.case}-${id.slice(0, 8)}`;
     // What a doer made, so that it can be read once more beside another.
     for (const side of ["a", "b"].filter((s) => !run.takes[s])) {
       const take = `takes/${name}-${side}.patch.gz`;
@@ -303,29 +302,34 @@ const commands = {
   entry(skill, state = stateOf(skillDir(root, loadPlugins(root), skill))) {
     const all = entriesOf(skill);
     const runs = runsOf(root, skill);
-    // Asked again, it is judged by what stood above it.
-    const at = all.findIndex((e) => e.skill === state && e.change === "method");
+    // Asked again, it is judged by what stood above it; but beside a text that stood later it was measured anew.
+    const last = all.findLastIndex((e) => e.skill === state && e.change === "method");
+    const later = all.slice(last + 1).filter((e) => !e.takenBack).map((e) => e.skill);
+    const at = tries(runs, state).some(([, run]) => later.includes(run.against)) ? -1 : last;
     const entries = at < 0 ? all : all.slice(0, at);
+    const was = all[at] ?? {};
     // Beside the text that stands now, or beside the last one before it for which it was measured.
     const texts = entries.filter((e) => !e.takenBack).map((e) => e.skill).reverse();
-    const against = texts.find((text) => tries(runs, state).some(([, run]) => sameText(entries, text).has(run.against)));
-    if (!against) fail(`No run of ${state} beside a text that stood is recorded`);
+    // Where that one was taken back itself, none counts, and all are named beside the present text.
+    if (!tries(runs, state).length) fail(`No run of ${state} beside another text is recorded`);
+    const against = texts.find((text) => tries(runs, state).some(([, run]) => sameText(entries, text).has(run.against))) ?? texts[0];
     const { cases: exams, bare, reason } = judge(root, skill);
-    const date = all[at]?.date ?? today();
+    const date = was.date ?? today();
     const names = casesOf(exams, entries.length + 1, date).map((c) => c.case);
     const { cases, kept, others } = measured(entries, runs, state, against, names);
-    const entry = { date, skill: state, change: "method", why: all[at]?.why ?? "", against, cases };
+    const entry = { date, skill: state, change: "method", why: was.why ?? "", against, cases };
+    for (const key of ["shown", "notMeasured"]) if (was[key]) entry[key] = was[key];
     // One take of a case, or one beside a text that no longer stands, is enough only to take the change back.
     if (against === texts[0] && names.every((name) => cases.filter((c) => c.case === name).length === 2)) entry.kept = kept;
-    else entry.takenBack = true;
+    if (!entry.kept || was.takenBack) entry.takenBack = true;
     if (others.length) entry.others = others;
-    const why = reason([...entries, { ...entry, why: "x", shown: all[at]?.shown }], entries.length);
+    const why = reason([...entries, { ...entry, why: "x", takenBack: !entry.kept }], entries.length);
     console.log(formatJson(entry));
     const open = [...new Set(Object.values(runs).map((run) => run.skill))].filter((text) => text !== state && tries(runs, text).length && !all.some((e) => e.skill === text));
     if (at >= 0) console.error(`This is entry ${at + 1} already`);
     if (open.length) console.error(`Not entered yet, and wanted as well: ${open.join(", ")} (\`entry ${skill} <state>\`)`);
     const by = Object.entries(gains(entry, bare)).map(([key, n]) => `${key} ${n > 0 ? "+" : ""}${round(n)}`);
-    console.error(`A take of the changed skill against one of the present, on the mean: ${by.join(", ")}. ${why ? `It does not stand: it ${why}` : entry.takenBack ? "It is enough only to take the change back" : "It reaches the line"}`);
+    console.error(`A take of the changed skill against one of the present, on the mean: ${by.join(", ")}. ${why ? `It does not stand: it ${why}` : !entry.kept ? "It is enough only to take the change back" : "It reaches the line"}`);
   },
 
   added(revision) {

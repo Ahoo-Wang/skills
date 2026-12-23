@@ -70,7 +70,11 @@ export function sameText(entries, skill) {
 /** What a side of a run made, and on which model: kept in a file, or known by the run alone. */
 const takeOf = (run, name, side) => run.takes?.[side] ?? { file: `${name} ${side}`, model: run.model };
 
-const byAge = ([a, x], [b, y]) => (x.date === y.date ? a.localeCompare(b, "en", { numeric: true }) : x.date < y.date ? -1 : 1);
+/** The first runs hold no more than their day, and are numbered in their names. */
+const byAge = ([a, x], [b, y]) => {
+  const [first, second] = [x.at ?? x.date, y.at ?? y.date];
+  return first === second ? a.localeCompare(b, "en", { numeric: true }) : first < second ? -1 : 1;
+};
 
 const ordered = (runs) => Object.entries(runs).sort(byAge);
 
@@ -311,7 +315,11 @@ export function unaddable(entry, { n, previous, cases, earlier = [], runs = {} }
   // Where the day begins earlier, it is tomorrow already.
   if (entry.date > new Date(Date.now() + 86_400_000).toJSON().slice(0, 10)) return `is dated ${entry.date}, which is still to come`;
   if (entry.date < previous?.date) return `is dated ${entry.date}, before the entry above it (${previous.date})`;
-  if (entry.change !== "method") return null;
+  if (entry.change !== "method") {
+    // Under another name nobody would learn that it was measured, and what came out.
+    const own = earlier.some((e) => e.skill === entry.skill) ? [] : tries(runs, entry.skill);
+    return own.length ? `was measured (${own.map(([run]) => run).join(", ")}), and needs a \`method\` entry before this one (\`experiment.mjs entry\` writes it)` : null;
+  }
   const rows = entry.cases ?? [];
   const missing = casesOf(cases, n, entry.date).filter((c) => !entry.takenBack && !rows.some((r) => r.case === c.case));
   if (missing.length) return `needs ${missing.map((c) => c.case).join(", ")} too: a case that this change ends is still measured`;

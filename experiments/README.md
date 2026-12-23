@@ -88,7 +88,7 @@ two columns stays.
 So the line is good at what matters most, rules that get lost, and soft on small
 harm: a single question lost passes about every second time. The base is thin, so
 compute it again when there are more takes. A result advises the owner, who may take
-a refused change with an `owner` entry. After some changes, compare the present text
+a refused change with an `owner` entry, after the one that says what was measured. After some changes, compare the present text
 with that of an entry far back (`prepare` with its revision in place of `kept`, which
 takes only a text that once stood).
 
@@ -174,7 +174,7 @@ is a session of its own:
    The file is the output file of the Workflow tool, or holds the returned
    object alone. The script runs every agent on `sonnet`, as the owner decided on
    2026-12-22; `<model>` is the full name that their transcripts show. This writes
-   `experiments/project-spec/runs/<date>-<case>-<n>-<id>.json` and the work itself into
+   `experiments/project-spec/runs/<date>-<case>-<id>.json` and the work itself into
    `takes/`, which are never changed again. `npm test` counts the numbers of an
    entry again from them. A model that no run has yet is refused, because a name
    written wrongly would part the run from all others: add `new-model` when it is one.

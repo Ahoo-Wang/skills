@@ -432,6 +432,12 @@ test("every skill kept here has a result that stands for its present state", () 
       without("simba-3");
     }
     assert.match(added({ ...entry, others: [{ run: "runs/x.json" }] }), /every other run of its text: none/);
+    // What was recorded later on the same day counts as later, whatever its name.
+    const times = { ...runsOf(dir, "project-spec") };
+    for (const [name, at] of [["cosec-0", "03"], ["cosec-1", "04"], ["cosec-9", "02"]]) times[`runs/${name}.json`] = { ...times[`runs/${name}.json`], date: "2026-12-24", at: `2026-12-24T${at}:00:00.000Z` };
+    const pair = (at) => ({ ...times["runs/cosec-9.json"], at: `2026-12-24T${at}:00:00.000Z`, takes: { a: { file: "takes/p", model: "m" }, b: { file: "takes/q", model: "m" } } });
+    const keptWith = (at) => measured([first], { ...times, "runs/cosec-0a.json": pair(at) }, state, first.skill, ["cosec"]).kept.length;
+    assert.deepEqual(["01", "05"].map(keptWith), [6, 4]);
     // Beside no skill at all: that is no try.
     put("simba-3", { ...read("simba-0"), against: "without" });
     assert.equal(added(entry), "");
@@ -804,10 +810,10 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "0", "x").stderr, /Say what the run cost/);
     assert.equal(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "900", "60").status, 0);
     assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "M", "900", "60").stderr, /No run is on M yet, only on m; when it is the name of a new model, add `new-model`/);
-    const runFile = (n) => path.join(own, "runs", fs.readdirSync(path.join(own, "runs")).find((name) => name.startsWith(`${day(0)}-simba-${n}-`)));
+    const runFile = (n) => fs.readdirSync(path.join(own, "runs")).map((name) => path.join(own, "runs", name)).sort((a, b) => (JSON.parse(fs.readFileSync(a, "utf8")).at < JSON.parse(fs.readFileSync(b, "utf8")).at ? -1 : 1))[n - 1];
     const recorded = JSON.parse(fs.readFileSync(runFile(1), "utf8"));
     // Two branches never write the same file, also on one day.
-    const of = (side) => ({ file: `takes/${day(0)}-simba-1-${two.id.slice(0, 8)}-${side}.patch.gz`, model: "m" });
+    const of = (side) => ({ file: `takes/${day(0)}-simba-${two.id.slice(0, 8)}-${side}.patch.gz`, model: "m" });
     assert.deepEqual([recorded.tokens, recorded.seconds, recorded.takes], [900, 60, { a: of("a"), b: of("b") }]);
 
     assert.match(run("prepare", "project-spec", "simba", path.join(tmp, "few"), "kept").stderr, /simba has 2 takes of the present text on m, and needs 4/);
@@ -828,7 +834,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
       const other = changed === "a" ? "b" : "a";
       assert.deepEqual([args.skills, args.ready], [{ [changed]: true, [other]: false }, { [changed]: false, [other]: true }]);
       assert.doesNotMatch(JSON.stringify(args), /takes\//);
-      const maker = kept[other].file.at(-"-a.patch.gz".length + 1).repeat(kept[other].file.includes("-simba-1-") ? 1 : 2);
+      const maker = kept[other].file.at(-"-a.patch.gz".length + 1).repeat(kept[other].file.includes(two.id.slice(0, 8)) ? 1 : 2);
       // The new one starts from the case, and not from what the other has made.
       assert.equal(git(path.join(next, changed, "repo"), "rev-parse", "HEAD"), before);
       assert.equal(fs.readFileSync(path.join(next, other, "repo/AGENTS.md"), "utf8"), `made by ${maker}  \n`);
@@ -872,12 +878,45 @@ test("each case has twenty questions with the right and the likely wrong answer"
     fs.rmSync(path.join(own, "runs/2020-01-01-simba-1.json"));
     const { cases, kept, against, takenBack } = JSON.parse(entry.stdout);
     assert.deepEqual([cases.map((c) => [c.skill.full, c.against.full]), kept.length, against, takenBack], [[[20, 19], [20, 19]], 4, recorded.skill, undefined]);
+    // Measured and named as something else, it would hide what came out.
+    const { cases: _, ...unmeasured } = JSON.parse(entry.stdout);
+    const reasonOf = (e, earlier = entries(dir)) => unaddable({ ...unmeasured, why: "x", shown: "https://example.com/a", ...e }, { n: 2, previous: earlier.at(-1), cases: [], earlier, runs: runsOf(dir, "project-spec") });
+    for (const change of ["fact", "owner"]) {
+      assert.match(reasonOf({ change }), /was measured \(runs\/.*, runs\/.*\), and needs a `method` entry before this one/);
+      assert.equal(reasonOf({ change }, [...entries(dir), { ...JSON.parse(entry.stdout), takenBack: true }]), null);
+      assert.equal(reasonOf({ change, skill: "8" }), null);
+    }
     // It is what `added` and the check want.
     save(dir, [...entries(dir), { ...JSON.parse(entry.stdout), why: "x" }]);
     assert.deepEqual(missingResults(dir, { plugins: local }), []);
     const twice = run("entry", "project-spec");
     assert.match(twice.stderr, /This is entry 2 already\n.*It reaches the line/s);
     assert.deepEqual(JSON.parse(twice.stdout), { ...JSON.parse(entry.stdout), why: "x" });
+    // Asked again it is printed as it stands there.
+    const [top, mine] = entries(dir);
+    const marked = { ...mine, takenBack: true, shown: "https://example.com/a", notMeasured: "y" };
+    save(dir, [top, marked]);
+    const back = run("entry", "project-spec");
+    assert.deepEqual(JSON.parse(back.stdout), marked);
+    assert.match(back.stderr, /It reaches the line/);
+    const good = fs.readFileSync(runFile(4), "utf8");
+    const bad = JSON.parse(good);
+    for (const rows of bad.returned.marks) for (const m of rows) m[bad.sides.skill] = 0;
+    fs.writeFileSync(runFile(4), JSON.stringify(bad));
+    assert.match(run("entry", "project-spec").stderr, /It does not stand: it answers fewer questions in full/, "why it was taken back");
+    fs.writeFileSync(runFile(4), good);
+    // Another text stood after it, and beside that one it was measured anew.
+    save(dir, [top, mine, { date: day(0), skill: "9", change: "owner", why: "x", shown: "https://example.com/a" }]);
+    fs.writeFileSync(path.join(own, "runs/9.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(runFile(3), "utf8")), against: "9", at: "2030-01-01" }));
+    const anew = run("entry", "project-spec");
+    assert.doesNotMatch(anew.stderr, /already/);
+    assert.deepEqual([JSON.parse(anew.stdout).against, JSON.parse(anew.stdout).others.length], ["9", 2]);
+    fs.rmSync(path.join(own, "runs/9.json"));
+    // It was tried on top of a change that was taken back: nothing counts, and all is named.
+    save(dir, [{ ...top, skill: "9" }]);
+    const lost = JSON.parse(run("entry", "project-spec").stdout);
+    assert.deepEqual([lost.against, lost.takenBack, lost.cases, lost.others.length], ["9", true, [], 2]);
+    save(dir, [top, mine]);
     // Another change came first: measured twice, and still beside a text that no longer stands.
     save(dir, [...entries(dir).slice(0, -1), { date: day(0), skill: "9", change: "owner", why: "x", shown: "https://example.com/a" }]);
     const overtaken = run("entry", "project-spec");
@@ -889,7 +928,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     const single = run("entry", "project-spec", stateOf(path.join(dir, SKILL)));
     assert.match(single.stderr, /enough only to take the change back/);
     assert.deepEqual([JSON.parse(single.stdout).takenBack, JSON.parse(single.stdout).kept], [true, undefined]);
-    assert.match(run("entry", "project-spec", "0").stderr, /No run of 0 beside a text that stood is recorded/);
+    assert.match(run("entry", "project-spec", "0").stderr, /No run of 0 beside another text is recorded/);
     fs.writeFileSync(path.join(own, "results.json"), was);
   });
 
@@ -1072,15 +1111,16 @@ test("each case has twenty questions with the right and the likely wrong answer"
     const record = (value, from = sides, model = "claude-sonnet-x") => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "record", "project-spec", put("out.json", value), from, model, "7", "5"], { encoding: "utf8" });
     // As the Workflow tool writes it.
     const row = JSON.parse(record({ summary: "", result: out, logs: [] }).stdout);
-    const name = `runs/${day(0)}-cosec-1-1.json`;
+    const name = `runs/${day(0)}-cosec-1.json`;
     assert.deepEqual(row, { case: "cosec", questions: 20, skill: { full: 20, serious: 0, bytes: 200 }, against: { full: 12, serious: 1, bytes: 100 }, run: name });
     const kept = JSON.parse(fs.readFileSync(path.join(dir, EXPERIMENTS, "project-spec", name), "utf8"));
-    const take = (side) => `takes/${day(0)}-cosec-1-1-${side}.patch.gz`;
-    assert.deepEqual(kept, { date: day(0), model: "claude-sonnet-x", tokens: 7, seconds: 5, takes: { a: { file: take("a"), model: "claude-sonnet-x" }, b: { file: take("b"), model: "claude-sonnet-x" } }, skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
+    const take = (side) => `takes/${day(0)}-cosec-1-${side}.patch.gz`;
+    assert.equal(kept.at.slice(0, 10), kept.date);
+    assert.deepEqual(kept, { date: day(0), at: kept.at, model: "claude-sonnet-x", tokens: 7, seconds: 5, takes: { a: { file: take("a"), model: "claude-sonnet-x" }, b: { file: take("b"), model: "claude-sonnet-x" } }, skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
     assert.match(record(out).stderr, /recorded already, as runs\//);
     const second = put("other.json", { id: "2", dir: made, changed: "a", kept: {}, a: "newer", b: "older" });
     assert.match(record(out, second).stderr, /belongs to another preparation/);
-    assert.match(record({ ...out, id: "2" }, second).stdout, /cosec-2-2\.json/);
+    assert.match(record({ ...out, id: "2" }, second).stdout, /cosec-2\.json/);
     assert.match(record({ result: { lost: ["a: the task"] } }).stderr, /lost: a: the task/);
     assert.match(record({ ...out, marks: out.marks.slice(1) }).stderr, /no whole result/);
     assert.match(record(out, sides, "claude-opus-x").stderr, /made with sonnet, not with claude-opus-x/);
