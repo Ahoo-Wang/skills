@@ -5,5 +5,38 @@
     "change": "first",
     "why": "Its steps are those of https://github.com/Ahoo-Wang/skills/pull/25, which was compared with the same task done without a skill: 18 of 20 questions answered in full against 16 on CoSec, and an earlier wording 19 against 16 on CoSec and 19 against 18 on Simba. Serious findings were not counted then. Since then a last section says where to report that the skill is wrong.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/25"
+  },
+  {
+    "date": "2026-12-23",
+    "skill": "c805640b57a2",
+    "change": "method",
+    "why": "What went wrong when the skill was used: rules moved to where their reader does not come, conditions were lost in a second correction, one promise stood in several places, and the twenty questions missed most lost rules. Measured is what the text says about moving and shortening. Its new step, two readers who did not write the result, is not in these numbers: neither side could start another agent, and both said so. It was measured by itself on the two results of the changed skill, each once as it was and once read through and mended: serious findings went from 3 to 0 on CoSec and stayed at 0 on Simba, and the answers were the same. The comparison ran before the readers' view was cut to 24,000 bytes; every AGENTS.md of both sides was shorter.",
+    "against": "25ff8ba57833",
+    "cases": [
+      {
+        "case": "cosec",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 3
+        },
+        "against": {
+          "full": 20,
+          "serious": 4
+        }
+      },
+      {
+        "case": "simba",
+        "questions": 20,
+        "skill": {
+          "full": 19,
+          "serious": 0
+        },
+        "against": {
+          "full": 18,
+          "serious": 2
+        }
+      }
+    ]
   }
 ]
