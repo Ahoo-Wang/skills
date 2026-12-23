@@ -209,7 +209,7 @@ function claudeMarketplace(defaults, plugins) {
     name: defaults.marketplaceName,
     description: defaults.description,
     owner: defaults.author,
-    plugins: plugins.map(({ name, claude }) =>
+    plugins: plugins.map(({ name, kind, meta, claude }) =>
       compact({
         name: claude.name,
         description: claude.description,
@@ -219,7 +219,7 @@ function claudeMarketplace(defaults, plugins) {
         license: claude.license,
         keywords: or(claude.keywords, []),
         source: `./${PATHS.plugins}/${name}`,
-        category: or(claude.category, "development"),
+        category: or(kind === "generated" ? meta.category : claude.category, "development"),
       }),
     ),
   });

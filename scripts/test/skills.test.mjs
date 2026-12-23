@@ -92,7 +92,7 @@ describe("sync", () => {
   test("mirrors declared skills and derives manifests, marketplaces, lock and README", () => {
     const up = upstream("Alpha", {
       skills: { "alpha-one": "One\n", "alpha-two": "Two\n", "alpha-workspace": "Scratch\n" },
-      plugins: [plugin("alpha-skills", { include: ["*"], exclude: ["*-workspace"] }, { keywords: ["a"] })],
+      plugins: [plugin("alpha-skills", { include: ["*"], exclude: ["*-workspace"] }, { keywords: ["a"], category: "security" })],
     });
     const root = aggregate({ Alpha: up }, { local: true });
     ok("sync", root);
@@ -111,8 +111,10 @@ describe("sync", () => {
     const marketplace = readJson(path.join(root, ".claude-plugin", "marketplace.json"));
     assert.deepEqual(marketplace.plugins.map((p) => p.name), ["alpha-skills", "local-plugin"]);
     assert.ok(marketplace.plugins.every((p) => !("version" in p)));
+    assert.deepEqual(marketplace.plugins.map((p) => p.category), ["security", "development"]);
     const codexMarketplace = readJson(path.join(root, ".agents", "plugins", "marketplace.json"));
     assert.deepEqual(codexMarketplace.plugins[0].source, { source: "local", path: "./plugins/alpha-skills" });
+    assert.equal(codexMarketplace.plugins[0].category, "security");
 
     const lock = readJson(path.join(root, "skills.lock.json"));
     assert.equal(lock.sources[0].commit, git(up, "rev-parse", "HEAD").trim());
