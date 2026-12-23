@@ -30,5 +30,11 @@ jobs:
       - name: Test and check the marketplace
         run: npm test
 
+      - name: Check that results of experiments are only added
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch -q --depth=1 origin "$GITHUB_BASE_REF"
+          node scripts/experiment.mjs added FETCH_HEAD
+
       - name: Check whitespace errors
         run: git diff --check

@@ -108,6 +108,14 @@ export function check(root) {
     if (actual !== content) errors.push(`${rel} is ${actual === null ? "missing" : "out of date"}; run npm run build`);
   }
 
+  const silent = model.plugins.flatMap((plugin) =>
+    plugin.skills.filter((skill) => {
+      const file = path.join(root, PATHS.plugins, plugin.name, "skills", skill, "SKILL.md");
+      return fs.existsSync(file) && !/\/issues\/new\?template=skill\.(md|yml)/.test(fs.readFileSync(file, "utf8"));
+    }),
+  );
+  if (silent.length) notes.push(`${silent.length} skills do not say where to report that they are wrong: ${silent.join(", ")}`);
+
   codexValidator(root, model.plugins, errors, notes);
   return { errors, notes, plugins: model.plugins.length, skills: skillOwner.size };
 }

@@ -1,19 +1,8 @@
 [
   {
-    "date": "2026-12-22",
-    "skill": "b8d658a807bd",
-    "change": "method",
-    "why": "The first version that is published, compared with the same task done without a skill. Its predecessor had 19 against 16 on CoSec and 19 against 18 on Simba.",
-    "against": "without",
-    "cases": [
-      { "case": "cosec", "questions": 20, "skill": { "full": 18 }, "against": { "full": 16 } }
-    ]
-  },
-  {
     "date": "2026-12-23",
     "skill": "25ff8ba57833",
-    "change": "fact",
-    "why": "The last section says where to report that the skill is wrong. The three steps are as they were.",
-    "shown": "https://github.com/Ahoo-Wang/skills/pull/26"
+    "change": "first",
+    "why": "Its steps are those of https://github.com/Ahoo-Wang/skills/pull/25, which was compared with the same task done without a skill: 18 of 20 questions answered in full against 16 on CoSec, and an earlier wording 19 against 16 on CoSec and 19 against 18 on Simba. Serious findings were not counted then. Since then a last section says where to report that the skill is wrong."
   }
 ]

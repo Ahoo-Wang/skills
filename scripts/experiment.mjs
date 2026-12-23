@@ -1,26 +1,32 @@
 #!/usr/bin/env node
-// Prepares the runs of an experiment on a skill kept here, and reads its state.
+// Prepares the runs of an experiment on a skill kept here, and holds its results.
 //
 //   node scripts/experiment.mjs state <skill>
-//   node scripts/experiment.mjs prepare <skill> <case> <new empty folder> [<git revision to compare with>]
-//   node scripts/experiment.mjs rules <repository> <new folder>
+//   node scripts/experiment.mjs prepare <skill> <case> <new folder> [<git revision to compare with>]
+//   node scripts/experiment.mjs view <repository> <new folder>
+//   node scripts/experiment.mjs added <git revision>
 //
 // `prepare` clones the repository of the case at its commit once for each
 // side, puts the skill beside it (as it is in this checkout, and as it was at
 // the revision, or no skill at all without one), and prints the arguments for
-// the workflow .claude/workflows/skill-experiment.js. Which side is which is
-// in sides.json, which no reader or grader is shown. `rules` copies nothing
-// but the rule files, for the reader who has to answer from them alone.
+// the workflow .claude/workflows/skill-experiment.js. The answers and which
+// side is which go into `<new folder>.key`, away from where the sides work.
+// `view` makes what readers get to see. `added` refuses results that were
+// changed or removed since the revision.
 import { execFileSync } from "node:child_process";
+import { randomInt } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, skillDir, stateOf } from "./lib/experiments.mjs";
-import { SkillsError, fail, listTree, readJson } from "./lib/fsutil.mjs";
+import { EXPERIMENTS, onlyAdds, skillDir, stateOf } from "./lib/experiments.mjs";
+import { SkillsError, fail, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1 << 28 });
+
+/** The first bytes of a rule file that every agent tool reads (project-spec's diagnose.py names the tools). */
+export const READ = 24_000;
 
 function fresh(dir) {
   if (fs.existsSync(dir)) fail(`${dir} exists already`);
@@ -40,6 +46,22 @@ function forgetTheRest(repo, commit) {
   git(repo, "gc", "-q", "--prune=now");
 }
 
+/** Rule files, and every page of the repository that one of them names, however it does. */
+function ruleFiles(repository) {
+  const seen = new Set(listTree(repository).filter((p) => /(^|\/)(AGENTS|CLAUDE|CONTRIBUTING)\.md$/.test(p) && !/\/(\.git|node_modules)\//.test(p)));
+  for (const file of seen) {
+    const text = fs.readFileSync(path.join(repository, file), "utf8");
+    for (const [name] of text.matchAll(/[\w./-]+\.md\b/g)) {
+      for (const from of [path.posix.dirname(file), "."]) {
+        const rel = `./${path.posix.normalize(path.posix.join(from, name))}`;
+        const abs = path.join(repository, rel);
+        if (!rel.startsWith("./..") && fs.existsSync(abs) && fs.lstatSync(abs).isFile()) seen.add(rel);
+      }
+    }
+  }
+  return [...seen];
+}
+
 const commands = {
   state: (skill) => console.log(stateOf(skillDir(root, loadPlugins(root), skill))),
 
@@ -47,60 +69,78 @@ const commands = {
     const cases = readJson(path.join(root, EXPERIMENTS, skill, "cases.json"));
     const chosen = cases.find((c) => c.case === name) ?? fail(`No case ${name}; there are ${cases.map((c) => c.case).join(", ")}`);
     const source = skillDir(root, loadPlugins(root), skill);
-    const out = fresh(target);
     const exam = readJson(path.join(root, EXPERIMENTS, skill, `${name}.json`));
-    fs.writeFileSync(path.join(out, "questions.md"), exam.map((q) => `${q.id}. ${q.question}`).join("\n") + "\n");
-    fs.writeFileSync(path.join(out, "key.json"), JSON.stringify(exam, null, 1));
-    // The side of the changed skill must not be told by its letter.
-    const changedFirst = parseInt(stateOf(source).at(-1), 16) % 2 === 0;
+    const out = fresh(target);
+    const secret = fresh(`${target}.key`);
+    fs.writeFileSync(path.join(secret, "key.json"), JSON.stringify(exam, null, 1));
+    const changedSide = ["a", "b"][randomInt(2)];
     const sides = {};
-    for (const [n, side] of ["a", "b"].entries()) {
+    for (const side of ["a", "b"]) {
       const dir = path.join(out, side);
       fs.mkdirSync(dir);
       const repo = path.join(dir, "repo");
-      if (n === 0) execFileSync("git", ["clone", "-q", chosen.repository, repo], { stdio: "inherit" });
-      else fs.cpSync(path.join(out, "a", "repo"), repo, { recursive: true, verbatimSymlinks: true });
-      if (n === 0) forgetTheRest(repo, chosen.commit);
-      const changed = (n === 0) === changedFirst;
-      sides[side] = changed ? stateOf(source) : (revision ?? "without");
-      if (changed) fs.cpSync(source, path.join(dir, "skill"), { recursive: true });
-      else if (revision) {
-        const rel = path.relative(root, source);
+      if (side === "a") {
+        execFileSync("git", ["clone", "-q", chosen.repository, repo], { stdio: "inherit" });
+        forgetTheRest(repo, chosen.commit);
+      } else fs.cpSync(path.join(out, "a", "repo"), repo, { recursive: true, verbatimSymlinks: true });
+      if (side === changedSide) {
+        sides[side] = stateOf(source);
+        fs.cpSync(source, path.join(dir, "skill"), { recursive: true });
+      } else if (revision) {
+        const rel = path.relative(root, source).split(path.sep).join("/");
         const tar = git(root, "archive", revision, rel);
         fs.mkdirSync(path.join(dir, "skill"));
-        execFileSync("tar", ["-x", "-C", path.join(dir, "skill"), `--strip-components=${rel.split(path.sep).length}`], { input: tar });
-      }
+        execFileSync("tar", ["-x", "-C", path.join(dir, "skill"), `--strip-components=${rel.split("/").length}`], { input: tar });
+        sides[side] = stateOf(path.join(dir, "skill"));
+      } else sides[side] = "without";
     }
-    fs.writeFileSync(path.join(out, "sides.json"), JSON.stringify(sides, null, 1));
+    fs.writeFileSync(path.join(secret, "sides.json"), JSON.stringify(sides, null, 1));
     const skills = Object.fromEntries(Object.entries(sides).map(([side, what]) => [side, what !== "without"]));
-    console.log(JSON.stringify({ case: name, dir: out, tool: fileURLToPath(import.meta.url), task: chosen.task, skills }));
+    const questions = exam.map(({ id, question }) => ({ id, question }));
+    console.log(JSON.stringify({ case: name, dir: out, key: path.join(secret, "key.json"), tool: fileURLToPath(import.meta.url), task: chosen.task, skills, questions }));
   },
 
-  rules(repository, target) {
+  view(repository, target) {
     const out = fresh(target);
-    const files = listTree(repository).filter((p) => /(^|\/)(AGENTS|CLAUDE|CONTRIBUTING)\.md$/.test(p) && !/\/(\.git|node_modules)\//.test(p));
-    // What the root sends a reader to counts as a rule file as well.
-    const seen = new Set(files);
+    // For who reads old against new: both states, and nothing of who did it or how.
+    const repo = path.join(out, "repo");
+    execFileSync("git", ["clone", "-q", "--no-hardlinks", repository, repo], { stdio: "inherit" });
+    const commit = (tree, message, ...parent) =>
+      String(git(repo, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit-tree", `${tree}^{tree}`, "-m", message, ...parent)).trim();
+    const before = commit("before", "before");
+    const after = commit("HEAD", "after", "-p", before);
+    forgetTheRest(repo, after);
+    git(repo, "tag", "-f", "before", before);
+    // For who answers from the rules alone: as much of each as every tool reads.
+    const files = ruleFiles(repo);
     for (const file of files) {
-      const text = fs.readFileSync(path.join(repository, file), "utf8");
-      for (const [, link] of text.matchAll(/\]\(([^)#\s]+\.md)(?:#[^)]*)?\)/g)) {
-        if (/^[a-z]+:/.test(link)) continue;
-        const rel = `./${path.posix.normalize(path.posix.join(path.posix.dirname(file), link))}`;
-        if (!rel.startsWith("./..") && fs.existsSync(path.join(repository, rel))) seen.add(rel);
+      const to = path.join(out, "rules", file);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.writeFileSync(to, fs.readFileSync(path.join(repo, file)).subarray(0, READ));
+    }
+    const changed = String(git(repo, "diff", "--name-only", "before", "HEAD")).split("\n").filter(Boolean).length;
+    console.log(JSON.stringify({ files: files.length, changed }));
+  },
+
+  added(revision) {
+    for (const skill of listDirs(path.join(root, EXPERIMENTS))) {
+      const rel = `${EXPERIMENTS}/${skill}/results.json`;
+      const listed = String(git(root, "ls-tree", "--name-only", revision, "--", rel)).trim();
+      if (listed && !onlyAdds(JSON.parse(git(root, "show", `${revision}:${rel}`)), readJson(path.join(root, rel)))) {
+        fail(`${rel}: entries are only added, never changed or removed`);
       }
     }
-    for (const file of seen) {
-      fs.mkdirSync(path.dirname(path.join(out, file)), { recursive: true });
-      fs.copyFileSync(path.join(repository, file), path.join(out, file));
+    for (const rel of String(git(root, "ls-tree", "-r", "--name-only", revision, "--", EXPERIMENTS)).split("\n").filter((f) => f.endsWith("/results.json"))) {
+      if (!fs.existsSync(path.join(root, rel)) && fs.existsSync(path.join(root, "plugins", "ahoo-agent-skills", "skills", rel.split("/")[1]))) fail(`${rel} is gone, and its skill is not`);
     }
-    console.log(`${seen.size} files`);
+    console.log("Results are only added");
   },
 };
 
 const [command, ...args] = process.argv.slice(2);
-const needed = { state: 1, prepare: 3, rules: 2 };
-if (!commands[command] || args.length < needed[command]) {
-  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [<revision>] | rules <repository> <folder>");
+const needed = { state: 1, prepare: 3, view: 2, added: 1 };
+if (!Object.hasOwn(needed, command ?? "") || args.length < needed[command]) {
+  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [<revision>] | view <repository> <folder> | added <revision>");
   process.exit(2);
 }
 try {

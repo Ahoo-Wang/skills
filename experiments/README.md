@@ -1,20 +1,29 @@
 # Experiments
 
 A skill kept in this repository changes what it teaches only with a result that
-holds. `npm test` refuses a changed skill whose last entry in
-`experiments/<skill>/results.json` speaks about another state of it. Nothing
-here is distributed.
+holds. `npm test` refuses a skill for whose present state no entry in
+`experiments/<skill>/results.json` stands, and CI refuses a pull request that
+changes or removes an earlier entry. None of this is part of a plugin.
 
-| Entry | When | What it needs |
+| `change` | When | What the entry needs besides `date`, `skill`, `why` |
 |---|---|---|
-| `"change": "fact"` | A wrong name, number, link or limit is corrected, or a text is added that changes no step | `why`, and `shown`: the source, the page or the pull request that shows it |
-| `"change": "method"` | Anything else | The same task done with the changed skill and with the one before it (or without a skill), on every case |
+| `fact` | A wrong name, number, link or limit is corrected, and nothing else | `shown`: the link to the code at a commit, or to the documentation of the tool's maker |
+| `method` | Anything that tells the reader to do something else, or to do it otherwise | `against` and `cases`: the changed skill and the one before it, on every case |
+| `owner` | The owner wants a change without a comparison, for example of the `description`, which these cases cannot measure | `shown`: the link to where the owner said so |
 
-**The line**, set before the first run: over all cases, no more serious
-findings than the other side, and at most one question fewer answered in full.
-One question is how far two gradings of the same text lay apart. Below the line
-the change is taken back; the line does not move for a result. One pair of runs
-only shows a direction: to say that a change is *better*, run a second pair.
+`skill` is what `node scripts/experiment.mjs state <skill>` prints; `against` is
+the `skill` of the last entry that stands.
+
+**The line.** Over all cases together, no more serious findings than the other
+side, and at most one question fewer answered in full. It was set before this
+way of comparing was used for the first time, and does not move for a result.
+Both numbers vary by chance. Whoever wants less of that decides before the first
+run to do two pairs of every case, and the entry holds both. Above the line means
+that a change does no harm; *better* needs two pairs that both say so.
+
+**Below the line** the change is taken back, and its entry says
+`"takenBack": true`. The same text is not tried again: repeating until it passes
+would let anything through.
 
 **Do not test what nobody gets wrong.** A task that comes out as well without
 the skill tells nothing. Try a new case without the skill first, and keep it
@@ -22,20 +31,36 @@ only when something goes wrong.
 
 ## Running one
 
-An agent session does it, because each step is a session of its own:
+The workflow fits skills whose work shows in the rule files of a repository,
+which today is `project-spec`. A Claude Code session runs it, because each step
+is a session of its own:
 
-```bash
-node scripts/experiment.mjs prepare project-spec cosec <new folder> origin/main
+1. Prepare each case, the changed skill against the one on `main`:
+   `node scripts/experiment.mjs prepare project-spec cosec <new folder> origin/main`
+2. Start the Workflow tool with the script `.claude/workflows/skill-experiment.js`
+   and, as `args`, the object that the command printed (not as a string). Both
+   sides do the task; fresh readers answer the questions from the first 24,000
+   bytes of each rule file, which is what every tool reads; two graders mark the
+   answers; readers go through old and new rules sentence by sentence.
+3. When it returns `lost`, that case did not happen: run it again. This is no
+   second try, because there was no result.
+4. Only now open `<new folder>.key/sides.json`, which says which side is which,
+   and add the entry:
+
+```json
+{
+  "date": "2027-01-15",
+  "skill": "0123456789ab",
+  "change": "method",
+  "why": "What changed, and which report or experience asked for it",
+  "against": "ba9876543210",
+  "cases": [
+    { "case": "cosec", "questions": 20, "skill": { "full": 19, "serious": 2 }, "against": { "full": 18, "serious": 5 } },
+    { "case": "simba", "questions": 20, "skill": { "full": 19, "serious": 1 }, "against": { "full": 19, "serious": 1 } }
+  ]
+}
 ```
 
-It clones the repository of the case twice, puts the changed skill beside one
-and the skill of `origin/main` beside the other, and prints the arguments for
-the workflow `.claude/workflows/skill-experiment.js`. The workflow has both
-sides do the task, has fresh readers answer the questions from the rule files
-alone, has two graders mark the answers, and has a reader go through old and new
-rules sentence by sentence. Nobody but `sides.json` says which side is which;
-look into it when the marks are in. Then add the entry; `skill` is what
-`node scripts/experiment.mjs state project-spec` prints.
-
 A question counts as answered in full when both graders give it 2. A finding is
-serious when it is medium or high.
+serious when it is medium or high. Say in the pull request what the readers
+found on the side of the changed skill, not only how much.
