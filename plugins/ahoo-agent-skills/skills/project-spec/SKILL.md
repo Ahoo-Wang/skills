@@ -36,6 +36,12 @@ Show the owner the four results in a few lines, the worst first. **If none is se
 | Decided | Ask the owner, as below |
 | Held | Build the check in that repository and see it fail once |
 
+**A rule that the code broke again after two merged fixes** gets one home, now at the latest, before its places are
+mended: a check that refuses it, a type whose use the compiler enforces, one function, or one table of cases that every
+place runs. Ask the owner first, with the number of places, because it changes code. What loses data or lets somebody
+see or do what they may not cannot wait for that: tell the owner at once, and offer the small fix first and the home
+after it. Once the home stands, somebody who did not build it looks for what escapes it.
+
 **Slimming down**, to 16 KB at the most for the root file. What must never be broken comes first in it.
 
 - Every change needs it: it stays. Only one directory needs it: it goes into that directory's `AGENTS.md`, with a
@@ -94,7 +100,10 @@ your recommendation. Do not settle the goal, the values or who decides for them,
 
 Offer a check for the repository's CI: size, dead links, names that are gone. Extend one it has before adding another.
 
-Report in numbers what is better, and what you did not check. If nothing is, take the change back.
+Report in numbers what is better, and what you did not check. If nothing is, take the change back. How many issues are
+open is no such number: it says how hard somebody looked, not how much is wrong, and leaving a review out keeps it low
+and mends nothing. When the owner wants to say of a release that it has no known breach, read
+[references/release.md](references/release.md).
 
 ## When this skill is wrong
 
