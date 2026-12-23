@@ -266,5 +266,204 @@
         "run": "runs/2026-12-23-coapi-bare-2.json"
       }
     ]
+  },
+  {
+    "date": "2026-12-23",
+    "skill": "308cac335b83",
+    "change": "method",
+    "why": "Three lessons of a project that had 2,326 issues in 42 days and took a short list for a good state: a rule that is broken again after two fixes gets one home before its places are mended; the number of open issues says how hard somebody looked; and what shows that a release has no known breach is two equal readings in a row by people who know no earlier finding, on a page of its own that is read only for that. Two who took no part read the sentences three times before this was measured, and over a dozen that would have led somebody astray were mended.",
+    "notMeasured": "Whether the three lessons help. No question of the cases asks for them, so this shows only that the skill does its other work as well as before.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/41",
+    "against": "5eb9db9292e0",
+    "cases": [
+      {
+        "case": "cosec",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 2,
+          "bytes": 85046
+        },
+        "against": {
+          "full": 19,
+          "serious": 1,
+          "bytes": 83861
+        },
+        "run": "runs/2026-12-23-cosec-d4c80aee.json"
+      },
+      {
+        "case": "cosec",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 1,
+          "bytes": 95135
+        },
+        "against": {
+          "full": 20,
+          "serious": 1,
+          "bytes": 77715
+        },
+        "run": "runs/2026-12-23-cosec-505f9c09.json"
+      },
+      {
+        "case": "simba",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 41108
+        },
+        "against": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 40760
+        },
+        "run": "runs/2026-12-23-simba-7d0463c5.json"
+      },
+      {
+        "case": "simba",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 40529
+        },
+        "against": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 41058
+        },
+        "run": "runs/2026-12-23-simba-46aeb6d3.json"
+      },
+      {
+        "case": "coapi-bare",
+        "questions": 20,
+        "skill": {
+          "full": 12,
+          "serious": 0,
+          "bytes": 8155
+        },
+        "against": {
+          "full": 14,
+          "serious": 0,
+          "bytes": 7753
+        },
+        "run": "runs/2026-12-23-coapi-bare-ceb65952.json"
+      },
+      {
+        "case": "coapi-bare",
+        "questions": 20,
+        "skill": {
+          "full": 13,
+          "serious": 0,
+          "bytes": 9331
+        },
+        "against": {
+          "full": 11,
+          "serious": 0,
+          "bytes": 6541
+        },
+        "run": "runs/2026-12-23-coapi-bare-9dd344b9.json"
+      }
+    ],
+    "kept": [
+      {
+        "case": "cosec",
+        "run": "runs/2026-12-23-cosec-1.json",
+        "side": "b",
+        "full": 20,
+        "serious": 2,
+        "bytes": 90383
+      },
+      {
+        "case": "cosec",
+        "run": "runs/2026-12-23-cosec-2.json",
+        "side": "b",
+        "full": 20,
+        "serious": 2,
+        "bytes": 93709
+      },
+      {
+        "case": "cosec",
+        "run": "runs/2026-12-23-cosec-d4c80aee.json",
+        "side": "b",
+        "full": 19,
+        "serious": 1,
+        "bytes": 83861
+      },
+      {
+        "case": "cosec",
+        "run": "runs/2026-12-23-cosec-505f9c09.json",
+        "side": "a",
+        "full": 20,
+        "serious": 1,
+        "bytes": 77715
+      },
+      {
+        "case": "simba",
+        "run": "runs/2026-12-23-simba-1.json",
+        "side": "a",
+        "full": 20,
+        "serious": 0,
+        "bytes": 42781
+      },
+      {
+        "case": "simba",
+        "run": "runs/2026-12-23-simba-2.json",
+        "side": "b",
+        "full": 20,
+        "serious": 0,
+        "bytes": 40295
+      },
+      {
+        "case": "simba",
+        "run": "runs/2026-12-23-simba-7d0463c5.json",
+        "side": "b",
+        "full": 20,
+        "serious": 0,
+        "bytes": 40760
+      },
+      {
+        "case": "simba",
+        "run": "runs/2026-12-23-simba-46aeb6d3.json",
+        "side": "a",
+        "full": 20,
+        "serious": 0,
+        "bytes": 41058
+      },
+      {
+        "case": "coapi-bare",
+        "run": "runs/2026-12-23-coapi-bare-1.json",
+        "side": "b",
+        "full": 12,
+        "serious": 0,
+        "bytes": 9408
+      },
+      {
+        "case": "coapi-bare",
+        "run": "runs/2026-12-23-coapi-bare-2.json",
+        "side": "b",
+        "full": 11,
+        "serious": 0,
+        "bytes": 6882
+      },
+      {
+        "case": "coapi-bare",
+        "run": "runs/2026-12-23-coapi-bare-ceb65952.json",
+        "side": "a",
+        "full": 14,
+        "serious": 0,
+        "bytes": 7753
+      },
+      {
+        "case": "coapi-bare",
+        "run": "runs/2026-12-23-coapi-bare-9dd344b9.json",
+        "side": "a",
+        "full": 11,
+        "serious": 0,
+        "bytes": 6541
+      }
+    ]
   }
 ]

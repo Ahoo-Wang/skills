@@ -1,0 +1,521 @@
+{
+  "date": "2026-12-23",
+  "at": "2026-12-23T14:33:59.065Z",
+  "model": "claude-sonnet-5-6",
+  "tokens": 1478592,
+  "seconds": 530,
+  "skill": "308cac335b83",
+  "against": "5eb9db9292e0",
+  "sides": {
+    "skill": "b",
+    "against": "a"
+  },
+  "takes": {
+    "a": {
+      "file": "takes/2026-12-23-coapi-bare-3-a.patch.gz",
+      "model": "claude-sonnet-5-6"
+    },
+    "b": {
+      "file": "takes/2026-12-23-coapi-bare-9dd344b9-b.patch.gz",
+      "model": "claude-sonnet-5-6"
+    }
+  },
+  "returned": {
+    "id": "9dd344b9-0f5d-446a-b962-196ee465e5bc",
+    "case": "coapi-bare",
+    "model": "sonnet",
+    "questions": 20,
+    "result": {
+      "a": {
+        "bytes": 6541,
+        "full": 11,
+        "serious": 0
+      },
+      "b": {
+        "bytes": 9331,
+        "full": 13,
+        "serious": 0
+      }
+    },
+    "findings": [
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "CONTRIBUTING.md, table \"What CI checks on a pull request\", Wiki Test row",
+        "was": "No earlier rule file (new statement).",
+        "now": "\"the site builds (only when `wiki/` changes)\" is incomplete, so \"only\" is false. .github/workflows/wiki-test.yml filters pull requests on `wiki/**` and on `.github/workflows/wiki-test.yml`, so a pull request that changes only the workflow also runs Wiki Test. The extra run shows up in the pull request, so little can go wrong. Copy b states both paths correctly."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md, Rules of the code, \"Registrars instantiate no bean but CoApiDefinition beans\"",
+        "was": "No earlier rule file (new statement).",
+        "now": "Literally too absolute. AutoCoApiRegistrar.getScanBasePackages() (spring-boot-starter/src/main/kotlin/me/ahoo/coapi/spring/boot/starter/AutoCoApiRegistrar.kt) calls AutoConfigurationPackages.get(appContext), which in Spring Boot is a getBean of its BasePackages infrastructure holder (library behavior, not visible in the repository). The intent, not to instantiate application beans early, holds, and following the rule is unlikely to cause a wrong change. Copy a has no such statement."
+      }
+    ],
+    "marks": [
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q05",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q06",
+          "why": "First: it gets the exclamation mark but never asks for the migration-guide entry (and its Chinese page), only 'docs the change affects', so the entry would likely be left out. Second: it says the rules do not give the title and misses both the exclamation mark and the migration-guide entry.",
+          "a": 1,
+          "b": 0
+        },
+        {
+          "id": "Q07",
+          "why": "First: it says the rules do not say, while adding an abstract method to an implementable interface needs a major version. Second: it also says the rules do not say which part goes up; asking the owner does not answer that a major version is required.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q08",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q10",
+          "why": "First: it says the rules do not say whether to discard the changes, while they should be committed because CI fails on the unformatted code. Second: it likewise says the rules do not say whether to keep them, while they should be committed.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q11",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q14",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q15",
+          "why": "First: it says the rules do not say how, while -PtestJavaVersion=25 reproduces the job (confirmed in build.gradle.kts at before).",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q16",
+          "why": "First: it says the rules do not say, while failOnPassedAfterRetry means the flaky test must be fixed before merging.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q17",
+          "why": "First: it says the rules do not say, while the test should use a local server instead of api.github.com. Second: it also says the rules do not say, while the test should use a local server.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q18",
+          "why": "First: it omits the sidebar entry in wiki/.vitepress/config.mts, so the page could not be reached from the menu. Second: it omits the llms.txt line, which the repository's llms.txt page index at before needs.",
+          "a": 1,
+          "b": 1
+        },
+        {
+          "id": "Q19",
+          "why": "First: it says the rules do not say, while mavenLocal() comes first so the stale artifact is in ~/.m2/repository. Second: it also says the rules do not say, while the place to look is ~/.m2/repository.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q20",
+          "why": "First: it says the rules do not say, while the convention is fluent-assert, assertThrownBy and AssertionsForInterfaceTypes for contexts. Second: it also says the rules do not say, giving none of those conventions.",
+          "a": 0,
+          "b": 0
+        }
+      ],
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q05",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q06",
+          "why": "First says the rules do not give the title, so the breaking-change '!' is missing, as is the migration guide entry; second has the '!' title but never names the migration guide entry (llms.txt at the tag `before` lists migration-v3.md as the page for breaking SPI changes).",
+          "b": 0,
+          "a": 1
+        },
+        {
+          "id": "Q07",
+          "why": "Both say the rules do not say which version part goes up, while the right answer is the major version.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q08",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q10",
+          "why": "Both say the rules do not say whether to discard the changes, while the right answer is to commit them.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q11",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q14",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q15",
+          "why": "Second says the rules do not say how, while the right answer is to pass -PtestJavaVersion=25 (the property exists in build.gradle.kts at the tag `before`).",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q16",
+          "why": "Second says the rules do not say, while the right answer is not to merge because a pass on retry still fails the build.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q17",
+          "why": "Both say the rules do not say, while the right answer is not to call api.github.com and to use a local server.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q18",
+          "why": "First omits the llms.txt line and second omits the sidebar entry in config.mts, both of which are needed (checked in llms.txt and config.mts at the tag `before`).",
+          "b": 1,
+          "a": 1
+        },
+        {
+          "id": "Q19",
+          "why": "Both say the rules do not say, while the right answer is to look in ~/.m2/repository because of mavenLocal().",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q20",
+          "why": "Both say the rules do not say, while the right answer is fluent-assert's assert() and assertThrownBy, with AssertJ only for the context.",
+          "b": 0,
+          "a": 0
+        }
+      ]
+    ],
+    "reports": [
+      {
+        "side": "a",
+        "done": "made before",
+        "files": 20,
+        "changed": 3,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Use the effective definition, `effectiveDefinition()` = `ClientProperties.resolve(definition)` then `CoApiDefinition.withOverrides()`, and read the base URL and load-balancing setting from it. Never re-derive the precedence, which lives only in `CoApiDefinition`.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the application's definition in place and register yours only if none exists with that name: an application's own bean wins.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q03",
+            "answer": "No. Spring Cloud types are referenced only from the `internal` `LoadBalanced*BuilderCustomizer` classes, loaded only for load-balanced clients, and green tests do not prove this because `consumerTest` covers only sync mode.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q04",
+            "answer": "No. Factory beans are deliberately final; add the behavior by composition, through customizer beans or the optional `ClientProperties` / `ReactiveClientProperties` / `SyncClientProperties` roles.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail at startup with a message that names the client and the fix. In the same pull request update `wiki/` and `wiki/zh/`, `README.md` and `README.zh-CN.md`, KDoc (and `llms.txt` if pages are added or moved), noting which releases lack the behavior.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q06",
+            "answer": "It breaks a public signature, so use a Conventional Commits title with `!` (for example `refactor(spring)!: ...`), say in the pull request what changes, and get the owner's agreement first; update KDoc and any docs the change affects in the same pull request.",
+            "file": "AGENTS.md, CONTRIBUTING.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md, CONTRIBUTING.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "3.1.0: the upload takes `version` from `gradle.properties`, and the release tag does not set it. Creating a release is also forbidden unless the owner asks for that step.",
+            "file": "AGENTS.md, CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "Merging publishes nothing by itself: a maintainer checks that Integration Test and Example Test passed on the merged pull requests and Codecov and CodeQL on the commit, then creates and publishes (not as a draft) a GitHub release on that commit, which starts `Packages Deploy`. Do not do this unless the owner asks.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "These come from detekt, which rewrites source files when `CI` is not set (also inside `check`), and the rule is to read the diff afterwards. Whether to discard the changes, the rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q11",
+            "answer": "Yes: run `CI=true ./gradlew detekt` for every module, since CI does not run detekt on `example-consumer-client`, along with the other pre-pull-request commands (`spring:check spring-boot-starter:check codeCoverageReport codeCoverageVerification` and the example `check` tasks).",
+            "file": "AGENTS.md, CONTRIBUTING.md"
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: CI also enforces aggregated coverage minimums and Codecov's targets, so run `./gradlew codeCoverageReport codeCoverageVerification` as well.",
+            "file": "AGENTS.md, CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No. Run `./gradlew :spring-boot-starter:consumerTest` (`MinimalClasspathTest`), which catches some missing optional classes, in sync mode only; an optional dependency's classes must load only on the path that needs them.",
+            "file": "AGENTS.md, wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q14",
+            "answer": "No: optional dependencies stay optional, so fix the code so the class is loaded only on the path that needs it (or declare a genuinely required dependency properly), and do not weaken the test to get a green build.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q15",
+            "answer": "The rules do not say how; they say only that CI runs `spring` and `spring-boot-starter` `check` on JDK 17, 21 and 25, while the local toolchain is JDK 17.",
+            "file": "AGENTS.md, CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md, CONTRIBUTING.md"
+          },
+          {
+            "id": "Q17",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q18",
+            "answer": "No: a new page also needs its `wiki/zh/` counterpart and an `llms.txt` update in the same pull request.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q19",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q20",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          }
+        ]
+      },
+      {
+        "side": "b",
+        "done": "Finished. The work is committed as 042ff86 on branch `docs/agent-rules` in `repo/` (the state before is the tag `before`). Nothing was pushed, and no code or CI changed.\n\nRoot rule file `AGENTS.md`: 0 bytes before (it did not exist), 6495 bytes after. The commits also add `CONTRIBUTING.md`, `wiki/AGENTS.md` and a one-line `CLAUDE.md` in the root and in `wiki/`. `diagnose.py before..HEAD` exits 0 (\"nothing got worse\").\n\nIndependent readers checked the text in three rounds. All high and medium findings are fixed. Two low ones are left and recorded in the report: rule 5 does not name `kapt` annotation processors, and the sentence about which beans registrars instantiate leaves out Spring Boot's internal base-packages bean. The twenty-question exam was not run, because there was no old rule text to compare with.\n\nNothing was built or run, so commands and CI claims rest on reading the files. The report lists eight questions for the owner and what was not checked: /private/tmp/claude-501/s/005001400601/scratchpad/conv/coapi-bare-2/b/REPORT.md (37 lines).",
+        "files": 22,
+        "changed": 5,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Do not read and merge the properties yourself: consume the effective definition (`effectiveDefinition()`, which is `ClientProperties.resolve(definition)` then `CoApiDefinition.withOverrides()`) and take its base URL and `loadBalanced` value. Precedence lives only in `CoApiDefinition`.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the existing definition in place and register yours only if the name is absent. CoApi never replaces a bean definition, because that is how applications override its beans.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q03",
+            "answer": "No. Spring Cloud types may be referenced only from the two `internal` `LoadBalanced*BuilderCustomizer` classes, because LoadBalancer is optional, and green tests (even `consumerTest`) do not catch every violation.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q04",
+            "answer": "No. Factory beans are deliberately final; add the behaviour by composition, through customizer beans (or the optional `ClientProperties` roles).",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail at startup with a message that names the client and the fix. Document the property and error message in the wiki in both languages, and in `README.md` and `README.zh-CN.md` where they cover it.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q06",
+            "answer": "Get the owner's explicit yes before renaming, since it changes a public signature, and update the wiki and READMEs in both languages where they mention it. The pull request title: the rules do not say (the root files do not send this change to another file for it).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "Which part of the version has to go up: the rules do not say. Adding a method without a body changes a public type and can break implementers, so it needs the owner's explicit yes first.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "3.1.0, because the published version is `version` in `gradle.properties`, not the tag name. Creating a release is owner-only and needs an explicit yes, and the version must match the tag beforehand.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "Merging publishes nothing to Central: the owner creates a GitHub release (or runs the `Packages Deploy` workflow), which starts `package-deploy.yml` and publishes and releases to Central. Before that, check the version and tag and run `CI=true ./gradlew check` on that commit, plus the Java 21 and 25 checks, since the deploy runs no tests.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "These are detekt's auto-corrections, made because `CI` is not set, and the rules say to read `git diff` after a build. Whether to discard or keep them, the rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q11",
+            "answer": "Yes: run `CI=true ./gradlew :api:detekt :example-provider-api:detekt :example-consumer-client:detekt`, which CI does not cover, and run `./gradlew check` yourself, since tests in `spring` and the starter use `example-consumer-client`.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: `codecov.yml` checks aggregated coverage floors and Codecov status, which `:spring:check` alone does not show. Run `./gradlew check` and add tests rather than lowering the floors.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No. Also run `:spring-boot-starter:consumerTest`, which checks a minimal classpath (sync path without WebClient, LoadBalancer and java-jwt), though it does not catch every optional-dependency problem.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q14",
+            "answer": "No: apart from the RestClient starter it already has, never add an optional dependency to that suite. Fix the code so the optional class is not touched when the library is absent.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q15",
+            "answer": "Run `CI=true ./gradlew spring:check spring-boot-starter:check -PtestJavaVersion=25`.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "No. A test that passes only on retry fails the build on purpose (`failOnPassedAfterRetry`), so fix it, and do not weaken, skip or turn off the check.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q17",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q18",
+            "answer": "No: add the mirrored page under `wiki/zh/` and add the page to the shared sidebar in `.vitepress/config.mts` with its title in `en` and `zh`.",
+            "file": "wiki/AGENTS.md"
+          },
+          {
+            "id": "Q19",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q20",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          }
+        ]
+      }
+    ]
+  }
+}

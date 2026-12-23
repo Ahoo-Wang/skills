@@ -211,8 +211,7 @@ another model stands behind `sonnet`, `record` refuses a run beside a take of th
 one, and step 1 begins anew.
 
 Two takes of the present text cost about 8 million tokens on Sonnet, and a change
-about 10, which is estimated until one was measured (2026-12-23; `takes` shows the
-mean of a run). Whoever runs the workflow can see which side was made before.
+about 10: the first one took 10.1 (2026-12-23; `takes` shows the mean of a run). Whoever runs the workflow can see which side was made before.
 Readers and graders cannot.
 
 The doer cannot start other agents. What it would ask somebody else it hands in,
