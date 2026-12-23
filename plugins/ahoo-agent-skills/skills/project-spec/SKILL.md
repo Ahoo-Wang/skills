@@ -38,16 +38,20 @@ Show the owner the four results in a few lines, the worst first. **If none is se
 **Slimming down**, to 16 KB at the most for the root file. What must never be broken comes first in it.
 
 - Every change needs it: it stays. Only one directory needs it: it goes into that directory's `AGENTS.md`, with a
-  `CLAUDE.md` of the one line `@AGENTS.md` beside it, and the root says in a table "you change / read first". A rule that
-  must hold everywhere never moves down.
+  `CLAUDE.md` of the one line `@AGENTS.md` beside it, and the root says in a table "you change / read first". That is the
+  directory of the code that has to obey the rule, not of the code that the rule is about: search for the users of the
+  name it speaks of. When they lie in several directories, one line stays in the root. A rule that must hold everywhere
+  never moves down.
 - A formatter or linter refuses it within seconds: it goes. A slow test or CI refuses it: one line stays, with the name
   of the check, or people learn of it an hour late. Rules about the checks themselves (never weaken a test, never raise a
   recorded limit) stay whole.
 - History, counts, and lists the code can print go.
 - Before a section moves, search for links to its `#anchor`, for code and scripts that name or scan the file, and for
   what CI runs when the new path changes.
-- List each rule that left the root with where it went or why it is not needed, and read the list against the old text
-  for lost conditions ("only", "unless", "except"): shortening loses those first.
+- List each rule that left the root with where it went or why it is not needed. Put every sentence you shortened or
+  mended beside the old one and look for the lost condition ("only", "unless", "except", "within"): those go first, also
+  in the second correction of the same sentence.
+- One promise in several places is written once, and the others name that place. Mending one copy makes the others false.
 
 **A goal, values, a constitution**: only where something cannot be taken back and nobody has written down what wins in a
 conflict. Read [references/top-level-spec.md](references/top-level-spec.md). It replaces a part of the root file and does
@@ -62,10 +66,21 @@ python3 -B scripts/diagnose.py <repository> <before> <after>
 ```
 
 It exits 1 when a tool reads less, a file over 16 KB grew, or a name is gone that was there. It cannot tell whether you
-cut too deep. After slimming, have somebody who has not seen your work write twenty everyday questions from the **whole**
-old text, half of them from the part a tool did not reach, most of them such that a wrong answer does harm. A fresh
-reader answers them from the new root file, opening another file only where the root sends whoever makes that change.
-It has to answer as many as a reader of the whole old text does.
+cut too deep, and you cannot either: you know what you meant. Two readers who have not seen your work, each alone:
+
+1. **Old to new.** Every duty, prohibition, condition, number and name of the old text: is it still there, in a file that
+   the root sends its reader to for that change?
+2. **New to code.** Every fact that is new or reworded: a path, a command, what a check really catches, whether a list is
+   complete. Look it up.
+
+Mend what is medium or worse (somebody who follows the new text does something wrong), and have each mended sentence read
+once more. Write down the rest and stop: another round always finds something.
+
+Then an exam, for the whole: somebody who has not seen your work writes twenty everyday questions from the **whole** old
+text, half of them from the part a tool did not reach, most of them such that a wrong answer does harm. A fresh reader
+answers them from the new root file, opening another file only where the root sends whoever makes that change. It has to
+answer as many as a reader of the whole old text does. Passing it does not replace the two readers: twenty questions miss
+most lost rules.
 
 ## 4. Hand over
 
