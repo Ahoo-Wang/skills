@@ -19,6 +19,18 @@ Codex. It owns no upstream skill content. Three facts drive the design:
 Everything that can be derived is derived, and `check` proves it by deriving
 it again and comparing.
 
+**What a session here works on**, decided by the owner on 2026-12-23, is
+`project-spec` first, and what this repository runs itself (sync, patrol,
+experiments). The skills of other projects belong to those projects. A defect
+you come across there may become an issue of theirs, once you have searched for
+it; you do not go looking for more, and you mend nothing there: claim no issue,
+push nothing and open no pull request, unless the owner asks for that change.
+
+**Real projects may be used to try `project-spec` out**, in a copy that is thrown
+away: the change is judged there and stays there. Push nothing to the project. A
+case in `cases.json` is a public repository; of a private one nothing is written
+down here but the general lesson.
+
 ## Installation
 
 Claude Code:
@@ -171,7 +183,7 @@ and a `SKILL.md` of more than 500 lines.
 
 ## Common Tasks
 
-- **Change an upstream skill**: change it upstream, then run the sync workflow
+- **Change an upstream skill**: its project changes it there; then run the sync workflow
   or `npm run sync`. Never edit a generated plugin's skills here; check rejects
   it.
 - **Add a source repository**: make sure it publishes `skills/plugins.json`
@@ -209,8 +221,9 @@ Skills get better by what goes wrong in real projects. The loop:
    cannot be reproduced is answered with what was tried, and closed. Skip a
    report only when the open pull request that names it was opened by the owner
    or by such a session, and name the report in yours.
-4. **Mend** where the skill is owned: upstream for a mirrored skill, by the
-   rules of that repository; here for the others.
+4. **Mend** a skill kept here. A mirrored one is mended by its own project: say
+   on the report what your reproduction showed, and leave the rest to them,
+   unless the owner asks you for it.
 5. **Prove.** For a skill kept here, `experiments/README.md` says what a change
    needs. For a mirrored one, its repository does.
 6. **Merge.** The owner merges. The one exception, decided by the owner on
