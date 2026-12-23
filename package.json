@@ -11,29 +11,6 @@
     "url": "https://github.com/Ahoo-Wang/skills"
   },
   "license": "Apache-2.0",
-  "keywords": [
-    "skills",
-    "wow",
-    "coapi",
-    "cosec",
-    "cosid",
-    "fluent-assert",
-    "fetcher",
-    "cocache",
-    "simba",
-    "cosky",
-    "ddd",
-    "cqrs",
-    "event-sourcing"
-  ],
-  "files": [
-    ".agents/plugins/marketplace.json",
-    ".claude-plugin/",
-    "plugins/",
-    "schemas/",
-    "repos.json",
-    "skills.lock.json"
-  ],
   "scripts": {
     "sync": "node scripts/skills.mjs sync",
     "build": "node scripts/skills.mjs build",

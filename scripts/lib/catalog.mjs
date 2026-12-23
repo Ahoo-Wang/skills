@@ -103,7 +103,7 @@ export function codexManifest(meta, defaults) {
   const ui = or(meta.interface, {});
   const author = or(meta.author, defaults.author);
   const homepage = or(meta.homepage, defaults.homepage);
-  const displayName = or(ui.displayName, or(ui.display_name, titleWords(meta.name)));
+  const displayName = or(ui.displayName, titleWords(meta.name));
   return compact({
     name: meta.name,
     description: or(meta.description, ""),
@@ -115,14 +115,14 @@ export function codexManifest(meta, defaults) {
     skills: "./skills/",
     interface: compact({
       displayName,
-      shortDescription: or(ui.shortDescription, or(ui.short_description, meta.description)),
-      longDescription: or(ui.longDescription, or(ui.long_description, meta.description)),
-      developerName: or(ui.developerName, or(ui.developer_name, or(author?.name, defaults.author.name))),
+      shortDescription: or(ui.shortDescription, meta.description),
+      longDescription: or(ui.longDescription, meta.description),
+      developerName: or(ui.developerName, or(author?.name, defaults.author.name)),
       category: codexCategory(or(ui.category, or(meta.category, "Development"))),
       capabilities: or(ui.capabilities, ["Skills"]),
       websiteURL: homepage,
-      defaultPrompt: or(ui.defaultPrompt, or(ui.default_prompt, `Help me use ${displayName}.`)),
-      brandColor: or(ui.brandColor, or(ui.brand_color, "")),
+      defaultPrompt: or(ui.defaultPrompt, `Help me use ${displayName}.`),
+      brandColor: or(ui.brandColor, ""),
     }),
   });
 }
