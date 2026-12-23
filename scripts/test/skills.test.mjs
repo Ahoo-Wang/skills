@@ -198,6 +198,7 @@ describe("sync", () => {
   // Everything that can fail does so beside a source that has changed, in a
   // repository that was synced before: neither may be touched.
   const one = (skills, plugins = [plugin("b-skills")], change) => upstream("B", { skills, plugins, change });
+  const withLink = (target, at = "b-skill/link") => one({ "b-skill": "b" }, undefined, (dir) => fs.symlinkSync(target, path.join(dir, "skills", at)));
   const withMetadata = (metadata) =>
     one({ "b-skill": "b", "b-draft": "b" }, undefined, (dir) => write(path.join(dir, "skills", "plugins.json"), JSON.stringify(metadata)));
   const selecting = (skills) => withMetadata({ schemaVersion: 1, plugins: [{ name: "b-skills", description: "x", skills }] });
@@ -223,6 +224,10 @@ describe("sync", () => {
     "a plugin without skills": [() => selecting(undefined), /plugins\[0\] has no skills/],
     "a misspelt selector": [() => selecting({ include: ["*"], exlude: ["b-draft"] }), /plugins\[0\]\.skills has the unknown key exlude/],
     "a selector that is no list": [() => selecting({ include: "b-*" }), /plugins\[0\]\.skills\.include must be of type array, not string/],
+    "a skill that is a link": [() => withLink("b-skill", "b-link"), /B: skills\/b-link is a symbolic link; a skill must be a folder there/],
+    "a link out of its skill": [() => withLink("../plugins.json"), /B: skills\/b-skill\/link is a symbolic link to \.\.\/plugins\.json; a link must stay within its skill/],
+    "a link to an absolute path": [() => withLink("/etc/hosts"), /link to \/etc\/hosts, which is an absolute path/],
+    "a link to nothing": [() => withLink("gone.md"), /link to gone\.md, which does not exist/],
   };
   for (const [name, [source, message]] of Object.entries(failures)) {
     test(`changes nothing on ${name}`, () => {
@@ -244,6 +249,14 @@ describe("sync", () => {
     const before = treeHash(root);
     assert.throws(() => sync(root), /README\.md has no catalog markers/);
     assert.equal(treeHash(root), before);
+  });
+
+  test("keeps a link within its skill", () => {
+    const { root } = synced();
+    sources(root, { B: withLink("./SKILL.md") });
+    sync(root);
+    assert.equal(fs.readlinkSync(path.join(root, "plugins", "b-skills", "skills", "b-skill", "link")), "./SKILL.md");
+    assert.deepEqual(check(root).errors, []);
   });
 
   test("removes nothing that the lock names outside of plugins/", () => {

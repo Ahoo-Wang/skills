@@ -5,13 +5,27 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { INPUTS, PATHS, deriveFiles, nobodyNames, readLock, readRepos, resolveSkills, writeDerivedFiles } from "./catalog.mjs";
-import { assertName, compareBytes, copySkill, fail, formatJson, listDirs, treeHash } from "./fsutil.mjs";
+import { assertName, compareBytes, copySkill, fail, formatJson, listDirs, listTree, treeHash } from "./fsutil.mjs";
 import { readValid } from "./schema.mjs";
 
 const isWorkspace = (name) => name.endsWith("-workspace");
 
 function git(args, options = {}) {
   return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options }).trim();
+}
+
+/** A link in a skill has to lead to a file of that skill; nothing else is installed with it. */
+function refuseLinksOut(dir, label) {
+  const root = fs.realpathSync(dir);
+  for (const rel of listTree(dir)) {
+    const abs = path.join(dir, rel);
+    if (!fs.lstatSync(abs).isSymbolicLink()) continue;
+    const target = fs.readlinkSync(abs);
+    const link = `${label}${rel.slice(1)} is a symbolic link to ${target}`;
+    if (path.isAbsolute(target)) fail(`${link}, which is an absolute path; a link must stay within its skill`);
+    if (!fs.existsSync(abs)) fail(`${link}, which does not exist`);
+    if (!`${fs.realpathSync(abs)}${path.sep}`.startsWith(`${root}${path.sep}`)) fail(`${link}; a link must stay within its skill`);
+  }
 }
 
 /** Clones one source and reads its plugin metadata and skill directories. */
@@ -32,7 +46,10 @@ function fetchSource(source, workDir, log) {
   if (!fs.existsSync(pluginsFile)) fail(`${name}: ${pluginsPath} not found`);
   const { plugins } = readValid(pluginsFile, "plugins", `${name}: ${pluginsPath}`);
 
+  const links = fs.readdirSync(skillsDir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink());
+  if (links.length) fail(`${name}: ${skillsPath}/${links[0].name} is a symbolic link; a skill must be a folder there`);
   const skills = listDirs(skillsDir).filter((skill) => !isWorkspace(skill));
+  for (const skill of skills) refuseLinksOut(path.join(skillsDir, skill), `${name}: ${skillsPath}/${skill}`);
 
   return {
     name,
