@@ -9,7 +9,7 @@ export const meta = {
     { title: 'Mark', detail: 'two graders, the sides in another order each' },
   ],
 }
-// args: { case, dir, key, tool, task, skills: { a: boolean, b: boolean }, questions: [{ id, question }] }
+// args: { id, case, dir, key, tool, task, skills: { a: boolean, b: boolean }, questions: [{ id, question }] }
 if (!args || typeof args !== 'object' || !Array.isArray(args.questions) || !args.questions.length) throw new Error('args has to be the object that `prepare` printed')
 const { dir, key, tool, task, skills, questions } = args
 const SIDES = ['a', 'b']
@@ -47,7 +47,7 @@ ${SEVERITY}`,
   ])
   if (!answers || !whole(answers.answers)) return { side, lost: 'the answers' }
   if (!items) return { side, lost: 'the read-through' }
-  return { side, done, answers: answers.answers, items: items.items }
+  return { side, done, files: view.files, changed: view.changed, answers: answers.answers, items: items.items }
 }))
 const lost = sides.map((s, n) => (s ? s.lost && `${s.side}: ${s.lost}` : `${SIDES[n]}: an error`)).filter(Boolean)
 if (lost.length) return { lost }
@@ -66,4 +66,5 @@ const result = Object.fromEntries(SIDES.map((side) => [side, {
   full: IDS.filter((id) => marks.every((m) => m.find((x) => x.id === id)[side] === 2)).length,
   serious: settled.items.filter((i) => i.copy === side && i.severity !== 'low').length,
 }]))
-return { case: args.case, questions: IDS.length, result, findings: settled.items, marks, reports: sides.map(({ side, done }) => ({ side, done })) }
+// `record` keeps all of this, so that others can count again and read what the marks are about.
+return { id: args.id, case: args.case, questions: IDS.length, result, findings: settled.items, marks, reports: sides.map(({ side, done, files, changed, answers }) => ({ side, done, files, changed, answers })) }

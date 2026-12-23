@@ -30,14 +30,42 @@ const isLink = (s) => /^https:\/\/\S+$/.test(s ?? "");
 /** An entry is measured with the cases of its day. */
 const casesOn = (cases, date) => cases.filter((c) => c.since <= date && !(c.until <= date));
 
-/** Whether the marks of a comparison are whole: every case, all questions, both sides. */
-function incomplete(entry, exams) {
+/** Whether what the workflow returned has all marks of both graders, and the findings. */
+export const isWhole = (returned) =>
+  Array.isArray(returned?.findings) &&
+  returned.marks?.length === 2 &&
+  returned.marks.every((rows) => Array.isArray(rows) && rows.length === returned.questions && new Set(rows.map((r) => r.id)).size === rows.length);
+
+/** The numbers of side `a` or `b` in what the workflow returned. */
+export const countOf = ({ marks, findings }, side) => ({
+  full: marks[0].filter(({ id }) => marks.every((rows) => rows.find((r) => r.id === id)?.[side] === 2)).length,
+  serious: findings.filter((f) => f.copy === side && f.severity !== "low").length,
+});
+
+/** Why a row is not what its run returned; null when it is. */
+function unlike(row, entry, run) {
+  if (!run) return `${row.case}: there is no ${row.run}`;
+  if (!isWhole(run.returned)) return `${row.case}: ${row.run} holds no whole result`;
+  if (run.returned.case !== row.case || run.returned.questions !== row.questions) return `${row.case}: ${row.run} is about ${run.returned.questions} questions on ${run.returned.case}`;
+  if (run.skill !== entry.skill || run.against !== entry.against) return `${row.case}: ${row.run} compares ${run.skill} with ${run.against}`;
+  for (const side of ["skill", "against"]) {
+    for (const [key, n] of Object.entries(countOf(run.returned, run.sides?.[side]))) {
+      if (row[side][key] !== n) return `${row.case}: \`${side}.${key}\` is ${n} in ${row.run}, not ${row[side][key]}`;
+    }
+  }
+  return null;
+}
+
+/** Whether the marks of a comparison are whole: every case, all questions, both sides, as its runs returned them. */
+function incomplete(entry, exams, runOf) {
   const { cases } = entry;
   const names = Object.keys(exams).sort();
   if (names.length === 0) return "has no case on its day";
   const pairs = (cases?.length ?? 0) / names.length;
   if (pairs !== 1 && pairs !== 2) return `needs every case (${names.join(", ")}) once, or every case twice`;
   for (const name of names) if (cases.filter((c) => c.case === name).length !== pairs) return `needs every case (${names.join(", ")}) once, or every case twice`;
+  const runs = cases.map((c) => c.run).filter(Boolean);
+  if (new Set(runs).size !== runs.length) return "names one run twice";
   for (const c of cases) {
     // No numbers, because the way a side works left nothing to look at.
     if (c.lost) {
@@ -49,6 +77,8 @@ function incomplete(entry, exams) {
       if (!natural(c[side]?.full) || c[side].full > c.questions) return `${c.case}: \`${side}.full\` is no number of its questions`;
       if (!natural(c[side].serious)) return `${c.case}: \`${side}.serious\` is no number`;
     }
+    const reason = c.run && unlike(c, entry, runOf(c.run));
+    if (reason) return reason;
   }
   return null;
 }
@@ -65,9 +95,10 @@ function wayTo(entries) {
 
 /**
  * Why an entry does not carry its change; null when it does. `before` is the
- * entry that stood before it, `exams` the number of questions of each case.
+ * entry that stood before it, `exams` the number of questions of each case, and
+ * `runOf` gives what is kept of a run.
  */
-export function shortfall(entry, { exams, before, earlier = [] }) {
+export function shortfall(entry, { exams, before, earlier = [], runOf = () => null }) {
   if (!isDate(entry.date)) return "has no date";
   if (!entry.why?.trim()) return "does not say why";
   if (Object.hasOwn(entry, "notMeasured") && !entry.notMeasured?.trim?.()) return "does not say what was not measured (`notMeasured`)";
@@ -79,7 +110,7 @@ export function shortfall(entry, { exams, before, earlier = [] }) {
   if (entry.change !== "method") return isLink(entry.shown) ? null : "needs the link that shows it (`shown`)";
   if (entry.skill === entry.against) return "compares a text with itself";
   if (entry.against !== before.skill) return `is compared with ${entry.against ?? "nothing"}, not with what stood before it (${before.skill})`;
-  const reason = incomplete(entry, exams);
+  const reason = incomplete(entry, exams, runOf);
   if (reason) return reason;
   if (entry.takenBack) return null;
   if (entry.notMeasured && !isLink(entry.shown)) return "holds something that was not measured, and needs the link to where the owner took it (`shown`)";
@@ -106,6 +137,7 @@ export function unaddable(entry, { previous, cases }) {
   const rows = entry.cases ?? [];
   const missing = casesOn(cases, entry.date).filter((c) => !rows.some((r) => r.case === c.case));
   if (missing.length) return `needs ${missing.map((c) => c.case).join(", ")} too: a case that this change ends is still measured`;
+  if (rows.some((r) => !r.run && !r.lost)) return "needs the `run` of every case (`experiment.mjs record` writes it)";
   return null;
 }
 
@@ -123,10 +155,11 @@ export function missingResults(root, model) {
       const file = path.join(dir, "cases.json");
       const cases = (fs.existsSync(file) ? readJson(file) : []).map((c) => ({ ...c, questions: readJson(path.join(dir, `${c.case}.json`)).length }));
       const examsOn = (date) => Object.fromEntries(casesOn(cases, date).map((c) => [c.case, c.questions]));
+      const runOf = (name) => (/^runs\/[\w.-]+\.json$/.test(name) && fs.existsSync(path.join(dir, name)) ? readJson(path.join(dir, name)) : null);
       const entries = readJson(path.join(root, rel));
       let before;
       entries.forEach((entry, n) => {
-        const reason = shortfall(entry, { exams: examsOn(entry.date), before, earlier: entries.slice(0, n) });
+        const reason = shortfall(entry, { exams: examsOn(entry.date), before, earlier: entries.slice(0, n), runOf });
         if (reason) errors.push(`${rel}, entry ${n + 1}: ${reason}`);
         if (!entry.takenBack) before = entry;
       });
