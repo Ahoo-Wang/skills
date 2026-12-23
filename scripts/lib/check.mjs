@@ -4,15 +4,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { PATHS, deriveFiles, loadPlugins } from "./catalog.mjs";
 import { SkillsError, listDirs, treeHash } from "./fsutil.mjs";
-import { readFrontmatter } from "./skillmd.mjs";
+import { inspectFrontmatter } from "./skillmd.mjs";
 
-function checkSkill(dir, name, errors) {
+function checkSkill(dir, name, errors, notes) {
   const file = path.join(dir, "SKILL.md");
   if (!fs.existsSync(file)) return errors.push(`${dir}: missing SKILL.md`);
-  const fields = readFrontmatter(file);
-  if (!fields) return errors.push(`${file}: missing YAML frontmatter`);
+  const text = fs.readFileSync(file, "utf8");
+  const frontmatter = inspectFrontmatter(text);
+  if (!frontmatter) return errors.push(`${file}: missing YAML frontmatter`);
+  if (frontmatter.errors.length) return errors.push(...frontmatter.errors.map((error) => `${file}: ${error}`));
+  notes.push(...frontmatter.notes.map((note) => `${name}: SKILL.md, ${note}`));
+
+  const { fields } = frontmatter;
   if (fields.name !== name) errors.push(`${file}: frontmatter name "${fields.name ?? ""}" must equal the directory name "${name}"`);
-  if (!fields.description?.trim()) errors.push(`${file}: frontmatter has no description`);
+  if (name.length > 64) errors.push(`${file}: Codex loads no skill whose name is longer than 64 characters`);
+  if (!fields.description?.trim?.()) errors.push(`${file}: frontmatter has no description`);
+  if (typeof fields.metadata === "string" || Array.isArray(fields.metadata)) errors.push(`${file}: Codex loads no skill whose metadata is not a mapping`);
 }
 
 export function check(root) {
@@ -49,7 +56,7 @@ export function check(root) {
     for (const skill of onDisk) {
       if (skillOwner.has(skill)) errors.push(`Skill ${skill} is in both ${skillOwner.get(skill)} and ${plugin.name}`);
       skillOwner.set(skill, plugin.name);
-      checkSkill(path.join(dir, "skills", skill), skill, errors);
+      checkSkill(path.join(dir, "skills", skill), skill, errors, notes);
     }
 
     const ui = plugin.codex.interface ?? {};
