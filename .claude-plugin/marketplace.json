@@ -19,7 +19,9 @@
       "license": "Apache-2.0",
       "keywords": [
         "agent",
-        "prompt"
+        "prompt",
+        "rules",
+        "agents-md"
       ],
       "source": "./plugins/ahoo-agent-skills",
       "category": "development"
