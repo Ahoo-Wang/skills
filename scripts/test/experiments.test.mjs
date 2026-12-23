@@ -38,8 +38,9 @@ test("every skill kept here has a result that stands for its present state", () 
   const model = { plugins: loadPlugins(root).plugins.filter((p) => p.kind === "local") };
   const dir = hub("\nOne more step.\n");
   const state = stateOf(path.join(dir, SKILL));
-  const was = entries(dir);
-  const before = was.at(-1).skill;
+  // Only the first entry, so that these cases do not depend on what is added later.
+  const was = entries(dir).slice(0, 1);
+  const before = was[0].skill;
   const marks = (full, serious) => ({ full, serious });
   const pair = (cosec, simba) => [
     { case: "cosec", questions: 20, skill: cosec[0], against: cosec[1] },
@@ -64,7 +65,8 @@ test("every skill kept here has a result that stands for its present state", () 
   };
   test("a changed skill: passes when it was taken back and the skill is as before", () => {
     const same = hub();
-    save(same, [...was, method(bad, { takenBack: true })]);
+    const all = entries(same);
+    save(same, [...all, method(bad, { takenBack: true, against: all.findLast((e) => !e.takenBack).skill })]);
     assert.deepEqual(missingResults(same, model), []);
   });
   test("a changed skill: an entry keeps the cases of its day", () => {

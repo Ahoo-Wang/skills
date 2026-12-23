@@ -71,4 +71,6 @@ is a session of its own:
 
 A question counts as answered in full when both graders give it 2. A finding is
 serious when it is medium or high. Say in the pull request what the readers
-found on the side of the changed skill, not only how much.
+found on the side of the changed skill, not only how much, and read what both
+sides reported: a step that the doer could not take, such as asking somebody
+else, was not measured, and the entry says so.
