@@ -58,10 +58,17 @@ const python = (args, env = {}) => {
 const says = (at, ...revisions) => python([SCRIPT, at, ...revisions]);
 
 const IMPORT = '@AGENTS.md\n';
+const NAMED = [
+  '- `@ahoo-wang/wow-generator`',
+  '- @ahoo-wang/wow-compensation',
+  '- [the generator](packages/generator/README.md)',
+  '- `wow-core`, `wow-spring-boot-starter` and WaitingForSnapshot',
+].join('\n');
 const PAIR = { 'AGENTS.md': big(3), 'CLAUDE.md': IMPORT };
 const CHANGE = ['HEAD^', 'HEAD'];
 const OK = 'ok: nothing got worse';
 const ORDERS = '- never drop the table orders, whatever a migration says\n';
+const ROW = '| you change | read first |\n| --- | --- |\n| `db/` | `db/AGENTS.md` |\n';
 
 // name, commits, revisions, what is said, what is not, and the exit code where
 // it is not 1 for a refusal and 0 for anything else
@@ -146,6 +153,26 @@ const CASES = [
     ['REFUSED: AGENTS.md is over', 'REFUSED: Antigravity'],
   ],
 
+  [
+    'the first step of slimming a root over 32 KiB',
+    [
+      { 'AGENTS.md': big(1400), 'CLAUDE.md': IMPORT },
+      { 'AGENTS.md': `${ROW}${big(1200)}`, 'db/AGENTS.md': big(1400).slice(big(1200).length), 'db/CLAUDE.md': IMPORT },
+    ],
+    CHANGE,
+    [OK, 'Codex misses'],
+  ],
+  [
+    'a root that grows takes from the file below it',
+    [
+      { 'AGENTS.md': ROW + big(300), 'db/AGENTS.md': big(560) },
+      { 'AGENTS.md': ROW + big(400), 'db/AGENTS.md': big(540) },
+    ],
+    CHANGE,
+    ['REFUSED: Codex, started in db, misses', 'bytes of db/AGENTS.md, 0 before'],
+    ['REFUSED: Antigravity'],
+  ],
+
   // Could not look: not the 1 of a change that made something worse.
   ['a revision that is not there is named', [{ 'README.md': 'x\n' }], ['nowhere'], ['nowhere'], [], 2],
   ['too many arguments', [{ 'README.md': 'x\n' }], ['HEAD', 'HEAD', 'HEAD'], ['diagnose.py <repo>'], [], 2],
@@ -172,7 +199,7 @@ const CASES = [
     ],
     CHANGE,
     [
-      'REFUSED: Claude Code, started in db, does not load AGENTS.md any more',
+      'REFUSED: Claude Code, started in db, misses 123 bytes of AGENTS.md, 0 before',
       'Claude Code, started in db, does not load AGENTS.md by itself: it reads db/CLAUDE.md instead',
     ],
     ['load db/AGENTS.md by itself'],
@@ -191,7 +218,7 @@ const CASES = [
     [
       { 'AGENTS.md': big(500) + ORDERS, 'CLAUDE.md': IMPORT },
       {
-        'AGENTS.md': `${big(200)}| you change | read first |\n| --- | --- |\n| \`db/\` | \`db/AGENTS.md\` |\n`,
+        'AGENTS.md': big(200) + ROW,
         'db/AGENTS.md': ORDERS,
         'db/CLAUDE.md': IMPORT,
       },
@@ -211,7 +238,7 @@ const CASES = [
     'CLAUDE.local.md takes the place too',
     [{ 'AGENTS.md': big(3) }, { 'CLAUDE.local.md': 'mine\n' }],
     CHANGE,
-    ['REFUSED: Claude Code, started in the root, does not load AGENTS.md any more'],
+    ['REFUSED: Claude Code, started in the root, misses 105 bytes of AGENTS.md, 0 before'],
   ],
 
   // Antigravity and Codex know no CLAUDE.md.
@@ -226,7 +253,7 @@ const CASES = [
     'AGENTS.override.md instead of AGENTS.md',
     [PAIR, { 'AGENTS.override.md': '- one other rule\n' }],
     CHANGE,
-    ['Codex reads AGENTS.override.md and no AGENTS.md', 'REFUSED: Codex, started in the root, does not load AGENTS.md any more'],
+    ['Codex reads AGENTS.override.md and no AGENTS.md', 'REFUSED: Codex, started in the root, misses 105 bytes of AGENTS.md, 0 before'],
     ['REFUSED: Antigravity', 'REFUSED: Claude Code'],
   ],
 
@@ -235,30 +262,29 @@ const CASES = [
     'an import that became a link',
     [PAIR, { 'CLAUDE.md': 'Read [AGENTS.md](AGENTS.md).\n' }],
     CHANGE,
-    ['REFUSED: Claude Code, started in the root, does not load AGENTS.md any more'],
+    ['REFUSED: Claude Code, started in the root, misses 105 bytes of AGENTS.md, 0 before'],
   ],
   [
     'an AGENTS.md with another name, and CLAUDE.md with it',
     [PAIR, { 'AGENTS.md': null, 'RULES.md': big(3), 'CLAUDE.md': '@RULES.md\n' }],
     CHANGE,
-    ['REFUSED: Antigravity', 'REFUSED: Codex', 'RULES.md holds what Codex read before'],
-    ['REFUSED: Claude Code', 'what Claude Code read'],
+    ['REFUSED: Antigravity, started in the root', 'REFUSED: Codex, started in the root, does not read any rule file'],
+    ['REFUSED: Claude Code'],
   ],
   [
     'an AGENTS.md with another name, and an import of the old one',
     [PAIR, { 'AGENTS.md': null, 'RULES.md': big(3) }],
     CHANGE,
-    ['REFUSED: RULES.md holds what Claude Code read before', 'REFUSED: RULES.md holds what Codex read before'],
+    ['REFUSED: Codex, started in the root, does not read any rule file any more'],
   ],
   [
     'a nested AGENTS.md goes and its CLAUDE.md keeps the text',
     [
-      { ...PAIR, 'AGENTS.md': 'db/AGENTS.md\n', 'db/AGENTS.md': ORDERS, 'db/CLAUDE.md': ORDERS },
+      { ...PAIR, 'AGENTS.md': ROW, 'db/AGENTS.md': ORDERS, 'db/CLAUDE.md': ORDERS },
       { 'db/AGENTS.md': null },
     ],
     CHANGE,
-    ['REFUSED: db/CLAUDE.md holds what Codex read before'],
-    ['what Claude Code read'],
+    ['REFUSED: AGENTS.md -> db/AGENTS.md is not there'],
   ],
   [
     'a rule file whose text another one took over can go',
@@ -275,17 +301,50 @@ const CASES = [
     CHANGE,
     [OK],
   ],
+
+  // Text that went anywhere but into a rule file is for a reader to judge.
+  ...['docs/db.md', '.agents/skills/db/SKILL.md', '.claude/skills/db/SKILL.md', 'README.md', 'CHANGELOG.md'].map(
+    page => [
+      `a rule moved to ${page}`,
+      [{ ...PAIR, 'AGENTS.md': big(3) + ORDERS }, { 'AGENTS.md': big(3), [page]: ORDERS }],
+      CHANGE,
+      [OK],
+    ],
+  ),
   [
-    'a rule moved to a page that nothing names',
-    [{ ...PAIR, 'AGENTS.md': big(3) + ORDERS }, { 'AGENTS.md': big(3), 'docs/db.md': ORDERS }],
+    'a rule moved to a rule file that nothing names',
+    [{ ...PAIR, 'AGENTS.md': big(3) + ORDERS }, { 'AGENTS.md': big(3), 'CONTRIBUTING.md': ORDERS }],
     CHANGE,
-    ['REFUSED: docs/db.md holds what Codex read before', 'never drop the table orders'],
+    [
+      'REFUSED: CONTRIBUTING.md holds what Antigravity',
+      'REFUSED: CONTRIBUTING.md holds what Codex',
+      'REFUSED: CONTRIBUTING.md holds what Claude Code',
+      'never drop the table orders',
+    ],
   ],
   [
-    'a rule moved to a page that the root names',
+    'a rule moved to a rule file that the root names',
     [
       { ...PAIR, 'AGENTS.md': big(3) + ORDERS },
-      { 'AGENTS.md': `${big(3)}[orders](docs/db.md)\n`, 'docs/db.md': ORDERS },
+      { 'AGENTS.md': `${big(3)}[how](CONTRIBUTING.md)\n`, 'CONTRIBUTING.md': ORDERS },
+    ],
+    CHANGE,
+    [OK],
+  ],
+  [
+    'a rule moved to a rule file to which a page leads that the root names',
+    [
+      { ...PAIR, 'AGENTS.md': big(3) + ORDERS },
+      { 'AGENTS.md': `${big(3)}[how](docs/a.md)\n`, 'docs/a.md': '[how](../CONTRIBUTING.md)\n', 'CONTRIBUTING.md': ORDERS },
+    ],
+    CHANGE,
+    [OK],
+  ],
+  [
+    'a list of names is no rule',
+    [
+      { ...PAIR, 'AGENTS.md': `${big(3)}${NAMED}` },
+      { 'AGENTS.md': big(3), 'CONTRIBUTING.md': NAMED },
     ],
     CHANGE,
     [OK],
@@ -323,6 +382,44 @@ const CASES = [
     CHANGE,
     [OK],
   ],
+  [
+    'the row that led to a nested AGENTS.md goes',
+    [{ 'AGENTS.md': big(3) + ROW, 'db/AGENTS.md': ORDERS }, { 'AGENTS.md': big(3) }],
+    CHANGE,
+    ['REFUSED: no AGENTS.md above db/AGENTS.md names it'],
+  ],
+  [
+    'the root drops its copy of a rule, and nothing names the file with the other',
+    [{ 'AGENTS.md': big(3) + ORDERS, 'db/AGENTS.md': ORDERS }, { 'AGENTS.md': big(3) }],
+    CHANGE,
+    ['REFUSED: db/AGENTS.md holds what Antigravity', 'REFUSED: db/AGENTS.md holds what Codex'],
+    ['what Claude Code'],
+  ],
+  [
+    'a rule moved to a nested AGENTS.md that nothing names and that does not grow',
+    [{ 'AGENTS.md': big(3) + ORDERS, 'db/AGENTS.md': big(9) }, { 'AGENTS.md': big(3), 'db/AGENTS.md': ORDERS }],
+    CHANGE,
+    ['REFUSED: db/AGENTS.md holds what Codex'],
+  ],
+  [
+    'a rule moved to where only a file leads that nothing names',
+    [
+      { 'AGENTS.md': big(3) + ORDERS, 'ts/AGENTS.md': 'x/: x/AGENTS.md\n' },
+      { 'AGENTS.md': big(3), 'ts/x/AGENTS.md': ORDERS },
+    ],
+    CHANGE,
+    ['REFUSED: ts/x/AGENTS.md holds what Codex'],
+    ['no AGENTS.md above ts/x/AGENTS.md'],
+  ],
+  [
+    'a rule moved to where the root leads in two steps',
+    [
+      { 'AGENTS.md': `${big(3)}ts/: ts/AGENTS.md\n${ORDERS}`, 'ts/AGENTS.md': 'x/: x/AGENTS.md\n' },
+      { 'AGENTS.md': `${big(3)}ts/: ts/AGENTS.md\n`, 'ts/x/AGENTS.md': ORDERS },
+    ],
+    CHANGE,
+    [OK],
+  ],
   ...[
     ['a pattern', 'Read `packages/<package>/AGENTS.md` first.\n'],
     ['a table', '| you change | read first |\n| --- | --- |\n| `packages/a/` | its `AGENTS.md` |\n'],
@@ -336,6 +433,12 @@ const CASES = [
   ]),
 
   // A name that was not there before is no new one because it moved.
+  [
+    'a file goes that a rule file names',
+    [{ ...PAIR, 'AGENTS.md': 'read `docs/a.md` first\n', 'docs/a.md': 'x' }, { 'docs/a.md': null }],
+    CHANGE,
+    ['REFUSED: AGENTS.md -> docs/a.md is not there'],
+  ],
   [
     'a section moves with a name that is not there',
     [

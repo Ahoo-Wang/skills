@@ -41,6 +41,7 @@ NAME = re.compile(r'`(?!@)([\w@.-]+(?:/[\w@.-]+)*' + EXT + r')`')
 LINK = re.compile(r'\]\(\s*(?:<([^<>]*)>|((?:[^\s()]|\([^\s()]*\))+))')
 REFERENCE = re.compile(r'^ {0,3}\[(?!\^)[^\]]+\]:\s*(?:<([^<>]*)>|(\S*[./]\S*))\s*(?:$|["\'(])')
 SPAN = re.compile(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)')
+NAMES = re.compile(SPAN.pattern + r'|\[[^\]]*\]\([^)]*\)|[\w@/.:-]*(?:\w[@/._:-]\w|[a-z][A-Z])[\w@/.:-]*', re.A)
 IMPORT = re.compile(r'(?:^|[\s*_\[|>])@((?:[^\s\\*\]|#]|\\ )+)', re.M)
 
 
@@ -178,11 +179,6 @@ def claude(state, start):
 TOOLS = {'Antigravity': antigravity, 'Codex': codex, 'Claude Code': claude}
 
 
-def everywhere(state, tool):
-    """What a tool loads, wherever it is started."""
-    return {f: n for start in state.homes for f, n in TOOLS[tool](state, start).items()}
-
-
 def loads(state, tool, start):
     return {state.real(f) for f in TOOLS[tool](state, start)}
 
@@ -193,20 +189,22 @@ def unloaded(state, path):
     return around, [s for s in around if state.real(path) not in loads(state, 'Claude Code', s)]
 
 
-def names(state, by, path):
-    """Whether one file sends its reader to another: by its path, by a pattern such as packages/<package>/AGENTS.md, or
-    by its folder in a line that speaks of its name."""
+def named(state, by, paths):
+    """Those of the paths to which a file sends its reader: by the path, by a pattern such as packages/<package>/AGENTS.md,
+    or by the folder in a line that speaks of the name."""
     text = unquote(state.body(by).decode('utf-8', 'ignore'))
-    for way in {path, relpath(path, dirname(by) or '.')}:
-        start, end = r'(?<![A-Za-z0-9_./-])(?:\.?/)?', r'(?![A-Za-z0-9_-])'
-        if re.search(start + re.escape(way) + end, text):
-            return True
-        if dirname(way) and re.search(f'(?m)^(?=.*{re.escape(basename(way))}).*{start}{re.escape(dirname(way))}/{end}', text):
-            return True
-        for pattern in re.findall(r'[^\s`"\'()\[\]|,;]+', re.sub(r'<[^<>/\s]+>|\{[^{}\n]*\}', '*', text)):
-            if '*' in pattern and '/' in pattern and fnmatchcase(way, pattern.strip('.:')):
-                return True
-    return False
+    words = re.findall(r'[^\s`"\'()\[\]|,;]+', re.sub(r'<[^<>/\s]+>|\{[^{}\n]*\}', '*', text))
+    patterns = [word.strip('.:') for word in words if '*' in word and '/' in word]
+    start, end = r'(?<![A-Za-z0-9_./-])(?:\.?/)?', r'(?![A-Za-z0-9_-])'
+
+    def sends(way):
+        name, folder = re.escape(basename(way)), re.escape(dirname(way))
+        return (re.search(start + re.escape(way) + end, text)
+                or folder and re.search(f'(?m)^(?=.*{name}).*{start}{folder}/{end}', text)
+                or any(fnmatchcase(way, pattern) for pattern in patterns))
+
+    return {path for path in paths if (patterns or basename(path) in text)
+            and any(map(sends, {path, relpath(path, dirname(by) or '.')}))}
 
 
 def nested(state):
@@ -217,7 +215,7 @@ def nested(state):
 
 def unnamed(state, path):
     """Whether no file that they load above it leads there."""
-    return not any(names(state, f, path) for f in {**antigravity(state, home(path)), **codex(state, home(path))}
+    return not any(named(state, f, [path]) for f in {**antigravity(state, home(path)), **codex(state, home(path))}
                    if home(f) != home(path))
 
 
@@ -258,7 +256,7 @@ def report(state):
     if not agents + overrides + others:
         print('read   there is no rule file, neither AGENTS.md nor CLAUDE.md')
     for tool in ('Antigravity', 'Codex'):
-        reads = everywhere(state, tool)
+        reads = {f: n for start in state.homes for f, n in TOOLS[tool](state, start).items()}
         cut = {f: state.body(f)[n:] for f, n in sorted(reads.items()) if n < len(state.body(f))}
         for f, rest in cut.items():
             heads = re.findall(r'(?m)^#{1,4} (.+)$', rest.decode('utf-8', 'ignore'))
@@ -304,33 +302,27 @@ def report(state):
 
 
 def telling(body):
-    """The lines that say something. A command, a brace or a short heading may stand anywhere."""
+    """The lines that say something. A command, a brace, a short heading or a list of names may stand anywhere."""
+    def weight(text):
+        return len(''.join(re.findall(r'\w', text)).encode())
     lines = (line.strip(' \t\r#>*+|-') for line in prose(body))
-    return {line for line in lines if len(''.join(re.findall(r'\w', line)).encode()) >= 20}
+    return {line for line in lines if weight(line) >= 20 and weight(NAMES.sub(' ', line)) > 4}  # more than an "and"
 
 
-def stranded(before, after, tool):
-    """Text that the tool read before and that now stands where it does not get: the file, and the lines.
-
-    Names alone do not show it: AGENTS.md may go when a file that is loaded takes over its text, and must not when the
-    text only has another name. So the lines are followed. One that is gone was taken out on purpose; whether that was
-    right is for a reader to say. One that moved, or whose file is not loaded any more, has to stand in a file that the
-    tool loads or that such a file names."""
-    read, reads = ({state.real(f): telling(state.body(f)[:n]) for f, n in everywhere(state, tool).items()}
-                   for state in (before, after))
-    missing = set().union(*read.values()) - set().union(*reads.values())
-    dropped = set().union(*(lines for f, lines in read.items() if after.real(f) not in reads))
-    found = {}
-    for path, entry in after.tree.items() if missing else ():
-        if path in reads or OTHER[tool].match(path) or after.is_a(path, LINKED, SUBMODULE):
-            continue
-        rule = path in after.files or path in read
-        if rule or re.search(r'\.(md|mdx|mdc|txt)$', path) and entry != before.tree.get(path):
-            stood = telling(before.body(path)) if before.real(path) else set()
-            lines = missing & telling(after.body(path)) - (stood - dropped if rule else stood)
-            if lines and not any(names(after, f, path) for f in reads):
-                found[path] = lines
-    return found
+def strayed(before, after, tool):
+    """Text that the tool read, started in the root, and that now stands only in rule files to which nothing leads from
+    there: the file, and the lines. What went to any other file, or is gone, is for a reader to judge."""
+    lines = set().union(*(telling(before.body(f)[:n]) for f, n in TOOLS[tool](before, '').items()))
+    found, seen, new = {}, set(), loads(after, tool, '')
+    while new:  # what it loads, then what that names, then what this names
+        seen |= new
+        lines -= set().union(*(telling(after.body(f)) for f in new))
+        found = {f: lines & telling(after.body(f)) for f in after.files if after.real(f) not in seen}
+        if not any(found.values()):
+            break
+        pages = [f for f in after.tree if f.endswith('.md')]
+        new = {after.real(f) for by in new for f in named(after, by, pages)} - seen - {None}
+    return {f: left for f, left in found.items() if left}
 
 
 def worse(before, after):
@@ -342,25 +334,24 @@ def worse(before, after):
         if len(after.body(f)) > max(TRIM, size.get(f, 0)):
             bad.append(f'{f} is over {TRIM} bytes and grew by {len(after.body(f)) - size.get(f, 0)}: take that much out in the same change')
     for tool, reads in TOOLS.items():
-        was, now = (sum(len(state.body(f)) - n for f, n in everywhere(state, tool).items()) for state in (before, after))
-        if now > was:
-            bad.append(f'{tool} misses {now} bytes, {was} before')
-        # Being named is not enough for a rule file that was loaded and is still there: an import that became a link.
-        lost = {}
+        less = {}
         for start in sorted({*before.homes, *after.homes}):
+            now = {after.real(f): n for f, n in reads(after, start).items()}
             for f, n in reads(before, start).items():
-                if n and f in after.files and not blank(after.body(f)) and after.real(f) not in loads(after, tool, start):
-                    lost.setdefault(f, []).append(start or 'the root')
-        bad += [f'{tool}, started in {", ".join(where)}, does not load {f} any more' for f, where in lost.items()]
+                if f in after.files and not blank(after.body(f)):
+                    had, misses = len(before.body(f)) - n, len(after.body(f)) - now.get(after.real(f), 0)
+                    if misses > had:  # also when it is only named now: an import that became a link
+                        less.setdefault(f'misses {misses} bytes of {f}, {had} before', start or 'the root')
+        bad += [f'{tool}, started in {start}, {what}' for what, start in less.items()]
         if any(reads(before, '').values()) and not any(reads(after, '').values()):
             bad.append(f'{tool}, started in the root, does not read any rule file any more')
-        bad += [f'{path} holds what {tool} read before, and it neither loads that file nor is sent there: "{min(lines)[:60]}"'
+        bad += [f'{f} holds what {tool} read before, and it neither loads that file nor is sent there: "{min(lines)[:60]}"'
                 + (f' and {len(lines) - 1} more lines' if len(lines) > 1 else '')
-                for path, lines in stranded(before, after, tool).items()]
+                for f, lines in strayed(before, after, tool).items()]
     bad += [f'Claude Code does not load the new {f}: put a CLAUDE.md with @AGENTS.md beside it'
             for f in agents if f not in size and unloaded(after, f)[1]]
     bad += [f'no AGENTS.md above {f} names it: Antigravity and Codex, started in the root, never get there'
-            for f in nested(after) if len(after.body(f)) > size.get(f, -1) and unnamed(after, f)]
+            for f in nested(after) if unnamed(after, f) and (len(after.body(f)) > size.get(f, -1) or not unnamed(before, f))]
     # By the name alone, so that a section can move to another file with a name that was not there before either.
     known = {name for _, name in absent(before)}
     bad += [f'{f} -> {name} is not there' for f, name in absent(after) if name not in known]
