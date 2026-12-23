@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ahoo-simba-skills",
+  "displayName": "Ahoo Simba Skills",
+  "description": "Skills for using and testing Simba, a JVM leader-election and distributed-lock library with JDBC (MySQL, PostgreSQL), Redis, and Zookeeper backends.",
+  "version": "1.0.0+ca875e26c5ae",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Help me use Simba distributed locks, leader election, backend configuration, and tests for JVM applications."
+  ],
+  "author": {
+    "name": "Ahoo Wang",
+    "url": "https://github.com/Ahoo-Wang"
+  },
+  "homepage": "https://github.com/Ahoo-Wang/skills",
+  "repository": "https://github.com/Ahoo-Wang/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "simba",
+    "distributed-lock",
+    "distributed-mutex",
+    "leader-election",
+    "jvm",
+    "kotlin",
+    "spring-boot",
+    "redis",
+    "jdbc",
+    "zookeeper"
+  ]
+}

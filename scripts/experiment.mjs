@@ -226,7 +226,7 @@ const commands = {
     const derived = deriveFiles(root, model);
     const local = model.plugins.filter((p) => p.kind === "local");
     const isText = (rel) => rel.endsWith(".md") && local.some((p) => p.skills.some((skill) => rel.startsWith(`${PATHS.plugins}/${p.name}/skills/${skill}/`)));
-    const isManifest = (rel) => derived.has(rel) && local.some((p) => rel.startsWith(`${PATHS.plugins}/${p.name}/`));
+    const isManifest = (rel) => rel.endsWith(".json") && derived.has(rel) && local.some((p) => rel.startsWith(`${PATHS.plugins}/${p.name}/`));
     const changes = [
       ...lines(git(root, "diff", "--name-status", "--no-renames", revision)).map((line) => line.split("\t")),
       ...lines(git(root, "ls-files", "--others", "--exclude-standard")).map((rel) => ["A", rel]),

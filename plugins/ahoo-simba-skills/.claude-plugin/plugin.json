@@ -1,7 +1,7 @@
 {
   "name": "ahoo-simba-skills",
   "description": "Skills for using and testing Simba, a JVM leader-election and distributed-lock library with JDBC (MySQL, PostgreSQL), Redis, and Zookeeper backends.",
-  "version": "1.0.0+f52d7cafa64c",
+  "version": "1.0.0+ca875e26c5ae",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"

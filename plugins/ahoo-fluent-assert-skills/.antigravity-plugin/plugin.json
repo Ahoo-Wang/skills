@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ahoo-fluent-assert-skills",
+  "displayName": "Ahoo FluentAssert Skills",
+  "description": "Skills for writing Kotlin tests with FluentAssert's AssertJ-backed .assert() extensions for JDK types, nullable values, exceptions, and custom AssertProvider assertions.",
+  "version": "1.0.0+b6dfc13c2700",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Help me use FluentAssert skills for Kotlin test assertions."
+  ],
+  "author": {
+    "name": "Ahoo Wang",
+    "url": "https://github.com/Ahoo-Wang"
+  },
+  "homepage": "https://github.com/Ahoo-Wang/skills",
+  "repository": "https://github.com/Ahoo-Wang/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "fluent-assert",
+    "kotlin",
+    "assertj",
+    "testing",
+    "junit5",
+    "assertions"
+  ]
+}

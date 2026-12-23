@@ -1,7 +1,7 @@
 {
   "name": "ahoo-coapi-skills",
   "description": "CoApi skills for building and testing Spring HTTP Interface client proxies with reactive WebClient, synchronous RestClient, and Spring Cloud LoadBalancer support.",
-  "version": "1.0.0+40fd2a14a823",
+  "version": "1.0.0+f0a403e01e2e",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"

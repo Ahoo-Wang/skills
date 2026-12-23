@@ -1,0 +1,41 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ahoo-wow-skills",
+  "displayName": "Ahoo Wow Skills",
+  "description": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
+  "version": "1.0.0+87d21be37451",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Help me build, review, debug, operate or migrate this downstream Wow application, or write its TypeScript clients, using verifiable evidence."
+  ],
+  "author": {
+    "name": "Ahoo Wang",
+    "url": "https://github.com/Ahoo-Wang"
+  },
+  "homepage": "https://github.com/Ahoo-Wang/skills",
+  "repository": "https://github.com/Ahoo-Wang/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "wow",
+    "ddd",
+    "cqrs",
+    "event-sourcing",
+    "saga",
+    "aggregate",
+    "kotlin",
+    "spring-boot",
+    "reactor",
+    "operations",
+    "ops",
+    "migration",
+    "typescript",
+    "openapi",
+    "code-generation",
+    "client",
+    "data-query",
+    "analytics",
+    "view-definition",
+    "view-engine",
+    "view-host"
+  ]
+}

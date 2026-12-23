@@ -340,7 +340,9 @@ After that:
     const dir = start();
     correct(dir);
     // What `build` writes of it.
-    for (const tool of ["claude", "codex"]) edit(dir, `plugins/ahoo-agent-skills/.${tool}-plugin/plugin.json`, (text) => text.replace(/"version": ".*"/, '"version": "1.0.0+0"'));
+    for (const tool of ["claude", "codex", "antigravity"]) edit(dir, `plugins/ahoo-agent-skills/.${tool}-plugin/plugin.json`, (text) => text.replace(/"version": ".*"/, '"version": "1.0.0+0"'));
+    // Non-JSON derived files in the plugin folder (e.g. README.md) are not parsed as JSON manifests.
+    edit(dir, "plugins/ahoo-agent-skills/README.md", (text) => `${text}\n`);
     assert.deepEqual([facts(dir).stderr, facts(dir).status], ["", 0]);
   });
 
@@ -370,6 +372,7 @@ After that:
     "a new file": [(dir) => { correct(dir); fs.writeFileSync(path.join(dir, SKILL, "new.md"), "x\n"); }, /new\.md is new/],
     "a file that is gone": [(dir) => { correct(dir); fs.rmSync(path.join(dir, SKILL, "references/top-level-spec.md")); }, /top-level-spec\.md is new, gone/],
     "another description of the plugin": [(dir) => { correct(dir); edit(dir, "plugins/ahoo-agent-skills/.claude-plugin/plugin.json", (t) => t.replace('"description": "', '"description": "x')); }, /plugin\.json: more than the version/],
+    "another displayName in the Antigravity manifest": [(dir) => { correct(dir); edit(dir, "plugins/ahoo-agent-skills/.antigravity-plugin/plugin.json", (t) => t.replace('"displayName": "', '"displayName": "x')); }, /plugin\.json: more than the version/],
     "an ended case": [(dir) => { correct(dir); edit(dir, `${EXPERIMENTS}/project-spec/cases.json`, (t) => JSON.stringify(JSON.parse(t).map((c) => ({ ...c, until: "2027-01-01" })))); }, /cases\.json is no Markdown/],
   };
   for (const [name, [change, why]] of Object.entries(refused)) test(`only facts: refuses ${name}`, () => {

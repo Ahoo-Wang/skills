@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ahoo-cosky-skills",
+  "displayName": "Ahoo CoSky Skills",
+  "description": "CoSky skills for connecting Spring Boot applications to a CoSky 8 server for configuration and service discovery, and for moving applications and their Configs from CoSky 5.x/6.x to 8.0.",
+  "version": "1.0.0+795ceaaf4509",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Help me connect a Spring Boot service to CoSky 8, or move services and their Configs from CoSky 6.x to 8.0."
+  ],
+  "author": {
+    "name": "Ahoo Wang",
+    "url": "https://github.com/Ahoo-Wang"
+  },
+  "homepage": "https://github.com/Ahoo-Wang/skills",
+  "repository": "https://github.com/Ahoo-Wang/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "cosky",
+    "configuration",
+    "service-discovery",
+    "service-registry",
+    "spring-boot",
+    "spring-cloud",
+    "grpc",
+    "kubernetes",
+    "migration"
+  ]
+}
