@@ -103,7 +103,7 @@
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "221665f7fde957feb48a9ad51d134862e61c8e1a",
+      "commit": "898ffc38bbc738892a02a588fe20b04f663429ff",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -155,7 +155,7 @@
       "skills": {
         "cosec-client": "1da2f560e4dc4a67d94e5570a788246ad7389dbb634aadbbafea72bee2d64bde",
         "cosec-extending": "381f979f167df7cfc13df0a4b7afb2e971ccb8620b24be7bfad200c1db0e9e6d",
-        "cosec-integration": "376f678ea7b396ef4d153e157bce1d51c8ee58acd5e5e3dbc83ed9bdfcc4a86c",
+        "cosec-integration": "672cf067578440e52fd6a9570810650d5ff368b6195808e66e50a44000eea0ec",
         "cosec-policy-author": "a010f269f850e89f179a4504dd39810e2b4c4ae13b1d69fdea9c11adbbb8ceab",
         "cosec-troubleshoot": "94d3bfb2a2ca629ffeff5a99392bb71b61e3764182c7156144d6fa213662f1ae"
       }
@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "162bb398b87263a65d04e202db78a556ecda674c",
+      "commit": "072d3d9574904843b74c320abee79cf44a2c5558",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -422,7 +422,7 @@
         "wow-client": "3912f6517d6417a8f64eb8fbb5eccafc1e3972c0b2e4b746cb0440ef41a8d1f2",
         "wow-data-query": "ad2b0f1c6fb51a8be21838b26c665ecf4359d12f7f69e29e30125f05d9bfc18e",
         "wow-develop": "cc153c5590bac0236ddaca9542c27ee22b26e817c2b306c7e400640e1d4b248f",
-        "wow-migrate": "9413b53db23852e9f8fb77f55dc1b375cddbdfe92efee3687de99686a2a86b2f",
+        "wow-migrate": "95513cd545dba748b866e1d7a5e84e55a111981a499efdb386da5c364652fa70",
         "wow-operate": "f0c361ddb7979a5e403d7fe014cb9fd78b6daa0b82a084dd5435be40f101ebc2",
         "wow-view-definition": "a2cf2fb912a0aee16128c74fafde98d4bc5563684601d450017108254b84dfc6",
         "wow-view-host": "114e4a24ddd273372b1b366906349c09e4d03036c53777ea42843fa0c67b6018"
