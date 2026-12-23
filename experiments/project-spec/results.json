@@ -197,5 +197,12 @@
         "run": "runs/2026-12-23-coapi-bare-1.json"
       }
     ]
+  },
+  {
+    "date": "2026-12-23",
+    "skill": "cc77ff0853b3",
+    "change": "fact",
+    "why": "After the entry above was taken back, the owner decided to correct only the facts. Claude Code reads AGENTS.md by itself since 2.1.277, but only where neither the working directory nor a folder above it has a CLAUDE.md: the skill said that it never does, and so asked for a CLAUDE.md that takes the root's rules away where the root has none. diagnose.py held the same limit, said that Codex and Antigravity read all where they read nothing, passed a removed import, and refused moves that lose nothing; its corrected version is the one that was measured in the entry above. The sentence on when it exits 1 says what it does. No step was added, left out or done otherwise.",
+    "shown": "https://code.claude.com/docs/en/memory#agents-md"
   }
 ]

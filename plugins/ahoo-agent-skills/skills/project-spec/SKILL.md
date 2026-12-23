@@ -17,7 +17,8 @@ python3 -B scripts/diagnose.py <repository>
 ```
 
 It says how far Antigravity (24,000 bytes of a file), Codex (32 KiB from the root down to a folder, together) and
-Claude Code get, and which files the rules name that are not there. The rest needs a reader:
+Claude Code (`CLAUDE.md` with its imports; since 2.1.277 `AGENTS.md` by itself, but only where there is no `CLAUDE.md`)
+get, and which files the rules name that are not there. The rest needs a reader:
 
 - **True.** Take the ten rules whose breach costs most and look each up in the code. Where do two texts disagree?
 - **Decided.** Who may change the goal and the trade-offs? What would you have to guess?
@@ -38,10 +39,11 @@ Show the owner the four results in a few lines, the worst first. **If none is se
 **Slimming down**, to 16 KB at the most for the root file. What must never be broken comes first in it.
 
 - Every change needs it: it stays. Only one directory needs it: it goes into that directory's `AGENTS.md`, with a
-  `CLAUDE.md` of the one line `@AGENTS.md` beside it, and the root says in a table "you change / read first". That is the
-  directory of the code that has to obey the rule, not of the code that the rule is about: search for the users of the
-  name it speaks of. When they lie in several directories, one line stays in the root. A rule that must hold everywhere
-  never moves down.
+  `CLAUDE.md` of the one line `@AGENTS.md` beside it where the root has a `CLAUDE.md` too (where it has none, that line
+  would keep Claude Code, started in the directory, from the root's rules), and the root says in a table "you change /
+  read first". That is the directory of the code that has to obey the rule, not of the code that the rule is about:
+  search for the users of the name it speaks of. When they lie in several directories, one line stays in the root. A rule
+  that must hold everywhere never moves down.
 - A formatter or linter refuses it within seconds: it goes. A slow test or CI refuses it: one line stays, with the name
   of the check, or people learn of it an hour late. Rules about the checks themselves (never weaken a test, never raise a
   recorded limit) stay whole.
@@ -65,8 +67,11 @@ On a branch, after committing:
 python3 -B scripts/diagnose.py <repository> <before> <after>
 ```
 
-It exits 1 when a tool reads less, a file over 16 KB grew, or a name is gone that was there. It cannot tell whether you
-cut too deep, and you cannot either: you know what you meant. Two readers who have not seen your work, each alone:
+It exits 1 when a tool misses more bytes of a rule file than before or reads none any more, when what it read now stands
+only in a rule file to which nothing leads, when an `AGENTS.md` over 16 KB is new or grew, when Claude Code does not load
+a new one, when none above names a nested one that is new, grew or was named before, and when a rule file names a file
+that is not there and was not missing before. It cannot tell whether you cut too deep, and you cannot either: you know
+what you meant. Two readers who have not seen your work, each alone:
 
 1. **Old to new.** Every duty, prohibition, condition, number and name of the old text: is it still there, in a file that
    the root sends its reader to for that change?
