@@ -69,11 +69,7 @@ const takeOf = (run, name, side) => run.takes?.[side] ?? { file: `${name} ${side
 
 const byAge = ([a, x], [b, y]) => (x.date === y.date ? a.localeCompare(b, "en", { numeric: true }) : x.date < y.date ? -1 : 1);
 
-/** The runs up to the last of those named: what was measured later says nothing about them. */
-export function until(runs, names) {
-  const all = Object.entries(runs).sort(byAge);
-  return Object.fromEntries(all.slice(0, all.findLastIndex(([name]) => names.includes(name)) + 1));
-}
+const ordered = (runs) => Object.entries(runs).sort(byAge);
 
 /**
  * The takes of a text on a case, each as it was read last, with how often it was
@@ -81,7 +77,7 @@ export function until(runs, names) {
  */
 export function takesOf(runs, states, name) {
   const takes = new Map();
-  for (const [run, kept] of Object.entries(runs).sort(byAge)) {
+  for (const [run, kept] of ordered(runs)) {
     if (kept.returned?.case !== name || !isWhole(kept.returned)) continue;
     for (const role of ["skill", "against"]) {
       if (!states.has(kept[role])) continue;
@@ -91,6 +87,40 @@ export function takesOf(runs, states, name) {
     }
   }
   return [...takes.values()];
+}
+
+/** The row of an entry for a run. */
+export const rowOf = (run, { sides, returned }) => ({ case: returned.case, questions: returned.questions, skill: countOf(returned, sides.skill), against: countOf(returned, sides.against), run });
+
+/**
+ * What was measured of a changed skill, after the entries that stand: all runs of
+ * it, and all takes of the present text there were when it was measured last.
+ * Nobody chooses among them, or it would be the ones that suit.
+ */
+export function measured(entries, runs, skill) {
+  const same = sameText(entries, entries.findLast((e) => !e.takenBack)?.skill);
+  const own = ordered(runs).filter(([, run]) => run.skill === skill && run.against !== skill && isWhole(run.returned));
+  const model = own.at(-1)?.[1].model;
+  const cases = own.filter(([, run]) => run.model === model).map(([name, run]) => rowOf(name, run));
+  const kept = [...new Set(cases.map((c) => c.case))].flatMap((name) => {
+    const last = cases.findLast((c) => c.case === name).run;
+    const until = ordered(runs).slice(0, ordered(runs).findIndex(([run]) => run === last) + 1);
+    return takesOf(Object.fromEntries(until), same, name)
+      .filter((take) => take.model === model)
+      .map(({ run, side, full, serious, bytes }) => ({ case: name, run, side, full, serious, bytes }));
+  });
+  // As it stands in the file, where what is not there has no name.
+  return JSON.parse(JSON.stringify({ cases, kept }));
+}
+
+/** The kept take that stands beside a changed skill next, of those with their work; or why there is none, as a text. */
+export function nextTake(entries, runs, name, skill) {
+  const all = takesOf(runs, sameText(entries, entries.findLast((e) => !e.takenBack)?.skill), name);
+  const takes = all.filter((take) => take.model === all.at(-1).model);
+  if (takes.length < TAKES.against) return `${name} has ${takes.length} takes of the present text${takes.length ? ` on ${takes[0].model}` : ""}, and needs ${TAKES.against}; make two at a time with \`itself\`, before the skill is changed`;
+  const beside = Object.values(runs).filter((run) => run.skill === skill).map((run) => takeOf(run, "", run.sides.against).file);
+  const next = takes.filter((take) => take.file.startsWith("takes/") && !beside.includes(take.file)).sort((a, b) => a.reads - b.reads)[0];
+  return next ?? `${name}: every take that is kept with its work stands beside this text already`;
 }
 
 /** Why a row is not what its run returned; null when it is. */
@@ -109,33 +139,29 @@ function unlike(row, entry, run, same) {
   return null;
 }
 
-/** Why the takes of the present text beside those of the rows are not in order; null when they are. */
+/** Why the takes of the present text are not in order; null when they are. */
 function unkept({ cases, kept, date }, names, same, runOf) {
   if (!Array.isArray(kept)) return "`kept` is no list";
+  if (kept.some((k) => !names.includes(k.case))) return `keeps takes of another case than ${names.join(", ")}`;
   const models = new Set(cases.flatMap(({ run: name }) => [runOf(name)?.model, takeOf(runOf(name) ?? {}, name, runOf(name)?.sides?.skill).model]));
   for (const name of names) {
     const own = kept.filter((k) => k.case === name);
     const seen = new Set();
-    for (const { run: file, side } of [...cases.filter((c) => c.case === name).map((c) => ({ run: c.run, side: runOf(c.run)?.sides?.against })), ...own]) {
-      const run = runOf(file);
-      if (!run) return `${name}: there is no ${file}`;
-      const take = takeOf(run, file, side);
-      seen.add(take.file);
-      models.add(run.model).add(take.model);
-    }
-    if (seen.size !== own.length + TAKES.skill) return `${name}: a take of the present text counts twice`;
-    if (seen.size < TAKES.against) return `${name} has ${seen.size} takes of the present text; it needs ${TAKES.against}`;
     for (const k of own) {
       const run = runOf(k.run);
+      if (!run) return `${name}: there is no ${k.run}`;
       const role = Object.keys(run.sides ?? {}).find((r) => run.sides[r] === k.side && same.has(run[r]));
       if (!role || run.returned?.case !== name || !isWhole(run.returned)) return `${name}: side ${k.side} of ${k.run} is no take of the present text on it`;
       if (!(Date.parse(run.date) - Date.parse(date) <= 86_400_000)) return `${name}: ${k.run} is of ${run.date}, after the day of the entry`;
       for (const [key, n] of Object.entries(countOf(run.returned, k.side))) if (k[key] !== n) return `${name}: \`${key}\` is ${n} on side ${k.side} of ${k.run}, not ${k[key]}`;
+      const take = takeOf(run, k.run, k.side);
+      if (seen.has(take.file)) return `${name}: a take of the present text counts twice`;
+      seen.add(take.file);
+      models.add(run.model).add(take.model);
     }
+    if (seen.size < TAKES.against) return `${name} has ${seen.size} takes of the present text; it needs ${TAKES.against}`;
   }
-  if (kept.some((k) => !names.includes(k.case))) return `keeps takes of another case than ${names.join(", ")}`;
-  if (models.size > 1) return `compares takes of different models (${[...models].join(", ")})`;
-  return null;
+  return models.size > 1 ? `compares takes of different models (${[...models].join(", ")})` : null;
 }
 
 /** Whether the marks of a comparison are whole: every case, all questions, both sides, as its runs returned them. */
@@ -143,11 +169,11 @@ function incomplete(entry, exams, runOf, same) {
   const { cases } = entry;
   const names = Object.keys(exams).sort();
   if (names.length === 0) return "has no case on its day";
-  // By the line of today a change needs two takes, and one is enough to take it back.
-  const wanted = Object.hasOwn(entry, "kept") ? TAKES.skill : 1;
-  const often = wanted === 1 ? "once" : "twice";
-  for (const name of names) if (cases?.filter((c) => c.case === name).length !== wanted) return `needs every case (${names.join(", ")}) ${often}`;
-  if (cases.length !== names.length * wanted) return `needs every case (${names.join(", ")}) ${often}`;
+  // By the line of today a change needs two takes, and to take it back one is enough.
+  const by = Object.hasOwn(entry, "kept");
+  const rows = names.map((name) => (cases ?? []).filter((c) => c.case === name).length);
+  const enough = by ? (n) => n >= TAKES.skill : entry.takenBack ? (n) => n >= 1 : (n) => n === 1;
+  if (!rows.every(enough) || rows.reduce((a, b) => a + b, 0) !== cases.length) return `needs every case (${names.join(", ")}) ${by ? "twice" : "once"}`;
   const runs = cases.map((c) => c.run).filter(Boolean);
   if (new Set(runs).size !== runs.length) return "names one run twice";
   const ids = runs.map((name) => runOf(name)?.returned?.id).filter(Boolean);
@@ -166,18 +192,18 @@ function incomplete(entry, exams, runOf, same) {
     const reason = c.run && unlike(c, entry, runOf(c.run), same);
     if (reason) return reason;
   }
-  if (!Object.hasOwn(entry, "kept") || cases.some((c) => c.lost)) return null;
+  if (!by || cases.some((c) => c.lost)) return null;
   return unkept(entry, names, same, runOf);
 }
 
 /** How much more a take of the changed skill has than one of the present, on the mean, over the cases that `counts` takes. */
-function gain({ cases, kept = [] }, key, counts = () => true) {
+function gain({ cases, kept }, key, counts = () => true) {
   const mean = (rows) => {
     const takes = {};
     for (const row of rows.filter((r) => counts(r.case))) (takes[row.case] ??= []).push(row[key]);
     return Object.values(takes).reduce((total, all) => total + all.reduce((a, b) => a + b, 0) / all.length, 0);
   };
-  const more = mean(cases.map((c) => ({ case: c.case, ...c.skill }))) - mean([...cases.map((c) => ({ case: c.case, ...c.against })), ...kept]);
+  const more = mean(cases.map((c) => ({ case: c.case, ...c.skill }))) - mean(kept ?? cases.map((c) => ({ case: c.case, ...c.against })));
   // Thirds do not add up to what they are.
   return Math.round(more * 1e9) / 1e9;
 }
@@ -235,8 +261,9 @@ export function shortfall(entry, { exams, bare = [], before, earlier = [], runOf
   if (entry.notMeasured && !isLink(entry.shown)) return "holds something that was not measured, and needs the link to where the owner took it (`shown`)";
   const missed = below(entry, bare);
   if (missed) return missed;
-  // One question at a time would lead down as well, and what is won without rules makes up for none that is lost with them.
-  const all = wayTo([...earlier, entry]).filter((e) => e.change === "method").map((e) => gains(e, bare));
+  // One question at a time would lead down as well. What is won without rules makes up
+  // for none that is lost with them, and what was won by the line before for nothing.
+  const all = wayTo([...earlier, entry]).filter((e) => e.change === "method" && Object.hasOwn(e, "kept") === Object.hasOwn(entry, "kept")).map((e) => gains(e, bare));
   const total = (of) => round(all.reduce((sum, by) => sum + of(by), 0));
   if (total((by) => by.rules + by.bare) < -DRIFT.questions) return `with the changes before it, answers more than ${DRIFT.questions} questions fewer`;
   if (total((by) => by.rules) < -DRIFT.questions) return `with the changes before it, answers more than ${DRIFT.questions} questions fewer where there are rules`;
@@ -261,22 +288,20 @@ export function unaddable(entry, { n, previous, cases, earlier = [], runs = {} }
   const missing = casesOf(cases, n, entry.date).filter((c) => !rows.some((r) => r.case === c.case));
   if (missing.length) return `needs ${missing.map((c) => c.case).join(", ")} too: a case that this change ends is still measured`;
   if (rows.some((r) => !r.run && !r.lost)) return "needs the `run` of every case (`experiment.mjs record` writes it)";
-  // Nobody measures until it suits, and enters the best.
-  const other = Object.entries(runs).find(([name, run]) => run.skill === entry.skill && !rows.some((r) => r.run === name) && !earlier.some((e) => e.cases?.some((c) => c.run === name)));
-  if (other) return `leaves out ${other[0]}, a take of the same text`;
-  const made = rows.map((r) => runs[r.run]).filter(Boolean);
-  const models = new Set(made.flatMap((run) => Object.keys(run.sides ?? {}).map((role) => takeOf(run, "", run.sides[role]).model).concat(run.model)));
-  if (models.size > 1) return `compares takes of different models (${[...models].join(", ")})`;
-  if (!Object.hasOwn(entry, "kept")) return entry.takenBack ? null : "needs `kept`, the other takes of the present text (`experiment.mjs entry` writes the entry)";
-  // Nobody picks the takes, or the reading of one, that suits the change.
-  const same = sameText(earlier, entry.against);
-  for (const name of new Set(rows.map((r) => r.case))) {
-    const own = [...rows.filter((r) => r.case === name).map((r) => `${r.run} ${runs[r.run]?.sides?.against}`), ...entry.kept.filter((k) => k.case === name).map((k) => `${k.run} ${k.side}`)];
-    const before = until(runs, rows.filter((r) => r.case === name).map((r) => r.run));
-    const left = takesOf(before, same, name).find((t) => models.has(t.model) && !own.includes(`${t.run} ${t.side}`));
-    if (left) return `leaves out a take of the present text on ${name}, or its last reading: side ${left.side} of ${left.run}`;
-  }
+  if (!Object.hasOwn(entry, "kept") && !entry.takenBack) return "needs `kept`, the takes of the present text (`experiment.mjs entry` writes the entry)";
+  // Written once more from all runs: what was left out, or chosen, does not come out the same.
+  const all = measured(earlier, runs, entry.skill);
+  const same = (a, b) => isDeepStrictEqual(...[a, b].map((list) => list.map((row) => JSON.stringify(Object.entries(row).sort())).sort()));
+  if (!same(rows.filter((r) => !r.lost), all.cases)) return `does not hold every run of its text, as it is recorded: ${all.cases.map((c) => c.run).join(", ") || "none"} (\`experiment.mjs entry\` writes the entry)`;
+  if (Object.hasOwn(entry, "kept") && !(Array.isArray(entry.kept) && same(entry.kept, all.kept))) return "does not hold every take of the present text there was when it was measured, as it was read last (`experiment.mjs entry` writes the entry)";
   return null;
+}
+
+/** All runs that are kept of a skill, by name. */
+export function runsOf(root, skill) {
+  const dir = path.join(root, EXPERIMENTS, skill, "runs");
+  const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.endsWith(".json")) : [];
+  return Object.fromEntries(names.map((name) => [`runs/${name}`, readJson(path.join(dir, name))]));
 }
 
 /** What it takes to judge the entries of a skill: a function of all entries and the place of one. */
@@ -289,12 +314,7 @@ export function judge(root, skill) {
   const runOf = (name) => (/^runs\/[\w.-]+\.json$/.test(name) && fs.existsSync(path.join(dir, name)) ? readJson(path.join(dir, name)) : null);
   const reason = (entries, n) => {
     const [entry, earlier] = [entries[n], entries.slice(0, n)];
-    const missed = shortfall(entry, { exams: examsOf(n + 1, entry.date), bare, before: earlier.findLast((e) => !e.takenBack), earlier, runOf });
-    if (missed) return missed;
-    // The work itself is kept too, or it could not be read again.
-    const files = [...(entry.cases ?? []), ...(entry.kept ?? [])].flatMap((row) => Object.values((row.run && runOf(row.run)?.takes) ?? {}).map((take) => take.file));
-    const gone = files.find((name) => !fs.existsSync(path.join(dir, name)));
-    return gone ? `there is no ${gone}` : null;
+    return shortfall(entry, { exams: examsOf(n + 1, entry.date), bare, before: earlier.findLast((e) => !e.takenBack), earlier, runOf });
   };
   return { cases, bare, reason };
 }
@@ -315,6 +335,10 @@ export function missingResults(root, model) {
         const why = reason(entries, n);
         if (why) errors.push(`${rel}, entry ${n + 1}: ${why}`);
       });
+      // The work itself is kept too, or it could not be read again.
+      for (const [name, run] of Object.entries(runsOf(root, skill))) {
+        for (const { file } of Object.values(run.takes ?? {})) if (!fs.existsSync(path.join(root, EXPERIMENTS, skill, file))) errors.push(`${EXPERIMENTS}/${skill}/${name}: there is no ${file}`);
+      }
       const state = stateOf(skillDir(root, model, skill));
       if (entries.findLast((e) => !e.takenBack)?.skill !== state) {
         errors.push(`${skill} is now ${state}, and no entry of ${rel} stands for that; add one (${EXPERIMENTS}/README.md), and leave the earlier ones as they are`);

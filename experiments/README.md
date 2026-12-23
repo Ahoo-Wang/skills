@@ -40,11 +40,18 @@ the means of their takes, a changed skill may be worse than the present one by
 - 0.75 serious findings, over all cases.
 
 It has to hold in all three. One question at a time would lead down as well, so all
-standing changes together may lose two questions, in all cases and in those with
-rules alone, and add 1.5 serious findings a take; after a return to an earlier
-state they are counted from there. The line does not move for a result, and a line
-that moves holds for later changes only: an entry without `kept` was measured by
-the one before, one take of each and all cases together.
+changes that stand by this line may together lose two questions, in all cases and in
+those with rules alone, and add 1.5 serious findings a take; after a return to an
+earlier state they are counted from there. The line does not move for a result, and
+a line that moves holds for later changes only: an entry without `kept` was measured
+by the one before, one take of each and all cases together, and what it won is no
+credit.
+
+**Nobody chooses the takes.** An entry holds every recorded run of the changed text,
+and every take of the present text there was when it was measured last, each as it
+was read last. `entry` writes it, and `added` writes it once more and compares. A
+text that was tried and recorded has an entry, taken back or not. Takes that are
+made when the result is known count for nothing.
 
 **Why it is so.** Four takes of the present text, with nothing changed, answered
 20, 20, 20 and 18 questions on `cosec`, 20 each time on `simba`, and 12, 11, 11 and
@@ -66,11 +73,13 @@ did not know each other's programs:
 | leaves two more | 17-20% | 17-20% |
 
 It assumes that questions and findings come independently of each other; that a
-question of the cases with rules is answered in full with a chance of 98.4% (the
-present text) or 96.9% (with the changed ones); that one of the bare case has the
-chance that its takes show; and that the serious findings of a take are a Poisson
-number with a mean of 1.25 or 2. Half of what one bad take loses may well come
-together, which makes both columns smaller and keeps their order.
+question of the cases with rules is answered in full with a chance of 98.4% (from
+158 of 160 for the present text) or 96.9% (from 233 of 240 with the changed ones),
+half a question added; that one of the bare case has the chance that its takes show;
+and that the serious findings of a take are a Poisson number with a mean of 1.25 or
+2. When losses come together, as they do in a bad take, most numbers get smaller,
+and a change that loses rules passes more often, up to about 20%. The order of the
+two columns stays.
 
 So the line is good at what matters most, rules that get lost, and soft on small
 harm: a single question lost passes about every second time. The base is thin, so
@@ -112,21 +121,21 @@ The workflow fits skills whose work shows in the rule files of a repository,
 which today is `project-spec`. A Claude Code session runs it, because each step
 is a session of its own:
 
-1. Prepare every case, with the changed skill on one side and a kept take of the
-   present one on the other, and a second time once the first run is recorded,
-   which then gets another of the kept takes:
+1. See with `node scripts/experiment.mjs takes project-spec` that every case has four
+   takes of the present text on the model of today. Where some are missing, make two
+   at a time, on `main` and before the skill is changed, with `itself` in place of
+   `kept` below, and commit `runs/` and `takes/`. That is so after every change that
+   stands, because its own two are the first of the new text. A `fact` changes no
+   step, so the takes from before it still count.
+2. Prepare every case, with the changed skill on one side and a kept take of the
+   present one on the other, and a second time once the first run is recorded:
    `node scripts/experiment.mjs prepare project-spec cosec <new folder> kept`
    What a doer made is kept in `takes/`. It is not made again, but read and marked
    beside the new one, in the same run and by the same people: judged weeks apart,
    the two would be measured with different rulers. The answers go into
    `<new folder>.key`, and which side is which into `<new folder>.sides`. Leave
    both closed.
-   `takes` says how many takes of the present text there are. When there are fewer
-   than four on a case, make two more first, on `main`, before the skill is changed,
-   with `itself` in place of `kept`. That is so after every change that stands,
-   because its own two are the first of the new text. A `fact` changes no step, so
-   the takes from before it still count. When the model has moved on, none does.
-2. Start a session in an empty folder outside of this checkout, whose
+3. Start a session in an empty folder outside of this checkout, whose
    `experiments/` holds the answers. The skill that is installed must not help
    either side, so put `{ "enabledPlugins": { "ahoo-agent-skills@ahoo-skills": false } }`
    into `.claude/settings.json` of that folder. `/add-dir` lets the session into
@@ -136,14 +145,14 @@ is a session of its own:
    What you write in it last goes to every agent of the workflow, word for word. So
    write nothing there of the change, of old and new, or of what you hope for:
    "Run the workflow with these arguments" is enough.
-3. In it, start the Workflow tool with the absolute path of the script,
+4. In it, start the Workflow tool with the absolute path of the script,
    `<this checkout>/.claude/workflows/skill-experiment.js`, as `scriptPath`, and
    as `args` the object that the command printed (not as a string). Both
    sides do the task; fresh readers answer the questions from the first 24,000
    bytes of each rule file, as much as every tool reads of one that it loads; two
    graders mark the answers; readers go through old and new rules sentence by
    sentence.
-4. When it returns `lost`, which names the side and the reason, that case did not
+5. When it returns `lost`, which names the side and the reason, that case did not
    happen: prepare it again into another new folder and start over. This is no
    second try, because there was no result; write it into `why` all the same.
    But when the way a side works causes it, because no rule file is left or
@@ -153,7 +162,7 @@ is a session of its own:
    When it is the other one, no row can say so: the owner decides, with an `owner`
    entry that names the runs.
    A side that changed nothing is a result.
-5. Keep what it returned, from this checkout:
+6. Keep what it returned, from this checkout:
    `node scripts/experiment.mjs record project-spec <file> <new folder>.sides/sides.json <model> <tokens> <seconds>`
    Tokens and duration stand in the message with which the Workflow tool reports
    the end, and nowhere else.
@@ -163,24 +172,23 @@ is a session of its own:
    `experiments/project-spec/runs/<date>-<case>-<n>.json` and the work itself into
    `takes/`, which are never changed again. `npm test` counts the numbers of an
    entry again from them.
-6. Look at the work, not only at the numbers: open what a doer made beside the
+7. Look at the work, not only at the numbers: open what a doer made beside the
    kept one, and show the owner where they differ. A person sees at once what no
    question asks.
-7. Write the entry with
-   `node scripts/experiment.mjs entry project-spec runs/<...>.json ...`, which takes
-   the six runs, adds every other take of the present text as `kept`, and says
-   whether the change reaches the line. Say in `why` what changed, and which report or
-   experience asked for it. Commit it with its runs and takes.
+8. Write the entry with `node scripts/experiment.mjs entry project-spec`, which says
+   too whether the change reaches the line. For a text that is no longer in the
+   checkout, add its state. Say in `why` what changed, and which report or experience
+   asked for it. Commit it with its runs and takes, and ask
+   `node scripts/experiment.mjs added origin/main`, as CI does.
 
 After the first take of every case a change may be taken back already, when it is
-clear enough: such an entry needs one take and no `kept`. To stand, it needs both.
-No recorded take of a change is left out, or somebody could measure until it suits.
-Whatever is compared, every take of it was made and read on one model.
+clear enough. To stand, it needs two of each. When another model stands behind
+`sonnet`, `record` refuses a run beside a take of the old one, and step 1 begins anew.
 
-A change costs about 10 million tokens on Sonnet, and two more takes of the text
-that then stands about 8 (measured on 2026-12-23; `takes` shows the mean of a run).
-Whoever runs the workflow can see which side was made before. Readers and graders
-cannot.
+Two takes of the present text cost about 8 million tokens on Sonnet, and a change
+about 10, which is estimated until one was measured (2026-12-23; `takes` shows the
+mean of a run). Whoever runs the workflow can see which side was made before.
+Readers and graders cannot.
 
 The doer cannot start other agents. What it would ask somebody else it hands in,
 and a fresh reader answers, up to three rounds. `bare` in a case takes the rules
