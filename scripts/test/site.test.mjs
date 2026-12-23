@@ -76,7 +76,17 @@ describe("published pages", () => {
       assert.ok(html.includes("<code>codex plugin marketplace upgrade ahoo-skills</code>"));
       assert.ok(!html.includes("/plugin update"), "/plugin update only opens a panel");
     });
+
+    test(`${lang}: every copy button names the command it copies`, () => {
+      const buttons = [...html.matchAll(/<div class="cmd"><code>([^<]+)<\/code><button [^>]*aria-label="([^"]+)"/g)];
+      assert.equal(buttons.length, html.match(/class="copy"/g).length);
+      for (const [, command, label] of buttons) assert.ok(label.endsWith(command), label);
+    });
   }
+
+  test("every label for a screen reader is in the language of the page", () => {
+    for (const [, label] of read(PAGES["zh-CN"]).matchAll(/aria-label="([^"]+)"/g)) assert.match(label, /\p{Script=Han}/u);
+  });
 
   test("the hero terminal cycles through every generated plugin with its skill count", () => {
     const html = read(PAGES.en);

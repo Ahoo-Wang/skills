@@ -69,7 +69,7 @@ const LANGS = {
     },
     copy: "Copy",
     copied: "Copied",
-    copyLabel: "Copy command",
+    copyLabel: (command) => `Copy command: ${command}`,
     how: {
       title: "How it works",
       facts: (repo) => [
@@ -87,7 +87,7 @@ const LANGS = {
         ],
       ],
     },
-    footer: { repo: "Repository", claude: "Claude Code marketplace", codex: "Codex marketplace", license: "License" },
+    footer: { label: "Footer", repo: "Repository", claude: "Claude Code marketplace", codex: "Codex marketplace", license: "License" },
   },
   "zh-CN": {
     dir: "zh-CN/",
@@ -145,7 +145,7 @@ const LANGS = {
     },
     copy: "复制",
     copied: "已复制",
-    copyLabel: "复制命令",
+    copyLabel: (command) => `复制命令：${command}`,
     how: {
       title: "工作原理",
       facts: (repo) => [
@@ -163,7 +163,7 @@ const LANGS = {
         ],
       ],
     },
-    footer: { repo: "仓库", claude: "Claude Code 插件市场", codex: "Codex 插件市场", license: "许可证" },
+    footer: { label: "页脚", repo: "仓库", claude: "Claude Code 插件市场", codex: "Codex 插件市场", license: "许可证" },
   },
 };
 
@@ -177,7 +177,7 @@ const richText = (value) =>
 const githubBase = (url) => url.replace(/\.git$/, "").replace(/\/$/, "");
 
 function command(text, t) {
-  return `<div class="cmd"><code>${escapeHtml(text)}</code><button type="button" class="copy" data-copied="${escapeHtml(t.copied)}" aria-label="${escapeHtml(t.copyLabel)}" hidden>${escapeHtml(t.copy)}</button></div>`;
+  return `<div class="cmd"><code>${escapeHtml(text)}</code><button type="button" class="copy" data-copied="${escapeHtml(t.copied)}" aria-label="${escapeHtml(t.copyLabel(text))}" hidden>${escapeHtml(t.copy)}</button></div>`;
 }
 
 /** Everything the pages show, read once from the repository. */
@@ -444,7 +444,7 @@ function renderPage(lang, data, base) {
     <footer class="footer">
       <div class="wrap footer-inner">
         <span class="brand"><picture><source media="(prefers-color-scheme: dark)" srcset="${up}assets/logo/skills-mark-dark.svg"><img src="${up}assets/logo/skills-mark.svg" alt="" width="22" height="22"></picture><span>Ahoo Skills</span></span>
-        <nav class="footer-links" aria-label="Footer">
+        <nav class="footer-links" aria-label="${escapeHtml(t.footer.label)}">
           <a href="${data.repo}">${escapeHtml(t.footer.repo)}</a>
           <a href="${data.repo}/blob/main/.claude-plugin/marketplace.json">${escapeHtml(t.footer.claude)}</a>
           <a href="${data.repo}/blob/main/.agents/plugins/marketplace.json">${escapeHtml(t.footer.codex)}</a>
@@ -452,6 +452,7 @@ function renderPage(lang, data, base) {
         </nav>
       </div>
     </footer>
+    <p class="visually-hidden" id="copy-status" role="status"></p>
   </body>
 </html>
 `;

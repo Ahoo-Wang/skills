@@ -25,6 +25,10 @@ async function copy(element) {
   }
 }
 
+// The label of a button names its command, so a screen reader does not hear the
+// text change to "Copied". This status says it.
+const copyStatus = document.querySelector("#copy-status");
+
 document.querySelectorAll(".cmd .copy").forEach((button) => {
   button.hidden = false;
   const label = button.textContent;
@@ -32,9 +36,11 @@ document.querySelectorAll(".cmd .copy").forEach((button) => {
     if (!(await copy(button.previousElementSibling))) return;
     button.textContent = button.dataset.copied;
     button.dataset.state = "copied";
+    copyStatus.textContent = button.dataset.copied;
     setTimeout(() => {
       button.textContent = label;
       delete button.dataset.state;
+      copyStatus.textContent = "";
     }, 1600);
   });
 });
