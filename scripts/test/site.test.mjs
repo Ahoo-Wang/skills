@@ -60,6 +60,12 @@ describe("published pages", () => {
         assert.ok(!html.includes(retired), retired);
       }
     });
+
+    test(`${lang}: says how to get a new version, with commands that exist`, () => {
+      assert.ok(html.includes("<code>/plugin marketplace update ahoo-skills</code>"));
+      assert.ok(html.includes("<code>codex plugin marketplace upgrade ahoo-skills</code>"));
+      assert.ok(!html.includes("/plugin update"), "/plugin update only opens a panel");
+    });
   }
 
   test("the hero terminal cycles through every generated plugin with its skill count", () => {

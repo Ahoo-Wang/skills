@@ -31,7 +31,7 @@ const LANGS = {
       label: "How skills reach your agent",
       nodes: (r, p) => [
         [`${r} source repos`, "skills next to the code"],
-        ["Sync every 6h", "pinned to upstream commits"],
+        ["Sync every 6h", "source commits on record"],
         [`${p} plugins`, "versioned by content"],
         ["Your agent", "Claude Code · Codex"],
       ],
@@ -51,12 +51,14 @@ const LANGS = {
       lead: "Add the marketplace once, then install a plugin for each project you work with.",
       addMarketplace: "Add the marketplace",
       addPlugin: "Install a plugin",
-      claudeHint: "Run <code>/plugin update</code> to pick up new versions.",
-      codexHint: "Replace <code>ahoo-wow-skills</code> with any plugin below.",
+      claudeHint: (m) =>
+        `Run <code>/plugin marketplace update ${m}</code> to update every plugin you installed from here, and <code>/reload-plugins</code> if a running session still has the old version. Automatic updates are off by default; turn them on under <code>/plugin</code> → Marketplaces → ${m}.`,
+      codexHint: (m) =>
+        `Replace <code>ahoo-wow-skills</code> with any plugin below. Codex updates installed plugins when it starts; <code>codex plugin marketplace upgrade ${m}</code> does it at once. New sessions use the new version.`,
     },
     plugins: {
       title: "Plugins",
-      lead: "One plugin per source project. Each skill links to its full instructions.",
+      lead: "One plugin per source project, and those maintained in this repository. Each skill links to its full instructions.",
       jump: "Jump to a plugin",
       filter: "Filter by project, skill or keyword",
       empty: "No plugin matches that filter.",
@@ -70,18 +72,18 @@ const LANGS = {
     copyLabel: "Copy command",
     how: {
       title: "How it works",
-      facts: [
+      facts: (repo) => [
         [
           "Maintained by each project",
-          "Skills live in each project's own repository, next to the code they describe, and change in the same pull requests.",
+          "A project's skills live in its own repository, next to the code they describe, and change in the same pull requests. Skills that belong to no single project are maintained in this repository.",
         ],
         [
           "Synced every 6 hours",
-          "This marketplace mirrors them on a schedule and pins every plugin to an exact upstream commit, so what you install is reproducible.",
+          `This marketplace mirrors the projects' skills on a schedule and records the upstream commit each of them comes from. To stay on one state in Claude Code, add the marketplace at one of its commits: \`/plugin marketplace add ${repo}.git#<commit>\`.`,
         ],
         [
           "Updated only when content changes",
-          "A plugin's version is a hash of its files. Your agent gets an update when that plugin's skills change, never for unrelated commits.",
+          "A plugin's version is a hash of its files and manifests. Your agent gets an update when those change, never for unrelated commits: Codex when it starts, Claude Code when you update the marketplace or have turned automatic updates on.",
         ],
       ],
     },
@@ -106,7 +108,7 @@ const LANGS = {
       label: "Skills 如何到达你的 Agent",
       nodes: (r, p) => [
         [`${r} 个源仓库`, "skills 与代码放在一起"],
-        ["每 6 小时同步", "固定到上游 commit"],
+        ["每 6 小时同步", "记录上游 commit"],
         [`${p} 个插件`, "按内容生成版本号"],
         ["你的 Agent", "Claude Code · Codex"],
       ],
@@ -125,12 +127,14 @@ const LANGS = {
       lead: "先添加一次插件市场，再为你使用的每个项目安装对应插件。",
       addMarketplace: "添加插件市场",
       addPlugin: "安装插件",
-      claudeHint: "运行 <code>/plugin update</code> 获取新版本。",
-      codexHint: "把 <code>ahoo-wow-skills</code> 换成下方任意插件名。",
+      claudeHint: (m) =>
+        `运行 <code>/plugin marketplace update ${m}</code> 更新从这里安装的全部插件；正在运行的会话仍是旧版本时，再运行 <code>/reload-plugins</code>。自动更新默认关闭，可在 <code>/plugin</code> → Marketplaces → ${m} 中打开。`,
+      codexHint: (m) =>
+        `把 <code>ahoo-wow-skills</code> 换成下方任意插件名。Codex 启动时会更新已安装的插件；运行 <code>codex plugin marketplace upgrade ${m}</code> 可立即更新。新会话使用新版本。`,
     },
     plugins: {
       title: "插件",
-      lead: "每个源项目对应一个插件。点击 skill 名称可查看完整说明。",
+      lead: "每个源项目对应一个插件，另有本仓库维护的插件。点击 skill 名称可查看完整说明。",
       jump: "跳转到插件",
       filter: "按项目、skill 或关键词筛选",
       empty: "没有匹配的插件。",
@@ -144,10 +148,19 @@ const LANGS = {
     copyLabel: "复制命令",
     how: {
       title: "工作原理",
-      facts: [
-        ["由各项目维护", "Skills 存放在各项目自己的仓库里，紧挨着它所描述的代码，并随同一个 PR 一起修改。"],
-        ["每 6 小时同步", "本插件市场定时镜像这些 skills，并把每个插件固定到确切的上游 commit，安装结果可复现。"],
-        ["内容变化才更新", "插件版本号是其文件内容的哈希。只有该插件的 skills 变化时 Agent 才会收到更新，无关提交不会触发。"],
+      facts: (repo) => [
+        [
+          "由各项目维护",
+          "项目的 skills 存放在它自己的仓库里，紧挨着所描述的代码，并随同一个 PR 一起修改。不属于单个项目的 skills 在本仓库维护。",
+        ],
+        [
+          "每 6 小时同步",
+          `本插件市场定时镜像各项目的 skills，并记录它们各自来自哪个上游 commit。想在 Claude Code 中停留在某个状态，可以按本仓库的某个 commit 添加插件市场：\`/plugin marketplace add ${repo}.git#<commit>\`。`,
+        ],
+        [
+          "内容变化才更新",
+          "插件版本号是其文件与清单内容的哈希。只有这些内容变化时 Agent 才会收到更新，无关提交不会触发：Codex 在启动时更新，Claude Code 在你更新插件市场时更新，或在打开自动更新后自行更新。",
+        ],
       ],
     },
     footer: { repo: "仓库", claude: "Claude Code 插件市场", codex: "Codex 插件市场", license: "许可证" },
@@ -157,7 +170,7 @@ const LANGS = {
 const escapeHtml = (value) =>
   String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-/** Inline `code` spans in upstream text become <code>; everything else is escaped. */
+/** Inline `code` spans become <code>; everything else is escaped. */
 const richText = (value) =>
   escapeHtml(value).replace(/`([^`]+)`/g, (_, code) => `<code>${code}</code>`);
 
@@ -284,8 +297,9 @@ function renderPage(lang, data, base) {
     .nodes(data.sourceCount, data.plugins.length)
     .map(([title, sub], i) => `<div class="node"><span class="node-icon">${ICONS[i]}</span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(sub)}</small></div>`)
     .join('<span class="wire" aria-hidden="true"><span></span></span>');
-  const facts = t.how.facts
-    .map(([title, body], i) => `<li class="reveal"><span class="fact-index">0${i + 1}</span><h3>${escapeHtml(title)}</h3><p>${escapeHtml(body)}</p></li>`)
+  const facts = t.how
+    .facts(data.repo)
+    .map(([title, body], i) => `<li class="reveal"><span class="fact-index">0${i + 1}</span><h3>${escapeHtml(title)}</h3><p>${richText(body)}</p></li>`)
     .join("\n          ");
   const jsonLd = JSON.stringify(
     {
@@ -382,7 +396,7 @@ function renderPage(lang, data, base) {
                 <li><span>${escapeHtml(t.install.addMarketplace)}</span>${command(`/plugin marketplace add ${data.repo}`, t)}</li>
                 <li><span>${escapeHtml(t.install.addPlugin)}</span>${command(`/plugin install ${example}@${data.marketplace}`, t)}</li>
               </ol>
-              <p class="hint">${t.install.claudeHint}</p>
+              <p class="hint">${t.install.claudeHint(escapeHtml(data.marketplace))}</p>
             </article>
             <article class="panel reveal">
               <h3>Codex</h3>
@@ -390,7 +404,7 @@ function renderPage(lang, data, base) {
                 <li><span>${escapeHtml(t.install.addMarketplace)}</span>${command(`codex plugin marketplace add ${data.repo.replace("https://github.com/", "")} --ref main`, t)}</li>
                 <li><span>${escapeHtml(t.install.addPlugin)}</span>${command(`codex plugin add ${example}@${data.marketplace}`, t)}</li>
               </ol>
-              <p class="hint">${t.install.codexHint}</p>
+              <p class="hint">${t.install.codexHint(escapeHtml(data.marketplace))}</p>
             </article>
           </div>
         </div>
