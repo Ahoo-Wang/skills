@@ -148,7 +148,8 @@ and `defaultPrompt`. It runs the Codex plugin validator when installed
   (see `schemas/plugins.schema.json`), add it to `repos.json`, run
   `npm run sync`.
 - **Add or edit a local plugin**: create `plugins/<plugin>/` with both
-  manifests and its skills, then `npm run build`.
+  manifests and its skills, then `npm run build`. Each skill ends with where to
+  report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`); a test holds it.
 - **Change marketplace defaults**: edit `package.json`, then `npm run build`.
 - **Resolve conflicts in generated files**: take either side, then rerun
   `npm run sync` (or `npm run build` if no upstream is involved).

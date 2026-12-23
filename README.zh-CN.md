@@ -77,7 +77,7 @@ codex plugin add ahoo-wow-skills@ahoo-skills
 插件版本号为 `1.0.0+<插件文件哈希>`，仅当该插件内容变化时才会改变。
 
 添加源仓库：确认其提供 `skills/plugins.json`，加入 `repos.json` 后运行 `npm run sync`。
-添加本仓库维护的插件：创建包含两份清单和 skills 的 `plugins/<plugin>/`，然后运行 `npm run build`。
+添加本仓库维护的插件：创建包含两份清单和 skills 的 `plugins/<plugin>/`，然后运行 `npm run build`。每个 skill 末尾写明它错了时到哪里报告，写法见 `project-spec`。
 
 ```
 plugins/<plugin>/

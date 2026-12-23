@@ -1,7 +1,7 @@
 {
   "name": "ahoo-agent-skills",
-  "description": "General Ahoo agent skills that are maintained directly in this repository",
-  "version": "1.0.0+49171c17e024",
+  "description": "Keeps the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) true, short and followed: the skill project-spec",
+  "version": "1.0.0+d64a9d9c37b1",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"
@@ -18,8 +18,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Ahoo Agent Skills",
-    "shortDescription": "General Ahoo agent skills that are maintained directly in this repository",
-    "longDescription": "General Ahoo agent skills that are maintained directly in this repository",
+    "shortDescription": "Make the rules of a repository work: project-spec",
+    "longDescription": "Keeps the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) true, short and followed: the skill project-spec",
     "developerName": "Ahoo Wang",
     "category": "Development",
     "capabilities": [
@@ -27,7 +27,7 @@
     ],
     "websiteURL": "https://github.com/Ahoo-Wang/skills",
     "defaultPrompt": [
-      "Help me use Ahoo Agent Skills."
+      "Use project-spec to find out why agents do not follow the rules of this repository."
     ]
   }
 }

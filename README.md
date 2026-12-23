@@ -86,6 +86,7 @@ that plugin's content changes.
 To add a source repository, make sure it publishes `skills/plugins.json`, add it
 to `repos.json`, and run `npm run sync`. To add a plugin maintained here, create
 `plugins/<plugin>/` with both manifests and its skills, then run `npm run build`.
+Each skill ends with where to report that it is wrong, as `project-spec` does.
 
 ```
 plugins/<plugin>/

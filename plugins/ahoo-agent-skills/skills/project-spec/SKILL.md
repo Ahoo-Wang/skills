@@ -75,3 +75,12 @@ your recommendation. Do not settle the goal, the values or who decides for them,
 Offer a check for the repository's CI: size, dead links, names that are gone. Extend one it has before adding another.
 
 Report in numbers what is better, and what you did not check. If nothing is, take the change back.
+
+## When this skill is wrong
+
+When a limit above is not what the tool's own documentation says, when `diagnose.py` refuses a change that made nothing
+worse, or when a step here made the rules worse, go by the documentation or the repository and say so. A name listed as
+"not there" that is an example or belongs to another repository is no such case. If the plugin `ahoo-agent-skills` is up
+to date, offer to report it for the user: an issue titled `[Skill] project-spec: <the sentence, shortened>` at
+https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of
+their repository unless it is public. File it only when they agree.
