@@ -3,6 +3,7 @@
     "date": "2026-12-23",
     "skill": "25ff8ba57833",
     "change": "first",
-    "why": "Its steps are those of https://github.com/Ahoo-Wang/skills/pull/25, which was compared with the same task done without a skill: 18 of 20 questions answered in full against 16 on CoSec, and an earlier wording 19 against 16 on CoSec and 19 against 18 on Simba. Serious findings were not counted then. Since then a last section says where to report that the skill is wrong."
+    "why": "Its steps are those of https://github.com/Ahoo-Wang/skills/pull/25, which was compared with the same task done without a skill: 18 of 20 questions answered in full against 16 on CoSec, and an earlier wording 19 against 16 on CoSec and 19 against 18 on Simba. Serious findings were not counted then. Since then a last section says where to report that the skill is wrong.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/25"
   }
 ]

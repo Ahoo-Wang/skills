@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadPlugins } from "../lib/catalog.mjs";
-import { EXPERIMENTS, missingResults, onlyAdds, stateOf } from "../lib/experiments.mjs";
+import { EXPERIMENTS, missingResults, stateOf } from "../lib/experiments.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "experiments-"));
@@ -62,6 +62,21 @@ test("every skill kept here has a result that stands for its present state", () 
     "a fact with its source": fact(),
     "the owner's word": fact({ change: "owner" }),
   };
+  test("a changed skill: passes when it was taken back and the skill is as before", () => {
+    const same = hub();
+    save(same, [...was, method(bad, { takenBack: true })]);
+    assert.deepEqual(missingResults(same, model), []);
+  });
+  test("a changed skill: an entry keeps the cases of its day", () => {
+    const later = hub("\nOne more step.\n");
+    save(later, [...was, method(good)]);
+    const file = path.join(later, EXPERIMENTS, "project-spec/cases.json");
+    const [cosec, simba] = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, JSON.stringify([{ ...cosec, until: "2027-01-01" }, simba, { ...cosec, since: "2027-01-01" }]));
+    assert.deepEqual(missingResults(later, model), []);
+    fs.writeFileSync(file, JSON.stringify([{ ...cosec, until: "2026-12-24" }, simba]));
+    assert.match(missingResults(later, model).join(), /every case \(simba\)/);
+  });
   for (const [name, entry] of Object.entries(holds)) test(`a changed skill: passes with ${name}`, () => assert.equal(verdict(entry), ""));
 
   const fails = {
@@ -79,7 +94,15 @@ test("every skill kept here has a result that stands for its present state", () 
     "a comparison with nothing": [[method(good, { against: "without" })], /not with what stood before/],
     "a fact without its source": [[fact({ shown: "x" })], /needs the link/],
     "no kind of change": [[fact({ change: "wording" })], /none of the changes/],
-    "a second first entry": [[fact({ change: "first" })], /not the first/],
+    "a second first entry": [[fact({ change: "first" })], /only of it/],
+    "no case on its day": [[method([], { date: "2026-12-22" })], /no case on its day/],
+    "a text taken back that returns as a fact": [[method(bad, { takenBack: true }), fact()], /not tried again/],
+    "one question fewer each time": [[
+      method(good, { skill: "1" }),
+      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { skill: "2", against: "1" }),
+      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { skill: "3", against: "2" }),
+      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { against: "3" }),
+    ], /with the changes before it/],
     "no reason": [[fact({ why: " " })], /why/],
     "a date that does not exist": [[fact({ date: "2026-02-30" })], /no date/],
     "a change taken back that still stands in the skill": [[method(bad, { takenBack: true })], /no entry/],
@@ -106,7 +129,28 @@ test("results are only added", () => {
   };
   assert.equal(added([...was, { date: "x" }]).status, 0);
   for (const all of [[], [{ ...was[0], skill: "0" }], [{ date: "x" }, ...was], null]) assert.notEqual(added(all).status, 0, JSON.stringify(all));
-  assert.equal(onlyAdds([1], [1, 2]) && !onlyAdds([1, 2], [1]), true);
+
+  // Under another name, the entries go along; cases and questions stay as they were.
+  const folder = path.join(dir, EXPERIMENTS);
+  fs.renameSync(path.join(folder, "project-spec"), path.join(folder, "renamed"));
+  fs.writeFileSync(path.join(folder, "renamed/results.json"), JSON.stringify(was));
+  const run = () => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "added", "main"], { encoding: "utf8" }).status;
+  assert.equal(run(), 0);
+  fs.writeFileSync(path.join(folder, "renamed/results.json"), "[]");
+  assert.notEqual(run(), 0);
+  git(dir, "checkout", "-q", "--", EXPERIMENTS);
+  const change = (rel, edit) => {
+    const file = path.join(folder, "project-spec", rel);
+    const text = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, JSON.stringify(edit(JSON.parse(text))));
+    const status = run();
+    fs.writeFileSync(file, text);
+    return status;
+  };
+  assert.equal(change("cases.json", ([c, ...rest]) => [{ ...c, until: "2027-01-01" }, ...rest, { ...c, case: "new" }]), 0);
+  assert.notEqual(change("cases.json", ([c, ...rest]) => [{ ...c, task: "easier" }, ...rest]), 0);
+  assert.notEqual(change("cases.json", ([, ...rest]) => rest), 0);
+  assert.notEqual(change("simba.json", ([q, ...rest]) => [{ ...q, right: "anything" }, ...rest]), 0);
 });
 
 test("each case has twenty questions with the right and the likely wrong answer", () => {
@@ -233,7 +277,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
       if (label.startsWith("task")) return "done";
       if (label.startsWith("view")) return o.view?.[side] ?? { files: 3, changed: 2 };
       if (label.startsWith("answer")) return { answers: (o.answers?.[side] ?? ids).map((id) => ({ id, answer: right[side].includes(id) ? "right" : "wrong", file: "" })) };
-      if (label.startsWith("read")) return { items: [] };
+      if (label.startsWith("read")) return { items: o.found ? [{ severity: "low", where: `found by ${side}`, was: "", now: "" }] : [] };
       if (label === "settle") return { items: o.settled ?? [] };
       const given = JSON.parse(prompt.slice(prompt.indexOf("answered:\n") + 10, prompt.indexOf("\n\n2 when")));
       const strict = (id) => o.strict?.[label] === id;
@@ -258,7 +302,6 @@ test("each case has twenty questions with the right and the likely wrong answer"
     "answers left out on side a": { answers: { a: ids.slice(0, 12) } },
     "answers left out on side b": { answers: { b: ids.slice(0, 12) } },
     "an answer given twice": { answers: { a: [...ids.slice(1), "C2"] } },
-    "a side that changed nothing": { view: { b: { files: 3, changed: 0 } } },
     "no rule files": { view: { a: { files: 0, changed: 1 } } },
     "a task that died": { dies: "task a" },
     "a reader that died": { dies: "read through b" },
@@ -266,6 +309,23 @@ test("each case has twenty questions with the right and the likely wrong answer"
     "no settling": { dies: "settle" },
   };
   for (const [name, o] of Object.entries(losses)) test(`the workflow: gives no result with ${name}`, async () => assert.ok((await run(o)).out.lost?.length > 0));
+
+  test("the workflow: takes a side that changed nothing as a result", async () => {
+    assert.equal((await run({ view: { b: { files: 3, changed: 0 } } })).out.questions, 20);
+  });
+
+  test("the workflow: sends each one to the folder of its side, with the task and the findings", async () => {
+    const { prompts } = await run({ found: true });
+    for (const side of ["a", "b"]) {
+      const other = side === "a" ? "b" : "a";
+      for (const [label, folder] of [[`task ${side}`, `/exp/${side}. T`], [`view ${side}`, `/exp/${side}/repo /exp/view-${side}`], [`answer ${side}`, `/exp/view-${side}/rules`], [`read through ${side}`, `/exp/view-${side}/repo`]]) {
+        assert.ok(prompts[label].includes(folder), label);
+        assert.ok(!prompts[label].includes(`/exp/${other}`) && !prompts[label].includes(`view-${other}`), label);
+      }
+      assert.match(prompts.settle, new RegExp(`${side} in /exp/view-${side}/repo`));
+      assert.match(prompts.settle, new RegExp(`"copy": "${side}",\\s+"items": \\[\\s+\\{\\s+"severity": "low",\\s+"where": "found by ${side}"`));
+    }
+  });
 
   test("the workflow: refuses arguments given as a string", async () => assert.rejects(run({ args: JSON.stringify(args) }), /has to be the object/));
 

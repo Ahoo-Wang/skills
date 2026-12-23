@@ -68,9 +68,11 @@ const patrol = (issues, env = { GITHUB_ACTIONS: "true" }) => {
 };
 
 test("one issue is opened, kept, rewritten and closed", () => {
-  const first = patrol([issue("Ahoo-Wang/Wow", 3, "[Skill] wow-develop: x"), issue("Ahoo-Wang/Wow", 4, "Bug"), issue("Ahoo-Wang/CoSec", 5, "[Skill] a pull request", { pull_request: {} })]);
+  const other = issue(HUB, 2, "Nightly", { body: "red", user: { login: "github-actions[bot]" } });
+  const first = patrol([issue("Ahoo-Wang/Wow", 3, "[Skill] wow-develop: x"), issue(HUB, 6, "[Skill] project-spec: z"), issue("Ahoo-Wang/Wow", 4, "Bug"), issue("Ahoo-Wang/CoSec", 5, "[Skill] a pull request", { pull_request: {} })]);
   assert.equal(first.own.length, 1);
   assert.match(first.own[0].body, /^- Ahoo-Wang\/Wow#3, since 2026-12-03$/m);
+  assert.match(first.own[0].body, /^- Ahoo-Wang\/skills#6, since 2026-12-06$/m);
   assert.doesNotMatch(first.own[0].body, /Wow#4|CoSec#5|wow-develop/);
 
   assert.match(patrol().out, /up to date/);
@@ -80,8 +82,8 @@ test("one issue is opened, kept, rewritten and closed", () => {
   assert.equal(more.own.length, 1);
   assert.match(more.own[0].body, /CoSec#9/);
 
-  const none = patrol(more.own);
-  assert.deepEqual(none.own.map((i) => i.state), ["closed"]);
+  const none = patrol([...more.own, other]);
+  assert.deepEqual(none.own.map((i) => [i.title, i.state, i.body === "red"]), [[TITLE, "closed", false], ["Nightly", "open", true]]);
 });
 
 test("an issue of somebody else with the same title is left alone", () => {

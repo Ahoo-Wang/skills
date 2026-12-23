@@ -19,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, onlyAdds, skillDir, stateOf } from "./lib/experiments.mjs";
+import { EXPERIMENTS, keepsCases, onlyAdds, skillDir, stateOf } from "./lib/experiments.mjs";
 import { SkillsError, fail, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -71,7 +71,7 @@ const commands = {
     const source = skillDir(root, loadPlugins(root), skill);
     const exam = readJson(path.join(root, EXPERIMENTS, skill, `${name}.json`));
     const out = fresh(target);
-    const secret = fresh(`${target}.key`);
+    const secret = fresh(`${path.resolve(target)}.key`);
     fs.writeFileSync(path.join(secret, "key.json"), JSON.stringify(exam, null, 1));
     const changedSide = ["a", "b"][randomInt(2)];
     const sides = {};
@@ -123,15 +123,19 @@ const commands = {
   },
 
   added(revision) {
-    for (const skill of listDirs(path.join(root, EXPERIMENTS))) {
-      const rel = `${EXPERIMENTS}/${skill}/results.json`;
-      const listed = String(git(root, "ls-tree", "--name-only", revision, "--", rel)).trim();
-      if (listed && !onlyAdds(JSON.parse(git(root, "show", `${revision}:${rel}`)), readJson(path.join(root, rel)))) {
-        fail(`${rel}: entries are only added, never changed or removed`);
+    const at = (rel) => JSON.parse(git(root, "show", `${revision}:${rel}`));
+    const now = (rel) => (fs.existsSync(path.join(root, rel)) ? readJson(path.join(root, rel)) : null);
+    const results = listDirs(path.join(root, EXPERIMENTS)).map((skill) => now(`${EXPERIMENTS}/${skill}/results.json`) ?? []);
+    for (const rel of String(git(root, "ls-tree", "-r", "--name-only", revision, "--", EXPERIMENTS)).split("\n")) {
+      if (!rel.endsWith(".json")) continue;
+      const was = at(rel);
+      const is = now(rel);
+      if (rel.endsWith("/results.json")) {
+        // A skill that got another name takes its entries along.
+        if (!(is ? onlyAdds(was, is) : results.some((all) => onlyAdds(was, all)))) fail(`${rel}: entries are only added, never changed or removed`);
+      } else if (is && !(rel.endsWith("/cases.json") ? keepsCases(was, is) : JSON.stringify(was) === JSON.stringify(is))) {
+        fail(`${rel}: earlier results were measured with it; end the case with \`until\` and add another`);
       }
-    }
-    for (const rel of String(git(root, "ls-tree", "-r", "--name-only", revision, "--", EXPERIMENTS)).split("\n").filter((f) => f.endsWith("/results.json"))) {
-      if (!fs.existsSync(path.join(root, rel)) && fs.existsSync(path.join(root, "plugins", "ahoo-agent-skills", "skills", rel.split("/")[1]))) fail(`${rel} is gone, and its skill is not`);
     }
     console.log("Results are only added");
   },

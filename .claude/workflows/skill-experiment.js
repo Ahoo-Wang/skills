@@ -34,7 +34,7 @@ const sides = await parallel(SIDES.map((side) => async () => {
     { label: `task ${side}`, phase: 'Do' })
   if (!done) return { side, lost: 'the task' }
   const view = await agent(`Run exactly this command and return the numbers it prints: node ${tool} view ${here}/repo ${seen}`, { label: `view ${side}`, phase: 'Do', effort: 'low', schema: VIEW })
-  if (!view || !view.files || !view.changed) return { side, lost: `nothing to look at: ${JSON.stringify(view)}` }
+  if (!view || !view.files) return { side, lost: `nothing to look at: ${JSON.stringify(view)}` }
   const [answers, items] = await Promise.all([
     agent(`You are about to work on a repository and know only its rule files, as much of each as your tool loads. They are in ${seen}/rules (the code is not there, and you may look nowhere else: no other folder, no network, nothing you know of the project). ${ALONE} Read the root AGENTS.md and CLAUDE.md whole. Answer each question below from them. Open another file for a question only when the root file sends whoever makes that very change to it, and then name it. Answer in one or two sentences with the fact; when the rules do not say, write "the rules do not say" and do not guess. Return all of them.\n\n${questions.map((q) => `${q.id}. ${q.question}`).join('\n')}`,
       { label: `answer ${side}`, phase: 'Answer', schema: ANSWERS, agentType: 'Plan' }),

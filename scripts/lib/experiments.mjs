@@ -8,6 +8,9 @@ import { SkillsError, readJson, treeHash } from "./fsutil.mjs";
 
 export const EXPERIMENTS = "experiments";
 
+/** Questions that all standing changes of method together may lose. */
+const DRIFT = 2;
+
 /** Folder of a skill of a local plugin. */
 export function skillDir(root, model, skill) {
   const plugin = model.plugins.find((p) => p.kind === "local" && p.skills.includes(skill));
@@ -26,6 +29,7 @@ const isLink = (s) => /^https:\/\/\S+$/.test(s ?? "");
 /** Whether the marks of a comparison are whole: every case, all questions, both sides. */
 function incomplete(cases, exams) {
   const names = Object.keys(exams).sort();
+  if (names.length === 0) return "has no case on its day";
   const pairs = (cases?.length ?? 0) / names.length;
   if (pairs !== 1 && pairs !== 2) return `needs every case (${names.join(", ")}) once, or every case twice`;
   for (const name of names) if (cases.filter((c) => c.case === name).length !== pairs) return `needs every case (${names.join(", ")}) once, or every case twice`;
@@ -46,18 +50,20 @@ function incomplete(cases, exams) {
 export function shortfall(entry, { exams, before, earlier = [] }) {
   if (!isDate(entry.date)) return "has no date";
   if (!entry.why?.trim()) return "does not say why";
-  if (entry.change === "first") return before ? "is not the first entry" : null;
-  if (!before) return 'the first entry has the change "first"';
-  if (entry.change === "fact" || entry.change === "owner") {
-    return isLink(entry.shown) ? null : `needs the link that shows it (\`shown\`)`;
+  if (!["first", "fact", "method", "owner"].includes(entry.change)) return 'has none of the changes "first", "fact", "method", "owner"';
+  if ((entry.change === "first") !== !before) return 'the change "first" is that of the first entry, and only of it';
+  if (entry.change !== "owner" && !entry.takenBack && earlier.some((e) => e.takenBack && e.skill === entry.skill)) {
+    return "was taken back before; the same text is not tried again";
   }
-  if (entry.change !== "method") return 'has none of the changes "fact", "method", "owner"';
+  if (entry.change !== "method") return isLink(entry.shown) ? null : "needs the link that shows it (`shown`)";
   if (entry.against !== before.skill) return `is compared with ${entry.against ?? "nothing"}, not with what stood before it (${before.skill})`;
   const reason = incomplete(entry.cases, exams);
   if (reason) return reason;
   if (entry.takenBack) return null;
-  if (earlier.some((e) => e.takenBack && e.skill === entry.skill)) return "was taken back before; the same text is not tried again";
   if (sum(entry.cases, "skill", "full") < sum(entry.cases, "against", "full") - 1) return "answers fewer questions in full than what it is compared with";
+  // One question at a time would lead down as well.
+  const all = [...earlier.filter((e) => e.change === "method" && !e.takenBack), entry].flatMap((e) => e.cases);
+  if (sum(all, "skill", "full") < sum(all, "against", "full") - DRIFT) return `with the changes before it, answers more than ${DRIFT} questions fewer`;
   if (sum(entry.cases, "skill", "serious") > sum(entry.cases, "against", "serious")) return "leaves more serious findings than what it is compared with";
   return null;
 }
@@ -73,12 +79,13 @@ export function missingResults(root, model) {
         errors.push(`${skill}: no ${rel}`);
         continue;
       }
-      const cases = readJson(path.join(dir, "cases.json"));
-      const exams = Object.fromEntries(cases.map((c) => [c.case, readJson(path.join(dir, `${c.case}.json`)).length]));
+      const cases = readJson(path.join(dir, "cases.json")).map((c) => ({ ...c, questions: readJson(path.join(dir, `${c.case}.json`)).length }));
+      // An entry is measured with the cases of its day.
+      const examsOn = (date) => Object.fromEntries(cases.filter((c) => c.since <= date && !(c.until <= date)).map((c) => [c.case, c.questions]));
       const entries = readJson(path.join(root, rel));
       let before;
       entries.forEach((entry, n) => {
-        const reason = shortfall(entry, { exams, before, earlier: entries.slice(0, n) });
+        const reason = shortfall(entry, { exams: examsOn(entry.date), before, earlier: entries.slice(0, n) });
         if (reason) errors.push(`${rel}, entry ${n + 1}: ${reason}`);
         if (!entry.takenBack) before = entry;
       });
@@ -93,3 +100,10 @@ export function missingResults(root, model) {
 
 /** Whether `now` only adds entries to `was`. */
 export const onlyAdds = (was, now) => JSON.stringify(now.slice(0, was.length)) === JSON.stringify(was);
+
+/** Whether `now` keeps every case of `was`; one may only be ended. */
+export const keepsCases = (was, now) =>
+  was.every((c) => {
+    const { until, ...kept } = now.find((n) => n.case === c.case) ?? {};
+    return JSON.stringify(c.until ? { ...kept, until } : kept) === JSON.stringify(c);
+  });
