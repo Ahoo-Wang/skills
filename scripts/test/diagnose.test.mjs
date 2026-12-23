@@ -424,6 +424,7 @@ const CASES = [
     ['a pattern', 'Read `packages/<package>/AGENTS.md` first.\n'],
     ['a table', '| you change | read first |\n| --- | --- |\n| `packages/a/` | its `AGENTS.md` |\n'],
     ['a link in bold', 'See **[a](./packages/a/AGENTS.md)**.\n'],
+    ['its folder without a slash', '| `packages/a` | the `AGENTS.md` in it |\n'],
   ].map(([how, text]) => [
     `a nested AGENTS.md that the root names by ${how}`,
     [{ 'AGENTS.md': big(3) }, { 'AGENTS.md': big(3) + text, 'packages/a/AGENTS.md': ORDERS }],
@@ -431,6 +432,32 @@ const CASES = [
     [OK],
     ['no file above names'],
   ]),
+
+  // What Claude Code imports need not be a rule file.
+  [
+    'an imported page is not imported any more',
+    [{ 'CLAUDE.md': `${IMPORT}@docs/rules.md\n`, 'AGENTS.md': big(3), 'docs/rules.md': ORDERS }, { 'CLAUDE.md': IMPORT }],
+    CHANGE,
+    ['REFUSED: Claude Code does not load docs/rules.md any more, and no file that it loads names it'],
+  ],
+  [
+    'an imported page is named instead',
+    [
+      { 'CLAUDE.md': `${IMPORT}@docs/rules.md\n`, 'AGENTS.md': big(3), 'docs/rules.md': ORDERS },
+      { 'CLAUDE.md': `${IMPORT}Before a migration read [this](docs/rules.md).\n` },
+    ],
+    CHANGE,
+    [OK],
+  ],
+  [
+    'an imported page gets another name',
+    [
+      { 'CLAUDE.md': `${IMPORT}@docs/rules.md\n@~/mine.md\nAsk \`@a/b.md\` or @team.\n`, 'AGENTS.md': big(3), 'docs/rules.md': ORDERS },
+      { 'docs/rules.md': null, 'docs/guide.md': ORDERS },
+    ],
+    CHANGE,
+    ['line 2 of CLAUDE.md -> @docs/rules.md', 'REFUSED: CLAUDE.md -> @docs/rules.md is not there', 'named  1 that are not there'],
+  ],
 
   // A name that was not there before is no new one because it moved.
   [

@@ -200,7 +200,7 @@ def named(state, by, paths):
     def sends(way):
         name, folder = re.escape(basename(way)), re.escape(dirname(way))
         return (re.search(start + re.escape(way) + end, text)
-                or folder and re.search(f'(?m)^(?=.*{name}).*{start}{folder}/{end}', text)
+                or folder and re.search(f'(?m)^(?=.*{name}).*{start}{folder}(?:/{end}|`)', text)
                 or any(fnmatchcase(way, pattern) for pattern in patterns))
 
     return {path for path in paths if (patterns or basename(path) in text)
@@ -236,6 +236,9 @@ def absent(state):
                 link = unquote(re.split('[?#]', angle or plain)[0])
                 if link and not re.match(r'\w+:|/', link) and not there(normpath(join(here, link))):
                     gone[path, link] = number
+            for to in imports(line.encode()) if basename(path).startswith('CLAUDE') else ():
+                if to.endswith('.md') and not re.match('[~/]', to) and not there(normpath(join(here, to))):
+                    gone[path, '@' + to] = number
             for name in NAME.findall(line):
                 if re.search(r'(^|/)(dist|build|out|target|node_modules)/|\.\.\.', name):
                     continue  # what a build writes, or a name cut short
@@ -345,6 +348,10 @@ def worse(before, after):
                     if misses > had:  # also when it is only named now: an import that became a link
                         less.setdefault(f'misses {misses} bytes of {f}, {had} before', start or 'the root')
         bad += [f'{tool}, started in {start}, {what}' for what, start in less.items()]
+        was, now = ({f for start in state.homes for f in loads(state, tool, start)} for state in (before, after))
+        pages = {f for f in was - now if after.real(f) and f not in after.files}  # imported, and not any more
+        bad += [f'{tool} does not load {f} any more, and no file that it loads names it'
+                for f in sorted(pages - {f for by in now for f in named(after, by, pages)})]
         if any(reads(before, '').values()) and not any(reads(after, '').values()):
             bad.append(f'{tool}, started in the root, does not read any rule file any more')
         bad += [f'{f} holds what {tool} read before, and it neither loads that file nor is sent there: "{min(lines)[:60]}"'
