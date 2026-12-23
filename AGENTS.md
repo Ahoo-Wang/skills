@@ -129,7 +129,8 @@ kept here. `schemas/` says what both files may hold.
 - `skills.lock.json` records each source's URL, branch, commit, paths, its
   `plugins` metadata verbatim, and a hash of every mirrored skill. When only
   commits differ from the previous lock, the previous lock is kept, so an
-  upstream commit that does not change skills produces no diff.
+  upstream commit that changes neither skills nor `plugins.json` produces no diff.
+  One that rewords a plugin's description there is an update for its users.
 
 `.github/workflows/sync-skills.yml` runs sync and check every 6 hours (02:17,
 08:17, 14:17, 20:17 UTC), and `scripts/publish.mjs` commits any change. The
@@ -175,8 +176,11 @@ plugin whose `policy` installs it by default is always refused.
   `npm run build`. Each skill ends with where to
   report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`), and every
   change of it has an entry in `experiments/<skill>/results.json`
-  ([how](experiments/README.md)); tests hold both.
-- **Change marketplace defaults**: edit `package.json`, then `npm run build`.
+  ([how](experiments/README.md)); tests hold both. A second plugin also has to be
+  named in `.github/ISSUE_TEMPLATE/` (`config.yml`, `skill.yml`) and under
+  [Validation](#validation), which no test holds.
+- **Change marketplace defaults**: edit `package.json`, then `npm run build`. The
+  manifests of a plugin kept here are not derived from it: change them too.
 - **Resolve conflicts in generated files**: take either side, but in
   `repos.json` what both want, then rerun `npm run sync` (or `npm run build` if
   no upstream is involved). When it names a plugin that nobody declares any

@@ -69,12 +69,12 @@ codex plugin add ahoo-wow-skills@ahoo-skills
 
 ### 停留在某个状态
 
-`skills.lock.json` 记录每个镜像的 skill 来自哪个上游 commit。想在 Claude Code 中停留在某个状态，
-可以按本仓库的某个 commit 添加插件市场。如果已经添加过，先运行
+`skills.lock.json` 记录每个镜像的 skill 来自哪个上游 commit。想在 Claude Code（2.1.324 或更高版本）中停留在某个状态，
+可以按本仓库的某个 commit 添加插件市场，commit 要写全 40 位，短的会被拒绝。如果已经添加过，先运行
 `/plugin marketplace remove ahoo-skills` 移除它，这也会卸载从中安装的插件。
 
 ```bash
-/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#<commit>
+/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#<完整的 40 位 commit>
 ```
 
 ## 工作原理

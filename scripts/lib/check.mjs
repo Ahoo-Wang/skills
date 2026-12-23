@@ -72,7 +72,12 @@ function checkSkill(dir, name, mirrored, errors, notes) {
   if (fields.name !== name) errors.push(`${file}: frontmatter name "${fields.name ?? ""}" must equal the directory name "${name}"`);
   if (name.length > 64) errors.push(`${file}: Codex loads no skill whose name is longer than 64 characters`);
   if (!fields.description?.trim?.()) errors.push(`${file}: frontmatter has no description`);
-  if (typeof fields.metadata === "string" || Array.isArray(fields.metadata)) errors.push(`${file}: Codex loads no skill whose metadata is not a mapping`);
+  const { metadata } = fields;
+  if (Object.hasOwn(fields, "metadata") && (metadata === null || typeof metadata !== "object" || Array.isArray(metadata))) {
+    errors.push(`${file}: Codex loads no skill whose metadata is not a mapping`);
+  } else if (metadata && Object.hasOwn(metadata, "short-description") && typeof metadata["short-description"] !== "string") {
+    errors.push(`${file}: Codex loads no skill whose metadata.short-description is not a text`);
+  }
 
   // A skill kept here is judged in its review. The owner lets in what he has seen: another content is asked for again.
   if (!mirrored) return;

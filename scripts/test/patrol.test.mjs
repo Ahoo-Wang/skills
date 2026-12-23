@@ -7,9 +7,13 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FAILING, TITLE, failing, isReport, report, repositoryOf } from "../patrol.mjs";
 
-const SCRIPT = fileURLToPath(new URL("../patrol.mjs", import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "patrol-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+// A copy with sources of its own: a source that has to go in a hurry must not turn these tests red.
+const scripts = fileURLToPath(new URL("..", import.meta.url));
+fs.cpSync(scripts, path.join(tmp, "hub/scripts"), { recursive: true, filter: (file) => file !== path.join(scripts, "test") });
+fs.writeFileSync(path.join(tmp, "hub/repos.json"), JSON.stringify({ repos: ["Wow", "CoSec", "CoSky"].map((name) => ({ name, url: `https://github.com/Ahoo-Wang/${name}.git` })) }));
+const SCRIPT = path.join(tmp, "hub/scripts/patrol.mjs");
 
 test("nothing reported is no issue", () => assert.equal(report([]), null));
 

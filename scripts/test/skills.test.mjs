@@ -597,6 +597,8 @@ describe("check, one counterexample for each requirement", () => {
     "a description that is null": [frontmatter("name: local-skill", "description: ~"), /frontmatter has no description/],
     "a description that is a list": [frontmatter("name: local-skill", "description: [a, b]"), /frontmatter has no description/],
     "metadata that is a text": [frontmatter("name: local-skill", "description: x", "metadata: y"), /metadata is not a mapping/],
+    "metadata that is nothing": [frontmatter("name: local-skill", "description: x", "metadata: ~"), /metadata is not a mapping/],
+    "a short description that is a list": [frontmatter("name: local-skill", "description: x", "metadata:", "  short-description: [a]"), /metadata\.short-description is not a text/],
     "a name that Codex refuses": [put(`${LOCAL}/skills/${LONG}/SKILL.md`, skillMd(LONG)), /longer than 64 characters/],
     "a skill name in two plugins": [put(`${LOCAL}/skills/a-skill/SKILL.md`, skillMd("a-skill")), /Skill a-skill is in both a-skills and local-plugin/],
     "a local plugin without skills": [(root) => fs.rmSync(path.join(root, LOCAL, "skills"), { recursive: true }), /local-plugin: local plugin has no skills/],

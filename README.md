@@ -74,12 +74,13 @@ manifest change.
 ### Stay on One State
 
 `skills.lock.json` records the upstream commit each mirrored skill comes from.
-To stay on one state in Claude Code, add the marketplace at a commit of this
-repository. If you have added it already, remove it first with
+To stay on one state in Claude Code (2.1.324 or later), add the marketplace at a
+commit of this repository, with all 40 digits of it: a short one is refused. If
+you have added it already, remove it first with
 `/plugin marketplace remove ahoo-skills`, which also uninstalls its plugins.
 
 ```bash
-/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#<commit>
+/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#<all 40 digits of the commit>
 ```
 
 ## How It Works
