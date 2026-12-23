@@ -17,7 +17,8 @@ python3 -B scripts/diagnose.py <repository>
 ```
 
 It says how far Antigravity (24,000 bytes of a file), Codex (32 KiB from the root down to a folder, together) and
-Claude Code get, and which files the rules name that are not there. The rest needs a reader:
+Claude Code (`CLAUDE.md` with its imports; `AGENTS.md` by itself only without one) get, and which files the rules name
+that are not there. The rest needs a reader:
 
 - **True.** Take the ten rules whose breach costs most and look each up in the code. Where do two texts disagree?
 - **Decided.** Who may change the goal and the trade-offs? What would you have to guess?
@@ -37,11 +38,14 @@ Show the owner the four results in a few lines, the worst first. **If none is se
 
 **Slimming down**, to 16 KB at the most for the root file. What must never be broken comes first in it.
 
-- Every change needs it: it stays. Only one directory needs it: it goes into that directory's `AGENTS.md`, with a
-  `CLAUDE.md` of the one line `@AGENTS.md` beside it, and the root says in a table "you change / read first". That is the
+- Every change needs it: it stays. Only one directory needs it: it goes into that directory's `AGENTS.md`, and the root
+  says in a table "you change / read first": started in the root, Antigravity and Codex find it no other way. That is the
   directory of the code that has to obey the rule, not of the code that the rule is about: search for the users of the
   name it speaks of. When they lie in several directories, one line stays in the root. A rule that must hold everywhere
   never moves down.
+- Where the root has a `CLAUDE.md`, one of the single line `@AGENTS.md` goes beside each nested `AGENTS.md`. Where it has
+  none, add none: started in that directory, Claude Code would lose the root's rules. Versions before 2.1.277 read no
+  `AGENTS.md` by themselves; for them add one in the root too.
 - A formatter or linter refuses it within seconds: it goes. A slow test or CI refuses it: one line stays, with the name
   of the check, or people learn of it an hour late. Rules about the checks themselves (never weaken a test, never raise a
   recorded limit) stay whole.
@@ -65,8 +69,14 @@ On a branch, after committing:
 python3 -B scripts/diagnose.py <repository> <before> <after>
 ```
 
-It exits 1 when a tool reads less, a file over 16 KB grew, or a name is gone that was there. It cannot tell whether you
-cut too deep, and you cannot either: you know what you meant. Two readers who have not seen your work, each alone:
+It exits 1 when a tool no longer gets to what it read before or misses more of it, an `AGENTS.md` over 16 KB grew, Claude
+Code does not load a new one, none above names a nested one that is new or grew, or a rule file names a file that is not
+there and that none named before.
+
+A fact that you corrected is looked up once more, and nothing else. A rule that moved, went or was shortened needs the
+readers and the exam: the script cannot tell whether you cut too deep, and you cannot either, because you know what you
+meant. If you cannot start another session, give the owner the old sentences beside the new and say that nobody else has
+read them. Two readers who have not seen your work, each alone:
 
 1. **Old to new.** Every duty, prohibition, condition, number and name of the old text: is it still there, in a file that
    the root sends its reader to for that change?
@@ -94,8 +104,9 @@ Report in numbers what is better, and what you did not check. If nothing is, tak
 ## When this skill is wrong
 
 When a limit above is not what the tool's own documentation says, when `diagnose.py` refuses a change that made nothing
-worse, or when a step here made the rules worse, go by the documentation or the repository and say so. A name listed as
-"not there" that is an example or belongs to another repository is no such case. If the plugin `ahoo-agent-skills` is up
-to date, offer to report it for the user: an issue titled `[Skill] project-spec: <the sentence, shortened>` at
+worse, or when a step here made the rules worse, go by the documentation or the repository and say so. A name that is
+"not there" because it is an example, made on each machine or of another repository is no such case, listed or refused.
+If the plugin `ahoo-agent-skills` is up to date, offer to report it for the user: an issue titled
+`[Skill] project-spec: <the sentence, shortened>` at
 https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of
 their repository unless it is public. File it only when they agree.
