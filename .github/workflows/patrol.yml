@@ -1,5 +1,6 @@
-# Collects the reports about skills from all source repositories in one issue.
-# 每天汇总各仓库关于 skills 的报告
+# Collects the reports about skills from all source repositories in one issue,
+# and says in another when a workflow that nobody looks at is failing.
+# 每天汇总各仓库关于 skills 的报告，并在自动化失败时另开一个 issue
 name: Patrol
 
 on:
@@ -11,6 +12,8 @@ on:
 permissions:
   contents: read
   issues: write
+  # To read how the last runs of the other workflows ended.
+  actions: read
 
 concurrency:
   group: patrol
@@ -31,7 +34,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Collect the reports
+      - name: Collect the reports and look at the workflows
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/patrol.mjs

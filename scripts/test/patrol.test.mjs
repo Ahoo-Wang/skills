@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { TITLE, report, repositoryOf } from "../patrol.mjs";
+import { FAILING, TITLE, failing, isReport, report, repositoryOf } from "../patrol.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../patrol.mjs", import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "patrol-"));
@@ -24,10 +24,45 @@ test("reports are listed by age, by number alone", () => {
 
 test("a clone URL names its repository", () => {
   assert.equal(repositoryOf("https://github.com/Ahoo-Wang/Wow.git"), "Ahoo-Wang/Wow");
+  assert.equal(repositoryOf("https://github.com/Ahoo-Wang/skills"), "Ahoo-Wang/skills");
+  for (const url of ["git@github.com:Ahoo-Wang/Wow.git", "https://github.com/Ahoo-Wang/Wow/", "https://gitlab.com/Ahoo-Wang/Wow.git", undefined]) {
+    assert.throws(() => repositoryOf(url), /is not https:\/\/github\.com/, String(url));
+  }
+});
+
+test("a title is recognized however its writer spelled the prefix", () => {
+  for (const title of ["[Skill] x: y", "[skill] x", "[SKILL] x", "[Skill]x", "[Skill]: x", " [Skill] x", "[Skill]\u3000x", "【Skill】x", "[ skill ] x"]) {
+    assert.ok(isReport(title), title);
+  }
+  for (const title of ["My skills list", "Skill: x", "[Skills] x", "Fix [Skill] x"]) assert.ok(!isReport(title), title);
+});
+
+const NOW = Date.parse("2026-12-22T03:47:00Z");
+const ran = (conclusion, started = "2026-12-22T02:20:00Z", number = 1) => ({ conclusion, started, url: `https://runs/${number}` });
+
+test("workflows that succeeded are no issue", () => {
+  assert.equal(failing({ "sync-skills.yml": [ran("success")], "pages.yml": [ran("success", "2026-10-01T00:00:00Z")] }, NOW), null);
+  assert.equal(failing({ "sync-skills.yml": [ran(null), ran("success")], "pages.yml": [] }, NOW), null, "a run that is not finished says nothing");
+  assert.equal(failing({ "pages.yml": [ran(null), ran("cancelled"), ran("success")] }, NOW), null, "a newer run took the place of a waiting one");
+});
+
+test("a workflow whose last finished run failed is named with that run", () => {
+  const body = failing({ "sync-skills.yml": [ran("success")], "pages.yml": [ran(null), ran("failure", undefined, 7), ran("success")] }, NOW);
+  assert.match(body, /^- `pages\.yml`: its last run ended with failure, https:\/\/runs\/7$/m);
+  assert.doesNotMatch(body, /sync-skills/);
+  assert.match(failing({ "pages.yml": [ran("cancelled"), ran("success")] }, NOW), /ended with cancelled/);
+});
+
+test("a sync that has not succeeded for more than a day is named, whatever its last run was", () => {
+  const late = failing({ "sync-skills.yml": [ran("failure"), ran("success", "2026-12-21T02:20:00Z")] }, NOW);
+  assert.match(late, /^- `sync-skills\.yml`: its last run ended with failure, https:\/\/runs\/1; it has not succeeded since 2026-12-21$/m);
+  assert.match(failing({ "sync-skills.yml": [ran("success", "2026-12-20T02:20:00Z")] }, NOW), /^- `sync-skills\.yml`: it has not succeeded since 2026-12-20$/m);
+  assert.match(failing({ "sync-skills.yml": [ran("failure"), ran("failure")] }, NOW), /none of its last 2 runs succeeded/);
 });
 
 // A `gh` that keeps issues in a file and applies the filters it is given.
 const store = path.join(tmp, "issues.json");
+const runs = path.join(tmp, "runs.json");
 fs.writeFileSync(
   path.join(tmp, "gh"),
   `#!/usr/bin/env node
@@ -37,12 +72,27 @@ const file = ${JSON.stringify(store)};
 const db = JSON.parse(fs.readFileSync(file, "utf8"));
 const a = process.argv.slice(2);
 const after = (name) => a[a.indexOf(name) + 1];
-if (a[0] === "api") {
+// From a file: on macOS a child now and then waits forever for the end of its input.
+const filter = (value) => {
+  if (value.length === 0) return;
+  const input = file + "." + process.pid;
+  fs.writeFileSync(input, JSON.stringify(value));
+  process.stdout.write(execFileSync("jq", ["-r", after("--jq"), input]));
+  fs.rmSync(input);
+};
+const workflow = /^repos\\/Ahoo-Wang\\/skills\\/actions\\/workflows\\/([^/]+)\\/runs\\?branch=main&/.exec(a[1]);
+if (a[0] === "api" && workflow) {
+  filter({ workflow_runs: JSON.parse(fs.readFileSync(${JSON.stringify(runs)}, "utf8"))[workflow[1]] });
+} else if (a[0] === "api") {
   if (!a.includes("--paginate")) throw new Error("the first page is not all");
   const [, repository, query] = /^repos\\/([^/]+\\/[^/]+)\\/issues\\?(.*)$/.exec(a.find((x) => x.startsWith("repos/")));
+  if (repository === process.env.UNREADABLE) {
+    console.error("gh: Not Found (HTTP 404)");
+    process.exit(1);
+  }
   const creator = new URLSearchParams(query).get("creator");
   const rows = db.filter((i) => i.repository === repository && i.state === "open" && (!creator || i.user.login === creator));
-  process.stdout.write(execFileSync("jq", ["-r", after("--jq")], { input: JSON.stringify(rows) }));
+  filter(rows);
 } else {
   const number = Number(a[2]);
   const issue = db.find((i) => i.repository === after("--repo") && i.number === number);
@@ -59,10 +109,16 @@ const HUB = "Ahoo-Wang/skills";
 const issue = (repository, number, title, extra = {}) => ({
   repository, number, title, state: "open", body: "", pull_request: null, created_at: `2026-12-${String(number).padStart(2, "0")}T01:02:03Z`, user: { login: "somebody" }, ...extra,
 });
+const conclude = (sync, pages) => {
+  const rows = (conclusion, workflow) => [{ conclusion, status: "completed", run_started_at: new Date().toISOString(), html_url: `https://runs/${workflow}` }];
+  fs.writeFileSync(runs, JSON.stringify({ "sync-skills.yml": rows(sync, "sync"), "pages.yml": rows(pages, "pages") }));
+};
+conclude("success", "success");
 const patrol = (issues, env = { GITHUB_ACTIONS: "true" }) => {
   if (issues) fs.writeFileSync(store, JSON.stringify(issues));
   const { GITHUB_ACTIONS, ...rest } = process.env;
-  const out = execFileSync("node", [SCRIPT], { encoding: "utf8", env: { ...rest, ...env, PATH: `${tmp}${path.delimiter}${process.env.PATH}` } });
+  const { stdout: out, stderr, status } = spawnSync("node", [SCRIPT], { encoding: "utf8", env: { ...rest, ...env, PATH: `${tmp}${path.delimiter}${process.env.PATH}` } });
+  assert.equal(status, env.UNREADABLE ? 1 : 0, stderr);
   const all = JSON.parse(fs.readFileSync(store, "utf8"));
   return { out, own: all.filter((i) => i.user.login === "github-actions[bot]"), all };
 };
@@ -96,4 +152,26 @@ test("outside GitHub Actions nothing is written", () => {
   const { out, own } = patrol([issue("Ahoo-Wang/Wow", 3, "[Skill] x")], {});
   assert.match(out, /Wow#3/);
   assert.equal(own.length, 0);
+});
+
+test("a source that cannot be read is one line, the others are reported, and the issue stays open", () => {
+  const env = { GITHUB_ACTIONS: "true", UNREADABLE: "Ahoo-Wang/CoSky" };
+  const { own, all } = patrol([issue("Ahoo-Wang/Wow", 3, "[skill]wow-develop: x"), issue("Ahoo-Wang/CoSky", 4, "[Skill] y")], env);
+  assert.deepEqual(own.map((i) => [i.title, i.state]), [[TITLE, "open"]]);
+  assert.match(own[0].body, /^- Ahoo-Wang\/Wow#3, since 2026-12-03\n- CoSky could not be read, so its reports are missing here$/m);
+
+  const left = patrol(all.filter((i) => i.repository !== "Ahoo-Wang/Wow"), env);
+  assert.deepEqual(left.own.map((i) => [i.state, /Wow#3/.test(i.body), /CoSky could not be read/.test(i.body)]), [["open", false, true]]);
+});
+
+test("workflows that fail have an issue of their own", () => {
+  conclude("success", "failure");
+  const first = patrol([]);
+  assert.deepEqual(first.own.map((i) => [i.title, i.state]), [[FAILING, "open"]]);
+  assert.match(first.own[0].body, /^- `pages\.yml`: its last run ended with failure, https:\/\/runs\/pages$/m);
+  assert.match(patrol().out, /up to date/);
+
+  conclude("success", "success");
+  const healed = patrol([...first.all, issue("Ahoo-Wang/Wow", 3, "[Skill] x")]);
+  assert.deepEqual(healed.own.map((i) => [i.title, i.state]).sort(), [[FAILING, "closed"], [TITLE, "open"]]);
 });
