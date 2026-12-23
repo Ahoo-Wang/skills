@@ -56,7 +56,7 @@
           <a href="#how">How it works</a>
           <a href="https://github.com/Ahoo-Wang/skills">GitHub</a>
         </nav>
-        <div class="lang-switch" role="group" aria-label="Language"><a href="./" hreflang="en" lang="en" data-lang="en" aria-current="page">EN</a><a href="./zh-CN/" hreflang="zh-CN" lang="zh-CN" data-lang="zh-CN">中文</a></div>
+        <div class="lang-switch" role="group" aria-label="Language"><a href="./?lang=en" hreflang="en" lang="en" aria-current="page">EN</a><a href="./zh-CN/?lang=zh-CN" hreflang="zh-CN" lang="zh-CN">中文</a></div>
       </div>
     </header>
     <main id="main">
@@ -98,18 +98,18 @@
             <article class="panel reveal">
               <h3>Claude Code</h3>
               <ol class="steps">
-                <li><span>Add the marketplace</span><div class="cmd"><code>/plugin marketplace add https://github.com/Ahoo-Wang/skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div></li>
-                <li><span>Install a plugin</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div></li>
+                <li><span>Add the marketplace</span><div class="cmd"><code>/plugin marketplace add https://github.com/Ahoo-Wang/skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin marketplace add https://github.com/Ahoo-Wang/skills" hidden>Copy</button></div></li>
+                <li><span>Install a plugin</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-wow-skills@ahoo-skills" hidden>Copy</button></div></li>
               </ol>
-              <p class="hint">Run <code>/plugin update</code> to pick up new versions.</p>
+              <p class="hint">Run <code>/plugin marketplace update ahoo-skills</code> to update every plugin you installed from here, and <code>/reload-plugins</code> if a running session still has the old version. Automatic updates are off by default; turn them on under <code>/plugin</code> → Marketplaces → ahoo-skills.</p>
             </article>
             <article class="panel reveal">
               <h3>Codex</h3>
               <ol class="steps">
-                <li><span>Add the marketplace</span><div class="cmd"><code>codex plugin marketplace add Ahoo-Wang/skills --ref main</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div></li>
-                <li><span>Install a plugin</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div></li>
+                <li><span>Add the marketplace</span><div class="cmd"><code>codex plugin marketplace add Ahoo-Wang/skills --ref main</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin marketplace add Ahoo-Wang/skills --ref main" hidden>Copy</button></div></li>
+                <li><span>Install a plugin</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-wow-skills@ahoo-skills" hidden>Copy</button></div></li>
               </ol>
-              <p class="hint">Replace <code>ahoo-wow-skills</code> with any plugin below.</p>
+              <p class="hint">Replace <code>ahoo-wow-skills</code> with any plugin below. Codex updates installed plugins when it starts; <code>codex plugin marketplace upgrade ahoo-skills</code> does it at once. New sessions use the new version.</p>
             </article>
           </div>
         </div>
@@ -120,7 +120,7 @@
           <div class="section-head reveal">
             <p class="kicker">02 / plugins</p>
             <h2 id="plugins-title">Plugins</h2>
-            <p>One plugin per source project. Each skill links to its full instructions.</p>
+            <p>One plugin per source project, and those maintained in this repository. Each skill links to its full instructions.</p>
           </div>
           <div class="toolbar">
             <nav aria-label="Jump to a plugin"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
@@ -140,8 +140,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-agent-skills/skills/project-spec/SKILL.md"><code>project-spec</code></a><p lang="en">Make a repository&#39;s rules work for the people and agents who follow them - AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a constitution or top-level spec.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-agent-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-agent-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-agent-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -157,8 +157,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-coapi-skills/skills/coapi-developer/SKILL.md"><code>coapi-developer</code></a><p lang="en">Help developers use and maintain CoApi, a Spring HTTP Interface client auto-configuration library for typed @HttpExchange proxies backed by reactive WebClient or synchronous RestClient.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-coapi-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-coapi-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-coapi-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-coapi-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -175,8 +175,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cocache-skills/skills/cocache-extend/SKILL.md"><code>cocache-extend</code></a><p lang="en">Implement or fix a CoCache CoherenceBackend (L1Store or FutureL1Store, plus InvalidationChannel) outside the CoCache repository: a new L1 store, a different invalidation transport, or a decorating backend, verified with…</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-cocache-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-cocache-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cocache-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-cocache-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -196,8 +196,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cosec-skills/skills/cosec-troubleshoot/SKILL.md"><code>cosec-troubleshoot</code></a><p lang="en">Diagnose CoSec 8.0 failures - startup failures (unknown cosec.* keys, pipeline mode, Redis eviction check, missing TokenStore or revocation reader, route maps, actuator endpoints on a gateway), instances that stay not…</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-cosec-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-cosec-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosec-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-cosec-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -216,8 +216,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cosid-skills/skills/cosid-strategy-guide/SKILL.md"><code>cosid-strategy-guide</code></a><p lang="en">Choose a CosId 5 ID generation strategy for Java distributed systems.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-cosid-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-cosid-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosid-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-cosid-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -234,8 +234,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-cosky-skills/skills/cosky-migration/SKILL.md"><code>cosky-migration</code></a><p lang="en">Move applications and data from CoSky 5.x/6.x to CoSky 8.0.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-cosky-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-cosky-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-cosky-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-cosky-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -259,8 +259,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-fetcher-skills/skills/fetcher-v6-migration/SKILL.md"><code>fetcher-v6-migration</code></a><p lang="en">Upgrade a project from Fetcher 5.x to 6.0.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-fetcher-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-fetcher-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fetcher-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-fetcher-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -276,8 +276,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-fluent-assert-skills/skills/fluent-assert/SKILL.md"><code>fluent-assert</code></a><p lang="en">Write and refactor Kotlin assertions with FluentAssert&#39;s AssertJ-backed <code>.assert()</code> extensions and <code>assertThrownBy</code>.</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-fluent-assert-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-fluent-assert-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-fluent-assert-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-fluent-assert-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -294,8 +294,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-simba-skills/skills/simba-testing/SKILL.md"><code>simba-testing</code></a><p lang="en">Guide for testing code built on Simba 5 (leader election and distributed locks).</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-simba-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-simba-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-simba-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-simba-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -317,8 +317,8 @@
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-wow-skills/skills/wow-view-host/SKILL.md"><code>wow-view-host</code></a><p lang="en">Wire the Wow View Engine into a host app over Wow V10 services: one engine with query-route sources, datasets and a view store (MemoryViewStore, WowViewStore), ViewHost, bind and routes, commands on records as declared…</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="Install ahoo-wow-skills">
-            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
-            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command" hidden>Copy</button></div>
+            <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-wow-skills@ahoo-skills" hidden>Copy</button></div>
+            <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-wow-skills@ahoo-skills" hidden>Copy</button></div>
           </div>
         </article>
           </div>
@@ -331,11 +331,11 @@
             <p class="kicker">03 / how it works</p>
             <h2 id="how-title">How it works</h2>
           </div>
-          <div class="pipeline reveal" role="img" aria-label="How skills reach your agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 source repos</strong><small>skills next to the code</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>Sync every 6h</strong><small>pinned to upstream commits</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>10 plugins</strong><small>versioned by content</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>Your agent</strong><small>Claude Code · Codex</small></div></div>
+          <div class="pipeline reveal" role="img" aria-label="How skills reach your agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 source repos</strong><small>skills next to the code</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>Sync every 6h</strong><small>source commits on record</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>10 plugins</strong><small>versioned by content</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>Your agent</strong><small>Claude Code · Codex</small></div></div>
           <ol class="facts">
-          <li class="reveal"><span class="fact-index">01</span><h3>Maintained by each project</h3><p>Skills live in each project&#39;s own repository, next to the code they describe, and change in the same pull requests.</p></li>
-          <li class="reveal"><span class="fact-index">02</span><h3>Synced every 6 hours</h3><p>This marketplace mirrors them on a schedule and pins every plugin to an exact upstream commit, so what you install is reproducible.</p></li>
-          <li class="reveal"><span class="fact-index">03</span><h3>Updated only when content changes</h3><p>A plugin&#39;s version is a hash of its files. Your agent gets an update when that plugin&#39;s skills change, never for unrelated commits.</p></li>
+          <li class="reveal"><span class="fact-index">01</span><h3>Maintained by each project</h3><p>A project&#39;s skills live in its own repository, next to the code they describe, and change in the same pull requests. Skills that belong to no single project are maintained in this repository.</p></li>
+          <li class="reveal"><span class="fact-index">02</span><h3>Synced every 6 hours</h3><p>This marketplace mirrors the projects&#39; skills on a schedule and records the upstream commit each of them comes from. To stay on one state in Claude Code, add the marketplace at one of its commits: <code>/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#&lt;commit&gt;</code>.</p></li>
+          <li class="reveal"><span class="fact-index">03</span><h3>Updated only when content changes</h3><p>A plugin&#39;s version is a hash of its files and manifests. Your agent gets an update when those change, never for unrelated commits: Codex when it starts, Claude Code when you update the marketplace or have turned automatic updates on.</p></li>
           </ol>
         </div>
       </section>
@@ -351,5 +351,6 @@
         </nav>
       </div>
     </footer>
+    <p class="visually-hidden" id="copy-status" role="status"></p>
   </body>
 </html>
