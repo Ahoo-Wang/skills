@@ -278,6 +278,86 @@ test("every skill kept here has a result that stands for its present state", () 
   });
 }
 
+// What a session may merge itself. A plain block, as above.
+{
+  const TEXT = `---
+name: project-spec
+description: x
+---
+
+The limit is 24,000 bytes, see [the page](https://example.com/limits). Read \`AGENT.md\` first, then
+run \`npm test\`.
+
+\`\`\`bash
+npm test
+\`\`\`
+
+After that:
+
+    npm run build
+`;
+  const HASH = "0123456789012345678901234567890123456789";
+  const start = () => {
+    const dir = hub();
+    fs.writeFileSync(path.join(dir, SKILL, "SKILL.md"), TEXT);
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "x");
+    return dir;
+  };
+  const entry = { date: day(0), change: "fact", why: "x", shown: `https://github.com/a/b/blob/${HASH}/c.md#L1` };
+  const facts = (dir) => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "facts", "main"], { encoding: "utf8" });
+  const edit = (dir, rel, change) => fs.writeFileSync(path.join(dir, rel), change(fs.readFileSync(path.join(dir, rel), "utf8")));
+  const correct = (dir, change = (text) => text.replace("24,000", "32,000").replace("AGENT.md", "AGENTS.md")) => {
+    edit(dir, `${SKILL}/SKILL.md`, change);
+    save(dir, [...entries(dir), entry]);
+  };
+
+  test("only facts: a number and a name are corrected", () => {
+    const dir = start();
+    correct(dir);
+    // What `build` writes of it.
+    for (const tool of ["claude", "codex"]) edit(dir, `plugins/ahoo-agent-skills/.${tool}-plugin/plugin.json`, (text) => text.replace(/"version": ".*"/, '"version": "1.0.0+0"'));
+    assert.deepEqual([facts(dir).stderr, facts(dir).status], ["", 0]);
+  });
+
+  test("only facts: the source is code at a commit or a tool maker's page", () => {
+    const dir = start();
+    const verdict = (shown) => {
+      git(dir, "checkout", "-q", "--", ".");
+      correct(dir);
+      save(dir, [...entries(dir).slice(0, -1), { ...entry, shown }]);
+      return facts(dir).status;
+    };
+    for (const link of [`https://github.com/a/b/commit/${HASH}`, "https://code.claude.com/docs/en/memory"]) assert.equal(verdict(link), 0, link);
+    for (const link of ["https://example.com", "https://github.com/a/b/blob/main/c.md", `https://github.com/a/b/tree/${HASH}`, "https://code.claude.com", "https://code.claude.com@example.com/a", "http://code.claude.com/docs"]) assert.equal(verdict(link), 1, link);
+  });
+
+  const text = (from, to) => (dir) => correct(dir, (was) => was.replace(from, to));
+  const refused = {
+    "no entry": [(dir) => edit(dir, `${SKILL}/SKILL.md`, (t) => t.replace("24,000", "32,000")), /no new entry/],
+    "a new entry of another change": [(dir) => { correct(dir); save(dir, [...entries(dir), { ...entry, change: "owner" }]); }, /of the change "owner"/],
+    "another description": [text("description: x", "description: y"), /SKILL\.md: the frontmatter/],
+    "another command in a code block": [text("\nnpm test\n", "\nnpm run all\n"), /SKILL\.md: a code block/],
+    "another command in an indented block": [text("run build", "run all"), /SKILL\.md: a code block/],
+    "another command in inline code": [text("`npm test`", "`npm run\nall`"), /SKILL\.md: a command in inline code/],
+    "a name that becomes a command": [text("`AGENT.md`", "`rm -r .`"), /SKILL\.md: a command in inline code/],
+    "another link": [text("com/limits", "com/other"), /SKILL\.md: a link/],
+    "a script": [(dir) => { correct(dir); fs.appendFileSync(path.join(dir, SKILL, "scripts/diagnose.py"), "#\n"); }, /diagnose\.py is no Markdown/],
+    "a new file": [(dir) => { correct(dir); fs.writeFileSync(path.join(dir, SKILL, "new.md"), "x\n"); }, /new\.md is new/],
+    "a file that is gone": [(dir) => { correct(dir); fs.rmSync(path.join(dir, SKILL, "references/top-level-spec.md")); }, /top-level-spec\.md is new, gone/],
+    "another description of the plugin": [(dir) => { correct(dir); edit(dir, "plugins/ahoo-agent-skills/.claude-plugin/plugin.json", (t) => t.replace('"description": "', '"description": "x')); }, /plugin\.json: more than the version/],
+    "an ended case": [(dir) => { correct(dir); edit(dir, `${EXPERIMENTS}/project-spec/cases.json`, (t) => JSON.stringify(JSON.parse(t).map((c) => ({ ...c, until: "2027-01-01" })))); }, /cases\.json is no Markdown/],
+  };
+  for (const [name, [change, why]] of Object.entries(refused)) test(`only facts: refuses ${name}`, () => {
+    const dir = start();
+    change(dir);
+    const { status, stderr } = facts(dir);
+    assert.equal(status, 1);
+    assert.match(stderr, why);
+  });
+}
+
 test("each case has twenty questions with the right and the likely wrong answer", () => {
   const dir = path.join(root, EXPERIMENTS, "project-spec");
   for (const c of JSON.parse(fs.readFileSync(path.join(dir, "cases.json"), "utf8"))) {

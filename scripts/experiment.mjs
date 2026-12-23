@@ -6,6 +6,7 @@
 //   node scripts/experiment.mjs view <repository> <new folder>
 //   node scripts/experiment.mjs record <skill> <file with the result> <sides.json> <model>
 //   node scripts/experiment.mjs added <git revision>
+//   node scripts/experiment.mjs facts <git revision>
 //
 // `prepare` clones the repository of the case at its commit once for each
 // side, puts the skill beside it (as it is in this checkout, and as it was at
@@ -16,14 +17,16 @@
 // `view` makes what readers get to see. `record` keeps what the workflow
 // returned, and prints the row for the entry. `added` refuses results that were
 // changed or removed since the revision, and new ones that do not fit it.
+// `facts` refuses what a session may not merge itself (AGENTS.md, step 6), as
+// far as a machine can tell.
 import { execFileSync } from "node:child_process";
 import { randomInt, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, countOf, isWhole, keepsCases, onlyAdds, skillDir, stateOf, unaddable } from "./lib/experiments.mjs";
+import { PATHS, deriveFiles, loadPlugins } from "./lib/catalog.mjs";
+import { EXPERIMENTS, changedParts, countOf, isSource, isWhole, keepsCases, onlyAdds, skillDir, stateOf, unaddable } from "./lib/experiments.mjs";
 import { SkillsError, fail, formatJson, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -199,12 +202,46 @@ const commands = {
     }
     console.log("Results are only added");
   },
+
+  facts(revision) {
+    const reasons = [];
+    const added = Object.entries(sinceThen(revision)).flatMap(([skill, { entries, stood }]) => entries.slice(stood).map((entry) => [skill, entry]));
+    if (!added.length) reasons.push("no new entry says what is corrected");
+    for (const [skill, { change, shown }] of added) {
+      if (change !== "fact") reasons.push(`${skill}: a new entry is of the change "${change}"`);
+      else if (!isSource(shown)) reasons.push(`${skill}: ${shown} is neither GitHub at a full commit hash nor a page of a tool maker's documentation`);
+    }
+    const model = loadPlugins(root);
+    const derived = deriveFiles(root, model);
+    const local = model.plugins.filter((p) => p.kind === "local");
+    const isText = (rel) => rel.endsWith(".md") && local.some((p) => p.skills.some((skill) => rel.startsWith(`${PATHS.plugins}/${p.name}/skills/${skill}/`)));
+    const isManifest = (rel) => derived.has(rel) && local.some((p) => rel.startsWith(`${PATHS.plugins}/${p.name}/`));
+    const changes = [
+      ...lines(git(root, "diff", "--name-status", "--no-renames", revision)).map((line) => line.split("\t")),
+      ...lines(git(root, "ls-files", "--others", "--exclude-standard")).map((rel) => ["A", rel]),
+    ];
+    for (const [status, rel] of changes) {
+      if (/^experiments\/[^/]+\/results\.json$/.test(rel)) continue;
+      if (status !== "M") {
+        reasons.push(`${rel} is new, gone or of another kind`);
+        continue;
+      }
+      const [was, is] = [show(revision, rel), fs.readFileSync(path.join(root, rel), "utf8")];
+      const withoutVersion = (text) => ({ ...JSON.parse(text), version: "" });
+      if (isText(rel)) reasons.push(...changedParts(was, is).map((kind) => `${rel}: ${kind} is not the same as before`));
+      else if (isManifest(rel)) {
+        if (!isDeepStrictEqual(withoutVersion(was), withoutVersion(is))) reasons.push(`${rel}: more than the version changed`);
+      } else if (!derived.has(rel) || Object.hasOwn(PATHS.readmes, rel)) reasons.push(`${rel} is no Markdown of a skill kept here`);
+    }
+    if (reasons.length) fail(`the owner merges this, because\n- ${reasons.join("\n- ")}`);
+    console.log("As far as a machine can tell, only facts are corrected. Whether the sources are right, and neither a step nor a warning changed, a reader has to tell");
+  },
 };
 
 const [command, ...args] = process.argv.slice(2);
-const needed = { state: 1, prepare: 3, view: 2, record: 4, added: 1 };
+const needed = { state: 1, prepare: 3, view: 2, record: 4, added: 1, facts: 1 };
 if (!Object.hasOwn(needed, command ?? "") || args.length < needed[command]) {
-  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [<revision>] | view <repository> <folder> | record <skill> <file> <sides.json> <model> | added <revision>");
+  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [<revision>] | view <repository> <folder> | record <skill> <file> <sides.json> <model> | added <revision> | facts <revision>");
   process.exit(2);
 }
 try {

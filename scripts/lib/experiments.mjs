@@ -1,6 +1,7 @@
 // The results by which a skill kept here may change what it teaches
 // (experiments/README.md): their shape, the line they have to reach, and the
-// state of the skill they speak about.
+// state of the skill they speak about. At the end, what of a changed text a
+// session may merge itself.
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -183,3 +184,59 @@ export const keepsCases = (was, now) =>
       return isDeepStrictEqual(c.until ? n : kept, c);
     }),
   );
+
+/** Where the makers of the agent tools document them. */
+const DOCS = ["code.claude.com", "docs.claude.com", "platform.claude.com", "developers.openai.com", "antigravity.google", "agentskills.io"];
+
+/** Whether a link shows code that nobody can change any more, or a page of a tool maker's documentation. */
+export function isSource(link) {
+  if (/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(blob\/[0-9a-f]{40}\/|commit\/[0-9a-f]{40}([/?#]|$))\S*$/.test(link ?? "")) return true;
+  const url = isLink(link) && URL.canParse(link) && new URL(link);
+  return Boolean(url) && DOCS.includes(url.host) && url.pathname !== "/";
+}
+
+/**
+ * Whether inline code may be a command, a script or a package: it holds a blank
+ * or a sign of these, ends like a script, or is one word like `make`. So
+ * `AGENTS.md` and `maxDepth` are names. What a machine cannot tell apart, the
+ * owner looks at.
+ */
+const isCommand = (code) => /[\s:@$=|&;<>]|^[-~/]|^\.\.?\/|\.(sh|py|rb|[cm]?[jt]s|kts|ps1|bat|cmd)$|^[a-z][a-z0-9-]*$/.test(code);
+
+/** What of a Markdown text is more than prose, by kind. */
+function fixedParts(text) {
+  const blocks = [];
+  const prose = [];
+  let fence = null;
+  let indented = false;
+  let last = "";
+  for (const line of text.split(/\r?\n/)) {
+    const [, mark, rest] = /^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
+    indented = !fence && /^( {4}|\t)/.test(line) && (indented || !last.trim());
+    if (fence) {
+      blocks.push(line);
+      if (mark?.startsWith(fence) && !rest.trim()) fence = null;
+    } else if (mark && !(mark[0] === "`" && rest.includes("`"))) {
+      blocks.push(line);
+      fence = mark;
+    } else (indented ? blocks : prose).push(line);
+    last = line;
+  }
+  const all = (from, pattern, group) => [...from.matchAll(pattern)].map((m) => m[group].replace(/\s+/g, " "));
+  return {
+    "the frontmatter": /^---\r?\n[\s\S]*?\n---(?=\r?\n|$)/.exec(text)?.[0],
+    "a code block": blocks,
+    "a command in inline code": all(prose.join("\n"), /(?<!`)(`+)(?!`)((?:(?!\n\s*\n)[\s\S])+?)(?<!`)\1(?!`)/g, 2).filter((code) => isCommand(code.trim())),
+    "a link": [
+      ...all(text, /[a-z][a-z0-9+.-]*:\/\/[^\s<>"`]+/gi, 0).map((url) => url.replace(/[.,;:!?)\]*_]+$/, "")),
+      ...all(text, /\]\(\s*<?([^)\s>]+)/g, 1),
+      ...all(text, /^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)/gm, 1),
+    ],
+  };
+}
+
+/** The kinds of things, beside prose, that are not the same in two states of a Markdown text. */
+export function changedParts(was, now) {
+  const before = fixedParts(was);
+  return Object.entries(fixedParts(now)).filter(([kind, parts]) => !isDeepStrictEqual(parts, before[kind])).map(([kind]) => kind);
+}
