@@ -113,6 +113,12 @@ test("every skill kept here has a result that stands for its present state", () 
     save(same, [...was, method([good[0], { case: "simba", lost: "a: no rule file is left" }], { takenBack: true })]);
     assert.deepEqual(missingResults(same, model), []);
   });
+  test("a changed skill: a small addition is read and not measured", () => {
+    const addition = { date: "2026-12-24", skill: state, change: "addition", why: "x", readers: "one medium, mended" };
+    assert.equal(verdict(addition), "");
+    for (const readers of [undefined, "", " ", 1]) assert.match(verdict({ ...addition, readers }), /does not say what the two readers found/);
+    assert.match(verdict({ ...addition, takenBack: true }, addition), /was taken back before; the same text is not tried again/);
+  });
   test("a changed skill: needs no cases before its first comparison", () => {
     const early = hub();
     fs.rmSync(path.join(early, EXPERIMENTS, "project-spec/cases.json"));
@@ -328,13 +334,14 @@ test("every skill kept here has a result that stands for its present state", () 
     };
     assert.match(verdict(compare({ edit: twice })), /counts one run twice, under two names/);
   });
-  test("the takes of the present text: hold when only facts were corrected since, and not beyond", () => {
-    const step = (change, skill) => ({ date: "2026-12-24", skill, change, why: "x", shown: "https://example.com/a" });
+  test("the takes of the present text: hold when only facts were corrected or small things added since, and not beyond", () => {
+    const step = (change, skill) => ({ date: "2026-12-24", skill, change, why: "x", shown: "https://example.com/a", readers: "x" });
     const since = (change) => {
       const entry = { ...compare({ from: first.skill }), against: "2" };
       return verdict(entry, [step(change, "1"), step("fact", "2")]);
     };
     assert.equal(since("fact"), "");
+    assert.equal(since("addition"), "");
     assert.match(since("owner"), /compares .* with/);
   });
   test("the line: a little less each time leads down as well", () => {
