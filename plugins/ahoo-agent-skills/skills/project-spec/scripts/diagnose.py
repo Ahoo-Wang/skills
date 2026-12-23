@@ -76,7 +76,7 @@ class State:
 
     def __init__(self, repo, rev):
         rows = [r.split(b'\t', 1) for r in git(repo, 'ls-tree', '-r', '-z', rev).split(b'\0') if r]
-        self.repo, self.blobs = repo, {}
+        self.repo, self.rev, self.blobs = repo, rev, {}
         self.tree = {path.decode('utf-8', 'surrogateescape'): meta.decode().split() for meta, path in rows}
         self.rules = [f for f in self.tree if basename(f) in RULES]
         self.files = [f for f in self.rules if self.real(f)]
@@ -335,6 +335,38 @@ def strayed(before, after, tool):
     return {f: left for f, left in found.items() if left}
 
 
+def astray(before, after):
+    """Directories that use what a rule is about which left the root for another directory, and that nothing sends there:
+    (the directory, the file with the rules, the names). Names are used in many places, so this is for a reader to judge."""
+    def names(state, files):
+        found = {re.sub(r'\(.*', '', n) for f in files for n in re.findall(r'`([^`\s]+)`', state.body(f).decode('utf-8', 'ignore'))}
+        return {n for n in found if len(n) > 5 and re.search(r'[a-z][A-Z]|\w[/._]\w', n)}  # no plain word
+    root = {state: [f for f in state.files if not home(f)] for state in (before, after)}
+    left = names(before, root[before]) - names(after, root[after])
+    rows = [line for f in root[after] for line in after.body(f).decode('utf-8', 'ignore').split('\n')]
+    files = [f for f in after.called('AGENTS.md') if home(f)]
+    came = {f: left & names(after, [f]) - (names(before, [f]) if f in before.files else set()) for f in files}
+    wanted = sorted(set().union(*came.values()))
+    if not wanted:
+        return []
+    done = subprocess.run(['git', '-C', after.repo, 'grep', '-zowF', *(x for n in wanted for x in ('-e', n)), after.rev, '--',
+                           ':!*.md', ':!*.mdx', ':!*.txt'], capture_output=True)  # exit 1: found nowhere
+    used = {}
+    for row in done.stdout.decode('utf-8', 'surrogateescape').split('\n'):
+        path, _, name = row.partition('\0')
+        path = path[len(after.rev) + 1:]
+        if '/' in path:
+            place = max((home(f) for f in files if path.startswith(home(f) + '/')), key=len, default=path.split('/')[0])
+            used.setdefault(place, set()).add(name)
+    def sent(place, f):
+        row = re.compile(rf'(?<![\w-]){re.escape(place)}(?![\w-])')
+        own = [g for g in files if home(g) == place]
+        return any(row.search(line) and f in line for line in rows) or any(named(after, g, [f]) for g in own)
+    return sorted(((place, f, sorted(came[f] & seen)) for f in files for place, seen in used.items()
+                   if len(came[f] & seen) > 2 and not (place + '/').startswith(home(f) + '/')
+                   and not home(f).startswith(place + '/') and not sent(place, f)), key=lambda x: -len(x[2]))
+
+
 def worse(before, after):
     """What the change made worse, a sentence each."""
     bad = []
@@ -389,6 +421,9 @@ def main(argv):
         report(state)
     if len(states) < 2:
         return 0
+    for place, f, found in astray(*states):
+        print(f'look   {place}/ uses {len(found)} names whose rules went to {f}, and nothing sends it there: '
+              + ', '.join(sorted(found, key=len, reverse=True)[:4]))
     bad = worse(*states)
     print('\n'.join('REFUSED: ' + b for b in bad) or 'ok: nothing got worse')
     return 1 if bad else 0

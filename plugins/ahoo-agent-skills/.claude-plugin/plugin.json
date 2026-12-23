@@ -1,7 +1,7 @@
 {
   "name": "ahoo-agent-skills",
   "description": "Keeps the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) true, short and followed: the skill project-spec",
-  "version": "1.0.0+be28a5e8673d",
+  "version": "1.0.0+18576ca012b4",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"
