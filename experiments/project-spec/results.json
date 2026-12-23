@@ -142,5 +142,60 @@
         }
       }
     ]
+  },
+  {
+    "date": "2026-12-23",
+    "skill": "da0d9a177ac6",
+    "change": "method",
+    "takenBack": true,
+    "why": "A review found that the skill made correct rules worse. Claude Code reads AGENTS.md by itself since 2.1.277 where there is no CLAUDE.md, so the CLAUDE.md that was asked for beside a nested AGENTS.md could take the root's rules away; diagnose.py said that Codex and Antigravity read all where they read nothing, passed a removed import, and refused honest moves. The text now says when a CLAUDE.md belongs there, that the root is the only way to a nested file for those two, what the script sees and what it does not, and which changes need the two readers. All agents ran on claude-sonnet-5-6, as the owner wished, so the numbers do not compare with those of earlier entries. The cases ran from a session inside this checkout, not from an empty folder: every tool call of every agent was looked through afterwards, and nobody had opened the answers, the sides, the other copy or the installed skill. What the second entry leaves out: its comparison was made with an older tool, which kept the answers and the sides in the folder above both copies.",
+    "against": "c805640b57a2",
+    "cases": [
+      {
+        "case": "cosec",
+        "questions": 20,
+        "skill": {
+          "full": 17,
+          "serious": 1,
+          "bytes": 70511
+        },
+        "against": {
+          "full": 20,
+          "serious": 2,
+          "bytes": 90383
+        },
+        "run": "runs/2026-12-23-cosec-1.json"
+      },
+      {
+        "case": "simba",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 39392
+        },
+        "against": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 42781
+        },
+        "run": "runs/2026-12-23-simba-1.json"
+      },
+      {
+        "case": "coapi-bare",
+        "questions": 20,
+        "skill": {
+          "full": 13,
+          "serious": 0,
+          "bytes": 8249
+        },
+        "against": {
+          "full": 12,
+          "serious": 0,
+          "bytes": 9408
+        },
+        "run": "runs/2026-12-23-coapi-bare-1.json"
+      }
+    ]
   }
 ]
