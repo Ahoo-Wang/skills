@@ -3,7 +3,7 @@
   "name": "ahoo-agent-skills",
   "displayName": "Ahoo Agent Skills",
   "description": "Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec",
-  "version": "1.0.0+0db1afb83cec",
+  "version": "1.0.0+89ff94b70ed5",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use project-spec to find out why agents do not follow the rules of this repository."
