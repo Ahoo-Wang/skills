@@ -281,10 +281,11 @@ function renderPage(lang, data, base) {
   const stats = t.stats(data.plugins.length, data.skillCount, data.sourceCount)
     .map(([n, label]) => `<li><strong data-count="${n}">${n}</strong> ${escapeHtml(label)}</li>`)
     .join("");
+  // The link carries the choice, so it also holds in a new tab and without storage.
   const langLinks = Object.entries(LANGS)
     .map(
       ([code, l]) =>
-        `<a href="${href(code)}" hreflang="${code}" lang="${code}" data-lang="${code}"${code === lang ? ' aria-current="page"' : ""}>${l.label}</a>`,
+        `<a href="${href(code)}?lang=${code}" hreflang="${code}" lang="${code}"${code === lang ? ' aria-current="page"' : ""}>${l.label}</a>`,
     )
     .join("");
   const jump = data.plugins

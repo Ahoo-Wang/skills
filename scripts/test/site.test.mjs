@@ -15,6 +15,9 @@ const host = fs.readFileSync(path.join(DOCS, "CNAME"), "utf8").trim();
 const base = `https://${host}/`;
 const { plugins } = loadPlugins(ROOT);
 
+/** Where a page points to, without what it says. */
+const links = (html) => [...html.matchAll(/\s(?:href|src|srcset)="([^"]+)"/g)].map(([, ref]) => ref);
+
 describe("published pages", () => {
   for (const [lang, rel] of Object.entries(PAGES)) {
     const html = read(rel);
@@ -43,8 +46,9 @@ describe("published pages", () => {
     test(`${lang}: local links and anchors resolve, ids are unique`, () => {
       const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(([, id]) => id);
       assert.equal(new Set(ids).size, ids.length, "duplicate id");
-      for (const [, ref] of html.matchAll(/\s(?:href|src|srcset)="([^"]+)"/g)) {
-        if (/^(https?:|mailto:)/.test(ref)) continue;
+      for (const link of links(html)) {
+        if (/^(https?:|mailto:)/.test(link)) continue;
+        const ref = link.replace(/\?[^#]*/, "");
         if (ref.startsWith("#")) {
           assert.ok(ids.includes(ref.slice(1)), `anchor ${ref}`);
           continue;
@@ -111,26 +115,31 @@ describe("installation", () => {
 describe("language preference", () => {
   const source = read("assets/lang.js");
 
-  function visit({ page = "en", browser = ["en-US"], saved = null, hash = "" }) {
+  function visit({ page = "en", browser = ["en-US"], saved = null, search = "", hash = "", blocked = false }) {
     const storage = new Map(saved ? [["skills.preferredLanguage", saved]] : []);
-    const result = { redirect: null, listeners: [] };
+    const result = { redirect: null };
+    const denied = () => {
+      throw new Error("storage is blocked");
+    };
     const context = {
       document: {
         documentElement: { lang: page },
         currentScript: { getAttribute: (name) => ({ "data-en": page === "en" ? "./" : "../", "data-zh": page === "en" ? "./zh-CN/" : "./" })[name] },
-        addEventListener: (type, fn) => result.listeners.push(fn),
       },
       navigator: { languages: browser, language: browser[0] },
-      localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
-      location: { hash, replace: (url) => (result.redirect = url) },
+      localStorage: blocked
+        ? { getItem: denied, setItem: denied }
+        : { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
+      location: { search, hash, replace: (url) => (result.redirect = url) },
     };
     vm.runInNewContext(source, context);
     result.storage = storage;
     return result;
   }
 
-  test("sends a Chinese browser from the English page to the Chinese page, keeping the anchor", () => {
+  test("sends a Chinese browser from the English page to the Chinese page, keeping the query and the anchor", () => {
     assert.equal(visit({ browser: ["zh-CN", "en"], hash: "#plugins" }).redirect, "./zh-CN/#plugins");
+    assert.equal(visit({ browser: ["zh-CN"], search: "?utm=x", hash: "#plugins" }).redirect, "./zh-CN/?utm=x#plugins");
   });
 
   test("keeps an English browser, and a Chinese page opened directly", () => {
@@ -144,11 +153,52 @@ describe("language preference", () => {
     assert.equal(visit({ browser: ["en-US"], saved: "zh-CN" }).redirect, "./zh-CN/");
   });
 
-  test("clicking a language link remembers it", () => {
-    const visited = visit({});
-    const link = { getAttribute: () => "zh-CN" };
-    visited.listeners[0]({ target: { closest: () => link } });
-    assert.equal(visited.storage.get("skills.preferredLanguage"), "zh-CN");
+  test("a language link opens its language and is remembered, whatever was remembered or the browser prefers", () => {
+    for (const rel of Object.values(PAGES)) {
+      const switcher = /<div class="lang-switch"[^>]*>(.*?)<\/div>/.exec(read(rel))[1];
+      const targets = [...switcher.matchAll(/href="([^"?]*)(\?[^"]*)" hreflang="([^"]+)"/g)];
+      assert.deepEqual(targets.map(([, , , lang]) => lang), Object.keys(PAGES));
+      for (const [, href, search, lang] of targets) {
+        assert.equal(path.join(path.dirname(rel), href, "index.html"), PAGES[lang]);
+        for (const other of Object.keys(PAGES)) {
+          const opened = visit({ page: lang, search, saved: other, browser: [other] });
+          assert.equal(opened.redirect, null, `${lang} from ${rel}`);
+          assert.equal(opened.storage.get("skills.preferredLanguage"), lang);
+        }
+      }
+    }
+  });
+
+  test("a language link also holds where storage is blocked", () => {
+    assert.equal(visit({ browser: ["zh-CN"], search: "?lang=en", blocked: true }).redirect, null);
+  });
+
+  test("a language that is not published is not taken from the address", () => {
+    const visited = visit({ search: "?lang=fr" });
+    assert.equal(visited.redirect, null);
+    assert.equal(visited.storage.size, 0);
+  });
+
+  test("a redirect ends on the page it goes to", () => {
+    for (const page of ["en", "zh-CN"]) {
+      for (const search of ["", "?utm=x", "?lang=en", "?lang=zh-CN", "?lang=en&lang=zh-CN", "?lang=fr"]) {
+        for (const saved of [null, "en", "zh-CN"]) {
+          for (const browser of [["en-US"], ["zh-CN"]]) {
+            for (const blocked of [false, true]) {
+              const state = { page, search, saved, browser, blocked };
+              const first = visit(state);
+              if (!first.redirect) continue;
+              const next = {
+                page: page === "en" ? "zh-CN" : "en",
+                search: /\?[^#]*|$/.exec(first.redirect)[0],
+                saved: first.storage.get("skills.preferredLanguage"),
+              };
+              assert.equal(visit({ ...state, ...next }).redirect, null, JSON.stringify(state));
+            }
+          }
+        }
+      }
+    }
   });
 });
 
