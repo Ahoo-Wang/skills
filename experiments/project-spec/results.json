@@ -211,5 +211,60 @@
     "change": "fact",
     "why": "diagnose.py said \"ok: nothing got worse\" when a root that Codex had read whole was split into a chain of new files over 32 KiB together, although its own report named the bytes that Codex misses. The version of the entry above brought this in: it compares file by file, and a new file had nothing to be compared with. A new file that is cut is refused again, as it was before, unless what is cut had not been read before either. SKILL.md is not changed: it says that already.",
     "shown": "https://developers.openai.com/codex/guides/agents-md"
+  },
+  {
+    "date": "2026-12-23",
+    "skill": "c6e3ddf8690a",
+    "change": "method",
+    "takenBack": true,
+    "why": "Tried to stop the mistake behind the medium findings of the comparison before: a rule goes to one directory while another one uses what it is about. diagnose.py listed such directories after a change, as `look` lines without a refusal, and the text took over what three outside reviews of it had right. It missed the line by one medium finding, on the case without rules: a release step that names the checks on main as the gate and does not say what they leave out. The new lines did not do what they were made for. On CoSec both sides lost the same two duties, one of whoever releases and one of whoever edits schema/: neither shows by the names that a directory uses, and the doer reported that it had not gone through the lines one by one. All agents ran on claude-sonnet-5-6, from a session inside this checkout; every tool call was looked through afterwards, and nobody had opened the answers, the sides, the other copy or the installed skill.",
+    "against": "5eb9db9292e0",
+    "cases": [
+      {
+        "case": "cosec",
+        "questions": 20,
+        "skill": {
+          "full": 19,
+          "serious": 2,
+          "bytes": 83881
+        },
+        "against": {
+          "full": 20,
+          "serious": 2,
+          "bytes": 93709
+        },
+        "run": "runs/2026-12-23-cosec-2.json"
+      },
+      {
+        "case": "simba",
+        "questions": 20,
+        "skill": {
+          "full": 19,
+          "serious": 0,
+          "bytes": 39594
+        },
+        "against": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 40295
+        },
+        "run": "runs/2026-12-23-simba-2.json"
+      },
+      {
+        "case": "coapi-bare",
+        "questions": 20,
+        "skill": {
+          "full": 12,
+          "serious": 1,
+          "bytes": 7379
+        },
+        "against": {
+          "full": 11,
+          "serious": 0,
+          "bytes": 6882
+        },
+        "run": "runs/2026-12-23-coapi-bare-2.json"
+      }
+    ]
   }
 ]
