@@ -90,5 +90,57 @@
         }
       }
     ]
+  },
+  {
+    "date": "2026-12-23",
+    "skill": "1b107d701a33",
+    "change": "method",
+    "takenBack": true,
+    "why": "One change alone: all rule files together get no longer than they were, by saying a thing once and in fewer words, never by dropping a rule, and diagnose.py refuses what grew. It did that: on Simba, where the present text ends up longer than before, not a byte was added and nothing was lost. It missed the line by one medium finding on CoSec, a new sentence with a superseded definition, written in the last corrections, which nobody else read because the doer had used up its three rounds of asking. The owner could have accepted it all the same, and decided to take it back. The results of the present text were taken over from the comparison before; readers and graders were new.",
+    "against": "c805640b57a2",
+    "cases": [
+      {
+        "case": "cosec",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 1,
+          "bytes": 91138
+        },
+        "against": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 92679
+        }
+      },
+      {
+        "case": "simba",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 37532
+        },
+        "against": {
+          "full": 19,
+          "serious": 0,
+          "bytes": 46211
+        }
+      },
+      {
+        "case": "coapi-bare",
+        "questions": 20,
+        "skill": {
+          "full": 17,
+          "serious": 0,
+          "bytes": 18190
+        },
+        "against": {
+          "full": 16,
+          "serious": 0,
+          "bytes": 19005
+        }
+      }
+    ]
   }
 ]
