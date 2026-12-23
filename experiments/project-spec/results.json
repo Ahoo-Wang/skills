@@ -38,5 +38,57 @@
         }
       }
     ]
+  },
+  {
+    "date": "2026-12-23",
+    "skill": "5ad1d9290a71",
+    "change": "method",
+    "takenBack": true,
+    "why": "Tried to get rules shorter all together: the first of the two readers cut what nobody would miss, the second put back only what would make somebody do something wrong and took as much out elsewhere, diagnose.py refused rules that grew while the root shrank, and a repository without rules began with the draft of /init. The rules came out 37% shorter, and three duties were lost that nobody but a reader would notice. For the first time the doers could ask others, and with the present text no serious finding was left in any case.",
+    "against": "c805640b57a2",
+    "cases": [
+      {
+        "case": "cosec",
+        "questions": 20,
+        "skill": {
+          "full": 19,
+          "serious": 2,
+          "bytes": 58664
+        },
+        "against": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 92679
+        }
+      },
+      {
+        "case": "simba",
+        "questions": 20,
+        "skill": {
+          "full": 20,
+          "serious": 1,
+          "bytes": 31081
+        },
+        "against": {
+          "full": 20,
+          "serious": 0,
+          "bytes": 46211
+        }
+      },
+      {
+        "case": "coapi-bare",
+        "questions": 20,
+        "skill": {
+          "full": 14,
+          "serious": 0,
+          "bytes": 9797
+        },
+        "against": {
+          "full": 16,
+          "serious": 0,
+          "bytes": 19005
+        }
+      }
+    ]
   }
 ]

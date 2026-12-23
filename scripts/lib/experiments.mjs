@@ -28,8 +28,8 @@ const natural = (n) => Number.isInteger(n) && n >= 0;
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s ?? "") && new Date(`${s}T00:00:00Z`).toJSON()?.startsWith(s);
 const isLink = (s) => /^https:\/\/\S+$/.test(s ?? "");
 
-/** An entry is measured with the cases of its day. */
-const casesOn = (cases, date) => cases.filter((c) => c.since <= date && !(c.until <= date));
+/** The nth entry is measured with the cases there were: from a day on, or from an entry on. */
+const casesOf = (cases, n, date) => cases.filter((c) => (c.from ? c.from <= n : c.since <= date) && !(c.until <= date));
 
 /** Whether what the workflow returned has all marks of both graders, and the findings. */
 export const isWhole = (returned) =>
@@ -38,9 +38,10 @@ export const isWhole = (returned) =>
   returned.marks.every((rows) => Array.isArray(rows) && rows.length === returned.questions && new Set(rows.map((r) => r.id)).size === rows.length);
 
 /** The numbers of side `a` or `b` in what the workflow returned. */
-export const countOf = ({ marks, findings }, side) => ({
+export const countOf = ({ marks, findings, result }, side) => ({
   full: marks[0].filter(({ id }) => marks.every((rows) => rows.find((r) => r.id === id)?.[side] === 2)).length,
   serious: findings.filter((f) => f.copy === side && f.severity !== "low").length,
+  bytes: result?.[side]?.bytes,
 });
 
 /** Why a row is not what its run returned; null when it is. */
@@ -48,6 +49,8 @@ function unlike(row, entry, run) {
   if (!run) return `${row.case}: there is no ${row.run}`;
   if (!isWhole(run.returned)) return `${row.case}: ${row.run} holds no whole result`;
   if (run.returned.case !== row.case || run.returned.questions !== row.questions) return `${row.case}: ${row.run} is about ${run.returned.questions} questions on ${run.returned.case}`;
+  // `record` writes the day in UTC, which may have begun already.
+  if (!(Date.parse(run.date) - Date.parse(entry.date) <= 86_400_000)) return `${row.case}: ${row.run} is of ${run.date}, after the day of the entry`;
   if (run.skill !== entry.skill || run.against !== entry.against) return `${row.case}: ${row.run} compares ${run.skill} with ${run.against}`;
   for (const side of ["skill", "against"]) {
     for (const [key, n] of Object.entries(countOf(run.returned, run.sides?.[side]))) {
@@ -124,19 +127,19 @@ export function shortfall(entry, { exams, before, earlier = [], runOf = () => nu
 }
 
 /**
- * Why an entry may not be added now; null when it may. `previous` is the entry
- * above it, `cases` are those from before this change: whoever has seen a
+ * Why the nth entry may not be added now; null when it may. `previous` is the
+ * entry above it, `cases` are those from before this change: whoever has seen a
  * result cannot end the case that gave it. Entries that are there already are
  * not asked, or they would fail as time goes by.
  */
-export function unaddable(entry, { previous, cases }) {
+export function unaddable(entry, { n, previous, cases }) {
   if (!isDate(entry.date)) return "has no date";
   // Where the day begins earlier, it is tomorrow already.
   if (entry.date > new Date(Date.now() + 86_400_000).toJSON().slice(0, 10)) return `is dated ${entry.date}, which is still to come`;
   if (entry.date < previous?.date) return `is dated ${entry.date}, before the entry above it (${previous.date})`;
   if (entry.change !== "method") return null;
   const rows = entry.cases ?? [];
-  const missing = casesOn(cases, entry.date).filter((c) => !rows.some((r) => r.case === c.case));
+  const missing = casesOf(cases, n, entry.date).filter((c) => !rows.some((r) => r.case === c.case));
   if (missing.length) return `needs ${missing.map((c) => c.case).join(", ")} too: a case that this change ends is still measured`;
   if (rows.some((r) => !r.run && !r.lost)) return "needs the `run` of every case (`experiment.mjs record` writes it)";
   return null;
@@ -155,12 +158,12 @@ export function missingResults(root, model) {
       }
       const file = path.join(dir, "cases.json");
       const cases = (fs.existsSync(file) ? readJson(file) : []).map((c) => ({ ...c, questions: readJson(path.join(dir, `${c.case}.json`)).length }));
-      const examsOn = (date) => Object.fromEntries(casesOn(cases, date).map((c) => [c.case, c.questions]));
+      const examsOf = (n, date) => Object.fromEntries(casesOf(cases, n, date).map((c) => [c.case, c.questions]));
       const runOf = (name) => (/^runs\/[\w.-]+\.json$/.test(name) && fs.existsSync(path.join(dir, name)) ? readJson(path.join(dir, name)) : null);
       const entries = readJson(path.join(root, rel));
       let before;
       entries.forEach((entry, n) => {
-        const reason = shortfall(entry, { exams: examsOn(entry.date), before, earlier: entries.slice(0, n), runOf });
+        const reason = shortfall(entry, { exams: examsOf(n + 1, entry.date), before, earlier: entries.slice(0, n), runOf });
         if (reason) errors.push(`${rel}, entry ${n + 1}: ${reason}`);
         if (!entry.takenBack) before = entry;
       });

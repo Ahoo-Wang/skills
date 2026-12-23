@@ -86,9 +86,13 @@ test("every skill kept here has a result that stands for its present state", () 
   };
   test("a changed skill: passes when it was taken back and the skill is as before", () => {
     const same = hub();
-    const all = entries(same);
-    save(same, [...all, method(bad, { takenBack: true, against: all.findLast((e) => !e.takenBack).skill })]);
-    assert.deepEqual(missingResults(same, model), []);
+    // The entries that were measured with these two cases.
+    const all = entries(same).slice(0, 2);
+    const standing = all.findLast((e) => !e.takenBack).skill;
+    save(same, [...all, method(bad, { takenBack: true, against: standing })]);
+    // Only what holds for any state of the skill: the entry itself is in order, and the one before it still stands.
+    assert.deepEqual(missingResults(same, model).filter((e) => !e.includes(`no entry of ${RESULTS} stands`)), []);
+    assert.equal(missingResults(same, model).length, stateOf(path.join(same, SKILL)) === standing ? 0 : 1);
   });
   test("a changed skill: an entry keeps the cases of its day", () => {
     const later = hub("\nOne more step.\n");
@@ -99,6 +103,12 @@ test("every skill kept here has a result that stands for its present state", () 
     assert.deepEqual(missingResults(later, model), []);
     fs.writeFileSync(file, JSON.stringify([{ ...cosec, until: "2026-12-24" }, simba]));
     assert.match(missingResults(later, model).join(), /every case \(simba\)/);
+    // The second entry is this one: a case from the third on is not asked of it, one from the second on is.
+    fs.writeFileSync(file, JSON.stringify([cosec, simba, { ...cosec, case: "new", since: undefined, from: 3 }]));
+    fs.copyFileSync(path.join(later, EXPERIMENTS, "project-spec/cosec.json"), path.join(later, EXPERIMENTS, "project-spec/new.json"));
+    assert.deepEqual(missingResults(later, model), []);
+    fs.writeFileSync(file, JSON.stringify([cosec, simba, { ...cosec, case: "new", since: undefined, from: 2 }]));
+    assert.match(missingResults(later, model).join(), /every case \(cosec, new, simba\)/);
   });
   test("a changed skill: a case that was lost needs no numbers when the change is taken back", () => {
     const same = hub();
@@ -160,9 +170,12 @@ test("every skill kept here has a result that stands for its present state", () 
     fs.mkdirSync(path.join(dir, EXPERIMENTS, "project-spec/runs"), { recursive: true });
     fs.writeFileSync(path.join(dir, EXPERIMENTS, "project-spec", name), JSON.stringify(value));
   };
-  const run = { skill: state, against: before, sides: { skill: "b", against: "a" }, returned: returned("cosec", [18, 3], [17, 2]) };
+  const run = { date: "2026-12-25", skill: state, against: before, sides: { skill: "b", against: "a" }, returned: returned("cosec", [18, 3], [17, 2]) };
   kept("runs/1.json", run);
   kept("runs/other.json", { ...run, skill: "0" });
+  kept("runs/late.json", { ...run, date: "2026-12-26" });
+  kept("runs/undated.json", { ...run, date: undefined });
+  kept("runs/sized.json", { ...run, returned: { ...run.returned, result: { a: { bytes: 5 }, b: { bytes: 7 } } } });
   kept("runs/simba.json", { ...run, returned: { ...run.returned, case: "simba" } });
   kept("runs/part.json", { ...run, returned: { ...run.returned, marks: run.returned.marks.slice(1) } });
   kept("outside.json", run);
@@ -173,6 +186,9 @@ test("every skill kept here has a result that stands for its present state", () 
     "another number of findings than in its run": [row("runs/1.json", marks(17, 1)), /`skill\.serious` is 2 in runs\/1\.json, not 1/],
     "the sides of its run exchanged": [row("runs/1.json", marks(18, 3), marks(17, 2)), /is 17 in runs\/1\.json, not 18/],
     "a run of another text": [row("runs/other.json"), /compares 0 with/],
+    "a run from after its day": [row("runs/late.json"), /is of 2026-12-26, after the day of the entry/],
+    "a run without a day": [row("runs/undated.json"), /is of undefined, after/],
+    "another size than in its run": [row("runs/sized.json", { ...marks(17, 2), bytes: 6 }, { ...marks(18, 3), bytes: 5 }), /`skill\.bytes` is 7 in runs\/sized\.json, not 6/],
     "a run of another case": [row("runs/simba.json"), /is about 20 questions on simba/],
     "a run without the marks of both graders": [row("runs/part.json"), /no whole result/],
     "a run that is not there": [row("runs/2.json"), /there is no runs\/2\.json/],
@@ -189,8 +205,9 @@ test("every skill kept here has a result that stands for its present state", () 
 
 // What is added to what stands at `main`. A plain block, as above.
 {
-  const start = () => {
+  const start = (cases) => {
     const dir = hub();
+    if (cases) fs.writeFileSync(path.join(dir, EXPERIMENTS, "project-spec/cases.json"), JSON.stringify(cases));
     fs.mkdirSync(path.join(dir, EXPERIMENTS, "project-spec/runs"));
     fs.writeFileSync(path.join(dir, EXPERIMENTS, "project-spec/runs/1.json"), "{}");
     git(dir, "init", "-q", "-b", "main");
@@ -275,6 +292,12 @@ test("every skill kept here has a result that stands for its present state", () 
     assert.equal(reason({ ...method, cases: [cases[0], { case: "simba", lost: "x" }] }), "");
     fs.writeFileSync(file, JSON.stringify([cosec, { ...simba, until: day(0) }]));
     assert.match(reason({ ...method, cases: cases.slice(0, 1) }), /needs simba too/);
+    // A case from an entry on is asked of that entry and of those behind it, and of none before.
+    for (const [from, why] of [[2, /needs simba too/], [3, /^$/]]) {
+      const later = start([cosec, { ...simba, since: undefined, from }]);
+      save(later, [...entries(later), { ...method, cases: cases.slice(0, 1) }]);
+      assert.match(added(later).stderr, why);
+    }
   });
 }
 
@@ -433,6 +456,21 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.equal(id, args.id);
   });
 
+  test("a prepared case: never had rules when the case is bare", () => {
+    write(origin, "wiki/CLAUDE.md", "x\n");
+    write(origin, "skills/a/SKILL.md", "x\n");
+    const commitOf = commit(origin);
+    const file = path.join(dir, EXPERIMENTS, "project-spec/cases.json");
+    const was = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, JSON.stringify([{ case: "simba", repository: origin, commit: commitOf, bare: true, task: "x" }]));
+    prepare(path.join(tmp, "bare"));
+    fs.writeFileSync(file, was);
+    const repo = path.join(tmp, "bare", "b", "repo");
+    assert.equal(git(repo, "ls-files"), "Main.kt");
+    assert.equal(git(repo, "log", "--all", "--format=%s"), "initial");
+    assert.throws(() => git(repo, "cat-file", "-e", commitOf));
+  });
+
   test("a prepared case: puts the changed skill on either side, and none beside the other without a revision", () => {
     const letters = new Set();
     for (let n = 0; n < 40 && letters.size < 2; n++) {
@@ -454,7 +492,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     commit(repo);
     const view = (n) => path.join(tmp, `view${n}`);
     fs.writeFileSync(path.join(tmp, "outside.md"), "not of this repository\n");
-    assert.deepEqual(JSON.parse(execFileSync("node", [tool, "view", repo, view(1)], { encoding: "utf8" })), { files: 6, changed: 7 });
+    assert.deepEqual(JSON.parse(execFileSync("node", [tool, "view", repo, view(1)], { encoding: "utf8" })), { files: 6, changed: 7, bytes: fs.statSync(path.join(repo, "AGENTS.md")).size + 5 });
     const rules = fs.readdirSync(path.join(view(1), "rules"), { recursive: true }).filter((f) => f.endsWith(".md")).sort();
     assert.deepEqual(rules, ["AGENTS.md", "core/AGENTS.md", "docs/a.md", "docs/b.md", "docs/c.md", "docs/d.md"]);
     assert.equal(fs.statSync(path.join(view(1), "rules/AGENTS.md")).size, 24_000);
@@ -505,8 +543,9 @@ test("each case has twenty questions with the right and the likely wrong answer"
       models.add(model);
       const side = label.at(-1);
       if (o.dies === label) return null;
-      if (label.startsWith("task")) return "done";
-      if (label.startsWith("view")) return o.view?.[side] ?? { files: 3, changed: 2 };
+      if (label.startsWith("asked")) return `reply to ${prompt.split("\n\n").at(-1)}`;
+      if (label.startsWith("task")) return { report: `state of ${label}`, ask: o.asks?.[label] ?? [] };
+      if (label.startsWith("view")) return o.view?.[side] ?? { files: 3, changed: 2, bytes: side === "a" ? 100 : 200 };
       if (label.startsWith("answer")) return { answers: (o.answers?.[side] ?? ids).map((id) => ({ id, answer: right[side].includes(id) ? "right" : "wrong", file: "" })) };
       if (label.startsWith("read")) return { items: o.found ? [{ severity: "low", where: `found by ${side}`, was: "", now: "" }] : [] };
       if (label === "settle") return { items: o.settled ?? [] };
@@ -533,7 +572,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     "answers left out on side a": { answers: { a: ids.slice(0, 12) } },
     "answers left out on side b": { answers: { b: ids.slice(0, 12) } },
     "an answer given twice": { answers: { a: [...ids.slice(1), "C2"] } },
-    "no rule files": { view: { a: { files: 0, changed: 1 } } },
+    "no rule files": { view: { a: { files: 0, changed: 1, bytes: 0 } } },
     "a task that died": { dies: "task a" },
     "a reader that died": { dies: "read through b" },
     "a grader that died": { dies: "mark 2" },
@@ -549,7 +588,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
   test("the workflow: returns what `record` keeps, with the sides turned into the two skills", async () => {
     const dir = hub();
     const { out } = await run({ right: { a: ids.slice(0, 12) }, settled: [{ copy: "a", severity: "high", where: "", was: "", now: "" }] });
-    assert.deepEqual(out.reports[0], { side: "a", done: "done", files: 3, changed: 2, answers: ids.map((id, n) => ({ id, answer: n < 12 ? "right" : "wrong", file: "" })) });
+    assert.deepEqual(out.reports[0], { side: "a", done: "state of task a", files: 3, changed: 2, answers: ids.map((id, n) => ({ id, answer: n < 12 ? "right" : "wrong", file: "" })) });
     const put = (name, value) => {
       fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
       return path.join(dir, name);
@@ -559,7 +598,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     // As the Workflow tool writes it.
     const row = JSON.parse(record({ summary: "", result: out, logs: [] }).stdout);
     const name = `runs/${day(0)}-cosec-1.json`;
-    assert.deepEqual(row, { case: "cosec", questions: 20, skill: { full: 20, serious: 0 }, against: { full: 12, serious: 1 }, run: name });
+    assert.deepEqual(row, { case: "cosec", questions: 20, skill: { full: 20, serious: 0, bytes: 200 }, against: { full: 12, serious: 1, bytes: 100 }, run: name });
     const kept = JSON.parse(fs.readFileSync(path.join(dir, EXPERIMENTS, "project-spec", name), "utf8"));
     assert.deepEqual(kept, { date: day(0), model: "claude-sonnet-x", skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
     assert.match(record(out).stderr, /recorded already, as runs\//);
@@ -571,8 +610,19 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.match(record(out, sides, "claude-opus-x").stderr, /made with sonnet, not with claude-opus-x/);
   });
 
+  test("the workflow: passes on what a doer asks, and lets it go on with the answers", async () => {
+    const { prompts, out } = await run({ asks: { "task a": ["is it true?", "what is missing?"], "task a 2": ["and now?"], "task a 3": ["more?"], "task a 4": ["still?"] } });
+    assert.match(prompts["asked by a 1.2"], /look into no folder but \/exp\/a\/repo[\s\S]*what is missing\?$/);
+    assert.match(prompts["task a 2"], /state of task a\n[\s\S]*is it true\?[\s\S]*reply to is it true\?[\s\S]*reply to what is missing\?/);
+    assert.match(prompts["task a 4"], /nobody left to ask[\s\S]*reply to and now\?/);
+    assert.equal(prompts["task a 5"], undefined);
+    assert.equal(prompts["task b 2"], undefined);
+    assert.deepEqual([out.result.a.bytes, out.result.b.bytes], [100, 200]);
+    assert.equal(out.reports[0].done, "state of task a 4");
+  });
+
   test("the workflow: takes a side that changed nothing as a result", async () => {
-    assert.equal((await run({ view: { b: { files: 3, changed: 0 } } })).out.questions, 20);
+    assert.equal((await run({ view: { b: { files: 3, changed: 0, bytes: 0 } } })).out.questions, 20);
   });
 
   test("the workflow: sends each one to the folder of its side, with the task and the findings", async () => {

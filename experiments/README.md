@@ -36,6 +36,9 @@ side, and at most one question fewer answered in full. It was set before this
 way of comparing was used for the first time, and does not move for a result.
 All standing changes together may lose two questions, or one at a time would lead
 down as well; after a return to an earlier state they are counted from there.
+What is counted are measured differences, so small true losses can still add up,
+and nothing adds up the serious findings: after some changes, compare the present
+text with that of an entry far back.
 
 **What the line can tell** is little, because both numbers vary by chance. With
 numbers like those so far (19 of 20 questions answered in full, four or five
@@ -58,12 +61,13 @@ machine knows either. A change that is merged already is taken back with an
 
 **A case** in `cases.json` is never edited, nor are its questions, because
 earlier results were measured with it. It ends with `until`, and another one
-begins with `since`; an entry needs the cases of its day, and also one that ends
-in the same change.
+begins with `since`, a day, or `from`, the number of the first entry that needs
+it; an entry needs the cases there are then, and also one that ends in the same
+change.
 
-**The two cases favour `project-spec`**: they are repositories from which its own
-lessons come. The next case has to be a repository on which the skill was never
-used.
+**The cases `cosec` and `simba` favour `project-spec`**: they are repositories
+from which its own lessons come. The next case has to be a repository on which
+the skill was never used.
 
 **Do not test what nobody gets wrong.** A task that comes out as well without
 the skill tells nothing. Try a new case without the skill first, and keep it
@@ -84,14 +88,16 @@ is a session of its own:
    `experiments/` holds the answers. The skill that is installed must not help
    either side, so put `{ "enabledPlugins": { "ahoo-agent-skills@ahoo-skills": false } }`
    into `.claude/settings.json` of that folder. `/add-dir` lets the session into
-   the folder of the script, `<this checkout>/.claude/workflows`, and into each
-   new folder; never into the whole checkout.
+   the folder of the script, `<this checkout>/.claude/workflows`, into each new
+   folder, and into its `.key`, which the graders read; never into its `.sides`
+   or into the whole checkout.
 3. In it, start the Workflow tool with the absolute path of the script,
    `<this checkout>/.claude/workflows/skill-experiment.js`, as `scriptPath`, and
    as `args` the object that the command printed (not as a string). Both
    sides do the task; fresh readers answer the questions from the first 24,000
-   bytes of each rule file, which is what every tool reads; two graders mark the
-   answers; readers go through old and new rules sentence by sentence.
+   bytes of each rule file, as much as every tool reads of one that it loads; two
+   graders mark the answers; readers go through old and new rules sentence by
+   sentence.
 4. When it returns `lost`, which names the side and the reason, that case did not
    happen: prepare it again into another new folder and start over. This is no
    second try, because there was no result; write it into `why` all the same.
@@ -99,6 +105,8 @@ is a session of its own:
    nothing was committed, and does so twice, that is its result; `sides.json` of
    a lost run says which skill it was. For the changed skill the row is then
    `{ "case": "cosec", "lost": "<the reason>" }`, and the change is taken back.
+   When it is the other one, no row can say so: the owner decides, with an `owner`
+   entry that names the runs.
    A side that changed nothing is a result.
 5. Keep what it returned, from this checkout:
    `node scripts/experiment.mjs record project-spec <file> <new folder>.sides/sides.json <model>`
@@ -124,11 +132,16 @@ is a session of its own:
 }
 ```
 
-A question counts as answered in full when both graders give it 2. A finding is
-serious when it is medium or high. Say in the pull request what the readers
+The doer cannot start other agents. What it would ask somebody else it hands in,
+and a fresh reader answers, up to three rounds. `bare` in a case takes the rules
+out of the repository, and the history that shows them.
+
+`bytes`, the size of all rule files together, stands beside `serious`; the line
+does not look at it. A question counts as answered in full when both graders give
+it 2. A finding is serious when it is medium or high. Say in the pull request what the readers
 found on the side of the changed skill, not only how much, and read what both
 sides reported.
 
-A step that the workflow cannot carry out, such as asking somebody else, was not
-measured. The entry names it in `notMeasured`, and stands only with the owner's
-word: `shown`, the link to where the owner took it.
+A step that the workflow cannot carry out was not measured. The entry names it in
+`notMeasured`, and stands only with the owner's word: `shown`, the link to where
+the owner took it.

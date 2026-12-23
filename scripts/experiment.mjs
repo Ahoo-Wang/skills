@@ -44,13 +44,21 @@ function fresh(dir) {
 /** Leaves the case's commit and what came before it: a later commit may hold the task's solution. */
 function forgetTheRest(repo, commit) {
   git(repo, "checkout", "-q", "--detach", commit);
-  git(repo, "remote", "remove", "origin");
+  if (String(git(repo, "remote"))) git(repo, "remote", "remove", "origin");
   const refs = String(git(repo, "for-each-ref", "--format=%(refname)")).split("\n").filter(Boolean);
   for (const ref of refs) git(repo, "update-ref", "-d", ref);
   git(repo, "checkout", "-q", "-b", "work");
   git(repo, "tag", "before");
   git(repo, "reflog", "expire", "--expire=now", "--all");
   git(repo, "gc", "-q", "--prune=now");
+}
+
+/** Makes it a repository that never had rules: the files go, and the history that shows them. */
+function withoutRules(repo) {
+  const rules = String(git(repo, "ls-files", "-z")).split("\0").filter((f) => /(^|\/)((AGENTS|CLAUDE|CONTRIBUTING|GEMINI)\.md$|copilot-instructions\.md$|pull_request_template\.md$|skills\/)/i.test(f));
+  git(repo, "rm", "-q", "--", ...rules);
+  const tree = String(git(repo, "write-tree")).trim();
+  forgetTheRest(repo, String(git(repo, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit-tree", tree, "-m", "initial")).trim());
 }
 
 /** Rule files, and every page of the repository that one of them names, however it does. */
@@ -124,6 +132,7 @@ const commands = {
       if (side === "a") {
         execFileSync("git", ["clone", "-q", chosen.repository, repo], { stdio: "inherit" });
         forgetTheRest(repo, chosen.commit);
+        if (chosen.bare) withoutRules(repo);
       } else fs.cpSync(path.join(out, "a", "repo"), repo, { recursive: true, verbatimSymlinks: true });
       if (side === changedSide) {
         sides[side] = stateOf(source);
@@ -166,7 +175,8 @@ const commands = {
       fs.writeFileSync(to, fs.readFileSync(path.join(repo, file)).subarray(0, READ));
     }
     const changed = String(git(repo, "diff", "--name-only", "before", "HEAD")).split("\n").filter(Boolean).length;
-    console.log(JSON.stringify({ files: files.length, changed }));
+    const bytes = files.filter((f) => /(^|\/)(AGENTS|CLAUDE|CONTRIBUTING)\.md$/.test(f)).reduce((sum, f) => sum + fs.statSync(path.join(repo, f)).size, 0);
+    console.log(JSON.stringify({ files: files.length, changed, bytes }));
   },
 
   record(skill, file, sidesFile, model) {
@@ -197,7 +207,7 @@ const commands = {
   added(revision) {
     for (const [skill, { entries, stood, cases }] of Object.entries(sinceThen(revision))) {
       for (const [n, entry] of [...entries.entries()].slice(stood)) {
-        const reason = unaddable(entry, { previous: entries[n - 1], cases });
+        const reason = unaddable(entry, { n: n + 1, previous: entries[n - 1], cases });
         if (reason) fail(`${EXPERIMENTS}/${skill}/results.json, entry ${n + 1}: ${reason}`);
       }
     }
