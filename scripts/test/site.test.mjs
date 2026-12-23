@@ -93,6 +93,16 @@ describe("published pages", () => {
 });
 
 describe("installation", () => {
+  // Without the marketplace, Claude Code does not refresh its catalog first and
+  // can install an old version.
+  test("every install command names the marketplace, and no update command is made up", () => {
+    for (const file of ["README.md", "README.zh-CN.md", "AGENTS.md", "CLAUDE.md"]) {
+      const text = fs.readFileSync(path.join(ROOT, file), "utf8");
+      for (const [command] of text.matchAll(/(\/plugin install|codex plugin add) [\w@-]+/g)) assert.match(command, /@ahoo-skills$/, file);
+      assert.ok(!text.includes("/plugin update"), file);
+    }
+  });
+
   test("CLAUDE.md loads AGENTS.md, which a Markdown link does not", () => {
     assert.match(fs.readFileSync(path.join(ROOT, "CLAUDE.md"), "utf8"), /^@AGENTS\.md$/m);
   });
