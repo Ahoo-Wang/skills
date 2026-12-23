@@ -91,7 +91,7 @@ const version = (root, name, kind = "claude") =>
 describe("sync", () => {
   test("mirrors declared skills and derives manifests, marketplaces, lock and README", () => {
     const up = upstream("Alpha", {
-      skills: { "alpha-one": "Line\n  \n\t\nEnd\n", "alpha-two": "Two\n", "alpha-workspace": "Scratch\n" },
+      skills: { "alpha-one": "One\n", "alpha-two": "Two\n", "alpha-workspace": "Scratch\n" },
       plugins: [plugin("alpha-skills", { include: ["*"], exclude: ["*-workspace"] }, { keywords: ["a"] })],
     });
     const root = aggregate({ Alpha: up }, { local: true });
@@ -99,7 +99,6 @@ describe("sync", () => {
 
     const skills = path.join(root, "plugins", "alpha-skills", "skills");
     assert.deepEqual(fs.readdirSync(skills).sort(), ["alpha-one", "alpha-two"]);
-    assert.match(fs.readFileSync(path.join(skills, "alpha-one", "SKILL.md"), "utf8"), /Line\n\n\nEnd\n$/);
 
     const claude = readJson(path.join(root, "plugins", "alpha-skills", ".claude-plugin", "plugin.json"));
     const codex = readJson(path.join(root, "plugins", "alpha-skills", ".codex-plugin", "plugin.json"));
@@ -124,6 +123,28 @@ describe("sync", () => {
     assert.match(readme, /\| `local-plugin` \| This repository \|/);
 
     ok("check", root);
+  });
+
+  test("keeps the bytes of upstream, and sets the mode by them", () => {
+    const up = upstream("A", { skills: { "a-skill": "```\n  \n```\ntrailing \r\n\t\n\n\n" }, plugins: [plugin("a-skills")] });
+    const file = (dir, name) => path.join(dir, "skills", "a-skill", name);
+    write(file(up, "data.md"), Buffer.from([0x20, 0x0a, 0xff, 0x00, 0x20, 0x20, 0x0a]));
+    write(file(up, "scripts/run.sh"), "#!/bin/sh\n");
+    fs.chmodSync(file(up, "data.md"), 0o755);
+    commit(up);
+    const root = aggregate({ A: up });
+    ok("sync", root);
+    const modes = () => ["SKILL.md", "data.md", "scripts/run.sh"].map((name) => fs.statSync(file(path.join(root, "plugins", "a-skills"), name)).mode & 0o777);
+    for (const name of ["SKILL.md", "data.md", "scripts/run.sh"]) {
+      assert.deepEqual(fs.readFileSync(file(path.join(root, "plugins", "a-skills"), name)), fs.readFileSync(file(up, name)), name);
+    }
+    assert.deepEqual(modes(), [0o644, 0o644, 0o755]);
+
+    fs.chmodSync(file(up, "data.md"), 0o644);
+    fs.chmodSync(file(up, "SKILL.md"), 0o755);
+    commit(up);
+    assert.match(ok("sync", root), /no upstream content changes[\s\S]*Derived files are up to date/);
+    assert.deepEqual(modes(), [0o644, 0o644, 0o755]);
   });
 
   test("changes nothing when any source fails", () => {

@@ -105,22 +105,17 @@ export function treeHash(root, overrides = {}) {
 }
 
 /**
- * Copies a skill directory. Whitespace-only lines in Markdown become empty so
- * mirrored content never trips `git diff --check`.
+ * Copies a skill directory, byte for byte. What begins with "#!" becomes
+ * executable and nothing else: the mode follows from the bytes, so the hash
+ * stands for it too, also where files have no such mode.
  */
 export function copySkill(from, to) {
   fs.rmSync(to, { recursive: true, force: true });
   fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true });
   for (const rel of listTree(to)) {
     const abs = path.join(to, rel);
-    if (!/\.(md|markdown)$/.test(rel) || fs.lstatSync(abs).isSymbolicLink()) continue;
-    // latin1 round-trips every byte, so non-UTF-8 content is left intact.
-    const text = fs.readFileSync(abs, "latin1");
-    const stripped = text
-      .split("\n")
-      .map((line) => (/^[ \t]+$/.test(line) ? "" : line))
-      .join("\n");
-    if (stripped !== text) fs.writeFileSync(abs, stripped, "latin1");
+    if (fs.lstatSync(abs).isSymbolicLink()) continue;
+    fs.chmodSync(abs, fs.readFileSync(abs).subarray(0, 2).equals(Buffer.from("#!")) ? 0o755 : 0o644);
   }
 }
 
