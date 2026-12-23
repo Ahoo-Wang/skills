@@ -70,12 +70,12 @@ python3 -B scripts/diagnose.py <repository> <before> <after>
 ```
 
 It exits 1 when a tool no longer gets to what it read before or misses more of it, an `AGENTS.md` over 16 KB grew, Claude
-Code does not load a new one, none above names a nested one that is new or grew, or a rule file names a file that is not
-there and that none named before.
+Code does not load a new one, none above names a nested one that is new, grew or was named before, or a rule file names a
+file that is not there and was not missing before.
 
-A fact that you corrected is looked up once more, and nothing else. A rule that moved, went or was shortened needs the
-readers and the exam: the script cannot tell whether you cut too deep, and you cannot either, because you know what you
-meant. If you cannot start another session, give the owner the old sentences beside the new and say that nobody else has
+A fact that you corrected is looked up once more, and nothing else. Every other change needs the two readers, and the
+exam too when a rule moved, went or was shortened: the script cannot tell whether you cut too deep, and you cannot
+either, because you know what you meant. If you cannot start another session, give the owner the old sentences beside the new and say that nobody else has
 read them. Two readers who have not seen your work, each alone:
 
 1. **Old to new.** Every duty, prohibition, condition, number and name of the old text: is it still there, in a file that

@@ -311,13 +311,15 @@ def telling(body):
 
 def strayed(before, after, tool):
     """Text that the tool read, started in the root, and that now stands only in rule files to which nothing leads from
-    there: the file, and the lines. What went to any other file, or is gone, is for a reader to judge."""
+    there: the file, and the lines. What went to any other file, or is gone, is for a reader to judge. So is a copy that
+    stood where it stands, when the one that was read is reworded; but a nested file is where the root has to lead."""
     lines = set().union(*(telling(before.body(f)[:n]) for f, n in TOOLS[tool](before, '').items()))
+    old = {f: telling(before.body(f)) for f in before.files if f not in nested(after)}
     found, seen, new = {}, set(), loads(after, tool, '')
     while new:  # what it loads, then what that names, then what this names
         seen |= new
         lines -= set().union(*(telling(after.body(f)) for f in new))
-        found = {f: lines & telling(after.body(f)) for f in after.files if after.real(f) not in seen}
+        found = {f: (lines & telling(after.body(f))) - old.get(f, set()) for f in after.files if after.real(f) not in seen}
         if not any(found.values()):
             break
         pages = [f for f in after.tree if f.endswith('.md')]
