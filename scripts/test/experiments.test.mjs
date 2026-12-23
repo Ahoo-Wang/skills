@@ -281,7 +281,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
   const prepare = (out, ...revision) => JSON.parse(execFileSync("node", [tool, "prepare", "project-spec", "simba", out, ...revision], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
   const out = path.join(tmp, "prepared");
   const args = prepare(out, "main");
-  const sides = JSON.parse(fs.readFileSync(`${out}.key/sides.json`, "utf8"));
+  const sides = JSON.parse(fs.readFileSync(`${out}.sides/sides.json`, "utf8"));
 
   test("a prepared case: holds nothing later than its commit, and no way to it", () => {
     for (const side of ["a", "b"]) {
@@ -298,6 +298,9 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.deepEqual(work.filter((f) => /key|sides|question/.test(f)), []);
     assert.deepEqual(fs.readdirSync(out).sort(), ["a", "b"]);
     assert.equal(path.relative(out, args.key).startsWith(".."), true);
+    // Graders open the answers, and would find the sides beside them.
+    assert.deepEqual(fs.readdirSync(path.dirname(args.key)), ["key.json"]);
+    assert.doesNotMatch(JSON.stringify(args), /\.sides/);
     const exam = JSON.parse(fs.readFileSync(args.key, "utf8"));
     assert.equal(args.questions.length, exam.length);
     for (const q of args.questions) assert.deepEqual(Object.keys(q), ["id", "question"]);
@@ -342,6 +345,25 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.equal(git(seen, "show", "HEAD:Main.kt"), "code");
     const untouched = JSON.parse(execFileSync("node", [tool, "view", path.join(out, "b", "repo"), view(2)], { encoding: "utf8" }));
     assert.equal(untouched.changed, 0);
+  });
+
+  test("a prepared case: takes rules that are not committed for no result", () => {
+    const repo = path.join(tmp, "open");
+    git(tmp, "clone", "-q", origin, repo);
+    git(repo, "tag", "before");
+    write(repo, "AGENTS.md", "read docs/a.md\n");
+    write(repo, "docs/a.md", "a\n");
+    commit(repo);
+    let n = 0;
+    const view = () => spawnSync("node", [tool, "view", repo, path.join(tmp, `open${n++}`)], { encoding: "utf8" });
+    write(repo, "REPORT.md", "no rule\n");
+    assert.equal(view().status, 0);
+    write(repo, "AGENTS.md", "read docs/a.md and docs/b.md\n");
+    write(repo, "docs/b.md", "b\n");
+    fs.rmSync(path.join(repo, "docs/a.md"));
+    const { status, stderr } = view();
+    assert.equal(status, 1);
+    assert.match(stderr, /not committed: AGENTS\.md, docs\/a\.md, docs\/b\.md\n/);
   });
 }
 
@@ -397,6 +419,11 @@ test("each case has twenty questions with the right and the likely wrong answer"
   };
   for (const [name, o] of Object.entries(losses)) test(`the workflow: gives no result with ${name}`, async () => assert.ok((await run(o)).out.lost?.length > 0));
 
+  test("the workflow: says which side was lost, and why", async () => {
+    const { out } = await run({ view: { a: { files: 0, changed: 1 }, b: { files: 0, changed: 0, error: "not committed: AGENTS.md" } } });
+    assert.deepEqual(out.lost, ["a: no rule file is left (files changed: 1)", "b: not committed: AGENTS.md"]);
+  });
+
   test("the workflow: takes a side that changed nothing as a result", async () => {
     assert.equal((await run({ view: { b: { files: 3, changed: 0 } } })).out.questions, 20);
   });
@@ -426,6 +453,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     const { prompts } = await run();
     for (const [label, prompt] of Object.entries(prompts)) {
       assert.equal(prompt.includes("/exp.key"), label.startsWith("mark"), label);
+      assert.equal(prompt.includes("Open no other file in its folder"), label.startsWith("mark"), label);
       assert.equal(/skill\/SKILL\.md/.test(prompt), label === "task a", label);
       if (!label.startsWith("task") && !label.startsWith("view")) assert.doesNotMatch(prompt, /\/exp\/[ab]\//, label);
     }

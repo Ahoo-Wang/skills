@@ -9,8 +9,9 @@
 // `prepare` clones the repository of the case at its commit once for each
 // side, puts the skill beside it (as it is in this checkout, and as it was at
 // the revision, or no skill at all without one), and prints the arguments for
-// the workflow .claude/workflows/skill-experiment.js. The answers and which
-// side is which go into `<new folder>.key`, away from where the sides work.
+// the workflow .claude/workflows/skill-experiment.js. The answers go into
+// `<new folder>.key` and which side is which into `<new folder>.sides`: away
+// from where the sides work, and apart, because the graders open the answers.
 // `view` makes what readers get to see. `added` refuses results that were
 // changed or removed since the revision, and new ones that do not fit it.
 import { execFileSync } from "node:child_process";
@@ -104,8 +105,9 @@ const commands = {
     const source = skillDir(root, loadPlugins(root), skill);
     const exam = readJson(path.join(root, EXPERIMENTS, skill, `${name}.json`));
     const out = fresh(target);
-    const secret = fresh(`${path.resolve(target)}.key`);
-    fs.writeFileSync(path.join(secret, "key.json"), JSON.stringify(exam, null, 1));
+    const key = path.join(fresh(`${out}.key`), "key.json");
+    fs.writeFileSync(key, JSON.stringify(exam, null, 1));
+    const sidesFile = path.join(fresh(`${out}.sides`), "sides.json");
     const changedSide = ["a", "b"][randomInt(2)];
     const sides = {};
     for (const side of ["a", "b"]) {
@@ -127,10 +129,10 @@ const commands = {
         sides[side] = stateOf(path.join(dir, "skill"));
       } else sides[side] = "without";
     }
-    fs.writeFileSync(path.join(secret, "sides.json"), JSON.stringify(sides, null, 1));
+    fs.writeFileSync(sidesFile, JSON.stringify(sides, null, 1));
     const skills = Object.fromEntries(Object.entries(sides).map(([side, what]) => [side, what !== "without"]));
     const questions = exam.map(({ id, question }) => ({ id, question }));
-    console.log(JSON.stringify({ case: name, dir: out, key: path.join(secret, "key.json"), tool: fileURLToPath(import.meta.url), task: chosen.task, skills, questions }));
+    console.log(JSON.stringify({ case: name, dir: out, key, tool: fileURLToPath(import.meta.url), task: chosen.task, skills, questions }));
   },
 
   view(repository, target) {
@@ -146,6 +148,11 @@ const commands = {
     git(repo, "tag", "-f", "before", before);
     // For who answers from the rules alone: as much of each as every tool reads.
     const files = ruleFiles(repo);
+    // What is not committed would count as not done.
+    const rules = new Set([...files, ...ruleFiles(repository)]);
+    const open = String(git(repository, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")).split("\0").map((line) => line.slice(3));
+    const left = open.filter((file) => rules.has(`./${file}`));
+    if (left.length) fail(`not committed: ${left.join(", ")}`);
     for (const file of files) {
       const to = path.join(out, "rules", file);
       fs.mkdirSync(path.dirname(to), { recursive: true });

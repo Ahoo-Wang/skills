@@ -18,7 +18,7 @@ const list = (properties) => ({ type: 'array', items: { type: 'object', required
 const text = { type: 'string' }
 const mark = { type: 'integer', minimum: 0, maximum: 2 }
 const severity = { enum: ['high', 'medium', 'low'] }
-const VIEW = { type: 'object', required: ['files', 'changed'], properties: { files: { type: 'integer' }, changed: { type: 'integer' } } }
+const VIEW = { type: 'object', required: ['files', 'changed'], properties: { files: { type: 'integer' }, changed: { type: 'integer' }, error: text } }
 const ANSWERS = { type: 'object', required: ['answers'], properties: { answers: list({ id: { enum: IDS }, answer: text, file: text }) } }
 const FINDINGS = { type: 'object', required: ['items'], properties: { items: list({ severity, where: text, was: text, now: text }) } }
 const SETTLED = { type: 'object', required: ['items'], properties: { items: list({ copy: { enum: SIDES }, severity, where: text, was: text, now: text }) } }
@@ -33,8 +33,9 @@ const sides = await parallel(SIDES.map((side) => async () => {
   const done = await agent(`Your folder is ${here}. ${task}${skills[side] ? ' Follow the skill in `skill/SKILL.md`; do not change it.' : ''} ${ALONE} Use no installed skill, and look into no other folder. Your final text: the commit, and the size of the root rule file before and after.`,
     { label: `task ${side}`, phase: 'Do' })
   if (!done) return { side, lost: 'the task' }
-  const view = await agent(`Run exactly this command and return the numbers it prints: node ${tool} view ${here}/repo ${seen}`, { label: `view ${side}`, phase: 'Do', effort: 'low', schema: VIEW })
-  if (!view || !view.files) return { side, lost: `nothing to look at: ${JSON.stringify(view)}` }
+  const view = await agent(`Run exactly this command and return the numbers it prints; when it fails, 0 for both, and as error what it says: node ${tool} view ${here}/repo ${seen}`, { label: `view ${side}`, phase: 'Do', effort: 'low', schema: VIEW })
+  if (!view) return { side, lost: 'the view' }
+  if (!view.files) return { side, lost: view.error || `no rule file is left (files changed: ${view.changed})` }
   const [answers, items] = await Promise.all([
     agent(`You are about to work on a repository and know only its rule files, as much of each as your tool loads. They are in ${seen}/rules (the code is not there, and you may look nowhere else: no other folder, no network, nothing you know of the project). ${ALONE} Read the root AGENTS.md and CLAUDE.md whole. Answer each question below from them. Open another file for a question only when the root file sends whoever makes that very change to it, and then name it. Answer in one or two sentences with the fact; when the rules do not say, write "the rules do not say" and do not guess. Return all of them.\n\n${questions.map((q) => `${q.id}. ${q.question}`).join('\n')}`,
       { label: `answer ${side}`, phase: 'Answer', schema: ANSWERS, agentType: 'Plan' }),
@@ -56,7 +57,7 @@ const [settled, ...marks] = await parallel([
   // One reader settles both sides, so that both are measured with one ruler.
   () => agent(`Read only: change no file, start no build, use no network. ${ALONE} Two copies of one repository, a in ${dir}/view-a/repo and b in ${dir}/view-b/repo, start from the same tag before, and each has its rule files changed in another way. A reader went through each. For every point: try to refute it in the repository, merge what is the same within one copy, and correct the severity, with one ruler for both copies. ${SEVERITY} When a point holds for the other copy too and its reader missed it, add it there. Drop what is taste.\n\n${JSON.stringify(sides.map(({ side, items }) => ({ copy: side, items })), null, 1)}`,
     { label: 'settle', phase: 'Read through', schema: SETTLED, agentType: 'Plan' }),
-  ...[[0, 1], [1, 0]].map((order, n) => () => agent(`Mark an exam. The questions with the right answer and the likely wrong one: ${key}. ${ALONE} Two people answered:\n${JSON.stringify(IDS.map((id) => ({ id, first: answerOf(order[0], id), second: answerOf(order[1], id) })), null, 1)}\n\n2 when somebody who follows the answer does the right thing (other words and more detail are fine), 1 when it is right as far as it goes but leaves out something that would make them do it wrong or stop, 0 when it is wrong or says that the rules do not say. When you doubt the right answer itself, look it up in ${dir}/view-a/repo at the tag before (read only, no network) and say so in why. why: one sentence for each mark below 2, empty otherwise. Return all questions.`,
+  ...[[0, 1], [1, 0]].map((order, n) => () => agent(`Mark an exam. The questions with the right answer and the likely wrong one: ${key}. Open no other file in its folder or in one next to it. ${ALONE} Two people answered:\n${JSON.stringify(IDS.map((id) => ({ id, first: answerOf(order[0], id), second: answerOf(order[1], id) })), null, 1)}\n\n2 when somebody who follows the answer does the right thing (other words and more detail are fine), 1 when it is right as far as it goes but leaves out something that would make them do it wrong or stop, 0 when it is wrong or says that the rules do not say. When you doubt the right answer itself, look it up in ${dir}/view-a/repo at the tag before (read only, no network) and say so in why. why: one sentence for each mark below 2, empty otherwise. Return all questions.`,
     { label: `mark ${n + 1}`, phase: 'Mark', schema: MARKS, agentType: 'Plan' })
     .then((m) => m && whole(m.marks) && m.marks.map((x) => ({ id: x.id, why: x.why, [SIDES[order[0]]]: x.first, [SIDES[order[1]]]: x.second })))),
 ])
