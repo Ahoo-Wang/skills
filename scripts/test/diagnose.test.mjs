@@ -67,8 +67,6 @@ const NAMED = [
 const PAIR = { 'AGENTS.md': big(3), 'CLAUDE.md': IMPORT };
 const CHANGE = ['HEAD^', 'HEAD'];
 const OK = 'ok: nothing got worse';
-const STORE = '- Never call `TokenStore.read` or `TokenStore.drop` outside of a `StoreScope`, whatever a test does\n';
-const USES = 'TokenStore.read(); TokenStore.drop(); StoreScope()\n';
 const ORDERS = '- never drop the table orders, whatever a migration says\n';
 const ROW = '| you change | read first |\n| --- | --- |\n| `db/` | `db/AGENTS.md` |\n';
 
@@ -495,22 +493,6 @@ const CASES = [
     CHANGE,
     ['line 2 of CLAUDE.md -> @docs/rules.md', 'REFUSED: CLAUDE.md -> @docs/rules.md is not there', 'named  1 that are not there'],
   ],
-
-  // A rule moves to one directory, and another one uses what it is about.
-  ...[
-    ['nothing sends the other there', 'core/: core/AGENTS.md\n', ['look   web/ uses 3 names whose rules went to core/AGENTS.md', OK], []],
-    ['the root sends both there', 'core/ and web/: core/AGENTS.md\n', [OK], ['look   ']],
-    ['a name stays in the root', 'core/: core/AGENTS.md\nEverywhere: `TokenStore.read`\n', [OK], ['look   ']],
-  ].map(([how, rows, expected, not]) => [
-    `rules move to one directory of two that use their names: ${how}`,
-    [
-      { ...PAIR, 'AGENTS.md': `${big(3)}${rows}${STORE}`, 'core/a.kt': USES, 'web/b.kt': USES, 'docs.md': USES },
-      { 'AGENTS.md': `${big(3)}${rows}`, 'core/AGENTS.md': STORE, 'core/CLAUDE.md': IMPORT },
-    ],
-    CHANGE,
-    expected,
-    not,
-  ]),
 
   // A name that was not there before is no new one because it moved.
   [

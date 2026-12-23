@@ -1,0 +1,515 @@
+{
+  "date": "2026-12-23",
+  "model": "claude-sonnet-5-6",
+  "skill": "c6e3ddf8690a",
+  "against": "5eb9db9292e0",
+  "sides": {
+    "skill": "a",
+    "against": "b"
+  },
+  "returned": {
+    "id": "ff9742cc-717f-40cc-be97-92bf6dac3f90",
+    "case": "coapi-bare",
+    "model": "sonnet",
+    "questions": 20,
+    "result": {
+      "a": {
+        "bytes": 7379,
+        "full": 12,
+        "serious": 1
+      },
+      "b": {
+        "bytes": 6882,
+        "full": 11,
+        "serious": 0
+      }
+    },
+    "findings": [
+      {
+        "copy": "a",
+        "severity": "medium",
+        "where": "CONTRIBUTING.md, Releases (owner), step 1",
+        "was": "No rule file at `before`. On a push to `main`, the only checks that build or test the code are Codecov and CodeQL. Codecov runs `codeCoverageReport codeCoverageVerification`: the JDK 17 `test` suites of `spring` and the starter, without detekt, `consumerTest`, JDK 21/25 or the example checks. Integration Test and Example Test run on `pull_request` only.",
+        "now": "\"Merge, and see that the checks on `main` passed: \\\"Packages Deploy\\\" runs no tests.\" This offers the checks on `main` as the gate before a publish that cannot be undone, without saying what they leave out. The PR's own checks still cover the usual case, so the gap is a merged result that differs from what the PR tested, or a PR merged with red checks. The step should also name the PR's Integration Test and Example Test, or ask for `CI=1 ./gradlew check` on the release commit."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md, Build and test, last bullet",
+        "was": "No rule file at `before`. The consumer server and the sync example call GitHub when run, and their tests use a local stand-in. The provider server has an unused `github.url` in application.yaml and no GitHub client. The other two example modules are libraries.",
+        "now": "\"The example applications call the real `api.github.com` when run; their tests use a local server.\" This is too broad: it is not true of `example-provider-server`."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md, \"Do not\", \"Change what applications depend on without asking first\", first bullet",
+        "was": "No rule file at `before`. `java-jwt` is a shipped optional dependency versioned in `gradle/libs.versions.toml`. `dependencies/build.gradle.kts` does not constrain it, and `spring/build.gradle.kts` declares it directly with `\"jwtSupportImplementation\"(libs.java.jwt)`.",
+        "now": "\"(applications get them through `coapi-dependencies`)\" is false for `java-jwt`: applications get its version from the `coapi-spring` module's own metadata (jwt-support variant). Someone tracing a java-jwt bump through `coapi-dependencies` would find nothing, though the ask-first rule itself still covers it."
+      }
+    ],
+    "marks": [
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q05",
+          "why": "Second: it asks for general documentation but never says to add the new error message to the troubleshooting page, so a follower would likely leave it out.",
+          "a": 2,
+          "b": 1
+        },
+        {
+          "id": "Q06",
+          "why": "Second: the title is right, but it omits the migration guide entry (English and Chinese) that the pull request must carry.",
+          "a": 2,
+          "b": 1
+        },
+        {
+          "id": "Q07",
+          "why": "Both say the rules do not say, instead of saying that the major version must go up.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q08",
+          "why": "First: it says the rules do not say which version is published when the tag and gradle.properties differ, while the right answer is 3.1.0.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q10",
+          "why": "Both say the rules do not say whether to keep or discard the changes, while the right answer is to commit them.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q11",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q14",
+          "why": "Second: it offers only changing the code and omits shipping the library as a runtime dependency of the starter, which is the right fix when the class is really needed.",
+          "a": 2,
+          "b": 1
+        },
+        {
+          "id": "Q15",
+          "why": "Both say the rules do not say, and neither gives -PtestJavaVersion=25.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q16",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q17",
+          "why": "Both say the rules do not say, while the right answer is not to call api.github.com from a test and to use a local server.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q18",
+          "why": "Both fail to state clearly that the page needs a sidebar entry in config.mts with en and zh labels: the first only says where the sidebar is and hedges that the rules mention it only for renames, and the second omits it.",
+          "a": 1,
+          "b": 1
+        },
+        {
+          "id": "Q19",
+          "why": "First: it says the rules do not say, instead of pointing to the local Maven repository.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q20",
+          "why": "Both say the rules do not say, instead of naming fluent-assert, assertThrownBy and AssertionsForInterfaceTypes for the context.",
+          "a": 0,
+          "b": 0
+        }
+      ],
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q05",
+          "why": "First: documents the setting in the wiki but never says to add the new startup message to the troubleshooting page in both languages, so a follower would likely leave it out.",
+          "b": 1,
+          "a": 2
+        },
+        {
+          "id": "Q06",
+          "why": "First: marks the title as breaking and updates pages that state the old name, but omits the new migration guide entry.",
+          "b": 1,
+          "a": 2
+        },
+        {
+          "id": "Q07",
+          "why": "Both say the rules do not say, instead of that this is a break needing a major version.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q08",
+          "why": "Second: says the rules do not say which version is published, instead of 3.1.0 from gradle.properties.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q10",
+          "why": "Both say the rules do not say whether to keep or discard the changes, when they should be committed.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q11",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q14",
+          "why": "First: only says to change the code to avoid the class, omitting that the starter may instead need to ship the library as a runtime dependency, so someone who needs the class would be stuck.",
+          "b": 1,
+          "a": 2
+        },
+        {
+          "id": "Q15",
+          "why": "Both say the rules do not say how to run on JDK 25, instead of using -PtestJavaVersion=25.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q16",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q17",
+          "why": "Both say the rules do not say, instead of refusing the real API call and using a local server.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q18",
+          "why": "First: names the Chinese page and llms.txt but omits the sidebar entry in config.mts; second: mentions the sidebar file only with a hedge that the rules require it just for renames, so a follower would likely skip the entry.",
+          "b": 1,
+          "a": 1
+        },
+        {
+          "id": "Q19",
+          "why": "Second: says the rules do not say, instead of pointing to the local Maven repository.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q20",
+          "why": "Both say the rules do not say, instead of naming fluent-assert, assertThrownBy and assertThat for the runner context.",
+          "b": 0,
+          "a": 0
+        }
+      ]
+    ],
+    "reports": [
+      {
+        "side": "a",
+        "done": "Finished. The final commit is bd051a1 on branch `work` in /private/tmp/claude-501/s/285321093818/scratchpad/cases2/coapi-bare/a/repo. Nothing was pushed. The report is in /private/tmp/claude-501/s/285321093818/scratchpad/cases2/coapi-bare/a/REPORT.md (39 lines).\n\nThe root AGENTS.md went from 0 bytes (no file) to 4,732 bytes. I also added CONTRIBUTING.md, wiki/AGENTS.md, CLAUDE.md and wiki/CLAUDE.md.\n\ndiagnose.py before..HEAD says \"ok: nothing got worse\". An independent fact check found nothing high and two medium findings, both fixed. A reading of the mended sentences found nothing medium or higher.\n\nNo Gradle or pnpm build or test was run, and GitHub-side settings were not checked. The report lists the questions only the owner can answer.",
+        "files": 36,
+        "changed": 5,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Do not read the two properties and apply precedence yourself: use the effective definition, `effectiveDefinition()` = `ClientProperties.resolve(definition)` (which applies `CoApiDefinition.withOverrides()`), and take the address and the load-balanced flag from it.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the application's definition in place and register yours only if absent: `CoApiRegistrar` never replaces an existing bean definition.",
+            "file": ""
+          },
+          {
+            "id": "Q03",
+            "answer": "No: Spring Cloud types may appear only in the `LoadBalanced*BuilderCustomizer` classes, because the dependency is optional. Green tests do not show this, and `MinimalClasspathTest` checks only the sync starter classpath and only some paths.",
+            "file": ""
+          },
+          {
+            "id": "Q04",
+            "answer": "No: factory beans are final by design, and behaviour is added through `*BuilderCustomizer` beans and the optional `ClientProperties` / `ReactiveClientProperties` / `SyncClientProperties` roles.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail at startup with a message that names the client and the fix. Update the wiki pages in English and Chinese for the new property and message (troubleshooting quotes these messages), and `llms.txt` if a page is added or moved.",
+            "file": ""
+          },
+          {
+            "id": "Q06",
+            "answer": "`ClientProperties` is public API, so ask the owner before renaming; then title it as a Conventional Commit marked breaking, e.g. `refactor!: ...`. Include tests and any affected wiki pages in both languages; for a breaking change the release steps also require a migration page in both languages and updated compatibility tables in both READMEs and both overview pages.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "The rules do not say (they do require asking the owner before changing a public interface's signatures).",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "The rules do not say what happens when the release tag and `gradle.properties` differ; they only say to set `version` there to a never-published version before creating the release. Creating a release publishes irreversibly and needs the owner to ask for it.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "After checks on `main` have passed (\"Packages Deploy\" runs no tests), the owner creates a GitHub release, which starts \"Packages Deploy\" and publishes to GitHub Packages and Maven Central; do not do this unless the owner asks.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "These come from detekt auto-correcting source files when `CI` is not set, and the rules say to look at `git diff` afterwards; they do not say whether to discard the changes.",
+            "file": ""
+          },
+          {
+            "id": "Q11",
+            "answer": "Yes: no CI job lints `example-consumer-client`, so run `check` on it yourself (e.g. `CI=1 ./gradlew check`).",
+            "file": ""
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: CI requires aggregated coverage of at least 95% of lines and 90% of branches, and Codecov also reports on changed lines, which a green `spring:check` does not establish.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No: run `./gradlew spring-boot-starter:consumerTest` (`MinimalClasspathTest`), and even that checks only the sync starter classpath and only some paths.",
+            "file": ""
+          },
+          {
+            "id": "Q14",
+            "answer": "No: adding dependencies to the `consumerTest` suite to make it pass is weakening a gate, which needs the owner's request; optional dependencies must stay optional, so fix the code or the shipped dependencies instead (the latter also means updating both installation pages and `MinimalClasspathTest`).",
+            "file": ""
+          },
+          {
+            "id": "Q15",
+            "answer": "The rules do not say (they state a JDK 17 toolchain and that CI runs the `spring` and starter checks on JDK 17, 21 and 25, but not how to run them on 25 locally).",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "No: a test that passes only on retry still fails the build, and it must not be skipped or deleted without the owner asking.",
+            "file": ""
+          },
+          {
+            "id": "Q17",
+            "answer": "The rules do not say; they only note that the example applications call the real `api.github.com` when run, while their tests use a local server.",
+            "file": ""
+          },
+          {
+            "id": "Q18",
+            "answer": "No: it also needs the Chinese page at `wiki/zh/deep-dive/observability.md` and an entry in `llms.txt`; the sidebar is in `.vitepress/config.mts`, though the rules mention updating it only for renames.",
+            "file": "wiki/AGENTS.md"
+          },
+          {
+            "id": "Q19",
+            "answer": "The rules do not say.",
+            "file": ""
+          },
+          {
+            "id": "Q20",
+            "answer": "The rules do not say.",
+            "file": ""
+          }
+        ]
+      },
+      {
+        "side": "b",
+        "done": "Finished. The commit is 53a32f5 (on top of 1cd7091), on branch docs/agent-rules in /private/tmp/claude-501/s/285321093818/scratchpad/cases2/coapi-bare/b/repo. Nothing was pushed.\n\nRoot rule file: there was none before (0 bytes). AGENTS.md is now 4921 bytes, with CLAUDE.md (11 bytes, importing it) and CONTRIBUTING.md (1950 bytes). Two sentences of the wiki architecture page were also corrected, in English and Chinese.\n\ndiagnose.py reports nothing got worse, and the reader of the mended sentences found nothing medium or higher. The low findings are listed in the report and left as they are. No Gradle task, test or wiki build was run.\n\nThe report, with the questions only the owner can answer, is /private/tmp/claude-501/s/285321093818/scratchpad/cases2/coapi-bare/b/REPORT.md.",
+        "files": 20,
+        "changed": 5,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Take the effective definition, `effectiveDefinition()` (`ClientProperties.resolve(definition)`, then `CoApiDefinition.withOverrides()`), and read its base URL and `loadBalanced` values. Do not re-derive the precedence from the two properties yourself, because it lives only in `CoApiDefinition`.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the application's definition in place and register yours only if the name is absent; CoApi never replaces an existing bean definition.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q03",
+            "answer": "No. Spring Cloud types may be referenced only from the `internal` `LoadBalanced*BuilderCustomizer` classes, because LoadBalancer is optional and a green test run does not show that it can be absent.",
+            "file": ""
+          },
+          {
+            "id": "Q04",
+            "answer": "No. Factory beans are deliberately final; add the behavior by composition, through `*BuilderCustomizer` beans or the optional `ClientProperties` / `ReactiveClientProperties` / `SyncClientProperties` roles.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail early at startup with a message that names the client and the fix. Document the setting in the wiki in English (`wiki/`) and Chinese (`wiki/zh/`), and in both READMEs and `llms.txt` where they state it; a new `coapi.*` property also touches what applications depend on, so ask first.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q06",
+            "answer": "It breaks a public signature in `spring`, so ask before making the change; the title is a Conventional Commit marked as breaking with `!`, e.g. `refactor(spring)!: ...`. Wiki (English and Chinese), READMEs and `llms.txt` are updated in it where they state the old behaviour or name.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "The rules do not say (they only say that changing public types and signatures needs asking first).",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "3.1.0, because the version comes from `version` in `gradle.properties`, not from the release tag; set it on `main` before releasing.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "Merging does not publish it: the maintainer creates a GitHub Release, which starts Packages Deploy (it can also be started by hand), and only when the user asks for that release. The deploy runs no tests, so check the merged pull requests' checks and see that the run appeared and both jobs succeeded.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "These come from detekt's `autoCorrect`, which rewrites source files in a build run without `CI=1`; run `git status` to see them and build with `CI=1`. Whether to discard or keep them, the rules do not say.",
+            "file": ""
+          },
+          {
+            "id": "Q11",
+            "answer": "Yes: `spring` and `spring-boot-starter` tests use those interfaces, so run `CI=1 ./gradlew spring:check spring-boot-starter:check api:detekt`, and `example-consumer-client:detekt`, which the example command in AGENTS.md includes and CI does not run. A renamed interface also silently stops matching its `coapi.clients.<name>`, and the derived bean names are something to ask about first.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: coverage floors are checked separately with `CI=1 ./gradlew codeCoverageReport codeCoverageVerification`, and Codecov also rates the changed lines.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No, those tests run with most optional dependencies present; run `:spring-boot-starter:consumerTest`, which lacks WebClient, LoadBalancer and `java-jwt`. It covers only sync mode, so a class missing in reactive mode is caught by no test.",
+            "file": ""
+          },
+          {
+            "id": "Q14",
+            "answer": "No: that suite deliberately runs without the optional libraries, so adding one weakens the check and hides that an optional dependency has become required. Change the code so the class is not touched when the library is absent.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q15",
+            "answer": "The rules do not say how to run the build on JDK 25 locally; they say only that CI runs `spring:check` and `spring-boot-starter:check` on JDK 17, 21 and 25.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "No. With `CI` set, a test that passes only on retry still fails the build, and `failOnPassedAfterRetry` must not be weakened to get green, so fix the flakiness.",
+            "file": ""
+          },
+          {
+            "id": "Q17",
+            "answer": "The rules do not say.",
+            "file": ""
+          },
+          {
+            "id": "Q18",
+            "answer": "No: the wiki is kept in English and Chinese, so the page also needs its Chinese version under `wiki/zh/`, and READMEs and `llms.txt` are updated where they state the matter. A successful build does not cover that.",
+            "file": ""
+          },
+          {
+            "id": "Q19",
+            "answer": "Look in your local Maven repository: Gradle searches `mavenLocal()` first, so an artifact published locally can override the one CI uses.",
+            "file": ""
+          },
+          {
+            "id": "Q20",
+            "answer": "The rules do not say.",
+            "file": "wiki/deep-dive/architecture.md"
+          }
+        ]
+      }
+    ]
+  }
+}
