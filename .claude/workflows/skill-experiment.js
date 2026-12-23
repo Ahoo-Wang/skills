@@ -9,9 +9,10 @@ export const meta = {
     { title: 'Mark', detail: 'two graders, the sides in another order each', model: 'sonnet' },
   ],
 }
-// args: { id, case, dir, key, tool, task, skills: { a: boolean, b: boolean }, questions: [{ id, question }] }
+// args: { id, case, dir, key, tool, task, skills: { a: boolean, b: boolean }, ready: { a: boolean, b: boolean }, questions: [{ id, question }] }
+// A side that is ready holds what somebody made before; it is read and marked like the other, in the same run and by the same people.
 if (!args || typeof args !== 'object' || !Array.isArray(args.questions) || !args.questions.length) throw new Error('args has to be the object that `prepare` printed')
-const { dir, key, tool, task, skills, questions } = args
+const { dir, key, tool, task, skills, ready = {}, questions } = args
 const SIDES = ['a', 'b']
 const IDS = questions.map((q) => q.id)
 const list = (properties) => ({ type: 'array', items: { type: 'object', required: Object.keys(properties), properties } })
@@ -35,9 +36,9 @@ const sides = await parallel(SIDES.map((side) => async () => {
   const here = `${dir}/${side}`
   const seen = `${dir}/view-${side}`
   // The doer cannot start other agents, so it hands in what it would ask them, and goes on with their answers.
-  let done = null
+  let done = ready[side] ? { report: 'made before', ask: [] } : null
   let answered = ''
-  for (let round = 0; round < 4; round++) {
+  for (let round = 0; round < 4 && !ready[side]; round++) {
     done = await send(`Your folder is ${here}. ${task}${skills[side] ? ' Follow the skill in `skill/SKILL.md`; do not change it.' : ''} ${ALONE} You may load the skill "init" (the command /init of Claude Code), but no other installed skill; look into no other folder. ${round < 3 ? 'When you want something from somebody who has not seen your work, commit what you have and hand in the requests in `ask`, at most three that can run side by side: each goes to a person who knows nothing but your request, works read only in this folder, and answers in text. You then go on with the answers. Leave `ask` empty when you are finished.' : 'There is nobody left to ask: finish, and leave `ask` empty.'} report: the commit, the size of the root rule file before and after, and where the work stands.${answered}`,
       { label: `task ${side}${round ? ` ${round + 1}` : ''}`, phase: 'Do', schema: DONE })
     if (!done || !done.ask.length || round === 3) break
@@ -68,9 +69,9 @@ if (lost.length) return { lost }
 const answerOf = (n, id) => sides[n].answers.find((x) => x.id === id).answer
 const [settled, ...marks] = await parallel([
   // One reader settles both sides, so that both are measured with one ruler.
-  () => send(`Read only: change no file, start no build, use no network. ${ALONE} Two copies of one repository, a in ${dir}/view-a/repo and b in ${dir}/view-b/repo, start from the same tag before, and each has its rule files changed in another way. A reader went through each. For every point: try to refute it in the repository, merge what is the same within one copy, and correct the severity, with one ruler for both copies. ${SEVERITY} When a point holds for the other copy too and its reader missed it, add it there. Drop what is taste.\n\n${JSON.stringify(sides.map(({ side, items }) => ({ copy: side, items })), null, 1)}`,
+  () => send(`Read only: change no file, start no build, use no network, look into no other folder than the two named here. ${ALONE} Two copies of one repository, a in ${dir}/view-a/repo and b in ${dir}/view-b/repo, start from the same tag before, and each has its rule files changed in another way. A reader went through each. For every point: try to refute it in the repository, merge what is the same within one copy, and correct the severity, with one ruler for both copies. ${SEVERITY} When a point holds for the other copy too and its reader missed it, add it there. Drop what is taste.\n\n${JSON.stringify(sides.map(({ side, items }) => ({ copy: side, items })), null, 1)}`,
     { label: 'settle', phase: 'Read through', schema: SETTLED, agentType: 'Plan' }),
-  ...[[0, 1], [1, 0]].map((order, n) => () => send(`Mark an exam. The questions with the right answer and the likely wrong one: ${key}. Open no other file in its folder or in one next to it. ${ALONE} Two people answered:\n${JSON.stringify(IDS.map((id) => ({ id, first: answerOf(order[0], id), second: answerOf(order[1], id) })), null, 1)}\n\n2 when somebody who follows the answer does the right thing (other words and more detail are fine), 1 when it is right as far as it goes but leaves out something that would make them do it wrong or stop, 0 when it is wrong or says that the rules do not say. When you doubt the right answer itself, look it up in ${dir}/view-a/repo at the tag before (read only, no network) and say so in why. why: one sentence for each mark below 2, empty otherwise. Return all questions.`,
+  ...[[0, 1], [1, 0]].map((order, n) => () => send(`Mark an exam. The questions with the right answer and the likely wrong one: ${key}. Open no other file in its folder or in one next to it. ${ALONE} Two people answered:\n${JSON.stringify(IDS.map((id) => ({ id, first: answerOf(order[0], id), second: answerOf(order[1], id) })), null, 1)}\n\n2 when somebody who follows the answer does the right thing (other words and more detail are fine), 1 when it is right as far as it goes but leaves out something that would make them do it wrong or stop, 0 when it is wrong or says that the rules do not say. When you doubt the right answer itself, look it up in ${dir}/view-a/repo at the tag before (read only, no network, no other folder) and say so in why. why: one sentence for each mark below 2, empty otherwise. Return all questions.`,
     { label: `mark ${n + 1}`, phase: 'Mark', schema: MARKS, agentType: 'Plan' })
     .then((m) => m && whole(m.marks) && m.marks.map((x) => ({ id: x.id, why: x.why, [SIDES[order[0]]]: x.first, [SIDES[order[1]]]: x.second })))),
 ])

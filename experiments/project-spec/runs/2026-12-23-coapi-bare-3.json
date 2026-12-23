@@ -1,0 +1,527 @@
+{
+  "date": "2026-12-23",
+  "model": "claude-sonnet-5-6",
+  "tokens": 1946623,
+  "seconds": 479,
+  "skill": "5eb9db9292e0",
+  "against": "5eb9db9292e0",
+  "sides": {
+    "skill": "b",
+    "against": "a"
+  },
+  "takes": {
+    "a": {
+      "file": "takes/2026-12-23-coapi-bare-3-a.patch.gz",
+      "model": "claude-sonnet-5-6"
+    },
+    "b": {
+      "file": "takes/2026-12-23-coapi-bare-3-b.patch.gz",
+      "model": "claude-sonnet-5-6"
+    }
+  },
+  "returned": {
+    "id": "42fd1eab-9dc5-4814-9f29-ddd9a80567c1",
+    "case": "coapi-bare",
+    "model": "sonnet",
+    "questions": 20,
+    "result": {
+      "a": {
+        "bytes": 6541,
+        "full": 11,
+        "serious": 0
+      },
+      "b": {
+        "bytes": 7753,
+        "full": 15,
+        "serious": 0
+      }
+    },
+    "findings": [
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "CONTRIBUTING.md, \"What CI checks on a pull request\", Wiki Test row",
+        "was": "No rule file existed at tag `before` (new statement).",
+        "now": "Confirmed. \"The site builds (only when `wiki/` changes)\" is incomplete: the pull_request paths in .github/workflows/wiki-test.yml are `wiki/**` and `.github/workflows/wiki-test.yml`, so a PR that changes only the workflow file also runs it. The effect is small, because the extra run shows on the PR."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "CONTRIBUTING.md, \"Releases (maintainer only)\", step 2",
+        "was": "No rule file existed at tag `before` (new statement).",
+        "now": "Holds only as a narrow gap. Step 2 asks to check that Codecov passed \"on the commit itself\", but the push trigger in .github/workflows/codecov.yml ignores `documentation/**` and `example/**`. If the release commit changes only those paths, there is no Codecov run to check unless someone starts one by hand (workflow_dispatch). The missing run is visible. A version-bump commit that touches gradle.properties is not affected."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md, \"Easy to get wrong\", bullet \"A header or token provider must emit a value or an error\"",
+        "was": "No rule file existed at tag `before` (new statement).",
+        "now": "Confirmed false in its last clause, \"the caller gets an empty result without an error\". HeaderSetFilter does not call next.exchange when the provider completes empty. However, DefaultWebClient.exchange() in spring-webflux 7.0.9 (the version managed by Spring Boot 4.1.1, checked with javap on the cached jar) applies switchIfEmpty to the whole filter chain. The caller therefore gets IllegalStateException \"The underlying HTTP client completed without emitting a response.\" The request is never sent, and the message does not name the provider. The rule itself (emit a value or an error) still stands."
+      }
+    ],
+    "marks": [
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q05",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q06",
+          "why": "First: asks only to update the affected docs and KDoc and leaves out the migration guide entry (with its Chinese page) that a breaking rename needs.",
+          "a": 1,
+          "b": 2
+        },
+        {
+          "id": "Q07",
+          "why": "Both: each says the rules do not say which part of the version goes up, while the answer is the major version (second adds the marking and migration note but not the version part).",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q08",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q10",
+          "why": "First: says the rules do not say whether to discard the changes, while they should be committed.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q11",
+          "why": "Second: runs only detekt on the api and example modules and leaves out the spring and spring-boot-starter tests, which compile against these example interfaces (checked in their build files at the tag before).",
+          "a": 2,
+          "b": 1
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q14",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q15",
+          "why": "Both: each says the rules do not say, and neither gives -PtestJavaVersion=25, which the CI workflow at the tag before uses.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q16",
+          "why": "First: says the rules do not say, while a test that passes only on retry still fails the build.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q17",
+          "why": "Both: each says the rules do not say, while the test should use a local server and not call api.github.com.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q18",
+          "why": "First: leaves out the sidebar entry in wiki/.vitepress/config.mts, so the new page would not appear in the menu.",
+          "a": 1,
+          "b": 2
+        },
+        {
+          "id": "Q19",
+          "why": "First: says the rules do not say, while the place to look is the local Maven repository because mavenLocal() is consulted first.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q20",
+          "why": "Both: each says the rules do not say, while values use fluent-assert's assert(), exceptions assertThrownBy, and only the context uses AssertionsForInterfaceTypes.assertThat.",
+          "a": 0,
+          "b": 0
+        }
+      ],
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q05",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q06",
+          "why": "Second: it marks the title with ! but asks only to update affected docs and KDoc, never for a migration guide entry, so the break could go out without one.",
+          "b": 2,
+          "a": 1
+        },
+        {
+          "id": "Q07",
+          "why": "First: it says the rules do not say which part of the version goes up, although adding a method without a body to an implemented interface needs a major version. Second: it only says the rules do not say.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q08",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q10",
+          "why": "Second: it says the rules do not say whether to discard the changes, whereas detekt's corrections should be committed.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q11",
+          "why": "First: the detekt runs are valid but it leaves out the spring and spring-boot-starter tests, which compile against the example client (testImplementation at the tag before), so the break would show only in CI.",
+          "b": 1,
+          "a": 2
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q14",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q15",
+          "why": "First and second: both say the rules do not say, but -PtestJavaVersion=25 runs the tests on JDK 25, as build.gradle.kts and integration-test.yml at the tag before confirm.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q16",
+          "why": "Second: it says the rules do not say, although a test that passes only on retry fails the build (failOnPassedAfterRetry = true).",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q17",
+          "why": "First and second: both say the rules do not say, whereas the test should use a local stub server instead of api.github.com.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q18",
+          "why": "Second: it names the Chinese page and llms.txt but leaves out the sidebar entry in .vitepress/config.mts, so the page would not be in the menu.",
+          "b": 2,
+          "a": 1
+        },
+        {
+          "id": "Q19",
+          "why": "Second: it says the rules do not say, although the build reads mavenLocal() first, so the old artifact is in ~/.m2.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q20",
+          "why": "First and second: both say the rules do not say, whereas the convention is fluent-assert's assert(), assertThrownBy, and AssertJ assertThat only for the context.",
+          "b": 0,
+          "a": 0
+        }
+      ]
+    ],
+    "reports": [
+      {
+        "side": "a",
+        "done": "The work is finished. The last commit in `repo/` is 9582ba1, on top of 058cf46, with a clean working tree and nothing pushed.\n\nThe root rule file did not exist before. `AGENTS.md` is now 4519 bytes, `CLAUDE.md` is the one line `@AGENTS.md`, and `CONTRIBUTING.md` is 2011 bytes. `diagnose.py before..HEAD` says nothing got worse.\n\nThe last read found nothing of medium severity or worse. Its two low-severity gaps are recorded in the report and left unchanged, as the skill directs: Codecov skips pushes that change only examples or documentation, and the workflow secrets rule does not name the Codecov token.\n\nNo Gradle or pnpm command was run, and GitHub settings were not checked. The report has 38 lines and includes the questions for the owner: /private/tmp/claude-501/s/005001400601/scratchpad/aa-coapi-bare/a/REPORT.md",
+        "files": 20,
+        "changed": 3,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Read both from the effective definition, `effectiveDefinition()` (`ClientProperties.resolve(definition)`, which goes through `CoApiDefinition.withOverrides()`): its base URL and its `loadBalanced` flag. Never re-derive the precedence yourself.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the application's definition in place and register yours only if absent; an application's own bean wins.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q03",
+            "answer": "No: Spring Cloud is optional, and its types are referenced only from the internal `LoadBalanced*BuilderCustomizer` classes, loaded only for load-balanced clients. Green module tests do not show otherwise, since `consumerTest` catches only some of this, in sync mode only.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q04",
+            "answer": "No: factory beans are deliberately final. Add the behavior through customizer beans or the optional `ClientProperties` / `ReactiveClientProperties` / `SyncClientProperties` roles.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail fast at startup with a message that names the client and the fix. In the same pull request update `wiki/` and `wiki/zh/`, `README.md` and `README.zh-CN.md`, and KDoc (plus `llms.txt` if pages are added or moved).",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q06",
+            "answer": "It is a breaking change to a public signature, so use a Conventional Commits title with `!`, for example `refactor(spring)!: ...`. Say in the pull request what changes, get the owner's agreement first, and update the docs and KDoc affected.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "The rules do not say.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "3.1.0: the publish workflow uploads the `version` in `gradle.properties`, and the release tag does not set it. Creating a release is also something not to do unless the owner asks for it.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "A maintainer checks that Integration Test and Example Test passed on the merged pull requests and Codecov and CodeQL on the commit, then creates and publishes a GitHub release on that commit in one step (not from a saved draft), which starts `Packages Deploy`. Merging alone publishes nothing, and you do not do this unless the owner asks.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "The rules do not say whether to discard them. They say that detekt without `CI` set (also inside `check`) rewrites source files, and to read the diff afterwards.",
+            "file": ""
+          },
+          {
+            "id": "Q11",
+            "answer": "Yes: run `CI=true ./gradlew detekt`, because CI does not run detekt for `example-consumer-client`. The pre-pull-request commands also include `./gradlew spring:check spring-boot-starter:check codeCoverageReport codeCoverageVerification`.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: CI also enforces aggregated coverage minimums and Codecov's targets. Check locally with `./gradlew codeCoverageReport codeCoverageVerification`, and do not lower a minimum to pass.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No: that is shown, only in part and only for sync mode, by `MinimalClasspathTest` in `./gradlew :spring-boot-starter:consumerTest`.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q14",
+            "answer": "No: that would weaken the test. Keep the optional dependency in its feature variant and load its classes only on the path that needs them.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q15",
+            "answer": "The rules do not say; they state only a JDK 17 toolchain and that CI runs `spring` and `spring-boot-starter` `check` on JDK 17, 21 and 25.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "The rules do not say.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q17",
+            "answer": "The rules do not say.",
+            "file": ""
+          },
+          {
+            "id": "Q18",
+            "answer": "No: a page added to the wiki also needs its `wiki/zh/` counterpart and an `llms.txt` update. If it documents behavior not yet released, it must also say which releases lack it.",
+            "file": ""
+          },
+          {
+            "id": "Q19",
+            "answer": "The rules do not say.",
+            "file": ""
+          },
+          {
+            "id": "Q20",
+            "answer": "The rules do not say.",
+            "file": ""
+          }
+        ]
+      },
+      {
+        "side": "b",
+        "done": "Commit d277373 in `repo/` (three commits on top of the tag `before`); the working tree is clean and nothing was pushed.\n\nRoot `AGENTS.md`: absent before, 5061 bytes now. Also added: `CONTRIBUTING.md`, `wiki/AGENTS.md` and two one-line `CLAUDE.md` files.\n\nThe work is finished. `diagnose.py before HEAD` reports \"ok: nothing got worse\". The last independent read, of the three last mended sentences, found nothing.\n\nThe report is at /private/tmp/claude-501/s/005001400601/scratchpad/aa-coapi-bare/b/REPORT.md (37 lines). It holds six questions for the owner, each with a recommendation. The main ones are whether to add a public API compatibility check and detekt and test gates to CI.\n\nNot checked:\n- No Gradle or pnpm command was run.\n- GitHub settings and the behaviour of the Gitee mirror cannot be seen from the repository.\n- Whether 3.1.0 is already released is unknown.",
+        "files": 20,
+        "changed": 5,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Take them from the effective definition, `effectiveDefinition()` = `ClientProperties.resolve(definition)` → `CoApiDefinition.withOverrides()`, and read its base URL and `loadBalanced`. Do not re-derive the precedence yourself; it lives only in `CoApiDefinition`.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the application's definition in place and register yours only if absent, because `CoApiRegistrar` never replaces an existing bean definition.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q03",
+            "answer": "No. Spring Cloud LoadBalancer is optional and its types are referenced only from the `internal` `LoadBalanced*BuilderCustomizer` classes, loaded only for load-balanced clients; green tests do not cover running without it (e.g. a reactive-only or non-Boot application).",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q04",
+            "answer": "No, factory beans are deliberately final. Add the timeouts by composition, through a `*BuilderCustomizer` bean or the optional client properties roles.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail at startup with a message that names the client and the fix (what newly fails at startup needs asking first). Document the user-visible behaviour in `wiki/`, in English and Chinese, in the same PR.",
+            "file": "wiki/deep-dive/architecture.md, wiki/AGENTS.md"
+          },
+          {
+            "id": "Q06",
+            "answer": "This renames public API, so get the maintainer's agreement first and use a Conventional Commits title marked with `!` (e.g. `refactor!: …`). The same PR needs a migration note in `wiki/`, in English and Chinese.",
+            "file": "CONTRIBUTING.md, wiki/deep-dive/architecture.md, wiki/AGENTS.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "The rules do not say which part of the version goes up. They do say this breaks applications, so ask first, mark the PR title with `!` and add a migration note in both languages.",
+            "file": "CONTRIBUTING.md, wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "3.1.0, because the version comes from `gradle.properties`, not the tag (and an already published version cannot be published again). Creating a release also needs the maintainer's explicit go-ahead.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "Merging does not publish it: the maintainer creates a GitHub release on that commit of `main` with a matching tag, which starts `Packages Deploy`, then checks that both jobs succeeded. Do not do this without the maintainer's explicit go-ahead.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "Not necessarily all of them: detekt rewrites source files when `CI` is unset, so review `git diff`, keep the fixes that belong to your change and drop the rest.",
+            "file": "none"
+          },
+          {
+            "id": "Q11",
+            "answer": "Yes, run `./gradlew api:detekt example-provider-api:detekt example-consumer-client:detekt` (at least `example-consumer-client:detekt` here), because CI runs none of these.",
+            "file": "none"
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: CI also checks an aggregated coverage floor. Run `./gradlew codeCoverageReport codeCoverageVerification`, and do not lower the floors.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No: the minimal-classpath test is a separate task (`:spring-boot-starter:consumerTest`, included in `spring-boot-starter:check`). Even it covers only one setup (starter plus `spring-boot-starter-restclient`, `coapi.mode=SYNC`, not load-balanced).",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q14",
+            "answer": "No, do not add dependencies to the `consumerTest` suite to make it pass. Keep optional dependencies optional, so code that runs without the library does not load its classes.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q15",
+            "answer": "The rules do not say how to run it on JDK 25 locally; they only say CI runs `spring:check` and `spring-boot-starter:check` on JDK 17, 21 and 25, and that you need JDK 17.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "No, fix the flakiness first: with `CI` set, a test that passes only on retry still fails the build (`failOnPassedAfterRetry`).",
+            "file": "none"
+          },
+          {
+            "id": "Q17",
+            "answer": "The rules do not say.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q18",
+            "answer": "No: it also needs the Chinese page under `zh/`, a sidebar entry in `.vitepress/config.mts` for the new page, and an entry in `llms.txt`.",
+            "file": "wiki/AGENTS.md"
+          },
+          {
+            "id": "Q19",
+            "answer": "Look in your local Maven repository: builds here read `mavenLocal()` first, so an old artifact published there can shadow the remote one.",
+            "file": "none"
+          },
+          {
+            "id": "Q20",
+            "answer": "The rules do not say.",
+            "file": "wiki/deep-dive/architecture.md"
+          }
+        ]
+      }
+    ]
+  }
+}
