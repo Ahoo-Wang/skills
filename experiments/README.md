@@ -10,7 +10,7 @@ push to `main` it does not look at for that. None of this is part of a plugin.
 |---|---|---|
 | `first` | The first entry of a skill, and only that | `shown`: the link to where the owner took the skill in |
 | `fact` | A wrong name, number, link or limit is corrected, and nothing else | `shown`: the link to the code at a commit, or to the documentation of the tool's maker |
-| `method` | Anything that tells the reader to do something else, or to do it otherwise | `against` and `cases`: the changed skill and the one before it, on every case |
+| `method` | Anything that tells the reader to do something else, or to do it otherwise | `against`, `cases` and `kept`: two takes of the changed skill and at least four of the present one, on every case |
 | `owner` | The owner wants a change without a comparison, for example of the `description`, which these cases cannot measure | `shown`: the link to where the owner said so |
 
 `skill` is what `node scripts/experiment.mjs state <skill>` prints; `against` is
@@ -31,26 +31,50 @@ That the source is right, and that neither a step nor a warning changed in the
 prose, a reader has to tell.
 Every other `fact`, such as a corrected script or link, is merged by the owner.
 
-**The line.** Over all cases together, no more serious findings than the other
-side, and at most one question fewer answered in full. It was set before this
-way of comparing was used for the first time, and does not move for a result.
-All standing changes together may lose two questions, or one at a time would lead
-down as well; after a return to an earlier state they are counted from there.
-What is counted are measured differences, so small true losses can still add up,
-and nothing adds up the serious findings: after some changes, compare the present
-text with that of an entry far back.
+**The line**, decided by the owner on 2026-12-23 for every change after that day.
+A *take* is one time that somebody does the task of every case with the skill. By
+the means of their takes, a changed skill may be worse than the present one by
 
-**What the line can tell** is little, because both numbers vary by chance. With
-numbers like those so far (19 of 20 questions answered in full, four or five
-serious findings on a side over both cases), and if each question and each
-finding comes independently of the others, one pair refuses a change that has no
-effect at all more than half the time, and lets one that truly loses two
-questions, or leaves half as many serious findings again, pass about one time in
-four. Two pairs of every case let that harm pass about one time in seven, but
-refuse as many harmless changes. So a result advises the owner, who may take a
-refused change with an `owner` entry, and *better* needs two pairs that both say
-so. Whoever wants two pairs decides that before the first run, and the entry
-holds both.
+- one question answered in full, over the cases whose repository has rules,
+- one and a half, over the cases without rules (`bare`),
+- 0.75 serious findings, over all cases.
+
+It has to hold in all three. All standing changes together may lose two questions,
+or one at a time would lead down as well; after a return to an earlier state they
+are counted from there. The line does not move for a result, and a line that moves
+holds for later changes only: an entry without `kept` was measured by the one
+before, one take of each and all cases together.
+
+**Why it is so.** With nothing changed, two takes of the present text differed in
+3 of 60 questions, all of them in the case without rules; the same work read twice
+differed in 1 of 60, and two graders in 2 of 240 marks. So chance sits in the
+doing, and in one case. With one line over everything it drowned what the other
+cases show without doubt. More takes help more than more readers, and those of the
+present text can be kept, so they serve every change.
+
+**How far to trust it.** Computed from those numbers under four assumptions, by
+two who did not know each other's programs:
+
+| What a change does | Passes now | Passed before |
+|---|---|---|
+| nothing | 61-71% | 43-48% |
+| halves the serious findings | 76-82% | 59-64% |
+| loses two questions where there are rules | 7-15% | 26-29% |
+| loses two questions where there are none | 29-34% | 26-29% |
+| leaves one more serious finding | 38-40% | 28-30% |
+| leaves two more | 16-21% | 16-20% |
+
+So the line is good at what matters most, rules that get lost, and soft on small
+harm: a single question lost passes about every second time. The base is thin, two
+takes on Sonnet and three fixed repositories, so compute it again when there are
+more. A result advises the owner, who may take a refused change with an `owner`
+entry. After some changes, compare the present text with that of an entry far back.
+
+**What tells nothing.** `node scripts/experiment.mjs takes project-spec` shows how
+much the takes of the present text differ, and sorts the questions. One that is
+answered in full every time can only show a loss. On 2026-12-23 that was 50 of 60:
+all of `cosec` and `simba`. The next case should have questions that the present
+text gets wrong.
 
 **Below the line** the change is taken back, and its entry says
 `"takenBack": true`. The same text is not tried again: repeating until it passes
@@ -80,11 +104,19 @@ The workflow fits skills whose work shows in the rule files of a repository,
 which today is `project-spec`. A Claude Code session runs it, because each step
 is a session of its own:
 
-1. Prepare each case, the changed skill against the one for which the last
-   standing entry was written, which is `origin/main` for the first change of a
-   branch: `node scripts/experiment.mjs prepare project-spec cosec <new folder> origin/main`
-   The answers go into `<new folder>.key`, and which side is which into
-   `<new folder>.sides`. Leave both closed.
+1. Prepare every case, with the changed skill on one side and a kept take of the
+   present one on the other, and a second time once the first run is recorded,
+   which then gets another of the kept takes:
+   `node scripts/experiment.mjs prepare project-spec cosec <new folder> kept`
+   What a doer made is kept in `takes/`. It is not made again, but read and marked
+   beside the new one, in the same run and by the same people: judged weeks apart,
+   the two would be measured with different rulers. The answers go into
+   `<new folder>.key`, and which side is which into `<new folder>.sides`. Leave
+   both closed.
+   `takes` says how many takes of the present text there are. When there are fewer
+   than four on a case, make two more first, with `itself` in place of `kept`. That
+   is so after every change that stands, because its own two are the first of the
+   new text. A `fact` changes no step, so the takes from before it still count.
 2. Start a session in an empty folder outside of this checkout, whose
    `experiments/` holds the answers. The skill that is installed must not help
    either side, so put `{ "enabledPlugins": { "ahoo-agent-skills@ahoo-skills": false } }`
@@ -110,28 +142,27 @@ is a session of its own:
    entry that names the runs.
    A side that changed nothing is a result.
 5. Keep what it returned, from this checkout:
-   `node scripts/experiment.mjs record project-spec <file> <new folder>.sides/sides.json <model>`
+   `node scripts/experiment.mjs record project-spec <file> <new folder>.sides/sides.json <model> <tokens> <seconds>`
+   Tokens and duration stand in the message with which the Workflow tool reports
+   the end, and nowhere else.
    The file is the output file of the Workflow tool, or holds the returned
    object alone. The script runs every agent on `sonnet`, as the owner decided on
    2026-12-22; `<model>` is the full name that their transcripts show. This writes
-   `experiments/project-spec/runs/<date>-<case>-<n>.json`, which is never changed
-   again, and prints the row for `cases`. `npm test` counts the numbers of the
-   row again from that file.
-6. Add the entry, and commit it with its runs:
+   `experiments/project-spec/runs/<date>-<case>-<n>.json` and the work itself into
+   `takes/`, which are never changed again. `npm test` counts the numbers of an
+   entry again from them.
+6. Look at the work, not only at the numbers: open what a doer made beside the
+   kept one, and show the owner where they differ. A person sees at once what no
+   question asks.
+7. Write the entry with
+   `node scripts/experiment.mjs entry project-spec runs/<...>.json ...`, which takes
+   the six runs, adds every other take of the present text as `kept`, and says how
+   far the change is from the line. Say in `why` what changed, and which report or
+   experience asked for it. Commit it with its runs and takes.
 
-```json
-{
-  "date": "2027-01-15",
-  "skill": "0123456789ab",
-  "change": "method",
-  "why": "What changed, and which report or experience asked for it",
-  "against": "ba9876543210",
-  "cases": [
-    { "case": "cosec", "questions": 20, "skill": { "full": 19, "serious": 2, "bytes": 41200 }, "against": { "full": 18, "serious": 5, "bytes": 43800 }, "run": "runs/2027-01-15-cosec-1.json" },
-    { "case": "simba", "questions": 20, "skill": { "full": 19, "serious": 1, "bytes": 20900 }, "against": { "full": 19, "serious": 1, "bytes": 22100 }, "run": "runs/2027-01-15-simba-1.json" }
-  ]
-}
-```
+After the first take of every case a change may be taken back already, when it is
+clear enough: such an entry needs one take and no `kept`. To stand, it needs both.
+Whatever is compared, every take of it was made on one model.
 
 The doer cannot start other agents. What it would ask somebody else it hands in,
 and a fresh reader answers, up to three rounds. `bare` in a case takes the rules

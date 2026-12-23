@@ -9,9 +9,10 @@ export const meta = {
     { title: 'Mark', detail: 'two graders, the sides in another order each', model: 'sonnet' },
   ],
 }
-// args: { id, case, dir, key, tool, task, skills: { a: boolean, b: boolean }, questions: [{ id, question }] }
+// args: { id, case, dir, key, tool, task, skills: { a: boolean, b: boolean }, ready: { a: boolean, b: boolean }, questions: [{ id, question }] }
+// A side that is ready holds what somebody made before; it is read and marked like the other, in the same run and by the same people.
 if (!args || typeof args !== 'object' || !Array.isArray(args.questions) || !args.questions.length) throw new Error('args has to be the object that `prepare` printed')
-const { dir, key, tool, task, skills, questions } = args
+const { dir, key, tool, task, skills, ready = {}, questions } = args
 const SIDES = ['a', 'b']
 const IDS = questions.map((q) => q.id)
 const list = (properties) => ({ type: 'array', items: { type: 'object', required: Object.keys(properties), properties } })
@@ -35,9 +36,9 @@ const sides = await parallel(SIDES.map((side) => async () => {
   const here = `${dir}/${side}`
   const seen = `${dir}/view-${side}`
   // The doer cannot start other agents, so it hands in what it would ask them, and goes on with their answers.
-  let done = null
+  let done = ready[side] ? { report: 'made before', ask: [] } : null
   let answered = ''
-  for (let round = 0; round < 4; round++) {
+  for (let round = 0; round < 4 && !ready[side]; round++) {
     done = await send(`Your folder is ${here}. ${task}${skills[side] ? ' Follow the skill in `skill/SKILL.md`; do not change it.' : ''} ${ALONE} You may load the skill "init" (the command /init of Claude Code), but no other installed skill; look into no other folder. ${round < 3 ? 'When you want something from somebody who has not seen your work, commit what you have and hand in the requests in `ask`, at most three that can run side by side: each goes to a person who knows nothing but your request, works read only in this folder, and answers in text. You then go on with the answers. Leave `ask` empty when you are finished.' : 'There is nobody left to ask: finish, and leave `ask` empty.'} report: the commit, the size of the root rule file before and after, and where the work stands.${answered}`,
       { label: `task ${side}${round ? ` ${round + 1}` : ''}`, phase: 'Do', schema: DONE })
     if (!done || !done.ask.length || round === 3) break

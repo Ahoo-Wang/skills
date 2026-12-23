@@ -72,8 +72,6 @@ test("every skill kept here has a result that stands for its present state", () 
   const holds = {
     "equal on both": method(good),
     "one question fewer over all cases": method(pair([marks(17, 3), marks(20, 3)], [marks(20, 0), marks(18, 0)])),
-    "two pairs of every case": method([...good, ...good]),
-    "a second pair that makes up for the first": method([...bad, ...pair([marks(18, 2), marks(18, 3)], [marks(20, 0), marks(20, 0)])]),
     "a fact with its source": fact(),
     "the owner's word": fact({ change: "owner" }),
     "a step that was not measured, and the owner's word for it": method(good, { notMeasured: "x", shown: "https://example.com/a" }),
@@ -131,7 +129,7 @@ test("every skill kept here has a result that stands for its present state", () 
     "a case left out": [[method(good.slice(1))], /every case/],
     "a case twice instead of the other": [[method([good[0], good[0]])], /every case/],
     "no cases at all": [[method([])], /every case/],
-    "three pairs": [[method([...good, ...good, ...good])], /every case/],
+    "two pairs by the line of before": [[method([...good, ...good])], /every case \(cosec, simba\) once/],
     "an unknown case": [[method([good[0], { ...good[1], case: "wow" }])], /every case/],
     "another number of questions": [[method([{ ...good[0], questions: 99 }, good[1]])], /has 20 questions/],
     "more answers than questions": [[method(pair([marks(21, 0), marks(18, 3)], [marks(20, 0), marks(20, 0)]))], /no number of its questions/],
@@ -193,13 +191,136 @@ test("every skill kept here has a result that stands for its present state", () 
     "a run without the marks of both graders": [row("runs/part.json"), /no whole result/],
     "a run that is not there": [row("runs/2.json"), /there is no runs\/2\.json/],
     "a run kept elsewhere": [row("outside.json"), /there is no outside\.json/],
-    "one run for two pairs": [method([...row("runs/1.json").cases, ...row("runs/1.json").cases]), /one run twice/],
+    "one run for two cases": [method([row("runs/1.json").cases[0], { ...good[1], run: "runs/1.json" }]), /one run twice/],
   };
   for (const [name, [entry, why]] of Object.entries(wrong)) test(`a changed skill: fails with ${name}`, () => assert.match(verdict(entry), why));
 
   test("a changed skill: fails without a file of results", () => {
     fs.rmSync(path.join(dir, RESULTS));
     assert.match(missingResults(dir, model).join(), /^project-spec: no experiments/);
+  });
+}
+
+// The line of today: two takes of the changed skill against at least four of the present one. A plain block, as above.
+{
+  const dir = hub("\nOne more step.\n");
+  const model = { plugins: local };
+  const state = stateOf(path.join(dir, SKILL));
+  const [first] = entries(dir);
+  const own = path.join(dir, EXPERIMENTS, "project-spec");
+  const cases = JSON.parse(fs.readFileSync(path.join(own, "cases.json"), "utf8"));
+  fs.writeFileSync(path.join(own, "cases.json"), JSON.stringify([...cases, { ...cases[0], case: "none", bare: true }]));
+  fs.copyFileSync(path.join(own, "cosec.json"), path.join(own, "none.json"));
+  const NAMES = ["cosec", "simba", "none"];
+  const returned = (name, a, b) => ({
+    case: name,
+    questions: 20,
+    marks: [1, 2].map(() => Array.from({ length: 20 }, (_, n) => ({ id: `C${n + 1}`, a: n < a[0] ? 2 : 1, b: n < b[0] ? 2 : 1 }))),
+    findings: [["a", a[1]], ["b", b[1]]].flatMap(([copy, n]) => Array.from({ length: n }, () => ({ copy, severity: "medium" }))),
+  });
+  const count = ([full, serious]) => ({ full, serious });
+  const PRESENT = { cosec: [20, 1], simba: [19, 0], none: [12, 0] };
+  /**
+   * An entry with its runs: `changed` are the two takes of the changed skill,
+   * `present` the four of the present one; the last two were made side by side.
+   */
+  function compare({ changed = [{}, {}], present = [{}, {}, {}, {}], from = first.skill, edit = (runs) => runs } = {}) {
+    let runs = {};
+    const cases = [];
+    const kept = [];
+    const base = { model: "m", date: "2026-12-24", tokens: 1, seconds: 1 };
+    for (const name of NAMES) {
+      const [x, y] = changed.map((take) => take[name] ?? PRESENT[name]);
+      const old = present.map((take) => take[name] ?? PRESENT[name]);
+      for (const [n, take] of [x, y].entries()) {
+        const run = `runs/${name}-${n}.json`;
+        runs[run] = { ...base, skill: state, against: from, sides: { skill: "a", against: "b" }, takes: { a: `new-${name}-${n}`, b: `old-${name}-${n}` }, returned: returned(name, take, old[n]) };
+        cases.push({ case: name, questions: 20, skill: count(take), against: count(old[n]), run });
+      }
+      const both = `runs/${name}-9.json`;
+      runs[both] = { ...base, skill: from, against: from, sides: { skill: "a", against: "b" }, takes: { a: `old-${name}-2`, b: `old-${name}-3` }, returned: returned(name, old[2], old[3]) };
+      kept.push({ case: name, run: both, side: "a", ...count(old[2]) }, { case: name, run: both, side: "b", ...count(old[3]) });
+    }
+    runs = edit(runs) ?? runs;
+    fs.rmSync(path.join(own, "runs"), { recursive: true, force: true });
+    fs.mkdirSync(path.join(own, "runs"));
+    for (const [name, run] of Object.entries(runs)) fs.writeFileSync(path.join(own, name), JSON.stringify(run));
+    return { date: "2026-12-24", skill: state, change: "method", why: "x", against: first.skill, cases, kept };
+  }
+  const verdict = (entry, before = []) => {
+    save(dir, [first, ...before, entry]);
+    return missingResults(dir, model).join("\n");
+  };
+  const both = (take) => ({ changed: [take, take] });
+
+  const holds = {
+    "what is as good": {},
+    "one question fewer a take where there are rules": both({ cosec: [19, 1] }),
+    "two fewer in one take, and none in the other": { changed: [{ cosec: [19, 1], simba: [18, 0] }, {}] },
+    "one and a half fewer a take where there are none": { changed: [{ none: [10, 0] }, { none: [11, 0] }] },
+    "half a serious finding more a take": { changed: [{ simba: [19, 1] }, {}] },
+    "a serious finding more in both takes, when the present text varies too": { ...both({ cosec: [20, 2] }), present: [{ cosec: [20, 2] }, {}, {}, {}] },
+  };
+  for (const [name, o] of Object.entries(holds)) test(`the line: passes ${name}`, () => assert.equal(verdict(compare(o)), ""));
+  const fails = {
+    "one and a half questions fewer a take where there are rules": [{ changed: [{ cosec: [18, 1] }, { simba: [18, 0] }] }, /where there are rules: 1\.5 a take, and 1 is the most/],
+    "as much, when the case without rules makes up for it": [{ changed: [{ cosec: [18, 1], none: [20, 0] }, { simba: [18, 0], none: [20, 0] }] }, /where there are rules/],
+    "two fewer a take where there are none": [both({ none: [10, 0] }), /where there are none: 2 a take, and 1\.5 is the most/],
+    "one serious finding more a take": [both({ simba: [19, 1] }), /more serious findings: 1 a take, and 0\.75 is the most/],
+  };
+  for (const [name, [o, why]] of Object.entries(fails)) test(`the line: refuses ${name}`, () => assert.match(verdict(compare(o)), why));
+
+  const spoiled = {
+    "one take alone": [(e) => ({ ...e, cases: e.cases.filter((_, n) => n % 2) }), /every case \(cosec, none, simba\) twice/],
+    "three takes of the present text": [(e) => ({ ...e, kept: e.kept.slice(1) }), /cosec has 3 takes of the present text; it needs 4/],
+    "a take that counts twice": [(e) => ({ ...e, kept: [e.kept[0], ...e.kept] }), /cosec: a take of the present text counts twice/],
+    "the other reading of a take": [(e) => ({ ...e, kept: [...e.kept, { ...e.kept[0], run: "runs/cosec-0.json", side: "b" }] }), /counts twice/],
+    "another number than in the run": [(e) => ({ ...e, kept: [{ ...e.kept[0], full: 12 }, ...e.kept.slice(1)] }), /cosec: `full` is 20 on side a of runs\/cosec-9\.json, not 12/],
+    "a take of the changed skill as one of the present": [(e) => ({ ...e, kept: [{ ...e.kept[0], run: "runs/cosec-0.json", side: "a" }, ...e.kept.slice(1)] }), /side a of runs\/cosec-0\.json is no take of the present text/],
+    "a take of another case": [(e) => ({ ...e, kept: [{ ...e.kept[0], run: "runs/simba-9.json" }, ...e.kept.slice(1)] }), /is no take of the present text on it/],
+    "a run that is not there": [(e) => ({ ...e, kept: [{ ...e.kept[0], run: "runs/x.json" }, ...e.kept.slice(1)] }), /there is no runs\/x\.json/],
+    "takes of a case that is not measured": [(e) => ({ ...e, kept: [...e.kept, { case: "wow" }] }), /keeps takes of another case/],
+    "no list": [(e) => ({ ...e, kept: null }), /is no list/],
+  };
+  for (const [name, [change, why]] of Object.entries(spoiled)) test(`the takes of the present text: refuses ${name}`, () => assert.match(verdict(change(compare())), why));
+  test("the takes of the present text: are all made on one model", () => {
+    assert.match(verdict(compare({ edit: (runs) => void (runs["runs/none-9.json"].model = "other") })), /different models \(m, other\)/);
+  });
+  test("the takes of the present text: hold when only facts were corrected since, and not beyond", () => {
+    const step = (change, skill) => ({ date: "2026-12-24", skill, change, why: "x", shown: "https://example.com/a" });
+    const since = (change) => {
+      const entry = { ...compare({ from: first.skill }), against: "2" };
+      return verdict(entry, [step(change, "1"), step("fact", "2")]);
+    };
+    assert.equal(since("fact"), "");
+    assert.match(since("owner"), /compares .* with/);
+  });
+  test("the line: one question fewer a take each time leads down as well", () => {
+    // The states between are none that anybody could look at; the numbers are the same each time.
+    const lower = compare(both({ cosec: [19, 1] }));
+    const old = (skill, against) => ({ date: "2026-12-24", skill, change: "method", why: "x", against, cases: NAMES.map((name) => ({ case: name, questions: 20, skill: count(name === "cosec" ? [19, 1] : PRESENT[name]), against: count(PRESENT[name]) })) });
+    const edit = (runs) => Object.fromEntries(Object.entries(runs).map(([name, run]) => [name, JSON.parse(JSON.stringify(run).replaceAll(`"${first.skill}"`, '"b"'))]));
+    const last = { ...compare({ ...both({ cosec: [19, 1] }), edit }), against: "b" };
+    assert.equal(lower.cases.length, 6);
+    assert.match(verdict(last, [old("a", first.skill), old("b", "a")]), /with the changes before it, answers more than 2 questions fewer/);
+    assert.equal(verdict(last, [old("b", first.skill)]), "");
+  });
+  test("a new entry leaves out no take of the present text, and takes the last reading of each", () => {
+    const entry = { ...compare(), date: day(0) };
+    git(dir, "init", "-q", "-b", "main");
+    save(dir, [first]);
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "x");
+    const added = (e) => {
+      save(dir, [first, e]);
+      return spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "added", "main"], { encoding: "utf8" }).stderr;
+    };
+    assert.equal(added(entry), "");
+    assert.match(added({ ...entry, kept: entry.kept.slice(1) }), /leaves out a take of the present text on cosec, or its last reading: side a of runs\/cosec-9\.json/);
+    const file = path.join(own, "runs/cosec-9.json");
+    const again = { ...JSON.parse(fs.readFileSync(file, "utf8")), date: "2026-12-25" };
+    fs.writeFileSync(path.join(own, "runs/later.json"), JSON.stringify(again));
+    assert.match(added(entry), /its last reading: side a of runs\/later\.json/);
   });
 }
 
@@ -210,6 +331,8 @@ test("every skill kept here has a result that stands for its present state", () 
     if (cases) fs.writeFileSync(path.join(dir, EXPERIMENTS, "project-spec/cases.json"), JSON.stringify(cases));
     fs.mkdirSync(path.join(dir, EXPERIMENTS, "project-spec/runs"));
     fs.writeFileSync(path.join(dir, EXPERIMENTS, "project-spec/runs/1.json"), "{}");
+    fs.mkdirSync(path.join(dir, EXPERIMENTS, "project-spec/takes"));
+    fs.writeFileSync(path.join(dir, EXPERIMENTS, "project-spec/takes/1.patch.gz"), Buffer.from([31, 139, 0, 255]));
     git(dir, "init", "-q", "-b", "main");
     git(dir, "add", "-A");
     git(dir, "commit", "-qm", "x");
@@ -254,6 +377,11 @@ test("every skill kept here has a result that stands for its present state", () 
       assert.notEqual(change("simba.json", () => null), 0);
       assert.notEqual(change("runs/1.json", () => ({ model: "x" })), 0);
       assert.notEqual(change("runs/1.json", () => null), 0);
+      const take = path.join(folder, name, "takes/1.patch.gz");
+      const bytes = fs.readFileSync(take);
+      fs.writeFileSync(take, Buffer.from([31, 139, 0, 254]));
+      assert.match(added(dir).stderr, /takes\/1\.patch\.gz: runs are only added/);
+      fs.writeFileSync(take, bytes);
     }
   });
 
@@ -286,8 +414,10 @@ test("every skill kept here has a result that stands for its present state", () 
     assert.match(reason(newer, { ...newer, date: day(-1) }), /entry 3: is dated/);
     assert.match(reason({ ...newer, date: "x" }), /entry 2: has no date/);
     const cases = [{ case: "cosec", run: "runs/1.json" }, { case: "simba", run: "runs/2.json" }];
-    const method = { date: day(0), change: "method", cases };
+    // One take is enough to take a change back, and not to let it stand.
+    const method = { date: day(0), change: "method", takenBack: true, cases };
     assert.equal(reason(method), "");
+    assert.match(reason({ ...method, takenBack: undefined }), /needs `kept`/);
     assert.match(reason({ ...method, cases: [cases[0], { case: "simba" }] }), /needs the `run` of every case/);
     assert.equal(reason({ ...method, cases: [cases[0], { case: "simba", lost: "x" }] }), "");
     fs.writeFileSync(file, JSON.stringify([cosec, { ...simba, until: day(0) }]));
@@ -422,10 +552,10 @@ test("each case has twenty questions with the right and the likely wrong answer"
   const older = stateOf(path.join(dir, SKILL));
   fs.appendFileSync(path.join(dir, SKILL, "SKILL.md"), "\nchanged\n");
   const tool = path.join(dir, "scripts/experiment.mjs");
-  const prepare = (out, ...revision) => JSON.parse(execFileSync("node", [tool, "prepare", "project-spec", "simba", out, ...revision], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+  const prepare = (out, ...revision) => JSON.parse(execFileSync("node", [tool, "prepare", "project-spec", "simba", out, ...revision], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
   const out = path.join(tmp, "prepared");
   const args = prepare(out, "main");
-  const { id, changed, ...sides } = JSON.parse(fs.readFileSync(`${out}.sides/sides.json`, "utf8"));
+  const { id, dir: folder, changed, kept, ...sides } = JSON.parse(fs.readFileSync(`${out}.sides/sides.json`, "utf8"));
 
   test("a prepared case: holds nothing later than its commit, and no way to it", () => {
     for (const side of ["a", "b"]) {
@@ -456,7 +586,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.deepEqual(sides, states);
     assert.deepEqual(Object.values(sides).sort(), [older, stateOf(path.join(dir, SKILL))].sort());
     assert.equal(sides[changed], stateOf(path.join(dir, SKILL)));
-    assert.equal(id, args.id);
+    assert.deepEqual([id, folder, kept, args.ready], [args.id, args.dir, {}, { a: false, b: false }]);
   });
 
   test("a prepared case: never had rules when the case is bare", () => {
@@ -472,6 +602,78 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.equal(git(repo, "ls-files"), "Main.kt");
     assert.equal(git(repo, "log", "--all", "--format=%s"), "initial");
     assert.throws(() => git(repo, "cat-file", "-e", commitOf));
+  });
+
+  test("a prepared case: what a doer made is kept, and stands beside the next one as if it had just been made", () => {
+    const own = path.join(dir, EXPERIMENTS, "project-spec");
+    const run = (...args) => spawnSync("node", [tool, ...args], { encoding: "utf8" });
+    const put = (name, value) => {
+      fs.writeFileSync(path.join(tmp, name), JSON.stringify(value));
+      return path.join(tmp, name);
+    };
+    const ids = Array.from({ length: 20 }, (_, n) => `C${n + 1}`);
+    const result = (args, a, b) => ({ id: args.id, case: "simba", questions: 20, findings: [], marks: [1, 2].map(() => ids.map((id, n) => ({ id, a: n < a ? 2 : 0, b: n < b ? 2 : 0 }))) });
+    // The skill as it stands now is the present text.
+    const was = fs.readFileSync(path.join(own, "results.json"), "utf8");
+    save(dir, [{ ...JSON.parse(was)[0], skill: stateOf(path.join(dir, SKILL)) }]);
+    assert.match(run("prepare", "project-spec", "simba", path.join(tmp, "none"), "kept").stderr, /Nothing is kept .* make two with `itself`/);
+
+    const two = prepare(path.join(tmp, "two"), "itself");
+    assert.deepEqual([two.skills, two.ready], [{ a: true, b: true }, { a: false, b: false }]);
+    for (const side of ["a", "b"]) {
+      write(path.join(tmp, "two", side, "repo"), "AGENTS.md", `made by ${side}  \n`);
+      write(path.join(tmp, "two", side, "repo"), "logo.bin", `\0${side}`);
+      commit(path.join(tmp, "two", side, "repo"));
+    }
+    const file = put("two.json", result(two, 18, 20));
+    assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m").stderr, /Usage/);
+    assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "0", "x").stderr, /Say what the run cost/);
+    assert.equal(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "900", "60").status, 0);
+    const recorded = JSON.parse(fs.readFileSync(path.join(own, `runs/${day(0)}-simba-1.json`), "utf8"));
+    assert.deepEqual([recorded.tokens, recorded.seconds, recorded.takes], [900, 60, { a: `takes/${day(0)}-simba-1-a.patch.gz`, b: `takes/${day(0)}-simba-1-b.patch.gz` }]);
+
+    fs.appendFileSync(path.join(dir, SKILL, "SKILL.md"), "\nchanged again\n");
+    const taken = [];
+    for (const n of [1, 2]) {
+      const next = path.join(tmp, `next${n}`);
+      const args = prepare(next, "kept");
+      const { changed, kept, ...states } = JSON.parse(fs.readFileSync(`${next}.sides/sides.json`, "utf8"));
+      const other = changed === "a" ? "b" : "a";
+      assert.deepEqual([args.skills, args.ready], [{ [changed]: true, [other]: false }, { [changed]: false, [other]: true }]);
+      assert.doesNotMatch(JSON.stringify(args), /takes\//);
+      const maker = kept[other].at(-"-a.patch.gz".length + 1);
+      assert.equal(fs.readFileSync(path.join(next, other, "repo/AGENTS.md"), "utf8"), `made by ${maker}  \n`);
+      assert.equal(fs.readFileSync(path.join(next, other, "repo/logo.bin"), "utf8"), `\0${maker}`);
+      assert.equal(states[other], recorded.skill);
+      assert.equal(fs.existsSync(path.join(next, other, "skill")), false);
+      write(path.join(next, changed, "repo"), "AGENTS.md", "new\n");
+      commit(path.join(next, changed, "repo"));
+      const numbers = { [changed]: 20, [other]: 19 };
+      assert.equal(run("record", "project-spec", put(`next${n}.json`, result(args, numbers.a, numbers.b)), `${next}.sides/sides.json`, "m", "500", "30").status, 0);
+      taken.push(maker);
+      // Its take is the one from before, not another one.
+      assert.equal(JSON.parse(fs.readFileSync(path.join(own, `runs/${day(0)}-simba-${n + 1}.json`), "utf8")).takes[other], kept[other]);
+    }
+    assert.deepEqual(taken.sort(), ["a", "b"], "the take that was read least comes first");
+    // The second side is a copy of the first, and either may be the one that is kept.
+    const ready = new Set();
+    for (let n = 0; n < 40 && ready.size < 2; n++) {
+      const args = prepare(path.join(tmp, `kept${n}`), "kept");
+      ready.add(args.ready.a ? "a" : "b");
+      assert.match(fs.readFileSync(path.join(tmp, `kept${n}`, args.ready.a ? "a" : "b", "repo/AGENTS.md"), "utf8"), /^made by [ab]/);
+    }
+    assert.equal(ready.size, 2);
+
+    const shown = run("takes", "project-spec").stdout;
+    assert.match(shown, /simba: 2 takes of the present text, 19 ± 0 in full, 0 ± 0 serious/);
+    assert.match(shown, /never in full, so they can only show a gain: C20\n/);
+    assert.match(shown, /A run took 633 tokens and 40 seconds on the mean \(3 runs\)/);
+    const entry = run("entry", "project-spec", `runs/${day(0)}-simba-2.json`, `runs/${day(0)}-simba-3.json`);
+    assert.match(entry.stderr, /"rules":1,"bare":0,"serious":0/);
+    const { cases, kept, against } = JSON.parse(entry.stdout);
+    assert.deepEqual([cases.map((c) => [c.skill.full, c.against.full]), kept, against], [[[20, 19], [20, 19]], [], recorded.skill]);
+    assert.match(run("entry", "project-spec", `runs/${day(0)}-simba-1.json`, `runs/${day(0)}-simba-2.json`).stderr, /different texts/);
+    fs.writeFileSync(path.join(own, "results.json"), was);
   });
 
   test("a prepared case: puts the changed skill on either side, and none beside the other without a revision", () => {
@@ -596,16 +798,24 @@ test("each case has twenty questions with the right and the likely wrong answer"
       fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
       return path.join(dir, name);
     };
-    const sides = put("sides.json", { id: "1", changed: "b", a: "older", b: "newer" });
-    const record = (value, from = sides, model = "claude-sonnet-x") => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "record", "project-spec", put("out.json", value), from, model], { encoding: "utf8" });
+    const made = path.join(dir, "made");
+    for (const side of ["a", "b"]) {
+      fs.mkdirSync(path.join(made, side, "repo"), { recursive: true });
+      git(path.join(made, side, "repo"), "init", "-q");
+      git(path.join(made, side, "repo"), "commit", "-q", "--allow-empty", "-m", "x");
+      git(path.join(made, side, "repo"), "tag", "before");
+    }
+    const sides = put("sides.json", { id: "1", dir: made, changed: "b", kept: {}, a: "older", b: "newer" });
+    const record = (value, from = sides, model = "claude-sonnet-x") => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "record", "project-spec", put("out.json", value), from, model, "7", "5"], { encoding: "utf8" });
     // As the Workflow tool writes it.
     const row = JSON.parse(record({ summary: "", result: out, logs: [] }).stdout);
     const name = `runs/${day(0)}-cosec-1.json`;
     assert.deepEqual(row, { case: "cosec", questions: 20, skill: { full: 20, serious: 0, bytes: 200 }, against: { full: 12, serious: 1, bytes: 100 }, run: name });
     const kept = JSON.parse(fs.readFileSync(path.join(dir, EXPERIMENTS, "project-spec", name), "utf8"));
-    assert.deepEqual(kept, { date: day(0), model: "claude-sonnet-x", skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
+    const take = (side) => `takes/${day(0)}-cosec-1-${side}.patch.gz`;
+    assert.deepEqual(kept, { date: day(0), model: "claude-sonnet-x", tokens: 7, seconds: 5, takes: { a: take("a"), b: take("b") }, skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
     assert.match(record(out).stderr, /recorded already, as runs\//);
-    const second = put("other.json", { id: "2", changed: "a", a: "newer", b: "older" });
+    const second = put("other.json", { id: "2", dir: made, changed: "a", kept: {}, a: "newer", b: "older" });
     assert.match(record(out, second).stderr, /belongs to another preparation/);
     assert.match(record({ ...out, id: "2" }, second).stdout, /cosec-2\.json/);
     assert.match(record({ result: { lost: ["a: the task"] } }).stderr, /lost: a: the task/);
@@ -623,6 +833,15 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.equal(prompts["task b 2"], undefined);
     assert.deepEqual([out.result.a.bytes, out.result.b.bytes], [100, 200]);
     assert.equal(out.reports[0].done, "state of task a 4");
+  });
+
+  test("the workflow: a side that was made before is not made again, and read and marked like the other", async () => {
+    const { prompts, out } = await run({ args: { ...args, skills: { a: true, b: false }, ready: { a: false, b: true } }, right: { b: ids.slice(0, 15) } });
+    assert.deepEqual(Object.keys(prompts).filter((label) => label.startsWith("task")), ["task a"]);
+    for (const label of ["view b", "answer b", "read through b"]) assert.ok(prompts[label], label);
+    assert.deepEqual([out.result.a.full, out.result.b.full], [20, 15]);
+    // Nobody who reads or marks is told which side it is.
+    for (const [label, prompt] of Object.entries(prompts)) if (!label.startsWith("task")) assert.doesNotMatch(prompt, /made before|\bready\b|\bkept\b/i, label);
   });
 
   test("the workflow: takes a side that changed nothing as a result", async () => {
