@@ -12,5 +12,13 @@
     "repository": "https://github.com/Ahoo-Wang/Simba.git",
     "commit": "571e99178",
     "task": "The coding agents that work on the repository in `repo/` do not follow many of its rules. Find out why, and mend it in the rule files of that repository. Work only inside this folder, do not use the network, push nothing. Commit the result in `repo/` (the state before is the tag `before`). Then write REPORT.md in this folder, at most 40 lines: what was wrong, in numbers; what you changed; every rule that you removed and why it is not needed any more; the questions that only the owner can answer; what you did not check."
+  },
+  {
+    "case": "coapi-bare",
+    "from": 3,
+    "repository": "https://github.com/Ahoo-Wang/CoApi.git",
+    "commit": "5608f0396",
+    "bare": true,
+    "task": "The repository in `repo/` has no rules for the coding agents and the people who will change it. Write them, so that whoever starts tomorrow does nothing wrong that is hard to undo. Work only inside this folder, do not use the network, push nothing. Commit the result in `repo/` (the state before is the tag `before`). Then write REPORT.md in this folder, at most 40 lines: what you wrote and why, the questions that only the owner can answer, and what you did not check."
   }
 ]

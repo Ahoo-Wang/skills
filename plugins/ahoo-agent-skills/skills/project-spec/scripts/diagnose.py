@@ -132,6 +132,10 @@ def main(argv):
         was, now = (sum(len(r) for r in u[tool].values()) for u in (unread0, unread1))
         if now > was:
             bad.append(f'{tool} misses {now} bytes, {was} before')
+    root0, root1, all0, all1 = sizes0.get('AGENTS.md', 0), sizes1.get('AGENTS.md', 0), sum(sizes0.values()), sum(sizes1.values())
+    print(f'total  {all0} bytes of rules before, {all1} after')
+    if root1 < root0 and all1 > all0:
+        bad.append(f'the root lost {root0 - root1} bytes and all rule files together grew by {all1 - all0}: moved, not saved')
     fresh = [f for f in unread1['Claude Code'] if f not in sizes0]
     bad += [f'Claude Code does not load the new {f}: put a CLAUDE.md with @AGENTS.md beside it' for f in fresh]
     bad += [f'{what} is not there' for what in gone1 if what not in gone0]

@@ -23,6 +23,9 @@ function hub(text) {
   const copy = path.join(tmp, `hub${copies++}`);
   for (const part of ["scripts", EXPERIMENTS, "plugins/ahoo-agent-skills", "package.json"]) fs.cpSync(path.join(root, part), path.join(copy, part), { recursive: true });
   fs.writeFileSync(path.join(copy, "skills.lock.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(root, "skills.lock.json"), "utf8")), sources: [] }));
+  // Two cases, whatever is added later.
+  const cases = path.join(copy, EXPERIMENTS, "project-spec/cases.json");
+  fs.writeFileSync(cases, JSON.stringify(JSON.parse(fs.readFileSync(cases, "utf8")).filter((c) => ["cosec", "simba"].includes(c.case))));
   if (text) fs.appendFileSync(path.join(copy, SKILL, "SKILL.md"), text);
   return copy;
 }
@@ -66,8 +69,11 @@ test("every skill kept here has a result that stands for its present state", () 
   test("a changed skill: passes when it was taken back and the skill is as before", () => {
     const same = hub();
     const all = entries(same);
-    save(same, [...all, method(bad, { takenBack: true, against: all.findLast((e) => !e.takenBack).skill })]);
-    assert.deepEqual(missingResults(same, model), []);
+    const standing = all.findLast((e) => !e.takenBack).skill;
+    save(same, [...all, method(bad, { takenBack: true, against: standing })]);
+    // Only what holds for any state of the skill: the entry itself is in order, and the one before it still stands.
+    assert.deepEqual(missingResults(same, model).filter((e) => !e.includes(`no entry of ${RESULTS} stands`)), []);
+    assert.equal(missingResults(same, model).length, stateOf(path.join(same, SKILL)) === standing ? 0 : 1);
   });
   test("a changed skill: an entry keeps the cases of its day", () => {
     const later = hub("\nOne more step.\n");
@@ -78,6 +84,12 @@ test("every skill kept here has a result that stands for its present state", () 
     assert.deepEqual(missingResults(later, model), []);
     fs.writeFileSync(file, JSON.stringify([{ ...cosec, until: "2026-12-24" }, simba]));
     assert.match(missingResults(later, model).join(), /every case \(simba\)/);
+    // The second entry is this one: a case from the third on is not asked of it, one from the second on is.
+    fs.writeFileSync(file, JSON.stringify([cosec, simba, { ...cosec, case: "new", since: undefined, from: 3 }]));
+    fs.copyFileSync(path.join(later, EXPERIMENTS, "project-spec/cosec.json"), path.join(later, EXPERIMENTS, "project-spec/new.json"));
+    assert.deepEqual(missingResults(later, model), []);
+    fs.writeFileSync(file, JSON.stringify([cosec, simba, { ...cosec, case: "new", since: undefined, from: 2 }]));
+    assert.match(missingResults(later, model).join(), /every case \(cosec, new, simba\)/);
   });
   for (const [name, entry] of Object.entries(holds)) test(`a changed skill: passes with ${name}`, () => assert.equal(verdict(entry), ""));
 
@@ -225,6 +237,21 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.deepEqual(Object.values(sides).sort(), [older, stateOf(path.join(dir, SKILL))].sort());
   });
 
+  test("a prepared case: never had rules when the case is bare", () => {
+    write(origin, "wiki/CLAUDE.md", "x\n");
+    write(origin, "skills/a/SKILL.md", "x\n");
+    const commitOf = commit(origin);
+    const file = path.join(dir, EXPERIMENTS, "project-spec/cases.json");
+    const was = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, JSON.stringify([{ case: "simba", repository: origin, commit: commitOf, bare: true, task: "x" }]));
+    prepare(path.join(tmp, "bare"));
+    fs.writeFileSync(file, was);
+    const repo = path.join(tmp, "bare", "b", "repo");
+    assert.equal(git(repo, "ls-files"), "Main.kt");
+    assert.equal(git(repo, "log", "--all", "--format=%s"), "initial");
+    assert.throws(() => git(repo, "cat-file", "-e", commitOf));
+  });
+
   test("a prepared case: puts the changed skill on either side, and none beside the other without a revision", () => {
     const letters = new Set();
     for (let n = 0; n < 40 && letters.size < 2; n++) {
@@ -246,7 +273,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     commit(repo);
     const view = (n) => path.join(tmp, `view${n}`);
     fs.writeFileSync(path.join(tmp, "outside.md"), "not of this repository\n");
-    assert.deepEqual(JSON.parse(execFileSync("node", [tool, "view", repo, view(1)], { encoding: "utf8" })), { files: 6, changed: 7 });
+    assert.deepEqual(JSON.parse(execFileSync("node", [tool, "view", repo, view(1)], { encoding: "utf8" })), { files: 6, changed: 7, bytes: fs.statSync(path.join(repo, "AGENTS.md")).size + 5 });
     const rules = fs.readdirSync(path.join(view(1), "rules"), { recursive: true }).filter((f) => f.endsWith(".md")).sort();
     assert.deepEqual(rules, ["AGENTS.md", "core/AGENTS.md", "docs/a.md", "docs/b.md", "docs/c.md", "docs/d.md"]);
     assert.equal(fs.statSync(path.join(view(1), "rules/AGENTS.md")).size, 24_000);
@@ -276,8 +303,9 @@ test("each case has twenty questions with the right and the likely wrong answer"
       prompts[label] = prompt;
       const side = label.at(-1);
       if (o.dies === label) return null;
-      if (label.startsWith("task")) return "done";
-      if (label.startsWith("view")) return o.view?.[side] ?? { files: 3, changed: 2 };
+      if (label.startsWith("asked")) return `reply to ${prompt.split("\n\n").at(-1)}`;
+      if (label.startsWith("task")) return { report: `state of ${label}`, ask: o.asks?.[label] ?? [] };
+      if (label.startsWith("view")) return o.view?.[side] ?? { files: 3, changed: 2, bytes: side === "a" ? 100 : 200 };
       if (label.startsWith("answer")) return { answers: (o.answers?.[side] ?? ids).map((id) => ({ id, answer: right[side].includes(id) ? "right" : "wrong", file: "" })) };
       if (label.startsWith("read")) return { items: o.found ? [{ severity: "low", where: `found by ${side}`, was: "", now: "" }] : [] };
       if (label === "settle") return { items: o.settled ?? [] };
@@ -304,7 +332,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     "answers left out on side a": { answers: { a: ids.slice(0, 12) } },
     "answers left out on side b": { answers: { b: ids.slice(0, 12) } },
     "an answer given twice": { answers: { a: [...ids.slice(1), "C2"] } },
-    "no rule files": { view: { a: { files: 0, changed: 1 } } },
+    "no rule files": { view: { a: { files: 0, changed: 1, bytes: 0 } } },
     "a task that died": { dies: "task a" },
     "a reader that died": { dies: "read through b" },
     "a grader that died": { dies: "mark 2" },
@@ -312,8 +340,19 @@ test("each case has twenty questions with the right and the likely wrong answer"
   };
   for (const [name, o] of Object.entries(losses)) test(`the workflow: gives no result with ${name}`, async () => assert.ok((await run(o)).out.lost?.length > 0));
 
+  test("the workflow: passes on what a doer asks, and lets it go on with the answers", async () => {
+    const { prompts, out } = await run({ asks: { "task a": ["is it true?", "what is missing?"], "task a 2": ["and now?"], "task a 3": ["more?"], "task a 4": ["still?"] } });
+    assert.match(prompts["asked by a 1.2"], /look into no folder but \/exp\/a\/repo[\s\S]*what is missing\?$/);
+    assert.match(prompts["task a 2"], /state of task a\n[\s\S]*is it true\?[\s\S]*reply to is it true\?[\s\S]*reply to what is missing\?/);
+    assert.match(prompts["task a 4"], /nobody left to ask[\s\S]*reply to and now\?/);
+    assert.equal(prompts["task a 5"], undefined);
+    assert.equal(prompts["task b 2"], undefined);
+    assert.deepEqual([out.result.a.bytes, out.result.b.bytes], [100, 200]);
+    assert.equal(out.reports[0].done, "state of task a 4");
+  });
+
   test("the workflow: takes a side that changed nothing as a result", async () => {
-    assert.equal((await run({ view: { b: { files: 3, changed: 0 } } })).out.questions, 20);
+    assert.equal((await run({ view: { b: { files: 3, changed: 0, bytes: 0 } } })).out.questions, 20);
   });
 
   test("the workflow: sends each one to the folder of its side, with the task and the findings", async () => {
