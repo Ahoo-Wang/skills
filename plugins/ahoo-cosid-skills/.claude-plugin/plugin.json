@@ -1,7 +1,7 @@
 {
   "name": "ahoo-cosid-skills",
   "description": "CosId 5 skills for choosing and integrating distributed ID generators: snowflake, cosid80, segment, periodic-segment, uuidv7 and custom strategies, the CosIdRuntime, Spring Boot configuration, leased and named machine slots on JDBC/Redis/MongoDB/ZooKeeper/cosid-server, and sharding.",
-  "version": "1.0.0+5f90abcbf8af",
+  "version": "1.0.0+3dab9f1ce027",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"

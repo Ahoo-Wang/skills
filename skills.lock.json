@@ -4,7 +4,7 @@
       "name": "CoApi",
       "url": "https://github.com/Ahoo-Wang/CoApi.git",
       "branch": "main",
-      "commit": "1447dd6958deedc345dcb379fd22ab8c8f830be2",
+      "commit": "151ca6c0c19482ce016233a48c0a8448212e8090",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -44,14 +44,14 @@
         }
       ],
       "skills": {
-        "coapi-developer": "7881a4448d05a8d6c62a21d2a31a3859f9f1b94503a873d5355e62d97bb572fd"
+        "coapi-developer": "bd8ead19e5d974d79a3f8ea80007cd0f932f2a04c0391968152d3c3285ad5d33"
       }
     },
     {
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "4b597cc96e59c249d191f4994a9823dbb74fa47a",
+      "commit": "f28fc7c744de731a89ec5ef3985b78d113d53369",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -103,7 +103,7 @@
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "91611a896fb72a0d3d72d19c283da2b03f74f198",
+      "commit": "e1ac899b8050d132602ef9244eeadaa1793cc0db",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -157,14 +157,14 @@
         "cosec-extending": "381f979f167df7cfc13df0a4b7afb2e971ccb8620b24be7bfad200c1db0e9e6d",
         "cosec-integration": "672cf067578440e52fd6a9570810650d5ff368b6195808e66e50a44000eea0ec",
         "cosec-policy-author": "a010f269f850e89f179a4504dd39810e2b4c4ae13b1d69fdea9c11adbbb8ceab",
-        "cosec-troubleshoot": "cde5c0eceb45d9ac4eb7208a4f9eba225c50eca08df9278f5594dcbfe1442d23"
+        "cosec-troubleshoot": "d958c85dfaa87bdef9f300d66ecfe366cf5535c9d0b92919da5d3bf3b8a7aab1"
       }
     },
     {
       "name": "CoSky",
       "url": "https://github.com/Ahoo-Wang/CoSky.git",
       "branch": "main",
-      "commit": "b45d830511725299fea7231e3ee70f2998f649c5",
+      "commit": "a981d3ceac5fd4e5102e2ae17c75aa47bf7464b6",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -214,7 +214,7 @@
       "name": "CosId",
       "url": "https://github.com/Ahoo-Wang/CosId.git",
       "branch": "main",
-      "commit": "1a90db71411bbb71757e3e7efb5a1be4cd5f4e0a",
+      "commit": "6edd4a5f06777ee6f788142dc9818dfeb227bbe5",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -259,7 +259,7 @@
       "skills": {
         "cosid-manual-integration": "8edfeeb5e3228ffaf8e1989bb1901670fc337124061278478d24048427e9e721",
         "cosid-sharding": "49ef7f6b930e1fce96587f287f6b865b3dd8dbe9fb6e6a6a8b6a21c98198ba45",
-        "cosid-spring-boot": "bedae502c1b303b128a635fd7dc45301303b5be0bfffc6f14fbaf8a8dc805351",
+        "cosid-spring-boot": "d61cdc43ca5e48bb9a1a965367320d841030d05f101085264cd8380bf9c6f4d9",
         "cosid-strategy-guide": "bf4db3492d5106c303845073491e462f5799f70198819d816fb2276ffcd502b8"
       }
     },
@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "de2d3b732db8ac94ccad56175c04dc83115f24e8",
+      "commit": "3e4627e053a80ce4c877db4ec324421b0e59a725",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -419,20 +419,20 @@
         }
       ],
       "skills": {
-        "wow-client": "3912f6517d6417a8f64eb8fbb5eccafc1e3972c0b2e4b746cb0440ef41a8d1f2",
-        "wow-data-query": "ad2b0f1c6fb51a8be21838b26c665ecf4359d12f7f69e29e30125f05d9bfc18e",
-        "wow-develop": "cc153c5590bac0236ddaca9542c27ee22b26e817c2b306c7e400640e1d4b248f",
-        "wow-migrate": "3681f6ca6d5022a82fae88953e02f66e74d7bebe14eddeb1dec353c487a7d7ca",
+        "wow-client": "b9d18a83b8920f9eefce38b45816f4a63fc6f048e8d36e05e3aa2ec4f93703de",
+        "wow-data-query": "14188a4dbf7fe11cab9b8858b7dd7defbdd09a3a3a88c6d7a7b855787a9167ab",
+        "wow-develop": "443ace9eb2dde2039e792e30e56ce85b5d29fcf0b4133d66acde36185b5d8624",
+        "wow-migrate": "cb94e929c815015c8ec36249b25cf4b0c66f4d3bbaa5d1dd7244a9ba90e6eb16",
         "wow-operate": "f0c361ddb7979a5e403d7fe014cb9fd78b6daa0b82a084dd5435be40f101ebc2",
         "wow-view-definition": "a2cf2fb912a0aee16128c74fafde98d4bc5563684601d450017108254b84dfc6",
-        "wow-view-host": "e3a78a2578d38c5d9dba308e2f67500e679d803eb0543dbf8dde62d232a7071f"
+        "wow-view-host": "261e36b932adab39b40b858b53136b6745b4d206f55b5998cac4ba6966562f58"
       }
     },
     {
       "name": "fetcher",
       "url": "https://github.com/Ahoo-Wang/fetcher.git",
       "branch": "main",
-      "commit": "96371f08c148ecffcf2643bcd15bfd9ac1477cfd",
+      "commit": "150248384e60555d3c0acfd501d3afb37e7199ee",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -477,13 +477,13 @@
       ],
       "skills": {
         "fetcher-decorator-service": "97ff3d479c730bc6b2044a51c7a5fcb4748c1a3239c4c2d7f9b5a75b3a10dbf2",
-        "fetcher-eventbus": "6a179a151f26c0cecce0c664baf8571077a15c083b9a94f3da766624a5e58f64",
-        "fetcher-integration": "205cca70e4a48aea0a6c08ee551ba287df08ac3312deee6d59bd127416a21744",
+        "fetcher-eventbus": "0df174c5b49e00a44a401c5a6f4a554b207d35d69f26a2c0b608f3b2240e2712",
+        "fetcher-integration": "bbaae431fd961ae5f10a889644f46e3b17aa365fdc15e365d0c6ff1c185c13be",
         "fetcher-llm-streaming": "405e323f2a41938569669b4e5a61bc1d6e3af5a70cf54ca6cbbc547578989100",
         "fetcher-openai-client": "e432ad388e668a48555ba9d3e74abbe09830293918f2c0092b969f49e38488cf",
         "fetcher-openapi-types": "4e92d5b1a0cfdc306f572afe5c271222d232688df6d0ee5c20273e5eb10a5a47",
         "fetcher-react-hooks": "bb710dee2c2b38f59d04e6b80dcba3016544763fdb93d61fd169dc51c914eee8",
-        "fetcher-storage": "79432d1208fde93d319078f471284c4919081f22a0710a4e69c64f2e6e1297b9",
+        "fetcher-storage": "6a50fc60436868a2bb6e1b303dc22fe82f2a264fe1f52c6eb5cd41486280e749",
         "fetcher-v6-migration": "a67ed31544a54e97263801248a6e23be9fa839e92dbffb5a1edbe744f5fa7352"
       }
     }

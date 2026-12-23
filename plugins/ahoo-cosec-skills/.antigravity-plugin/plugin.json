@@ -3,7 +3,7 @@
   "name": "ahoo-cosec-skills",
   "displayName": "Ahoo CoSec Skills",
   "description": "CoSec skills for integrating a reactive multi-tenant RBAC and policy-based security framework, connecting a browser or React client to it, authoring authorization policy documents, extending CoSec, and troubleshooting access decisions.",
-  "version": "1.0.0+3cf19bd22c02",
+  "version": "1.0.0+8d5bf9eb8609",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Help me integrate CoSec, connect a web client to it, author authorization policy documents, extend CoSec, and troubleshoot authentication or authorization issues."
