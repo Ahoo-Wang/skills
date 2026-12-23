@@ -19,6 +19,7 @@ function git(cwd, ...args) {
 }
 let copies = 0;
 const local = loadPlugins(root).plugins.filter((p) => p.kind === "local");
+const day = (days) => new Date(Date.now() + days * 86_400_000).toJSON().slice(0, 10);
 /**
  * A copy of what the experiments need, with the skill changed when `text` is
  * given. Its cases and results are its own: the real ones end and grow.
@@ -66,6 +67,7 @@ test("every skill kept here has a result that stands for its present state", () 
     save(dir, [...was, ...added]);
     return missingResults(dir, model).join("\n");
   };
+  const fewer = pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]);
 
   const holds = {
     "equal on both": method(good),
@@ -74,6 +76,13 @@ test("every skill kept here has a result that stands for its present state", () 
     "a second pair that makes up for the first": method([...bad, ...pair([marks(18, 2), marks(18, 3)], [marks(20, 0), marks(20, 0)])]),
     "a fact with its source": fact(),
     "the owner's word": fact({ change: "owner" }),
+    "a step that was not measured, and the owner's word for it": method(good, { notMeasured: "x", shown: "https://example.com/a" }),
+    "one question fewer after a return, which takes what was lost before along": [
+      method(fewer, { skill: "1" }),
+      method(fewer, { skill: "2", against: "1" }),
+      fact({ change: "owner", skill: before }),
+      method(fewer),
+    ],
   };
   test("a changed skill: passes when it was taken back and the skill is as before", () => {
     const same = hub();
@@ -91,7 +100,19 @@ test("every skill kept here has a result that stands for its present state", () 
     fs.writeFileSync(file, JSON.stringify([{ ...cosec, until: "2026-12-24" }, simba]));
     assert.match(missingResults(later, model).join(), /every case \(simba\)/);
   });
-  for (const [name, entry] of Object.entries(holds)) test(`a changed skill: passes with ${name}`, () => assert.equal(verdict(entry), ""));
+  test("a changed skill: a case that was lost needs no numbers when the change is taken back", () => {
+    const same = hub();
+    save(same, [...was, method([good[0], { case: "simba", lost: "a: no rule file is left" }], { takenBack: true })]);
+    assert.deepEqual(missingResults(same, model), []);
+  });
+  test("a changed skill: needs no cases before its first comparison", () => {
+    const early = hub();
+    fs.rmSync(path.join(early, EXPERIMENTS, "project-spec/cases.json"));
+    assert.deepEqual(missingResults(early, model), []);
+    save(early, [...was, method(good, { skill: "1" })]);
+    assert.match(missingResults(early, model).join(), /entry 2: has no case on its day/);
+  });
+  for (const [name, entry] of Object.entries(holds)) test(`a changed skill: passes with ${name}`, () => assert.equal(verdict(...[entry].flat()), ""));
 
   const fails = {
     "no entry": [[], /is now [0-9a-f]{12}, and no entry/],
@@ -113,14 +134,18 @@ test("every skill kept here has a result that stands for its present state", () 
     "a text taken back that returns as a fact": [[method(bad, { takenBack: true }), fact()], /not tried again/],
     "one question fewer each time": [[
       method(good, { skill: "1" }),
-      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { skill: "2", against: "1" }),
-      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { skill: "3", against: "2" }),
-      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { against: "3" }),
+      method(fewer, { skill: "2", against: "1" }),
+      method(fewer, { skill: "3", against: "2" }),
+      method(fewer, { against: "3" }),
     ], /with the changes before it/],
     "no reason": [[fact({ why: " " })], /why/],
     "a date that does not exist": [[fact({ date: "2026-02-30" })], /no date/],
     "a change taken back that still stands in the skill": [[method(bad, { takenBack: true })], /no entry/],
     "a second try of the same text": [[method(bad, { takenBack: true }), method(good)], /not tried again/],
+    "a text compared with itself": [[method(good), method(good, { against: state })], /with itself/],
+    "a step that was not measured and nobody took": [[method(good, { notMeasured: "x" })], /where the owner took it/],
+    "a step that was not measured and is not named": [[method(good, { notMeasured: " " })], /does not say what was not measured/],
+    "a case that was lost": [[method([good[0], { case: "simba", lost: "a: no rule file is left" }])], /simba was lost/],
   };
   for (const [name, [added, why]] of Object.entries(fails)) test(`a changed skill: fails with ${name}`, () => assert.match(verdict(...added), why));
 
@@ -130,42 +155,90 @@ test("every skill kept here has a result that stands for its present state", () 
   });
 }
 
-test("results are only added", () => {
-  const dir = hub();
-  const was = entries(dir);
-  git(dir, "init", "-q", "-b", "main");
-  git(dir, "add", "-A");
-  git(dir, "commit", "-qm", "x");
-  const added = (all) => {
-    if (all) save(dir, all);
-    else fs.rmSync(path.join(dir, RESULTS));
-    return spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "added", "main"], { encoding: "utf8" });
+// What is added to what stands at `main`. A plain block, as above.
+{
+  const start = () => {
+    const dir = hub();
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "x");
+    return dir;
   };
-  assert.equal(added([...was, { date: "x" }]).status, 0);
-  for (const all of [[], [{ ...was[0], skill: "0" }], [{ date: "x" }, ...was], null]) assert.notEqual(added(all).status, 0, JSON.stringify(all));
+  const added = (dir) => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "added", "main"], { encoding: "utf8" });
+  const newer = { date: day(0), change: "owner" };
 
-  // Under another name, the entries go along; cases and questions stay as they were.
-  const folder = path.join(dir, EXPERIMENTS);
-  fs.renameSync(path.join(folder, "project-spec"), path.join(folder, "renamed"));
-  fs.writeFileSync(path.join(folder, "renamed/results.json"), JSON.stringify(was));
-  const run = () => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "added", "main"], { encoding: "utf8" }).status;
-  assert.equal(run(), 0);
-  fs.writeFileSync(path.join(folder, "renamed/results.json"), "[]");
-  assert.notEqual(run(), 0);
-  git(dir, "checkout", "-q", "--", EXPERIMENTS);
-  const change = (rel, edit) => {
-    const file = path.join(folder, "project-spec", rel);
-    const text = fs.readFileSync(file, "utf8");
-    fs.writeFileSync(file, JSON.stringify(edit(JSON.parse(text))));
-    const status = run();
-    fs.writeFileSync(file, text);
-    return status;
-  };
-  assert.equal(change("cases.json", ([c, ...rest]) => [{ ...c, until: "2027-01-01" }, ...rest, { ...c, case: "new" }]), 0);
-  assert.notEqual(change("cases.json", ([c, ...rest]) => [{ ...c, task: "easier" }, ...rest]), 0);
-  assert.notEqual(change("cases.json", ([, ...rest]) => rest), 0);
-  assert.notEqual(change("simba.json", ([q, ...rest]) => [{ ...q, right: "anything" }, ...rest]), 0);
-});
+  test("results are only added", () => {
+    const dir = start();
+    const was = entries(dir);
+    const withEntries = (all) => {
+      if (all) save(dir, all);
+      else fs.rmSync(path.join(dir, RESULTS));
+      return added(dir).status;
+    };
+    assert.equal(withEntries([...was, newer]), 0);
+    for (const all of [[], [{ ...was[0], skill: "0" }], [newer, ...was], null]) assert.notEqual(withEntries(all), 0, JSON.stringify(all));
+  });
+
+  test("results are only added: cases and questions stay as they were, also under another name of the skill", () => {
+    const dir = start();
+    const folder = path.join(dir, EXPERIMENTS);
+    for (const name of ["project-spec", "renamed"]) {
+      if (name === "renamed") fs.renameSync(path.join(folder, "project-spec"), path.join(folder, name));
+      assert.equal(added(dir).status, 0);
+      const change = (rel, edit) => {
+        const file = path.join(folder, name, rel);
+        const text = fs.readFileSync(file, "utf8");
+        const now = edit(JSON.parse(text));
+        if (now) fs.writeFileSync(file, JSON.stringify(now));
+        else fs.rmSync(file);
+        const { status } = added(dir);
+        fs.writeFileSync(file, text);
+        return status;
+      };
+      assert.equal(change("cases.json", ([c, ...rest]) => [{ ...c, until: "2027-01-01" }, ...rest, { ...c, case: "new" }]), 0);
+      assert.notEqual(change("results.json", () => []), 0);
+      assert.notEqual(change("cases.json", ([c, ...rest]) => [{ ...c, task: "easier" }, ...rest]), 0);
+      assert.notEqual(change("cases.json", ([, ...rest]) => rest), 0);
+      assert.notEqual(change("simba.json", ([q, ...rest]) => [{ ...q, right: "anything" }, ...rest]), 0);
+      assert.notEqual(change("simba.json", () => null), 0);
+    }
+  });
+
+  test("results are only added: a case that has ended stays as it is, wherever its `until` stands", () => {
+    const dir = start();
+    const file = path.join(dir, EXPERIMENTS, "project-spec/cases.json");
+    const [{ case: name, since, ...rest }, simba] = JSON.parse(fs.readFileSync(file, "utf8"));
+    const put = (until) => fs.writeFileSync(file, JSON.stringify([{ case: name, since, until, ...rest }, simba, { case: name, since: until, ...rest }]));
+    put("2027-01-01");
+    assert.equal(added(dir).status, 0);
+    git(dir, "commit", "-qam", "ended");
+    assert.equal(added(dir).status, 0);
+    put("2027-02-01");
+    assert.notEqual(added(dir).status, 0);
+  });
+
+  test("results are only added: a new entry fits its day and the cases from before the change", () => {
+    const dir = start();
+    const was = entries(dir);
+    const file = path.join(dir, EXPERIMENTS, "project-spec/cases.json");
+    const [cosec, simba] = JSON.parse(fs.readFileSync(file, "utf8"));
+    const reason = (...all) => {
+      save(dir, [...was, ...all]);
+      const { status, stderr } = added(dir);
+      return status ? stderr : "";
+    };
+    assert.equal(reason({ ...newer, date: day(1) }), "");
+    assert.match(reason({ ...newer, date: day(2) }), /entry 2: is dated .*still to come/);
+    assert.match(reason({ ...newer, date: "2026-12-22" }), /entry 2: is dated 2026-12-22, before the entry above it \(2026-12-23\)/);
+    assert.match(reason(newer, { ...newer, date: day(-1) }), /entry 3: is dated/);
+    assert.match(reason({ ...newer, date: "x" }), /entry 2: has no date/);
+    const cases = [{ case: "cosec" }, { case: "simba" }];
+    const method = { date: day(0), change: "method", cases };
+    assert.equal(reason(method), "");
+    fs.writeFileSync(file, JSON.stringify([cosec, { ...simba, until: day(0) }]));
+    assert.match(reason({ ...method, cases: cases.slice(0, 1) }), /needs simba too/);
+  });
+}
 
 test("each case has twenty questions with the right and the likely wrong answer", () => {
   const dir = path.join(root, EXPERIMENTS, "project-spec");

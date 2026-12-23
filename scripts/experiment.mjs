@@ -12,14 +12,15 @@
 // the workflow .claude/workflows/skill-experiment.js. The answers and which
 // side is which go into `<new folder>.key`, away from where the sides work.
 // `view` makes what readers get to see. `added` refuses results that were
-// changed or removed since the revision.
+// changed or removed since the revision, and new ones that do not fit it.
 import { execFileSync } from "node:child_process";
 import { randomInt } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, keepsCases, onlyAdds, skillDir, stateOf } from "./lib/experiments.mjs";
+import { EXPERIMENTS, keepsCases, onlyAdds, skillDir, stateOf, unaddable } from "./lib/experiments.mjs";
 import { SkillsError, fail, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -60,6 +61,38 @@ function ruleFiles(repository) {
     }
   }
   return [...seen];
+}
+
+const lines = (output) => String(output).split("\n").filter(Boolean);
+const show = (revision, rel) => String(git(root, "show", `${revision}:${rel}`));
+
+/** The entries of every skill, with how many of them stood at the revision, and the cases of that time. */
+function sinceThen(revision) {
+  const then = {};
+  for (const rel of lines(git(root, "ls-tree", "-r", "--name-only", revision, "--", EXPERIMENTS))) {
+    const [, skill, ...name] = rel.split("/");
+    if (rel.endsWith(".json")) (then[skill] ??= {})[name.join("/")] = JSON.parse(show(revision, rel));
+  }
+  const now = (skill, name) => {
+    const file = path.join(root, EXPERIMENTS, skill, name);
+    return fs.existsSync(file) ? readJson(file) : null;
+  };
+  const skills = listDirs(path.join(root, EXPERIMENTS));
+  const all = Object.fromEntries(skills.map((skill) => [skill, { entries: now(skill, "results.json") ?? [], stood: 0, cases: [] }]));
+  for (const [skill, files] of Object.entries(then)) {
+    const { "results.json": was = [], ...others } = files;
+    // A skill that got another name takes its folder along.
+    const moved = files["results.json"] && !now(skill, "results.json");
+    const here = moved ? skills.find((s) => !then[s] && onlyAdds(was, all[s].entries)) : skill;
+    if (!all[here] || !onlyAdds(was, all[here].entries)) fail(`${EXPERIMENTS}/${skill}/results.json: entries are only added, never changed or removed`);
+    for (const [name, old] of Object.entries(others)) {
+      const is = now(here, name);
+      if (is && (name === "cases.json" ? keepsCases(old, is) : isDeepStrictEqual(old, is))) continue;
+      fail(`${EXPERIMENTS}/${here}/${name}: earlier results were measured with it; end the case with \`until\` and add another`);
+    }
+    all[here] = { entries: all[here].entries, stood: was.length, cases: others["cases.json"] ?? [] };
+  }
+  return all;
 }
 
 const commands = {
@@ -123,18 +156,10 @@ const commands = {
   },
 
   added(revision) {
-    const at = (rel) => JSON.parse(git(root, "show", `${revision}:${rel}`));
-    const now = (rel) => (fs.existsSync(path.join(root, rel)) ? readJson(path.join(root, rel)) : null);
-    const results = listDirs(path.join(root, EXPERIMENTS)).map((skill) => now(`${EXPERIMENTS}/${skill}/results.json`) ?? []);
-    for (const rel of String(git(root, "ls-tree", "-r", "--name-only", revision, "--", EXPERIMENTS)).split("\n")) {
-      if (!rel.endsWith(".json")) continue;
-      const was = at(rel);
-      const is = now(rel);
-      if (rel.endsWith("/results.json")) {
-        // A skill that got another name takes its entries along.
-        if (!(is ? onlyAdds(was, is) : results.some((all) => onlyAdds(was, all)))) fail(`${rel}: entries are only added, never changed or removed`);
-      } else if (is && !(rel.endsWith("/cases.json") ? keepsCases(was, is) : JSON.stringify(was) === JSON.stringify(is))) {
-        fail(`${rel}: earlier results were measured with it; end the case with \`until\` and add another`);
+    for (const [skill, { entries, stood, cases }] of Object.entries(sinceThen(revision))) {
+      for (const [n, entry] of [...entries.entries()].slice(stood)) {
+        const reason = unaddable(entry, { previous: entries[n - 1], cases });
+        if (reason) fail(`${EXPERIMENTS}/${skill}/results.json, entry ${n + 1}: ${reason}`);
       }
     }
     console.log("Results are only added");
