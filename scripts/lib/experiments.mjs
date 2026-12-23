@@ -59,11 +59,11 @@ export const countOf = ({ marks, findings, result }, side) => ({
 /** The text that stands after some entries. */
 export const standing = (entries) => entries.findLast((e) => !e.takenBack)?.skill;
 
-/** The states that teach what `skill` does: those from which only facts were corrected since. */
+/** The states whose takes count for `skill`: those from which only facts were corrected and small things added since. */
 export function sameText(entries, skill) {
   const way = wayTo(entries);
   const states = [skill];
-  for (let n = way.findLastIndex((e) => e.skill === skill); n > 0 && way[n].change === "fact"; n--) states.push(way[n - 1].skill);
+  for (let n = way.findLastIndex((e) => e.skill === skill); n > 0 && ["fact", "addition"].includes(way[n].change); n--) states.push(way[n - 1].skill);
   return new Set(states);
 }
 
@@ -276,11 +276,12 @@ export function shortfall(entry, { exams, bare = [], before, earlier = [], runOf
   if (!isDate(entry.date)) return "has no date";
   if (!entry.why?.trim()) return "does not say why";
   if (Object.hasOwn(entry, "notMeasured") && !entry.notMeasured?.trim?.()) return "does not say what was not measured (`notMeasured`)";
-  if (!["first", "fact", "method", "owner"].includes(entry.change)) return 'has none of the changes "first", "fact", "method", "owner"';
+  if (!["first", "fact", "addition", "method", "owner"].includes(entry.change)) return 'has none of the changes "first", "fact", "addition", "method", "owner"';
   if ((entry.change === "first") !== !before) return 'the change "first" is that of the first entry, and only of it';
   if (entry.change !== "owner" && !entry.takenBack && earlier.some((e) => e.takenBack && e.skill === entry.skill)) {
     return "was taken back before; the same text is not tried again";
   }
+  if (entry.change === "addition") return entry.readers?.trim?.() ? null : "does not say what the two readers found (`readers`)";
   if (entry.change !== "method") return isLink(entry.shown) ? null : "needs the link that shows it (`shown`)";
   if (entry.skill === entry.against) return "compares a text with itself";
   // What missed may be entered when another change has come before it.

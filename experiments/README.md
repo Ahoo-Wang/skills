@@ -1,7 +1,8 @@
 # Experiments
 
 A skill kept in this repository changes what it teaches only with a result that
-holds. `npm test` refuses a skill for whose present state no entry in
+holds, or, when the change is small, after two others have read it. `npm test`
+refuses a skill for whose present state no entry in
 `experiments/<skill>/results.json` stands, and CI fails on a pull request that
 changes or removes an earlier entry, or adds one that does not fit its day. A
 push to `main` it does not look at for that. None of this is part of a plugin.
@@ -10,7 +11,8 @@ push to `main` it does not look at for that. None of this is part of a plugin.
 |---|---|---|
 | `first` | The first entry of a skill, and only that | `shown`: the link to where the owner took the skill in |
 | `fact` | A wrong name, number, link or limit is corrected, and nothing else | `shown`: the link to the code at a commit, or to the documentation of the tool's maker |
-| `method` | Anything that tells the reader to do something else, or to do it otherwise | `against`, `cases` and `kept`: two takes of the changed skill and at least four of the present one, on every case |
+| `addition` | Sentences are added or reworded; nothing that the skill says is taken out, merged or moved, and its steps keep their order | `readers`: what the two readers found, and what became of it |
+| `method` | Anything else that tells the reader to do something else, or to do it otherwise | `against`, `cases` and `kept`: two takes of the changed skill and at least four of the present one, on every case |
 | `owner` | The owner wants a change without a comparison, for example of the `description`, which these cases cannot measure | `shown`: the link to where the owner said so |
 
 `skill` is what `node scripts/experiment.mjs state <skill>` prints; `against` is
@@ -30,6 +32,17 @@ step 6) is less than a `fact`. On a branch that has the present `main` in it,
 That the source is right, and that neither a step nor a warning changed in the
 prose, a reader has to tell.
 Every other `fact`, such as a corrected script or link, is merged by the owner.
+
+**An addition is read and not measured**, decided by the owner on 2026-12-23. Two who
+took no part read the skill whole and then the new sentences, each alone: one as
+somebody who uses it on a repository, the other against what was asked for. What is
+medium or worse is mended (somebody who follows the text does something wrong), each
+mended sentence is read once more, and that is all. The first one read so cost 0.35
+million tokens and showed over a dozen sentences that would have led astray. No
+comparison would have, because no question asks for them, and it costs thirty times as
+much. What reading cannot show is that a longer text distracts. So the takes from
+before an addition go on counting as those of the present text, and the next
+comparison measures it along. When in doubt it is a `method`.
 
 **The line**, decided by the owner on 2026-12-23 for every change after that day.
 A *take* is one time that somebody does the task of every case with the skill. By
@@ -130,8 +143,8 @@ is a session of its own:
    takes of the present text on the model of today. Where some are missing, make two
    at a time, on `main` and before the skill is changed, with `itself` in place of
    `kept` below, and commit `runs/` and `takes/`. That is so after every change that
-   stands, because its own two are the first of the new text. A `fact` changes no
-   step, so the takes from before it still count.
+   stands, because its own two are the first of the new text; only after an `addition`
+   or a `fact` the takes from before still count.
 2. Prepare every case, with the changed skill on one side and a kept take of the
    present one on the other, and a second time once the first run is recorded:
    `node scripts/experiment.mjs prepare project-spec cosec <new folder> kept`
@@ -191,10 +204,11 @@ is a session of its own:
 A change may be taken back after any run, when it is clear enough; its entry then
 holds what was run. To stand, it needs two of each case. When another change reaches
 `main` first, what was measured beside the text before it can only be entered as taken
-back, and the change is measured anew, beside the text that stands then. Only a `fact`
-leaves the runs as they are: enter the change for the text that was measured, and the
-correction once more, as a `fact` for the merged text. When another model stands behind `sonnet`, `record` refuses a run beside a take of the old one, and
-step 1 begins anew.
+back, and the change is measured anew, beside the text that stands then. Only an
+`addition` or a `fact` leaves the runs as they are: enter the change for the text that
+was measured, and the other one once more, as what it was, for the merged text. When
+another model stands behind `sonnet`, `record` refuses a run beside a take of the old
+one, and step 1 begins anew.
 
 Two takes of the present text cost about 8 million tokens on Sonnet, and a change
 about 10, which is estimated until one was measured (2026-12-23; `takes` shows the
