@@ -8,6 +8,25 @@
   },
   "plugins": [
     {
+      "name": "ahoo-agent-skills",
+      "description": "General Ahoo agent skills that are maintained directly in this repository",
+      "author": {
+        "name": "Ahoo Wang",
+        "email": "ahoowang@gmail.com"
+      },
+      "homepage": "https://github.com/Ahoo-Wang/skills",
+      "repository": "https://github.com/Ahoo-Wang/skills",
+      "license": "Apache-2.0",
+      "keywords": [
+        "agent",
+        "prompt",
+        "rules",
+        "agents-md"
+      ],
+      "source": "./plugins/ahoo-agent-skills",
+      "category": "development"
+    },
+    {
       "name": "ahoo-coapi-skills",
       "description": "CoApi skills for building and testing Spring HTTP Interface client proxies with reactive WebClient, synchronous RestClient, and Spring Cloud LoadBalancer support.",
       "author": {
@@ -227,7 +246,6 @@
         "saga",
         "aggregate",
         "kotlin",
-        "java",
         "spring-boot",
         "reactor",
         "operations",
