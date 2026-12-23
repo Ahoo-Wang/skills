@@ -79,7 +79,7 @@ const LANGS = {
         ],
         [
           "Synced every 6 hours",
-          `This marketplace mirrors the projects' skills on a schedule and records the upstream commit each of them comes from. To stay on one state in Claude Code, add the marketplace at one of its commits: \`/plugin marketplace add ${repo}.git#<commit>\`.`,
+          `This marketplace mirrors the projects' skills on a schedule and records the upstream commit each of them comes from. To stay on one state in Claude Code (2.1.324 or later), add the marketplace at one of its commits, with all 40 digits: \`/plugin marketplace add ${repo}.git#<commit>\`.`,
         ],
         [
           "Updated only when content changes",
@@ -155,7 +155,7 @@ const LANGS = {
         ],
         [
           "每 6 小时同步",
-          `本插件市场定时镜像各项目的 skills，并记录它们各自来自哪个上游 commit。想在 Claude Code 中停留在某个状态，可以按本仓库的某个 commit 添加插件市场：\`/plugin marketplace add ${repo}.git#<commit>\`。`,
+          `本插件市场定时镜像各项目的 skills，并记录它们各自来自哪个上游 commit。想在 Claude Code（2.1.324 或更高版本）中停留在某个状态，可以按本仓库的某个 commit 添加插件市场，commit 要写全 40 位：\`/plugin marketplace add ${repo}.git#<commit>\`。`,
         ],
         [
           "内容变化才更新",

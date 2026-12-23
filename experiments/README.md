@@ -2,9 +2,9 @@
 
 A skill kept in this repository changes what it teaches only with a result that
 holds. `npm test` refuses a skill for whose present state no entry in
-`experiments/<skill>/results.json` stands, and CI refuses a pull request that
-changes or removes an earlier entry, or adds one that does not fit its day. None
-of this is part of a plugin.
+`experiments/<skill>/results.json` stands, and CI fails on a pull request that
+changes or removes an earlier entry, or adds one that does not fit its day. A
+push to `main` it does not look at for that. None of this is part of a plugin.
 
 | `change` | When | What the entry needs besides `date`, `skill`, `why` |
 |---|---|---|
