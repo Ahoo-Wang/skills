@@ -68,6 +68,10 @@ function marketplace() {
     path.join(main, "plugins", local.name, ".codex-plugin", "plugin.json"),
     JSON.stringify({ ...local, skills: "./skills/", interface: { displayName: "L", shortDescription: "L", longDescription: "L", defaultPrompt: "L" } }),
   );
+  write(
+    path.join(main, "plugins", local.name, ".antigravity-plugin", "plugin.json"),
+    JSON.stringify({ $schema: "https://antigravity.google/schemas/v1/plugin.json", ...local, displayName: "Zulu", suggestedPrompts: ["L"] }),
+  );
   skill(path.join(main, "plugins", local.name, "skills"), "zulu-one");
   git(main, "init", "-q", "-b", "main");
   node(main, "sync");

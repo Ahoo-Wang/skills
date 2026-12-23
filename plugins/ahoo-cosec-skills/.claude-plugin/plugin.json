@@ -1,7 +1,7 @@
 {
   "name": "ahoo-cosec-skills",
   "description": "CoSec skills for integrating a reactive multi-tenant RBAC and policy-based security framework, connecting a browser or React client to it, authoring authorization policy documents, extending CoSec, and troubleshooting access decisions.",
-  "version": "1.0.0+b217e9a8e243",
+  "version": "1.0.0+3cf19bd22c02",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"

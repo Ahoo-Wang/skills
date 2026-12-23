@@ -5,8 +5,8 @@ with `@AGENTS.md`, because Claude Code reads only `CLAUDE.md` where there is one
 
 ## What This Repository Is
 
-A marketplace that distributes Ahoo-Wang's agent skills to Claude Code and
-Codex. It owns no upstream skill content. Three facts drive the design:
+A marketplace that distributes Ahoo-Wang's agent skills to Claude Code,
+Codex, and Antigravity. It owns no upstream skill content. Three facts drive the design:
 
 1. **Upstream repositories own their skills** and declare how they split into
    plugins in their own `skills/plugins.json`.
@@ -61,6 +61,9 @@ when it starts, or at once with `codex plugin marketplace upgrade ahoo-skills`.
 ├── plugins/<plugin>/                  # Distributed plugins (generated or local)
 │   ├── .claude-plugin/plugin.json     # Derived (local: hand-written + version)
 │   ├── .codex-plugin/plugin.json      # Derived (local: hand-written + version)
+│   ├── .antigravity-plugin/plugin.json# Derived (local: hand-written + version)
+│   ├── README.md                      # Derived: plugin overview and skill list
+│   ├── assets/logo.svg                # Derived: copied from design/assets/logo/svg/skills-icon.svg
 │   └── skills/<skill>/SKILL.md
 ├── .claude-plugin/marketplace.json    # Derived: Claude Code marketplace
 ├── .agents/plugins/marketplace.json   # Derived: Codex marketplace
@@ -136,14 +139,19 @@ gh workflow run sync-skills.yml --repo Ahoo-Wang/skills
 
 `build` derives, and `check` verifies:
 
-- **Generated plugin manifests** from the plugin's metadata in the lock plus
-  marketplace defaults in `package.json` (author, homepage, repository,
-  license). Codex manifests get `skills: "./skills/"` and an `interface` block.
-- **Local plugin manifests** are hand-written; build only stamps `version`.
-- **Versions**: both manifests of a plugin carry `1.0.0+<12 hex>`, the SHA-256
-  over the plugin's files (each manifest hashed without its `version`). The
-  fixed `1.0.0` core keeps it semver-valid and above legacy `0.x` Codex caches.
-  Upstream `version` fields are ignored.
+- **Generated plugin manifests and package files** from the plugin's metadata in
+  the lock plus marketplace defaults in `package.json` (author, homepage,
+  repository, license). Codex manifests get `skills: "./skills/"` and an
+  `interface` block; Antigravity manifests follow
+  `https://antigravity.google/schemas/v1/plugin.json`. Every plugin also derives
+  `README.md` and, when `design/assets/logo/svg/skills-icon.svg` exists,
+  `assets/logo.svg`.
+- **Local plugin manifests** are hand-written; build only stamps `version` (and
+  derives the plugin's `README.md` and `assets/logo.svg`).
+- **Versions**: all three manifests of a plugin carry `1.0.0+<12 hex>`, the
+  SHA-256 over the plugin's files (each manifest hashed without its `version`).
+  The fixed `1.0.0` core keeps it semver-valid and above legacy `0.x` Codex
+  caches. Upstream `version` fields are ignored.
 - **Marketplaces**: one entry per plugin, sorted by name. The Claude marketplace
   never declares a version (Claude Code reads it from `plugin.json`).
 - **README catalog**: the plugin table between the `catalog:start` and
@@ -170,9 +178,11 @@ gh workflow run sync-skills.yml --repo Ahoo-Wang/skills
 `check` also requires that every skill has `SKILL.md` with YAML frontmatter
 whose `name` equals its directory and that has a `description`; that skill
 names are unique across plugins; that generated skills hash to the lock, and
-that a generated plugin holds nothing else but its manifests; that `repos.json`
-agrees with the lock; and that Codex manifests have `displayName`,
-`shortDescription`, `longDescription` and `defaultPrompt`.
+that a generated plugin holds nothing else but its manifests and derived package
+files; that `repos.json` agrees with the lock; that Codex manifests have
+`displayName`, `shortDescription`, `longDescription` and `defaultPrompt`; and
+that Antigravity manifests have valid `displayName`, `description`,
+`suggestedPrompts` (at most 3 non-empty strings), and `logo` (when set).
 
 `scripts/lib/yaml.mjs` reads the frontmatter and refuses what the parser of
 Claude Code or of Codex refuses, because the skill then loads without its name
@@ -189,7 +199,7 @@ and a `SKILL.md` of more than 500 lines.
 - **Add a source repository**: make sure it publishes `skills/plugins.json`
   (see `schemas/plugins.schema.json`), add it to `repos.json`, run
   `npm run sync`.
-- **Add or edit a local plugin**: create `plugins/<plugin>/` with both
+- **Add or edit a local plugin**: create `plugins/<plugin>/` with all three
   manifests and its skills, name it in `local` of `repos.json`, then
   `npm run build`. Each skill ends with where to
   report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`), and every

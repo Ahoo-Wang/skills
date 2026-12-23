@@ -2,7 +2,19 @@
 // skills match what sync recorded, and every skill is well formed.
 import fs from "node:fs";
 import path from "node:path";
-import { CLAUDE_MANIFEST, CODEX_MANIFEST, PATHS, deriveFiles, loadPlugins, readRepos } from "./catalog.mjs";
+import {
+  ANTIGRAVITY_MANIFEST,
+  ANTIGRAVITY_SCHEMA,
+  CLAUDE_MANIFEST,
+  CODEX_MANIFEST,
+  PATHS,
+  PLUGIN_LOGO,
+  PLUGIN_README,
+  deriveFiles,
+  hasSourceLogo,
+  loadPlugins,
+  readRepos,
+} from "./catalog.mjs";
 import { SkillsError, listDirs, listTree, treeHash } from "./fsutil.mjs";
 import { inspectFrontmatter } from "./skillmd.mjs";
 
@@ -75,8 +87,15 @@ export function check(root) {
         }
       }
       // A hook or a server beside the skills would ship, and build would stamp it.
+      const allowed = new Set([
+        `./${CLAUDE_MANIFEST}`,
+        `./${CODEX_MANIFEST}`,
+        `./${ANTIGRAVITY_MANIFEST}`,
+        `./${PLUGIN_README}`,
+        ...(hasSourceLogo(root) ? [`./${PLUGIN_LOGO}`] : []),
+      ]);
       const extra = (fs.existsSync(dir) ? listTree(dir) : []).filter(
-        (file) => ![`./${CLAUDE_MANIFEST}`, `./${CODEX_MANIFEST}`].includes(file) && !onDisk.some((skill) => file.startsWith(`./skills/${skill}/`)),
+        (file) => !allowed.has(file) && !onDisk.some((skill) => file.startsWith(`./skills/${skill}/`)),
       );
       if (extra.length) errors.push(`${plugin.name}: ${extra.map((file) => file.slice(2)).join(", ")} is not from upstream; delete it, or run npm run sync`);
     } else if (onDisk.length === 0) {
@@ -94,7 +113,52 @@ export function check(root) {
     for (const field of ["displayName", "shortDescription", "longDescription", "defaultPrompt"]) {
       if (!ui[field]) errors.push(`${plugin.name}: Codex manifest is missing interface.${field}`);
     }
-    for (const manifest of [plugin.claude, plugin.codex]) {
+    const ag = plugin.antigravity;
+    if (ag.$schema !== ANTIGRAVITY_SCHEMA) {
+      errors.push(`${plugin.name}: Antigravity manifest must set $schema to ${ANTIGRAVITY_SCHEMA}`);
+    }
+    const displayName = typeof ag.displayName === "string" ? ag.displayName.trim() : "";
+    if (!displayName) errors.push(`${plugin.name}: Antigravity manifest is missing displayName`);
+    else if (/(?:Plugin|MCP)$/i.test(displayName) || /^(?:Antigravity|Gemini|Claude|Cursor)\b/i.test(displayName)) {
+      errors.push(`${plugin.name}: Antigravity manifest displayName "${ag.displayName}" must not start with a tool name or end with Plugin or MCP`);
+    }
+    if (typeof ag.description !== "string" || !ag.description.trim()) {
+      errors.push(`${plugin.name}: Antigravity manifest is missing description`);
+    }
+    if (
+      ag.suggestedPrompts !== undefined &&
+      (!Array.isArray(ag.suggestedPrompts) ||
+        ag.suggestedPrompts.length > 3 ||
+        ag.suggestedPrompts.some((prompt) => typeof prompt !== "string" || !prompt.trim()))
+    ) {
+      errors.push(`${plugin.name}: Antigravity manifest suggestedPrompts must be an array of at most 3 non-empty strings`);
+    }
+    if (ag.author !== undefined) {
+      if (ag.author && typeof ag.author === "object" && !Array.isArray(ag.author)) {
+        if (Object.hasOwn(ag.author, "email")) {
+          errors.push(`${plugin.name}: Antigravity manifest author must not include email`);
+        }
+        if (typeof ag.author.name !== "string" || !ag.author.name.trim()) {
+          errors.push(`${plugin.name}: Antigravity manifest author is missing name`);
+        }
+        if (ag.author.url !== undefined && (typeof ag.author.url !== "string" || !/^https:\/\/.+/.test(ag.author.url.trim()))) {
+          errors.push(`${plugin.name}: Antigravity manifest author.url "${ag.author.url}" must be an https:// URL`);
+        }
+      } else if (typeof ag.author !== "string" || !ag.author.trim()) {
+        errors.push(`${plugin.name}: Antigravity manifest author must be a non-empty string or object`);
+      }
+    }
+    if (ag.logo !== undefined) {
+      const logoRel = typeof ag.logo === "string" ? ag.logo : "";
+      const logoAbs = logoRel && !path.isAbsolute(logoRel) ? path.resolve(dir, logoRel) : "";
+      const inside = logoAbs && logoAbs.startsWith(`${dir}${path.sep}`);
+      const exists = inside && fs.existsSync(logoAbs) && fs.statSync(logoAbs).isFile();
+      const realInside = exists && fs.realpathSync(logoAbs).startsWith(`${fs.realpathSync(dir)}${path.sep}`);
+      if (!realInside) {
+        errors.push(`${plugin.name}: Antigravity manifest logo "${ag.logo}" does not exist`);
+      }
+    }
+    for (const manifest of [plugin.claude, plugin.codex, plugin.antigravity]) {
       if (manifest.name !== plugin.name) errors.push(`${plugin.name}: manifest name "${manifest.name}" must equal the directory name`);
     }
   }

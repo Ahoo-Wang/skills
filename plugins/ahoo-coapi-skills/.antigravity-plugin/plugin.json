@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ahoo-coapi-skills",
+  "displayName": "Ahoo CoApi Skills",
+  "description": "CoApi skills for building and testing Spring HTTP Interface client proxies with reactive WebClient, synchronous RestClient, and Spring Cloud LoadBalancer support.",
+  "version": "1.0.0+f0a403e01e2e",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Help me build and test CoApi Spring HTTP Interface clients with reactive or synchronous mode."
+  ],
+  "author": {
+    "name": "Ahoo Wang",
+    "url": "https://github.com/Ahoo-Wang"
+  },
+  "homepage": "https://github.com/Ahoo-Wang/skills",
+  "repository": "https://github.com/Ahoo-Wang/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "coapi",
+    "spring",
+    "http-interface",
+    "webclient",
+    "restclient",
+    "load-balancer",
+    "reactive",
+    "kotlin"
+  ]
+}

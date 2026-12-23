@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { deriveFiles, pluginVersion, writeDerivedFiles } from "../lib/catalog.mjs";
+import { antigravityManifest, deriveFiles, pluginVersion, writeDerivedFiles } from "../lib/catalog.mjs";
 import { check } from "../lib/check.mjs";
 import { globMatch, treeHash } from "../lib/fsutil.mjs";
 import { violations } from "../lib/schema.mjs";
@@ -109,6 +109,20 @@ function localPlugin(root, name, skill) {
       2,
     ),
   );
+  write(
+    path.join(dir, ".antigravity-plugin", "plugin.json"),
+    JSON.stringify(
+      {
+        $schema: "https://antigravity.google/schemas/v1/plugin.json",
+        name,
+        displayName: "Local",
+        description: "Local",
+        suggestedPrompts: ["Go"],
+      },
+      null,
+      2,
+    ),
+  );
   write(path.join(dir, "skills", skill, "SKILL.md"), skillMd(skill));
 }
 
@@ -138,11 +152,28 @@ describe("sync", () => {
 
     const claude = readJson(path.join(root, "plugins", "alpha-skills", ".claude-plugin", "plugin.json"));
     const codex = readJson(path.join(root, "plugins", "alpha-skills", ".codex-plugin", "plugin.json"));
+    const antigravity = readJson(path.join(root, "plugins", "alpha-skills", ".antigravity-plugin", "plugin.json"));
     assert.deepEqual(Object.keys(claude).slice(0, 3), ["name", "description", "version"]);
     assert.match(claude.version, /^1\.0\.0\+[0-9a-f]{12}$/);
     assert.equal(codex.version, claude.version);
+    assert.equal(antigravity.version, claude.version);
+    assert.equal(antigravity.$schema, "https://antigravity.google/schemas/v1/plugin.json");
+    assert.equal(antigravity.name, "alpha-skills");
+    assert.equal(antigravity.displayName, "Alpha Skills");
+    assert.deepEqual(antigravity.suggestedPrompts, ["Help me use Alpha Skills."]);
+    assert.equal(antigravity.author.name, "Tester");
+    assert.ok(!("email" in antigravity.author));
+    assert.ok(!("logo" in antigravity));
+    assert.ok(!fs.existsSync(path.join(root, "plugins", "alpha-skills", "assets", "logo.svg")));
     assert.equal(claude.author.name, "Tester");
     assert.equal(codex.interface.displayName, "Alpha Skills");
+
+    const pluginReadme = fs.readFileSync(path.join(root, "plugins", "alpha-skills", "README.md"), "utf8");
+    assert.match(pluginReadme, /^# Alpha Skills\n/);
+    assert.match(pluginReadme, /- \[`alpha-one`\]\(\.\/skills\/alpha-one\/SKILL\.md\) — alpha-one skill/);
+    assert.match(pluginReadme, /- \[`alpha-two`\]\(\.\/skills\/alpha-two\/SKILL\.md\) — alpha-two skill/);
+    assert.match(pluginReadme, /Source repository: \[Alpha\]\(/);
+    assert.match(fs.readFileSync(path.join(root, "plugins", "local-plugin", "README.md"), "utf8"), /^# Local\n[\s\S]*local-skill/);
 
     const marketplace = readJson(path.join(root, ".claude-plugin", "marketplace.json"));
     assert.deepEqual(marketplace.plugins.map((p) => p.name), ["alpha-skills", "local-plugin"]);
@@ -374,6 +405,48 @@ describe("sync", () => {
     assert.notEqual(version(root, "a-skills"), va);
     assert.equal(version(root, "b-skills"), vb);
     assert.equal(version(root, "a-skills", "codex"), version(root, "a-skills"));
+    assert.equal(version(root, "a-skills", "antigravity"), version(root, "a-skills"));
+  });
+
+  test("derives Antigravity manifest, README.md, and assets/logo.svg on sync and build when source logo exists", () => {
+    const up = upstream("Alpha", {
+      skills: { "alpha-one": "One\n" },
+      plugins: [
+        plugin(
+          "alpha-skills",
+          { include: ["*"] },
+          {
+            author: { name: "Upstream Author", email: "up@example.com" },
+            repository: "https://github.com/Ahoo-Wang/Alpha.git",
+            suggestedPrompts: ["Prompt 1", "Prompt 2", "Prompt 3", "Prompt 4"],
+          },
+        ),
+      ],
+    });
+    const root = aggregate({ Alpha: up }, { local: true });
+    write(path.join(root, "design", "assets", "logo", "svg", "skills-icon.svg"), "<svg>v1</svg>\n");
+    ok("sync", root);
+
+    const ag = readJson(path.join(root, "plugins", "alpha-skills", ".antigravity-plugin", "plugin.json"));
+    assert.equal(ag.$schema, "https://antigravity.google/schemas/v1/plugin.json");
+    assert.equal(ag.logo, "assets/logo.svg");
+    assert.deepEqual(ag.suggestedPrompts, ["Prompt 1", "Prompt 2", "Prompt 3"]);
+    assert.deepEqual(ag.author, { name: "Upstream Author", url: "https://github.com/Ahoo-Wang" });
+    assert.equal(ag.version, version(root, "alpha-skills", "claude"));
+    assert.equal(ag.version, version(root, "alpha-skills", "codex"));
+    assert.equal(fs.readFileSync(path.join(root, "plugins", "alpha-skills", "assets", "logo.svg"), "utf8"), "<svg>v1</svg>\n");
+    assert.equal(fs.readFileSync(path.join(root, "plugins", "local-plugin", "assets", "logo.svg"), "utf8"), "<svg>v1</svg>\n");
+    assert.match(fs.readFileSync(path.join(root, "plugins", "alpha-skills", "README.md"), "utf8"), /## Suggested Prompts\n\n- Prompt 1\n- Prompt 2\n- Prompt 3/);
+    ok("check", root);
+
+    const before = version(root, "alpha-skills", "antigravity");
+    write(path.join(root, "design", "assets", "logo", "svg", "skills-icon.svg"), "<svg>v2</svg>\n");
+    assert.equal(run("check", root).status, 1);
+    ok("build", root);
+    assert.notEqual(version(root, "alpha-skills", "antigravity"), before);
+    assert.equal(version(root, "alpha-skills", "antigravity"), version(root, "alpha-skills", "claude"));
+    assert.equal(fs.readFileSync(path.join(root, "plugins", "alpha-skills", "assets", "logo.svg"), "utf8"), "<svg>v2</svg>\n");
+    ok("check", root);
   });
 
   test("removes plugins and skills that upstream dropped, keeping local plugins", () => {
@@ -443,10 +516,60 @@ describe("check", () => {
     fails(root, /docs\/zh-CN\/index\.html is out of date/);
   });
 
-  test("rejects a local plugin without both manifests", () => {
+  test("rejects a local plugin without all three manifests", () => {
     const { root } = synced();
     fs.rmSync(path.join(root, "plugins", "local-plugin", ".codex-plugin"), { recursive: true });
     fails(root, /Local plugin local-plugin is missing \.codex-plugin\/plugin\.json/);
+
+    const other = synced().root;
+    fs.rmSync(path.join(other, "plugins", "local-plugin", ".antigravity-plugin"), { recursive: true });
+    fails(other, /Local plugin local-plugin is missing \.antigravity-plugin\/plugin\.json/);
+  });
+
+  test("rejects stale or missing Antigravity manifest, plugin README, and logo", () => {
+    const { root } = synced();
+    write(path.join(root, "design", "assets", "logo", "svg", "skills-icon.svg"), "<svg>logo</svg>\n");
+    ok("build", root);
+    ok("check", root);
+
+    const agPath = path.join(root, "plugins", "a-skills", ".antigravity-plugin", "plugin.json");
+    const agOriginal = fs.readFileSync(agPath, "utf8");
+    edit(agPath, (m) => (m.version = "1.0.0+000000000000"));
+    fails(root, /plugins\/a-skills\/\.antigravity-plugin\/plugin\.json is out of date/);
+    write(agPath, agOriginal);
+
+    const readmePath = path.join(root, "plugins", "a-skills", "README.md");
+    const readmeOriginal = fs.readFileSync(readmePath, "utf8");
+    fs.appendFileSync(readmePath, "stale\n");
+    fails(root, /plugins\/a-skills\/README\.md is out of date/);
+    fs.rmSync(readmePath);
+    fails(root, /plugins\/a-skills\/README\.md is missing/);
+    write(readmePath, readmeOriginal);
+
+    const logoPath = path.join(root, "plugins", "a-skills", "assets", "logo.svg");
+    const logoOriginal = fs.readFileSync(logoPath, "utf8");
+    write(logoPath, "<svg>stale</svg>\n");
+    fails(root, /plugins\/a-skills\/assets\/logo\.svg is out of date/);
+    fs.rmSync(logoPath);
+    fails(root, /a-skills: Antigravity manifest logo "assets\/logo\.svg" does not exist[\s\S]*plugins\/a-skills\/assets\/logo\.svg is missing/);
+    write(logoPath, logoOriginal);
+
+    const localReadmePath = path.join(root, "plugins", "local-plugin", "README.md");
+    const localReadmeOriginal = fs.readFileSync(localReadmePath, "utf8");
+    fs.appendFileSync(localReadmePath, "stale\n");
+    fails(root, /plugins\/local-plugin\/README\.md is out of date/);
+    fs.rmSync(localReadmePath);
+    fails(root, /plugins\/local-plugin\/README\.md is missing/);
+    write(localReadmePath, localReadmeOriginal);
+
+    const localLogoPath = path.join(root, "plugins", "local-plugin", "assets", "logo.svg");
+    const localLogoOriginal = fs.readFileSync(localLogoPath, "utf8");
+    write(localLogoPath, "<svg>stale</svg>\n");
+    fails(root, /plugins\/local-plugin\/assets\/logo\.svg is out of date/);
+    fs.rmSync(localLogoPath);
+    fails(root, /plugins\/local-plugin\/assets\/logo\.svg is missing/);
+    write(localLogoPath, localLogoOriginal);
+    ok("check", root);
   });
 });
 
@@ -454,6 +577,7 @@ describe("check, one counterexample for each requirement", () => {
   const LOCAL = "plugins/local-plugin";
   const SKILL = `${LOCAL}/skills/local-skill/SKILL.md`;
   const codex = (change) => (root) => edit(path.join(root, LOCAL, ".codex-plugin/plugin.json"), change);
+  const antigravity = (change) => (root) => edit(path.join(root, LOCAL, ".antigravity-plugin/plugin.json"), change);
   const lock = (change) => (root) => edit(path.join(root, "skills.lock.json"), (value) => change(value.sources[0], value));
   const repos = (change) => (root) => edit(path.join(root, "repos.json"), change);
   const put = (rel, text = "x\n") => (root) => write(path.join(root, rel), text);
@@ -484,6 +608,38 @@ describe("check, one counterexample for each requirement", () => {
         [codex((manifest) => delete manifest.interface[field]), new RegExp(`Codex manifest is missing interface\\.${field}`)],
       ]),
     ),
+    "an Antigravity manifest of another name": [antigravity((manifest) => (manifest.name = "other")), /manifest name "other" must equal the directory name/],
+    "an Antigravity manifest without $schema": [antigravity((manifest) => delete manifest.$schema), /Antigravity manifest must set \$schema to https:\/\/antigravity\.google\/schemas\/v1\/plugin\.json/],
+    "an Antigravity manifest with another $schema": [antigravity((manifest) => (manifest.$schema = "https://example.com/plugin.json")), /Antigravity manifest must set \$schema to https:\/\/antigravity\.google\/schemas\/v1\/plugin\.json/],
+    "an Antigravity manifest without displayName": [antigravity((manifest) => delete manifest.displayName), /Antigravity manifest is missing displayName/],
+    "an Antigravity manifest whose displayName ends with Plugin": [antigravity((manifest) => (manifest.displayName = "Local Plugin")), /must not start with a tool name or end with Plugin or MCP/],
+    "an Antigravity manifest whose displayName ends with lowercase plugin": [antigravity((manifest) => (manifest.displayName = "Local plugin")), /must not start with a tool name or end with Plugin or MCP/],
+    "an Antigravity manifest whose displayName starts with a tool name": [antigravity((manifest) => (manifest.displayName = "Antigravity Local")), /must not start with a tool name or end with Plugin or MCP/],
+    "an Antigravity manifest without description": [antigravity((manifest) => delete manifest.description), /Antigravity manifest is missing description/],
+    "an Antigravity manifest with more than 3 suggestedPrompts": [antigravity((manifest) => (manifest.suggestedPrompts = ["a", "b", "c", "d"])), /suggestedPrompts must be an array of at most 3 non-empty strings/],
+    "an Antigravity manifest with an empty suggestedPrompt": [antigravity((manifest) => (manifest.suggestedPrompts = [" "])), /suggestedPrompts must be an array of at most 3 non-empty strings/],
+    "an Antigravity manifest whose author includes email": [antigravity((manifest) => (manifest.author = { name: "Tester", email: "t@example.com" })), /Antigravity manifest author must not include email/],
+    "an Antigravity manifest whose author.url is not https": [antigravity((manifest) => (manifest.author = { name: "Tester", url: "http://example.com" })), /Antigravity manifest author\.url "http:\/\/example\.com" must be an https:\/\/ URL/],
+    "an Antigravity manifest whose logo does not exist": [antigravity((manifest) => (manifest.logo = "assets/missing.svg")), /Antigravity manifest logo "assets\/missing\.svg" does not exist/],
+    "an Antigravity manifest whose logo leaves the plugin folder": [antigravity((manifest) => (manifest.logo = "../../package.json")), /Antigravity manifest logo "\.\.\/\.\.\/package\.json" does not exist/],
+    "an Antigravity manifest whose logo is an absolute path inside the plugin folder": [
+      (root) => {
+        const absLogo = path.join(root, LOCAL, "assets", "logo.svg");
+        write(absLogo, "<svg/>\n");
+        edit(path.join(root, LOCAL, ".antigravity-plugin/plugin.json"), (manifest) => (manifest.logo = absLogo));
+      },
+      /Antigravity manifest logo ".*" does not exist/,
+    ],
+    "an Antigravity manifest whose logo symlink escapes the plugin folder": [
+      (root) => {
+        const link = path.join(root, LOCAL, "assets", "logo.svg");
+        fs.mkdirSync(path.dirname(link), { recursive: true });
+        fs.symlinkSync(path.join(root, "package.json"), link);
+        edit(path.join(root, LOCAL, ".antigravity-plugin/plugin.json"), (manifest) => (manifest.logo = "assets/logo.svg"));
+      },
+      /Antigravity manifest logo "assets\/logo\.svg" does not exist/,
+    ],
+    "an unexpected logo in a generated plugin without source logo": [put("plugins/a-skills/assets/logo.svg", "<svg/>\n"), /a-skills: assets\/logo\.svg is not from upstream/],
     "a changed file of a generated skill": [put("plugins/a-skills/skills/a-skill/more.md"), /a-skills\/a-skill differs from upstream A/],
     "a skill of a generated plugin that is not in the lock": [put("plugins/a-skills/skills/more/SKILL.md", skillMd("more")), /skills on disk \[a-skill, more\] differ from the lock \[a-skill\]/],
     "a hook in a generated plugin": [put("plugins/a-skills/hooks/hooks.json", "{}"), /a-skills: hooks\/hooks\.json is not from upstream; delete it, or run npm run sync/],
@@ -712,6 +868,22 @@ describe("plugin version", () => {
     // Value produced by the original shell implementation for this tree.
     assert.equal(pluginVersion(dir, claude, codex), "1.0.0+218b1b1f136c");
     assert.equal(pluginVersion(dir, { ...claude, version: "9" }, codex), "1.0.0+218b1b1f136c");
+
+    const antigravity = {
+      $schema: "https://antigravity.google/schemas/v1/plugin.json",
+      name: "p",
+      displayName: "P",
+      description: "Demo",
+      version: "0.0.1",
+    };
+    const extra = { "README.md": "# P\n", "assets/logo.svg": "<svg/>\n" };
+    const beforeWrite = pluginVersion(dir, claude, codex, antigravity, extra);
+    assert.match(beforeWrite, /^1\.0\.0\+[0-9a-f]{12}$/);
+    assert.equal(pluginVersion(dir, claude, codex, { ...antigravity, version: "9.9.9" }, extra), beforeWrite);
+    write(path.join(dir, ".antigravity-plugin", "plugin.json"), JSON.stringify({ ...antigravity, version: beforeWrite }));
+    write(path.join(dir, "README.md"), extra["README.md"]);
+    write(path.join(dir, "assets", "logo.svg"), extra["assets/logo.svg"]);
+    assert.equal(pluginVersion(dir, claude, codex, antigravity, extra), beforeWrite);
   });
 
   test("glob selectors behave like shell case patterns", () => {
@@ -721,5 +893,52 @@ describe("plugin version", () => {
     assert.ok(globMatch("[ab]-skill", "b-skill"));
     assert.ok(!globMatch("[!ab]-skill", "a-skill"));
     assert.ok(globMatch("a.b", "a.b") && !globMatch("a.b", "axb"));
+  });
+
+  test("antigravityManifest normalizes author, urls, and suggestedPrompts edge cases", () => {
+    const defaults = {
+      author: { name: "Default Author" },
+      homepage: "https://example.com/home",
+      repository: "git+https://github.com/Ahoo-Wang/skills.git",
+      license: "Apache-2.0",
+    };
+
+    const withCustomAuthor = antigravityManifest(
+      {
+        name: "demo-skills",
+        description: "Demo",
+        author: { name: "Jane Doe", url: "https://jane.example.com", email: "jane@example.com" },
+        repository: { url: "git+https://github.com/Example/Repo.git" },
+        interface: { defaultPrompt: "" },
+      },
+      defaults,
+    );
+    assert.deepEqual(withCustomAuthor.author, { name: "Jane Doe", url: "https://jane.example.com" });
+    assert.equal(withCustomAuthor.repository, "https://github.com/Example/Repo");
+    assert.deepEqual(withCustomAuthor.suggestedPrompts, ["Help me use Demo Skills."]);
+
+    const withStringAuthor = antigravityManifest(
+      {
+        name: "demo-skills",
+        description: "Demo",
+        author: "Jane Doe",
+        interface: { defaultPrompt: ["  First prompt  ", "Second\r\nprompt  ", "", "Third", "Fourth"] },
+      },
+      defaults,
+    );
+    assert.deepEqual(withStringAuthor.author, { name: "Jane Doe", url: "https://github.com/Ahoo-Wang" });
+    assert.deepEqual(withStringAuthor.suggestedPrompts, ["First prompt", "Second\nprompt", "Third"]);
+
+    const withEmptyAuthorUrl = antigravityManifest(
+      {
+        name: "demo-skills",
+        description: "Demo",
+        author: { name: "Jane Doe", url: "" },
+        repository: "",
+        homepage: "https://docs.example.com/demo",
+      },
+      { ...defaults, repository: "" },
+    );
+    assert.deepEqual(withEmptyAuthorUrl.author, { name: "Jane Doe", url: "https://docs.example.com/demo" });
   });
 });

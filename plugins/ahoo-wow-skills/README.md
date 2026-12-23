@@ -1,0 +1,23 @@
+# Ahoo Wow Skills
+
+Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.
+
+## Skills
+
+- [`wow-client`](./skills/wow-client/SKILL.md) — Write TypeScript code that calls Wow V10 services: clients generated from the service's Manifest with wow-generator, @ahoo-wang/wow-client commands with wait plans, state reads, snapshot/events/dataset queries and the…
+- [`wow-data-query`](./skills/wow-data-query/SKILL.md) — Answer business data questions from a running Wow V10 service: read a query model's capability descriptor, run read-only snapshot, events or dataset queries, and explain counts, lists, breakdowns or trends with the…
+- [`wow-develop`](./skills/wow-develop/SKILL.md) — Build, review, debug or explain Wow V10 services in downstream Kotlin code with me.ahoo.wow imports, wow-* dependencies or Wow requests: aggregates, rejections, sagas, projections, reactors, failures, tests, Spring Boot…
+- [`wow-migrate`](./skills/wow-migrate/SKILL.md) — Migrate downstream Wow 9.x services and TypeScript callers to V10: Kotlin source, configuration, generated contracts, HTTP routes, 9.x TypeScript clients, event data import, reconciliation, cut-over, rollback, and…
+- [`wow-operate`](./skills/wow-operate/SKILL.md) — Operate, triage, upgrade, rebuild and scale deployed Wow V10 services and clusters: Ops Console, failure ledgers, parked aggregates, subscriptions, access walks, snapshot rebuilds, rolling upgrades, PostgreSQL, MongoDB…
+- [`wow-view-definition`](./skills/wow-view-definition/SKILL.md) — Write Wow View Engine view definitions with defineView over a Wow V10 query model's committed descriptor: fields and their words, narrowing, system record and analysis views, boards, event streams, self-checked with…
+- [`wow-view-host`](./skills/wow-view-host/SKILL.md) — Wire the Wow View Engine into a host app over Wow V10 services: one engine with query-route sources, datasets and a view store (MemoryViewStore, WowViewStore), ViewHost, bind and routes, commands on records as declared…
+
+## Suggested Prompts
+
+- Help me build, review, debug, operate or migrate this downstream Wow application, or write its TypeScript clients, using verifiable evidence.
+
+## Source
+
+- Source repository: [Wow](https://github.com/Ahoo-Wang/Wow)
+- Marketplace: [Ahoo-Wang/skills](https://github.com/Ahoo-Wang/skills)
+- License: Apache-2.0
