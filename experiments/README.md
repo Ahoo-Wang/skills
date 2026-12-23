@@ -48,13 +48,14 @@ by the one before, one take of each and all cases together, and what it won is n
 credit.
 
 **Nobody chooses the takes.** An entry holds the first two runs of the changed text
-on every case, and every take of the present text there was by the second of them,
-each as it was read last. `entry` writes it, and `added` writes it once more and
-compares. A third run is refused, and one that was made all the same counts for
-nothing, as do takes of the present text made after the second: whoever may go on
-until it suits gets anything through. A text that was tried and recorded has an
-entry, taken back or not. Only runs on the model of the last one count; `why` names
-the other models on which the text was measured, and says what came out.
+on every case beside the text that stands, on one model, and every take of that text
+there was by the second of them, each as it was read last. All other runs of the
+changed text stand under `others`, whatever keeps them from counting: a third one, an
+earlier text beside it, another model, a case that has ended. With one of them a
+change stands only when the owner takes it all the same (`shown`): whoever may go on
+until it suits gets anything through. `entry` writes all this, and `added` writes it
+once more and compares. A text that was tried and recorded has an entry, taken back
+or not. A run beside no skill is no try.
 
 **Why it is so.** Four takes of the present text, with nothing changed, answered
 20, 20, 20 and 18 questions on `cosec`, 20 each time on `simba`, and 12, 11, 11 and
@@ -173,7 +174,7 @@ is a session of its own:
    The file is the output file of the Workflow tool, or holds the returned
    object alone. The script runs every agent on `sonnet`, as the owner decided on
    2026-12-22; `<model>` is the full name that their transcripts show. This writes
-   `experiments/project-spec/runs/<date>-<case>-<n>.json` and the work itself into
+   `experiments/project-spec/runs/<date>-<case>-<n>-<id>.json` and the work itself into
    `takes/`, which are never changed again. `npm test` counts the numbers of an
    entry again from them. A model that no run has yet is refused, because a name
    written wrongly would part the run from all others: add `new-model` when it is one.
@@ -190,8 +191,9 @@ is a session of its own:
 A change may be taken back after any run, when it is clear enough; its entry then
 holds what was run. To stand, it needs two of each case. When another change reaches
 `main` first, what was measured beside the text before it can only be entered as taken
-back, and the change is measured anew, beside the text that stands then. When another
-model stands behind `sonnet`, `record` refuses a run beside a take of the old one, and
+back, and the change is measured anew, beside the text that stands then. Only a `fact`
+leaves the runs as they are: enter the change for the text that was measured, and the
+correction once more, as a `fact` for the merged text. When another model stands behind `sonnet`, `record` refuses a run beside a take of the old one, and
 step 1 begins anew.
 
 Two takes of the present text cost about 8 million tokens on Sonnet, and a change

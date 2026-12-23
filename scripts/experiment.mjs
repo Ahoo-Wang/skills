@@ -21,9 +21,9 @@
 // `view` makes what readers get to see. `record` keeps what the workflow
 // returned, what each doer made, and what it cost. `takes` shows how much the
 // takes of the present text differ, and which questions tell anything. `entry`
-// writes the entry for the skill as it is here, or as it was in a state, from all
-// its runs. `added` refuses results that were
-// changed or removed since the revision, and new ones that do not fit it.
+// writes the entry for the skill as it is here, or as it was in a state, and names
+// in it the runs that do not count. `added` refuses results that were changed or
+// removed since the revision, and new ones that do not fit it.
 // `facts` refuses what a session may not merge itself (AGENTS.md, step 6), as
 // far as a machine can tell.
 import { execFileSync } from "node:child_process";
@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { PATHS, deriveFiles, loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, casesOf, changedParts, countOf, gains, enough, isSource, isWhole, judge, keepsCases, measured, nextTake, onlyAdds, rowOf, runsOf, sameText, skillDir, standing, stateOf, takesOf, unaddable } from "./lib/experiments.mjs";
+import { EXPERIMENTS, WITHOUT, casesOf, changedParts, countOf, gains, enough, isSource, isWhole, judge, keepsCases, measured, nextTake, onlyAdds, rowOf, runsOf, sameText, skillDir, standing, stateOf, takesOf, tries, unaddable } from "./lib/experiments.mjs";
 import { SkillsError, fail, formatJson, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -202,12 +202,12 @@ const commands = {
       } else if (older) {
         sides[side] = stateOf(older);
         fs.cpSync(older, path.join(dir, "skill"), { recursive: true });
-      } else sides[side] = "without";
+      } else sides[side] = WITHOUT;
     }
     const other = changedSide === "a" ? "b" : "a";
     fs.writeFileSync(sidesFile, JSON.stringify({ id, dir: out, changed: changedSide, kept: again ? { [other]: { file: again.file, model: again.model } } : {}, ...sides }, null, 1));
     const ready = { a: false, b: false, ...(again && { [other]: true }) };
-    const skills = Object.fromEntries(Object.entries(sides).map(([side, what]) => [side, what !== "without" && !ready[side]]));
+    const skills = Object.fromEntries(Object.entries(sides).map(([side, what]) => [side, what !== WITHOUT && !ready[side]]));
     const questions = exam.map(({ id, question }) => ({ id, question }));
     console.log(JSON.stringify({ id, case: name, dir: out, key, tool: fileURLToPath(import.meta.url), task: chosen.task, skills, ready, questions }));
   },
@@ -264,18 +264,19 @@ const commands = {
     fs.mkdirSync(runs, { recursive: true });
     const same = fs.readdirSync(runs).find((name) => name.endsWith(".json") && readJson(path.join(runs, name)).returned.id === id);
     if (same) fail(`${file} is recorded already, as runs/${same}`);
-    let n = 1;
-    const name = () => `${run.date}-${returned.case}-${n}.json`;
-    while (fs.existsSync(path.join(runs, name()))) n++;
+    // Numbered as they come, and with a part of the id, or two branches would write the same file on one day.
+    const start = `${run.date}-${returned.case}-`;
+    const n = Math.max(0, ...fs.readdirSync(runs).filter((name) => name.startsWith(start)).map((name) => parseInt(name.slice(start.length), 10))) + 1;
+    const name = `${start}${n}-${id.slice(0, 8)}`;
     // What a doer made, so that it can be read once more beside another.
     for (const side of ["a", "b"].filter((s) => !run.takes[s])) {
-      const take = `takes/${name().replace(/\.json$/, "")}-${side}.patch.gz`;
+      const take = `takes/${name}-${side}.patch.gz`;
       fs.mkdirSync(path.join(home, "takes"), { recursive: true });
       fs.writeFileSync(path.join(home, take), gzipSync(patchOf(path.join(dir, side, "repo")), { level: 9 }));
       run.takes[side] = { file: take, model };
     }
-    fs.writeFileSync(path.join(runs, name()), formatJson(run));
-    console.log(JSON.stringify(rowOf(`runs/${name()}`, run)));
+    fs.writeFileSync(path.join(runs, `${name}.json`), formatJson(run));
+    console.log(JSON.stringify(rowOf(`runs/${name}.json`, run)));
   },
 
   takes(skill) {
@@ -300,22 +301,28 @@ const commands = {
   },
 
   entry(skill, state = stateOf(skillDir(root, loadPlugins(root), skill))) {
-    const entries = entriesOf(skill);
+    const all = entriesOf(skill);
     const runs = runsOf(root, skill);
+    // Asked again, it is judged by what stood above it.
+    const at = all.findIndex((e) => e.skill === state && e.change === "method");
+    const entries = at < 0 ? all : all.slice(0, at);
     // Beside the text that stands now, or beside the last one before it for which it was measured.
     const texts = entries.filter((e) => !e.takenBack).map((e) => e.skill).reverse();
-    const against = texts.find((text) => measured(entries, runs, state, text).cases.length);
-    if (!against) fail(`No run of ${state} beside the present text is recorded`);
-    const { cases, kept, elsewhere } = measured(entries, runs, state, against);
-    const entry = { date: today(), skill: state, change: "method", why: elsewhere.length ? `Also measured on ${elsewhere.join(" and ")}: ` : "", against, cases };
+    const against = texts.find((text) => tries(runs, state).some(([, run]) => sameText(entries, text).has(run.against)));
+    if (!against) fail(`No run of ${state} beside a text that stood is recorded`);
     const { cases: exams, bare, reason } = judge(root, skill);
-    const all = casesOf(exams, entries.length + 1, entry.date).map((c) => c.case);
+    const date = all[at]?.date ?? today();
+    const names = casesOf(exams, entries.length + 1, date).map((c) => c.case);
+    const { cases, kept, others } = measured(entries, runs, state, against, names);
+    const entry = { date, skill: state, change: "method", why: all[at]?.why ?? "", against, cases };
     // One take of a case, or one beside a text that no longer stands, is enough only to take the change back.
-    if (against === texts[0] && all.every((name) => cases.filter((c) => c.case === name).length > 1)) entry.kept = kept;
+    if (against === texts[0] && names.every((name) => cases.filter((c) => c.case === name).length === 2)) entry.kept = kept;
     else entry.takenBack = true;
-    const why = reason([...entries, { ...entry, why: "x" }], entries.length);
+    if (others.length) entry.others = others;
+    const why = reason([...entries, { ...entry, why: "x", shown: all[at]?.shown }], entries.length);
     console.log(formatJson(entry));
-    const open = [...new Set(Object.values(runs).map((run) => run.skill))].filter((text) => text !== state && !entries.some((e) => e.skill === text));
+    const open = [...new Set(Object.values(runs).map((run) => run.skill))].filter((text) => text !== state && tries(runs, text).length && !all.some((e) => e.skill === text));
+    if (at >= 0) console.error(`This is entry ${at + 1} already`);
     if (open.length) console.error(`Not entered yet, and wanted as well: ${open.join(", ")} (\`entry ${skill} <state>\`)`);
     const by = Object.entries(gains(entry, bare)).map(([key, n]) => `${key} ${n > 0 ? "+" : ""}${round(n)}`);
     console.error(`A take of the changed skill against one of the present, on the mean: ${by.join(", ")}. ${why ? `It does not stand: it ${why}` : entry.takenBack ? "It is enough only to take the change back" : "It reaches the line"}`);
@@ -326,7 +333,7 @@ const commands = {
       // A text that was tried is entered, or nobody would know of the tries that missed.
       const texts = new Set(entries.map((e) => e.skill));
       for (const [name, run] of Object.entries(runsOf(root, skill))) {
-        if (!before.includes(name) && !texts.has(run.skill)) fail(`${EXPERIMENTS}/${skill}/${name} is of ${run.skill}, a text that no entry speaks of; \`experiment.mjs entry ${skill} ${run.skill}\` writes one`);
+        if (!before.includes(name) && run.against !== WITHOUT && !texts.has(run.skill)) fail(`${EXPERIMENTS}/${skill}/${name} is of ${run.skill}, a text that no entry speaks of; \`experiment.mjs entry ${skill} ${run.skill}\` writes one`);
       }
       for (const [n, entry] of [...entries.entries()].slice(stood)) {
         const reason = unaddable(entry, { n: n + 1, previous: entries[n - 1], cases, earlier: entries.slice(0, n), runs: runsOf(root, skill) });

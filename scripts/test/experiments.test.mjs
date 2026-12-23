@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadPlugins } from "../lib/catalog.mjs";
-import { EXPERIMENTS, enough, missingResults, nextTake, runsOf, stateOf, unaddable } from "../lib/experiments.mjs";
+import { EXPERIMENTS, enough, measured, missingResults, nextTake, runsOf, stateOf, unaddable } from "../lib/experiments.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "experiments-"));
@@ -407,31 +407,50 @@ test("every skill kept here has a result that stands for its present state", () 
     put("cosec-01", { ...read("cosec-9"), model: "older", date: "2026-12-22", takes: { a: { file: "takes/x", model: "older" }, b: { file: "takes/y", model: "older" } } });
     assert.equal(added(entry), "");
     without("cosec-01");
-    // Measured a third time because it missed: that counts for nothing, and neither do the takes made meanwhile.
+    // Whatever keeps a run of the text from counting, it is named, and then only the owner lets the change stand.
     const OWN = /does not hold the runs of its text as they are recorded: /;
-    put("simba-3", { ...read("simba-0"), date: "2026-12-25", takes: { a: { file: "takes/new-simba-3", model: "m" }, b: read("simba-0").takes.b } });
-    put("simba-late", { ...read("simba-9"), date: "2026-12-25", takes: { a: late(2, "a"), b: late(2, "b") } });
+    const again = { takes: { a: { file: "takes/new-simba-3", model: "m" }, b: read("simba-0").takes.b } };
+    const uncounted = {
+      "a third time, because it missed": { ...again, date: "2026-12-25" },
+      "beside a text that stood before": { against: "0", date: "2026-12-22" },
+      "on another model": { model: "older", date: "2026-12-22" },
+      "on a case that nobody asks for any more": { returned: { ...read("simba-0").returned, case: "gone" } },
+    };
+    fs.writeFileSync(path.join(own, "takes/new-simba-3"), "x");
+    for (const [name, change] of Object.entries(uncounted)) {
+      put("simba-3", { ...read("simba-0"), ...change });
+      assert.match(added(entry), /does not name in `others` every other run of its text: runs\/simba-3\.json/, name);
+      const { others, cases, kept } = measured([first], runsOf(dir, "project-spec"), state, first.skill, NAMES);
+      assert.deepEqual([cases.length, kept.length], [6, 12], name);
+      const row = { ...entry.cases.find((c) => c.run === "runs/simba-0.json"), run: "runs/simba-3.json", beside: first.skill, model: "m" };
+      if (change.returned) row.case = "gone";
+      assert.deepEqual(others, [{ ...row, ...(change.against && { beside: "0" }), ...(change.model && { model: "older" }) }], name);
+      assert.equal(added({ ...entry, others }), "", name);
+      assert.match(verdict({ ...entry, others }), /has other runs that do not count \(`others`: runs\/simba-3\.json\), and needs the link to where the owner took it/, name);
+      assert.equal(verdict({ ...entry, others, shown: "https://example.com/a" }), "", name);
+      assert.match(added({ ...entry, others: [{ ...others[0], skill: { full: 20, serious: 0 } }] }), /does not name in `others`/, name);
+      without("simba-3");
+    }
+    assert.match(added({ ...entry, others: [{ run: "runs/x.json" }] }), /every other run of its text: none/);
+    // Beside no skill at all: that is no try.
+    put("simba-3", { ...read("simba-0"), against: "without" });
     assert.equal(added(entry), "");
+    put("simba-3", { ...read("simba-0"), ...again, date: "2026-12-25" });
+    put("simba-late", { ...read("simba-9"), date: "2026-12-25", takes: { a: late(2, "a"), b: late(2, "b") } });
     const third = entry.cases.map((c) => (c.run === "runs/simba-1.json" ? { ...c, run: "runs/simba-3.json" } : c));
     assert.match(added({ ...entry, cases: third }), OWN);
     const runs = runsOf(dir, "project-spec");
-    assert.match(enough([first], runs, "simba", state), /was measured 3 times on simba, and that is all: runs\/simba-0\.json, runs\/simba-1\.json, runs\/simba-3\.json/);
-    assert.equal(enough([first], runs, "simba", "another"), null);
+    assert.deepEqual(measured([first], runs, state, first.skill, NAMES).kept.length, 12, "takes made meanwhile count for nothing");
+    assert.match(enough([first], runs, "simba", state, "m"), /was measured 3 times on simba, and that is all: runs\/simba-0\.json, runs\/simba-1\.json, runs\/simba-3\.json/);
+    assert.equal(enough([first], runs, "simba", "another", "m"), null);
     assert.equal(enough([first], runs, "simba", state, "newer"), null, "on a new model it begins anew");
     without("simba-3");
     without("simba-late");
-    // Compared with another text than the present one: no run of this entry.
-    put("simba-old", { ...read("simba-0"), date: "2026-12-22", against: "0" });
-    assert.equal(added(entry), "");
-    without("simba-old");
-    // It missed on the model of before, and somebody has to say so.
-    put("simba-older", { ...read("simba-0"), date: "2026-12-22", model: "older" });
-    assert.match(added(entry), /says nothing in `why` of the runs of its text on older/);
-    assert.equal(added({ ...entry, why: "On older it missed." }), "");
-    without("simba-older");
     // A blank more, so that it is another text, and the runs of the one that missed named nowhere.
     put("simba-4", { ...read("simba-0"), skill: "0" });
     assert.match(added(entry), /runs\/simba-4\.json is of 0, a text that no entry speaks of/);
+    put("simba-4", { ...read("simba-0"), skill: "0", against: "without" });
+    assert.equal(added(entry), "");
     without("simba-4");
     // One take of a case is enough to take a change back, and then too all of them are named.
     const { kept, ...one } = { ...entry, takenBack: true, cases: entry.cases.filter((c) => c.run.endsWith("-0.json")) };
@@ -442,7 +461,15 @@ test("every skill kept here has a result that stands for its present state", () 
     for (const name of ["simba", "none"]) without(`${name}-0`);
     const dropped = { ...one, cases: one.cases.filter((c) => c.case === "cosec") };
     assert.deepEqual([added(dropped), missingResults(dir, model).filter((x) => !x.includes("no entry")).join()], ["", ""]);
-    assert.match(added({ ...dropped, cases: [] }), /./);
+    // Its one case has ended since: then the run stands among the others.
+    const { others } = measured([first], runsOf(dir, "project-spec"), state, first.skill, []);
+    assert.deepEqual(others.map((o) => o.run), ["runs/cosec-0.json"]);
+    for (const cases of [[], undefined]) {
+      assert.equal(added({ ...dropped, cases, others }), "");
+      assert.doesNotMatch(verdict({ ...dropped, cases, others }), /entry 2/);
+      assert.match(added({ ...dropped, cases }), /does not name in `others`/);
+      assert.match(verdict({ ...dropped, cases }), /needs every case/);
+    }
     assert.match(added({ ...dropped, takenBack: undefined }), /needs simba, none too/);
     // Another change came first: what missed is entered beside the text for which it was measured, and does not stand.
     const other = { date: day(0), skill: "9", change: "owner", why: "x", shown: "https://example.com/a" };
@@ -777,8 +804,10 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "0", "x").stderr, /Say what the run cost/);
     assert.equal(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "900", "60").status, 0);
     assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "M", "900", "60").stderr, /No run is on M yet, only on m; when it is the name of a new model, add `new-model`/);
-    const recorded = JSON.parse(fs.readFileSync(path.join(own, `runs/${day(0)}-simba-1.json`), "utf8"));
-    const of = (side) => ({ file: `takes/${day(0)}-simba-1-${side}.patch.gz`, model: "m" });
+    const runFile = (n) => path.join(own, "runs", fs.readdirSync(path.join(own, "runs")).find((name) => name.startsWith(`${day(0)}-simba-${n}-`)));
+    const recorded = JSON.parse(fs.readFileSync(runFile(1), "utf8"));
+    // Two branches never write the same file, also on one day.
+    const of = (side) => ({ file: `takes/${day(0)}-simba-1-${two.id.slice(0, 8)}-${side}.patch.gz`, model: "m" });
     assert.deepEqual([recorded.tokens, recorded.seconds, recorded.takes], [900, 60, { a: of("a"), b: of("b") }]);
 
     assert.match(run("prepare", "project-spec", "simba", path.join(tmp, "few"), "kept").stderr, /simba has 2 takes of the present text on m, and needs 4/);
@@ -814,7 +843,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
       assert.equal(run("record", "project-spec", back, `${next}.sides/sides.json`, "m", "500", "30").status, 0);
       taken.push(kept[other].file);
       // Its take is the one from before, not another one.
-      assert.equal(JSON.parse(fs.readFileSync(path.join(own, `runs/${day(0)}-simba-${n + 2}.json`), "utf8")).takes[other].file, kept[other].file);
+      assert.equal(JSON.parse(fs.readFileSync(runFile(n + 2), "utf8")).takes[other].file, kept[other].file);
     }
     assert.notEqual(taken[0], taken[1], "another take each time");
     assert.match(run("prepare", "project-spec", "simba", path.join(tmp, "third"), "kept").stderr, /was measured 2 times on simba, and that is all: /);
@@ -846,18 +875,21 @@ test("each case has twenty questions with the right and the likely wrong answer"
     // It is what `added` and the check want.
     save(dir, [...entries(dir), { ...JSON.parse(entry.stdout), why: "x" }]);
     assert.deepEqual(missingResults(dir, { plugins: local }), []);
+    const twice = run("entry", "project-spec");
+    assert.match(twice.stderr, /This is entry 2 already\n.*It reaches the line/s);
+    assert.deepEqual(JSON.parse(twice.stdout), { ...JSON.parse(entry.stdout), why: "x" });
     // Another change came first: measured twice, and still beside a text that no longer stands.
     save(dir, [...entries(dir).slice(0, -1), { date: day(0), skill: "9", change: "owner", why: "x", shown: "https://example.com/a" }]);
     const overtaken = run("entry", "project-spec");
     assert.match(overtaken.stderr, /enough only to take the change back/);
     const late = JSON.parse(overtaken.stdout);
     assert.deepEqual([late.takenBack, late.kept, late.against, late.cases.length], [true, undefined, recorded.skill, 2]);
-    fs.rmSync(path.join(own, `runs/${day(0)}-simba-4.json`));
+    fs.rmSync(runFile(4));
     save(dir, entries(dir).slice(0, -1));
     const single = run("entry", "project-spec", stateOf(path.join(dir, SKILL)));
     assert.match(single.stderr, /enough only to take the change back/);
     assert.deepEqual([JSON.parse(single.stdout).takenBack, JSON.parse(single.stdout).kept], [true, undefined]);
-    assert.match(run("entry", "project-spec", "0").stderr, /No run of 0 beside the present text is recorded/);
+    assert.match(run("entry", "project-spec", "0").stderr, /No run of 0 beside a text that stood is recorded/);
     fs.writeFileSync(path.join(own, "results.json"), was);
   });
 
@@ -885,7 +917,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     const recorded = run("record", "project-spec", file, `${folder}.sides/sides.json`, "m", "1", "1");
     assert.equal(recorded.stderr, "");
     // Two more that are known by their numbers alone, so that there are four.
-    const only = JSON.parse(fs.readFileSync(path.join(own, `runs/${day(0)}-simba-1.json`), "utf8"));
+    const only = JSON.parse(fs.readFileSync(path.join(own, "runs", fs.readdirSync(path.join(own, "runs"))[0]), "utf8"));
     fs.writeFileSync(path.join(own, "runs/2020-01-01-simba-1.json"), JSON.stringify({ ...only, date: "2020-01-01", takes: undefined }));
     fs.appendFileSync(path.join(dir, SKILL, "SKILL.md"), "\nfor the settings\n");
     const trees = new Set();
@@ -1040,15 +1072,15 @@ test("each case has twenty questions with the right and the likely wrong answer"
     const record = (value, from = sides, model = "claude-sonnet-x") => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "record", "project-spec", put("out.json", value), from, model, "7", "5"], { encoding: "utf8" });
     // As the Workflow tool writes it.
     const row = JSON.parse(record({ summary: "", result: out, logs: [] }).stdout);
-    const name = `runs/${day(0)}-cosec-1.json`;
+    const name = `runs/${day(0)}-cosec-1-1.json`;
     assert.deepEqual(row, { case: "cosec", questions: 20, skill: { full: 20, serious: 0, bytes: 200 }, against: { full: 12, serious: 1, bytes: 100 }, run: name });
     const kept = JSON.parse(fs.readFileSync(path.join(dir, EXPERIMENTS, "project-spec", name), "utf8"));
-    const take = (side) => `takes/${day(0)}-cosec-1-${side}.patch.gz`;
+    const take = (side) => `takes/${day(0)}-cosec-1-1-${side}.patch.gz`;
     assert.deepEqual(kept, { date: day(0), model: "claude-sonnet-x", tokens: 7, seconds: 5, takes: { a: { file: take("a"), model: "claude-sonnet-x" }, b: { file: take("b"), model: "claude-sonnet-x" } }, skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
     assert.match(record(out).stderr, /recorded already, as runs\//);
     const second = put("other.json", { id: "2", dir: made, changed: "a", kept: {}, a: "newer", b: "older" });
     assert.match(record(out, second).stderr, /belongs to another preparation/);
-    assert.match(record({ ...out, id: "2" }, second).stdout, /cosec-2\.json/);
+    assert.match(record({ ...out, id: "2" }, second).stdout, /cosec-2-2\.json/);
     assert.match(record({ result: { lost: ["a: the task"] } }).stderr, /lost: a: the task/);
     assert.match(record({ ...out, marks: out.marks.slice(1) }).stderr, /no whole result/);
     assert.match(record(out, sides, "claude-opus-x").stderr, /made with sonnet, not with claude-opus-x/);

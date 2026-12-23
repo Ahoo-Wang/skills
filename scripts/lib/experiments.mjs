@@ -95,27 +95,31 @@ export function takesOf(runs, states, name) {
 /** The row of an entry for a run. */
 export const rowOf = (run, { sides, returned }) => ({ case: returned.case, questions: returned.questions, skill: countOf(returned, sides.skill), against: countOf(returned, sides.against), run });
 
-/** The runs of a changed skill beside a text, on one case or on all, in the order in which they were made. */
-const besides = (runs, skill, same, name) =>
-  ordered(runs).filter(([, run]) => run.skill === skill && run.against !== skill && same.has(run.against) && isWhole(run.returned) && (!name || run.returned.case === name));
+/** The side of a run on which there was no skill. */
+export const WITHOUT = "without";
+
+/** The runs of a changed skill beside any text, in the order in which they were made. */
+export const tries = (runs, skill) => ordered(runs).filter(([, run]) => run.skill === skill && ![skill, WITHOUT].includes(run.against) && isWhole(run.returned));
+
+/** Those beside one text, as its states. */
+const besides = (runs, skill, same) => tries(runs, skill).filter(([, run]) => same.has(run.against));
 
 /** Why a changed skill is not measured once more on a case; null when it may be. Whoever could go on until it suits would let anything through. */
 export function enough(entries, runs, name, skill, model) {
-  const own = besides(runs, skill, sameText(entries, standing(entries)), name).filter(([, run]) => !model || run.model === model);
+  const own = besides(runs, skill, sameText(entries, standing(entries))).filter(([, run]) => run.returned.case === name && run.model === model);
   return own.length < TAKES.skill ? null : `${skill} was measured ${own.length} times on ${name}, and that is all: ${own.map(([run]) => run).join(", ")}`;
 }
 
 /**
  * What was measured of a changed skill beside the text `against`: its first two
- * runs of every case on the model of the last one, and all takes of that text
- * there were by then. Nobody chooses among them, or it would be the ones that suit.
- * `elsewhere` are its runs on other models.
+ * runs of each of the cases `names`, on the model of the last one, and all takes
+ * of that text there were by then. `others` are all its other runs beside a text,
+ * whatever keeps them from counting: nobody chooses, and nothing is passed over.
  */
-export function measured(entries, runs, skill, against = standing(entries)) {
+export function measured(entries, runs, skill, against, names) {
   const same = sameText(entries, against);
   const all = besides(runs, skill, same);
   const model = all.at(-1)?.[1].model;
-  const names = [...new Set(all.map(([, run]) => run.returned.case))];
   const cases = names.flatMap((name) => all.filter(([, run]) => run.model === model && run.returned.case === name).slice(0, TAKES.skill)).map(([name, run]) => rowOf(name, run));
   const kept = names.flatMap((name) => {
     const last = cases.findLast((c) => c.case === name)?.run;
@@ -124,9 +128,11 @@ export function measured(entries, runs, skill, against = standing(entries)) {
       .filter((take) => take.model === model)
       .map(({ run, side, full, serious, bytes }) => ({ case: name, run, side, full, serious, bytes }));
   });
-  const elsewhere = [...new Set(all.map(([, run]) => run.model))].filter((m) => m !== model);
+  const others = tries(runs, skill)
+    .filter(([name]) => !cases.some((c) => c.run === name))
+    .map(([name, run]) => ({ ...rowOf(name, run), beside: run.against, model: run.model }));
   // As it stands in the file, where what is not there has no name.
-  return JSON.parse(JSON.stringify({ cases, kept, elsewhere }));
+  return JSON.parse(JSON.stringify({ cases, kept, others }));
 }
 
 /** The kept take that stands beside a changed skill next, of those with their work; or why there is none, as a text. */
@@ -182,16 +188,16 @@ function unkept({ cases, kept, date }, names, same, runOf) {
 
 /** Whether the marks of a comparison are whole: every case, all questions, both sides, as its runs returned them. */
 function incomplete(entry, exams, runOf, same) {
-  const { cases } = entry;
+  const { cases = [] } = entry;
   const names = Object.keys(exams).sort();
   if (names.length === 0) return "has no case on its day";
   // By the line of today a change needs two takes, and to take it back one is enough.
   const by = Object.hasOwn(entry, "kept");
-  const rows = names.map((name) => (cases ?? []).filter((c) => c.case === name).length);
+  const rows = names.map((name) => cases.filter((c) => c.case === name).length);
   const total = rows.reduce((a, b) => a + b, 0);
   const wanted = by ? TAKES.skill : 1;
-  // A text may be dropped after any run; then there is no more to enter than was run.
-  const fits = entry.takenBack && !by ? total > 0 && rows.every((n) => n <= TAKES.skill) : rows.every((n) => n === wanted);
+  // A text may be dropped after any run, also one on a case that has ended since; then there is no more to enter than was run.
+  const fits = entry.takenBack && !by ? total + (entry.others?.length ?? 0) > 0 && rows.every((n) => n <= TAKES.skill) : rows.every((n) => n === wanted);
   if (!fits || total !== cases.length) return `needs every case (${names.join(", ")}) ${by ? "twice" : "once"}`;
   const runs = cases.map((c) => c.run).filter(Boolean);
   if (new Set(runs).size !== runs.length) return "names one run twice";
@@ -280,6 +286,7 @@ export function shortfall(entry, { exams, bare = [], before, earlier = [], runOf
   if (reason) return reason;
   if (entry.takenBack) return null;
   if (entry.notMeasured && !isLink(entry.shown)) return "holds something that was not measured, and needs the link to where the owner took it (`shown`)";
+  if (entry.others?.length && !isLink(entry.shown)) return `has other runs that do not count (\`others\`: ${entry.others.map((o) => o.run).join(", ")}), and needs the link to where the owner took it all the same (\`shown\`)`;
   const missed = below(entry, bare);
   if (missed) return missed;
   // One question at a time would lead down as well. What is won without rules makes up
@@ -311,12 +318,11 @@ export function unaddable(entry, { n, previous, cases, earlier = [], runs = {} }
   if (rows.some((r) => !r.run && !r.lost)) return "needs the `run` of every case (`experiment.mjs record` writes it)";
   if (!Object.hasOwn(entry, "kept") && !entry.takenBack) return "needs `kept`, the takes of the present text (`experiment.mjs entry` writes the entry)";
   // Written once more from all runs: what was left out, or chosen, does not come out the same.
-  const all = measured(earlier, runs, entry.skill, entry.against);
+  const all = measured(earlier, runs, entry.skill, entry.against, [...new Set(rows.map((r) => r.case))]);
   const same = (a, b) => isDeepStrictEqual(...[a, b].map((list) => list.map((row) => JSON.stringify(Object.entries(row).sort())).sort()));
   if (!same(rows.filter((r) => !r.lost), all.cases)) return `does not hold the runs of its text as they are recorded: ${all.cases.map((c) => c.run).join(", ") || "none"} (\`experiment.mjs entry\` writes the entry)`;
   if (Object.hasOwn(entry, "kept") && !(Array.isArray(entry.kept) && same(entry.kept, all.kept))) return "does not hold every take of the present text there was when it was measured, as it was read last (`experiment.mjs entry` writes the entry)";
-  const silent = all.elsewhere.find((model) => !entry.why?.includes(model));
-  return silent ? `says nothing in \`why\` of the runs of its text on ${silent}` : null;
+  return same(entry.others ?? [], all.others) ? null : `does not name in \`others\` every other run of its text: ${all.others.map((o) => o.run).join(", ") || "none"} (\`experiment.mjs entry\` writes the entry)`;
 }
 
 /** All runs that are kept of a skill, by name. */
