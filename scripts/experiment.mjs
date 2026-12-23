@@ -177,6 +177,7 @@ const commands = {
     const returned = given.marks || given.lost ? given : given.result;
     if (returned?.lost) fail(`${file} holds no result, because it was lost: ${returned.lost.join("; ")}`);
     if (!isWhole(returned)) fail(`${file} holds no whole result of the workflow`);
+    if (returned.model && !model.includes(returned.model)) fail(`${file} was made with ${returned.model}, not with ${model}`);
     const { id, changed, ...states } = readJson(sidesFile);
     if (!id || id !== returned.id) fail(`${sidesFile} belongs to another preparation than ${file}`);
     const sides = { skill: changed, against: changed === "a" ? "b" : "a" };

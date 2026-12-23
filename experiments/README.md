@@ -103,7 +103,8 @@ is a session of its own:
 5. Keep what it returned, from this checkout:
    `node scripts/experiment.mjs record project-spec <file> <new folder>.sides/sides.json <model>`
    The file is the output file of the Workflow tool, or holds the returned
-   object alone; the model is the one that the session ran on. This writes
+   object alone. The script runs every agent on `sonnet`, as the owner decided on
+   2026-12-22; `<model>` is the full name that their transcripts show. This writes
    `experiments/project-spec/runs/<date>-<case>-<n>.json`, which is never changed
    again, and prints the row for `cases`. `npm test` counts the numbers of the
    row again from that file.

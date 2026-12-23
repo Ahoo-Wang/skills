@@ -498,9 +498,11 @@ test("each case has twenty questions with the right and the likely wrong answer"
   /** Runs it with agents that answer as `o` says; `right[side]` are the questions a side gets right. */
   async function run(o = {}) {
     const prompts = {};
+    const models = new Set();
     const right = { a: ids, b: ids, ...o.right };
-    const agent = async (prompt, { label }) => {
+    const agent = async (prompt, { label, model }) => {
       prompts[label] = prompt;
+      models.add(model);
       const side = label.at(-1);
       if (o.dies === label) return null;
       if (label.startsWith("task")) return "done";
@@ -513,7 +515,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
       return { marks: given.map((g) => ({ id: g.id, first: g.first === "right" && !strict(g.id) ? 2 : 1, second: g.second === "right" && !strict(g.id) ? 2 : 1, why: "" })) };
     };
     const out = await new AsyncFunction("args", "agent", "parallel", source)(o.args ?? args, agent, parallel);
-    return { out, prompts };
+    return { out, prompts, models };
   }
 
   test("the workflow: counts for each side what both graders call full", async () => {
@@ -553,19 +555,20 @@ test("each case has twenty questions with the right and the likely wrong answer"
       return path.join(dir, name);
     };
     const sides = put("sides.json", { id: "1", changed: "b", a: "older", b: "newer" });
-    const record = (value, from = sides) => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "record", "project-spec", put("out.json", value), from, "claude-x"], { encoding: "utf8" });
+    const record = (value, from = sides, model = "claude-sonnet-x") => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "record", "project-spec", put("out.json", value), from, model], { encoding: "utf8" });
     // As the Workflow tool writes it.
     const row = JSON.parse(record({ summary: "", result: out, logs: [] }).stdout);
     const name = `runs/${day(0)}-cosec-1.json`;
     assert.deepEqual(row, { case: "cosec", questions: 20, skill: { full: 20, serious: 0 }, against: { full: 12, serious: 1 }, run: name });
     const kept = JSON.parse(fs.readFileSync(path.join(dir, EXPERIMENTS, "project-spec", name), "utf8"));
-    assert.deepEqual(kept, { date: day(0), model: "claude-x", skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
+    assert.deepEqual(kept, { date: day(0), model: "claude-sonnet-x", skill: "newer", against: "older", sides: { skill: "b", against: "a" }, returned: out });
     assert.match(record(out).stderr, /recorded already, as runs\//);
     const second = put("other.json", { id: "2", changed: "a", a: "newer", b: "older" });
     assert.match(record(out, second).stderr, /belongs to another preparation/);
     assert.match(record({ ...out, id: "2" }, second).stdout, /cosec-2\.json/);
     assert.match(record({ result: { lost: ["a: the task"] } }).stderr, /lost: a: the task/);
     assert.match(record({ ...out, marks: out.marks.slice(1) }).stderr, /no whole result/);
+    assert.match(record(out, sides, "claude-opus-x").stderr, /made with sonnet, not with claude-opus-x/);
   });
 
   test("the workflow: takes a side that changed nothing as a result", async () => {
@@ -583,6 +586,12 @@ test("each case has twenty questions with the right and the likely wrong answer"
       assert.match(prompts.settle, new RegExp(`${side} in /exp/view-${side}/repo`));
       assert.match(prompts.settle, new RegExp(`"copy": "${side}",\\s+"items": \\[\\s+\\{\\s+"severity": "low",\\s+"where": "found by ${side}"`));
     }
+  });
+
+  test("the workflow: runs everybody on one model, and says which", async () => {
+    const { out, models } = await run();
+    assert.deepEqual([...models], ["sonnet"]);
+    assert.equal(out.model, "sonnet");
   });
 
   test("the workflow: refuses arguments given as a string", async () => assert.rejects(run({ args: JSON.stringify(args) }), /has to be the object/));
