@@ -98,9 +98,9 @@ kept here. `schemas/` says what both files may hold.
   mode too.
 - All-or-nothing: a clone failure, a `plugins.json` that is missing or not as
   its schema says, a skill or plugin name owned twice (local plugins count), an
-  upstream skill in no plugin, a plugin naming a missing skill, a symbolic link
-  that leads out of its skill, or a result that cannot be derived fails the sync
-  before anything on disk changes.
+  upstream skill in no plugin or without `SKILL.md`, a plugin naming a missing
+  skill, a skill that is a symbolic link or holds one that leads out of it, or a
+  result that cannot be derived fails the sync before anything on disk changes.
 - Plugins a source no longer declares are deleted; local plugins are untouched.
   A directory under `plugins/` that neither a source nor `local` names is an
   error of sync, build and check. Sync never deletes it, and replaces it only
@@ -148,12 +148,12 @@ gh workflow run sync-skills.yml --repo Ahoo-Wang/skills
   takes the language from `?lang=`, which the language links carry, then the
   remembered one, and sends Chinese browsers to `/zh-CN/`). The pages work
   without JavaScript. All of that motion, the glow included, is off under
-  `prefers-reduced-motion`, and a printed page shows everything. Scroll reveal
-  only hides elements that start below the fold, so nothing stays hidden if a
-  script fails. `.github/workflows/pages.yml` publishes `docs/` on every push to
+  `prefers-reduced-motion`, and a printed page also shows what was not scrolled
+  to. Scroll reveal only hides elements that start below the fold, so nothing
+  stays hidden if a script fails. `.github/workflows/pages.yml` publishes `docs/` on every push to
   `main` that passes `npm test`; the sync workflow starts it after each sync
   commit, because pushes made with `GITHUB_TOKEN` do not trigger other
-  workflows, and again when the last deployment failed.
+  workflows, and also when the last deployment failed or was of another commit.
 
 `check` also requires that every skill has `SKILL.md` with YAML frontmatter
 whose `name` equals its directory and that has a `description`; that skill
@@ -165,8 +165,9 @@ agrees with the lock; and that Codex manifests have `displayName`,
 `scripts/lib/yaml.mjs` reads the frontmatter and refuses what the parser of
 Claude Code or of Codex refuses, because the skill then loads without its name
 and description or not at all. Notes, not errors, are: a text with `: ` that is
-not quoted, which both tools repair; `hooks`, `allowed-tools` or a command that
-runs on loading in a mirrored skill; and a `SKILL.md` of more than 500 lines.
+not quoted, which both tools repair; a comment that cuts a description off;
+`hooks`, `allowed-tools` or a command that runs on loading in a mirrored skill;
+and a `SKILL.md` of more than 500 lines.
 
 ## Common Tasks
 
@@ -246,8 +247,9 @@ git diff --check --merge-base origin/main -- plugins/ahoo-agent-skills
 `.github/workflows/ci.yml` runs the same on every pull request and push to
 `main`, and on a pull request also that results of experiments are only added. A
 pull request onto another branch is checked too, and once more when its base
-changes. Mirrored plugins are left out of the whitespace check, because their
-bytes are upstream's. Commits of the sync do not start CI; they are tested before
+changes. Of a push only the last commit is looked at for whitespace. Mirrored
+plugins are left out of that check, because their bytes are upstream's; a test
+wants a line in `ci.yml` for each plugin kept here. Commits of the sync do not start CI; they are tested before
 they are pushed.
 
 Actions are pinned to a commit, with the version in a comment behind it; a test

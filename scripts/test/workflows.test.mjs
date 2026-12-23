@@ -25,6 +25,11 @@ test("the site is deployed by a job of its own, after one that ran the tests", (
   assert.match(deploy, /actions\/deploy-pages@/);
 });
 
+test("the whitespace check of CI names every plugin kept here", () => {
+  const { local } = JSON.parse(fs.readFileSync(new URL("../../repos.json", import.meta.url), "utf8"));
+  for (const name of local) assert.ok(read("ci.yml").includes(`git diff --check HEAD^1 HEAD -- plugins/${name}\n`), name);
+});
+
 test("the whitespace check of CI sees what a commit adds, but leaves mirrored plugins alone", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "whitespace-"));
   after(() => fs.rmSync(repo, { recursive: true, force: true }));

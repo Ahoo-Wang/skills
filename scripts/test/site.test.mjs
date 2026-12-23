@@ -75,7 +75,10 @@ describe("published pages", () => {
     test(`${lang}: says how to get a new version, with commands that exist`, () => {
       assert.ok(html.includes("<code>/plugin marketplace update ahoo-skills</code>"));
       assert.ok(html.includes("<code>codex plugin marketplace upgrade ahoo-skills</code>"));
-      assert.ok(!html.includes("/plugin update"), "/plugin update only opens a panel");
+      // Only our own words: a description from upstream may say what it likes.
+      const hints = [...html.matchAll(/<p class="hint">.*<\/p>/g)].map(([hint]) => hint);
+      assert.equal(hints.length, 2);
+      assert.ok(!hints.join().includes("/plugin update"), "/plugin update only opens a panel");
     });
 
     test(`${lang}: every copy button names the command it copies`, () => {

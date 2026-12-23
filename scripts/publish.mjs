@@ -58,11 +58,23 @@ function push(branch) {
 
 const deploy = (branch) => run("gh", ["workflow", "run", "pages.yml", "--ref", branch]);
 
-/** Whether the newest deployment of the site ended without success. One that is not finished has no conclusion. */
-function deploymentFailed(branch) {
-  const list = execFileSync("gh", ["run", "list", "--workflow", "pages.yml", "--branch", branch, "--limit", "1", "--json", "conclusion"], { encoding: "utf8" });
-  const conclusion = JSON.parse(list)[0]?.conclusion;
-  return Boolean(conclusion) && conclusion !== "success";
+/**
+ * Whether the newest deployment of the site ended without success, or was not of
+ * this commit, because the one for it was never started. One that is not
+ * finished has no conclusion.
+ */
+function siteIsBehind(branch) {
+  let list;
+  try {
+    list = execFileSync("gh", ["run", "list", "--workflow", "pages.yml", "--branch", branch, "--limit", "1", "--json", "conclusion,headSha"], { encoding: "utf8" });
+  } catch {
+    // Nothing is wrong with this sync; the next one looks again.
+    console.log("The last deployment cannot be looked up");
+    return false;
+  }
+  const [last] = JSON.parse(list);
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  return Boolean(last?.conclusion) && (last.conclusion !== "success" || last.headSha !== head);
 }
 
 const branch = process.env.GITHUB_REF_NAME;
@@ -78,6 +90,6 @@ if (stage()) {
   deploy(branch);
 } else {
   console.log("No changes");
-  // Nobody waits for a deployment, so one that failed is started again here.
-  if (deploymentFailed(branch)) deploy(branch);
+  // Nobody waits for a deployment, so one that is missing is started here.
+  if (siteIsBehind(branch)) deploy(branch);
 }
