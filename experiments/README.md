@@ -39,41 +39,49 @@ the means of their takes, a changed skill may be worse than the present one by
 - one and a half, over the cases without rules (`bare`),
 - 0.75 serious findings, over all cases.
 
-It has to hold in all three. All standing changes together may lose two questions,
-or one at a time would lead down as well; after a return to an earlier state they
-are counted from there. The line does not move for a result, and a line that moves
-holds for later changes only: an entry without `kept` was measured by the one
-before, one take of each and all cases together.
+It has to hold in all three. One question at a time would lead down as well, so all
+standing changes together may lose two questions, in all cases and in those with
+rules alone, and add 1.5 serious findings a take; after a return to an earlier
+state they are counted from there. The line does not move for a result, and a line
+that moves holds for later changes only: an entry without `kept` was measured by
+the one before, one take of each and all cases together.
 
-**Why it is so.** With nothing changed, two takes of the present text differed in
-3 of 60 questions, all of them in the case without rules; the same work read twice
-differed in 1 of 60, and two graders in 2 of 240 marks. So chance sits in the
-doing, and in one case. With one line over everything it drowned what the other
-cases show without doubt. More takes help more than more readers, and those of the
+**Why it is so.** Four takes of the present text, with nothing changed, answered
+20, 20, 20 and 18 questions on `cosec`, 20 each time on `simba`, and 12, 11, 11 and
+15 on `coapi-bare`. The two graders differed in 2 of 360 marks. So chance sits in
+the doing, and most of it in one case. With one line over everything it drowned
+what the other cases show. More takes help more than more readers, and those of the
 present text can be kept, so they serve every change.
 
-**How far to trust it.** Computed from those numbers under four assumptions, by
-two who did not know each other's programs:
+**How far to trust it.** Computed from the runs on Sonnet that are kept, by two who
+did not know each other's programs:
 
 | What a change does | Passes now | Passed before |
 |---|---|---|
-| nothing | 61-71% | 43-48% |
-| halves the serious findings | 76-82% | 59-64% |
-| loses two questions where there are rules | 7-15% | 26-29% |
-| loses two questions where there are none | 29-34% | 26-29% |
-| leaves one more serious finding | 38-40% | 28-30% |
-| leaves two more | 16-21% | 16-20% |
+| nothing | 60-69% | 43-46% |
+| halves the serious findings | 75-81% | 58-60% |
+| loses two questions where there are rules | 7-15% | 26-28% |
+| loses two questions where there are none | 28-33% | 26-28% |
+| leaves one more serious finding | 37-40% | 29-30% |
+| leaves two more | 17-20% | 17-20% |
+
+It assumes that questions and findings come independently of each other; that a
+question of the cases with rules is answered in full with a chance of 98.4% (the
+present text) or 96.9% (with the changed ones); that one of the bare case has the
+chance that its takes show; and that the serious findings of a take are a Poisson
+number with a mean of 1.25 or 2. Half of what one bad take loses may well come
+together, which makes both columns smaller and keeps their order.
 
 So the line is good at what matters most, rules that get lost, and soft on small
-harm: a single question lost passes about every second time. The base is thin, two
-takes on Sonnet and three fixed repositories, so compute it again when there are
-more. A result advises the owner, who may take a refused change with an `owner`
-entry. After some changes, compare the present text with that of an entry far back.
+harm: a single question lost passes about every second time. The base is thin, so
+compute it again when there are more takes. A result advises the owner, who may take
+a refused change with an `owner` entry. After some changes, compare the present text
+with that of an entry far back (`prepare` with its revision in place of `kept`).
 
 **What tells nothing.** `node scripts/experiment.mjs takes project-spec` shows how
 much the takes of the present text differ, and sorts the questions. One that is
-answered in full every time can only show a loss. On 2026-12-23 that was 50 of 60:
-all of `cosec` and `simba`. The next case should have questions that the present
+answered in full every time can only show a loss. On 2026-12-23 that was 46 of 60,
+among them all of `simba`. The next case should have questions that the present
 text gets wrong.
 
 **Below the line** the change is taken back, and its entry says
@@ -114,9 +122,10 @@ is a session of its own:
    `<new folder>.key`, and which side is which into `<new folder>.sides`. Leave
    both closed.
    `takes` says how many takes of the present text there are. When there are fewer
-   than four on a case, make two more first, with `itself` in place of `kept`. That
-   is so after every change that stands, because its own two are the first of the
-   new text. A `fact` changes no step, so the takes from before it still count.
+   than four on a case, make two more first, on `main`, before the skill is changed,
+   with `itself` in place of `kept`. That is so after every change that stands,
+   because its own two are the first of the new text. A `fact` changes no step, so
+   the takes from before it still count. When the model has moved on, none does.
 2. Start a session in an empty folder outside of this checkout, whose
    `experiments/` holds the answers. The skill that is installed must not help
    either side, so put `{ "enabledPlugins": { "ahoo-agent-skills@ahoo-skills": false } }`
@@ -124,6 +133,9 @@ is a session of its own:
    the folder of the script, `<this checkout>/.claude/workflows`, into each new
    folder, and into its `.key`, which the graders read; never into its `.sides`
    or into the whole checkout.
+   What you write in it last goes to every agent of the workflow, word for word. So
+   write nothing there of the change, of old and new, or of what you hope for:
+   "Run the workflow with these arguments" is enough.
 3. In it, start the Workflow tool with the absolute path of the script,
    `<this checkout>/.claude/workflows/skill-experiment.js`, as `scriptPath`, and
    as `args` the object that the command printed (not as a string). Both
@@ -156,13 +168,19 @@ is a session of its own:
    question asks.
 7. Write the entry with
    `node scripts/experiment.mjs entry project-spec runs/<...>.json ...`, which takes
-   the six runs, adds every other take of the present text as `kept`, and says how
-   far the change is from the line. Say in `why` what changed, and which report or
+   the six runs, adds every other take of the present text as `kept`, and says
+   whether the change reaches the line. Say in `why` what changed, and which report or
    experience asked for it. Commit it with its runs and takes.
 
 After the first take of every case a change may be taken back already, when it is
 clear enough: such an entry needs one take and no `kept`. To stand, it needs both.
-Whatever is compared, every take of it was made on one model.
+No recorded take of a change is left out, or somebody could measure until it suits.
+Whatever is compared, every take of it was made and read on one model.
+
+A change costs about 10 million tokens on Sonnet, and two more takes of the text
+that then stands about 8 (measured on 2026-12-23; `takes` shows the mean of a run).
+Whoever runs the workflow can see which side was made before. Readers and graders
+cannot.
 
 The doer cannot start other agents. What it would ask somebody else it hands in,
 and a fresh reader answers, up to three rounds. `bare` in a case takes the rules

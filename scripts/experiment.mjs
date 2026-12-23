@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { PATHS, deriveFiles, loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, changedParts, countOf, gains, isSource, isWhole, keepsCases, onlyAdds, sameText, skillDir, stateOf, takesOf, unaddable } from "./lib/experiments.mjs";
+import { EXPERIMENTS, casesOf, changedParts, countOf, gains, isSource, isWhole, judge, keepsCases, onlyAdds, sameText, skillDir, stateOf, takesOf, unaddable, until } from "./lib/experiments.mjs";
 import { SkillsError, fail, formatJson, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -66,6 +66,17 @@ function withoutRules(repo) {
   git(repo, "rm", "-q", "--", ...rules);
   const tree = String(git(repo, "write-tree")).trim();
   forgetTheRest(repo, String(git(repo, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit-tree", tree, "-m", "initial")).trim());
+}
+
+/** What was made in a repository since the tag `before`, whatever the settings of this computer, and only when it can be put back. */
+function patchOf(repo) {
+  const patch = git(repo, "diff-tree", "-p", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "before", "HEAD");
+  const index = { cwd: repo, env: { ...process.env, GIT_INDEX_FILE: path.join(repo, ".git", "put-back") } };
+  const put = (args, input) => String(execFileSync("git", args, { ...index, input })).trim();
+  put(["read-tree", "before"]);
+  if (patch.length) put(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], patch);
+  if (put(["write-tree"]) !== String(git(repo, "rev-parse", "HEAD^{tree}")).trim()) fail(`What was made in ${repo} cannot be put back from its patch`);
+  return patch;
 }
 
 /** Rule files, and every page of the repository that one of them names, however it does. */
@@ -129,6 +140,7 @@ const entriesOf = (skill) => readJson(path.join(root, EXPERIMENTS, skill, "resul
 /** The states that teach what the last standing entry stands for. */
 const present = (entries) => sameText(entries, entries.findLast((e) => !e.takenBack)?.skill);
 const round = (n) => Math.round(n * 100) / 100;
+const today = () => new Date().toJSON().slice(0, 10);
 const rowOf = ({ sides, returned }, run) => ({ case: returned.case, questions: returned.questions, skill: countOf(returned, sides.skill), against: countOf(returned, sides.against), run });
 
 const commands = {
@@ -148,8 +160,11 @@ const commands = {
     const changedSide = ["a", "b"][randomInt(2)];
     const sides = {};
     // Of what is kept, the take that was read least, so that no single one weighs more.
-    const again = revision === "kept" && takesOf(runsOf(skill), present(entriesOf(skill)), name).filter((t) => t.take.startsWith("takes/")).sort((a, b) => a.reads - b.reads)[0];
-    if (again === undefined) fail(`Nothing is kept of a take of the present text on ${name}; make two with \`itself\``);
+    const same = present(entriesOf(skill));
+    const takes = takesOf(runsOf(skill), same, name).filter((t) => t.file.startsWith("takes/"));
+    const again = revision === "kept" && takes.filter((t) => t.model === takes.at(-1).model).sort((a, b) => a.reads - b.reads)[0];
+    if (again === undefined) fail(`Nothing is kept of a take of the present text on ${name}; make two with \`itself\`, before the skill is changed`);
+    if (revision === "itself" && !same.has(stateOf(source))) fail(`${skill} is changed here (${stateOf(source)}); make takes of the present text on \`main\``);
     for (const side of ["a", "b"]) {
       const dir = path.join(out, side);
       fs.mkdirSync(dir);
@@ -159,10 +174,12 @@ const commands = {
         forgetTheRest(repo, chosen.commit);
         if (chosen.bare) withoutRules(repo);
       } else fs.cpSync(path.join(out, "a", "repo"), repo, { recursive: true, verbatimSymlinks: true });
-      if (side === changedSide) {
-        sides[side] = stateOf(source);
-        fs.cpSync(source, path.join(dir, "skill"), { recursive: true });
-      } else if (revision === "itself") {
+    }
+    // Only now is anything put into them: the second is a copy of the first, and both start from the case.
+    for (const side of ["a", "b"]) {
+      const dir = path.join(out, side);
+      const repo = path.join(dir, "repo");
+      if (side === changedSide || revision === "itself") {
         sides[side] = stateOf(source);
         fs.cpSync(source, path.join(dir, "skill"), { recursive: true });
       } else if (again) {
@@ -170,8 +187,11 @@ const commands = {
         sides[side] = run[Object.keys(run.sides).find((role) => run.sides[role] === again.side)];
         // A copied checkout looks changed to git until it has looked at every file.
         git(repo, "update-index", "-q", "--refresh");
-        execFileSync("git", ["apply", "--index", "--binary", "--whitespace=nowarn", "-"], { cwd: repo, input: gunzipSync(fs.readFileSync(path.join(root, EXPERIMENTS, skill, again.take))) });
-        git(repo, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q", "--allow-empty", "-m", "kept");
+        const patch = gunzipSync(fs.readFileSync(path.join(root, EXPERIMENTS, skill, again.file)));
+        // A doer may have changed nothing, and git takes no empty patch.
+        if (patch.length) execFileSync("git", ["apply", "--index", "--binary", "--whitespace=nowarn", "-"], { cwd: repo, input: patch });
+        const tree = String(git(repo, "write-tree")).trim();
+        git(repo, "update-ref", "HEAD", String(git(repo, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit-tree", tree, "-p", "HEAD", "-m", "x")).trim());
       } else if (revision) {
         const rel = path.relative(root, source).split(path.sep).join("/");
         const tar = git(root, "archive", revision, rel);
@@ -181,7 +201,7 @@ const commands = {
       } else sides[side] = "without";
     }
     const other = changedSide === "a" ? "b" : "a";
-    fs.writeFileSync(sidesFile, JSON.stringify({ id, dir: out, changed: changedSide, kept: again ? { [other]: again.take } : {}, ...sides }, null, 1));
+    fs.writeFileSync(sidesFile, JSON.stringify({ id, dir: out, changed: changedSide, kept: again ? { [other]: { file: again.file, model: again.model } } : {}, ...sides }, null, 1));
     const ready = { a: false, b: false, ...(again && { [other]: true }) };
     const skills = Object.fromEntries(Object.entries(sides).map(([side, what]) => [side, what !== "without" && !ready[side]]));
     const questions = exam.map(({ id, question }) => ({ id, question }));
@@ -230,7 +250,7 @@ const commands = {
     const { id, dir, changed, kept, ...states } = readJson(sidesFile);
     if (!id || id !== returned.id) fail(`${sidesFile} belongs to another preparation than ${file}`);
     const sides = { skill: changed, against: changed === "a" ? "b" : "a" };
-    const run = { date: new Date().toJSON().slice(0, 10), model, tokens, seconds, skill: states[sides.skill], against: states[sides.against], sides, takes: { ...kept }, returned };
+    const run = { date: today(), model, tokens, seconds, skill: states[sides.skill], against: states[sides.against], sides, takes: { ...kept }, returned };
     const runs = path.join(home, "runs");
     fs.mkdirSync(runs, { recursive: true });
     const same = fs.readdirSync(runs).find((name) => name.endsWith(".json") && readJson(path.join(runs, name)).returned.id === id);
@@ -241,10 +261,9 @@ const commands = {
     // What a doer made, so that it can be read once more beside another.
     for (const side of ["a", "b"].filter((s) => !run.takes[s])) {
       const take = `takes/${name().replace(/\.json$/, "")}-${side}.patch.gz`;
-      const patch = git(path.join(dir, side, "repo"), "diff", "--binary", "before", "HEAD");
       fs.mkdirSync(path.join(home, "takes"), { recursive: true });
-      fs.writeFileSync(path.join(home, take), gzipSync(patch, { level: 9 }));
-      run.takes[side] = take;
+      fs.writeFileSync(path.join(home, take), gzipSync(patchOf(path.join(dir, side, "repo")), { level: 9 }));
+      run.takes[side] = { file: take, model };
     }
     fs.writeFileSync(path.join(runs, name()), formatJson(run));
     console.log(JSON.stringify(rowOf(run, `runs/${name()}`)));
@@ -253,12 +272,14 @@ const commands = {
   takes(skill) {
     const entries = entriesOf(skill);
     const runs = runsOf(skill);
-    for (const { case: name } of readJson(path.join(root, EXPERIMENTS, skill, "cases.json")).filter((c) => !c.until)) {
+    for (const { case: name } of casesOf(judge(root, skill).cases, entries.length + 1, today())) {
       const takes = takesOf(runs, present(entries), name);
       const mean = (of) => takes.reduce((total, t) => total + of(t), 0) / takes.length;
       const spread = (of) => Math.sqrt(takes.reduce((total, t) => total + (of(t) - mean(of)) ** 2, 0) / (takes.length - 1));
       const show = (key) => `${round(mean((t) => t[key]))}${takes.length > 1 ? ` ± ${round(spread((t) => t[key]))}` : ""}`;
       console.log(`${name}: ${takes.length} takes of the present text${takes.length ? `, ${show("full")} in full, ${show("serious")} serious` : ""}`);
+      const models = new Set(takes.map((t) => t.model));
+      if (models.size > 1) console.log(`  made on ${[...models].join(" and ")}, and only those of one model count together`);
       if (!takes.length) continue;
       const times = {};
       for (const { run, side } of takes) for (const { id } of runs[run].returned.marks[0]) times[id] = (times[id] ?? 0) + runs[run].returned.marks.every((rows) => rows.find((r) => r.id === id)[side] === 2);
@@ -270,23 +291,29 @@ const commands = {
   },
 
   entry(skill, ...names) {
-    const runs = runsOf(skill);
-    const chosen = names.map((name) => runs[name] ?? fail(`There is no ${name}`));
+    const all = runsOf(skill);
+    const chosen = names.map((name) => all[name] ?? fail(`There is no ${name}`));
     const entries = entriesOf(skill);
-    const against = entries.findLast((e) => !e.takenBack).skill;
     const [changed, ...others] = new Set(chosen.map((run) => run.skill));
     if (others.length) fail(`These runs are of different texts: ${[changed, ...others].join(", ")}`);
     const cases = chosen.map((run, n) => rowOf(run, names[n]));
+    const against = entries.findLast((e) => !e.takenBack).skill;
+    const entry = { date: today(), skill: changed, change: "method", why: "", against, cases };
     const own = new Set(chosen.map((run, n) => `${names[n]} ${run.sides.against}`));
-    const kept = [...new Set(cases.map((c) => c.case))].flatMap((name) =>
-      takesOf(runs, present(entries), name)
-        .filter((t) => !own.has(`${t.run} ${t.side}`))
-        .map(({ run, side, full, serious, bytes }) => ({ case: name, run, side, full, serious, bytes })),
-    );
-    const entry = { date: new Date().toJSON().slice(0, 10), skill: changed, change: "method", why: "", against, cases, kept };
-    const bare = readJson(path.join(root, EXPERIMENTS, skill, "cases.json")).filter((c) => c.bare).map((c) => c.case);
+    // One take of each case is enough only to take the change back.
+    if (new Set(cases.map((c) => c.case)).size === cases.length) entry.takenBack = true;
+    else {
+      entry.kept = [...new Set(cases.map((c) => c.case))].flatMap((name) =>
+        takesOf(until(all, names.filter((_, n) => cases[n].case === name)), present(entries), name)
+          .filter((t) => t.model === chosen[0].model && !own.has(`${t.run} ${t.side}`))
+          .map(({ run, side, full, serious, bytes }) => ({ case: name, run, side, full, serious, bytes })),
+      );
+    }
+    const { bare, reason } = judge(root, skill);
+    const why = reason([...entries, { ...entry, why: "x" }], entries.length);
     console.log(formatJson(entry));
-    console.error(`A take of the changed skill against one of the present, on the mean: ${JSON.stringify(Object.fromEntries(Object.entries(gains(entry, bare)).map(([key, n]) => [key, round(n)])))}`);
+    const by = Object.entries(gains(entry, bare)).map(([key, n]) => `${key} ${n > 0 ? "+" : ""}${round(n)}`);
+    console.error(`A take of the changed skill against one of the present, on the mean: ${by.join(", ")}. ${why ? `It does not stand: it ${why}` : entry.takenBack ? "One take of each case is enough only to take it back" : "It reaches the line"}`);
   },
 
   added(revision) {

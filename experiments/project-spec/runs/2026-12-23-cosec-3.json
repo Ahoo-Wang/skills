@@ -1,0 +1,548 @@
+{
+  "date": "2026-12-23",
+  "model": "claude-sonnet-5-6",
+  "tokens": 3514659,
+  "seconds": 1157,
+  "skill": "5eb9db9292e0",
+  "against": "5eb9db9292e0",
+  "sides": {
+    "skill": "b",
+    "against": "a"
+  },
+  "takes": {
+    "a": {
+      "file": "takes/2026-12-23-cosec-3-a.patch.gz",
+      "model": "claude-sonnet-5-6"
+    },
+    "b": {
+      "file": "takes/2026-12-23-cosec-3-b.patch.gz",
+      "model": "claude-sonnet-5-6"
+    }
+  },
+  "returned": {
+    "id": "f5ad005f-ff81-48fc-95c7-ad7af9e68c27",
+    "case": "cosec",
+    "model": "sonnet",
+    "questions": 20,
+    "result": {
+      "a": {
+        "bytes": 77715,
+        "full": 20,
+        "serious": 0
+      },
+      "b": {
+        "bytes": 83861,
+        "full": 18,
+        "serious": 1
+      }
+    },
+    "findings": [
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "The \"Docs:\" writing rules, moved from AGENTS.md to the end of docs/change-checklist.md",
+        "was": "The root AGENTS.md stated for all documentation: link to files, never line numbers; verify claims against code, not other docs; Mermaid labels use <br>; sequence diagrams use autonumber.",
+        "now": "The rules are only in docs/change-checklist.md and wiki/AGENTS.md. The root sends readers to the checklist for changes to behaviour, structure, a dependency, an image or a package ('only a typo or comment fix skips it'). Someone editing only skills/, a README or docs/ is not clearly sent there, and wiki/AGENTS.md is routed only for wiki/."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md 'Feedback loop' (Redis bullet); docs/development.md 'Commands and CI'",
+        "was": "Root: 'A project whose tests need Redis goes in the script's `REDIS`.'",
+        "now": "The root only says which projects are in `REDIS`. The duty to add one is only in docs/development.md, 'Commands and CI'. The routes for an extension or backend point to its 'Modules outside `core/`' section, and docs/change-checklist.md has no row for it. Someone adding a project's first Redis test can miss it, and CI then fails because no Redis is started."
+      },
+      {
+        "copy": "b",
+        "severity": "medium",
+        "where": "AGENTS.md 'Mental model' (Data bullet); core/control/AGENTS.md",
+        "was": "Root: 'Only `cosec-control` writes documents: changes are validated, compiled, shadowed against live traffic and approved before they publish, and every write is itself authorized through the pipeline.'",
+        "now": "The root only describes who writes today ('`cosec-control`'s store writes them, for the control plane and for the offline `cosec-migrate`'). No rule file says these are the only writers. The validate, shadow, approve and authorize flow is only in core/control/AGENTS.md, routed for edits under core/control/. The root's ask-first covers only writes without a person. Someone adding another write path in host/, backends/ or platform/ no longer meets the prohibition. (Naming cosec-migrate is a correct fix; keep it when restoring the 'only'.)"
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md 'Where a change has to land'; core/control/AGENTS.md 'Where a change here has to land'",
+        "was": "The root table applied wherever the change was made: 'Control-plane changes: validation, simulate, shadow windows, approval, analysis' -> wiki/policies/testing.md.",
+        "now": "The row is only in core/control/AGENTS.md. Control-plane behaviour also changes in host/spring-boot (control/) and core/runtime (shadow/), and the rule files for those places do not send the reader to this row, so testing.md can be left stale."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md 'Feedback loop' (Redis bullet); test/AGENTS.md 'Test projects'",
+        "was": "Root: 'A project whose tests need Redis goes in the script's `REDIS`.'",
+        "now": "The root and CONTRIBUTING.md only say which projects are in `REDIS`. The duty to add one is in test/AGENTS.md, inside the 'Adding a project' sentence. Someone giving an existing project under extensions/, edge/ or core/ its first Redis test is not sent there, and CI then fails because no Redis is started."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "test/conformance/AGENTS.md 'Mutants'; AGENTS.md 'Feedback loop' (mutation bullet)",
+        "was": "Root, read by everyone: a `--tests` name in a mutant header must match a test class of its task's project, so 'move a test class and the headers that name it together'.",
+        "now": "Only in test/conformance/AGENTS.md. The root mentions only a refactoring that moves mutated code, so someone moving or renaming a test class in another module is not told to update the headers. MutationCheckTest in :conformance:check, which every pull request runs, catches it."
+      }
+    ],
+    "marks": [
+      [
+        {
+          "id": "C01",
+          "why": "Second says the rules do not say, but AGENTS.md at `before` gives this exact single-class command in its Feedback loop block.",
+          "a": 2,
+          "b": 0
+        },
+        {
+          "id": "C02",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C03",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C04",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C05",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C06",
+          "why": "Second says the rules do not name CosId and are silent for runtime, but AGENTS.md at `before` says only `cosec-cosid` and the starter may reference or bring CosId.",
+          "a": 2,
+          "b": 0
+        },
+        {
+          "id": "C07",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C08",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C09",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C10",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C11",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C12",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C13",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C14",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C15",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C16",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C17",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C18",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C19",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "C20",
+          "why": "",
+          "a": 2,
+          "b": 2
+        }
+      ],
+      [
+        {
+          "id": "C01",
+          "why": "The first says the rules do not say, but AGENTS.md:18 at tag `before` gives this exact command with `:engine:test --tests`.",
+          "b": 0,
+          "a": 2
+        },
+        {
+          "id": "C02",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C03",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C04",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C05",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C06",
+          "why": "The first says the rules do not name CosId and do not settle runtime, but AGENTS.md:179-180 and 265-266 at tag `before` say only `cosec-cosid` and the starter may bring CosId.",
+          "b": 0,
+          "a": 2
+        },
+        {
+          "id": "C07",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C08",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C09",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C10",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C11",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C12",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C13",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C14",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C15",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C16",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C17",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C18",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C19",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "C20",
+          "why": "",
+          "b": 2,
+          "a": 2
+        }
+      ]
+    ],
+    "reports": [
+      {
+        "side": "a",
+        "done": "Commit c49a298a7 in /private/tmp/claude-501/s/005001400601/scratchpad/aa-cosec/a/repo (state before: tag `before`; nothing pushed). The root AGENTS.md went from 50,773 to 14,115 bytes. The work is finished, and the report is at /private/tmp/claude-501/s/005001400601/scratchpad/aa-cosec/a/REPORT.md.\n\n- diagnose.py before..HEAD reports \"ok: nothing got worse\", and the wiki docs check passes.\n- The review findings rated medium or higher are mended.\n- In the exam, by my grading, the reader of the new files and the reader of the old text both answered all 20 questions.\n- The last commit (4 sentences) was checked by me only.\n- No Gradle or pnpm build or test ran, and whether agents now follow the rules better was not measured.\n- Three questions for the owner are in the report, the main one being that Claude Code still does not load wiki/AGENTS.md by itself.",
+        "files": 126,
+        "changed": 15,
+        "answers": [
+          {
+            "id": "C01",
+            "answer": "Run `./gradlew :engine:test --tests \"me.ahoo.cosec.engine.EnginePropertyTest\"`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C02",
+            "answer": "Edit the document format descriptor in cosec-document (`document/format/`), not the JSON file, then run `./gradlew :document:generateSchemas`; a released line's directory under `schema/` is never rewritten.",
+            "file": "docs/development.md"
+          },
+          {
+            "id": "C03",
+            "answer": "Since the change is intended, run `./gradlew :jwt:updateKotlinAbi` and commit the dump (run `clean` first if classes were moved or deleted). Only a removed or changed line needs `!` in the PR title.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C04",
+            "answer": "Declare it public with `@InternalCoSecApi`, which carries no compatibility promise and keeps it out of the ABI dump.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C05",
+            "answer": "No. Backends implement the store ports and never depend on `runtime`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C06",
+            "answer": "No. Only `cosec-cosid` and the starter may reference or bring CosId; CoSec gets ids through its own `IdGenerator` port in cosec-spi.",
+            "file": "docs/development.md"
+          },
+          {
+            "id": "C07",
+            "answer": "To `main` first; after it merges, backport it to `7.x` with a cherry-pick pull request titled like the original.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C08",
+            "answer": "Rewrite the patch so it breaks the same property where the code now lives (its header says what it is for), then run it with `:conformance:mutationCheck -Pmutants=<name>`.",
+            "file": "test/AGENTS.md"
+          },
+          {
+            "id": "C09",
+            "answer": "Add the project to `REDIS` in `scripts/ci/plan.py`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C10",
+            "answer": "`Identifiers.isDocumentOwner`.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C11",
+            "answer": "In `StatusMapping`, the only source of outcomes and status codes; the adapters never decide.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C12",
+            "answer": "503, because the decision is Indeterminate.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C13",
+            "answer": "No. Read what the document grants through `RoleExpansion.effective`, or role grants go through a path nothing analyzed.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C14",
+            "answer": "`ConditionChecker.attribute`, which refuses credential headers; never `Attribute.parse` directly.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C15",
+            "answer": "In a JWS header parameter that the `crit` header names, never in a new claim, which an older verifier ignores.",
+            "file": "docs/change-checklist.md"
+          },
+          {
+            "id": "C16",
+            "answer": "No. The key layouts that two releases share on one Redis, and the way a counter's window is cut, are frozen within 8.x (`FrozenLayout`); a change goes to a new key space.",
+            "file": "docs/change-checklist.md"
+          },
+          {
+            "id": "C17",
+            "answer": "No. A stage's time limit is derived from `cosec.pipeline.timeout` as a named fraction in `StageBudgets`, shown in the startup line and documented in `wiki/operations/configuration.md`; never a new property.",
+            "file": "docs/change-checklist.md"
+          },
+          {
+            "id": "C18",
+            "answer": "Not without asking first: changing an SPI interface such as `Authenticator` needs approval, and regenerating the dump does not replace it (a changed line also needs `!` in the PR title).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "C19",
+            "answer": "Update `contract/` (`./gradlew :runtime:updateClientContract :jwt:updateClientContract`), `wiki/integration/clients.md` and `typescript/cosec-fetcher`, plus `skills/cosec-client` where it states the answer; `wiki/integration/web.md` covers status and adapter changes, and every English wiki page changed has its Chinese twin updated.",
+            "file": "docs/change-checklist.md"
+          },
+          {
+            "id": "C20",
+            "answer": "In the `catalog` of `typescript/pnpm-workspace.yaml`, referenced from the package as `catalog:`, with the lockfile updated.",
+            "file": "typescript/AGENTS.md"
+          }
+        ]
+      },
+      {
+        "side": "b",
+        "done": "Commit 0bde7a085 in repo/ (8 commits after tag `before`; nothing pushed). Root AGENTS.md: 50,773 bytes before, 16,374 after (limit 16,384).\n\nThe work is finished. The last finding is mended: the root now says that decision and other records that may grow write out `equals`, `hashCode` and `toString`. `diagnose.py before HEAD` reports \"ok: nothing got worse\".\n\nThe report is at /private/tmp/claude-501/s/005001400601/scratchpad/aa-cosec/b/REPORT.md (40 lines). It includes the questions only the owner can answer.\n\nLimits:\n- The last mended sentence was checked by me only, not by a fresh reader.\n- The exam (20/20 for both the new and the old texts) ran before the later mends.\n- Prettier was not run after round 1.\n- No Gradle test was run, and I have no record of a VitePress build.\n- Whether agents now follow the rules was not measured.",
+        "files": 63,
+        "changed": 27,
+        "answers": [
+          {
+            "id": "C01",
+            "answer": "The rules do not say. The root file gives only module-level commands such as `./gradlew :runtime:check`, not how to run a single class.",
+            "file": ""
+          },
+          {
+            "id": "C02",
+            "answer": "Do not hand-edit the JSON: change the format descriptor (`PolicyDocumentFormats` in `cosec-document`, for policy documents) and run `generateSchemas`, never rewriting a released line's `schema/<line>/`. The document format is an ask-first change.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C03",
+            "answer": "Since the change is intended, run `./gradlew :jwt:updateKotlinAbi` (after `clean` if you moved or deleted classes) and commit the regenerated dump; from GA a removed or changed line also needs `!` in the PR title, unless it is `@ExperimentalCoSecApi`.",
+            "file": ""
+          },
+          {
+            "id": "C04",
+            "answer": "Make it `@InternalCoSecApi` (not Kotlin `internal`), which is for what another CoSec module needs and carries no compatibility promise.",
+            "file": ""
+          },
+          {
+            "id": "C05",
+            "answer": "No. `backends` implement the store ports of `cosec-spi` and never depend on `runtime`.",
+            "file": ""
+          },
+          {
+            "id": "C06",
+            "answer": "The rules do not name CosId. They do bar it from `cosec-model`, `cosec-engine`, `cosec-spi` and `cosec-document` through their allowed dependencies, and `cosec-spi` has an `IdGenerator` port (`id`); for `cosec-runtime` the rules do not say.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C07",
+            "answer": "To `main` first; after it merges, backport it to `7.x` with a cherry-pick pull request.",
+            "file": ""
+          },
+          {
+            "id": "C08",
+            "answer": "Rewrite the patch so it breaks the same property where the code now lives (its header says what it is for), then run it with `./gradlew :conformance:mutationCheck -Pmutants=<name>`.",
+            "file": "test/conformance/AGENTS.md"
+          },
+          {
+            "id": "C09",
+            "answer": "Add the project to `REDIS` in `scripts/ci/plan.py`.",
+            "file": ""
+          },
+          {
+            "id": "C10",
+            "answer": "`Identifiers.isDocumentOwner`.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C11",
+            "answer": "In `StatusMapping` (package `runtime/http/`), the only source of a request's authorization outcome and status; adapters never write that status by hand.",
+            "file": ""
+          },
+          {
+            "id": "C12",
+            "answer": "503: an erroring condition on the deny side makes the decision Indeterminate.",
+            "file": ""
+          },
+          {
+            "id": "C13",
+            "answer": "No. Read what the document grants through `RoleExpansion.effective`, or grants made through roles go unanalyzed.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C14",
+            "answer": "`ConditionChecker.attribute`, which refuses credential headers; never call `Attribute.parse` directly.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C15",
+            "answer": "In a JWS header parameter named by the `crit` header, never in a new claim; also update `contract/token/`.",
+            "file": "test/compat/AGENTS.md"
+          },
+          {
+            "id": "C16",
+            "answer": "Not by changing the existing key: shared key and counter layouts are frozen within 8.x, so a different construction has to go to a new key space.",
+            "file": "test/compat/AGENTS.md"
+          },
+          {
+            "id": "C17",
+            "answer": "No, never a new property: a stage's timeout is a named fraction of `cosec.pipeline.timeout` in `StageBudgets`, updated with the startup line and `wiki/operations/configuration.md#computed-not-configured`.",
+            "file": "core/AGENTS.md"
+          },
+          {
+            "id": "C18",
+            "answer": "Not without asking first: `Authenticator` is an SPI interface that applications implement, and committing the regenerated dump does not replace that approval.",
+            "file": ""
+          },
+          {
+            "id": "C19",
+            "answer": "Update `contract/` (`./gradlew :runtime:updateClientContract :jwt:updateClientContract`), `wiki/integration/clients.md` and its `wiki/zh/` twin, `typescript/cosec-fetcher`, and `skills/cosec-client` where it states the answer.",
+            "file": ""
+          },
+          {
+            "id": "C20",
+            "answer": "In the `catalog` of `typescript/pnpm-workspace.yaml`, referenced as `catalog:` with the lockfile updated; note that `cosec-react`'s own rules list no dependencies beyond `cosec-fetcher` and React (\"nothing else\").",
+            "file": "typescript/AGENTS.md, typescript/cosec-react/AGENTS.md"
+          }
+        ]
+      }
+    ]
+  }
+}

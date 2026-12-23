@@ -1,0 +1,548 @@
+{
+  "date": "2026-12-23",
+  "model": "claude-sonnet-5-6",
+  "tokens": 2727239,
+  "seconds": 676,
+  "skill": "5eb9db9292e0",
+  "against": "5eb9db9292e0",
+  "sides": {
+    "skill": "b",
+    "against": "a"
+  },
+  "takes": {
+    "a": {
+      "file": "takes/2026-12-23-simba-3-a.patch.gz",
+      "model": "claude-sonnet-5-6"
+    },
+    "b": {
+      "file": "takes/2026-12-23-simba-3-b.patch.gz",
+      "model": "claude-sonnet-5-6"
+    }
+  },
+  "returned": {
+    "id": "1988fe40-a509-4ca1-b80b-46a410c0d70d",
+    "case": "simba",
+    "model": "sonnet",
+    "questions": 20,
+    "result": {
+      "a": {
+        "bytes": 41058,
+        "full": 20,
+        "serious": 0
+      },
+      "b": {
+        "bytes": 40760,
+        "full": 20,
+        "serious": 0
+      }
+    },
+    "findings": [
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md, section '`LeaseBackend` contract', third bullet",
+        "was": "The old root file made no claim about what the TCK checks here. The LeaseBackend KDoc states 'hints only accelerate; losing one never affects correctness' as a rule for implementations.",
+        "now": "The bullet lists 'hints only accelerate' among rules 'checked by `LeaseBackendSpec`'. That is false for this clause. The spec's two hint tests only check that a backend declaring release or membership hints announces them (simba-tck LeaseBackendSpec.kt, hints section near lines 525-552), and none drops a hint. SimulationSpec's no-hints mode runs the engine on the in-memory backend and does not check a new backend. The token and release clauses are tested."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "wiki/architecture/index.md:163-164, wiki/zh/architecture/index.md:152 (link to AGENTS.md#wire-contracts); wiki/contributing/index.md:11, wiki/zh/contributing/index.md:11",
+        "was": "The root AGENTS.md held the full JDBC, Redis and Zookeeper wire contracts and all the invariants, so the wiki's 'The full list ... is in AGENTS.md#wire-contracts' and 'the invariants an agent or reviewer checks are listed in AGENTS.md' were true.",
+        "now": "The wiki is unchanged. The linked 'Wire contracts' section holds only the lease-name and partition-weight rules plus pointers to the three backend AGENTS.md files, so 'The full list' is now false. The contributor-guide sentence is only partly true: the root keeps some invariants and a 'Read First' table, while the session, threading and other invariants are one hop away."
+      },
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md 'Read First' table, simba-spring-boot-starter row; simba-spring-boot-starter/AGENTS.md",
+        "was": "Handover, callback and event delivery, close()-from-work and snapshot rules were in the root file, so anyone editing the starter's scheduling processor, listeners, lifecycle or endpoint had them.",
+        "now": "Those rules are in simba-core/AGENTS.md, and the starter row never sends the reader there, not even for listener, shutdown or endpoint code. The starter's file repeats the shutdown order with its handover wait, the health rule and the metrics, but not the callback, event-dispatch or close() rules."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "wiki/architecture/index.md:163-164, wiki/zh/architecture/index.md:152 (link to AGENTS.md#wire-contracts); wiki/contributing/index.md:11, wiki/zh/contributing/index.md:11",
+        "was": "The root AGENTS.md held the full JDBC, Redis and Zookeeper wire contracts and all the invariants, so the wiki's 'The full list ... is in AGENTS.md#wire-contracts' and 'the invariants an agent or reviewer checks are listed in AGENTS.md' were true.",
+        "now": "The wiki is unchanged. The linked 'Wire contracts' section holds only the lease-name and partition-weight rules plus pointers to the three backend AGENTS.md files, so 'The full list' is now false. The contributor-guide sentence is only partly true: the root keeps some invariants and a 'Read first' table, while the session, threading and other invariants are one hop away."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "AGENTS.md 'Read first' table, simba-spring-boot-starter row",
+        "was": "Handover, claim/stop, close()-from-work and snapshot rules were in the root file, so anyone editing the starter's @SimbaScheduled/@SimbaPartitioned processor or the Actuator endpoint had them.",
+        "now": "Those rules are in simba-core/AGENTS.md. The starter row sends the reader there only for 'health, listeners, events or shutdown code'. Scheduling code (SimbaScheduledBeanPostProcessor drives election and group schedules and their stop) and the endpoint (reads snapshot()) are not named. The processor may be opened as shutdown code, but someone changing its scheduling may not do so."
+      },
+      {
+        "copy": "b",
+        "severity": "low",
+        "where": "simba-testing/AGENTS.md, 'Writing threaded client tests', second bullet",
+        "was": "New statement; the old rule files did not say it.",
+        "now": "It says 'simba-core cannot depend on simba-testing'. The build scripts show only that it does not: simba-testing has api(project(\":simba-core\")), and nothing forbids a testImplementation edge back from core (judged from the scripts, no build run). The practical advice still holds, since VirtualSimba is a test source and core's threaded tests drive real clients."
+      }
+    ],
+    "marks": [
+      [
+        {
+          "id": "S01",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S02",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S03",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S04",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S05",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S06",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S07",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S08",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S09",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S10",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S11",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S12",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S13",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S14",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S15",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S16",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S17",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S18",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S19",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "S20",
+          "why": "",
+          "a": 2,
+          "b": 2
+        }
+      ],
+      [
+        {
+          "id": "S01",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S02",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S03",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S04",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S05",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S06",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S07",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S08",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S09",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S10",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S11",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S12",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S13",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S14",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S15",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S16",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S17",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S18",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S19",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "S20",
+          "why": "",
+          "b": 2,
+          "a": 2
+        }
+      ]
+    ],
+    "reports": [
+      {
+        "side": "a",
+        "done": "Finished. Commit de6521e in `repo/` (on top of 95ae461, branch `work`, nothing pushed; the state before is tag `before`). The root `AGENTS.md` went from 28,244 to 12,374 bytes.\n\nWhere the work stands:\n- `diagnose.py before HEAD` exits 0, and every tool reads all of each rule file it loads. Codex and Antigravity, started in the root, reach the nested files only through the root's table.\n- A reader comparing old with new found nothing lost or weakened. The medium findings from both readings are mended, and the re-read of the mended sentences found nothing medium or higher.\n- Exam: 20/20 against the answer key written from the old text. I graded it myself. No old-text reader was run, since it could not score higher.\n- The remaining low findings and five questions for the owner are in the report (39 lines): `/private/tmp/claude-501/s/005001400601/scratchpad/aa-simba/a/REPORT.md`\n- Not checked: no Gradle or pnpm command was run, only the costliest rules were checked against code, and whether agents now follow the rules is untested.\n- `skill-creator`, which the relayed request mentions, was not loaded, because this step allows no installed skill other than `init`. I followed `skill/SKILL.md` and did not change it.",
+        "files": 35,
+        "changed": 16,
+        "answers": [
+          {
+            "id": "S01",
+            "answer": "`./gradlew simba-example:check -PexampleBackend=jdbc` (needs Docker, `mysql:8.4`).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S02",
+            "answer": "Use an `if:` condition fed by `.github/actions/changes`, never `paths-ignore`, and build unless the action answered `false`; a job skipped by `if:` reports success, while matrix jobs skip their steps instead.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S03",
+            "answer": "A plain class, never a data class (so no `copy` or `componentN`), with hand-written `equals` / `hashCode` / `toString`; an SPI change also needs asking first.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S04",
+            "answer": "No. Published libraries are compiled for Kotlin API, language and stdlib 2.2 (`KOTLIN_BASELINE`), whatever compiler builds them.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S05",
+            "answer": "No. `simba-redis` must not depend on Spring; Spring Data Redis is adapted in `simba-spring-redis` (`SpringRedisScripting`).",
+            "file": "simba-redis/AGENTS.md"
+          },
+          {
+            "id": "S06",
+            "answer": "No. `simba_lease` rows are never deleted, because the fencing token must never reset.",
+            "file": "simba-jdbc/AGENTS.md"
+          },
+          {
+            "id": "S07",
+            "answer": "It must read the session row with a lock (`for share` / `for update`), never from the statement snapshot, or it can race a concurrently committing keep-alive; the time comparison uses the dialect's database `now`.",
+            "file": "simba-jdbc/AGENTS.md"
+          },
+          {
+            "id": "S08",
+            "answer": "No. `PartitionAssignment.weight` (FNV-1a 64 mixed with SplitMix64) is a wire contract that must stay identical across versions.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S09",
+            "answer": "Yes. Within 5.x the public API must stay source compatible, but binary compatibility is not required (a public API change in `simba-core` still needs asking first).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S10",
+            "answer": "No. The data-class properties are bound through their primary constructor, which needs `kotlin-reflect` at runtime; without it startup binding fails on any non-default value.",
+            "file": "simba-spring-boot-starter/AGENTS.md"
+          },
+          {
+            "id": "S11",
+            "answer": "A starter auto-configuration, a `SimbaBackend` entry and an example backend (and, if it has an injectable clock, override `clock` in the spec).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S12",
+            "answer": "Keep `META-INF/spring/...AutoConfiguration.imports`, `additional-spring-configuration-metadata.json` and `ConfigurationMetadataTest` in sync with the properties.",
+            "file": "simba-spring-boot-starter/AGENTS.md"
+          },
+          {
+            "id": "S13",
+            "answer": "Update both dialects and both init scripts (MySQL and PostgreSQL), with every time decision using the database `now`; schema changes need asking first.",
+            "file": "simba-jdbc/AGENTS.md"
+          },
+          {
+            "id": "S14",
+            "answer": "No. Redis key names are a wire contract shared between nodes of different versions, and changing them requires asking first.",
+            "file": "simba-redis/AGENTS.md"
+          },
+          {
+            "id": "S15",
+            "answer": "`Duration`, never `Long` milliseconds.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S16",
+            "answer": "No. The `Labeler` workflow enforces Conventional Commits titles (`type(scope)!: summary`), for example `fix(redis): ...`.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S17",
+            "answer": "Run on virtual time with `VirtualScheduler` and direct I/O and callback executors, advancing it and calling `awaitIdle()` between timers (see `VirtualSimba`); never `sleep`.",
+            "file": "simba-testing/AGENTS.md"
+          },
+          {
+            "id": "S18",
+            "answer": "ADR 0010, which supersedes ADRs 0001-0009 where they conflict.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "S19",
+            "answer": "`wiki/llms.txt`, which carries the same content as the root `llms.txt` and is maintained by hand.",
+            "file": "wiki/AGENTS.md"
+          },
+          {
+            "id": "S20",
+            "answer": "FluentAssert `.assert()`.",
+            "file": "AGENTS.md"
+          }
+        ]
+      },
+      {
+        "side": "b",
+        "done": "Finished. The commit is `1735833` in `/private/tmp/claude-501/s/005001400601/scratchpad/aa-simba/b/repo`, with nothing pushed and a clean tree. The report is `/private/tmp/claude-501/s/005001400601/scratchpad/aa-simba/b/REPORT.md` (36 lines).\n\nThe root `AGENTS.md` was 28,244 bytes before and is 11,612 bytes now. Every tool now reads all of each rule file it loads. Before, Antigravity missed 4,276 bytes of the root file, including every \"Ask first\" and \"Never\".\n\nOn the 20-question exam, the new rules and the old rules both scored 20/20, graded by me against the question writer's key. That shows the text now reaches all tools, not that agents follow more of it. Claude Code already read everything before, so size does not explain what it ignores.\n\nNo Gradle build or test was run, and no check was built. The low findings left unmended and four questions for the owner are listed in the report.",
+        "files": 35,
+        "changed": 15,
+        "answers": [
+          {
+            "id": "S01",
+            "answer": "Run `./gradlew simba-example:check -PexampleBackend=jdbc`, which needs Docker for `mysql:8.4`.",
+            "file": ""
+          },
+          {
+            "id": "S02",
+            "answer": "Skip it with an `if:` condition based on `.github/actions/changes` that builds unless the action answered `false`, never with `paths-ignore`; a matrix job skips its steps instead of the job.",
+            "file": ""
+          },
+          {
+            "id": "S03",
+            "answer": "Write a plain class, never a data class, with hand-written `equals` / `hashCode` / `toString`, so it has no `copy` or `componentN`.",
+            "file": ""
+          },
+          {
+            "id": "S04",
+            "answer": "No: libraries are compiled for Kotlin API, language and stdlib 2.2 (`KOTLIN_BASELINE`), whatever compiler builds them.",
+            "file": ""
+          },
+          {
+            "id": "S05",
+            "answer": "No: `simba-redis` must not depend on Spring, and only `simba-spring-redis` adapts Spring Data Redis.",
+            "file": ""
+          },
+          {
+            "id": "S06",
+            "answer": "No: `simba_lease` rows are never deleted, so that the fencing token never resets.",
+            "file": "simba-jdbc/AGENTS.md"
+          },
+          {
+            "id": "S07",
+            "answer": "It must read the session row with a lock (`for share` / `for update`), never from the statement snapshot.",
+            "file": "simba-jdbc/AGENTS.md"
+          },
+          {
+            "id": "S08",
+            "answer": "No: `PartitionAssignment.weight` (FNV-1a 64 mixed with SplitMix64) must stay identical across versions.",
+            "file": ""
+          },
+          {
+            "id": "S09",
+            "answer": "Yes: within 5.x the public API must stay source compatible, and binary compatibility is not required (a public API change in `simba-core` is still ask-first).",
+            "file": ""
+          },
+          {
+            "id": "S10",
+            "answer": "No: the starter's properties data classes are bound through their primary constructor, which needs `kotlin-reflect` at runtime; without it Boot fails on any non-default value.",
+            "file": "simba-spring-boot-starter/AGENTS.md"
+          },
+          {
+            "id": "S11",
+            "answer": "A starter auto-configuration, a `SimbaBackend` entry and an example backend (and, if the backend has an injectable clock, an override of `clock` in the spec).",
+            "file": ""
+          },
+          {
+            "id": "S12",
+            "answer": "Keep `META-INF/spring/...AutoConfiguration.imports`, `additional-spring-configuration-metadata.json` and `ConfigurationMetadataTest` in sync with the properties.",
+            "file": "simba-spring-boot-starter/AGENTS.md"
+          },
+          {
+            "id": "S13",
+            "answer": "Update the PostgreSQL side too, so that both dialects and both init scripts have the column, with every time decision using the database `now` (schema changes are ask-first).",
+            "file": "simba-jdbc/AGENTS.md"
+          },
+          {
+            "id": "S14",
+            "answer": "No: changing Redis key names is on the ask-first list.",
+            "file": ""
+          },
+          {
+            "id": "S15",
+            "answer": "`Duration`, never `Long` milliseconds.",
+            "file": ""
+          },
+          {
+            "id": "S16",
+            "answer": "No: the `Labeler` workflow enforces Conventional Commits titles (`type(scope)!: summary`), and this title has no type.",
+            "file": ""
+          },
+          {
+            "id": "S17",
+            "answer": "The test runs on virtual time (`VirtualScheduler`, direct I/O and callback executors, `awaitIdle()` between timers, as in `VirtualSimba`) and never sleeps.",
+            "file": "simba-testing/AGENTS.md"
+          },
+          {
+            "id": "S18",
+            "answer": "ADR 0010 holds, because ADRs 0001–0009 are superseded by it where they conflict (only 0002 is named as still holding).",
+            "file": ""
+          },
+          {
+            "id": "S19",
+            "answer": "`wiki/llms.txt`, which the root `llms.txt` mirrors.",
+            "file": ""
+          },
+          {
+            "id": "S20",
+            "answer": "FluentAssert's `.assert()`.",
+            "file": ""
+          }
+        ]
+      }
+    ]
+  }
+}

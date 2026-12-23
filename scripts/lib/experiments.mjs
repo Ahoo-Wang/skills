@@ -10,8 +10,11 @@ import { SkillsError, readJson, treeHash } from "./fsutil.mjs";
 
 export const EXPERIMENTS = "experiments";
 
-/** Questions that all standing changes of method together may lose. */
-const DRIFT = 2;
+/**
+ * What all standing changes of method together may lose: questions, in all cases
+ * and in those with rules alone, and how many serious findings a take they may add.
+ */
+const DRIFT = { questions: 2, serious: 1.5 };
 
 /**
  * The line since 2026-12-23: how much worse a changed skill may be than the
@@ -19,8 +22,8 @@ const DRIFT = 2;
  * the task of every case. The cases without rules vary by themselves, the others
  * hardly do, so each kind has a line of its own (experiments/README.md).
  */
-export const LINE = { rules: -1, bare: -1.5, serious: 0.75 };
-export const TAKES = { skill: 2, against: 4 };
+const LINE = { rules: -1, bare: -1.5, serious: 0.75 };
+const TAKES = { skill: 2, against: 4 };
 
 /** Folder of a skill of a local plugin. */
 export function skillDir(root, model, skill) {
@@ -32,12 +35,13 @@ export function skillDir(root, model, skill) {
 /** What a result speaks about: every file of the skill. */
 export const stateOf = (dir) => treeHash(dir).slice(0, 12);
 
+const round = (n) => Math.round(n * 1000) / 1000;
 const natural = (n) => Number.isInteger(n) && n >= 0;
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s ?? "") && new Date(`${s}T00:00:00Z`).toJSON()?.startsWith(s);
 const isLink = (s) => /^https:\/\/\S+$/.test(s ?? "");
 
 /** The nth entry is measured with the cases there were: from a day on, or from an entry on. */
-const casesOf = (cases, n, date) => cases.filter((c) => (c.from ? c.from <= n : c.since <= date) && !(c.until <= date));
+export const casesOf = (cases, n, date) => cases.filter((c) => (c.from ? c.from <= n : c.since <= date) && !(c.until <= date));
 
 /** Whether what the workflow returned has all marks of both graders, and the findings. */
 export const isWhole = (returned) =>
@@ -54,30 +58,36 @@ export const countOf = ({ marks, findings, result }, side) => ({
 
 /** The states that teach what `skill` does: those from which only facts were corrected since. */
 export function sameText(entries, skill) {
-  const way = entries.filter((e) => !e.takenBack);
+  const way = wayTo(entries);
   const states = [skill];
   for (let n = way.findLastIndex((e) => e.skill === skill); n > 0 && way[n].change === "fact"; n--) states.push(way[n - 1].skill);
   return new Set(states);
 }
 
-/** What a side of a run made: kept under a name of its own, or known by the run alone. */
-const takeOf = (run, name, side) => run.takes?.[side] ?? `${name} ${side}`;
+/** What a side of a run made, and on which model: kept in a file, or known by the run alone. */
+const takeOf = (run, name, side) => run.takes?.[side] ?? { file: `${name} ${side}`, model: run.model };
 
 const byAge = ([a, x], [b, y]) => (x.date === y.date ? a.localeCompare(b, "en", { numeric: true }) : x.date < y.date ? -1 : 1);
 
+/** The runs up to the last of those named: what was measured later says nothing about them. */
+export function until(runs, names) {
+  const all = Object.entries(runs).sort(byAge);
+  return Object.fromEntries(all.slice(0, all.findLastIndex(([name]) => names.includes(name)) + 1));
+}
+
 /**
  * The takes of a text on a case, each as it was read last, with how often it was
- * read. `runs` are all that are kept, by name.
+ * read, and the model on which it was made. `runs` are those to look at, by name.
  */
 export function takesOf(runs, states, name) {
   const takes = new Map();
-  for (const [file, run] of Object.entries(runs).sort(byAge)) {
-    if (run.returned?.case !== name || !isWhole(run.returned)) continue;
+  for (const [run, kept] of Object.entries(runs).sort(byAge)) {
+    if (kept.returned?.case !== name || !isWhole(kept.returned)) continue;
     for (const role of ["skill", "against"]) {
-      if (!states.has(run[role])) continue;
-      const side = run.sides[role];
-      const take = takeOf(run, file, side);
-      takes.set(take, { take, run: file, side, model: run.model, reads: (takes.get(take)?.reads ?? 0) + 1, ...countOf(run.returned, side) });
+      if (!states.has(kept[role])) continue;
+      const side = kept.sides[role];
+      const { file, model } = takeOf(kept, run, side);
+      takes.set(file, { file, model, run, side, reads: (takes.get(file)?.reads ?? 0) + 1, ...countOf(kept.returned, side) });
     }
   }
   return [...takes.values()];
@@ -102,15 +112,16 @@ function unlike(row, entry, run, same) {
 /** Why the takes of the present text beside those of the rows are not in order; null when they are. */
 function unkept({ cases, kept, date }, names, same, runOf) {
   if (!Array.isArray(kept)) return "`kept` is no list";
-  const models = new Set(cases.map((c) => runOf(c.run)?.model));
+  const models = new Set(cases.flatMap(({ run: name }) => [runOf(name)?.model, takeOf(runOf(name) ?? {}, name, runOf(name)?.sides?.skill).model]));
   for (const name of names) {
     const own = kept.filter((k) => k.case === name);
     const seen = new Set();
     for (const { run: file, side } of [...cases.filter((c) => c.case === name).map((c) => ({ run: c.run, side: runOf(c.run)?.sides?.against })), ...own]) {
       const run = runOf(file);
       if (!run) return `${name}: there is no ${file}`;
-      seen.add(takeOf(run, file, side));
-      models.add(run.model);
+      const take = takeOf(run, file, side);
+      seen.add(take.file);
+      models.add(run.model).add(take.model);
     }
     if (seen.size !== own.length + TAKES.skill) return `${name}: a take of the present text counts twice`;
     if (seen.size < TAKES.against) return `${name} has ${seen.size} takes of the present text; it needs ${TAKES.against}`;
@@ -139,6 +150,8 @@ function incomplete(entry, exams, runOf, same) {
   if (cases.length !== names.length * wanted) return `needs every case (${names.join(", ")}) ${often}`;
   const runs = cases.map((c) => c.run).filter(Boolean);
   if (new Set(runs).size !== runs.length) return "names one run twice";
+  const ids = runs.map((name) => runOf(name)?.returned?.id).filter(Boolean);
+  if (new Set(ids).size !== ids.length) return "counts one run twice, under two names";
   for (const c of cases) {
     // No numbers, because the way a side works left nothing to look at.
     if (c.lost) {
@@ -164,7 +177,9 @@ function gain({ cases, kept = [] }, key, counts = () => true) {
     for (const row of rows.filter((r) => counts(r.case))) (takes[row.case] ??= []).push(row[key]);
     return Object.values(takes).reduce((total, all) => total + all.reduce((a, b) => a + b, 0) / all.length, 0);
   };
-  return mean(cases.map((c) => ({ case: c.case, ...c.skill }))) - mean([...cases.map((c) => ({ case: c.case, ...c.against })), ...kept]);
+  const more = mean(cases.map((c) => ({ case: c.case, ...c.skill }))) - mean([...cases.map((c) => ({ case: c.case, ...c.against })), ...kept]);
+  // Thirds do not add up to what they are.
+  return Math.round(more * 1e9) / 1e9;
 }
 
 /** The gains that the line speaks of; `bare` are the cases without rules. */
@@ -182,9 +197,9 @@ function below(entry, bare) {
     if (by.rules + by.bare < -1) return "answers fewer questions in full than what it is compared with";
     return by.serious > 0 ? "leaves more serious findings than what it is compared with" : null;
   }
-  if (by.rules < LINE.rules) return `answers fewer questions in full where there are rules: ${-by.rules} a take, and ${-LINE.rules} is the most`;
-  if (by.bare < LINE.bare) return `answers fewer questions in full where there are none: ${-by.bare} a take, and ${-LINE.bare} is the most`;
-  return by.serious > LINE.serious ? `leaves more serious findings: ${by.serious} a take, and ${LINE.serious} is the most` : null;
+  if (by.rules < LINE.rules) return `answers fewer questions in full where there are rules: ${round(-by.rules)} a take, and ${-LINE.rules} is the most`;
+  if (by.bare < LINE.bare) return `answers fewer questions in full where there are none: ${round(-by.bare)} a take, and ${-LINE.bare} is the most`;
+  return by.serious > LINE.serious ? `leaves more serious findings: ${round(by.serious)} a take, and ${LINE.serious} is the most` : null;
 }
 
 /** The entries that led to the last text: a return to an earlier one leaves out what came between. */
@@ -220,9 +235,12 @@ export function shortfall(entry, { exams, bare = [], before, earlier = [], runOf
   if (entry.notMeasured && !isLink(entry.shown)) return "holds something that was not measured, and needs the link to where the owner took it (`shown`)";
   const missed = below(entry, bare);
   if (missed) return missed;
-  // One question at a time would lead down as well.
-  const all = wayTo([...earlier, entry]).filter((e) => e.change === "method");
-  if (all.reduce((total, e) => total + gain(e, "full"), 0) < -DRIFT) return `with the changes before it, answers more than ${DRIFT} questions fewer`;
+  // One question at a time would lead down as well, and what is won without rules makes up for none that is lost with them.
+  const all = wayTo([...earlier, entry]).filter((e) => e.change === "method").map((e) => gains(e, bare));
+  const total = (of) => round(all.reduce((sum, by) => sum + of(by), 0));
+  if (total((by) => by.rules + by.bare) < -DRIFT.questions) return `with the changes before it, answers more than ${DRIFT.questions} questions fewer`;
+  if (total((by) => by.rules) < -DRIFT.questions) return `with the changes before it, answers more than ${DRIFT.questions} questions fewer where there are rules`;
+  if (Object.hasOwn(entry, "kept") && total((by) => by.serious) > DRIFT.serious) return `with the changes before it, leaves more than ${DRIFT.serious} serious findings a take more`;
   return null;
 }
 
@@ -243,15 +261,42 @@ export function unaddable(entry, { n, previous, cases, earlier = [], runs = {} }
   const missing = casesOf(cases, n, entry.date).filter((c) => !rows.some((r) => r.case === c.case));
   if (missing.length) return `needs ${missing.map((c) => c.case).join(", ")} too: a case that this change ends is still measured`;
   if (rows.some((r) => !r.run && !r.lost)) return "needs the `run` of every case (`experiment.mjs record` writes it)";
+  // Nobody measures until it suits, and enters the best.
+  const other = Object.entries(runs).find(([name, run]) => run.skill === entry.skill && !rows.some((r) => r.run === name) && !earlier.some((e) => e.cases?.some((c) => c.run === name)));
+  if (other) return `leaves out ${other[0]}, a take of the same text`;
+  const made = rows.map((r) => runs[r.run]).filter(Boolean);
+  const models = new Set(made.flatMap((run) => Object.keys(run.sides ?? {}).map((role) => takeOf(run, "", run.sides[role]).model).concat(run.model)));
+  if (models.size > 1) return `compares takes of different models (${[...models].join(", ")})`;
   if (!Object.hasOwn(entry, "kept")) return entry.takenBack ? null : "needs `kept`, the other takes of the present text (`experiment.mjs entry` writes the entry)";
   // Nobody picks the takes, or the reading of one, that suits the change.
   const same = sameText(earlier, entry.against);
   for (const name of new Set(rows.map((r) => r.case))) {
     const own = [...rows.filter((r) => r.case === name).map((r) => `${r.run} ${runs[r.run]?.sides?.against}`), ...entry.kept.filter((k) => k.case === name).map((k) => `${k.run} ${k.side}`)];
-    const left = takesOf(runs, same, name).find((t) => !own.includes(`${t.run} ${t.side}`));
+    const before = until(runs, rows.filter((r) => r.case === name).map((r) => r.run));
+    const left = takesOf(before, same, name).find((t) => models.has(t.model) && !own.includes(`${t.run} ${t.side}`));
     if (left) return `leaves out a take of the present text on ${name}, or its last reading: side ${left.side} of ${left.run}`;
   }
   return null;
+}
+
+/** What it takes to judge the entries of a skill: a function of all entries and the place of one. */
+export function judge(root, skill) {
+  const dir = path.join(root, EXPERIMENTS, skill);
+  const file = path.join(dir, "cases.json");
+  const cases = (fs.existsSync(file) ? readJson(file) : []).map((c) => ({ ...c, questions: readJson(path.join(dir, `${c.case}.json`)).length }));
+  const bare = cases.filter((c) => c.bare).map((c) => c.case);
+  const examsOf = (n, date) => Object.fromEntries(casesOf(cases, n, date).map((c) => [c.case, c.questions]));
+  const runOf = (name) => (/^runs\/[\w.-]+\.json$/.test(name) && fs.existsSync(path.join(dir, name)) ? readJson(path.join(dir, name)) : null);
+  const reason = (entries, n) => {
+    const [entry, earlier] = [entries[n], entries.slice(0, n)];
+    const missed = shortfall(entry, { exams: examsOf(n + 1, entry.date), bare, before: earlier.findLast((e) => !e.takenBack), earlier, runOf });
+    if (missed) return missed;
+    // The work itself is kept too, or it could not be read again.
+    const files = [...(entry.cases ?? []), ...(entry.kept ?? [])].flatMap((row) => Object.values((row.run && runOf(row.run)?.takes) ?? {}).map((take) => take.file));
+    const gone = files.find((name) => !fs.existsSync(path.join(dir, name)));
+    return gone ? `there is no ${gone}` : null;
+  };
+  return { cases, bare, reason };
 }
 
 /** Everything that is missing for the skills kept here, as sentences. */
@@ -259,26 +304,19 @@ export function missingResults(root, model) {
   const errors = [];
   for (const plugin of model.plugins.filter((p) => p.kind === "local")) {
     for (const skill of plugin.skills) {
-      const dir = path.join(root, EXPERIMENTS, skill);
       const rel = `${EXPERIMENTS}/${skill}/results.json`;
       if (!fs.existsSync(path.join(root, rel))) {
         errors.push(`${skill}: no ${rel}`);
         continue;
       }
-      const file = path.join(dir, "cases.json");
-      const cases = (fs.existsSync(file) ? readJson(file) : []).map((c) => ({ ...c, questions: readJson(path.join(dir, `${c.case}.json`)).length }));
-      const bare = cases.filter((c) => c.bare).map((c) => c.case);
-      const examsOf = (n, date) => Object.fromEntries(casesOf(cases, n, date).map((c) => [c.case, c.questions]));
-      const runOf = (name) => (/^runs\/[\w.-]+\.json$/.test(name) && fs.existsSync(path.join(dir, name)) ? readJson(path.join(dir, name)) : null);
+      const { reason } = judge(root, skill);
       const entries = readJson(path.join(root, rel));
-      let before;
       entries.forEach((entry, n) => {
-        const reason = shortfall(entry, { exams: examsOf(n + 1, entry.date), bare, before, earlier: entries.slice(0, n), runOf });
-        if (reason) errors.push(`${rel}, entry ${n + 1}: ${reason}`);
-        if (!entry.takenBack) before = entry;
+        const why = reason(entries, n);
+        if (why) errors.push(`${rel}, entry ${n + 1}: ${why}`);
       });
       const state = stateOf(skillDir(root, model, skill));
-      if (before?.skill !== state) {
+      if (entries.findLast((e) => !e.takenBack)?.skill !== state) {
         errors.push(`${skill} is now ${state}, and no entry of ${rel} stands for that; add one (${EXPERIMENTS}/README.md), and leave the earlier ones as they are`);
       }
     }
