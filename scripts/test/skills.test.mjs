@@ -224,6 +224,8 @@ describe("sync", () => {
     "a plugin without skills": [() => selecting(undefined), /plugins\[0\] has no skills/],
     "a misspelt selector": [() => selecting({ include: ["*"], exlude: ["b-draft"] }), /plugins\[0\]\.skills has the unknown key exlude/],
     "a selector that is no list": [() => selecting({ include: "b-*" }), /plugins\[0\]\.skills\.include must be of type array, not string/],
+    "a skill without SKILL.md": [() => one({ "b-skill": "b" }, undefined, (dir) => write(path.join(dir, "skills", "shared", "notes.md"), "x\n")), /B: skills\/shared has no SKILL\.md/],
+    "a link to nothing beside the skills": [() => withLink("gone", "b-link"), /B: skills\/b-link is a symbolic link/],
     "a skill that is a link": [() => withLink("b-skill", "b-link"), /B: skills\/b-link is a symbolic link; a skill must be a folder there/],
     "a link out of its skill": [() => withLink("../plugins.json"), /B: skills\/b-skill\/link is a symbolic link to \.\.\/plugins\.json; a link must stay within its skill/],
     "a link to an absolute path": [() => withLink("/etc/hosts"), /link to \/etc\/hosts, which is an absolute path/],
@@ -249,6 +251,43 @@ describe("sync", () => {
     const before = treeHash(root);
     assert.throws(() => sync(root), /README\.md has no catalog markers/);
     assert.equal(treeHash(root), before);
+  });
+
+  test("takes what is no skill for no skill", () => {
+    const { root } = synced();
+    const up = one({ "b-skill": "b" }, undefined, (dir) => {
+      const skills = path.join(dir, "skills");
+      write(path.join(skills, "AGENTS.md"), "x\n");
+      fs.symlinkSync("AGENTS.md", path.join(skills, "CLAUDE.md"));
+      fs.symlinkSync("b-skill", path.join(skills, "try-workspace"));
+      write(path.join(skills, "b-skill", ".DS_Store"), "litter");
+      const file = path.join(skills, "plugins.json");
+      write(file, JSON.stringify({ $schema: "https://example.com/plugins.schema.json", ...readJson(file) }));
+    });
+    sources(root, { B: up });
+    sync(root);
+    assert.deepEqual(fs.readdirSync(path.join(root, "plugins", "b-skills", "skills"), { recursive: true }), ["b-skill", path.join("b-skill", "SKILL.md")]);
+    assert.deepEqual(check(root).errors, []);
+  });
+
+  test("mirrors the same bytes on a machine that converts line endings", () => {
+    const { root } = synced();
+    const text = "#!/bin/sh\nset -e\n";
+    const up = one({ "b-skill": "b" }, undefined, (dir) => {
+      write(path.join(dir, "skills", "b-skill", "run.sh"), text);
+      write(path.join(dir, "skills", "b-skill", "run.cmd"), text);
+      write(path.join(dir, ".gitattributes"), "*.cmd text eol=crlf\n");
+    });
+    sources(root, { B: up });
+    const config = path.join(tmpDir("home"), "gitconfig");
+    write(config, "[core]\n\tautocrlf = true\n");
+    process.env.GIT_CONFIG_GLOBAL = config;
+    try {
+      sync(root);
+    } finally {
+      delete process.env.GIT_CONFIG_GLOBAL;
+    }
+    for (const name of ["run.sh", "run.cmd"]) assert.equal(fs.readFileSync(path.join(root, "plugins", "b-skills", "skills", "b-skill", name), "utf8"), text, name);
   });
 
   test("keeps a link within its skill", () => {
@@ -507,6 +546,22 @@ describe("check, one counterexample for each requirement", () => {
     });
   }
 
+  // The site reads every SKILL.md, so with a site nothing can be derived either.
+  test("a skill or a plugin that is not there, in a repository with a site", () => {
+    const gone = {
+      [`${LOCAL}/skills/empty/notes.md`]: [put(`${LOCAL}/skills/empty/notes.md`), /empty: missing SKILL\.md/],
+      "plugins/a-skills": [(root) => fs.rmSync(path.join(root, "plugins/a-skills"), { recursive: true }), /a-skills: skills on disk \[\] differ from the lock \[a-skill\]; run npm run sync/],
+    };
+    for (const [change, message] of Object.values(gone)) {
+      const { root } = synced();
+      put("docs/CNAME", "skills.example.test\n")(root);
+      change(root);
+      const { errors } = check(root);
+      assert.equal(errors.length, 1, errors.join("\n"));
+      assert.match(errors[0], message);
+    }
+  });
+
   test("a derived file that is missing", () => {
     const { root } = synced();
     fs.rmSync(path.join(root, ".agents/plugins/marketplace.json"));
@@ -558,8 +613,6 @@ describe("frontmatter", () => {
     "a line of prose": [["description: x", "And some prose"], /line 3: "And some prose" is no key/],
     "no space after the colon": [["description:x"], /line 2: "description:x" is no key/],
     "a key that is there twice": [["name: a", "name: b"], /line 3: name is there a second time/],
-    "a comment in the description": [["description: Does x #1"], /line 2: " #" begins a comment, which cuts the description off/],
-    "a comment in a line that continues the name": [["name:", "  a #b"], /line 2: " #" begins a comment, which cuts the name off/],
     "a colon at the end": [["description: Does x:"], /line 2: ": " cannot stand in a text/],
     "a colon in a text of two lines": [["description: Does", "  this: x"], /line 3: ": " cannot stand in a text/],
     "a colon in a nested text": [["metadata:", "  a: b: c"], /line 3: ": " cannot stand in a text/],
@@ -606,6 +659,18 @@ describe("frontmatter", () => {
   for (const [name, [lines, fields]] of Object.entries(held)) {
     test(`reads ${name}`, () => assert.deepEqual(read(...lines), { fields, notes: [], errors: [] }));
   }
+  test("notes a comment that cuts the description off, and no other", () => {
+    const of = (...lines) => {
+      const { fields, notes, errors } = read(...lines);
+      return [fields?.description, notes, errors];
+    };
+    const note = (line) => [`line ${line}: " #" begins a comment, so the description ends before it`];
+    assert.deepEqual(of("description: Fixes issue #5 and more"), ["Fixes issue", note(2), []]);
+    assert.deepEqual(of("description:", "  Fixes issue #5"), ["Fixes issue", note(2), []]);
+    assert.deepEqual(of("description:", "  # shown in the catalog", "  Does x."), ["Does x.", [], []]);
+    assert.deepEqual(of('description: "Fixes #5" # quoted'), ["Fixes #5", [], []]);
+    assert.deepEqual(read("name: a # the folder", "description: x"), { fields: { name: "a", description: "x" }, notes: [], errors: [] });
+  });
   test("notes what both tools repair, and reads it as they do", () => {
     for (const text of ["Use when: always", "`x` does: y", "[a] b", "@a does", "- a: b"]) {
       const { fields, notes, errors } = read(`description: ${text}`);

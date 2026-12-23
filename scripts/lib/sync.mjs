@@ -35,7 +35,10 @@ function fetchSource(source, workDir, log) {
 
   log(`Fetching ${name} (${branch})`);
   try {
-    git(["clone", "--quiet", "--depth", "1", "--branch", branch, url, checkout]);
+    git(["clone", "--quiet", "--no-checkout", "--depth", "1", "--branch", branch, url, checkout]);
+    // The bytes of the commit, whatever this machine or upstream says of line endings.
+    fs.writeFileSync(path.join(checkout, ".git", "info", "attributes"), "* -text\n");
+    git(["-C", checkout, "checkout", "--quiet", "HEAD"]);
   } catch (error) {
     fail(`${name}: cannot clone ${url} (${branch}): ${(error.stderr || error.message).trim()}`);
   }
@@ -46,10 +49,15 @@ function fetchSource(source, workDir, log) {
   if (!fs.existsSync(pluginsFile)) fail(`${name}: ${pluginsPath} not found`);
   const { plugins } = readValid(pluginsFile, "plugins", `${name}: ${pluginsPath}`);
 
-  const links = fs.readdirSync(skillsDir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink());
-  if (links.length) fail(`${name}: ${skillsPath}/${links[0].name} is a symbolic link; a skill must be a folder there`);
+  // A linked folder would be left out without a word. A link to a file is no more a skill than the file.
+  const leadsToFile = (entry) => fs.statSync(path.join(skillsDir, entry.name), { throwIfNoEntry: false })?.isFile();
+  const link = fs.readdirSync(skillsDir, { withFileTypes: true }).find((entry) => entry.isSymbolicLink() && !isWorkspace(entry.name) && !leadsToFile(entry));
+  if (link) fail(`${name}: ${skillsPath}/${link.name} is a symbolic link; a skill must be a folder there`);
   const skills = listDirs(skillsDir).filter((skill) => !isWorkspace(skill));
-  for (const skill of skills) refuseLinksOut(path.join(skillsDir, skill), `${name}: ${skillsPath}/${skill}`);
+  for (const skill of skills) {
+    if (!fs.existsSync(path.join(skillsDir, skill, "SKILL.md"))) fail(`${name}: ${skillsPath}/${skill} has no SKILL.md`);
+    refuseLinksOut(path.join(skillsDir, skill), `${name}: ${skillsPath}/${skill}`);
+  }
 
   return {
     name,

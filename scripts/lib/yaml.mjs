@@ -215,8 +215,9 @@ export function parseYaml(text, first = 1) {
         at = start + 1;
       }
       const source = [rest, ...lines.slice(start + 1, at)].join("\n");
-      if (top && /^(?:name|description)$/.test(key) && !/^\s*["'|>]/.test(source) && /[ \t]#/.test(source)) {
-        refuse(`" #" begins a comment, which cuts the ${key} off; quote it`, start);
+      // Valid, but seldom meant: "for issue #5" ends before the number.
+      if (top && key === "description" && !/^\s*["'|>]/.test(source) && /^[ \t]*[^ \t\n#].*[ \t]#/m.test(source)) {
+        notes.push(`line ${start + first}: " #" begins a comment, so the description ends before it`);
       }
     }
     return Object.fromEntries(fields);

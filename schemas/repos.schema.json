@@ -5,6 +5,9 @@
   "required": ["repos"],
   "additionalProperties": false,
   "properties": {
+    "$schema": {
+      "type": "string"
+    },
     "local": {
       "description": "Plugins under plugins/ that are kept in this repository",
       "type": "array",

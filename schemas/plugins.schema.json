@@ -3,7 +3,6 @@
   "title": "Ahoo Skills upstream plugin metadata",
   "type": "object",
   "required": ["schemaVersion", "plugins"],
-  "additionalProperties": false,
   "properties": {
     "schemaVersion": {
       "const": 1

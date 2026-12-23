@@ -105,13 +105,14 @@ export function treeHash(root, overrides = {}) {
 }
 
 /**
- * Copies a skill directory, byte for byte. What begins with "#!" becomes
+ * Copies a skill directory, byte for byte, without the litter that listTree
+ * skips. What begins with "#!" becomes
  * executable and nothing else: the mode follows from the bytes, so the hash
  * stands for it too, also where files have no such mode.
  */
 export function copySkill(from, to) {
   fs.rmSync(to, { recursive: true, force: true });
-  fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+  fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, filter: (file) => path.basename(file) !== ".DS_Store" });
   for (const rel of listTree(to)) {
     const abs = path.join(to, rel);
     if (fs.lstatSync(abs).isSymbolicLink()) continue;

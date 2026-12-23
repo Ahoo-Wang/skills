@@ -75,7 +75,7 @@ export function check(root) {
         }
       }
       // A hook or a server beside the skills would ship, and build would stamp it.
-      const extra = listTree(dir).filter(
+      const extra = (fs.existsSync(dir) ? listTree(dir) : []).filter(
         (file) => ![`./${CLAUDE_MANIFEST}`, `./${CODEX_MANIFEST}`].includes(file) && !onDisk.some((skill) => file.startsWith(`./skills/${skill}/`)),
       );
       if (extra.length) errors.push(`${plugin.name}: ${extra.map((file) => file.slice(2)).join(", ")} is not from upstream; delete it, or run npm run sync`);
@@ -108,6 +108,10 @@ export function check(root) {
       }
     }
   }
+
+  // Nothing can be derived from a skill that is not there.
+  const complete = ({ name, skills }) => skills.every((skill) => fs.existsSync(path.join(root, PATHS.plugins, name, "skills", skill, "SKILL.md")));
+  if (!model.plugins.every(complete)) return { errors, notes };
 
   let files;
   try {
