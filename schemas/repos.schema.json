@@ -49,6 +49,16 @@
             "description": "plugins.json in skills_path when it is left out",
             "type": "string",
             "minLength": 1
+          },
+          "allow": {
+            "description": "Skills of this source that may run something or get a permission on a user's computer, each with the content the owner has seen; only the owner adds one",
+            "type": "array",
+            "items": {
+              "description": "<skill>@<its hash in skills.lock.json>, as check prints it",
+              "type": "string",
+              "pattern": "^[^@]+@[0-9a-f]{64}$"
+            },
+            "default": []
           }
         }
       }

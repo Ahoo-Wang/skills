@@ -1,7 +1,7 @@
 {
   "name": "ahoo-agent-skills",
-  "description": "Keeps the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) true, short and followed: the skill project-spec",
-  "version": "1.0.0+a8285c5515a3",
+  "description": "Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec",
+  "version": "1.0.0+0db1afb83cec",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"
@@ -19,7 +19,7 @@
   "interface": {
     "displayName": "Ahoo Agent Skills",
     "shortDescription": "Make the rules of a repository work: project-spec",
-    "longDescription": "Keeps the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) true, short and followed: the skill project-spec",
+    "longDescription": "Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec",
     "developerName": "Ahoo Wang",
     "category": "Development",
     "capabilities": [

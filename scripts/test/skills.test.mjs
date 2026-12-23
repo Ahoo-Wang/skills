@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { antigravityManifest, deriveFiles, pluginVersion, writeDerivedFiles } from "../lib/catalog.mjs";
-import { check } from "../lib/check.mjs";
+import { check, mayCollide } from "../lib/check.mjs";
 import { globMatch, treeHash } from "../lib/fsutil.mjs";
 import { violations } from "../lib/schema.mjs";
 import { inspectFrontmatter } from "../lib/skillmd.mjs";
@@ -740,11 +740,98 @@ describe("check, one counterexample for each requirement", () => {
     assert.deepEqual(notes(skill("description: x", "Body")), ["2 skills do not say where to report that they are wrong: a-skill, local-skill"]);
     assert.equal(notes(skill("description: a: b", LINK)).filter((note) => /SKILL\.md, line 3: .*Claude Code and Codex repair this/.test(note)).length, 2);
     assert.equal(notes(skill("description: x", `${LINK}${"\nline".repeat(500)}`)).filter((note) => /has 506 lines/.test(note)).length, 2);
-    // A skill kept here is ours to judge in its review.
-    assert.deepEqual(notes(skill("description: x\nallowed-tools: Bash(*)", LINK)), ["a-skill: its frontmatter has allowed-tools"]);
-    assert.deepEqual(notes(skill("description: x\nhooks:\n  Stop:\n    - hooks:\n        - type: command", LINK)), ["a-skill: its frontmatter has hooks"]);
-    assert.deepEqual(notes(skill("description: x", `${LINK}\nNow: !\`git status\``)), ["a-skill: its SKILL.md runs a command when it is loaded"]);
     assert.deepEqual(notes(skill("description: x", `${LINK}\nIn Kotlin \`a!!\` and \`b\` are no command`)), []);
+  });
+
+  describe("what a project publishes takes nothing on a user's computer by itself", () => {
+    const LINK = "https://github.com/o/r/issues/new?template=skill.yml";
+    const skill = (head, body = "") => ({ "SKILL.md": `---\nname: a-skill\ndescription: x${head}\n---\n\n${LINK}\n${body}\n` });
+    const codex = (text, file = "agents/openai.yaml") => ({ ...skill(""), [file]: text });
+    const RUNS = /a-skill: its SKILL\.md runs a command when it is loaded/;
+    const TOOL = /a-skill: its \S*openai\.yaml has dependencies, which can bring a tool/;
+    const FORMS = {
+      hooks: [skill("\nhooks:\n  Stop:\n    - hooks:\n        - type: command"), /a-skill: its frontmatter has hooks/],
+      "allowed tools": [skill("\nallowed-tools: Read"), /a-skill: its frontmatter has allowed-tools/],
+      "a command within a line": [skill("", "Now: !`git status`"), RUNS],
+      "a block of commands": [skill("", "```!\ngit status\n```"), RUNS],
+      // Claude Code runs it wherever the fence stands.
+      "a block of commands in a list": [skill("", "- ```!\n  git status\n  ```"), RUNS],
+      "a block of commands in a quote": [skill("", "> ```!\n> git status\n> ```"), RUNS],
+      "a block of commands after words": [skill("", "State: ```! git status ```"), RUNS],
+      "an MCP server for Codex": [codex("dependencies:\n  tools:\n    - type: mcp\n      value: x\n"), TOOL],
+      "an MCP server written otherwise": [codex('dependencies: {tools: [{type: "\\x6dcp"}]}\n'), TOOL],
+      "an MCP server behind a tag in one line": [codex('dependencies: {tools: [{type: !!str mcp, value: x}]}\n'), /agents\/openai\.yaml cannot be read/],
+      "an MCP server behind an anchor in one line": [codex('dependencies: {tools: [&a {type: mcp, value: x}]}\n'), /agents\/openai\.yaml cannot be read/],
+      "an MCP server behind a byte order mark": [codex("\uFEFFdependencies:\n  tools:\n    - type: mcp\n"), TOOL],
+      "a name outside of ASCII": [{ ...skill(""), "\u00e9.md": "x" }, /may take the place of another file/],
+      "an MCP server in another case of the path": [codex("dependencies:\n  tools:\n    - type: mcp\n", "Agents/openai.yaml"), TOOL],
+      "a file for Codex that nobody can read": [codex("dependencies: !!map\n"), /agents\/openai\.yaml cannot be read/],
+      "a skill within the skill": [{ ...skill(""), "inner/SKILL.md": "---\nname: inner\ndescription: x\n---\n" }, /inner\/SKILL\.md is a skill within the skill/],
+    };
+    /** A repository whose source A publishes `files` as its skill. */
+    const publishing = (files, change = () => {}) => {
+      const { root, up } = synced();
+      for (const [file, text] of Object.entries(files)) write(path.join(up, "skills/a-skill", file), text);
+      edit(path.join(up, "skills/plugins.json"), change);
+      commit(up);
+      sync(root, { log: () => {} });
+      return { root, up };
+    };
+    const allow = (root, entries) => edit(path.join(root, "repos.json"), (config) => (config.repos[0].allow = entries));
+
+    for (const [what, [files, pattern]] of Object.entries(FORMS)) {
+      test(`${what}: refused, and let in only with the content that was seen`, () => {
+        const { root, up } = publishing(files);
+        const errors = check(root).errors.join("\n");
+        assert.match(errors, pattern);
+        const entry = /"(a-skill@[0-9a-f]{64})" in `allow`/.exec(errors)[1];
+        allow(root, [entry]);
+        assert.deepEqual(check(root).errors, []);
+        assert.match(check(root).notes.join("\n"), pattern);
+
+        // Upstream adds something after the owner has looked.
+        write(path.join(up, "skills/a-skill/later.md"), "later");
+        commit(up);
+        sync(root, { log: () => {} });
+        assert.match(check(root).errors.join("\n"), pattern);
+      });
+    }
+
+    test("a name let in for one source says nothing of another", () => {
+      const { root } = publishing(FORMS.hooks[0]);
+      const entry = /"(a-skill@[0-9a-f]{64})"/.exec(check(root).errors.join("\n"))[1];
+      edit(path.join(root, "repos.json"), (config) => config.repos.push({ name: "B", url: "https://github.com/o/B", allow: [entry] }));
+      assert.match(check(root).errors.join("\n"), /a-skill: its frontmatter has hooks/);
+    });
+
+    test("what is empty, a comment or a text takes nothing", () => {
+      const files = { ...skill("\nallowed-tools:\nhooks: {}", "In Kotlin `a!!` and `b`"), "agents/openai.yaml": 'interface:\n  default_prompt: "type: mcp"\n# type: mcp\npolicy:\n  allow_implicit_invocation: true\n' };
+      assert.deepEqual(check(publishing(files).root).errors, []);
+    });
+
+    test("a file for Codex may begin and end as a document of YAML, and name no tool", () => {
+      for (const text of ['---\ninterface:\n  display_name: "A"\n', '\uFEFF# from A\n--- # one\ninterface:\n  display_name: "A"\n... # end\n', 'interface:\n  display_name: "A"\n...\n', "dependencies:\n"]) {
+        assert.deepEqual(check(publishing({ "agents/openai.yaml": text }).root).errors, [], text);
+      }
+    });
+
+    test("names that a Mac takes for one file are found on every computer", () => {
+      assert.deepEqual(mayCollide(["./SKILL.md", "./skill.md", "./a.md"]), ["./SKILL.md", "./skill.md"]);
+      assert.deepEqual(mayCollide(["./SKILL.md", "./\u017FKILL.md"]), ["./\u017FKILL.md"]);
+      assert.deepEqual(mayCollide(["./SKILL.md", "./a/b.md", "./b/b.md"]), []);
+    });
+
+    test("a plugin that is installed by default is refused", () => {
+      const { root } = publishing({}, (metadata) => (metadata.plugins[0].policy = { installation: "INSTALLED_BY_DEFAULT" }));
+      assert.match(check(root).errors.join("\n"), /a-skills: its policy installs it without the user's choice/);
+    });
+
+    test("a skill kept here is judged in its review", () => {
+      const { root } = synced();
+      const file = path.join(root, SKILL);
+      write(file, fs.readFileSync(file, "utf8").replace("\n---\n", "\nallowed-tools: Bash(*)\n---\n"));
+      assert.ok(!check(root).errors.some((error) => /allowed-tools/.test(error)));
+    });
   });
 
   test("a clone that converts line endings passes too", () => {

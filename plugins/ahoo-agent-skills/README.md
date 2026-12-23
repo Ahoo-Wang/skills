@@ -1,6 +1,6 @@
 # Ahoo Agent Skills
 
-Keeps the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) true, short and followed: the skill project-spec
+Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec
 
 ## Skills
 

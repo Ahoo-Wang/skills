@@ -37,7 +37,7 @@ const LANGS = {
       ],
     },
     lead:
-      "Each project's maintainers write skills that teach coding agents how to use their library correctly. Install the plugin for a project and your agent knows its APIs, conventions and migrations.",
+      "Each project's maintainers write skills that teach coding agents how to use their library correctly. Install the plugin for a project, and your agent can look up its APIs, conventions and migrations.",
     stats: (p, s, r) => [
       [p, p === 1 ? "plugin" : "plugins"],
       [s, s === 1 ? "skill" : "skills"],
@@ -113,7 +113,7 @@ const LANGS = {
         ["你的 Agent", "Claude Code · Codex"],
       ],
     },
-    lead: "由各项目维护者编写的 skills，教会编码 Agent 正确使用对应的库。安装某个项目的插件后，你的 Agent 就能掌握它的 API、约定与迁移方法。",
+    lead: "由各项目维护者编写的 skills，教会编码 Agent 正确使用对应的库。安装某个项目的插件后，你的 Agent 就能查阅它的 API、约定与迁移方法。",
     stats: (p, s, r) => [
       [p, "个插件"],
       [s, "个 skills"],
