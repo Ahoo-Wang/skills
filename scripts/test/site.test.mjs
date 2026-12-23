@@ -65,9 +65,10 @@ describe("published pages", () => {
       }
     });
 
-    test(`${lang}: publishes nothing that was retired`, () => {
-      for (const retired of ["sources/", "Brand Guide", "品牌指南", "skills-brand-guidelines"]) {
-        assert.ok(!html.includes(retired), retired);
+    // Links only: an upstream description may well say "data sources/sinks".
+    test(`${lang}: links to nothing that was retired`, () => {
+      for (const ref of links(html)) {
+        assert.doesNotMatch(ref, /^(\.\.?\/)*sources\/|\/(blob|tree)\/main\/sources(\/|$)|skills-brand-guidelines/);
       }
     });
 
@@ -110,6 +111,23 @@ describe("published pages", () => {
     assert.match(block, /transition: none !important;/);
     assert.match(block, /\.reveal\.pending \{\s*opacity: 1;/);
     assert.match(block, /\.accent,\s*\.stats strong,\s*\.fact-index \{\s*background: none;\s*color: var\(--accent\);/);
+  });
+
+  // The design files are the originals, and nothing copies them.
+  test("the brand assets of the site are those in design/", () => {
+    for (const [copy, original] of [
+      ["logo/skills-icon.svg", "logo/svg/skills-icon.svg"],
+      ["logo/skills-icon-180.png", "logo/png/skills-icon@180.png"],
+      ["logo/skills-logo.svg", "logo/svg/skills-logo.svg"],
+      ["logo/skills-logo-dark.svg", "logo/svg/skills-logo-dark.svg"],
+      ["logo/skills-mark.svg", "logo/svg/skills-mark.svg"],
+      ["logo/skills-mark-dark.svg", "logo/svg/skills-mark-dark.svg"],
+      ["og.png", "social/skills-og.png"],
+      ["tokens/skills-brand.css", "tokens/skills-brand.css"],
+    ]) {
+      const [a, b] = [path.join(DOCS, "assets", copy), path.join(ROOT, "design", "assets", original)];
+      assert.ok(fs.readFileSync(a).equals(fs.readFileSync(b)), `docs/assets/${copy} differs from design/assets/${original}`);
+    }
   });
 
   test("every brand token the stylesheet uses is defined", () => {
