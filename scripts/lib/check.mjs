@@ -2,8 +2,8 @@
 // skills match what sync recorded, and every skill is well formed.
 import fs from "node:fs";
 import path from "node:path";
-import { PATHS, deriveFiles, loadPlugins } from "./catalog.mjs";
-import { SkillsError, listDirs, treeHash } from "./fsutil.mjs";
+import { CLAUDE_MANIFEST, CODEX_MANIFEST, PATHS, deriveFiles, loadPlugins } from "./catalog.mjs";
+import { SkillsError, listDirs, listTree, treeHash } from "./fsutil.mjs";
 import { inspectFrontmatter } from "./skillmd.mjs";
 
 /** Longer than this, and Claude Code advises to split a SKILL.md. */
@@ -60,6 +60,11 @@ export function check(root) {
           errors.push(`${plugin.name}/${skill} differs from upstream ${plugin.source.name}; change it upstream, then run npm run sync`);
         }
       }
+      // A hook or a server beside the skills would ship, and build would stamp it.
+      const extra = listTree(dir).filter(
+        (file) => ![`./${CLAUDE_MANIFEST}`, `./${CODEX_MANIFEST}`].includes(file) && !onDisk.some((skill) => file.startsWith(`./skills/${skill}/`)),
+      );
+      if (extra.length) errors.push(`${plugin.name}: ${extra.map((file) => file.slice(2)).join(", ")} is not from upstream; delete it, or run npm run sync`);
     } else if (onDisk.length === 0) {
       errors.push(`${plugin.name}: local plugin has no skills`);
     }
