@@ -100,6 +100,7 @@ describe("published pages", () => {
     assert.match(block, /animation: none !important;/);
     assert.match(block, /transition: none !important;/);
     assert.match(block, /\.reveal\.pending \{\s*opacity: 1;/);
+    assert.match(block, /\.plugin::after \{\s*display: none;/, "the glow");
     assert.match(read("assets/site.js"), /prefers-reduced-motion: reduce/);
   });
 
@@ -222,6 +223,117 @@ describe("language preference", () => {
         }
       }
     }
+  });
+});
+
+describe("page script", () => {
+  const source = read("assets/site.js");
+
+  /** Runs site.js on one element of each kind it looks for. Timers and frames wait. */
+  function load({ reduce = false } = {}) {
+    const element = (props) => {
+      const classes = new Set(props?.classes);
+      const listeners = {};
+      return {
+        style: { setProperty() {} },
+        dataset: {},
+        textContent: "",
+        hidden: false,
+        listeners,
+        classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) },
+        addEventListener: (type, fn) => (listeners[type] = fn),
+        ...props,
+      };
+    };
+    const text = element({ textContent: "/plugin install a@b" });
+    const line = element({ classes: ["t-cmd"], querySelector: () => text });
+    const page = {
+      text,
+      line,
+      above: element({ getBoundingClientRect: () => ({ top: 100 }) }),
+      below: element({ getBoundingClientRect: () => ({ top: 2000 }) }),
+      count: element({ dataset: { count: "34" }, textContent: "34" }),
+      card: element(),
+      status: element(),
+      button: element({ hidden: true, textContent: "Copy", dataset: { copied: "Copied" }, previousElementSibling: element({ textContent: "/plugin list" }) }),
+      copied: [],
+      timers: [],
+      listeners: {},
+      observer: null,
+    };
+    const found = {
+      ".cmd .copy": [page.button],
+      "#copy-status": [page.status],
+      ".terminal-body": [element({ offsetHeight: 200, querySelectorAll: () => [line] })],
+      "[data-count]": [page.count],
+      ".reveal": [page.above, page.below],
+      ".panel, .plugin": [page.card],
+    };
+    class IntersectionObserver {
+      constructor(callback) {
+        page.observer = { callback, seen: new Set() };
+      }
+      observe(target) {
+        page.observer.seen.add(target);
+      }
+      unobserve(target) {
+        page.observer.seen.delete(target);
+      }
+    }
+    vm.runInNewContext(source, {
+      document: { querySelectorAll: (q) => found[q] ?? [], querySelector: (q) => found[q]?.[0] ?? null, createElement: () => element() },
+      window: { IntersectionObserver },
+      IntersectionObserver,
+      matchMedia: (query) => ({ matches: query.includes("prefers-reduced-motion") ? reduce : true }),
+      navigator: { clipboard: { writeText: async (value) => page.copied.push(value) } },
+      addEventListener: (type, fn) => (page.listeners[type] = fn),
+      setTimeout: (fn) => page.timers.push(fn),
+      requestAnimationFrame: () => {},
+      performance: { now: () => 0 },
+      innerHeight: 800,
+    });
+    return page;
+  }
+
+  test("what starts below the fold is hidden until it comes into view", () => {
+    const { above, below, observer } = load();
+    assert.equal(above.classList.contains("pending"), false);
+    assert.equal(below.classList.contains("pending"), true);
+    assert.ok(observer.seen.has(below));
+    observer.callback([{ target: below, isIntersecting: false }]);
+    assert.equal(below.classList.contains("pending"), true);
+    observer.callback([{ target: below, isIntersecting: true }]);
+    assert.equal(below.classList.contains("pending"), false);
+  });
+
+  test("under reduced motion nothing is hidden, typed or counted, and no card follows the pointer", () => {
+    const state = (page) => ({
+      pending: page.below.classList.contains("pending"),
+      lineHidden: page.line.hidden,
+      count: page.count.textContent,
+      glow: "pointermove" in page.card.listeners,
+      timers: page.timers.length,
+    });
+    assert.deepEqual(state(load({ reduce: true })), { pending: false, lineHidden: false, count: "34", glow: false, timers: 0 });
+    // The same page moves otherwise, so the line above says something.
+    assert.deepEqual(state(load()), { pending: true, lineHidden: true, count: "0", glow: true, timers: 1 });
+  });
+
+  test("a page printed while it counts has the final numbers", () => {
+    const { count, listeners } = load();
+    assert.equal(count.textContent, "0");
+    listeners.beforeprint();
+    assert.equal(count.textContent, "34");
+  });
+
+  test("a copied command is announced, and the next one can be", async () => {
+    const { button, status, copied, timers } = load({ reduce: true });
+    assert.equal(button.hidden, false);
+    await button.listeners.click();
+    assert.deepEqual(copied, ["/plugin list"]);
+    assert.deepEqual([button.textContent, status.textContent], ["Copied", "Copied"]);
+    timers.pop()();
+    assert.deepEqual([button.textContent, status.textContent], ["Copy", ""]);
   });
 });
 

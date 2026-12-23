@@ -170,15 +170,9 @@ function revealOnScroll() {
   }
 }
 
-if (motion) {
-  const terminal = document.querySelector(".terminal-body");
-  if (terminal) runTerminal(terminal);
-  document.querySelectorAll("[data-count]").forEach(countUp);
-  revealOnScroll();
-}
-
 // Cards glow where the pointer is.
-if (matchMedia("(hover: hover)").matches) {
+function glowAtPointer() {
+  if (!matchMedia("(hover: hover)").matches) return;
   for (const card of document.querySelectorAll(".panel, .plugin")) {
     card.addEventListener("pointermove", (event) => {
       const box = card.getBoundingClientRect();
@@ -186,4 +180,12 @@ if (matchMedia("(hover: hover)").matches) {
       card.style.setProperty("--my", `${event.clientY - box.top}px`);
     });
   }
+}
+
+if (motion) {
+  const terminal = document.querySelector(".terminal-body");
+  if (terminal) runTerminal(terminal);
+  document.querySelectorAll("[data-count]").forEach(countUp);
+  revealOnScroll();
+  glowAtPointer();
 }

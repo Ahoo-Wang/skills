@@ -1362,7 +1362,11 @@ h1 {
     transform: none;
   }
 
-  .progress {
+  .progress,
+  .panel::before,
+  .plugin::before,
+  .panel::after,
+  .plugin::after {
     display: none;
   }
 }
