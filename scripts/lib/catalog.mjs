@@ -75,7 +75,7 @@ export function readRepos(root) {
     skills_path,
     plugins_path,
   }));
-  return { sources, local: new Set(local) };
+  return { sources, local: new Set(local), allowed: new Map(repos.map(({ name, allow = [] }) => [name, allow])) };
 }
 
 /** What to do about directories under plugins/ that nobody names. */

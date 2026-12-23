@@ -97,8 +97,9 @@ plugins in `skills/plugins.json`. This repository only distributes them:
   Code and Codex marketplaces, the plugin table above, and the
   [website](https://skills.ahoo.me/) pages in `docs/`.
 - `npm run check` re-derives all of that and fails on any difference, on
-  generated skills edited by hand, and on malformed skills. CI runs it with
-  `npm test`.
+  generated skills edited by hand, on malformed skills, and on a mirrored skill
+  that would run something or take a permission on your computer and was not let
+  in here. CI runs it with `npm test`.
 - `.github/workflows/sync-skills.yml` runs the sync every 6 hours and commits
   the result.
 

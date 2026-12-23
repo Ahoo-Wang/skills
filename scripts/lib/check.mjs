@@ -17,9 +17,45 @@ import {
 } from "./catalog.mjs";
 import { SkillsError, listDirs, listTree, treeHash } from "./fsutil.mjs";
 import { inspectFrontmatter } from "./skillmd.mjs";
+import { YamlError, parseYaml } from "./yaml.mjs";
 
 /** Longer than this, and Claude Code advises to split a SKILL.md. */
 const MAX_LINES = 500;
+
+/** What agents/openai.yaml may hold: how a skill is shown, and whether Codex may choose it by itself. */
+const HARMLESS = ["interface", "policy"];
+const isEmpty = (value) => value === null || value === "" || (typeof value === "object" && Object.keys(value).length === 0);
+
+/** Names a Mac takes for one file: those that differ only in case, and any it folds into ASCII. A clone keeps either. */
+export const mayCollide = (files) =>
+  files.filter((file) => /[^ -~]/.test(file) || files.some((other) => other !== file && other.toLowerCase() === file.toLowerCase()));
+
+/** What of a mirrored skill runs, or gets a permission, on a user's computer without the user's doing. */
+function takesOver(dir, text, fields) {
+  const found = ["hooks", "allowed-tools"].filter((field) => Object.hasOwn(fields, field) && !isEmpty(fields[field])).map((field) => `its frontmatter has ${field}`);
+  // Claude Code runs a block that begins with ```! wherever it stands.
+  if (/(?:^|\s)!`[^`]+`|```!/m.test(text)) found.push("its SKILL.md runs a command when it is loaded");
+  const files = listTree(dir);
+  const odd = mayCollide(files);
+  if (odd.length) found.push(`${odd.map((file) => file.slice(2)).join(" and ")} may take the place of another file on a user's computer`);
+  for (const file of files) {
+    // Codex looks for skills in every folder, and macOS for agents/ in any case.
+    if (/\/[^/]+\/SKILL\.md$/i.test(file)) found.push(`${file.slice(2)} is a skill within the skill, which nobody checks`);
+    if (!/\/agents\/openai\.ya?ml$/i.test(file)) continue;
+    try {
+      // What stands around a document means nothing; what the parser has to repair, Codex may read otherwise.
+      const text = fs.readFileSync(path.join(dir, file), "utf8").replace(/^\uFEFF/, "");
+      const { fields: codex, notes } = parseYaml(text.replace(/^(?:[ \t]*(?:#.*)?\r?\n)*---[ \t]*(?:#.*)?\r?\n/, "").replace(/\n\.\.\.[ \t]*(?:#.*)?\s*$/, "\n"));
+      if (notes.length) throw new YamlError(notes.join("; "));
+      const others = Object.keys(codex).filter((key) => !HARMLESS.includes(key) && !isEmpty(codex[key]));
+      if (others.length) found.push(`its ${file.slice(2)} has ${others.join(", ")}, which can bring a tool such as an MCP server`);
+    } catch (error) {
+      if (!(error instanceof YamlError)) throw error;
+      found.push(`its ${file.slice(2)} cannot be read (${error.message})`);
+    }
+  }
+  return found;
+}
 
 function checkSkill(dir, name, mirrored, errors, notes) {
   const file = path.join(dir, "SKILL.md");
@@ -38,10 +74,12 @@ function checkSkill(dir, name, mirrored, errors, notes) {
   if (!fields.description?.trim?.()) errors.push(`${file}: frontmatter has no description`);
   if (typeof fields.metadata === "string" || Array.isArray(fields.metadata)) errors.push(`${file}: Codex loads no skill whose metadata is not a mapping`);
 
-  // Upstream decides what a skill may run; here it is only said.
-  if (mirrored) {
-    for (const field of ["hooks", "allowed-tools"]) if (Object.hasOwn(fields, field)) notes.push(`${name}: its frontmatter has ${field}`);
-    if (/(?:^|\s)!`[^`]+`|^\s*```!/m.test(text)) notes.push(`${name}: its SKILL.md runs a command when it is loaded`);
+  // A skill kept here is judged in its review. The owner lets in what he has seen: another content is asked for again.
+  if (!mirrored) return;
+  const entry = `${name}@${mirrored.hash}`;
+  for (const what of takesOver(dir, text, fields)) {
+    if (mirrored.allow.includes(entry)) notes.push(`${name}: ${what}, which ${PATHS.repos} allows`);
+    else errors.push(`${name}: ${what}. Nothing a project publishes does so on a user's computer unless the owner lets it in: "${entry}" in \`allow\` of its source in ${PATHS.repos}`);
   }
 }
 
@@ -60,9 +98,10 @@ export function check(root) {
   const errors = [];
   const notes = [];
   let sources;
+  let allowed;
   let model;
   try {
-    ({ sources } = readRepos(root));
+    ({ sources, allowed } = readRepos(root));
     model = loadPlugins(root);
   } catch (error) {
     if (error instanceof SkillsError) return { errors: [error.message], notes };
@@ -97,6 +136,7 @@ export function check(root) {
       const extra = (fs.existsSync(dir) ? listTree(dir) : []).filter(
         (file) => !allowed.has(file) && !onDisk.some((skill) => file.startsWith(`./skills/${skill}/`)),
       );
+      if (plugin.meta.policy?.installation === "INSTALLED_BY_DEFAULT") errors.push(`${plugin.name}: its policy installs it without the user's choice`);
       if (extra.length) errors.push(`${plugin.name}: ${extra.map((file) => file.slice(2)).join(", ")} is not from upstream; delete it, or run npm run sync`);
     } else if (onDisk.length === 0) {
       errors.push(`${plugin.name}: local plugin has no skills`);
@@ -105,7 +145,8 @@ export function check(root) {
     for (const skill of onDisk) {
       if (skillOwner.has(skill)) errors.push(`Skill ${skill} is in both ${skillOwner.get(skill)} and ${plugin.name}`);
       skillOwner.set(skill, plugin.name);
-      checkSkill(path.join(dir, "skills", skill), skill, plugin.kind === "generated", errors, notes);
+      const mirrored = plugin.kind === "generated" && { hash: String(plugin.source.skills[skill]), allow: allowed.get(plugin.source.name) ?? [] };
+      checkSkill(path.join(dir, "skills", skill), skill, mirrored, errors, notes);
     }
 
     const ui = plugin.codex.interface ?? {};

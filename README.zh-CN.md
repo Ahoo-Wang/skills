@@ -88,8 +88,8 @@ codex plugin add ahoo-wow-skills@ahoo-skills
 - `npm run build` 从 `skills.lock.json` 和 `plugins/` 派生其余一切：两份插件清单、
   内容派生的版本号、Claude Code 与 Codex 的 marketplace、上面的插件表，以及 `docs/` 中的
   [网站](https://skills.ahoo.me/zh-CN/)页面。
-- `npm run check` 重新派生并比对，任何差异、手工修改过的生成 skill 或格式错误的 skill
-  都会失败。CI 通过 `npm test` 运行它。
+- `npm run check` 重新派生并比对，任何差异、手工修改过的生成 skill、格式错误的 skill，
+  以及会在你的电脑上自动运行或获取权限、又未经本仓库放行的镜像 skill，都会失败。CI 通过 `npm test` 运行它。
 - `.github/workflows/sync-skills.yml` 每 6 小时同步一次并提交结果。
 
 插件版本号为 `1.0.0+<插件文件哈希>`，仅当该插件内容变化时才会改变。

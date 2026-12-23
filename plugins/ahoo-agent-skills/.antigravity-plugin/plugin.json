@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ahoo-agent-skills",
   "displayName": "Ahoo Agent Skills",
-  "description": "Keeps the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) true, short and followed: the skill project-spec",
-  "version": "1.0.0+a8285c5515a3",
+  "description": "Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec",
+  "version": "1.0.0+0db1afb83cec",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use project-spec to find out why agents do not follow the rules of this repository."
