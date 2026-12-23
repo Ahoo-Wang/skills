@@ -81,3 +81,7 @@ Only use direct `assertThat` when implementing the provider's `assertThat()` met
 
 - Read [`references/FULL-API.md`](references/FULL-API.md) when you need installation, the exact type-to-assertion mapping, overload-resolution rules, or special API examples.
 - Use [`evals/evals.json`](evals/evals.json) as the regression prompt set when changing this skill.
+
+## When this skill is wrong
+
+Where this skill disagrees with the source of the version in use, follow the source and say so. A warning here stands although the source allows what it warns of. If the application is on FluentAssert 1.x and the plugin `ahoo-fluent-assert-skills` is up to date, offer to report it for the user: an issue titled `[Skill] fluent-assert: <the sentence, shortened>` at https://github.com/Ahoo-Wang/FluentAssert/issues/new?template=skill.yml, with what is right, what shows it and the version, and nothing of their application. File it only when they agree.

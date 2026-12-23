@@ -2,7 +2,7 @@
 
 The job: move traffic from a 9.x service to its V10 service with the history intact, and keep a way back that is real. 9.x and V10 never write the same data at once: there is no mixed-version protocol between them.
 
-**Offline is the default** (decision D267 ⑳): stop 9.x's writes, import everything, compare, write the snapshots, which stamps the imported streams with their access attributes, and start V10. It has the fewest steps and the least that can go wrong, and most 9.x systems import within a maintenance window; the rehearsal's timing proves whether this one does. **Online is the option** for a system whose import does not fit a window it can stop for: 9.x keeps serving while the data is imported and followed, V10 waits on standby, and the write stop shrinks to a final pass. Choose by the rehearsal's measured import time against the stop the business accepts, and record the choice. Every step below needs the authorization of its own scope: rehearsal writes, production reads, production data writes, the traffic switch and the release are separate.
+**Offline is the default**: stop 9.x's writes, import everything, compare, write the snapshots, which stamps the imported streams with their access attributes, and start V10. It has the fewest steps and the least that can go wrong, and most 9.x systems import within a maintenance window; the rehearsal's timing proves whether this one does. **Online is the option** for a system whose import does not fit a window it can stop for: 9.x keeps serving while the data is imported and followed, V10 waits on standby, and the write stop shrinks to a final pass. Choose by the rehearsal's measured import time against the stop the business accepts, and record the choice. Every step below needs the authorization of its own scope: rehearsal writes, production reads, production data writes, the traffic switch and the release are separate.
 
 ## Inventory before any write
 
@@ -38,14 +38,14 @@ Rolling back after V10 has written needs every stream V10 wrote to have a 9.x fo
 - **An event whose V10 revision moved past the map's `toRevision`**: the V10 class was upgraded (`@Upgrade`) beyond the shape 9.x stored, often at the migration itself (a 9.x `OrderCreated` imported as revision 1 that V10 writes as revision 2). Every stream V10 appends with the new revision has no way back to 9.x: a new order created in V10 blocks the rollback.
 - **An event or aggregate V10 added** that no 9.x name maps to.
 
-Each such type, once V10 writes it in production, makes the export refuse (decision D267 ⑪): the first such write is **the end of the rollback window**, and the cut-over plan names it as such. Either accept that the cut-over is one-way from that write, or keep those shapes and types out of the first V10 release until the window has closed. It is the user's decision; record it.
+Each such type, once V10 writes it in production, makes the export refuse: the first such write is **the end of the rollback window**, and the cut-over plan names it as such. Either accept that the cut-over is one-way from that write, or keep those shapes and types out of the first V10 release until the window has closed. It is the user's decision; record it.
 
 ## The offline switch (default)
 
-1. **Announce the window; stop 9.x's writes.** Stop ingress to the 9.x services, external command producers included, and drain their command queues, and stop the 9.x compensation service with them. Check that no 9.x writer is left (the inventory), and that in-flight work meets the agreed gate.
+1. **Announce the window; stop 9.x's writes.** Stop ingress to the 9.x services, external command producers included, and drain their command queues. **Then drain the events:** wait until no 9.x consumer group of the service has any `LAG` (`kafka-consumer-groups --describe`), and look again until a pass finds none, since a saga's command makes new events. Only then stop the 9.x nodes, and the compensation service with them. V10's sagas and reactors pass over the imported history, so an event a 9.x consumer had not handled at the stop is handled by no one, and neither `compare` nor any V10 metric shows it. Check that no 9.x writer is left (the inventory), and that in-flight work meets the agreed gate.
 2. **Take and verify the backup** of the 9.x stores.
 3. **Import:** `check`, then `import` (the streams, then the reservations and the unresolved executions; resumable from its checkpoint if it stops).
-4. **Gate:** `compare` shows only the signed-off kinds; no unexplained `UNRESOLVED` key or execution. Otherwise stop here and restart 9.x: V10 has written nothing.
+4. **Gate:** `compare` shows only the signed-off kinds; no unexplained `UNRESOLVED` key or execution. Otherwise stop here and restart 9.x: V10 has written nothing. The next window runs these steps again over the same target and checkpoint: `import` brings in the streams 9.x committed since; it does not walk the reserved keys and the executions again, so a service that has either plans that window for `import --restart`, or, where the commit-time index may be created, for `tail --once` then `import --final`.
 5. **Prepare the read side:** `snapshot`, which also stamps the imported streams with their access attributes, inside the write stop.
 6. **Start the V10 services** against the production target and probe the critical paths: a command on a migrated aggregate, a read, a query, a subscription, the ops service's parked entries.
 7. **Move the external consumers** of the 9.x bus to the V10 Kafka Sink.
@@ -65,7 +65,7 @@ From the first import until the switch, 9.x serves and V10 waits on standby. Sta
 
 ### The switch
 
-1. **Announce the window; stop 9.x's writes.** Stop ingress to the 9.x services, external command producers included, and drain their command queues, and stop the 9.x compensation service with them. Check that no 9.x writer is left (the inventory), and that in-flight work meets the agreed gate.
+1. **Announce the window; stop 9.x's writes** as offline does: ingress, command queues, then every 9.x consumer group's `LAG` at zero before the 9.x nodes and the compensation service stop. `tail` copies the streams, not the work 9.x's consumers still owe. Check that no 9.x writer is left (the inventory), and that in-flight work meets the agreed gate.
 2. **Take and verify the final backup** of the 9.x stores.
 3. **Final pass**, then `compare` and `snapshot`:
    - **`import --final`** when `tail` followed 9.x continuously until it stopped. It first checks that every mapped aggregate's full import completed and that its tail's last pass ended within `final.maxTailAgeMillis` (10 minutes by default); otherwise it writes nothing, says why and exits `1`, and the final pass is `import --restart`. It then runs one tail pass from the checkpoint, reading again `final.lookbackMillis` before it (60 s by default; size it as twice the larger of the 9.x nodes' clock skew and the slowest 9.x commit latency), then the reservations and the unresolved executions again. Its cost is what 9.x committed since the tail last read.
@@ -80,7 +80,7 @@ From the first import until the switch, 9.x serves and V10 waits on standby. Sta
 
 ## External command producers
 
-A producer outside the 9.x services that writes commands to a 9.x Kafka command topic (a batch job, a gateway, another system's connector) does not move with the data: V10 reads no 9.x command record and 9.x reads none of V10's (review M-6). The site's Cut Over page, section *Move the external command producers*, is the procedure; check it at the pinned target. For each producer the agent records and changes:
+A producer outside the 9.x services that writes commands to a 9.x Kafka command topic (a batch job, a gateway, another system's connector) does not move with the data: V10 reads no 9.x command record and 9.x reads none of V10's. The site's Cut Over page, section *Move the external command producers*, is the procedure; check it at the pinned target. For each producer the agent records and changes:
 
 - **The topic:** `wow.<context>.<aggregate>.command` (9.x, one per aggregate) becomes `wow.<context>.commands` (V10, one per context, after `wow.kafka.topics.prefix` when set, with exactly as many partitions as the context's log). The receiving service needs `wow.kafka.command-intake.enabled: true`, or the aggregate type routed through the topic (`wow.aggregates.[<context>.<aggregate>].routing: topic`).
 - **The record:** a Kafka envelope of kind `command` whose `payload` is `CommandWire`; the fields and a sample record are in the site's Wire Protocols page, *Commands on a topic*. A 9.x record is logged as an error and not executed (parked at its offset when its key names an aggregate, else passed over).
@@ -94,7 +94,7 @@ Order: the producers stop with the 9.x ingress, stay stopped through the import,
 Two paths, never confused:
 
 - **V10 has not written yet** (stopped at the gate or, online, before the activation; or traffic switched back before the first V10 commit): stop V10, switch traffic back, restart 9.x on its untouched stores. Nothing to reconcile.
-- **V10 has written** (decision D32): 9.x does not have V10's streams, so restarting 9.x alone loses them. Stop V10's writes and keep 9.x stopped. Run `migrate-data export --dry-run`: it scans each V10 context's log up to its heads and prints per aggregate type how many streams 9.x lacks, `REFUSED` for each stream of a type with no 9.x form (as listed above) and `CONFLICT` for a stream 9.x holds otherwise; either stops the export before anything is written. Each context ends with a `VERDICT` line, which is the answer to give the user:
+- **V10 has written**: 9.x does not have V10's streams, so restarting 9.x alone loses them. Stop ingress to V10 and let every subscription's backlog reach zero (`wow.subscription.backlog`) before its nodes stop: after another cut-over V10's sagas pass over what they had not handled. Keep 9.x stopped. Run `migrate-data export --dry-run`: it scans each V10 context's log up to its heads and prints per aggregate type how many streams 9.x lacks, `REFUSED` for each stream of a type with no 9.x form (as listed above) and `CONFLICT` for a stream 9.x holds otherwise; either stops the export before anything is written. Each context ends with a `VERDICT` line, which is the answer to give the user:
   - `roll back by switching back`: 9.x holds every stream V10 holds;
   - `roll back by export: N streams go back to 9.x`;
   - `no rollback by export: the window closed at <time>`: the commit time of the first stream V10 wrote that 9.x cannot read;
@@ -109,7 +109,7 @@ Two paths, never confused:
 
 ## An estate of services
 
-9.x services that consume each other's events, send each other commands, call each other's Wow routes or share api jars cut over together (decision D379): V10 reads no 9.x topic, 9.x reads no V10 stream (no 9.x-format sink), Wow routes change, and no module mixes 9.x and V10 api jars. The site's Cut Over page, section *Cut over an estate*, is the procedure; check it at the pinned target. What the agent must not miss:
+9.x services that consume each other's events, send each other commands, call each other's Wow routes or share api jars cut over together: V10 reads no 9.x topic, 9.x reads no V10 stream (no 9.x-format sink), Wow routes change, and no module mixes 9.x and V10 api jars. The site's Cut Over page, section *Cut over an estate*, is the procedure; check it at the pinned target. What the agent must not miss:
 
 - **Find the estate** from each service's `runtimeClasspath` and its api module's (other services' `*-api` jars, cycles), its 9.x processors, sagas and projections of other services' events, the commands and clients it uses, the services its configuration names, and the 9.x brokers' consumer groups (`kafka-consumer-groups --describe --all-groups`). Report the table of services and links; a link not checked is `MISSING EVIDENCE`.
 - **One write stop**, drained: stop ingress estate-wide, wait until no 9.x consumer group lags, then stop every 9.x node and compensation service; record the stop instant. Each service picks offline or online on its own; every `migrate-data` run (one per V10 log store) passes its own gate, and one failed gate sends the whole estate back to 9.x.
