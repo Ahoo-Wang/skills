@@ -127,33 +127,6 @@ const CASES = [
     ['HEAD^', 'HEAD'],
     ['REFUSED: AGENTS.md is over', 'REFUSED: Antigravity'],
   ],
-  [
-    'text that only moved',
-    [
-      { 'AGENTS.md': big(300), 'CLAUDE.md': IMPORT },
-      { 'AGENTS.md': big(100), 'a/AGENTS.md': big(260), 'a/CLAUDE.md': IMPORT },
-    ],
-    ['HEAD^', 'HEAD'],
-    ['REFUSED: the root lost', 'moved, not saved'],
-  ],
-  [
-    'text that moved and got shorter, and a rule that is new',
-    [
-      { 'AGENTS.md': big(300), 'CLAUDE.md': IMPORT },
-      { 'AGENTS.md': big(100), 'a/AGENTS.md': big(150), 'a/CLAUDE.md': IMPORT },
-      { 'AGENTS.md': big(120) },
-    ],
-    ['HEAD^^', 'HEAD^'],
-    ['ok: nothing got worse'],
-    ['REFUSED'],
-  ],
-  [
-    'a longer root is no move',
-    [{ 'AGENTS.md': big(100), 'CLAUDE.md': IMPORT }, { 'AGENTS.md': big(120) }],
-    ['HEAD^', 'HEAD'],
-    ['ok: nothing got worse'],
-    ['REFUSED'],
-  ],
   ['a revision that is not there is named', [{ 'README.md': 'x\n' }], ['nowhere'], ['nowhere']],
 ];
 

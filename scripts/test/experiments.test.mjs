@@ -68,7 +68,8 @@ test("every skill kept here has a result that stands for its present state", () 
   };
   test("a changed skill: passes when it was taken back and the skill is as before", () => {
     const same = hub();
-    const all = entries(same);
+    // The entries that were measured with these two cases.
+    const all = entries(same).slice(0, 2);
     const standing = all.findLast((e) => !e.takenBack).skill;
     save(same, [...all, method(bad, { takenBack: true, against: standing })]);
     // Only what holds for any state of the skill: the entry itself is in order, and the one before it still stands.
