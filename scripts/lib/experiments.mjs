@@ -56,6 +56,9 @@ export const countOf = ({ marks, findings, result }, side) => ({
   bytes: result?.[side]?.bytes,
 });
 
+/** The text that stands after some entries. */
+export const standing = (entries) => entries.findLast((e) => !e.takenBack)?.skill;
+
 /** The states that teach what `skill` does: those from which only facts were corrected since. */
 export function sameText(entries, skill) {
   const way = wayTo(entries);
@@ -92,30 +95,43 @@ export function takesOf(runs, states, name) {
 /** The row of an entry for a run. */
 export const rowOf = (run, { sides, returned }) => ({ case: returned.case, questions: returned.questions, skill: countOf(returned, sides.skill), against: countOf(returned, sides.against), run });
 
+/** The runs of a changed skill beside a text, on one case or on all, in the order in which they were made. */
+const besides = (runs, skill, same, name) =>
+  ordered(runs).filter(([, run]) => run.skill === skill && run.against !== skill && same.has(run.against) && isWhole(run.returned) && (!name || run.returned.case === name));
+
+/** Why a changed skill is not measured once more on a case; null when it may be. Whoever could go on until it suits would let anything through. */
+export function enough(entries, runs, name, skill, model) {
+  const own = besides(runs, skill, sameText(entries, standing(entries)), name).filter(([, run]) => !model || run.model === model);
+  return own.length < TAKES.skill ? null : `${skill} was measured ${own.length} times on ${name}, and that is all: ${own.map(([run]) => run).join(", ")}`;
+}
+
 /**
- * What was measured of a changed skill, after the entries that stand: all runs of
- * it, and all takes of the present text there were when it was measured last.
- * Nobody chooses among them, or it would be the ones that suit.
+ * What was measured of a changed skill beside the text `against`: its first two
+ * runs of every case on the model of the last one, and all takes of that text
+ * there were by then. Nobody chooses among them, or it would be the ones that suit.
+ * `elsewhere` are its runs on other models.
  */
-export function measured(entries, runs, skill) {
-  const same = sameText(entries, entries.findLast((e) => !e.takenBack)?.skill);
-  const own = ordered(runs).filter(([, run]) => run.skill === skill && run.against !== skill && isWhole(run.returned));
-  const model = own.at(-1)?.[1].model;
-  const cases = own.filter(([, run]) => run.model === model).map(([name, run]) => rowOf(name, run));
-  const kept = [...new Set(cases.map((c) => c.case))].flatMap((name) => {
-    const last = cases.findLast((c) => c.case === name).run;
+export function measured(entries, runs, skill, against = standing(entries)) {
+  const same = sameText(entries, against);
+  const all = besides(runs, skill, same);
+  const model = all.at(-1)?.[1].model;
+  const names = [...new Set(all.map(([, run]) => run.returned.case))];
+  const cases = names.flatMap((name) => all.filter(([, run]) => run.model === model && run.returned.case === name).slice(0, TAKES.skill)).map(([name, run]) => rowOf(name, run));
+  const kept = names.flatMap((name) => {
+    const last = cases.findLast((c) => c.case === name)?.run;
     const until = ordered(runs).slice(0, ordered(runs).findIndex(([run]) => run === last) + 1);
     return takesOf(Object.fromEntries(until), same, name)
       .filter((take) => take.model === model)
       .map(({ run, side, full, serious, bytes }) => ({ case: name, run, side, full, serious, bytes }));
   });
+  const elsewhere = [...new Set(all.map(([, run]) => run.model))].filter((m) => m !== model);
   // As it stands in the file, where what is not there has no name.
-  return JSON.parse(JSON.stringify({ cases, kept }));
+  return JSON.parse(JSON.stringify({ cases, kept, elsewhere }));
 }
 
 /** The kept take that stands beside a changed skill next, of those with their work; or why there is none, as a text. */
 export function nextTake(entries, runs, name, skill) {
-  const all = takesOf(runs, sameText(entries, entries.findLast((e) => !e.takenBack)?.skill), name);
+  const all = takesOf(runs, sameText(entries, standing(entries)), name);
   const takes = all.filter((take) => take.model === all.at(-1).model);
   if (takes.length < TAKES.against) return `${name} has ${takes.length} takes of the present text${takes.length ? ` on ${takes[0].model}` : ""}, and needs ${TAKES.against}; make two at a time with \`itself\`, before the skill is changed`;
   const beside = Object.values(runs).filter((run) => run.skill === skill).map((run) => takeOf(run, "", run.sides.against).file);
@@ -172,8 +188,11 @@ function incomplete(entry, exams, runOf, same) {
   // By the line of today a change needs two takes, and to take it back one is enough.
   const by = Object.hasOwn(entry, "kept");
   const rows = names.map((name) => (cases ?? []).filter((c) => c.case === name).length);
-  const enough = by ? (n) => n >= TAKES.skill : entry.takenBack ? (n) => n >= 1 : (n) => n === 1;
-  if (!rows.every(enough) || rows.reduce((a, b) => a + b, 0) !== cases.length) return `needs every case (${names.join(", ")}) ${by ? "twice" : "once"}`;
+  const total = rows.reduce((a, b) => a + b, 0);
+  const wanted = by ? TAKES.skill : 1;
+  // A text may be dropped after any run; then there is no more to enter than was run.
+  const fits = entry.takenBack && !by ? total > 0 && rows.every((n) => n <= TAKES.skill) : rows.every((n) => n === wanted);
+  if (!fits || total !== cases.length) return `needs every case (${names.join(", ")}) ${by ? "twice" : "once"}`;
   const runs = cases.map((c) => c.run).filter(Boolean);
   if (new Set(runs).size !== runs.length) return "names one run twice";
   const ids = runs.map((name) => runOf(name)?.returned?.id).filter(Boolean);
@@ -254,7 +273,9 @@ export function shortfall(entry, { exams, bare = [], before, earlier = [], runOf
   }
   if (entry.change !== "method") return isLink(entry.shown) ? null : "needs the link that shows it (`shown`)";
   if (entry.skill === entry.against) return "compares a text with itself";
-  if (entry.against !== before.skill) return `is compared with ${entry.against ?? "nothing"}, not with what stood before it (${before.skill})`;
+  // What missed may be entered when another change has come before it.
+  const stood = entry.takenBack && earlier.some((e) => !e.takenBack && e.skill === entry.against);
+  if (entry.against !== before.skill && !stood) return `is compared with ${entry.against ?? "nothing"}, not with what stood before it (${before.skill})`;
   const reason = incomplete(entry, exams, runOf, sameText(earlier, entry.against));
   if (reason) return reason;
   if (entry.takenBack) return null;
@@ -285,16 +306,17 @@ export function unaddable(entry, { n, previous, cases, earlier = [], runs = {} }
   if (entry.date < previous?.date) return `is dated ${entry.date}, before the entry above it (${previous.date})`;
   if (entry.change !== "method") return null;
   const rows = entry.cases ?? [];
-  const missing = casesOf(cases, n, entry.date).filter((c) => !rows.some((r) => r.case === c.case));
+  const missing = casesOf(cases, n, entry.date).filter((c) => !entry.takenBack && !rows.some((r) => r.case === c.case));
   if (missing.length) return `needs ${missing.map((c) => c.case).join(", ")} too: a case that this change ends is still measured`;
   if (rows.some((r) => !r.run && !r.lost)) return "needs the `run` of every case (`experiment.mjs record` writes it)";
   if (!Object.hasOwn(entry, "kept") && !entry.takenBack) return "needs `kept`, the takes of the present text (`experiment.mjs entry` writes the entry)";
   // Written once more from all runs: what was left out, or chosen, does not come out the same.
-  const all = measured(earlier, runs, entry.skill);
+  const all = measured(earlier, runs, entry.skill, entry.against);
   const same = (a, b) => isDeepStrictEqual(...[a, b].map((list) => list.map((row) => JSON.stringify(Object.entries(row).sort())).sort()));
-  if (!same(rows.filter((r) => !r.lost), all.cases)) return `does not hold every run of its text, as it is recorded: ${all.cases.map((c) => c.run).join(", ") || "none"} (\`experiment.mjs entry\` writes the entry)`;
+  if (!same(rows.filter((r) => !r.lost), all.cases)) return `does not hold the runs of its text as they are recorded: ${all.cases.map((c) => c.run).join(", ") || "none"} (\`experiment.mjs entry\` writes the entry)`;
   if (Object.hasOwn(entry, "kept") && !(Array.isArray(entry.kept) && same(entry.kept, all.kept))) return "does not hold every take of the present text there was when it was measured, as it was read last (`experiment.mjs entry` writes the entry)";
-  return null;
+  const silent = all.elsewhere.find((model) => !entry.why?.includes(model));
+  return silent ? `says nothing in \`why\` of the runs of its text on ${silent}` : null;
 }
 
 /** All runs that are kept of a skill, by name. */

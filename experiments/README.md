@@ -47,11 +47,14 @@ a line that moves holds for later changes only: an entry without `kept` was meas
 by the one before, one take of each and all cases together, and what it won is no
 credit.
 
-**Nobody chooses the takes.** An entry holds every recorded run of the changed text,
-and every take of the present text there was when it was measured last, each as it
-was read last. `entry` writes it, and `added` writes it once more and compares. A
-text that was tried and recorded has an entry, taken back or not. Takes that are
-made when the result is known count for nothing.
+**Nobody chooses the takes.** An entry holds the first two runs of the changed text
+on every case, and every take of the present text there was by the second of them,
+each as it was read last. `entry` writes it, and `added` writes it once more and
+compares. A third run is refused, and one that was made all the same counts for
+nothing, as do takes of the present text made after the second: whoever may go on
+until it suits gets anything through. A text that was tried and recorded has an
+entry, taken back or not. Only runs on the model of the last one count; `why` names
+the other models on which the text was measured, and says what came out.
 
 **Why it is so.** Four takes of the present text, with nothing changed, answered
 20, 20, 20 and 18 questions on `cosec`, 20 each time on `simba`, and 12, 11, 11 and
@@ -85,7 +88,8 @@ So the line is good at what matters most, rules that get lost, and soft on small
 harm: a single question lost passes about every second time. The base is thin, so
 compute it again when there are more takes. A result advises the owner, who may take
 a refused change with an `owner` entry. After some changes, compare the present text
-with that of an entry far back (`prepare` with its revision in place of `kept`).
+with that of an entry far back (`prepare` with its revision in place of `kept`, which
+takes only a text that once stood).
 
 **What tells nothing.** `node scripts/experiment.mjs takes project-spec` shows how
 much the takes of the present text differ, and sorts the questions. One that is
@@ -171,19 +175,24 @@ is a session of its own:
    2026-12-22; `<model>` is the full name that their transcripts show. This writes
    `experiments/project-spec/runs/<date>-<case>-<n>.json` and the work itself into
    `takes/`, which are never changed again. `npm test` counts the numbers of an
-   entry again from them.
+   entry again from them. A model that no run has yet is refused, because a name
+   written wrongly would part the run from all others: add `new-model` when it is one.
 7. Look at the work, not only at the numbers: open what a doer made beside the
    kept one, and show the owner where they differ. A person sees at once what no
    question asks.
 8. Write the entry with `node scripts/experiment.mjs entry project-spec`, which says
-   too whether the change reaches the line. For a text that is no longer in the
-   checkout, add its state. Say in `why` what changed, and which report or experience
-   asked for it. Commit it with its runs and takes, and ask
-   `node scripts/experiment.mjs added origin/main`, as CI does.
+   too whether the change reaches the line, and which other texts were run and have no
+   entry yet. For such a text, which is no longer in the checkout, add its state. Say
+   in `why` what changed, and which report or experience asked for it. Commit it with
+   its runs and takes, and ask `node scripts/experiment.mjs added origin/main`, as CI
+   does.
 
-After the first take of every case a change may be taken back already, when it is
-clear enough. To stand, it needs two of each. When another model stands behind
-`sonnet`, `record` refuses a run beside a take of the old one, and step 1 begins anew.
+A change may be taken back after any run, when it is clear enough; its entry then
+holds what was run. To stand, it needs two of each case. When another change reaches
+`main` first, what was measured beside the text before it can only be entered as taken
+back, and the change is measured anew, beside the text that stands then. When another
+model stands behind `sonnet`, `record` refuses a run beside a take of the old one, and
+step 1 begins anew.
 
 Two takes of the present text cost about 8 million tokens on Sonnet, and a change
 about 10, which is estimated until one was measured (2026-12-23; `takes` shows the

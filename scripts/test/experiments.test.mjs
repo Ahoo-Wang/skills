@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadPlugins } from "../lib/catalog.mjs";
-import { EXPERIMENTS, missingResults, nextTake, stateOf, unaddable } from "../lib/experiments.mjs";
+import { EXPERIMENTS, enough, missingResults, nextTake, runsOf, stateOf, unaddable } from "../lib/experiments.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "experiments-"));
@@ -407,19 +407,49 @@ test("every skill kept here has a result that stands for its present state", () 
     put("cosec-01", { ...read("cosec-9"), model: "older", date: "2026-12-22", takes: { a: { file: "takes/x", model: "older" }, b: { file: "takes/y", model: "older" } } });
     assert.equal(added(entry), "");
     without("cosec-01");
-    // Three times measured, and the best two entered.
-    put("simba-3", { ...read("simba-0"), takes: { a: { file: "takes/new-simba-3", model: "m" }, b: read("simba-0").takes.b } });
-    assert.match(added(entry), /does not hold every run of its text, as it is recorded: .*runs\/simba-3\.json/);
+    // Measured a third time because it missed: that counts for nothing, and neither do the takes made meanwhile.
+    const OWN = /does not hold the runs of its text as they are recorded: /;
+    put("simba-3", { ...read("simba-0"), date: "2026-12-25", takes: { a: { file: "takes/new-simba-3", model: "m" }, b: read("simba-0").takes.b } });
+    put("simba-late", { ...read("simba-9"), date: "2026-12-25", takes: { a: late(2, "a"), b: late(2, "b") } });
+    assert.equal(added(entry), "");
+    const third = entry.cases.map((c) => (c.run === "runs/simba-1.json" ? { ...c, run: "runs/simba-3.json" } : c));
+    assert.match(added({ ...entry, cases: third }), OWN);
+    const runs = runsOf(dir, "project-spec");
+    assert.match(enough([first], runs, "simba", state), /was measured 3 times on simba, and that is all: runs\/simba-0\.json, runs\/simba-1\.json, runs\/simba-3\.json/);
+    assert.equal(enough([first], runs, "simba", "another"), null);
+    assert.equal(enough([first], runs, "simba", state, "newer"), null, "on a new model it begins anew");
     without("simba-3");
+    without("simba-late");
+    // Compared with another text than the present one: no run of this entry.
+    put("simba-old", { ...read("simba-0"), date: "2026-12-22", against: "0" });
+    assert.equal(added(entry), "");
+    without("simba-old");
+    // It missed on the model of before, and somebody has to say so.
+    put("simba-older", { ...read("simba-0"), date: "2026-12-22", model: "older" });
+    assert.match(added(entry), /says nothing in `why` of the runs of its text on older/);
+    assert.equal(added({ ...entry, why: "On older it missed." }), "");
+    without("simba-older");
     // A blank more, so that it is another text, and the runs of the one that missed named nowhere.
     put("simba-4", { ...read("simba-0"), skill: "0" });
     assert.match(added(entry), /runs\/simba-4\.json is of 0, a text that no entry speaks of/);
     without("simba-4");
     // One take of a case is enough to take a change back, and then too all of them are named.
     const { kept, ...one } = { ...entry, takenBack: true, cases: entry.cases.filter((c) => c.run.endsWith("-0.json")) };
-    assert.match(added(one), /does not hold every run of its text/);
+    assert.match(added(one), OWN);
     for (const name of NAMES) without(`${name}-1`);
     assert.equal(added(one), "");
+    // Dropped after its first case: that one is entered, and no more was run.
+    for (const name of ["simba", "none"]) without(`${name}-0`);
+    const dropped = { ...one, cases: one.cases.filter((c) => c.case === "cosec") };
+    assert.deepEqual([added(dropped), missingResults(dir, model).filter((x) => !x.includes("no entry")).join()], ["", ""]);
+    assert.match(added({ ...dropped, cases: [] }), /./);
+    assert.match(added({ ...dropped, takenBack: undefined }), /needs simba, none too/);
+    // Another change came first: what missed is entered beside the text for which it was measured, and does not stand.
+    const other = { date: day(0), skill: "9", change: "owner", why: "x", shown: "https://example.com/a" };
+    const checked = (e) => added(e, [other]) + verdict(e, [other]);
+    assert.doesNotMatch(checked(dropped), /is compared with|does not hold/);
+    assert.match(verdict({ ...dropped, against: "0" }, [other]), /is compared with 0, not with what stood before it \(9\)/);
+    assert.match(verdict({ ...entry }, [other]), /is compared with .*, not with what stood before it \(9\)/);
   });
 }
 
@@ -513,17 +543,18 @@ test("every skill kept here has a result that stands for its present state", () 
     assert.match(reason(newer, { ...newer, date: day(-1) }), /entry 3: is dated/);
     assert.match(reason({ ...newer, date: "x" }), /entry 2: has no date/);
     const cases = [{ case: "cosec", lost: "x" }, { case: "simba", lost: "y" }];
-    // One take is enough to take a change back, and not to let it stand.
+    // One take of one case is enough to take a change back, and not to let it stand.
     const method = { date: day(0), change: "method", takenBack: true, cases };
     assert.equal(reason(method), "");
     assert.match(reason({ ...method, takenBack: undefined }), /needs `kept`/);
     assert.match(reason({ ...method, cases: [cases[0], { case: "simba" }] }), /needs the `run` of every case/);
     fs.writeFileSync(file, JSON.stringify([cosec, { ...simba, until: day(0) }]));
-    assert.match(reason({ ...method, cases: cases.slice(0, 1) }), /needs simba too/);
+    assert.equal(reason({ ...method, cases: cases.slice(0, 1) }), "");
+    assert.match(reason({ ...method, takenBack: undefined, cases: cases.slice(0, 1) }), /needs simba too/);
     // A case from an entry on is asked of that entry and of those behind it, and of none before.
-    for (const [from, why] of [[2, /needs simba too/], [3, /^$/]]) {
+    for (const [from, why] of [[2, /needs simba too/], [3, /needs `kept`/]]) {
       const later = start([cosec, { ...simba, since: undefined, from }]);
-      save(later, [...entries(later), { ...method, cases: cases.slice(0, 1) }]);
+      save(later, [...entries(later), { ...method, takenBack: undefined, cases: cases.slice(0, 1) }]);
       assert.match(added(later).stderr, why);
     }
   });
@@ -688,6 +719,18 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.deepEqual([id, folder, kept, args.ready], [args.id, args.dir, {}, { a: false, b: false }]);
   });
 
+  test("a prepared case: puts nothing beside the skill that never stood", () => {
+    git(dir, "checkout", "-q", "-b", "x");
+    commit(dir);
+    fs.appendFileSync(path.join(dir, SKILL, "SKILL.md"), "\nmore\n");
+    const { stderr } = spawnSync("node", [tool, "prepare", "project-spec", "simba", path.join(tmp, "round"), "x"], { encoding: "utf8" });
+    assert.match(stderr, /project-spec at x is [0-9a-f]{12}, a text that never stood/);
+    assert.equal(fs.existsSync(path.join(tmp, "round")), false);
+    edit(path.join(dir, SKILL, "SKILL.md"), (text) => text.replace("\nmore\n", ""));
+    git(dir, "reset", "-q", "main");
+    git(dir, "checkout", "-q", "main");
+  });
+
   test("a prepared case: never had rules when the case is bare", () => {
     write(origin, "wiki/CLAUDE.md", "x\n");
     write(origin, "skills/a/SKILL.md", "x\n");
@@ -733,6 +776,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m").stderr, /Usage/);
     assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "0", "x").stderr, /Say what the run cost/);
     assert.equal(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "m", "900", "60").status, 0);
+    assert.match(run("record", "project-spec", file, path.join(tmp, "two.sides/sides.json"), "M", "900", "60").stderr, /No run is on M yet, only on m; when it is the name of a new model, add `new-model`/);
     const recorded = JSON.parse(fs.readFileSync(path.join(own, `runs/${day(0)}-simba-1.json`), "utf8"));
     const of = (side) => ({ file: `takes/${day(0)}-simba-1-${side}.patch.gz`, model: "m" });
     assert.deepEqual([recorded.tokens, recorded.seconds, recorded.takes], [900, 60, { a: of("a"), b: of("b") }]);
@@ -766,13 +810,15 @@ test("each case has twenty questions with the right and the likely wrong answer"
       commit(path.join(next, changed, "repo"));
       const numbers = { [changed]: 20, [other]: 19 };
       const back = put(`next${n}.json`, result(args, numbers.a, numbers.b));
-      assert.match(run("record", "project-spec", back, `${next}.sides/sides.json`, "newer", "500", "30").stderr, /was made on m, and this run on newer, so it tells nothing/);
+      assert.match(run("record", "project-spec", back, `${next}.sides/sides.json`, "newer", "500", "30", "new-model").stderr, /was made on m, and this run on newer, so it tells nothing/);
       assert.equal(run("record", "project-spec", back, `${next}.sides/sides.json`, "m", "500", "30").status, 0);
       taken.push(kept[other].file);
       // Its take is the one from before, not another one.
       assert.equal(JSON.parse(fs.readFileSync(path.join(own, `runs/${day(0)}-simba-${n + 2}.json`), "utf8")).takes[other].file, kept[other].file);
     }
     assert.notEqual(taken[0], taken[1], "another take each time");
+    assert.match(run("prepare", "project-spec", "simba", path.join(tmp, "third"), "kept").stderr, /was measured 2 times on simba, and that is all: /);
+    assert.equal(fs.existsSync(path.join(tmp, "third")), false);
     // The second side is a copy of the first, and either may be the one that is kept.
     const skill = fs.readFileSync(path.join(dir, SKILL, "SKILL.md"), "utf8");
     fs.appendFileSync(path.join(dir, SKILL, "SKILL.md"), "\nand once more\n");
@@ -791,17 +837,27 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.match(shown, /A run took 700 tokens and 45 seconds on the mean \(4 runs\)/);
     const entry = run("entry", "project-spec");
     assert.match(entry.stderr, /rules \+1, bare 0, serious 0\. It reaches the line/);
+    assert.doesNotMatch(entry.stderr, /Not entered yet/);
+    fs.writeFileSync(path.join(own, "runs/2020-01-01-simba-1.json"), JSON.stringify({ ...recorded, date: "2020-01-01", skill: "7" }));
+    assert.match(run("entry", "project-spec").stderr, /Not entered yet, and wanted as well: 7 \(`entry project-spec <state>`\)/);
+    fs.rmSync(path.join(own, "runs/2020-01-01-simba-1.json"));
     const { cases, kept, against, takenBack } = JSON.parse(entry.stdout);
     assert.deepEqual([cases.map((c) => [c.skill.full, c.against.full]), kept.length, against, takenBack], [[[20, 19], [20, 19]], 4, recorded.skill, undefined]);
     // It is what `added` and the check want.
     save(dir, [...entries(dir), { ...JSON.parse(entry.stdout), why: "x" }]);
     assert.deepEqual(missingResults(dir, { plugins: local }), []);
+    // Another change came first: measured twice, and still beside a text that no longer stands.
+    save(dir, [...entries(dir).slice(0, -1), { date: day(0), skill: "9", change: "owner", why: "x", shown: "https://example.com/a" }]);
+    const overtaken = run("entry", "project-spec");
+    assert.match(overtaken.stderr, /enough only to take the change back/);
+    const late = JSON.parse(overtaken.stdout);
+    assert.deepEqual([late.takenBack, late.kept, late.against, late.cases.length], [true, undefined, recorded.skill, 2]);
     fs.rmSync(path.join(own, `runs/${day(0)}-simba-4.json`));
     save(dir, entries(dir).slice(0, -1));
     const single = run("entry", "project-spec", stateOf(path.join(dir, SKILL)));
-    assert.match(single.stderr, /enough only to take it back/);
+    assert.match(single.stderr, /enough only to take the change back/);
     assert.deepEqual([JSON.parse(single.stdout).takenBack, JSON.parse(single.stdout).kept], [true, undefined]);
-    assert.match(run("entry", "project-spec", "0").stderr, /No run of 0 is recorded/);
+    assert.match(run("entry", "project-spec", "0").stderr, /No run of 0 beside the present text is recorded/);
     fs.writeFileSync(path.join(own, "results.json"), was);
   });
 

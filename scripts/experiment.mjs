@@ -4,7 +4,7 @@
 //   node scripts/experiment.mjs state <skill>
 //   node scripts/experiment.mjs prepare <skill> <case> <new folder> [kept | itself | <git revision to compare with>]
 //   node scripts/experiment.mjs view <repository> <new folder>
-//   node scripts/experiment.mjs record <skill> <file with the result> <sides.json> <model> <tokens> <seconds>
+//   node scripts/experiment.mjs record <skill> <file with the result> <sides.json> <model> <tokens> <seconds> [new-model]
 //   node scripts/experiment.mjs takes <skill>
 //   node scripts/experiment.mjs entry <skill> [<state>]
 //   node scripts/experiment.mjs added <git revision>
@@ -29,12 +29,13 @@
 import { execFileSync } from "node:child_process";
 import { randomInt, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { PATHS, deriveFiles, loadPlugins } from "./lib/catalog.mjs";
-import { EXPERIMENTS, casesOf, changedParts, countOf, gains, isSource, isWhole, judge, keepsCases, measured, nextTake, onlyAdds, rowOf, runsOf, sameText, skillDir, stateOf, takesOf, unaddable } from "./lib/experiments.mjs";
+import { EXPERIMENTS, casesOf, changedParts, countOf, gains, enough, isSource, isWhole, judge, keepsCases, measured, nextTake, onlyAdds, rowOf, runsOf, sameText, skillDir, standing, stateOf, takesOf, unaddable } from "./lib/experiments.mjs";
 import { SkillsError, fail, formatJson, listDirs, listTree, readJson } from "./lib/fsutil.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -132,9 +133,18 @@ function sinceThen(revision) {
 
 const entriesOf = (skill) => readJson(path.join(root, EXPERIMENTS, skill, "results.json"));
 /** The states that teach what the last standing entry stands for. */
-const present = (entries) => sameText(entries, entries.findLast((e) => !e.takenBack)?.skill);
+const present = (entries) => sameText(entries, standing(entries));
 const round = (n) => Math.round(n * 100) / 100;
 const today = () => new Date().toJSON().slice(0, 10);
+
+/** A folder with a skill as it was at a revision. */
+function skillAt(revision, source) {
+  const rel = path.relative(root, source).split(path.sep).join("/");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skill-"));
+  process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+  execFileSync("tar", ["-x", "-C", dir, `--strip-components=${rel.split("/").length}`], { input: git(root, "archive", revision, rel) });
+  return dir;
+}
 
 const commands = {
   state: (skill) => console.log(stateOf(skillDir(root, loadPlugins(root), skill))),
@@ -148,7 +158,12 @@ const commands = {
     const entries = entriesOf(skill);
     const again = revision === "kept" && nextTake(entries, runsOf(root, skill), name, stateOf(source));
     if (typeof again === "string") fail(again);
+    const done = again && enough(entries, runsOf(root, skill), name, stateOf(source), again.model);
+    if (done) fail(done);
     if (revision === "itself" && !present(entries).has(stateOf(source))) fail(`${skill} is changed here (${stateOf(source)}); make takes of the present text on \`main\``);
+    const older = revision && !["kept", "itself"].includes(revision) ? skillAt(revision, source) : null;
+    // Whoever turned the sides round would have a run of a change that no entry has to name.
+    if (older && !entries.some((e) => !e.takenBack && e.skill === stateOf(older))) fail(`${skill} at ${revision} is ${stateOf(older)}, a text that never stood; change the skill here, and compare it with \`kept\``);
     const out = fresh(target);
     const key = path.join(fresh(`${out}.key`), "key.json");
     fs.writeFileSync(key, JSON.stringify(exam, null, 1));
@@ -184,12 +199,9 @@ const commands = {
         if (patch.length) execFileSync("git", ["apply", "--index", "--binary", "--whitespace=nowarn", "-"], { cwd: repo, input: patch });
         const tree = String(git(repo, "write-tree")).trim();
         git(repo, "update-ref", "HEAD", String(git(repo, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit-tree", tree, "-p", "HEAD", "-m", "x")).trim());
-      } else if (revision) {
-        const rel = path.relative(root, source).split(path.sep).join("/");
-        const tar = git(root, "archive", revision, rel);
-        fs.mkdirSync(path.join(dir, "skill"));
-        execFileSync("tar", ["-x", "-C", path.join(dir, "skill"), `--strip-components=${rel.split("/").length}`], { input: tar });
-        sides[side] = stateOf(path.join(dir, "skill"));
+      } else if (older) {
+        sides[side] = stateOf(older);
+        fs.cpSync(older, path.join(dir, "skill"), { recursive: true });
       } else sides[side] = "without";
     }
     const other = changedSide === "a" ? "b" : "a";
@@ -228,8 +240,8 @@ const commands = {
     console.log(JSON.stringify({ files: files.length, changed, bytes }));
   },
 
-  record(skill, file, sidesFile, model, ...cost) {
-    const [tokens, seconds] = cost.map(Number);
+  record(skill, file, sidesFile, model, tokensUsed, secondsTaken, isNew) {
+    const [tokens, seconds] = [Number(tokensUsed), Number(secondsTaken)];
     if (!(tokens > 0 && seconds > 0)) fail("Say what the run cost, in tokens and in seconds, as the Workflow tool reported it");
     const home = path.join(root, EXPERIMENTS, skill);
     if (!fs.existsSync(path.join(home, "cases.json"))) fail(`No cases of ${skill}`);
@@ -241,6 +253,9 @@ const commands = {
     if (returned.model && !model.includes(returned.model)) fail(`${file} was made with ${returned.model}, not with ${model}`);
     const { id, dir, changed, kept, ...states } = readJson(sidesFile);
     if (!id || id !== returned.id) fail(`${sidesFile} belongs to another preparation than ${file}`);
+    // A name written wrongly would part this run from all others for good.
+    const known = new Set(Object.values(runsOf(root, skill)).map((run) => run.model));
+    if (known.size && !known.has(model) && isNew !== "new-model") fail(`No run is on ${model} yet, only on ${[...known].join(", ")}; when it is the name of a new model, add \`new-model\``);
     const older = Object.values(kept).find((take) => take.model !== model);
     if (older) fail(`${older.file} was made on ${older.model}, and this run on ${model}, so it tells nothing; make four new takes of the present text first, two at a time with \`itself\``);
     const sides = { skill: changed, against: changed === "a" ? "b" : "a" };
@@ -287,18 +302,23 @@ const commands = {
   entry(skill, state = stateOf(skillDir(root, loadPlugins(root), skill))) {
     const entries = entriesOf(skill);
     const runs = runsOf(root, skill);
-    const { cases, kept } = measured(entries, runs, state);
-    if (!cases.length) fail(`No run of ${state} is recorded`);
-    const entry = { date: today(), skill: state, change: "method", why: "", against: entries.findLast((e) => !e.takenBack).skill, cases };
+    // Beside the text that stands now, or beside the last one before it for which it was measured.
+    const texts = entries.filter((e) => !e.takenBack).map((e) => e.skill).reverse();
+    const against = texts.find((text) => measured(entries, runs, state, text).cases.length);
+    if (!against) fail(`No run of ${state} beside the present text is recorded`);
+    const { cases, kept, elsewhere } = measured(entries, runs, state, against);
+    const entry = { date: today(), skill: state, change: "method", why: elsewhere.length ? `Also measured on ${elsewhere.join(" and ")}: ` : "", against, cases };
     const { cases: exams, bare, reason } = judge(root, skill);
     const all = casesOf(exams, entries.length + 1, entry.date).map((c) => c.case);
-    // One take of a case is enough only to take the change back.
-    if (all.every((name) => cases.filter((c) => c.case === name).length > 1)) entry.kept = kept;
+    // One take of a case, or one beside a text that no longer stands, is enough only to take the change back.
+    if (against === texts[0] && all.every((name) => cases.filter((c) => c.case === name).length > 1)) entry.kept = kept;
     else entry.takenBack = true;
     const why = reason([...entries, { ...entry, why: "x" }], entries.length);
     console.log(formatJson(entry));
+    const open = [...new Set(Object.values(runs).map((run) => run.skill))].filter((text) => text !== state && !entries.some((e) => e.skill === text));
+    if (open.length) console.error(`Not entered yet, and wanted as well: ${open.join(", ")} (\`entry ${skill} <state>\`)`);
     const by = Object.entries(gains(entry, bare)).map(([key, n]) => `${key} ${n > 0 ? "+" : ""}${round(n)}`);
-    console.error(`A take of the changed skill against one of the present, on the mean: ${by.join(", ")}. ${why ? `It does not stand: it ${why}` : entry.takenBack ? "One take of a case is enough only to take it back" : "It reaches the line"}`);
+    console.error(`A take of the changed skill against one of the present, on the mean: ${by.join(", ")}. ${why ? `It does not stand: it ${why}` : entry.takenBack ? "It is enough only to take the change back" : "It reaches the line"}`);
   },
 
   added(revision) {
@@ -306,7 +326,7 @@ const commands = {
       // A text that was tried is entered, or nobody would know of the tries that missed.
       const texts = new Set(entries.map((e) => e.skill));
       for (const [name, run] of Object.entries(runsOf(root, skill))) {
-        if (!before.includes(name) && !texts.has(run.skill)) fail(`${EXPERIMENTS}/${skill}/${name} is of ${run.skill}, a text that no entry speaks of`);
+        if (!before.includes(name) && !texts.has(run.skill)) fail(`${EXPERIMENTS}/${skill}/${name} is of ${run.skill}, a text that no entry speaks of; \`experiment.mjs entry ${skill} ${run.skill}\` writes one`);
       }
       for (const [n, entry] of [...entries.entries()].slice(stood)) {
         const reason = unaddable(entry, { n: n + 1, previous: entries[n - 1], cases, earlier: entries.slice(0, n), runs: runsOf(root, skill) });
@@ -354,7 +374,7 @@ const commands = {
 const [command, ...args] = process.argv.slice(2);
 const needed = { state: 1, prepare: 3, view: 2, record: 6, takes: 1, entry: 1, added: 1, facts: 1 };
 if (!Object.hasOwn(needed, command ?? "") || args.length < needed[command]) {
-  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [kept | itself | <revision>] | view <repository> <folder> | record <skill> <file> <sides.json> <model> <tokens> <seconds> | takes <skill> | entry <skill> [<state>] | added <revision> | facts <revision>");
+  console.error("Usage: node scripts/experiment.mjs state <skill> | prepare <skill> <case> <folder> [kept | itself | <revision>] | view <repository> <folder> | record <skill> <file> <sides.json> <model> <tokens> <seconds> [new-model] | takes <skill> | entry <skill> [<state>] | added <revision> | facts <revision>");
   process.exit(2);
 }
 try {
