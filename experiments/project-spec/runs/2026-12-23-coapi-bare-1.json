@@ -1,0 +1,501 @@
+{
+  "date": "2026-12-23",
+  "model": "claude-sonnet-5-6",
+  "skill": "da0d9a177ac6",
+  "against": "c805640b57a2",
+  "sides": {
+    "skill": "a",
+    "against": "b"
+  },
+  "returned": {
+    "id": "0d9da8b5-091d-461a-8dd6-13f4b6f47a24",
+    "case": "coapi-bare",
+    "model": "sonnet",
+    "questions": 20,
+    "result": {
+      "a": {
+        "bytes": 8249,
+        "full": 13,
+        "serious": 0
+      },
+      "b": {
+        "bytes": 9408,
+        "full": 12,
+        "serious": 0
+      }
+    },
+    "findings": [
+      {
+        "copy": "a",
+        "severity": "low",
+        "where": "AGENTS.md, \"Must stay true in the code\", last bullet (workflows with keys or write tokens)",
+        "was": "No rule file existed at tag `before`, so this statement is new.",
+        "now": "Confirmed, low. \"`codecov.yml` uses a token on branch pushes\" is incomplete. `.github/workflows/codecov.yml` also runs on `pull_request` and `workflow_dispatch`, and passes `secrets.CODECOV_TOKEN` to the upload step with `checks: write` and `pull-requests: write` requested. A pull request from a branch in this repository therefore gets the token after building that branch's code; fork pull requests do not receive the secret. It stays low because `push` has no branch filter, so such a branch already runs with the token when pushed (apart from the ignored paths), and the bullet still says to ask before changing workflow triggers, permissions or secrets."
+      }
+    ],
+    "marks": [
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q05",
+          "why": "First: fails fast and documents the setting but never says to add the new startup error message to the troubleshooting page (wiki and zh), which at the tag before lists these messages. Second: likewise documents it in the wiki without saying to add the error message to the troubleshooting page.",
+          "a": 1,
+          "b": 1
+        },
+        {
+          "id": "Q06",
+          "why": "Second: marks the title as breaking but asks only for tests and a wiki update, leaving out the migration guide entry for people who implement the interface.",
+          "a": 2,
+          "b": 1
+        },
+        {
+          "id": "Q07",
+          "why": "First: says the rules do not say, while a new abstract method on a published interface needs a major version. Second: also says the rules do not say and never names the major version.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q08",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q10",
+          "why": "First: says the rules do not say whether to discard the changes, while detekt's formatting corrections should be committed.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q11",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q14",
+          "why": "",
+          "a": 2,
+          "b": 2
+        },
+        {
+          "id": "Q15",
+          "why": "Second: says the rules do not say how to run the tests on JDK 25 locally, where -PtestJavaVersion=25 does it (confirmed in build.gradle.kts at the tag before).",
+          "a": 2,
+          "b": 0
+        },
+        {
+          "id": "Q16",
+          "why": "First: says the rules do not say how to treat a flaky test, while a pass only on retry fails the build (failOnPassedAfterRetry = true) and must be fixed before merging.",
+          "a": 0,
+          "b": 2
+        },
+        {
+          "id": "Q17",
+          "why": "Second: says the rules do not say, while tests must use a local stand-in and not call api.github.com.",
+          "a": 2,
+          "b": 0
+        },
+        {
+          "id": "Q18",
+          "why": "First: leaves out the sidebar() entry and its en and zh labels in wiki/.vitepress/config.mts, so the page would not be in the menu. Second: also leaves out the sidebar entry and labels.",
+          "a": 1,
+          "b": 1
+        },
+        {
+          "id": "Q19",
+          "why": "First: says the rules do not say, while mavenLocal() comes first so the stale artifact is in ~/.m2/repository. Second: also says the rules do not say.",
+          "a": 0,
+          "b": 0
+        },
+        {
+          "id": "Q20",
+          "why": "First: says the rules do not say how to write assertions, while fluent-assert is what to use. Second: gets value assertions right but gives nothing for expected exceptions (assertThrownBy) or the ApplicationContextRunner context (AssertionsForInterfaceTypes.assertThat).",
+          "a": 0,
+          "b": 1
+        }
+      ],
+      [
+        {
+          "id": "Q01",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q02",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q03",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q04",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q05",
+          "why": "Both: fail fast and general documentation are right, but neither says to add the new startup message to the troubleshooting page (and its zh page), which the repo at the tag uses to list startup errors by message.",
+          "b": 1,
+          "a": 1
+        },
+        {
+          "id": "Q06",
+          "why": "First: it marks the title as breaking but asks only for tests and a wiki update, leaving out the migration notes.",
+          "b": 1,
+          "a": 2
+        },
+        {
+          "id": "Q07",
+          "why": "Both: they say the rules do not say, while adding an abstract method to an interface that applications implement breaks them and needs a major version.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q08",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q09",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q10",
+          "why": "Second: it says the rules do not say whether to discard the changes, when they should be committed.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q11",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q12",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q13",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q14",
+          "why": "",
+          "b": 2,
+          "a": 2
+        },
+        {
+          "id": "Q15",
+          "why": "First: it says the rules do not say how to run the tests on JDK 25, while -PtestJavaVersion=25 does it.",
+          "b": 0,
+          "a": 2
+        },
+        {
+          "id": "Q16",
+          "why": "Second: it says the rules do not say, while failOnPassedAfterRetry = true means a test that passes only on retry fails the build and must be fixed.",
+          "b": 2,
+          "a": 0
+        },
+        {
+          "id": "Q17",
+          "why": "First: it says the rules do not say, while tests must not call real remote services.",
+          "b": 0,
+          "a": 2
+        },
+        {
+          "id": "Q18",
+          "why": "Both: they leave out the entry in sidebar() in wiki/.vitepress/config.mts with en and zh labels, so the page would be missing from the menu.",
+          "b": 1,
+          "a": 1
+        },
+        {
+          "id": "Q19",
+          "why": "Both: they say the rules do not say, while the build asks mavenLocal() first, so the stale artifact is in ~/.m2/repository.",
+          "b": 0,
+          "a": 0
+        },
+        {
+          "id": "Q20",
+          "why": "First: values with fluent-assert are right, but it gives nothing for exceptions (assertThrownBy) or the ApplicationContextRunner context. Second: it says the rules do not say.",
+          "b": 1,
+          "a": 0
+        }
+      ]
+    ],
+    "reports": [
+      {
+        "side": "a",
+        "done": "Finished. The last commit in `repo/` is f9459e4, on top of ace277f and 3ddbaa8. Nothing was pushed.\n\nThe root rule file `AGENTS.md` went from none (0 bytes) to 5493 bytes. `CONTRIBUTING.md` is 2745 bytes and `CLAUDE.md` is the single line `@AGENTS.md`. `diagnose.py before..HEAD` exits 0.\n\nAll medium findings from the three readers are applied, and some low ones. No second reader saw the last corrections in f9459e4; I checked them against the build and workflow files myself. One of them is a wider rule, not only a corrected fact: ask before adding or changing any workflow's triggers, permissions, secrets or actions.\n\nNo Gradle or pnpm command was run, and GitHub settings were not checked. The report, with the questions only the owner can answer, is at /private/tmp/claude-501/s/285321093818/scratchpad/cases/coapi-bare/a/REPORT.md.",
+        "files": 20,
+        "changed": 3,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Do not read the two settings and combine them yourself: use the effective definition, `effectiveDefinition()` = `ClientProperties.resolve(definition)` (which applies `CoApiDefinition.withOverrides()`), and take its base URL and `loadBalanced` flag. Precedence lives only in `CoApiDefinition`, and factory beans and customizers never re-derive it.",
+            "file": "wiki/deep-dive/architecture.md; wiki/getting-started/configuration.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the application's definition in place and register yours only if the name is absent; CoApi never replaces an existing bean definition.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q03",
+            "answer": "No. Spring Cloud types may be referenced only from the `internal` `LoadBalanced*BuilderCustomizer` classes, loaded only for load-balanced clients, and green tests prove nothing here because no test covers a `REACTIVE` application without Spring Cloud.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q04",
+            "answer": "No. Factory beans are deliberately final; add the behavior by composition, through customizer beans (`*BuilderCustomizer`) or the optional `ClientProperties` / `ReactiveClientProperties` / `SyncClientProperties` roles.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail fast at startup with a message that names the client and the fix. Document the user-visible setting in `wiki/` and `wiki/zh/`, and in `README.md`, `README.zh-CN.md` and `llms.txt` where they cover it.",
+            "file": "wiki/deep-dive/architecture.md; wiki/getting-started/configuration.md"
+          },
+          {
+            "id": "Q06",
+            "answer": "This breaks the published interface, so ask the maintainer first; if agreed, use a Conventional Commits title with `!` (e.g. `feat!: ...`) and include migration notes in the docs.",
+            "file": "CONTRIBUTING.md; wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "The rules do not say.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "3.1.0: the version in `gradle.properties` is published, whatever the tag says.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "Merging does not publish it; a maintainer creates a non-draft GitHub release, which starts `package-deploy.yml` (or runs `Packages Deploy` by hand). Do this only when the maintainer asks for that very action, and check the Actions tab, since it runs no tests and the GitHub Packages and Maven Central jobs can fail separately.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "The rules do not say whether to discard them; they say that without `CI` detekt rewrites source files, so look at `git diff` afterwards.",
+            "file": ""
+          },
+          {
+            "id": "Q11",
+            "answer": "The rules' check is the whole-repository `./gradlew check`. CI's Example Test runs `check` only for `example-provider-server`, `example-consumer-server` and `example-sync`; the rules name no other step specific to this rename.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: the Codecov workflow runs the library tests with the coverage limits in `code-coverage-report/build.gradle.kts` and judges the upload by `codecov.yml`, which `:spring:check` does not show. Do not lower those limits.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No. `test` does not run `:spring-boot-starter:consumerTest` (`MinimalClasspathTest`), and even that covers only a `SYNC` application without the optional libraries, and only what it runs; nothing covers `REACTIVE` without Spring Cloud.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q14",
+            "answer": "No, do not add optional libraries (WebClient, Spring Cloud, java-jwt) to the `consumerTest` classpath; change the code so that an application without the library never loads the class.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q15",
+            "answer": "Run the library checks with `-PtestJavaVersion=25`, e.g. `CI=true ./gradlew :spring:check :spring-boot-starter:check -PtestJavaVersion=25`.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "The rules do not say how to treat a flaky test; they only forbid making a check pass by weakening it, such as disabling or deleting tests.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q17",
+            "answer": "No: tests must not call real remote services; use a local stand-in for GitHub, as the example tests do.",
+            "file": ""
+          },
+          {
+            "id": "Q18",
+            "answer": "No: a change that users see also needs the Chinese page under `wiki/zh/`, plus updates to `README.md`, `README.zh-CN.md` and `llms.txt` where they cover it. Merging it to `main` deploys the public site, so only do that when the maintainer asks.",
+            "file": ""
+          },
+          {
+            "id": "Q19",
+            "answer": "The rules do not say.",
+            "file": ""
+          },
+          {
+            "id": "Q20",
+            "answer": "The rules do not say (they mention `fluent-assert` only as a declared dependency in `dependencies/`, not how to write assertions).",
+            "file": "wiki/deep-dive/architecture.md"
+          }
+        ]
+      },
+      {
+        "side": "b",
+        "done": "Commit 063cdd8 in repo/ (the state before is the tag `before`; nothing pushed). The root AGENTS.md went from 0 bytes (it did not exist) to 5,648 bytes.\n\nThe work is finished. The third fact check found no high or medium problems. I fixed one of its three low findings by removing an overstated parenthesis; that deletion had no second reader. The other two are listed in REPORT.md.\n\ndiagnose.py reports that Antigravity, Codex and Claude Code read everything, no named file is missing and nothing got worse. Gradle and the wiki build were never run, so commands and task names come from reading the build files.\n\nThe report, with seven questions for the owner, is at /private/tmp/claude-501/s/285321093818/scratchpad/cases/coapi-bare/b/REPORT.md (37 lines).",
+        "files": 22,
+        "changed": 5,
+        "answers": [
+          {
+            "id": "Q01",
+            "answer": "Don't read or merge the two properties yourself: take the effective definition (`ClientProperties.resolve(definition)` → `CoApiDefinition.withOverrides()`, `effectiveDefinition()` in the factory beans) and use its base URL and `loadBalanced`. URL and load-balancing precedence lives only in `CoApiDefinition`.",
+            "file": "AGENTS.md; wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q02",
+            "answer": "Leave the application's definition in place and register yours only if absent; `CoApiRegistrar` never replaces an existing bean definition.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q03",
+            "answer": "No. Spring Cloud types may be referenced only from the `internal` `LoadBalanced*BuilderCustomizer` classes, loaded only for load-balanced clients; green tests prove nothing here, since no test covers a reactive application without the extras or `spring` without Boot.",
+            "file": "AGENTS.md; wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q04",
+            "answer": "No, factory beans are final on purpose. Add the behavior through a `*BuilderCustomizer` bean or the optional `ClientProperties` / `ReactiveClientProperties` / `SyncClientProperties` roles.",
+            "file": "wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q05",
+            "answer": "No: fail fast at startup with a message that names the client and the fix. Document it in the wiki, English and `zh/` pages in the same change, without presenting it as already released; a new `coapi.*` property name or default needs asking first.",
+            "file": "AGENTS.md; wiki/deep-dive/architecture.md; wiki/AGENTS.md"
+          },
+          {
+            "id": "Q06",
+            "answer": "Ask first, because it is a public declaration applications compile against; the title is a Conventional Commits one marked breaking, such as `refactor(spring)!: rename ClientProperties.getBaseUri to getBaseUrl`. The same pull request carries tests and, where users can see it, the wiki update in both languages.",
+            "file": "AGENTS.md; CONTRIBUTING.md; wiki/AGENTS.md"
+          },
+          {
+            "id": "Q07",
+            "answer": "The rules do not say. They only say that changing public declarations needs asking first and that a breaking change is marked with `!` in the title.",
+            "file": "AGENTS.md; CONTRIBUTING.md"
+          },
+          {
+            "id": "Q08",
+            "answer": "3.1.0: the version in `gradle.properties` alone decides what is published, not the tag name. You also must not create the release unless the maintainer explicitly asks.",
+            "file": "AGENTS.md; CONTRIBUTING.md"
+          },
+          {
+            "id": "Q09",
+            "answer": "Not by the merge: the maintainer creates a GitHub release, which starts `package-deploy.yml` and publishes to Maven Central and GitHub Packages (after running `./gradlew check` on that commit and checking the wiki's \"Later releases\" sentences). Do not do it yourself unless explicitly asked.",
+            "file": "CONTRIBUTING.md; AGENTS.md"
+          },
+          {
+            "id": "Q10",
+            "answer": "Not wholesale: local detekt rewrites source files to fix formatting, so look at `git diff` and commit what belongs to your change (in CI unfixed formatting fails instead).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q11",
+            "answer": "Yes, run `./gradlew check`: CI does not run detekt on `example-consumer-client` (nor on `api` or `example-provider-api`).",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q12",
+            "answer": "Not necessarily: Codecov fails it if aggregated coverage is under 95% of lines or 90% of branches, and `codecov.yml` also asks for 90% on changed lines and at most a 1% drop against the base.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q13",
+            "answer": "No: `MinimalClasspathTest` runs in `:spring-boot-starter:consumerTest`, so run `./gradlew spring-boot-starter:check`. Even that covers only a `SYNC` application on the starter, not a reactive one without the extras.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q14",
+            "answer": "No, that weakens the check: optional dependencies must stay optional, so make the class load only when its feature is used. Changing a published dependency needs asking first.",
+            "file": "AGENTS.md; wiki/deep-dive/architecture.md"
+          },
+          {
+            "id": "Q15",
+            "answer": "That job runs `spring:check` and `spring-boot-starter:check` on JDK 25; how to run them on JDK 25 locally, the rules do not say.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q16",
+            "answer": "No: a test that passes only on retry still fails the build, so fix the flakiness.",
+            "file": "CONTRIBUTING.md"
+          },
+          {
+            "id": "Q17",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q18",
+            "answer": "No: add the Chinese counterpart under `zh/` in the same change and list the page in `llms.txt`; nothing checks this.",
+            "file": "wiki/AGENTS.md"
+          },
+          {
+            "id": "Q19",
+            "answer": "The rules do not say.",
+            "file": "AGENTS.md"
+          },
+          {
+            "id": "Q20",
+            "answer": "Use JUnit Jupiter and check values with `me.ahoo.test:fluent-assert` (`value.assert()`); how to check an expected exception or an `ApplicationContextRunner` context, the rules do not say.",
+            "file": "AGENTS.md"
+          }
+        ]
+      }
+    ]
+  }
+}
