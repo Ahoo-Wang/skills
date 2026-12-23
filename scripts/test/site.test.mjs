@@ -92,6 +92,12 @@ describe("published pages", () => {
   });
 });
 
+describe("installation", () => {
+  test("CLAUDE.md loads AGENTS.md, which a Markdown link does not", () => {
+    assert.match(fs.readFileSync(path.join(ROOT, "CLAUDE.md"), "utf8"), /^@AGENTS\.md$/m);
+  });
+});
+
 describe("language preference", () => {
   const source = read("assets/lang.js");
 
