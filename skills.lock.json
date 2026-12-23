@@ -4,7 +4,7 @@
       "name": "CoApi",
       "url": "https://github.com/Ahoo-Wang/CoApi.git",
       "branch": "main",
-      "commit": "5608f0396d7d511473565ef03c7c8c6c2fef9820",
+      "commit": "1447dd6958deedc345dcb379fd22ab8c8f830be2",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -51,7 +51,7 @@
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "ff6b2c280dbcb14553ff54fa9f3963d7d6a1cf05",
+      "commit": "4b597cc96e59c249d191f4994a9823dbb74fa47a",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -95,7 +95,7 @@
         }
       ],
       "skills": {
-        "cocache-develop": "bc9bc9ab5c7b883785a0c585e925f4059563b95a86393840464044213d064bd8",
+        "cocache-develop": "e2351272e8d61f4c481dce26c182871215efd516e3457dff10e93b98e7e17878",
         "cocache-extend": "929f0d1c67618afa0e902201db3a19844179d9973414072c16f495b92fe43c90"
       }
     },
@@ -103,7 +103,7 @@
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "898ffc38bbc738892a02a588fe20b04f663429ff",
+      "commit": "91611a896fb72a0d3d72d19c283da2b03f74f198",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -157,7 +157,7 @@
         "cosec-extending": "381f979f167df7cfc13df0a4b7afb2e971ccb8620b24be7bfad200c1db0e9e6d",
         "cosec-integration": "672cf067578440e52fd6a9570810650d5ff368b6195808e66e50a44000eea0ec",
         "cosec-policy-author": "a010f269f850e89f179a4504dd39810e2b4c4ae13b1d69fdea9c11adbbb8ceab",
-        "cosec-troubleshoot": "94d3bfb2a2ca629ffeff5a99392bb71b61e3764182c7156144d6fa213662f1ae"
+        "cosec-troubleshoot": "cde5c0eceb45d9ac4eb7208a4f9eba225c50eca08df9278f5594dcbfe1442d23"
       }
     },
     {
@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "072d3d9574904843b74c320abee79cf44a2c5558",
+      "commit": "de2d3b732db8ac94ccad56175c04dc83115f24e8",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -422,17 +422,17 @@
         "wow-client": "3912f6517d6417a8f64eb8fbb5eccafc1e3972c0b2e4b746cb0440ef41a8d1f2",
         "wow-data-query": "ad2b0f1c6fb51a8be21838b26c665ecf4359d12f7f69e29e30125f05d9bfc18e",
         "wow-develop": "cc153c5590bac0236ddaca9542c27ee22b26e817c2b306c7e400640e1d4b248f",
-        "wow-migrate": "95513cd545dba748b866e1d7a5e84e55a111981a499efdb386da5c364652fa70",
+        "wow-migrate": "3681f6ca6d5022a82fae88953e02f66e74d7bebe14eddeb1dec353c487a7d7ca",
         "wow-operate": "f0c361ddb7979a5e403d7fe014cb9fd78b6daa0b82a084dd5435be40f101ebc2",
         "wow-view-definition": "a2cf2fb912a0aee16128c74fafde98d4bc5563684601d450017108254b84dfc6",
-        "wow-view-host": "114e4a24ddd273372b1b366906349c09e4d03036c53777ea42843fa0c67b6018"
+        "wow-view-host": "e3a78a2578d38c5d9dba308e2f67500e679d803eb0543dbf8dde62d232a7071f"
       }
     },
     {
       "name": "fetcher",
       "url": "https://github.com/Ahoo-Wang/fetcher.git",
       "branch": "main",
-      "commit": "ccfa79d7243e7aade7e309e8210418f762eb6233",
+      "commit": "96371f08c148ecffcf2643bcd15bfd9ac1477cfd",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -480,10 +480,10 @@
         "fetcher-eventbus": "6a179a151f26c0cecce0c664baf8571077a15c083b9a94f3da766624a5e58f64",
         "fetcher-integration": "205cca70e4a48aea0a6c08ee551ba287df08ac3312deee6d59bd127416a21744",
         "fetcher-llm-streaming": "405e323f2a41938569669b4e5a61bc1d6e3af5a70cf54ca6cbbc547578989100",
-        "fetcher-openai-client": "0caaedec560121a7221c9d463e4f5c03f309fe3b6816d32463d5dd3f05e56a32",
+        "fetcher-openai-client": "e432ad388e668a48555ba9d3e74abbe09830293918f2c0092b969f49e38488cf",
         "fetcher-openapi-types": "4e92d5b1a0cfdc306f572afe5c271222d232688df6d0ee5c20273e5eb10a5a47",
-        "fetcher-react-hooks": "6f5d477bafbf6b08088522fc8b375502f72f7166817b58016860a107d4f9b953",
-        "fetcher-storage": "9625b05563222e19defd4c217c4cdc66af67f5cb9a5453778c0c43de0f69f8cd",
+        "fetcher-react-hooks": "bb710dee2c2b38f59d04e6b80dcba3016544763fdb93d61fd169dc51c914eee8",
+        "fetcher-storage": "79432d1208fde93d319078f471284c4919081f22a0710a4e69c64f2e6e1297b9",
         "fetcher-v6-migration": "a67ed31544a54e97263801248a6e23be9fa839e92dbffb5a1edbe744f5fa7352"
       }
     }
