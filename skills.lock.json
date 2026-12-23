@@ -4,7 +4,7 @@
       "name": "CoApi",
       "url": "https://github.com/Ahoo-Wang/CoApi.git",
       "branch": "main",
-      "commit": "757478a495d2bce86b417a9eb62b4730b011e958",
+      "commit": "5608f0396d7d511473565ef03c7c8c6c2fef9820",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -44,14 +44,14 @@
         }
       ],
       "skills": {
-        "coapi-developer": "f49b5f224fbba7652b135295e8143cdd83da9258290b9d09154c23cb93835cad"
+        "coapi-developer": "7881a4448d05a8d6c62a21d2a31a3859f9f1b94503a873d5355e62d97bb572fd"
       }
     },
     {
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "d3bb433fcad44955f203887e58abdc3db93def03",
+      "commit": "ff6b2c280dbcb14553ff54fa9f3963d7d6a1cf05",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -95,15 +95,15 @@
         }
       ],
       "skills": {
-        "cocache-develop": "8d89b3154eab2d880a73eb81473d6d7c45e04d1f24a011685337da3c3d3bb199",
-        "cocache-extend": "ef6748476178034281e81c96332323c6f21c0018f789605d066cdf1851a65a14"
+        "cocache-develop": "bc9bc9ab5c7b883785a0c585e925f4059563b95a86393840464044213d064bd8",
+        "cocache-extend": "929f0d1c67618afa0e902201db3a19844179d9973414072c16f495b92fe43c90"
       }
     },
     {
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "8327fa81d34cea282d1cec529caa3394fca14244",
+      "commit": "221665f7fde957feb48a9ad51d134862e61c8e1a",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -153,18 +153,18 @@
         }
       ],
       "skills": {
-        "cosec-client": "4de2bb53b0c1ab4f38e8a54ec8bf36d9ba8387682b2e9e8133eeeaa010d8a608",
-        "cosec-extending": "0a9d032833f9f05a753e82cf6401f09f5c32414827819dab2e3d20c76db52cd9",
-        "cosec-integration": "b103b5a964d06636c1990d46a84005d3246684ac22d77fb351a99dc141ad4d42",
-        "cosec-policy-author": "9510c10011764bbdd77069ac6c87fc0afdc2338ae9819b587f72276e57e482ad",
-        "cosec-troubleshoot": "6b839d4d1fc3d80ef63a8119eeb49ffc1cbc107475969d436f0942f16ff89f26"
+        "cosec-client": "1da2f560e4dc4a67d94e5570a788246ad7389dbb634aadbbafea72bee2d64bde",
+        "cosec-extending": "381f979f167df7cfc13df0a4b7afb2e971ccb8620b24be7bfad200c1db0e9e6d",
+        "cosec-integration": "376f678ea7b396ef4d153e157bce1d51c8ee58acd5e5e3dbc83ed9bdfcc4a86c",
+        "cosec-policy-author": "a010f269f850e89f179a4504dd39810e2b4c4ae13b1d69fdea9c11adbbb8ceab",
+        "cosec-troubleshoot": "94d3bfb2a2ca629ffeff5a99392bb71b61e3764182c7156144d6fa213662f1ae"
       }
     },
     {
       "name": "CoSky",
       "url": "https://github.com/Ahoo-Wang/CoSky.git",
       "branch": "main",
-      "commit": "ccbfe2a0fb1ccf73cb9aa762faca28802bbb333b",
+      "commit": "b45d830511725299fea7231e3ee70f2998f649c5",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -206,15 +206,15 @@
         }
       ],
       "skills": {
-        "cosky-integration": "b81c5a9a93f413e62083145e90937c3c662e02e3596d6b7dd27a42f472a6b9c4",
-        "cosky-migration": "bfb4fab2c6ff5f1e4c0fd8647cf16f9281eedc6b6e0d5c153efa7a25aaf1e26b"
+        "cosky-integration": "7a3a714d793f8d55a33edcb9382b35d6f422868e9ce6569792e37d878233756f",
+        "cosky-migration": "b606e8aeb1492ab4e195adc078e17908ba4f5677a24104de72e665f284beb1e6"
       }
     },
     {
       "name": "CosId",
       "url": "https://github.com/Ahoo-Wang/CosId.git",
       "branch": "main",
-      "commit": "69959abba541ac7a854d8c41301f641c9775c6f4",
+      "commit": "1a90db71411bbb71757e3e7efb5a1be4cd5f4e0a",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -257,17 +257,17 @@
         }
       ],
       "skills": {
-        "cosid-manual-integration": "a7ea4f24a3b707d01b352d96209bbf2f3955c59fc429d91b386028431ce7c21d",
-        "cosid-sharding": "68ca8248c29b67f35c6daa42331423c938929b7556dbfcef152fb80b25976aee",
-        "cosid-spring-boot": "87b55fd3df97e892042a0fba5f749dda6f186d140a361a65c955a3226785a9a0",
-        "cosid-strategy-guide": "d44b2aa7bb6e340b0a551eae79fec04e77f217dbcd3bdfa3ed4fd8e676e7e716"
+        "cosid-manual-integration": "8edfeeb5e3228ffaf8e1989bb1901670fc337124061278478d24048427e9e721",
+        "cosid-sharding": "49ef7f6b930e1fce96587f287f6b865b3dd8dbe9fb6e6a6a8b6a21c98198ba45",
+        "cosid-spring-boot": "bedae502c1b303b128a635fd7dc45301303b5be0bfffc6f14fbaf8a8dc805351",
+        "cosid-strategy-guide": "bf4db3492d5106c303845073491e462f5799f70198819d816fb2276ffcd502b8"
       }
     },
     {
       "name": "FluentAssert",
       "url": "https://github.com/Ahoo-Wang/FluentAssert.git",
       "branch": "main",
-      "commit": "6ce5e282eb8443190c0953d9e8bcf4bd1f609b82",
+      "commit": "59f616a267097d4a644886d31b05f7f49b30c7ef",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -305,14 +305,14 @@
         }
       ],
       "skills": {
-        "fluent-assert": "f449a8372b5ccce1b4384495b5962f4e5c28991f11eb8b9ba077a7d4b51bda86"
+        "fluent-assert": "2f4d0955e6fb464db9302af59557c3ba2bec4bc1065bedd2d1ca0d4641863499"
       }
     },
     {
       "name": "Simba",
       "url": "https://github.com/Ahoo-Wang/Simba.git",
       "branch": "main",
-      "commit": "571e991789a0fadc016f0f5954723752db06e52c",
+      "commit": "2ce031d6b228a10a4774f673c407a3e24f637bef",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -354,15 +354,15 @@
         }
       ],
       "skills": {
-        "simba": "f4e7bd8a78a434902ea374593f3f8df2dd0b25e2447fca3fc2ae8eb85b8cc66d",
-        "simba-testing": "1fc1ea50f70fde9a30d32868113d33bdc01e8c53146115a78a887eaa1dab9142"
+        "simba": "523ae3df01a3e18c4ccf498d7117ca0825545ed80739e19b93988db5504e12df",
+        "simba-testing": "5c3ff690e604fe7ea2148bfcf0acfd8982a66630beac360a4fe41542c61df2ca"
       }
     },
     {
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "1d7563e7177dfb1818853b6f642db11e2861336e",
+      "commit": "162bb398b87263a65d04e202db78a556ecda674c",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -419,20 +419,20 @@
         }
       ],
       "skills": {
-        "wow-client": "79bd5a79e8cfd335c4912c5cff774f64513e5079e7f8788f84a841c18d9b6f00",
-        "wow-data-query": "ab4f7ad87e71707d3ba21f79bdc09fd7b5d44328c3c89f431933e91c3f312da8",
-        "wow-develop": "61ac7bfabc62e851e2d5a6405ad123c3156e2406598249aba51a5193fc1619f0",
-        "wow-migrate": "f05e2b3c39c2f7aaa37be4c22d6bc26f217c7358339a4f130dd04e8415345b97",
-        "wow-operate": "0aa363accc167f496fbf0c8fc7529696f1006d97b3b325900b6c0ddf7be24acb",
-        "wow-view-definition": "fa2c2dcf15884028abcf024cbf81dfaa3babe4529cf578367a82048e00d3d0bb",
-        "wow-view-host": "d4e6c75635fb3799939f2e49838e73b13947e4ad354c5d00dd995fa1cf899155"
+        "wow-client": "3912f6517d6417a8f64eb8fbb5eccafc1e3972c0b2e4b746cb0440ef41a8d1f2",
+        "wow-data-query": "ad2b0f1c6fb51a8be21838b26c665ecf4359d12f7f69e29e30125f05d9bfc18e",
+        "wow-develop": "cc153c5590bac0236ddaca9542c27ee22b26e817c2b306c7e400640e1d4b248f",
+        "wow-migrate": "9413b53db23852e9f8fb77f55dc1b375cddbdfe92efee3687de99686a2a86b2f",
+        "wow-operate": "f0c361ddb7979a5e403d7fe014cb9fd78b6daa0b82a084dd5435be40f101ebc2",
+        "wow-view-definition": "a2cf2fb912a0aee16128c74fafde98d4bc5563684601d450017108254b84dfc6",
+        "wow-view-host": "114e4a24ddd273372b1b366906349c09e4d03036c53777ea42843fa0c67b6018"
       }
     },
     {
       "name": "fetcher",
       "url": "https://github.com/Ahoo-Wang/fetcher.git",
       "branch": "main",
-      "commit": "2dbd9a381228962d028355ec236cace045bb88ee",
+      "commit": "ccfa79d7243e7aade7e309e8210418f762eb6233",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -476,15 +476,15 @@
         }
       ],
       "skills": {
-        "fetcher-decorator-service": "c4671ffdfc7f8cf679c18109e50f5c6e0ac61cd227c185665a09ee749cb1b5e2",
-        "fetcher-eventbus": "b1221bcb8b01de68376deb44b252b60c511c1a4cc97fd0194aa10eed84bb0d72",
-        "fetcher-integration": "6ae3e7a1a9c083f81077d0c3675a6fc2da33363d3a11b044a4914882c4f93a46",
-        "fetcher-llm-streaming": "fb3c6d9bd6bce09f91631acecd0cb1d9d73462f4e71e6d5867924afe50d9cc7a",
-        "fetcher-openai-client": "06db93739db0b3513723591727d3f1f9acda3654582687c212fdf943d4678266",
-        "fetcher-openapi-types": "483a9ca640a3b97c601b4b25d2005b3d7f5b645003a4a9875bd764133ac58815",
-        "fetcher-react-hooks": "db42b490d30fab1a698f8c52a5863f75e42dc97c224bc416448ea4116cdc84b4",
-        "fetcher-storage": "d88b5a7cd6c6539fc6e3e7f7d709f9e26e0636328180a78bb040ed0b94b59bfa",
-        "fetcher-v6-migration": "13548b393f21972100e6003e92e778fa5547f27ec2221bd8d278570518360dc5"
+        "fetcher-decorator-service": "97ff3d479c730bc6b2044a51c7a5fcb4748c1a3239c4c2d7f9b5a75b3a10dbf2",
+        "fetcher-eventbus": "6a179a151f26c0cecce0c664baf8571077a15c083b9a94f3da766624a5e58f64",
+        "fetcher-integration": "205cca70e4a48aea0a6c08ee551ba287df08ac3312deee6d59bd127416a21744",
+        "fetcher-llm-streaming": "405e323f2a41938569669b4e5a61bc1d6e3af5a70cf54ca6cbbc547578989100",
+        "fetcher-openai-client": "0caaedec560121a7221c9d463e4f5c03f309fe3b6816d32463d5dd3f05e56a32",
+        "fetcher-openapi-types": "4e92d5b1a0cfdc306f572afe5c271222d232688df6d0ee5c20273e5eb10a5a47",
+        "fetcher-react-hooks": "6f5d477bafbf6b08088522fc8b375502f72f7166817b58016860a107d4f9b953",
+        "fetcher-storage": "9625b05563222e19defd4c217c4cdc66af67f5cb9a5453778c0c43de0f69f8cd",
+        "fetcher-v6-migration": "a67ed31544a54e97263801248a6e23be9fa839e92dbffb5a1edbe744f5fa7352"
       }
     }
   ]

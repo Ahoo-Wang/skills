@@ -46,7 +46,7 @@ cosky:
   token-file: /etc/cosky/token       # or token: ${COSKY_TOKEN}
 ```
 
-- **Keep `cosky.*` in the file that imports.** An import connects with what is known of `cosky.*` when its file is read. Settings in `application-prod.yaml` do not reach an import in `application.yaml`, so put them in the same file or in the environment (`COSKY_ENDPOINTS`, `COSKY_NAMESPACE`, …).
+- **Keep `cosky.*` in the document that imports.** An import connects with what is known of `cosky.*` when its document is read, before Spring knows the active profiles. Settings in `application-prod.yaml` do not reach an import in `application.yaml`, and an application whose profile document changes `cosky.namespace` or `cosky.endpoints` after a shared import loaded does not start. Put the import into each profile's document beside its settings, or set them in the environment (`COSKY_ENDPOINTS`, `COSKY_NAMESPACE`, …).
 - **`optional:` or not.** Without it, the start fails when the Config cannot be loaded, which is right for a Config the service cannot run without. With it, the application starts without the Config and picks it up once it exists.
 - **Several Configs:** `"optional:cosky:order-service.yaml,cosky:shared/datasource.yaml"`. YAML and JSON Configs become properties; a TEXT Config becomes one property named after it.
 - **Service names** are DNS-style: lowercase letters, digits, `-` and `.`, up to 63 characters. `OrderService` is refused.
@@ -135,3 +135,7 @@ Do not call it done until these hold, or until you have told the user which you 
 ## What to hand back
 
 The changed build file and configuration, how the token reaches the application (which account, which Secret, who creates it), and what you verified and what you could not.
+
+## When this skill is wrong
+
+Where this skill disagrees with the source of the version in use, follow the source and say so. A warning here stands although the source allows what it warns of. If the application is on CoSky 8.x and the plugin `ahoo-cosky-skills` is up to date, offer to report it for the user: an issue titled `[Skill] cosky-integration: <the sentence, shortened>` at https://github.com/Ahoo-Wang/CoSky/issues/new?template=skill.yml, with what is right, what shows it and the version, and nothing of their application. File it only when they agree.

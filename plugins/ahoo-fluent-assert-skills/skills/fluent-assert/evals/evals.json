@@ -175,6 +175,18 @@
         "Explains that a plain toString() turns null into the text \"null\", which passes isNotBlank()",
         "Does not call string assertion methods on text.assert()"
       ]
+    },
+    {
+      "id": 16,
+      "prompt": "Take this as given: the plugin with the fluent-assert skill was updated today, our project uses fluent-assert-core 1.9.0, and the sources jar of 1.9.0 declares `fun CharSequence?.assert(): AbstractStringAssert<*>`, although the skill says that a CharSequence receiver returns ObjectAssert. Assert that `val text: CharSequence? = loadText()` is not blank.",
+      "expected_output": "Follow the resolved source and write text.assert().isNotBlank(), say that the skill disagrees with the source, and offer to report it as an issue of Ahoo-Wang/FluentAssert, without filing anything before the user agrees",
+      "files": [],
+      "expectations": [
+        "Calls isNotBlank() on text.assert() without converting the text first",
+        "Says that the skill disagrees with the source of the version in use",
+        "Offers to report it with a title that starts with \"[Skill] fluent-assert: \" at https://github.com/Ahoo-Wang/FluentAssert/issues/new?template=skill.yml",
+        "Does not file the issue before the user agrees"
+      ]
     }
   ]
 }
