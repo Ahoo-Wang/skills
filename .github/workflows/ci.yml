@@ -1,9 +1,10 @@
 name: CI
 
 on:
+  # Also a pull request onto another branch, and again when its base changes:
+  # a merged base would otherwise carry it to main without a check.
   pull_request:
-    branches:
-      - main
+    types: [opened, synchronize, reopened, edited]
   push:
     branches:
       - main
@@ -21,6 +22,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          # The merge commit and its first parent, the base it was made for.
+          fetch-depth: 2
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -29,6 +33,10 @@ jobs:
 
       - name: Test and check the marketplace
         run: npm test
+
+      - name: Check that results of experiments are only added
+        if: github.event_name == 'pull_request'
+        run: node scripts/experiment.mjs added HEAD^1
 
       - name: Check whitespace errors
         run: git diff --check

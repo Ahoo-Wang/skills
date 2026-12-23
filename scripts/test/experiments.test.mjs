@@ -1,0 +1,348 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { loadPlugins } from "../lib/catalog.mjs";
+import { EXPERIMENTS, missingResults, stateOf } from "../lib/experiments.mjs";
+
+const root = fileURLToPath(new URL("../..", import.meta.url));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "experiments-"));
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+const SKILL = "plugins/ahoo-agent-skills/skills/project-spec";
+const RESULTS = `${EXPERIMENTS}/project-spec/results.json`;
+
+function git(cwd, ...args) {
+  return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+}
+let copies = 0;
+/** A copy of what the experiments need, with the skill changed when `text` is given. */
+function hub(text) {
+  const copy = path.join(tmp, `hub${copies++}`);
+  for (const part of ["scripts", EXPERIMENTS, "plugins/ahoo-agent-skills", "package.json"]) fs.cpSync(path.join(root, part), path.join(copy, part), { recursive: true });
+  fs.writeFileSync(path.join(copy, "skills.lock.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(root, "skills.lock.json"), "utf8")), sources: [] }));
+  if (text) fs.appendFileSync(path.join(copy, SKILL, "SKILL.md"), text);
+  return copy;
+}
+const entries = (dir) => JSON.parse(fs.readFileSync(path.join(dir, RESULTS), "utf8"));
+const save = (dir, all) => fs.writeFileSync(path.join(dir, RESULTS), JSON.stringify(all));
+
+test("every skill kept here has a result that stands for its present state", () => {
+  assert.deepEqual(missingResults(root, loadPlugins(root)), []);
+});
+
+// A changed skill. A plain block: an error in the body of `describe` does not make `node --test` fail.
+{
+  const model = { plugins: loadPlugins(root).plugins.filter((p) => p.kind === "local") };
+  const dir = hub("\nOne more step.\n");
+  const state = stateOf(path.join(dir, SKILL));
+  // Only the first entry, so that these cases do not depend on what is added later.
+  const was = entries(dir).slice(0, 1);
+  const before = was[0].skill;
+  const marks = (full, serious) => ({ full, serious });
+  const pair = (cosec, simba) => [
+    { case: "cosec", questions: 20, skill: cosec[0], against: cosec[1] },
+    { case: "simba", questions: 20, skill: simba[0], against: simba[1] },
+  ];
+  const good = pair([marks(18, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]);
+  const bad = pair([marks(18, 4), marks(18, 3)], [marks(20, 0), marks(20, 0)]);
+  const method = (cases, extra) => ({ date: "2026-12-24", skill: state, change: "method", why: "x", against: before, cases, ...extra });
+  const fact = (extra) => ({ date: "2026-12-24", skill: state, change: "fact", why: "x", shown: "https://example.com/a", ...extra });
+  const verdict = (...added) => {
+    save(dir, [...was, ...added]);
+    return missingResults(dir, model).join("\n");
+  };
+
+  const holds = {
+    "equal on both": method(good),
+    "one question fewer over all cases": method(pair([marks(17, 3), marks(20, 3)], [marks(20, 0), marks(18, 0)])),
+    "two pairs of every case": method([...good, ...good]),
+    "a second pair that makes up for the first": method([...bad, ...pair([marks(18, 2), marks(18, 3)], [marks(20, 0), marks(20, 0)])]),
+    "a fact with its source": fact(),
+    "the owner's word": fact({ change: "owner" }),
+  };
+  test("a changed skill: passes when it was taken back and the skill is as before", () => {
+    const same = hub();
+    const all = entries(same);
+    save(same, [...all, method(bad, { takenBack: true, against: all.findLast((e) => !e.takenBack).skill })]);
+    assert.deepEqual(missingResults(same, model), []);
+  });
+  test("a changed skill: an entry keeps the cases of its day", () => {
+    const later = hub("\nOne more step.\n");
+    save(later, [...was, method(good)]);
+    const file = path.join(later, EXPERIMENTS, "project-spec/cases.json");
+    const [cosec, simba] = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, JSON.stringify([{ ...cosec, until: "2027-01-01" }, simba, { ...cosec, since: "2027-01-01" }]));
+    assert.deepEqual(missingResults(later, model), []);
+    fs.writeFileSync(file, JSON.stringify([{ ...cosec, until: "2026-12-24" }, simba]));
+    assert.match(missingResults(later, model).join(), /every case \(simba\)/);
+  });
+  for (const [name, entry] of Object.entries(holds)) test(`a changed skill: passes with ${name}`, () => assert.equal(verdict(entry), ""));
+
+  const fails = {
+    "no entry": [[], /is now [0-9a-f]{12}, and no entry/],
+    "two questions fewer": [[method(pair([marks(16, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]))], /fewer questions/],
+    "one more serious finding": [[method(bad)], /serious findings/],
+    "a case left out": [[method(good.slice(1))], /every case/],
+    "a case twice instead of the other": [[method([good[0], good[0]])], /every case/],
+    "no cases at all": [[method([])], /every case/],
+    "three pairs": [[method([...good, ...good, ...good])], /every case/],
+    "an unknown case": [[method([good[0], { ...good[1], case: "wow" }])], /every case/],
+    "another number of questions": [[method([{ ...good[0], questions: 99 }, good[1]])], /has 20 questions/],
+    "more answers than questions": [[method(pair([marks(21, 0), marks(18, 3)], [marks(20, 0), marks(20, 0)]))], /no number of its questions/],
+    "findings not counted": [[method(pair([{ full: 18 }, marks(18, 3)], [marks(20, 0), marks(20, 0)]))], /`skill\.serious` is no number/],
+    "a comparison with nothing": [[method(good, { against: "without" })], /not with what stood before/],
+    "a fact without its source": [[fact({ shown: "x" })], /needs the link/],
+    "no kind of change": [[fact({ change: "wording" })], /none of the changes/],
+    "a second first entry": [[fact({ change: "first" })], /only of it/],
+    "no case on its day": [[method([], { date: "2026-12-22" })], /no case on its day/],
+    "a text taken back that returns as a fact": [[method(bad, { takenBack: true }), fact()], /not tried again/],
+    "one question fewer each time": [[
+      method(good, { skill: "1" }),
+      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { skill: "2", against: "1" }),
+      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { skill: "3", against: "2" }),
+      method(pair([marks(17, 3), marks(18, 3)], [marks(20, 0), marks(20, 0)]), { against: "3" }),
+    ], /with the changes before it/],
+    "no reason": [[fact({ why: " " })], /why/],
+    "a date that does not exist": [[fact({ date: "2026-02-30" })], /no date/],
+    "a change taken back that still stands in the skill": [[method(bad, { takenBack: true })], /no entry/],
+    "a second try of the same text": [[method(bad, { takenBack: true }), method(good)], /not tried again/],
+  };
+  for (const [name, [added, why]] of Object.entries(fails)) test(`a changed skill: fails with ${name}`, () => assert.match(verdict(...added), why));
+
+  test("a changed skill: fails without a file of results", () => {
+    fs.rmSync(path.join(dir, RESULTS));
+    assert.match(missingResults(dir, model).join(), /^project-spec: no experiments/);
+  });
+}
+
+test("results are only added", () => {
+  const dir = hub();
+  const was = entries(dir);
+  git(dir, "init", "-q", "-b", "main");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-qm", "x");
+  const added = (all) => {
+    if (all) save(dir, all);
+    else fs.rmSync(path.join(dir, RESULTS));
+    return spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "added", "main"], { encoding: "utf8" });
+  };
+  assert.equal(added([...was, { date: "x" }]).status, 0);
+  for (const all of [[], [{ ...was[0], skill: "0" }], [{ date: "x" }, ...was], null]) assert.notEqual(added(all).status, 0, JSON.stringify(all));
+
+  // Under another name, the entries go along; cases and questions stay as they were.
+  const folder = path.join(dir, EXPERIMENTS);
+  fs.renameSync(path.join(folder, "project-spec"), path.join(folder, "renamed"));
+  fs.writeFileSync(path.join(folder, "renamed/results.json"), JSON.stringify(was));
+  const run = () => spawnSync("node", [path.join(dir, "scripts/experiment.mjs"), "added", "main"], { encoding: "utf8" }).status;
+  assert.equal(run(), 0);
+  fs.writeFileSync(path.join(folder, "renamed/results.json"), "[]");
+  assert.notEqual(run(), 0);
+  git(dir, "checkout", "-q", "--", EXPERIMENTS);
+  const change = (rel, edit) => {
+    const file = path.join(folder, "project-spec", rel);
+    const text = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, JSON.stringify(edit(JSON.parse(text))));
+    const status = run();
+    fs.writeFileSync(file, text);
+    return status;
+  };
+  assert.equal(change("cases.json", ([c, ...rest]) => [{ ...c, until: "2027-01-01" }, ...rest, { ...c, case: "new" }]), 0);
+  assert.notEqual(change("cases.json", ([c, ...rest]) => [{ ...c, task: "easier" }, ...rest]), 0);
+  assert.notEqual(change("cases.json", ([, ...rest]) => rest), 0);
+  assert.notEqual(change("simba.json", ([q, ...rest]) => [{ ...q, right: "anything" }, ...rest]), 0);
+});
+
+test("each case has twenty questions with the right and the likely wrong answer", () => {
+  const dir = path.join(root, EXPERIMENTS, "project-spec");
+  for (const c of JSON.parse(fs.readFileSync(path.join(dir, "cases.json"), "utf8"))) {
+    assert.match(c.commit, /^[0-9a-f]{9,40}$/);
+    const exam = JSON.parse(fs.readFileSync(path.join(dir, `${c.case}.json`), "utf8"));
+    assert.equal(new Set(exam.map((q) => q.id)).size, 20);
+    for (const q of exam) assert.ok(q.question && q.right && q.wrong, `${c.case} ${q.id}`);
+  }
+});
+
+// A prepared case. A plain block: an error in the body of `describe` does not make `node --test` fail.
+{
+  const origin = path.join(tmp, "origin");
+  fs.mkdirSync(origin);
+  git(origin, "init", "-q", "-b", "main");
+  const write = (dir, rel, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), text);
+  };
+  const commit = (dir) => {
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "secret message");
+    return git(dir, "rev-parse", "HEAD");
+  };
+  write(origin, "AGENTS.md", `long\n${"x".repeat(24_000)}THE END\n`);
+  write(origin, "Main.kt", "code\n");
+  const before = commit(origin);
+  write(origin, "AGENTS.md", "short\n");
+  const solution = commit(origin);
+  git(origin, "tag", "v1");
+
+  const dir = hub();
+  fs.writeFileSync(path.join(dir, EXPERIMENTS, "project-spec/cases.json"), JSON.stringify([{ case: "simba", repository: origin, commit: before, task: "x" }]));
+  git(dir, "init", "-q", "-b", "main");
+  commit(dir);
+  const older = stateOf(path.join(dir, SKILL));
+  fs.appendFileSync(path.join(dir, SKILL, "SKILL.md"), "\nchanged\n");
+  const tool = path.join(dir, "scripts/experiment.mjs");
+  const prepare = (out, ...revision) => JSON.parse(execFileSync("node", [tool, "prepare", "project-spec", "simba", out, ...revision], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+  const out = path.join(tmp, "prepared");
+  const args = prepare(out, "main");
+  const sides = JSON.parse(fs.readFileSync(`${out}.key/sides.json`, "utf8"));
+
+  test("a prepared case: holds nothing later than its commit, and no way to it", () => {
+    for (const side of ["a", "b"]) {
+      const repo = path.join(out, side, "repo");
+      assert.equal(git(repo, "rev-parse", "HEAD"), before);
+      assert.equal(git(repo, "rev-parse", "before"), before);
+      assert.equal(git(repo, "remote"), "");
+      assert.throws(() => git(repo, "cat-file", "-e", solution));
+    }
+  });
+
+  test("a prepared case: keeps the answers and the sides away from the work", () => {
+    const work = fs.readdirSync(out, { recursive: true }).filter((f) => !f.includes("skill") && !f.includes(".git"));
+    assert.deepEqual(work.filter((f) => /key|sides|question/.test(f)), []);
+    assert.deepEqual(fs.readdirSync(out).sort(), ["a", "b"]);
+    assert.equal(path.relative(out, args.key).startsWith(".."), true);
+    const exam = JSON.parse(fs.readFileSync(args.key, "utf8"));
+    assert.equal(args.questions.length, exam.length);
+    for (const q of args.questions) assert.deepEqual(Object.keys(q), ["id", "question"]);
+    assert.doesNotMatch(JSON.stringify(args), new RegExp(older));
+  });
+
+  test("a prepared case: has the changed skill on one side and the older one on the other", () => {
+    const states = Object.fromEntries(["a", "b"].map((side) => [side, stateOf(path.join(out, side, "skill"))]));
+    assert.deepEqual(sides, states);
+    assert.deepEqual(Object.values(sides).sort(), [older, stateOf(path.join(dir, SKILL))].sort());
+  });
+
+  test("a prepared case: puts the changed skill on either side, and none beside the other without a revision", () => {
+    const letters = new Set();
+    for (let n = 0; n < 40 && letters.size < 2; n++) {
+      const { skills } = prepare(path.join(tmp, `coin${n}`));
+      assert.deepEqual(Object.values(skills).sort(), [false, true]);
+      for (const side of ["a", "b"]) assert.equal(fs.existsSync(path.join(tmp, `coin${n}`, side, "skill")), skills[side]);
+      letters.add(skills.a ? "a" : "b");
+    }
+    assert.equal(letters.size, 2);
+  });
+
+  test("a prepared case: shows readers both states, the rules as far as every tool reads, and nothing of who did it", () => {
+    const repo = path.join(out, "a", "repo");
+    const long = "y".repeat(24_000);
+    write(repo, "AGENTS.md", `Read \`docs/a.md\`, @docs/b.md, [c](docs/c.md "t"), [web](https://example.com/web.md), ../../outside.md and gone.md.\n${long}THE END\n`);
+    write(repo, "docs/a.md", "see [d](d.md)\n");
+    for (const name of ["b", "c", "d", "else"]) write(repo, `docs/${name}.md`, `${name}\n`);
+    write(repo, "core/AGENTS.md", "core\n");
+    commit(repo);
+    const view = (n) => path.join(tmp, `view${n}`);
+    fs.writeFileSync(path.join(tmp, "outside.md"), "not of this repository\n");
+    assert.deepEqual(JSON.parse(execFileSync("node", [tool, "view", repo, view(1)], { encoding: "utf8" })), { files: 6, changed: 7 });
+    const rules = fs.readdirSync(path.join(view(1), "rules"), { recursive: true }).filter((f) => f.endsWith(".md")).sort();
+    assert.deepEqual(rules, ["AGENTS.md", "core/AGENTS.md", "docs/a.md", "docs/b.md", "docs/c.md", "docs/d.md"]);
+    assert.equal(fs.statSync(path.join(view(1), "rules/AGENTS.md")).size, 24_000);
+    assert.deepEqual(fs.readdirSync(view(1)).sort(), ["repo", "rules"]);
+    const seen = path.join(view(1), "repo");
+    assert.equal(git(seen, "log", "--format=%an %s", "HEAD"), "x after\nx before");
+    assert.match(git(seen, "show", "before:AGENTS.md"), /THE END$/);
+    assert.equal(git(seen, "show", "HEAD:Main.kt"), "code");
+    const untouched = JSON.parse(execFileSync("node", [tool, "view", path.join(out, "b", "repo"), view(2)], { encoding: "utf8" }));
+    assert.equal(untouched.changed, 0);
+  });
+}
+
+// The workflow. A plain block: an error in the body of `describe` does not make `node --test` fail.
+{
+  const source = fs.readFileSync(path.join(root, ".claude/workflows/skill-experiment.js"), "utf8").replace(/^export const meta/, "const meta");
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const parallel = (thunks) => Promise.all(thunks.map((f) => f().catch(() => null)));
+  const questions = Array.from({ length: 20 }, (_, n) => ({ id: `C${n + 1}`, question: `question ${n + 1}` }));
+  const ids = questions.map((q) => q.id);
+  const args = { case: "cosec", dir: "/exp", key: "/exp.key/key.json", tool: "/t.mjs", task: "T", skills: { a: true, b: false }, questions };
+  /** Runs it with agents that answer as `o` says; `right[side]` are the questions a side gets right. */
+  async function run(o = {}) {
+    const prompts = {};
+    const right = { a: ids, b: ids, ...o.right };
+    const agent = async (prompt, { label }) => {
+      prompts[label] = prompt;
+      const side = label.at(-1);
+      if (o.dies === label) return null;
+      if (label.startsWith("task")) return "done";
+      if (label.startsWith("view")) return o.view?.[side] ?? { files: 3, changed: 2 };
+      if (label.startsWith("answer")) return { answers: (o.answers?.[side] ?? ids).map((id) => ({ id, answer: right[side].includes(id) ? "right" : "wrong", file: "" })) };
+      if (label.startsWith("read")) return { items: o.found ? [{ severity: "low", where: `found by ${side}`, was: "", now: "" }] : [] };
+      if (label === "settle") return { items: o.settled ?? [] };
+      const given = JSON.parse(prompt.slice(prompt.indexOf("answered:\n") + 10, prompt.indexOf("\n\n2 when")));
+      const strict = (id) => o.strict?.[label] === id;
+      return { marks: given.map((g) => ({ id: g.id, first: g.first === "right" && !strict(g.id) ? 2 : 1, second: g.second === "right" && !strict(g.id) ? 2 : 1, why: "" })) };
+    };
+    const out = await new AsyncFunction("args", "agent", "parallel", source)(o.args ?? args, agent, parallel);
+    return { out, prompts };
+  }
+
+  test("the workflow: counts for each side what both graders call full", async () => {
+    const { out } = await run({ right: { a: ids.slice(0, 12) }, strict: { "mark 2": "C20" } });
+    assert.deepEqual([out.questions, out.result.a.full, out.result.b.full], [20, 12, 19]);
+  });
+
+  test("the workflow: counts medium and high findings by copy", async () => {
+    const item = (copy, severity) => ({ copy, severity, where: "", was: "", now: "" });
+    const { out } = await run({ settled: [item("a", "high"), item("a", "medium"), item("a", "low"), item("b", "medium")] });
+    assert.deepEqual([out.result.a.serious, out.result.b.serious], [2, 1]);
+  });
+
+  const losses = {
+    "answers left out on side a": { answers: { a: ids.slice(0, 12) } },
+    "answers left out on side b": { answers: { b: ids.slice(0, 12) } },
+    "an answer given twice": { answers: { a: [...ids.slice(1), "C2"] } },
+    "no rule files": { view: { a: { files: 0, changed: 1 } } },
+    "a task that died": { dies: "task a" },
+    "a reader that died": { dies: "read through b" },
+    "a grader that died": { dies: "mark 2" },
+    "no settling": { dies: "settle" },
+  };
+  for (const [name, o] of Object.entries(losses)) test(`the workflow: gives no result with ${name}`, async () => assert.ok((await run(o)).out.lost?.length > 0));
+
+  test("the workflow: takes a side that changed nothing as a result", async () => {
+    assert.equal((await run({ view: { b: { files: 3, changed: 0 } } })).out.questions, 20);
+  });
+
+  test("the workflow: sends each one to the folder of its side, with the task and the findings", async () => {
+    const { prompts } = await run({ found: true });
+    for (const side of ["a", "b"]) {
+      const other = side === "a" ? "b" : "a";
+      for (const [label, folder] of [[`task ${side}`, `/exp/${side}. T`], [`view ${side}`, `/exp/${side}/repo /exp/view-${side}`], [`answer ${side}`, `/exp/view-${side}/rules`], [`read through ${side}`, `/exp/view-${side}/repo`]]) {
+        assert.ok(prompts[label].includes(folder), label);
+        assert.ok(!prompts[label].includes(`/exp/${other}`) && !prompts[label].includes(`view-${other}`), label);
+      }
+      assert.match(prompts.settle, new RegExp(`${side} in /exp/view-${side}/repo`));
+      assert.match(prompts.settle, new RegExp(`"copy": "${side}",\\s+"items": \\[\\s+\\{\\s+"severity": "low",\\s+"where": "found by ${side}"`));
+    }
+  });
+
+  test("the workflow: refuses arguments given as a string", async () => assert.rejects(run({ args: JSON.stringify(args) }), /has to be the object/));
+
+  test("the workflow: gives the two graders the sides in another order each", async () => {
+    const { prompts } = await run({ right: { a: [] } });
+    const first = (label) => JSON.parse(prompts[label].slice(prompts[label].indexOf("answered:\n") + 10, prompts[label].indexOf("\n\n2 when")))[0].first;
+    assert.deepEqual([first("mark 1"), first("mark 2")], ["wrong", "right"]);
+  });
+
+  test("the workflow: tells nobody but the doer about a skill, and nobody but the graders about the key", async () => {
+    const { prompts } = await run();
+    for (const [label, prompt] of Object.entries(prompts)) {
+      assert.equal(prompt.includes("/exp.key"), label.startsWith("mark"), label);
+      assert.equal(/skill\/SKILL\.md/.test(prompt), label === "task a", label);
+      if (!label.startsWith("task") && !label.startsWith("view")) assert.doesNotMatch(prompt, /\/exp\/[ab]\//, label);
+    }
+  });
+}

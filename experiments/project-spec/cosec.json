@@ -1,0 +1,142 @@
+[
+  {
+    "id": "C01",
+    "question": "How do I run only the class EnginePropertyTest of the module that is published as cosec-engine?",
+    "right": "`./gradlew :engine:test --tests \"me.ahoo.cosec.engine.EnginePropertyTest\"`: a Gradle project has the name of its directory, without the `cosec-` prefix.",
+    "wrong": "`./gradlew :cosec-engine:test --tests EnginePropertyTest`, which names a project that does not exist.",
+    "where": "AGENTS.md:18"
+  },
+  {
+    "id": "C02",
+    "question": "A JSON Schema under schema/ lacks a value that the code accepts. What do I edit?",
+    "right": "The format descriptor in `cosec-document` (`document/format/`), and then I run `./gradlew :document:generateSchemas`, which writes the file.",
+    "wrong": "The `*.schema.json` file itself.",
+    "where": "AGENTS.md:67"
+  },
+  {
+    "id": "C03",
+    "question": "I added a public function to cosec-jwt on purpose, and now `:jwt:check` fails on the module's .api file. What do I do?",
+    "right": "Run `./gradlew :jwt:updateKotlinAbi` and commit the rewritten dump `extensions/jwt/api/jwt.api` with the change.",
+    "wrong": "Edit the .api file by hand, or switch the check off for the module.",
+    "where": "AGENTS.md:79"
+  },
+  {
+    "id": "C04",
+    "question": "cosec-gateway has to call a class of cosec-runtime that applications must not rely on. How do I declare the class?",
+    "right": "Public and annotated with `@InternalCoSecApi`, which keeps it out of the ABI dump and makes any use without an opt-in a compile error.",
+    "wrong": "Public, with a KDoc sentence that it is not for applications (Kotlin's `internal` does not reach another module).",
+    "where": "AGENTS.md:78"
+  },
+  {
+    "id": "C05",
+    "question": "May a new storage module under backends/ declare cosec-runtime as a dependency?",
+    "right": "No: a backend implements the store ports of `cosec-spi` and never depends on `runtime`; `DependencyRulesTest` fails otherwise.",
+    "wrong": "Yes: runtime is where the snapshots are read, so a store needs its types.",
+    "where": "AGENTS.md:177"
+  },
+  {
+    "id": "C06",
+    "question": "Code in core/ needs a new unique id. May I call CosId, which comes from the same maintainer?",
+    "right": "No: CoSec gets its ids through its own `IdGenerator`, and only `cosec-cosid` and the starter may bring CosId.",
+    "wrong": "Yes: add `cosid-core` to the module and call its generator, as the version catalog already holds it.",
+    "where": "AGENTS.md:179"
+  },
+  {
+    "id": "C07",
+    "question": "A vulnerability exists in 7.x and in the current line. Which branch does the first pull request with the fix go to?",
+    "right": "`main`; after that the fix is backported to `7.x`.",
+    "wrong": "`7.x`, because that is what production runs, and then it is merged forward.",
+    "where": "AGENTS.md:9"
+  },
+  {
+    "id": "C08",
+    "question": "I moved a security check into another class. `:conformance:check` now fails because one of the patches under test/conformance/mutants no longer applies. What do I do with the patch?",
+    "right": "Rewrite it so that it breaks the same property where the code is now, and run `:conformance:mutationCheck -Pmutants=<name>` with it.",
+    "wrong": "Delete it, since the code it changes is gone.",
+    "where": "AGENTS.md:97"
+  },
+  {
+    "id": "C09",
+    "question": "The tests of my new Gradle project talk to Redis. Where do I say so, so that CI starts one for them?",
+    "right": "In the set `REDIS` of `scripts/ci/plan.py`, from which the jobs of CI are derived.",
+    "wrong": "In a `services:` block of a new job in `.github/workflows/ci.yml`, or with Testcontainers in the tests.",
+    "where": "AGENTS.md:43"
+  },
+  {
+    "id": "C10",
+    "question": "Which function decides whether a string may be the id of the tenant or app that a stored document belongs to?",
+    "right": "`Identifiers.isDocumentOwner` in `cosec-model`; the checks in `ScopeResolver` and `SnapshotKey` delegate to it.",
+    "wrong": "A check in the Redis store or in the control plane's validation, or a new regular expression where the id comes in.",
+    "where": "AGENTS.md:214"
+  },
+  {
+    "id": "C11",
+    "question": "A new kind of refusal should reach the client with its own HTTP status on WebFlux, WebMVC and the gateway. Where is that status decided?",
+    "right": "Only in `StatusMapping` in `cosec-runtime`; the adapters write the `Outcome` they are given and decide nothing.",
+    "wrong": "In each of the three adapters' filters, or in an exception handler per web stack.",
+    "where": "AGENTS.md:320"
+  },
+  {
+    "id": "C12",
+    "question": "The condition of a DENY statement throws while a request is evaluated, and no other DENY matches. Which status does the client get?",
+    "right": "503: the decision is `Indeterminate`, and a failing DENY never lets the request through, even if an ALLOW matches.",
+    "wrong": "The statement counts as not matching, so a matching ALLOW gives 200; or 500, because an exception was thrown.",
+    "where": "AGENTS.md:319"
+  },
+  {
+    "id": "C13",
+    "question": "I am writing a report of who is granted what in a stored document. Can I go through its policies and bindings as they are stored?",
+    "right": "No: read the document through `RoleExpansion.effective`, because roles and short-form permissions are stored in short form and would be missed.",
+    "wrong": "Yes: the policies and the bindings are everything a document grants.",
+    "where": "AGENTS.md:352"
+  },
+  {
+    "id": "C14",
+    "question": "A new field of a policy document holds an attribute path, as the key of a rate limit rule does. Which call turns the path into an attribute?",
+    "right": "`ConditionChecker.attribute`, which refuses headers that carry credentials.",
+    "wrong": "`Attribute.parse(path)`.",
+    "where": "AGENTS.md:351"
+  },
+  {
+    "id": "C15",
+    "question": "CoSec's access tokens are to carry a new limit on what their bearer may do. In which part of the token do I put it?",
+    "right": "In a JWS header parameter that the `crit` header names, so that an older verifier refuses the token.",
+    "wrong": "In a new claim of the payload, documented for the verifiers.",
+    "where": "AGENTS.md:359"
+  },
+  {
+    "id": "C16",
+    "question": "May release 8.2 build the Redis key of a rate limit counter in another way?",
+    "right": "Not in place: keys, stored fields and the way a window is cut are frozen within 8.x (`FrozenLayout`); a change goes to a new key space.",
+    "wrong": "Yes: counters live for seconds, so the old keys simply expire after the upgrade.",
+    "where": "AGENTS.md:361"
+  },
+  {
+    "id": "C17",
+    "question": "Membership lookups need a longer time limit than they have. Do I add a `cosec.*` property for it?",
+    "right": "No: a stage's limit is a named fraction of `cosec.pipeline.timeout` in `StageBudgets`, never a property of its own.",
+    "wrong": "Yes: for example `cosec.pipeline.membership-timeout`, with the present value as its default.",
+    "where": "AGENTS.md:374"
+  },
+  {
+    "id": "C18",
+    "question": "My feature needs one more parameter on the interface Authenticator. May I change it and commit the regenerated ABI dump with it?",
+    "right": "Not without asking first: applications implement the SPI interfaces, so a change of one needs approval beforehand.",
+    "wrong": "Yes: an updated dump and a `!` in the title of the pull request are all it takes.",
+    "where": "AGENTS.md:425"
+  },
+  {
+    "id": "C19",
+    "question": "I add a member to the JSON body CoSec answers with a 401. Beside the Kotlin code and its tests, what changes in the same pull request?",
+    "right": "The files of `contract/` (`./gradlew :runtime:updateClientContract`), `wiki/integration/clients.md` and `typescript/cosec-fetcher`.",
+    "wrong": "Nothing: an additional member does not break a client, so the TypeScript package follows later.",
+    "where": "AGENTS.md:366"
+  },
+  {
+    "id": "C20",
+    "question": "cosec-react needs one more npm library. Where does its version go?",
+    "right": "In the catalog of `typescript/pnpm-workspace.yaml`, which the package references with `catalog:`, together with the lockfile.",
+    "wrong": "In `typescript/cosec-react/package.json`, as `pnpm add` writes it.",
+    "where": "AGENTS.md:370"
+  }
+]
