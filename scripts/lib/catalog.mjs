@@ -28,6 +28,9 @@ export const PATHS = {
   readmes: { "README.md": "en", "README.zh-CN.md": "zh-CN" },
 };
 
+/** What deriveFiles reads besides the lock and plugins/. */
+export const INPUTS = [PATHS.repos, PATHS.package, ...Object.keys(PATHS.readmes), "docs"];
+
 export const CLAUDE_MANIFEST = ".claude-plugin/plugin.json";
 export const CODEX_MANIFEST = ".codex-plugin/plugin.json";
 const VERSION_CORE = "1.0.0+";

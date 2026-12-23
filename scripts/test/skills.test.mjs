@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { pluginVersion } from "../lib/catalog.mjs";
-import { globMatch } from "../lib/fsutil.mjs";
+import { globMatch, treeHash } from "../lib/fsutil.mjs";
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "skills.mjs");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "skills-test-"));
@@ -173,6 +173,7 @@ describe("sync", () => {
       },
       /Skill shared is in both A and B/,
     ],
+    "a skill name that a local plugin has": () => [{ A: upstream("A", { skills: { "local-skill": "a" }, plugins: [plugin("a-skills")] }) }, /Skill local-skill is in both plugins\/local-plugin and A/],
     "a plugin declared by two sources": () => [
       {
         A: upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("same")] }),
@@ -192,11 +193,23 @@ describe("sync", () => {
   for (const [name, setup] of Object.entries(failures)) {
     test(`fails on ${name}`, () => {
       const [sources, message] = setup();
-      const result = run("sync", aggregate(sources));
+      const result = run("sync", aggregate(sources, { local: true }));
       assert.equal(result.status, 1);
       assert.match(result.output, message);
     });
   }
+
+  test("changes nothing when the result cannot be derived", () => {
+    const a = upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("a-skills")] });
+    const root = aggregate({ A: a });
+    ok("sync", root);
+    fs.appendFileSync(path.join(a, "skills", "a-skill", "SKILL.md"), "More.\n");
+    commit(a);
+    write(path.join(root, "README.md"), "# No markers\n");
+    const before = treeHash(root);
+    assert.match(run("sync", root).output, /README\.md has no catalog markers/);
+    assert.equal(treeHash(root), before);
+  });
 
   test("refuses a source plugin that clashes with a local plugin", () => {
     const root = aggregate({ A: upstream("A", { skills: { "a-skill": "a" }, plugins: [plugin("local-plugin")] }) }, { local: true });

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PATHS, readLock, resolveSkills } from "./catalog.mjs";
+import { INPUTS, PATHS, deriveFiles, readLock, resolveSkills, writeDerivedFiles } from "./catalog.mjs";
 import {
   assertName,
   compareBytes,
@@ -64,8 +64,9 @@ function fetchSource(repo, workDir, log) {
 const withoutCommits = (lock) => JSON.stringify({ ...lock, sources: lock.sources.map(({ commit, ...rest }) => rest) });
 
 /**
- * Fetches every source in repos.json, stages the plugins they declare, and
- * only then replaces the generated plugins on disk. Returns what changed.
+ * Fetches every source in repos.json, builds the whole result in a work folder,
+ * and only then replaces the generated plugins, the lock and the derived files
+ * on disk. Returns what changed.
  */
 export function sync(root, { log = () => {} } = {}) {
   const repos = readJson(path.join(root, PATHS.repos)).repos;
@@ -91,6 +92,9 @@ export function sync(root, { log = () => {} } = {}) {
     // Names are install identities: one owner per skill and per plugin.
     const skillOwner = new Map();
     const pluginOwner = new Map();
+    for (const name of localPlugins) {
+      for (const skill of listDirs(path.join(pluginsDir, name, "skills"))) skillOwner.set(skill, `${PATHS.plugins}/${name}`);
+    }
     for (const source of sources) {
       for (const skill of Object.keys(source.skillDirs)) {
         if (skillOwner.has(skill)) errors.push(`Skill ${skill} is in both ${skillOwner.get(skill)} and ${source.name}`);
@@ -111,7 +115,8 @@ export function sync(root, { log = () => {} } = {}) {
     if (errors.length) fail(`Sync failed; nothing was changed:\n- ${errors.join("\n- ")}`);
 
     // Stage every plugin's skills, then hash what will actually ship.
-    const staging = path.join(workDir, "plugins");
+    const result = path.join(workDir, "result");
+    const staging = path.join(result, PATHS.plugins);
     for (const source of sources) {
       const available = Object.keys(source.skillDirs).sort(compareBytes);
       const claimed = new Map();
@@ -131,6 +136,21 @@ export function sync(root, { log = () => {} } = {}) {
         ]),
       );
     }
+    const lock = {
+      sources: sources
+        .map(({ skillDirs, ...source }) => source)
+        .sort((a, b) => compareBytes(a.name, b.name)),
+    };
+
+    // Derive in the work folder, so that what cannot be derived fails here.
+    for (const rel of [...INPUTS, ...[...localPlugins].map((name) => path.join(PATHS.plugins, name))]) {
+      const from = path.join(root, rel);
+      if (fs.existsSync(from)) fs.cpSync(from, path.join(result, rel), { recursive: true, verbatimSymlinks: true });
+    }
+    fs.writeFileSync(path.join(result, PATHS.lock), formatJson(lock));
+    const files = deriveFiles(result);
+    const current = (rel) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), "utf8") : null);
+    const changed = [...files].filter(([rel, content]) => current(rel) !== content).map(([rel]) => rel);
 
     // Swap: drop every previously generated plugin, move the staged ones in.
     for (const name of new Set([...previouslyGenerated, ...pluginOwner.keys()])) {
@@ -140,16 +160,12 @@ export function sync(root, { log = () => {} } = {}) {
       fs.cpSync(path.join(staging, name), path.join(pluginsDir, name), { recursive: true, verbatimSymlinks: true });
     }
 
-    const lock = {
-      sources: sources
-        .map(({ skillDirs, ...source }) => source)
-        .sort((a, b) => compareBytes(a.name, b.name)),
-    };
     // Upstream commits are provenance, not content: when only they moved,
     // keep the previous lock so nothing is committed and no update ships.
     const lockChanged = withoutCommits(lock) !== withoutCommits(previous);
     if (lockChanged) fs.writeFileSync(path.join(root, PATHS.lock), formatJson(lock));
-    return { lockChanged, sources: lock.sources.length };
+    writeDerivedFiles(root, files);
+    return { lockChanged, sources: lock.sources.length, changed };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }

@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 // Ahoo Skills marketplace tool.
 //
-//   node scripts/skills.mjs sync    fetch upstream skills, then build
+//   node scripts/skills.mjs sync    fetch upstream skills and regenerate what follows from them
 //   node scripts/skills.mjs build   regenerate manifests, marketplaces and README catalogs
 //   node scripts/skills.mjs check   fail if anything is stale, edited by hand, or malformed
 //
 // Options: --root <dir> (default: the repository containing this script).
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deriveFiles, writeDerivedFiles } from "./lib/catalog.mjs";
@@ -14,31 +13,15 @@ import { check } from "./lib/check.mjs";
 import { SkillsError } from "./lib/fsutil.mjs";
 import { sync } from "./lib/sync.mjs";
 
-/** Current bytes of every derived file, to report real changes only. */
-function snapshot(root) {
-  const read = (rel) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), "utf8") : null);
-  try {
-    return new Map([...deriveFiles(root).keys()].map((rel) => [rel, read(rel)]));
-  } catch {
-    return new Map();
-  }
-}
-
-function build(root, before = snapshot(root)) {
-  const files = deriveFiles(root);
-  writeDerivedFiles(root, files);
-  const changed = [...files].filter(([rel, content]) => before.get(rel) !== content).map(([rel]) => rel);
-  console.log(changed.length ? `Updated:\n  ${changed.join("\n  ")}` : "Derived files are up to date");
-}
+const report = (changed) => console.log(changed.length ? `Updated:\n  ${changed.join("\n  ")}` : "Derived files are up to date");
 
 const commands = {
   sync(root) {
-    const before = snapshot(root);
     const result = sync(root, { log: (line) => console.log(line) });
     console.log(`Synced ${result.sources} sources${result.lockChanged ? "" : " (no upstream content changes)"}`);
-    build(root, before);
+    report(result.changed);
   },
-  build: (root) => build(root),
+  build: (root) => report(writeDerivedFiles(root, deriveFiles(root))),
   check(root) {
     const result = check(root);
     for (const note of result.notes) console.log(`Note: ${note}`);
