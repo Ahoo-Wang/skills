@@ -1370,3 +1370,87 @@ h1 {
 .line[hidden] {
   display: none;
 }
+
+/* On paper: everything at once, dark on white because backgrounds are not
+ * printed, without what only works on a screen. The hero terminal goes too: it
+ * may be in the middle of typing, and the install section has its commands. */
+
+@media print {
+  :root {
+    --bg: #FFFFFF;
+    --surface: #FFFFFF;
+    --surface-muted: #FFFFFF;
+    --text: var(--skills-midnight);
+    --muted: #545D6E;
+    --line: var(--skills-line);
+    --accent: #2453D6;
+    --code-bg: #FFFFFF;
+    --code-text: var(--skills-midnight);
+    --night: #FFFFFF;
+    --night-text: var(--skills-midnight);
+    --night-muted: #545D6E;
+    --shadow: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .reveal.pending {
+    opacity: 1;
+    transform: none;
+  }
+
+  .progress,
+  .hero-bg,
+  .terminal,
+  .actions,
+  .nav,
+  .lang-switch,
+  .toolbar,
+  .copy {
+    display: none;
+  }
+
+  /* Letters filled with a gradient have no colour of their own. */
+  .accent,
+  .stats strong,
+  .fact-index {
+    background: none;
+    color: var(--accent);
+  }
+
+  .node-icon,
+  .wire span {
+    box-shadow: none;
+  }
+
+  .topbar {
+    position: static;
+  }
+
+  .hero,
+  .section {
+    padding: 24px 0;
+  }
+
+  .hero-inner {
+    grid-template-columns: 1fr;
+  }
+
+  .panel,
+  .plugin-head,
+  .skills li,
+  .plugin-install,
+  .facts li,
+  .node {
+    break-inside: avoid;
+  }
+
+  .section-head {
+    break-after: avoid;
+  }
+}

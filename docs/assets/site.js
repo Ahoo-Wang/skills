@@ -124,7 +124,7 @@ async function runTerminal(body) {
   }
 }
 
-// Stats count up from zero.
+// Stats count up from zero. A page printed meanwhile gets the final number.
 function countUp(element) {
   const target = Number(element.dataset.count);
   const start = performance.now() + 450;
@@ -136,6 +136,7 @@ function countUp(element) {
     if (progress < 1) requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
+  addEventListener("beforeprint", () => (element.textContent = String(target)));
 }
 
 // Reveal: only elements below the fold are hidden, so nothing visible on load

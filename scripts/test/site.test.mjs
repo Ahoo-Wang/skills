@@ -17,6 +17,12 @@ const { plugins } = loadPlugins(ROOT);
 
 /** Where a page points to, without what it says. */
 const links = (html) => [...html.matchAll(/\s(?:href|src|srcset)="([^"]+)"/g)].map(([, ref]) => ref);
+/** One top-level @media block. */
+function mediaBlock(css, query) {
+  const start = css.indexOf(`@media ${query} {`);
+  assert.notEqual(start, -1, query);
+  return css.slice(start, css.indexOf("\n}\n", start));
+}
 
 describe("published pages", () => {
   for (const [lang, rel] of Object.entries(PAGES)) {
@@ -80,12 +86,19 @@ describe("published pages", () => {
   });
 
   test("reduced motion turns every animation and transition off", () => {
-    const css = read("assets/site.css");
-    const block = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+    const block = mediaBlock(read("assets/site.css"), "(prefers-reduced-motion: reduce)");
     assert.match(block, /animation: none !important;/);
     assert.match(block, /transition: none !important;/);
     assert.match(block, /\.reveal\.pending \{\s*opacity: 1;/);
     assert.match(read("assets/site.js"), /prefers-reduced-motion: reduce/);
+  });
+
+  test("a printed page shows what was not scrolled to, and the letters filled with a gradient", () => {
+    const block = mediaBlock(read("assets/site.css"), "print");
+    assert.match(block, /animation: none !important;/);
+    assert.match(block, /transition: none !important;/);
+    assert.match(block, /\.reveal\.pending \{\s*opacity: 1;/);
+    assert.match(block, /\.accent,\s*\.stats strong,\s*\.fact-index \{\s*background: none;\s*color: var\(--accent\);/);
   });
 
   test("every brand token the stylesheet uses is defined", () => {
