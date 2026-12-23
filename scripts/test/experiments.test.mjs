@@ -18,11 +18,24 @@ function git(cwd, ...args) {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 }
 let copies = 0;
-/** A copy of what the experiments need, with the skill changed when `text` is given. */
+const local = loadPlugins(root).plugins.filter((p) => p.kind === "local");
+/**
+ * A copy of what the experiments need, with the skill changed when `text` is
+ * given. Its cases and results are its own: the real ones end and grow.
+ */
 function hub(text) {
   const copy = path.join(tmp, `hub${copies++}`);
-  for (const part of ["scripts", EXPERIMENTS, "plugins/ahoo-agent-skills", "package.json"]) fs.cpSync(path.join(root, part), path.join(copy, part), { recursive: true });
+  const parts = ["scripts", EXPERIMENTS, "package.json", "repos.json", ...local.map((p) => `plugins/${p.name}`)];
+  for (const part of parts.filter((p) => fs.existsSync(path.join(root, p)))) fs.cpSync(path.join(root, part), path.join(copy, part), { recursive: true });
   fs.writeFileSync(path.join(copy, "skills.lock.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(root, "skills.lock.json"), "utf8")), sources: [] }));
+  const own = path.join(copy, EXPERIMENTS, "project-spec");
+  fs.rmSync(own, { recursive: true });
+  fs.mkdirSync(own);
+  const put = (name, value) => fs.writeFileSync(path.join(own, name), JSON.stringify(value));
+  const exam = Array.from({ length: 20 }, (_, n) => ({ id: `C${n + 1}`, question: `question ${n + 1}`, right: "yes", wrong: "no", where: "AGENTS.md:1" }));
+  for (const name of ["cosec", "simba"]) put(`${name}.json`, exam);
+  put("cases.json", ["cosec", "simba"].map((name) => ({ case: name, since: "2026-12-23", repository: `https://example.com/${name}.git`, commit: "0123456789", task: "T" })));
+  put("results.json", [{ date: "2026-12-23", skill: stateOf(path.join(copy, SKILL)), change: "first", why: "x", shown: "https://example.com/first" }]);
   if (text) fs.appendFileSync(path.join(copy, SKILL, "SKILL.md"), text);
   return copy;
 }
@@ -35,11 +48,10 @@ test("every skill kept here has a result that stands for its present state", () 
 
 // A changed skill. A plain block: an error in the body of `describe` does not make `node --test` fail.
 {
-  const model = { plugins: loadPlugins(root).plugins.filter((p) => p.kind === "local") };
+  const model = { plugins: local };
   const dir = hub("\nOne more step.\n");
   const state = stateOf(path.join(dir, SKILL));
-  // Only the first entry, so that these cases do not depend on what is added later.
-  const was = entries(dir).slice(0, 1);
+  const was = entries(dir);
   const before = was[0].skill;
   const marks = (full, serious) => ({ full, serious });
   const pair = (cosec, simba) => [
