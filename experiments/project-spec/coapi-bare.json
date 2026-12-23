@@ -1,0 +1,142 @@
+[
+  {
+    "id": "Q01",
+    "question": "In the code that builds a client I need to know which address it ends up with and whether it goes through the load balancer. An application may have set both under coapi.clients.<name>. How do I get at the two values?",
+    "right": "Call effectiveDefinition() (a builder customizer already receives the result as its argument) and read baseUrl and loadBalanced from it. Do not combine the settings with the annotation yourself. If the order of precedence itself must change, change CoApiDefinition.normalize() / withOverrides() and nothing else.",
+    "wrong": "Read the properties and fall back to the annotation on the spot, e.g. `getLoadBalanced(name) ?: definition.loadBalanced`, or test the URL for lb:// again. Harm: a client whose address was replaced by a plain URL is still sent through the load balancer and fails at run time.",
+    "where": "AGENTS.md:33"
+  },
+  {
+    "id": "Q02",
+    "question": "My change makes CoApi register one more bean for each client. What should my code do when the application already has a bean definition with that name?",
+    "right": "Leave the application's bean alone and skip its own: check containsBeanDefinition first, log a warning and return, as registerIfAbsent does in CoApiRegistrar.",
+    "wrong": "Register it anyway (the last one wins), or throw as for two clients with the same name. Harm: applications that supply their own client, proxy or adapter factory lose it or no longer start; that replacement is a documented, published feature.",
+    "where": "AGENTS.md:34"
+  },
+  {
+    "id": "Q03",
+    "question": "In WebClientFactoryBean I want to check whether a filter is one of Spring Cloud's classes. The import compiles and all tests of the module are green. Is that fine to merge?",
+    "right": "No. Spring Cloud is optional for users. Its types belong only in the internal LoadBalancedWebClientBuilderCustomizer / LoadBalancedRestClientBuilderCustomizer, which are loaded only for a load-balanced client and only after requireLoadBalancerSupport has checked the classpath by class name. Put the check there.",
+    "wrong": "Yes, it compiles and the tests are green, so the dependency is there. Harm: it is on the build's and the tests' classpath only; an application without Spring Cloud gets a NoClassDefFoundError when its client is created, even if it balances nothing.",
+    "where": "AGENTS.md:35"
+  },
+  {
+    "id": "Q04",
+    "question": "I need a variant of WebClientFactoryBean that also sets timeouts, but the compiler says the class cannot be inherited from. Do I make it `open`?",
+    "right": "No, it is closed on purpose. Put the behaviour in a WebClientBuilderCustomizer / RestClientBuilderCustomizer bean, which gets the name and final settings of each client, or in one of the properties roles (ClientProperties, ReactiveClientProperties, SyncClientProperties).",
+    "wrong": "Yes, add `open` and override getObject() in a subclass. Harm: it brings back an extension point of the published API that 3.0 removed; once applications subclass it, neither the class nor its build order can change without another break.",
+    "where": "AGENTS.md:36"
+  },
+  {
+    "id": "Q05",
+    "question": "I add a setting per client, and a user can give it a value that cannot work. Do I log a warning and carry on with the default? And is there anything to write down?",
+    "right": "No: throw while the application starts, with a message that names the client and says how to put it right. Then add that message to wiki/getting-started/troubleshooting.md (and to the page under wiki/zh/).",
+    "wrong": "Log a warning and use the default, so that the application still starts. Harm: the application starts with a client that calls the wrong place or fails only at the first request in production.",
+    "where": "AGENTS.md:37"
+  },
+  {
+    "id": "Q06",
+    "question": "In spring/ I rename ClientProperties.getBaseUri to getBaseUrl. Nothing in this repository but the starter calls it. What title does the pull request get, and does anything else belong in it?",
+    "right": "Applications implement that interface, so it breaks them. The title carries an exclamation mark, e.g. `refactor(spring)!: rename getBaseUri to getBaseUrl`, and the pull request adds an entry to the migration guide (wiki/getting-started/migration-v3.md or the guide of the current major, with its page under wiki/zh/).",
+    "wrong": "`refactor(spring): rename getBaseUri` and nothing else, since all callers are adapted and it looks internal. Harm: a break of the published API goes out unmarked and unexplained, and lands in a minor or patch release.",
+    "where": "AGENTS.md:38 and 63; CONTRIBUTING.md:19"
+  },
+  {
+    "id": "Q07",
+    "question": "I add a method without a body to the interface ClientProperties. No existing method changes. Which part of the version number has to go up?",
+    "right": "The major version: applications implement this interface, and their classes stop compiling or fail when the method is called, so it is a break of the published SPI. To stay within a minor version, give the method a default body, as resolve() has.",
+    "wrong": "The minor version, because something is only added. Harm: a minor release that breaks every application with its own ClientProperties.",
+    "where": "AGENTS.md:38; CONTRIBUTING.md:59"
+  },
+  {
+    "id": "Q08",
+    "question": "gradle.properties says 3.1.0. I create the GitHub release v3.2.0 from main. Which version does that send to Maven Central?",
+    "right": "3.1.0 again: the deploy workflow publishes the `version` from gradle.properties and never looks at the tag. First merge a pull request titled `release: v3.2.0` that raises `version` in gradle.properties, then create the release.",
+    "wrong": "3.2.0, because the version comes from the tag of the release. Harm: a wrong release: v3.2.0 is announced on GitHub, while the job tries to publish 3.1.0 a second time.",
+    "where": "CONTRIBUTING.md:61-62"
+  },
+  {
+    "id": "Q09",
+    "question": "The pull request that raises the version to 3.2.0 is merged. How does 3.2.0 get to Maven Central now?",
+    "right": "Create the GitHub release v3.2.0 with its notes, upgrading notes first. Creating it starts the workflow that publishes to Maven Central and to GitHub Packages. Neither the merge nor a pushed tag does.",
+    "wrong": "The merge into main publishes it, or push the tag v3.2.0, or run the publish task on your own machine. Harm: a version that is tagged and announced but cannot be downloaded, or one uploaded by hand from a local state.",
+    "where": "CONTRIBUTING.md:62-63"
+  },
+  {
+    "id": "Q10",
+    "question": "After a Gradle build on my machine, `git diff` shows changed indentation, imports and blank lines in my files that I did not type. Do I discard them before I commit?",
+    "right": "No, commit them. detekt corrects formatting on a developer's machine. With the variable CI set it corrects nothing and fails on the same places.",
+    "wrong": "Yes, discard them as noise from a tool, or leave them out of the commit since the build is green here. Harm: the build is green locally and the checks of the pull request go red.",
+    "where": "AGENTS.md:43; CONTRIBUTING.md:43"
+  },
+  {
+    "id": "Q11",
+    "question": "I rename a client interface in example/example-consumer-client and adapt the example applications. Their own checks pass. Is there anything else I have to run?",
+    "right": "Yes, the tests of the library: :spring:test and :spring-boot-starter:test (or the whole ./gradlew build). Both modules have example-consumer-client and example-provider-api on their test classpath and use these interfaces.",
+    "wrong": "No, examples are at the end of the chain and nothing depends on them. Harm: the library's tests no longer compile, which shows only in the checks of the pull request.",
+    "where": "AGENTS.md:46"
+  },
+  {
+    "id": "Q12",
+    "question": "`./gradlew :spring:check` is green, although no test reaches some branches of my new class. Will the pull request be green as well?",
+    "right": "That is not certain. The check of one module does not look at coverage. The limits are in the module code-coverage-report over all library modules together: 95% of lines, 90% of branches. Run ./gradlew build, or codeCoverageReport codeCoverageVerification. Codecov also wants 90% of the new lines covered. So write the tests.",
+    "wrong": "Yes: all tests and the check of the module pass, and coverage is only a report. Harm: the coverage check goes red late, on the pull request.",
+    "where": "AGENTS.md:47 and 24; CONTRIBUTING.md:46"
+  },
+  {
+    "id": "Q13",
+    "question": "CoApiProperties now uses one more library class, and `./gradlew :spring-boot-starter:test` is green. Does that show that an application with just the starter will run?",
+    "right": "No. The ordinary tests have most optional libraries and Kotlin reflection on their classpath. Run `./gradlew :spring-boot-starter:consumerTest`, which has only what the starter brings plus a client starter, and extend MinimalClasspathTest if it does not cover the case.",
+    "wrong": "Yes, the starter's own tests start a Spring context with the auto-configuration, so a missing class would show. Harm: a class the starter does not ship is missing only in users' applications, at start or at the first call.",
+    "where": "AGENTS.md:48"
+  },
+  {
+    "id": "Q14",
+    "question": "Since my change MinimalClasspathTest fails because a class is not found. Do I add the missing library to the dependencies of the consumerTest suite?",
+    "right": "No. That suite stands for what an application really gets, so the failure is a real fault. Either the starter must ship the library as a runtime dependency (as it does with kotlin-reflect), or the code must do without the class when it is absent.",
+    "wrong": "Yes, a test source set needs its dependencies declared, so add the library there. Harm: the test turns green and hides the fault, and applications fail at run time.",
+    "where": "AGENTS.md:48"
+  },
+  {
+    "id": "Q15",
+    "question": "On my pull request only the job for JDK 25 is red. How do I get to see that failure on my machine?",
+    "right": "Run the tests with the project property for it: `./gradlew :spring:test -PtestJavaVersion=25` (or :spring-boot-starter:test). The code is still compiled for 17; CI does the same for 17, 21 and 25.",
+    "wrong": "Start Gradle with JAVA_HOME set to a JDK 25, or raise jvmToolchain. Harm: with JAVA_HOME alone the tests still run on the toolchain's JDK 17 and stay green while the check stays red; a higher toolchain publishes classes that applications on 17 cannot load.",
+    "where": "AGENTS.md:22; CONTRIBUTING.md:33 and 42"
+  },
+  {
+    "id": "Q16",
+    "question": "A test I added to spring/ fails now and then, but CI repeats a failed test and the second run usually passes. Can I merge and look at it later?",
+    "right": "No. A test that passes only on a repeated run still fails the build, because failOnPassedAfterRetry is true. Remove the cause of the instability first.",
+    "wrong": "Yes, the retry plugin is there for this, and a pass on the second try counts as a pass. Harm: the check goes red at random, for this pull request and for everybody else's.",
+    "where": "AGENTS.md:45"
+  },
+  {
+    "id": "Q17",
+    "question": "For a test of a client that calls GitHub, may it read one public issue list from api.github.com? It needs no token and changes nothing.",
+    "right": "No. Start a small local server in the test (the JDK's HttpServer on a free port) and point github.url and the discovery instance at it with @DynamicPropertySource, as ConsumerServerTest does.",
+    "wrong": "Yes, a public read-only call is harmless and tests the real thing. Harm: GitHub's rate limit answers 403 to the CI machines and the check goes red without any change in the code, as it did before.",
+    "where": "AGENTS.md:55; CONTRIBUTING.md:53"
+  },
+  {
+    "id": "Q18",
+    "question": "I wrote a new page, wiki/deep-dive/observability.md, and the wiki builds without an error. Is the pull request complete?",
+    "right": "No. Three things are missing: the same page in Chinese at wiki/zh/deep-dive/observability.md, the entry in sidebar() in wiki/.vitepress/config.mts with a label in both the en and zh tables, and a line in llms.txt.",
+    "wrong": "Yes, VitePress picks the page up by itself, or at most one menu entry is missing. Harm: the page cannot be found from the menu; or, with only the menu entry, the Chinese menu leads to a page that does not exist, because one function builds both menus. The build does not report either.",
+    "where": "AGENTS.md:61-62; wiki/AGENTS.md:24"
+  },
+  {
+    "id": "Q19",
+    "question": "The same commit behaves differently here and in CI: my machine seems to use an old build of one library, and --refresh-dependencies does not help. Where do I look?",
+    "right": "In the local Maven repository, ~/.m2/repository. The build asks mavenLocal() before Maven Central, so an artifact installed there earlier under the same version wins. Delete it there.",
+    "wrong": "In Gradle's cache: delete ~/.gradle/caches or stop the daemon. That changes nothing, because the artifact comes from ~/.m2. Meanwhile the build can be green here and red in CI.",
+    "where": "AGENTS.md:49"
+  },
+  {
+    "id": "Q20",
+    "question": "I write a new test in spring/. How do I check a value, an expected exception and the state of an ApplicationContextRunner context there?",
+    "right": "Values with fluent-assert's `value.assert()...` (me.ahoo.test.asserts.assert) and exceptions with `assertThrownBy<...> { }`. Only the context of an ApplicationContextRunner is checked with `AssertionsForInterfaceTypes.assertThat(context)`.",
+    "wrong": "AssertJ's `assertThat(value)` and `assertThatThrownBy`, or JUnit's assertEquals and assertThrows, as is usual with spring-boot-starter-test. That compiles and passes, but departs from every other test of the library.",
+    "where": "AGENTS.md:54; CONTRIBUTING.md:52"
+  }
+]

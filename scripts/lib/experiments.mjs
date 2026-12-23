@@ -80,12 +80,12 @@ export function missingResults(root, model) {
         continue;
       }
       const cases = readJson(path.join(dir, "cases.json")).map((c) => ({ ...c, questions: readJson(path.join(dir, `${c.case}.json`)).length }));
-      // An entry is measured with the cases of its day.
-      const examsOn = (date) => Object.fromEntries(cases.filter((c) => c.since <= date && !(c.until <= date)).map((c) => [c.case, c.questions]));
+      // An entry is measured with the cases there were: from a day on, or from an entry on.
+      const examsOf = (n, date) => Object.fromEntries(cases.filter((c) => (c.from ? c.from <= n : c.since <= date) && !(c.until <= date)).map((c) => [c.case, c.questions]));
       const entries = readJson(path.join(root, rel));
       let before;
       entries.forEach((entry, n) => {
-        const reason = shortfall(entry, { exams: examsOn(entry.date), before, earlier: entries.slice(0, n) });
+        const reason = shortfall(entry, { exams: examsOf(n + 1, entry.date), before, earlier: entries.slice(0, n) });
         if (reason) errors.push(`${rel}, entry ${n + 1}: ${reason}`);
         if (!entry.takenBack) before = entry;
       });

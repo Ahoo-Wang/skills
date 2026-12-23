@@ -29,7 +29,8 @@ would let anything through.
 
 **A case** in `cases.json` is never edited, nor are its questions, because
 earlier results were measured with it. It ends with `until`, and another one
-begins with `since`; an entry needs the cases of its day.
+begins with `since`, a day, or `from`, the number of the first entry that needs
+it.
 
 **Do not test what nobody gets wrong.** A task that comes out as well without
 the skill tells nothing. Try a new case without the skill first, and keep it
@@ -69,8 +70,13 @@ is a session of its own:
 }
 ```
 
-A question counts as answered in full when both graders give it 2. A finding is
+The doer cannot start other agents. What it would ask somebody else it hands in,
+and a fresh reader answers, up to three rounds. `bare` in a case takes the rules
+out of the repository, and the history that shows them.
+
+`bytes`, the size of all rule files together, may stand beside `serious`; the
+line does not look at it. A question counts as answered in full when both graders give it 2. A finding is
 serious when it is medium or high. Say in the pull request what the readers
 found on the side of the changed skill, not only how much, and read what both
-sides reported: a step that the doer could not take, such as asking somebody
-else, was not measured, and the entry says so.
+sides reported: a step that the doer could not take was not measured, and the
+entry says so.
