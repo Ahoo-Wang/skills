@@ -188,8 +188,10 @@ Skills get better by what goes wrong in real projects. The loop:
    owning repository at a commit, or by the documentation of the tool's own
    maker, which the session found itself and did not take from the report; no
    command, URL, package coordinate, script, description or warning changes; and
-   every check of that repository ran on the last commit, against `main`, and
-   succeeded. No check at all is not green.
+   every check of that repository succeeded on the last commit, against `main`. A
+   check that its own CI leaves out because the change cannot reach it counts as
+   succeeded, as long as every required one ran. No check at all, a cancelled one
+   and a failed one do not.
 7. **Close** the report by hand, with the pull request, once the mirror here has
    the change.
 
