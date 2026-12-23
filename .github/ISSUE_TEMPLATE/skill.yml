@@ -1,0 +1,27 @@
+name: A skill is wrong
+description: A skill of the plugin ahoo-agent-skills says something wrong, made things worse, or was not loaded.
+title: "[Skill] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For whoever has the skills installed. Update the plugin first: it may be right by now.
+        Title: the name of the skill, then the sentence that is wrong, shortened, or "not loaded".
+        Leave out names, rules and data of a repository that is not public.
+        A skill of another plugin belongs to the [source repository in the table](https://github.com/Ahoo-Wang/skills#plugins).
+  - type: textarea
+    id: wrong
+    attributes:
+      label: What it says, and what is right
+      description: "For a skill that was not loaded: the words of the request, and the skill you expected."
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How you know
+      description: >-
+        What you did and what came of it: the output of a script, a rule that was lost, a question answered wrongly.
+        For a skill that was not loaded: the agent you use, and the version of the plugin.
+    validations:
+      required: true
