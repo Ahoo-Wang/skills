@@ -37,6 +37,7 @@ function fetchSource(source, workDir, log) {
   try {
     git(["clone", "--quiet", "--no-checkout", "--depth", "1", "--branch", branch, url, checkout]);
     // The bytes of the commit, whatever this machine or upstream says of line endings.
+    fs.mkdirSync(path.join(checkout, ".git", "info"), { recursive: true });
     fs.writeFileSync(path.join(checkout, ".git", "info", "attributes"), "* -text\n");
     git(["-C", checkout, "checkout", "--quiet", "HEAD"]);
   } catch (error) {
@@ -50,7 +51,13 @@ function fetchSource(source, workDir, log) {
   const { plugins } = readValid(pluginsFile, "plugins", `${name}: ${pluginsPath}`);
 
   // A linked folder would be left out without a word. A link to a file is no more a skill than the file.
-  const leadsToFile = (entry) => fs.statSync(path.join(skillsDir, entry.name), { throwIfNoEntry: false })?.isFile();
+  const leadsToFile = (entry) => {
+    try {
+      return fs.statSync(path.join(skillsDir, entry.name)).isFile();
+    } catch {
+      return false; // to nothing, or in a circle
+    }
+  };
   const link = fs.readdirSync(skillsDir, { withFileTypes: true }).find((entry) => entry.isSymbolicLink() && !isWorkspace(entry.name) && !leadsToFile(entry));
   if (link) fail(`${name}: ${skillsPath}/${link.name} is a symbolic link; a skill must be a folder there`);
   const skills = listDirs(skillsDir).filter((skill) => !isWorkspace(skill));

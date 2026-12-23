@@ -110,7 +110,7 @@ When a limit above is not what the tool's own documentation says, when `diagnose
 worse, or when a step here made the rules worse, go by the documentation or the repository and say so. Two refusals are
 no such case; leave them and tell the owner: a name that is "not there" because it is an example, made on each machine
 or of another repository, and a rule for one tool alone that went into that tool's own file. If the plugin
-`ahoo-agent-skills` is up to date, offer to report it for the user: an issue titled `[Skill] project-spec: <the
-sentence, shortened>` at
+`ahoo-agent-skills` is up to date, offer to report it for the user: an issue titled
+`[Skill] project-spec: <the sentence, shortened>` at
 https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of
 their repository unless it is public. File it only when they agree.

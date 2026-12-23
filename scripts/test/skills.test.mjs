@@ -225,6 +225,7 @@ describe("sync", () => {
     "a misspelt selector": [() => selecting({ include: ["*"], exlude: ["b-draft"] }), /plugins\[0\]\.skills has the unknown key exlude/],
     "a selector that is no list": [() => selecting({ include: "b-*" }), /plugins\[0\]\.skills\.include must be of type array, not string/],
     "a skill without SKILL.md": [() => one({ "b-skill": "b" }, undefined, (dir) => write(path.join(dir, "skills", "shared", "notes.md"), "x\n")), /B: skills\/shared has no SKILL\.md/],
+    "a link to itself beside the skills": [() => withLink("b-link", "b-link"), /B: skills\/b-link is a symbolic link/],
     "a link to nothing beside the skills": [() => withLink("gone", "b-link"), /B: skills\/b-link is a symbolic link/],
     "a skill that is a link": [() => withLink("b-skill", "b-link"), /B: skills\/b-link is a symbolic link; a skill must be a folder there/],
     "a link out of its skill": [() => withLink("../plugins.json"), /B: skills\/b-skill\/link is a symbolic link to \.\.\/plugins\.json; a link must stay within its skill/],
@@ -280,7 +281,8 @@ describe("sync", () => {
     });
     sources(root, { B: up });
     const config = path.join(tmpDir("home"), "gitconfig");
-    write(config, "[core]\n\tautocrlf = true\n");
+    // Nor does a template of its own for new repositories change anything.
+    write(config, `[core]\n\tautocrlf = true\n[init]\n\ttemplateDir = ${tmpDir("template")}\n`);
     process.env.GIT_CONFIG_GLOBAL = config;
     try {
       sync(root);

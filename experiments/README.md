@@ -63,7 +63,8 @@ machine knows either. A change that is merged already is taken back with an
 earlier results were measured with it. It ends with `until`, and another one
 begins with `since`, a day, or `from`, the number of the first entry that needs
 it; an entry needs the cases there are then, and also one that ends in the same
-change.
+change. `until` is the first day without the case, so at the earliest the day
+after the last entry that has it.
 
 **The cases `cosec` and `simba` favour `project-spec`**: they are repositories
 from which its own lessons come. The next case has to be a repository on which
@@ -126,8 +127,8 @@ is a session of its own:
   "why": "What changed, and which report or experience asked for it",
   "against": "ba9876543210",
   "cases": [
-    { "case": "cosec", "questions": 20, "skill": { "full": 19, "serious": 2 }, "against": { "full": 18, "serious": 5 }, "run": "runs/2027-01-15-cosec-1.json" },
-    { "case": "simba", "questions": 20, "skill": { "full": 19, "serious": 1 }, "against": { "full": 19, "serious": 1 }, "run": "runs/2027-01-15-simba-1.json" }
+    { "case": "cosec", "questions": 20, "skill": { "full": 19, "serious": 2, "bytes": 41200 }, "against": { "full": 18, "serious": 5, "bytes": 43800 }, "run": "runs/2027-01-15-cosec-1.json" },
+    { "case": "simba", "questions": 20, "skill": { "full": 19, "serious": 1, "bytes": 20900 }, "against": { "full": 19, "serious": 1, "bytes": 22100 }, "run": "runs/2027-01-15-simba-1.json" }
   ]
 }
 ```
@@ -136,8 +137,9 @@ The doer cannot start other agents. What it would ask somebody else it hands in,
 and a fresh reader answers, up to three rounds. `bare` in a case takes the rules
 out of the repository, and the history that shows them.
 
-`bytes`, the size of all rule files together, stands beside `serious`; the line
-does not look at it. A question counts as answered in full when both graders give
+`bytes`, the size of every `AGENTS.md`, `CLAUDE.md` and `CONTRIBUTING.md`
+together, stands beside `serious`; the line does not look at it, and what moved
+to another page is not in it. A question counts as answered in full when both graders give
 it 2. A finding is serious when it is medium or high. Say in the pull request what the readers
 found on the side of the changed skill, not only how much, and read what both
 sides reported.

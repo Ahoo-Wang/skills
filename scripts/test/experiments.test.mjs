@@ -616,6 +616,7 @@ test("each case has twenty questions with the right and the likely wrong answer"
     assert.match(prompts["task a 2"], /state of task a\n[\s\S]*is it true\?[\s\S]*reply to is it true\?[\s\S]*reply to what is missing\?/);
     assert.match(prompts["task a 4"], /nobody left to ask[\s\S]*reply to and now\?/);
     assert.equal(prompts["task a 5"], undefined);
+    assert.equal(prompts["asked by a 4.1"], undefined);
     assert.equal(prompts["task b 2"], undefined);
     assert.deepEqual([out.result.a.bytes, out.result.b.bytes], [100, 200]);
     assert.equal(out.reports[0].done, "state of task a 4");
