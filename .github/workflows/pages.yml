@@ -8,26 +8,40 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
+# Two jobs, because an artifact can be looked up only some seconds after it was
+# uploaded: in one job the deployment often finds none
+# (https://github.com/actions/deploy-pages/issues/451), and running that job
+# again uploads a second one, which fails for good. When the wait is still too
+# short, the next sync starts a new run.
 jobs:
-  deploy:
-    name: Deploy Pages
+  build:
+    name: Test and upload
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # configure-pages reads the settings of the site.
+      pages: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # CI runs at the same time, so it cannot keep a broken main off the site.
+      - name: Test and check the marketplace
+        run: npm test
 
       - name: Configure Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
@@ -37,6 +51,20 @@ jobs:
         with:
           path: docs
 
+  deploy:
+    name: Deploy Pages
+    needs: build
+    runs-on: ubuntu-latest
+    # Longer than the 10 minutes after which the action cancels a deployment.
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

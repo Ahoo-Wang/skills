@@ -18,6 +18,13 @@ test("every action is pinned to a commit, with its version behind it", () => {
   }
 });
 
+test("the site is deployed by a job of its own, after one that ran the tests", () => {
+  const [, build, deploy] = /\n {2}build:\n([\s\S]*)\n {2}deploy:\n([\s\S]*)$/.exec(read("pages.yml"));
+  assert.ok(build.indexOf("run: npm test") > 0 && build.indexOf("run: npm test") < build.indexOf("actions/upload-pages-artifact@"));
+  assert.match(deploy, /^ {4}needs: build$/m);
+  assert.match(deploy, /actions\/deploy-pages@/);
+});
+
 test("the whitespace check of CI sees what a commit adds, but leaves mirrored plugins alone", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "whitespace-"));
   after(() => fs.rmSync(repo, { recursive: true, force: true }));
