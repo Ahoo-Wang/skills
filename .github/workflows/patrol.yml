@@ -1,0 +1,35 @@
+# Collects the reports about skills from all source repositories in one issue.
+# 每天汇总各仓库关于 skills 的报告
+name: Patrol
+
+on:
+  schedule:
+    # Every day at 03:47 UTC, after the sync of 02:17.
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: patrol
+  cancel-in-progress: false
+
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Collect the reports
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/patrol.mjs

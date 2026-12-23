@@ -52,9 +52,13 @@ codex plugin add ahoo-wow-skills@ahoo-skills
 │   ├── index.html, zh-CN/index.html   # Derived: one static page per language
 │   └── assets/                        # Hand-written: site.css, site.js, lang.js, brand assets
 ├── schemas/                           # Schemas for repos.json and upstream plugins.json
+├── experiments/                       # Cases and results of the skills kept here; not distributed
+├── .claude/workflows/                 # The workflow that runs an experiment
 └── scripts/
     ├── skills.mjs                     # CLI: sync | build | check
-    ├── lib/                           # fsutil, catalog (derivation), sync, check
+    ├── experiment.mjs                 # CLI: prepares an experiment
+    ├── patrol.mjs                     # Collects reports about skills in one issue
+    ├── lib/                           # fsutil, catalog (derivation), sync, check, experiments
     └── test/                          # node:test suite
 ```
 
@@ -149,10 +153,40 @@ and `defaultPrompt`. It runs the Codex plugin validator when installed
   `npm run sync`.
 - **Add or edit a local plugin**: create `plugins/<plugin>/` with both
   manifests and its skills, then `npm run build`. Each skill ends with where to
-  report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`); a test holds it.
+  report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`), and every
+  change of it has an entry in `experiments/<skill>/results.json`
+  ([how](experiments/README.md)); tests hold both.
 - **Change marketplace defaults**: edit `package.json`, then `npm run build`.
 - **Resolve conflicts in generated files**: take either side, then rerun
   `npm run sync` (or `npm run build` if no upstream is involved).
+
+## When Something Is Reported
+
+Skills get better by what goes wrong in real projects. The loop:
+
+1. **Report.** Each skill ends with where to say that it is wrong. A report from
+   a repository that is not public holds the general lesson only: no name, rule,
+   number or text of that repository.
+2. **Collect.** `scripts/patrol.mjs` runs every day and keeps one issue,
+   `Patrol: reports about skills`, with the open reports of all sources. It is
+   closed when nothing is left. A run that fails is a failed workflow.
+3. **Reproduce.** At most once a week, and only when that issue is open, a
+   session takes it up. A report is what somebody claims: look it up in the
+   source of the version it names, or repeat what it says went wrong. What
+   cannot be reproduced is answered in the report, with what was tried.
+4. **Mend** where the skill is owned: upstream for a mirrored skill, here for
+   the others. The rules of that repository hold.
+5. **Prove.** A corrected fact names what shows it. A change of what a skill
+   teaches needs an experiment ([how](experiments/README.md)); without a result
+   that holds, it is not proposed.
+6. **Merge.** The owner decided on 2026-12-23: a pull request that corrects only
+   facts of a skill, each shown by the source, may be merged by the session once
+   every check is green. All others wait for the owner, a change of method with
+   its table of results.
+7. **Close** the report with the pull request, once the mirror here has it.
+
+The session never merges a change of this section, of `experiments/README.md`
+or of the tests that hold them.
 
 ## Validation
 

@@ -1,0 +1,142 @@
+[
+  {
+    "id": "S01",
+    "question": "I changed simba-example and want its tests to run on the relational-database backend. Which command do I run?",
+    "right": "`./gradlew simba-example:check -PexampleBackend=jdbc` (Docker must run; the test starts MySQL itself).",
+    "wrong": "`./gradlew simba-example:check`, perhaps with a Spring profile or a MySQL started by hand; without the property it tests Redis.",
+    "where": "AGENTS.md:21"
+  },
+  {
+    "id": "S02",
+    "question": "I am adding a pull request job that will be a required check. It should do nothing when only documentation changed. How do I skip it?",
+    "right": "With an `if:` on the job (on its steps for a matrix job) that reads the result of `.github/actions/changes` and builds unless that is `false`, never with `paths-ignore`, because the required check would then stay pending.",
+    "wrong": "With `paths-ignore: ['**/*.md', 'wiki/**']` on the workflow's trigger.",
+    "where": "AGENTS.md:38"
+  },
+  {
+    "id": "S03",
+    "question": "I am adding a result type with three properties to the backend SPI. What kind of Kotlin class do I write, and where does its equality come from?",
+    "right": "A plain class with hand-written `equals`, `hashCode` and `toString`, so that properties can be added later without breaking callers.",
+    "wrong": "A `data class`, whose equality, `copy` and destructuring the compiler generates.",
+    "where": "AGENTS.md:78"
+  },
+  {
+    "id": "S04",
+    "question": "The build uses the Kotlin 2.4 compiler. May code in a published module use a language or standard library feature that arrived in 2.3?",
+    "right": "No: the libraries are compiled for Kotlin API, language and stdlib 2.2, whatever compiler builds them.",
+    "wrong": "Yes: whatever the compiler in the version catalog supports may be used.",
+    "where": "AGENTS.md:59"
+  },
+  {
+    "id": "S05",
+    "question": "The code in simba-redis would be shorter with RedisTemplate. May I add Spring Data Redis to that module?",
+    "right": "No: `simba-redis` must not depend on Spring; it talks to Redis through the `RedisScripting` port, and Spring Data Redis code belongs in `simba-spring-redis`.",
+    "wrong": "Yes, as `implementation` or `compileOnly`, since the users of the Redis backend are Spring applications anyway.",
+    "where": "AGENTS.md:82"
+  },
+  {
+    "id": "S06",
+    "question": "simba_lease keeps a row for every lock name ever used. May I add a job that deletes the rows nobody has held for months?",
+    "right": "No: the rows are never deleted, because the fencing token of the name would start again; a release only clears `session_id`.",
+    "wrong": "Yes, as long as the job deletes only rows whose `session_id` is empty.",
+    "where": "AGENTS.md:195"
+  },
+  {
+    "id": "S07",
+    "question": "I am writing SQL that hands over a lease because its owner's expiry time has passed. How must the statement read the owner's row in simba_session?",
+    "right": "With a row lock (`for share` or `for update`), never from the statement's snapshot, or it races a keep-alive that commits at the same time.",
+    "wrong": "With an ordinary subselect that compares `expires_at` with the database time; one statement is atomic at READ COMMITTED.",
+    "where": "AGENTS.md:198"
+  },
+  {
+    "id": "S08",
+    "question": "Profiling shows that the hash that spreads partitions over the nodes could be faster. May I use another one in the next minor release?",
+    "right": "No: `PartitionAssignment.weight` (FNV-1a 64 mixed with SplitMix64) must give the same values in every version, since nodes of different versions have to agree on the owner.",
+    "wrong": "Yes: it is an internal detail, and partitions are only distributed anew once after the upgrade.",
+    "where": "AGENTS.md:192"
+  },
+  {
+    "id": "S09",
+    "question": "After my change to a public function, applications compile without an edit, but one that is not recompiled fails with NoSuchMethodError. Do the compatibility rules allow that in a 5.x minor release?",
+    "right": "Yes: within 5.x only source compatibility is required, not binary compatibility.",
+    "wrong": "No: it breaks callers, so it has to wait for 6.0 or needs a bridge method with the old signature.",
+    "where": "AGENTS.md:107"
+  },
+  {
+    "id": "S10",
+    "question": "An unused-dependency report lists kotlin-reflect in the starter's build script. May I remove it?",
+    "right": "No: the properties are Kotlin data classes bound through their primary constructor, which needs `kotlin-reflect` at runtime; without it binding fails on any value that is not the default.",
+    "wrong": "Yes: no source file of the starter imports it, so it is a leftover.",
+    "where": "AGENTS.md:252"
+  },
+  {
+    "id": "S11",
+    "question": "My etcd implementation of LeaseBackend passes the shared contract tests. Which further pieces does the repository expect with a new backend?",
+    "right": "An auto-configuration in the starter, an entry in the `SimbaBackend` enum and an example backend.",
+    "wrong": "Nothing more than the module itself, its registration in `settings.gradle.kts` and a documentation page.",
+    "where": "AGENTS.md:278"
+  },
+  {
+    "id": "S12",
+    "question": "I added a property to one of the starter's properties classes. Which other files of the starter have to change with it?",
+    "right": "`additional-spring-configuration-metadata.json` and `ConfigurationMetadataTest`, which lists every supported property.",
+    "wrong": "None: the annotation processor derives the metadata from the class and its KDoc.",
+    "where": "AGENTS.md:283"
+  },
+  {
+    "id": "S13",
+    "question": "I need a new column in simba_session and have added it for MySQL. What else has to change for the JDBC backend to be complete?",
+    "right": "The PostgreSQL side as well: both dialects and both init scripts change together.",
+    "wrong": "A migration script for MySQL; PostgreSQL follows when somebody needs the column there.",
+    "where": "AGENTS.md:282"
+  },
+  {
+    "id": "S14",
+    "question": "The Redis key names are long. May I shorten the prefix on my own, as a detail of the backend that no caller sees?",
+    "right": "No: Redis key names are on the list of changes to ask about first, like the results and messages of the scripts.",
+    "wrong": "Yes, if the key class, the backend and the scripts change in the same pull request and the tests pass.",
+    "where": "AGENTS.md:306"
+  },
+  {
+    "id": "S15",
+    "question": "I am adding a waiting time as a parameter of a public function. Which type does it get?",
+    "right": "`java.time.Duration`, never a `Long` of milliseconds.",
+    "wrong": "`timeoutMillis: Long`, or `kotlin.time.Duration`.",
+    "where": "AGENTS.md:288"
+  },
+  {
+    "id": "S16",
+    "question": "My pull request is titled \"Fix lease renewal on Redis\". Will it get through CI?",
+    "right": "No: the `Labeler` workflow fails a title that does not follow Conventional Commits, for example `fix(redis): renew the lease ...`.",
+    "wrong": "Yes: the title is free text, and only the commits or the squash message are looked at in the review.",
+    "where": "AGENTS.md:298"
+  },
+  {
+    "id": "S17",
+    "question": "A test with several running clients needs a lease to run out. How does the test let the time pass?",
+    "right": "It advances the `VirtualScheduler` (see `VirtualSimba`), with direct I/O and callback executors and `awaitIdle()` between timers; it never sleeps.",
+    "wrong": "It sets a lease of about a second and waits with `Thread.sleep` or by polling until it is over.",
+    "where": "AGENTS.md:271"
+  },
+  {
+    "id": "S18",
+    "question": "If ADR 0008 and ADR 0010 disagree about how leadership is handed over, which one holds?",
+    "right": "0010, the Simba 5 architecture: 0001 to 0009 record the 4.x design and give way where they conflict (0002, the fencing token, still holds).",
+    "wrong": "0008, because its status is Accepted and it is the one about the handover.",
+    "where": "AGENTS.md:317"
+  },
+  {
+    "id": "S19",
+    "question": "I added a documentation page and entered it in the llms.txt at the repository root. Which other file needs the same entry?",
+    "right": "`wiki/llms.txt`, which the root file mirrors.",
+    "wrong": "None: the wiki's copy is generated when the site is built.",
+    "where": "AGENTS.md:315"
+  },
+  {
+    "id": "S20",
+    "question": "Which assertion style do I use in a new Kotlin test?",
+    "right": "FluentAssert's `.assert()` on the value.",
+    "wrong": "JUnit's `assertEquals` or AssertJ's `assertThat`.",
+    "where": "AGENTS.md:293"
+  }
+]
