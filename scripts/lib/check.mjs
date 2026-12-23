@@ -2,7 +2,7 @@
 // skills match what sync recorded, and every skill is well formed.
 import fs from "node:fs";
 import path from "node:path";
-import { CLAUDE_MANIFEST, CODEX_MANIFEST, PATHS, deriveFiles, loadPlugins } from "./catalog.mjs";
+import { CLAUDE_MANIFEST, CODEX_MANIFEST, PATHS, deriveFiles, loadPlugins, readRepos } from "./catalog.mjs";
 import { SkillsError, listDirs, listTree, treeHash } from "./fsutil.mjs";
 import { inspectFrontmatter } from "./skillmd.mjs";
 
@@ -33,16 +33,30 @@ function checkSkill(dir, name, mirrored, errors, notes) {
   }
 }
 
+/** repos.json is what the lock was made from: whatever they both name must agree. */
+function checkSources(sources, lock) {
+  const locked = new Map(lock.sources.map((source) => [source.name, source]));
+  const names = new Set(sources.map((source) => source.name));
+  const differing = [
+    ...sources.filter((source) => Object.entries(source).some(([key, value]) => locked.get(source.name)?.[key] !== value)).map(({ name }) => name),
+    ...[...locked.keys()].filter((name) => !names.has(name)),
+  ];
+  return differing.length ? [`${PATHS.repos} and ${PATHS.lock} differ in ${differing.join(", ")}; run npm run sync`] : [];
+}
+
 export function check(root) {
   const errors = [];
   const notes = [];
+  let sources;
   let model;
   try {
+    ({ sources } = readRepos(root));
     model = loadPlugins(root);
   } catch (error) {
     if (error instanceof SkillsError) return { errors: [error.message], notes };
     throw error;
   }
+  errors.push(...checkSources(sources, model.lock));
 
   const skillOwner = new Map();
   for (const plugin of model.plugins) {

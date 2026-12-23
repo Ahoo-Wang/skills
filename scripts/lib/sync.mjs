@@ -4,17 +4,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { INPUTS, PATHS, deriveFiles, readLock, resolveSkills, writeDerivedFiles } from "./catalog.mjs";
-import {
-  assertName,
-  compareBytes,
-  copySkill,
-  fail,
-  formatJson,
-  listDirs,
-  readJson,
-  treeHash,
-} from "./fsutil.mjs";
+import { INPUTS, PATHS, deriveFiles, nobodyNames, readLock, readRepos, resolveSkills, writeDerivedFiles } from "./catalog.mjs";
+import { assertName, compareBytes, copySkill, fail, formatJson, listDirs, treeHash } from "./fsutil.mjs";
+import { readValid } from "./schema.mjs";
 
 const isWorkspace = (name) => name.endsWith("-workspace");
 
@@ -23,12 +15,8 @@ function git(args, options = {}) {
 }
 
 /** Clones one source and reads its plugin metadata and skill directories. */
-function fetchSource(repo, workDir, log) {
-  const url = repo.url;
-  const name = assertName(repo.name ?? path.basename(url, ".git"), "source");
-  const branch = repo.branch ?? "main";
-  const skillsPath = repo.skills_path ?? "skills";
-  const pluginsPath = repo.plugins_path ?? `${skillsPath}/plugins.json`;
+function fetchSource(source, workDir, log) {
+  const { name, url, branch, skills_path: skillsPath, plugins_path: pluginsPath } = source;
   const checkout = path.join(workDir, name);
 
   log(`Fetching ${name} (${branch})`);
@@ -42,8 +30,9 @@ function fetchSource(repo, workDir, log) {
   const pluginsFile = path.join(checkout, pluginsPath);
   if (!fs.existsSync(skillsDir)) fail(`${name}: ${skillsPath}/ not found`);
   if (!fs.existsSync(pluginsFile)) fail(`${name}: ${pluginsPath} not found`);
-  const metadata = readJson(pluginsFile);
-  if (!Array.isArray(metadata.plugins)) fail(`${name}: ${pluginsPath} must have a plugins array`);
+  const { plugins } = readValid(pluginsFile, "plugins", `${name}: ${pluginsPath}`);
+
+  const skills = listDirs(skillsDir).filter((skill) => !isWorkspace(skill));
 
   return {
     name,
@@ -52,12 +41,8 @@ function fetchSource(repo, workDir, log) {
     commit: git(["-C", checkout, "rev-parse", "HEAD"]),
     skills_path: skillsPath,
     plugins_path: pluginsPath,
-    plugins: metadata.plugins,
-    skillDirs: Object.fromEntries(
-      listDirs(skillsDir)
-        .filter((skill) => !isWorkspace(skill))
-        .map((skill) => [assertName(skill, "skill"), path.join(skillsDir, skill)]),
-    ),
+    plugins,
+    skillDirs: Object.fromEntries(skills.map((skill) => [assertName(skill, "skill"), path.join(skillsDir, skill)])),
   };
 }
 
@@ -69,21 +54,19 @@ const withoutCommits = (lock) => JSON.stringify({ ...lock, sources: lock.sources
  * on disk. Returns what changed.
  */
 export function sync(root, { log = () => {} } = {}) {
-  const repos = readJson(path.join(root, PATHS.repos)).repos;
-  if (!Array.isArray(repos)) fail(`${PATHS.repos} must have a repos array`);
-
+  const { sources: declared, local } = readRepos(root);
   const previous = readLock(root);
-  const previouslyGenerated = new Set(previous.sources.flatMap((s) => s.plugins.map((p) => p.name)));
+  // A plugin that is kept here now is no longer anybody's to replace.
+  const previouslyGenerated = new Set(previous.sources.flatMap((s) => s.plugins.map((p) => assertName(p.name, "plugin"))).filter((name) => !local.has(name)));
   const pluginsDir = path.join(root, PATHS.plugins);
-  const localPlugins = new Set(listDirs(pluginsDir).filter((name) => !previouslyGenerated.has(name)));
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "skills-sync-"));
   try {
     const errors = [];
     const sources = [];
-    for (const repo of repos) {
+    for (const source of declared) {
       try {
-        sources.push(fetchSource(repo, path.join(workDir, "clones"), log));
+        sources.push(fetchSource(source, path.join(workDir, "clones"), log));
       } catch (error) {
         errors.push(error.message);
       }
@@ -92,25 +75,26 @@ export function sync(root, { log = () => {} } = {}) {
     // Names are install identities: one owner per skill and per plugin.
     const skillOwner = new Map();
     const pluginOwner = new Map();
-    for (const name of localPlugins) {
-      for (const skill of listDirs(path.join(pluginsDir, name, "skills"))) skillOwner.set(skill, `${PATHS.plugins}/${name}`);
+    const own = (skill, owner) => {
+      if (skillOwner.has(skill)) errors.push(`Skill ${skill} is in both ${skillOwner.get(skill)} and ${owner}`);
+      else skillOwner.set(skill, owner);
+    };
+    for (const name of local) {
+      for (const skill of listDirs(path.join(pluginsDir, name, "skills"))) own(skill, `${PATHS.plugins}/${name}`);
     }
     for (const source of sources) {
-      for (const skill of Object.keys(source.skillDirs)) {
-        if (skillOwner.has(skill)) errors.push(`Skill ${skill} is in both ${skillOwner.get(skill)} and ${source.name}`);
-        else skillOwner.set(skill, source.name);
+      for (const skill of Object.keys(source.skillDirs)) own(skill, source.name);
+      for (const { name } of source.plugins) {
+        if (pluginOwner.has(name)) errors.push(`Plugin ${name} is declared by both ${pluginOwner.get(name)} and ${source.name}`);
+        else if (local.has(name)) errors.push(`Plugin ${name} from ${source.name} clashes with the local plugin ${PATHS.plugins}/${name}`);
+        else pluginOwner.set(name, source.name);
       }
-      for (const meta of source.plugins) {
-        try {
-          const name = assertName(meta.name, "plugin");
-          if (!meta.description) fail(`Plugin ${name} from ${source.name} has no description`);
-          if (pluginOwner.has(name)) fail(`Plugin ${name} is declared by both ${pluginOwner.get(name)} and ${source.name}`);
-          if (localPlugins.has(name)) fail(`Plugin ${name} from ${source.name} clashes with the local plugin ${PATHS.plugins}/${name}`);
-          pluginOwner.set(name, source.name);
-        } catch (error) {
-          errors.push(error.message);
-        }
-      }
+    }
+    // A name that a source declares now is replaced even when the lock does not
+    // know it: after a merge the lock may be that of either side.
+    if (!errors.length) {
+      const unknown = listDirs(pluginsDir).filter((name) => ![previouslyGenerated, pluginOwner, local].some((known) => known.has(name)));
+      if (unknown.length) errors.push(nobodyNames(unknown));
     }
     if (errors.length) fail(`Sync failed; nothing was changed:\n- ${errors.join("\n- ")}`);
 
@@ -143,7 +127,7 @@ export function sync(root, { log = () => {} } = {}) {
     };
 
     // Derive in the work folder, so that what cannot be derived fails here.
-    for (const rel of [...INPUTS, ...[...localPlugins].map((name) => path.join(PATHS.plugins, name))]) {
+    for (const rel of [...INPUTS, ...[...local].map((name) => path.join(PATHS.plugins, name))]) {
       const from = path.join(root, rel);
       if (fs.existsSync(from)) fs.cpSync(from, path.join(result, rel), { recursive: true, verbatimSymlinks: true });
     }
@@ -154,7 +138,7 @@ export function sync(root, { log = () => {} } = {}) {
 
     // Swap: drop every previously generated plugin, move the staged ones in.
     for (const name of new Set([...previouslyGenerated, ...pluginOwner.keys()])) {
-      fs.rmSync(path.join(pluginsDir, assertName(name, "plugin")), { recursive: true, force: true });
+      fs.rmSync(path.join(pluginsDir, name), { recursive: true, force: true });
     }
     for (const name of pluginOwner.keys()) {
       fs.cpSync(path.join(staging, name), path.join(pluginsDir, name), { recursive: true, verbatimSymlinks: true });

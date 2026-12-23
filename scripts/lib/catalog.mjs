@@ -16,6 +16,7 @@ import {
   sortKeysDeep,
   treeHash,
 } from "./fsutil.mjs";
+import { readValid } from "./schema.mjs";
 import { renderSite } from "./site.mjs";
 
 export const PATHS = {
@@ -55,6 +56,23 @@ export function readLock(root) {
   const file = path.join(root, PATHS.lock);
   return fs.existsSync(file) ? readJson(file) : { sources: [] };
 }
+
+/** repos.json, checked and with its defaults filled in: the sources, and the plugins kept here. */
+export function readRepos(root) {
+  const { repos, local = [] } = readValid(path.join(root, PATHS.repos), "repos", PATHS.repos);
+  const sources = repos.map(({ name, url, branch = "main", skills_path = "skills", plugins_path = `${skills_path}/plugins.json` }) => ({
+    name,
+    url,
+    branch,
+    skills_path,
+    plugins_path,
+  }));
+  return { sources, local: new Set(local) };
+}
+
+/** What to do about directories under plugins/ that nobody names. */
+export const nobodyNames = (names) =>
+  `Neither a source nor \`local\` in ${PATHS.repos} names ${names.map((name) => `${PATHS.plugins}/${name}`).join(", ")}; delete what is left over, or add it to \`local\``;
 
 /** Marketplace-wide defaults, taken from package.json. */
 export function readDefaults(root) {
@@ -158,11 +176,12 @@ export function pluginVersion(pluginDir, claude, codex) {
 
 /**
  * Every plugin in the marketplace: generated ones come from the lock file,
- * local ones are any other directory under plugins/.
+ * local ones are named in repos.json. Nothing else may be under plugins/.
  */
 export function loadPlugins(root) {
   const defaults = readDefaults(root);
   const lock = readLock(root);
+  const local = new Set(readJson(path.join(root, PATHS.repos)).local ?? []);
   const plugins = [];
   const owner = new Map();
 
@@ -171,6 +190,7 @@ export function loadPlugins(root) {
     for (const meta of source.plugins) {
       const name = assertName(meta.name, "plugin");
       if (owner.has(name)) fail(`Plugin ${name} is declared by both ${owner.get(name)} and ${source.name}`);
+      if (local.has(name)) fail(`Plugin ${name} from ${source.name} clashes with the local plugin ${PATHS.plugins}/${name}`);
       owner.set(name, source.name);
       if (!meta.description) fail(`Plugin ${name} from ${source.name} has no description`);
       plugins.push({
@@ -185,9 +205,11 @@ export function loadPlugins(root) {
     }
   }
 
-  for (const name of listDirs(path.join(root, PATHS.plugins))) {
-    if (owner.has(name)) continue;
-    const dir = path.join(root, PATHS.plugins, name);
+  const unknown = listDirs(path.join(root, PATHS.plugins)).filter((name) => !owner.has(name) && !local.has(name));
+  if (unknown.length) fail(`${nobodyNames(unknown)} (after a merge, run npm run sync first)`);
+
+  for (const name of local) {
+    const dir = path.join(root, PATHS.plugins, assertName(name, "plugin"));
     const manifest = (file) => {
       const abs = path.join(dir, file);
       if (!fs.existsSync(abs)) fail(`Local plugin ${name} is missing ${file}`);
