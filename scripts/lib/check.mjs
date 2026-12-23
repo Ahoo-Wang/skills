@@ -6,10 +6,15 @@ import { PATHS, deriveFiles, loadPlugins } from "./catalog.mjs";
 import { SkillsError, listDirs, treeHash } from "./fsutil.mjs";
 import { inspectFrontmatter } from "./skillmd.mjs";
 
-function checkSkill(dir, name, errors, notes) {
+/** Longer than this, and Claude Code advises to split a SKILL.md. */
+const MAX_LINES = 500;
+
+function checkSkill(dir, name, mirrored, errors, notes) {
   const file = path.join(dir, "SKILL.md");
   if (!fs.existsSync(file)) return errors.push(`${dir}: missing SKILL.md`);
   const text = fs.readFileSync(file, "utf8");
+  const lines = text.trimEnd().split("\n").length;
+  if (lines > MAX_LINES) notes.push(`${name}: SKILL.md has ${lines} lines; what is over ${MAX_LINES} belongs into files beside it`);
   const frontmatter = inspectFrontmatter(text);
   if (!frontmatter) return errors.push(`${file}: missing YAML frontmatter`);
   if (frontmatter.errors.length) return errors.push(...frontmatter.errors.map((error) => `${file}: ${error}`));
@@ -20,6 +25,12 @@ function checkSkill(dir, name, errors, notes) {
   if (name.length > 64) errors.push(`${file}: Codex loads no skill whose name is longer than 64 characters`);
   if (!fields.description?.trim?.()) errors.push(`${file}: frontmatter has no description`);
   if (typeof fields.metadata === "string" || Array.isArray(fields.metadata)) errors.push(`${file}: Codex loads no skill whose metadata is not a mapping`);
+
+  // Upstream decides what a skill may run; here it is only said.
+  if (mirrored) {
+    for (const field of ["hooks", "allowed-tools"]) if (Object.hasOwn(fields, field)) notes.push(`${name}: its frontmatter has ${field}`);
+    if (/(?:^|\s)!`[^`]+`|^\s*```!/m.test(text)) notes.push(`${name}: its SKILL.md runs a command when it is loaded`);
+  }
 }
 
 export function check(root) {
@@ -56,7 +67,7 @@ export function check(root) {
     for (const skill of onDisk) {
       if (skillOwner.has(skill)) errors.push(`Skill ${skill} is in both ${skillOwner.get(skill)} and ${plugin.name}`);
       skillOwner.set(skill, plugin.name);
-      checkSkill(path.join(dir, "skills", skill), skill, errors, notes);
+      checkSkill(path.join(dir, "skills", skill), skill, plugin.kind === "generated", errors, notes);
     }
 
     const ui = plugin.codex.interface ?? {};
