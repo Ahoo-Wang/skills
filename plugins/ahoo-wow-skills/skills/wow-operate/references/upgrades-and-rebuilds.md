@@ -32,6 +32,7 @@ Adjacent minor versions (`10.N` and `10.N+1`) and patches within a minor interop
 - Older-version nodes continue writing at their revision during rollout; the store prevents them from overwriting already-rebuilt snapshots.
 - While rebuilding, snapshot queries and descriptors carry `Wow-Rebuilding: true`. Completion logs: `The snapshots of <type> in <store> are rebuilt at state revision <n>.`
 - **Unreadable aggregates do not block completion:** An aggregate whose history fails replay is parked under `wow.snapshot.rewrite` (logged once, counted in `wow.maintenance.skipped`, no automatic retries). Once a fix deploys, retry the parked entry to rewrite that snapshot.
+- **`Wow-Rebuilding: true` without a raised `stateRevision`:** an older node that reads an event without a new field writes an incomplete snapshot (`schemaFingerprint` ends in ` without <Event>:<class>.<field>`), and its table rebuilds until a node that knows the field has rewritten it. Finish the rollout; the header goes away by itself, with nothing to retry or rebuild by hand. After a full rollback, or for an imported field that no release reads, it stays until a newer node runs again or a release names the field in `@JsonIgnoreProperties` on the class.
 
 ### 2. Targeted rebuild on request
 
@@ -48,18 +49,20 @@ Requires a `CommandAuthorizer` allowing the operational system command `wow.snap
 ### 3. Recovering a removed or emptied snapshot table (`generation` renewal)
 
 If a snapshot table/collection/index was dropped while `wow_snapshot_table` still records it:
-- Queries fail closed with `409 wow.query.dataset-unavailable` (never serving empty data).
-- Command loads fall back to log replay; snapshot writes skip the type without parking.
-- Restoring the table manually does **not** unmark `removed`.
+- Queries fail closed with `409 wow.query.dataset-unavailable` (never serving empty data), under every `ddl`. When the message names `query-data-source` instead, no table was removed: the PostgreSQL `DataSource` the queries read through does not see it, so correct that and raise nothing.
+- Command loads fall back to log replay; snapshot writes skip the type without parking (not under `ddl: none`, where only the queries look).
+- Restoring the table manually does **not** unmark `removed`. Under `ddl: none` nothing marks it: an empty table put back is served at once, as if there were no snapshots, so follow the `none` order below.
 
 **Recovery procedure (also applies to an emptied table via `TRUNCATE` / `deleteMany`):**
 
 1. **Wait for any active `stateRevision` rebuild to finish** (do not renew a generation while an in-place revision rebuild is running long maintenance rounds).
-2. **Delete the broken/stale table** (on Elasticsearch, delete the concrete index `<name>--1`, not just the alias). Under `ddl: validate` or `none`, create the empty table/index first.
+2. **Delete the broken/stale table** (on Elasticsearch, delete the concrete index `<name>--1`, not just the alias). Under `ddl: validate`, create the empty table/index first.
 3. **Raise the generation key** above the value in the error log (default is `1`, so first renewal is `2`; never lower it):
    - Primary snapshot table: `wow.aggregates.[<context>.<aggregate>].snapshot.generation`
    - Separate query copy: `wow.aggregates.[<context>.<aggregate>].query.snapshot.generation`
 4. **Rolling-restart every node.** The first node at the raised generation recreates/resets the table record and starts a backfill subscription (`wow.snapshot[:<store>]#<aggregate>@<n>`). Queries carry `Wow-Rebuilding: true` until caught up; procedure finishes once every node runs the raised generation.
+
+**Under `ddl: none`** the store creates nothing and never records `removed`, so neither roll nor create the table while a node serves its queries (an empty one would be answered from at once). In this order: stop every node that serves the type's queries; create the table (PostgreSQL), the index `<name>--1` behind its alias (Elasticsearch) or the collection **with `owner_ix`** (MongoDB); raise the generation; start the nodes.
 
 ## Access attribute walks
 
@@ -72,7 +75,9 @@ Adding/removing `@Access` attributes or raising `@AggregateRoot(accessRevision =
   - Automatically backs off (halving down to 1/8 of `walk-share`) under write pressure when the store's adaptive query bound is active (disabled if `wow.query.max-concurrent` is fixed).
   - On PostgreSQL, raising `walk-share` in a maintenance window mainly costs CPU; on **MongoDB**, full speed roughly doubles median command latency, and the first commit to an unstamped aggregate triggers unthrottled `wow.access` stamping — schedule new `@Access` attributes off-peak on MongoDB and lower `walk-share` if command latency spikes.
 - **Monitoring:** Watch `wow.access.walk.pending` (`1` while pending or during mixed-schema rollout), `wow.access.walk.walked` (registry total), `wow.access.walked` (per-node counter), and `wow.access.stamped`. Estimate remaining aggregates against a snapshot count query (`{"kind": "count", "filter": {"op": "match-all"}}`) or `version = 1` log count.
-- **Failures:** Unreadable aggregates park under `wow.access.walk` (`wow.maintenance.skipped`, kind `access-walk`) without blocking the walk; retry after deploying a fix.
+- **Failures:** Unreadable aggregates park under `wow.access.walk` (`wow.maintenance.skipped`, kind `access-walk`) without blocking the walk; retry after deploying a fix. An aggregate parked under `wow.access` or a stamping Sink does not block it either: its retry stamps the copy that subscription writes once more (the log for `wow.access`, its own index for a Sink), and parks it under `wow.access.walk` when its history cannot be read or that store refuses the stamps.
+- **Same Sinks on every node:** Raise the generation of a stamping Sink, or add one, only while `wow.access.walk.pending` reads `1` for none of the types it writes; when that cannot wait, stop every node and start them all with the new configuration instead of rolling them; if an older node ran beside the walk, raise `accessRevision` with it (next line).
+- **No node of an older access schema beside a newer one** once the newer one's walk has begun: `wow_log_aggregate.access_walk` records the newer schema, or a newer node logged `The access walk of <type> is claimed for the schema [<schema>]`. A full rollback, every newer node stopped, is allowed: the older version walks again if that walk had begun. If it had not, or an older node ran all the same, the staying nodes as a rule warn and walk again: keep them running until `wow.access.walk.pending` reads `0`, and if all of them were replaced before that, raise `accessRevision` as below. Take away a version that keeps coming and going (a crash loop): it delays the end of a walk. After a rollback before that walk had begun which no older node stayed up through, none warns and nothing is pending. Only this is sure, and it is what to do then: once the other version's nodes are gone, raise `accessRevision` of every type whose schema differs to a number no version has run with, and roll the nodes. In an ordinary rolling deployment the previous version's nodes log that warning too, once a type: as long as the newer walk had not begun, do nothing.
 
 ## Projection replay and backups
 
