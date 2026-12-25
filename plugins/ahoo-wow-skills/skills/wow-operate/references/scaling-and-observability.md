@@ -22,16 +22,17 @@
 
 ## Actuator health probes and fatal states
 
-Endpoints (with Spring Boot Actuator): `/actuator/health/readiness`, `/actuator/health/liveness`, and `/actuator/health/wow`. Details (`management.endpoint.health.show-details`) expose only counts, states and exception class names.
+Endpoints (with Spring Boot Actuator): `/actuator/health/readiness`, `/actuator/health/liveness`, and `/actuator/health/wow`. Details (`management.endpoint.health.show-details`) expose only counts, states, names and exception class names.
 
 | Component | `DOWN` (fails readiness unless noted) | `DEGRADED` (stays ready; alert) |
 |---|---|---|
-| `node` | Starting, draining, stopped, or met a fatal JVM error | — |
+| `node` | Starting, draining, stopped, or met a fatal JVM error | — (stays `UP` with `unmodelledLogTypes` listed in details if log stores record types the model does not know) |
 | `stores` | Write-path store failing for `wow.health.stores.down-after` (15 s) | Failed within `wow.health.stores.window` (1 m) |
 | `secondaryStores` | Never fails readiness (read-only/search store outage degrades reads only) | Failed within `wow.health.stores.window` (1 m) |
 | `ownership` | Lease store down, or node owns none of its share past `wow.health.ownership.handover-grace` (1 m) | Unbalanced share, recent lease failure, or `steppedOut` |
 | `topics` | Peer topic still joining (when `wow.health.topics.required: true`) | Joining with `wow.health.topics.required: false` |
 | `subscriptions` | Never fails readiness | Lag >= `10,000`, parked >= `100` or rising, paused partition, or stalled attempt (`stalled-after` 1 m) |
+| `schedules` | Never fails readiness | Undeclared `SYSTEM`/`TENANT` job ticks retrying on this node (`unknownJobs`: `<context>.<job>`); clears on hand-off or `disable-job` |
 | `sinks` | Never fails readiness | Present when the node runs sinks: failed startup preparation, unwritten `wow_catalog` rows (names tables + missing columns or exception class; absent `wow_catalog` stays `UP`), or superseded `_state_flat` view lacking expected columns (not part of readiness) |
 | `executor` | — | Running at >= 90% of `max-in-flight` |
 | `liveness` | **Fails liveness alone:** stuck for `wow.health.liveness.stall-timeout` (3 m), fatal JVM error, or an ended internal loop. Never fails for a store outage or drain | — |
@@ -64,5 +65,6 @@ Requires `wow-observability` (`wow.observability.enabled: true` by default).
 - `504 wow.wait.timeout`: wait expired; **command may have committed** — retry with the **same** `Wow-Request-Id` and inspect lagging/parked subscriptions in the wait chain.
 - `504 wow.command.decide-timeout`: decision exceeded `wow.executor.decide-timeout` (2 m default); **nothing committed** — check WARN log for slow query or call inside decide.
 - `503 wow.command.unknown`: commit outcome unknown (forward/broker/store timeout, a `SHARDED` job command only some instances took with `taken`/`total` extensions and reasons in `detail`, or a newer node's status this one does not know: finish the upgrade) — safe to retry with the **same** `Wow-Request-Id`.
+- `500 wow.aggregate.history-incomplete`: the aggregate's log lost a version or holds one twice; **nothing committed** and retries fail alike — inspect the ERROR log (`NonContiguousHistoryException`) and restore a complete event-log backup.
 - Structured loggers: `wow.command.rejection` (rejections at INFO, admission refusals at DEBUG) and `wow.saga.rejection` (accepted saga rejections at INFO).
 - **OTel Collector sizing:** Always place `memory_limiter` first in every Collector pipeline and size memory for rolling-upgrade peaks (new + old node series overlap; e.g., 1.5 GiB limit for an 8-service 2-node cluster prevents OOM metric gaps).

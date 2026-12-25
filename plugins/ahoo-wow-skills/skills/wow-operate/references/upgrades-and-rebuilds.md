@@ -2,7 +2,7 @@
 
 ## Rolling upgrades within Wow 10.x
 
-Adjacent minor versions (`10.N` and `10.N+1`) and patches within a minor interoperate side by side during a rolling update. Upgrade **one minor version at a time** and let each rollout complete before starting the next.
+Adjacent minor versions (`10.N` and `10.N+1`) and patches within a minor interoperate side by side during a rolling update. Upgrade **one minor version at a time** and let each rollout complete before starting the next. A node refuses to start (or to be activated from standby) beside a live node of its service on another major version or more than one minor version away, naming it. Going back two or more minors is not a rolling update: stop every node of the service first, then start the older version. After a hard kill, wait out `wow.cluster.member-ttl` (10 s default) for the stale member record to expire before starting again.
 
 ### Pre-upgrade checklist
 
@@ -10,7 +10,7 @@ Adjacent minor versions (`10.N` and `10.N+1`) and patches within a minor interop
 2. **Two-release discipline for domain changes:**
    - **Event schema breaking change:** Deploy readers with `@Upgrade` from revision `n` to `n + 1` first; only after every node runs it, deploy writers emitting `n + 1`.
    - **Retiring an event:** Release 1 stops producing the event (keeping class & sourcing); Release 2 adds it to `@AggregateRoot(retiredEvents = [...])`.
-   - **Adding a command property:** Upgrade receiving service nodes before clients, sagas, peers or schedules send the new property (unknown properties are refused with `400 wow.command.malformed` / `unknown-property`; note stored self-context schedules are read leniently by older nodes, so finish the rollout before scheduling commands using the new field).
+   - **Adding a command property:** Upgrade receiving service nodes before clients, sagas, peers or schedules send the new property (unknown properties are refused with `400 wow.command.malformed` / `unknown-property`; note stored self-context schedules are read leniently by older nodes both when setting and when firing timers, and `checkWowManifest`/`updateWowManifestBaseline` print a rollout notice when a command scheduled by this service's Manifest gains a field — finish the rollout before scheduling commands using the new field).
    - **New schedule rule or cron syntax:** Roll out readers before writers; if a timer fails on an older node during rollout and exhausts `wow.timers.max-attempts`, it parks under `wow.timers.sends` and can be retried after rollout completes.
    - **Processor/handler rename:** Confirm `@Name` pins any existing subscription whose checkpoint must carry over; otherwise expect orphan-checkpoint warnings.
 3. **Upgrade order across components:**
