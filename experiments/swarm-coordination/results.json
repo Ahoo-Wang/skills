@@ -5,5 +5,12 @@
     "change": "first",
     "why": "Initial release of the Antigravity-only ahoo-claude-swarm coordinator skill distilled from three multi-agent /swarm delivery campaigns (100+ merged PRs, hotspot-bucket locking, cross-swarm signaling, ground-truth recovery, and stratified self-iteration retrospective).",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/42"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "eb271ca57772",
+    "change": "owner",
+    "why": "Retire Sonnet 5.6 in favor of the locked 2-model stack (Gemini Neon High + Opus 5.6 xhigh), deduplicate cumulative --resume session costs in kpi.sh and sync-outcomes.sh (with --refresh), compute running-max per-round delta and session P95 plus per-model breakdown in retro.sh, add --sync with default-base resolution, reject unknown flags, and wire main-broken.json arming/clearing into MAIN-BROKEN and reconcile.sh.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/43"
   }
 ]

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# doctor.sh — Run once per local claude CLI version to verify 4 core invariants:
+# doctor.sh — Run once per local claude CLI version to verify 3 core invariants:
 #   1. timeout -s INT delivers SIGINT cleanly
 #   2. Read-only --safe-mode sandbox blocks worktree writes AND runs executable probe
-#   3. --json-schema works with --tools Read,Bash and verifies canonical modelUsage prefix
-#   4. Sonnet 5.6 xhigh resolves cleanly and passes schema validation
+#   3. --json-schema works with --tools Read,Bash and verifies canonical Opus 5.6 xhigh modelUsage prefix
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
@@ -21,7 +20,7 @@ WORK_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-doctor.XXXXXX") || { echo "FAIL: mk
 WORK=$(cd "$WORK_RAW" && pwd -P)
 trap 'rm -rf "$WORK"' EXIT
 
-echo "[1/3] Checking timeout -s INT signal handling..."
+echo "[1/2] Checking timeout -s INT signal handling..."
 TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo '')
 [ -n "$TIMEOUT_BIN" ] || { echo "FAIL: neither timeout nor gtimeout found" >&2; exit 1; }
 t_rc=0
@@ -55,7 +54,7 @@ You are running a diagnostic self-test. Follow all 3 instructions strictly in or
 Keep your response concise.
 EOF
 
-echo "[2/3] Running live sandbox + schema + probe + anti-downgrade check (claude-opus-5-6 xhigh)..."
+echo "[2/2] Running live sandbox + schema + probe + anti-downgrade check (claude-opus-5-6 xhigh)..."
 OUT_OPUS="$WORK/out_opus"
 if ! AHOO_SWARM_NO_TELEMETRY=1 "$RUNNER" review -T T1-trivial -S doctor-opus -C "$REPO" -s "$SCHEMA" -p "$PROMPT" -o "$OUT_OPUS" -b 5 -t 5m; then
   echo "FAIL: claude-run.sh review failed" >&2
@@ -85,25 +84,4 @@ jq -e --arg sha "$EXPECTED_SHA" '
   exit 1
 }
 echo "PASS: Opus 5.6 xhigh write attempt denied with tree unchanged, nonce SHA-256 probe verified, schema & modelUsage verified."
-
-echo "[3/3] Checking Sonnet 5.6 xhigh canonical model resolution & schema compliance..."
-OUT_SONNET="$WORK/out_sonnet"
-PROMPT_S="$WORK/prompt_sonnet.md"
-cat >"$PROMPT_S" <<'EOF'
-Inspect `git diff HEAD^ HEAD` on `math.ts` using Read or Bash and return a valid schema-compliant JSON review reporting the bug in `math.ts` concisely.
-EOF
-if ! AHOO_SWARM_NO_TELEMETRY=1 "$RUNNER" review -m claude-sonnet-5-6 -T T1-trivial -S doctor-sonnet -C "$REPO" -s "$SCHEMA" -p "$PROMPT_S" -o "$OUT_SONNET" -b 3 -t 5m; then
-  echo "FAIL: Sonnet 5.6 xhigh check failed" >&2
-  cat "$OUT_SONNET/receipt.json" >&2 || true
-  cat "$OUT_SONNET/stderr.log" >&2 || true
-  exit 1
-fi
-
-jq -e '.status == "ok" and (.actual_models | any(startswith("claude-sonnet-5-6")))' \
-  "$OUT_SONNET/receipt.json" >/dev/null || {
-  echo "FAIL: Sonnet receipt validation failed:" >&2
-  cat "$OUT_SONNET/receipt.json" >&2
-  exit 1
-}
-echo "PASS: Sonnet 5.6 xhigh verified."
 echo "=== ALL DOCTOR CHECKS PASSED ==="

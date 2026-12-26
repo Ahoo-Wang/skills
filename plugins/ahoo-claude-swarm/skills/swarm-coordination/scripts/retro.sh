@@ -1,22 +1,35 @@
 #!/usr/bin/env bash
-# retro.sh [--global] [--compare-versions OLD NEW]
+# retro.sh [--global] [--sync] [--compare-versions OLD NEW]
 # Stratified empirical A/B retrospective, anomaly trigger detector, P95*2 cap calibrator,
 # and lexicographic quality-first canary/rollback comparator.
 set -euo pipefail
 
 GLOBAL=0
+DO_SYNC=0
 CMP_OLD='' CMP_NEW=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --global) GLOBAL=1; shift ;;
+    --sync) DO_SYNC=1; shift ;;
     --compare-versions)
-      [ $# -ge 3 ] || { echo "Usage: retro.sh [--global] [--compare-versions OLD NEW]" >&2; exit 64; }
+      [ $# -ge 3 ] || { echo "Usage: retro.sh [--global] [--sync] [--compare-versions OLD NEW]" >&2; exit 64; }
       CMP_OLD=$2; CMP_NEW=$3; shift 3 ;;
-    *) echo "Usage: retro.sh [--global] [--compare-versions OLD NEW]" >&2; exit 64 ;;
+    *) echo "Usage: retro.sh [--global] [--sync] [--compare-versions OLD NEW]" >&2; exit 64 ;;
   esac
 done
 
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+if [ "$DO_SYNC" = 1 ]; then
+  if git rev-parse --git-common-dir >/dev/null 2>&1; then
+    SYNC_BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
+    : "${SYNC_BASE:=main}"
+    echo "Syncing merged PRs against base '$SYNC_BASE'..." >&2
+    "$SCRIPT_DIR/sync-outcomes.sh" "$SYNC_BASE" >&2 || echo "WARN: sync-outcomes.sh failed; showing cached telemetry" >&2
+  else
+    echo "WARN: --sync requires running inside a git repository; showing cached telemetry" >&2
+  fi
+fi
 if [ "$GLOBAL" = 1 ]; then
   RUNS_FILE="$STATE_DIR/runs.jsonl"
   OUT_FILE="$STATE_DIR/outcomes.jsonl"
@@ -120,20 +133,49 @@ else
 fi
 
 echo ""
-echo "=== 4. PER-ROLE COST P50 / P95 & RECOMMENDED CAP (P95 * 2) ==="
+echo "=== 4. PER-ROLE COST P50 / P95 (DELTA & SESSION) & RECOMMENDED CAP (P95 * 2) ==="
 if [ -s "$RUNS_FILE" ]; then
   jq -s '
-    group_by(.role) | map(
-      (map(.session_cost_usd // 0) | sort) as $c |
-      ($c | length) as $n |
-      ($c[(($n - 1) * 50 / 100 | floor)]) as $p50 |
-      ($c[(($n - 1) * 95 / 100 | floor)]) as $p95 |
+    def with_deltas:
+      to_entries
+      | map(.value + {_idx: .key})
+      | group_by(if (.session_id // "") != "" then .session_id else ("__nosid_" + (._idx | tostring)) end)
+      | map(
+          sort_by(.ts // "", ._idx)
+          | . as $g
+          | [range(length) | . as $i |
+              (([$g[:$i][].session_cost_usd // 0] | max) // 0) as $prev_max |
+              (($g[$i].session_cost_usd // 0) - $prev_max) as $raw_delta |
+              $g[$i] + { delta_cost_usd: (if $raw_delta < 0 then 0 else $raw_delta end) }
+            ]
+        )
+      | add // [];
+    with_deltas
+    | group_by(.role) | map(
+      (map(.delta_cost_usd // 0) | sort) as $dc |
+      (
+        (
+          [.[] | select((.session_id // "") != "")]
+          | group_by(.session_id)
+          | map(map(.session_cost_usd // 0) | max)
+        ) + (
+          [.[] | select((.session_id // "") == "") | (.session_cost_usd // 0)]
+        )
+        | sort
+      ) as $sc |
+      ($dc | length) as $n |
+      ($sc | length) as $sn |
+      ($dc[(($n * 50 / 100 | ceil) - 1)]) as $dp50 |
+      ($dc[(($n * 95 / 100 | ceil) - 1)]) as $dp95 |
+      ($sc[(($sn * 95 / 100 | ceil) - 1)]) as $sp95 |
       {
         role: .[0].role,
         runs: $n,
-        p50_usd: ($p50 * 100 | round / 100),
-        p95_usd: ($p95 * 100 | round / 100),
-        recommended_cap_usd: (if $n >= 50 then (($p95 * 2) | ceil) else "need >=50 runs" end)
+        sessions: $sn,
+        delta_p50_usd: ($dp50 * 100 | round / 100),
+        delta_p95_usd: ($dp95 * 100 | round / 100),
+        session_p95_usd: ($sp95 * 100 | round / 100),
+        recommended_cap_usd: (if $sn >= 50 then (($sp95 * 2) | ceil) else "need >=50 sessions" end)
       }
     )
   ' "$RUNS_FILE"
@@ -142,7 +184,48 @@ else
 fi
 
 echo ""
-echo "=== 4B. GITHUB SYNCED PR TRUTH (OBJECTIVE) ==="
+echo "=== 4B. PER-MODEL x ROLE BREAKDOWN ==="
+if [ -s "$RUNS_FILE" ]; then
+  jq -s '
+    def with_deltas:
+      to_entries
+      | map(.value + {_idx: .key})
+      | group_by(if (.session_id // "") != "" then .session_id else ("__nosid_" + (._idx | tostring)) end)
+      | map(
+          sort_by(.ts // "", ._idx)
+          | . as $g
+          | [range(length) | . as $i |
+              (([$g[:$i][].session_cost_usd // 0] | max) // 0) as $prev_max |
+              (($g[$i].session_cost_usd // 0) - $prev_max) as $raw_delta |
+              $g[$i] + { delta_cost_usd: (if $raw_delta < 0 then 0 else $raw_delta end) }
+            ]
+        )
+      | add // [];
+    with_deltas
+    | group_by([.role, .model]) | map(
+      ([.[] | select(.findings_total != null and .findings_total > 0)]) as $rf |
+      {
+        role: .[0].role,
+        model: .[0].model,
+        runs: length,
+        sessions: (([.[] | select((.session_id // "") != "") | .session_id] | unique | length) + ([.[] | select((.session_id // "") == "")] | length)),
+        avg_dur_s: ((map(.duration_ms // 0) | add / length) / 1000 | round),
+        avg_thinking_tokens: ((map(.thinking_tokens // 0) | add / length) | round),
+        avg_delta_usd: ((map(.delta_cost_usd // 0) | add / length) * 100 | round / 100),
+        confirmed_finding_pct: (
+          if ($rf | length) == 0 then null
+          else (($rf | map(.findings_confirmed // 0) | add) * 1000 / ($rf | map(.findings_total) | add) | round / 10)
+          end
+        )
+      }
+    )
+  ' "$RUNS_FILE"
+else
+  echo "NO_RUNS_RECORDED"
+fi
+
+echo ""
+echo "=== 4C. GITHUB SYNCED PR TRUTH (OBJECTIVE) ==="
 if [ -s "$SYNCED_FILE" ]; then
   jq -s '
     group_by(.tier // "unspecified") | map(

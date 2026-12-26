@@ -5,5 +5,12 @@
     "change": "first",
     "why": "Initial release of the Antigravity-only ahoo-claude-swarm Claude Code CLI collaboration skill with OS-sandboxed claude-run.sh, neutral detached review checkout, anti-downgrade model verification, structured findings/audit schemas, and live doctor.sh validation on Claude Code 2.1.358.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/42"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "07d0e4516413",
+    "change": "owner",
+    "why": "Retire Sonnet 5.6 in favor of claude-opus-5-6 xhigh across all Claude roles (enforcing a strict claude-opus-5-6 allowlist at xhigh or explicit max in claude-run.sh and streamlining doctor.sh), canonicalize relative REVIEW_WT, pass a neutral git identity in review-tree.sh, propagate the author branch via the review worktree git admin dir, and document detached worktree isolation for concurrent architect runs.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/43"
   }
 ]

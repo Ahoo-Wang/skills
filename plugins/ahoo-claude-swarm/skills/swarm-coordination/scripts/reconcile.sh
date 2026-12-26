@@ -32,6 +32,12 @@ echo "=== 2. ACTIVE HOTSPOT CLAIMS ==="
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 "$SCRIPT_DIR/claim.sh" list || echo "CLAIMS_UNAVAILABLE"
 
+if [ -f "$COLLAB/main-broken.json" ]; then
+  echo ""
+  echo "=== 2B. ACTIVE MAIN-BROKEN CIRCUIT BREAKER ==="
+  cat "$COLLAB/main-broken.json"
+fi
+
 echo ""
 echo "=== 3. RECENT REVIEW RECEIPTS (last 10) ==="
 receipts_found=0

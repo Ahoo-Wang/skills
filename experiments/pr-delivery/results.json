@@ -5,5 +5,12 @@
     "change": "first",
     "why": "Initial release of the Antigravity-only ahoo-claude-swarm PR delivery skill enforcing machine-verified review receipts, merge-tree conflict checks, 500-PR file-overlap gating, leak scanning, single-push SHA-pinned auto-merge, Clear-the-Runway, and CI triage.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/42"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "32aa7f7c8775",
+    "change": "owner",
+    "why": "Resolve >100-file open PR lists in ship-gate.sh via paginated GitHub REST file queries (including previous_filename for remote renames on truncated PRs) to eliminate false-positive HOLDs while staying fail-closed on API errors or >3000-file caps, and honor base-scoped main-broken.json circuit breaker with documented arm/clear commands in ci-triage.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/43"
   }
 ]

@@ -1,11 +1,11 @@
 ---
 name: claude-collab
 description: >-
-  Run the local claude CLI (Opus 5.6 and Sonnet 5.6 locked to --effort xhigh, strictly in
-  English) as blank-slate architect, quality-first bounded implementer, zero-bias blind
-  reviewer, --resume delta re-reviewer, or read-only cross-repo auditor with OS sandbox
-  isolation and machine-readable receipts. Use whenever a design, core implementation, code
-  review, backlog root-cause inventory, or cross-repo audit requires Claude. Do NOT use for
+  Run the local claude CLI (Opus 5.6 locked to --effort xhigh, strictly in English) as
+  blank-slate architect, quality-first bounded implementer, zero-bias blind reviewer,
+  --resume delta re-reviewer, or read-only cross-repo auditor with OS sandbox isolation
+  and machine-readable receipts. Use whenever a design, core implementation, code review,
+  backlog root-cause inventory, or cross-repo audit requires Claude. Do NOT use for
   dispatching swarm workers or pushing to git remotes.
 ---
 
@@ -23,31 +23,30 @@ Before trusting the runner after installing or upgrading `claude`, run:
 
 It proves four invariants on this host: (1) sandboxed writes to the worktree fail under `--safe-mode`, (2) `--json-schema` works with `--tools Read,Bash`, (3) executable probes (`node -e` / shell) run inside the sandbox scratch dir, and (4) `SIGINT` produces a clean exit/result.
 
-## 2. Quality-First Model & Effort Routing (Locked)
+## 2. Quality-First Model & Effort Routing (Locked 2-Model Stack)
 
 | Task | Role (`claude-run.sh`) | Model & Effort | Default Cap | Notes |
 | :--- | :--- | :--- | :---: | :--- |
 | Blank-slate architecture, state machines, protocols, full-backlog root-cause clustering | `architect` | `claude-opus-5-6` · **`xhigh`** | `$40` | Pair with `Gemini Neon (High)` critic. Escalate `-e max` only via `--resume` on one narrow unresolved invariant. |
-| Medium-to-high complexity core logic implementation (Strategy B: multi-file state machines, compilers, query engines, codecs) | `implement` | `claude-sonnet-5-6` · **`xhigh`** | `$25` | `Neon High` prepares context pack + confirms red test first, then runs all build/test/coverage/lint gates on Sonnet's uncommitted diff. Simple/boilerplate/test/CI edits stay in `Neon High`. |
-| Blind review — standard & high-risk runtime/behavioral changes | `review` | `claude-opus-5-6` · **`xhigh`** | `$25` | Run against neutral checkout from `review-tree.sh` + `schemas/findings.json`. On high-risk surfaces, run `Neon High` critic in parallel (union merge). |
-| Blind review — pure docs, tests, or mechanical zero-behavior edits | `review` (`-m claude-sonnet-5-6`) | `claude-sonnet-5-6` · **`xhigh`** | `$25` | Immediately re-run on `claude-opus-5-6` if any runtime/contract behavior change is found. |
-| Round 2+ delta re-review (`git range-diff`) | `rereview` (`-r <session_id>`) | Same model as Round 1 · **`xhigh`** | `$25` | Preserves 1h prompt cache and Round 1 call-graph model. |
+| Medium-to-high complexity core logic implementation (Strategy B: multi-file state machines, compilers, query engines, codecs) | `implement` | `claude-opus-5-6` · **`xhigh`** | `$25` | `Neon High` prepares context pack + confirms red test first, then runs all build/test/coverage/lint gates on Opus's uncommitted diff. Simple/boilerplate/test/CI edits stay in `Neon High`. |
+| Independent blind review (all tiers & surfaces) | `review` | `claude-opus-5-6` · **`xhigh`** | `$25` | Run against neutral checkout from `review-tree.sh` + `schemas/findings.json`. On high-risk surfaces, run `Neon High` critic in parallel (union merge). |
+| Round 2+ delta re-review (`git range-diff`) | `rereview` (`-r <session_id>`) | `claude-opus-5-6` · **`xhigh`** | `$25` | Preserves 1h prompt cache and Round 1 call-graph model. |
 | Cross-repo read-only downstream audit | `audit` (`-a <dir>`) | `claude-opus-5-6` · **`xhigh`** | `$25` | `--no-session-persistence`, sandbox `denyWrite` on external repo, `schemas/audit.json` confidentiality wall. |
 
-Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher headroom. Never pass `--effort max` to `claude-sonnet-5-6` or drop `claude-sonnet-5-6` to `high`.
+Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher headroom. `claude-run.sh` enforces a strict allowlist (`claude-opus-5-6` at `xhigh` or explicit `max`); `claude-sonnet-5-6` and other models are retired by owner decision ([FrontierCode 2.0](https://cognition.com/frontiercode)) and rejected with exit `64`.
 
 ## 3. Standard Execution Flow
 
-1. **Architect (`architect`):** assemble a concise English context pack (raw problem, contracts, invariants, and **previously refuted approaches with counterexamples** — never a preferred solution). Read [references/architect.md](./references/architect.md). Always put `-o "$OUT_DIR"` outside `-C "$WT"` (recommended: `"$(git rev-parse --git-common-dir)/collab/runs/<run-id>"`, which `reconcile.sh` also reads).
+1. **Architect (`architect`):** assemble a concise English context pack (raw problem, contracts, invariants, and **previously refuted approaches with counterexamples** — never a preferred solution). Read [references/architect.md](./references/architect.md). Always put `-o "$OUT_DIR"` outside `-C "$WT"` (recommended: `"$(git rev-parse --git-common-dir)/collab/runs/<run-id>"`, which `reconcile.sh` also reads). When multiple workers share a repository, point `-C` at an isolated detached worktree (`git worktree add --detach` or `review-tree.sh`) instead of a mutable live checkout so concurrent checkouts never trigger a false `tree_modified` void.
    ```bash
    ./scripts/claude-run.sh architect -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
    ```
-2. **Quality-First Core Implementer (`implement`):** confirm a failing reproduction test first, then pass allowed paths, exact signatures, and the red test command to Sonnet 5.6 `xhigh`. Read [references/implement.md](./references/implement.md).
+2. **Quality-First Core Implementer (`implement`):** confirm a failing reproduction test first, then pass allowed paths, exact signatures, and the red test command to Opus 5.6 `xhigh`. Read [references/implement.md](./references/implement.md).
    ```bash
    ./scripts/claude-run.sh implement -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
    ```
    Verify all build, test, coverage, lint, and ABI gates **outside** `claude-run.sh`.
-3. **Blind Review Round 1 (`review`):** materialize a neutral detached checkout (omits author commit prose from the reviewed commit and keeps the author's worktree unblocked), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json), passing `-B "$AUTHOR_BRANCH"` so telemetry joins cleanly to the branch. Read [references/review.md](./references/review.md).
+3. **Blind Review Round 1 (`review`):** materialize a neutral detached checkout (omits author commit prose from the reviewed commit, keeps the author's worktree unblocked, and persists the author branch in the review worktree's git admin dir so `claude-run.sh` records `branch` automatically even when `-B` is omitted), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json). Read [references/review.md](./references/review.md).
    ```bash
    ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
    ./scripts/claude-run.sh review -B "$AUTHOR_BRANCH" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$PROMPT_MD" -o "$OUT_R1"

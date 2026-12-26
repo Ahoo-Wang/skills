@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ship-gate.sh BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
-# Exit 0 = safe to push; Exit 75 = HOLD (file overlap with open PR); Exit 1 = REJECT.
+# Exit 0 = safe to push; Exit 75 = HOLD (file overlap with open PR or active main-broken.json); Exit 1 = REJECT.
 # Auto-logs gate verdicts to global & repo-local ship_events.jsonl.
 set -euo pipefail
 
@@ -83,10 +83,32 @@ if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   exit 1
 fi
 
-# 4. Check file overlap across up to 500 open PRs (no rename hiding, unquoted UTF-8 paths)
+# 4. Respect repo-local MAIN-BROKEN circuit breaker unless explicitly shipping the P0 unblock PR.
+# If main-broken.json declares a non-empty .base (normalized by stripping refs/heads/, refs/remotes/origin/,
+# or origin/), hold only pushes targeting that base; otherwise hold all bases.
+if [ -f "$GITDIR/collab/main-broken.json" ] && [ "${AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX:-0}" != "1" ]; then
+  mb_base_raw=$(jq -r '.base // ""' "$GITDIR/collab/main-broken.json" 2>/dev/null || echo "")
+  mb_base_norm=$(printf '%s' "$mb_base_raw" | sed -E 's|^refs/heads/||; s|^refs/remotes/origin/||; s|^origin/||')
+  base_norm=$(printf '%s' "$BASE" | sed -E 's|^refs/heads/||; s|^refs/remotes/origin/||; s|^origin/||')
+  if [ -z "$mb_base_norm" ] || [ "$mb_base_norm" = "$base_norm" ]; then
+    log_event "HOLD" "main_broken" "$tree" "$pid"
+    echo "HOLD: base '$BASE' is marked broken ($GITDIR/collab/main-broken.json); pass AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 only for the surgical P0 unblock PR"
+    cat "$GITDIR/collab/main-broken.json"
+    exit 75
+  else
+    echo "NOTE: main-broken.json targets base '$mb_base_norm'; skipping hold for base '$base_norm'" >&2
+  fi
+fi
+
+# 5. Check file overlap across up to 500 open PRs (no rename hiding for local diff, unquoted UTF-8 paths).
+# For PRs whose GraphQL file list is truncated (>100 files), fetch the full REST file list
+# (which also exposes previous_filename for remote renames) so disjoint PRs do not false-positive HOLD.
+# Non-truncated PRs are matched against GraphQL .files[].path (which does not expose previous_filename).
 mine=$(git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))')
+open_prs_json=$(gh pr list --state open --base "$BASE" --limit 500 --json number,headRefName,changedFiles,files)
+
 hits=$(
-  gh pr list --state open --base "$BASE" --limit 500 --json number,headRefName,changedFiles,files \
+  printf '%s\n' "$open_prs_json" \
   | jq -r --argjson mine "$mine" --arg me "$BRANCH" '
       .[]
       | select(.headRefName != $me)
@@ -94,11 +116,55 @@ hits=$(
       | ($f - ($f - $mine)) as $hit
       | if ($hit | length) > 0 then
           "#\(.number) OVERLAP: \($hit | join(" "))"
-        elif .changedFiles > ($f | length) then
-          "#\(.number) TRUNCATED_FILE_LIST (changedFiles=\(.changedFiles), inspect manually)"
         else empty end
     '
 )
+
+trunc_prs=$(
+  printf '%s\n' "$open_prs_json" \
+  | jq -r --argjson mine "$mine" --arg me "$BRANCH" '
+      .[]
+      | select(.headRefName != $me)
+      | [.files[].path] as $f
+      | ($f - ($f - $mine)) as $hit
+      | select(($hit | length) == 0 and .changedFiles > ($f | length))
+      | "\(.number) \(.changedFiles)"
+    '
+)
+
+if [ -n "$trunc_prs" ]; then
+  repo_slug=$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || echo "")
+  while IFS=' ' read -r pr_num changed_cnt; do
+    [ -n "$pr_num" ] || continue
+    extra_hit=''
+    if [ -n "$repo_slug" ] && pages_json=$(gh api --paginate "repos/$repo_slug/pulls/$pr_num/files" 2>/dev/null) && [ -n "$pages_json" ]; then
+      if extra_hit=$(
+        printf '%s\n' "$pages_json" \
+        | jq -s -r --argjson mine "$mine" --arg num "$pr_num" --argjson expected "$changed_cnt" '
+            [.[][] | select(type == "object")] as $objs
+            | ([$objs[] | (.filename // empty), (.previous_filename // empty)] | unique) as $all
+            | ($all - ($all - $mine)) as $hit
+            | if ($hit | length) > 0 then
+                "#\($num) OVERLAP: \($hit | join(" "))"
+              elif ($objs | length) < $expected then
+                "#\($num) TRUNCATED_FILE_LIST (changedFiles=\($expected), fetched=\($objs | length); inspect manually)"
+              else empty end
+          ' 2>/dev/null
+      ); then
+        :
+      else
+        extra_hit="#$pr_num TRUNCATED_FILE_LIST (changedFiles=$changed_cnt, invalid_api_response; inspect manually)"
+      fi
+    else
+      extra_hit="#$pr_num TRUNCATED_FILE_LIST (changedFiles=$changed_cnt, api_unavailable; inspect manually)"
+    fi
+    if [ -n "$extra_hit" ]; then
+      hits="${hits:+$hits$'\n'}$extra_hit"
+    fi
+  done <<EOF
+$trunc_prs
+EOF
+fi
 
 if [ -n "$hits" ]; then
   log_event "HOLD" "open_pr_overlap" "$tree" "$pid"

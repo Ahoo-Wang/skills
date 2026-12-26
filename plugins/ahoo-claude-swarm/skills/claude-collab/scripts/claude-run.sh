@@ -70,7 +70,6 @@ case "$ROLE" in
     [ -n "$SID" ] || { echo "ERROR: rereview requires -r SESSION" >&2; exit 64; }
     ;;
   implement)
-    MODEL=claude-sonnet-5-6
     TOOLS=Read,Edit,Write,Bash
     MODE=acceptEdits
     CAP=25
@@ -84,19 +83,17 @@ EFFORT=${EFFORT_OVR:-xhigh}
 [ -z "$CAP_OVR" ] || CAP=$CAP_OVR
 [ -z "$LIMIT_OVR" ] || LIMIT=$LIMIT_OVR
 
-# Enforce locked effort policy: Sonnet strictly xhigh; max only allowed on Opus.
+# Enforce locked model & effort allowlist: strictly claude-opus-5-6 at xhigh (or explicit max on single invariant).
 case "$MODEL" in
-  claude-sonnet-*)
-    if [ "$EFFORT" != "xhigh" ]; then
-      echo "ERROR: $MODEL is locked to --effort xhigh (got '$EFFORT')" >&2
-      exit 64
-    fi
-    ;;
-  claude-opus-*)
+  claude-opus-5-6|claude-opus-5-6-*)
     if [ "$EFFORT" != "xhigh" ] && [ "$EFFORT" != "max" ]; then
       echo "ERROR: $MODEL requires --effort xhigh (or explicit max on single invariant; got '$EFFORT')" >&2
       exit 64
     fi
+    ;;
+  *)
+    echo "ERROR: model '$MODEL' is not allowed by the locked 2-model stack; use claude-opus-5-6 with --effort xhigh" >&2
+    exit 64
     ;;
 esac
 
@@ -118,6 +115,12 @@ if GITDIR=$(git -C "$CWD" rev-parse --path-format=absolute --git-common-dir 2>/d
   IN_GIT=1
   REPO_NAME=$(basename "$(dirname "$GITDIR")")
   BRANCH_NAME=$(git -C "$CWD" branch --show-current 2>/dev/null || echo "")
+  if [ -z "$BRANCH_NAME" ]; then
+    WT_GITDIR=$(git -C "$CWD" rev-parse --path-format=absolute --git-dir 2>/dev/null || echo "")
+    if [ -n "$WT_GITDIR" ] && [ -f "$WT_GITDIR/collab-branch" ]; then
+      BRANCH_NAME=$(tr -d '\r\n' <"$WT_GITDIR/collab-branch")
+    fi
+  fi
 fi
 [ -z "$BRANCH_OVR" ] || BRANCH_NAME=$BRANCH_OVR
 
