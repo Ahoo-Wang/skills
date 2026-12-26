@@ -3,7 +3,7 @@
   "name": "ahoo-claude-swarm",
   "displayName": "Ahoo Claude Swarm",
   "description": "Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 locked to xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push PR delivery.",
-  "version": "1.0.0+2ce8b458e3dd",
+  "version": "1.0.0+03681db8ffa7",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use /swarm with swarm-coordination and claude-collab to tackle the next wave of issues",

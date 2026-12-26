@@ -19,5 +19,12 @@
     "change": "owner",
     "why": "Add GitHub (gh) and Gitea (gt) forge support to reconcile.sh and sync-outcomes.sh, guard synced_prs.jsonl writes and refreshes with atomic mkdir locks, handle null commits_count in kpi.sh and retro.sh, and separate >1h TTL expired rereviews (rereview_expired_ttl_runs) from low_cache_hit_alert in retro.sh.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/44"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "c06666e38c72",
+    "change": "owner",
+    "why": "Count failed-run scope violations (scope_violated == true) alongside status == scope_violation in retro.sh scope_violation_alert.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/45"
   }
 ]

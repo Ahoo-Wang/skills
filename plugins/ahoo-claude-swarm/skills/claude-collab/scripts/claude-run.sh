@@ -288,7 +288,7 @@ BEFORE_SNAP="$RUNNER_STATE/before_snap.json"
 FROZEN_SLICE="$RUNNER_STATE/slice.json"
 if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   cp "$SLICE_ABS" "$FROZEN_SLICE"
-  BEFORE_HEAD=$(git -C "$CWD" rev-parse HEAD 2>/dev/null || echo "")
+  BEFORE_HEAD=$(git -C "$CWD" rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
   python3 "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
 fi
 
@@ -386,15 +386,28 @@ if [ "$RO" = 1 ] && [ "$before" != "$after" ]; then
   status=tree_modified
 fi
 
-# Check implement edits against frozen slice.json via shared slice-check.py.
+# Check implement edits against frozen slice.json via shared slice-check.py unconditionally
+# (even when Claude exited via timeout, api_error, or budget cap, so dirty out-of-scope edits are never silently missed).
 # Exit 2 = scope_violation; any other non-zero = scope_check_error (never misclassified as scope_violation).
-if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ] && [ "$status" = "ok" ]; then
+SCOPE_VIOLATED=null
+SCOPE_CHECK=null
+if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   sc_rc=0
   python3 "$SLICE_CHECK" check-run "$CWD" "$BEFORE_SNAP" "$BEFORE_HEAD" "$FROZEN_SLICE" || sc_rc=$?
-  if [ "$sc_rc" -eq 2 ]; then
-    status=scope_violation
-  elif [ "$sc_rc" -ne 0 ]; then
-    status=scope_check_error
+  if [ "$sc_rc" -eq 0 ]; then
+    SCOPE_VIOLATED=false
+    SCOPE_CHECK='"ok"'
+  elif [ "$sc_rc" -eq 2 ]; then
+    SCOPE_VIOLATED=true
+    SCOPE_CHECK='"violation"'
+    if [ "$status" = "ok" ]; then
+      status=scope_violation
+    fi
+  else
+    SCOPE_CHECK='"error"'
+    if [ "$status" = "ok" ]; then
+      status=scope_check_error
+    fi
   fi
 fi
 
@@ -403,17 +416,19 @@ jq -e . "$OUT/raw.json" >/dev/null 2>&1 || printf '{}\n' >"$OUT/raw.json"
 TREE="non-git"
 PID="non-git"
 if [ "$IN_GIT" = 1 ]; then
-  TREE=$(git -C "$CWD" rev-parse 'HEAD^{tree}' 2>/dev/null || echo "no-head")
+  TREE=$(git -C "$CWD" rev-parse --verify --quiet 'HEAD^{tree}' 2>/dev/null || echo "no-head")
   MB=''
   if [ -n "$BASE_REF" ]; then
     MB=$(git -C "$CWD" merge-base "$BASE_REF" HEAD 2>/dev/null || echo "")
   fi
   if [ -n "$MB" ]; then
     PID=$(git -C "$CWD" diff "$MB" HEAD | git patch-id --verbatim | awk '{print $1}')
-  elif git -C "$CWD" rev-parse --verify HEAD^ >/dev/null 2>&1; then
+  elif git -C "$CWD" rev-parse --verify --quiet HEAD^ >/dev/null 2>&1; then
     PID=$(git -C "$CWD" diff HEAD^ HEAD | git patch-id --verbatim | awk '{print $1}')
-  else
+  elif git -C "$CWD" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
     PID=$(git -C "$CWD" show --format= HEAD | git patch-id --verbatim | awk '{print $1}')
+  else
+    PID="empty"
   fi
   : "${PID:=empty}"
 fi
@@ -422,7 +437,7 @@ TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "$BRANCH_NAME" \
    --arg tier "$TIER" --arg slice "$SLICE_ID" --arg role "$ROLE" --arg status "$status" \
    --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --arg tree "$TREE" --arg pid "$PID" \
-   --argjson resume_gap "$RESUME_GAP" '
+   --argjson resume_gap "$RESUME_GAP" --argjson scope_violated "$SCOPE_VIOLATED" --argjson scope_check "$SCOPE_CHECK" '
   ((.usage.input_tokens // 0) + (.usage.cache_read_input_tokens // 0) + (.usage.cache_creation_input_tokens // 0)) as $tot_in |
   {
     ts: $ts,
@@ -433,6 +448,8 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
     tier: $tier,
     role: $role,
     status: $status,
+    scope_violated: $scope_violated,
+    scope_check: $scope_check,
     verdict: (.structured_output.verdict // null),
     session_id: $sid,
     model: $model,

@@ -8,6 +8,8 @@ Exit codes:
   1  - internal error (e.g. unreadable baseline or git failure)
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -50,6 +52,32 @@ def norm_pattern(raw: str) -> tuple[str, bool]:
     return "/".join(parts), had_trailing
 
 
+def compile_char_class(cls: str) -> str | None:
+    """Translate a glob [...] body into a warning-free regex character class body,
+    or return None if it contains an invalid range (e.g. [post-id], [a---b]).
+    """
+    neg = ""
+    k = 0
+    if cls.startswith(("!", "^")):
+        neg = "^"
+        k = 1
+    parts: list[str] = []
+    n = len(cls)
+    while k < n:
+        if k + 2 < n and cls[k + 1] == "-":
+            lo, hi = cls[k], cls[k + 2]
+            if ord(lo) > ord(hi):
+                return None
+            parts.append(re.escape(lo) + "-" + re.escape(hi))
+            k += 3
+        else:
+            parts.append(re.escape(cls[k]))
+            k += 1
+    if not parts:
+        return None
+    return neg + "".join(parts)
+
+
 def glob_to_re(pat: str, match_descendants: bool) -> re.Pattern[str]:
     i, n, out = 0, len(pat), ["\\A"]
     while i < n:
@@ -81,17 +109,21 @@ def glob_to_re(pat: str, match_descendants: bool) -> re.Pattern[str]:
                 i += 1
             else:
                 cls = pat[i + 1 : j]
-                if cls.startswith("!"):
-                    cls = "^" + cls[1:]
-                # Match valid bracket class OR literal bracket text (e.g. Next.js `app/[slug]/**`),
-                # and treat invalid ranges (e.g. `[post-id]`) as literal '[' instead of crashing.
-                try:
-                    re.compile("[" + cls + "]", re.DOTALL)
-                    out.append("(?:" + "[" + cls + "]" + "|" + re.escape(pat[i : j + 1]) + ")")
-                    i = j + 1
-                except re.error:
+                # Translate glob [...] with explicit single-char / lo-hi range parsing so valid POSIX ranges
+                # (e.g. [--0], [+--], [!--0]) match accurately without Python FutureWarning on [[...slug]],
+                # while invalid ranges (e.g. [post-id], [a---b]) fall back to literal '[' without over-matching.
+                cls_safe = compile_char_class(cls)
+                if cls_safe is None:
                     out.append("\\[")
                     i += 1
+                else:
+                    try:
+                        re.compile("[" + cls_safe + "]", re.DOTALL)
+                        out.append("(?:" + "[" + cls_safe + "]" + "|" + re.escape(pat[i : j + 1]) + ")")
+                        i = j + 1
+                    except re.error:
+                        out.append("\\[")
+                        i += 1
         else:
             out.append(re.escape(c))
             i += 1
@@ -278,16 +310,43 @@ def main() -> int:
                 k for k in (set(before_map.keys()) | set(after_map.keys()))
                 if before_map.get(k) != after_map.get(k)
             }
-            after_head = (
-                subprocess.check_output(["git", "-C", repo_root, "rev-parse", "HEAD"]).decode().strip()
-                if before_head
-                else ""
+            after_head_proc = subprocess.run(
+                ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", "HEAD"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
+            after_head = after_head_proc.stdout.decode().strip() if after_head_proc.returncode == 0 else ""
+            if before_head and not after_head:
+                raise RuntimeError("HEAD is no longer resolvable after run")
+            if not before_head and not after_head:
+                sym = subprocess.run(
+                    ["git", "-C", repo_root, "symbolic-ref", "-q", "HEAD"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                ref = sym.stdout.decode().strip() if sym.returncode == 0 else ""
+                if not ref:
+                    raise RuntimeError("HEAD is neither a valid commit nor a symbolic unborn branch")
+                ref_exists = subprocess.run(
+                    ["git", "-C", repo_root, "show-ref", "--verify", "--quiet", ref],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                ).returncode == 0
+                if ref_exists:
+                    raise RuntimeError(f"symbolic HEAD {ref} exists yet failed rev-parse")
             if before_head and after_head and before_head != after_head:
                 diff_out = subprocess.check_output(
                     ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", before_head, after_head]
                 )
                 for item in diff_out.split(b"\0"):
+                    if item:
+                        touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
+            elif not before_head and after_head:
+                # Repository had no initial commit before the run and the run created commit(s) on HEAD.
+                tree_out = subprocess.check_output(
+                    ["git", "-C", repo_root, "-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", after_head]
+                )
+                for item in tree_out.split(b"\0"):
                     if item:
                         touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
         except Exception as exc:
