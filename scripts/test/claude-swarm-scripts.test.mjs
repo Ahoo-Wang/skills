@@ -778,12 +778,14 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /SHIPPED pr=#102 .* mode=open_manual forge=github/);
 
-    // 5. Gitea (`gt`) protected branch -> verifies head_sha then schedules --auto --yes (no --match-head-commit)
+    // 5. Gitea (`gt`) protected branch -> verifies --no-input, head_sha, then schedules --auto --yes (no --match-head-commit)
     const binGt = path.join(TMP, "bin-ship-gt");
     fs.mkdirSync(binGt, { recursive: true });
     fs.writeFileSync(
       path.join(binGt, "gt"),
       `#!/usr/bin/env bash
+      [ "$1" = "--no-input" ] || { echo "missing --no-input: $*" >&2; exit 2; }
+      shift
       case "$1 $2" in
         "pr list") echo '[]' ;;
         "pr create") echo '{"number":13,"url":"https://gitea.example.com/org/repo/pulls/13"}' ;;
@@ -834,6 +836,8 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.writeFileSync(
       path.join(binGtRefuseMerge, "gt"),
       `#!/usr/bin/env bash
+      [ "$1" = "--no-input" ] || { echo "missing --no-input: $*" >&2; exit 2; }
+      shift
       case "$1 $2" in
         "pr list") echo '[]' ;;
         "pr create") echo '{"number":14,"url":"https://gitea.example.com/org/repo/pulls/14"}' ;;
@@ -1251,6 +1255,8 @@ except ProcessLookupError:
     fs.writeFileSync(
       path.join(binGt, "gt"),
       `#!/usr/bin/env bash
+      [ "$1" = "--no-input" ] || { echo "missing --no-input: $*" >&2; exit 2; }
+      shift
       case "$1 $2" in
         "repo view") echo 'org/gitea-repo' ;;
         "pr list")
@@ -1321,6 +1327,8 @@ except ProcessLookupError:
     fs.writeFileSync(
       path.join(binForgeDetect, "gt"),
       `#!/usr/bin/env bash
+      [ "$1" = "--no-input" ] || { echo "missing --no-input: $*" >&2; exit 2; }
+      shift
       if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '[{"host":"gitea.internal.local"}]'; fi
       `,
       { mode: 0o755 },
@@ -1343,5 +1351,304 @@ except ProcessLookupError:
     r = spawnSync("bash", ["-c", `. "${forgeScript}" && forge_detect`], { cwd: work, env: detectEnv, encoding: "utf8" });
     assert.equal(r.status, 64);
     assert.match(r.stderr, /AHOO_SWARM_FORGE/);
+  });
+
+  test("v1.3.1: forge.sh resolves GT_BIN outside PATH and handles Gitea null API lists; claude-run.sh checks slice on failed runs; slice-check.py catches unborn-repo commits and avoids [[...]] FutureWarning", () => {
+    const { work } = makeRepoWithOrigin("v131");
+    git(work, "checkout", "-qb", "feat/v131");
+    fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 99\n");
+    git(work, "commit", "-qam", "v131 edit");
+    const tree = git(work, "rev-parse", "HEAD^{tree}");
+    const receipt = path.join(TMP, "v131-receipt.json");
+    fs.writeFileSync(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "x" }));
+
+    // 1. GT_BIN fallback to $HOME/.local/bin/gt when gt is NOT on PATH (non-login subshell) + AHOO_SWARM_GT_BIN override
+    const fakeHome = path.join(TMP, "v131-home");
+    const localBin = path.join(fakeHome, ".local/bin");
+    fs.mkdirSync(localBin, { recursive: true });
+    fs.writeFileSync(
+      path.join(localBin, "gt"),
+      `#!/usr/bin/env bash
+      [ "$1" = "--no-input" ] || { echo "missing --no-input: $*" >&2; exit 2; }
+      shift
+      case "$1 $2" in
+        "auth status") echo '[{"host":"gitea.nonlogin.local"}]' ;;
+        "repo view") echo 'org/nonlogin-repo' ;;
+        "pr list")
+          if echo "$*" | grep -q "merged"; then
+            echo 'null'
+          else
+            echo '[{"number":21,"head":"empty-pr","mergeable":true,"draft":false}]'
+          fi ;;
+        "api --paginate") echo 'null' ;;
+        "branch protection") echo 'null' ;;
+        *) echo "unexpected gt: $*" >&2; exit 1 ;;
+      esac
+      `,
+      { mode: 0o755 },
+    );
+    const minPathBin = path.join(TMP, "v131-min-path");
+    fs.mkdirSync(minPathBin, { recursive: true });
+    for (const tool of ["bash", "git", "jq", "awk", "tr", "sed", "grep", "python3", "mktemp", "rm", "cat", "date", "basename", "dirname", "mkdir", "ps", "head", "ls", "wc"]) {
+      const p = spawnSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+      if (p) fs.symlinkSync(p, path.join(minPathBin, tool));
+    }
+    fs.writeFileSync(
+      path.join(minPathBin, "ssh"),
+      '#!/usr/bin/env bash\nif [ "$1" = "-G" ]; then echo "hostname $2"; exit 0; fi\nexit 1\n',
+      { mode: 0o755 },
+    );
+    git(work, "remote", "set-url", "origin", "git@gitea.nonlogin.local:org/nonlogin-repo.git");
+    const forgeScript = path.join(PLUGIN, "skills/pr-delivery/scripts/forge.sh");
+    const nonLoginEnv = { ...process.env, HOME: fakeHome, PATH: minPathBin, AHOO_SWARM_NO_TELEMETRY: "1" };
+    delete nonLoginEnv.AHOO_SWARM_FORGE;
+    delete nonLoginEnv.AHOO_SWARM_GT_BIN;
+
+    // forge_detect finds $HOME/.local/bin/gt even when PATH lacks ~/.local/bin
+    let r = spawnSync("bash", ["-c", `. "${forgeScript}" && forge_detect && forge_cli gitea`], {
+      cwd: work,
+      env: nonLoginEnv,
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const [detectedForge, detectedBin] = r.stdout.trim().split("\n");
+    assert.equal(detectedForge, "gitea");
+    assert.equal(detectedBin, path.join(localBin, "gt"));
+
+    // Gitea null response on /pulls/<n>/files passes cleanly (not HOLD invalid_api_response),
+    // null branch protection returns determined 0 1, and reconcile.sh uses resolved $HOME/.local/bin/gt
+    r = spawnSync(
+      "bash",
+      ["-c", `. "${forgeScript}" && forge_open_pr_overlaps gitea main feat/v131 '["app.py"]' && echo "OVERLAPS_OK" && forge_check_required_checks gitea main org/nonlogin-repo && forge_list_merged_prs_json gitea main 10`],
+      { cwd: work, env: nonLoginEnv, encoding: "utf8" },
+    );
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /OVERLAPS_OK\n0 1\n\[\]/);
+
+    r = spawnSync(SCRIPTS.reconcile, ["main"], { cwd: work, env: nonLoginEnv, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /#21\tempty-pr\tmergeable=true\tdraft=false/);
+
+    // Gitea error object on /pulls/<n>/files must still fail closed (HOLD FILE_LIST_UNAVAILABLE)
+    const errGt = path.join(TMP, "v131-err-gt");
+    fs.writeFileSync(
+      errGt,
+      `#!/usr/bin/env bash
+      [ "$1" = "--no-input" ] || exit 2
+      shift
+      case "$1 $2" in
+        "repo view") echo 'org/nonlogin-repo' ;;
+        "pr list") echo '[{"number":22,"head":"bad-pr"}]' ;;
+        "api --paginate") echo '{"message":"Internal Server Error"}' ;;
+      esac
+      `,
+      { mode: 0o755 },
+    );
+    r = spawnSync(
+      "bash",
+      ["-c", `. "${forgeScript}" && forge_open_pr_overlaps gitea main feat/v131 '["app.py"]'`],
+      { cwd: work, env: { ...nonLoginEnv, AHOO_SWARM_GT_BIN: errGt }, encoding: "utf8" },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /#22 FILE_LIST_UNAVAILABLE \(invalid_api_response/);
+
+    // 2. claude-run.sh runs slice-check.py even when Claude fails (api_error / budget cap),
+    // preserving primary status while setting scope_violated=true, scope_check="violation", emitting SCOPE_VIOLATION,
+    // and retro.sh flags scope_violation_alert=true for failed-run violations (R1-04, R1-05)
+    const sliceFile = path.join(TMP, "v131-slice.json");
+    fs.writeFileSync(sliceFile, JSON.stringify({ allowed_paths: ["src/**"], forbidden_paths: ["forbidden.txt"] }));
+    const prompt = path.join(TMP, "v131-prompt.md");
+    fs.writeFileSync(prompt, "implement\n");
+    const binApiErrDirty = path.join(TMP, "bin-v131-apierr");
+    fs.mkdirSync(binApiErrDirty, { recursive: true });
+    fs.writeFileSync(
+      path.join(binApiErrDirty, "claude"),
+      `#!/usr/bin/env bash
+      echo "secret-edit" > forbidden.txt
+      echo '{"subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":25.0,"modelUsage":{"claude-opus-5-6":{}}}'
+      `,
+      { mode: 0o755 },
+    );
+    const outErrDirty = path.join(TMP, "out-v131-err-dirty");
+    const v131State = path.join(TMP, "v131-state");
+    r = spawnSync(SCRIPTS.claudeRun, ["implement", "-l", sliceFile, "-C", work, "-p", prompt, "-o", outErrDirty], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binApiErrDirty}:${process.env.PATH}`, AHOO_SWARM_STATE_DIR: v131State },
+      encoding: "utf8",
+    });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /SCOPE_VIOLATION:\nFORBIDDEN_PATH: forbidden\.txt/);
+    const errRec = JSON.parse(fs.readFileSync(path.join(outErrDirty, "receipt.json"), "utf8"));
+    assert.equal(errRec.status, "error_max_budget_usd");
+    assert.equal(errRec.scope_violated, true);
+    assert.equal(errRec.scope_check, "violation");
+    fs.rmSync(path.join(work, "forbidden.txt"));
+
+    r = spawnSync(SCRIPTS.retro, ["--global"], { cwd: work, env: { ...process.env, AHOO_SWARM_STATE_DIR: v131State }, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /"scope_violation_alert": true/);
+
+    // 3. Unborn git repository (no initial commit):
+    // (a) R1-03: uncommitted in-scope edit succeeds and writes receipt.json (status=ok, scope_violated=false, scope_check="ok")
+    const unbornUncommitted = path.join(TMP, "v131-unborn-uncommitted");
+    fs.mkdirSync(path.join(unbornUncommitted, "src"), { recursive: true });
+    git(unbornUncommitted, "init", "-q", "-b", "main");
+    const binUnbornOk = path.join(TMP, "bin-v131-unborn-ok");
+    fs.mkdirSync(binUnbornOk, { recursive: true });
+    fs.writeFileSync(
+      path.join(binUnbornOk, "claude"),
+      `#!/usr/bin/env bash
+      echo "ok" > src/a.kt
+      echo '{"subtype":"success","is_error":false,"total_cost_usd":0.1,"modelUsage":{"claude-opus-5-6":{}}}'
+      `,
+      { mode: 0o755 },
+    );
+    const outUnbornOk = path.join(TMP, "out-v131-unborn-ok");
+    r = spawnSync(SCRIPTS.claudeRun, ["implement", "-l", sliceFile, "-C", unbornUncommitted, "-p", prompt, "-o", outUnbornOk], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binUnbornOk}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const unbornOkRec = JSON.parse(fs.readFileSync(path.join(outUnbornOk, "receipt.json"), "utf8"));
+    assert.equal(unbornOkRec.status, "ok");
+    assert.equal(unbornOkRec.scope_violated, false);
+    assert.equal(unbornOkRec.scope_check, "ok");
+    assert.equal(unbornOkRec.tree, "no-head");
+    assert.equal(unbornOkRec.patch_id, "empty");
+
+    // (b) R1-03: uncommitted forbidden edit on unborn repo writes receipt.json with scope_violation
+    const binUnbornBadUncommitted = path.join(TMP, "bin-v131-unborn-bad-uncommitted");
+    fs.mkdirSync(binUnbornBadUncommitted, { recursive: true });
+    fs.writeFileSync(
+      path.join(binUnbornBadUncommitted, "claude"),
+      `#!/usr/bin/env bash
+      echo "bad" > forbidden.txt
+      echo '{"subtype":"success","is_error":false,"total_cost_usd":0.1,"modelUsage":{"claude-opus-5-6":{}}}'
+      `,
+      { mode: 0o755 },
+    );
+    const outUnbornBad = path.join(TMP, "out-v131-unborn-bad");
+    r = spawnSync(SCRIPTS.claudeRun, ["implement", "-l", sliceFile, "-C", unbornUncommitted, "-p", prompt, "-o", outUnbornBad], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binUnbornBadUncommitted}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.notEqual(r.status, 0);
+    const unbornBadRec = JSON.parse(fs.readFileSync(path.join(outUnbornBad, "receipt.json"), "utf8"));
+    assert.equal(unbornBadRec.status, "scope_violation");
+    assert.equal(unbornBadRec.scope_violated, true);
+    assert.equal(unbornBadRec.scope_check, "violation");
+    assert.equal(unbornBadRec.tree, "no-head");
+    fs.rmSync(path.join(unbornUncommitted, "forbidden.txt"));
+
+    // (c) Unborn repo where implement creates and commits a forbidden file -> caught via ls-tree!
+    const unborn = path.join(TMP, "v131-unborn");
+    fs.mkdirSync(unborn, { recursive: true });
+    git(unborn, "init", "-q", "-b", "main");
+    const binUnbornCommit = path.join(TMP, "bin-v131-unborn");
+    fs.mkdirSync(binUnbornCommit, { recursive: true });
+    fs.writeFileSync(
+      path.join(binUnbornCommit, "claude"),
+      `#!/usr/bin/env bash
+      echo "bad" > forbidden.txt
+      git -c user.name=t -c user.email=t@t add forbidden.txt
+      git -c user.name=t -c user.email=t@t commit -qm "initial forbidden commit"
+      echo '{"subtype":"success","is_error":false,"total_cost_usd":0.1,"modelUsage":{"claude-opus-5-6":{}}}'
+      `,
+      { mode: 0o755 },
+    );
+    const outUnborn = path.join(TMP, "out-v131-unborn");
+    r = spawnSync(SCRIPTS.claudeRun, ["implement", "-l", sliceFile, "-C", unborn, "-p", prompt, "-o", outUnborn], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binUnbornCommit}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /FORBIDDEN_PATH: forbidden\.txt/);
+    const unbornRec = JSON.parse(fs.readFileSync(path.join(outUnborn, "receipt.json"), "utf8"));
+    assert.equal(unbornRec.status, "scope_violation");
+    assert.equal(unbornRec.scope_violated, true);
+
+    // 4. R1-01: if before_head was valid and HEAD becomes unresolvable (orphan branch), check-run fails closed (exit 1 -> scope_check_error)
+    const sliceCheckPy = path.join(PLUGIN, "skills/claude-collab/scripts/slice-check.py");
+    const orphanRepo = path.join(TMP, "v131-orphan");
+    fs.mkdirSync(orphanRepo, { recursive: true });
+    git(orphanRepo, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(orphanRepo, "keep.txt"), "1\n");
+    git(orphanRepo, "add", "keep.txt");
+    git(orphanRepo, "commit", "-qm", "init");
+    const beforeHead = git(orphanRepo, "rev-parse", "HEAD");
+    const orphanSnap = path.join(TMP, "v131-orphan-snap.json");
+    r = spawnSync("python3", [sliceCheckPy, "snapshot", orphanRepo, sliceFile, orphanSnap], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    git(orphanRepo, "checkout", "--orphan", "tmp-orphan");
+    git(orphanRepo, "rm", "-rfq", ".");
+    r = spawnSync("python3", [sliceCheckPy, "check-run", orphanRepo, orphanSnap, beforeHead, sliceFile], { encoding: "utf8" });
+    assert.equal(r.status, 1, `expected fail-closed exit 1, got ${r.status}: ${r.stderr}`);
+    assert.match(r.stderr, /HEAD is no longer resolvable/);
+
+    // 5. R1-02 + BR-28: POSIX ranges [--0], [--9], [+--], [!--0] work accurately, [a---b] does NOT over-match,
+    // and double-bracket Next.js routes produce ZERO Python FutureWarning
+    const sliceRanges = path.join(TMP, "v131-ranges.json");
+    fs.writeFileSync(
+      sliceRanges,
+      JSON.stringify({
+        allowed_paths: ["app/[[...slug]]/**", "app/[a---b]/**", "ok/[!--0]/**"],
+        forbidden_paths: ["config[--9]json", "plus[+--]txt"],
+      }),
+    );
+    r = spawnSync("python3", ["-W", "error", sliceCheckPy, "check-stdin", sliceRanges], {
+      input: "app/[[...slug]]/page.tsx\0app/[a---b]/page.tsx\0ok/a/x.txt\0",
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, "");
+
+    // R2-01: verify slice-check.py also loads cleanly on stock /usr/bin/python3 (e.g. macOS Python 3.9)
+    if (fs.existsSync("/usr/bin/python3")) {
+      r = spawnSync("/usr/bin/python3", ["-W", "error", sliceCheckPy, "check-stdin", sliceRanges], {
+        input: "app/[[...slug]]/page.tsx\0ok/a/x.txt\0",
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stderr, "");
+    }
+
+    // Forbidden [--9] must catch '.' and '5'; [+--] must catch ','; [!--0] must reject '/'; [a---b] must NOT match 'Z'
+    for (const [badPath, expectedErr] of [
+      ["config.json", /FORBIDDEN_PATH: config\.json/],
+      ["config5json", /FORBIDDEN_PATH: config5json/],
+      ["plus,txt", /FORBIDDEN_PATH: plus,txt/],
+      ["ok/./x.txt", /OUTSIDE_ALLOWED_PATHS/],
+      ["app/Z/page.tsx", /OUTSIDE_ALLOWED_PATHS: app\/Z\/page\.tsx/],
+    ]) {
+      r = spawnSync("python3", ["-W", "error", sliceCheckPy, "check-stdin", sliceRanges], {
+        input: `${badPath}\0`,
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 2, `expected violation for ${badPath}, got ${r.status}: ${r.stderr}`);
+      assert.match(r.stderr, expectedErr);
+    }
+
+    // 6. R1-06: forge.sh resolves $HOME/.local/bin/gh when PATH omits it, handles unset HOME under set -u, and ignores directories
+    fs.writeFileSync(path.join(localBin, "gh"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+    const dirNamedGt = path.join(TMP, "v131-dir-gt");
+    fs.mkdirSync(path.join(dirNamedGt, "gt"), { recursive: true });
+    r = spawnSync(
+      "bash",
+      ["-u", "-c", `. "${forgeScript}" && forge_cli github && forge_cli gitea`],
+      { cwd: work, env: { ...nonLoginEnv, PATH: `${dirNamedGt}:${minPathBin}` }, encoding: "utf8" },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const [ghPath, gtPath] = r.stdout.trim().split("\n");
+    assert.equal(ghPath, path.join(localBin, "gh"));
+    assert.equal(gtPath, path.join(localBin, "gt"));
+
+    const envNoHome = { ...nonLoginEnv };
+    delete envNoHome.HOME;
+    r = spawnSync("bash", ["-u", "-c", `. "${forgeScript}" && echo OK`], { cwd: work, env: envNoHome, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "OK");
   });
 });

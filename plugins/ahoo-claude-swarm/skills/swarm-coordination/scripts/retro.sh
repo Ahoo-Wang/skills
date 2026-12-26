@@ -72,7 +72,7 @@ if [ -s "$RUNS_FILE" ]; then
   jq -s '
     ([.[] | select(.status == "wrong_model")] | length) as $wm |
     ([.[] | select(.status == "tree_modified")] | length) as $tm |
-    ([.[] | select(.status == "scope_violation")] | length) as $sv |
+    ([.[] | select(.status == "scope_violation" or .scope_violated == true)] | length) as $sv |
     ([.[] | select(.role == "rereview" and .resume_gap_sec != null and .resume_gap_sec > 3600)] | length) as $exp_ttl |
     ([.[] | select(.role == "rereview" and .cache_hit_pct != null and (.resume_gap_sec == null or .resume_gap_sec <= 3600))]
       | if length > 0 then (map(.cache_hit_pct) | add / length * 10 | round / 10) else null end) as $ch |

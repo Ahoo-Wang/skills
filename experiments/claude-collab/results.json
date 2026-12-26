@@ -19,5 +19,12 @@
     "change": "owner",
     "why": "Enforce slice.json allowed_paths and forbidden_paths in claude-run.sh implement (-l, emitting status=scope_violation), unify patch_id base across review-tree.sh (fetch + collab-base) and multi-commit branches (-M), replace silent timeout drop with a Python3 process-group SIGINT+SIGKILL fallback, and record resume_gap_sec on --resume.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/44"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "6a5c72c9c7eb",
+    "change": "owner",
+    "why": "Run slice-check.py unconditionally on implement runs with -l (recording scope_violated and scope_check in receipt.json even on failed runs), guard unborn-repo HEAD and patch_id calculation while failing closed if a previously valid HEAD disappears, and parse glob character classes explicitly in slice-check.py to preserve POSIX ranges while eliminating Python FutureWarning on double-bracket routes.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/45"
   }
 ]

@@ -1,7 +1,54 @@
 #!/usr/bin/env bash
 # forge.sh — Sourceable Forge adapter supporting GitHub (`gh`) and Gitea (`gt`, https://about.gitea.com/products/gitea-cli/).
 # Override auto-detection with AHOO_SWARM_FORGE=github|gitea.
+# Override CLI paths with AHOO_SWARM_GH_BIN / AHOO_SWARM_GT_BIN (auto-falls back to common install locations when PATH is minimal).
 # NOTE: Every function explicitly propagates failures via `|| return 1` because bash clears `set -e` inside `$(...)`.
+
+forge_resolve_bin() {
+  local env_override=$1 name=$2
+  shift 2
+  if [ -n "$env_override" ]; then
+    if [ -f "$env_override" ] && [ -x "$env_override" ]; then
+      printf '%s\n' "$env_override"
+      return 0
+    fi
+    local resolved_ovr=''
+    resolved_ovr=$(command -v "$env_override" 2>/dev/null || true)
+    if [ -n "$resolved_ovr" ] && [ -f "$resolved_ovr" ] && [ -x "$resolved_ovr" ]; then
+      printf '%s\n' "$resolved_ovr"
+      return 0
+    fi
+    return 1
+  fi
+  local found=''
+  found=$(command -v "$name" 2>/dev/null || true)
+  if [ -n "$found" ] && [ -f "$found" ] && [ -x "$found" ]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  local cand
+  for cand in "$@"; do
+    [ -n "$cand" ] || continue
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+GH_BIN=$(forge_resolve_bin "${AHOO_SWARM_GH_BIN:-}" gh "${HOME:+$HOME/.local/bin/gh}" /opt/homebrew/bin/gh /usr/local/bin/gh || echo "")
+GT_BIN=$(forge_resolve_bin "${AHOO_SWARM_GT_BIN:-}" gt "${HOME:+$HOME/.local/bin/gt}" /opt/homebrew/bin/gt /usr/local/bin/gt || echo "")
+
+forge_gh() {
+  [ -n "$GH_BIN" ] || { echo "ERROR: gh CLI not found (install gh or set AHOO_SWARM_GH_BIN)" >&2; return 127; }
+  "$GH_BIN" "$@"
+}
+
+forge_gt() {
+  [ -n "$GT_BIN" ] || { echo "ERROR: gt CLI not found (install gt or set AHOO_SWARM_GT_BIN)" >&2; return 127; }
+  "$GT_BIN" --no-input "$@"
+}
 
 forge_origin_host() {
   local url host=''
@@ -43,9 +90,9 @@ forge_resolve_ssh_host() {
 
 forge_host_in_gt() {
   local target=$1 raw=$2
-  command -v gt >/dev/null 2>&1 || return 1
+  [ -n "$GT_BIN" ] || return 1
   local hosts
-  hosts=$(gt auth status --json host 2>/dev/null || echo "")
+  hosts=$(forge_gt auth status --json host 2>/dev/null || echo "")
   [ -n "$hosts" ] || return 1
   printf '%s\n' "$hosts" | jq -e --arg h "$target" --arg r "$raw" '
     def norm: ascii_downcase | sub("^https?://"; "") | sub("/.*$"; "") | sub(":[0-9]+$"; "");
@@ -55,9 +102,9 @@ forge_host_in_gt() {
 
 forge_host_in_gh() {
   local target=$1 raw=$2
-  command -v gh >/dev/null 2>&1 || return 1
-  gh auth status --hostname "$target" >/dev/null 2>&1 && return 0
-  [ -n "$raw" ] && [ "$raw" != "$target" ] && gh auth status --hostname "$raw" >/dev/null 2>&1 && return 0
+  [ -n "$GH_BIN" ] || return 1
+  forge_gh auth status --hostname "$target" >/dev/null 2>&1 && return 0
+  [ -n "$raw" ] && [ "$raw" != "$target" ] && forge_gh auth status --hostname "$raw" >/dev/null 2>&1 && return 0
   return 1
 }
 
@@ -100,8 +147,8 @@ forge_detect() {
 
 forge_cli() {
   case "$1" in
-    github) printf 'gh\n' ;;
-    gitea) printf 'gt\n' ;;
+    github) printf '%s\n' "${GH_BIN:-gh}" ;;
+    gitea) printf '%s\n' "${GT_BIN:-gt}" ;;
     *) return 64 ;;
   esac
 }
@@ -109,8 +156,8 @@ forge_cli() {
 forge_repo_slug() {
   local forge=$1
   case "$forge" in
-    github) gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || echo "" ;;
-    gitea) gt repo view --json full_name --jq '.full_name' 2>/dev/null || echo "" ;;
+    github) forge_gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || echo "" ;;
+    gitea) forge_gt repo view --json full_name --jq '.full_name' 2>/dev/null || echo "" ;;
     *) return 64 ;;
   esac
 }
@@ -122,7 +169,7 @@ forge_open_pr_overlaps() {
   local open_prs_json hits='' trunc_prs='' repo_slug='' pr_num changed_cnt pages_json extra_hit
 
   if [ "$forge" = "github" ]; then
-    open_prs_json=$(gh pr list --state open --base "$base" --limit 500 --json number,headRefName,changedFiles,files) || return 1
+    open_prs_json=$(forge_gh pr list --state open --base "$base" --limit 500 --json number,headRefName,changedFiles,files) || return 1
     [ -n "$open_prs_json" ] || return 1
     hits=$(
       printf '%s\n' "$open_prs_json" \
@@ -153,11 +200,12 @@ forge_open_pr_overlaps() {
       while IFS=' ' read -r pr_num changed_cnt; do
         [ -n "$pr_num" ] || continue
         extra_hit=''
-        if [ -n "$repo_slug" ] && pages_json=$(gh api --paginate "repos/$repo_slug/pulls/$pr_num/files" 2>/dev/null) && [ -n "$pages_json" ]; then
+        if [ -n "$repo_slug" ] && pages_json=$(forge_gh api --paginate "repos/$repo_slug/pulls/$pr_num/files" 2>/dev/null) && [ -n "$pages_json" ]; then
           if extra_hit=$(
             printf '%s\n' "$pages_json" \
             | jq -s -r --argjson mine "$mine" --arg num "$pr_num" --argjson expected "$changed_cnt" '
-                [.[][] | select(type == "object")] as $objs
+                if any(.[]; type != "array") then error("expected array") else . end
+                | [.[][] | select(type == "object")] as $objs
                 | ([$objs[] | (.filename // empty), (.previous_filename // empty)] | unique) as $all
                 | ($all - ($all - $mine)) as $hit
                 | if ($hit | length) > 0 then
@@ -183,15 +231,19 @@ EOF
     fi
   else
     # Gitea (`gt`): `gt pr list` does not expose files inline; fetch exact REST files per open PR on $base.
-    open_prs_json=$(gt pr list --state open --base "$base" --limit 500 --json number,head) || return 1
+    # Gitea Go REST endpoints may return JSON `null` for empty lists; accept array or null and fail closed on other types.
+    open_prs_json=$(forge_gt pr list --state open --base "$base" --limit 500 --json number,head) || return 1
     [ -n "$open_prs_json" ] || return 1
     trunc_prs=$(
       printf '%s\n' "$open_prs_json" \
       | jq -r --arg me "$branch" '
-          if type != "array" then error("expected array") else . end
-          | .[]
-          | select((.head // "") != $me)
-          | "\(.number)"
+          if type == "null" then empty
+          elif type != "array" then error("expected array or null")
+          else
+            .[]
+            | select((.head // "") != $me)
+            | "\(.number)"
+          end
         '
     ) || return 1
     if [ -n "$trunc_prs" ]; then
@@ -199,11 +251,12 @@ EOF
       while IFS= read -r pr_num; do
         [ -n "$pr_num" ] || continue
         extra_hit=''
-        if [ -n "$repo_slug" ] && pages_json=$(gt api --paginate "repos/$repo_slug/pulls/$pr_num/files" 2>/dev/null) && [ -n "$pages_json" ]; then
+        if [ -n "$repo_slug" ] && pages_json=$(forge_gt api --paginate "repos/$repo_slug/pulls/$pr_num/files" 2>/dev/null) && [ -n "$pages_json" ]; then
           if extra_hit=$(
             printf '%s\n' "$pages_json" \
             | jq -s -r --argjson mine "$mine" --arg num "$pr_num" '
-                [.[][] | select(type == "object")] as $objs
+                if any(.[]; type != "array" and type != "null") then error("expected array or null") else . end
+                | [.[] | select(type == "array") | .[] | select(type == "object")] as $objs
                 | ([$objs[] | (.filename // empty), (.previous_filename // empty)] | unique) as $all
                 | ($all - ($all - $mine)) as $hit
                 | if ($hit | length) > 0 then
@@ -244,7 +297,7 @@ forge_create_pr() {
         [ -n "$l" ] && pr_args+=(--label "$l")
       done
     fi
-    pr_url=$(gh "${pr_args[@]}") || return 1
+    pr_url=$(forge_gh "${pr_args[@]}") || return 1
     pr_num=$(printf '%s\n' "$pr_url" | sed -E 's|.*/pull/([0-9]+).*|\1|')
   else
     pr_args=(pr create --base "$base" --head "$branch" --title "$title" --body-file "$body_file" --json number,url)
@@ -254,7 +307,7 @@ forge_create_pr() {
         [ -n "$l" ] && pr_args+=(--label "$l")
       done
     fi
-    pr_json=$(gt "${pr_args[@]}") || return 1
+    pr_json=$(forge_gt "${pr_args[@]}") || return 1
     pr_num=$(printf '%s\n' "$pr_json" | jq -r '.number // ""') || return 1
     pr_url=$(printf '%s\n' "$pr_json" | jq -r '.url // ""') || return 1
   fi
@@ -273,7 +326,7 @@ forge_check_required_checks() {
     if [ -n "$repo_slug" ]; then
       local prot_ok=0 ruleset_ok=0 prot_count=0 ruleset_count=0 prot_err prot_raw ruleset_raw
       prot_err=$(mktemp "${TMPDIR:-/tmp}/ship-prot.XXXXXX") || prot_err=''
-      if prot_raw=$(gh api "repos/$repo_slug/branches/$base/protection/required_status_checks" \
+      if prot_raw=$(forge_gh api "repos/$repo_slug/branches/$base/protection/required_status_checks" \
           --jq '((.checks // []) | length) + ((.contexts // []) | length)' 2>"${prot_err:-/dev/null}"); then
         case "$prot_raw" in
           ''|*[!0-9]*) ;;
@@ -284,7 +337,7 @@ forge_check_required_checks() {
         prot_ok=1
       fi
       [ -z "$prot_err" ] || rm -f "$prot_err"
-      if ruleset_raw=$(gh api "repos/$repo_slug/rules/branches/$base" \
+      if ruleset_raw=$(forge_gh api "repos/$repo_slug/rules/branches/$base" \
           --jq '[.[]? | select(.type == "required_status_checks")] | length' 2>/dev/null); then
         case "$ruleset_raw" in
           ''|*[!0-9]*) ;;
@@ -302,13 +355,16 @@ forge_check_required_checks() {
     # Gitea (`gt`): rules apply in listed order; match `*` without crossing `/` (gobwas/glob semantics).
     # Any rule with unsupported pattern syntax (e.g. `{...}` or `[...]`) returns undetermined (`0 0`).
     local rules_json py_res
-    if rules_json=$(gt branch protection list --json rule,status_check_required,status_checks 2>/dev/null) && [ -n "$rules_json" ]; then
+    if rules_json=$(forge_gt branch protection list --json rule,status_check_required,status_checks 2>/dev/null) && [ -n "$rules_json" ]; then
       py_res=$(printf '%s\n' "$rules_json" | python3 -c '
 import json, re, sys
 
 base = sys.argv[1]
 try:
     rules = json.load(sys.stdin)
+    if rules is None:
+        print("0 1")
+        sys.exit(0)
     if not isinstance(rules, list):
         print("0 0")
         sys.exit(0)
@@ -366,17 +422,17 @@ print("0 1")
 forge_enable_auto_merge() {
   local forge=$1 pr_num=$2 remote_sha=$3
   if [ "$forge" = "github" ]; then
-    gh pr merge "$pr_num" --squash --auto --match-head-commit "$remote_sha" >/dev/null || return 1
+    forge_gh pr merge "$pr_num" --squash --auto --match-head-commit "$remote_sha" >/dev/null || return 1
     printf 'auto_merge_pinned\n'
   else
     # Gitea `gt pr merge` forbids combining --match-head-commit with --auto; verify head_sha right before scheduling.
     local live_sha
-    live_sha=$(gt pr view "$pr_num" --json head_sha --jq '.head_sha' 2>/dev/null) || return 1
+    live_sha=$(forge_gt pr view "$pr_num" --json head_sha --jq '.head_sha' 2>/dev/null) || return 1
     if [ "$live_sha" != "$remote_sha" ]; then
       echo "ERROR: Gitea PR #$pr_num head_sha ($live_sha) != expected SHA ($remote_sha); refusing to enable --auto" >&2
       return 1
     fi
-    gt pr merge "$pr_num" --squash --auto --yes >/dev/null || return 1
+    forge_gt pr merge "$pr_num" --squash --auto --yes >/dev/null || return 1
     printf 'auto_merge_scheduled\n'
   fi
 }
@@ -384,11 +440,11 @@ forge_enable_auto_merge() {
 forge_list_open_prs_summary() {
   local forge=$1 base=$2
   if [ "$forge" = "github" ]; then
-    gh pr list --state open --base "$base" --limit 500 --json number,headRefName,mergeStateStatus,autoMergeRequest 2>/dev/null \
-      | jq -r '.[] | "#\(.number)\t\(.headRefName)\t\(.mergeStateStatus)\tauto=\(.autoMergeRequest != null)"'
+    forge_gh pr list --state open --base "$base" --limit 500 --json number,headRefName,mergeStateStatus,autoMergeRequest 2>/dev/null \
+      | jq -r 'if type != "array" then error("expected array") else .[] | "#\(.number)\t\(.headRefName)\t\(.mergeStateStatus)\tauto=\(.autoMergeRequest != null)" end'
   else
-    gt pr list --state open --base "$base" --limit 500 --json number,head,mergeable,draft 2>/dev/null \
-      | jq -r '.[] | "#\(.number)\t\(.head)\tmergeable=\(.mergeable)\tdraft=\(.draft)"'
+    forge_gt pr list --state open --base "$base" --limit 500 --json number,head,mergeable,draft 2>/dev/null \
+      | jq -r 'if type == "null" then empty elif type != "array" then error("expected array or null") else .[] | "#\(.number)\t\(.head)\tmergeable=\(.mergeable)\tdraft=\(.draft)" end'
   fi
 }
 
@@ -397,11 +453,11 @@ forge_list_open_prs_summary() {
 forge_list_merged_prs_json() {
   local forge=$1 base=$2 limit=$3
   if [ "$forge" = "github" ]; then
-    gh pr list --state merged --base "$base" --limit "$limit" \
+    forge_gh pr list --state merged --base "$base" --limit "$limit" \
       --json number,headRefName,headRefOid,mergedAt,commits,statusCheckRollup,files
   else
-    gt pr list --state merged --base "$base" --limit "$limit" \
+    forge_gt pr list --state merged --base "$base" --limit "$limit" \
       --json number,head,head_sha,merged_at \
-      | jq '[.[] | {number, headRefName: .head, headRefOid: .head_sha, mergedAt: .merged_at, commits: null, statusCheckRollup: null, files: null}]'
+      | jq 'if type == "null" then [] elif type != "array" then error("expected array or null") else [.[] | {number, headRefName: .head, headRefOid: .head_sha, mergedAt: .merged_at, commits: null, statusCheckRollup: null, files: null}] end'
   fi
 }

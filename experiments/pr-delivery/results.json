@@ -19,5 +19,12 @@
     "change": "owner",
     "why": "Require RECEIPT in ship.sh and enforce ship-gate.sh internally before git push (zero bypass), add --slice path scope validation and --local-only mode to ship-gate.sh, and add a shared forge.sh adapter supporting GitHub (gh) and Gitea (gt v2.1+).",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/44"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "61b4c7fe3b29",
+    "change": "owner",
+    "why": "Resolve gt and gh regular-file executables in forge.sh with AHOO_SWARM_GT_BIN/AHOO_SWARM_GH_BIN overrides and standard fallback paths (~/.local/bin and Homebrew, safe when HOME is unset under set -u), propagate resolved paths via forge_cli, always pass --no-input to gt, and tolerate JSON null empty lists from Gitea REST endpoints while remaining fail-closed on non-array error objects.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/45"
   }
 ]
