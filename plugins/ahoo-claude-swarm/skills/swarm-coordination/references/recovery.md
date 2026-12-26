@@ -12,7 +12,7 @@ It inspects five ground-truth sources:
 1. Every linked `git worktree` (`HEAD`, branch name, dirty state, ahead/behind `origin/<base>`).
 2. Active hotspot claims in `$(git rev-parse --git-common-dir)/collab/claims/` (flagging expired TTLs).
 3. Latest `receipt.json` files in `$(git rev-parse --git-common-dir)/collab/runs/`.
-4. Open PRs on GitHub (`gh pr list --state open --limit 500`) and remote branch tips (`git ls-remote`).
+4. Open PRs on GitHub (`gh pr list --state open --limit 500`) or Gitea (`gt pr list --state open --limit 500`) and remote branch tips (`git ls-remote`).
 5. Live local `claude` and build processes (`ps -ef`).
 
 ## 2. Recovery Actions by Failure Mode

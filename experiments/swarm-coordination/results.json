@@ -12,5 +12,12 @@
     "change": "owner",
     "why": "Retire Sonnet 5.6 in favor of the locked 2-model stack (Gemini Neon High + Opus 5.6 xhigh), deduplicate cumulative --resume session costs in kpi.sh and sync-outcomes.sh (with --refresh), compute running-max per-round delta and session P95 plus per-model breakdown in retro.sh, add --sync with default-base resolution, reject unknown flags, and wire main-broken.json arming/clearing into MAIN-BROKEN and reconcile.sh.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/43"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "3a2592e9393d",
+    "change": "owner",
+    "why": "Add GitHub (gh) and Gitea (gt) forge support to reconcile.sh and sync-outcomes.sh, guard synced_prs.jsonl writes and refreshes with atomic mkdir locks, handle null commits_count in kpi.sh and retro.sh, and separate >1h TTL expired rereviews (rereview_expired_ttl_runs) from low_cache_hit_alert in retro.sh.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/44"
   }
 ]

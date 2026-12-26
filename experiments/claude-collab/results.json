@@ -12,5 +12,12 @@
     "change": "owner",
     "why": "Retire Sonnet 5.6 in favor of claude-opus-5-6 xhigh across all Claude roles (enforcing a strict claude-opus-5-6 allowlist at xhigh or explicit max in claude-run.sh and streamlining doctor.sh), canonicalize relative REVIEW_WT, pass a neutral git identity in review-tree.sh, propagate the author branch via the review worktree git admin dir, and document detached worktree isolation for concurrent architect runs.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/43"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "77fd1b352992",
+    "change": "owner",
+    "why": "Enforce slice.json allowed_paths and forbidden_paths in claude-run.sh implement (-l, emitting status=scope_violation), unify patch_id base across review-tree.sh (fetch + collab-base) and multi-commit branches (-M), replace silent timeout drop with a Python3 process-group SIGINT+SIGKILL fallback, and record resume_gap_sec on --resume.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/44"
   }
 ]

@@ -20,6 +20,14 @@ if [ -n "$(git -C "$AUTHOR_WT" status --porcelain)" ]; then
   exit 1
 fi
 
+# Refresh origin/<branch> when BASE references origin so merge-base matches ship-gate.sh (offline-safe).
+case "$BASE" in
+  origin/*)
+    git -C "$AUTHOR_WT" fetch -q origin "${BASE#origin/}" 2>/dev/null \
+      || echo "NOTE: git fetch $BASE skipped (offline or unavailable)" >&2
+    ;;
+esac
+
 author_branch=$(git -C "$AUTHOR_WT" branch --show-current 2>/dev/null || echo "")
 base_sha=$(git -C "$AUTHOR_WT" merge-base "$BASE" HEAD)
 tree_sha=$(git -C "$AUTHOR_WT" rev-parse 'HEAD^{tree}')
@@ -32,9 +40,10 @@ else
   git -C "$AUTHOR_WT" worktree add -q --detach "$REVIEW_WT" "$neutral_commit"
 fi
 
-# Persist the author's branch in the review worktree's git admin dir (outside the working tree)
-# so claude-run.sh records the branch automatically even when -B is omitted.
+# Persist the author's branch and merge-base SHA in the review worktree's git admin dir (outside the working tree)
+# so claude-run.sh records branch and computes patch_id identically to ship-gate.sh even when -B/-M are omitted.
 review_gitdir=$(git -C "$REVIEW_WT" rev-parse --path-format=absolute --git-dir)
+printf '%s\n' "$base_sha" >"$review_gitdir/collab-base"
 if [ -n "$author_branch" ]; then
   printf '%s\n' "$author_branch" >"$review_gitdir/collab-branch"
 else

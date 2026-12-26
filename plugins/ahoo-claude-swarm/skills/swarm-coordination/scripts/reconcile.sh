@@ -52,13 +52,17 @@ fi
 
 echo ""
 echo "=== 4. OPEN PRS (limit 500) ==="
-if command -v gh >/dev/null 2>&1; then
-  if ! gh pr list --state open --base "$BASE" --limit 500 --json number,headRefName,mergeStateStatus,autoMergeRequest 2>/dev/null \
-    | jq -r '.[] | "#\(.number)\t\(.headRefName)\t\(.mergeStateStatus)\tauto=\(.autoMergeRequest != null)"'; then
-    echo "GH_UNAVAILABLE"
+PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
+# shellcheck source=../../pr-delivery/scripts/forge.sh
+. "$PLUGIN_ROOT/skills/pr-delivery/scripts/forge.sh"
+FORGE=$(forge_detect 2>/dev/null || echo "github")
+FORGE_BIN=$(forge_cli "$FORGE")
+if command -v "$FORGE_BIN" >/dev/null 2>&1; then
+  if ! forge_list_open_prs_summary "$FORGE" "$BASE"; then
+    echo "FORGE_UNAVAILABLE ($FORGE_BIN)"
   fi
 else
-  echo "GH_UNAVAILABLE"
+  echo "FORGE_UNAVAILABLE ($FORGE_BIN)"
 fi
 
 echo ""

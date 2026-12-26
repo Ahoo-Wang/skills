@@ -12,5 +12,12 @@
     "change": "owner",
     "why": "Resolve >100-file open PR lists in ship-gate.sh via paginated GitHub REST file queries (including previous_filename for remote renames on truncated PRs) to eliminate false-positive HOLDs while staying fail-closed on API errors or >3000-file caps, and honor base-scoped main-broken.json circuit breaker with documented arm/clear commands in ci-triage.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/43"
+  },
+  {
+    "date": "2026-12-26",
+    "skill": "1f19498e35f4",
+    "change": "owner",
+    "why": "Require RECEIPT in ship.sh and enforce ship-gate.sh internally before git push (zero bypass), add --slice path scope validation and --local-only mode to ship-gate.sh, and add a shared forge.sh adapter supporting GitHub (gh) and Gitea (gt v2.1+).",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/44"
   }
 ]

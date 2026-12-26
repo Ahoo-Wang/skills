@@ -72,11 +72,16 @@ if [ -s "$RUNS_FILE" ]; then
   jq -s '
     ([.[] | select(.status == "wrong_model")] | length) as $wm |
     ([.[] | select(.status == "tree_modified")] | length) as $tm |
-    ([.[] | select(.role == "rereview" and .cache_hit_pct != null)] | if length > 0 then (map(.cache_hit_pct) | add / length * 10 | round / 10) else null end) as $ch |
+    ([.[] | select(.status == "scope_violation")] | length) as $sv |
+    ([.[] | select(.role == "rereview" and .resume_gap_sec != null and .resume_gap_sec > 3600)] | length) as $exp_ttl |
+    ([.[] | select(.role == "rereview" and .cache_hit_pct != null and (.resume_gap_sec == null or .resume_gap_sec <= 3600))]
+      | if length > 0 then (map(.cache_hit_pct) | add / length * 10 | round / 10) else null end) as $ch |
     {
       wrong_model_alert: ($wm > 0),
       tree_modified_alert: ($tm > 0),
+      scope_violation_alert: ($sv > 0),
       rereview_avg_cache_hit_pct: $ch,
+      rereview_expired_ttl_runs: $exp_ttl,
       low_cache_hit_alert: ($ch != null and $ch < 65)
     }
   ' "$RUNS_FILE"
@@ -225,11 +230,12 @@ else
 fi
 
 echo ""
-echo "=== 4C. GITHUB SYNCED PR TRUTH (OBJECTIVE) ==="
+echo "=== 4C. FORGE SYNCED PR TRUTH (OBJECTIVE) ==="
 if [ -s "$SYNCED_FILE" ]; then
   jq -s '
     group_by(.tier // "unspecified") | map(
       ([.[] | select(.first_push_green_inferred != null)]) as $known |
+      ([.[] | select(.commits_count != null) | .commits_count]) as $cc |
       {
         tier: (.[0].tier // "unspecified"),
         merged_prs: length,
@@ -239,7 +245,7 @@ if [ -s "$SYNCED_FILE" ]; then
           else (([$known[] | select(.first_push_green_inferred == true)] | length) * 1000 / ($known | length) | round / 10)
           end
         ),
-        avg_commits: ((map(.commits_count) | add) * 100 / length | round / 100),
+        avg_commits: (if ($cc | length) == 0 then null else (($cc | add) * 100 / ($cc | length) | round / 100) end),
         avg_review_rounds: ((map(.review_rounds) | add) * 100 / length | round / 100),
         avg_claude_usd: ((map(.total_claude_usd // 0) | add) * 100 / length | round / 100)
       }

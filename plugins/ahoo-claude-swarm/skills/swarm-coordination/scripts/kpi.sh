@@ -105,10 +105,11 @@ else
 fi
 
 echo ""
-echo "=== GITHUB SYNCED PR TRUTH [$SCOPE] ==="
+echo "=== FORGE SYNCED PR TRUTH [$SCOPE] ==="
 if [ -s "$SYNCED_FILE" ]; then
   jq -s '
     ([.[] | select(.first_push_green_inferred != null)]) as $known |
+    ([.[] | select(.commits_count != null) | .commits_count]) as $cc |
     {
       synced_prs: length,
       unknown_first_push_prs: (length - ($known | length)),
@@ -117,7 +118,7 @@ if [ -s "$SYNCED_FILE" ]; then
         else (([$known[] | select(.first_push_green_inferred == true)] | length) * 1000 / ($known | length) | round / 10)
         end
       ),
-      avg_commits_per_pr: ((map(.commits_count) | add) * 100 / length | round / 100),
+      avg_commits_per_pr: (if ($cc | length) == 0 then null else (($cc | add) * 100 / ($cc | length) | round / 100) end),
       total_ship_holds: (map(.ship_holds) | add),
       total_claude_usd: (map(.total_claude_usd // 0) | add | . * 100 | round / 100)
     }
