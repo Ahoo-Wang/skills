@@ -7,8 +7,7 @@
    ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
    ```
 2. **Start a brand-new, zero-history sandboxed session** (`--safe-mode`, auto-memory off, write-denied sandbox, `schemas/findings.json`):
-   - Standard & high-risk behavioral changes: `claude-opus-5-6` · `xhigh` (default).
-   - Pure docs, tests, or mechanical zero-behavior edits: `-m claude-sonnet-5-6` · `xhigh` (escalate immediately to Opus if any runtime/contract behavior changed).
+   - All review tiers & surfaces: `claude-opus-5-6` · `xhigh` (default; `claude-sonnet-5-6` is deprecated).
    - **Never `--resume` or `--fork-session` a reviewer from an architect or author session.**
 3. **Prompt contents (English only):**
    - Issue/task contract, "read repository `AGENTS.md` / redlines first", and explicit attack surfaces (auth/tenant bypass, payload/secret log leaks, concurrency/cancellation/fatal-error propagation, cross-version parity, modified-assertion audit, sibling call-site sweep).

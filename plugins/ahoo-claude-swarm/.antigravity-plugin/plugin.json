@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ahoo-claude-swarm",
   "displayName": "Ahoo Claude Swarm",
-  "description": "Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 and Sonnet 5.6 at xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push PR delivery.",
-  "version": "1.0.0+ddf71416adf2",
+  "description": "Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 locked to xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push PR delivery.",
+  "version": "1.0.0+b660912e972f",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use /swarm with swarm-coordination and claude-collab to tackle the next wave of issues",

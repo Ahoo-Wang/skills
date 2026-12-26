@@ -390,4 +390,294 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /GITHUB SYNCED PR TRUTH/);
   });
+
+  test("v1.2.0: ship-gate.sh resolves truncated >100-file PRs via REST API pagination and enforces base-scoped main-broken.json", () => {
+    const { work } = makeRepoWithOrigin("gate-v12");
+    git(work, "checkout", "-qb", "feat/disjoint-ts");
+    fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 1\n");
+    git(work, "commit", "-qam", "edit app.py");
+    const tree = git(work, "rev-parse", "HEAD^{tree}");
+    const receiptPath = path.join(TMP, "receipt-v12.json");
+    fs.writeFileSync(
+      receiptPath,
+      JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "x" }),
+    );
+
+    // 1. Disjoint truncated PR -> stub requires exact --paginate and repos/Ahoo-Wang/Wow/pulls/99/files (R1-07)
+    const binDisjoint = makeStubBin(
+      "trunc-disjoint",
+      `case "$1" in
+        pr) echo '[{"number":99,"headRefName":"big-pr","changedFiles":3,"files":[{"path":"a.kt"}]}]' ;;
+        repo) echo 'Ahoo-Wang/Wow' ;;
+        api)
+          [ "$2" = "--paginate" ] && [ "$3" = "repos/Ahoo-Wang/Wow/pulls/99/files" ] || exit 1
+          printf '[{"filename":"a.kt"},{"filename":"b.kt"}]\\n[{"filename":"c.kt"}]\\n' ;;
+      esac`,
+    );
+    let r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], {
+      cwd: work,
+      env: { ...process.env, PATH: `${binDisjoint}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /SHIP_GATE_OK/);
+
+    // 2. Truncated PR overlapping on page 2 via previous_filename (rename) -> HOLD (exit 75)
+    const binRenameOverlap = makeStubBin(
+      "trunc-rename",
+      `case "$1" in
+        pr) echo '[{"number":99,"headRefName":"big-pr","changedFiles":3,"files":[{"path":"a.kt"}]}]' ;;
+        repo) echo 'Ahoo-Wang/Wow' ;;
+        api)
+          [ "$2" = "--paginate" ] && [ "$3" = "repos/Ahoo-Wang/Wow/pulls/99/files" ] || exit 1
+          printf '[{"filename":"a.kt"},{"filename":"b.kt"}]\\n[{"filename":"moved.py","previous_filename":"app.py"}]\\n' ;;
+      esac`,
+    );
+    r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], {
+      cwd: work,
+      env: { ...process.env, PATH: `${binRenameOverlap}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+    assert.match(r.stdout, /#99 OVERLAP: app\.py/);
+
+    // 3. Truncated PR where REST returns fewer files than changedFiles (e.g. >3000 cap) -> fail-closed HOLD (exit 75)
+    const binStillTrunc = makeStubBin(
+      "trunc-cap",
+      `case "$1" in
+        pr) echo '[{"number":99,"headRefName":"mega-pr","changedFiles":5,"files":[{"path":"a.kt"}]}]' ;;
+        repo) echo 'Ahoo-Wang/Wow' ;;
+        api) printf '[{"filename":"a.kt"},{"filename":"b.kt"}]\\n' ;;
+      esac`,
+    );
+    r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], {
+      cwd: work,
+      env: { ...process.env, PATH: `${binStillTrunc}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+    assert.match(r.stdout, /#99 TRUNCATED_FILE_LIST/);
+
+    // 4. Truncated PR where REST API fails -> fail-closed HOLD (exit 75)
+    const binApiFail = makeStubBin(
+      "trunc-fail",
+      `case "$1" in
+        pr) echo '[{"number":99,"headRefName":"big-pr","changedFiles":3,"files":[{"path":"a.kt"}]}]' ;;
+        repo) echo 'Ahoo-Wang/Wow' ;;
+        api) exit 1 ;;
+      esac`,
+    );
+    r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], {
+      cwd: work,
+      env: { ...process.env, PATH: `${binApiFail}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+    assert.match(r.stdout, /#99 TRUNCATED_FILE_LIST.*api_unavailable/);
+
+    // 5. main-broken.json scoped by normalized .base (R1-04, R2-04): unrelated base passes with stderr note,
+    // origin/main & refs/heads/main & main hold (exit 75), reconcile.sh displays it (R1-02)
+    const mbPath = path.join(work, ".git/collab/main-broken.json");
+    fs.mkdirSync(path.dirname(mbPath), { recursive: true });
+    fs.writeFileSync(mbPath, JSON.stringify({ base: "release/1.0", sha: "deadbeef", symptom: "other base", owner: "p0" }));
+    r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], {
+      cwd: work,
+      env: { ...process.env, PATH: `${binDisjoint}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stderr, /skipping hold for base 'main'/);
+
+    for (const baseVariant of ["origin/main", "refs/heads/main", "main"]) {
+      fs.writeFileSync(mbPath, JSON.stringify({ base: baseVariant, sha: "deadbeef", symptom: "runtime flake", owner: "p0" }));
+      r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], {
+        cwd: work,
+        env: { ...process.env, PATH: `${binDisjoint}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 75, `base=${baseVariant}: ${r.stdout}${r.stderr}`);
+      assert.match(r.stdout, /marked broken/);
+    }
+
+    const recOut = spawnSync(SCRIPTS.reconcile, ["main"], {
+      cwd: work,
+      env: { ...process.env, PATH: `${binDisjoint}:${process.env.PATH}` },
+      encoding: "utf8",
+    });
+    assert.equal(recOut.status, 0, recOut.stderr);
+    assert.match(recOut.stdout, /ACTIVE MAIN-BROKEN CIRCUIT BREAKER/);
+
+    r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], {
+      cwd: work,
+      env: {
+        ...process.env,
+        PATH: `${binDisjoint}:${process.env.PATH}`,
+        AHOO_SWARM_NO_TELEMETRY: "1",
+        AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX: "1",
+      },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    fs.rmSync(mbPath);
+  });
+
+  test("v1.2.0: review-tree.sh handles relative REVIEW_WT, propagates author branch, and claude-run.sh locks 2-model stack (rejects Sonnet, defaults implement to Opus)", () => {
+    const { work } = makeRepoWithOrigin("rev-branch");
+    git(work, "checkout", "-qb", "feat/auto-branch");
+    fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 2\n");
+    git(work, "commit", "-qam", "change");
+
+    // R1-09 + CI zero-identity: relative REVIEW_WT resolves cleanly even with no global git user.name/user.email
+    const relParent = path.join(TMP, "rel-caller");
+    fs.mkdirSync(relParent, { recursive: true });
+    const noIdentEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+    let r = spawnSync(SCRIPTS.reviewTree, [work, "origin/main", "rev-rel-wt"], { cwd: relParent, env: noIdentEnv, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const revWt = path.join(relParent, "rev-rel-wt");
+    assert.equal(git(revWt, "status", "--porcelain"), "");
+
+    const prompt = path.join(TMP, "p-branch.md");
+    fs.writeFileSync(prompt, "review\n");
+    const binClaude = path.join(TMP, "bin-stub-claude-branch");
+    fs.mkdirSync(binClaude, { recursive: true });
+    fs.writeFileSync(
+      path.join(binClaude, "claude"),
+      '#!/usr/bin/env bash\necho \'{"subtype":"success","is_error":false,"total_cost_usd":0.5,"modelUsage":{"claude-opus-5-6":{}},"structured_output":{"verdict":"approved","summary":"ok","findings":[],"checked_sound":[],"not_checked":[]}}\'\n',
+      { mode: 0o755 },
+    );
+
+    // Strict 2-model allowlist (R2-03): reject sonnet alias, claude-sonnet-5-6, claude-fable-5-2, and claude-opus-4-8
+    for (const badModel of ["claude-sonnet-5-6", "sonnet", "claude-fable-5-2", "claude-opus-4-8"]) {
+      r = spawnSync(SCRIPTS.claudeRun, ["review", "-m", badModel, "-C", revWt, "-p", prompt, "-o", path.join(TMP, `out-bad-${badModel}`)], {
+        cwd: TMP,
+        env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 64, `model=${badModel}`);
+      assert.match(r.stderr, /not allowed/);
+    }
+
+    // implement defaults to claude-opus-5-6 xhigh
+    const outImpl = path.join(TMP, "out-impl-opus");
+    r = spawnSync(SCRIPTS.claudeRun, ["implement", "-C", work, "-p", prompt, "-o", outImpl], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(outImpl, "receipt.json"), "utf8")).model, "claude-opus-5-6");
+
+    const outAuto = path.join(TMP, "out-auto-branch");
+    r = spawnSync(SCRIPTS.claudeRun, ["review", "-C", revWt, "-p", prompt, "-o", outAuto], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(outAuto, "receipt.json"), "utf8")).branch, "feat/auto-branch");
+
+    // Explicit -B overrides auto-propagated branch
+    const outOvr = path.join(TMP, "out-ovr-branch");
+    r = spawnSync(SCRIPTS.claudeRun, ["review", "-B", "feat/explicit", "-C", revWt, "-p", prompt, "-o", outOvr], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(outOvr, "receipt.json"), "utf8")).branch, "feat/explicit");
+
+    // Detached author worktree clears stale collab-branch
+    git(work, "checkout", "-q", "--detach", "HEAD");
+    r = spawnSync(SCRIPTS.reviewTree, [work, "origin/main", revWt], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const outDetached = path.join(TMP, "out-detached-branch");
+    r = spawnSync(SCRIPTS.claudeRun, ["review", "-C", revWt, "-p", prompt, "-o", outDetached], {
+      cwd: TMP,
+      env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(outDetached, "receipt.json"), "utf8")).branch, "");
+  });
+
+  test("v1.2.0: kpi.sh, retro.sh, and sync-outcomes.sh deduplicate session costs, handle 0-cost timeouts (R1-01), support --sync/--refresh, and reject unknown flags", () => {
+    const { work } = makeRepoWithOrigin("cost-dedup");
+    const stateDir = path.join(TMP, "cost-state");
+    const telDir = path.join(work, ".git/collab/telemetry");
+    fs.mkdirSync(telDir, { recursive: true });
+    // Include a timed-out 0-cost row in the middle of sid-1 (R1-01): 2.8 -> 0 (timeout) -> 4.3 -> 5.37
+    // Running-max deltas for rereview must be [0, 1.5, 1.07] (sorted: 0, 1.07, 1.5 -> p50=1.07, p95=1.5), NOT [0, 4.3, 1.07]!
+    const rows = [
+      { ts: "2026-12-26T03:00:00Z", plugin_version: "1.2.0", branch: "feat/r", tier: "T3-cross-file", role: "review", model: "claude-opus-5-6", status: "ok", session_id: "sid-1", tree: "t1", session_cost_usd: 2.8, duration_ms: 200000, thinking_tokens: 10000, findings_total: 4, findings_confirmed: 4 },
+      { ts: "2026-12-26T03:05:00Z", plugin_version: "1.2.0", branch: "feat/r", tier: "T3-cross-file", role: "rereview", model: "claude-opus-5-6", status: "timeout", session_id: "sid-1", tree: "t2", session_cost_usd: 0, duration_ms: 0, thinking_tokens: 0 },
+      { ts: "2026-12-26T03:10:00Z", plugin_version: "1.2.0", branch: "feat/r", tier: "T3-cross-file", role: "rereview", model: "claude-opus-5-6", status: "ok", session_id: "sid-1", tree: "t2", session_cost_usd: 4.3, duration_ms: 100000, thinking_tokens: 5000, cache_read_tokens: 950, cache_creation_tokens: 50, input_tokens: 0, cache_hit_pct: 95.0, findings_total: 4, findings_confirmed: 4 },
+      { ts: "2026-12-26T03:20:00Z", plugin_version: "1.2.0", branch: "feat/r", tier: "T3-cross-file", role: "rereview", model: "claude-opus-5-6", status: "ok", session_id: "sid-1", tree: "t3", session_cost_usd: 5.37, duration_ms: 80000, thinking_tokens: 4000, cache_read_tokens: 960, cache_creation_tokens: 40, input_tokens: 0, cache_hit_pct: 96.0, findings_total: 4, findings_confirmed: 4 },
+      { ts: "2026-12-26T03:40:00Z", plugin_version: "1.2.0", branch: "feat/s", tier: "T2-localized", role: "review", model: "claude-opus-5-6", status: "ok", session_id: "sid-2", tree: "t5", session_cost_usd: 2.0, duration_ms: 180000, thinking_tokens: 9000, findings_total: 2, findings_confirmed: 2 },
+    ];
+    fs.writeFileSync(path.join(telDir, "runs.jsonl"), `${rows.map((x) => JSON.stringify(x)).join("\n")}\n`);
+    fs.writeFileSync(
+      path.join(telDir, "ship_events.jsonl"),
+      `${JSON.stringify({ ts: "2026-12-26T03:35:00Z", plugin_version: "1.2.0", branch: "feat/r", event: "SHIPPED", pr: 77, sha: "abc", tree: "t3" })}\n`,
+    );
+    // Pre-seed repo & global synced_prs.jsonl with: (a) stale PR #77 (99.99), (b) older PR #10 not returned by gh (R2-01),
+    // and (c) global PR #77 from a different org sharing the same directory name (R2-02)
+    fs.mkdirSync(stateDir, { recursive: true });
+    const olderRow = { ts: "2026-12-20T00:00:00Z", repo: "cost-dedup-work", repo_slug: "orgA/cost-dedup-work", pr: 10, branch: "feat/old", tier: "T2-localized", commits_count: 1, review_rounds: 1, ship_holds: 0, total_claude_usd: 1.25, first_push_green_inferred: true };
+    const staleRow = { ts: "2026-12-26T03:36:00Z", repo: "cost-dedup-work", repo_slug: "orgA/cost-dedup-work", pr: 77, branch: "feat/r", tier: "T3-cross-file", commits_count: 1, review_rounds: 4, ship_holds: 0, total_claude_usd: 99.99, first_push_green_inferred: true };
+    const otherOrgRow = { ts: "2026-12-25T00:00:00Z", repo: "cost-dedup-work", repo_slug: "orgB/cost-dedup-work", pr: 77, branch: "feat/other", tier: "T2-localized", commits_count: 1, review_rounds: 1, ship_holds: 0, total_claude_usd: 3.33, first_push_green_inferred: true };
+    fs.writeFileSync(path.join(telDir, "synced_prs.jsonl"), `${JSON.stringify(olderRow)}\n${JSON.stringify(staleRow)}\n`);
+    fs.writeFileSync(path.join(stateDir, "synced_prs.jsonl"), `${JSON.stringify(olderRow)}\n${JSON.stringify(staleRow)}\n${JSON.stringify(otherOrgRow)}\n`);
+
+    const binGh = makeStubBin(
+      "cost-gh",
+      `case "$1" in
+        repo) echo 'orgA/cost-dedup-work' ;;
+        pr) echo '[{"number":77,"headRefName":"feat/r","headRefOid":"abc","mergedAt":"2026-12-26T03:36:00Z","commits":[{"oid":"abc"}],"statusCheckRollup":[{"conclusion":"SUCCESS"}],"files":[{"path":"a.txt"}]}]' ;;
+      esac`,
+    );
+    const env = { ...process.env, PATH: `${binGh}:${process.env.PATH}`, AHOO_SWARM_STATE_DIR: stateDir };
+
+    // R1-08: all three scripts must reject unknown flags with exit 64
+    assert.equal(spawnSync(SCRIPTS.kpi, ["/bogus/dir"], { cwd: work, env, encoding: "utf8" }).status, 64);
+    assert.equal(spawnSync(SCRIPTS.retro, ["--bogus"], { cwd: work, env, encoding: "utf8" }).status, 64);
+    assert.equal(spawnSync(SCRIPTS.syncOutcomes, ["--global"], { cwd: work, env, encoding: "utf8" }).status, 64);
+    assert.equal(spawnSync(SCRIPTS.syncOutcomes, ["main", "50", "extra"], { cwd: work, env, encoding: "utf8" }).status, 64);
+
+    // R1-06 + R2-01 + R2-02: --refresh recomputes PR #77 (99.99 -> 5.37) while keeping older PR #10 and orgB's PR #77 intact
+    let r = spawnSync(SCRIPTS.syncOutcomes, ["--refresh", "main"], { cwd: work, env, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const repoRows = fs.readFileSync(path.join(telDir, "synced_prs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(repoRows.length, 2);
+    assert.equal(repoRows.find((x) => x.pr === 10).total_claude_usd, 1.25);
+    assert.equal(repoRows.find((x) => x.pr === 77).total_claude_usd, 5.37);
+
+    const globalRows = fs.readFileSync(path.join(stateDir, "synced_prs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(globalRows.length, 3);
+    assert.equal(globalRows.find((x) => x.repo_slug === "orgB/cost-dedup-work").total_claude_usd, 3.33);
+    assert.equal(globalRows.find((x) => x.repo_slug === "orgA/cost-dedup-work" && x.pr === 77).total_claude_usd, 5.37);
+
+    // R2-02: malformed global ledger must fail closed and leave global synced_prs.jsonl untouched
+    const corruptContent = `${JSON.stringify(otherOrgRow)}\n{broken json\n`;
+    fs.writeFileSync(path.join(stateDir, "synced_prs.jsonl"), corruptContent);
+    r = spawnSync(SCRIPTS.syncOutcomes, ["--refresh", "main"], { cwd: work, env, encoding: "utf8" });
+    assert.notEqual(r.status, 0);
+    assert.equal(fs.readFileSync(path.join(stateDir, "synced_prs.jsonl"), "utf8"), corruptContent);
+    fs.writeFileSync(path.join(stateDir, "synced_prs.jsonl"), globalRows.map((x) => JSON.stringify(x)).join("\n") + "\n");
+
+    // kpi.sh --sync reports deduplicated total_cost_usd (5.37 + 2.00 = 7.37) and synced truth (PR #10 + PR #77 = 6.62)
+    r = spawnSync(SCRIPTS.kpi, ["--sync"], { cwd: work, env, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /"unique_sessions": 2/);
+    assert.match(r.stdout, /"total_cost_usd": 7\.37/);
+    assert.match(r.stdout, /"synced_prs": 2/);
+    assert.match(r.stdout, /"total_claude_usd": 6\.62/);
+
+    // retro.sh reports running-max delta_p50_usd=1.07, delta_p95_usd=1.5 (NOT 4.3!), session_p95_usd=5.37
+    r = spawnSync(SCRIPTS.retro, ["--sync"], { cwd: work, env, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /"delta_p50_usd": 1\.07/);
+    assert.match(r.stdout, /"delta_p95_usd": 1\.5/);
+    assert.match(r.stdout, /"session_p95_usd": 5\.37/);
+    assert.match(r.stdout, /PER-MODEL x ROLE BREAKDOWN/);
+  });
 });

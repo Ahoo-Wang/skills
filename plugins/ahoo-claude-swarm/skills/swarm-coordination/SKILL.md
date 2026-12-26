@@ -52,7 +52,7 @@ When coordinating with sibling sessions or sister coordinators, exchange only st
 | `RELEASE <bucket> <branch> <merged-sha\|dropped>` | Releases a bucket lock after merge or clean pivot. |
 | `CONTRACT-CHANGED <sha> <modules>` | Notifies downstream lanes that a shared contract/SPI base moved and requires rebase. |
 | `RUNWAY <pr> on\|off <overlapping-files>` | Coordinates Clear-the-Runway pauses for large multi-module PRs. |
-| `MAIN-BROKEN <sha> <symptom> <owner>` | Alerts all coordinators to stop retrying CI blindly while a surgical P0 unblock lands. |
+| `MAIN-BROKEN <sha> <symptom> <owner>` | Alerts all coordinators to stop retrying CI blindly while a surgical P0 unblock lands; also write `$COLLAB/main-broken.json` (`{base:"main",sha,symptom,owner}`, using short branch name) to arm `ship-gate.sh` and `rm -f` it once the unblock PR merges. |
 
 If a sibling coordinator reports overlap with an active unpushed branch, halt that branch immediately (keep WIP local, do not push), align ownership, and pivot the worker to a clean slice.
 
@@ -60,7 +60,7 @@ If a sibling coordinator reports overlap with an active unpushed branch, halt th
 
 - **Ground-truth recovery:** never trust stale Swarm UI errors (`hit an error`) after network drops or restarts. Run [reconcile.sh](./scripts/reconcile.sh) and follow [references/recovery.md](./references/recovery.md).
 - **Automated telemetry & GitHub truth sync:** `claude-run.sh`, `ship-gate.sh`, and `ship.sh` auto-log every run and ship event into repo-local `$COLLAB/telemetry/` and cross-repo `~/.gemini/config/state/ahoo-claude-swarm/`. Periodically run [sync-outcomes.sh](./scripts/sync-outcomes.sh) to join merged GitHub PR truth, and append slice-level verdicts (especially escalations, `escaped_defect`, or `gate_escape`) via [record-outcome.sh](./scripts/record-outcome.sh) with its pre-execution `-T <tier>`.
-- **Stratified A/B Retrospective & Canary Rollback:** run [kpi.sh](./scripts/kpi.sh) for live KPIs ([references/kpis.md](./references/kpis.md)), and run [retro.sh](./scripts/retro.sh) (supports `--global` and `--compare-versions <old> <new>`) every 20 merged PRs / 50 runs or immediately on any anomaly. Follow [references/self-iteration.md](./references/self-iteration.md): replay-test proposals with `claude-collab/scripts/eval-replay.sh` + `doctor.sh`, get explicit user approval before mutating plugin files, and monitor a 10-slice canary window.
+- **Stratified A/B Retrospective & Canary Rollback:** run [kpi.sh](./scripts/kpi.sh) (`[--global] [--sync]`) for live session-deduplicated KPIs ([references/kpis.md](./references/kpis.md)), and run [retro.sh](./scripts/retro.sh) (`[--global] [--sync] [--compare-versions <old> <new>]`) every 20 merged PRs / 50 sessions or immediately on any anomaly (reports per-role delta/session cost, per-model × role breakdown, and GitHub synced PR truth; pass `--refresh` to `sync-outcomes.sh` once after upgrading to recompute historical costs). Follow [references/self-iteration.md](./references/self-iteration.md): replay-test proposals with `claude-collab/scripts/eval-replay.sh` + `doctor.sh`, get explicit user approval before mutating plugin files, and monitor a 10-slice canary window.
 
 ## When this skill is wrong
 

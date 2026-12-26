@@ -6,8 +6,8 @@ usage() {
   cat >&2 <<'EOF'
 Usage: record-outcome.sh -s SLICE -c COMBO -r REVIEWER [-T TIER] [-V VERSION] [-p PR] [-n ROUNDS] [-f BLOCKERS_FOUND] [-k BLOCKERS_CONFIRMED] [-g FIRST_PUSH_GREEN] [-x CI_CLASS] [-e ESCAPED] [-d DIRTY] [-w WAIT_MIN] [-m WALL_MIN] [-u USD] [-H HOTSPOTS_CSV] [-N NOTE]
   -T TIER: T1-trivial | T2-localized | T3-cross-file | T4-high-risk (default T2-localized)
-  -c COMBO: neon-only | neon+sonnet-xhigh | opus-arch+sonnet-xhigh | opus-arch+neon
-  -r REVIEWER: sonnet-xhigh | opus-xhigh | dual(opus-xhigh+neon-high) | neon-fallback | none
+  -c COMBO: neon-only | neon+opus-xhigh | opus-arch+opus-xhigh | opus-arch+neon
+  -r REVIEWER: opus-xhigh | dual(opus-xhigh+neon-high) | neon-fallback | none
   -g FIRST_PUSH_GREEN: true | false (default true)
   -x CI_CLASS: none | flake | main_regression | <exact-gate-escape> (default none)
   -e ESCAPED: true | false (default false)

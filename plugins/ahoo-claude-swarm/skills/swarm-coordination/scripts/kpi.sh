@@ -1,10 +1,30 @@
 #!/usr/bin/env bash
-# kpi.sh [--global] — Summarize live collaboration KPIs from auto-logged runs.jsonl & outcomes.jsonl.
+# kpi.sh [--global] [--sync] — Summarize live collaboration KPIs from auto-logged runs.jsonl & outcomes.jsonl.
 set -euo pipefail
 
 GLOBAL=0
-[ "${1:-}" != "--global" ] || GLOBAL=1
+DO_SYNC=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --global) GLOBAL=1; shift ;;
+    --sync) DO_SYNC=1; shift ;;
+    *) echo "Usage: kpi.sh [--global] [--sync]" >&2; exit 64 ;;
+  esac
+done
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+
+if [ "$DO_SYNC" = 1 ]; then
+  if git rev-parse --git-common-dir >/dev/null 2>&1; then
+    SYNC_BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
+    : "${SYNC_BASE:=main}"
+    echo "Syncing merged PRs against base '$SYNC_BASE'..." >&2
+    "$SCRIPT_DIR/sync-outcomes.sh" "$SYNC_BASE" >&2 || echo "WARN: sync-outcomes.sh failed; showing cached telemetry" >&2
+  else
+    echo "WARN: --sync requires running inside a git repository; showing cached telemetry" >&2
+  fi
+fi
 
 if [ "$GLOBAL" = 1 ]; then
   RUNS_FILE="$STATE_DIR/runs.jsonl"
@@ -22,8 +42,21 @@ fi
 echo "=== CLAUDE RECEIPT METRICS [$SCOPE] ==="
 if [ -s "$RUNS_FILE" ]; then
   jq -s '
+    def dedup_cost:
+      (
+        ([.[] | select((.session_id // "") != "")]
+          | group_by(.session_id)
+          | map(map(.session_cost_usd // 0) | max)
+          | add) // 0
+      ) + (
+        ([.[] | select((.session_id // "") == "") | (.session_cost_usd // 0)] | add) // 0
+      );
     {
       total_runs: length,
+      unique_sessions: (
+        ([.[] | select((.session_id // "") != "") | .session_id] | unique | length)
+        + ([.[] | select((.session_id // "") == "")] | length)
+      ),
       ok_runs: ([.[] | select(.status == "ok")] | length),
       refused_runs: ([.[] | select(.status == "refused")] | length),
       wrong_model_runs: ([.[] | select(.status == "wrong_model")] | length),
@@ -40,7 +73,7 @@ if [ -s "$RUNS_FILE" ]; then
         else (($rf | map(.findings_confirmed // 0) | add) * 1000 / ($rf | map(.findings_total) | add) | round / 10)
         end
       ),
-      total_cost_usd: (map(.session_cost_usd // 0) | add | . * 100 | round / 100)
+      total_cost_usd: (dedup_cost * 100 | round / 100)
     }
   ' "$RUNS_FILE"
 else
