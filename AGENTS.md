@@ -171,12 +171,14 @@ plugin whose `policy` installs it by default is always refused.
 - **Add a source repository**: make sure it is public and publishes `skills/plugins.json`
   (see `schemas/plugins.schema.json`), add it to `repos.json`, run
   `npm run sync`.
-- **Add or edit a local plugin**: create `plugins/<plugin>/` with all three
-  manifests and its skills, name it in `local` of `repos.json`, then
+- **Add or edit a local plugin**: create `plugins/<plugin>/` with manifests for
+  the tools it targets (all three by default, or declare
+  `{ "name": "<plugin>", "targets": ["antigravity"] }` in `local` of
+  `repos.json` for a tool-specific plugin such as `ahoo-claude-swarm`), then run
   `npm run build`. Each skill ends with where to
   report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`), and every
   change of it has an entry in `experiments/<skill>/results.json`
-  ([how](experiments/README.md)); tests hold both. A second plugin also has to be
+  ([how](experiments/README.md)); tests hold both. A local plugin also has to be
   named in `.github/ISSUE_TEMPLATE/` (`config.yml`, `skill.yml`) and under
   [Validation](#validation), which no test holds.
 - **Change marketplace defaults**: edit `package.json`, then `npm run build`. The
@@ -245,6 +247,7 @@ for its checks. Before pushing:
 npm test
 git diff --check --merge-base origin/main -- . ':(exclude)plugins'
 git diff --check --merge-base origin/main -- plugins/ahoo-agent-skills
+git diff --check --merge-base origin/main -- plugins/ahoo-claude-swarm
 ```
 
 `.github/workflows/ci.yml` runs the same on every pull request and push to

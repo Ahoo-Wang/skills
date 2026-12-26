@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ahoo-claude-swarm",
+  "displayName": "Ahoo Claude Swarm",
+  "description": "Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 and Sonnet 5.6 at xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push PR delivery.",
+  "version": "1.0.0+ddf71416adf2",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Use /swarm with swarm-coordination and claude-collab to tackle the next wave of issues",
+    "Run a zero-bias blind Opus 5.6 xhigh review on my current branch using claude-collab",
+    "Verify my locally reviewed branch with pr-delivery and ship it with SHA-pinned auto-merge"
+  ],
+  "author": {
+    "name": "Ahoo Wang",
+    "url": "https://github.com/Ahoo-Wang"
+  },
+  "homepage": "https://github.com/Ahoo-Wang/skills",
+  "repository": "https://github.com/Ahoo-Wang/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "antigravity",
+    "swarm",
+    "claude-code",
+    "code-review",
+    "pr-delivery"
+  ]
+}

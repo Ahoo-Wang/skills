@@ -54,7 +54,7 @@ const LANGS = {
       claudeHint: (m) =>
         `Run <code>/plugin marketplace update ${m}</code> to update every plugin you installed from here, and <code>/reload-plugins</code> if a running session still has the old version. Automatic updates are off by default; turn them on under <code>/plugin</code> → Marketplaces → ${m}.`,
       codexHint: (m) =>
-        `Replace <code>ahoo-wow-skills</code> with any plugin below. Codex updates installed plugins when it starts; <code>codex plugin marketplace upgrade ${m}</code> does it at once. New sessions use the new version.`,
+        `Replace <code>ahoo-wow-skills</code> with any plugin below that lists a Codex command. Codex updates installed plugins when it starts; <code>codex plugin marketplace upgrade ${m}</code> does it at once. New sessions use the new version.`,
     },
     plugins: {
       title: "Plugins",
@@ -130,7 +130,7 @@ const LANGS = {
       claudeHint: (m) =>
         `运行 <code>/plugin marketplace update ${m}</code> 更新从这里安装的全部插件；正在运行的会话仍是旧版本时，再运行 <code>/reload-plugins</code>。自动更新默认关闭，可在 <code>/plugin</code> → Marketplaces → ${m} 中打开。`,
       codexHint: (m) =>
-        `把 <code>ahoo-wow-skills</code> 换成下方任意插件名。Codex 启动时会更新已安装的插件；运行 <code>codex plugin marketplace upgrade ${m}</code> 可立即更新。新会话使用新版本。`,
+        `把 <code>ahoo-wow-skills</code> 换成下方带有 Codex 命令的任意插件名。Codex 启动时会更新已安装的插件；运行 <code>codex plugin marketplace upgrade ${m}</code> 可立即更新。新会话使用新版本。`,
     },
     plugins: {
       title: "插件",
@@ -190,8 +190,13 @@ function siteData(root, model) {
     });
     return {
       name: plugin.name,
-      description: plugin.claude.description ?? "",
-      keywords: plugin.claude.keywords ?? [],
+      description: (plugin.claude ?? plugin.antigravity ?? plugin.codex)?.description ?? "",
+      keywords: (plugin.claude ?? plugin.antigravity ?? plugin.codex)?.keywords ?? [],
+      targets: {
+        claude: plugin.claude !== null,
+        codex: plugin.codex !== null,
+        antigravity: plugin.antigravity !== null,
+      },
       source: plugin.kind === "generated" ? { name: plugin.source.name, url: githubBase(plugin.source.url) } : null,
       skills,
     };
@@ -221,6 +226,18 @@ function renderPlugin(plugin, data, t) {
         `<li><a href="${escapeHtml(s.url)}"><code>${escapeHtml(s.name)}</code></a><p lang="en">${richText(s.summary)}</p></li>`,
     )
     .join("\n            ");
+  const installRows = [];
+  if (plugin.targets.claude) {
+    installRows.push(`<span class="tool">Claude Code</span>${command(`/plugin install ${plugin.name}@${data.marketplace}`, t)}`);
+  }
+  if (plugin.targets.codex) {
+    installRows.push(`<span class="tool">Codex</span>${command(`codex plugin add ${plugin.name}@${data.marketplace}`, t)}`);
+  }
+  if (!plugin.targets.claude && !plugin.targets.codex && plugin.targets.antigravity) {
+    installRows.push(
+      `<span class="tool">Antigravity</span>${command(`git clone --depth 1 ${data.repo}.git && agy plugin install ./skills/plugins/${plugin.name}`, t)}`,
+    );
+  }
   return `
         <article class="plugin reveal" id="${escapeHtml(plugin.name)}" data-search="${escapeHtml(search)}">
           <header class="plugin-head">
@@ -234,8 +251,7 @@ function renderPlugin(plugin, data, t) {
             ${skills}
           </ul>
           <div class="plugin-install" role="group" aria-label="${escapeHtml(`${t.plugins.installLabel} ${plugin.name}`)}">
-            <span class="tool">Claude Code</span>${command(`/plugin install ${plugin.name}@${data.marketplace}`, t)}
-            <span class="tool">Codex</span>${command(`codex plugin add ${plugin.name}@${data.marketplace}`, t)}
+            ${installRows.join("\n            ")}
           </div>
         </article>`;
 }
@@ -253,9 +269,10 @@ const ICONS = [
  * types it out and then cycles the install line through data-plugins.
  */
 function renderTerminal(data, t) {
-  const example = data.plugins.find((p) => p.name === "ahoo-wow-skills") ?? data.plugins[0];
+  const claudePlugins = data.plugins.filter((p) => p.targets.claude);
+  const example = claudePlugins.find((p) => p.name === "ahoo-wow-skills") ?? claudePlugins[0] ?? data.plugins[0];
   const cycle = data.plugins
-    .filter((p) => p.source)
+    .filter((p) => p.source && p.targets.claude)
     .map((p) => ({ name: p.name, skills: p.skills.length }));
   const line = (kind, mark, text) =>
     `<span class="line ${kind}">${mark ? `<span class="mark">${mark}</span> ` : ""}<span class="text">${escapeHtml(text)}</span></span>`;
@@ -264,7 +281,7 @@ function renderTerminal(data, t) {
             <div class="terminal-body" data-marketplace="${escapeHtml(data.marketplace)}" data-plugins="${escapeHtml(JSON.stringify(cycle))}">
               ${line("t-comment", "", t.terminal.add)}
               ${line("t-cmd", "❯", `/plugin marketplace add ${data.repo}`)}
-              ${line("t-out", "✓", `${data.marketplace} · ${data.plugins.length} plugins`)}
+              ${line("t-out", "✓", `${data.marketplace} · ${claudePlugins.length} plugins`)}
               ${line("t-comment", "", t.terminal.install)}
               ${line("t-cmd t-install", "❯", `/plugin install ${example.name}@${data.marketplace}`)}
               ${line("t-out t-result", "✓", `${example.name} · ${example.skills.length} skills`)}

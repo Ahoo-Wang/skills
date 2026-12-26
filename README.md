@@ -27,6 +27,7 @@ Each plugin ships the skills of one source project, or skills maintained in this
 | Plugin | Source | Skills |
 |---|---|---|
 | `ahoo-agent-skills` | This repository | [`project-spec`](./plugins/ahoo-agent-skills/skills/project-spec/SKILL.md) |
+| `ahoo-claude-swarm` | This repository (Antigravity only) | [`claude-collab`](./plugins/ahoo-claude-swarm/skills/claude-collab/SKILL.md), [`pr-delivery`](./plugins/ahoo-claude-swarm/skills/pr-delivery/SKILL.md), [`swarm-coordination`](./plugins/ahoo-claude-swarm/skills/swarm-coordination/SKILL.md) |
 | `ahoo-coapi-skills` | [CoApi](https://github.com/Ahoo-Wang/CoApi) | [`coapi-developer`](./plugins/ahoo-coapi-skills/skills/coapi-developer/SKILL.md) |
 | `ahoo-cocache-skills` | [CoCache](https://github.com/Ahoo-Wang/CoCache) | [`cocache-develop`](./plugins/ahoo-cocache-skills/skills/cocache-develop/SKILL.md), [`cocache-extend`](./plugins/ahoo-cocache-skills/skills/cocache-extend/SKILL.md) |
 | `ahoo-cosec-skills` | [CoSec](https://github.com/Ahoo-Wang/CoSec) | [`cosec-client`](./plugins/ahoo-cosec-skills/skills/cosec-client/SKILL.md), [`cosec-extending`](./plugins/ahoo-cosec-skills/skills/cosec-extending/SKILL.md), [`cosec-integration`](./plugins/ahoo-cosec-skills/skills/cosec-integration/SKILL.md), [`cosec-policy-author`](./plugins/ahoo-cosec-skills/skills/cosec-policy-author/SKILL.md), [`cosec-troubleshoot`](./plugins/ahoo-cosec-skills/skills/cosec-troubleshoot/SKILL.md) |
@@ -54,7 +55,16 @@ codex plugin marketplace add Ahoo-Wang/skills --ref main
 codex plugin add ahoo-wow-skills@ahoo-skills
 ```
 
-Install the specific split plugin you need from the table above.
+### Install in Antigravity
+
+Every plugin in the table ships an `.antigravity-plugin/plugin.json` manifest (plugins marked `(Antigravity only)` such as `ahoo-claude-swarm` are only for Antigravity and are omitted from the Claude Code and Codex marketplaces):
+
+```bash
+git clone --depth 1 https://github.com/Ahoo-Wang/skills.git
+agy plugin install ./skills/plugins/ahoo-claude-swarm
+```
+
+Install the specific split plugin you need from the table above (using the command for a tool that plugin supports).
 
 ### Update
 

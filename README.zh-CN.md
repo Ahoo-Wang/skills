@@ -27,6 +27,7 @@ Skills 通过 GitHub Actions **每 6 小时**自动从源仓库同步（需要�
 | 插件 | 来源 | Skills |
 |---|---|---|
 | `ahoo-agent-skills` | 本仓库 | [`project-spec`](./plugins/ahoo-agent-skills/skills/project-spec/SKILL.md) |
+| `ahoo-claude-swarm` | 本仓库 (仅 Antigravity) | [`claude-collab`](./plugins/ahoo-claude-swarm/skills/claude-collab/SKILL.md)、[`pr-delivery`](./plugins/ahoo-claude-swarm/skills/pr-delivery/SKILL.md)、[`swarm-coordination`](./plugins/ahoo-claude-swarm/skills/swarm-coordination/SKILL.md) |
 | `ahoo-coapi-skills` | [CoApi](https://github.com/Ahoo-Wang/CoApi) | [`coapi-developer`](./plugins/ahoo-coapi-skills/skills/coapi-developer/SKILL.md) |
 | `ahoo-cocache-skills` | [CoCache](https://github.com/Ahoo-Wang/CoCache) | [`cocache-develop`](./plugins/ahoo-cocache-skills/skills/cocache-develop/SKILL.md)、[`cocache-extend`](./plugins/ahoo-cocache-skills/skills/cocache-extend/SKILL.md) |
 | `ahoo-cosec-skills` | [CoSec](https://github.com/Ahoo-Wang/CoSec) | [`cosec-client`](./plugins/ahoo-cosec-skills/skills/cosec-client/SKILL.md)、[`cosec-extending`](./plugins/ahoo-cosec-skills/skills/cosec-extending/SKILL.md)、[`cosec-integration`](./plugins/ahoo-cosec-skills/skills/cosec-integration/SKILL.md)、[`cosec-policy-author`](./plugins/ahoo-cosec-skills/skills/cosec-policy-author/SKILL.md)、[`cosec-troubleshoot`](./plugins/ahoo-cosec-skills/skills/cosec-troubleshoot/SKILL.md) |
@@ -54,7 +55,16 @@ codex plugin marketplace add Ahoo-Wang/skills --ref main
 codex plugin add ahoo-wow-skills@ahoo-skills
 ```
 
-按上表安装需要的拆分插件即可。
+### 在 Antigravity 中安装
+
+上表中的每个插件均包含 `.antigravity-plugin/plugin.json`（标有`（仅 Antigravity）`的插件如 `ahoo-claude-swarm` 仅适用于 Antigravity，不包含在 Claude Code 与 Codex 插件市场中）：
+
+```bash
+git clone --depth 1 https://github.com/Ahoo-Wang/skills.git
+agy plugin install ./skills/plugins/ahoo-claude-swarm
+```
+
+按上表及插件支持的工具安装需要的拆分插件即可。
 
 ### 更新
 

@@ -15,14 +15,20 @@ are in the [root](../AGENTS.md).
   `https://antigravity.google/schemas/v1/plugin.json`. Every plugin also derives
   `README.md` and, when `design/assets/logo/svg/skills-icon.svg` exists,
   `assets/logo.svg`.
-- **Local plugin manifests** are hand-written; build only stamps `version` (and
-  derives the plugin's `README.md` and `assets/logo.svg`).
-- **Versions**: all three manifests of a plugin carry `1.0.0+<12 hex>`, the
-  SHA-256 over the plugin's files (each manifest hashed without its `version`).
+- **Local plugin manifests** are hand-written for each target declared in
+  `local` of `repos.json` (all three tools when named as a string, or a subset
+  via `{ "name", "targets" }`, such as Antigravity-only `ahoo-claude-swarm`);
+  build only stamps `version` on each declared manifest (and derives the
+  plugin's `README.md` and `assets/logo.svg`).
+- **Versions**: every declared manifest of a plugin carries `1.0.0+<12 hex>`,
+  the SHA-256 over the plugin's files (each declared manifest hashed without its
+  `version`).
   The fixed `1.0.0` core keeps it semver-valid and above legacy `0.x` Codex
   caches. Upstream `version` fields are ignored.
-- **Marketplaces**: one entry per plugin, sorted by name. The Claude marketplace
-  never declares a version (Claude Code reads it from `plugin.json`).
+- **Marketplaces**: one entry per plugin targeting that tool, sorted by name
+  (tool-specific local plugins such as Antigravity-only plugins are excluded
+  from Claude Code and Codex marketplaces). The Claude marketplace never
+  declares a version (Claude Code reads it from `plugin.json`).
 - **README catalog**: the plugin table between the `catalog:start` and
   `catalog:end` markers in both READMEs.
 - **Site pages** (`docs/index.html`, `docs/zh-CN/index.html`), generated when

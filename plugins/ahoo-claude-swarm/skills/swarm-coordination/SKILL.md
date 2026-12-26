@@ -1,0 +1,67 @@
+---
+name: swarm-coordination
+description: >-
+  Split, claim, dispatch, and recover work across two or more agents or concurrent sessions
+  using Antigravity /swarm. Use for /swarm campaigns, backlog clearing, hotspot-bucket
+  scheduling, cross-coordinator handoffs, crash/network recovery, and collaboration KPIs.
+  Do NOT use for single-agent local coding, invoking Claude CLI directly, or pushing/merging PRs.
+---
+
+# Swarm Coordination Runbook (Coordinator Only)
+
+All board posts, worker briefs, `slice.json` contracts, and cross-coordinator signals are strictly **English**. Communicate with the user in the user's language. Keep the coordinator and every worker on `Gemini Neon (High)` (`gemini-4-neon-high`).
+
+Shared runtime state lives in `COLLAB="$(git rev-parse --git-common-dir)/collab"` — visible to every linked worktree and impossible to commit.
+
+## 1. Pre-Dispatch Claim & Hotspot-Bucket Isolation
+
+Before dispatching any issue or slice:
+
+1. **Verify unclaimed externally:** check issue comments (`gh issue view <n> --comments`), open/draft PRs (`gh pr list --state open --limit 500`), and remote branches (`git fetch origin --prune && git branch -r`).
+2. **Acquire an atomic local hotspot lock:** partition high-conflict files (core wiring/lifecycle hubs, shared error tables, byte-capped design docs, shared storage/compiler/build entrypoints) into mutually exclusive buckets. At most **one** active in-flight branch or held PR per bucket:
+   ```bash
+   ./scripts/claim.sh acquire <bucket> <owner> <branch> <ttl-min> [path ...]
+   ```
+   Held branches waiting behind an overlapping open PR **keep their claim** until merged so sibling swarms do not collide. Across machines, post a claim comment on the GitHub issue as the source of truth.
+3. **Emit a structured `slice.json`** into `$COLLAB/slices/<slice-id>.json` with `{slice_id, issue, tier, bucket, branch, base_sha, allowed_paths, forbidden_paths, track, review_tier, acceptance_gates}` (`tier`: `T1-trivial` | `T2-localized` | `T3-cross-file` | `T4-high-risk`, assigned **before** execution to prevent A/B selection bias) and reference its path in the worker's English brief.
+
+## 2. Slice State Machine & High-Throughput Pipelining
+
+```text
+queued -> designing -> contract-ready -> implementing -> gated -> reviewing -> approved -> (held) -> pushed -> merged
+```
+
+- **Pipeline at `contract-ready`:** once a shared contract/SPI slice compiles and its design is approved, launch independent downstream slices in separate `workspace: "share"` worktrees immediately instead of serializing behind the foundation slice's final review.
+- **Resource budgets:** cap concurrent heavy builds (Gradle/Docker) to **2–3**, concurrent `claude` CLI calls to **3–4**, and active coding workers to free hotspot buckets. Never run `./gradlew --stop` while sibling workers share the host.
+- **Worktree hygiene:** use `workspace: "share"` for authors that edit/build concurrently and `workspace: "inherit"` for read-only reviewers, cartographers, and monitors.
+
+## 3. Dual-Model Review Orchestration & Circuit Breaker
+
+- For high-risk surfaces (concurrency, auth/security, storage consistency, serialization/protocols), dispatch **both** an independent Claude Opus 5.6 blind reviewer (`claude-collab`) **and** a `Gemini Neon (High)` heterogeneous critic in parallel, **blind to each other**.
+- **Merge by union, never by vote:** one reviewer's "sound" never cancels another reviewer's concrete counterexample.
+- **Dynamic load balancing:** if one reviewer queue builds up while lanes finish simultaneously, route incoming reviews to an idle reviewer.
+- **3-round circuit breaker:** if a new blocker appears on the *same* invariant in Round 2, or a slice does not converge by Round 3, stop patching and return to the architect for a clean redesign.
+
+## 4. Cross-Swarm Protocol (Exactly 5 Signals)
+
+When coordinating with sibling sessions or sister coordinators, exchange only structured English messages using these 5 verbs:
+
+| Signal | Payload & Meaning |
+| :--- | :--- |
+| `CLAIM <bucket> <branch> <paths>` | Announces active ownership of a hotspot bucket or subsystem. |
+| `RELEASE <bucket> <branch> <merged-sha\|dropped>` | Releases a bucket lock after merge or clean pivot. |
+| `CONTRACT-CHANGED <sha> <modules>` | Notifies downstream lanes that a shared contract/SPI base moved and requires rebase. |
+| `RUNWAY <pr> on\|off <overlapping-files>` | Coordinates Clear-the-Runway pauses for large multi-module PRs. |
+| `MAIN-BROKEN <sha> <symptom> <owner>` | Alerts all coordinators to stop retrying CI blindly while a surgical P0 unblock lands. |
+
+If a sibling coordinator reports overlap with an active unpushed branch, halt that branch immediately (keep WIP local, do not push), align ownership, and pivot the worker to a clean slice.
+
+## 5. Recovery, KPIs & Closed-Loop Self-Iteration
+
+- **Ground-truth recovery:** never trust stale Swarm UI errors (`hit an error`) after network drops or restarts. Run [reconcile.sh](./scripts/reconcile.sh) and follow [references/recovery.md](./references/recovery.md).
+- **Automated telemetry & GitHub truth sync:** `claude-run.sh`, `ship-gate.sh`, and `ship.sh` auto-log every run and ship event into repo-local `$COLLAB/telemetry/` and cross-repo `~/.gemini/config/state/ahoo-claude-swarm/`. Periodically run [sync-outcomes.sh](./scripts/sync-outcomes.sh) to join merged GitHub PR truth, and append slice-level verdicts (especially escalations, `escaped_defect`, or `gate_escape`) via [record-outcome.sh](./scripts/record-outcome.sh) with its pre-execution `-T <tier>`.
+- **Stratified A/B Retrospective & Canary Rollback:** run [kpi.sh](./scripts/kpi.sh) for live KPIs ([references/kpis.md](./references/kpis.md)), and run [retro.sh](./scripts/retro.sh) (supports `--global` and `--compare-versions <old> <new>`) every 20 merged PRs / 50 runs or immediately on any anomaly. Follow [references/self-iteration.md](./references/self-iteration.md): replay-test proposals with `claude-collab/scripts/eval-replay.sh` + `doctor.sh`, get explicit user approval before mutating plugin files, and monitor a 10-slice canary window.
+
+## When this skill is wrong
+
+When a script fails on a supported host, a coordination rule conflicts with the target repository's policy, or a step here causes swarm collisions or misses an anomaly, follow the target repository's rules and say so. If the plugin `ahoo-claude-swarm` is up to date, offer to report it for the user: an issue titled `[Skill] swarm-coordination: <the sentence, shortened>` at https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of their repository unless it is public. File it only when they agree.

@@ -526,6 +526,82 @@ describe("check", () => {
     fails(other, /Local plugin local-plugin is missing \.antigravity-plugin\/plugin\.json/);
   });
 
+  test("supports an Antigravity-only local plugin and omits it from Claude and Codex marketplaces", () => {
+    const { root } = synced();
+    write(path.join(root, "docs", "CNAME"), "skills.example.test\n");
+    const agDir = path.join(root, "plugins", "ag-only");
+    write(
+      path.join(agDir, ".antigravity-plugin", "plugin.json"),
+      JSON.stringify(
+        {
+          $schema: "https://antigravity.google/schemas/v1/plugin.json",
+          name: "ag-only",
+          displayName: "Ahoo Ag Only",
+          description: "Antigravity only plugin",
+          suggestedPrompts: ["Use ag-skill"],
+        },
+        null,
+        2,
+      ),
+    );
+    write(path.join(agDir, "skills", "ag-skill", "SKILL.md"), skillMd("ag-skill"));
+    edit(path.join(root, "repos.json"), (r) => r.local.push({ name: "ag-only", targets: ["antigravity"] }));
+
+    ok("build", root);
+    ok("check", root);
+
+    const agManifest = readJson(path.join(agDir, ".antigravity-plugin", "plugin.json"));
+    assert.match(agManifest.version, /^1\.0\.0\+[0-9a-f]{12}$/);
+    assert.ok(!fs.existsSync(path.join(agDir, ".claude-plugin")));
+    assert.ok(!fs.existsSync(path.join(agDir, ".codex-plugin")));
+
+    const claudeMp = readJson(path.join(root, ".claude-plugin", "marketplace.json"));
+    const codexMp = readJson(path.join(root, ".agents", "plugins", "marketplace.json"));
+    assert.ok(!claudeMp.plugins.some((p) => p.name === "ag-only"));
+    assert.ok(!codexMp.plugins.some((p) => p.name === "ag-only"));
+
+    const readme = fs.readFileSync(path.join(root, "README.md"), "utf8");
+    assert.match(readme, /\| `ag-only` \| This repository \(Antigravity only\) \|/);
+    const siteEn = fs.readFileSync(path.join(root, "docs", "index.html"), "utf8");
+    assert.ok(siteEn.includes('id="ag-only"'));
+    assert.ok(siteEn.includes("agy plugin install ./skills/plugins/ag-only"));
+    assert.ok(!siteEn.includes("/plugin install ag-only@"));
+    assert.ok(!siteEn.includes("codex plugin add ag-only@"));
+
+    // Rejects unexpected Claude/Codex manifest on an Antigravity-only plugin.
+    write(path.join(agDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "ag-only", description: "x" }));
+    fails(root, /ag-only: has \.claude-plugin\/plugin\.json, but repos\.json does not target claude/);
+    fs.rmSync(path.join(agDir, ".claude-plugin"), { recursive: true });
+    ok("check", root);
+
+    // Supports Codex-only and Claude-only local plugins with accurate README descriptions.
+    const codexDir = path.join(root, "plugins", "codex-only");
+    write(
+      path.join(codexDir, ".codex-plugin", "plugin.json"),
+      JSON.stringify(
+        {
+          name: "codex-only",
+          description: "Codex only description",
+          skills: "./skills/",
+          interface: { displayName: "Codex Only", shortDescription: "Short", longDescription: "Long", defaultPrompt: "Run" },
+        },
+        null,
+        2,
+      ),
+    );
+    write(path.join(codexDir, "skills", "codex-skill", "SKILL.md"), skillMd("codex-skill"));
+    const claudeDir = path.join(root, "plugins", "claude-only");
+    write(path.join(claudeDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "claude-only", description: "Claude only description" }, null, 2));
+    write(path.join(claudeDir, "skills", "claude-skill", "SKILL.md"), skillMd("claude-skill"));
+    edit(path.join(root, "repos.json"), (r) => {
+      r.local.push({ name: "codex-only", targets: ["codex"] }, { name: "claude-only", targets: ["claude"] });
+    });
+    ok("build", root);
+    ok("check", root);
+    assert.match(fs.readFileSync(path.join(codexDir, "README.md"), "utf8"), /Codex only description/);
+    assert.match(fs.readFileSync(path.join(claudeDir, "README.md"), "utf8"), /Claude only description/);
+  });
+
   test("rejects stale or missing Antigravity manifest, plugin README, and logo", () => {
     const { root } = synced();
     write(path.join(root, "design", "assets", "logo", "svg", "skills-icon.svg"), "<svg>logo</svg>\n");

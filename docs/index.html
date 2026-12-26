@@ -67,7 +67,7 @@
             <p class="eyebrow"><span class="live-dot"></span>Plugins for Claude Code and Codex</p>
             <h1><span class="accent">Agent skills</span> for <span class="nowrap">Ahoo-Wang</span>&#39;s open source projects</h1>
             <p class="lead">Each project&#39;s maintainers write skills that teach coding agents how to use their library correctly. Install the plugin for a project, and your agent can look up its APIs, conventions and migrations.</p>
-            <ul class="stats" aria-label="Catalog size"><li><strong data-count="10">10</strong> plugins</li><li><strong data-count="34">34</strong> skills</li><li><strong data-count="9">9</strong> source projects</li></ul>
+            <ul class="stats" aria-label="Catalog size"><li><strong data-count="11">11</strong> plugins</li><li><strong data-count="37">37</strong> skills</li><li><strong data-count="9">9</strong> source projects</li></ul>
             <div class="actions">
               <a class="button primary" href="#install">Get started</a>
               <a class="button ghost" href="#plugins">Browse plugins</a>
@@ -109,7 +109,7 @@
                 <li><span>Add the marketplace</span><div class="cmd"><code>codex plugin marketplace add Ahoo-Wang/skills --ref main</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin marketplace add Ahoo-Wang/skills --ref main" hidden>Copy</button></div></li>
                 <li><span>Install a plugin</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-wow-skills@ahoo-skills" hidden>Copy</button></div></li>
               </ol>
-              <p class="hint">Replace <code>ahoo-wow-skills</code> with any plugin below. Codex updates installed plugins when it starts; <code>codex plugin marketplace upgrade ahoo-skills</code> does it at once. New sessions use the new version.</p>
+              <p class="hint">Replace <code>ahoo-wow-skills</code> with any plugin below that lists a Codex command. Codex updates installed plugins when it starts; <code>codex plugin marketplace upgrade ahoo-skills</code> does it at once. New sessions use the new version.</p>
             </article>
           </div>
         </div>
@@ -123,7 +123,7 @@
             <p>One plugin per source project, and those maintained in this repository. Each skill links to its full instructions.</p>
           </div>
           <div class="toolbar">
-            <nav aria-label="Jump to a plugin"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
+            <nav aria-label="Jump to a plugin"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-claude-swarm">claude-swarm</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
             <label class="filter" hidden><span class="visually-hidden">Filter by project, skill or keyword</span><input type="search" placeholder="Filter by project, skill or keyword" autocomplete="off"></label>
           </div>
           <p class="empty" role="status" hidden>No plugin matches that filter.</p>
@@ -142,6 +142,24 @@
           <div class="plugin-install" role="group" aria-label="Install ahoo-agent-skills">
             <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-agent-skills@ahoo-skills" hidden>Copy</button></div>
             <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-agent-skills@ahoo-skills" hidden>Copy</button></div>
+          </div>
+        </article>
+
+        <article class="plugin reveal" id="ahoo-claude-swarm" data-search="ahoo-claude-swarm quality-first multi-agent delivery bundle for antigravity pairing /swarm (gemini 4 neon high) with local claude code cli (opus 5.6 and sonnet 5.6 at xhigh) via os-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push pr delivery. antigravity swarm claude-code code-review pr-delivery claude-collab run the local claude cli (opus 5.6 and sonnet 5.6 locked to --effort xhigh, strictly in english) as blank-slate architect, quality-first bounded implementer, zero-bias blind reviewer, --resume delta re-reviewer, or… pr-delivery take a locally reviewed commit to merged cleanly: machine-checked ship gate (review receipt binding to git tree/patch-id, merge-tree conflict check, 500-pr file-overlap queue, leak scan), single-push ready pr… swarm-coordination split, claim, dispatch, and recover work across two or more agents or concurrent sessions using antigravity /swarm.">
+          <header class="plugin-head">
+            <div>
+              <h3><a href="#ahoo-claude-swarm">ahoo-claude-swarm</a></h3>
+              <p class="plugin-meta"><span class="source local">Maintained in this repository</span><span>3 skills</span></p>
+            </div>
+            <p class="plugin-desc" lang="en">Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 and Sonnet 5.6 at xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push PR delivery.</p>
+          </header>
+          <ul class="skills">
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-claude-swarm/skills/claude-collab/SKILL.md"><code>claude-collab</code></a><p lang="en">Run the local claude CLI (Opus 5.6 and Sonnet 5.6 locked to --effort xhigh, strictly in English) as blank-slate architect, quality-first bounded implementer, zero-bias blind reviewer, --resume delta re-reviewer, or…</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-claude-swarm/skills/pr-delivery/SKILL.md"><code>pr-delivery</code></a><p lang="en">Take a locally reviewed commit to merged cleanly: machine-checked ship gate (review receipt binding to git tree/patch-id, merge-tree conflict check, 500-PR file-overlap queue, leak scan), single-push ready PR…</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-claude-swarm/skills/swarm-coordination/SKILL.md"><code>swarm-coordination</code></a><p lang="en">Split, claim, dispatch, and recover work across two or more agents or concurrent sessions using Antigravity /swarm.</p></li>
+          </ul>
+          <div class="plugin-install" role="group" aria-label="Install ahoo-claude-swarm">
+            <span class="tool">Antigravity</span><div class="cmd"><code>git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/ahoo-claude-swarm</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/ahoo-claude-swarm" hidden>Copy</button></div>
           </div>
         </article>
 
@@ -331,7 +349,7 @@
             <p class="kicker">03 / how it works</p>
             <h2 id="how-title">How it works</h2>
           </div>
-          <div class="pipeline reveal" role="img" aria-label="How skills reach your agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 source repos</strong><small>skills next to the code</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>Sync every 6h</strong><small>source commits on record</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>10 plugins</strong><small>versioned by content</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>Your agent</strong><small>Claude Code · Codex</small></div></div>
+          <div class="pipeline reveal" role="img" aria-label="How skills reach your agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 source repos</strong><small>skills next to the code</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>Sync every 6h</strong><small>source commits on record</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>11 plugins</strong><small>versioned by content</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>Your agent</strong><small>Claude Code · Codex</small></div></div>
           <ol class="facts">
           <li class="reveal"><span class="fact-index">01</span><h3>Maintained by each project</h3><p>A project&#39;s skills live in its own repository, next to the code they describe, and change in the same pull requests. Skills that belong to no single project are maintained in this repository.</p></li>
           <li class="reveal"><span class="fact-index">02</span><h3>Synced every 6 hours</h3><p>This marketplace mirrors the projects&#39; skills on a schedule and records the upstream commit each of them comes from. To stay on one state in Claude Code (2.1.324 or later), add the marketplace at one of its commits, with all 40 digits: <code>/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#&lt;commit&gt;</code>.</p></li>

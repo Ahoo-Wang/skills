@@ -9,12 +9,31 @@
       "type": "string"
     },
     "local": {
-      "description": "Plugins under plugins/ that are kept in this repository",
+      "description": "Plugins under plugins/ that are kept in this repository (name string for all targets, or { name, targets })",
       "type": "array",
       "items": {
-        "description": "the name of a folder",
-        "type": "string",
-        "pattern": "^(?!\\.\\.?$)[^/\\\\]+$"
+        "description": "the name of a folder, or { name, targets }",
+        "type": ["string", "object"],
+        "pattern": "^(?!\\.\\.?$)[^/\\\\]+$",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "the name of a folder",
+            "type": "string",
+            "pattern": "^(?!\\.\\.?$)[^/\\\\]+$"
+          },
+          "targets": {
+            "description": "Target tools this local plugin ships for (defaults to claude, codex, antigravity)",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "description": "claude, codex or antigravity",
+              "type": "string",
+              "pattern": "^(claude|codex|antigravity)$"
+            }
+          }
+        }
       },
       "default": []
     },

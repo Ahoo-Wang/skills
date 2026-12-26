@@ -27,7 +27,10 @@ test("the site is deployed by a job of its own, after one that ran the tests", (
 
 test("the whitespace check of CI names every plugin kept here", () => {
   const { local } = JSON.parse(fs.readFileSync(new URL("../../repos.json", import.meta.url), "utf8"));
-  for (const name of local) assert.ok(read("ci.yml").includes(`git diff --check HEAD^1 HEAD -- plugins/${name}\n`), name);
+  for (const entry of local) {
+    const name = typeof entry === "string" ? entry : entry.name;
+    assert.ok(read("ci.yml").includes(`git diff --check HEAD^1 HEAD -- plugins/${name}\n`), name);
+  }
 });
 
 test("the whitespace check of CI sees what a commit adds, but leaves mirrored plugins alone", () => {

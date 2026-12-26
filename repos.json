@@ -1,5 +1,11 @@
 {
-  "local": ["ahoo-agent-skills"],
+  "local": [
+    "ahoo-agent-skills",
+    {
+      "name": "ahoo-claude-swarm",
+      "targets": ["antigravity"]
+    }
+  ],
   "repos": [
     {
       "name": "Wow",
