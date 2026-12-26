@@ -1,0 +1,76 @@
+---
+name: claude-collab
+description: >-
+  Run the local claude CLI (Opus 5.6 and Sonnet 5.6 locked to --effort xhigh, strictly in
+  English) as blank-slate architect, quality-first bounded implementer, zero-bias blind
+  reviewer, --resume delta re-reviewer, or read-only cross-repo auditor with OS sandbox
+  isolation and machine-readable receipts. Use whenever a design, core implementation, code
+  review, backlog root-cause inventory, or cross-repo audit requires Claude. Do NOT use for
+  dispatching swarm workers or pushing to git remotes.
+---
+
+# Claude Code CLI Collaboration Protocol
+
+All prompts, inputs, schemas, and outputs passing through `claude` CLI are strictly **English**. Always invoke Claude via [claude-run.sh](./scripts/claude-run.sh) — never call raw `claude -p --permission-mode plan` ad hoc.
+
+## 1. Preflight Gate (Once per CLI Version)
+
+Before trusting the runner after installing or upgrading `claude`, run:
+
+```bash
+./scripts/doctor.sh
+```
+
+It proves four invariants on this host: (1) sandboxed writes to the worktree fail under `--safe-mode`, (2) `--json-schema` works with `--tools Read,Bash`, (3) executable probes (`node -e` / shell) run inside the sandbox scratch dir, and (4) `SIGINT` produces a clean exit/result.
+
+## 2. Quality-First Model & Effort Routing (Locked)
+
+| Task | Role (`claude-run.sh`) | Model & Effort | Default Cap | Notes |
+| :--- | :--- | :--- | :---: | :--- |
+| Blank-slate architecture, state machines, protocols, full-backlog root-cause clustering | `architect` | `claude-opus-5-6` · **`xhigh`** | `$40` | Pair with `Gemini Neon (High)` critic. Escalate `-e max` only via `--resume` on one narrow unresolved invariant. |
+| Medium-to-high complexity core logic implementation (Strategy B: multi-file state machines, compilers, query engines, codecs) | `implement` | `claude-sonnet-5-6` · **`xhigh`** | `$25` | `Neon High` prepares context pack + confirms red test first, then runs all build/test/coverage/lint gates on Sonnet's uncommitted diff. Simple/boilerplate/test/CI edits stay in `Neon High`. |
+| Blind review — standard & high-risk runtime/behavioral changes | `review` | `claude-opus-5-6` · **`xhigh`** | `$25` | Run against neutral checkout from `review-tree.sh` + `schemas/findings.json`. On high-risk surfaces, run `Neon High` critic in parallel (union merge). |
+| Blind review — pure docs, tests, or mechanical zero-behavior edits | `review` (`-m claude-sonnet-5-6`) | `claude-sonnet-5-6` · **`xhigh`** | `$25` | Immediately re-run on `claude-opus-5-6` if any runtime/contract behavior change is found. |
+| Round 2+ delta re-review (`git range-diff`) | `rereview` (`-r <session_id>`) | Same model as Round 1 · **`xhigh`** | `$25` | Preserves 1h prompt cache and Round 1 call-graph model. |
+| Cross-repo read-only downstream audit | `audit` (`-a <dir>`) | `claude-opus-5-6` · **`xhigh`** | `$25` | `--no-session-persistence`, sandbox `denyWrite` on external repo, `schemas/audit.json` confidentiality wall. |
+
+Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher headroom. Never pass `--effort max` to `claude-sonnet-5-6` or drop `claude-sonnet-5-6` to `high`.
+
+## 3. Standard Execution Flow
+
+1. **Architect (`architect`):** assemble a concise English context pack (raw problem, contracts, invariants, and **previously refuted approaches with counterexamples** — never a preferred solution). Read [references/architect.md](./references/architect.md). Always put `-o "$OUT_DIR"` outside `-C "$WT"` (recommended: `"$(git rev-parse --git-common-dir)/collab/runs/<run-id>"`, which `reconcile.sh` also reads).
+   ```bash
+   ./scripts/claude-run.sh architect -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
+   ```
+2. **Quality-First Core Implementer (`implement`):** confirm a failing reproduction test first, then pass allowed paths, exact signatures, and the red test command to Sonnet 5.6 `xhigh`. Read [references/implement.md](./references/implement.md).
+   ```bash
+   ./scripts/claude-run.sh implement -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
+   ```
+   Verify all build, test, coverage, lint, and ABI gates **outside** `claude-run.sh`.
+3. **Blind Review Round 1 (`review`):** materialize a neutral detached checkout (omits author commit prose from the reviewed commit and keeps the author's worktree unblocked), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json), passing `-B "$AUTHOR_BRANCH"` so telemetry joins cleanly to the branch. Read [references/review.md](./references/review.md).
+   ```bash
+   ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
+   ./scripts/claude-run.sh review -B "$AUTHOR_BRANCH" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$PROMPT_MD" -o "$OUT_R1"
+   ```
+   **Never `--resume` or `--fork-session` a reviewer from an architect or author session.**
+4. **Warm Delta Re-Review Round 2+ (`rereview`):** refresh `$REVIEW_WT`, compute `git range-diff` between the two neutral commits, and resume the **same** Round 1 reviewer `session_id` within the 1-hour cache window:
+   ```bash
+   ./scripts/claude-run.sh rereview -r "$(cat "$OUT_R1/session_id")" -B "$AUTHOR_BRANCH" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$DELTA_MD" -o "$OUT_R2"
+   ```
+5. **Cross-Repo Read-Only Audit (`audit`):** pass `-a <external_repo>` and [schemas/audit.json](./schemas/audit.json). Read [references/cross-repo.md](./references/cross-repo.md).
+6. **Golden Bug Replay (`eval-replay.sh`):** register high-value historical bugs with `--file` and `--pattern` (`eval-replay.sh add ...`, metadata only—zero private code copied) and replay them before approving any prompt, schema, or routing iteration:
+   ```bash
+   ./scripts/eval-replay.sh run --all
+   ```
+   Pass `-T <tier>` (`T1-trivial`..`T4-high-risk`), `-S <slice-id>`, and `-B <branch>` to `claude-run.sh` whenever available so auto-mirrored telemetry stratifies and joins cleanly.
+
+## 4. Non-Negotiable Runner Guardrails & CLI Pitfalls
+
+- **OS sandbox is the read-only boundary, not `--permission-mode plan`:** `claude-run.sh` uses `--permission-mode dontAsk`, `--safe-mode`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `--strict-mcp-config`, sandbox `denyWrite` on `CWD` + `$GITDIR` + `--add-dir`, and a before/after git tree SHA-256 fingerprint (`tree_modified` voids the receipt).
+- **Anti-downgrade & refusal handling:** `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and `CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1` prevent Opus 5.6 from silently dropping to Opus 4.8. `claude-run.sh` inspects `modelUsage` and voids `wrong_model`. If a security review returns `status=refused`, do **not** reword to bypass the classifier — route the review to `Gemini Neon (High)` and record that disposition.
+- **Resume mechanics:** `--resume` restores conversation history, **not** CLI flags; `claude-run.sh` re-passes all sandbox/tool/schema flags every round. System prompts are snapshotted on turn 1, so put all Round 2+ instructions in stdin (`-p`).
+- **Forbidden flags:** never use `--bare` (breaks OAuth sign-in), never pass `--bg` with `-p` (let Antigravity background the command), and never run `claude ultrareview` without explicit user approval (uploads branches; forbidden on private advisories).
+
+## When this skill is wrong
+
+When `claude` CLI flags, sandbox settings, or model aliases change so `doctor.sh` or `claude-run.sh` fails, or when a step here conflicts with the official Claude Code CLI behavior, go by the live CLI help and say so. If the plugin `ahoo-claude-swarm` is up to date, offer to report it for the user: an issue titled `[Skill] claude-collab: <the sentence, shortened>` at https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of their repository unless it is public. File it only when they agree.

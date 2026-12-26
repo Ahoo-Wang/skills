@@ -1,0 +1,38 @@
+{
+  "title": "CrossRepoAudit",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["generic_requirements", "private_evidence"],
+  "properties": {
+    "generic_requirements": {
+      "type": "array",
+      "description": "Sanitized, domain-agnostic framework requirements safe to cite in public issues, design docs, or PRs. Must contain ZERO external repository names, business entities, file paths, or domain jargon.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "requirement", "rationale", "impact"],
+        "properties": {
+          "id": { "type": "string" },
+          "requirement": { "type": "string" },
+          "rationale": { "type": "string" },
+          "impact": { "type": "string", "enum": ["critical", "high", "medium", "low"] }
+        }
+      }
+    },
+    "private_evidence": {
+      "type": "array",
+      "description": "Local-only references inside the private downstream repository. NEVER copy outside the local scratch/private folder.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["requirement_id", "path", "symbol", "observation"],
+        "properties": {
+          "requirement_id": { "type": "string" },
+          "path": { "type": "string" },
+          "symbol": { "type": "string" },
+          "observation": { "type": "string" }
+        }
+      }
+    }
+  }
+}

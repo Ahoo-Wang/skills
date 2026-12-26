@@ -154,57 +154,73 @@ export function check(root) {
       checkSkill(path.join(dir, "skills", skill), skill, mirrored, errors, notes);
     }
 
-    const ui = plugin.codex.interface ?? {};
-    if (plugin.codex.skills !== "./skills/") errors.push(`${plugin.name}: Codex manifest must set skills to ./skills/`);
-    for (const field of ["displayName", "shortDescription", "longDescription", "defaultPrompt"]) {
-      if (!ui[field]) errors.push(`${plugin.name}: Codex manifest is missing interface.${field}`);
-    }
-    const ag = plugin.antigravity;
-    if (ag.$schema !== ANTIGRAVITY_SCHEMA) {
-      errors.push(`${plugin.name}: Antigravity manifest must set $schema to ${ANTIGRAVITY_SCHEMA}`);
-    }
-    const displayName = typeof ag.displayName === "string" ? ag.displayName.trim() : "";
-    if (!displayName) errors.push(`${plugin.name}: Antigravity manifest is missing displayName`);
-    else if (/(?:Plugin|MCP)$/i.test(displayName) || /^(?:Antigravity|Gemini|Claude|Cursor)\b/i.test(displayName)) {
-      errors.push(`${plugin.name}: Antigravity manifest displayName "${ag.displayName}" must not start with a tool name or end with Plugin or MCP`);
-    }
-    if (typeof ag.description !== "string" || !ag.description.trim()) {
-      errors.push(`${plugin.name}: Antigravity manifest is missing description`);
-    }
-    if (
-      ag.suggestedPrompts !== undefined &&
-      (!Array.isArray(ag.suggestedPrompts) ||
-        ag.suggestedPrompts.length > 3 ||
-        ag.suggestedPrompts.some((prompt) => typeof prompt !== "string" || !prompt.trim()))
-    ) {
-      errors.push(`${plugin.name}: Antigravity manifest suggestedPrompts must be an array of at most 3 non-empty strings`);
-    }
-    if (ag.author !== undefined) {
-      if (ag.author && typeof ag.author === "object" && !Array.isArray(ag.author)) {
-        if (Object.hasOwn(ag.author, "email")) {
-          errors.push(`${plugin.name}: Antigravity manifest author must not include email`);
+    if (plugin.kind === "local") {
+      for (const [target, manifestPath, manifest] of [
+        ["claude", CLAUDE_MANIFEST, plugin.claude],
+        ["codex", CODEX_MANIFEST, plugin.codex],
+        ["antigravity", ANTIGRAVITY_MANIFEST, plugin.antigravity],
+      ]) {
+        if (manifest === null && fs.existsSync(path.join(dir, manifestPath))) {
+          errors.push(`${plugin.name}: has ${manifestPath}, but ${PATHS.repos} does not target ${target}`);
         }
-        if (typeof ag.author.name !== "string" || !ag.author.name.trim()) {
-          errors.push(`${plugin.name}: Antigravity manifest author is missing name`);
-        }
-        if (ag.author.url !== undefined && (typeof ag.author.url !== "string" || !/^https:\/\/.+/.test(ag.author.url.trim()))) {
-          errors.push(`${plugin.name}: Antigravity manifest author.url "${ag.author.url}" must be an https:// URL`);
-        }
-      } else if (typeof ag.author !== "string" || !ag.author.trim()) {
-        errors.push(`${plugin.name}: Antigravity manifest author must be a non-empty string or object`);
       }
     }
-    if (ag.logo !== undefined) {
-      const logoRel = typeof ag.logo === "string" ? ag.logo : "";
-      const logoAbs = logoRel && !path.isAbsolute(logoRel) ? path.resolve(dir, logoRel) : "";
-      const inside = logoAbs && logoAbs.startsWith(`${dir}${path.sep}`);
-      const exists = inside && fs.existsSync(logoAbs) && fs.statSync(logoAbs).isFile();
-      const realInside = exists && fs.realpathSync(logoAbs).startsWith(`${fs.realpathSync(dir)}${path.sep}`);
-      if (!realInside) {
-        errors.push(`${plugin.name}: Antigravity manifest logo "${ag.logo}" does not exist`);
+
+    if (plugin.codex !== null) {
+      const ui = plugin.codex.interface ?? {};
+      if (plugin.codex.skills !== "./skills/") errors.push(`${plugin.name}: Codex manifest must set skills to ./skills/`);
+      for (const field of ["displayName", "shortDescription", "longDescription", "defaultPrompt"]) {
+        if (!ui[field]) errors.push(`${plugin.name}: Codex manifest is missing interface.${field}`);
       }
     }
-    for (const manifest of [plugin.claude, plugin.codex, plugin.antigravity]) {
+    if (plugin.antigravity !== null) {
+      const ag = plugin.antigravity;
+      if (ag.$schema !== ANTIGRAVITY_SCHEMA) {
+        errors.push(`${plugin.name}: Antigravity manifest must set $schema to ${ANTIGRAVITY_SCHEMA}`);
+      }
+      const displayName = typeof ag.displayName === "string" ? ag.displayName.trim() : "";
+      if (!displayName) errors.push(`${plugin.name}: Antigravity manifest is missing displayName`);
+      else if (/(?:Plugin|MCP)$/i.test(displayName) || /^(?:Antigravity|Gemini|Claude|Cursor)\b/i.test(displayName)) {
+        errors.push(`${plugin.name}: Antigravity manifest displayName "${ag.displayName}" must not start with a tool name or end with Plugin or MCP`);
+      }
+      if (typeof ag.description !== "string" || !ag.description.trim()) {
+        errors.push(`${plugin.name}: Antigravity manifest is missing description`);
+      }
+      if (
+        ag.suggestedPrompts !== undefined &&
+        (!Array.isArray(ag.suggestedPrompts) ||
+          ag.suggestedPrompts.length > 3 ||
+          ag.suggestedPrompts.some((prompt) => typeof prompt !== "string" || !prompt.trim()))
+      ) {
+        errors.push(`${plugin.name}: Antigravity manifest suggestedPrompts must be an array of at most 3 non-empty strings`);
+      }
+      if (ag.author !== undefined) {
+        if (ag.author && typeof ag.author === "object" && !Array.isArray(ag.author)) {
+          if (Object.hasOwn(ag.author, "email")) {
+            errors.push(`${plugin.name}: Antigravity manifest author must not include email`);
+          }
+          if (typeof ag.author.name !== "string" || !ag.author.name.trim()) {
+            errors.push(`${plugin.name}: Antigravity manifest author is missing name`);
+          }
+          if (ag.author.url !== undefined && (typeof ag.author.url !== "string" || !/^https:\/\/.+/.test(ag.author.url.trim()))) {
+            errors.push(`${plugin.name}: Antigravity manifest author.url "${ag.author.url}" must be an https:// URL`);
+          }
+        } else if (typeof ag.author !== "string" || !ag.author.trim()) {
+          errors.push(`${plugin.name}: Antigravity manifest author must be a non-empty string or object`);
+        }
+      }
+      if (ag.logo !== undefined) {
+        const logoRel = typeof ag.logo === "string" ? ag.logo : "";
+        const logoAbs = logoRel && !path.isAbsolute(logoRel) ? path.resolve(dir, logoRel) : "";
+        const inside = logoAbs && logoAbs.startsWith(`${dir}${path.sep}`);
+        const exists = inside && fs.existsSync(logoAbs) && fs.statSync(logoAbs).isFile();
+        const realInside = exists && fs.realpathSync(logoAbs).startsWith(`${fs.realpathSync(dir)}${path.sep}`);
+        if (!realInside) {
+          errors.push(`${plugin.name}: Antigravity manifest logo "${ag.logo}" does not exist`);
+        }
+      }
+    }
+    for (const manifest of [plugin.claude, plugin.codex, plugin.antigravity].filter(Boolean)) {
       if (manifest.name !== plugin.name) errors.push(`${plugin.name}: manifest name "${manifest.name}" must equal the directory name`);
     }
   }

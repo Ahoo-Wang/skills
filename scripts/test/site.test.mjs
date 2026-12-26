@@ -41,8 +41,13 @@ describe("published pages", () => {
     test(`${lang}: lists every plugin, skill and install command`, () => {
       for (const plugin of plugins) {
         assert.ok(html.includes(`id="${plugin.name}"`), plugin.name);
-        assert.ok(html.includes(`/plugin install ${plugin.name}@ahoo-skills`), `${plugin.name} Claude command`);
-        assert.ok(html.includes(`codex plugin add ${plugin.name}@ahoo-skills`), `${plugin.name} Codex command`);
+        if (plugin.claude) assert.ok(html.includes(`/plugin install ${plugin.name}@ahoo-skills`), `${plugin.name} Claude command`);
+        else assert.ok(!html.includes(`/plugin install ${plugin.name}@ahoo-skills`), `${plugin.name} unexpected Claude command`);
+        if (plugin.codex) assert.ok(html.includes(`codex plugin add ${plugin.name}@ahoo-skills`), `${plugin.name} Codex command`);
+        else assert.ok(!html.includes(`codex plugin add ${plugin.name}@ahoo-skills`), `${plugin.name} unexpected Codex command`);
+        if (!plugin.claude && !plugin.codex && plugin.antigravity) {
+          assert.ok(html.includes(`agy plugin install ./skills/plugins/${plugin.name}`), `${plugin.name} Antigravity command`);
+        }
         for (const skill of plugin.skills) {
           assert.ok(html.includes(`/plugins/${plugin.name}/skills/${skill}/SKILL.md"`), `${plugin.name}/${skill}`);
         }

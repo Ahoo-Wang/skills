@@ -1,0 +1,9 @@
+[
+  {
+    "date": "2026-12-26",
+    "skill": "ff37ee3a0975",
+    "change": "first",
+    "why": "Initial release of the Antigravity-only ahoo-claude-swarm coordinator skill distilled from three multi-agent /swarm delivery campaigns (100+ merged PRs, hotspot-bucket locking, cross-swarm signaling, ground-truth recovery, and stratified self-iteration retrospective).",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/42"
+  }
+]

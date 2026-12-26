@@ -1,0 +1,9 @@
+[
+  {
+    "date": "2026-12-26",
+    "skill": "74d24bb7c1aa",
+    "change": "first",
+    "why": "Initial release of the Antigravity-only ahoo-claude-swarm PR delivery skill enforcing machine-verified review receipts, merge-tree conflict checks, 500-PR file-overlap gating, leak scanning, single-push SHA-pinned auto-merge, Clear-the-Runway, and CI triage.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/42"
+  }
+]

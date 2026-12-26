@@ -36,6 +36,7 @@ export const INPUTS = [PATHS.repos, PATHS.package, ...Object.keys(PATHS.readmes)
 export const CLAUDE_MANIFEST = ".claude-plugin/plugin.json";
 export const CODEX_MANIFEST = ".codex-plugin/plugin.json";
 export const ANTIGRAVITY_MANIFEST = ".antigravity-plugin/plugin.json";
+export const ALL_TARGETS = ["claude", "codex", "antigravity"];
 export const PLUGIN_README = "README.md";
 export const PLUGIN_LOGO = "assets/logo.svg";
 export const SOURCE_LOGO = "design/assets/logo/svg/skills-icon.svg";
@@ -65,9 +66,30 @@ export function readLock(root) {
   return fs.existsSync(file) ? readJson(file) : { sources: [] };
 }
 
+/** Parses `local` entries from repos.json into Map<pluginName, Set<target>>. */
+export function parseLocal(entries = []) {
+  const map = new Map();
+  for (const entry of entries) {
+    const rawName = typeof entry === "string" ? entry : entry.name;
+    const name = assertName(rawName, "plugin");
+    if (map.has(name)) fail(`Local plugin ${name} is listed more than once in ${PATHS.repos}`);
+    const list = typeof entry === "string" ? ALL_TARGETS : (entry.targets ?? ALL_TARGETS);
+    const targets = new Set();
+    for (const target of list) {
+      if (!ALL_TARGETS.includes(target)) fail(`Local plugin ${name} has unknown target ${JSON.stringify(target)}`);
+      if (targets.has(target)) fail(`Local plugin ${name} lists target ${target} more than once in ${PATHS.repos}`);
+      targets.add(target);
+    }
+    if (targets.size === 0) fail(`Local plugin ${name} must declare at least one target`);
+    map.set(name, targets);
+  }
+  return map;
+}
+
 /** repos.json, checked and with its defaults filled in: the sources, and the plugins kept here. */
 export function readRepos(root) {
   const { repos, local = [] } = readValid(path.join(root, PATHS.repos), "repos", PATHS.repos);
+  const localTargets = parseLocal(local);
   const sources = repos.map(({ name, url, branch = "main", skills_path = "skills", plugins_path = `${skills_path}/plugins.json` }) => ({
     name,
     url,
@@ -75,7 +97,12 @@ export function readRepos(root) {
     skills_path,
     plugins_path,
   }));
-  return { sources, local: new Set(local), allowed: new Map(repos.map(({ name, allow = [] }) => [name, allow])) };
+  return {
+    sources,
+    local: new Set(localTargets.keys()),
+    localTargets,
+    allowed: new Map(repos.map(({ name, allow = [] }) => [name, allow])),
+  };
 }
 
 /** What to do about directories under plugins/ that nobody names. */
@@ -233,10 +260,13 @@ function withoutVersion(manifest) {
  * semver-valid and above legacy 0.x Codex caches.
  */
 export function pluginVersion(pluginDir, claude, codex, antigravity = null, extra = {}) {
-  const overrides = {
-    [`./${CLAUDE_MANIFEST}`]: formatJson(sortKeysDeep(withoutVersion(claude))),
-    [`./${CODEX_MANIFEST}`]: formatJson(sortKeysDeep(withoutVersion(codex))),
-  };
+  const overrides = {};
+  if (claude !== null) {
+    overrides[`./${CLAUDE_MANIFEST}`] = formatJson(sortKeysDeep(withoutVersion(claude)));
+  }
+  if (codex !== null) {
+    overrides[`./${CODEX_MANIFEST}`] = formatJson(sortKeysDeep(withoutVersion(codex)));
+  }
   if (antigravity !== null) {
     overrides[`./${ANTIGRAVITY_MANIFEST}`] = formatJson(sortKeysDeep(withoutVersion(antigravity)));
   }
@@ -254,7 +284,8 @@ export function pluginVersion(pluginDir, claude, codex, antigravity = null, extr
 export function loadPlugins(root) {
   const defaults = readDefaults(root);
   const lock = readLock(root);
-  const local = new Set(readJson(path.join(root, PATHS.repos)).local ?? []);
+  const localTargets = parseLocal(readJson(path.join(root, PATHS.repos)).local ?? []);
+  const local = new Set(localTargets.keys());
   const logo = hasSourceLogo(root) ? PLUGIN_LOGO : "";
   const plugins = [];
   const owner = new Map();
@@ -270,6 +301,7 @@ export function loadPlugins(root) {
       plugins.push({
         name,
         kind: "generated",
+        targets: new Set(ALL_TARGETS),
         source,
         meta,
         skills: resolveSkills(meta.skills, available, name),
@@ -283,7 +315,7 @@ export function loadPlugins(root) {
   const unknown = listDirs(path.join(root, PATHS.plugins)).filter((name) => !owner.has(name) && !local.has(name));
   if (unknown.length) fail(`${nobodyNames(unknown)} (after a merge, run npm run sync first)`);
 
-  for (const name of local) {
+  for (const [name, targets] of localTargets) {
     const dir = path.join(root, PATHS.plugins, assertName(name, "plugin"));
     const manifest = (file) => {
       const abs = path.join(dir, file);
@@ -293,10 +325,11 @@ export function loadPlugins(root) {
     plugins.push({
       name,
       kind: "local",
+      targets,
       skills: listDirs(path.join(dir, "skills")),
-      claude: manifest(CLAUDE_MANIFEST),
-      codex: manifest(CODEX_MANIFEST),
-      antigravity: manifest(ANTIGRAVITY_MANIFEST),
+      claude: targets.has("claude") ? manifest(CLAUDE_MANIFEST) : null,
+      codex: targets.has("codex") ? manifest(CODEX_MANIFEST) : null,
+      antigravity: targets.has("antigravity") ? manifest(ANTIGRAVITY_MANIFEST) : null,
     });
   }
 
@@ -310,19 +343,21 @@ function claudeMarketplace(defaults, plugins) {
     name: defaults.marketplaceName,
     description: defaults.description,
     owner: defaults.author,
-    plugins: plugins.map(({ name, kind, meta, claude }) =>
-      compact({
-        name: claude.name,
-        description: claude.description,
-        author: claude.author,
-        homepage: claude.homepage,
-        repository: claude.repository,
-        license: claude.license,
-        keywords: or(claude.keywords, []),
-        source: `./${PATHS.plugins}/${name}`,
-        category: or(kind === "generated" ? meta.category : claude.category, "development"),
-      }),
-    ),
+    plugins: plugins
+      .filter((plugin) => plugin.claude !== null)
+      .map(({ name, kind, meta, claude }) =>
+        compact({
+          name: claude.name,
+          description: claude.description,
+          author: claude.author,
+          homepage: claude.homepage,
+          repository: claude.repository,
+          license: claude.license,
+          keywords: or(claude.keywords, []),
+          source: `./${PATHS.plugins}/${name}`,
+          category: or(kind === "generated" ? meta.category : claude.category, "development"),
+        }),
+      ),
   });
 }
 
@@ -330,29 +365,39 @@ function codexMarketplace(defaults, plugins) {
   return {
     name: defaults.marketplaceName,
     interface: { displayName: defaults.marketplaceDisplayName },
-    plugins: plugins.map((plugin) => {
-      const policy = plugin.kind === "generated" ? or(plugin.meta.policy, {}) : {};
-      const category =
-        plugin.kind === "generated"
-          ? or(plugin.meta.interface?.category, or(plugin.meta.category, "Development"))
-          : or(plugin.codex.interface?.category, "Development");
-      return {
-        name: plugin.name,
-        source: { source: "local", path: `./${PATHS.plugins}/${plugin.name}` },
-        policy: {
-          installation: or(policy.installation, "AVAILABLE"),
-          authentication: or(policy.authentication, "ON_INSTALL"),
-        },
-        category: codexCategory(category),
-      };
-    }),
+    plugins: plugins
+      .filter((plugin) => plugin.codex !== null)
+      .map((plugin) => {
+        const policy = plugin.kind === "generated" ? or(plugin.meta.policy, {}) : {};
+        const category =
+          plugin.kind === "generated"
+            ? or(plugin.meta.interface?.category, or(plugin.meta.category, "Development"))
+            : or(plugin.codex.interface?.category, "Development");
+        return {
+          name: plugin.name,
+          source: { source: "local", path: `./${PATHS.plugins}/${plugin.name}` },
+          policy: {
+            installation: or(policy.installation, "AVAILABLE"),
+            authentication: or(policy.authentication, "ON_INSTALL"),
+          },
+          category: codexCategory(category),
+        };
+      }),
   };
 }
 
+const TARGET_LABELS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
+
 const README_TEXT = {
-  en: { header: "| Plugin | Source | Skills |", local: "This repository", sep: ", " },
-  "zh-CN": { header: "| 插件 | 来源 | Skills |", local: "本仓库", sep: "、" },
+  en: { header: "| Plugin | Source | Skills |", local: "This repository", only: (t) => `${t} only`, sep: ", " },
+  "zh-CN": { header: "| 插件 | 来源 | Skills |", local: "本仓库", only: (t) => `仅 ${t}`, sep: "、" },
 };
+
+function targetNote(plugin, text) {
+  const targets = ALL_TARGETS.filter((t) => plugin.targets?.has(t));
+  if (targets.length === 0 || targets.length === ALL_TARGETS.length) return "";
+  return ` (${text.only(targets.map((t) => TARGET_LABELS[t]).join(" / "))})`;
+}
 
 function renderCatalog(plugins, lang) {
   const text = README_TEXT[lang];
@@ -360,7 +405,7 @@ function renderCatalog(plugins, lang) {
     const source =
       plugin.kind === "generated"
         ? `[${plugin.source.name}](${plugin.source.url.replace(/\.git$/, "")})`
-        : text.local;
+        : `${text.local}${targetNote(plugin, text)}`;
     const skills = plugin.skills
       .map((skill) => `[\`${skill}\`](./${PATHS.plugins}/${plugin.name}/skills/${skill}/SKILL.md)`)
       .join(text.sep);
@@ -378,7 +423,7 @@ function withCatalog(readme, file, catalog) {
 
 function renderPluginReadme(root, plugin, defaults) {
   const displayName = cleanText(or(plugin.antigravity?.displayName, or(plugin.codex?.interface?.displayName, titleWords(plugin.name)))) || titleWords(plugin.name);
-  const description = cleanText(or(plugin.antigravity?.description, or(plugin.claude?.description, "")));
+  const description = cleanText(or(plugin.antigravity?.description, or(plugin.claude?.description, or(plugin.codex?.description, ""))));
   const lines = [`# ${displayName}`];
   if (description) lines.push("", description);
 
@@ -432,12 +477,18 @@ export function deriveFiles(root, model = loadPlugins(root)) {
     const extra = { [PLUGIN_README]: readme };
     if (logoContent !== null) extra[PLUGIN_LOGO] = logoContent;
     const version = pluginVersion(path.join(root, dir), plugin.claude, plugin.codex, plugin.antigravity, extra);
-    plugin.claude = withVersion(plugin.claude, version);
-    plugin.codex = withVersion(plugin.codex, version);
-    plugin.antigravity = withVersion(plugin.antigravity, version);
-    files.set(path.join(dir, CLAUDE_MANIFEST), formatJson(plugin.claude));
-    files.set(path.join(dir, CODEX_MANIFEST), formatJson(plugin.codex));
-    files.set(path.join(dir, ANTIGRAVITY_MANIFEST), formatJson(plugin.antigravity));
+    if (plugin.claude !== null) {
+      plugin.claude = withVersion(plugin.claude, version);
+      files.set(path.join(dir, CLAUDE_MANIFEST), formatJson(plugin.claude));
+    }
+    if (plugin.codex !== null) {
+      plugin.codex = withVersion(plugin.codex, version);
+      files.set(path.join(dir, CODEX_MANIFEST), formatJson(plugin.codex));
+    }
+    if (plugin.antigravity !== null) {
+      plugin.antigravity = withVersion(plugin.antigravity, version);
+      files.set(path.join(dir, ANTIGRAVITY_MANIFEST), formatJson(plugin.antigravity));
+    }
     files.set(path.join(dir, PLUGIN_README), readme);
     if (logoContent !== null) files.set(path.join(dir, PLUGIN_LOGO), logoContent);
   }

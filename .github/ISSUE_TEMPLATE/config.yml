@@ -2,4 +2,4 @@ blank_issues_enabled: true
 contact_links:
   - name: A skill of another plugin is wrong
     url: https://github.com/Ahoo-Wang/skills#plugins
-    about: Each plugin but ahoo-agent-skills is mirrored from its source repository, which the table names. Report it there.
+    about: Each plugin other than ahoo-agent-skills and ahoo-claude-swarm is mirrored from its source repository, which the table names. Report it there.

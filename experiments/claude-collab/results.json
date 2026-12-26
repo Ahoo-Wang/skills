@@ -1,0 +1,9 @@
+[
+  {
+    "date": "2026-12-26",
+    "skill": "a36633a1f797",
+    "change": "first",
+    "why": "Initial release of the Antigravity-only ahoo-claude-swarm Claude Code CLI collaboration skill with OS-sandboxed claude-run.sh, neutral detached review checkout, anti-downgrade model verification, structured findings/audit schemas, and live doctor.sh validation on Claude Code 2.1.358.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/42"
+  }
+]

@@ -1,0 +1,42 @@
+{
+  "title": "BlindReviewFindings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings", "checked_sound", "not_checked"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approved", "changes_requested", "escalate_architecture"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "status", "evidence", "file", "line", "title", "counterexample", "fix_guidance"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "minor"] },
+          "status": { "type": "string", "enum": ["open", "fixed", "withdrawn"] },
+          "evidence": { "type": "string", "enum": ["executed", "traced", "suspected"] },
+          "file": { "type": "string" },
+          "line": { "type": "integer", "minimum": 0 },
+          "title": { "type": "string" },
+          "counterexample": { "type": "string" },
+          "fix_guidance": { "type": "string" }
+        }
+      }
+    },
+    "checked_sound": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "not_checked": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

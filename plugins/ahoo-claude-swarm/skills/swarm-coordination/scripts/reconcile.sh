@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# reconcile.sh [base-branch] — Rebuild ground-truth swarm state from git, claims, receipts, PRs, and live processes.
+# Designed to stay resilient in crash, missing-worktree, and offline states.
+set -euo pipefail
+
+BASE=${1:-main}
+GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
+COLLAB="$GITDIR/collab"
+
+git fetch -q origin "$BASE" 2>/dev/null || echo "NOTE: git fetch origin $BASE skipped (offline or no remote)"
+
+echo "=== 1. WORKTREES ==="
+git worktree list --porcelain | awk '
+  /^worktree / { wt=substr($0, 10) }
+  /^HEAD /     { head=substr($0, 6) }
+  /^branch /   { br=substr($0, 8) }
+  /^detached/  { br="(detached)" }
+  /^$/         { if (wt != "") print wt "\t" br "\t" substr(head,1,10); wt=""; head=""; br="" }
+  END          { if (wt != "") print wt "\t" br "\t" substr(head,1,10) }
+' | while IFS="$(printf '\t')" read -r wt br sha; do
+  if [ ! -d "$wt" ]; then
+    printf '%-60s %-32s %s  status=MISSING\n' "$wt" "${br#refs/heads/}" "$sha"
+    continue
+  fi
+  dirty=$( (git -C "$wt" status --porcelain 2>/dev/null || true) | wc -l | tr -d ' ' )
+  ahead=$(git -C "$wt" rev-list --count "origin/$BASE..HEAD" 2>/dev/null || echo "?")
+  printf '%-60s %-32s %s  dirty=%s ahead=%s\n' "$wt" "${br#refs/heads/}" "$sha" "$dirty" "$ahead"
+done
+
+echo ""
+echo "=== 2. ACTIVE HOTSPOT CLAIMS ==="
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
+"$SCRIPT_DIR/claim.sh" list || echo "CLAIMS_UNAVAILABLE"
+
+echo ""
+echo "=== 3. RECENT REVIEW RECEIPTS (last 10) ==="
+receipts_found=0
+if [ -d "$COLLAB/runs" ]; then
+  while IFS= read -r r; do
+    [ -f "$r" ] || continue
+    receipts_found=1
+    jq -r '[.ts, .role, .model, .status, ("verdict=" + (.verdict // "-")), ("blockers=" + ((.open_blocking // "-") | tostring)), ("$" + ((.session_cost_usd // 0) | tostring)), .session_id] | @tsv' "$r" 2>/dev/null || echo "MALFORMED $r"
+  done < <( (ls -1t "$COLLAB"/runs/*/receipt.json 2>/dev/null || true) | head -n 10 )
+fi
+[ "$receipts_found" = 1 ] || echo "NO_RECEIPTS"
+
+echo ""
+echo "=== 4. OPEN PRS (limit 500) ==="
+if command -v gh >/dev/null 2>&1; then
+  if ! gh pr list --state open --base "$BASE" --limit 500 --json number,headRefName,mergeStateStatus,autoMergeRequest 2>/dev/null \
+    | jq -r '.[] | "#\(.number)\t\(.headRefName)\t\(.mergeStateStatus)\tauto=\(.autoMergeRequest != null)"'; then
+    echo "GH_UNAVAILABLE"
+  fi
+else
+  echo "GH_UNAVAILABLE"
+fi
+
+echo ""
+echo "=== 5. LIVE LOCAL CLAUDE / BUILD PROCESSES ==="
+(ps -ef 2>/dev/null | grep -E '[c]laude -p|[g]radle|[p]npm' | head -n 20) || echo "NONE"

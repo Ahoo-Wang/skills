@@ -67,7 +67,7 @@
             <p class="eyebrow"><span class="live-dot"></span>适用于 Claude Code 与 Codex 的插件</p>
             <h1><span class="nowrap">Ahoo-Wang</span> 开源项目的 <span class="accent">Agent Skills</span></h1>
             <p class="lead">由各项目维护者编写的 skills，教会编码 Agent 正确使用对应的库。安装某个项目的插件后，你的 Agent 就能查阅它的 API、约定与迁移方法。</p>
-            <ul class="stats" aria-label="目录规模"><li><strong data-count="10">10</strong> 个插件</li><li><strong data-count="34">34</strong> 个 skills</li><li><strong data-count="9">9</strong> 个源项目</li></ul>
+            <ul class="stats" aria-label="目录规模"><li><strong data-count="11">11</strong> 个插件</li><li><strong data-count="37">37</strong> 个 skills</li><li><strong data-count="9">9</strong> 个源项目</li></ul>
             <div class="actions">
               <a class="button primary" href="#install">开始安装</a>
               <a class="button ghost" href="#plugins">浏览插件</a>
@@ -109,7 +109,7 @@
                 <li><span>添加插件市场</span><div class="cmd"><code>codex plugin marketplace add Ahoo-Wang/skills --ref main</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin marketplace add Ahoo-Wang/skills --ref main" hidden>复制</button></div></li>
                 <li><span>安装插件</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-wow-skills@ahoo-skills" hidden>复制</button></div></li>
               </ol>
-              <p class="hint">把 <code>ahoo-wow-skills</code> 换成下方任意插件名。Codex 启动时会更新已安装的插件；运行 <code>codex plugin marketplace upgrade ahoo-skills</code> 可立即更新。新会话使用新版本。</p>
+              <p class="hint">把 <code>ahoo-wow-skills</code> 换成下方带有 Codex 命令的任意插件名。Codex 启动时会更新已安装的插件；运行 <code>codex plugin marketplace upgrade ahoo-skills</code> 可立即更新。新会话使用新版本。</p>
             </article>
           </div>
         </div>
@@ -123,7 +123,7 @@
             <p>每个源项目对应一个插件，另有本仓库维护的插件。点击 skill 名称可查看完整说明。</p>
           </div>
           <div class="toolbar">
-            <nav aria-label="跳转到插件"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
+            <nav aria-label="跳转到插件"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-claude-swarm">claude-swarm</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
             <label class="filter" hidden><span class="visually-hidden">按项目、skill 或关键词筛选</span><input type="search" placeholder="按项目、skill 或关键词筛选" autocomplete="off"></label>
           </div>
           <p class="empty" role="status" hidden>没有匹配的插件。</p>
@@ -142,6 +142,24 @@
           <div class="plugin-install" role="group" aria-label="安装 ahoo-agent-skills">
             <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：/plugin install ahoo-agent-skills@ahoo-skills" hidden>复制</button></div>
             <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-agent-skills@ahoo-skills</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：codex plugin add ahoo-agent-skills@ahoo-skills" hidden>复制</button></div>
+          </div>
+        </article>
+
+        <article class="plugin reveal" id="ahoo-claude-swarm" data-search="ahoo-claude-swarm quality-first multi-agent delivery bundle for antigravity pairing /swarm (gemini 4 neon high) with local claude code cli (opus 5.6 and sonnet 5.6 at xhigh) via os-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push pr delivery. antigravity swarm claude-code code-review pr-delivery claude-collab run the local claude cli (opus 5.6 and sonnet 5.6 locked to --effort xhigh, strictly in english) as blank-slate architect, quality-first bounded implementer, zero-bias blind reviewer, --resume delta re-reviewer, or… pr-delivery take a locally reviewed commit to merged cleanly: machine-checked ship gate (review receipt binding to git tree/patch-id, merge-tree conflict check, 500-pr file-overlap queue, leak scan), single-push ready pr… swarm-coordination split, claim, dispatch, and recover work across two or more agents or concurrent sessions using antigravity /swarm.">
+          <header class="plugin-head">
+            <div>
+              <h3><a href="#ahoo-claude-swarm">ahoo-claude-swarm</a></h3>
+              <p class="plugin-meta"><span class="source local">本仓库维护</span><span>3 个 skills</span></p>
+            </div>
+            <p class="plugin-desc" lang="en">Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 and Sonnet 5.6 at xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push PR delivery.</p>
+          </header>
+          <ul class="skills">
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-claude-swarm/skills/claude-collab/SKILL.md"><code>claude-collab</code></a><p lang="en">Run the local claude CLI (Opus 5.6 and Sonnet 5.6 locked to --effort xhigh, strictly in English) as blank-slate architect, quality-first bounded implementer, zero-bias blind reviewer, --resume delta re-reviewer, or…</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-claude-swarm/skills/pr-delivery/SKILL.md"><code>pr-delivery</code></a><p lang="en">Take a locally reviewed commit to merged cleanly: machine-checked ship gate (review receipt binding to git tree/patch-id, merge-tree conflict check, 500-PR file-overlap queue, leak scan), single-push ready PR…</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-claude-swarm/skills/swarm-coordination/SKILL.md"><code>swarm-coordination</code></a><p lang="en">Split, claim, dispatch, and recover work across two or more agents or concurrent sessions using Antigravity /swarm.</p></li>
+          </ul>
+          <div class="plugin-install" role="group" aria-label="安装 ahoo-claude-swarm">
+            <span class="tool">Antigravity</span><div class="cmd"><code>git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/ahoo-claude-swarm</code><button type="button" class="copy" data-copied="已复制" aria-label="复制命令：git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/ahoo-claude-swarm" hidden>复制</button></div>
           </div>
         </article>
 
@@ -331,7 +349,7 @@
             <p class="kicker">03 / 工作原理</p>
             <h2 id="how-title">工作原理</h2>
           </div>
-          <div class="pipeline reveal" role="img" aria-label="Skills 如何到达你的 Agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 个源仓库</strong><small>skills 与代码放在一起</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>每 6 小时同步</strong><small>记录上游 commit</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>10 个插件</strong><small>按内容生成版本号</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>你的 Agent</strong><small>Claude Code · Codex</small></div></div>
+          <div class="pipeline reveal" role="img" aria-label="Skills 如何到达你的 Agent"><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 19a2 2 0 0 0 2 2h11v-4"/><path d="M9 7h5"/></svg></span><strong>9 个源仓库</strong><small>skills 与代码放在一起</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></svg></span><strong>每 6 小时同步</strong><small>记录上游 commit</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg></span><strong>11 个插件</strong><small>按内容生成版本号</small></div><span class="wire" aria-hidden="true"><span></span></span><div class="node"><span class="node-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></svg></span><strong>你的 Agent</strong><small>Claude Code · Codex</small></div></div>
           <ol class="facts">
           <li class="reveal"><span class="fact-index">01</span><h3>由各项目维护</h3><p>项目的 skills 存放在它自己的仓库里，紧挨着所描述的代码，并随同一个 PR 一起修改。不属于单个项目的 skills 在本仓库维护。</p></li>
           <li class="reveal"><span class="fact-index">02</span><h3>每 6 小时同步</h3><p>本插件市场定时镜像各项目的 skills，并记录它们各自来自哪个上游 commit。想在 Claude Code（2.1.324 或更高版本）中停留在某个状态，可以按本仓库的某个 commit 添加插件市场，commit 要写全 40 位：<code>/plugin marketplace add https://github.com/Ahoo-Wang/skills.git#&lt;commit&gt;</code>。</p></li>
