@@ -41,12 +41,12 @@ Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher he
    ```bash
    ./scripts/claude-run.sh architect -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
    ```
-2. **Quality-First Core Implementer (`implement`):** confirm a failing reproduction test first, then pass allowed paths, exact signatures, and the red test command to Opus 5.6 `xhigh`. Read [references/implement.md](./references/implement.md).
+2. **Quality-First Core Implementer (`implement`):** confirm a failing reproduction test first, then pass allowed paths, exact signatures, and the red test command to Opus 5.6 `xhigh`. Pass `-l "$SLICE_JSON"` (requires `-C` in a git worktree and a valid `slice.json` with non-empty `allowed_paths`, otherwise exits `64` before calling `claude`) to machine-check tracked/untracked edits plus gitignored files matching `forbidden_paths` (untracked nested git repositories are not descended into by outer `git status`; `status=scope_violation` on out-of-scope edits, `status=scope_check_error` on internal checker errors). Read [references/implement.md](./references/implement.md).
    ```bash
-   ./scripts/claude-run.sh implement -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
+   ./scripts/claude-run.sh implement -l "$SLICE_JSON" -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
    ```
    Verify all build, test, coverage, lint, and ABI gates **outside** `claude-run.sh`.
-3. **Blind Review Round 1 (`review`):** materialize a neutral detached checkout (omits author commit prose from the reviewed commit, keeps the author's worktree unblocked, and persists the author branch in the review worktree's git admin dir so `claude-run.sh` records `branch` automatically even when `-B` is omitted), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json). Read [references/review.md](./references/review.md).
+3. **Blind Review Round 1 (`review`):** materialize a neutral detached checkout (fetches `origin/<base>` when online, omits author commit prose, keeps the author's worktree unblocked, and persists `collab-branch` + `collab-base` in the review worktree's git admin dir so `claude-run.sh` records `branch` and computes `patch_id` against the exact same merge-base as `ship-gate.sh`), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json). If reviewing a multi-commit branch directly without `review-tree.sh`, pass `-M origin/<base>` so `patch_id` matches `ship-gate.sh`. Read [references/review.md](./references/review.md).
    ```bash
    ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
    ./scripts/claude-run.sh review -B "$AUTHOR_BRANCH" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$PROMPT_MD" -o "$OUT_R1"
@@ -65,9 +65,9 @@ Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher he
 
 ## 4. Non-Negotiable Runner Guardrails & CLI Pitfalls
 
-- **OS sandbox is the read-only boundary, not `--permission-mode plan`:** `claude-run.sh` uses `--permission-mode dontAsk`, `--safe-mode`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `--strict-mcp-config`, sandbox `denyWrite` on `CWD` + `$GITDIR` + `--add-dir`, and a before/after git tree SHA-256 fingerprint (`tree_modified` voids the receipt).
+- **OS sandbox is the read-only boundary, not `--permission-mode plan`:** `claude-run.sh` uses `--permission-mode dontAsk`, `--safe-mode`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `--strict-mcp-config`, sandbox `denyWrite` on `CWD` + `$GITDIR` + `--add-dir`, a before/after git tree SHA-256 fingerprint (`tree_modified` voids the receipt), and a `timeout`/`gtimeout`/Python3 process-group SIGINT+SIGKILL watchdog (never silently dropping `-t`).
 - **Anti-downgrade & refusal handling:** `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and `CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1` prevent Opus 5.6 from silently dropping to Opus 4.8. `claude-run.sh` inspects `modelUsage` and voids `wrong_model`. If a security review returns `status=refused`, do **not** reword to bypass the classifier — route the review to `Gemini Neon (High)` and record that disposition.
-- **Resume mechanics:** `--resume` restores conversation history, **not** CLI flags; `claude-run.sh` re-passes all sandbox/tool/schema flags every round. System prompts are snapshotted on turn 1, so put all Round 2+ instructions in stdin (`-p`).
+- **Resume mechanics:** `--resume` restores conversation history, **not** CLI flags; `claude-run.sh` re-passes all sandbox/tool/schema flags every round and logs `resume_gap_sec` so `retro.sh` separates >1h natural cache TTL expiration from prompt-driven cache invalidation. System prompts are snapshotted on turn 1, so put all Round 2+ instructions in stdin (`-p`).
 - **Forbidden flags:** never use `--bare` (breaks OAuth sign-in), never pass `--bg` with `-p` (let Antigravity background the command), and never run `claude ultrareview` without explicit user approval (uploads branches; forbidden on private advisories).
 
 ## When this skill is wrong

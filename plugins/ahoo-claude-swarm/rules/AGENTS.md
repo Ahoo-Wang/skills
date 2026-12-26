@@ -1,5 +1,10 @@
 # Antigravity + Claude Code CLI Collaboration Rules
 
+## Scope
+- Applies to PR-gated engineering repositories where this collaboration workflow is active.
+- Supports both GitHub (`gh`) and Gitea ([`gt`](https://about.gitea.com/products/gitea-cli/)) automatically from `origin` (override via `AHOO_SWARM_FORGE=github|gitea`); pass `--local-only` to `ship-gate.sh` when no remote forge is configured.
+- Lightweight docs, scratchpads, or single-commit local utilities follow the target repository's own rules or explicit user instructions without requiring the full PR-gate ceremony.
+
 ## Locked 2-Model Stack (Quality-First)
 - **Antigravity Host (Coordinator, all `/swarm` workers, heterogeneous critic, security-refusal fallback):** strictly `Gemini Neon (High)` (`gemini-4-neon-high`). Never use Antigravity's built-in Claude models, never switch to Carbon, and do not switch models on low-quota warnings without explicit user approval.
 - **Local Claude Code CLI (All Claude Roles — Architecture, Core Implementation, Blind Review, Re-Review, Cross-Repo Audit):** strictly `claude-opus-5-6` locked to `--effort xhigh` by default (use `-e max` only via `--resume` to resolve one narrow unresolved invariant). `claude-sonnet-5-6` is retired by owner decision ([FrontierCode 2.0](https://cognition.com/frontiercode): `Opus 5.6 [low]` 56.2% / `$1.28` and `[xhigh]` 57.6% / `$3.12` vs `Sonnet 5.6 [xhigh]` 52.1% / `$1.61`) and refused by `claude-run.sh`.
@@ -15,8 +20,8 @@
 - **Pre-push ship gate, leak scan, single-push ready PR, SHA-pinned auto-merge, safe PR updates, Clear-the-Runway, or CI failure triage** → load `pr-delivery` (Shipper only).
 
 ## Delivery & Review Invariants
-- Never push unreviewed iterations or open draft PRs to burn CI; complete local independent review and bind it to a machine-readable `receipt.json` before pushing (unless the target repository's own policy explicitly mandates reviewing a specific high-risk class while open).
-- Single-push ready PR → verify remote SHA via `git ls-remote` → `gh pr merge <pr> --squash --auto --match-head-commit <sha>`.
+- Never push unreviewed iterations or open draft PRs to burn CI; complete local independent review and bind it to a machine-readable `receipt.json` before pushing (unless the target repository's own policy explicitly mandates reviewing a specific high-risk class while open). `ship.sh` enforces `ship-gate.sh` internally before `git push`.
+- Single-push ready PR → verify remote SHA via `git ls-remote` → enable squash auto-merge only when required status checks are verified (GitHub: `gh pr merge <pr> --squash --auto --match-head-commit <sha>`; Gitea: verify `gt pr view <pr> --json head_sha` then `gt pr merge <pr> --squash --auto --yes`).
 - Never push commits while auto-merge is enabled: disable auto-merge first, update/re-review locally, push once, update the PR review SHA, then re-enable auto-merge.
 - Never use `Fixes #N` for a partial fix; use `Addresses #N`.
 

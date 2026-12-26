@@ -1,16 +1,43 @@
 #!/usr/bin/env bash
-# ship-gate.sh BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
+# ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 75 = HOLD (file overlap with open PR or active main-broken.json); Exit 1 = REJECT.
 # Auto-logs gate verdicts to global & repo-local ship_events.jsonl.
 set -euo pipefail
 
-[ $# -ge 2 ] || { echo "Usage: ship-gate.sh BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2; exit 64; }
-BASE=$1
-RECEIPT=$2
-PR_BODY=${3:-}
-PR_TITLE=${4:-}
+usage() {
+  echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
+  exit 64
+}
+
+SLICE_FILE=''
+LOCAL_ONLY=0
+POSITIONAL=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --slice)
+      [ $# -ge 2 ] || usage
+      SLICE_FILE=$2; shift 2 ;;
+    --local-only)
+      LOCAL_ONLY=1; shift ;;
+    -*)
+      usage ;;
+    *)
+      POSITIONAL+=("$1"); shift ;;
+  esac
+done
+
+[ ${#POSITIONAL[@]} -ge 2 ] && [ ${#POSITIONAL[@]} -le 4 ] || usage
+BASE=${POSITIONAL[0]}
+RECEIPT=${POSITIONAL[1]}
+PR_BODY=${POSITIONAL[2]:-}
+PR_TITLE=${POSITIONAL[3]:-}
+
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
+# shellcheck source=forge.sh
+. "$SCRIPT_DIR/forge.sh"
+
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
+SLICE_CHECK="$PLUGIN_ROOT/skills/claude-collab/scripts/slice-check.py"
 PLUGIN_JSON=''
 for candidate in \
   "$PLUGIN_ROOT/plugin.json" \
@@ -51,8 +78,28 @@ fi
 [ -f "$RECEIPT" ] || { log_event "REJECT" "missing_receipt"; echo "REJECT: receipt not found: $RECEIPT" >&2; exit 1; }
 [ -z "$(git status --porcelain)" ] || { log_event "REJECT" "dirty_worktree"; echo "REJECT: working tree is dirty" >&2; exit 1; }
 
-git fetch -q origin "$BASE"
+if [ -n "$SLICE_FILE" ] && [ ! -f "$SLICE_FILE" ]; then
+  log_event "REJECT" "missing_slice_file"
+  echo "REJECT: slice file not found: $SLICE_FILE" >&2
+  exit 1
+fi
+
 up="origin/$BASE"
+if [ "$LOCAL_ONLY" = 1 ]; then
+  git fetch -q origin "$BASE" 2>/dev/null || echo "NOTE: --local-only skipped offline/missing-origin fetch for $BASE" >&2
+  if ! git rev-parse --verify --quiet "$up" >/dev/null; then
+    if git rev-parse --verify --quiet "$BASE" >/dev/null; then
+      up="$BASE"
+    else
+      log_event "REJECT" "missing_base_ref"
+      echo "REJECT: neither origin/$BASE nor local branch $BASE exists" >&2
+      exit 1
+    fi
+  fi
+else
+  git fetch -q origin "$BASE"
+fi
+
 mb=$(git merge-base "$up" HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
 pid=$(git diff "$mb" HEAD | git patch-id --verbatim | awk '{print $1}')
@@ -70,7 +117,7 @@ if ! jq -e --arg t "$tree" --arg p "$pid" '
   exit 1
 fi
 
-# 2. Verify conflict-free merge-tree against latest origin/<base>
+# 2. Verify conflict-free merge-tree against latest base ref
 if ! git merge-tree --write-tree "$up" HEAD >/dev/null 2>&1; then
   log_event "REJECT" "merge_tree_conflict" "$tree" "$pid"
   echo "REJECT: merge conflicts against $up" >&2
@@ -81,6 +128,17 @@ fi
 if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   log_event "REJECT" "leak_scan_failed" "$tree" "$pid"
   exit 1
+fi
+
+# 3B. Enforce slice.json allowed_paths / forbidden_paths via shared slice-check.py when --slice is supplied
+if [ -n "$SLICE_FILE" ]; then
+  slice_rc=0
+  git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD \
+    | python3 "$SLICE_CHECK" check-stdin "$SLICE_FILE" || slice_rc=$?
+  if [ "$slice_rc" -ne 0 ]; then
+    log_event "REJECT" "slice_scope_violation" "$tree" "$pid"
+    exit 1
+  fi
 fi
 
 # 4. Respect repo-local MAIN-BROKEN circuit breaker unless explicitly shipping the P0 unblock PR.
@@ -100,76 +158,24 @@ if [ -f "$GITDIR/collab/main-broken.json" ] && [ "${AHOO_SWARM_ALLOW_MAIN_BROKEN
   fi
 fi
 
-# 5. Check file overlap across up to 500 open PRs (no rename hiding for local diff, unquoted UTF-8 paths).
-# For PRs whose GraphQL file list is truncated (>100 files), fetch the full REST file list
-# (which also exposes previous_filename for remote renames) so disjoint PRs do not false-positive HOLD.
-# Non-truncated PRs are matched against GraphQL .files[].path (which does not expose previous_filename).
-mine=$(git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))')
-open_prs_json=$(gh pr list --state open --base "$BASE" --limit 500 --json number,headRefName,changedFiles,files)
-
-hits=$(
-  printf '%s\n' "$open_prs_json" \
-  | jq -r --argjson mine "$mine" --arg me "$BRANCH" '
-      .[]
-      | select(.headRefName != $me)
-      | [.files[].path] as $f
-      | ($f - ($f - $mine)) as $hit
-      | if ($hit | length) > 0 then
-          "#\(.number) OVERLAP: \($hit | join(" "))"
-        else empty end
-    '
-)
-
-trunc_prs=$(
-  printf '%s\n' "$open_prs_json" \
-  | jq -r --argjson mine "$mine" --arg me "$BRANCH" '
-      .[]
-      | select(.headRefName != $me)
-      | [.files[].path] as $f
-      | ($f - ($f - $mine)) as $hit
-      | select(($hit | length) == 0 and .changedFiles > ($f | length))
-      | "\(.number) \(.changedFiles)"
-    '
-)
-
-if [ -n "$trunc_prs" ]; then
-  repo_slug=$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || echo "")
-  while IFS=' ' read -r pr_num changed_cnt; do
-    [ -n "$pr_num" ] || continue
-    extra_hit=''
-    if [ -n "$repo_slug" ] && pages_json=$(gh api --paginate "repos/$repo_slug/pulls/$pr_num/files" 2>/dev/null) && [ -n "$pages_json" ]; then
-      if extra_hit=$(
-        printf '%s\n' "$pages_json" \
-        | jq -s -r --argjson mine "$mine" --arg num "$pr_num" --argjson expected "$changed_cnt" '
-            [.[][] | select(type == "object")] as $objs
-            | ([$objs[] | (.filename // empty), (.previous_filename // empty)] | unique) as $all
-            | ($all - ($all - $mine)) as $hit
-            | if ($hit | length) > 0 then
-                "#\($num) OVERLAP: \($hit | join(" "))"
-              elif ($objs | length) < $expected then
-                "#\($num) TRUNCATED_FILE_LIST (changedFiles=\($expected), fetched=\($objs | length); inspect manually)"
-              else empty end
-          ' 2>/dev/null
-      ); then
-        :
-      else
-        extra_hit="#$pr_num TRUNCATED_FILE_LIST (changedFiles=$changed_cnt, invalid_api_response; inspect manually)"
-      fi
-    else
-      extra_hit="#$pr_num TRUNCATED_FILE_LIST (changedFiles=$changed_cnt, api_unavailable; inspect manually)"
-    fi
-    if [ -n "$extra_hit" ]; then
-      hits="${hits:+$hits$'\n'}$extra_hit"
-    fi
-  done <<EOF
-$trunc_prs
-EOF
-fi
-
-if [ -n "$hits" ]; then
-  log_event "HOLD" "open_pr_overlap" "$tree" "$pid"
-  printf 'HOLD\n%s\n' "$hits"
-  exit 75
+# 5. Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
+# Explicitly fail closed if forge detection or PR listing fails (never rely on errexit inside $(...)).
+if [ "$LOCAL_ONLY" = 0 ]; then
+  if ! FORGE=$(forge_detect); then
+    log_event "REJECT" "forge_detect_failed" "$tree" "$pid"
+    exit 1
+  fi
+  mine=$(git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))')
+  if ! hits=$(forge_open_pr_overlaps "$FORGE" "$BASE" "$BRANCH" "$mine"); then
+    log_event "REJECT" "forge_api_failed" "$tree" "$pid"
+    echo "REJECT: failed to query open PRs on forge '$FORGE'" >&2
+    exit 1
+  fi
+  if [ -n "$hits" ]; then
+    log_event "HOLD" "open_pr_overlap" "$tree" "$pid"
+    printf 'HOLD\n%s\n' "$hits"
+    exit 75
+  fi
 fi
 
 log_event "GATE_OK" "clear" "$tree" "$pid"

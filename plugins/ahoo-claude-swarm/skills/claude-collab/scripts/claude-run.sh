@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE] [-B BRANCH] [-a DIR]...
+# claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
 # Unified OS-sandboxed runner for local Claude Code CLI (macOS bash 3.2 compatible) with auto-telemetry.
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE] [-B BRANCH] [-a DIR]...
+Usage: claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
 Roles: architect | review | rereview | implement | audit
 Tiers: T1-trivial | T2-localized | T3-cross-file | T4-high-risk | unspecified
 EOF
@@ -16,6 +16,7 @@ EOF
 ROLE=$1; shift
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
+SLICE_CHECK="$SCRIPT_DIR/slice-check.py"
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 PLUGIN_JSON=''
 for candidate in \
@@ -32,9 +33,9 @@ PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSO
 STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
 
 PROMPT='' OUT='' CWD=$PWD SID='' MODEL_OVR='' EFFORT_OVR='' CAP_OVR='' SCHEMA='' LIMIT_OVR=''
-TIER='unspecified' SLICE_ID='' BRANCH_OVR=''
+TIER='unspecified' SLICE_ID='' BRANCH_OVR='' BASE_OVR='' SLICE_FILE=''
 ADD=()
-while getopts 'p:o:C:r:m:e:b:s:t:T:S:B:a:' f; do
+while getopts 'p:o:C:r:m:e:b:s:t:T:S:B:M:l:a:' f; do
   case "$f" in
     p) PROMPT=$OPTARG ;;
     o) OUT=$OPTARG ;;
@@ -48,6 +49,8 @@ while getopts 'p:o:C:r:m:e:b:s:t:T:S:B:a:' f; do
     T) TIER=$OPTARG ;;
     S) SLICE_ID=$OPTARG ;;
     B) BRANCH_OVR=$OPTARG ;;
+    M) BASE_OVR=$OPTARG ;;
+    l) SLICE_FILE=$OPTARG ;;
     a) ADD+=("$OPTARG") ;;
     *) usage ;;
   esac
@@ -55,6 +58,14 @@ done
 
 [ -n "$PROMPT" ] && [ -f "$PROMPT" ] || { echo "ERROR: -p PROMPT file is required" >&2; exit 64; }
 [ -n "$OUT" ] || { echo "ERROR: -o OUTDIR is required" >&2; exit 64; }
+
+SLICE_ABS=''
+if [ -n "$SLICE_FILE" ]; then
+  [ -f "$SLICE_FILE" ] || { echo "ERROR: slice file not found: $SLICE_FILE" >&2; exit 64; }
+  SLICE_ABS=$(cd "$(dirname "$SLICE_FILE")" && pwd -P)/$(basename "$SLICE_FILE")
+  # Validate slice.json BEFORE launching any paid Claude invocation (fail closed with exit 64).
+  python3 "$SLICE_CHECK" validate "$SLICE_ABS" || exit 64
+fi
 
 MODEL=claude-opus-5-6
 TOOLS=Read,Bash
@@ -109,20 +120,29 @@ fi
 
 IN_GIT=0
 GITDIR=''
+WT_GITDIR=''
 REPO_NAME=$(basename "$CWD")
 BRANCH_NAME=''
+BASE_REF=''
 if GITDIR=$(git -C "$CWD" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
   IN_GIT=1
   REPO_NAME=$(basename "$(dirname "$GITDIR")")
+  WT_GITDIR=$(git -C "$CWD" rev-parse --path-format=absolute --git-dir 2>/dev/null || echo "")
   BRANCH_NAME=$(git -C "$CWD" branch --show-current 2>/dev/null || echo "")
-  if [ -z "$BRANCH_NAME" ]; then
-    WT_GITDIR=$(git -C "$CWD" rev-parse --path-format=absolute --git-dir 2>/dev/null || echo "")
-    if [ -n "$WT_GITDIR" ] && [ -f "$WT_GITDIR/collab-branch" ]; then
-      BRANCH_NAME=$(tr -d '\r\n' <"$WT_GITDIR/collab-branch")
-    fi
+  if [ -z "$BRANCH_NAME" ] && [ -n "$WT_GITDIR" ] && [ -f "$WT_GITDIR/collab-branch" ]; then
+    BRANCH_NAME=$(tr -d '\r\n' <"$WT_GITDIR/collab-branch")
+  fi
+  if [ -n "$WT_GITDIR" ] && [ -f "$WT_GITDIR/collab-base" ]; then
+    BASE_REF=$(tr -d '\r\n' <"$WT_GITDIR/collab-base")
   fi
 fi
 [ -z "$BRANCH_OVR" ] || BRANCH_NAME=$BRANCH_OVR
+[ -z "$BASE_OVR" ] || BASE_REF=$BASE_OVR
+
+if [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 0 ]; then
+  echo "ERROR: -l SLICE_JSON requires -C DIR to be inside a git worktree" >&2
+  exit 64
+fi
 
 # Prevent OUTDIR inside tracked worktree from triggering a false tree_modified failure on read-only runs.
 # Allow $GITDIR (e.g. /repo/.git/collab/runs/<id> in a main checkout) ONLY when CWD is not itself under $GITDIR.
@@ -146,10 +166,15 @@ fi
 SCRATCH_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-run.XXXXXX") || { echo "ERROR: mktemp -d failed" >&2; exit 1; }
 [ -n "$SCRATCH_RAW" ] && [ -d "$SCRATCH_RAW" ] || { echo "ERROR: invalid scratch dir" >&2; exit 1; }
 SCRATCH=$(cd "$SCRATCH_RAW" && pwd -P)
-trap 'rm -rf "$SCRATCH"' EXIT
+
+# Separate runner-private directory (denied to the agent sandbox) for immutable slice copy & scope baseline.
+RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { rm -rf "$SCRATCH"; echo "ERROR: mktemp -d failed" >&2; exit 1; }
+[ -n "$RUNNER_STATE_RAW" ] && [ -d "$RUNNER_STATE_RAW" ] || { rm -rf "$SCRATCH"; echo "ERROR: invalid runner state dir" >&2; exit 1; }
+RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
+trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"' EXIT
 
 # Build OS sandbox denyWrite list: sandbox is the real read-only boundary, not --permission-mode plan.
-deny=()
+deny=("$RUNNER_STATE")
 [ -z "$GITDIR" ] || deny+=("$GITDIR")
 for d in ${ADD[@]+"${ADD[@]}"}; do
   d_abs=$(cd "$d" && pwd -P)
@@ -157,27 +182,15 @@ for d in ${ADD[@]+"${ADD[@]}"}; do
 done
 [ "$RO" = 0 ] || deny+=("$CWD")
 
-if [ ${#deny[@]} -gt 0 ]; then
-  printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" '{
-    sandbox: {
-      enabled: true,
-      failIfUnavailable: true,
-      autoAllowBashIfSandboxed: true,
-      allowUnsandboxedCommands: false,
-      filesystem: { allowWrite: [$tmp], denyWrite: . }
-    }
-  }' >"$OUT/settings.json"
-else
-  jq -n --arg tmp "$SCRATCH" '{
-    sandbox: {
-      enabled: true,
-      failIfUnavailable: true,
-      autoAllowBashIfSandboxed: true,
-      allowUnsandboxedCommands: false,
-      filesystem: { allowWrite: [$tmp], denyWrite: [] }
-    }
-  }' >"$OUT/settings.json"
-fi
+printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" '{
+  sandbox: {
+    enabled: true,
+    failIfUnavailable: true,
+    autoAllowBashIfSandboxed: true,
+    allowUnsandboxedCommands: false,
+    filesystem: { allowWrite: [$tmp], denyWrite: . }
+  }
+}' >"$OUT/settings.json"
 
 args=(
   -p
@@ -195,7 +208,9 @@ args=(
 # Read-only roles run in --safe-mode so auto-memory, CLAUDE.md, skills, hooks, and MCP cannot bias the run.
 [ "$RO" = 0 ] || args+=(--safe-mode)
 
+IS_RESUME=0
 if [ -n "$SID" ]; then
+  IS_RESUME=1
   args+=(--resume "$SID")
 else
   SID=$(uuidgen | tr 'A-Z' 'a-z')
@@ -207,6 +222,52 @@ fi
 for d in ${ADD[@]+"${ADD[@]}"}; do
   args+=(--add-dir "$(cd "$d" && pwd -P)")
 done
+
+# Compute resume_gap_sec when resuming a session (for distinguishing >1h TTL expiry from cache invalidation).
+RESUME_GAP=null
+if [ "$IS_RESUME" = 1 ] && command -v python3 >/dev/null 2>&1; then
+  RESUME_GAP=$(python3 - "$SID" "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "$STATE_DIR/runs.jsonl" <<'PY'
+import datetime, json, os, sys
+
+sid = sys.argv[1]
+latest = None
+for path in sys.argv[2:]:
+    if not path or not os.path.isfile(path):
+        continue
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("session_id") == sid and isinstance(row.get("ts"), str):
+                    ts_str = row["ts"].replace("Z", "+00:00")
+                    try:
+                        dt = datetime.datetime.fromisoformat(ts_str)
+                        if latest is None or dt > latest:
+                            latest = dt
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+if latest is None:
+    print("null")
+else:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    gap = int((now - latest).total_seconds())
+    print(max(0, gap))
+PY
+  )
+  case "$RESUME_GAP" in
+    null|[0-9]*) ;;
+    *) RESUME_GAP=null ;;
+  esac
+fi
 
 fp() {
   if [ "$IN_GIT" = 1 ]; then
@@ -220,10 +281,27 @@ fp() {
   fi
 }
 
+# For implement with -l SLICE_JSON, freeze a validated copy of slice.json and snapshot repo state
+# inside $RUNNER_STATE (write-denied to the agent sandbox) before running claude.
+BEFORE_HEAD=''
+BEFORE_SNAP="$RUNNER_STATE/before_snap.json"
+FROZEN_SLICE="$RUNNER_STATE/slice.json"
+if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
+  cp "$SLICE_ABS" "$FROZEN_SLICE"
+  BEFORE_HEAD=$(git -C "$CWD" rev-parse HEAD 2>/dev/null || echo "")
+  python3 "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
+fi
+
 before=$(fp)
 printf '%s\n' "$SID" >"$OUT/session_id"
 
+# Enforce timeout cleanly: prefer timeout/gtimeout, fall back to python3 process-group watchdog; never drop silently.
 TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo '')
+if [ -z "$TIMEOUT_BIN" ] && ! command -v python3 >/dev/null 2>&1; then
+  echo "ERROR: timeout, gtimeout, or python3 is required to enforce -t $LIMIT" >&2
+  exit 1
+fi
+
 rc=0
 (
   cd "$CWD"
@@ -236,7 +314,55 @@ rc=0
   if [ -n "$TIMEOUT_BIN" ]; then
     exec "$TIMEOUT_BIN" -s INT -k 60 "$LIMIT" claude "${args[@]}"
   else
-    exec claude "${args[@]}"
+    exec python3 -c '
+import os, re, signal, subprocess, sys
+
+m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", sys.argv[1])
+if not m:
+    sys.stderr.write(f"ERROR: invalid timeout duration {sys.argv[1]!r}\n")
+    sys.exit(64)
+mult = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+limit_sec = float(m.group(1)) * mult
+cmd = sys.argv[2:]
+
+proc = None
+terminated_sig = None
+
+def kill_group(sig, grace=5):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+def handle_signal(signum, _frame):
+    global terminated_sig
+    terminated_sig = signum
+    kill_group(signum, grace=5)
+    sys.exit(128 + signum)
+
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, handle_signal)
+
+proc = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=limit_sec))
+except subprocess.TimeoutExpired:
+    kill_group(signal.SIGINT, grace=60)
+    sys.exit(124)
+finally:
+    if proc is not None and proc.poll() is None:
+        kill_group(signal.SIGTERM, grace=5)
+' "$LIMIT" claude "${args[@]}"
   fi
 ) <"$PROMPT_ABS" >"$OUT/raw.json" 2>"$OUT/stderr.log" || rc=$?
 
@@ -260,13 +386,31 @@ if [ "$RO" = 1 ] && [ "$before" != "$after" ]; then
   status=tree_modified
 fi
 
+# Check implement edits against frozen slice.json via shared slice-check.py.
+# Exit 2 = scope_violation; any other non-zero = scope_check_error (never misclassified as scope_violation).
+if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ] && [ "$status" = "ok" ]; then
+  sc_rc=0
+  python3 "$SLICE_CHECK" check-run "$CWD" "$BEFORE_SNAP" "$BEFORE_HEAD" "$FROZEN_SLICE" || sc_rc=$?
+  if [ "$sc_rc" -eq 2 ]; then
+    status=scope_violation
+  elif [ "$sc_rc" -ne 0 ]; then
+    status=scope_check_error
+  fi
+fi
+
 jq -e . "$OUT/raw.json" >/dev/null 2>&1 || printf '{}\n' >"$OUT/raw.json"
 
 TREE="non-git"
 PID="non-git"
 if [ "$IN_GIT" = 1 ]; then
   TREE=$(git -C "$CWD" rev-parse 'HEAD^{tree}' 2>/dev/null || echo "no-head")
-  if git -C "$CWD" rev-parse --verify HEAD^ >/dev/null 2>&1; then
+  MB=''
+  if [ -n "$BASE_REF" ]; then
+    MB=$(git -C "$CWD" merge-base "$BASE_REF" HEAD 2>/dev/null || echo "")
+  fi
+  if [ -n "$MB" ]; then
+    PID=$(git -C "$CWD" diff "$MB" HEAD | git patch-id --verbatim | awk '{print $1}')
+  elif git -C "$CWD" rev-parse --verify HEAD^ >/dev/null 2>&1; then
     PID=$(git -C "$CWD" diff HEAD^ HEAD | git patch-id --verbatim | awk '{print $1}')
   else
     PID=$(git -C "$CWD" show --format= HEAD | git patch-id --verbatim | awk '{print $1}')
@@ -277,7 +421,8 @@ fi
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "$BRANCH_NAME" \
    --arg tier "$TIER" --arg slice "$SLICE_ID" --arg role "$ROLE" --arg status "$status" \
-   --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --arg tree "$TREE" --arg pid "$PID" '
+   --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --arg tree "$TREE" --arg pid "$PID" \
+   --argjson resume_gap "$RESUME_GAP" '
   ((.usage.input_tokens // 0) + (.usage.cache_read_input_tokens // 0) + (.usage.cache_creation_input_tokens // 0)) as $tot_in |
   {
     ts: $ts,
@@ -294,6 +439,7 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
     effort: $effort,
     tree: $tree,
     patch_id: $pid,
+    resume_gap_sec: $resume_gap,
     duration_ms: (.duration_ms // 0),
     session_cost_usd: (.total_cost_usd // 0),
     input_tokens: (.usage.input_tokens // 0),
