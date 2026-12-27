@@ -1,27 +1,42 @@
 #!/usr/bin/env bash
-# retro.sh [--global] [--sync] [--compare-versions OLD NEW]
-# Stratified empirical A/B retrospective, anomaly trigger detector, P95*2 cap calibrator,
-# and lexicographic quality-first canary/rollback comparator.
+# retro.sh [--global] [--sync] [--strict] [--compare-versions OLD NEW]
+# Stratified empirical A/B retrospective, anomaly trigger detector, circuit breaker summary, P95*2 cap
+# calibrator, and lexicographic quality-first canary/rollback comparator.
+# Anomalies are only reported. With --strict they also exit 1, after the full report, when the last 20 outcomes
+# hold an escaped defect or the last 50 runs a wrong_model or tree_modified.
 set -euo pipefail
+
+usage() {
+  echo "Usage: retro.sh [--global] [--sync] [--strict] [--compare-versions OLD NEW]" >&2
+  exit 64
+}
 
 GLOBAL=0
 DO_SYNC=0
+STRICT=0
 CMP_OLD='' CMP_NEW=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --global) GLOBAL=1; shift ;;
     --sync) DO_SYNC=1; shift ;;
+    --strict) STRICT=1; shift ;;
     --compare-versions)
-      [ $# -ge 3 ] || { echo "Usage: retro.sh [--global] [--sync] [--compare-versions OLD NEW]" >&2; exit 64; }
+      [ $# -ge 3 ] || usage
       CMP_OLD=$2; CMP_NEW=$3; shift 3 ;;
-    *) echo "Usage: retro.sh [--global] [--sync] [--compare-versions OLD NEW]" >&2; exit 64 ;;
+    *) usage ;;
   esac
 done
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
+
+# Whether a ledger is known (its path is not empty) and holds anything.
+has_rows() { [ -n "$1" ] && [ -s "$1" ]; }
+
 if [ "$DO_SYNC" = 1 ]; then
-  if git rev-parse --git-common-dir >/dev/null 2>&1; then
+  if [ -z "$STATE_DIR" ]; then
+    echo "WARN: --sync needs AHOO_SWARM_STATE_DIR or HOME; showing cached telemetry" >&2
+  elif git rev-parse --git-common-dir >/dev/null 2>&1; then
     SYNC_BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
     : "${SYNC_BASE:=main}"
     echo "Syncing merged PRs against base '$SYNC_BASE'..." >&2
@@ -31,15 +46,22 @@ if [ "$DO_SYNC" = 1 ]; then
   fi
 fi
 if [ "$GLOBAL" = 1 ]; then
-  RUNS_FILE="$STATE_DIR/runs.jsonl"
-  OUT_FILE="$STATE_DIR/outcomes.jsonl"
-  SYNCED_FILE="$STATE_DIR/synced_prs.jsonl"
+  if [ -n "$STATE_DIR" ]; then
+    RUNS_FILE="$STATE_DIR/runs.jsonl"
+    OUT_FILE="$STATE_DIR/outcomes.jsonl"
+    SYNCED_FILE="$STATE_DIR/synced_prs.jsonl"
+    BREAKER_FILE="$STATE_DIR/breaker_events.jsonl"
+  else
+    echo "WARN: neither AHOO_SWARM_STATE_DIR nor HOME is set, so there is no global telemetry to read" >&2
+    RUNS_FILE='' OUT_FILE='' SYNCED_FILE='' BREAKER_FILE=''
+  fi
   SCOPE="GLOBAL"
 else
   GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
   RUNS_FILE="$GITDIR/collab/telemetry/runs.jsonl"
   OUT_FILE="$GITDIR/collab/telemetry/outcomes.jsonl"
   SYNCED_FILE="$GITDIR/collab/telemetry/synced_prs.jsonl"
+  BREAKER_FILE="$GITDIR/collab/telemetry/breaker_events.jsonl"
   SCOPE="REPO ($(basename "$(dirname "$GITDIR")"))"
 fi
 
@@ -49,9 +71,9 @@ echo "============================================================"
 
 echo ""
 echo "=== 0. ANOMALY & IMMEDIATE SELF-CORRECTION TRIGGERS ==="
-anomalies=0
-if [ -s "$OUT_FILE" ]; then
-  jq -s '
+anomalies=0 # triggered alerts of both blocks below
+if has_rows "$OUT_FILE"; then
+  alerts=$(jq -s '
     (.[-10:] | if length > 0 then (([.[] | select(.first_push_green == true)] | length) * 1000 / length | round / 10) else 100 end) as $last10_fpg |
     ([.[] | select(.escaped_defect == true)] | length) as $esc |
     ([.[] | select(.first_push_green == false and .ci_failure_class != "none" and .ci_failure_class != "flake" and .ci_failure_class != "main_regression") | .ci_failure_class]
@@ -63,13 +85,19 @@ if [ -s "$OUT_FILE" ]; then
       low_first_push_green_alert: (length >= 5 and $last10_fpg < 90),
       recurring_gate_escapes: $rec_esc
     }
-  ' "$OUT_FILE"
+  ' "$OUT_FILE")
+  printf '%s\n' "$alerts"
+  triggered=$(printf '%s\n' "$alerts" | jq '
+    [.escaped_defects_alert, .low_first_push_green_alert, (.recurring_gate_escapes | length > 0)]
+    | map(select(.)) | length
+  ')
+  anomalies=$((anomalies + triggered))
 else
   echo "NO_OUTCOMES_RECORDED"
 fi
 
-if [ -s "$RUNS_FILE" ]; then
-  jq -s '
+if has_rows "$RUNS_FILE"; then
+  alerts=$(jq -s '
     ([.[] | select(.status == "wrong_model")] | length) as $wm |
     ([.[] | select(.status == "tree_modified")] | length) as $tm |
     ([.[] | select(.status == "scope_violation" or .scope_violated == true)] | length) as $sv |
@@ -84,12 +112,41 @@ if [ -s "$RUNS_FILE" ]; then
       rereview_expired_ttl_runs: $exp_ttl,
       low_cache_hit_alert: ($ch != null and $ch < 65)
     }
-  ' "$RUNS_FILE"
+  ' "$RUNS_FILE")
+  printf '%s\n' "$alerts"
+  triggered=$(printf '%s\n' "$alerts" | jq '
+    [.wrong_model_alert, .tree_modified_alert, .scope_violation_alert, .low_cache_hit_alert]
+    | map(select(.)) | length
+  ')
+  anomalies=$((anomalies + triggered))
+fi
+echo "anomalies_detected=$anomalies"
+
+echo ""
+echo "=== 0B. CIRCUIT BREAKER EVENTS (BY RULE) ==="
+if has_rows "$BREAKER_FILE"; then
+  jq -s '
+    def count($event): [.[] | select(.event == $event)] | length;
+    group_by(.rule // "unspecified")
+    | map({
+        rule: (.[0].rule // "unspecified"),
+        trips: count("trip"),
+        refusals: count("refuse"),
+        overrides: count("override"),
+        clears: count("clear"),
+        arms: count("arm"),
+        stale: count("stale"),
+        total: length
+      })
+    | sort_by(-.total, .rule)
+  ' "$BREAKER_FILE" || echo "BREAKER_EVENTS_UNREADABLE ($BREAKER_FILE)"
+else
+  echo "NO_BREAKER_EVENTS_RECORDED"
 fi
 
 echo ""
 echo "=== 1. STRATIFIED IMPLEMENTATION A/B (tier x impl_combo) ==="
-if [ -s "$OUT_FILE" ]; then
+if has_rows "$OUT_FILE"; then
   jq -s '
     group_by([(.tier // "unspecified"), .impl_combo]) | map({
       tier: (.[0].tier // "unspecified"),
@@ -108,7 +165,7 @@ fi
 
 echo ""
 echo "=== 2. STRATIFIED REVIEWER A/B (tier x reviewer_combo) ==="
-if [ -s "$OUT_FILE" ]; then
+if has_rows "$OUT_FILE"; then
   jq -s '
     group_by([(.tier // "unspecified"), .reviewer_combo]) | map({
       tier: (.[0].tier // "unspecified"),
@@ -126,7 +183,7 @@ fi
 
 echo ""
 echo "=== 3. RECURRING CONFLICT HOTSPOT FILES (>= 2 => NEW BUCKET) ==="
-if [ -s "$OUT_FILE" ]; then
+if has_rows "$OUT_FILE"; then
   jq -s '
     [.[] | select(.dirty_conflict == true) | .conflict_files[]?]
     | group_by(.)
@@ -139,7 +196,7 @@ fi
 
 echo ""
 echo "=== 4. PER-ROLE COST P50 / P95 (DELTA & SESSION) & RECOMMENDED CAP (P95 * 2) ==="
-if [ -s "$RUNS_FILE" ]; then
+if has_rows "$RUNS_FILE"; then
   jq -s '
     def with_deltas:
       to_entries
@@ -190,7 +247,7 @@ fi
 
 echo ""
 echo "=== 4B. PER-MODEL x ROLE BREAKDOWN ==="
-if [ -s "$RUNS_FILE" ]; then
+if has_rows "$RUNS_FILE"; then
   jq -s '
     def with_deltas:
       to_entries
@@ -231,7 +288,7 @@ fi
 
 echo ""
 echo "=== 4C. FORGE SYNCED PR TRUTH (OBJECTIVE) ==="
-if [ -s "$SYNCED_FILE" ]; then
+if has_rows "$SYNCED_FILE"; then
   jq -s '
     group_by(.tier // "unspecified") | map(
       ([.[] | select(.first_push_green_inferred != null)]) as $known |
@@ -258,7 +315,7 @@ fi
 if [ -n "$CMP_OLD" ] && [ -n "$CMP_NEW" ]; then
   echo ""
   echo "=== 5. CANARY VERSION COMPARISON ($CMP_OLD vs $CMP_NEW) ==="
-  if [ -s "$OUT_FILE" ]; then
+  if has_rows "$OUT_FILE"; then
     jq -s --arg old "$CMP_OLD" --arg new "$CMP_NEW" '
       def summarize:
         if length == 0 then {slices:0, escaped_defects:0, first_push_green_pct:null, avg_review_rounds:null, avg_claude_usd:null}
@@ -287,5 +344,19 @@ if [ -n "$CMP_OLD" ] && [ -n "$CMP_NEW" ]; then
     ' "$OUT_FILE"
   else
     echo "NO_OUTCOMES_RECORDED"
+  fi
+fi
+
+if [ "$STRICT" = 1 ]; then
+  escaped=0 untrusted=0
+  if has_rows "$OUT_FILE"; then
+    escaped=$(jq -s '[(.[-20:] // [])[] | select(.escaped_defect == true)] | length' "$OUT_FILE")
+  fi
+  if has_rows "$RUNS_FILE"; then
+    untrusted=$(jq -s '[(.[-50:] // [])[] | select(.status == "wrong_model" or .status == "tree_modified")] | length' "$RUNS_FILE")
+  fi
+  if [ "$escaped" -gt 0 ] || [ "$untrusted" -gt 0 ]; then
+    echo "STRICT_BREACH: $escaped escaped defect(s) in the last 20 outcomes, $untrusted wrong_model/tree_modified run(s) in the last 50 runs" >&2
+    exit 1
   fi
 fi
