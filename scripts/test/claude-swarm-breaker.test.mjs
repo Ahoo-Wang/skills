@@ -1038,6 +1038,69 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     assert.equal(repo.state().rounds.length, 1);
     assert.equal(readJson(run.receipt).circuit_breaker.state, "CLOSED");
   });
+
+  // claude-run.sh locks the receipt afterwards as well. Here nobody does.
+  test("every receipt is written for its owner alone, and the state with the usual mode", () => {
+    const mode = (file) => (fs.statSync(file).mode & 0o777).toString(8);
+    const repo = new Repo();
+    write(path.join(TMP, "usual"), "");
+    const recorded = repo.review([]);
+    assert.equal(recorded.code, 0, recorded.stderr);
+    assert.equal(mode(recorded.receipt), "600");
+    assert.equal(mode(repo.scopeFile()), mode(path.join(TMP, "usual")));
+
+    assert.equal(repo.cb(["arm", "--scope", "branch:feat/sample", "--action", "architect", "--reason", "by hand"]).status, 0);
+    const refused = repo.preflight("review");
+    assert.equal(refused.code, 76);
+    assert.equal(mode(refused.receipt), "600");
+
+    // While somebody else holds the lock, neither half of a run can store what it has to: here a review, and a slice.
+    const locked = new Repo();
+    const run = locked.preflight("review");
+    locked.writeResult(run, { findings: [] });
+    locked.slice("s-1", "T3-cross-file");
+    const receipt = path.join(run.out, "next.json");
+    const preflight = ["preflight", "--gitdir", locked.git, "--cwd", locked.work, "--role", "review", "--session-id", "next"];
+    const codes = py(
+      [
+        "import contextlib, io",
+        "cb.CLI_LOCK_TIMEOUT = 0.1",
+        "with cb._Lock(sys.argv[1], 1.0), contextlib.redirect_stderr(io.StringIO()):",
+        "    codes = [cb.main(json.loads(args)) for args in sys.argv[2:]]",
+        "out(codes)",
+      ].join("\n"),
+      [locked.git, JSON.stringify(run.recordArgs), JSON.stringify([...preflight, "--ticket", `${receipt}.ticket`, "--receipt", receipt])],
+    );
+    assert.deepEqual(codes, [1, 1]);
+    for (const file of [run.receipt, receipt]) {
+      assert.equal(readJson(file).circuit_breaker.state, "UNAVAILABLE");
+      assert.equal(mode(file), "600");
+    }
+  });
+
+  test("a file with a mode of its own has that before the first byte, whatever the umask is", () => {
+    const seen = py(
+      [
+        "seen, real_open, real_fchmod = [], os.open, os.fchmod",
+        "def spy_open(name, flags, mode=0o777):",
+        "    fd = real_open(name, flags, mode)",
+        "    seen.append(oct(os.fstat(fd).st_mode & 0o777))",
+        "    return fd",
+        "def spy_fchmod(fd, mode):",
+        "    seen.append(os.fstat(fd).st_size)",
+        "    real_fchmod(fd, mode)",
+        "os.open, os.fchmod = spy_open, spy_fchmod",
+        "for umask, options in ((0o000, {'mode': 0o600}), (0o277, {'mode': 0o600}), (0o022, {})):",
+        "    os.umask(umask)",
+        "    cb.atomic_write_json(sys.argv[1], {'a': 1}, **options)",
+        "    seen.append(oct(os.stat(sys.argv[1]).st_mode & 0o777))",
+        "out(seen)",
+      ].join("\n"),
+      [path.join(TMP, "mode.json")],
+    );
+    // As it was opened, its size when the mode was set, and the mode in the end.
+    assert.deepEqual(seen, ["0o600", 0, "0o600", "0o400", 0, "0o600", "0o644", "0o644"]);
+  });
 });
 
 describe("circuit breaker: subcommands", () => {
