@@ -1066,7 +1066,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     link(at("out/3"), "home/.aws/1/2/link");
     link(at("out/4"), "home/.aws/1/2/3/link");
     // Many files further down hide nothing that is above them.
-    for (let n = 0; n < 250; n++) write(at(`home/.kube/cache/${n}`), "");
+    for (let n = 0; n < 1005; n++) write(at(`home/.kube/clusters/${n}`), "");
     link(at("out/kube"), "home/.kube/zz");
     // The links of a virtual environment lead to the python3 that claude needs.
     write(at("home/.config/gcloud/virtenv/pyvenv.cfg"), "");
@@ -1078,15 +1078,15 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     const run = await place.run("review", { env });
     fs.chmodSync(at("home/.azure/locked"), 0o755);
     assert.equal(run.code, 0, run.stderr);
-    assert.equal(run.stderr, `WARNING: denyRead symlink scan truncated at 200 entries in ${at("home/.kube")}\n`);
+    assert.equal(run.stderr, `WARNING: denyRead symlink scan truncated at 1000 entries in ${at("home/.kube")}\n`);
     assert.deepEqual(deniedReads(run), [...stores, at("out/3"), at("out/kube"), at("out/gcloud")]);
   });
 
   test("the link scan sorts entries before capping, and skips /dev and worktree or scratch targets", async () => {
     const { place, at, link, stores, env } = placeWithLinks();
     fs.mkdirSync(at("tmp"));
-    // 210 files named f000..f209 plus a_link (sorts before the cap) and z_link (past the 200-entry cap).
-    for (let n = 0; n < 210; n++) write(at(`home/.aws/f${String(n).padStart(3, "0")}`), "");
+    // 1010 files named f0000..f1009 plus a_link (sorts before the cap) and z_link (past the 1000-entry cap).
+    for (let n = 0; n < 1010; n++) write(at(`home/.aws/f${String(n).padStart(4, "0")}`), "");
     link(at("out/early"), "home/.aws/a_link");
     link(at("out/late"), "home/.aws/z_link");
     // Symlinks inside ~/.kube pointing to /dev/null, $CWD, an ancestor of $CWD, and an ancestor of $SCRATCH.
@@ -1113,10 +1113,50 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     }
     const { permissions } = readJson(path.join(run.out, "settings.json"));
     assert.ok(!permissions.deny.some((rule) => rule.includes("/dev/null") || rule.includes("/dev/zero")));
-    assert.match(run.stderr, new RegExp(`^WARNING: denyRead symlink scan truncated at 200 entries in ${at("home/.aws").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+    assert.match(run.stderr, new RegExp(`^WARNING: denyRead symlink scan truncated at 1000 entries in ${at("home/.aws").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
     assert.match(run.stderr, new RegExp(`^WARNING: skipping denyRead symlink target covering worktree or scratch: .*to_cwd -> `, "m"));
     assert.match(run.stderr, new RegExp(`^WARNING: skipping denyRead symlink target covering worktree or scratch: .*to_cwd_parent -> `, "m"));
     assert.match(run.stderr, new RegExp(`^WARNING: skipping denyRead symlink target covering worktree or scratch: .*to_scratch_parent -> `, "m"));
+  });
+
+  test("the link scan skips cache, http-cache, and logs subdirs without truncating", async () => {
+    const { place, at, link, stores, env } = placeWithLinks();
+    // 400 files each (>250 per dir, 1200 total > MAX_ENTRIES) in skipped cache/log subdirs.
+    for (const dir of ["cache", "http-cache", "logs"]) {
+      for (let n = 0; n < 400; n++) write(at(`home/.kube/${dir}/${n}`), "");
+    }
+    write(at("external/kube.yaml"), "apiVersion: v1\n");
+    link(at("external/kube.yaml"), "home/.kube/config");
+
+    const run = await place.run("review", { env });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(run.stderr, "");
+    assert.deepEqual(deniedReads(run), [...stores, at("external/kube.yaml")]);
+  });
+
+  test("the link scan prioritizes depth-1 symlinks via BFS even when subdir a/ exceeds 1000 entries", async () => {
+    const { place, at, link, stores, env } = placeWithLinks();
+    for (let n = 0; n < 1005; n++) write(at(`home/.aws/a/f${String(n).padStart(4, "0")}`), "");
+    write(at("external/creds"), "secret\n");
+    link(at("external/creds"), "home/.aws/z_creds");
+
+    const run = await place.run("review", { env });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(run.stderr, `WARNING: denyRead symlink scan truncated at 1000 entries in ${at("home/.aws")}\n`);
+    assert.deepEqual(deniedReads(run), [...stores, at("external/creds")]);
+  });
+
+  test("the link scan still records symlinks named cache or logs pointing outside", async () => {
+    const { place, at, link, stores, env } = placeWithLinks();
+    fs.mkdirSync(at("external/secret_dir"), { recursive: true });
+    fs.mkdirSync(at("external/secret_logs"), { recursive: true });
+    link(at("external/secret_dir"), "home/.kube/cache");
+    link(at("external/secret_logs"), "home/.config/gcloud/logs");
+
+    const run = await place.run("review", { env });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(run.stderr, "");
+    assert.deepEqual(deniedReads(run), [...stores, at("external/secret_dir"), at("external/secret_logs")]);
   });
 
   test("the state of the runner is denied under both names when TMPDIR is a link", async () => {
