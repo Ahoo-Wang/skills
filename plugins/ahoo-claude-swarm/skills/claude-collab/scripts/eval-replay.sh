@@ -20,7 +20,8 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 RUNNER="$SCRIPT_DIR/claude-run.sh"
 REVIEW_TREE="$SCRIPT_DIR/review-tree.sh"
 SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
+[ -n "$STATE_DIR" ] || { echo "ERROR: golden cases need AHOO_SWARM_STATE_DIR or HOME" >&2; exit 1; }
 CASES_DIR="$STATE_DIR/golden-cases"
 mkdir -p "$CASES_DIR"
 

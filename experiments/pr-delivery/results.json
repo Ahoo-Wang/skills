@@ -29,7 +29,7 @@
   },
   {
     "date": "2026-12-27",
-    "skill": "b6de5e9c9d95",
+    "skill": "fd48bb193716",
     "change": "owner",
     "why": "Enforce automatic circuit-breaker gating in ship-gate.sh (HOLD exit 75 via circuit-breaker.py gate when a blocking scope or repo-wide _repo.json breaker is open or corrupt, including under --local-only and unbypassable by AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1), reject synthetic receipts (circuit_breaker.synthetic == true) in ship-gate.sh, and replace manual main-broken.json edits in pr-delivery docs with circuit-breaker.py main-broken arm/clear.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/46"

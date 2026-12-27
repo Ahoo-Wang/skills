@@ -394,6 +394,47 @@ describe("circuit breaker: review rounds", () => {
     assert.equal(slower.cb.tripped, false);
     assert.equal(slower.cb.rule, "manual");
   });
+
+  test("F-03: after an approved round, two parallel reviews of the next tree both count, in either order", () => {
+    for (const verdict of [undefined, "escalate_architecture"]) {
+      for (const order of [["approve", "block"], ["block", "approve"]]) {
+        const repo = slicedRepo("T2-localized");
+        assert.equal(repo.review([], { subject: "tree-1" }).code, 0);
+        const runs = { approve: repo.preflight("review", { slice: "s-1" }), block: repo.preflight("review", { slice: "s-1" }) };
+        const results = { approve: { findings: [] }, block: { findings: blockers(1), verdict } };
+        const codes = order.map((who) => repo.record(runs[who], { ...results[who], subject: "tree-2" }).code);
+        const what = `${verdict} ${order}`;
+        const { rounds, cycle_id, slices, breaker } = repo.state();
+        assert.deepEqual([cycle_id, rounds.length, Object.keys(rounds[0].reviews).length], [2, 1, 2], what);
+        assert.equal(slices["s-1"].closed, false, what);
+        assert.equal(breaker?.rule, verdict, what);
+        assert.equal(codes.at(-1), verdict ? 76 : 0, what);
+        assert.equal(repo.events("stale").length, 0, what);
+      }
+    }
+
+    // What an implement or architect run has begun anew is something else, also when the tree is the same.
+    for (const role of ["implement", "architect"]) {
+      const repo = new Repo();
+      assert.equal(repo.review([], { subject: "tree-1" }).code, 0);
+      const late = repo.preflight("review");
+      if (role === "architect") repo.cb(["arm", "--scope", "branch:feat/sample", "--action", "architect", "--reason", "by hand"]);
+      assert.equal(repo.run(role).code, 0);
+      assert.equal(repo.review([], { subject: "tree-2" }).code, 0);
+      assert.equal(repo.record(late, { findings: blockers(1), subject: "tree-2" }).code, 0);
+      assert.match(late.cb.reason, /not counted/, role);
+      assert.equal(Object.keys(repo.state().rounds[0].reviews).length, 1, role);
+    }
+  });
+
+  test("findings that name no file are not in the same one", () => {
+    const repo = new Repo();
+    const nowhere = (...ids) => ids.map((id) => finding(id, ""));
+    assert.equal(repo.review(nowhere("A", "B", "C")).code, 0);
+    const r2 = repo.review(nowhere("D", "E"));
+    assert.equal(r2.code, 0, r2.stderr);
+    assert.equal(repo.state().rounds.length, 2);
+  });
 });
 
 describe("circuit breaker: implement and architect", () => {
@@ -511,11 +552,120 @@ describe("circuit breaker: implement and architect", () => {
     assert.equal(repo.state().implement.stalls, 0);
   });
 
-  test("39: a review is verification, too", () => {
+  test("39: a review is verification, too, and what follows an approved one is no fix (F-02)", () => {
     const repo = new Repo();
     assert.equal(repo.implement().code, 0);
     assert.equal(repo.review([]).code, 0);
     assert.equal(repo.implement().code, 0);
+    const NEW = { pending: "build", fix_ok: false, stalls: 0 };
+    assert.deepEqual(repo.state().implement, NEW);
+
+    // Neither the fix before the approval nor a stall from there is held against the new work.
+    const next = new Repo();
+    next.tripRound3();
+    for (const findings of [blockers(1), []]) {
+      assert.equal(next.implement().code, 0);
+      assert.equal(next.review(findings).code, 0);
+    }
+    assert.deepEqual([next.state().implement.fix_ok, next.state().implement.stalls], [true, 1]);
+    const { cycle_id } = next.state();
+    assert.equal(next.implement().code, 0);
+    assert.deepEqual(next.state().implement, NEW);
+    assert.equal(next.state().cycle_id, cycle_id + 1);
+    assert.equal(next.review(blockers(3)).code, 0);
+    const r2 = next.review(blockers(3, "C"));
+    assert.deepEqual([r2.code, r2.cb.rule, r2.cb.required_action], [76, "round2_no_progress", "implement"]);
+
+    // Nor when the new work leaves its slice.
+    const left = new Repo();
+    left.tripRound3();
+    assert.equal(left.implement().code, 0);
+    assert.equal(left.review([]).code, 0);
+    assert.equal(left.implement({ status: "scope_violation", scopeViolated: true }).cb.required_action, "implement");
+  });
+
+  test("F-04: one red gate counts once, also when the retry never got to work", () => {
+    const repo = new Repo();
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.test(...RED).status, 3);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(repo.implement({ status: "api_error", cost: 0 }).code, 0);
+      assert.deepEqual(repo.state().implement, { pending: null, fix_ok: false, stalls: 1 });
+    }
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.test(...RED).status, 3);
+    assert.equal(repo.implement().cb.rule, "implement_stall", "a second red is a second stall");
+  });
+
+  test("F-01: an override of implement_stall lets one implement run through, and keeps the count", () => {
+    const repo = new Repo();
+    const stall = () => {
+      const r = repo.implement();
+      assert.deepEqual([r.code, r.cb.phase, r.cb.rule], [76, "preflight", "implement_stall"]);
+      assert.equal(repo.preflight("implement").code, 76);
+      assert.equal(repo.override().status, 0);
+    };
+    for (let i = 0; i < 2; i++) {
+      assert.equal(repo.implement().code, 0);
+      assert.equal(repo.test(...RED).status, 3);
+    }
+    stall();
+    assert.equal(repo.implement().code, 0, "the one that was let through");
+    assert.equal(repo.test(...RED).status, 3);
+    stall();
+    assert.equal(repo.implement({ status: "timeout" }).cb.rule, "implement_stall", "it may not fail either");
+    assert.equal(repo.override().status, 0);
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.test(...PASS).status, 0);
+    assert.deepEqual(repo.state().implement, { pending: null, fix_ok: false, stalls: 0 });
+  });
+
+  test("F-05: a gate that passes settles a run, and the red test of the next step is no stall", () => {
+    const repo = slicedRepo();
+    const seen = () => py("out(cb.record_hook_test_result(sys.argv[1], 'feat/sample', sys.argv[2], True))", [repo.git, repo.work]);
+    for (let step = 0; step < 4; step++) {
+      repo.edit({ [`tests/test_${step}.py`]: "assert False\n" });
+      assert.equal(seen().baseline, true);
+      assert.equal(repo.state().tests.last, step ? "pass" : null);
+      assert.equal(repo.implement().code, 0, `step ${step}`);
+      assert.equal(repo.test(...PASS).status, 0);
+      assert.deepEqual(repo.state().implement, { pending: null, fix_ok: false, stalls: 0 });
+    }
+
+    // One red gate is forgiven by the next green one. A red that only a hook saw proves nothing either way.
+    assert.equal(repo.implement().code, 0);
+    assert.equal(seen().baseline, true);
+    assertGuard(repo.implement(), "implement_unverified", "verify");
+    assert.equal(repo.test(...RED).status, 3);
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.state().implement.stalls, 1);
+    assert.equal(repo.test(...PASS).status, 0);
+    assert.equal(repo.state().implement.stalls, 0);
+
+    // Under a breaker that blocks, the count stays.
+    repo.implement();
+    repo.test(...RED);
+    repo.implement();
+    repo.cb(["arm", "--scope", "branch:feat/sample", "--action", "implement", "--reason", "stop"]);
+    assert.equal(repo.test(...PASS).status, 0);
+    assert.deepEqual([repo.state().implement.pending, repo.state().implement.stalls], [null, 1]);
+  });
+
+  test("green gates do not forgive fixes whose reviews are blocked again, and an approved review does", () => {
+    const fix = (repo, findings, code) => {
+      assert.equal(repo.implement().code, 0);
+      assert.equal(repo.test(...PASS).status, 0);
+      assert.equal(repo.review(findings).code, code);
+    };
+    const repo = new Repo();
+    repo.tripRound3();
+    fix(repo, blockers(2), 0);
+    fix(repo, blockers(1), 76);
+    assert.deepEqual([repo.state().breaker.rule, repo.state().breaker.required_action], ["implement_stall", "architect"]);
+
+    const mended = new Repo();
+    mended.tripRound3();
+    for (const findings of [blockers(2), [], blockers(2), blockers(1)]) fix(mended, findings, 0);
   });
 });
 
@@ -590,9 +740,37 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     assert.equal(refused({ slice: "s-2" }), 76, "-S changed");
     assert.equal(refused({ branch: "refs/heads/feat/sample" }), 76);
     assert.equal(refused({ branch: "origin/feat/sample" }), 76);
+    git(repo.work, "branch", "-m", "feat/renamed");
     assert.equal(refused({ branch: "feat/renamed", slice: "s-1" }), 76, "branch renamed, same slice");
     assert.equal(refused({ branch: "feat/renamed", resume: sid }), 76, "branch renamed, same session");
+    assert.equal(refused({ branch: "feat/sample" }), 76, "-B with the old name");
     assert.equal(refused({ branch: "feat/renamed", slice: "s-2" }), 0, "other work");
+  });
+
+  test("F-06: -B takes no run out of the scope of the branch that is checked out", () => {
+    const open = new Repo();
+    open.tripRound3();
+    const refused = open.preflight("review", { branch: "feat/other" });
+    assert.deepEqual([refused.code, refused.cb.rule, refused.cb.scope_key], [76, "round3_non_convergence", "branch:feat/sample"]);
+    assert.match(refused.stderr, /^WARNING: branch feat\/other is not the one checked out: this counts for feat\/sample$/m);
+    assert.equal(open.cb(["gate", "--branch", "feat/other"]).status, 75);
+
+    // Rounds are counted where the work is, and the claimed names do not stick to it.
+    const rounds = new Repo();
+    for (const [n, code] of [[6, 0], [3, 0], [2, 76]]) assert.equal(rounds.review(blockers(n), { branch: `feat/other-${n}` }).code, code);
+    assert.deepEqual(Object.keys(rounds.scopes()), ["branch:feat/sample"]);
+    assert.deepEqual(rounds.state().aliases.filter((a) => a.startsWith("branch:")), ["branch:feat/sample"]);
+
+    assertGuard(slicedRepo().preflight("review", { branch: "feat/other" }), "tier_routing", "implement");
+
+    // An open breaker of the claimed branch refuses as well. A fix made elsewhere does not close it, a design does.
+    git(open.work, "checkout", "-qb", "feat/clean");
+    assert.equal(open.preflight("review", { branch: "feat/clean" }).code, 0);
+    assert.equal(open.preflight("review", { branch: "feat/sample" }).cb.rule, "round3_non_convergence");
+    assert.equal(open.implement({ branch: "feat/sample" }).code, 0);
+    assert.equal(open.state("branch:feat/sample").breaker.rule, "round3_non_convergence");
+    assert.equal(open.run("architect", { branch: "feat/sample" }).code, 0);
+    assert.equal(open.state("branch:feat/sample").breaker, null);
   });
 
   test("14b: the run that a breaker asks for resolves it from a renamed branch as well", () => {
@@ -737,7 +915,9 @@ describe("circuit breaker: repository, scopes and overrides", () => {
       assert.equal(repo.cb(["gate"]).status, 75);
       assert.equal(repo.cb(["arm", "--scope", "branch:feat/sample", "--action", "implement", "--reason", "x"]).status, 1);
 
+      git(repo.work, "checkout", "-qb", "feat/other");
       const other = repo.preflight("review", { branch: "feat/other" });
+      git(repo.work, "checkout", "-q", "feat/sample");
       assert.equal(other.code, 0);
       assert.match(other.stderr, /WARNING: breaker state of another scope is corrupt/);
       const [row] = JSON.parse(repo.cb(["status", "--open", "--json"]).stdout);
@@ -871,7 +1051,8 @@ describe("circuit breaker: subcommands", () => {
     const held = repo.cb(["gate"]);
     assert.equal(held.status, 75);
     assert.match(held.stdout, /^HOLD: /);
-    assert.equal(repo.cb(["gate", "--branch", "feat/other"]).status, 0);
+    // From outside of the checkout, the name alone tells the branch.
+    assert.equal(cb(["gate", "--gitdir", repo.git, "--branch", "feat/other"]).status, 0);
     assert.equal(cb(["gate", "--gitdir", repo.git, "--branch", "feat/sample"]).status, 75);
     assert.equal(repo.preflight("implement").code, 0);
     const text = repo.cb(["status"]).stdout;
@@ -879,8 +1060,10 @@ describe("circuit breaker: subcommands", () => {
     assert.match(text, /resolve: .*claude-run\.sh implement -B feat\/sample/);
     assert.match(text, /resolve: .*circuit-breaker\.py override --scope branch:feat\/sample/);
 
+    git(repo.work, "checkout", "-qb", "feat/other");
+    assert.equal(repo.cb(["gate"]).status, 0);
     repo.run("review", { branch: "feat/other", status: "wrong_model" });
-    assert.equal(repo.cb(["gate", "--branch", "feat/other"]).status, 75, "the repository breaker holds every branch");
+    assert.equal(repo.cb(["gate"]).status, 75, "the repository breaker holds every branch");
     rows = JSON.parse(repo.cb(["status", "--open", "--json"]).stdout);
     assert.deepEqual(rows.map((r) => r.scope_key), ["repo", "branch:feat/sample"]);
     assert.equal(repo.events("arm").length, 2);
@@ -952,7 +1135,7 @@ describe("T3/T4 routing guard", () => {
     assert.match(r.stderr, /slice=s-1 tier=T3-cross-file/);
     assert.match(r.stderr, /src\/app\.py/);
     assert.equal(repo.state().breaker, null, "a guard is no stored breaker");
-    assert.deepEqual(repo.state().slices, { "s-1": { tier: "T3-cross-file", routed: null, closed: false } });
+    assert.deepEqual(repo.state().slices, { "s-1": { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] } });
     assert.equal(repo.events("refuse")[0].rule, "tier_routing");
 
     // Uncommitted and untracked production files count as well.
@@ -963,25 +1146,84 @@ describe("T3/T4 routing guard", () => {
       assertGuard(dirty.preflight("review"), "tier_routing", "implement");
     }
 
-    // Without a base the change cannot be judged, and one that is given decides how far it reaches.
+    // Without a base the change cannot be judged.
     const root = new Repo("main");
     root.slice("s-1", "T3-cross-file");
     assertGuard(root.preflight("review"), "tier_routing", "implement");
-    const deep = slicedRepo();
-    deep.commit({ "docs/a.md": "a\n" });
-    assert.equal(deep.preflight("review", { base: "HEAD^" }).code, 0);
-    assert.equal(deep.preflight("review", { base: "main" }).code, 76);
-    write(path.join(deep.git, "collab-base"), `${git(deep.work, "rev-parse", "main")}\n`);
-    assert.equal(deep.preflight("review").code, 76);
+  });
+
+  test("F-07: a base that hides the change is refused, and so is a change without any base", () => {
+    const refused = (repo, base) => {
+      const r = repo.preflight("review", { base });
+      assertGuard(r, "tier_routing", "implement");
+      return r.cb.reason;
+    };
+    const UNKNOWN = /^cannot determine the base of this change; pass -M <base>$/;
+    const code = slicedRepo();
+    code.commit({ "docs/a.md": "a\n" });
+    for (const base of ["HEAD", "origin/nope"]) assert.match(refused(code, base), UNKNOWN, base);
+    for (const base of ["HEAD^", "main", undefined]) assert.match(refused(code, base), /src\/app\.py/, `${base} cannot narrow it`);
+    assert.equal(py("ctx = cb.resolve_git_context(sys.argv[1])\nout(cb._change_base(ctx, '--all', '', False))", [code.work]), "", "an option is no base");
+
+    const docs = slicedRepo("T3-cross-file", { "docs/a.md": "a\n" });
+    for (const base of ["main", undefined]) assert.equal(docs.preflight("review", { base }).code, 0, base);
+    assert.match(refused(docs, "HEAD"), UNKNOWN);
+
+    // Without a default branch, what somebody has noted down has to tell. HEAD^ is no substitute.
+    const [first, head] = ["main", "HEAD"].map((ref) => git(docs.work, "rev-parse", ref));
+    git(docs.work, "branch", "-m", "main", "develop");
+    assert.match(refused(docs), UNKNOWN);
+    assert.equal(docs.preflight("review", { base: "develop" }).code, 0);
+    write(path.join(docs.git, "collab-base"), `${first}\n`);
+    assert.equal(docs.preflight("review").code, 0);
+    fs.rmSync(path.join(docs.git, "collab-base"));
+    docs.slice("s-1", "T3-cross-file", { base_sha: first });
+    assert.equal(docs.preflight("review").code, 0);
+    docs.slice("s-1", "T3-cross-file", { base_sha: head });
+    assert.match(refused(docs), UNKNOWN);
+
+    // What is merged is no part of the change, however old the local main is.
+    const stale = new Repo();
+    git(stale.work, "checkout", "-q", "main");
+    stale.commit({ "src/merged.py": "1\n" });
+    git(stale.work, "update-ref", "refs/remotes/origin/main", "main");
+    git(stale.work, "checkout", "-qB", "feat/sample", "main");
+    git(stale.work, "branch", "-f", "main", "main~1");
+    stale.commit({ "docs/a.md": "a\n" });
+    stale.slice("s-1", "T3-cross-file");
+    for (const base of [undefined, "origin/main"]) assert.equal(stale.preflight("review", { base }).code, 0, base);
+    assert.match(refused(stale, "main"), /src\/merged\.py/, "whoever asks for more gets it");
+
+    // Before the first commit, HEAD is the base.
+    const fresh = new Repo();
+    fresh.slice("s-1", "T3-cross-file");
+    fresh.edit({ "docs/a.md": "a\n" });
+    assert.equal(fresh.preflight("review", { base: "HEAD" }).code, 0);
+    fresh.edit({ "src/app.py": "x = 1\n" });
+    assert.match(refused(fresh, "HEAD"), /src\/app\.py/);
+  });
+
+  test("F-08: a worktree below the git directory holds production code like any other", () => {
+    const repo = slicedRepo();
+    const tree = path.join(repo.git, "collab/wt/x");
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "worktree", "add", "-q", tree, "feat/sample");
+    const files = ["src/a.py", ...["src/a.py", "tests/a.py", "docs/a.md"].map((f) => path.join(tree, f)), ...["slices/s1.json", "runs/r/a.py"].map((f) => path.join(repo.git, "collab", f))];
+    const reasons = py("tree, gitdir, files = json.loads(sys.argv[1])\nout([cb.classify_path(f, tree, gitdir)[1] for f in files])", [JSON.stringify([tree, repo.git, files])]);
+    assert.deepEqual(reasons, ["production", "production", "test_directory", "non_source", "gitdir", "gitdir"]);
+    assertGuard(repo.preflight("review", { cwd: tree }), "tier_routing", "implement");
   });
 
   test("27: tests, documents and build files need no implement run", () => {
-    const repo = slicedRepo("T3-cross-file", { "tests/test_app.py": "", "docs/guide.md": "", "build.gradle.kts": "", "tck/run.py": "" });
-    assert.equal(repo.preflight("review").code, 76, "tck/ is not known to hold tests");
-    repo.slice("s-1", "T3-cross-file", { test_paths: ["tck"] });
-    assert.equal(repo.review(blockers(1)).code, 0);
-    repo.slice("s-1", "T3-cross-file", { test_paths: ["**"] });
-    assert.equal(repo.preflight("review").code, 76, "a pattern for everything declares nothing");
+    const files = { "tests/test_app.py": "", "docs/guide.md": "", "build.gradle.kts": "", "tck/run.py": "" };
+    const review = (test_paths) => {
+      const repo = slicedRepo("T3-cross-file", files);
+      repo.slice("s-1", "T3-cross-file", { test_paths });
+      return repo.review(blockers(1)).code;
+    };
+    assert.equal(review(), 76, "tck/ is not known to hold tests");
+    assert.equal(review(["tck"]), 0);
+    assert.equal(review(["**"]), 76, "a pattern for everything declares nothing");
   });
 
   test("28: after an implement run, small edits by others do not bring the guard back", () => {
@@ -1067,6 +1309,57 @@ describe("T3/T4 routing guard", () => {
     assert.equal(both.override("x", { slice: "s-1" }).status, 0);
   });
 
+  test("33b: an override that names only the slice finds the branch that it is worked on", () => {
+    const scope = "slice:s-1";
+    for (const touched of [false, true]) {
+      const repo = slicedRepo();
+      if (touched) assertGuard(repo.preflight("review"), "tier_routing", "implement");
+      const waived = repo.override("by hand", { scope });
+      assert.equal(waived.status, 0, waived.stderr);
+      assert.match(waived.stdout, /^OVERRIDDEN branch:feat\/sample: slice s-1 /);
+      assert.deepEqual(Object.keys(repo.scopes()), ["branch:feat/sample"]);
+      assert.equal(repo.state().slices["s-1"].routed, "waived");
+      assert.equal(repo.preflight("review").code, 0);
+      assert.equal(repo.override("again", { scope }).status, 1);
+    }
+
+    // Where it was refused, not where its file says by now; and an open breaker of that branch is another thing.
+    const moved = slicedRepo();
+    moved.preflight("review");
+    moved.slice("s-1", "T3-cross-file", { branch: "feat/other" });
+    moved.cb(["arm", "--scope", "branch:feat/sample", "--action", "implement", "--reason", "stop"]);
+    assert.equal(moved.override("by hand", { scope }).status, 0);
+    assert.equal(moved.state().slices["s-1"].routed, "waived");
+    assert.equal(moved.state().breaker.rule, "manual");
+    assert.equal(new Repo().override("x", { scope }).status, 1);
+
+    const corrupt = slicedRepo();
+    corrupt.preflight("review");
+    const file = corrupt.scopeFile();
+    fs.writeFileSync(file, "{");
+    assert.equal(corrupt.override("by hand", { scope }).status, 1);
+    assert.equal(fs.readFileSync(file, "utf8"), "{", "it is not written over");
+  });
+
+  test("gate holds production code of a T3 slice that no implement run has touched", () => {
+    const repo = slicedRepo();
+    for (const args of [[], ["--base", "main"], ["--base", "HEAD"]]) {
+      const held = repo.cb(["gate", ...args]);
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, /^HOLD: [^]*^CIRCUIT_BREAKER_GUARD scope=branch:feat\/sample rule=tier_routing .*slice=s-1/m);
+    }
+    assert.match(repo.cb(["gate"]).stdout, /src\/app\.py/);
+    assert.deepEqual(repo.scopes(), {}, "it only looks");
+    assert.equal(repo.override().status, 0);
+    assert.equal(repo.cb(["gate"]).status, 0);
+
+    const implemented = slicedRepo();
+    assert.equal(implemented.implement().code, 0);
+    for (const free of [implemented, slicedRepo("T2-localized"), slicedRepo("T4-high-risk", { "docs/a.md": "a\n" })]) {
+      assert.equal(free.cb(["gate"]).status, 0);
+    }
+  });
+
   test("34: a new design has to be implemented again, but only when a breaker had asked for it", () => {
     const repo = slicedRepo();
     repo.implement();
@@ -1123,6 +1416,30 @@ describe("T3/T4 routing guard", () => {
     repo.slice("s-1", "T4-high-risk");
     assert.equal(repo.preflight("review").code, 76, "raised");
     assert.equal(repo.state().slices["s-1"].tier, "T4-high-risk");
+  });
+
+  test("F-10: from the first touch on, neither another branch nor more test_paths release a slice", () => {
+    for (const more of [{ branch: "feat/other" }, { test_paths: ["src"] }, { branch: "feat/other", test_paths: ["src"] }]) {
+      const repo = slicedRepo();
+      assertGuard(repo.preflight("review"), "tier_routing", "implement");
+      repo.slice("s-1", "T3-cross-file", more);
+      assertGuard(repo.preflight("review"), "tier_routing", "implement");
+      assert.equal(repo.cb(["gate"]).status, 75);
+      assert.equal(repo.override().status, 0);
+      assert.equal(repo.preflight("review").code, 0);
+    }
+
+    // A state file of an older version has no test_paths yet: they are locked at the next touch.
+    const old = slicedRepo();
+    old.preflight("review");
+    const state = old.state();
+    delete state.slices["s-1"].test_paths;
+    delete state.reset_seq;
+    delete state.fixes;
+    write(old.scopeFile(), JSON.stringify(state));
+    old.slice("s-1", "T3-cross-file", { test_paths: ["src"] });
+    assert.equal(old.preflight("review").code, 0);
+    assert.deepEqual(old.state().slices["s-1"].test_paths, ["src"]);
   });
 
   test("41: of two slices on a branch the lower tier is assumed, until a run claims one", () => {
@@ -1215,6 +1532,37 @@ describe("helpers for hooks", () => {
       ["e2e/login.ts", false],
       ["pkg-test/a.rs", false],
       ["latest/a.rs", true],
+      // `it` is Italian, or a pronoun, unless it is a source set of the JVM.
+      ["locales/it/messages.ts", true],
+      ["src/it/index.ts", true],
+      ["src/it/java/Foo.java", false],
+      ["src/it/java/FooIT.java", false],
+      ["module/src/it/kotlin/app/Foo.kt", false],
+      ["AUDIT.java", true],
+      ["SPLIT.java", true],
+      ["src/AUDIT.kt", true],
+      ["UserServiceIT.java", false],
+      ["Order2IT.kt", false],
+      ["src/app/user.config.ts", true],
+      ["src/app/app.config.ts", true],
+      ["app.config.ts", false],
+      ["packages/web/vite.config.ts", false],
+      ["packages/web/jest.unit.config.js", false],
+      ["tsconfig.json", false],
+      [".env", false],
+      [".env.local", false],
+      [".DS_Store", false],
+      ["LICENSE-APACHE", false],
+      ["LICENSE.MIT", false],
+      ["licence-mit", false],
+      ["src/license.ts", true],
+      ["src/license-check.py", true],
+      ["gradlew", false],
+      ["gradlew.bat", false],
+      ["mvnw", false],
+      ["mvnw.cmd", false],
+      ["Gemfile", false],
+      ["Gemfile.lock", false],
       ["../elsewhere/app.py", false],
       ["tests/../src/app.py", true],
       [path.join(root, "src/app.py"), true],
@@ -1350,7 +1698,7 @@ describe("helpers for hooks", () => {
     assert.deepEqual(repo.scopes(), {}, "nothing was stored");
 
     inspect(", record_touch=True");
-    assert.deepEqual(repo.state().slices["s-1"], { tier: "T3-cross-file", routed: null, closed: false });
+    assert.deepEqual(repo.state().slices["s-1"], { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
     repo.slice("s-1", "T1-trivial");
     assert.equal(inspect().routing_required, true, "the recorded touch holds the tier");
 
@@ -1365,6 +1713,31 @@ describe("helpers for hooks", () => {
     assert.deepEqual([info.state, info.blocking, info.required_action, info.round], ["OPEN", true, "implement", 3]);
     const open = py("out(cb.list_open_breakers(sys.argv[1]))", [repo.git]);
     assert.deepEqual(open.map((b) => [b.scope_key, b.rule]), [["branch:feat/sample", "round3_non_convergence"]]);
+  });
+
+  test("check_preflight_decision tells a breaker that would open from one that is open, and knows sessions", () => {
+    const repo = new Repo();
+    const decide = (role, more = "") => {
+      const body = `d = cb.check_preflight_decision(sys.argv[1], sys.argv[3], cwd=sys.argv[2]${more})\nout([d['allow'], d['exit_code'], d['rule'], d['tripped']])`;
+      return py(body, [repo.git, repo.work, role], { python: STOCK_PYTHON });
+    };
+    assert.deepEqual(decide("implement"), [true, 0, null, false]);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(repo.implement().code, 0);
+      repo.test(...RED);
+    }
+    assert.deepEqual(decide("implement"), [false, 76, "implement_stall", true]);
+    assert.equal(repo.state().breaker, null, "nothing was stored");
+    assert.equal(repo.preflight("implement").code, 76);
+    assert.deepEqual(decide("implement"), [false, 76, "implement_stall", false]);
+    assert.equal(decide("architect")[0], true);
+
+    assert.equal(repo.run("architect").code, 0);
+    repo.tripRound3();
+    const [sid] = Object.keys(repo.state().rounds[0].reviews);
+    git(repo.work, "checkout", "-q", "--detach");
+    assert.deepEqual(decide("rereview"), [false, 64, null, false], "it is ambiguous");
+    assert.deepEqual(decide("rereview", `, resume=${JSON.stringify(sid)}`), [false, 76, "round3_non_convergence", false]);
   });
 
   test("messages carry names of others as plain tokens only", () => {

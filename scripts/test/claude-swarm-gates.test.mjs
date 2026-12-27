@@ -14,6 +14,11 @@ const SCRIPTS = {
   reconcile: path.join(PLUGIN, "skills/swarm-coordination/scripts/reconcile.sh"),
   retro: path.join(PLUGIN, "skills/swarm-coordination/scripts/retro.sh"),
   recordOutcome: path.join(PLUGIN, "skills/swarm-coordination/scripts/record-outcome.sh"),
+  ship: path.join(PLUGIN, "skills/pr-delivery/scripts/ship.sh"),
+  leakScan: path.join(PLUGIN, "skills/pr-delivery/scripts/leak-scan.sh"),
+  kpi: path.join(PLUGIN, "skills/swarm-coordination/scripts/kpi.sh"),
+  syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
+  evalReplay: path.join(PLUGIN, "skills/claude-collab/scripts/eval-replay.sh"),
 };
 
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "claude-swarm-gates-")));
@@ -35,6 +40,16 @@ const stubBin = (name, command, body) => {
 };
 const GH_NO_PRS = stubBin("bin-gh", "gh", 'echo "[]"');
 const GH_BROKEN = stubBin("bin-gh-broken", "gh", "exit 1");
+const GH_SHIPS = stubBin(
+  "bin-gh-ships",
+  "gh",
+  `case "$1 $2" in
+  "pr list") echo "[]" ;;
+  "pr create") echo "https://github.com/org/repo/pull/7" ;;
+  "repo view") echo "org/repo" ;;
+  *) exit 1 ;;
+esac`,
+);
 const PYTHON_BROKEN = stubBin("bin-python-broken", "python3", "exit 1");
 
 // Nothing of the machine that runs the tests: no settings of this plugin, and an empty home directory.
@@ -284,6 +299,67 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     repo.arm();
     fs.rmSync(repo.stateDir, { recursive: true });
     repo.assertHold(repo.shipGate([], NO_HOME), "circuit_breaker");
+    assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+
+  test("production code of a T3/T4 slice without an implement run holds, wherever its review came from", () => {
+    const slicedRepo = (tier) => {
+      const repo = new Repo();
+      write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier, branch: "feat/x", allowed_paths: ["**"] }));
+      return repo;
+    };
+    const repo = slicedRepo("T3-cross-file");
+    for (const args of [[], ["--local-only"]]) {
+      const r = repo.shipGate(args);
+      repo.assertHold(r, "circuit_breaker");
+      assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1 tier=T3-cross-file/);
+      assert.match(r.stdout, /src\/app\.py/);
+    }
+    repo.mustCb("override", "--scope", "slice:s-1", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+
+    const lower = slicedRepo("T2-localized");
+    lower.assertOk(lower.shipGate());
+    const implemented = slicedRepo("T4-high-risk");
+    writeLines(path.join(implemented.telemetry, "runs.jsonl"), [{ role: "implement", status: "ok", slice_id: "s-1", branch: "feat/x" }]);
+    implemented.assertOk(implemented.shipGate());
+  });
+
+  test("F-14: ship.sh works without HOME, and logs to the repository only", () => {
+    const repo = new Repo();
+    const body = path.join(repo.out, "body.md");
+    write(body, "A summary.\n");
+    const PATH = `${GH_SHIPS}:${ENV.PATH}`;
+    const r = repo.run(SCRIPTS.ship, [repo.base, repo.receipt, "feat: change", body], { ...NO_HOME, PATH });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^SHIPPED pr=#7 /m);
+    assert.equal(repo.lastShipEvent().event, "SHIPPED");
+    assert.equal(fs.existsSync(repo.stateDir), false);
+
+    // With a directory for it, the global ledger gets the same event.
+    const other = new Repo();
+    write(path.join(other.out, "body.md"), "A summary.\n");
+    assert.equal(other.run(SCRIPTS.ship, [other.base, other.receipt, "feat: change", path.join(other.out, "body.md")], { PATH }).status, 0);
+    assert.deepEqual(other.lastShipEvent(other.stateDir), other.lastShipEvent());
+  });
+
+  test("F-14: the other scripts that know HOME do without it, or say what they need", () => {
+    const repo = new Repo();
+    const run = (script, args) => repo.run(script, args, NO_HOME); // it refuses any `unbound variable`
+    const passes = (script, args) => {
+      const r = run(script, args);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      return r;
+    };
+    assert.match(passes(SCRIPTS.leakScan, ["main"]).stdout, /^LEAK_SCAN_OK$/m);
+    assert.match(passes(SCRIPTS.syncOutcomes, ["main"]).stdout, /^SYNCED 0 new PRs/m);
+    assert.match(passes(SCRIPTS.kpi, []).stdout, /^NO_RUNS_YET$/m);
+    const global = passes(SCRIPTS.kpi, ["--global"]);
+    assert.match(global.stdout, /^NO_RUNS_YET$/m);
+    assert.match(global.stderr, /no global telemetry/);
+    const replay = run(SCRIPTS.evalReplay, ["list"]);
+    assert.equal(replay.status, 1);
+    assert.match(replay.stderr, /^ERROR: golden cases need AHOO_SWARM_STATE_DIR or HOME$/m);
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 

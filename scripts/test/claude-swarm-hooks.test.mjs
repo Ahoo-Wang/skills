@@ -172,14 +172,27 @@ class Repo {
     return this;
   }
 
-  /** An implement run that finished: what claude-run.sh feeds to `preflight` and `record`. */
-  implement() {
+  /** A run that finished: what claude-run.sh feeds to `preflight` and, unless that refuses, to `record`. Its exit code. */
+  go(role) {
     const out = mkdir("runs", String(++count));
     const [ticket, receipt] = ["ticket.json", "receipt.json"].map((n) => path.join(out, n));
-    assert.equal(this.cb("preflight", "--role", "implement", "--ticket", ticket, "--receipt", receipt).status, 0);
-    write(receipt, JSON.stringify({ role: "implement", status: "ok", session_id: `sid-${count}`, session_cost_usd: 1 }));
-    assert.equal(this.cb("record", "--ticket", ticket, "--subject", "tree", "--receipt", receipt).status, 0);
+    const refused = this.cb("preflight", "--role", role, "--ticket", ticket, "--receipt", receipt).status;
+    if (refused) return refused;
+    write(receipt, JSON.stringify({ role, status: "ok", session_id: `sid-${count}`, session_cost_usd: 1 }));
+    return this.cb("record", "--ticket", ticket, "--subject", `tree-${count}`, "--receipt", receipt).status;
+  }
+
+  implement() {
+    assert.equal(this.go("implement"), 0);
     return this;
+  }
+
+  /** The same repository in another place, which may have spaces in its name. */
+  move(...parts) {
+    const to = path.join(TMP, ...parts);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.renameSync(this.work, to);
+    return to;
   }
 
   override(reason = "accepted by the owner", scope = `branch:${this.branch}`) {
@@ -320,6 +333,42 @@ describe("hooks: commands", () => {
     assertDenied(run(sliced.armRepo().work, 'claude-run.sh review -C "$WT" -p p -o o'), /scope=repo/);
   });
 
+  test("F-01: implement_stall is opened by claude-run.sh, denied from then on, and resolved like any breaker", () => {
+    for (const way of ["architect", "override"]) {
+      const repo = new Repo();
+      const asked = (role) => run(repo.work, `${SCRIPTS}/claude-run.sh ${role} -p p.md -o out`);
+      for (let i = 0; i < 2; i++) {
+        repo.implement();
+        repo.cb("test", "--", "sh", "-c", "exit 76"); // a red gate, with a code that cb() lets pass
+      }
+      assertAllowed(asked("implement"), "nothing is stored yet that anybody could resolve");
+      assert.equal(repo.state().breaker, null);
+      assert.equal(repo.go("implement"), 76);
+      assert.equal(repo.state().breaker.rule, "implement_stall");
+      assertDenied(asked("implement"), /rule=implement_stall required_action=architect/);
+      assertAllowed(asked("architect"));
+      if (way === "architect") assert.equal(repo.go("architect"), 0);
+      else repo.override();
+      assertAllowed(asked("implement"), way);
+      repo.implement();
+    }
+  });
+
+  test("a run is judged by the branch in its worktree, and by the session that it resumes", () => {
+    const claude = (repo, role, more) => run(repo.work, `claude-run.sh ${role} -p p -o o ${more}`);
+    const repo = new Repo().arm();
+    assertDenied(claude(repo, "review", "-B feat/other"), /scope=branch:feat\/sample/, "F-06");
+    assertAllowed(claude(repo, "review", '-C "$WT" -B feat/other'), "only the shell knows the worktree");
+    assertDenied(claude(repo, "review", '-C "$WT" -B feat/sample'));
+
+    const resumed = new Repo();
+    assert.deepEqual([1, 2, 3].map(() => resumed.go("review")), [0, 0, 76]);
+    const sid = resumed.state().aliases.find((a) => a.startsWith("session:")).slice("session:".length);
+    git(resumed.work, "checkout", "-q", "--detach");
+    assertAllowed(claude(resumed, "rereview", "-r sid-unknown"), "claude-run.sh asks for -B");
+    assertDenied(claude(resumed, "rereview", `-r ${sid}`), /scope=branch:feat\/sample rule=round3_non_convergence/);
+  });
+
   test("5: nothing is pushed or shipped while something blocks", () => {
     const repo = new Repo();
     const push = (line = "git push -u origin HEAD") => run(repo.work, line);
@@ -363,6 +412,110 @@ describe("hooks: commands", () => {
     assertDenied(run(broken.work, "git push"), /MAIN_BROKEN base=- sha=- owner=-/);
     fs.rmSync(path.join(broken.collab, "main-broken.json"));
     assertAllowed(run(broken.work, "git push"));
+  });
+
+  test("F-09: a push is judged by the branches that it names", () => {
+    const repo = new Repo("feat/x").arm();
+    git(repo.work, "branch", "feat/ok");
+    const sha = git(repo.work, "rev-parse", "feat/x");
+    const push = (more) => run(repo.work, `git push ${more}`);
+    const OPEN = /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x /;
+    for (const more of ["", "origin", "origin HEAD", "origin @", "origin HEAD:feat/ok", "origin feat/ok feat/x", "--tags"]) assertDenied(push(more), OPEN, more);
+    const clean = ["origin feat/ok", "-u origin feat/ok", "origin +feat/ok", "origin feat/ok --force", "origin refs/heads/feat/ok:refs/heads/feat/ok", "origin :feat/ok"];
+    for (const more of clean) assertAllowed(push(more), more);
+    assertAllowed(run(repo.work, 'B=feat/ok; git push origin "$B"'));
+
+    const named = [
+      "origin feat/x", "origin feat/x:feat/x", "origin refs/heads/feat/x", "origin heads/feat/x", "origin +feat/x:refs/heads/other", "origin feat/x~0:refs/heads/other",
+      "origin feat/ok:feat/x", "origin :feat/x", "origin --delete feat/x", "origin -d feat/x", "-o ci.skip origin feat/x", "--push-option ci.skip origin feat/x",
+      "origin feat/ok feat/x --force-with-lease",
+    ];
+    const all = ["--all origin", "origin --all", "--mirror origin", "origin --mir", "--branches origin", "origin :", "origin 'refs/heads/*:refs/heads/*'"];
+    const unknown = ['origin "$BRANCH"', "origin $(git branch --show-current)", `origin ${sha}:refs/heads/other`];
+    for (const branch of ["main", "feat/ok"]) {
+      git(repo.work, "checkout", "-q", branch);
+      for (const more of ["", "origin", "origin HEAD", "origin HEAD:refs/heads/main", ...clean]) assertAllowed(push(more), `${branch}: ${more}`);
+      for (const more of [...named, ...all]) assertDenied(push(more), OPEN, `${branch}: ${more}`);
+      for (const more of unknown) assertDenied(push(more), /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x [^]*name that one literally/, `${branch}: ${more}`);
+      assertDenied(run(repo.work, "B=feat/x; git push origin ${B}"), OPEN);
+    }
+    // Nothing open, nothing refused; and the breaker of the repository holds every branch.
+    repo.override();
+    for (const more of [...named, ...all, ...unknown]) assertAllowed(push(more), more);
+    repo.armRepo();
+    for (const more of [...clean, ...all, ...unknown]) assertDenied(push(more), /scope=repo/, more);
+  });
+
+  test("git --git-dir, GIT_DIR and --work-tree name the repository as well", () => {
+    const repo = new Repo().arm();
+    const away = mkdir("away");
+    for (const line of [
+      `git --git-dir=${repo.git} push`, `git --git-dir ${repo.git} push`, `GIT_DIR=${repo.git} git push`, `git --git-dir=${repo.git} --work-tree=${repo.work} push`,
+      `git -C ${repo.work} --git-dir=.git push`, `git --work-tree=${repo.work} push`,
+    ]) {
+      assertDenied(run(away, line), /scope=branch:feat\/sample/, line);
+    }
+    // The directory of a linked worktree tells the branch of that one.
+    const linked = path.join(TMP, "linked-git-dir");
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "worktree", "add", "-q", linked, "feat/sample");
+    assertAllowed(run(away, `git --git-dir=${repo.git} push`));
+    assertDenied(run(away, `git --git-dir=${repo.git}/worktrees/linked-git-dir push`), /scope=branch:feat\/sample/);
+    assertDenied(run(repo.work, `git --git-dir=${linked}/.git push`), /scope=branch:feat\/sample/);
+  });
+
+  test("F-12: wrappers, eval, xargs, nested expansions and variables hide no command", () => {
+    const { work } = new Repo().arm();
+    const pushes = [
+      'eval "git push"', "eval git push", "eval 'cd src; git push'", "eval -- 'git push'", "echo origin | xargs git push", "xargs -0 -n 1 -I % git push", "xargs sh -c 'git push'",
+      "sudo git push", "sudo -u me -E A=1 git push", "sudo --user=me bash -c 'git push'", "caffeinate -i git push", "caffeinate -t 5 git push", "stdbuf -oL git push",
+      "stdbuf -o L git push", "setsid -w git push", "builtin command git push", "env -S 'git push'", "G=git; $G push", "G=git; ${G} push", 'export G=git && "$G" push',
+      "declare G=git; $G push", "C='git push'; $C", `C='git push'; eval "$C"`, "G=git; eval '$G push'", "E=; $E git push", 'echo "${x:-$(git push)}"', "echo ${x:-`git push`}",
+      'echo "${x:-${y:-$(git push)}}"', 'echo "${x:-"$(git push)"}"', `echo "\${x:-it's $(git push)}"`, "echo ${x:-'}'$(git push)}", "echo $(( $(git push) + 1 ))",
+    ];
+    for (const line of pushes) assertDenied(run(work, line), /scope=branch:feat\/sample/, line);
+    const others = [
+      "eval 'echo git push'", "sudo echo git push", "G=echo; $G git push", "G=git; echo '$G push'", "G=git; '$G' push", "G=git; unset G; $G push", "$GIT push", "(G=git); $G push",
+      "echo '${x:-$(git push)}'", 'echo "\\$(git push)"', "xargs echo git push", "caffeinate -i ls push",
+    ];
+    for (const line of others) assertAllowed(run(work, line), line);
+
+    const none = mkdir("no-repo");
+    const flags = "override --scope repo --reason x";
+    for (const line of [
+      `CB=/p/circuit-breaker.py; python3 "$CB" ${flags}`, `CB=/p/circuit-breaker.py; $CB ${flags}`, `eval "python3 /p/circuit-breaker.py ${flags}"`, `echo x | xargs python3 /p/circuit-breaker.py ${flags}`,
+      `sudo -n python3 /p/circuit-breaker.py ${flags}`,
+    ]) {
+      assertDecision(run(none, line), "force_ask", /explicit confirmation/, line);
+    }
+  });
+
+  test("repositories below HOME, with spaces in their names, or next to each other are found", () => {
+    const away = mkdir("away");
+    const home = mkdir("home");
+    const spaced = new Repo().arm().move("home", "my repo");
+    for (const way of [{}, { direct: ["python3"] }]) {
+      const options = { ...way, env: { HOME: home } };
+      assertDenied(edit(away, "~/my repo/src/app.py", {}, options), /scope=branch:feat\/sample/);
+      for (const line of [`git -C '${spaced}' push`, `git -C "${spaced}" push`, `cd ${spaced.replace(" ", "\\ ")} && git push`, "cd ~/my\\ repo && git push"]) {
+        assertDenied(run(away, line, {}, options), /scope=branch:feat\/sample/, line);
+      }
+    }
+
+    // A workspace that is no repository itself, and holds two of them.
+    const parent = mkdir("parent");
+    const two = new Repo().arm().move("parent", "repo2");
+    new Repo().move("parent", "repo1");
+    assertDenied(edit(parent, "repo2/src/app.py"), /scope=branch:feat\/sample/);
+    assertAllowed(edit(parent, "repo1/src/app.py"));
+    for (const line of [
+      `git -C${two} push`, "git -C repo2 push", "git -Crepo2 push", "cd repo2 && git push", "cd ../parent/repo2 && git push", `echo ok\ncd ${two}\ngit push`, "echo ok\ncd repo2\ngit push",
+      "git -C 'repo2' push", 'git -C "repo2" push', "git --git-dir=repo2/.git push",
+    ]) {
+      assertDenied(run(parent, line), /scope=branch:feat\/sample/, line);
+    }
+    assertDenied(hook("pre-tool-use", toolCall(parent, "run_command", { CommandLine: "git push", Cwd: "repo2" })));
+    assertAllowed(run(parent, "git -C repo1 push"));
   });
 
   test("6: a text that only mentions a command is none", () => {
@@ -449,6 +602,11 @@ describe("hooks: commands", () => {
       ["diff <(x) y", ["x", "/w", true], ["diff $\u00030\u0003 y", "/w", true]],
       ["cat <<A <<'B' && x\n1\nA\n2\nB\ny", ["cat", "/w", true], ["x", "/w", true], ["y", "/w", true]],
       ["x=${A:-1} y ${#b}", ["y $_", "/w", true]],
+      ["G=git; $G a${G}b '$G' \"$H\" ${H}", ["", "/w", true], ["git agitb $G $H ${H}", "/w", true]],
+      ["D=/a; cd $D; x", ["", "/w", true], ["cd /a", "/w", true], ["x", "/a", true]],
+      ["echo \"${a:-\"}$(x)\"}\"", ["x", "/w", true], ["echo $_$\u00030\u0003", "/w", true]],
+      ["eval 'cd /a; x'", ["cd /a", "/w", true], ["x", "/a", true]],
+      ["sudo -u me -E B=1 x | xargs -I % y %", ["x", "/w", true], ["y %", "/w", true]],
       ["", ...[]],
     ];
     const body = "out([[[' '.join(c.argv), c.cwd, c.sure] for p in hook._parse(t, '/w') for c in hook._executed(p)] for t in json.loads(sys.argv[1])])";
@@ -461,7 +619,7 @@ describe("hooks: commands", () => {
       { A: "1" }, {}, { A: "2" }, { A: "2", B: "3", C: "4" }, { B: "3" }, { B: "3" },
     ]);
 
-    const malformed = ["echo 'x", 'echo "x', "cat <<EOF\nx", "cat <<EOF", "cat <<", "echo $(x", "echo `x", "echo ${x", "echo $((1", "bash -c \"echo 'x\""];
+    const malformed = ["echo 'x", 'echo "x', "cat <<EOF\nx", "cat <<EOF", "cat <<", "echo $(x", "echo `x", "echo ${x", "echo ${x:-$(y}", "echo $((1", "bash -c \"echo 'x\""];
     const errors = "def error(t):\n  try:\n    return len([hook._executed(c) for c in hook._parse(t, '/w')])\n  except ValueError:\n    return 'malformed'\nout([error(t) for t in json.loads(sys.argv[1])])";
     assert.deepEqual(py(errors, [JSON.stringify(malformed)]), malformed.map(() => "malformed"));
   });
@@ -508,8 +666,9 @@ describe("hooks: counting red tests", () => {
       return [tests.reds, breaker?.level ?? null];
     };
     ran(repo.work, "npm test", RED);
-    assert.deepEqual(repo.tests(), { last: "red", reds: 0, baseline: true });
+    assert.deepEqual(repo.tests(), { last: null, reds: 0, baseline: true }, "it says nothing against what was there before (F-05)");
     assert.deepEqual(attempt(), [1, null]);
+    assert.equal(repo.tests().last, "red");
     assert.deepEqual(attempt(), [2, "directive"]);
     assert.equal(repo.state().breaker.rule, "neon_test_stall");
     assertAllowed(edit(repo.work, repo.app));
@@ -789,20 +948,48 @@ describe("hooks: T3/T4 routing", () => {
   test("19: lowering the tier after a refusal does not help", () => {
     const repo = slicedRepo();
     assertDenied(edit(repo.work, repo.app));
-    assert.deepEqual(repo.state().slices["s-1"], { tier: "T3-cross-file", routed: null, closed: false });
+    assert.deepEqual(repo.state().slices["s-1"], { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
     repo.slice("s-1", "T2-localized");
     assertDenied(edit(repo.work, repo.app), /tier=T3-cross-file/);
   });
 
+  test("F-10: nor does moving the slice to another branch, or declaring the code a test", () => {
+    for (const more of [{ branch: "feat/other" }, { test_paths: ["src"] }]) {
+      const repo = slicedRepo();
+      assertDenied(edit(repo.work, repo.app));
+      repo.slice("s-1", "T3-cross-file", more);
+      assertDenied(edit(repo.work, repo.app), /tier_routing/, JSON.stringify(more));
+      repo.change();
+      repo.commit();
+      assertDenied(run(repo.work, "claude-run.sh review -p p -o o"), /tier_routing/, JSON.stringify(more));
+    }
+  });
+
   test("20: test_paths name more tests, but not everything", () => {
-    const repo = slicedRepo();
-    const file = path.join(repo.work, "tck/src/main/App.kt");
-    assertDenied(edit(repo.work, file));
-    repo.slice("s-1", "T3-cross-file", { test_paths: ["tck/src/main"] });
+    const declare = (test_paths) => {
+      const repo = new Repo().slice("s-1", "T3-cross-file", { test_paths });
+      return [repo, path.join(repo.work, "tck/src/main/App.kt")];
+    };
+    for (const paths of [undefined, ["**"]]) {
+      const [repo, file] = declare(paths);
+      assertDenied(edit(repo.work, file), undefined, `${paths}`);
+    }
+    const [repo, file] = declare(["tck/src/main"]);
     assertAllowed(edit(repo.work, file));
     assertDenied(edit(repo.work, repo.app));
-    repo.slice("s-1", "T3-cross-file", { test_paths: ["**"] });
-    assertDenied(edit(repo.work, file));
+  });
+
+  test("F-08: a worktree below the git directory is guarded like any other", () => {
+    const repo = slicedRepo();
+    const tree = path.join(repo.collab, "wt/x");
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "worktree", "add", "-q", tree, "feat/sample");
+    assertDenied(edit(repo.work, path.join(tree, "src/app.py")), /tier_routing/);
+    assertAllowed(edit(repo.work, path.join(tree, "tests/test_app.py")));
+    for (const file of ["slices/s-1.json", "runs/r-1/probe.py"]) assertAllowed(edit(tree, path.join(repo.collab, file)), file);
+    repo.arm();
+    assertDenied(edit(repo.work, path.join(tree, "tests/test_app.py")), /scope=branch:feat\/sample/);
+    assertAllowed(edit(repo.work, repo.app), "main is another scope");
   });
 });
 
@@ -888,6 +1075,16 @@ describe("hooks: robustness", () => {
     assert.equal(starts("pre-invocation", payload(linked)), 1);
     assert.equal(starts("pre-tool-use", toolCall(none, "edit_file", { Path: `${none}/a\\b.py` })), 1, "a backslash");
 
+    // What a file says is no path of the call, and a relative path counts from the working directory.
+    const about = `see "${linked}/a.py",\n${linked}/b.py and /*\n * ${linked} */\n`;
+    assert.equal(starts("pre-tool-use", toolCall(plain.work, "write_file", { Content: about, Path: path.join(plain.work, "a.md") })), 0);
+    const beside = path.dirname(linked);
+    assert.equal(starts("pre-tool-use", toolCall(beside, "edit_file", { Path: `${path.basename(linked)}/a.py` })), 1);
+    assert.equal(starts("pre-tool-use", toolCall(beside, "edit_file", { Path: "elsewhere/a.py" })), 0);
+    for (const line of [`echo ok\n${linked}/run.sh`, `ls\t${linked}`, `git -C${linked} status`, `: ; ls ${linked}`, `ls '${linked}'`, `ls "${linked}"`]) {
+      assert.equal(starts("pre-tool-use", toolCall(none, "run_command", { CommandLine: line })), 1, line);
+    }
+
     // Every way to name another repository in a command, from a directory outside of any.
     const repo = new Repo().arm();
     const lines = [
@@ -906,7 +1103,7 @@ describe("hooks: robustness", () => {
     assertDenied(hook("pre-tool-use", call, { cwd: path.dirname(HOOK_SH), script: "breaker-hook.sh" }));
     assertDenied(hook("pre-tool-use", call, { env: { CDPATH: TMP } }));
     const bin = mkdir("bin");
-    for (const tool of ["sh", "dirname"]) {
+    for (const tool of ["sh", "dirname", "cat"]) {
       const found = ["/bin", "/usr/bin"].map((d) => path.join(d, tool)).find((p) => fs.existsSync(p));
       fs.symlinkSync(found, path.join(bin, tool));
     }
@@ -916,20 +1113,31 @@ describe("hooks: robustness", () => {
 
   });
 
-  test("23: a large file is judged well within the timeout", () => {
+  test("F-11: a large file is judged within half a second, and so is a long command", () => {
     const repo = new Repo().arm();
     const none = mkdir("no-repo");
-    // All kinds of words, none of which starts Python; the path comes last, so that all of them are looked at.
-    const content = "x = \"a\" # /etc /* 'é' */ | & ; = ( ) * ? \"b/c\" // d".repeat(10000);
-    const call = (dir) => ({ cwd: dir, toolCall: { name: "write_file", args: { Content: content, Path: path.join(dir, "src/app.py") } } });
-    for (const [dir, check] of [[repo.work, assertDenied], [none, assertAllowed]]) {
-      const input = JSON.stringify(call(dir));
-      assert.ok(input.length > 500_000);
-      const start = performance.now();
-      check(hook("pre-tool-use", input));
-      const { timeout } = readJson(HOOKS_JSON)["ahoo-circuit-breaker"].PreToolUse[0].hooks[0];
-      const seconds = (performance.now() - start) / 1000;
-      assert.ok(seconds < timeout, `${seconds.toFixed(1)}s`);
+    // All kinds of words, and the path behind them.
+    const words = "x = \"a\" # /etc /* 'é' */ | & ; = ( ) * ? \"b/c\" // d\n";
+    const file = (dir, content) => toolCall(dir, "write_file", { Content: content, Path: path.join(dir, "src/app.py") });
+    const command = (dir, text) => toolCall(dir, "run_command", { CommandLine: `cat >notes.md <<'EOF'\n${text}EOF\ngit push` });
+    const cases = [
+      [file(repo.work, words.repeat(20_000)), assertDenied, 1024 * 1024],
+      [file(none, words.repeat(20_000)), assertAllowed, 1024 * 1024],
+      [file(repo.work, words.repeat(900)), assertDenied, 0], // less than what goes to Python unseen
+      [file(none, words.repeat(900)), assertAllowed, 0],
+      [command(repo.work, words.repeat(900)), assertDenied, 0],
+      [command(none, words.repeat(900)), assertAllowed, 0],
+    ];
+    for (const [call, check, size] of cases) {
+      const input = JSON.stringify(call);
+      assert.ok(input.length > size && (size || input.length < 65536), `${input.length}`);
+      // The best of three: another process that is busy meanwhile says nothing about the hook.
+      const times = [1, 2, 3].map(() => {
+        const start = performance.now();
+        check(hook("pre-tool-use", input));
+        return performance.now() - start;
+      });
+      assert.ok(Math.min(...times) < 500, `${call.toolCall.name} ${input.length}: ${times.map(Math.round)} ms`);
     }
   });
 

@@ -72,7 +72,7 @@ Every run, finished or refused, prints one line, `<status> <receipt.json>`, and 
 
 ## 4. Circuit Breaker & Complexity Routing Guard
 
-Inside a git repository, `claude-run.sh` asks [circuit-breaker.py](./scripts/circuit-breaker.py) (standard library only, run as `python3 -B -I -S`) before it launches `claude`, and reports the outcome back afterwards. The state lies in `$GITDIR/collab/breakers/`, is shared by all worktrees, and follows the branch, its slice ids, and its review sessions, so omitting `-S` or resuming an old session does not get around it.
+Inside a git repository, `claude-run.sh` asks [circuit-breaker.py](./scripts/circuit-breaker.py) (standard library only, run as `python3 -B -I -S`) before it launches `claude`, and reports the outcome back afterwards. The state lies in `$GITDIR/collab/breakers/`, is shared by all worktrees, and follows the branch, its slice ids, and its review sessions, so omitting `-S` or resuming an old session does not get around it. Nor does `-B`: a run counts for the branch that is checked out in `-C`, and a different `-B` only adds the open breakers of that branch. On a detached HEAD (except in a tree of `review-tree.sh`, which knows its branch), `-B` names the branch.
 
 | stdout | Exit | Meaning |
 | :--- | :---: | :--- |
@@ -94,8 +94,8 @@ On exit `76`, never retry or reword the same call. stderr names the rule and the
 | `doctor` | every role | `wrong_model`, `tree_modified` |
 
 - **Review loops go to `implement` first:** when Round 2 regresses or Round 3 still has open blockers, hand all of them to **one** bounded `implement` run. If the loop trips again after that fix, the breaker asks for `architect`. Rules: [references/review.md](./references/review.md).
-- **No blind `implement` series (`implement_unverified`):** after a successful `implement`, the next one is refused until a review ran or a gate was recorded with `circuit-breaker.py test -- <gate command>`. A `pass` clears the red-gate record and any directive (non-blocking) breaker. When the gate is still red after two `implement` runs in a row, the third is refused as `implement_stall`, which goes to `architect`. Details: [references/implement.md](./references/implement.md).
-- **T3/T4 slices need a real `implement` run (`tier_routing`):** a slice file in `$GITDIR/collab/slices/*.json` whose `branch` matches and whose `tier` is T3 or T4 activates this guard; `-T` alone never does. `review` and `rereview` are refused while production source files changed without a successful `implement` run. Changes of docs, configuration, and tests pass; `test_paths` in the slice file declares test directories with unusual names.
+- **No blind `implement` series (`implement_unverified`):** after a successful `implement`, the next one is refused until a review ran or a gate was recorded with `circuit-breaker.py test -- <gate command>`. A `pass` clears the red-gate record, the stalls counted so far (unless a blocking breaker is open), and any directive (non-blocking) breaker. When the gate is still red after two `implement` runs in a row, the third is refused as `implement_stall`, which goes to `architect`. Details: [references/implement.md](./references/implement.md).
+- **T3/T4 slices need a real `implement` run (`tier_routing`):** a slice file in `$GITDIR/collab/slices/*.json` whose `branch` matches and whose `tier` is T3 or T4 activates this guard; `-T` alone never does. `review` and `rereview` are refused while production source files changed without a successful `implement` run. Changes of docs, configuration, and tests pass; `test_paths` in the slice file declares test directories with unusual names, and like `tier` it is locked by the first run or refusal. The change is measured from the default branch, or from `-M` if that is older; without a default branch, from `-M`, `base_sha` of the slice, or `collab-base`. A `-M` that does not resolve, or that is `HEAD` itself, is refused.
 
 Inspect and resolve from inside the repository, or with `--cwd <worktree>`:
 
@@ -108,7 +108,7 @@ Inspect and resolve from inside the repository, or with `--cwd <worktree>`:
 ./scripts/circuit-breaker.py main-broken clear --reason "<why>"
 ```
 
-- **`override` is a decision of the user, never yours.** Run it only when they explicitly said so, with their reason. It waives one thing per call: the open breaker (the counters stay, so the next blocked review trips again), else a corrupt state file (moved aside, not deleted), else the missing `implement` run of a T3/T4 slice.
+- **`override` is a decision of the user, never yours.** Run it only when they explicitly said so, with their reason. It waives one thing per call: the open breaker (the counters stay, so the next blocked review trips again), else a corrupt state file (moved aside, not deleted), else the missing `implement` run of a T3/T4 slice (`--scope slice:s-1` finds the branch by itself).
 - **Synthetic runs (`AHOO_SWARM_NO_TELEMETRY=1`)** still stop at a stored OPEN breaker, but bypass the `GUARD` rules, record nothing, and trip nothing. Their receipts say `synthetic: true`: never ship on one.
 
 ## 5. Non-Negotiable Runner Guardrails & CLI Pitfalls

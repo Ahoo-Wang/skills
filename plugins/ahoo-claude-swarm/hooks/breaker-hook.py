@@ -88,7 +88,7 @@ def _workspaces(payload: dict) -> list[str]:
 def _cwd(payload: dict, args: dict | None = None) -> str:
     base = _text(payload, "cwd") or next(iter(_workspaces(payload)), "")
     own = _text(args, "Cwd", "cwd")
-    return os.path.join(base, own) if own else base
+    return _join(base, own) if own else base
 
 
 def _context(cb, path: str) -> dict | None:
@@ -134,7 +134,8 @@ def _blocking_breaker(cb, gitdir: str, info: dict, with_repo: bool) -> dict | No
 
 # Marks put into the text between the scanner and shlex. They are removed from the input first.
 _OP, _REDIRECT, _SUBST = "\x01", "\x02", "\x03"
-_MARKS_RE = re.compile("[\x01-\x03]")
+_VAR, _QUOTED_VAR = "\x04", "\x05"  # in front of a variable that the shell expands, so not in '$X' or \$X
+_MARKS_RE = re.compile("[\x01-\x05]")
 
 _OPERATOR_RE = re.compile(r"&&|\|\||\|&|;;&?|;&|[;&|()\n]")
 _REDIRECT_RE = re.compile(r"&>>?|<<<|<<-?|<>|<&|<|>>|>\||>&|>")
@@ -142,6 +143,8 @@ _REDIRECT_FD_RE = re.compile(r"\d+(?=[<>])")
 _HEREDOC_WORD_RE = re.compile(r"""[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>'"\\])+)""")
 _ASSIGNMENT_RE = re.compile(r"\A([A-Za-z_]\w*)=(.*)\Z", re.DOTALL)
 _SUBST_RE = re.compile(_SUBST + r"(\d+)" + _SUBST)
+_NAME_RE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
+_MARKED_VAR_RE = re.compile("([%s%s])" % (_VAR, _QUOTED_VAR) + _NAME_RE.pattern)
 
 _KEYWORDS = ("{", "!", "if", "then", "elif", "else", "while", "until", "do")
 _MAX_DEPTH = 4
@@ -159,25 +162,48 @@ def _join(directory: str, path: str) -> str:
     return os.path.normpath(os.path.join(directory, os.path.expanduser(path)))
 
 
-def _closing_parens(text: str, i: int, depth: int) -> int:
-    """The index behind the parenthesis that brings `depth` down to 0 (within `$((`)."""
+def _scan_body(text: str, i: int, arithmetic: bool, scripts: list, depth: int, quoted: bool) -> tuple[str, int]:
+    """Skip the inside of `${...}` or `$((...))`: (what stands for it, index behind it).
+
+    The shell runs the commands in it, as those of `${x:-$(git push)}`, so a reference to each is kept.
+    """
+    refs, level, in_quotes = "", 2 if arithmetic else 1, False
     while i < len(text):
-        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "`" or text.startswith(("$(", "${"), i):
+            word, i = _scan_expansion(text, i, scripts, depth + 1, quoted or in_quotes)
+            refs += "".join("$" + m.group() for m in _SUBST_RE.finditer(word))
+            continue
+        if arithmetic:
+            level += {"(": 1, ")": -1}.get(c, 0)
+        elif c == '"':
+            in_quotes = not in_quotes
+        elif c == "'" and not quoted and not in_quotes:
+            i = text.find("'", i + 1)
+            if i < 0:
+                break
+        elif c == "}" and not in_quotes:
+            level = 0
         i += 1
-        if depth == 0:
-            return i
-    raise _Malformed("unclosed arithmetic expansion")
+        if level == 0:
+            return "$_" + refs, i
+    raise _Malformed("unclosed expansion")
 
 
-def _scan_expansion(text: str, i: int, scripts: list, depth: int) -> tuple[str, int]:
+def _scan_expansion(text: str, i: int, scripts: list, depth: int, quoted: bool) -> tuple[str, int]:
     """(what stands for the expansion at `i`, index behind it). The commands in it are added to `scripts`."""
+    if depth > 20:
+        raise _Malformed("nested too deeply")
     if text.startswith("${", i):
-        end = text.find("}", i)
-        if end < 0:
-            raise _Malformed("unclosed parameter expansion")
-        return "$_", end + 1
+        plain = _NAME_RE.match(text, i)
+        if plain:
+            return (_QUOTED_VAR if quoted else _VAR) + plain.group(), plain.end()
+        return _scan_body(text, i + 2, False, scripts, depth, quoted)
     if text.startswith("$((", i):
-        return "$_", _closing_parens(text, i + 3, 2)
+        return _scan_body(text, i + 3, True, scripts, depth, quoted)
     if text[i] == "`":
         body = re.compile(r"((?:[^`\\]|\\.)*)`", re.DOTALL).match(text, i + 1)
         if not body:
@@ -226,9 +252,14 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
             i += 2
             continue
         if c == "`" or text.startswith(("$(", "${"), i) or (not quoted and text.startswith(("<(", ">("), i)):
-            word, i = _scan_expansion(text, i, scripts, depth)
+            word, i = _scan_expansion(text, i, scripts, depth, quoted)
             out.append(word)
             in_word = True
+            continue
+        if c == "$" and _NAME_RE.match(text, i):
+            out.append((_QUOTED_VAR if quoted else _VAR) + c)
+            in_word = True
+            i += 1
             continue
         if quoted or c == '"':
             quoted = quoted != (c == '"')
@@ -289,17 +320,18 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
 class _Command:
     """A simple command, with the directory and the environment that the commands before it have left."""
 
-    __slots__ = ("argv", "env", "cwd", "sure", "before", "after", "keyword", "nested")
+    __slots__ = ("argv", "env", "variables", "cwd", "sure", "before", "after", "keyword", "nested")
 
-    def __init__(self, argv, env, cwd, sure, before="", after="", keyword=False, nested=False) -> None:
+    def __init__(self, argv, env, variables, cwd, sure, before="", after="", keyword=False, nested=False) -> None:
         self.argv, self.env = argv, env  # `env` holds only what the command line itself sets
+        self.variables = variables  # those of the shell, which only `eval` still sees
         self.cwd, self.sure = cwd, sure  # not sure after `cd "$DIR"`: `cwd` is then the last one known
         self.before, self.after = before, after  # the operators around it
         self.keyword, self.nested = keyword, nested  # behind `if`, `!` and the like; in a substitution
 
     def but(self, argv: list, env: dict | None = None, cwd: str | None = None) -> "_Command":
         env, cwd = self.env if env is None else env, self.cwd if cwd is None else cwd
-        return _Command(argv, env, cwd, self.sure, self.before, self.after, self.keyword, self.nested)
+        return _Command(argv, env, self.variables, cwd, self.sure, self.before, self.after, self.keyword, self.nested)
 
     @property
     def program(self) -> str:
@@ -315,6 +347,22 @@ class _State:
     def copy(self) -> "_State":
         return _State(self.cwd, self.sure, dict(self.env), dict(self.variables))
 
+    def expand(self, word: str) -> str:
+        """Put in the variables that the command line itself has set. All others stay as they are written."""
+
+        def value(m) -> str:
+            name = m.group(2) or m.group(3)
+            known = self.variables.get(name, self.env.get(name, "$"))
+            return m.group()[1:] if "$" in known or "`" in known else known
+
+        return _MARKED_VAR_RE.sub(value, word)
+
+    def words(self, word: str) -> list[str]:
+        """The same as arguments: `$X` is split into words, and is none when it is empty, unless it is quoted."""
+        text = self.expand(word)
+        m = _MARKED_VAR_RE.fullmatch(word)
+        return text.split() if m and m.group(1) == _VAR else [text]
+
     def apply(self, argv: list, assigned: dict) -> None:
         if not argv:
             self.variables.update(assigned)
@@ -329,25 +377,28 @@ class _State:
                 self.sure = self.sure or os.path.isabs(os.path.expanduser(target))
         elif argv[0] == "popd":
             self.sure = False
-        elif argv[0] == "export":
+        elif argv[0] in ("export", "declare", "typeset", "readonly", "local"):
             for word in argv[1:]:
                 m = _ASSIGNMENT_RE.match(word)
                 if m:
-                    self.env[m.group(1)] = m.group(2)
-                elif word in self.variables:
-                    self.env[word] = self.variables[word]
+                    self.variables[m.group(1)] = m.group(2)
+                name = m.group(1) if m else word
+                if argv[0] == "export" and name in self.variables:
+                    self.env[name] = self.variables[name]
         elif argv[0] == "unset":
             for word in argv[1:]:
                 self.env.pop(word, None)
                 self.variables.pop(word, None)
 
 
-def _parse(text: str, cwd: str, sure: bool = True, env: dict | None = None) -> list[_Command]:
+def _parse(
+    text: str, cwd: str, sure: bool = True, env: dict | None = None, variables: dict | None = None
+) -> list[_Command]:
     """The simple commands of a command line in order; raises ValueError when it cannot be parsed."""
     scripts: list[str] = []
     clean = _scan(_MARKS_RE.sub("", text), 0, False, scripts)[0]
     commands: list[_Command] = []
-    _collect(clean, scripts, _State(cwd, sure, dict(env or {}), {}), False, commands)
+    _collect(clean, scripts, _State(cwd, sure, dict(env or {}), dict(variables or {})), False, commands)
     return commands
 
 
@@ -395,11 +446,11 @@ def _collect_one(
         m = _ASSIGNMENT_RE.match(plain[start])
         if not m:
             break
-        assigned[m.group(1)] = m.group(2)
+        assigned[m.group(1)] = state.expand(m.group(2))
         start += 1
-    argv = plain[start:]
-    env = dict(state.env, **assigned)
-    commands.append(_Command(argv, env, state.cwd, state.sure, before, after, keyword, nested))
+    argv = [part for word in plain[start:] for part in state.words(word)]
+    env, variables = dict(state.env, **assigned), dict(state.variables)
+    commands.append(_Command(argv, env, variables, state.cwd, state.sure, before, after, keyword, nested))
     if before != "||":  # in `cd DIR || exit` the first one is assumed to have worked
         state.apply(argv, assigned)
 
@@ -431,27 +482,55 @@ def _options(args: list, short: str = "", long: tuple = ()) -> tuple[list, list]
     return found, args[i:]
 
 
+# Programs that run the command in their arguments: the options in front of it that take a value.
+_WRAPPERS = {
+    "nohup": ("", ()),
+    "setsid": ("", ()),
+    "builtin": ("", ()),
+    "command": ("", ()),
+    "exec": ("a", ()),
+    "time": ("fo", ()),
+    "nice": ("n", ("--adjustment",)),
+    "caffeinate": ("tw", ()),
+    "stdbuf": ("ioe", ("--input", "--output", "--error")),
+    "xargs": (
+        "IJLnPsEdaRS",
+        ("--max-args", "--max-procs", "--max-chars", "--arg-file", "--delimiter", "--process-slot-var"),
+    ),
+    "env": ("uCPS", ("--unset", "--chdir", "--split-string")),
+    "sudo": (
+        "ugChprtTUDR",
+        ("--user", "--group", "--close-from", "--host", "--prompt", "--role", "--type", "--command-timeout",
+         "--other-user", "--chdir", "--chroot"),
+    ),
+}
+
+
 def _unwrap(cmd: _Command) -> _Command:
-    """The command behind `env`, `timeout` and the like."""
+    """The command behind `env`, `sudo`, `timeout` and the like."""
     while cmd.argv:
         program, args = cmd.program, cmd.argv[1:]
-        if program == "env":
-            opts, rest = _options(args, "uCPS", ("--unset", "--chdir", "--split-string"))
+        if program in ("env", "sudo"):
+            opts, rest = _options(args, *_WRAPPERS[program])
             env, cwd = dict(cmd.env), cmd.cwd
             for name, value in opts:
-                if name in ("-i", "--ignore-environment"):
+                if name in ("-C", "-D", "--chdir") and _is_literal(value) and (program, name) != ("sudo", "-C"):
+                    cwd = _join(cwd, value)
+                elif program == "sudo":
+                    continue
+                elif name in ("-i", "--ignore-environment"):
                     env = {}
                 elif name in ("-u", "--unset"):
                     env.pop(value, None)
-                elif name in ("-C", "--chdir") and _is_literal(value):
-                    cwd = _join(cwd, value)
+                elif name in ("-S", "--split-string"):
+                    rest = value.split() + rest
             while rest and _ASSIGNMENT_RE.match(rest[0]):
                 name, _, value = rest[0].partition("=")
                 env[name] = value
                 rest = rest[1:]
             cmd = cmd.but(rest, env, cwd)
-        elif program in ("nohup", "command", "exec", "time", "nice"):
-            opts, rest = _options(args, {"exec": "a", "time": "fo", "nice": "n"}.get(program, ""), ("--adjustment",))
+        elif program in _WRAPPERS:
+            opts, rest = _options(args, *_WRAPPERS[program])
             if program == "command" and any(name in ("-v", "-V") for name, _ in opts):
                 rest = []  # only asks where it is
             cmd = cmd.but(rest)
@@ -465,14 +544,18 @@ def _unwrap(cmd: _Command) -> _Command:
 def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
     """What a command runs in the end, also behind an interpreter: `bash -c '...'`, `python3 script.py`."""
     cmd = _unwrap(cmd)
+
+    def script(text: str, variables: dict | None = None) -> list[_Command]:
+        inner = _parse(text, cmd.cwd, cmd.sure, cmd.env, variables) if depth < _MAX_DEPTH else []
+        return [found for c in inner for found in _executed(c, depth + 1)]
+
+    if cmd.program == "eval":
+        return script(" ".join(_options(cmd.argv[1:])[1]), cmd.variables)
     if cmd.program in ("bash", "sh", "zsh", "dash"):
         opts, rest = _options(cmd.argv[1:], "oO", ("--rcfile", "--init-file"))
         names = {name for name, _ in opts}
         if "-c" in names:
-            if not rest or depth >= _MAX_DEPTH:
-                return []
-            inner = _parse(rest[0], cmd.cwd, cmd.sure, cmd.env)
-            return [found for c in inner for found in _executed(c, depth + 1)]
+            return script(rest[0]) if rest else []
         # `-n` only checks the syntax, and `-s` reads the script from elsewhere.
         return [] if names & {"-n", "-s"} else [cmd.but(rest)]
     if _is_python(cmd.program):
@@ -509,7 +592,7 @@ def _pre_edit(payload: dict, args: dict) -> dict:
     target = _text(args, "Path", "path", "TargetFile", "target_file", "file_path")
     if not target:
         return {}
-    target = os.path.join(_cwd(payload, args), target)
+    target = _join(_cwd(payload, args), target)
     cb = _breaker()
     ctx = _context(cb, target)
     if ctx is None or not cb.has_swarm_state(ctx["git_common_dir"]):
@@ -592,21 +675,28 @@ def _judge_claude_run(cmd: _Command) -> dict:
         )
     if role not in ROLES:
         return {}
-    branch, slice_id, base, slice_file = (
-        given[flag] if _is_literal(given.get(flag, "")) else "" for flag in ("-B", "-S", "-M", "-l")
+    branch, slice_id, base, resume, slice_file = (
+        given[flag] if _is_literal(given.get(flag, "")) else "" for flag in ("-B", "-S", "-M", "-r", "-l")
     )
     if slice_file and not slice_id:
         slice_id = _slice_id_of(_join(cmd.cwd, slice_file))
+    # In an unknown worktree another branch may be checked out than here: only the one that is named counts.
+    directory = target if sure or not branch else ""
     kept = dict(os.environ)
     if synthetic:
         os.environ["AHOO_SWARM_NO_TELEMETRY"] = "1"  # judge the run as what it claims to be
     try:
-        res = cb.check_preflight_decision(gitdir, role, branch=branch, slice_id=slice_id, cwd=target, base_ref=base)
+        res = cb.check_preflight_decision(
+            gitdir, role, branch=branch, slice_id=slice_id, cwd=directory, base_ref=base, resume=resume
+        )
     finally:
         if synthetic:
             os.environ.clear()
             os.environ.update(kept)
     if res["allow"] or res["exit_code"] != 76 or res["rule"] == "state_corrupt":
+        return {}
+    if res["tripped"]:
+        # Nothing is stored yet, so nobody could resolve it: claude-run.sh opens this breaker, free of charge.
         return {}
     if res["rule"] == "tier_routing" and not sure:
         return {}
@@ -622,8 +712,84 @@ def _slice_id_of(path: str) -> str:
     return found or os.path.splitext(os.path.basename(path))[0]
 
 
+def _branch_breaker(cb, ctx: dict, branch: str) -> dict | None:
+    """The breaker that holds `branch`, checked out or not. That of the repository holds every one."""
+    gitdir = ctx["git_common_dir"]
+    info = cb.inspect_scope(gitdir, branch=branch) if branch else _inspect(cb, ctx)
+    return _blocking_breaker(cb, gitdir, info, with_repo=True)
+
+
 def _judge_ship(cmd: _Command) -> dict:
-    return _judge_delivery(cmd, cmd.cwd, raw_push=False)
+    """ship-gate.sh reads main-broken.json itself, and knows the base that it has to be compared with."""
+    cb = _breaker()
+    ctx = _context(cb, cmd.cwd)
+    breaker = _branch_breaker(cb, ctx, ctx["branch"]) if ctx else None
+    return _decision("deny", cb.format_breaker_directive(breaker)) if breaker else {}
+
+
+def _git_context(cb, cmd: _Command, opts: list) -> dict | None:
+    """The checkout that a git command works on, by its -C, --git-dir and --work-tree."""
+    target, git_dir, work_tree = cmd.cwd, cmd.env.get("GIT_DIR", ""), ""
+    for name, value in opts:
+        if name == "-C" and _is_literal(value):
+            target = _join(target, value)
+        elif name == "--git-dir":
+            git_dir = value
+        elif name == "--work-tree":
+            work_tree = value
+    # git takes both as relative to the directory that -C leads to.
+    work_tree = _join(target, work_tree) if _is_literal(work_tree) else target
+    if _is_literal(git_dir):
+        git_dir = _join(target, git_dir)
+        if os.path.isabs(git_dir) and os.path.isfile(os.path.join(git_dir, "HEAD")):
+            return cb.context_of_git_dir(git_dir, work_tree)
+        return _context(cb, git_dir)  # the file `.git` of a linked worktree
+    return _context(cb, target) or _context(cb, work_tree)
+
+
+_PUSH_ALL = ("--all", "--branches", "--mirror")
+
+
+def _push_arguments(args: list) -> tuple[list, list]:
+    """(names of the options, remote and refspecs) of `git push`, which takes options behind the refspecs as well."""
+    names, words = [], []
+    while args:
+        opts, args = _options(args, "o", ("--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"))
+        names += [name for name, _ in opts]
+        words += args[:1]
+        args = args[1:]
+    return names, words
+
+
+def _pushed(args: list, current: str) -> tuple[list, bool, bool]:
+    """(branches that a push reads or writes, whether it pushes all of them, whether some cannot be told)."""
+    names, words = _push_arguments(args)
+
+    def given(*options: str) -> bool:
+        return any(option.startswith(name) for name in names for option in options)  # git takes `--mir`, too
+
+    def branch_of(ref: str) -> str:
+        ref = re.split(r"[~^]|@\{", ref)[0]  # feat/x~0 is what feat/x is
+        if ref in ("", "@", "HEAD"):
+            return current
+        return ref[len("heads/") :] if ref.startswith("heads/") else _breaker().norm_branch(ref)
+
+    everything, unknown, branches = given(*_PUSH_ALL), False, []
+    deletes = "-d" in names or given("--delete")
+    for spec in words[1:]:
+        if spec.startswith("^"):
+            continue
+        source, colon, target = spec[spec.startswith("+") :].partition(":")
+        if not _is_literal(spec) or re.match(r"[0-9a-f]{7,64}\Z", source):
+            unknown = True
+            branches.append(current)
+        elif "*" in spec or not (source or target):  # `:` pushes all branches that both sides have
+            everything = True
+        elif not deletes and source:
+            branches.append(branch_of(source))
+        if target or not colon:
+            branches.append(branch_of(target or source))
+    return list(dict.fromkeys(b for b in branches if _is_literal(b))) or [current], everything, unknown
 
 
 def _judge_git(cmd: _Command) -> dict:
@@ -634,25 +800,22 @@ def _judge_git(cmd: _Command) -> dict:
     )
     if rest[:1] != ["push"]:
         return {}
-    target = cmd.cwd
-    for name, value in opts:
-        if name == "-C" and _is_literal(value):
-            target = _join(target, value)
-    return _judge_delivery(cmd, target, raw_push=True)
-
-
-def _judge_delivery(cmd: _Command, target: str, raw_push: bool) -> dict:
     cb = _breaker()
-    ctx = _context(cb, target)
+    ctx = _git_context(cb, cmd, opts)
     if ctx is None:
         return {}
     gitdir = ctx["git_common_dir"]
-    breaker = _blocking_breaker(cb, gitdir, _inspect(cb, ctx), with_repo=True)
+    branches, everything, unknown = _pushed(rest[1:], ctx["branch"])
+    breaker = next(filter(None, (_branch_breaker(cb, ctx, branch) for branch in branches)), None)
+    hint = ""
+    if breaker is None and (everything or unknown):
+        blocking = (b for b in cb.list_open_breakers(gitdir) if b["level"] == "block" and not b["corrupt"])
+        breaker = next(blocking, None)
+        hint = "" if everything else "\nIf the push is for another branch, name that one literally: a hook cannot expand it."
     if breaker is not None:
-        return _decision("deny", cb.format_breaker_directive(breaker))
+        return _decision("deny", cb.format_breaker_directive(breaker) + hint)
     marker = os.path.join(gitdir, "collab", "main-broken.json")
-    # ship-gate.sh reads the marker itself, and knows the base that it has to be compared with.
-    if not raw_push or not os.path.isfile(marker) or cmd.env.get("AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX") == "1":
+    if not os.path.isfile(marker) or cmd.env.get("AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX") == "1":
         return {}
     try:
         with open(marker, "r", encoding="utf-8") as f:

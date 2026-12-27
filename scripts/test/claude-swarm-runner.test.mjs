@@ -429,6 +429,28 @@ describe("claude-run.sh: a review loop that does not converge", parallel, () => 
     assert.equal(new Set(subjects).size, 3);
     for (const subject of subjects) assert.match(subject, new RegExp(`^${tree}\\+[0-9a-f]{64}$`));
   });
+
+  test("F-03: after an approved round, a slow reviewer of the next tree still counts", async () => {
+    const slow = async (verdict) => {
+      const repo = new Repo();
+      assertClear(await repo.review([]));
+      repo.commit();
+      const [started, release] = ["started", "release"].map((n) => path.join(repo.home, n));
+      const run = repo.review(null, { reply: { ...reviewed(blockers(1), verdict), touch: started, waitFor: release } });
+      await appears(started);
+      assertClear(await repo.review([]));
+      write(release, "");
+      const { cycle_id } = repo.state();
+      const done = await run;
+      assert.equal(repo.state().cycle_id, cycle_id);
+      const [round, ...more] = repo.state().rounds;
+      assert.deepEqual([Object.keys(round.reviews).length, more], [2, []]);
+      return done;
+    };
+    const [blocked, escalated] = await Promise.all([slow(), slow("escalate_architecture")]);
+    assertClear(blocked);
+    assertTripped(escalated, "escalate_architecture", "architect");
+  });
 });
 
 describe("claude-run.sh: implement and architect", parallel, () => {
@@ -511,6 +533,37 @@ describe("claude-run.sh: implement and architect", parallel, () => {
     assertClear(await repo.implement());
     assertClear(await repo.review([]));
     assertClear(await repo.implement());
+    assert.deepEqual(repo.state().implement, { pending: "build", fix_ok: false, stalls: 0 }, "no fix (F-02)");
+  });
+
+  test("F-01, F-04: implement_stall takes two red gates, and an override lets one run through", async () => {
+    const repo = new Repo();
+    assertClear(await repo.implement());
+    assert.equal((await repo.gate("false")).code, 1);
+    for (let i = 0; i < 2; i++) assertClear(await repo.implement({ reply: API_ERROR }), 1, "api_error");
+    assertClear(await repo.implement());
+    assert.equal((await repo.gate("false")).code, 1);
+    assert.equal((await repo.refused("implement", "implement_stall")).cb.tripped, true);
+    assert.equal((await repo.refused("implement", "implement_stall")).cb.tripped, false, "it is stored by now");
+    assert.equal((await repo.override()).code, 0);
+    assertClear(await repo.implement());
+    assert.equal((await repo.gate("false")).code, 1);
+    await repo.refused("implement", "implement_stall");
+    assertClear(await repo.run("architect"));
+    assertClear(await repo.implement());
+  });
+
+  test("F-05: steps with green gates never stall, and fixes that no review accepts do", async () => {
+    const repo = new Repo();
+    await repo.tripRound3();
+    for (const [n, code] of [[2, 0], [1, 76]]) {
+      assertClear(await repo.implement());
+      assert.equal((await repo.gate("true")).code, 0);
+      assert.deepEqual([repo.state().implement.pending, repo.state().implement.stalls], [null, 0]);
+      const r = await repo.review(blockers(n));
+      if (code) assertTripped(r, "implement_stall", "architect");
+      else assertClear(r);
+    }
   });
 });
 
@@ -540,6 +593,17 @@ describe("claude-run.sh: scopes, overrides and synthetic runs", parallel, () => 
     for (const flags of [["-S", "s-1"], ["-l", file]]) assert.equal((await repo.refused("review", rule, { flags })).receipt.slice_id, "s-1");
     await repo.refused("rereview", rule, { flags: ["-r", first.sid] });
     await repo.refused("review", rule, { flags: ["-B", "feat/x"] });
+  });
+
+  test("F-06: -B takes no run out of the scope of the branch that is checked out", async () => {
+    const flags = ["-B", "feat/other"];
+    const repo = new Repo();
+    await repo.tripRound3({ flags });
+    assert.equal(repo.state().rounds.length, 3);
+    assert.equal(repo.state("branch:feat/other"), undefined);
+    const r = await repo.refused("review", "round3_non_convergence", { flags });
+    assert.match(r.stderr, /^WARNING: branch feat\/other is not the one checked out: this counts for feat\/x$/m);
+    await slicedRepo().refused("review", "tier_routing", { state: "GUARD", flags });
   });
 
   test("14b: -S comes before the slice file, and a file without an id leaves it empty", async () => {
@@ -673,11 +737,34 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
         assert.equal(repo.launches().length, 1);
       }),
     );
-    // A test directory of another name has to be declared.
-    const repo = slicedRepo("T4-high-risk", { "tck/run.py": "\n" });
-    await repo.refused("review", "tier_routing", { state: "GUARD" });
-    repo.slice("s-t3", "T4-high-risk", { test_paths: ["tck"] });
-    assertClear(await repo.review([]));
+    // A test directory of another name has to be declared, and not only when the review was refused (F-10).
+    for (const refusedFirst of [true, false]) {
+      const repo = slicedRepo("T4-high-risk", { "tck/run.py": "\n" });
+      if (refusedFirst) await repo.refused("review", "tier_routing", { state: "GUARD" });
+      repo.slice("s-t3", "T4-high-risk", { test_paths: ["tck"] });
+      if (refusedFirst) await repo.refused("review", "tier_routing", { state: "GUARD" });
+      else assertClear(await repo.review([]));
+    }
+  });
+
+  test("F-07, F-08: neither -M nor the place of the worktree hides a change", async () => {
+    const guard = { state: "GUARD" };
+    const repo = slicedRepo();
+    repo.commit();
+    for (const base of ["HEAD", "HEAD^", "origin/nope", "main"]) {
+      await repo.refused("review", "tier_routing", { ...guard, flags: ["-M", base] });
+    }
+    git(repo.work, "branch", "-m", "main", "develop");
+    await repo.refused("review", "tier_routing", guard);
+
+    const docs = slicedRepo("T3-cross-file", { "docs/a.md": "a\n" });
+    assertClear(await docs.review(blockers(1), { flags: ["-M", "main"] }));
+
+    const inside = slicedRepo();
+    const cwd = path.join(inside.git, "collab/wt/x");
+    git(inside.work, "checkout", "-q", "main");
+    git(inside.work, "worktree", "add", "-q", cwd, "feat/x");
+    await inside.refused("review", "tier_routing", { ...guard, cwd });
   });
 
   test("28: after an implement run, small edits by others do not bring the guard back", async () => {

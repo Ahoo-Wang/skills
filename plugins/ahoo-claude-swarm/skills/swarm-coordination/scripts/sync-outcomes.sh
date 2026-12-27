@@ -28,11 +28,13 @@ PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 # shellcheck source=../../pr-delivery/scripts/forge.sh
 . "$PLUGIN_ROOT/skills/pr-delivery/scripts/forge.sh"
 
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+# Empty when neither variable is set: then there is no global ledger, only the one of the repository.
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 TEL_DIR="$GITDIR/collab/telemetry"
-mkdir -p "$TEL_DIR" "$STATE_DIR"
+mkdir -p "$TEL_DIR"
+[ -z "$STATE_DIR" ] || mkdir -p "$STATE_DIR"
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/sync-outcomes.XXXXXX") || { echo "ERROR: mktemp -d failed" >&2; exit 1; }
 [ -n "$TMP" ] && [ -d "$TMP" ] || { echo "ERROR: invalid temp dir" >&2; exit 1; }
@@ -104,7 +106,7 @@ forge_list_merged_prs_json "$FORGE" "$BASE" "$LIMIT" >"$TMP/prs.json"
 
 # Lock repo-local and global ledgers in fixed order (repo -> global) to avoid deadlock and lost updates.
 acquire_lock "$TEL_DIR/.synced_prs.lock"
-acquire_lock "$STATE_DIR/.synced_prs.lock"
+[ -z "$STATE_DIR" ] || acquire_lock "$STATE_DIR/.synced_prs.lock"
 
 [ -s "$TEL_DIR/runs.jsonl" ] && cp "$TEL_DIR/runs.jsonl" "$TMP/runs.jsonl" || : >"$TMP/runs.jsonl"
 [ -s "$TEL_DIR/ship_events.jsonl" ] && cp "$TEL_DIR/ship_events.jsonl" "$TMP/ships.jsonl" || : >"$TMP/ships.jsonl"
@@ -191,24 +193,26 @@ if [ -n "$new_lines" ]; then
     mv "$repo_tmp" "$SYNCED_FILE"
 
     # Global ledger: replace ONLY rows matching (forge, repo_slug||repo, pr); fail closed on malformed JSON.
-    global_file="$STATE_DIR/synced_prs.jsonl"
-    global_tmp=$(mktemp "$STATE_DIR/.synced_prs.XXXXXX") || { echo "ERROR: mktemp failed in $STATE_DIR" >&2; exit 1; }
-    if [ -s "$global_file" ]; then
-      if ! jq -c --arg repo "$REPO_NAME" --arg slug "$REPO_SLUG" --arg forge "$FORGE" --slurpfile prs_wrap "$TMP/recomputed_prs.json" '
-        ($prs_wrap[0] // []) as $prs
-        | (if ($slug != "" and (.repo_slug // "") != "") then (.repo_slug == $slug) else (.repo == $repo) end) as $same_repo
-        | select((((.forge // "github") == $forge) and $same_repo and ((.pr as $n | ($prs | index($n)) != null))) | not)
-      ' "$global_file" >"$global_tmp"; then
-        rm -f "$global_tmp"
-        echo "ERROR: malformed JSON in $global_file; left untouched" >&2
-        exit 1
+    if [ -n "$STATE_DIR" ]; then
+      global_file="$STATE_DIR/synced_prs.jsonl"
+      global_tmp=$(mktemp "$STATE_DIR/.synced_prs.XXXXXX") || { echo "ERROR: mktemp failed in $STATE_DIR" >&2; exit 1; }
+      if [ -s "$global_file" ]; then
+        if ! jq -c --arg repo "$REPO_NAME" --arg slug "$REPO_SLUG" --arg forge "$FORGE" --slurpfile prs_wrap "$TMP/recomputed_prs.json" '
+          ($prs_wrap[0] // []) as $prs
+          | (if ($slug != "" and (.repo_slug // "") != "") then (.repo_slug == $slug) else (.repo == $repo) end) as $same_repo
+          | select((((.forge // "github") == $forge) and $same_repo and ((.pr as $n | ($prs | index($n)) != null))) | not)
+        ' "$global_file" >"$global_tmp"; then
+          rm -f "$global_tmp"
+          echo "ERROR: malformed JSON in $global_file; left untouched" >&2
+          exit 1
+        fi
       fi
+      cat "$TMP/new.jsonl" >>"$global_tmp"
+      mv "$global_tmp" "$global_file"
     fi
-    cat "$TMP/new.jsonl" >>"$global_tmp"
-    mv "$global_tmp" "$global_file"
   else
     printf '%s\n' "$new_lines" >>"$SYNCED_FILE"
-    printf '%s\n' "$new_lines" >>"$STATE_DIR/synced_prs.jsonl"
+    [ -z "$STATE_DIR" ] || printf '%s\n' "$new_lines" >>"$STATE_DIR/synced_prs.jsonl"
   fi
   count=$(wc -l <"$TMP/new.jsonl" | tr -d ' ')
   echo "SYNCED $count merged PR(s) -> $SYNCED_FILE"

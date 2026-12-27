@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT;
-# Exit 75 = HOLD (active main-broken.json, open circuit breaker of this branch, slice or repository, or file
-# overlap with an open PR).
+# Exit 75 = HOLD (active main-broken.json, open circuit breaker of this branch, slice or repository, T3/T4 slice
+# without an implement run, or file overlap with an open PR).
 # Auto-logs gate verdicts to repo-local & global ship_events.jsonl.
 set -euo pipefail
 
@@ -132,10 +132,7 @@ if ! git merge-tree --write-tree "$up" HEAD >/dev/null 2>&1; then
 fi
 
 # 3. Scan every commit patch, messages, branch, PR title, and PR body for leaks.
-# leak-scan.sh reads the private denylist below $HOME. When HOME is unset, `~` still is the home directory of the
-# account, so the denylist keeps applying.
-if [ -n "${HOME+x}" ]; then LEAK_HOME=$HOME; else LEAK_HOME=~; fi
-if ! HOME="$LEAK_HOME" "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
+if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   log_event "REJECT" "leak_scan_failed" "$tree" "$pid"
   exit 1
 fi
@@ -168,7 +165,8 @@ if [ -f "$GITDIR/collab/main-broken.json" ] && [ "${AHOO_SWARM_ALLOW_MAIN_BROKEN
   fi
 fi
 
-# 4B. Respect open circuit breakers of this branch, slice or repository, under --local-only as well.
+# 4B. Respect open circuit breakers of this branch, slice or repository, under --local-only as well, and hold
+# production code of a T3/T4 slice that no implement run has touched, wherever its review came from.
 # AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not waive them. A breaker of level "directive" does not hold; a state that
 # cannot be evaluated does.
 CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
@@ -177,9 +175,9 @@ SLICE_ID=''
 if [ -n "$SLICE_FILE" ]; then
   SLICE_ID=$(jq -r '.slice_id // ""' "$SLICE_FILE" 2>/dev/null || echo "")
 fi
-if [ -d "$GITDIR/collab/breakers" ]; then
+if [ -d "$GITDIR/collab/breakers" ] || [ -d "$GITDIR/collab/slices" ]; then
   cb_rc=0
-  python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" || cb_rc=$?
+  python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" --base "$up" || cb_rc=$?
   if [ "$cb_rc" -ne 0 ]; then
     log_event "HOLD" "circuit_breaker" "$tree" "$pid"
     if [ "$cb_rc" -ne 75 ]; then
