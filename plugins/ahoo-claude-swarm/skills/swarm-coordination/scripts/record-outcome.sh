@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # record-outcome.sh — Append a difficulty-stratified slice outcome to repo-local & global telemetry ledgers.
+# Omitted -u, -m, -n and -f are filled from the runs of the slice in the repo-local runs.jsonl; a passed flag always wins.
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: record-outcome.sh -s SLICE -c COMBO -r REVIEWER [-T TIER] [-V VERSION] [-p PR] [-n ROUNDS] [-f BLOCKERS_FOUND] [-k BLOCKERS_CONFIRMED] [-g FIRST_PUSH_GREEN] [-x CI_CLASS] [-e ESCAPED] [-d DIRTY] [-w WAIT_MIN] [-m WALL_MIN] [-u USD] [-H HOTSPOTS_CSV] [-N NOTE]
+Usage: record-outcome.sh -s SLICE -c COMBO -r REVIEWER [-T TIER] [-V VERSION] [-p PR] [-n ROUNDS] [-f BLOCKERS_FOUND] [-k BLOCKERS_CONFIRMED] [-g FIRST_PUSH_GREEN] [-x CI_CLASS] [-e ESCAPED] [-d DIRTY] [-w WAIT_MIN] [-m WALL_MIN] [-u USD] [-H HOTSPOTS_CSV] [-N NOTE] [-B BRANCH]
   -T TIER: T1-trivial | T2-localized | T3-cross-file | T4-high-risk (default T2-localized)
   -c COMBO: neon-only | neon+opus-xhigh | opus-arch+opus-xhigh | opus-arch+neon
   -r REVIEWER: opus-xhigh | dual(opus-xhigh+neon-high) | neon-fallback | none
@@ -12,6 +13,8 @@ Usage: record-outcome.sh -s SLICE -c COMBO -r REVIEWER [-T TIER] [-V VERSION] [-
   -x CI_CLASS: none | flake | main_regression | <exact-gate-escape> (default none)
   -e ESCAPED: true | false (default false)
   -d DIRTY: true | false (default false)
+  -n, -f, -m, -u: when omitted, computed from the runs of SLICE in telemetry/runs.jsonl (without any: 1, 0, 0, 0)
+  -B BRANCH: for these, also count the runs on BRANCH that name no slice
 EOF
   exit 64
 }
@@ -33,9 +36,10 @@ PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSO
 STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 
 SLICE='' COMBO='' REVIEWER='' TIER='T2-localized' VER_OVR='' PR=0 ROUNDS=1 B_FOUND=0 B_CONF=0
-FPG=true CI_CLASS=none ESCAPED=false DIRTY=false WAIT_MIN=0 WALL_MIN=0 USD=0 HOTSPOTS='' NOTE=''
+FPG=true CI_CLASS=none ESCAPED=false DIRTY=false WAIT_MIN=0 WALL_MIN=0 USD=0 HOTSPOTS='' NOTE='' BRANCH=''
+HAS_USD=0 HAS_WALL=0 HAS_ROUNDS=0 HAS_BFOUND=0 # 1 once the flag was passed, whatever its value
 
-while getopts 's:c:r:T:V:p:n:f:k:g:x:e:d:w:m:u:H:N:' opt; do
+while getopts 's:c:r:T:V:p:n:f:k:g:x:e:d:w:m:u:H:N:B:' opt; do
   case "$opt" in
     s) SLICE=$OPTARG ;;
     c) COMBO=$OPTARG ;;
@@ -43,18 +47,19 @@ while getopts 's:c:r:T:V:p:n:f:k:g:x:e:d:w:m:u:H:N:' opt; do
     T) TIER=$OPTARG ;;
     V) VER_OVR=$OPTARG ;;
     p) PR=$OPTARG ;;
-    n) ROUNDS=$OPTARG ;;
-    f) B_FOUND=$OPTARG ;;
+    n) ROUNDS=$OPTARG; HAS_ROUNDS=1 ;;
+    f) B_FOUND=$OPTARG; HAS_BFOUND=1 ;;
     k) B_CONF=$OPTARG ;;
     g) FPG=$OPTARG ;;
     x) CI_CLASS=$OPTARG ;;
     e) ESCAPED=$OPTARG ;;
     d) DIRTY=$OPTARG ;;
     w) WAIT_MIN=$OPTARG ;;
-    m) WALL_MIN=$OPTARG ;;
-    u) USD=$OPTARG ;;
+    m) WALL_MIN=$OPTARG; HAS_WALL=1 ;;
+    u) USD=$OPTARG; HAS_USD=1 ;;
     H) HOTSPOTS=$OPTARG ;;
     N) NOTE=$OPTARG ;;
+    B) BRANCH=$OPTARG ;;
     *) usage ;;
   esac
 done
@@ -68,11 +73,46 @@ TEL_DIR="$GITDIR/collab/telemetry"
 mkdir -p "$TEL_DIR"
 [ -z "$STATE_DIR" ] || mkdir -p "$STATE_DIR"
 OUT_FILE="$TEL_DIR/outcomes.jsonl"
+RUNS_FILE="$TEL_DIR/runs.jsonl"
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 HOTSPOTS_JSON='[]'
 if [ -n "$HOTSPOTS" ]; then
   HOTSPOTS_JSON=$(printf '%s' "$HOTSPOTS" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -s .)
+fi
+
+# The omitted metrics, from the runs of this slice. What is missing in AUTO keeps its default, and that is everything
+# when the ledger cannot be read; lines that are not a JSON object are skipped.
+AUTO='{}'
+if [ "$HAS_USD$HAS_WALL$HAS_ROUNDS$HAS_BFOUND" != 1111 ] && [ -r "$RUNS_FILE" ] && [ -s "$RUNS_FILE" ]; then
+  AUTO=$(jq -Rnc \
+    --arg slice "$SLICE" \
+    --arg branch "$BRANCH" \
+    --argjson has_usd "$HAS_USD" \
+    --argjson has_wall "$HAS_WALL" \
+    --argjson has_rounds "$HAS_ROUNDS" \
+    --argjson has_bfound "$HAS_BFOUND" '
+    def num: if type == "number" then . else 0 end;
+    def row_cost: if (.session_cost_usd | type) == "number" then .session_cost_usd else (.cost_usd | num) end;
+    # The rounds of a resumed session repeat what it reported before: take its maximum, and every row without a session.
+    def per_session(value):
+      (([.[] | select((.session_id // "") != "")] | group_by(.session_id) | map(map(value) | max) | add) // 0)
+      + (([.[] | select((.session_id // "") == "") | value] | add) // 0);
+    [
+      inputs | fromjson? | select(type == "object")
+      | select((.synthetic == true or (.circuit_breaker | type == "object" and .synthetic == true)) | not)
+      | select(
+          (.slice_id // "") == $slice
+          or ($branch != "" and (.slice_id // "") == "" and (.branch // "") == $branch)
+        )
+    ] as $runs
+    | [$runs[] | select(.role == "review" or .role == "rereview")] as $reviews
+    | {}
+    | if $has_usd == 0 then .usd = ($runs | per_session(row_cost) * 100 | round / 100) else . end
+    | if $has_wall == 0 then .wall = ((($runs | map(.duration_ms | num) | add) // 0) * 10 / 60000 | round / 10) else . end
+    | if $has_rounds == 0 and ($reviews | length) > 0 then .rounds = ($reviews | length) else . end
+    | if $has_bfound == 0 then .found = ($reviews | per_session(.open_blocking | num)) else . end
+  ' "$RUNS_FILE" 2>/dev/null) || AUTO='{}'
 fi
 
 line=$(jq -nc \
@@ -96,13 +136,14 @@ line=$(jq -nc \
   --argjson usd "$USD" \
   --argjson hs "$HOTSPOTS_JSON" \
   --arg note "$NOTE" \
+  --argjson auto "$AUTO" \
   '{
     ts: $ts, plugin_version: $ver, repo: $repo, slice_id: $slice, tier: $tier,
     pr: $pr, impl_combo: $combo, reviewer_combo: $reviewer,
-    review_rounds: $rounds, blockers_found: $bf, blockers_confirmed: $bc,
+    review_rounds: ($auto.rounds // $rounds), blockers_found: ($auto.found // $bf), blockers_confirmed: $bc,
     first_push_green: $fpg, ci_failure_class: $ci, escaped_defect: $esc,
-    dirty_conflict: $dirty, review_wait_min: $wmin, wall_clock_min: $wall,
-    total_claude_usd: $usd, conflict_files: $hs, note: $note
+    dirty_conflict: $dirty, review_wait_min: $wmin, wall_clock_min: ($auto.wall // $wall),
+    total_claude_usd: ($auto.usd // $usd), conflict_files: $hs, note: $note
   }')
 
 printf '%s\n' "$line" >>"$OUT_FILE"
