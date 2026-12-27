@@ -8,6 +8,10 @@
 #   1  - any other status, or an internal error
 #   64 - invalid usage, or a scope that circuit-breaker.py cannot tell (pass -B)
 #   76 - circuit breaker: `breaker_refused` when claude was not launched, else the status of the finished run
+#
+# claude may read neither the state of this runner nor the credential stores: those under $HOME, those that a
+# variable like KUBECONFIG has moved elsewhere, and what the symbolic links in them lead to. AHOO_SWARM_DENY_READ
+# adds paths to these, separated by colons: absolute, starting with ~/, or relative to -C DIR.
 set -euo pipefail
 
 usage() {
@@ -185,6 +189,24 @@ RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { 
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
 trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"' EXIT
 
+# What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
+lock_file() {
+  [ -f "$1" ] || return 0
+  if command -v chmod >/dev/null 2>&1; then
+    chmod 600 "$1"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -B -I -S -c 'import os, sys; os.chmod(sys.argv[1], 0o600)' "$1"
+  fi
+}
+
+# Creates an empty file that is to be written with `>` afterwards. What was there is removed and not emptied: an old
+# file would keep its mode where nothing can change that, and a symbolic link would be written through. The umask
+# stays in the subshell, because claude must not inherit it for the files that it writes in the repository.
+private_file() {
+  (umask 077; rm -f -- "$1" && : >"$1")
+  lock_file "$1"
+}
+
 # A fresh run gets its session id here, so that a refused receipt names it and is not taken for a resumed session.
 RESUME_SID=$SID
 IS_RESUME=0
@@ -218,6 +240,11 @@ if [ "$IN_GIT" = 1 ]; then
     --ticket "$CB_TICKET" \
     --receipt "$OUT/receipt.json" || cb_rc=$?
   if [ "$cb_rc" -ne 0 ]; then
+    lock_file "$OUT/receipt.json"
+    # An earlier run may have left these, but never as a link. Whoever cannot lock them still has to learn of the refusal.
+    for name in settings.json raw.json stderr.log session_id; do
+      [ -L "$OUT/$name" ] || lock_file "$OUT/$name" || true
+    done
     [ "$cb_rc" -ne 76 ] || printf 'breaker_refused %s\n' "$OUT/receipt.json"
     exit "$cb_rc"
   fi
@@ -239,15 +266,281 @@ for d in ${ADD[@]+"${ADD[@]}"}; do
 done
 [ "$RO" = 0 ] || deny+=("$CWD")
 
-printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" '{
-  sandbox: {
-    enabled: true,
-    failIfUnavailable: true,
-    autoAllowBashIfSandboxed: true,
-    allowUnsandboxedCommands: false,
-    filesystem: { allowWrite: [$tmp], denyWrite: . }
-  }
-}' >"$OUT/settings.json"
+# Prints the absolute path $1 without empty, `.` and `..` segments.
+lexical_path() {
+  local rest="$1/" seg out=''
+  while [ -n "$rest" ]; do
+    seg=${rest%%/*}
+    rest=${rest#*/}
+    case "$seg" in
+      ''|.) ;;
+      ..) out=${out%/*} ;;
+      *) out=$out/$seg ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
+# Prints what the symbolic link $1 holds. Not every PATH has a readlink.
+read_symlink() {
+  if command -v readlink >/dev/null 2>&1; then
+    readlink "$1" 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -B -I -S -c 'import os, sys; print(os.readlink(sys.argv[1]))' "$1" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+# Prints the absolute path $1 with its symbolic links followed, as far as it exists.
+physical_path() {
+  local p="$1" rest='' dir link hops=0
+  while [ "$p" != "/" ]; do
+    case "$p" in */) p=${p%/}; continue ;; esac
+    if dir=$(cd -P -- "$p" 2>/dev/null && pwd -P); then
+      p=$dir
+      break
+    fi
+    if [ -L "$p" ] && [ "$hops" -lt 40 ] && link=$(read_symlink "$p") && [ -n "$link" ]; then
+      hops=$((hops + 1))
+      case "$link" in
+        /*) p=$link ;;
+        *) p=${p%/*}/$link ;;
+      esac
+      continue
+    fi
+    rest=/${p##*/}$rest
+    p=${p%/*}
+    p=${p:-/}
+  done
+  lexical_path "$p$rest"
+}
+
+# Device nodes under /dev (e.g. KUBECONFIG=/dev/null) must never be denied: tools like git open /dev/null at startup.
+is_dev_path() {
+  case "$1" in
+    /dev|/dev/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Adds the absolute path $1 to the denyRead list, and where it leads to, because the OS sandbox sees only that.
+# Whatever leads to / is skipped (it would deny the whole filesystem), and /dev/* is skipped too.
+deny_read=()
+add_deny_read() {
+  local logical physical
+  logical=$(lexical_path "$1")
+  physical=$(physical_path "$1")
+  if [ "$logical" = "/" ] || [ "$physical" = "/" ]; then
+    printf 'WARNING: skipping denyRead path resolving to /: %s\n' "$1" >&2
+    return 0
+  fi
+  if is_dev_path "$logical" || is_dev_path "$physical"; then
+    return 0
+  fi
+  deny_read+=("$logical")
+  [ "$physical" = "$logical" ] || deny_read+=("$physical")
+}
+
+# The same for a path as a user writes it: `~` is $HOME, and leads nowhere without one, and a relative path starts at
+# -C DIR. `~name` is a file of that name.
+add_user_path() {
+  local entry="$1"
+  case "$entry" in
+    '') return 0 ;;
+    /*) ;;
+    '~'|'~/'*)
+      [ -n "$HOME_DIR" ] || return 0
+      entry=$HOME_DIR${entry#'~'}
+      ;;
+    *) entry=$CWD/$entry ;;
+  esac
+  add_deny_read "$entry"
+}
+
+# The same for each path of a list that is separated by colons.
+add_user_paths() {
+  local rest="$1:" entry
+  while [ -n "$rest" ]; do
+    entry=${rest%%:*}
+    rest=${rest#*:}
+    add_user_path "$entry"
+  done
+}
+
+HOME_DIR=${HOME:-}
+case "$HOME_DIR" in
+  ''|/*) ;;
+  *) HOME_DIR=$CWD/$HOME_DIR ;;
+esac
+
+# The first one is the real path. TMPDIR may name it by another one, like /var/folders/... on a Mac.
+add_deny_read "$RUNNER_STATE"
+case "$RUNNER_STATE_RAW" in
+  /*) ;;
+  *) RUNNER_STATE_RAW=$PWD/$RUNNER_STATE_RAW ;;
+esac
+add_deny_read "$RUNNER_STATE_RAW"
+
+if [ -z "$HOME_DIR" ]; then
+  echo "WARNING: HOME is unset; default home credential stores are not denied" >&2
+else
+  for store in \
+    .gradle/gradle.properties \
+    .m2/settings.xml \
+    .m2/settings-security.xml \
+    .ssh \
+    .aws \
+    .gnupg \
+    .netrc \
+    .npmrc \
+    .pypirc \
+    .docker/config.json \
+    .kube \
+    .config/gh \
+    .config/gitea \
+    .git-credentials \
+    .config/git/credentials \
+    .azure \
+    .config/gcloud \
+    .vault-token; do
+    add_deny_read "$HOME_DIR/$store"
+  done
+fi
+
+# The same stores where a variable of their tool has moved them.
+[ -z "${GRADLE_USER_HOME:-}" ] || add_user_path "$GRADLE_USER_HOME/gradle.properties"
+add_user_paths "${KUBECONFIG:-}"
+add_user_path "${AWS_SHARED_CREDENTIALS_FILE:-}"
+add_user_path "${AWS_CONFIG_FILE:-}"
+[ -z "${DOCKER_CONFIG:-}" ] || add_user_path "$DOCKER_CONFIG/config.json"
+add_user_path "${GH_CONFIG_DIR:-}"
+
+add_user_paths "${AHOO_SWARM_DENY_READ:-}"
+
+# A symbolic link in a denied directory may lead out of it, to a file that no rule covers yet. This looks at the
+# first entries of each directory (sorted by name for deterministic coverage), the upper levels first, and follows no
+# link to look further. Virtual environments of Python (gcloud keeps one next to its credentials) are left out: their
+# links lead to the python3 of this machine, which claude has to be able to run. Targets under /dev or covering $CWD
+# or $SCRATCH (including their ancestors) are skipped so a symlink cannot break the worktree or scratch directory.
+case "$SCRATCH_RAW" in
+  /*) SCRATCH_LOGICAL=$(lexical_path "$SCRATCH_RAW") ;;
+  *) SCRATCH_LOGICAL=$(lexical_path "$PWD/$SCRATCH_RAW") ;;
+esac
+if command -v python3 >/dev/null 2>&1; then
+  LINK_TARGETS="$RUNNER_STATE/link-targets"
+  python3 -B -I -S - "$CWD" "$SCRATCH" "$SCRATCH_LOGICAL" "${deny_read[@]}" >"$LINK_TARGETS" <<'PY' || { echo "ERROR: cannot look for symbolic links in the denied directories" >&2; exit 1; }
+import os
+import sys
+
+MAX_DEPTH = 3
+MAX_ENTRIES = 200
+
+
+def is_dev(path):
+    return path == "/dev" or path.startswith("/dev/")
+
+
+def covers(ancestor, path):
+    ancestor = ancestor.rstrip("/") or "/"
+    path = path.rstrip("/") or "/"
+    return ancestor == "/" or path == ancestor or path.startswith(ancestor + "/")
+
+
+protected = set()
+for p in sys.argv[1:4]:
+    if p:
+        protected.add(os.path.normpath(p))
+        protected.add(os.path.realpath(p))
+
+
+def covers_protected(candidate):
+    return any(covers(candidate, p) for p in protected)
+
+
+def outside_targets(link, names):
+    """Where the link leads, at once and in the end, as far as that is not below one of `names`."""
+    real = os.path.realpath(link)
+    direct = os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(link)))
+    if real == "/" or direct == "/":
+        sys.stderr.write("WARNING: skipping denyRead path resolving to /: %s\n" % link)
+        return
+    if is_dev(real) or is_dev(direct):
+        return
+    if covers_protected(real) or covers_protected(direct):
+        sys.stderr.write(
+            "WARNING: skipping denyRead symlink target covering worktree or scratch: %s -> %s\n"
+            % (link, real)
+        )
+        return
+    for target in dict.fromkeys((direct, real)):
+        if not any(target == name or target.startswith(name.rstrip("/") + "/") for name in names):
+            yield target
+
+
+roots = {}  # the real path of each directory, and the names under which it is denied
+for given in sys.argv[4:]:
+    root = os.path.realpath(given)
+    if os.path.isdir(root):
+        roots.setdefault(root, {root}).add(given)
+
+for root, names in roots.items():
+    left = MAX_ENTRIES
+    truncated = False
+    queue = [(root, 1)]
+    for directory, depth in queue:  # grows meanwhile
+        try:
+            if os.path.lexists(os.path.join(directory, "pyvenv.cfg")):
+                continue
+            with os.scandir(directory) as found:
+                all_entries = sorted(found, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        if len(all_entries) > left:
+            truncated = True
+            entries = all_entries[:left]
+        else:
+            entries = all_entries
+        left -= len(entries)
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    for target in outside_targets(entry.path, names):
+                        sys.stdout.buffer.write(os.fsencode(target) + b"\0")
+                elif depth < MAX_DEPTH and entry.is_dir(follow_symlinks=False):
+                    queue.append((entry.path, depth + 1))
+            except OSError:
+                continue
+        if left == 0 and truncated:
+            break
+    if truncated:
+        sys.stderr.write("WARNING: denyRead symlink scan truncated at %d entries in %s\n" % (MAX_ENTRIES, root))
+PY
+  while IFS= read -r -d '' target; do
+    add_deny_read "$target"
+  done <"$LINK_TARGETS"
+fi
+
+# denyRead holds for Bash and its child processes, permissions.deny for the built-in tools of claude.
+# There, /path is relative to the project and //path is absolute.
+private_file "$OUT/settings.json"
+printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" '
+  (reduce $ARGS.positional[] as $p ([]; if any(.[]; . == $p) then . else . + [$p] end)) as $deny_read |
+  {
+    sandbox: {
+      enabled: true,
+      failIfUnavailable: true,
+      autoAllowBashIfSandboxed: true,
+      allowUnsandboxedCommands: false,
+      filesystem: { allowWrite: [$tmp], denyWrite: ., denyRead: $deny_read }
+    },
+    permissions: {
+      deny: [
+        $deny_read[] as $p | ("Read", "Grep", "Glob") as $tool |
+        "\($tool)(/\($p))", "\($tool)(/\($p)/**)"
+      ]
+    }
+  }' --args "${deny_read[@]}" >"$OUT/settings.json"
 
 args=(
   -p
@@ -347,6 +640,7 @@ if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
 fi
 
 before=$(fp)
+private_file "$OUT/session_id"
 printf '%s\n' "$SID" >"$OUT/session_id"
 
 # Enforce timeout cleanly: prefer timeout/gtimeout, fall back to python3 process-group watchdog; never drop silently.
@@ -355,6 +649,9 @@ if [ -z "$TIMEOUT_BIN" ] && ! command -v python3 >/dev/null 2>&1; then
   echo "ERROR: timeout, gtimeout, or python3 is required to enforce -t $LIMIT" >&2
   exit 1
 fi
+
+private_file "$OUT/raw.json"
+private_file "$OUT/stderr.log"
 
 rc=0
 (
@@ -507,6 +804,7 @@ if [ "$IN_GIT" = 0 ]; then
 fi
 
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+private_file "$OUT/receipt.json"
 jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "$BRANCH_NAME" \
    --arg tier "$TIER" --arg slice "$SLICE_ID" --arg role "$ROLE" --arg status "$status" \
    --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --arg tree "$TREE" --arg pid "$PID" \
@@ -576,6 +874,8 @@ if [ "$IN_GIT" = 1 ]; then
     --subject "$SUBJECT" \
     --receipt "$OUT/receipt.json" \
     --raw "$OUT/raw.json" || cb_rc=$?
+  # `record` replaces the receipt by a new file, which it makes private itself. This is in case it does not.
+  lock_file "$OUT/receipt.json"
   if [ "$cb_rc" -ne 0 ] && [ "$cb_rc" -ne 76 ]; then
     echo "CIRCUIT_BREAKER_RECORD_FAILED rc=$cb_rc receipt=$OUT/receipt.json" >&2
   fi

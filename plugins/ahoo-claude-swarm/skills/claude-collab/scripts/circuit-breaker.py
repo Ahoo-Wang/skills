@@ -141,14 +141,19 @@ def _git_line(cwd: str, *args: str) -> str:
     return out.decode("utf-8", "surrogateescape").strip() if out else ""
 
 
-def atomic_write_json(path: str, obj) -> None:
-    """Replace `path` by way of a synced temporary file in the same directory."""
+def atomic_write_json(path: str, obj, mode: int = 0o666) -> None:
+    """Replace `path` by way of a synced temporary file in the same directory.
+
+    Any other `mode` than the default holds exactly, whatever the umask is, and before the first byte is written.
+    """
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     tmp = os.path.join(directory, ".tmp-%d-%d-%s" % (os.getpid(), time.time_ns(), os.path.basename(path)))
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if mode != 0o666:
+                os.fchmod(f.fileno(), mode)
             f.write(json.dumps(obj, indent=2) + "\n")
             f.flush()
             os.fsync(f.fileno())
@@ -1332,7 +1337,7 @@ def cmd_preflight(args) -> int:
     except StateUnavailable as exc:
         # Refuse before paying: the outcome of this run could not be counted either.
         circuit = _circuit_field("preflight", synthetic, "UNAVAILABLE", decision["view"], None, str(exc))
-        atomic_write_json(args.receipt, _refused_receipt(args, gitdir, run, circuit))
+        atomic_write_json(args.receipt, _refused_receipt(args, gitdir, run, circuit), mode=0o600)
         raise
 
     view, info = decision["view"], decision["info"]
@@ -1340,7 +1345,7 @@ def cmd_preflight(args) -> int:
         _warn(text)
     if not decision["allow"]:
         circuit = _circuit_field("preflight", synthetic, decision["state"], view, info, decision["reason"], decision["tripped"])
-        atomic_write_json(args.receipt, _refused_receipt(args, gitdir, run, circuit))
+        atomic_write_json(args.receipt, _refused_receipt(args, gitdir, run, circuit), mode=0o600)
         if not synthetic:
             seq = view["state"]["seq"] if view["state"] else 0
             for event in (["trip"] if decision["tripped"] else []) + ["refuse"]:
@@ -1659,7 +1664,7 @@ def cmd_record(args) -> int:
     def store(circuit: dict) -> None:
         receipt["circuit_breaker"] = circuit
         try:
-            atomic_write_json(receipt_path, receipt)
+            atomic_write_json(receipt_path, receipt, mode=0o600)
         except OSError as exc:
             raise StateUnavailable("cannot write receipt %s: %s" % (receipt_path, exc))
 

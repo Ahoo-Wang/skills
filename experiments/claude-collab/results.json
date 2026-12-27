@@ -33,5 +33,12 @@
     "change": "owner",
     "why": "Add stdlib-only circuit-breaker.py state machine and wire preflight/record into claude-run.sh and doctor.sh (with python3 -B -I -S): enforce automatic review-loop circuit breakers (Round 2 regression and Round 3 non-convergence route to Opus implement first, then architect on repeated failure or escalate_architecture; exit 76 on trip or refusal with breaker_refused receipts), require verified gate/review evidence between consecutive implement runs (implement_unverified and circuit-breaker.py test --), enforce the slice.json T3/T4 complexity routing guard (tier_routing) on production-source reviews, arm repo-wide cli_integrity on wrong_model/tree_modified cleared by doctor.sh, and provide audited override and main-broken arm/clear subcommands.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/46"
+  },
+  {
+    "date": "2026-12-27",
+    "skill": "3fa26b9b8ed5",
+    "change": "owner",
+    "why": "Harden claude-run.sh to deny reading $RUNNER_STATE (physical and logical aliases), 18 standard user credential stores under $HOME (when set), env-relocated credential stores (GRADLE_USER_HOME, KUBECONFIG, AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE, DOCKER_CONFIG, GH_CONFIG_DIR), optional colon-separated AHOO_SWARM_DENY_READ paths, and external targets of symlinks inside denied directories (bounded scan) via both OS sandbox.filesystem.denyRead (Bash and child processes) and permissions.deny (Read, Grep, and Glob using //abs/path and //abs/path/** rules), write local run artifacts (settings.json, raw.json, stderr.log, receipt.json, session_id) owner-only (0600) with 0600 birth mode in circuit-breaker.py atomic_write_json, add a live inside-repo dual-channel Read+Bash denyRead canary probe to doctor.sh, and add end-to-end runner, breaker, and doctor coverage.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/47"
   }
 ]
