@@ -1,0 +1,723 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const PLUGIN = fs.realpathSync(path.join(ROOT, "plugins", "ahoo-claude-swarm")); // the scripts print real paths
+const CB = path.join(PLUGIN, "skills/claude-collab/scripts/circuit-breaker.py");
+const SCRIPTS = {
+  shipGate: path.join(PLUGIN, "skills/pr-delivery/scripts/ship-gate.sh"),
+  reconcile: path.join(PLUGIN, "skills/swarm-coordination/scripts/reconcile.sh"),
+  retro: path.join(PLUGIN, "skills/swarm-coordination/scripts/retro.sh"),
+  recordOutcome: path.join(PLUGIN, "skills/swarm-coordination/scripts/record-outcome.sh"),
+  ship: path.join(PLUGIN, "skills/pr-delivery/scripts/ship.sh"),
+  leakScan: path.join(PLUGIN, "skills/pr-delivery/scripts/leak-scan.sh"),
+  kpi: path.join(PLUGIN, "skills/swarm-coordination/scripts/kpi.sh"),
+  syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
+  evalReplay: path.join(PLUGIN, "skills/claude-collab/scripts/eval-replay.sh"),
+};
+
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "claude-swarm-gates-")));
+after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+const write = (file, text, mode) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, mode ? { mode } : undefined);
+};
+const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const readLines = (file) =>
+  fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const writeLines = (file, rows) => write(file, rows.map((r) => `${JSON.stringify(r)}\n`).join(""));
+
+/** A directory for the front of PATH, with one stub command. */
+const stubBin = (name, command, body) => {
+  write(path.join(TMP, name, command), `#!/bin/sh\n${body}\n`, 0o755);
+  return path.join(TMP, name);
+};
+const GH_NO_PRS = stubBin("bin-gh", "gh", 'echo "[]"');
+const GH_BROKEN = stubBin("bin-gh-broken", "gh", "exit 1");
+const GH_SHIPS = stubBin(
+  "bin-gh-ships",
+  "gh",
+  `case "$1 $2" in
+  "pr list") echo "[]" ;;
+  "pr create") echo "https://github.com/org/repo/pull/7" ;;
+  "repo view") echo "org/repo" ;;
+  *) exit 1 ;;
+esac`,
+);
+const PYTHON_BROKEN = stubBin("bin-python-broken", "python3", "exit 1");
+
+// Nothing of the machine that runs the tests: no settings of this plugin, and an empty home directory.
+const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AHOO_SWARM_")));
+ENV.HOME = path.join(TMP, "home");
+ENV.PATH = `${GH_NO_PRS}:${process.env.PATH}`;
+fs.mkdirSync(ENV.HOME);
+
+const git = (cwd, ...args) =>
+  execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+    encoding: "utf8",
+    env: ENV,
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+
+let repoCount = 0;
+
+/** A clone with a reviewed commit on feat/x, and a way to run the scripts in it with the bash that macOS ships. */
+class Repo {
+  constructor({ base = "main", origin = true } = {}) {
+    const dir = path.join(TMP, `repo-${++repoCount}`);
+    this.base = base;
+    this.work = path.join(dir, "work");
+    this.git = path.join(this.work, ".git");
+    this.breakers = path.join(this.git, "collab/breakers");
+    this.telemetry = path.join(this.git, "collab/telemetry");
+    this.mainBroken = path.join(this.git, "collab/main-broken.json");
+    this.stateDir = path.join(dir, "state");
+    this.out = path.join(dir, "out");
+    this.receipt = path.join(this.out, "receipt.json");
+    fs.mkdirSync(this.work, { recursive: true });
+    git(this.work, "init", "-q", "-b", base);
+    write(path.join(this.work, "src/app.py"), "x = 0\n");
+    this.commit();
+    if (origin) {
+      git(dir, "init", "-q", "--bare", "-b", base, "origin.git");
+      git(this.work, "remote", "add", "origin", path.join(dir, "origin.git"));
+      git(this.work, "push", "-qu", "origin", base);
+      git(this.work, "remote", "set-head", "origin", base);
+    }
+    git(this.work, "checkout", "-qb", "feat/x");
+    write(path.join(this.work, "src/app.py"), "x = 1\n");
+    this.commit();
+    this.approve();
+  }
+
+  commit() {
+    git(this.work, "add", "-A");
+    git(this.work, "commit", "-qm", "change");
+  }
+
+  /** An approved receipt that is bound to the present tree. */
+  approve(more = {}) {
+    const tree = git(this.work, "rev-parse", "HEAD^{tree}");
+    const receipt = { role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "other", ...more };
+    write(this.receipt, JSON.stringify(receipt));
+  }
+
+  /** `env` entries that are undefined are unset. */
+  run(script, args = [], env = {}) {
+    const merged = { ...ENV, AHOO_SWARM_STATE_DIR: this.stateDir, ...env };
+    for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
+    const r = spawnSync("/bin/bash", [script, ...args], { cwd: this.work, env: merged, encoding: "utf8" });
+    assert.doesNotMatch(r.stderr, /unbound variable/);
+    return r;
+  }
+
+  shipGate(args = [], env) {
+    return this.run(SCRIPTS.shipGate, [...args, this.base, this.receipt], env);
+  }
+
+  cb(...args) {
+    return spawnSync("python3", ["-B", "-I", "-S", CB, ...args], {
+      cwd: this.work,
+      env: { ...ENV, AHOO_SWARM_STATE_DIR: this.stateDir },
+      encoding: "utf8",
+    });
+  }
+
+  mustCb(...args) {
+    const r = this.cb(...args);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return r;
+  }
+
+  arm({ scope = "branch:feat/x", action = "implement", level = "block" } = {}) {
+    this.mustCb("arm", "--scope", scope, "--action", action, "--level", level, "--reason", "rounds do not converge");
+  }
+
+  armMainBroken() {
+    this.mustCb("main-broken", "arm", "--base", this.base, "--sha", "abc1234", "--symptom", "build is red", "--owner", "lane-1");
+  }
+
+  /** The repository breaker cannot be armed by hand: feed back a run that another model answered. */
+  tripRepo() {
+    const ticket = path.join(this.out, "ticket.json");
+    const receipt = path.join(this.out, "run/receipt.json");
+    const run = ["--role", "review", "--branch", "feat/x", "--session-id", "sid-1", "--ticket", ticket, "--receipt", receipt];
+    this.mustCb("preflight", ...run);
+    write(receipt, JSON.stringify({ role: "review", status: "wrong_model", session_id: "sid-1" }));
+    assert.equal(this.cb("record", "--ticket", ticket, "--subject", "t", "--receipt", receipt).status, 76);
+    assert.equal(readJson(path.join(this.breakers, "_repo.json")).breaker.required_action, "doctor");
+  }
+
+  scopeFile() {
+    const names = fs.readdirSync(this.breakers).filter((n) => n.endsWith(".json") && !n.startsWith("_"));
+    assert.equal(names.length, 1);
+    return path.join(this.breakers, names[0]);
+  }
+
+  lastShipEvent(dir = this.telemetry) {
+    return readLines(path.join(dir, "ship_events.jsonl")).at(-1);
+  }
+
+  assertHold(r, reason) {
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+    assert.match(r.stdout, /^HOLD/m);
+    assert.doesNotMatch(r.stdout, /SHIP_GATE_OK/);
+    const { event, reason: logged } = this.lastShipEvent();
+    assert.deepEqual({ event, reason: logged }, { event: "HOLD", reason });
+  }
+
+  assertOk(r) {
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /SHIP_GATE_OK/);
+    assert.equal(this.lastShipEvent().event, "GATE_OK");
+  }
+}
+
+/** The text of one `=== <title> ... ===` section of a report. */
+const section = (stdout, title) => {
+  const start = stdout.indexOf(`=== ${title}`);
+  assert.notEqual(start, -1, `no section ${title} in:\n${stdout}`);
+  const body = stdout.slice(stdout.indexOf("\n", start) + 1);
+  const end = body.search(/^=== /m);
+  return (end === -1 ? body : body.slice(0, end)).trim();
+};
+
+const NO_HOME = { HOME: undefined, AHOO_SWARM_STATE_DIR: undefined };
+
+describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () => {
+  test("an open scope breaker holds the push until it is resolved", () => {
+    const repo = new Repo();
+    repo.assertOk(repo.shipGate());
+    repo.arm();
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /HOLD: circuit breaker is OPEN/);
+    assert.match(r.stdout, /scope=branch:feat\/x rule=manual required_action=implement/);
+    const event = repo.lastShipEvent();
+    assert.equal(event.branch, "feat/x");
+    assert.equal(event.tree, git(repo.work, "rev-parse", "HEAD^{tree}"));
+    assert.deepEqual(repo.lastShipEvent(repo.stateDir), event, "the global ledger gets the same event");
+
+    repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a breaker of another branch does not hold", () => {
+    const repo = new Repo();
+    repo.arm({ scope: "branch:feat/y" });
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a breaker of the slice holds when --slice names it", () => {
+    const repo = new Repo();
+    const slice = path.join(repo.out, "s-1.json");
+    write(slice, JSON.stringify({ slice_id: "s-1", tier: "T2-localized", branch: "feat/x", allowed_paths: ["src/app.py"] }));
+    repo.arm({ scope: "slice:s-1", action: "architect" });
+    repo.assertOk(repo.shipGate());
+    const r = repo.shipGate(["--slice", slice]);
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /scope=slice:s-1 .*required_action=architect/);
+  });
+
+  test("an open repository breaker holds every branch", () => {
+    const repo = new Repo();
+    repo.tripRepo();
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /scope=repo rule=cli_integrity required_action=doctor/);
+  });
+
+  test("corrupt state of this scope or of the repository holds, that of another scope only warns", () => {
+    const repo = new Repo();
+    repo.arm();
+    const own = repo.scopeFile();
+    fs.writeFileSync(own, "{broken");
+    let r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /rule=state_corrupt/);
+
+    fs.renameSync(own, path.join(repo.breakers, "_repo.json"));
+    r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /scope=repo rule=state_corrupt/);
+
+    fs.renameSync(path.join(repo.breakers, "_repo.json"), path.join(repo.breakers, "feat-y-0123456789ab.json"));
+    r = repo.shipGate();
+    repo.assertOk(r);
+    assert.match(r.stderr, /WARNING: breaker state of another scope is corrupt/);
+  });
+
+  test("a breaker that only directs does not hold", () => {
+    const repo = new Repo();
+    repo.arm({ level: "directive" });
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a check that cannot run holds as well", () => {
+    const repo = new Repo();
+    repo.arm({ level: "directive" });
+    const r = repo.shipGate([], { PATH: `${PYTHON_BROKEN}:${ENV.PATH}` });
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /HOLD: circuit breaker check failed \(exit 1\)/);
+  });
+
+  test("a synthetic receipt is rejected, however well it is bound", () => {
+    const repo = new Repo();
+    repo.approve({ circuit_breaker: { synthetic: true, state: "CLOSED" } });
+    const r = repo.shipGate();
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /REJECT: .*non-synthetic/);
+    const { event, reason } = repo.lastShipEvent();
+    assert.deepEqual({ event, reason }, { event: "REJECT", reason: "invalid_or_unbound_receipt" });
+
+    for (const circuit of [{ synthetic: false, state: "CLOSED" }, {}, null]) {
+      repo.approve({ circuit_breaker: circuit });
+      repo.assertOk(repo.shipGate());
+    }
+  });
+
+  test("--local-only and AHOO_SWARM_NO_TELEMETRY=1 do not get past an open breaker", () => {
+    const repo = new Repo();
+    const offline = { PATH: `${GH_BROKEN}:${ENV.PATH}` };
+    repo.assertOk(repo.shipGate(["--local-only"], offline));
+    repo.arm();
+    repo.assertHold(repo.shipGate(["--local-only"], offline), "circuit_breaker");
+    const r = repo.shipGate(["--local-only"], { ...offline, AHOO_SWARM_NO_TELEMETRY: "1" });
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+  });
+
+  test("works without HOME, and logs to the repository only", () => {
+    const repo = new Repo();
+    repo.assertOk(repo.shipGate([], NO_HOME));
+    repo.assertOk(repo.shipGate(["--local-only"], NO_HOME));
+    repo.arm();
+    fs.rmSync(repo.stateDir, { recursive: true });
+    repo.assertHold(repo.shipGate([], NO_HOME), "circuit_breaker");
+    assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+
+  test("production code of a T3/T4 slice without an implement run holds, wherever its review came from", () => {
+    const slicedRepo = (tier) => {
+      const repo = new Repo();
+      write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier, branch: "feat/x", allowed_paths: ["**"] }));
+      return repo;
+    };
+    const repo = slicedRepo("T3-cross-file");
+    for (const args of [[], ["--local-only"]]) {
+      const r = repo.shipGate(args);
+      repo.assertHold(r, "circuit_breaker");
+      assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1 tier=T3-cross-file/);
+      assert.match(r.stdout, /src\/app\.py/);
+    }
+    repo.mustCb("override", "--scope", "slice:s-1", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+
+    const lower = slicedRepo("T2-localized");
+    lower.assertOk(lower.shipGate());
+    const implemented = slicedRepo("T4-high-risk");
+    writeLines(path.join(implemented.telemetry, "runs.jsonl"), [{ role: "implement", status: "ok", slice_id: "s-1", branch: "feat/x" }]);
+    implemented.assertOk(implemented.shipGate());
+  });
+
+  test("F-16: ship-gate.sh still holds production code after an approved test-only review of an unrouted T3 slice", () => {
+    const repo = new Repo();
+    git(repo.work, "reset", "--hard", "-q", "main");
+    write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T3-cross-file", branch: "feat/x", allowed_paths: ["**"] }));
+    write(path.join(repo.work, "tests/test_a.py"), "assert True\n");
+    repo.commit();
+
+    const [ticket, rec, raw] = ["ticket.json", "review-receipt.json", "raw.json"].map((n) => path.join(repo.out, n));
+    repo.mustCb("preflight", "--role", "review", "--ticket", ticket, "--receipt", rec);
+    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: "approved", findings: [] } }));
+    write(rec, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, session_id: "sid-f16" }));
+    repo.mustCb("record", "--ticket", ticket, "--subject", "tree-1", "--receipt", rec, "--raw", raw);
+
+    write(path.join(repo.work, "src/a.py"), "x = 1\n");
+    repo.commit();
+    repo.approve();
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1/);
+  });
+
+  test("F-18: ship-gate.sh passes a docs-only T3 branch targeting a non-default base branch ahead of main", () => {
+    const repo = new Repo();
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "checkout", "-qb", "develop");
+    write(path.join(repo.work, "src/lib.py"), "lib = 1\n");
+    repo.commit();
+    git(repo.work, "push", "-qu", "origin", "develop");
+    git(repo.work, "checkout", "-qB", "feat/x", "develop");
+    write(path.join(repo.work, "docs/plan.md"), "# plan\n");
+    repo.commit();
+    write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T3-cross-file", branch: "feat/x", allowed_paths: ["**"] }));
+    repo.base = "develop";
+    repo.approve();
+    repo.assertOk(repo.shipGate());
+
+    // Adding production code on feat/x still holds.
+    write(path.join(repo.work, "src/a.py"), "x = 1\n");
+    repo.commit();
+    repo.approve();
+    repo.assertHold(repo.shipGate(), "circuit_breaker");
+  });
+
+  test("F-14: ship.sh works without HOME, and logs to the repository only", () => {
+    const repo = new Repo();
+    const body = path.join(repo.out, "body.md");
+    write(body, "A summary.\n");
+    const PATH = `${GH_SHIPS}:${ENV.PATH}`;
+    const r = repo.run(SCRIPTS.ship, [repo.base, repo.receipt, "feat: change", body], { ...NO_HOME, PATH });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^SHIPPED pr=#7 /m);
+    assert.equal(repo.lastShipEvent().event, "SHIPPED");
+    assert.equal(fs.existsSync(repo.stateDir), false);
+
+    // With a directory for it, the global ledger gets the same event.
+    const other = new Repo();
+    write(path.join(other.out, "body.md"), "A summary.\n");
+    assert.equal(other.run(SCRIPTS.ship, [other.base, other.receipt, "feat: change", path.join(other.out, "body.md")], { PATH }).status, 0);
+    assert.deepEqual(other.lastShipEvent(other.stateDir), other.lastShipEvent());
+  });
+
+  test("F-14: the other scripts that know HOME do without it, or say what they need", () => {
+    const repo = new Repo();
+    const run = (script, args) => repo.run(script, args, NO_HOME); // it refuses any `unbound variable`
+    const passes = (script, args) => {
+      const r = run(script, args);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      return r;
+    };
+    assert.match(passes(SCRIPTS.leakScan, ["main"]).stdout, /^LEAK_SCAN_OK$/m);
+    assert.match(passes(SCRIPTS.syncOutcomes, ["main"]).stdout, /^SYNCED 0 new PRs/m);
+    assert.match(passes(SCRIPTS.kpi, []).stdout, /^NO_RUNS_YET$/m);
+    const global = passes(SCRIPTS.kpi, ["--global"]);
+    assert.match(global.stdout, /^NO_RUNS_YET$/m);
+    assert.match(global.stderr, /no global telemetry/);
+    const replay = run(SCRIPTS.evalReplay, ["list"]);
+    assert.equal(replay.status, 1);
+    assert.match(replay.stderr, /^ERROR: golden cases need AHOO_SWARM_STATE_DIR or HOME$/m);
+    assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+
+  test("the private denylist below HOME still applies", () => {
+    const repo = new Repo();
+    const home = path.join(repo.out, "home");
+    write(path.join(home, ".gemini/config/private-denylist.txt"), "src/app\n");
+    const r = repo.shipGate([], { HOME: home });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.equal(repo.lastShipEvent().reason, "leak_scan_failed");
+  });
+});
+
+describe("ship-gate.sh: AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 (case 22)", () => {
+  const FIX = { AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX: "1" };
+
+  test("lets the unblock PR past main-broken.json, but not past a scope breaker", () => {
+    const repo = new Repo();
+    repo.armMainBroken();
+    repo.assertHold(repo.shipGate(), "main_broken");
+    repo.assertOk(repo.shipGate([], FIX));
+
+    repo.arm();
+    repo.assertHold(repo.shipGate(), "main_broken");
+    repo.assertHold(repo.shipGate([], FIX), "circuit_breaker");
+    repo.assertHold(repo.shipGate(["--local-only"], FIX), "circuit_breaker");
+
+    repo.mustCb("main-broken", "clear", "--reason", "unblock PR merged");
+    repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("does not get past the repository breaker", () => {
+    const repo = new Repo();
+    repo.armMainBroken();
+    repo.tripRepo();
+    repo.assertHold(repo.shipGate([], FIX), "circuit_breaker");
+  });
+});
+
+describe("reconcile.sh: section 2C (case 23)", () => {
+  const reconcile = (repo, env) => {
+    const r = repo.run(SCRIPTS.reconcile, ["main"], env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const at = ["2. ACTIVE HOTSPOT CLAIMS", "2C. OPEN CIRCUIT BREAKERS", "3. RECENT REVIEW RECEIPTS", "4. OPEN PRS", "5. LIVE LOCAL"].map(
+      (title) => r.stdout.indexOf(`=== ${title}`),
+    );
+    assert.ok(at.every((pos, i) => pos > (at[i - 1] ?? -1)), r.stdout);
+    return section(r.stdout, "2C. OPEN CIRCUIT BREAKERS");
+  };
+
+  test("lists open and corrupt breakers with what resolves them", () => {
+    const repo = new Repo();
+    repo.arm();
+    write(path.join(repo.breakers, "feat-y-0123456789ab.json"), "{broken");
+    for (const env of [{}, NO_HOME]) {
+      const text = reconcile(repo, env);
+      assert.match(text, /^OPEN +branch:feat\/x rule=manual required_action=implement level=block/m);
+      // A path with a space in it is quoted.
+      assert.match(text, /resolve: .*claude-run\.sh'? implement -B feat\/x /);
+      assert.match(text, /resolve: .*circuit-breaker\.py'? override --scope branch:feat\/x /);
+      assert.match(text, /^CORRUPT file:feat-y-0123456789ab\.json rule=state_corrupt/m);
+      assert.match(text, /resolve: .*circuit-breaker\.py'? override --scope file:feat-y-0123456789ab\.json /);
+    }
+  });
+
+  test("says when nothing is open, and changes nothing", () => {
+    const repo = new Repo();
+    for (const env of [{}, NO_HOME]) assert.equal(reconcile(repo, env), "NO_OPEN_BREAKERS");
+    assert.equal(fs.existsSync(repo.breakers), false);
+  });
+
+  test("shows main-broken.json in 2B, before 2C", () => {
+    const repo = new Repo();
+    repo.armMainBroken();
+    const { stdout } = repo.run(SCRIPTS.reconcile, ["main"]);
+    assert.match(section(stdout, "2B. ACTIVE MAIN-BROKEN CIRCUIT BREAKER"), /"symptom": "build is red"/);
+    assert.ok(stdout.indexOf("=== 2B.") < stdout.indexOf("=== 2C."));
+  });
+
+  test("goes on when python3 fails", () => {
+    const repo = new Repo();
+    repo.arm();
+    assert.equal(reconcile(repo, { PATH: `${PYTHON_BROKEN}:${ENV.PATH}` }), "BREAKERS_UNAVAILABLE");
+  });
+});
+
+describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
+  const outcome = (more = {}) => ({
+    ts: "2026-12-27T00:00:00Z", plugin_version: "1.0.0", repo: "sample", slice_id: "s-1", tier: "T2-localized", pr: 0,
+    impl_combo: "neon-only", reviewer_combo: "opus-xhigh", review_rounds: 1, blockers_found: 0, blockers_confirmed: 0,
+    first_push_green: true, ci_failure_class: "none", escaped_defect: false, dirty_conflict: false, review_wait_min: 0,
+    wall_clock_min: 1, total_claude_usd: 1, conflict_files: [], note: "", ...more,
+  });
+  const run = (more = {}) => ({
+    ts: "2026-12-27T00:00:00Z", plugin_version: "1.0.0", repo: "sample", branch: "feat/x", tier: "T2-localized", role: "review",
+    model: "claude-opus-5-6", status: "ok", session_id: "", session_cost_usd: 1, duration_ms: 1000, thinking_tokens: 10, ...more,
+  });
+  const event = (rule, name) => ({
+    ts: "2026-12-27T00:00:00Z", plugin_version: "1.0.0", repo: "sample", scope_key: "branch:feat/x", event: name, rule,
+    required_action: null, round: 0, seq: 1, actor: "runner:review", reason: "",
+  });
+  const times = (n, row) => Array.from({ length: n }, () => row);
+  const ESCAPED = outcome({ escaped_defect: true });
+
+  /** A repository with these ledgers; `dir` puts them elsewhere than in the repository. */
+  const withLedgers = ({ outcomes = [], runs = [], events = [], dir }) => {
+    const repo = new Repo();
+    const target = dir === "global" ? repo.stateDir : repo.telemetry;
+    for (const [name, rows] of [["outcomes", outcomes], ["runs", runs], ["breaker_events", events]]) {
+      if (rows.length) writeLines(path.join(target, `${name}.jsonl`), rows);
+    }
+    return repo;
+  };
+  const retro = (repo, args = [], env) => repo.run(SCRIPTS.retro, args, env);
+  const anomalies = (r) => Number(r.stdout.match(/^anomalies_detected=(\d+)$/m)[1]);
+  const byRule = (r) => JSON.parse(section(r.stdout, "0B. CIRCUIT BREAKER EVENTS (BY RULE)"));
+  const counts = (rule, more) => ({ rule, trips: 0, refusals: 0, overrides: 0, clears: 0, arms: 0, stale: 0, ...more });
+
+  test("reports anomalies and breaker events by rule, and exits 0", () => {
+    const repo = withLedgers({
+      outcomes: [ESCAPED, outcome()],
+      runs: [run({ status: "wrong_model" }), run({ status: "tree_modified" }), run()],
+      events: [
+        event("cli_integrity", "trip"), event("cli_integrity", "refuse"), event("cli_integrity", "override"),
+        event("round3_non_convergence", "trip"), event("round3_non_convergence", "refuse"),
+        event("round3_non_convergence", "refuse"), event("round3_non_convergence", "clear"),
+        event(null, "test"), event(null, "stale"),
+      ],
+    });
+    const r = retro(repo);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /"escaped_defects_alert": true/);
+    assert.match(r.stdout, /"wrong_model_alert": true/);
+    assert.match(r.stdout, /"tree_modified_alert": true/);
+    assert.equal(anomalies(r), 3);
+    assert.deepEqual(byRule(r), [
+      counts("round3_non_convergence", { trips: 1, refusals: 2, clears: 1, total: 4 }),
+      counts("cli_integrity", { trips: 1, refusals: 1, overrides: 1, total: 3 }),
+      counts("unspecified", { stale: 1, total: 2 }),
+    ]);
+  });
+
+  test("counts every kind of alert, and none on clean ledgers", () => {
+    const red = outcome({ first_push_green: false, ci_failure_class: "lint" });
+    const rereview = run({ role: "rereview", cache_hit_pct: 10, resume_gap_sec: 60 });
+    let r = retro(withLedgers({ outcomes: [ESCAPED, ...times(4, red)], runs: [rereview, run({ status: "scope_violation" })] }));
+    assert.equal(r.status, 0, r.stderr);
+    // Escaped defect, low first-push rate, recurring gate escape; scope violation, low cache hit rate.
+    assert.equal(anomalies(r), 5);
+
+    r = retro(withLedgers({ outcomes: [outcome()], runs: [run()] }));
+    assert.equal(anomalies(r), 0);
+    r = retro(new Repo());
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(anomalies(r), 0);
+    assert.equal(section(r.stdout, "0B."), "NO_BREAKER_EVENTS_RECORDED");
+  });
+
+  test("--global reads the ledgers of AHOO_SWARM_STATE_DIR", () => {
+    const repo = withLedgers({
+      dir: "global",
+      outcomes: [ESCAPED],
+      events: [event("tier_routing", "refuse"), event("implement_stall", "trip")],
+    });
+    assert.equal(section(retro(repo).stdout, "0B."), "NO_BREAKER_EVENTS_RECORDED");
+    const r = retro(repo, ["--global"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(anomalies(r), 1);
+    // As many events each: then by name.
+    assert.deepEqual(byRule(r), [
+      counts("implement_stall", { trips: 1, total: 1 }),
+      counts("tier_routing", { refusals: 1, total: 1 }),
+    ]);
+    assert.equal(retro(repo, ["--strict"]).status, 0);
+    assert.equal(retro(repo, ["--strict", "--global"]).status, 1);
+  });
+
+  test("understands what circuit-breaker.py writes", () => {
+    const repo = new Repo();
+    repo.arm();
+    repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.tripRepo();
+    const expected = [
+      counts("manual", { arms: 1, overrides: 1, total: 2 }),
+      counts("cli_integrity", { trips: 1, total: 1 }),
+    ];
+    assert.deepEqual(byRule(retro(repo)), expected);
+    assert.deepEqual(byRule(retro(repo, ["--global"])), expected);
+  });
+
+  test("an unreadable breaker ledger does not cost the rest of the report", () => {
+    const repo = withLedgers({ outcomes: [outcome()] });
+    write(path.join(repo.telemetry, "breaker_events.jsonl"), "{broken\n");
+    const r = retro(repo);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(section(r.stdout, "0B."), /BREAKER_EVENTS_UNREADABLE/);
+    assert.match(r.stdout, /=== 4C\. /);
+  });
+
+  test("--strict fails on breaches in the last 20 outcomes and the last 50 runs only", () => {
+    const WRONG = run({ status: "wrong_model" });
+    const MODIFIED = run({ status: "tree_modified" });
+    const cases = [
+      ["recent escaped defect", 1, { outcomes: [outcome(), ESCAPED] }],
+      ["escaped defect, 20th from the end", 1, { outcomes: [ESCAPED, ...times(19, outcome())] }],
+      ["escaped defect, 21st from the end", 0, { outcomes: [ESCAPED, ...times(20, outcome())] }],
+      ["recent wrong_model", 1, { runs: [run(), WRONG] }],
+      ["wrong_model, 50th from the end", 1, { runs: [WRONG, ...times(49, run())] }],
+      ["wrong_model, 51st from the end", 0, { runs: [WRONG, ...times(50, run())] }],
+      ["recent tree_modified", 1, { runs: [run(), MODIFIED] }],
+      ["tree_modified, 50th from the end", 1, { runs: [MODIFIED, ...times(49, run())] }],
+      ["tree_modified, 51st from the end", 0, { runs: [MODIFIED, ...times(50, run())] }],
+      ["other anomalies", 0, { runs: [run({ status: "scope_violation" })] }],
+      ["clean", 0, { outcomes: [outcome()], runs: [run()] }],
+      ["no telemetry", 0, {}],
+    ];
+    for (const [name, status, ledgers] of cases) {
+      const repo = withLedgers(ledgers);
+      const r = retro(repo, ["--strict"]);
+      assert.equal(r.status, status, `${name}: ${r.stdout}${r.stderr}`);
+      assert.match(r.stdout, /=== 4C\. /, `${name}: the report is complete`);
+      if (status) assert.match(r.stderr, /^STRICT_BREACH: /m, name);
+      else assert.doesNotMatch(r.stderr, /STRICT_BREACH/, name);
+      assert.equal(retro(repo).status, 0, `${name}: only --strict fails`);
+    }
+  });
+
+  test("refuses unknown flags", () => {
+    const repo = new Repo();
+    for (const args of [["--bogus"], ["--strict", "--bogus"], ["--compare-versions", "1.0.0"]]) {
+      const r = retro(repo, args);
+      assert.equal(r.status, 64);
+      assert.match(r.stderr, /Usage: retro\.sh \[--global\] \[--sync\] \[--strict\] \[--compare-versions OLD NEW\]/);
+    }
+  });
+
+  test("works without HOME", () => {
+    const repo = withLedgers({ outcomes: [ESCAPED], events: [event("tier_routing", "refuse")] });
+    let r = retro(repo, [], NO_HOME);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(anomalies(r), 1);
+    assert.equal(byRule(r)[0].rule, "tier_routing");
+    assert.equal(retro(repo, ["--strict"], NO_HOME).status, 1);
+
+    r = retro(repo, ["--global", "--strict", "--compare-versions", "1.0.0", "1.1.0"], NO_HOME);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(anomalies(r), 0);
+    assert.equal(section(r.stdout, "0B."), "NO_BREAKER_EVENTS_RECORDED");
+    assert.match(r.stderr, /no global telemetry/);
+
+    r = retro(repo, ["--sync"], NO_HOME);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /WARN: --sync needs/);
+  });
+});
+
+describe("record-outcome.sh -x main_regression (case 25)", () => {
+  const ARGS = ["-s", "s-1", "-c", "neon-only", "-r", "opus-xhigh"];
+  const record = (repo, more = ["-x", "main_regression"], env) => {
+    const r = repo.run(SCRIPTS.recordOutcome, [...ARGS, ...more], env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^RECORDED s-1 /m);
+    return r;
+  };
+  const outcomes = (repo, dir = repo.telemetry) => readLines(path.join(dir, "outcomes.jsonl"));
+  const command = (r) => r.stderr.split("\n").find((line) => line.includes("main-broken arm --base"))?.trim();
+
+  test("prints the command that arms main-broken.json, and leaves arming to the reader", () => {
+    const repo = new Repo();
+    const r = record(repo);
+    assert.equal(outcomes(repo).length, 1);
+    assert.equal(outcomes(repo)[0].ci_failure_class, "main_regression");
+    assert.deepEqual(outcomes(repo, repo.stateDir), outcomes(repo));
+    const sha = git(repo.work, "rev-parse", "--short", "origin/main");
+    assert.match(r.stderr, /NOTE: main-broken\.json is not armed/);
+    assert.equal(
+      command(r),
+      `python3 -B -I -S "${CB}" main-broken arm --base "main" --sha "${sha}" --symptom "<symptom>" --owner "<owner>"`,
+    );
+    assert.equal(fs.existsSync(repo.mainBroken), false);
+
+    // The command works as printed, and then there is nothing more to say.
+    assert.equal(repo.run("-c", [command(r)]).status, 0);
+    const armed = fs.readFileSync(repo.mainBroken, "utf8");
+    assert.equal(JSON.parse(armed).base, "main");
+    assert.equal(JSON.parse(armed).sha, sha);
+    const again = record(repo);
+    assert.equal(again.stderr, "");
+    assert.equal(outcomes(repo).length, 2);
+    assert.equal(fs.readFileSync(repo.mainBroken, "utf8"), armed);
+  });
+
+  test("guesses the base from origin/HEAD, else main and the present commit", () => {
+    const trunk = new Repo({ base: "trunk" });
+    assert.match(command(record(trunk)), new RegExp(`--base "trunk" --sha "${git(trunk.work, "rev-parse", "--short", "origin/trunk")}"`));
+    const alone = new Repo({ origin: false });
+    assert.match(command(record(alone)), new RegExp(`--base "main" --sha "${git(alone.work, "rev-parse", "--short", "HEAD")}"`));
+  });
+
+  test("says nothing about other failures", () => {
+    const repo = new Repo();
+    for (const more of [[], ["-x", "flake"], ["-x", "lint", "-g", "false"]]) assert.equal(record(repo, more).stderr, "");
+    assert.equal(fs.existsSync(repo.mainBroken), false);
+  });
+
+  test("works without HOME, and records in the repository only", () => {
+    const repo = new Repo();
+    assert.match(command(record(repo, undefined, NO_HOME)), /--base "main"/);
+    assert.equal(outcomes(repo).length, 1);
+    assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+});
+
+test("no script leaves compiled Python in the plugin", () => {
+  const compiled = fs.readdirSync(PLUGIN, { recursive: true }).filter((p) => /(^|[/\\])__pycache__$|\.pyc$/.test(p));
+  assert.deepEqual(compiled, []);
+});

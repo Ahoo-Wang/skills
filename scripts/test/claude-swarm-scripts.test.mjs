@@ -56,7 +56,7 @@ function makeStubBin(name, ghBody) {
 }
 
 describe("ahoo-claude-swarm scripts", () => {
-  test("all 14 plugin scripts pass bash -n syntax check", () => {
+  test("all 15 plugin scripts pass bash -n syntax check", () => {
     const scripts = [];
     const walk = (d) => {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -66,7 +66,7 @@ describe("ahoo-claude-swarm scripts", () => {
       }
     };
     walk(PLUGIN);
-    assert.equal(scripts.length, 14);
+    assert.equal(scripts.length, 15);
     for (const s of scripts) {
       const r = spawnSync("/bin/bash", ["-n", s], { encoding: "utf8" });
       assert.equal(r.status, 0, `${s}: ${r.stderr}`);

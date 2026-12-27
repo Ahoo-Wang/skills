@@ -48,7 +48,7 @@ for candidate in \
   fi
 done
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 
@@ -109,9 +109,12 @@ if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ]; then
   line=$(jq -nc --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg forge "$FORGE" \
     --arg br "$BRANCH" --arg sha "$REMOTE_SHA" --arg tree "$TREE" --arg mode "$merge_mode" --argjson pr "$PR_NUM" \
     '{ts:$ts, plugin_version:$ver, repo:$repo, forge:$forge, branch:$br, event:"SHIPPED", pr:$pr, sha:$sha, tree:$tree, merge_mode:$mode}')
-  mkdir -p "$STATE_DIR" "$GITDIR/collab/telemetry" 2>/dev/null || true
-  printf '%s\n' "$line" >>"$STATE_DIR/ship_events.jsonl" 2>/dev/null || true
+  mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
   printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/ship_events.jsonl" 2>/dev/null || true
+  if [ -n "$STATE_DIR" ]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\n' "$line" >>"$STATE_DIR/ship_events.jsonl" 2>/dev/null || true
+  fi
 fi
 
 if [ "$merge_failed" -eq 1 ]; then

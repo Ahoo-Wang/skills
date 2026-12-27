@@ -6,12 +6,18 @@ Observe (auto-telemetry + GitHub truth) -> Diagnose (stratified retro.sh) -> Rep
 
 ## 1. Three In-Flight Self-Correction Loops (Immediate)
 
+`claude-collab/scripts/circuit-breaker.py` enforces the first two loops: `claude-run.sh` asks it before every run and reports the outcome after it, and hooks report what Neon edits and tests. Exit `76` = tripped or refused; `required_action` names the way out.
+
 1. **Implementation Escalation Ladder:**
-   - `Neon High` fails the same red test **twice** on a `T1`/`T2` slice → escalate to `Claude Opus 5.6 (xhigh)` (`claude-run.sh implement`).
-   - `Claude Opus 5.6 (xhigh)` `implement` fails the same red test **twice** or triggers a structural regression → halt patching; return to `Claude Opus 5.6 (xhigh)` `architect`.
+   - **`T3`/`T4` slices start at Opus:** a `slice.json` with tier `T3`/`T4` on the matching branch (never `-T` alone) lets `Neon High` edit tests, docs, and config only until a `Claude Opus 5.6 (xhigh)` `implement` run succeeds; production-source edits, and reviews of a change that contains any, are blocked (`tier_routing`). The optional `test_paths` of `slice.json` names non-standard test directories (syntax of `allowed_paths`; patterns without a literal segment, such as `**`, are ignored). `tier` is read live until the first real touch or the first edit that the hook denies, then `max(snapshot, live)` applies: raising a tier takes effect immediately, lowering `T3`/`T4` requires `circuit-breaker.py override`. `test_paths` stay what they were at that touch.
+   - **`Neon High` red-test stall (`neon_test_stall`):** the first red is a free baseline, because work starts from a failing test. Each later red after a change to a non-test file counts: at **2** the breaker directs to `claude-run.sh implement` (to `architect` after a fix cycle), at **4** it blocks reviews and pushes until that run has succeeded.
+   - **Consecutive `implement` runs need gate evidence:** run the gates as `circuit-breaker.py test -- <gate command>`, or get a review; a next `implement` without either is refused (`implement_unverified`).
+   - **`implement` stalls twice (`implement_stall`)**, by leaving the gates red, not converging in review, or ending without a result → halt patching; return to `Claude Opus 5.6 (xhigh)` `architect`.
 2. **Review & Design Circuit Breaker:**
-   - New blocker on the *same* invariant in Round 2, or still `open_blocking > 0` after Round 3 → stop patching; return to `architect` with refuted patch + counterexample as facts.
-   - `status=wrong_model` or `status=tree_modified` → void receipt immediately and re-run `doctor.sh`.
+   - Round 2 without progress (`round2_no_progress`), Round 2 that closes fewer than half of the blockers and adds one in a file that already had one (`round2_same_file`), or no convergence in Round 3 (`round3_non_convergence`) → trips automatically to `implement` **first**: one Opus run that gets all open findings.
+   - The scope trips again after that fix cycle, or a review returns `escalate_architecture` → `architect`, with refuted patch + counterexample as facts.
+   - `status=wrong_model` or `status=tree_modified` → void the receipt immediately; the repo-wide breaker `_repo.json` (`required_action: doctor`) refuses every role on every branch. No run clears it: `doctor.sh` has to pass on the matching `trip_seq`, so a breaker that tripped again meanwhile stays open.
+   - `circuit-breaker.py override --scope <scope> --reason "<why>"` is a decision of the user. It logs the reason first, then clears the stored breaker **but keeps the counters** (the next review that does not converge trips again), or waives the routing of an unrouted `T3`/`T4` slice.
    - `status=refused` on security review → route to `Gemini Neon (High)` security audit and log disposition.
 3. **CI Escape Feedback (`gate_escape`):**
    - Every deterministic non-flake CI failure after local approval logs `first_push_green=false` + `ci_failure_class=<exact-gate>`. Any class occurring `>= 2` times triggers a local gate promotion proposal.
@@ -20,6 +26,7 @@ Observe (auto-telemetry + GitHub truth) -> Diagnose (stratified retro.sh) -> Rep
 
 To eliminate manual logging drift and A/B selection bias:
 - **Zero-effort auto-logging:** `claude-run.sh` automatically appends run telemetry (tagged with `plugin_version`, `repo`, `tier`, `slice_id`, `cache_hit_pct`, `cost_usd`, `open_blocking`) to both `$COLLAB/telemetry/runs.jsonl` and `~/.gemini/config/state/ahoo-claude-swarm/runs.jsonl`. `ship-gate.sh` and `ship.sh` auto-log `REJECT` / `HOLD` / `OK` / `SHIPPED` to `ship_events.jsonl`.
+- **Breaker transitions:** `circuit-breaker.py` appends every `trip`, `refuse`, `arm`, `clear`, `override`, `stale`, and `test` event with its `rule`, `required_action`, `round`, `actor`, and `reason` to `breaker_events.jsonl` in the same two places (the cross-repo copy without file paths in the reason). `retro.sh` summarizes them by rule in section 0B.
 - **Objective GitHub truth join:** `sync-outcomes.sh` joins merged GitHub PRs (`commits`, `statusCheckRollup`, `files`) against local telemetry by branch/PR so first-push green rate is measured from GitHub facts.
 - **Pre-execution Difficulty Tiers (`tier`, assigned in `slice.json` BEFORE work starts):**
   - `T1-trivial` — docs, comments, single-site test tweak
@@ -37,7 +44,8 @@ Never trade escaped bugs for lower dollar cost. Evaluate every candidate change 
 ## 4. Dual Triggers, Golden Replay & Canary Rollback
 
 - **Periodic trigger:** every 20 merged PRs, 50 Claude sessions, or campaign milestone.
-- **Immediate anomaly trigger:** any `escaped_defect == true`, same `gate_escape >= 2`, last-10 `first_push_green_pct < 90%`, `rereview_cache_hit_pct < 65%`, or any `wrong_model` / `tree_modified`.
+- **Immediate anomaly trigger:** any `escaped_defect == true`, same `gate_escape >= 2`, last-10 `first_push_green_pct < 90%`, `rereview_cache_hit_pct < 65%`, or any `wrong_model` / `tree_modified`. `retro.sh` prints how many of its alerts are triggered (`anomalies_detected=<N>`).
+- **Machine-checked floor (`retro.sh --strict`):** prints the full report, then exits `1` if any of the **last 20 outcomes** has `escaped_defect == true` or any of the **last 50 runs** is `wrong_model` / `tree_modified`. Older breaches no longer fail it, so a repaired floor can pass again. Without `--strict` anomalies never change the exit code.
 - **Golden-Case Regression Replay:** before proposing a prompt, schema, or routing change, run `claude-collab/scripts/eval-replay.sh run --all` across registered real historical bug commits (metadata only in `~/.gemini/config/state/ahoo-claude-swarm/golden-cases/`, zero private code copied) plus `doctor.sh`.
 - **Scope separation:** universal routing/prompt/runner improvements propose an update to global `ahoo-claude-swarm`; repo-specific checks (e.g., coverage gates, doc byte ceilings, repo hotspot files) propose an update to the **target repository's** own `AGENTS.md` / scripts.
 - **Human gate & 10-slice canary:** propose at most 1–3 orthogonal diffs with `retro.sh` + `eval-replay.sh` evidence to the user (in the user's language). After explicit approval, bump `plugin.json` `version`, tag the next 10 slices automatically, and run:

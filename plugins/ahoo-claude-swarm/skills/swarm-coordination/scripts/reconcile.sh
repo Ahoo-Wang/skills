@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# reconcile.sh [base-branch] — Rebuild ground-truth swarm state from git, claims, receipts, PRs, and live processes.
+# reconcile.sh [base-branch] — Rebuild ground-truth swarm state from git, claims, circuit breakers, receipts, PRs,
+# and live processes.
 # Designed to stay resilient in crash, missing-worktree, and offline states.
 set -euo pipefail
 
@@ -30,12 +31,20 @@ done
 echo ""
 echo "=== 2. ACTIVE HOTSPOT CLAIMS ==="
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
+PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 "$SCRIPT_DIR/claim.sh" list || echo "CLAIMS_UNAVAILABLE"
 
 if [ -f "$COLLAB/main-broken.json" ]; then
   echo ""
   echo "=== 2B. ACTIVE MAIN-BROKEN CIRCUIT BREAKER ==="
   cat "$COLLAB/main-broken.json"
+fi
+
+echo ""
+echo "=== 2C. OPEN CIRCUIT BREAKERS ==="
+CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+if ! python3 -B -I -S "$CB" status --gitdir "$GITDIR" --open; then
+  echo "BREAKERS_UNAVAILABLE"
 fi
 
 echo ""
@@ -52,7 +61,6 @@ fi
 
 echo ""
 echo "=== 4. OPEN PRS (limit 500) ==="
-PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 # shellcheck source=../../pr-delivery/scripts/forge.sh
 . "$PLUGIN_ROOT/skills/pr-delivery/scripts/forge.sh"
 FORGE=$(forge_detect 2>/dev/null || echo "github")

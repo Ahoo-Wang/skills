@@ -1,6 +1,6 @@
 # Ahoo Claude Swarm
 
-Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 locked to xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, and single-push PR delivery.
+Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini 4 Neon High) with local Claude Code CLI (Opus 5.6 locked to xhigh) via OS-sandboxed runners, machine-verified review receipts, hotspot-bucket coordination, single-push PR delivery, and Antigravity lifecycle hooks (hooks.json) enforcing automatic circuit breakers and T3/T4 production-source edit/review routing guards.
 
 ## Skills
 

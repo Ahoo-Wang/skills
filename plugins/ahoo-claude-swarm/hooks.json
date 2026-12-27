@@ -1,0 +1,36 @@
+{
+  "ahoo-circuit-breaker": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "^(run_command|edit_file|write_file|swarm)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/breaker-hook.sh pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^run_command$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/breaker-hook.sh post-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/breaker-hook.sh pre-invocation",
+        "timeout": 5
+      }
+    ]
+  }
+}

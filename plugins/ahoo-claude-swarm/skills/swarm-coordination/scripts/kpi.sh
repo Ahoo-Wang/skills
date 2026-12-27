@@ -13,7 +13,7 @@ while [ $# -gt 0 ]; do
 done
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 
 if [ "$DO_SYNC" = 1 ]; then
   if git rev-parse --git-common-dir >/dev/null 2>&1; then
@@ -26,7 +26,10 @@ if [ "$DO_SYNC" = 1 ]; then
   fi
 fi
 
-if [ "$GLOBAL" = 1 ]; then
+if [ "$GLOBAL" = 1 ] && [ -z "$STATE_DIR" ]; then
+  echo "WARN: neither AHOO_SWARM_STATE_DIR nor HOME is set, so there is no global telemetry to read" >&2
+  RUNS_FILE='' OUT_FILE='' SYNCED_FILE='' SCOPE="GLOBAL"
+elif [ "$GLOBAL" = 1 ]; then
   RUNS_FILE="$STATE_DIR/runs.jsonl"
   OUT_FILE="$STATE_DIR/outcomes.jsonl"
   SCOPE="GLOBAL ($STATE_DIR)"

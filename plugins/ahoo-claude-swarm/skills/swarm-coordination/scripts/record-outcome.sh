@@ -30,7 +30,7 @@ for candidate in \
   fi
 done
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 
 SLICE='' COMBO='' REVIEWER='' TIER='T2-localized' VER_OVR='' PR=0 ROUNDS=1 B_FOUND=0 B_CONF=0
 FPG=true CI_CLASS=none ESCAPED=false DIRTY=false WAIT_MIN=0 WALL_MIN=0 USD=0 HOTSPOTS='' NOTE=''
@@ -65,7 +65,8 @@ done
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 TEL_DIR="$GITDIR/collab/telemetry"
-mkdir -p "$TEL_DIR" "$STATE_DIR"
+mkdir -p "$TEL_DIR"
+[ -z "$STATE_DIR" ] || mkdir -p "$STATE_DIR"
 OUT_FILE="$TEL_DIR/outcomes.jsonl"
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -105,5 +106,17 @@ line=$(jq -nc \
   }')
 
 printf '%s\n' "$line" >>"$OUT_FILE"
-printf '%s\n' "$line" >>"$STATE_DIR/outcomes.jsonl"
+[ -z "$STATE_DIR" ] || printf '%s\n' "$line" >>"$STATE_DIR/outcomes.jsonl"
 echo "RECORDED $SLICE (tier=$TIER, v=$PLUGIN_VER) -> $OUT_FILE"
+
+# A broken base holds the pushes of every lane, so arming it stays a decision of the coordinator: only say how.
+if [ "$CI_CLASS" = "main_regression" ] && [ ! -f "$GITDIR/collab/main-broken.json" ]; then
+  CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+  BASE_GUESS=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
+  : "${BASE_GUESS:=main}"
+  SHA_GUESS=$(git rev-parse --short "origin/$BASE_GUESS" 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "<sha>")
+  cat >&2 <<EOF
+NOTE: main-broken.json is not armed (not auto-armed by record-outcome.sh). To hold pushes until fixed, run:
+  python3 -B -I -S "$CB" main-broken arm --base "$BASE_GUESS" --sha "$SHA_GUESS" --symptom "<symptom>" --owner "<owner>"
+EOF
+fi

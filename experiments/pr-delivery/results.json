@@ -26,5 +26,12 @@
     "change": "owner",
     "why": "Resolve gt and gh regular-file executables in forge.sh with AHOO_SWARM_GT_BIN/AHOO_SWARM_GH_BIN overrides and standard fallback paths (~/.local/bin and Homebrew, safe when HOME is unset under set -u), propagate resolved paths via forge_cli, always pass --no-input to gt, and tolerate JSON null empty lists from Gitea REST endpoints while remaining fail-closed on non-array error objects.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/45"
+  },
+  {
+    "date": "2026-12-27",
+    "skill": "fd48bb193716",
+    "change": "owner",
+    "why": "Enforce automatic circuit-breaker gating in ship-gate.sh (HOLD exit 75 via circuit-breaker.py gate when a blocking scope or repo-wide _repo.json breaker is open or corrupt, including under --local-only and unbypassable by AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1), reject synthetic receipts (circuit_breaker.synthetic == true) in ship-gate.sh, and replace manual main-broken.json edits in pr-delivery docs with circuit-breaker.py main-broken arm/clear.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/46"
   }
 ]

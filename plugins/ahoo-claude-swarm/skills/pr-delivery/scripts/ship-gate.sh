@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
-# Exit 0 = safe to push; Exit 75 = HOLD (file overlap with open PR or active main-broken.json); Exit 1 = REJECT.
-# Auto-logs gate verdicts to global & repo-local ship_events.jsonl.
+# Exit 0 = safe to push; Exit 1 = REJECT;
+# Exit 75 = HOLD (active main-broken.json, open circuit breaker of this branch, slice or repository, T3/T4 slice
+# without an implement run, or file overlap with an open PR).
+# Auto-logs gate verdicts to repo-local & global ship_events.jsonl.
 set -euo pipefail
 
 usage() {
@@ -50,7 +52,7 @@ for candidate in \
   fi
 done
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 BRANCH=$(git branch --show-current 2>/dev/null || echo "")
@@ -62,9 +64,12 @@ log_event() {
   line=$(jq -nc --arg ts "$ts" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" \
     --arg br "${BRANCH:-detached}" --arg ev "$ev" --arg r "$reason" --arg t "$t_sha" --arg p "$p_id" \
     '{ts:$ts, plugin_version:$ver, repo:$repo, branch:$br, event:$ev, reason:$r, tree:$t, patch_id:$p}')
-  mkdir -p "$STATE_DIR" "$GITDIR/collab/telemetry" 2>/dev/null || true
-  printf '%s\n' "$line" >>"$STATE_DIR/ship_events.jsonl" 2>/dev/null || true
+  mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
   printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/ship_events.jsonl" 2>/dev/null || true
+  if [ -n "$STATE_DIR" ]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\n' "$line" >>"$STATE_DIR/ship_events.jsonl" 2>/dev/null || true
+  fi
 }
 
 [ -n "$BRANCH" ] || { log_event "REJECT" "detached_head"; echo "REJECT: detached HEAD; checkout a feature branch first" >&2; exit 1; }
@@ -104,16 +109,18 @@ mb=$(git merge-base "$up" HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
 pid=$(git diff "$mb" HEAD | git patch-id --verbatim | awk '{print $1}')
 
-# 1. Verify machine-readable review receipt binds to this exact tree or verbatim patch-id
+# 1. Verify machine-readable review receipt binds to this exact tree or verbatim patch-id.
+# The circuit breaker did not count a synthetic run (AHOO_SWARM_NO_TELEMETRY=1), so its receipt approves nothing.
 if ! jq -e --arg t "$tree" --arg p "$pid" '
   (.role == "review" or .role == "rereview")
   and .status == "ok"
   and .verdict == "approved"
   and .open_blocking == 0
   and (.tree == $t or .patch_id == $p)
+  and ((.circuit_breaker.synthetic // false) | not)
 ' "$RECEIPT" >/dev/null; then
   log_event "REJECT" "invalid_or_unbound_receipt" "$tree" "$pid"
-  echo "REJECT: no valid approved review receipt bound to current tree ($tree) or verbatim patch-id ($pid)" >&2
+  echo "REJECT: no valid approved, non-synthetic review receipt bound to current tree ($tree) or verbatim patch-id ($pid)" >&2
   exit 1
 fi
 
@@ -124,7 +131,7 @@ if ! git merge-tree --write-tree "$up" HEAD >/dev/null 2>&1; then
   exit 1
 fi
 
-# 3. Scan every commit patch, messages, branch, PR title, and PR body for leaks
+# 3. Scan every commit patch, messages, branch, PR title, and PR body for leaks.
 if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   log_event "REJECT" "leak_scan_failed" "$tree" "$pid"
   exit 1
@@ -155,6 +162,28 @@ if [ -f "$GITDIR/collab/main-broken.json" ] && [ "${AHOO_SWARM_ALLOW_MAIN_BROKEN
     exit 75
   else
     echo "NOTE: main-broken.json targets base '$mb_base_norm'; skipping hold for base '$base_norm'" >&2
+  fi
+fi
+
+# 4B. Respect open circuit breakers of this branch, slice or repository, under --local-only as well, and hold
+# production code of a T3/T4 slice that no implement run has touched, wherever its review came from.
+# AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not waive them. A breaker of level "directive" does not hold; a state that
+# cannot be evaluated does.
+CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+REPO=$(git rev-parse --show-toplevel)
+SLICE_ID=''
+if [ -n "$SLICE_FILE" ]; then
+  SLICE_ID=$(jq -r '.slice_id // ""' "$SLICE_FILE" 2>/dev/null || echo "")
+fi
+if [ -d "$GITDIR/collab/breakers" ] || [ -d "$GITDIR/collab/slices" ]; then
+  cb_rc=0
+  python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" --base "$up" || cb_rc=$?
+  if [ "$cb_rc" -ne 0 ]; then
+    log_event "HOLD" "circuit_breaker" "$tree" "$pid"
+    if [ "$cb_rc" -ne 75 ]; then
+      echo "HOLD: circuit breaker check failed (exit $cb_rc)"
+    fi
+    exit 75
   fi
 fi
 

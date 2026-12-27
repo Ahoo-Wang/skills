@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
 # Unified OS-sandboxed runner for local Claude Code CLI (macOS bash 3.2 compatible) with auto-telemetry.
+#
+# stdout is one line, `<status> <receipt.json>`, or nothing when claude was not launched because of 1 or 64.
+# Exit codes:
+#   0  - status ok, and no circuit breaker is in the way
+#   1  - any other status, or an internal error
+#   64 - invalid usage, or a scope that circuit-breaker.py cannot tell (pass -B)
+#   76 - circuit breaker: `breaker_refused` when claude was not launched, else the status of the finished run
 set -euo pipefail
 
 usage() {
@@ -17,6 +24,7 @@ ROLE=$1; shift
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 SLICE_CHECK="$SCRIPT_DIR/slice-check.py"
+CB="$SCRIPT_DIR/circuit-breaker.py"
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 PLUGIN_JSON=''
 for candidate in \
@@ -30,7 +38,8 @@ for candidate in \
   fi
 done
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-$HOME/.gemini/config/state/ahoo-claude-swarm}"
+# Empty when neither variable is set: then there is no global ledger, only the one of the repository.
+STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 
 PROMPT='' OUT='' CWD=$PWD SID='' MODEL_OVR='' EFFORT_OVR='' CAP_OVR='' SCHEMA='' LIMIT_OVR=''
 TIER='unspecified' SLICE_ID='' BRANCH_OVR='' BASE_OVR='' SLICE_FILE=''
@@ -64,7 +73,10 @@ if [ -n "$SLICE_FILE" ]; then
   [ -f "$SLICE_FILE" ] || { echo "ERROR: slice file not found: $SLICE_FILE" >&2; exit 64; }
   SLICE_ABS=$(cd "$(dirname "$SLICE_FILE")" && pwd -P)/$(basename "$SLICE_FILE")
   # Validate slice.json BEFORE launching any paid Claude invocation (fail closed with exit 64).
-  python3 "$SLICE_CHECK" validate "$SLICE_ABS" || exit 64
+  python3 -B -I -S "$SLICE_CHECK" validate "$SLICE_ABS" || exit 64
+  if [ -z "$SLICE_ID" ]; then
+    SLICE_ID=$(jq -r 'if (.slice_id | type) == "string" and (.slice_id | length) > 0 then .slice_id else "" end' "$SLICE_ABS" 2>/dev/null || echo "")
+  fi
 fi
 
 MODEL=claude-opus-5-6
@@ -173,6 +185,51 @@ RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { 
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
 trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"' EXIT
 
+# A fresh run gets its session id here, so that a refused receipt names it and is not taken for a resumed session.
+RESUME_SID=$SID
+IS_RESUME=0
+if [ -n "$RESUME_SID" ]; then
+  IS_RESUME=1
+else
+  SID=$(uuidgen | tr 'A-Z' 'a-z')
+fi
+
+# Circuit breaker and T3/T4 routing guard: ask before paying, and fail closed when nobody can answer.
+CB_TICKET="$RUNNER_STATE/breaker-ticket.json"
+if [ "$IN_GIT" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 || {
+    echo "ERROR: python3 is required for circuit-breaker inside a git repository" >&2
+    exit 1
+  }
+  cb_rc=0
+  python3 -B -I -S "$CB" preflight \
+    --gitdir "$GITDIR" \
+    --cwd "$CWD" \
+    --role "$ROLE" \
+    --branch "$BRANCH_NAME" \
+    --slice "$SLICE_ID" \
+    --slice-file "$SLICE_ABS" \
+    --tier "$TIER" \
+    --base "$BASE_REF" \
+    --resume "$RESUME_SID" \
+    --session-id "$SID" \
+    --model "$MODEL" \
+    --effort "$EFFORT" \
+    --ticket "$CB_TICKET" \
+    --receipt "$OUT/receipt.json" || cb_rc=$?
+  if [ "$cb_rc" -ne 0 ]; then
+    [ "$cb_rc" -ne 76 ] || printf 'breaker_refused %s\n' "$OUT/receipt.json"
+    exit "$cb_rc"
+  fi
+
+  # The slice that preflight matched knows its tier better than the -T label of this call.
+  SLICE_TIER=$(jq -r 'if (.routing.tier | type) == "string" then .routing.tier else "" end' "$CB_TICKET" 2>/dev/null || echo "")
+  if [ -n "$SLICE_TIER" ] && [ "$TIER" != "$SLICE_TIER" ]; then
+    [ "$TIER" = "unspecified" ] || echo "WARNING: -T $TIER disagrees with matched slice tier $SLICE_TIER; using $SLICE_TIER" >&2
+    TIER=$SLICE_TIER
+  fi
+fi
+
 # Build OS sandbox denyWrite list: sandbox is the real read-only boundary, not --permission-mode plan.
 deny=("$RUNNER_STATE")
 [ -z "$GITDIR" ] || deny+=("$GITDIR")
@@ -208,12 +265,9 @@ args=(
 # Read-only roles run in --safe-mode so auto-memory, CLAUDE.md, skills, hooks, and MCP cannot bias the run.
 [ "$RO" = 0 ] || args+=(--safe-mode)
 
-IS_RESUME=0
-if [ -n "$SID" ]; then
-  IS_RESUME=1
+if [ "$IS_RESUME" = 1 ]; then
   args+=(--resume "$SID")
 else
-  SID=$(uuidgen | tr 'A-Z' 'a-z')
   args+=(--session-id "$SID")
 fi
 
@@ -226,7 +280,7 @@ done
 # Compute resume_gap_sec when resuming a session (for distinguishing >1h TTL expiry from cache invalidation).
 RESUME_GAP=null
 if [ "$IS_RESUME" = 1 ] && command -v python3 >/dev/null 2>&1; then
-  RESUME_GAP=$(python3 - "$SID" "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "$STATE_DIR/runs.jsonl" <<'PY'
+  RESUME_GAP=$(python3 -B -I -S - "$SID" "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "${STATE_DIR:+$STATE_DIR/runs.jsonl}" <<'PY'
 import datetime, json, os, sys
 
 sid = sys.argv[1]
@@ -289,7 +343,7 @@ FROZEN_SLICE="$RUNNER_STATE/slice.json"
 if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   cp "$SLICE_ABS" "$FROZEN_SLICE"
   BEFORE_HEAD=$(git -C "$CWD" rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
-  python3 "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
+  python3 -B -I -S "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
 fi
 
 before=$(fp)
@@ -314,7 +368,7 @@ rc=0
   if [ -n "$TIMEOUT_BIN" ]; then
     exec "$TIMEOUT_BIN" -s INT -k 60 "$LIMIT" claude "${args[@]}"
   else
-    exec python3 -c '
+    exec python3 -B -I -S -c '
 import os, re, signal, subprocess, sys
 
 m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", sys.argv[1])
@@ -393,7 +447,7 @@ SCOPE_VIOLATED=null
 SCOPE_CHECK=null
 if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   sc_rc=0
-  python3 "$SLICE_CHECK" check-run "$CWD" "$BEFORE_SNAP" "$BEFORE_HEAD" "$FROZEN_SLICE" || sc_rc=$?
+  python3 -B -I -S "$SLICE_CHECK" check-run "$CWD" "$BEFORE_SNAP" "$BEFORE_HEAD" "$FROZEN_SLICE" || sc_rc=$?
   if [ "$sc_rc" -eq 0 ]; then
     SCOPE_VIOLATED=false
     SCOPE_CHECK='"ok"'
@@ -433,11 +487,31 @@ if [ "$IN_GIT" = 1 ]; then
   : "${PID:=empty}"
 fi
 
+# Outside of a repository there is no breaker, and the receipt says so; inside, `record` adds the field below.
+CIRCUIT=null
+if [ "$IN_GIT" = 0 ]; then
+  CIRCUIT=$(jq -nc --arg no_telemetry "${AHOO_SWARM_NO_TELEMETRY:-0}" '{
+    phase: "record",
+    synthetic: ($no_telemetry == "1"),
+    state: "UNAVAILABLE",
+    tripped: false,
+    rule: null,
+    required_action: null,
+    round: 0,
+    cycle_id: 1,
+    reason: "not a git repository",
+    scope_key: null,
+    breaker_file: null,
+    routing: null
+  }')
+fi
+
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "$BRANCH_NAME" \
    --arg tier "$TIER" --arg slice "$SLICE_ID" --arg role "$ROLE" --arg status "$status" \
    --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --arg tree "$TREE" --arg pid "$PID" \
-   --argjson resume_gap "$RESUME_GAP" --argjson scope_violated "$SCOPE_VIOLATED" --argjson scope_check "$SCOPE_CHECK" '
+   --argjson resume_gap "$RESUME_GAP" --argjson scope_violated "$SCOPE_VIOLATED" --argjson scope_check "$SCOPE_CHECK" \
+   --argjson circuit "$CIRCUIT" '
   ((.usage.input_tokens // 0) + (.usage.cache_read_input_tokens // 0) + (.usage.cache_creation_input_tokens // 0)) as $tot_in |
   {
     ts: $ts,
@@ -486,14 +560,34 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
         [.structured_output.findings[] | select(.evidence == "suspected")] | length
       else null end
     )
-  }
+  } + (if $circuit == null then {} else { circuit_breaker: $circuit } end)
 ' "$OUT/raw.json" >"$OUT/receipt.json"
+
+# Feed the outcome back to the circuit breaker, which patches the receipt before that is mirrored.
+# A dirty tree is reviewed in the state it was in, so its fingerprint is part of what a review round is about.
+cb_rc=0
+if [ "$IN_GIT" = 1 ]; then
+  SUBJECT=$TREE
+  if [ -n "$(git -C "$CWD" status --porcelain -uall 2>/dev/null || true)" ]; then
+    SUBJECT="$TREE+$before"
+  fi
+  python3 -B -I -S "$CB" record \
+    --ticket "$CB_TICKET" \
+    --subject "$SUBJECT" \
+    --receipt "$OUT/receipt.json" \
+    --raw "$OUT/raw.json" || cb_rc=$?
+  if [ "$cb_rc" -ne 0 ] && [ "$cb_rc" -ne 76 ]; then
+    echo "CIRCUIT_BREAKER_RECORD_FAILED rc=$cb_rc receipt=$OUT/receipt.json" >&2
+  fi
+fi
 
 # Auto-mirror compact receipt line to global & repo-local telemetry ledgers (unless disabled for synthetic runs).
 if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ]; then
   line=$(jq -c . "$OUT/receipt.json")
-  mkdir -p "$STATE_DIR" 2>/dev/null || true
-  printf '%s\n' "$line" >>"$STATE_DIR/runs.jsonl" 2>/dev/null || true
+  if [ -n "$STATE_DIR" ]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\n' "$line" >>"$STATE_DIR/runs.jsonl" 2>/dev/null || true
+  fi
   if [ "$IN_GIT" = 1 ] && [ -n "$GITDIR" ]; then
     mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
     printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/runs.jsonl" 2>/dev/null || true
@@ -501,4 +595,5 @@ if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ]; then
 fi
 
 printf '%s %s\n' "$status" "$OUT/receipt.json"
+[ "$cb_rc" -eq 0 ] || exit "$cb_rc"
 [ "$status" = "ok" ]

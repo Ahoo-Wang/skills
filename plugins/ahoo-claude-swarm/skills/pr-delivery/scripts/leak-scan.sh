@@ -11,7 +11,9 @@ export LC_ALL=C
 BASE=${1:-main}
 PR_BODY=${2:-}
 PR_TITLE=${3:-}
-DENYLIST="${HOME}/.gemini/config/private-denylist.txt"
+# When HOME is unset, `~` still is the home directory of the account, so the denylist keeps applying.
+if [ -n "${HOME+x}" ]; then DENYLIST=$HOME; else DENYLIST=~; fi
+DENYLIST="$DENYLIST/.gemini/config/private-denylist.txt"
 
 if [ -n "$PR_BODY" ] && [ ! -f "$PR_BODY" ]; then
   echo "LEAK_FAIL: PR body file not found: $PR_BODY" >&2
