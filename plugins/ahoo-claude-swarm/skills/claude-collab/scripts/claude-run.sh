@@ -418,13 +418,15 @@ add_user_path "${GH_CONFIG_DIR:-}"
 
 add_user_paths "${AHOO_SWARM_DENY_READ:-}"
 
-# A symbolic link in a denied directory may lead out of it, to a file that no rule covers yet. This traverses each
-# directory in BFS order (sorted by name for deterministic coverage) so depth-1 credential links are always visited
-# before descending into subdirectories, skips descending into known high-volume cache/log directories (while still
-# recording symlinks with those names), and follows no link to look further. Virtual environments of Python (gcloud
-# keeps one next to its credentials) are left out: their links lead to the python3 of this machine, which claude has
-# to be able to run. Targets under /dev or covering $CWD or $SCRATCH (including their ancestors) are skipped so a
-# symlink cannot break the worktree or scratch directory.
+# A symbolic link in a denied directory may lead out of it, to a file that no rule covers yet. This looks at the
+# entries of each directory (sorted by name for deterministic coverage), the upper levels first, and follows no link
+# to look further. The breadth-first search has two queues (collections.deque): subdirectories that usually hold bulk,
+# such as caches and logs, wait with everything below them until all others were read. They are not left out, because
+# credentials lie there as well (~/.aws/sso/cache). Both queues share one budget of 1000 entries, and a warning says
+# when it ran out with something still unread. Virtual environments of Python (gcloud keeps one next to its
+# credentials) are left out: their links lead to the python3 of this machine, which claude has to be able to run.
+# Targets under /dev or covering $CWD or $SCRATCH (including their ancestors) are skipped so a symlink cannot break
+# the worktree or scratch directory.
 case "$SCRATCH_RAW" in
   /*) SCRATCH_LOGICAL=$(lexical_path "$SCRATCH_RAW") ;;
   *) SCRATCH_LOGICAL=$(lexical_path "$PWD/$SCRATCH_RAW") ;;
@@ -438,7 +440,7 @@ import sys
 
 MAX_DEPTH = 3
 MAX_ENTRIES = 1000
-SKIP_DESCENT_DIRS = frozenset({"cache", "http-cache", "logs", "__pycache__", "node_modules"})
+DEFERRED_DIRS = frozenset({"cache", "http-cache", "logs", "__pycache__", "node_modules"})
 
 
 def is_dev(path):
@@ -491,9 +493,11 @@ for given in sys.argv[4:]:
 for root, names in roots.items():
     left = MAX_ENTRIES
     truncated = False
-    queue = collections.deque([(root, 1)])
-    while queue:
-        directory, depth = queue.popleft()
+    primary = collections.deque([(root, 1)])
+    deferred = collections.deque()
+    while primary or deferred:
+        in_deferred = not primary
+        directory, depth = (deferred if in_deferred else primary).popleft()
         try:
             if os.path.lexists(os.path.join(directory, "pyvenv.cfg")):
                 continue
@@ -512,15 +516,12 @@ for root, names in roots.items():
                 if entry.is_symlink():
                     for target in outside_targets(entry.path, names):
                         sys.stdout.buffer.write(os.fsencode(target) + b"\0")
-                elif (
-                    depth < MAX_DEPTH
-                    and entry.name not in SKIP_DESCENT_DIRS
-                    and entry.is_dir(follow_symlinks=False)
-                ):
-                    queue.append((entry.path, depth + 1))
+                elif depth < MAX_DEPTH and entry.is_dir(follow_symlinks=False):
+                    later = in_deferred or entry.name in DEFERRED_DIRS
+                    (deferred if later else primary).append((entry.path, depth + 1))
             except OSError:
                 continue
-        if left == 0 and truncated:
+        if left == 0 and truncated:  # not at 0 alone: what is still queued may all be empty
             break
     if truncated:
         sys.stderr.write("WARNING: denyRead symlink scan truncated at %d entries in %s\n" % (MAX_ENTRIES, root))

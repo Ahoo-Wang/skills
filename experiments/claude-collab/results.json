@@ -43,9 +43,9 @@
   },
   {
     "date": "2026-12-27",
-    "skill": "1bd7bda774b0",
+    "skill": "fd28ac32bf23",
     "change": "owner",
-    "why": "Traverse denied directories in BFS order with collections.deque in claude-run.sh symlink scanning (raising MAX_ENTRIES to 1000 and skipping descent into cache, http-cache, logs, __pycache__, and node_modules subdirectories while still recording symlinks with those names), add pre-implement cross-module consumer sweep guidance in references/implement.md, and document the 1-hour prompt-cache TTL (< 50 min warm rereview) budget in references/review.md.",
+    "why": "Raise the claude-run.sh denyRead symlink scan bound to MAX_ENTRIES = 1000 using two-queue collections.deque traversal (preserving breadth-first order while scanning cache, http-cache, logs, __pycache__, and node_modules subdirectories last with the remaining budget and warning when entries remain unread, while still recording symlinks with those names immediately), document these limits in SKILL.md, add pre-implement cross-module consumer sweep guidance in references/implement.md, and document the 1-hour prompt-cache TTL (< 50 min warm rereview) budget in references/review.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/48"
   }
 ]

@@ -28,7 +28,7 @@ If Opus returns `status=refused` on a security review, do **not** reword the pro
 3. Put the `range-diff` and every prior finding ID's disposition in stdin (`$DELTA_MD`); require Opus to check for secondary "fix A breaks B" regressions and emit updated statuses for every prior ID.
 4. **Circuit breaker:** `claude-run.sh` counts the rounds itself through `circuit-breaker.py` and exits `76` when the loop does not converge. Stop patching then, and do what `required_action` in `receipt.json` (and on stderr) says.
 
-**1-Hour Prompt-Cache TTL Budget (`< 50 min` target):** warm `--resume` `rereview` keeps >95% cache hit rate (~3× faster and ~60%+ cheaper than cold re-warming) only within the 1-hour prompt-cache window. After fixing blockers, run fast targeted module tests first and dispatch `rereview` within `< 50 min`; run slow full-repository, Docker, or cross-module suites in parallel or once R1/R2 blockers converge (and always before `ship-gate.sh`).
+**1-Hour Prompt-Cache TTL Budget (`< 50 min` target):** keeping a warm `--resume` `rereview` within the 1-hour prompt-cache window preserves prompt-cache hits (target `>= 80%` in `swarm-coordination/references/kpis.md`) and avoids cold cache re-warming. After fixing blockers, run fast targeted module tests first and dispatch `rereview` within `< 50 min`; run slow full-repository, Docker, or cross-module suites in parallel or once R1/R2 blockers converge (and always before `ship-gate.sh`).
 
 ## When the Loop Trips (Exit `76`)
 

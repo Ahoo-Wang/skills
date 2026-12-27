@@ -13,8 +13,11 @@ Usage: record-outcome.sh -s SLICE -c COMBO -r REVIEWER [-T TIER] [-V VERSION] [-
   -x CI_CLASS: none | flake | main_regression | <exact-gate-escape> (default none)
   -e ESCAPED: true | false (default false)
   -d DIRTY: true | false (default false)
+  -w WAIT_MIN: minutes spent waiting for review (default 0); with any other value pass -m WALL_MIN too, because an
+     omitted -m is the run time of Claude only, without the wait
   -n, -f, -m, -u: when omitted, computed from the runs of SLICE in telemetry/runs.jsonl (without any: 1, 0, 0, 0)
-  -B BRANCH: for these, also count the runs on BRANCH that name no slice
+  -B BRANCH: for these, also count the runs on BRANCH that name no slice, neither in slice_id nor in
+     circuit_breaker.routing.slice_id
 EOF
   exit 64
 }
@@ -93,22 +96,45 @@ if [ "$HAS_USD$HAS_WALL$HAS_ROUNDS$HAS_BFOUND" != 1111 ] && [ -r "$RUNS_FILE" ] 
     --argjson has_rounds "$HAS_ROUNDS" \
     --argjson has_bfound "$HAS_BFOUND" '
     def num: if type == "number" then . else 0 end;
+    def str: if type == "string" then . else "" end;
+    # The slice that the run names, else the one that the circuit breaker found active on its branch.
+    def row_slice:
+      (.slice_id | str) as $s
+      | if $s != "" then $s
+        elif (.circuit_breaker | type) == "object" and (.circuit_breaker.routing | type) == "object" then
+          (.circuit_breaker.routing.slice_id | str)
+        else ""
+        end;
     def row_cost: if (.session_cost_usd | type) == "number" then .session_cost_usd else (.cost_usd | num) end;
+    # What each run added to the cost of its session, which is cumulative: as with_deltas in retro.sh. This needs all
+    # runs of the session, also those that it had for another slice.
+    def with_deltas:
+      to_entries
+      | map(.value + {_idx: .key, _cost: (.value | row_cost)})
+      | group_by((._idx | tostring) as $i | (.session_id | str) | if . != "" then . else "__nosid_" + $i end)
+      | map(
+          sort_by((.ts | str), ._idx)
+          | . as $g
+          | [range(length) | . as $i |
+              (([$g[:$i][]._cost] | max) // 0) as $prev_max |
+              ($g[$i]._cost - $prev_max) as $raw_delta |
+              $g[$i] + { delta_cost_usd: (if $raw_delta < 0 then 0 else $raw_delta end) }
+            ]
+        )
+      | add // [];
     # The rounds of a resumed session repeat what it reported before: take its maximum, and every row without a session.
     def per_session(value):
-      (([.[] | select((.session_id // "") != "")] | group_by(.session_id) | map(map(value) | max) | add) // 0)
-      + (([.[] | select((.session_id // "") == "") | value] | add) // 0);
+      (([.[] | select((.session_id | str) != "")] | group_by(.session_id) | map(map(value) | max) | add) // 0)
+      + (([.[] | select((.session_id | str) == "") | value] | add) // 0);
     [
       inputs | fromjson? | select(type == "object")
       | select((.synthetic == true or (.circuit_breaker | type == "object" and .synthetic == true)) | not)
-      | select(
-          (.slice_id // "") == $slice
-          or ($branch != "" and (.slice_id // "") == "" and (.branch // "") == $branch)
-        )
-    ] as $runs
+    ]
+    | with_deltas
+    | map(select(row_slice as $s | $s == $slice or ($branch != "" and $s == "" and (.branch | str) == $branch))) as $runs
     | [$runs[] | select(.role == "review" or .role == "rereview")] as $reviews
     | {}
-    | if $has_usd == 0 then .usd = ($runs | per_session(row_cost) * 100 | round / 100) else . end
+    | if $has_usd == 0 then .usd = ((($runs | map(.delta_cost_usd) | add) // 0) * 100 | round / 100) else . end
     | if $has_wall == 0 then .wall = ((($runs | map(.duration_ms | num) | add) // 0) * 10 / 60000 | round / 10) else . end
     | if $has_rounds == 0 and ($reviews | length) > 0 then .rounds = ($reviews | length) else . end
     | if $has_bfound == 0 then .found = ($reviews | per_session(.open_blocking | num)) else . end
@@ -149,6 +175,12 @@ line=$(jq -nc \
 printf '%s\n' "$line" >>"$OUT_FILE"
 [ -z "$STATE_DIR" ] || printf '%s\n' "$line" >>"$STATE_DIR/outcomes.jsonl"
 echo "RECORDED $SLICE (tier=$TIER, v=$PLUGIN_VER) -> $OUT_FILE"
+
+if [ "$HAS_WALL" -eq 0 ] && printf '%s\n' "$line" | jq -e '.review_wait_min > .wall_clock_min' >/dev/null; then
+  printf '%s\n' "$line" | jq -r '
+    "WARN: -w \(.review_wait_min) exceeds the auto-filled wall_clock_min \(.wall_clock_min), which is the run time of Claude without the wait; pass -m <wall_min> with -w"
+  ' >&2
+fi
 
 # A broken base holds the pushes of every lane, so arming it stays a decision of the coordinator: only say how.
 if [ "$CI_CLASS" = "main_regression" ] && [ ! -f "$GITDIR/collab/main-broken.json" ]; then

@@ -121,7 +121,7 @@ let count = 0;
 
 /** A repository with one production file, checked out on `branch`, and what the scripts store in it. */
 class Repo {
-  constructor(branch = "feat/sample") {
+  constructor(branch = "feat/sample", initOptions = []) {
     this.work = path.join(TMP, `repo-${++count}`);
     this.git = path.join(this.work, ".git");
     this.collab = path.join(this.git, "collab");
@@ -129,7 +129,7 @@ class Repo {
     this.branch = branch;
     this.app = path.join(this.work, "src/app.py");
     fs.mkdirSync(this.work);
-    git(this.work, "init", "-q", "-b", "main");
+    git(this.work, "init", "-q", "-b", "main", ...initOptions);
     write(this.app, "x = 0\n");
     this.commit();
     if (branch !== "main") git(this.work, "checkout", "-qb", branch);
@@ -981,6 +981,111 @@ describe("hooks: what a session is told", () => {
     const own = said();
     assert.match(own, /^CIRCUIT_BREAKER_OPEN scope=branch:master /);
     assert.ok(!own.includes("feat/tripped"), own);
+  });
+
+  test("12: a breaker that was closed does not keep a default branch from coordinating", () => {
+    const summary = `${SUMMARY} open=1: ${TRIPPED}`;
+    const repo = beside("main").arm("architect", { scope: "branch:main" });
+    const session = new Session(repo);
+    assert.match(session.invoke(0, 1), /^CIRCUIT_BREAKER_OPEN scope=branch:main /);
+    repo.override("done", "branch:main");
+    assert.equal(repo.state("branch:main").breaker, null, "its file stays");
+    assert.equal(session.invoke(1, 2), summary);
+    assert.equal(new Session(repo).invoke(0, 1), summary);
+
+    // So does the file of a run that opened nothing.
+    const quiet = beside("main");
+    assert.equal(quiet.go("architect"), 0);
+    assert.equal(quiet.state("branch:main").breaker, null);
+    assert.equal(new Session(quiet).invoke(0, 1), summary);
+
+    // One that cannot be read may be open: the branch does not coordinate, and nothing is reported as cleared.
+    const worker = new Session(repo.arm("architect", { scope: "branch:main" }));
+    assert.match(worker.invoke(0, 1), /^CIRCUIT_BREAKER_OPEN scope=branch:main /);
+    fs.writeFileSync(repo.scopeFiles().find((file) => readJson(file).scope_key === "branch:main"), "{");
+    assert.equal(worker.invoke(1, 2), null);
+    assert.equal(new Session(repo).invoke(0, 1), null);
+  });
+
+  test("12: the breaker of the repository does not hide that of a default branch", () => {
+    const repo = beside("main").arm("architect", { scope: "branch:main" }).armRepo();
+    const text = new Session(repo).invoke(0, 1);
+    const lines = text.split("\n");
+    assert.match(lines[0], /^CIRCUIT_BREAKER_OPEN scope=repo rule=cli_integrity required_action=doctor /);
+    assert.match(lines[1], /^Next: .*scripts\/doctor\.sh$/);
+    assert.match(lines[2], /^CIRCUIT_BREAKER_OPEN scope=branch:main rule=manual required_action=architect /);
+    assert.match(lines[3], /^Next: .*claude-run\.sh architect -B main /);
+    assert.deepEqual(lines.slice(4), ["Only the user can waive this."], "and nothing about the others");
+    assertRepeated(new Session(repo), text);
+  });
+
+  test("12: the breaker of the slice that is active on a branch is one of its own", () => {
+    const repo = beside("feat/y").slice("s-9", "T2-localized", { branch: "feat/y" }).slice("s-8", "T2-localized", { branch: "feat/z" });
+    repo.arm("architect", { scope: "slice:s-9" }).arm("implement", { scope: "slice:s-8" });
+    const session = new Session(repo);
+    const text = session.invoke(0, 1);
+    assert.match(text, /^CIRCUIT_BREAKER_OPEN scope=slice:s-9 rule=manual required_action=architect .*\nNext: .*claude-run\.sh architect -S s-9 .*\nOnly the user can waive this\.$/);
+    assertRepeated(new Session(repo), text);
+    repo.override("done", "slice:s-9");
+    assert.match(session.invoke(1, 2), /^CIRCUIT BREAKER CLEARED scope=branch:feat\/y: /);
+    assert.equal(session.invoke(2, 3), null);
+
+    // What cannot be read any more is not cleared.
+    const other = new Session(repo.arm("architect", { scope: "slice:s-9" }));
+    assert.equal(other.invoke(0, 1), text);
+    fs.writeFileSync(repo.scopeFiles().find((file) => readJson(file).scope_key === "slice:s-9"), "{");
+    assert.equal(other.invoke(1, 2), null);
+  });
+
+  test("12: with the reftable format git tells which branch is the default", (t) => {
+    const format = "--ref-format=reftable";
+    const probe = spawnSync("git", ["init", "-q", format, path.join(TMP, "probe-reftable")], { stdio: "ignore" });
+    if (probe.status !== 0) return t.skip("this git cannot create a reftable");
+    const repo = new Repo("feat/tripped", [format]).arm().checkout("trunk");
+    const summary = `${SUMMARY} open=1: ${TRIPPED}`;
+    const said = (work = repo.work) => new Session({ work }).invoke(0, 1);
+    const setDefault = (branch) => git(repo.work, "symbolic-ref", "refs/remotes/origin/HEAD", `refs/remotes/origin/${branch}`);
+    assert.equal(said(), null, "nothing says that it is the default");
+    setDefault("trunk");
+    assert.ok(!fs.existsSync(path.join(repo.git, "refs/remotes/origin/HEAD")), "there is no loose file");
+    assert.equal(said(), summary);
+    repo.checkout("feat/unrelated");
+    assert.equal(said(), null);
+    const linked = path.join(TMP, "linked-reftable");
+    git(repo.work, "worktree", "add", "-q", linked, "trunk");
+    assert.equal(said(linked), summary, "a linked worktree");
+    setDefault("other");
+    assert.equal(said(linked), null);
+    repo.checkout("main");
+    assert.equal(said(), summary);
+  });
+
+  test("12: git is only asked for the default branch when nothing else tells, and need not answer", () => {
+    const bin = mkdir("bin-git");
+    const log = path.join(bin, "log");
+    const stub = (body) => fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\necho "$*" >>"${log}"\n${body}\n`, { mode: 0o755 });
+    /** What a session is told, and what git was asked meanwhile. */
+    const asked = (repo) => {
+      fs.writeFileSync(log, "");
+      const text = new Session(repo).invoke(0, 1, { env: { PATH: `${bin}:${ENV.PATH}` } });
+      return [text, fs.readFileSync(log, "utf8")];
+    };
+    const summary = `${SUMMARY} open=1: ${TRIPPED}`;
+    const repo = beside("main");
+    const question = `--git-dir ${repo.git} symbolic-ref --quiet refs/remotes/origin/HEAD\n`;
+    stub("echo refs/remotes/origin/trunk");
+    assert.deepEqual(asked(repo), [summary, ""], "a usual default branch");
+    const [own, calls] = asked(repo.checkout("feat/tripped"));
+    assert.match(own, /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/tripped /);
+    assert.equal(calls, "", "a branch with a breaker of its own");
+    repo.checkout("trunk");
+    assert.deepEqual(asked(repo), [summary, question]);
+    for (const body of ["exit 1", "exec sleep 10"]) {
+      stub(body);
+      assert.deepEqual(asked(repo), [null, question], body);
+    }
+    write(path.join(repo.git, "refs/remotes/origin/HEAD"), "ref: refs/remotes/origin/trunk\n");
+    assert.deepEqual(asked(repo), [summary, ""], "a loose origin/HEAD");
   });
 
   test("12: what holds the repository is repeated in full to who coordinates, with the line about the others", () => {

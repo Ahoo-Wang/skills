@@ -1119,22 +1119,67 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.match(run.stderr, new RegExp(`^WARNING: skipping denyRead symlink target covering worktree or scratch: .*to_scratch_parent -> `, "m"));
   });
 
-  test("the link scan skips cache, http-cache, and logs subdirs without truncating", async () => {
+  const truncated = (...roots) => roots.map((root) => `WARNING: denyRead symlink scan truncated at 1000 entries in ${root}\n`).join("");
+
+  test("the link scan looks into caches, logs and modules as well, after everything else", async () => {
     const { place, at, link, stores, env } = placeWithLinks();
-    // 400 files each (>250 per dir, 1200 total > MAX_ENTRIES) in skipped cache/log subdirs.
-    for (const dir of ["cache", "http-cache", "logs"]) {
-      for (let n = 0; n < 400; n++) write(at(`home/.kube/${dir}/${n}`), "");
-    }
-    write(at("external/kube.yaml"), "apiVersion: v1\n");
-    link(at("external/kube.yaml"), "home/.kube/config");
+    link(at("out/sso"), "home/.aws/sso/cache/token.json");
+    link(at("out/cli"), "home/.aws/cli/cache/creds.json");
+    link(at("out/oidc"), "home/.kube/cache/oidc-login/tok");
+    link(at("out/deeper"), "home/.kube/cache/oidc-login/3/tok"); // on the fourth level
+    const bulk = ["__pycache__", "cache", "http-cache", "logs", "node_modules"];
+    for (const dir of bulk) link(at("out", dir), `home/.config/gcloud/${dir}/link`);
+    link(at("out/z"), "home/.config/gcloud/z/1/link");
 
     const run = await place.run("review", { env });
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, "");
-    assert.deepEqual(deniedReads(run), [...stores, at("external/kube.yaml")]);
+    const targets = ["cli", "sso", "oidc", "z", ...bulk].map((name) => at("out", name));
+    assert.deepEqual(deniedReads(run), [...stores, ...targets]);
   });
 
-  test("the link scan prioritizes depth-1 symlinks via BFS even when subdir a/ exceeds 1000 entries", async () => {
+  test("a full cache or log directory hides no link elsewhere, and its unread rest is reported", async () => {
+    const { place, at, link, stores, env } = placeWithLinks();
+    const full = { ".aws": "cache", ".kube": "http-cache", ".config/gcloud": "logs" };
+    for (const [store, dir] of Object.entries(full)) {
+      for (let n = 0; n < 1005; n++) write(at("home", store, dir, `f${String(n).padStart(4, "0")}`), "");
+      link(at("out", store, "read"), `home/${store}/${dir}/a_link`);
+      link(at("out", store, "unread"), `home/${store}/${dir}/z_link`);
+      link(at("out", store, "top"), `home/${store}/z_creds`);
+      link(at("out", store, "below"), `home/${store}/z_dir/creds`);
+    }
+
+    const run = await place.run("review", { env });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(run.stderr, truncated(...Object.keys(full).map((store) => at("home", store))));
+    const targets = Object.keys(full).flatMap((store) => ["top", "below", "read"].map((name) => at("out", store, name)));
+    assert.deepEqual(deniedReads(run), [...stores, ...targets]);
+  });
+
+  test("the link scan warns only when something is left unread after 1000 entries", async () => {
+    const { place, at, link, stores, env } = placeWithLinks();
+    const scan = async (expected, what) => {
+      const run = await place.run("review", { env });
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(run.stderr, expected, what);
+      assert.deepEqual(deniedReads(run), [...stores, at("out/last")], what);
+    };
+    // 997 files, a link, and two directories that are still queued when nothing is left of the budget.
+    for (let n = 0; n < 997; n++) write(at(`home/.aws/f${String(n).padStart(4, "0")}`), "");
+    link(at("out/last"), "home/.aws/z_link");
+    fs.mkdirSync(at("home/.aws/a_dir"));
+    fs.mkdirSync(at("home/.aws/cache"));
+    await scan("", "1000 entries, and both directories are empty");
+    for (const dir of ["a_dir", "cache"]) {
+      link(at("out/unread"), `home/.aws/${dir}/link`);
+      await scan(truncated(at("home/.aws")), `the entry 1001 is in ${dir}`);
+      fs.rmSync(at(`home/.aws/${dir}/link`));
+    }
+    link(at("out/unread"), "home/.aws/zz_link");
+    await scan(truncated(at("home/.aws")), "the entry 1001 is beside the others");
+  });
+
+  test("the link scan preserves BFS order with a 1000-entry bound when subdir a/ exceeds 1000 entries", async () => {
     const { place, at, link, stores, env } = placeWithLinks();
     for (let n = 0; n < 1005; n++) write(at(`home/.aws/a/f${String(n).padStart(4, "0")}`), "");
     write(at("external/creds"), "secret\n");

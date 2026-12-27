@@ -992,20 +992,39 @@ _NEXT_STEP = {
 _DEFAULT_BRANCHES = frozenset(("main", "master", "develop"))
 
 
-def _default_branches(gitdir: str) -> set[str]:
-    names = set(_DEFAULT_BRANCHES)
+def _is_default_branch(cb, gitdir: str, branch: str) -> bool:
+    """Whether `branch` is one that a repository usually has as its default, or the one that origin/HEAD names."""
+    if branch in _DEFAULT_BRANCHES:
+        return True
     origin = os.path.join(gitdir, "refs", "remotes", "origin", "HEAD")
     try:
         with open(origin, "r", encoding="utf-8", errors="surrogateescape") as f:
             head = f.read().strip()
     except OSError:
-        return names
-    if head.startswith("ref:"):
-        name, prefix = head[len("ref:") :].strip(), "refs/remotes/origin/"
-        name = name[len(prefix) :] if name.startswith(prefix) else name
-        if name:
-            names.add(name)
-    return names
+        head = ""
+    name = cb.norm_branch(head[len("ref:") :]) if head.startswith("ref:") else ""
+    # With the reftable format there is no such file, and only git knows.
+    return branch == (name or cb.norm_branch(_origin_head(gitdir)))
+
+
+def _origin_head(gitdir: str) -> str:
+    """The full name of the ref that origin/HEAD points to, as git tells it, or "" when it does not in time."""
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "--git-dir", gitdir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=2,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.decode("utf-8", "surrogateescape").strip() if proc.returncode == 0 else ""
 
 
 def _token(value, max_len: int = 80) -> str:
@@ -1105,18 +1124,26 @@ def pre_invocation(payload: dict) -> dict:
     gitdir, branch = ctx["git_common_dir"], ctx["branch"]
     scope = _inspect(cb, ctx)
     found = cb.list_open_breakers(gitdir)
-    own = scope["breaker"]
-    works = bool(branch) and (
-        scope["slice"] is not None
-        or os.path.isfile(scope["breaker_file"])
-        or (own is not None and own["scope_key"] != "repo")
-    )
+    # The branch, and the slice that is active on it, which may have a breaker of its own.
+    own_keys = {scope["scope_key"]}
+    own_files = {scope["breaker_file"], (scope["breaker"] or {}).get("breaker_file")}
+    if scope["slice"] is not None:
+        slice_key = "slice:" + scope["slice"]["slice_id"]
+        own_keys.add(slice_key)
+        own_files.add(cb.scope_path(gitdir, slice_key))
+
+    def is_own(b: dict) -> bool:
+        return b["scope_key"] in own_keys or b["breaker_file"] in own_files
+
+    # A state file alone says nothing: it stays when its breaker is closed. And `scope["breaker"]` is only the
+    # strictest one, so that of the repository may hide that of the branch.
+    has_own_breaker = any(b["scope_key"] != "repo" and is_own(b) for b in found)
+    works = bool(branch) and (scope["slice"] is not None or has_own_breaker)
     # Who coordinates sees all scopes. Any other branch sees its own, even when nothing is known about it yet.
-    is_coordinator = not works and (not branch or branch in _default_branches(gitdir))
+    is_coordinator = not works and (not branch or _is_default_branch(cb, gitdir, branch))
     if not is_coordinator:
         # Before anything else: what is open or corrupt elsewhere is not the business of this branch.
-        files = {scope["breaker_file"], (own or {}).get("breaker_file")}
-        found = [b for b in found if b["scope_key"] in ("repo", scope["scope_key"]) or b["breaker_file"] in files]
+        found = [b for b in found if b["scope_key"] == "repo" or is_own(b)]
     breakers = [b for b in found if not b["corrupt"]]
     repo_breakers = [b for b in breakers if b["scope_key"] == "repo"]
     scoped = [b for b in breakers if b["scope_key"] != "repo"]

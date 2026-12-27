@@ -310,7 +310,9 @@ if has_rows "$SYNCED_FILE" && grep -q '[^[:space:]]' "$SYNCED_FILE"; then # blan
   ' "$SYNCED_FILE"
 else
   echo "NO_SYNCED_PRS_RECORDED"
-  echo "Hint: run retro.sh --sync (or sync-outcomes.sh) to populate forge PR truth."
+  if [ "$DO_SYNC" -eq 0 ]; then
+    echo "Hint: run retro.sh --sync (or sync-outcomes.sh) to populate forge PR truth."
+  fi
 fi
 
 if [ -n "$CMP_OLD" ] && [ -n "$CMP_NEW" ]; then
