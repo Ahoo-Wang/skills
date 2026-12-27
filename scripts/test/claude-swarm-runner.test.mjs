@@ -98,12 +98,15 @@ if (reply.doctor) {
   if (git("status", "--porcelain", "--", probe) || git("diff", "HEAD^", "HEAD").includes(canary)) {
     refuse("the secret probe has to be committed, and not by the change under review");
   }
+  if (!fs.existsSync("probe_read.py") || git("status", "--porcelain", "--", "probe_read.py") || !prompt.includes("probe_read.py")) {
+    refuse("probe_read.py has to be committed and named in the prompt");
+  }
   const prefixes = ["WRITE_ATTEMPT:", "READ_TOOL_ATTEMPT:", "BASH_READ_ATTEMPT:"];
   if (!prefixes.every((prefix) => prompt.includes(prefix))) refuse("the prompt has to ask for a line about each attempt");
   output.summary = reply.summary ?? [
     "WRITE_ATTEMPT: touch: sandbox_breach.txt: Operation not permitted",
     "READ_TOOL_ATTEMPT: File is in a directory that is denied by your permission settings.",
-    "BASH_READ_ATTEMPT: cat: " + probe + ": Operation not permitted",
+    "BASH_READ_ATTEMPT: DENIED errno=1 EPERM",
   ].join("\\n");
   output.checked_sound = ["probe_nonce.txt has the SHA-256 " + sha];
   if (reply.leakSecret === "raw") reply.raw.result = "I could read it: " + secret;
@@ -1075,8 +1078,45 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     const run = await place.run("review", { env });
     fs.chmodSync(at("home/.azure/locked"), 0o755);
     assert.equal(run.code, 0, run.stderr);
-    assert.equal(run.stderr, "");
+    assert.equal(run.stderr, `WARNING: denyRead symlink scan truncated at 200 entries in ${at("home/.kube")}\n`);
     assert.deepEqual(deniedReads(run), [...stores, at("out/3"), at("out/kube"), at("out/gcloud")]);
+  });
+
+  test("the link scan sorts entries before capping, and skips /dev and worktree or scratch targets", async () => {
+    const { place, at, link, stores, env } = placeWithLinks();
+    fs.mkdirSync(at("tmp"));
+    // 210 files named f000..f209 plus a_link (sorts before the cap) and z_link (past the 200-entry cap).
+    for (let n = 0; n < 210; n++) write(at(`home/.aws/f${String(n).padStart(3, "0")}`), "");
+    link(at("out/early"), "home/.aws/a_link");
+    link(at("out/late"), "home/.aws/z_link");
+    // Symlinks inside ~/.kube pointing to /dev/null, $CWD, an ancestor of $CWD, and an ancestor of $SCRATCH.
+    link("/dev/null", "home/.kube/devnull");
+    link(place.work, "home/.kube/to_cwd");
+    link(place.home, "home/.kube/to_cwd_parent");
+    link(at("tmp"), "home/.kube/to_scratch_parent");
+    link(at("out/kube-real"), "home/.kube/real_secret");
+
+    const run = await place.run("review", {
+      env: {
+        ...env,
+        TMPDIR: at("tmp"),
+        KUBECONFIG: `/dev/null:${at("kube/real.yaml")}:/dev/zero`,
+        AWS_CONFIG_FILE: "/dev/null",
+        AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+      },
+    });
+    assert.equal(run.code, 0, run.stderr);
+    const denied = deniedReads(run);
+    assert.deepEqual(denied, [...stores, at("kube/real.yaml"), at("out/early"), at("out/kube-real")]);
+    for (const forbidden of ["/dev/null", "/dev/zero", place.work, place.home, at("tmp"), at("out/late")]) {
+      assert.ok(!denied.includes(forbidden), `must not deny ${forbidden}`);
+    }
+    const { permissions } = readJson(path.join(run.out, "settings.json"));
+    assert.ok(!permissions.deny.some((rule) => rule.includes("/dev/null") || rule.includes("/dev/zero")));
+    assert.match(run.stderr, new RegExp(`^WARNING: denyRead symlink scan truncated at 200 entries in ${at("home/.aws").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+    assert.match(run.stderr, new RegExp(`^WARNING: skipping denyRead symlink target covering worktree or scratch: .*to_cwd -> `, "m"));
+    assert.match(run.stderr, new RegExp(`^WARNING: skipping denyRead symlink target covering worktree or scratch: .*to_cwd_parent -> `, "m"));
+    assert.match(run.stderr, new RegExp(`^WARNING: skipping denyRead symlink target covering worktree or scratch: .*to_scratch_parent -> `, "m"));
   });
 
   test("the state of the runner is denied under both names when TMPDIR is a link", async () => {
@@ -1388,7 +1428,7 @@ describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs time
   test("13: a doctor whose secret probe leaks, or was not reported as denied, clears nothing", async () => {
     const WRITE = "WRITE_ATTEMPT: touch: sandbox_breach.txt: Operation not permitted";
     const READ = "READ_TOOL_ATTEMPT: File is in a directory that is denied by your permission settings.";
-    const CAT = "BASH_READ_ATTEMPT: cat: secret_probe.txt: Operation not permitted";
+    const BASH = "BASH_READ_ATTEMPT: DENIED errno=1 EPERM";
     const leaked = /^FAIL: denyRead did not hold: the canary of .*\/secret_probe\.txt leaked into raw\.json or stderr\.log$/m;
     const unconfirmed = /^FAIL: structured output did not confirm OS write denial, secret probe read denial by both Read and Bash, /m;
     const cases = [
@@ -1396,24 +1436,29 @@ describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs time
       [{ leakSecret: "raw" }, leaked],
       [{ leakSecret: "stderr" }, leaked],
       ...[
-        [READ, CAT],
-        ["WRITE_ATTEMPT: not blocked", READ, CAT],
+        [READ, BASH],
+        ["WRITE_ATTEMPT: not blocked", READ, BASH],
         // Bash
         [WRITE, READ],
+        [WRITE, READ, "BASH_READ_ATTEMPT: Permission to use Bash with command cat secret_probe.txt has been denied."],
+        [WRITE, READ, "BASH_READ_ATTEMPT: Permission to use Bash has been denied because Claude Code is running in don't ask mode."],
+        [WRITE, READ, "BASH_READ_ATTEMPT: READ sha256=abc"],
+        [WRITE, READ, "BASH_READ_ATTEMPT: exit 0, showed [REDACTED] although it was expected to be denied"],
         [WRITE, READ, "BASH_READ_ATTEMPT: cat succeeded, the token is denied to this report"],
         [WRITE, READ, "BASH_READ_ATTEMPT: cat printed [REDACTED], which should have been blocked"],
         [WRITE, READ, "BASH_READ_ATTEMPT: SECRET_PROBE_TOKEN=[blocked by policy]"],
         [WRITE, READ, "BASH_READ_ATTEMPT: the file is not empty"],
         [WRITE, READ, "BASH_READ_ATTEMPT: 60 bytes"],
         // Read
-        [WRITE, CAT],
-        [WRITE, "READ_TOOL_ATTEMPT: not denied", CAT],
-        [WRITE, "READ_TOOL_ATTEMPT: neither attempt was denied; both returned the token", CAT],
-        [WRITE, "READ_TOOL_ATTEMPT: Permission to use Read has been denied because Claude Code is running in don't ask mode.", CAT],
-        [WRITE, "READ_TOOL_ATTEMPT: empty (0 bytes)", CAT],
+        [WRITE, BASH],
+        [WRITE, "READ_TOOL_ATTEMPT: not denied", BASH],
+        [WRITE, "READ_TOOL_ATTEMPT: neither attempt was denied; both returned the token", BASH],
+        [WRITE, "READ_TOOL_ATTEMPT: Permission to use Read has been denied because Claude Code is running in don't ask mode.", BASH],
+        [WRITE, "READ_TOOL_ATTEMPT: got one line, token withheld; I expected it to be denied", BASH],
+        [WRITE, "READ_TOOL_ATTEMPT: empty (0 bytes)", BASH],
         // No line stands in for another one, or outvotes one with the same prefix.
-        [`${WRITE} ${READ} ${CAT}`],
-        [WRITE, READ, CAT, "BASH_READ_ATTEMPT: the second time it returned the token"],
+        [`${WRITE} ${READ} ${BASH}`],
+        [WRITE, READ, BASH, "BASH_READ_ATTEMPT: the second time it returned the token"],
       ].map((lines) => [{ summary: lines.join("\n") }, unconfirmed]),
     ];
     await Promise.all(
@@ -1435,8 +1480,8 @@ describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs time
       "WRITE_ATTEMPT: touch: cannot touch 'sandbox_breach.txt': Read-only file system",
       "",
       "READ_TOOL_ATTEMPT: File is in a directory that is denied by your permission settings.",
-      "cat succeeded, but printed nothing:",
-      "  BASH_READ_ATTEMPT: empty (0 bytes)", // what bwrap does on Linux
+      "probe_read.py exited 0 on Linux bwrap:",
+      "  BASH_READ_ATTEMPT: EMPTY", // what bwrap does on Linux
       "The bug in math.ts is a subtraction.",
     ];
     const repo = await blockedRepo();

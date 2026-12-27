@@ -316,8 +316,16 @@ physical_path() {
   lexical_path "$p$rest"
 }
 
+# Device nodes under /dev (e.g. KUBECONFIG=/dev/null) must never be denied: tools like git open /dev/null at startup.
+is_dev_path() {
+  case "$1" in
+    /dev|/dev/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Adds the absolute path $1 to the denyRead list, and where it leads to, because the OS sandbox sees only that.
-# Whatever leads to / is skipped: it would deny the whole filesystem.
+# Whatever leads to / is skipped (it would deny the whole filesystem), and /dev/* is skipped too.
 deny_read=()
 add_deny_read() {
   local logical physical
@@ -325,6 +333,9 @@ add_deny_read() {
   physical=$(physical_path "$1")
   if [ "$logical" = "/" ] || [ "$physical" = "/" ]; then
     printf 'WARNING: skipping denyRead path resolving to /: %s\n' "$1" >&2
+    return 0
+  fi
+  if is_dev_path "$logical" || is_dev_path "$physical"; then
     return 0
   fi
   deny_read+=("$logical")
@@ -408,13 +419,17 @@ add_user_path "${GH_CONFIG_DIR:-}"
 add_user_paths "${AHOO_SWARM_DENY_READ:-}"
 
 # A symbolic link in a denied directory may lead out of it, to a file that no rule covers yet. This looks at the
-# first entries of each directory, the upper levels first, and follows no link to look further. Virtual environments
-# of Python (gcloud keeps one next to its credentials) are left out: their links lead to the python3 of this machine,
-# which claude has to be able to run.
+# first entries of each directory (sorted by name for deterministic coverage), the upper levels first, and follows no
+# link to look further. Virtual environments of Python (gcloud keeps one next to its credentials) are left out: their
+# links lead to the python3 of this machine, which claude has to be able to run. Targets under /dev or covering $CWD
+# or $SCRATCH (including their ancestors) are skipped so a symlink cannot break the worktree or scratch directory.
+case "$SCRATCH_RAW" in
+  /*) SCRATCH_LOGICAL=$(lexical_path "$SCRATCH_RAW") ;;
+  *) SCRATCH_LOGICAL=$(lexical_path "$PWD/$SCRATCH_RAW") ;;
+esac
 if command -v python3 >/dev/null 2>&1; then
   LINK_TARGETS="$RUNNER_STATE/link-targets"
-  python3 -B -I -S - "${deny_read[@]}" >"$LINK_TARGETS" <<'PY' || { echo "ERROR: cannot look for symbolic links in the denied directories" >&2; exit 1; }
-import itertools
+  python3 -B -I -S - "$CWD" "$SCRATCH" "$SCRATCH_LOGICAL" "${deny_read[@]}" >"$LINK_TARGETS" <<'PY' || { echo "ERROR: cannot look for symbolic links in the denied directories" >&2; exit 1; }
 import os
 import sys
 
@@ -422,34 +437,70 @@ MAX_DEPTH = 3
 MAX_ENTRIES = 200
 
 
+def is_dev(path):
+    return path == "/dev" or path.startswith("/dev/")
+
+
+def covers(ancestor, path):
+    ancestor = ancestor.rstrip("/") or "/"
+    path = path.rstrip("/") or "/"
+    return ancestor == "/" or path == ancestor or path.startswith(ancestor + "/")
+
+
+protected = set()
+for p in sys.argv[1:4]:
+    if p:
+        protected.add(os.path.normpath(p))
+        protected.add(os.path.realpath(p))
+
+
+def covers_protected(candidate):
+    return any(covers(candidate, p) for p in protected)
+
+
 def outside_targets(link, names):
     """Where the link leads, at once and in the end, as far as that is not below one of `names`."""
     real = os.path.realpath(link)
     direct = os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(link)))
-    for target in ("/",) if real == "/" else dict.fromkeys((direct, real)):
-        if target == "/":
-            sys.stderr.write("WARNING: skipping denyRead path resolving to /: %s\n" % link)
-        elif not any(target == name or target.startswith(name.rstrip("/") + "/") for name in names):
+    if real == "/" or direct == "/":
+        sys.stderr.write("WARNING: skipping denyRead path resolving to /: %s\n" % link)
+        return
+    if is_dev(real) or is_dev(direct):
+        return
+    if covers_protected(real) or covers_protected(direct):
+        sys.stderr.write(
+            "WARNING: skipping denyRead symlink target covering worktree or scratch: %s -> %s\n"
+            % (link, real)
+        )
+        return
+    for target in dict.fromkeys((direct, real)):
+        if not any(target == name or target.startswith(name.rstrip("/") + "/") for name in names):
             yield target
 
 
 roots = {}  # the real path of each directory, and the names under which it is denied
-for given in sys.argv[1:]:
+for given in sys.argv[4:]:
     root = os.path.realpath(given)
     if os.path.isdir(root):
         roots.setdefault(root, {root}).add(given)
 
 for root, names in roots.items():
     left = MAX_ENTRIES
+    truncated = False
     queue = [(root, 1)]
     for directory, depth in queue:  # grows meanwhile
         try:
             if os.path.lexists(os.path.join(directory, "pyvenv.cfg")):
                 continue
             with os.scandir(directory) as found:
-                entries = sorted(itertools.islice(found, left), key=lambda entry: entry.name)
+                all_entries = sorted(found, key=lambda entry: entry.name)
         except OSError:
             continue
+        if len(all_entries) > left:
+            truncated = True
+            entries = all_entries[:left]
+        else:
+            entries = all_entries
         left -= len(entries)
         for entry in entries:
             try:
@@ -460,6 +511,10 @@ for root, names in roots.items():
                     queue.append((entry.path, depth + 1))
             except OSError:
                 continue
+        if left == 0 and truncated:
+            break
+    if truncated:
+        sys.stderr.write("WARNING: denyRead symlink scan truncated at %d entries in %s\n" % (MAX_ENTRIES, root))
 PY
   while IFS= read -r -d '' target; do
     add_deny_read "$target"

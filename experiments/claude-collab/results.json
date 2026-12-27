@@ -36,7 +36,7 @@
   },
   {
     "date": "2026-12-27",
-    "skill": "2b585d894800",
+    "skill": "3fa26b9b8ed5",
     "change": "owner",
     "why": "Harden claude-run.sh to deny reading $RUNNER_STATE (physical and logical aliases), 18 standard user credential stores under $HOME (when set), env-relocated credential stores (GRADLE_USER_HOME, KUBECONFIG, AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE, DOCKER_CONFIG, GH_CONFIG_DIR), optional colon-separated AHOO_SWARM_DENY_READ paths, and external targets of symlinks inside denied directories (bounded scan) via both OS sandbox.filesystem.denyRead (Bash and child processes) and permissions.deny (Read, Grep, and Glob using //abs/path and //abs/path/** rules), write local run artifacts (settings.json, raw.json, stderr.log, receipt.json, session_id) owner-only (0600) with 0600 birth mode in circuit-breaker.py atomic_write_json, add a live inside-repo dual-channel Read+Bash denyRead canary probe to doctor.sh, and add end-to-end runner, breaker, and doctor coverage.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/47"
