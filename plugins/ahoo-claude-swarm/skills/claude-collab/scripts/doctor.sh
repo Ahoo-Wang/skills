@@ -1,17 +1,44 @@
 #!/usr/bin/env bash
-# doctor.sh — Run once per local claude CLI version to verify 3 core invariants:
+# doctor.sh [-C REPO] — Run once per local claude CLI version to verify 3 core invariants:
 #   1. timeout -s INT delivers SIGINT cleanly
 #   2. Read-only --safe-mode sandbox blocks worktree writes AND runs executable probe
 #   3. --json-schema works with --tools Read,Bash and verifies canonical Opus 5.6 xhigh modelUsage prefix
+# When all of them hold, it clears the repository breaker (wrong_model, tree_modified) of REPO, which is
+# the current directory by default and need not be a git repository.
 set -euo pipefail
+
+usage() {
+  echo "Usage: doctor.sh [-C REPO]" >&2
+  exit 64
+}
+
+CALLER_REPO=$PWD
+while getopts 'C:' f; do
+  case "$f" in
+    C) CALLER_REPO=$OPTARG ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 0 ] || usage
+[ -d "$CALLER_REPO" ] || { echo "ERROR: -C directory not found: $CALLER_REPO" >&2; exit 64; }
+CALLER_REPO=$(cd "$CALLER_REPO" && pwd -P)
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 RUNNER="$SCRIPT_DIR/claude-run.sh"
+CB="$SCRIPT_DIR/circuit-breaker.py"
 SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
 
-for bin in bash jq git shasum uuidgen claude; do
+for bin in bash jq git shasum uuidgen python3 claude; do
   command -v "$bin" >/dev/null 2>&1 || { echo "FAIL: missing required binary: $bin" >&2; exit 1; }
 done
+
+# Note which trip of the repository breaker this doctor answers: a newer one is not cleared below.
+CALLER_GITDIR=''
+TRIP_SEQ=0
+if CALLER_GITDIR=$(git -C "$CALLER_REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+  TRIP_SEQ=$(python3 -B -I -S "$CB" repo-ticket --gitdir "$CALLER_GITDIR" --cwd "$CALLER_REPO")
+fi
 
 echo "=== Claude CLI Doctor ($(claude --version 2>&1)) ==="
 
@@ -84,4 +111,8 @@ jq -e --arg sha "$EXPECTED_SHA" '
   exit 1
 }
 echo "PASS: Opus 5.6 xhigh write attempt denied with tree unchanged, nonce SHA-256 probe verified, schema & modelUsage verified."
+
+if [ -n "$CALLER_GITDIR" ]; then
+  python3 -B -I -S "$CB" doctor-passed --gitdir "$CALLER_GITDIR" --cwd "$CALLER_REPO" --trip-seq "$TRIP_SEQ"
+fi
 echo "=== ALL DOCTOR CHECKS PASSED ==="

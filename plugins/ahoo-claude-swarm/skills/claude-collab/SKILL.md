@@ -18,10 +18,12 @@ All prompts, inputs, schemas, and outputs passing through `claude` CLI are stric
 Before trusting the runner after installing or upgrading `claude`, run:
 
 ```bash
-./scripts/doctor.sh
+./scripts/doctor.sh [-C REPO]
 ```
 
-It proves four invariants on this host: (1) sandboxed writes to the worktree fail under `--safe-mode`, (2) `--json-schema` works with `--tools Read,Bash`, (3) executable probes (`node -e` / shell) run inside the sandbox scratch dir, and (4) `SIGINT` produces a clean exit/result.
+It requires `bash`, `jq`, `git`, `shasum`, `uuidgen`, `python3`, `claude`, and `timeout` or `gtimeout`. It proves four invariants on this host: (1) sandboxed writes to the worktree fail under `--safe-mode`, (2) `--json-schema` works with `--tools Read,Bash`, (3) executable probes (`node -e` / shell) run inside the sandbox scratch dir, and (4) `SIGINT` produces a clean exit/result.
+
+Run it as well whenever `claude-run.sh` reports `required_action=doctor`: a `wrong_model` or `tree_modified` run opens the repository-level `cli_integrity` breaker, which refuses every role on every branch. A passing `doctor.sh` clears it for the repository of the current directory (or of `-C REPO`), but only when no newer trip occurred while it ran; otherwise it prints `STILL_OPEN` and why. Outside a git repository this step is skipped.
 
 ## 2. Quality-First Model & Effort Routing (Locked 2-Model Stack)
 
@@ -37,6 +39,8 @@ Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher he
 
 ## 3. Standard Execution Flow
 
+Every run, finished or refused, prints one line, `<status> <receipt.json>`, and exits `0` only when the status is `ok` and no circuit breaker is in the way. Exit `76` is the circuit breaker: stop and do what stderr says ([section 4](#4-circuit-breaker--complexity-routing-guard)).
+
 1. **Architect (`architect`):** assemble a concise English context pack (raw problem, contracts, invariants, and **previously refuted approaches with counterexamples** — never a preferred solution). Read [references/architect.md](./references/architect.md). Always put `-o "$OUT_DIR"` outside `-C "$WT"` (recommended: `"$(git rev-parse --git-common-dir)/collab/runs/<run-id>"`, which `reconcile.sh` also reads). When multiple workers share a repository, point `-C` at an isolated detached worktree (`git worktree add --detach` or `review-tree.sh`) instead of a mutable live checkout so concurrent checkouts never trigger a false `tree_modified` void.
    ```bash
    ./scripts/claude-run.sh architect -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
@@ -45,7 +49,10 @@ Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher he
    ```bash
    ./scripts/claude-run.sh implement -l "$SLICE_JSON" -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
    ```
-   Verify all build, test, coverage, lint, and ABI gates **outside** `claude-run.sh`.
+   Verify all build, test, coverage, lint, and ABI gates **outside** `claude-run.sh`, and record the deciding one, because a second `implement` is refused until something was verified:
+   ```bash
+   ./scripts/circuit-breaker.py test --cwd "$WT" -- <gate command>
+   ```
 3. **Blind Review Round 1 (`review`):** materialize a neutral detached checkout (fetches `origin/<base>` when online, omits author commit prose, keeps the author's worktree unblocked, and persists `collab-branch` + `collab-base` in the review worktree's git admin dir so `claude-run.sh` records `branch` and computes `patch_id` against the exact same merge-base as `ship-gate.sh`), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json). If reviewing a multi-commit branch directly without `review-tree.sh`, pass `-M origin/<base>` so `patch_id` matches `ship-gate.sh`. Read [references/review.md](./references/review.md).
    ```bash
    ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
@@ -61,9 +68,50 @@ Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher he
    ```bash
    ./scripts/eval-replay.sh run --all
    ```
-   Pass `-T <tier>` (`T1-trivial`..`T4-high-risk`), `-S <slice-id>`, and `-B <branch>` to `claude-run.sh` whenever available so auto-mirrored telemetry stratifies and joins cleanly.
+   Pass `-T <tier>` (`T1-trivial`..`T4-high-risk`), `-S <slice-id>`, and `-B <branch>` to `claude-run.sh` whenever available so auto-mirrored telemetry stratifies and joins cleanly. Without `-S`, the id is the `slice_id` of the `-l` file. When a slice of the branch matches, the receipt gets the tier of that slice, with a warning if `-T` says otherwise.
 
-## 4. Non-Negotiable Runner Guardrails & CLI Pitfalls
+## 4. Circuit Breaker & Complexity Routing Guard
+
+Inside a git repository, `claude-run.sh` asks [circuit-breaker.py](./scripts/circuit-breaker.py) (standard library only, run as `python3 -B -I -S`) before it launches `claude`, and reports the outcome back afterwards. The state lies in `$GITDIR/collab/breakers/`, is shared by all worktrees, and follows the branch, its slice ids, and its review sessions, so omitting `-S` or resuming an old session does not get around it.
+
+| stdout | Exit | Meaning |
+| :--- | :---: | :--- |
+| `ok <receipt>` | `0` | The run finished and nothing blocks. |
+| `ok <receipt>` | `76` | The run finished and its result counts, but it tripped a blocking breaker or found one that another run had opened meanwhile. |
+| `<status> <receipt>` | `76` | The run failed and tripped a breaker: `wrong_model`, `tree_modified`, `scope_violation`, or an `implement` run that stalled for the second time. |
+| `breaker_refused <receipt>` | `76` | Refused before launch: `claude` never started, zero cost, not logged to `runs.jsonl`. |
+| `<status> <receipt>` | `1` | The run failed by itself (`timeout`, `api_error`, ...), or its outcome could not be recorded (`CIRCUIT_BREAKER_RECORD_FAILED` on stderr). |
+| empty | `64` | Usage error, or ambiguous scope: a blocking breaker is OPEN in the repository and a detached HEAD without `-B`, `-S`, or a known `-r` does not tell whether it applies. Pass `-B <branch>`. |
+
+`receipt.json` holds the details in `circuit_breaker`: `phase` (`preflight` or `record`), `synthetic`, `state` (`CLOSED`, `OPEN`, `GUARD`, `UNAVAILABLE`), `tripped`, `rule`, `required_action`, `round`, `cycle_id`, `reason`, `scope_key`, `breaker_file`, and `routing`. Outside a git repository nothing is guarded, and the state is `UNAVAILABLE`.
+
+On exit `76`, never retry or reword the same call. stderr names the rule and the command that resolves it: `CIRCUIT_BREAKER_OPEN` for a stored breaker, `CIRCUIT_BREAKER_GUARD` for a rule that is checked anew on every call.
+
+| `required_action` | Refused meanwhile | Opened by |
+| :--- | :--- | :--- |
+| `implement` | `review`, `rereview` | Round 2 regression, Round 3 non-convergence, first `scope_violation` |
+| `architect` | `implement`, `review`, `rereview` | `escalate_architecture`, `implement_stall`, a second `scope_violation`, or any of the above once an `implement` fix already ran |
+| `doctor` | every role | `wrong_model`, `tree_modified` |
+
+- **Review loops go to `implement` first:** when Round 2 regresses or Round 3 still has open blockers, hand all of them to **one** bounded `implement` run. If the loop trips again after that fix, the breaker asks for `architect`. Rules: [references/review.md](./references/review.md).
+- **No blind `implement` series (`implement_unverified`):** after a successful `implement`, the next one is refused until a review ran or a gate was recorded with `circuit-breaker.py test -- <gate command>`. A `pass` clears the red-gate record and any directive (non-blocking) breaker. When the gate is still red after two `implement` runs in a row, the third is refused as `implement_stall`, which goes to `architect`. Details: [references/implement.md](./references/implement.md).
+- **T3/T4 slices need a real `implement` run (`tier_routing`):** a slice file in `$GITDIR/collab/slices/*.json` whose `branch` matches and whose `tier` is T3 or T4 activates this guard; `-T` alone never does. `review` and `rereview` are refused while production source files changed without a successful `implement` run. Changes of docs, configuration, and tests pass; `test_paths` in the slice file declares test directories with unusual names.
+
+Inspect and resolve from inside the repository, or with `--cwd <worktree>`:
+
+```bash
+./scripts/circuit-breaker.py status --open            # what is open, and what resolves it; --json for scripts
+./scripts/circuit-breaker.py test -- <gate command>   # runs it, records pass or red, exits with its code
+./scripts/circuit-breaker.py arm --scope branch:feat/x --action architect --reason "<why>"
+./scripts/circuit-breaker.py override --scope branch:feat/x --reason "<why>" [--slice s-1]
+./scripts/circuit-breaker.py main-broken arm --base main --sha <sha> --symptom "<symptom>" --owner <owner>
+./scripts/circuit-breaker.py main-broken clear --reason "<why>"
+```
+
+- **`override` is a decision of the user, never yours.** Run it only when they explicitly said so, with their reason. It waives one thing per call: the open breaker (the counters stay, so the next blocked review trips again), else a corrupt state file (moved aside, not deleted), else the missing `implement` run of a T3/T4 slice.
+- **Synthetic runs (`AHOO_SWARM_NO_TELEMETRY=1`)** still stop at a stored OPEN breaker, but bypass the `GUARD` rules, record nothing, and trip nothing. Their receipts say `synthetic: true`: never ship on one.
+
+## 5. Non-Negotiable Runner Guardrails & CLI Pitfalls
 
 - **OS sandbox is the read-only boundary, not `--permission-mode plan`:** `claude-run.sh` uses `--permission-mode dontAsk`, `--safe-mode`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `--strict-mcp-config`, sandbox `denyWrite` on `CWD` + `$GITDIR` + `--add-dir`, a before/after git tree SHA-256 fingerprint (`tree_modified` voids the receipt), and a `timeout`/`gtimeout`/Python3 process-group SIGINT+SIGKILL watchdog (never silently dropping `-t`).
 - **Anti-downgrade & refusal handling:** `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and `CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1` prevent Opus 5.6 from silently dropping to Opus 4.8. `claude-run.sh` inspects `modelUsage` and voids `wrong_model`. If a security review returns `status=refused`, do **not** reword to bypass the classifier — route the review to `Gemini Neon (High)` and record that disposition.

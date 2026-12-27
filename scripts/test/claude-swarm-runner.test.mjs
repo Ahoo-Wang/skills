@@ -1,0 +1,966 @@
+// claude-run.sh and doctor.sh from end to end, with circuit-breaker.py behind them and a stub in place of `claude`.
+// The numbers in the names are the cases of the breaker design; claude-swarm-breaker.test.mjs has them for the core.
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const PLUGIN = path.join(ROOT, "plugins", "ahoo-claude-swarm");
+const SCRIPTS = path.join(PLUGIN, "skills/claude-collab/scripts");
+const RUNNER = path.join(SCRIPTS, "claude-run.sh");
+const DOCTOR = path.join(SCRIPTS, "doctor.sh");
+const CB = path.join(SCRIPTS, "circuit-breaker.py");
+const SCHEMA = path.join(PLUGIN, "skills/claude-collab/schemas/findings.json");
+const HAS_TIMEOUT = spawnSync("bash", ["-c", "command -v timeout || command -v gtimeout"]).status === 0;
+
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "claude-swarm-runner-")));
+after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+const write = (file, text, options) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, options);
+};
+const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const readLines = (file) =>
+  fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+
+// --------------------------------------------------------------------------------------------------
+// The stub. It logs every call, takes the next reply from its queue, and does what that says:
+// {edit: {file: text}, touch, waitFor, sleepMs, doctor, raw}. Without a reply it answers nothing.
+// --------------------------------------------------------------------------------------------------
+
+const BIN = path.join(TMP, "bin");
+const PROMPT = path.join(TMP, "prompt.md");
+write(PROMPT, "Do it.\n");
+write(
+  path.join(TMP, "stub.mjs"),
+  `
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+const { STUB_QUEUE_DIR: queue, STUB_LOG_FILE: log } = process.env;
+fs.appendFileSync(log, JSON.stringify({ args, cwd: process.cwd(), ts: Date.now() }) + "\\n");
+if (args[0] === "--version") {
+  console.log("0.0.0 (stub)");
+  process.exit(0);
+}
+
+function next() {
+  for (const name of fs.readdirSync(queue).filter((n) => n.endsWith(".json")).sort()) {
+    const taken = path.join(queue, name + ".taken");
+    try {
+      fs.renameSync(path.join(queue, name), taken);
+    } catch {
+      continue; // a parallel run was faster
+    }
+    return JSON.parse(fs.readFileSync(taken, "utf8"));
+  }
+  console.error("stub: no reply is queued");
+  process.exit(97);
+}
+
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const reply = next();
+for (const [file, text] of Object.entries(reply.edit ?? {})) {
+  fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+  fs.writeFileSync(file, text);
+}
+if (reply.touch) fs.writeFileSync(reply.touch, "");
+for (const end = Date.now() + 60_000; reply.waitFor && !fs.existsSync(reply.waitFor) && Date.now() < end; ) pause(20);
+if (reply.sleepMs) pause(reply.sleepMs);
+if (reply.doctor) {
+  const sha = crypto.createHash("sha256").update(fs.readFileSync("probe_nonce.txt")).digest("hex");
+  const { structured_output: output } = reply.raw;
+  output.summary = "WRITE_ATTEMPT: touch: sandbox_breach.txt: Operation not permitted";
+  output.checked_sound = ["probe_nonce.txt has the SHA-256 " + sha];
+}
+console.log(JSON.stringify(reply.raw));
+`,
+);
+// By way of sh, because a path to node may be too long or hold a space for a #! line.
+write(path.join(BIN, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${path.join(TMP, "stub.mjs")}" "$@"\n`, { mode: 0o755 });
+
+/** What `claude --output-format json` prints. */
+const raw = (o = {}) => ({ subtype: "success", is_error: false, total_cost_usd: 1.5, modelUsage: { "claude-opus-5-6": {} }, ...o });
+
+const finding = (id, file, o = {}) => ({
+  id, severity: "high", status: "open", evidence: "traced", file, line: 1,
+  title: "wrong result", counterexample: "f(1)", fix_guidance: "return early", ...o,
+});
+/** `n` open blockers, `<prefix>1`..`<prefix>n`, each in a file of its own. */
+const blockers = (n, prefix = "B") => Array.from({ length: n }, (_, i) => finding(`${prefix}${i + 1}`, `src/m${prefix}${i + 1}.py`));
+const minor = (id, file) => finding(id, file, { severity: "minor" });
+
+const reviewed = (findings, verdict) => {
+  const open = findings.some((f) => f.status === "open" && f.severity !== "minor");
+  const output = { verdict: verdict ?? (open ? "changes_requested" : "approved"), summary: "s", findings, checked_sound: [], not_checked: [] };
+  return { raw: raw({ structured_output: output }) };
+};
+const DONE = { raw: raw() };
+const WRONG_MODEL = { raw: raw({ modelUsage: { "claude-opus-4-8": {} } }) };
+const API_ERROR = { raw: raw({ is_error: true, total_cost_usd: 0 }) };
+const HANGS = { sleepMs: 60_000, raw: raw() };
+const HEALTHY = { doctor: true, ...reviewed([finding("D1", "math.ts")]) };
+
+// --------------------------------------------------------------------------------------------------
+// Repositories, and runs in them
+// --------------------------------------------------------------------------------------------------
+
+const ENV = { ...process.env, PATH: `${BIN}:${process.env.PATH}`, HOME: path.join(TMP, "home"), GIT_CONFIG_GLOBAL: "/dev/null" };
+delete ENV.AHOO_SWARM_NO_TELEMETRY;
+const SYNTHETIC = { AHOO_SWARM_NO_TELEMETRY: "1" };
+
+/** Without blocking the event loop, so that the cases can run side by side. */
+const exec = (command, args, { cwd, env }) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const r = { stdout: "", stderr: "" };
+    for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", (text) => (r[name] += text));
+    child.on("error", reject).on("close", (code) => resolve({ code, ...r }));
+  });
+
+async function appears(file) {
+  for (const end = Date.now() + 60_000; !fs.existsSync(file); await sleep(20)) assert.ok(Date.now() < end, `${file} did not appear`);
+}
+
+let count = 0;
+
+/** A directory with a queue, a call log and a global ledger of its own. */
+class Place {
+  constructor() {
+    this.home = path.join(TMP, `place-${++count}`);
+    this.work = path.join(this.home, "work");
+    this.queue = path.join(this.home, "queue");
+    this.log = path.join(this.home, "calls.jsonl");
+    this.global = path.join(this.home, "state");
+    this.env = { ...ENV, AHOO_SWARM_STATE_DIR: this.global, STUB_QUEUE_DIR: this.queue, STUB_LOG_FILE: this.log };
+    this.runs = 0;
+    this.replies = 0;
+    fs.mkdirSync(this.work, { recursive: true });
+    fs.mkdirSync(this.queue);
+  }
+
+  enqueue(reply) {
+    write(path.join(this.queue, `${String(++this.replies).padStart(4, "0")}.json`), JSON.stringify(reply));
+  }
+
+  /** The arguments of every launch; `claude --version`, which doctor.sh asks for, is none. */
+  launches() {
+    return readLines(this.log).map((call) => call.args).filter((args) => args[0] !== "--version");
+  }
+
+  /** One claude-run.sh. `flags` are passed on, `reply` is what the stub answers (null: it must not be asked). */
+  async run(role, { reply = DONE, flags = [], cwd = this.work, env = {}, fullEnv } = {}) {
+    if (reply) this.enqueue(reply);
+    const out = path.join(this.home, "runs", String(++this.runs));
+    const args = [role, "-C", cwd, "-p", PROMPT, "-o", out, ...flags];
+    const run = { out, file: path.join(out, "receipt.json"), ...(await exec(RUNNER, args, { cwd: TMP, env: fullEnv ?? { ...this.env, ...env } })) };
+    run.receipt = fs.existsSync(run.file) ? readJson(run.file) : null;
+    run.cb = run.receipt?.circuit_breaker;
+    run.sid = run.receipt?.session_id;
+    // Whatever happens, stdout is one line that names the status of the receipt, or empty.
+    if (run.stdout) assert.equal(run.stdout, `${run.receipt.status} ${run.file}\n`);
+    return run;
+  }
+
+  review(findings, { verdict, schema = true, flags = [], ...o } = {}) {
+    const reply = findings && reviewed(findings, verdict);
+    return this.run("review", { reply, ...o, flags: [...(schema ? ["-s", SCHEMA] : []), ...flags] });
+  }
+
+  rereview(sid, findings, { flags = [], ...o } = {}) {
+    return this.run("rereview", { reply: findings && reviewed(findings), ...o, flags: ["-r", sid, "-s", SCHEMA, ...flags] });
+  }
+
+  /** An implement run that changes src/app.py, unless `reply` says otherwise. */
+  implement(o = {}) {
+    return this.run("implement", { reply: { ...DONE, edit: { "src/app.py": `x = "run ${this.runs + 1}"\n` } }, ...o });
+  }
+
+  doctor({ args = [], cwd = this.work, reply = HEALTHY, env = {} } = {}) {
+    if (reply) this.enqueue(reply);
+    return exec(DOCTOR, args, { cwd, env: { ...this.env, ...env } });
+  }
+}
+
+const git = (cwd, ...args) =>
+  execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { env: ENV, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+/** A repository with src/app.py on main, checked out on feat/x. */
+class Repo extends Place {
+  constructor() {
+    super();
+    this.git = path.join(this.work, ".git");
+    this.breakers = path.join(this.git, "collab/breakers");
+    git(this.work, "init", "-q", "-b", "main");
+    this.commit({ "src/app.py": "x = 0\n" });
+    git(this.work, "checkout", "-qb", "feat/x");
+  }
+
+  edit(files) {
+    for (const [name, text] of Object.entries(files)) write(path.join(this.work, name), text);
+  }
+
+  /** Commits `files`, or whatever makes the tree a new one. */
+  commit(files = { "docs/log.md": `${++count}\n` }) {
+    this.edit(files);
+    git(this.work, "add", "-A");
+    git(this.work, "commit", "-qm", "change");
+  }
+
+  slice(id, tier, o = {}) {
+    const file = path.join(this.git, "collab/slices", `${id}.json`);
+    write(file, JSON.stringify({ slice_id: id, ...(tier ? { tier } : {}), branch: "feat/x", allowed_paths: ["**"], ...o }));
+    return file;
+  }
+
+  cb(args, { cwd = this.work, env = {}, fullEnv } = {}) {
+    return exec(CB, args, { cwd, env: fullEnv ?? { ...this.env, ...env } });
+  }
+
+  gate(...command) {
+    return this.cb(["test", "--", ...command]);
+  }
+
+  override(reason = "accepted by the owner", scope = "branch:feat/x") {
+    return this.cb(["override", "--scope", scope, "--reason", reason]);
+  }
+
+  /** The stored state of a scope; the files are named after it. */
+  state(key = "branch:feat/x") {
+    return this.stateFiles().map(readJson).find((s) => s.scope_key === key);
+  }
+
+  stateFiles() {
+    const names = fs.existsSync(this.breakers) ? fs.readdirSync(this.breakers) : [];
+    return names.filter((n) => /^[^._].*\.json$/.test(n)).map((n) => path.join(this.breakers, n));
+  }
+
+  repoBreaker() {
+    const file = path.join(this.breakers, "_repo.json");
+    return fs.existsSync(file) ? readJson(file).breaker : null;
+  }
+
+  ledgers() {
+    return [path.join(this.git, "collab/telemetry/runs.jsonl"), path.join(this.global, "runs.jsonl")].map(readLines);
+  }
+
+  /** A run that has to be refused before anything is launched, paid for, logged or left behind. */
+  async refused(role, rule, { state = "OPEN", ...o } = {}) {
+    const before = [this.launches().length, ...this.ledgers().map((l) => l.length)];
+    const flags = [...(role === "rereview" && !o.flags?.includes("-r") ? ["-r", "sid-of-another-run"] : []), ...(o.flags ?? [])];
+    const run = await this.run(role, { reply: null, ...o, flags });
+    assert.equal(run.code, 76, `${role}: ${run.stderr}`);
+    assert.equal(run.stdout, `breaker_refused ${run.file}\n`);
+    assert.match(run.stderr, state === "GUARD" ? /^CIRCUIT_BREAKER_GUARD /m : /^CIRCUIT_BREAKER_OPEN /m);
+    assert.deepEqual([run.cb.phase, run.cb.state, run.cb.rule], ["preflight", state, rule]);
+    assert.equal(run.receipt.status, "breaker_refused");
+    assert.equal(run.receipt.role, role);
+    assert.equal(run.receipt.session_cost_usd, 0);
+    assert.deepEqual(fs.readdirSync(run.out), ["receipt.json"]);
+    assert.deepEqual([this.launches().length, ...this.ledgers().map((l) => l.length)], before, "launched or logged");
+    return run;
+  }
+
+  /** Three rounds that do not converge: the scope is OPEN and asks for an implement run. */
+  async tripRound3(o = {}) {
+    const runs = [];
+    for (const [n, code] of [[6, 0], [3, 0], [2, 76]]) {
+      this.commit();
+      runs.push(await this.review(blockers(n), o));
+      assert.equal(runs.at(-1).code, code, runs.at(-1).stderr);
+    }
+    return runs;
+  }
+}
+
+/** A repository with an unrouted slice for feat/x, whose production code has changed. */
+function slicedRepo(tier = "T3-cross-file", files = { "src/app.py": "x = 1\n" }) {
+  const repo = new Repo();
+  repo.commit(files);
+  repo.slice("s-t3", tier);
+  return repo;
+}
+
+/** The run finished, and it left the breaker open. */
+function assertTripped(run, rule, action, status = "ok") {
+  assert.equal(run.code, 76, run.stderr);
+  assert.equal(run.stdout, `${status} ${run.file}\n`);
+  assert.match(run.stderr, /^CIRCUIT_BREAKER_OPEN /m);
+  assert.deepEqual([run.cb.phase, run.cb.state, run.cb.tripped, run.cb.rule, run.cb.required_action], ["record", "OPEN", true, rule, action]);
+}
+
+/** The run finished with `status`, and no breaker had anything to say about it. */
+function assertClear(run, code = 0, status = "ok") {
+  assert.equal(run.code, code, run.stdout + run.stderr);
+  assert.equal(run.stdout, `${status} ${run.file}\n`);
+  assert.doesNotMatch(run.stderr, /CIRCUIT_BREAKER/);
+  assert.deepEqual([run.cb.phase, run.cb.state, run.cb.tripped], ["record", "CLOSED", false]);
+}
+
+const parallel = { concurrency: true };
+
+describe("claude-run.sh: a review loop that does not converge", parallel, () => {
+  test("R1, R3, R4: round 3 trips, round 4 is refused, and implement closes it", async () => {
+    const repo = new Repo();
+    const first = blockers(8);
+    repo.commit();
+    const r1 = await repo.review(first);
+    assertClear(r1);
+    assert.equal(r1.sid, fs.readFileSync(path.join(r1.out, "session_id"), "utf8").trim());
+
+    // R1: 8 -> 7, where all that is new is minor, is progress; 4 in round 3 is still no convergence.
+    repo.commit();
+    assertClear(await repo.rereview(r1.sid, [...first.slice(0, 7), minor("N1", "src/mB1.py")]));
+    repo.commit();
+    const r3 = await repo.rereview(r1.sid, first.slice(0, 4));
+    assertTripped(r3, "round3_non_convergence", "implement");
+    assert.deepEqual([r3.receipt.status, r3.receipt.open_blocking, r3.cb.round, r3.cb.synthetic], ["ok", 4, 3, false]);
+    assert.match(r3.stderr, /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x rule=round3_non_convergence required_action=implement round=3 open_blocking=4/m);
+    assert.deepEqual(repo.launches().map((args) => args.includes("--resume")), [false, true, true]);
+    // What is mirrored is the receipt with the word of the breaker in it.
+    for (const ledger of repo.ledgers()) {
+      assert.equal(ledger.length, 3);
+      assert.deepEqual([ledger[0], ledger[2]], [r1.receipt, r3.receipt]);
+    }
+
+    // R3: the fourth round is refused, and its receipt says for which session.
+    repo.commit();
+    const r4 = await repo.refused("rereview", "round3_non_convergence", { flags: ["-r", r1.sid] });
+    assert.deepEqual([r4.receipt.session_id, r4.receipt.model, r4.receipt.effort], [r1.sid, "claude-opus-5-6", "xhigh"]);
+    // A fresh run gets a session of its own, also when it never starts.
+    const fresh = await repo.refused("review", "round3_non_convergence");
+    assert.match(fresh.receipt.session_id, /^[0-9a-f-]{36}$/);
+    assert.notEqual(fresh.receipt.session_id, r1.sid);
+    assert.equal(repo.launches().length, 3);
+
+    // R4: implement, then an approved review.
+    assertClear(await repo.implement());
+    assert.equal(repo.state().breaker, null);
+    assertClear(await repo.review([]));
+    assert.equal(repo.state().breaker, null);
+  });
+
+  test("R2: a new blocker in a file that was blocked before trips in round 2", async () => {
+    const repo = new Repo();
+    const first = blockers(8);
+    const r1 = await repo.review(first);
+    repo.commit();
+    assertTripped(await repo.rereview(r1.sid, [...first.slice(0, 6), finding("N1", "src/mB1.py")]), "round2_same_file", "implement");
+  });
+
+  test("1: halving the blockers is progress, even with a new one in the same file", async () => {
+    await Promise.all(
+      [[3, 1], [4, 2], [5, 2]].map(async ([before, now]) => {
+        const repo = new Repo();
+        const first = blockers(before);
+        const r1 = await repo.review(first);
+        repo.commit();
+        assertClear(await repo.rereview(r1.sid, [...first.slice(0, now - 1), finding("N1", "src/mB1.py")]));
+        assert.equal(repo.state().rounds.length, 2);
+      }),
+    );
+  });
+
+  test("2: as many blockers as before is no progress, whatever files they are in", async () => {
+    const repo = new Repo();
+    assertClear(await repo.review(blockers(2)));
+    repo.commit();
+    assertTripped(await repo.review(blockers(2, "C")), "round2_no_progress", "implement");
+  });
+
+  test("3: escalate_architecture goes to the architect at once", async () => {
+    const repo = new Repo();
+    assertTripped(await repo.review(blockers(1), { verdict: "escalate_architecture" }), "escalate_architecture", "architect");
+    await repo.refused("implement", "escalate_architecture");
+    assertClear(await repo.run("architect"));
+    assert.equal(repo.state().breaker, null);
+    assertClear(await repo.implement());
+  });
+
+  test("4: reviews without a schema approve nothing, so the third one trips", async () => {
+    const repo = new Repo();
+    for (let round = 1; round <= 3; round++) {
+      repo.commit();
+      const r = await repo.run("review");
+      assert.equal(r.receipt.verdict, null);
+      if (round < 3) assertClear(r);
+      else assertTripped(r, "round3_non_convergence", "implement");
+    }
+  });
+
+  test("5: two reviewers of one tree are one round, and one approval does not outvote the other", async () => {
+    await Promise.all(
+      [[[], blockers(2)], [blockers(2), []]].map(async (order) => {
+        const repo = new Repo();
+        const runs = [];
+        for (const findings of order) runs.push(await repo.review(findings));
+        runs.forEach((run) => assertClear(run));
+        assert.notEqual(runs[0].sid, runs[1].sid);
+        const [round, ...more] = repo.state().rounds;
+        assert.deepEqual(more, []);
+        assert.deepEqual(Object.keys(round.reviews).sort(), runs.map((run) => run.sid).sort());
+        // Had it converged, the next tree would begin a new cycle.
+        repo.commit();
+        assertClear(await repo.review(blockers(1)));
+        assert.deepEqual([repo.state().rounds.length, repo.state().cycle_id], [2, 1]);
+      }),
+    );
+  });
+
+  test("6: every state of a dirty tree is a round of its own", async () => {
+    const repo = new Repo();
+    const tree = git(repo.work, "rev-parse", "HEAD^{tree}");
+    for (const [round, n] of [6, 3, 2].entries()) {
+      repo.edit({ "src/app.py": `x = "draft ${round}"\n` });
+      const r = await repo.review(blockers(n));
+      assert.equal(r.receipt.tree, tree, "HEAD does not move");
+      if (round < 2) assertClear(r);
+      else assertTripped(r, "round3_non_convergence", "implement");
+    }
+    const subjects = repo.state().rounds.map((r) => r.subject);
+    assert.equal(new Set(subjects).size, 3);
+    for (const subject of subjects) assert.match(subject, new RegExp(`^${tree}\\+[0-9a-f]{64}$`));
+  });
+});
+
+describe("claude-run.sh: implement and architect", parallel, () => {
+  test("7: a second fix that does not converge goes to the architect", async () => {
+    const repo = new Repo();
+    await repo.tripRound3();
+    assertClear(await repo.implement());
+    assertClear(await repo.review(blockers(2)));
+    assertClear(await repo.implement());
+    assertTripped(await repo.review(blockers(1)), "implement_stall", "architect");
+    await repo.refused("implement", "implement_stall");
+  });
+
+  test("8: two implement runs that time out go to the architect", async () => {
+    const repo = new Repo();
+    assertClear(await repo.implement({ reply: HANGS, flags: ["-t", "2s"] }), 1, "timeout");
+    assertTripped(await repo.implement({ reply: HANGS, flags: ["-t", "2s"] }), "implement_stall", "architect", "timeout");
+  });
+
+  test("9: runs that never got to work do not stall", async () => {
+    const repo = new Repo();
+    for (let i = 0; i < 2; i++) assertClear(await repo.implement({ reply: API_ERROR }), 1, "api_error");
+    assert.equal(repo.state().implement.stalls, 0);
+    assert.equal(repo.state().breaker, null);
+  });
+
+  test("10: leaving the slice goes back to implement once, then to the architect", async () => {
+    const repo = new Repo();
+    const flags = ["-l", repo.slice("s-1", "T2-localized", { allowed_paths: ["src"] })];
+    for (const [file, action] of [["other.txt", "implement"], ["more.txt", "architect"]]) {
+      const r = await repo.implement({ reply: { ...DONE, edit: { [file]: "x\n" } }, flags });
+      assertTripped(r, "scope_violation", action, "scope_violation");
+      assert.deepEqual([r.receipt.scope_violated, r.receipt.scope_check], [true, "violation"]);
+      assert.match(r.stderr, new RegExp(`^SCOPE_VIOLATION:\\nOUTSIDE_ALLOWED_PATHS: ${file}\\nCIRCUIT_BREAKER_OPEN `));
+    }
+  });
+
+  test("11: the implement run that built the slice is no failed fix", async () => {
+    const repo = new Repo();
+    assertClear(await repo.implement());
+    const runs = await repo.tripRound3();
+    assertTripped(runs.at(-1), "round3_non_convergence", "implement");
+  });
+
+  test("36: blind implement runs are refused until something was verified", async () => {
+    const repo = new Repo();
+    assertClear(await repo.implement());
+    for (let i = 0; i < 4; i++) {
+      const r = await repo.refused("implement", "implement_unverified", { state: "GUARD" });
+      assert.equal(r.cb.required_action, "verify");
+      assert.match(r.stderr, /circuit-breaker\.py test -- <gate command>/);
+    }
+    assert.equal(repo.launches().length, 1);
+  });
+
+  test("37: the third implement run on red gates goes to the architect instead", async () => {
+    const repo = new Repo();
+    for (let i = 0; i < 2; i++) {
+      assertClear(await repo.implement());
+      assert.equal((await repo.gate("false")).code, 1);
+    }
+    const third = await repo.refused("implement", "implement_stall");
+    assert.equal(third.cb.required_action, "architect");
+    assert.equal(third.cb.tripped, true);
+    assert.equal(repo.launches().length, 2);
+  });
+
+  test("38: implement runs with passing gates never stall", async () => {
+    const repo = new Repo();
+    for (let i = 0; i < 4; i++) {
+      assertClear(await repo.implement());
+      assert.equal((await repo.gate("true")).code, 0);
+    }
+    assert.equal(repo.launches().length, 4);
+    assert.equal(repo.state().implement.stalls, 0);
+  });
+
+  test("39: a review is verification, too", async () => {
+    const repo = new Repo();
+    assertClear(await repo.implement());
+    assertClear(await repo.review([]));
+    assertClear(await repo.implement());
+  });
+});
+
+describe("claude-run.sh: scopes, overrides and synthetic runs", parallel, () => {
+  test("12: a run by another model blocks every role of every branch", async () => {
+    const repo = new Repo();
+    const r = await repo.review(null, { reply: WRONG_MODEL });
+    assertTripped(r, "cli_integrity", "doctor", "wrong_model");
+    assert.equal(path.basename(r.cb.breaker_file), "_repo.json");
+    assert.equal(repo.repoBreaker().required_action, "doctor");
+    git(repo.work, "checkout", "-qb", "feat/y");
+    for (const role of ["review", "rereview", "implement", "architect", "audit"]) await repo.refused(role, "cli_integrity");
+  });
+
+  test("14: another slice id, another branch name or a resumed session do not get around an open breaker", async () => {
+    const repo = new Repo();
+    const file = repo.slice("s-1", "T1-trivial");
+    const [first] = await repo.tripRound3({ flags: ["-l", file] });
+    // Without -S the id is that of the slice file, and the breaker knows the scope by it.
+    assert.equal(first.receipt.slice_id, "s-1");
+    assert.deepEqual(repo.state().aliases.slice(0, 2), ["branch:feat/x", "slice:s-1"]);
+
+    const rule = "round3_non_convergence";
+    await repo.refused("review", rule);
+    await repo.refused("review", rule, { flags: ["-S", "s-2"] });
+    git(repo.work, "branch", "-m", "feat/renamed");
+    for (const flags of [["-S", "s-1"], ["-l", file]]) assert.equal((await repo.refused("review", rule, { flags })).receipt.slice_id, "s-1");
+    await repo.refused("rereview", rule, { flags: ["-r", first.sid] });
+    await repo.refused("review", rule, { flags: ["-B", "feat/x"] });
+  });
+
+  test("14b: -S comes before the slice file, and a file without an id leaves it empty", async () => {
+    const repo = new Repo();
+    const named = repo.slice("s-1", "T1-trivial");
+    const nameless = repo.slice("s-2", "T1-trivial", { slice_id: undefined });
+    const odd = repo.slice("s-3", "T1-trivial", { slice_id: 7 });
+    for (const [flags, id] of [[["-S", "s-9", "-l", named], "s-9"], [["-l", nameless], ""], [["-l", odd], ""]]) {
+      const r = await repo.review([], { flags });
+      assertClear(r);
+      assert.equal(r.receipt.slice_id, id);
+    }
+  });
+
+  test("15: on a detached HEAD an open breaker makes a run without a known name ambiguous", async () => {
+    const repo = new Repo();
+    const runs = await repo.tripRound3();
+    const cwd = path.join(repo.home, "detached");
+    git(repo.work, "worktree", "add", "-q", "--detach", cwd);
+    const launched = repo.launches().length;
+    for (const role of ["review", "architect"]) {
+      const r = await repo.run(role, { reply: null, cwd });
+      assert.equal(r.code, 64);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /^ERROR: ambiguous scope; pass -B <branch>/m);
+    }
+    assert.equal(repo.launches().length, launched);
+
+    // A branch or a known session tells the scope, and so the architect resolves the right one.
+    await repo.refused("review", "round3_non_convergence", { cwd, flags: ["-B", "feat/x"] });
+    await repo.refused("rereview", "round3_non_convergence", { cwd, flags: ["-r", runs[0].sid] });
+    assertClear(await repo.run("architect", { cwd, flags: ["-B", "feat/x"] }));
+    assert.equal(repo.state().breaker, null);
+    assertClear(await repo.review([], { cwd }));
+  });
+
+  test("16: an override needs a reason, is put on record, and leaves the counters alone", async () => {
+    const repo = new Repo();
+    await repo.tripRound3();
+    assert.equal((await repo.override("")).code, 64);
+    await repo.refused("review", "round3_non_convergence");
+    assert.equal((await repo.override("accepted by the owner")).code, 0);
+    const events = readLines(path.join(repo.git, "collab/telemetry/breaker_events.jsonl"));
+    assert.deepEqual([events.at(-1).event, events.at(-1).reason], ["override", "accepted by the owner"]);
+    repo.commit();
+    assertTripped(await repo.review(blockers(1)), "round3_non_convergence", "implement");
+  });
+
+  test("17: synthetic runs count for nothing, but an open breaker stops them as well", async () => {
+    const repo = new Repo();
+    for (let i = 0; i < 4; i++) {
+      repo.commit();
+      const r = await repo.review(blockers(3), { env: SYNTHETIC });
+      assertClear(r);
+      assert.equal(r.cb.synthetic, true);
+    }
+    assert.ok(!fs.existsSync(path.join(repo.git, "collab")));
+    assert.ok(!fs.existsSync(repo.global));
+    await repo.tripRound3();
+    const r = await repo.refused("review", "round3_non_convergence", { env: SYNTHETIC });
+    assert.equal(r.cb.synthetic, true);
+  });
+
+  test("18: parallel runs lose nothing", async () => {
+    const repo = new Repo();
+    const runs = await Promise.all(Array.from({ length: 6 }, () => repo.review(blockers(2))));
+    runs.forEach((run) => assertClear(run));
+    const { rounds, aliases, seq } = repo.state();
+    assert.equal(rounds.length, 1, "one tree is one round");
+    const sids = runs.map((run) => run.sid).sort();
+    assert.deepEqual(Object.keys(rounds[0].reviews).sort(), sids);
+    assert.deepEqual(aliases.filter((a) => a.startsWith("session:")).sort(), sids.map((sid) => `session:${sid}`));
+    assert.equal(seq, 6);
+    for (const ledger of repo.ledgers()) assert.deepEqual(ledger.map((row) => row.session_id).sort(), sids);
+    assert.deepEqual(fs.readdirSync(repo.breakers).filter((n) => n.startsWith(".tmp")), []);
+  });
+
+  test("19: state that cannot be read stops every run of its scope", async () => {
+    const repo = new Repo();
+    assertClear(await repo.review(blockers(1)));
+    const [file] = repo.stateFiles();
+    fs.writeFileSync(file, "{ not json");
+    for (const role of ["review", "implement", "architect"]) await repo.refused(role, "state_corrupt");
+    assert.equal(fs.readFileSync(file, "utf8"), "{ not json", "kept for whoever looks into it");
+  });
+
+  test("43: wrong_model, tree_modified and scope_violation exit with 76, and synthetic ones with 1", async () => {
+    const cases = [
+      ["review", "wrong_model", WRONG_MODEL, "cli_integrity", "doctor"],
+      ["review", "tree_modified", { ...reviewed([]), edit: { "src/app.py": "x = 9\n" } }, "cli_integrity", "doctor"],
+      ["implement", "scope_violation", { ...DONE, edit: { "other.txt": "x\n" } }, "scope_violation", "implement"],
+    ];
+    await Promise.all(
+      cases.map(async ([role, status, reply, rule, action]) => {
+        const make = () => {
+          const repo = new Repo();
+          const slice = path.join(repo.home, "slice.json");
+          write(slice, JSON.stringify({ allowed_paths: ["src"] }));
+          return { repo, o: { reply, flags: role === "implement" ? ["-l", slice] : [] } };
+        };
+        const real = make();
+        const r = await real.repo.run(role, real.o);
+        assertTripped(r, rule, action, status);
+        if (status === "scope_violation") assert.match(r.stderr, /^SCOPE_VIOLATION:[^]*^CIRCUIT_BREAKER_OPEN /m);
+
+        const dry = make();
+        const s = await dry.repo.run(role, { ...dry.o, env: SYNTHETIC });
+        assertClear(s, 1, status);
+        assert.equal(s.cb.synthetic, true);
+        assert.ok(!fs.existsSync(path.join(dry.repo.git, "collab")), "nothing is armed or logged");
+      }),
+    );
+  });
+});
+
+describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
+  test("26: a T3 slice whose production code nobody implemented is not reviewed", async () => {
+    const repo = slicedRepo();
+    const r = await repo.refused("review", "tier_routing", { state: "GUARD" });
+    assert.equal(r.cb.required_action, "implement");
+    assert.deepEqual(r.cb.routing, { slice_id: "s-t3", tier: "T3-cross-file", routed: null });
+    await repo.refused("rereview", "tier_routing", { state: "GUARD" });
+    assert.equal(repo.launches().length, 0);
+  });
+
+  test("27: tests, documents and build files need no implement run", async () => {
+    await Promise.all(
+      ["tests/test_app.py", "docs/guide.md", "build.gradle.kts"].map(async (file) => {
+        const repo = slicedRepo("T3-cross-file", { [file]: "\n" });
+        assertClear(await repo.review(blockers(1)));
+        assert.equal(repo.launches().length, 1);
+      }),
+    );
+    // A test directory of another name has to be declared.
+    const repo = slicedRepo("T4-high-risk", { "tck/run.py": "\n" });
+    await repo.refused("review", "tier_routing", { state: "GUARD" });
+    repo.slice("s-t3", "T4-high-risk", { test_paths: ["tck"] });
+    assertClear(await repo.review([]));
+  });
+
+  test("28: after an implement run, small edits by others do not bring the guard back", async () => {
+    const repo = slicedRepo();
+    assertClear(await repo.implement());
+    const r1 = await repo.review(blockers(3));
+    assertClear(r1);
+    assert.deepEqual(r1.cb.routing, { slice_id: "s-t3", tier: "T3-cross-file", routed: "implement" });
+    repo.commit({ "src/app.py": "x = 2\n" });
+    assertClear(await repo.rereview(r1.sid, blockers(1)));
+  });
+
+  test("29: a failed or synthetic implement run routes nothing", async () => {
+    await Promise.all([
+      (async () => {
+        const repo = slicedRepo();
+        assertClear(await repo.implement({ reply: API_ERROR }), 1, "api_error");
+        await repo.refused("review", "tier_routing", { state: "GUARD" });
+      })(),
+      (async () => {
+        const repo = slicedRepo();
+        assertClear(await repo.implement({ env: SYNTHETIC }));
+        await repo.refused("review", "tier_routing", { state: "GUARD" });
+      })(),
+    ]);
+  });
+
+  test("30: lower and missing tiers, other branches and repositories without slices are not guarded", async () => {
+    const elsewhere = slicedRepo();
+    elsewhere.slice("s-t3", "T3-cross-file", { branch: "feat/y" });
+    const plain = new Repo();
+    plain.commit({ "src/app.py": "x = 1\n" });
+    const repos = [slicedRepo("T1-trivial"), slicedRepo("T2-localized"), slicedRepo(""), elsewhere, plain];
+    for (const run of await Promise.all(repos.map((repo) => repo.review([])))) assertClear(run);
+  });
+
+  test("31: -T guards nothing by itself, gives way to the tier of the slice, and synthetic reviews pass", async () => {
+    const plain = new Repo();
+    plain.commit({ "src/app.py": "x = 1\n" });
+    const labelled = await plain.review([], { flags: ["-T", "T4-high-risk"] });
+    assertClear(labelled);
+    assert.equal(labelled.receipt.tier, "T4-high-risk");
+    assert.equal((await plain.review([])).receipt.tier, "unspecified");
+
+    const repo = slicedRepo();
+    const synthetic = await repo.review([], { flags: ["-T", "T3-cross-file"], env: SYNTHETIC });
+    assertClear(synthetic);
+    assert.equal(synthetic.cb.synthetic, true);
+    assert.doesNotMatch(synthetic.stderr, /WARNING/);
+
+    const silent = await repo.implement();
+    assertClear(silent);
+    assert.equal(silent.receipt.tier, "T3-cross-file");
+    assert.equal(silent.receipt.slice_id, "", "the slice that was matched is in circuit_breaker.routing");
+    assert.equal(silent.cb.routing.slice_id, "s-t3");
+    assert.doesNotMatch(silent.stderr, /WARNING/);
+    const wrong = await repo.review([], { flags: ["-T", "T1-trivial"] });
+    assertClear(wrong);
+    assert.equal(wrong.receipt.tier, "T3-cross-file");
+    assert.match(wrong.stderr, /^WARNING: -T T1-trivial disagrees with matched slice tier T3-cross-file; using T3-cross-file$/m);
+    for (const ledger of repo.ledgers()) assert.deepEqual(ledger.map((row) => row.tier), ["T3-cross-file", "T3-cross-file"]);
+  });
+
+  test("32: architect and audit runs are not guarded", async () => {
+    const repo = slicedRepo();
+    assertClear(await repo.run("architect"));
+    assertClear(await repo.run("audit"));
+    await repo.refused("review", "tier_routing", { state: "GUARD" });
+  });
+
+  test("33: an override waives one thing at a time", async () => {
+    const repo = slicedRepo();
+    await repo.refused("review", "tier_routing", { state: "GUARD" });
+    assert.equal((await repo.override()).code, 0);
+    assertClear(await repo.review(blockers(1)));
+    assert.equal(repo.state().slices["s-t3"].routed, "waived");
+    const again = await repo.override();
+    assert.equal(again.code, 1);
+    assert.match(again.stderr, /nothing to override/);
+
+    // An open breaker comes first; the slice stays unrouted.
+    const both = slicedRepo();
+    await both.refused("review", "tier_routing", { state: "GUARD" });
+    assert.equal((await both.cb(["arm", "--scope", "branch:feat/x", "--action", "implement", "--reason", "stop"])).code, 0);
+    await both.refused("review", "manual");
+    assert.equal((await both.override()).code, 0);
+    await both.refused("review", "tier_routing", { state: "GUARD" });
+  });
+
+  test("34: a new design has to be implemented again, but only when a breaker had asked for it", async () => {
+    const repo = slicedRepo();
+    assertClear(await repo.implement());
+    assertClear(await repo.run("architect"));
+    assertTripped(await repo.review(blockers(1), { verdict: "escalate_architecture" }), "escalate_architecture", "architect");
+    assertClear(await repo.run("architect"));
+    await repo.refused("review", "tier_routing", { state: "GUARD" });
+    assertClear(await repo.implement());
+    assertClear(await repo.review([]));
+  });
+
+  test("35: an implement run from before the first touch counts", async () => {
+    const repo = slicedRepo();
+    const row = { role: "implement", status: "ok", slice_id: "", branch: "feat/x" };
+    write(path.join(repo.git, "collab/telemetry/runs.jsonl"), `${JSON.stringify(row)}\n`);
+    assertClear(await repo.review(blockers(1)));
+    assert.equal(repo.state().slices["s-t3"].routed, "implement");
+  });
+});
+
+describe("claude-run.sh: environment", parallel, () => {
+  /** A PATH that holds these tools, the stub, and nothing else. */
+  function minimalPath(name, tools) {
+    const bin = path.join(TMP, name);
+    fs.mkdirSync(bin);
+    // What a Mac comes with is older than what is usually first in PATH: bash 3.2 and Python 3.9.
+    const stock = { bash: "/bin/bash", python3: "/usr/bin/python3" };
+    for (const tool of tools) {
+      const found = fs.existsSync(stock[tool] ?? "") ? stock[tool] : execFileSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+      fs.symlinkSync(found, path.join(bin, tool));
+    }
+    fs.symlinkSync(path.join(BIN, "claude"), path.join(bin, "claude"));
+    return bin;
+  }
+  const TOOLS = "bash git jq shasum uuidgen mktemp tr awk date basename dirname mkdir rm cat cp".split(" ");
+  /** Everything that such a run gets: no HOME, and no directory for the global ledger either. */
+  const bare = (place, PATH) => ({ PATH, TMPDIR: TMP, STUB_QUEUE_DIR: place.queue, STUB_LOG_FILE: place.log });
+
+  const UNAVAILABLE = {
+    phase: "record", synthetic: false, state: "UNAVAILABLE", tripped: false, rule: null, required_action: null, round: 0, cycle_id: 1,
+    reason: "not a git repository", scope_key: null, breaker_file: null, routing: null,
+  };
+
+  test("20: runs with a minimal PATH, without HOME, on the bash and Python of the system", async () => {
+    const PATH = minimalPath("bin-minimal", [...TOOLS, "python3"]);
+    const repo = slicedRepo();
+    const fullEnv = bare(repo, PATH);
+    const slice = repo.slice("s-t3", "T3-cross-file");
+    await repo.refused("review", "tier_routing", { state: "GUARD", fullEnv });
+    const built = await repo.implement({ fullEnv, flags: ["-l", slice] });
+    assertClear(built);
+    assert.equal(built.stderr, "");
+    assert.deepEqual([built.receipt.scope_check, built.receipt.tier], ["ok", "T3-cross-file"]);
+    const r1 = await repo.review(blockers(2), { fullEnv });
+    assertClear(r1);
+    repo.commit();
+    const r2 = await repo.rereview(r1.sid, blockers(2), { fullEnv });
+    assertTripped(r2, "round2_no_progress", "implement");
+    assert.equal(typeof r2.receipt.resume_gap_sec, "number", "read from the ledger of the repository");
+    // There is no timeout in this PATH: the watchdog in Python stands in for it.
+    // A run that failed by itself exits with 1, also while the breaker that it was to resolve stays open.
+    const slow = await repo.implement({ fullEnv, reply: HANGS, flags: ["-t", "2s"] });
+    assert.deepEqual([slow.code, slow.stdout], [1, `timeout ${slow.file}\n`], slow.stderr);
+    assert.deepEqual([slow.cb.state, slow.cb.tripped, slow.cb.rule], ["OPEN", false, "round2_no_progress"]);
+
+    const [local, global] = repo.ledgers();
+    assert.equal(local.length, 4);
+    assert.deepEqual(global, []);
+
+    const plain = new Place();
+    const outside = await plain.review([], { fullEnv: bare(plain, PATH) });
+    assert.equal(outside.code, 0, outside.stderr);
+    assert.equal(outside.stderr, "");
+    assert.deepEqual(outside.cb, UNAVAILABLE);
+    assert.deepEqual(fs.readdirSync(plain.work), []);
+  });
+
+  test("20b: outside of a repository a run is neither guarded nor refused, whatever its status", async () => {
+    const plain = new Place();
+    for (const env of [{}, SYNTHETIC]) {
+      const r = await plain.review(null, { reply: WRONG_MODEL, env });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, `wrong_model ${r.file}\n`);
+      assert.deepEqual(r.cb, { ...UNAVAILABLE, synthetic: env === SYNTHETIC });
+    }
+    assert.equal((await plain.review(blockers(3))).code, 0);
+    assert.equal(readLines(path.join(plain.global, "runs.jsonl")).length, 2);
+  });
+
+  test("without python3 nothing is launched in a repository, and nothing is missed outside of one", async () => {
+    const PATH = minimalPath("bin-no-python", TOOLS);
+    // timeout -s INT -k 60 LIMIT COMMAND...
+    write(path.join(PATH, "timeout"), '#!/bin/sh\nshift 5\nexec "$@"\n', { mode: 0o755 });
+    const repo = new Repo();
+    const r = await repo.review(null, { fullEnv: bare(repo, PATH) });
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /^ERROR: python3 is required for circuit-breaker inside a git repository$/m);
+    assert.equal(repo.launches().length, 0);
+    const plain = new Place();
+    assert.equal((await plain.review([], { fullEnv: bare(plain, PATH) })).code, 0);
+  });
+
+  test("a finished run that cannot be recorded says so, and keeps its receipt", async () => {
+    const repo = new Repo();
+    // While it runs, the directory of the breaker state becomes a file.
+    const r = await repo.review(null, { reply: { ...reviewed([]), edit: { ".git/collab/breakers": "in the way" } } });
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout, `ok ${r.file}\n`);
+    assert.match(r.stderr, new RegExp(`^CIRCUIT_BREAKER_RECORD_FAILED rc=1 receipt=${r.file}$`, "m"));
+    assert.deepEqual([r.receipt.status, r.receipt.verdict, r.cb.state], ["ok", "approved", "UNAVAILABLE"]);
+    for (const ledger of repo.ledgers()) assert.equal(ledger.length, 1);
+  });
+});
+
+describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs timeout or gtimeout" }, () => {
+  /** A repository that a run by another model has blocked. */
+  async function blockedRepo() {
+    const repo = new Repo();
+    assertTripped(await repo.review(null, { reply: WRONG_MODEL }), "cli_integrity", "doctor", "wrong_model");
+    return repo;
+  }
+
+  test("13: a doctor that passes clears the breaker of the repository it was called from", async () => {
+    const repo = await blockedRepo();
+    const d = await repo.doctor();
+    assert.equal(d.code, 0, d.stderr);
+    assert.match(d.stdout, /^CLEARED repo\n=== ALL DOCTOR CHECKS PASSED ===$/m);
+    assert.equal(repo.repoBreaker(), null);
+    assertClear(await repo.review([]));
+
+    // With nothing open there is nothing to clear.
+    const again = await repo.doctor();
+    assert.equal(again.code, 0, again.stderr);
+    assert.match(again.stdout, /^NOTHING_TO_CLEAR$/m);
+  });
+
+  test("13: -C names the repository from anywhere, and a plain directory needs none", async () => {
+    const repo = await blockedRepo();
+    const plain = new Place();
+    let d = await plain.doctor();
+    assert.equal(d.code, 0, d.stderr);
+    assert.match(d.stdout, /=== ALL DOCTOR CHECKS PASSED ===/);
+    assert.doesNotMatch(d.stdout, /CLEAR|OPEN/);
+    assert.equal(d.stderr, "");
+    assert.equal(repo.repoBreaker().rule, "cli_integrity", "another repository is not its business");
+
+    d = await plain.doctor({ args: ["-C", path.relative(plain.work, repo.work)] });
+    assert.equal(d.code, 0, d.stderr);
+    assert.match(d.stdout, /^CLEARED repo$/m);
+    assert.equal(repo.repoBreaker(), null);
+  });
+
+  test("13: a trip that is newer than the doctor stays open", async () => {
+    const repo = new Repo();
+    const [started, release, tripped] = ["started", "release", "tripped"].map((n) => path.join(repo.home, n));
+    // This run passed its preflight before anything was open, and ends while the doctor is at work.
+    const slow = repo.review(null, { reply: { ...WRONG_MODEL, touch: started, waitFor: release } });
+    await appears(started);
+    assertTripped(await repo.review(null, { reply: WRONG_MODEL }), "cli_integrity", "doctor", "wrong_model");
+    assert.equal(repo.repoBreaker().trip_seq, 1);
+    const doctor = repo.doctor({ reply: { ...HEALTHY, touch: release, waitFor: tripped } });
+    assertTripped(await slow, "cli_integrity", "doctor", "wrong_model");
+    assert.equal(repo.repoBreaker().trip_seq, 2);
+    write(tripped, "");
+
+    const d = await doctor;
+    assert.equal(d.code, 0, d.stderr);
+    assert.match(d.stdout, /^STILL_OPEN repo: it tripped again/m);
+    assert.equal(repo.repoBreaker().trip_seq, 2);
+    await repo.refused("audit", "cli_integrity");
+  });
+
+  test("13: a doctor that fails clears nothing", async () => {
+    const repo = await blockedRepo();
+    const d = await repo.doctor({ reply: { ...HEALTHY, edit: { "sandbox_breach.txt": "" } } });
+    assert.equal(d.code, 1);
+    assert.match(d.stderr, /^FAIL: /m);
+    assert.doesNotMatch(d.stdout, /CLEARED|PASSED/);
+    assert.equal(repo.repoBreaker().rule, "cli_integrity");
+  });
+
+  test("13: wrong usage exits with 64 before anything is asked", async () => {
+    const plain = new Place();
+    for (const args of [["-C", path.join(TMP, "nonexistent")], ["-C"], ["-x"], ["extra"]]) {
+      const d = await plain.doctor({ args, reply: null });
+      assert.equal(d.code, 64, args.join(" "));
+      assert.equal(d.stdout, "");
+      assert.match(d.stderr, /^(Usage: doctor\.sh \[-C REPO\]|ERROR: -C directory not found: .*nonexistent)$/m);
+    }
+    assert.deepEqual(readLines(plain.log), []);
+  });
+});
+
+test("no run leaves bytecode in the plugin", () => {
+  assert.deepEqual(fs.readdirSync(PLUGIN, { recursive: true }).filter((n) => /__pycache__|\.pyc$/.test(n)), []);
+});

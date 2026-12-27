@@ -8,6 +8,7 @@
 | :--- | :--- | :--- |
 | Simple single-site bugfix, docs, test-only updates, boilerplate, build/CI config | **`Gemini Neon (High)`** directly | `Neon High` |
 | Medium-to-high complexity core logic (multi-file state machines, compilers, query planners, codecs, subtle concurrency/storage fixes) | **`Claude Opus 5.6 (xhigh)`** (`claude-run.sh implement`) | **`Neon High`** (outside Claude CLI) |
+| Review loop that trips in Round 2 or 3 (exit `76`, `required_action=implement`) | One **`Claude Opus 5.6 (xhigh)`** `implement` run with **all** open blockers; `architect` if the loop trips again after it | `Neon High` |
 | Core slice where `implement` stalls twice on the same red test | Halt patching; return to **`Claude Opus 5.6 (xhigh)` `architect`** with refuted patch + counterexample | `Neon High` |
 
 ## Execution Contract
@@ -20,3 +21,15 @@
    - Instruction: "Apply minimal, clean production and test edits only; do NOT run full project builds, git commit, or git push; leave a clean uncommitted diff."
 3. **Never burn Claude CLI on builds or formatting:** `Neon High` runs unit tests, integration tests, patch coverage, lint/detekt/prettier, and ABI checks outside `claude-run.sh`, then commits cleanly for independent blind review (in a brand-new `review` session, never resumed from `implement`).
 4. **Self-correction rule:** if `Neon High` stalls twice on a simple red test → escalate to `Opus 5.6 (xhigh)` `implement`. If `Opus 5.6 (xhigh)` `implement` stalls twice on the same red test → return to `Opus 5.6 (xhigh)` `architect` instead of looping a third time.
+
+## What `claude-run.sh` Enforces (Exit `76`)
+
+- **T3/T4 routing (`tier_routing`):** when a T3/T4 slice in `$GITDIR/collab/slices/*.json` matches the branch, its production source changes are reviewed only after a real, successful `implement` run; one that failed or was synthetic does not count. `Neon High` may edit tests, docs, build configuration, and whatever `test_paths` in the slice file declares before that, which is how the red reproduction test gets written. After the `implement` run, small follow-up edits do not bring the guard back.
+- **Verify before the next `implement` (`implement_unverified`):** after a successful run, record a gate from inside the worktree, or run a review. Until then another `implement` is refused without launching `claude`:
+  ```bash
+  ./scripts/circuit-breaker.py test --cwd "$WT" -- <gate command>
+  ```
+  The command exits with the code of the gate. `pass` clears the red-gate record and any directive (non-blocking) breaker; a blocking one stays until its `required_action` ran.
+- **Two stalls go to `architect` (`implement_stall`):** a stall is a gate that is still red when the next `implement` starts, a run that timed out or failed after it had cost something, a `scope_violation`, or a fix whose review is blocked again. So `implement` → red → `implement` → red refuses the third `implement` and asks for `architect`. A run that failed at zero cost, such as an `api_error`, is no stall.
+- **`scope_violation`:** the first one opens a breaker that asks for another `implement` run, or for `architect` when an `implement` fix already ran. A second stall of any kind makes it `architect`. Revert the edits outside `allowed_paths` before the next run.
+- **Review loops come here first:** `round2_no_progress`, `round2_same_file`, and `round3_non_convergence` ask for one `implement` run ([review.md](./review.md)). A successful run clears the breaker; if the loop trips again after it, `architect` is next.
