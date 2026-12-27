@@ -288,7 +288,7 @@ fi
 
 echo ""
 echo "=== 4C. FORGE SYNCED PR TRUTH (OBJECTIVE) ==="
-if has_rows "$SYNCED_FILE"; then
+if has_rows "$SYNCED_FILE" && grep -q '[^[:space:]]' "$SYNCED_FILE"; then # blank lines are no rows
   jq -s '
     group_by(.tier // "unspecified") | map(
       ([.[] | select(.first_push_green_inferred != null)]) as $known |
@@ -310,6 +310,9 @@ if has_rows "$SYNCED_FILE"; then
   ' "$SYNCED_FILE"
 else
   echo "NO_SYNCED_PRS_RECORDED"
+  if [ "$DO_SYNC" -eq 0 ]; then
+    echo "Hint: run retro.sh --sync (or sync-outcomes.sh) to populate forge PR truth."
+  fi
 fi
 
 if [ -n "$CMP_OLD" ] && [ -n "$CMP_NEW" ]; then

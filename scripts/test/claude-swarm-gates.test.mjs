@@ -660,6 +660,62 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
   });
 });
 
+describe("retro.sh: section 4C says how to fill synced_prs.jsonl", () => {
+  const EMPTY = "NO_SYNCED_PRS_RECORDED\nHint: run retro.sh --sync (or sync-outcomes.sh) to populate forge PR truth.";
+  const ROW = {
+    ts: "2026-12-27T00:00:00Z", repo: "sample", forge: "github", pr: 7, branch: "feat/x", plugin_version: "1.0.0",
+    tier: "T2-localized", commits_count: 2, review_rounds: 3, total_claude_usd: 1.5, first_push_green_inferred: true,
+  };
+  const section4C = (repo, args = [], env) => {
+    const r = repo.run(SCRIPTS.retro, args, env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return section(r.stdout, "4C. FORGE SYNCED PR TRUTH (OBJECTIVE)");
+  };
+
+  test("prints the hint while the ledger is missing or has no rows", () => {
+    const repo = new Repo();
+    const everywhere = (name) => {
+      for (const env of [{}, NO_HOME]) {
+        for (const args of [[], ["--global"], ["--strict"]]) assert.equal(section4C(repo, args, env), EMPTY, `${name} ${args}`);
+      }
+    };
+    everywhere("missing");
+    for (const [name, text] of [["empty", ""], ["blank lines", "\n \n"]]) {
+      for (const dir of [repo.telemetry, repo.stateDir]) write(path.join(dir, "synced_prs.jsonl"), text);
+      everywhere(name);
+    }
+    // The section still ends before the next one.
+    assert.equal(section4C(repo, ["--compare-versions", "1.0.0", "1.1.0"]), EMPTY);
+  });
+
+  test("does not hint at --sync when that was just tried and brought no rows", () => {
+    const repo = new Repo();
+    for (const [name, args, env, said] of [
+      ["nothing was merged", ["--sync"], {}, /^SYNCED 0 new PRs/m],
+      ["nothing was merged, globally", ["--global", "--sync"], {}, /^SYNCED 0 new PRs/m],
+      ["the forge does not answer", ["--sync"], { PATH: `${GH_BROKEN}:${ENV.PATH}` }, /^WARN: sync-outcomes\.sh failed/m],
+      ["there is no state directory", ["--sync"], NO_HOME, /^WARN: --sync needs /m],
+    ]) {
+      assert.equal(section4C(repo, args, env), "NO_SYNCED_PRS_RECORDED", name);
+      assert.match(repo.run(SCRIPTS.retro, args, env).stderr, said, name);
+    }
+    assert.equal(section4C(repo), EMPTY);
+  });
+
+  test("prints the summary only once there are rows", () => {
+    const summary = [{
+      tier: "T2-localized", merged_prs: 1, unknown_first_push_prs: 0, first_push_green_inferred_pct: 100, avg_commits: 2,
+      avg_review_rounds: 3, avg_claude_usd: 1.5,
+    }];
+    const repo = new Repo();
+    writeLines(path.join(repo.telemetry, "synced_prs.jsonl"), [ROW]);
+    for (const env of [{}, NO_HOME]) assert.deepEqual(JSON.parse(section4C(repo, [], env)), summary);
+    assert.equal(section4C(repo, ["--global"]), EMPTY);
+    writeLines(path.join(repo.stateDir, "synced_prs.jsonl"), [ROW]);
+    assert.deepEqual(JSON.parse(section4C(repo, ["--global"])), summary);
+  });
+});
+
 describe("record-outcome.sh -x main_regression (case 25)", () => {
   const ARGS = ["-s", "s-1", "-c", "neon-only", "-r", "opus-xhigh"];
   const record = (repo, more = ["-x", "main_regression"], env) => {
@@ -713,6 +769,225 @@ describe("record-outcome.sh -x main_regression (case 25)", () => {
     const repo = new Repo();
     assert.match(command(record(repo, undefined, NO_HOME)), /--base "main"/);
     assert.equal(outcomes(repo).length, 1);
+    assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+});
+
+describe("record-outcome.sh: omitted metrics come from runs.jsonl", () => {
+  const run = (more = {}) => ({
+    ts: "2026-12-27T00:00:00Z", plugin_version: "1.0.0", repo: "sample", branch: "feat/x", slice_id: "s-1",
+    tier: "T2-localized", role: "review", status: "ok", session_id: "", duration_ms: 0, session_cost_usd: 0,
+    open_blocking: null, circuit_breaker: { synthetic: false }, ...more,
+  });
+  /** `run` without some of its fields. */
+  const without = (row, ...keys) => Object.fromEntries(Object.entries(row).filter(([key]) => !keys.includes(key)));
+
+  /** A slice with one implement session, two review sessions of which one was resumed twice, and two runs without a session. */
+  const SLICE = [
+    run({ role: "implement", session_id: "impl", session_cost_usd: 4.111, duration_ms: 600000 }),
+    run({ session_id: "rev-a", session_cost_usd: 1.1, duration_ms: 120000, open_blocking: 3 }),
+    run({ role: "rereview", session_id: "rev-a", session_cost_usd: 1.9, duration_ms: 60000, open_blocking: 2 }),
+    run({ role: "rereview", session_id: "rev-a", session_cost_usd: 2.5, duration_ms: 30000, open_blocking: 0 }),
+    run({ session_id: "rev-b", session_cost_usd: 0.25, duration_ms: 15000, open_blocking: 1 }),
+    without(run({ cost_usd: 0.333, duration_ms: 9000, open_blocking: 2 }), "session_id", "session_cost_usd"),
+    run({ role: "architect", session_cost_usd: null, cost_usd: 0.1, duration_ms: "unknown" }),
+  ];
+  // 4.111 + 2.5 + 0.25 + 0.333 + 0.1 = 7.294; 834 s = 13.9 min; 5 review runs; 3 + 1 + 2 blockers.
+  const FILLED = { total_claude_usd: 7.29, wall_clock_min: 13.9, review_rounds: 5, blockers_found: 6, blockers_confirmed: 0 };
+  const DEFAULTS = { total_claude_usd: 0, wall_clock_min: 0, review_rounds: 1, blockers_found: 0, blockers_confirmed: 0 };
+
+  const OTHER_SLICE = run({ slice_id: "s-2", session_id: "other", session_cost_usd: 50, duration_ms: 6000000, open_blocking: 9 });
+
+  const withRuns = (rows) => {
+    const repo = new Repo();
+    writeLines(path.join(repo.telemetry, "runs.jsonl"), rows);
+    return repo;
+  };
+  const last = (dir) => readLines(path.join(dir, "outcomes.jsonl")).at(-1);
+  /** The metrics of the outcome that is recorded with these flags. */
+  const metrics = (repo, more = [], env) => {
+    const r = repo.run(SCRIPTS.recordOutcome, ["-s", "s-1", "-c", "neon-only", "-r", "opus-xhigh", ...more], env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(r.stderr, "");
+    assert.match(r.stdout, /^RECORDED s-1 \(tier=T2-localized, v=[^)]+\) -> /);
+    const row = last(repo.telemetry);
+    return Object.fromEntries(Object.keys(DEFAULTS).map((key) => [key, row[key]]));
+  };
+  /** The metrics of review runs that took a minute each, and cost as much in sum as they found blockers. */
+  const sums = (n, runs) => ({ total_claude_usd: n, wall_clock_min: runs, review_rounds: runs, blockers_found: n, blockers_confirmed: 0 });
+  /** The outcome that is recorded for any slice, and what was said about it. */
+  const record = (repo, slice, more = [], env) => {
+    const r = repo.run(SCRIPTS.recordOutcome, ["-s", slice, "-c", "neon-only", "-r", "opus-xhigh", ...more], env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return { ...last(repo.telemetry), stderr: r.stderr };
+  };
+
+  test("fills cost, time, rounds and blockers, each session once, in both ledgers", () => {
+    const repo = withRuns([...SLICE, OTHER_SLICE]);
+    assert.deepEqual(metrics(repo), FILLED);
+    assert.deepEqual(last(repo.stateDir), last(repo.telemetry));
+    assert.equal(readLines(path.join(repo.stateDir, "outcomes.jsonl")).length, 1);
+    assert.deepEqual(metrics(repo, ["-k", "2"]), { ...FILLED, blockers_confirmed: 2 });
+  });
+
+  test("the cost is what kpi.sh reports for the same runs", () => {
+    const rows = SLICE.filter((row) => typeof row.session_cost_usd === "number"); // kpi.sh does not know cost_usd
+    const repo = withRuns(rows);
+    const { stdout } = repo.run(SCRIPTS.kpi);
+    assert.equal(metrics(repo).total_claude_usd, JSON.parse(section(stdout, "CLAUDE RECEIPT METRICS")).total_cost_usd);
+  });
+
+  test("a passed flag always wins, also with 0, and the others are still filled", () => {
+    const repo = withRuns(SLICE);
+    assert.deepEqual(metrics(repo, ["-u", "0", "-m", "5", "-n", "2", "-f", "3"]), {
+      total_claude_usd: 0, wall_clock_min: 5, review_rounds: 2, blockers_found: 3, blockers_confirmed: 0,
+    });
+    assert.deepEqual(metrics(repo, ["-u", "0", "-m", "0", "-n", "1", "-f", "0"]), DEFAULTS);
+    for (const [flag, value, field] of [
+      ["-u", 0, "total_claude_usd"], ["-u", 1.25, "total_claude_usd"], ["-m", 0, "wall_clock_min"], ["-m", 5, "wall_clock_min"],
+      ["-n", 1, "review_rounds"], ["-n", 0, "review_rounds"], ["-f", 0, "blockers_found"], ["-f", 3, "blockers_found"],
+    ]) {
+      assert.deepEqual(metrics(repo, [flag, String(value)]), { ...FILLED, [field]: value }, `${flag} ${value}`);
+    }
+  });
+
+  test("-B adds the runs of the branch that name no slice, and nothing goes by branch without it", () => {
+    const tagged = run({ session_id: "a", session_cost_usd: 1, duration_ms: 60000, open_blocking: 1 });
+    const empty = run({ slice_id: "", session_id: "b", session_cost_usd: 2, duration_ms: 60000, open_blocking: 2 });
+    const omitted = without(run({ session_id: "c", session_cost_usd: 4, duration_ms: 60000, open_blocking: 4 }), "slice_id");
+    const elsewhere = run({ slice_id: "", branch: "feat/y", session_id: "d", session_cost_usd: 8, duration_ms: 60000, open_blocking: 8 });
+    const detached = without(run({ branch: "", session_id: "e", session_cost_usd: 16, duration_ms: 60000, open_blocking: 16 }), "slice_id");
+    const repo = withRuns([tagged, empty, omitted, OTHER_SLICE, elsewhere, detached]);
+    assert.deepEqual(metrics(repo), sums(1, 1));
+    assert.deepEqual(metrics(repo, ["-B", ""]), sums(1, 1));
+    assert.deepEqual(metrics(repo, ["-B", "feat/x"]), sums(7, 3));
+    assert.deepEqual(metrics(repo, ["-B", "feat/y"]), sums(9, 2));
+    assert.deepEqual(metrics(repo, ["-B", "feat/x", "-u", "0"]), { ...sums(7, 3), total_claude_usd: 0 });
+
+    // The runs of the slice count on whatever branch they were, and a branch without any run adds nothing.
+    assert.deepEqual(metrics(repo, ["-B", "feat/z"]), sums(1, 1));
+    assert.deepEqual(metrics(withRuns([empty, omitted])), DEFAULTS);
+  });
+
+  test("a run that names no slice counts for the one that the circuit breaker found on its branch", () => {
+    const routed = (more) => run({ circuit_breaker: { synthetic: false, routing: { slice_id: "s-1", tier: "T3-cross-file", routed: "implement" } }, ...more });
+    const empty = routed({ slice_id: "", session_id: "a", session_cost_usd: 1, duration_ms: 60000, open_blocking: 1 });
+    const omitted = without(routed({ session_id: "b", session_cost_usd: 2, duration_ms: 60000, open_blocking: 2 }), "slice_id");
+    const named = routed({ slice_id: "s-2", session_id: "c", session_cost_usd: 4, duration_ms: 60000, open_blocking: 4 });
+    const repo = withRuns([empty, omitted, named]);
+    assert.deepEqual(metrics(repo), sums(3, 2));
+    assert.deepEqual(metrics(repo, ["-B", "feat/x"]), sums(3, 2));
+    // The slice that a run names itself goes first, and -B does not take the runs of s-1 for another slice.
+    for (const more of [[], ["-B", "feat/x"]]) {
+      const { total_claude_usd, wall_clock_min, review_rounds, blockers_found } = record(repo, "s-2", more);
+      assert.deepEqual([total_claude_usd, wall_clock_min, review_rounds, blockers_found], [4, 1, 1, 4]);
+      assert.equal(record(repo, "s-3", more).total_claude_usd, 0);
+    }
+  });
+
+  test("fields of another shape name neither a slice nor a branch nor a session, and cost no other run", () => {
+    const minute = { session_cost_usd: 1, duration_ms: 60000, open_blocking: 1 };
+    const breakers = [
+      null, "s-1", 7, true, [], ["s-1"], {}, { routing: null }, { routing: "s-1" }, { routing: ["s-1"] }, { routing: {} },
+      { routing: { slice_id: 7 } }, { routing: { slice_id: ["s-1"] } },
+    ];
+    const odd = breakers.map((circuit_breaker, i) => run({
+      ...minute, circuit_breaker, slice_id: ["", null, 7, ["s-1"]][i % 4], session_id: [7, null, ["x"], { x: 1 }][i % 4],
+    }));
+    const nowhere = [7, null, ["feat/x"]].map((branch) => run({ ...minute, slice_id: "", branch, ts: 7, session_id: 7 }));
+    const repo = withRuns([...odd, ...nowhere, run({ ...minute, session_id: "a" })]);
+    assert.deepEqual(metrics(repo), sums(1, 1));
+    assert.deepEqual(metrics(repo, ["-B", "feat/x"]), sums(odd.length + 1, odd.length + 1));
+  });
+
+  test("a session that is resumed for another slice costs each slice what its own runs added", () => {
+    const shared = (slice_id, session_cost_usd, more = {}) => run({ slice_id, session_id: "shared", session_cost_usd, ...more });
+    const costs = (rows) => {
+      const repo = withRuns(rows);
+      return ["s-1", "s-2"].map((slice) => record(repo, slice).total_claude_usd);
+    };
+    assert.deepEqual(costs([shared("s-1", 5), shared("s-2", 7)]), [5, 2]);
+    assert.deepEqual(costs([shared("s-1", 3), shared("s-2", 5), shared("s-1", 8)]), [6, 2], "there and back");
+    assert.deepEqual(costs([shared("s-1", 5), shared("s-1", 6), shared("s-2", 7), shared("s-2", 9)]), [6, 3], "several rounds each");
+    assert.deepEqual(costs([shared("s-1", 5), shared("s-2", 4), shared("s-2", 6)]), [5, 1], "a cost that went down adds nothing");
+    assert.deepEqual(costs([shared("s-1", 5), shared("", 6), shared("s-2", 7)]), [5, 1], "a run of no slice in between");
+    assert.deepEqual(costs([shared("s-1", 5), shared("s-1", 50, { synthetic: true }), shared("s-2", 7)]), [5, 2], "a synthetic run");
+    // The time decides what came first, and not the place in the ledger.
+    const [early, late] = ["2026-12-27T00:00:00Z", "2026-12-27T01:00:00Z"];
+    assert.deepEqual(costs([shared("s-2", 7, { ts: late }), shared("s-1", 5, { ts: early })]), [5, 2]);
+  });
+
+  test("warns when -w exceeds the time that was filled in, and records both as they are", () => {
+    const repo = withRuns([run({ duration_ms: 600000 })]);
+    const check = (where, more, wait, wall, warned) => {
+      const row = record(where, "s-1", more);
+      assert.deepEqual([row.review_wait_min, row.wall_clock_min], [wait, wall], `${more}`);
+      if (!warned) return assert.equal(row.stderr, "", `${more}`);
+      assert.match(row.stderr, /^WARN: .*\n$/, `${more}`);
+      assert.ok(row.stderr.includes(`-w ${wait} exceeds the auto-filled wall_clock_min ${wall},`), row.stderr);
+      assert.match(row.stderr, /pass -m <wall_min>/);
+    };
+    check(repo, ["-w", "30"], 30, 10, true);
+    check(repo, ["-w", "10.5"], 10.5, 10, true);
+    check(repo, ["-w", "10"], 10, 10, false);
+    check(repo, ["-w", "0"], 0, 10, false);
+    check(repo, ["-m", "40", "-w", "30"], 30, 40, false);
+    check(repo, ["-w", "30", "-m", "0"], 30, 0, false); // what is passed is taken as it is
+    check(new Repo(), ["-w", "30"], 30, 0, true);
+    check(new Repo(), [], 0, 0, false);
+  });
+
+  test("leaves synthetic runs out", () => {
+    const fake = { session_id: "fake", session_cost_usd: 30, duration_ms: 6000000, open_blocking: 7 };
+    const synthetic = [run({ ...fake, synthetic: true }), run({ ...fake, circuit_breaker: { synthetic: true } })];
+    assert.deepEqual(metrics(withRuns([...synthetic, ...SLICE])), FILLED);
+    assert.deepEqual(metrics(withRuns(synthetic)), DEFAULTS);
+    assert.deepEqual(metrics(withRuns(synthetic.map((row) => ({ ...row, slice_id: "" }))), ["-B", "feat/x"]), DEFAULTS);
+    // Neither `false` nor a field of another shape makes a run synthetic.
+    const real = SLICE.map((row, i) => ({ ...row, synthetic: false, circuit_breaker: [null, "open", [], {}][i % 4] }));
+    assert.deepEqual(metrics(withRuns(real)), FILLED);
+  });
+
+  test("keeps the defaults without matching runs, and one round when nothing was reviewed", () => {
+    const repo = new Repo();
+    assert.deepEqual(metrics(repo), DEFAULTS);
+    assert.equal(fs.existsSync(path.join(repo.telemetry, "runs.jsonl")), false);
+    assert.deepEqual(metrics(withRuns([])), DEFAULTS);
+    assert.deepEqual(metrics(withRuns([OTHER_SLICE])), DEFAULTS);
+    assert.deepEqual(metrics(withRuns([SLICE[0]])), { ...DEFAULTS, total_claude_usd: 4.11, wall_clock_min: 10 });
+  });
+
+  test("skips malformed lines, and does without a ledger that cannot be read", () => {
+    const repo = new Repo();
+    const file = path.join(repo.telemetry, "runs.jsonl");
+    const [first, ...rest] = SLICE.map((row) => JSON.stringify(row));
+    const junk = ["{broken", "", "not json", "null", "42", '"text"', '[{"slice_id":"s-1"}]', first.slice(0, -5)];
+    write(file, [...junk, first, ...junk, ...rest].join("\n")); // the last line has no newline
+    assert.deepEqual(metrics(repo), FILLED);
+    write(file, junk.join("\n"));
+    assert.deepEqual(metrics(repo), DEFAULTS);
+
+    fs.rmSync(file);
+    fs.mkdirSync(path.join(file, "sub"), { recursive: true }); // jq fails on a directory
+    assert.deepEqual(metrics(repo), DEFAULTS);
+  });
+
+  test("refuses unknown flags and a -B without a branch, and records nothing", () => {
+    const repo = withRuns(SLICE);
+    for (const more of [["-Z"], ["-B"], ["--branch", "feat/x"]]) {
+      const r = repo.run(SCRIPTS.recordOutcome, ["-s", "s-1", "-c", "neon-only", "-r", "opus-xhigh", ...more]);
+      assert.equal(r.status, 64, r.stdout + r.stderr);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /^Usage: record-outcome\.sh .*\[-B BRANCH\]$/m);
+    }
+    assert.equal(fs.existsSync(path.join(repo.telemetry, "outcomes.jsonl")), false);
+  });
+
+  test("works without HOME, and records in the repository only", () => {
+    const repo = withRuns(SLICE);
+    assert.deepEqual(metrics(repo, [], NO_HOME), FILLED);
+    assert.deepEqual(metrics(repo, ["-B", "feat/x", "-u", "0"], NO_HOME), { ...FILLED, total_claude_usd: 0 });
+    assert.deepEqual(metrics(new Repo(), [], NO_HOME), DEFAULTS);
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 });
