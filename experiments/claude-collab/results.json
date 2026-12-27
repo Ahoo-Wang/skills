@@ -29,7 +29,7 @@
   },
   {
     "date": "2026-12-27",
-    "skill": "43fee6242127",
+    "skill": "1854a413404a",
     "change": "owner",
     "why": "Add stdlib-only circuit-breaker.py state machine and wire preflight/record into claude-run.sh and doctor.sh (with python3 -B -I -S): enforce automatic review-loop circuit breakers (Round 2 regression and Round 3 non-convergence route to Opus implement first, then architect on repeated failure or escalate_architecture; exit 76 on trip or refusal with breaker_refused receipts), require verified gate/review evidence between consecutive implement runs (implement_unverified and circuit-breaker.py test --), enforce the slice.json T3/T4 complexity routing guard (tier_routing) on production-source reviews, arm repo-wide cli_integrity on wrong_model/tree_modified cleared by doctor.sh, and provide audited override and main-broken arm/clear subcommands.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/46"
