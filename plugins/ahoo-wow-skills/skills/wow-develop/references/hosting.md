@@ -14,15 +14,15 @@ Requirements: Gradle 9+ (there is no Maven build), JDK 21+, Kotlin 2.3+ with KSP
 
 - Apply the plugins by role, all of one version, which add `platform("me.ahoo.wow:wow-bom:<that version>")` so Wow dependencies take no version: `id("me.ahoo.wow")` on the domain module (KSP with `wow-compiler` unless `ksp` declares it, `wow-kernel`, the Manifest fragment), `id("me.ahoo.wow.api")` on the api module, which declares `wowContract(project(":<svc>-domain"))` and carries its contract and generated code, and `id("me.ahoo.wow.service")` on the server (the domain role on its own sources, the service's Manifest, the `integrationTest` suite, `checkWowManifest` against `manifest/baseline.json` in `check`, `updateWowManifestBaseline` to rewrite it). A single-module service applies `me.ahoo.wow.service` alone. The domain's `wow { }` block: `context`, `contractPackage` (the package of the generated contract, required once the module has a context), `service` (the service hosting its contexts, named in its contract; the server's Manifest takes the name its contexts' contracts agree on, else the server's project path), `schemaOverrides`; the service's adds `manifestBaseline`.
 - The domain and service plugins fail a module without the Kotlin JVM plugin. No plugin configures another project, so the build may use Gradle's isolated projects.
-- A Jackson type that is not written as an object (a custom serializer, `@JsonValue`) needs its schema in `schemaOverrides`, or the build fails rather than guess.
+- A Jackson type that is not written as an object (a custom serializer, `@JsonValue`) needs its schema in `schemaOverrides` and a matching reader on states, events, and commands, or the build fails rather than guess.
 - Reactor return types in handlers need `wow-reactor` on the class path, or compilation fails.
 
 ## What the compiler generates
 
 - `<root>Model(context, services…, configure = {})` beside each root (`Account` gives `accountModel`); the context is always a parameter.
 - `<processor>Handlers(services…)` and `<processor>Handlers(dependencies)` per processor: the first takes the constructor's services as named parameters (tests), the second finds them in the host's `Dependencies`.
-- One `ModelProvider` per module, named after the module (`eshop-catalog-domain` gives `EshopCatalogDomainModelProvider`), registered in `META-INF/services/me.ahoo.wow.kernel.ModelProvider`. The host serves every provider on its class path unless `wow.contexts.include` / `exclude` select some; an unknown name fails the startup.
-- `META-INF/wow/manifest/<module>.json`: the module's Manifest fragment (`reads.md`).
+- One `ModelProvider` per module, named after its bounded context and module (`orders` + `domain` gives `OrdersDomainModelProvider`; `eshop-catalog` + `eshop-catalog-domain` keeps `EshopCatalogDomainModelProvider`), registered in `META-INF/services/me.ahoo.wow.kernel.ModelProvider`. The host serves every provider on its class path unless `wow.contexts.include` / `exclude` select some; an unknown name fails the startup.
+- `META-INF/wow/manifest/<context>/<module>.json`: the module's Manifest fragment (`reads.md`).
 
 ## The host
 
