@@ -26,5 +26,12 @@
     "change": "owner",
     "why": "Count failed-run scope violations (scope_violated == true) alongside status == scope_violation in retro.sh scope_violation_alert.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/45"
+  },
+  {
+    "date": "2026-12-27",
+    "skill": "88fcb55c2900",
+    "change": "owner",
+    "why": "Integrate circuit-breaker visibility, T3/T4 slice routing, and retrospective enforcement across coordination scripts and docs: add OPEN/corrupt circuit breakers (section 2C) to reconcile.sh, add breaker event summaries, real anomaly counts, and a windowed --strict exit gate to retro.sh, print the circuit-breaker.py main-broken arm command on record-outcome.sh -x main_regression, and document automatic circuit breakers (implement-first then architect escalation), test_paths, and snapshot tier locking in swarm-coordination docs.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/46"
   }
 ]
