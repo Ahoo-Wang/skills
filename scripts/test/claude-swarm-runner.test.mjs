@@ -828,6 +828,22 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     for (const ledger of repo.ledgers()) assert.deepEqual(ledger.map((row) => row.tier), ["T3-cross-file", "T3-cross-file"]);
   });
 
+  test("F-22: an implement run with -l is booked on that slice, beside an unrouted T4 slice that stays held", async () => {
+    const repo = slicedRepo("T4-high-risk");
+    await repo.refused("review", "tier_routing", { state: "GUARD" });
+    const flags = ["-l", repo.slice("s-low", "T1-trivial", { allowed_paths: ["src"] })];
+    const run = await repo.implement({ flags });
+    assertClear(run);
+    assert.deepEqual([run.receipt.slice_id, run.receipt.tier], ["s-low", "T1-trivial"]);
+    assert.deepEqual(run.cb.routing, { slice_id: "s-low", tier: "T1-trivial", routed: "implement" });
+    assert.equal(repo.state().slices["s-t3"].routed, null);
+    for (const ledger of repo.ledgers()) assert.deepEqual(ledger.map((row) => [row.slice_id, row.tier]), [["s-low", "T1-trivial"]]);
+
+    const held = await repo.refused("review", "tier_routing", { state: "GUARD", flags });
+    assert.equal(held.cb.routing.slice_id, "s-t3");
+    assert.match(held.stderr, /^WARNING: slice s-low is superseded by locked unrouted T4-high-risk slice s-t3 on this branch$/m);
+  });
+
   test("32: architect and audit runs are not guarded", async () => {
     const repo = slicedRepo();
     assertClear(await repo.run("architect"));

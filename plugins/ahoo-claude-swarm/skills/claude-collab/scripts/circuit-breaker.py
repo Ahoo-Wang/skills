@@ -823,22 +823,43 @@ def _claimable(info: dict, branches: set) -> bool:
     return not info["branch"] or not branches or info["branch"] in branches
 
 
+def _on_branch(info: dict, branches: set) -> bool:
+    return bool(info["branch"]) and info["branch"] in branches
+
+
+def _needs_routing(st: dict, slice_id: str) -> bool:
+    entry = st["slices"].get(slice_id) or {}
+    return tier_rank(entry.get("tier")) >= 3 and not entry.get("routed")
+
+
+def _locked_slice(st: dict) -> str:
+    """The unrouted T3/T4 slice that holds this scope until it is implemented or waived, or ""."""
+    current = st["current_slice"]
+    return current if current and _needs_routing(st, current) else ""
+
+
+def _live_slice(live: list[dict], branches: set, slice_id: str) -> dict | None:
+    """The slice file that a claim by id means: one of this branch before any other, then the newest."""
+    named = [s for s in live if s["slice_id"] == slice_id and _claimable(s, branches)]
+    return max(named, key=lambda s: (_on_branch(s, branches), s["mtime_ns"])) if named else None
+
+
+def _stored_slice(st: dict, slice_id: str) -> dict | None:
+    """A slice whose file cannot be used, for _touch_slice() to fill in from its snapshot; None without one."""
+    if slice_id not in st["slices"]:
+        return None
+    return {"slice_id": slice_id, "branch": "", "tier": "", "test_paths": [], "base_sha": "", "file": None, "mtime_ns": 0}
+
+
 def select_active_slice(
     st: dict, live: list[dict], branches: set, slice_file: dict | None = None, slice_id: str = ""
 ) -> dict | None:
-    """The slice that this run works on, as its live description, or None."""
-
-    def on_branch(info: dict) -> bool:
-        return bool(info["branch"]) and info["branch"] in branches
-
-    def needs_routing(sid: str) -> bool:
-        entry = st["slices"].get(sid) or {}
-        return tier_rank(entry.get("tier")) >= 3 and not entry.get("routed")
+    """The slice that the guard looks at, as its live description, or None."""
 
     def is_open(sid: str) -> bool:
-        return not st["slices"].get(sid, {}).get("closed") or needs_routing(sid)
+        return not st["slices"].get(sid, {}).get("closed") or _needs_routing(st, sid)
 
-    matching = [s for s in live if on_branch(s) and is_open(s["slice_id"])]
+    matching = [s for s in live if _on_branch(s, branches) and is_open(s["slice_id"])]
     current = st["current_slice"]
 
     def current_info() -> dict | None:
@@ -847,26 +868,21 @@ def select_active_slice(
         for info in matching:
             if info["slice_id"] == current:
                 return info
-        if current in st["slices"]:
-            # Its file is gone, lies elsewhere or names another branch by now. The snapshot holds: neither to
-            # delete a contract nor to move it away lowers a tier.
-            return {
-                "slice_id": current, "branch": "", "tier": "", "test_paths": [], "base_sha": "", "file": None, "mtime_ns": 0,
-            }
-        return None
+        # Its file is gone, lies elsewhere or names another branch by now. The snapshot holds: neither to
+        # delete a contract nor to move it away lowers a tier.
+        return _stored_slice(st, current)
 
     # Once a T3/T4 slice is active and unrouted, claiming another slice cannot release the branch from it.
-    if current and needs_routing(current):
+    if _locked_slice(st):
         if slice_file is not None and slice_file["slice_id"] == current and _claimable(slice_file, branches):
             return slice_file
         return current_info()
 
     if slice_file is not None and _claimable(slice_file, branches):
         return slice_file
-    if slice_id:
-        named = [s for s in live if s["slice_id"] == slice_id and _claimable(s, branches)]
-        if named:
-            return max(named, key=lambda s: (on_branch(s), s["mtime_ns"]))
+    named = _live_slice(live, branches, slice_id) if slice_id else None
+    if named is not None:
+        return named
 
     found = current_info()
     if found is not None:
@@ -900,10 +916,11 @@ def _implemented_before(gitdir: str, slice_id: str, branches: set) -> bool:
     return False
 
 
-def _touch_slice(st: dict, info: dict, gitdir: str, branches: set) -> dict:
+def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: bool = True) -> dict:
     """Snapshot the slice in `st` (which the caller may or may not save), and describe it.
 
     From the first touch on, the tier can only be raised, and `test_paths` stay what they were.
+    Without `set_current`, the slice that holds the scope goes on holding it.
     """
     sid = info["slice_id"]
     entry = st["slices"].get(sid)
@@ -915,7 +932,8 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set) -> dict:
         entry["tier"] = info["tier"]
     if not isinstance(entry.get("test_paths"), list):  # a new entry, or one that an older version has written
         entry["test_paths"] = list(info.get("test_paths") or [])
-    st["current_slice"] = sid
+    if set_current:
+        st["current_slice"] = sid
     return {
         "slice_id": sid,
         "tier": entry.get("tier") or "",
@@ -937,7 +955,9 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False)
     """The commit that this change starts from, or "" when that is not certain.
 
     A named base branch (-M <branch> or gate --base <branch>) stands on its own, except the current branch
-    itself; relative revisions and raw commits (HEAD, HEAD^) can only widen the change, never hide commits.
+    itself. A local one that holds HEAD needs a remote-tracking branch to confirm it, because `git branch tmp`
+    makes one of any commit. Relative revisions and raw commits (HEAD, HEAD^) can only widen the change, never
+    hide commits.
     """
     del dirty  # uncommitted files never prove that HEAD has no committed production changes below it
     root = ctx["worktree_root"]
@@ -945,25 +965,34 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False)
     def merge_base(ref: str) -> str:
         return _git_line(root, "merge-base", ref, "HEAD") if ref and not ref.startswith("-") else ""
 
-    def is_base_branch(ref: str) -> bool:
+    def full_name(ref: str) -> str:
         if not ref or ref.startswith("-") or ref in ("HEAD", "@"):
+            return ""
+        return _git_line(root, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", ref)
+
+    def is_remote_base(full: str) -> bool:
+        """Whether this is a remote-tracking branch, and not the one of the current branch."""
+        short = "/".join(full.split("/")[3:])  # what follows refs/remotes/<remote>/
+        return full.startswith("refs/remotes/") and not (short and short == ctx["branch"])
+
+    def is_base_branch(ref: str) -> bool:
+        full = full_name(ref)
+        local = full[len("refs/heads/") :] if full.startswith("refs/heads/") else ""
+        if not is_remote_base(full) and (not local or local == ctx["branch"]):
             return False
-        full = _git_line(root, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", ref)
-        if full.startswith("refs/heads/"):
-            short = full[len("refs/heads/") :]
-        elif full.startswith("refs/remotes/"):
-            parts = full.split("/", 3)
-            short = parts[3] if len(parts) == 4 else norm_branch(full)
-        else:
-            return False
-        return not ctx["branch"] or short != ctx["branch"]
+        if given != head:
+            return True
+        if not ctx["branch"]:
+            return False  # a detached HEAD does not tell whether this is the branch under review itself
+        remotes = [full_name(local + "@{upstream}"), "refs/remotes/origin/" + local] if local else [full]
+        return any(is_remote_base(remote) and merge_base(remote) == given for remote in remotes)
 
     head = _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD")
     given = merge_base(base_ref)
     if base_ref and not given:
         _warn("WARNING: base %s has no merge base with HEAD" % sanitize_message_token(base_ref))
         return ""
-    if is_base_branch(base_ref) and (given != head or ctx["branch"]):
+    if is_base_branch(base_ref):
         return given
     trunks = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
     if ctx["branch"] not in ("main", "master"):
@@ -1137,11 +1166,27 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
         branches.add(scope_key[len("branch:") :])
     live, slice_warnings = load_slices(gitdir)
     warnings += slice_warnings
-    if run["slice_file"] and not _claimable(run["slice_file"], branches):
+    slice_file = run["slice_file"]
+    foreign = slice_file is not None and not _claimable(slice_file, branches)
+    if foreign:
         warnings.append("WARNING: slice file ignored, it belongs to another branch than this run")
-    info = select_active_slice(st, live, branches, run["slice_file"], run["slice_id"])
+    info = select_active_slice(st, live, branches, slice_file, run["slice_id"])
+    # Claiming another slice does not release the scope from the one that holds it. But an implement run works on
+    # what it claims: that slice gets the credit, and no other one does when it is not known here.
+    locked, claim = _locked_slice(st), slice_file["slice_id"] if slice_file else run["slice_id"]
+    superseded = bool(locked and claim and claim != locked)
+    aside = superseded and run["role"] == "implement"
+    if aside and slice_file:
+        info = None if foreign else slice_file
+    elif aside:
+        info = _live_slice(live, branches, claim) or _stored_slice(st, claim)
     if info is not None:
-        view["active"] = _touch_slice(st, info, gitdir, branches)
+        view["active"] = _touch_slice(st, info, gitdir, branches, set_current=not aside)
+    if superseded and (info is None or not (aside or foreign)):
+        text = "WARNING: slice %s is superseded by locked unrouted %s slice %s on this branch"
+        if aside:
+            text = "WARNING: slice %s is not known on this branch: the run counts for no slice, and %s slice %s stays unrouted"
+        warnings.append(text % tuple(map(sanitize_message_token, (claim, st["slices"][locked]["tier"], locked))))
     view["branches"] = branches
     return view
 
@@ -1843,7 +1888,7 @@ def record_guard_touch(gitdir: str, branch: str, slice_info: dict, lock_timeout:
             sid = slice_info["slice_id"]
             if view["active"] is None or view["active"]["slice_id"] != sid:
                 live = dict(slice_info, tier=slice_info.get("live_tier") or slice_info.get("tier") or "")
-                _touch_slice(st, live, gitdir, view["branches"])
+                _touch_slice(st, live, gitdir, view["branches"], set_current=not _locked_slice(st))
             if json.dumps(st) != view["loaded"]:
                 _save_state(view["path"], st, json.loads(view["loaded"])["seq"])
             return st["slices"][sid]
@@ -2316,9 +2361,14 @@ def cmd_override(args) -> int:
             st = st or _new_scope_state(key)
             loaded_seq = st["seq"]
             branches = {a[len("branch:") :] for a in st["aliases"] if a.startswith("branch:")}
-            found = select_active_slice(st, load_slices(gitdir)[0], branches, None, slice_id)
-            active = _touch_slice(st, found, gitdir, branches) if found else None
-            if routing_required(active) and slice_id in ("", active["slice_id"]):
+            live = load_slices(gitdir)[0]
+            if slice_id:  # this one and no other, even while another slice holds the scope and goes on holding it
+                found = _live_slice(live, branches, slice_id) or _stored_slice(st, slice_id)
+            else:
+                found = select_active_slice(st, live, branches)
+            held = _locked_slice(st) not in ("", found["slice_id"]) if found else False
+            active = _touch_slice(st, found, gitdir, branches, set_current=not held) if found else None
+            if routing_required(active):
                 waived = {"rule": "tier_routing", "required_action": "implement", "round": len(st["rounds"])}
                 record(key, waived, st["seq"] + 1)
                 st["slices"][active["slice_id"]]["routed"] = "waived"

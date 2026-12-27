@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PLUGIN = path.join(ROOT, "plugins", "ahoo-claude-swarm");
 const CB = path.join(PLUGIN, "skills/claude-collab/scripts/circuit-breaker.py");
+const HOOK_PY = path.join(PLUGIN, "hooks/breaker-hook.py");
 // The Python that a Mac comes with (3.9) is older than what is usually first in PATH.
 const STOCK_PYTHON = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 const PY_FLAGS = ["-B", "-I", "-S"];
@@ -1152,6 +1153,15 @@ function slicedRepo(tier = "T3-cross-file", files = { "src/app.py": "x = 1\n" })
   return repo;
 }
 
+/** What breaker-hook.py answers when an agent wants to edit `file`. */
+function hookEdit(repo, file) {
+  const toolCall = { name: "edit_file", args: { Path: path.join(repo.work, file) } };
+  const input = JSON.stringify({ conversationId: "c-1", cwd: repo.work, workspacePaths: [repo.work], toolCall });
+  const r = spawnSync(STOCK_PYTHON, [...PY_FLAGS, HOOK_PY, "pre-tool-use"], { cwd: repo.work, env: ENV, input, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
 describe("T3/T4 routing guard", () => {
   test("26: a T3 slice whose production code nobody implemented is not reviewed", () => {
     const repo = slicedRepo();
@@ -1555,6 +1565,209 @@ describe("T3/T4 routing guard", () => {
     assert.equal(repo.override("accepted", { slice: "s-1" }).status, 0);
     assert.equal(repo.preflight("review", { slice: "s-9" }).code, 0);
     assert.equal(repo.cb(["gate"]).status, 0);
+  });
+
+  /** s-2 was implemented; s-1, which holds the branch, was not: nothing but that may have changed for s-1. */
+  const assertStillHeld = (repo, tier) => {
+    const superseded = new RegExp(`^WARNING: slice s-2 is superseded by locked unrouted ${tier} slice s-1 on this branch$`, "m");
+    const { current_slice, slices } = repo.state();
+    assert.equal(current_slice, "s-1");
+    assert.deepEqual([slices["s-1"].tier, slices["s-1"].routed, slices["s-1"].closed], [tier, null, false]);
+    assert.equal(slices["s-2"].routed, "implement");
+
+    const denied = hookEdit(repo, "src/one.py");
+    assert.equal(denied.decision, "deny", JSON.stringify(denied));
+    assert.match(denied.reason, /rule=tier_routing .*slice=s-1 /);
+    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', 's-2', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    assert.deepEqual([inspected.routing_required, inspected.slice.slice_id], [true, "s-1"]);
+    assert.match(inspected.warnings.join("\n"), superseded);
+
+    const file = (id) => path.join(repo.git, "collab/slices", `${id}.json`);
+    for (const role of ["review", "rereview"]) {
+      for (const [opts, warns] of [[{ sliceFile: file("s-1") }, false], [{}, false], [{ sliceFile: file("s-2") }, true], [{ slice: "s-2" }, true]]) {
+        const r = repo.preflight(role, opts);
+        assertGuard(r, "tier_routing", "implement");
+        assert.equal(r.cb.routing.slice_id, "s-1");
+        assert.equal(superseded.test(r.stderr), warns, `${role} ${JSON.stringify(opts)}: ${r.stderr}`);
+      }
+    }
+    for (const id of ["s-1", "s-2"]) {
+      const held = repo.cb(["gate", "--slice", id]);
+      assert.equal(held.status, 75, id);
+      assert.match(held.stdout, /slice=s-1 /);
+      assert.equal(superseded.test(held.stderr), id === "s-2", held.stderr);
+    }
+    assert.equal(repo.state().current_slice, "s-1");
+  };
+
+  test("F-22: implementing a second T3 slice neither routes nor releases the unrouted one that holds the branch", () => {
+    const repo = new Repo();
+    const [one, two] = ["s-1", "s-2"].map((id) => repo.slice(id, "T3-cross-file"));
+    assert.equal(repo.run("architect", { sliceFile: one }).code, 0);
+    const built = repo.implement({ sliceFile: two });
+    assert.equal(built.code, 0, built.stderr);
+    assert.deepEqual(readJson(built.ticket).routing, { slice_id: "s-2", tier: "T3-cross-file", routed: null });
+    assert.deepEqual(built.cb.routing, { slice_id: "s-2", tier: "T3-cross-file", routed: "implement" });
+    repo.commit({ "src/two.py": "2\n" });
+    assertStillHeld(repo, "T3-cross-file");
+
+    // Its own implement run is what releases it.
+    assert.equal(repo.test(...PASS).status, 0);
+    assert.equal(repo.implement({ sliceFile: one }).code, 0);
+    assert.equal(repo.state().slices["s-1"].routed, "implement");
+    assert.equal(repo.preflight("review", { sliceFile: two }).code, 0);
+    assert.equal(repo.cb(["gate"]).status, 0);
+  });
+
+  test("F-22: a T1 slice that is implemented beside an unrouted T4 slice keeps its own tier", () => {
+    const repo = new Repo();
+    repo.commit({ "docs/plan.md": "# plan\n" });
+    const one = repo.slice("s-1", "T4-high-risk");
+    assert.equal(repo.review([], { sliceFile: one }).code, 0);
+    const built = repo.implement({ sliceFile: repo.slice("s-2", "T1-trivial") });
+    assert.equal(built.code, 0, built.stderr);
+    assert.deepEqual(readJson(built.ticket).routing, { slice_id: "s-2", tier: "T1-trivial", routed: null });
+    assert.deepEqual(built.cb.routing, { slice_id: "s-2", tier: "T1-trivial", routed: "implement" });
+    repo.commit({ "src/one.py": "1\n" });
+    assertStillHeld(repo, "T4-high-risk");
+  });
+
+  test("F-22: an implement run is credited to the slice that it names, to the current one without a name, and else to none", () => {
+    const locked = () => {
+      const repo = new Repo();
+      const files = ["s-1", "s-2"].map((id) => repo.slice(id, "T3-cross-file"));
+      assert.equal(repo.run("architect", { sliceFile: files[0] }).code, 0);
+      return [repo, ...files];
+    };
+    const routed = (repo) => ["s-1", "s-2"].map((id) => repo.state().slices[id]?.routed ?? null);
+
+    for (const [opts, expected] of [[{ slice: "s-2" }, [null, "implement"]], [{ slice: "s-1" }, ["implement", null]], [{}, ["implement", null]]]) {
+      const [repo] = locked();
+      const built = repo.implement(opts);
+      assert.equal(built.code, 0, built.stderr);
+      assert.deepEqual(routed(repo), expected, JSON.stringify(opts));
+      assert.equal(repo.state().current_slice, "s-1");
+      assert.doesNotMatch(built.pre.stderr, /WARNING/);
+    }
+
+    // The snapshot of a slice stands for a file that is gone.
+    const [gone, , file] = locked();
+    assert.equal(gone.preflight("implement", { slice: "s-2" }).code, 0);
+    fs.rmSync(file);
+    assert.deepEqual(gone.implement({ slice: "s-2" }).cb.routing, { slice_id: "s-2", tier: "T3-cross-file", routed: "implement" });
+    assert.deepEqual(routed(gone), [null, "implement"]);
+
+    // Nobody knows the slice, or it is one of another branch: no credit for the slice that holds this one.
+    for (const claim of ["unknown", "foreign"]) {
+      const [repo] = locked();
+      const foreign = repo.slice("s-3", "T3-cross-file", { branch: "feat/other" });
+      const built = repo.implement(claim === "unknown" ? { slice: 's 9"`x`' } : { sliceFile: foreign });
+      assert.equal(built.code, 0, built.stderr);
+      assert.equal(built.cb.routing, null);
+      assert.deepEqual(routed(repo), [null, null], claim);
+      assert.equal(repo.state().current_slice, "s-1");
+      const name = claim === "unknown" ? "s_9_x_" : "s-3";
+      assert.match(built.pre.stderr, new RegExp(`^WARNING: slice ${name} is not known on this branch: the run counts for no slice, and T3-cross-file slice s-1 stays unrouted$`, "m"));
+    }
+
+    // A hook that snapshots another slice does not move the lock either.
+    const [touched] = locked();
+    const info = { slice_id: "s-2", tier: "T3-cross-file", test_paths: [], file: null };
+    const entry = py("out(cb.record_guard_touch(sys.argv[1], 'feat/sample', json.loads(sys.argv[2])))", [touched.git, JSON.stringify(info)]);
+    assert.equal(entry.tier, "T3-cross-file");
+    assert.equal(touched.state().current_slice, "s-1");
+  });
+
+  test("F-23: a local branch made at HEAD hides no committed production code, however it is named", () => {
+    for (const trunk of ["main", "develop"]) {
+      const repo = new Repo();
+      repo.commit({ "src/a.py": "1\n" });
+      repo.slice("s-1", "T3-cross-file");
+      git(repo.work, "branch", "tmp");
+      // An upstream confirms nothing when it is a local branch, or the pushed branch under review itself.
+      git(repo.work, "branch", "--track", "local-upstream", "feat/sample");
+      git(repo.work, "remote", "add", "origin", repo.work);
+      git(repo.work, "update-ref", "refs/remotes/origin/feat/sample", "HEAD");
+      git(repo.work, "branch", "--track", "own-upstream", "origin/feat/sample");
+      if (trunk !== "main") git(repo.work, "branch", "-m", "main", trunk);
+      for (const base of ["tmp", "heads/tmp", "refs/heads/tmp", "local-upstream", "own-upstream", "origin/feat/sample"]) {
+        const r = repo.preflight("review", { base });
+        assertGuard(r, "tier_routing", "implement");
+        assert.match(r.cb.reason, /^cannot determine the base/, `${base} beside ${trunk}`);
+        assert.equal(repo.cb(["gate", "--base", base]).status, 75, `${base} beside ${trunk}`);
+      }
+      assert.match(repo.preflight("review", { base: trunk }).cb.reason, /src\/a\.py/);
+      // On a detached HEAD nobody knows which remote branch is the one under review.
+      git(repo.work, "checkout", "-q", "--detach");
+      assertGuard(repo.preflight("review", { base: "origin/feat/sample" }), "tier_routing", "implement");
+    }
+  });
+
+  test("F-23: a remote-tracking base at HEAD, or a local one that it confirms, still counts", () => {
+    const repo = new Repo("main");
+    git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+    git(repo.work, "checkout", "-qb", "develop");
+    repo.commit({ "src/lib.py": "y = 1\n" });
+    git(repo.work, "remote", "add", "origin", repo.work);
+    git(repo.work, "update-ref", "refs/remotes/origin/release/1.0", "develop");
+    git(repo.work, "branch", "--track", "stable", "origin/release/1.0");
+    git(repo.work, "checkout", "-qb", "feat/sample");
+    repo.branch = "feat/sample";
+    repo.slice("s-1", "T3-cross-file");
+    repo.edit({ "docs/a.md": "doc\n" });
+
+    assertGuard(repo.preflight("review", { base: "develop" }), "tier_routing", "implement");
+    git(repo.work, "update-ref", "refs/remotes/origin/develop", "develop");
+    const bases = ["origin/release/1.0", "stable", "develop"];
+    for (const base of bases) {
+      const r = repo.preflight("review", { base });
+      assert.equal(r.code, 0, `review -M ${base}: ${r.stderr}`);
+      assert.equal(repo.cb(["gate", "--base", base]).status, 0, `gate --base ${base}`);
+    }
+    repo.edit({ "src/a.py": "z = 1\n" });
+    for (const base of bases) {
+      const r = repo.preflight("review", { base });
+      assertGuard(r, "tier_routing", "implement");
+      assert.match(r.cb.reason, /src\/a\.py/, base);
+      assert.equal(repo.cb(["gate", "--base", base]).status, 75, `gate --base ${base}`);
+    }
+  });
+
+  test("F-24: an override that names a slice waives that one, and not the one that holds the branch", () => {
+    for (const how of [{ slice: "s-2" }, { scope: "slice:s-2" }]) {
+      for (const before of ["untouched", "touched", "deleted"]) {
+        const what = `${JSON.stringify(how)} ${before}`;
+        const repo = slicedRepo();
+        assertGuard(repo.preflight("review"), "tier_routing", "implement");
+        const file = repo.slice("s-2", "T3-cross-file");
+        if (before !== "untouched") assert.equal(repo.preflight("implement", { slice: "s-2" }).code, 0);
+        if (before === "deleted") fs.rmSync(file);
+
+        const waived = repo.override("by hand", how);
+        assert.equal(waived.status, 0, `${what}: ${waived.stderr}`);
+        assert.match(waived.stdout, /^OVERRIDDEN branch:feat\/sample: slice s-2 /);
+        const { current_slice, slices } = repo.state();
+        assert.deepEqual([current_slice, slices["s-1"].routed, slices["s-2"].routed], ["s-1", null, "waived"], what);
+        const refused = repo.preflight("review");
+        assertGuard(refused, "tier_routing", "implement");
+        assert.equal(refused.cb.routing.slice_id, "s-1", what);
+        assert.equal(repo.cb(["gate"]).status, 75, what);
+        assert.equal(repo.override("again", how).status, 1, what);
+      }
+    }
+
+    // What needs no waiver gets none, and without a name it is the slice that holds the branch.
+    const repo = slicedRepo();
+    repo.preflight("review");
+    repo.slice("s-9", "T1-trivial");
+    for (const how of [{ slice: "s-9" }, { scope: "slice:s-9" }, { slice: "s-unknown" }]) {
+      const r = repo.override("wrong slice", how);
+      assert.equal(r.status, 1, JSON.stringify(how));
+      assert.match(r.stderr, /nothing to override/);
+    }
+    assert.deepEqual(Object.keys(repo.state().slices), ["s-1"]);
+    assert.equal(repo.override().status, 0);
+    assert.equal(repo.state().slices["s-1"].routed, "waived");
   });
 
   test("42: an approved slice is closed, the next one is guarded, and a blocking second reviewer reopens it", () => {
