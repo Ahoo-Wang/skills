@@ -4,7 +4,8 @@
 breaker-hook.sh starts this with the event as its argument and the payload on stdin:
   pre-tool-use     refuse edits and commands that an open breaker or an unrouted T3/T4 slice forbids
   post-tool-use    count failing test runs on a branch that has a slice
-  pre-invocation   tell the model what is open, once per turn and again after every change
+  pre-invocation   tell the model what is open, once per turn and again after every change; who coordinates
+                   gets one line about the other branches, only when that changes
 
 This is the second layer. claude-run.sh and ship-gate.sh decide for themselves before they pay or push, so
 whatever this hook cannot read, parse or judge is allowed: it prints `{}` and exits with 0. For the same
@@ -987,6 +988,26 @@ _NEXT_STEP = {
 }
 
 
+# On these, and on what origin/HEAD names, a session coordinates unless it has a slice or a breaker of its own.
+_DEFAULT_BRANCHES = frozenset(("main", "master", "develop"))
+
+
+def _default_branches(gitdir: str) -> set[str]:
+    names = set(_DEFAULT_BRANCHES)
+    origin = os.path.join(gitdir, "refs", "remotes", "origin", "HEAD")
+    try:
+        with open(origin, "r", encoding="utf-8", errors="surrogateescape") as f:
+            head = f.read().strip()
+    except OSError:
+        return names
+    if head.startswith("ref:"):
+        name, prefix = head[len("ref:") :].strip(), "refs/remotes/origin/"
+        name = name[len(prefix) :] if name.startswith(prefix) else name
+        if name:
+            names.add(name)
+    return names
+
+
 def _token(value, max_len: int = 80) -> str:
     """A name that others chose, as one plain word. This text reaches the model without any tool call."""
     token = re.sub(r"[^A-Za-z0-9._/@+-]+", "_", str(value or ""))
@@ -1038,6 +1059,34 @@ def _breaker_lines(breaker: dict, gitdir: str) -> list[str]:
     return lines
 
 
+def _summary_line(breakers: list[dict]) -> str:
+    """The breakers of other branches in one line, for who coordinates. Their next steps are for their workers."""
+    items = []
+    for b in breakers:
+        directive = ", directive" if b["level"] == "directive" else ""
+        names = (_scope_label(b["scope_key"]), _token(b["rule"]), _token(b["required_action"]), _number(b["round"]))
+        items.append("%s (%s -> %s, r%d%s)" % (names + (directive,)))
+    return "CIRCUIT_BREAKER_SUMMARY open=%d: %s" % (len(items), ", ".join(items))
+
+
+def _main_broken_lines(gitdir: str) -> list[str]:
+    """What main-broken.json says, which holds every branch. Never its symptom: that is free text."""
+    marker = os.path.join(gitdir, "collab", "main-broken.json")
+    if not os.path.isfile(marker):
+        return []
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            row = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        row = {}
+    # _text finds nothing in a row that is no object.
+    return [
+        "MAIN_BROKEN base=%s sha=%s owner=%s" % tuple(_token(_text(row, key)) for key in ("base", "sha", "owner")),
+        "Next: collab/main-broken.json in the common git directory says that the base branch is broken; "
+        "wait until its owner has mended it (only the fix push may set AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1).",
+    ]
+
+
 def _routing_lines(branch: str, active: dict) -> list[str]:
     return [
         "CIRCUIT_BREAKER_GUARD scope=%s rule=tier_routing required_action=implement slice=%s tier=%s"
@@ -1056,30 +1105,48 @@ def pre_invocation(payload: dict) -> dict:
     gitdir, branch = ctx["git_common_dir"], ctx["branch"]
     scope = _inspect(cb, ctx)
     found = cb.list_open_breakers(gitdir)
-    # A worker sees its own scope. A session on a branch without one coordinates, and sees all of them.
-    works = bool(branch) and (scope["slice"] is not None or os.path.isfile(scope["breaker_file"]))
-    if works:
-        files = {scope["breaker_file"], (scope["breaker"] or {}).get("breaker_file")}
+    own = scope["breaker"]
+    works = bool(branch) and (
+        scope["slice"] is not None
+        or os.path.isfile(scope["breaker_file"])
+        or (own is not None and own["scope_key"] != "repo")
+    )
+    # Who coordinates sees all scopes. Any other branch sees its own, even when nothing is known about it yet.
+    is_coordinator = not works and (not branch or branch in _default_branches(gitdir))
+    if not is_coordinator:
+        # Before anything else: what is open or corrupt elsewhere is not the business of this branch.
+        files = {scope["breaker_file"], (own or {}).get("breaker_file")}
         found = [b for b in found if b["scope_key"] in ("repo", scope["scope_key"]) or b["breaker_file"] in files]
     breakers = [b for b in found if not b["corrupt"]]
+    repo_breakers = [b for b in breakers if b["scope_key"] == "repo"]
+    scoped = [b for b in breakers if b["scope_key"] != "repo"]
+    own_breakers, sibling_breakers = ([], scoped) if is_coordinator else (scoped, [])
+    main_broken = _main_broken_lines(gitdir)
     routing = works and scope["routing_required"]
 
-    lines = [line for b in breakers for line in _breaker_lines(b, gitdir)]
+    lines = [line for b in repo_breakers for line in _breaker_lines(b, gitdir)]
+    lines += main_broken
+    lines += [line for b in own_breakers for line in _breaker_lines(b, gitdir)]
     if routing:
         lines += _routing_lines(branch, scope["slice"])
-    if lines:
+    has_direct = bool(lines)  # something that this session itself has to act on
+    if sibling_breakers:
+        lines.append(_summary_line(sibling_breakers))
+    if has_direct:
         lines.append("Only the user can waive this.")
     now = {
         "fingerprint": _digest(gitdir, *lines) if lines else "",
         "view": _digest(gitdir, branch),
         "scope_label": _scope_label("branch:" + branch if branch else "repo"),
-        "had_breaker": bool(breakers),
+        "had_breaker": bool(breakers or main_broken),
         "had_routing": bool(routing),
         "invocation_num": _number(payload.get("invocationNum")),
         "initial_num_steps": _number(payload.get("initialNumSteps")),
     }
     # What cannot be read any more is not known to be cleared.
-    text = _debounced(payload, now, "\n".join(lines), may_clear=len(breakers) == len(found))
+    may_clear = len(breakers) == len(found)
+    summary_only = bool(sibling_breakers) and not has_direct
+    text = _debounced(payload, now, "\n".join(lines), may_clear, summary_only)
     return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
 
 
@@ -1089,8 +1156,11 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogateescape")).hexdigest()
 
 
-def _debounced(payload: dict, now: dict, text: str, may_clear: bool) -> str:
-    """The text to inject at this invocation, or "". Remembers per conversation what was said last."""
+def _debounced(payload: dict, now: dict, text: str, may_clear: bool, summary_only: bool = False) -> str:
+    """The text to inject at this invocation, or "". Remembers per conversation what was said last.
+
+    With `summary_only` the text asks nothing of this session, so it is repeated only when it changes.
+    """
     conversation = _text(payload, "conversationId") or "-"
     candidates = _state_candidates(payload)
     conversations = _read_conversations(candidates)
@@ -1112,7 +1182,8 @@ def _debounced(payload: dict, now: dict, text: str, may_clear: bool) -> str:
     new_turn = number < last_number or (number == 0 and steps > last_steps)
     compacted = steps < last_steps
     due = number - last_injected >= REPEAT_AFTER or since >= REPEAT_AFTER
-    inject = prev.get("fingerprint") != now["fingerprint"] or new_turn or compacted or due
+    changed = prev.get("fingerprint") != now["fingerprint"]
+    inject = changed or (not summary_only and (new_turn or compacted or due))
     entry = dict(
         now,
         last_injected_invocation=number if inject else last_injected,
