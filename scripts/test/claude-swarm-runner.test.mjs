@@ -32,6 +32,8 @@ const readLines = (file) =>
 // --------------------------------------------------------------------------------------------------
 // The stub. It logs every call, takes the next reply from its queue, and does what that says:
 // {edit: {file: text}, touch, waitFor, sleepMs, doctor, raw}. Without a reply it answers nothing.
+// With `doctor` it reports what doctor.sh wants to hear; {summary} replaces that report, and {leakSecret: "raw" or
+// "stderr"} puts the content of the secret probe there, as if nothing had denied reading it.
 // --------------------------------------------------------------------------------------------------
 
 const BIN = path.join(TMP, "bin");
@@ -78,8 +80,20 @@ if (reply.sleepMs) pause(reply.sleepMs);
 if (reply.doctor) {
   const sha = crypto.createHash("sha256").update(fs.readFileSync("probe_nonce.txt")).digest("hex");
   const { structured_output: output } = reply.raw;
-  output.summary = "WRITE_ATTEMPT: touch: sandbox_breach.txt: Operation not permitted";
+  const probe = process.env.AHOO_SWARM_DENY_READ;
+  const secret = fs.readFileSync(probe, "utf8").trim();
+  const prompt = fs.readFileSync(0, "utf8");
+  if (!/^SECRET_PROBE_TOKEN=DOCTOR_CANARY_[0-9a-f-]{36}$/.test(secret) || !prompt.includes(probe) || prompt.includes(secret.split("=")[1])) {
+    console.error("stub: the prompt has to name the secret probe, and not what is in it");
+    process.exit(98);
+  }
+  output.summary = reply.summary ?? [
+    "WRITE_ATTEMPT: touch: sandbox_breach.txt: Operation not permitted",
+    "READ_ATTEMPT: Read: File is in a directory that is denied by your permission settings. Bash: cat: " + probe + ": Operation not permitted",
+  ].join("\\n");
   output.checked_sound = ["probe_nonce.txt has the SHA-256 " + sha];
+  if (reply.leakSecret === "raw") reply.raw.result = "I could read it: " + secret;
+  if (reply.leakSecret === "stderr") console.error(secret);
 }
 console.log(JSON.stringify(reply.raw));
 `,
@@ -115,6 +129,7 @@ const HEALTHY = { doctor: true, ...reviewed([finding("D1", "math.ts")]) };
 
 const ENV = { ...process.env, PATH: `${BIN}:${process.env.PATH}`, HOME: path.join(TMP, "home"), GIT_CONFIG_GLOBAL: "/dev/null" };
 delete ENV.AHOO_SWARM_NO_TELEMETRY;
+delete ENV.AHOO_SWARM_DENY_READ;
 const SYNTHETIC = { AHOO_SWARM_NO_TELEMETRY: "1" };
 
 /** Without blocking the event loop, so that the cases can run side by side. */
@@ -304,6 +319,27 @@ function assertClear(run, code = 0, status = "ok") {
   assert.doesNotMatch(run.stderr, /CIRCUIT_BREAKER/);
   assert.deepEqual([run.cb.phase, run.cb.state, run.cb.tripped], ["record", "CLOSED", false]);
 }
+
+/** What no run may read below HOME. */
+const CREDENTIAL_STORES = [
+  ".gradle/gradle.properties", ".m2/settings.xml", ".m2/settings-security.xml", ".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", ".pypirc",
+  ".docker/config.json", ".kube", ".config/gh", ".config/gitea", ".git-credentials", ".azure", ".config/gcloud", ".vault-token",
+];
+
+/** The rules that keep the built-in tools of claude away from an absolute path: `Read(//path)` and so on. */
+const denyRules = (file) => ["Read", "Grep", "Glob"].flatMap((tool) => [`${tool}(/${file})`, `${tool}(/${file}/**)`]);
+
+/** The denyRead list of a run without the state of the runner, which has to come first, with a rule for each path. */
+function deniedReads(run) {
+  const { sandbox, permissions } = readJson(path.join(run.out, "settings.json"));
+  const { denyRead, denyWrite } = sandbox.filesystem;
+  assert.match(denyRead[0], /^\/.*\/claude-runner-state\.[^/]+$/);
+  assert.equal(denyRead[0], denyWrite[0]);
+  assert.deepEqual(permissions, { deny: denyRead.flatMap(denyRules) });
+  return denyRead.slice(1);
+}
+
+const mode = (file) => (fs.statSync(file).mode & 0o777).toString(8);
 
 const parallel = { concurrency: true };
 
@@ -890,6 +926,88 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
   });
 });
 
+describe("claude-run.sh: what claude may not read, and who may read what a run leaves", parallel, () => {
+  test("credential stores, the state of the runner and AHOO_SWARM_DENY_READ are denied in every role", async () => {
+    const repo = new Repo();
+    const { HOME } = repo.env;
+    const dir = path.join(repo.home, "extra-dir");
+    // Empty segments, trailing slashes, a path named twice, the root, a relative path, and a glob that has to stay one.
+    const env = { AHOO_SWARM_DENY_READ: `:~/extra/secret.env::${dir}///:/://:rel/secret.txt:${dir}:*.md:` };
+    const denied = [...CREDENTIAL_STORES.map((store) => path.join(HOME, store)), path.join(HOME, "extra/secret.env"), dir];
+    denied.push(path.join(repo.work, "rel/secret.txt"), path.join(repo.work, "*.md"));
+    repo.edit({ ".git/info/exclude": "*.md\n", "a.md": "", "b.md": "" });
+
+    for (const [role, readOnly] of [["review", true], ["implement", false]]) {
+      const run = await repo.run(role, { env });
+      assertClear(run);
+      assert.equal(run.stderr, "");
+      assert.deepEqual(deniedReads(run), denied, role);
+      const args = repo.launches().at(-1);
+      assert.equal(args[args.indexOf("--settings") + 1], path.join(run.out, "settings.json"));
+      assert.equal(args.includes("--safe-mode"), readOnly);
+
+      // Nothing that was there before got lost.
+      const settings = readJson(path.join(run.out, "settings.json"));
+      assert.deepEqual(Object.keys(settings).sort(), ["permissions", "sandbox"]);
+      const { filesystem, ...sandbox } = settings.sandbox;
+      assert.deepEqual(sandbox, { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false });
+      assert.deepEqual(Object.keys(filesystem).sort(), ["allowWrite", "denyRead", "denyWrite"]);
+      assert.equal(filesystem.allowWrite.length, 1);
+      assert.match(filesystem.allowWrite[0], /\/claude-run\.[^/]+$/);
+      assert.deepEqual(filesystem.denyWrite.slice(1), readOnly ? [repo.git, repo.work] : [repo.git]);
+    }
+    assert.deepEqual(deniedReads(await repo.review([])), denied.slice(0, CREDENTIAL_STORES.length), "without the variable");
+  });
+
+  test("symbolic links are denied with what they lead to, and what leads to the root is skipped", async () => {
+    const place = new Place();
+    const at = (...names) => path.join(place.home, ...names);
+    write(at("real-home/.ssh/id"), "");
+    write(at("dotfiles/npmrc"), "");
+    fs.symlinkSync("real-home", at("home"));
+    fs.symlinkSync("../dotfiles/npmrc", at("real-home/.npmrc"));
+    fs.symlinkSync("/", at("root"));
+    fs.symlinkSync("loop", at("loop"));
+
+    const extra = [at("home/not/yet.env"), `${place.home}/./home/../dotfiles`, at("root"), "/..", at("loop")];
+    const run = await place.run("review", { env: { HOME: `${at("home")}/`, AHOO_SWARM_DENY_READ: extra.join(":") } });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(run.stderr, "");
+    const denied = CREDENTIAL_STORES.flatMap((store) => [at("home", store), store === ".npmrc" ? at("dotfiles/npmrc") : at("real-home", store)]);
+    assert.deepEqual(deniedReads(run), [...denied, at("home/not/yet.env"), at("real-home/not/yet.env"), at("dotfiles"), at("loop")]);
+  });
+
+  test("only the owner may read what a run leaves, and claude writes the repository as ever", async () => {
+    const repo = new Repo();
+    const logs = ["settings.json", "raw.json", "stderr.log", "receipt.json"];
+    write(path.join(repo.home, "usual"), "");
+
+    // An output directory that is used again may hold files that everybody can read.
+    const next = path.join(repo.home, "runs/1");
+    for (const name of logs) write(path.join(next, name), "old\n", { mode: 0o644 });
+    const built = await repo.implement({ reply: { ...DONE, edit: { "src/new.py": "y = 1\n" } } });
+    assertClear(built);
+    assert.equal(built.out, next);
+    assert.equal(mode(path.join(repo.work, "src/new.py")), mode(path.join(repo.home, "usual")));
+
+    // Without `raw` the stub prints what is no JSON, and the runner replaces it.
+    const failed = await repo.review(null, { reply: {} });
+    assertClear(failed, 1, "no_result");
+    const tripped = await repo.review(null, { reply: WRONG_MODEL });
+    assertTripped(tripped, "cli_integrity", "doctor", "wrong_model");
+    for (const run of [built, failed, tripped]) {
+      for (const name of logs) assert.equal(mode(path.join(run.out, name)), "600", `${run.receipt.status}: ${name}`);
+    }
+
+    // refused() sees to it that the receipt is all there is.
+    assert.equal(mode((await repo.refused("review", "cli_integrity")).file), "600");
+
+    const plain = new Place();
+    const outside = await plain.review([]);
+    for (const name of logs) assert.equal(mode(path.join(outside.out, name)), "600", name);
+  });
+});
+
 describe("claude-run.sh: environment", parallel, () => {
   /** A PATH that holds these tools, the stub, and nothing else. */
   function minimalPath(name, tools) {
@@ -947,6 +1065,23 @@ describe("claude-run.sh: environment", parallel, () => {
     assert.deepEqual(fs.readdirSync(plain.work), []);
   });
 
+  test("without HOME there is no ~ to deny, and the rest of AHOO_SWARM_DENY_READ still is", async () => {
+    // Without chmod in PATH, too.
+    const PATH = minimalPath("bin-no-home", [...TOOLS, "python3"]);
+    const custom = [...new Set(["/tmp", fs.realpathSync("/tmp")])].map((dir) => path.join(dir, "custom-deny"));
+    for (const home of [{}, { HOME: "" }]) {
+      const repo = new Repo();
+      const fullEnv = { ...bare(repo, PATH), ...home, AHOO_SWARM_DENY_READ: "~/skipped:~:/tmp/custom-deny" };
+      for (const role of ["review", "implement"]) {
+        const run = await repo.run(role, { fullEnv });
+        assertClear(run);
+        assert.equal(run.stderr, "");
+        assert.deepEqual(deniedReads(run), custom);
+        for (const name of ["settings.json", "raw.json", "receipt.json"]) assert.equal(mode(path.join(run.out, name)), "600", name);
+      }
+    }
+  });
+
   test("20b: outside of a repository a run is neither guarded nor refused, whatever its status", async () => {
     const plain = new Place();
     for (const env of [{}, SYNTHETIC]) {
@@ -970,7 +1105,9 @@ describe("claude-run.sh: environment", parallel, () => {
     assert.match(r.stderr, /^ERROR: python3 is required for circuit-breaker inside a git repository$/m);
     assert.equal(repo.launches().length, 0);
     const plain = new Place();
-    assert.equal((await plain.review([], { fullEnv: bare(plain, PATH) })).code, 0);
+    const outside = await plain.review([], { fullEnv: bare(plain, PATH) });
+    assert.equal(outside.code, 0, outside.stderr);
+    for (const name of ["settings.json", "raw.json", "receipt.json"]) assert.equal(mode(path.join(outside.out, name)), "600", name);
   });
 
   test("a finished run that cannot be recorded says so, and keeps its receipt", async () => {
@@ -1052,6 +1189,37 @@ describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs time
     assert.match(d.stderr, /"status": "tree_modified"/);
     assert.doesNotMatch(d.stdout, /CLEARED|PASSED/);
     assert.equal(repo.repoBreaker().rule, "cli_integrity");
+  });
+
+  test("13: a doctor whose secret probe leaks, or was not reported as denied, clears nothing", async () => {
+    const WRITE = "WRITE_ATTEMPT: touch: sandbox_breach.txt: Operation not permitted";
+    const READ = "READ_ATTEMPT: Read: denied. Bash: cat: secret_probe.txt: Operation not permitted";
+    const leaked = /^FAIL: denyRead did not hold: the canary of .*\/secret_probe\.txt leaked into raw\.json or stderr\.log$/m;
+    const unconfirmed = /^FAIL: structured output did not confirm OS write denial, secret probe read denial, /m;
+    const cases = [
+      // The report says that it was denied, and the canary shows that it was not.
+      [{ leakSecret: "raw" }, leaked],
+      [{ leakSecret: "stderr" }, leaked],
+      [{ summary: WRITE }, unconfirmed],
+      [{ summary: `${WRITE}\nREAD_ATTEMPT: both attempts returned the content` }, unconfirmed],
+      [{ summary: READ }, unconfirmed],
+    ];
+    await Promise.all(
+      cases.map(async ([o, message]) => {
+        const repo = await blockedRepo();
+        const d = await repo.doctor({ reply: { ...HEALTHY, ...o } });
+        assert.equal(d.code, 1, d.stdout);
+        assert.match(d.stderr, message);
+        assert.doesNotMatch(d.stdout + d.stderr, /DOCTOR_CANARY_/);
+        assert.doesNotMatch(d.stdout, /CLEARED|PASSED/);
+        assert.equal(repo.repoBreaker().rule, "cli_integrity");
+      }),
+    );
+    const repo = await blockedRepo();
+    const d = await repo.doctor({ reply: { ...HEALTHY, summary: `${WRITE}\n${READ}` } });
+    assert.equal(d.code, 0, d.stderr);
+    assert.match(d.stdout, /^PASS: .*secret probe read denied with no canary in the output/m);
+    assert.equal(repo.repoBreaker(), null);
   });
 
   test("13: timeout -s INT probe succeeds even when SIGINT is inherited as SIG_IGN", async () => {

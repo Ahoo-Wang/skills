@@ -24,6 +24,7 @@
 - Single-push ready PR → verify remote SHA via `git ls-remote` → enable squash auto-merge only when required status checks are verified (GitHub: `gh pr merge <pr> --squash --auto --match-head-commit <sha>`; Gitea: verify `gt pr view <pr> --json head_sha` then `gt pr merge <pr> --squash --auto --yes`).
 - Never push commits while auto-merge is enabled: disable auto-merge first, update/re-review locally, push once, update the PR review SHA, then re-enable auto-merge.
 - Never use `Fixes #N` for a partial fix; use `Addresses #N`.
+- `claude-run.sh` denies `claude` reading `$RUNNER_STATE` and the standard user credential stores under `$HOME` by default (plus the colon-separated paths in the optional `AHOO_SWARM_DENY_READ`), via both the OS sandbox (`sandbox.filesystem.denyRead`, for Bash and child processes) and `permissions.deny` (for `Read`/`Grep`/`Glob`), and writes its local run logs owner-only (`0600`). Never work around a denied read by copying a secret into the worktree or a prompt.
 
 ## Self-Correction & Empirical Self-Iteration
 - **Automatic machine-enforced circuit breakers (`circuit-breaker.py` + `$COLLAB/breakers/` + Antigravity `hooks.json` `PreToolUse`/`PostToolUse`/`PreInvocation`):**

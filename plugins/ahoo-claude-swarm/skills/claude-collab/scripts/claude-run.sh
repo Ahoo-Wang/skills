@@ -8,6 +8,9 @@
 #   1  - any other status, or an internal error
 #   64 - invalid usage, or a scope that circuit-breaker.py cannot tell (pass -B)
 #   76 - circuit breaker: `breaker_refused` when claude was not launched, else the status of the finished run
+#
+# claude may read neither the state of this runner nor the credential stores under $HOME. AHOO_SWARM_DENY_READ
+# adds paths to these, separated by colons: absolute, starting with ~/, or relative to -C DIR.
 set -euo pipefail
 
 usage() {
@@ -185,6 +188,23 @@ RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { 
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
 trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"' EXIT
 
+# What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
+lock_file() {
+  [ -f "$1" ] || return 0
+  if command -v chmod >/dev/null 2>&1; then
+    chmod 600 "$1"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -B -I -S -c 'import os, sys; os.chmod(sys.argv[1], 0o600)' "$1"
+  fi
+}
+
+# Creates or empties a file that is to be written with `>` afterwards. The umask stays in the subshell, because
+# claude must not inherit it for the files that it writes in the repository.
+private_file() {
+  (umask 077; : >"$1")
+  lock_file "$1"
+}
+
 # A fresh run gets its session id here, so that a refused receipt names it and is not taken for a resumed session.
 RESUME_SID=$SID
 IS_RESUME=0
@@ -218,6 +238,7 @@ if [ "$IN_GIT" = 1 ]; then
     --ticket "$CB_TICKET" \
     --receipt "$OUT/receipt.json" || cb_rc=$?
   if [ "$cb_rc" -ne 0 ]; then
+    lock_file "$OUT/receipt.json"
     [ "$cb_rc" -ne 76 ] || printf 'breaker_refused %s\n' "$OUT/receipt.json"
     exit "$cb_rc"
   fi
@@ -239,15 +260,124 @@ for d in ${ADD[@]+"${ADD[@]}"}; do
 done
 [ "$RO" = 0 ] || deny+=("$CWD")
 
-printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" '{
-  sandbox: {
-    enabled: true,
-    failIfUnavailable: true,
-    autoAllowBashIfSandboxed: true,
-    allowUnsandboxedCommands: false,
-    filesystem: { allowWrite: [$tmp], denyWrite: . }
-  }
-}' >"$OUT/settings.json"
+# Prints the absolute path $1 without empty, `.` and `..` segments.
+lexical_path() {
+  local rest="$1/" seg out=''
+  while [ -n "$rest" ]; do
+    seg=${rest%%/*}
+    rest=${rest#*/}
+    case "$seg" in
+      ''|.) ;;
+      ..) out=${out%/*} ;;
+      *) out=$out/$seg ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
+# Prints the absolute path $1 with its symbolic links followed, as far as it exists.
+physical_path() {
+  local p="$1" rest='' dir link hops=0
+  while [ "$p" != "/" ]; do
+    case "$p" in */) p=${p%/}; continue ;; esac
+    if dir=$(cd -P -- "$p" 2>/dev/null && pwd -P); then
+      p=$dir
+      break
+    fi
+    if [ -L "$p" ] && [ "$hops" -lt 40 ] && link=$(readlink "$p" 2>/dev/null) && [ -n "$link" ]; then
+      hops=$((hops + 1))
+      case "$link" in
+        /*) p=$link ;;
+        *) p=${p%/*}/$link ;;
+      esac
+      continue
+    fi
+    rest=/${p##*/}$rest
+    p=${p%/*}
+    p=${p:-/}
+  done
+  lexical_path "$p$rest"
+}
+
+# Adds the absolute path $1 to the denyRead list, and where it leads to, because the OS sandbox sees only that.
+# Whatever leads to / is skipped: it would deny the whole filesystem.
+deny_read=()
+add_deny_read() {
+  local logical physical
+  logical=$(lexical_path "$1")
+  physical=$(physical_path "$1")
+  [ "$logical" != "/" ] && [ "$physical" != "/" ] || return 0
+  deny_read+=("$logical")
+  [ "$physical" = "$logical" ] || deny_read+=("$physical")
+}
+
+HOME_DIR=${HOME:-}
+case "$HOME_DIR" in
+  ''|/*) ;;
+  *) HOME_DIR=$CWD/$HOME_DIR ;;
+esac
+
+add_deny_read "$RUNNER_STATE"
+if [ -n "$HOME_DIR" ]; then
+  for store in \
+    .gradle/gradle.properties \
+    .m2/settings.xml \
+    .m2/settings-security.xml \
+    .ssh \
+    .aws \
+    .gnupg \
+    .netrc \
+    .npmrc \
+    .pypirc \
+    .docker/config.json \
+    .kube \
+    .config/gh \
+    .config/gitea \
+    .git-credentials \
+    .azure \
+    .config/gcloud \
+    .vault-token; do
+    add_deny_read "$HOME_DIR/$store"
+  done
+fi
+
+extra=${AHOO_SWARM_DENY_READ:-}:
+while [ -n "$extra" ]; do
+  seg=${extra%%:*}
+  extra=${extra#*:}
+  case "$seg" in
+    '') continue ;;
+    '~'*) [ -n "$HOME_DIR" ] || continue ;;
+  esac
+  case "$seg" in
+    /*) ;;
+    '~') seg=$HOME_DIR ;;
+    '~/'*) seg=$HOME_DIR/${seg#'~/'} ;;
+    *) seg=$CWD/$seg ;;
+  esac
+  add_deny_read "$seg"
+done
+
+# denyRead holds for Bash and its child processes, permissions.deny for the built-in tools of claude.
+# There, /path is relative to the project and //path is absolute.
+private_file "$OUT/settings.json"
+printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" '
+  (reduce $ARGS.positional[] as $p ([]; if any(.[]; . == $p) then . else . + [$p] end)) as $deny_read |
+  {
+    sandbox: {
+      enabled: true,
+      failIfUnavailable: true,
+      autoAllowBashIfSandboxed: true,
+      allowUnsandboxedCommands: false,
+      filesystem: { allowWrite: [$tmp], denyWrite: ., denyRead: $deny_read }
+    },
+    permissions: {
+      deny: [
+        $deny_read[] as $p | ("Read", "Grep", "Glob") as $tool |
+        "\($tool)(/\($p))", "\($tool)(/\($p)/**)"
+      ]
+    }
+  }' --args "${deny_read[@]}" >"$OUT/settings.json"
 
 args=(
   -p
@@ -355,6 +485,9 @@ if [ -z "$TIMEOUT_BIN" ] && ! command -v python3 >/dev/null 2>&1; then
   echo "ERROR: timeout, gtimeout, or python3 is required to enforce -t $LIMIT" >&2
   exit 1
 fi
+
+private_file "$OUT/raw.json"
+private_file "$OUT/stderr.log"
 
 rc=0
 (
@@ -507,6 +640,7 @@ if [ "$IN_GIT" = 0 ]; then
 fi
 
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+private_file "$OUT/receipt.json"
 jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "$BRANCH_NAME" \
    --arg tier "$TIER" --arg slice "$SLICE_ID" --arg role "$ROLE" --arg status "$status" \
    --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --arg tree "$TREE" --arg pid "$PID" \
@@ -576,6 +710,8 @@ if [ "$IN_GIT" = 1 ]; then
     --subject "$SUBJECT" \
     --receipt "$OUT/receipt.json" \
     --raw "$OUT/raw.json" || cb_rc=$?
+  # `record` replaces the receipt by a new file, which has the mode of the umask.
+  lock_file "$OUT/receipt.json"
   if [ "$cb_rc" -ne 0 ] && [ "$cb_rc" -ne 76 ]; then
     echo "CIRCUIT_BREAKER_RECORD_FAILED rc=$cb_rc receipt=$OUT/receipt.json" >&2
   fi
