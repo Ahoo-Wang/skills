@@ -667,6 +667,32 @@ describe("circuit breaker: implement and architect", () => {
     mended.tripRound3();
     for (const findings of [blockers(2), [], blockers(2), blockers(1)]) fix(mended, findings, 0);
   });
+
+  test("F-19: a finished implement run is not dropped as stale when a review rolled the cycle meanwhile", () => {
+    for (const findings of [[], blockers(1)]) {
+      const repo = slicedRepo("T3-cross-file", { "docs/plan.md": "# plan\n" });
+      assert.equal(repo.review([], { subject: "tree-1" }).code, 0);
+      const imp = repo.preflight("implement");
+      assert.equal(imp.code, 0, imp.stderr);
+      assert.equal(repo.review(findings, { subject: "tree-2" }).code, 0);
+      assert.equal(repo.state().cycle_id, 2, "the review rolled the cycle");
+      assert.equal(repo.record(imp).code, 0, imp.stderr);
+      assert.equal(repo.events("stale").length, 0);
+      assert.equal(repo.state().slices["s-1"].routed, "implement");
+      assert.equal(repo.state().implement.pending, findings.length ? "fix" : "build");
+    }
+
+    // Another implement or architect run still makes the overtaken implement run stale.
+    for (const role of ["implement", "architect"]) {
+      const repo = new Repo();
+      const late = repo.preflight("implement");
+      if (role === "architect") repo.cb(["arm", "--scope", "branch:feat/sample", "--action", "architect", "--reason", "by hand"]);
+      assert.equal(repo.run(role).code, 0);
+      assert.equal(repo.record(late).code, 0);
+      assert.match(late.cb.reason, /not counted/, role);
+      assert.equal(repo.events("stale").length, 1, role);
+    }
+  });
 });
 
 describe("circuit breaker: repository, scopes and overrides", () => {
@@ -1203,6 +1229,53 @@ describe("T3/T4 routing guard", () => {
     assert.match(refused(fresh, "HEAD"), /src\/app\.py/);
   });
 
+  test("F-17: an untracked or dirty file never makes -M HEAD hide committed production history", () => {
+    const repo = slicedRepo();
+    const head = git(repo.work, "rev-parse", "HEAD");
+    git(repo.work, "branch", "-m", "main", "develop");
+    const UNKNOWN = /^cannot determine the base of this change; pass -M <base>$/;
+    const refused = (base) => {
+      const r = repo.preflight("review", { base });
+      assertGuard(r, "tier_routing", "implement");
+      return r.cb.reason;
+    };
+    assert.match(refused("HEAD"), UNKNOWN, "clean tree");
+    repo.edit({ "notes.md": "untracked\n" });
+    assert.match(refused("HEAD"), UNKNOWN, "untracked file must not accept -M HEAD");
+    assert.match(refused("develop"), /src\/app\.py/, "develop reveals committed production code");
+    repo.slice("s-1", "T3-cross-file", { base_sha: head });
+    assert.match(refused(undefined), UNKNOWN, "base_sha == HEAD must also fail closed when dirty");
+  });
+
+  test("F-18: a docs-only or test-only T3 branch off a non-default base branch passes -M <base> and gate --base <base>", () => {
+    const repo = new Repo("main");
+    git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+    git(repo.work, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    git(repo.work, "checkout", "-qb", "develop");
+    repo.commit({ "src/lib.py": "y = 1\n" });
+    git(repo.work, "update-ref", "refs/remotes/origin/release/1.0", "develop");
+    git(repo.work, "checkout", "-qb", "feat/sample");
+    repo.branch = "feat/sample";
+    repo.commit({ "docs/a.md": "doc\n" });
+    repo.slice("s-1", "T3-cross-file");
+
+    for (const base of ["develop", "origin/release/1.0"]) {
+      assert.equal(repo.preflight("review", { base }).code, 0, `review -M ${base}`);
+      assert.equal(repo.cb(["gate", "--base", base]).status, 0, `gate --base ${base}`);
+    }
+    assertGuard(repo.preflight("review", { base: "HEAD" }), "tier_routing", "implement");
+    assertGuard(repo.preflight("review", { base: "feat/sample" }), "tier_routing", "implement");
+
+    // Once production code is added on top of develop, both review and gate refuse.
+    repo.commit({ "src/a.py": "z = 1\n" });
+    for (const base of ["develop", "origin/release/1.0"]) {
+      const r = repo.preflight("review", { base });
+      assertGuard(r, "tier_routing", "implement");
+      assert.match(r.cb.reason, /src\/a\.py/);
+      assert.equal(repo.cb(["gate", "--base", base]).status, 75);
+    }
+  });
+
   test("F-08: a worktree below the git directory holds production code like any other", () => {
     const repo = slicedRepo();
     const tree = path.join(repo.git, "collab/wt/x");
@@ -1450,10 +1523,38 @@ describe("T3/T4 routing guard", () => {
     assertGuard(repo.preflight("review", { sliceFile: file }), "tier_routing", "implement");
     assert.equal(repo.state().current_slice, "s-2");
     assertGuard(repo.preflight("review"), "tier_routing", "implement");
+    // Once unrouted T3 slice s-2 is active, claiming lower-tier s-1 cannot switch away until s-2 is routed or waived.
+    assertGuard(repo.preflight("review", { slice: "s-1" }), "tier_routing", "implement");
+    assert.equal(repo.state().current_slice, "s-2");
+    assert.equal(repo.override("waived", { slice: "s-2" }).status, 0);
     assert.equal(repo.preflight("review", { slice: "s-1" }).code, 0);
     const foreign = repo.preflight("review", { sliceFile: repo.slice("s-3", "T3-cross-file", { branch: "feat/other" }) });
     assert.equal(foreign.code, 0);
     assert.match(foreign.stderr, /WARNING: slice file ignored, it belongs to another branch/);
+  });
+
+  test("F-21: creating a lower-tier slice and passing -S does not release an unrouted T3/T4 current_slice", () => {
+    const repo = slicedRepo();
+    assertGuard(repo.preflight("review"), "tier_routing", "implement");
+    const lowFile = repo.slice("s-9", "T1-trivial");
+
+    for (const opts of [{ slice: "s-9" }, { sliceFile: lowFile }, {}]) {
+      const r = repo.preflight("review", opts);
+      assertGuard(r, "tier_routing", "implement");
+      assert.equal(r.cb.routing.slice_id, "s-1");
+      assert.equal(repo.state().current_slice, "s-1");
+    }
+    assert.equal(repo.cb(["gate", "--slice", "s-9"]).status, 75);
+    assert.equal(repo.cb(["gate"]).status, 75);
+    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', 's-9', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    assert.equal(inspected.routing_required, true);
+    assert.equal(inspected.slice.slice_id, "s-1");
+
+    // Only waiving or implementing s-1 itself releases the lock.
+    assert.equal(repo.override("wrong slice", { slice: "s-9" }).status, 1);
+    assert.equal(repo.override("accepted", { slice: "s-1" }).status, 0);
+    assert.equal(repo.preflight("review", { slice: "s-9" }).code, 0);
+    assert.equal(repo.cb(["gate"]).status, 0);
   });
 
   test("42: an approved slice is closed, the next one is guarded, and a blocking second reviewer reopens it", () => {
@@ -1469,6 +1570,36 @@ describe("T3/T4 routing guard", () => {
     assert.equal(repo.record(two, { findings: blockers(1), subject: "tree-1" }).code, 0);
     assert.equal(repo.state().slices["s-1"].closed, false);
     assert.equal(repo.state().slices["s-2"].routed, null);
+  });
+
+  test("F-16: an approved docs-only or test-only review never closes an unrouted T3/T4 slice", () => {
+    for (const [tier, nonProd] of [["T3-cross-file", { "tests/test_a.py": "assert True\n" }], ["T4-high-risk", { "docs/plan.md": "# plan\n" }]]) {
+      const repo = slicedRepo(tier, nonProd);
+      assert.equal(repo.review([], { subject: "tree-nonprod" }).code, 0, tier);
+      assert.equal(repo.state().slices["s-1"].routed, null, tier);
+      assert.equal(repo.state().slices["s-1"].closed, false, tier);
+
+      repo.commit({ "src/a.py": "x = 1\n" });
+      const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      assert.equal(inspected.routing_required, true, tier);
+      assert.equal(inspected.slice.slice_id, "s-1", tier);
+      const refused = repo.preflight("review");
+      assertGuard(refused, "tier_routing", "implement");
+      assert.equal(refused.cb.routing.slice_id, "s-1", tier);
+      assert.equal(repo.cb(["gate"]).status, 75, tier);
+    }
+
+    // Legacy state files that already have closed=true on an unrouted T3/T4 slice are still treated as open.
+    const legacy = slicedRepo("T3-cross-file", { "tests/test_a.py": "assert True\n" });
+    assert.equal(legacy.review([], { subject: "tree-1" }).code, 0);
+    const st = legacy.state();
+    st.slices["s-1"].closed = true;
+    write(legacy.scopeFile(), JSON.stringify(st));
+    legacy.commit({ "src/a.py": "x = 1\n" });
+    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [legacy.git, legacy.work]);
+    assert.equal(inspected.routing_required, true);
+    assertGuard(legacy.preflight("review"), "tier_routing", "implement");
+    assert.equal(legacy.cb(["gate"]).status, 75);
   });
 });
 

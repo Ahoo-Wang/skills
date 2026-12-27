@@ -991,6 +991,29 @@ describe("hooks: T3/T4 routing", () => {
     assertDenied(edit(repo.work, path.join(tree, "tests/test_app.py")), /scope=branch:feat\/sample/);
     assertAllowed(edit(repo.work, repo.app), "main is another scope");
   });
+
+  test("F-16 & F-21: approved test-only review and lower-tier slice files do not unlock production edits", () => {
+    const repo = slicedRepo();
+    write(path.join(repo.work, "tests/test_a.py"), "assert True\n");
+    repo.commit();
+    // Run an approved review of the test-only commit.
+    const out = mkdir("runs", String(++count));
+    const [ticket, receipt, raw] = ["ticket.json", "receipt.json", "raw.json"].map((n) => path.join(out, n));
+    assert.equal(repo.cb("preflight", "--role", "review", "--ticket", ticket, "--receipt", receipt).status, 0);
+    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: "approved", findings: [] } }));
+    write(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, session_id: "sid-f16" }));
+    assert.equal(repo.cb("record", "--ticket", ticket, "--subject", "tree-test", "--receipt", receipt, "--raw", raw).status, 0);
+
+    // Production edit is still denied, even if a legacy state file has closed=true or a lower-tier slice is added.
+    assertDenied(edit(repo.work, path.join(repo.work, "src/a.py")), /tier_routing.*slice=s-1/);
+    const st = repo.state();
+    st.slices["s-1"].closed = true;
+    write(repo.scopeFiles()[0], JSON.stringify(st));
+    assertDenied(edit(repo.work, path.join(repo.work, "src/a.py")), /tier_routing.*slice=s-1/);
+
+    repo.slice("s-9", "T1-trivial");
+    assertDenied(edit(repo.work, path.join(repo.work, "src/a.py")), /tier_routing.*slice=s-1/);
+  });
 });
 
 describe("hooks: robustness", () => {

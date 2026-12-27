@@ -831,19 +831,19 @@ def select_active_slice(
     def on_branch(info: dict) -> bool:
         return bool(info["branch"]) and info["branch"] in branches
 
-    if slice_file is not None and _claimable(slice_file, branches):
-        return slice_file
-    if slice_id:
-        named = [s for s in live if s["slice_id"] == slice_id and _claimable(s, branches)]
-        if named:
-            return max(named, key=lambda s: (on_branch(s), s["mtime_ns"]))
+    def needs_routing(sid: str) -> bool:
+        entry = st["slices"].get(sid) or {}
+        return tier_rank(entry.get("tier")) >= 3 and not entry.get("routed")
 
     def is_open(sid: str) -> bool:
-        return not st["slices"].get(sid, {}).get("closed")
+        return not st["slices"].get(sid, {}).get("closed") or needs_routing(sid)
 
     matching = [s for s in live if on_branch(s) and is_open(s["slice_id"])]
     current = st["current_slice"]
-    if current and is_open(current):
+
+    def current_info() -> dict | None:
+        if not current or not is_open(current):
+            return None
         for info in matching:
             if info["slice_id"] == current:
                 return info
@@ -853,6 +853,24 @@ def select_active_slice(
             return {
                 "slice_id": current, "branch": "", "tier": "", "test_paths": [], "base_sha": "", "file": None, "mtime_ns": 0,
             }
+        return None
+
+    # Once a T3/T4 slice is active and unrouted, claiming another slice cannot release the branch from it.
+    if current and needs_routing(current):
+        if slice_file is not None and slice_file["slice_id"] == current and _claimable(slice_file, branches):
+            return slice_file
+        return current_info()
+
+    if slice_file is not None and _claimable(slice_file, branches):
+        return slice_file
+    if slice_id:
+        named = [s for s in live if s["slice_id"] == slice_id and _claimable(s, branches)]
+        if named:
+            return max(named, key=lambda s: (on_branch(s), s["mtime_ns"]))
+
+    found = current_info()
+    if found is not None:
+        return found
     if not matching:
         return None
     return min(matching, key=lambda s: (tier_rank(s["tier"]), -s["mtime_ns"], s["slice_id"]))
@@ -915,21 +933,38 @@ def routing_required(active: dict | None) -> bool:
     return active is not None and tier_rank(active["tier"]) >= 3 and not active["routed"]
 
 
-def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool) -> str:
+def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False) -> str:
     """The commit that this change starts from, or "" when that is not certain.
 
-    `base_ref` (-M) can only widen the change: whoever is refused could otherwise name a base that hides it.
+    A named base branch (-M <branch> or gate --base <branch>) stands on its own, except the current branch
+    itself; relative revisions and raw commits (HEAD, HEAD^) can only widen the change, never hide commits.
     """
+    del dirty  # uncommitted files never prove that HEAD has no committed production changes below it
     root = ctx["worktree_root"]
 
     def merge_base(ref: str) -> str:
         return _git_line(root, "merge-base", ref, "HEAD") if ref and not ref.startswith("-") else ""
+
+    def is_base_branch(ref: str) -> bool:
+        if not ref or ref.startswith("-") or ref in ("HEAD", "@"):
+            return False
+        full = _git_line(root, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", ref)
+        if full.startswith("refs/heads/"):
+            short = full[len("refs/heads/") :]
+        elif full.startswith("refs/remotes/"):
+            parts = full.split("/", 3)
+            short = parts[3] if len(parts) == 4 else norm_branch(full)
+        else:
+            return False
+        return not ctx["branch"] or short != ctx["branch"]
 
     head = _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD")
     given = merge_base(base_ref)
     if base_ref and not given:
         _warn("WARNING: base %s has no merge base with HEAD" % sanitize_message_token(base_ref))
         return ""
+    if is_base_branch(base_ref) and (given != head or ctx["branch"]):
+        return given
     trunks = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
     if ctx["branch"] not in ("main", "master"):
         trunks += ["refs/heads/main", "refs/heads/master"]
@@ -941,8 +976,8 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool) -> str:
         return ""
     base = _git_line(root, "merge-base", "--octopus", *known)  # the oldest of them
     if given == head or (base == head and not trunk):
-        # HEAD as the base of itself is right only when nothing is committed yet.
-        if base != head or (not dirty and _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD^")):
+        # HEAD as its own base is valid only when a trunk confirms it or HEAD has no parent.
+        if base != head or (not trunk and _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD^")):
             return ""
     return base
 
@@ -1361,7 +1396,7 @@ def _record_review(st: dict, active: dict | None, sid: str, review: dict, subjec
             st["breaker"] = None
         st["implement"]["pending"] = None
         if slice_entry is not None:
-            slice_entry["closed"] = True
+            slice_entry["closed"] = tier_rank(slice_entry.get("tier")) < 3 or bool(slice_entry.get("routed"))
         return False
 
     if slice_entry is not None:
@@ -1519,10 +1554,16 @@ def _record_locked(
 
     names = [a for a in ticket.get("aliases") or [] if not a.startswith("session:")]
     _add_aliases(st, names + (["session:" + sid] if sid else []))
-    stale = st["cycle_id"] != ticket.get("cycle_id") and role in REVIEW_ROLES + ("implement",)
-    if stale and role in REVIEW_ROLES and st["reset_seq"] == ticket.get("reset_seq", 0):
-        # Only reviews were counted since: the first one of a new tree began the cycle that this one belongs to.
-        stale = not st["rounds"] or st["rounds"][-1]["subject"] != subject
+    stale = False
+    if st["cycle_id"] != ticket.get("cycle_id"):
+        if role in REVIEW_ROLES:
+            if st["reset_seq"] != ticket.get("reset_seq", 0):
+                stale = True
+            else:
+                # Only reviews were counted since: the first one of a new tree began the cycle that this one belongs to.
+                stale = not st["rounds"] or st["rounds"][-1]["subject"] != subject
+        elif role == "implement":
+            stale = st["reset_seq"] != ticket.get("reset_seq", 0)
     ok = status == "ok"
     tripped, reason = False, ""
     if role in REVIEW_ROLES and not ok:

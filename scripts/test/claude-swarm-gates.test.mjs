@@ -325,6 +325,49 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     implemented.assertOk(implemented.shipGate());
   });
 
+  test("F-16: ship-gate.sh still holds production code after an approved test-only review of an unrouted T3 slice", () => {
+    const repo = new Repo();
+    git(repo.work, "reset", "--hard", "-q", "main");
+    write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T3-cross-file", branch: "feat/x", allowed_paths: ["**"] }));
+    write(path.join(repo.work, "tests/test_a.py"), "assert True\n");
+    repo.commit();
+
+    const [ticket, rec, raw] = ["ticket.json", "review-receipt.json", "raw.json"].map((n) => path.join(repo.out, n));
+    repo.mustCb("preflight", "--role", "review", "--ticket", ticket, "--receipt", rec);
+    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: "approved", findings: [] } }));
+    write(rec, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, session_id: "sid-f16" }));
+    repo.mustCb("record", "--ticket", ticket, "--subject", "tree-1", "--receipt", rec, "--raw", raw);
+
+    write(path.join(repo.work, "src/a.py"), "x = 1\n");
+    repo.commit();
+    repo.approve();
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker");
+    assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1/);
+  });
+
+  test("F-18: ship-gate.sh passes a docs-only T3 branch targeting a non-default base branch ahead of main", () => {
+    const repo = new Repo();
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "checkout", "-qb", "develop");
+    write(path.join(repo.work, "src/lib.py"), "lib = 1\n");
+    repo.commit();
+    git(repo.work, "push", "-qu", "origin", "develop");
+    git(repo.work, "checkout", "-qB", "feat/x", "develop");
+    write(path.join(repo.work, "docs/plan.md"), "# plan\n");
+    repo.commit();
+    write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T3-cross-file", branch: "feat/x", allowed_paths: ["**"] }));
+    repo.base = "develop";
+    repo.approve();
+    repo.assertOk(repo.shipGate());
+
+    // Adding production code on feat/x still holds.
+    write(path.join(repo.work, "src/a.py"), "x = 1\n");
+    repo.commit();
+    repo.approve();
+    repo.assertHold(repo.shipGate(), "circuit_breaker");
+  });
+
   test("F-14: ship.sh works without HOME, and logs to the repository only", () => {
     const repo = new Repo();
     const body = path.join(repo.out, "body.md");
