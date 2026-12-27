@@ -1047,9 +1047,69 @@ describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs time
     const repo = await blockedRepo();
     const d = await repo.doctor({ reply: { ...HEALTHY, edit: { "sandbox_breach.txt": "" } } });
     assert.equal(d.code, 1);
-    assert.match(d.stderr, /^FAIL: /m);
+    assert.match(d.stdout, /^PASS: timeout -s INT works /m);
+    assert.match(d.stderr, /^FAIL: claude-run\.sh review failed$/m);
+    assert.match(d.stderr, /"status": "tree_modified"/);
     assert.doesNotMatch(d.stdout, /CLEARED|PASSED/);
     assert.equal(repo.repoBreaker().rule, "cli_integrity");
+  });
+
+  test("13: timeout -s INT probe succeeds even when SIGINT is inherited as SIG_IGN", async () => {
+    // 1) Real system timeout/gtimeout with SIGINT ignored in the spawning shell (reproduces Linux CI runner).
+    const plain = new Place();
+    plain.enqueue(HEALTHY);
+    const real = await exec("bash", ["-c", 'trap "" INT; exec "$1"', "_", DOCTOR], { cwd: plain.work, env: plain.env });
+    assert.equal(real.code, 0, real.stderr);
+    assert.match(real.stdout, /^PASS: timeout -s INT works \(rc=(0|124)\)$/m);
+    assert.match(real.stdout, /=== ALL DOCTOR CHECKS PASSED ===/);
+
+    // 2) GNU-timeout-faithful shim that preserves inherited SIG_IGN (unlike BSD timeout, which resets SIGINT)
+    //    and exits 137 if -k SIGKILL escalation is needed — catches bash-trap regressions on macOS too.
+    const shimDir = path.join(TMP, "bin-gnu-timeout");
+    const shimPy = path.join(TMP, "gnu-timeout.py");
+    write(
+      shimPy,
+      [
+        "import os, re, signal, subprocess, sys",
+        "args, sig, kill_after, i = sys.argv[1:], signal.SIGTERM, None, 0",
+        'while i < len(args) and args[i].startswith("-"):',
+        '    if args[i] == "-s":',
+        '        name = args[i + 1]',
+        '        sig = getattr(signal, name if name.startswith("SIG") else "SIG" + name)',
+        "        i += 2",
+        '    elif args[i] == "-k":',
+        '        kill_after = float(args[i + 1])',
+        "        i += 2",
+        "    else:",
+        "        i += 1",
+        'm = re.fullmatch(r"(\\d+(?:\\.\\d+)?)([smhd]?)", args[i])',
+        'dur = float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]',
+        "p = subprocess.Popen(args[i + 1:], start_new_session=True)",
+        "try:",
+        "    sys.exit(p.wait(timeout=dur))",
+        "except subprocess.TimeoutExpired:",
+        "    os.killpg(p.pid, sig)",
+        "    try:",
+        "        p.wait(timeout=kill_after if kill_after is not None else 10)",
+        "        sys.exit(124)",
+        "    except subprocess.TimeoutExpired:",
+        "        os.killpg(p.pid, signal.SIGKILL)",
+        "        p.wait()",
+        "        sys.exit(137)",
+      ].join("\n") + "\n",
+    );
+    write(path.join(shimDir, "timeout"), `#!/bin/sh\nexec python3 -B -I -S "${shimPy}" "$@"\n`, { mode: 0o755 });
+
+    const repo = await blockedRepo();
+    repo.enqueue(HEALTHY);
+    const gnu = await exec("bash", ["-c", 'trap "" INT; exec "$1"', "_", DOCTOR], {
+      cwd: repo.work,
+      env: { ...repo.env, PATH: `${shimDir}:${repo.env.PATH}` },
+    });
+    assert.equal(gnu.code, 0, gnu.stderr);
+    assert.match(gnu.stdout, /^PASS: timeout -s INT works \(rc=124\)$/m);
+    assert.match(gnu.stdout, /^CLEARED repo\n=== ALL DOCTOR CHECKS PASSED ===$/m);
+    assert.equal(repo.repoBreaker(), null);
   });
 
   test("13: wrong usage exits with 64 before anything is asked", async () => {

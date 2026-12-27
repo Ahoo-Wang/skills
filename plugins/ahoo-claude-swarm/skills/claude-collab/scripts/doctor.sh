@@ -51,7 +51,7 @@ echo "[1/2] Checking timeout -s INT signal handling..."
 TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo '')
 [ -n "$TIMEOUT_BIN" ] || { echo "FAIL: neither timeout nor gtimeout found" >&2; exit 1; }
 t_rc=0
-"$TIMEOUT_BIN" -s INT -k 2 1 bash -c 'trap "exit 0" INT; sleep 10' >/dev/null 2>&1 || t_rc=$?
+"$TIMEOUT_BIN" -s INT -k 2 1 python3 -B -I -S -c 'import signal, sys, time; signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); time.sleep(10)' >/dev/null 2>&1 || t_rc=$?
 if [ "$t_rc" -ne 0 ] && [ "$t_rc" -ne 124 ]; then
   echo "FAIL: unexpected timeout -s INT exit code: $t_rc" >&2
   exit 1
