@@ -33,5 +33,12 @@
     "change": "owner",
     "why": "Integrate circuit-breaker visibility, T3/T4 slice routing, and retrospective enforcement across coordination scripts and docs: add OPEN/corrupt circuit breakers (section 2C) to reconcile.sh, add breaker event summaries, real anomaly counts, and a windowed --strict exit gate to retro.sh, print the circuit-breaker.py main-broken arm command on record-outcome.sh -x main_regression, and document automatic circuit breakers (implement-first then architect escalation), test_paths, and snapshot tier locking in swarm-coordination docs.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/46"
+  },
+  {
+    "date": "2026-12-27",
+    "skill": "3814f7e5aaa1",
+    "change": "owner",
+    "why": "Auto-attribute omitted total_claude_usd (-u), wall_clock_min (-m), review_rounds (-n), and blockers_found (-f) in record-outcome.sh from matching non-synthetic runs in repo-local telemetry/runs.jsonl (with session_id deduplication, explicit flag override including 0, and optional -B branch fallback for untagged runs), document the attribution formulas in SKILL.md and references/kpis.md, and add a forge-sync hint in retro.sh section 4C when synced_prs.jsonl has no non-whitespace rows.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/48"
   }
 ]
