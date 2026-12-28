@@ -251,7 +251,7 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.mkdirSync(path.join(home, ".gemini/config"), { recursive: true });
     const denylist = path.join(home, ".gemini/config/private-denylist.txt");
     fs.writeFileSync(denylist, "SecretProjectX\n");
-    const env = { ...process.env, HOME: home };
+    const env = { ...process.env, HOME: home, AHOO_SWARM_TEST_HOME: home };
 
     git(work, "checkout", "-qb", "feat/leak-test");
     // F2: secret added in commit 1, deleted in commit 2 must still fail

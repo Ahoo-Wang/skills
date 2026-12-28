@@ -66,9 +66,12 @@ probe() {
 }
 
 # Looks at $1 as at a path. Where a relative one starts is known only at the end. A symbolic link may lead to a file
-# that is protected everywhere, and only Python follows it.
+# that is protected everywhere, and only Python follows it. So may a name that is put together behind `cd ~/.gemini`.
 try() {
   case $1 in
+    '~'/.[Gg][Ee][Mm][Ii][Nn][Ii] | '~'/.[Gg][Ee][Mm][Ii][Nn][Ii]/*) delegate ;;
+    */.[Gg][Ee][Mm][Ii][Nn][Ii] | */.[Gg][Ee][Mm][Ii][Nn][Ii]/*) delegate ;;
+    .[Gg][Ee][Mm][Ii][Nn][Ii] | .[Gg][Ee][Mm][Ii][Nn][Ii]/*) delegate ;;
     /*)
       [ ! -L "$1" ] || delegate
       probe "$1"
@@ -105,18 +108,30 @@ case $input in
   *.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss]*) delegate ;;
   *.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
   *[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh]*) delegate ;;
-  *AHOO_SWARM_PROFILE* | *AHOO_SWARM_SKIP_PUSH_GATE*) delegate ;;
+  *AHOO_SWARM_PROFILE* | *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME*) delegate ;;
   # The refs that say what the trunk is, and those that make git show another commit than it stores.
   *[Ss][Yy][Mm][Bb][Oo][Ll][Ii][Cc]-[Rr][Ee][Ff]* | *[Uu][Pp][Dd][Aa][Tt][Ee]-[Rr][Ee][Ff]*) delegate ;;
   *[Ss][Ee][Tt]-[Hh][Ee][Aa][Dd]* | *refs/replace*) delegate ;;
   # Some encoders write a slash as `\/`.
   *'\/'*) delegate ;;
 esac
-# In a file, `git` and `replace` may be any two words. Only a command can be `git -C DIR replace`.
+# In a file, `git` and `replace` may be any two words. Only a command can be `git -C DIR replace`, or point git, a remote
+# or the home directory elsewhere.
 case $input in
   *'"run_command"'*)
     case $input in
       *[Gg][Ii][Tt]*[Rr][Ee][Pp][Ll][Aa][Cc][Ee]*) delegate ;;
+      *[Ff][Ss][Mm][Oo][Nn][Ii][Tt][Oo][Rr]*) delegate ;;
+      *[Rr][Ee][Mm][Oo][Tt][Ee].[Oo][Rr][Ii][Gg][Ii][Nn].*) delegate ;;
+      *[Ss][Ee][Tt]-[Uu][Rr][Ll]*) delegate ;;
+      *[Ii][Nn][Cc][Ll][Uu][Dd][Ee].[Pp][Aa][Tt][Hh]* | *[Ii][Nn][Cc][Ll][Uu][Dd][Ee][Ii][Ff]*) delegate ;;
+      *[Gg][Ii][Tt]_[Gg][Rr][Aa][Ff][Tt]_[Ff][Ii][Ll][Ee]*) delegate ;;
+      *[Gg][Ii][Tt]_[Rr][Ee][Pp][Ll][Aa][Cc][Ee]_[Rr][Ee][Ff]_[Bb][Aa][Ss][Ee]*) delegate ;;
+      *.[Gg][Ee][Mm][Ii][Nn][Ii]*) delegate ;;
+      *[Hh][Oo][Mm][Ee]=*) delegate ;;
+      *[Cc][Oo][Nn][Ff][Ii][Gg]-[Ee][Nn][Vv]*) delegate ;;
+      # The configuration of the user holds for every repository, and git takes `--glob` for `--global`.
+      *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--glo* | *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--sy*) delegate ;;
     esac
     ;;
 esac

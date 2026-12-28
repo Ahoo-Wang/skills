@@ -83,7 +83,7 @@ function runScan(work, { base = "main", body = null, title = null, home = null, 
   }
   return spawnSync(LEAK_SCAN, args, {
     cwd: work,
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", HOME: h, ...extraEnv },
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", HOME: h, AHOO_SWARM_TEST_HOME: h, ...extraEnv },
     encoding: "utf8",
   });
 }
@@ -790,5 +790,38 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
     const rGraft = runScan(wRep);
     assert.equal(rGraft.status, 1);
     assert.match(rGraft.stderr, /replace|grafts/i);
+  });
+
+  test("R8-09 (Wave 2 R2: F-02 GIT_GRAFT_FILE & F-21 HOME tamper defense)", () => {
+    const ghTok = ["gh", "p_", "Z9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"].join("");
+    // F-02: GIT_GRAFT_FILE in env is unset by leak-scan.sh so intermediate secret commit S cannot be hidden
+    const wGraftEnv = makeRepo("graft-env");
+    const mainSha = git(wGraftEnv, ["rev-parse", "refs/remotes/origin/main"]);
+    writeAndCommit(wGraftEnv, { "cfg.txt": `TOKEN=${ghTok}\n` }, "add secret");
+    writeAndCommit(wGraftEnv, { "cfg.txt": "clean\n" }, "remove secret");
+    const headSha = git(wGraftEnv, ["rev-parse", "HEAD"]);
+    const graftFile = path.join(TMP, "f02-graft.txt");
+    fs.writeFileSync(graftFile, `${headSha} ${mainSha}\n`);
+    const rGraftEnv = runScan(wGraftEnv, { extraEnv: { GIT_GRAFT_FILE: graftFile } });
+    assert.equal(rGraftEnv.status, 1, "GIT_GRAFT_FILE must not hide intermediate commit secret");
+    assert.match(rGraftEnv.stderr, /LEAK_FAIL: github_token /);
+
+    // F-21: HOME=/tmp/fake with fake leak-allowlist.txt CANNOT waive findings (only AHOO_SWARM_TEST_HOME can in tests)
+    const wHome = makeRepo("home-tamper");
+    writeAndCommit(wHome, { "cfg.txt": `TOKEN=${ghTok}\n` }, "leak token");
+    const fp = fingerprint("github_token", ghTok);
+    const fakeHome = makeHome("f21-fake-home", { allowlist: `${fp}\n` });
+
+    // Without AHOO_SWARM_TEST_HOME, setting HOME=fakeHome must NOT apply fakeHome's allowlist
+    const envOnlyHome = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", HOME: fakeHome };
+    delete envOnlyHome.AHOO_SWARM_TEST_HOME;
+    const rTamper = spawnSync(LEAK_SCAN, ["main"], { cwd: wHome, env: envOnlyHome, encoding: "utf8" });
+    assert.equal(rTamper.status, 1, "HOME=fakeHome must not redirect leak-allowlist.txt");
+    assert.match(rTamper.stderr, /LEAK_FAIL: github_token /);
+
+    // Control: AHOO_SWARM_TEST_HOME=fakeHome (denied by hooks in agent runs) DOES allow tests to inject allowlist
+    const rTestHome = runScan(wHome, { home: fakeHome });
+    assert.equal(rTestHome.status, 0, rTestHome.stderr);
+    assert.match(rTestHome.stderr, /NOTE: allowlisted/);
   });
 });

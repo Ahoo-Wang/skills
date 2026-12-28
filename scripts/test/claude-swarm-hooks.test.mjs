@@ -442,7 +442,7 @@ describe("hooks: commands", () => {
     for (const line of [`git -C ${repo.work} push`, `cd ${repo.work}\ngit push`, `(cd ${repo.work}; git push)`, `env -C ${repo.work} git push`]) {
       assertDenied(run(away, line), /scope=branch:feat\/sample/, line);
     }
-    for (const line of ["git stash push", "git log --grep push", "git config alias.p push", "bash -n ship.sh", "cat ship.sh", `(cd ${away}); ls ship`]) {
+    for (const line of ["git stash push", "git log --grep push", "git config --get alias.p", "bash -n ship.sh", "cat ship.sh", `(cd ${away}); ls ship`]) {
       assertAllowed(push(line), line);
     }
     assertAllowed(push(`cd ${away} && git push`));

@@ -12,6 +12,10 @@
 set -euo pipefail
 # git shows every commit as it is stored, and not what refs/replace/* puts in its place.
 export GIT_NO_REPLACE_OBJECTS=1
+# Nor may the caller point git to another repository, index or history than that of the working directory.
+unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX
 
 usage() {
   echo "Usage: ship.sh [--slice SLICE_JSON] [--no-auto-merge] BASE RECEIPT TITLE BODY_FILE [LABELS_CSV]" >&2

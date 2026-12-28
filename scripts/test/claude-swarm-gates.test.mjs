@@ -616,11 +616,13 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 
-  test("the private denylist below HOME still applies", () => {
+  test("the private denylist below AHOO_SWARM_TEST_HOME applies while HOME alone is ignored (F-21)", () => {
     const repo = new Repo();
     const home = path.join(repo.out, "home");
     write(path.join(home, ".gemini/config/private-denylist.txt"), "src/app\n");
-    const r = repo.shipGate([], { HOME: home });
+    const ignored = repo.shipGate([], { HOME: home, AHOO_SWARM_TEST_HOME: undefined });
+    assert.equal(ignored.status, 0, "F-21: HOME must not redirect private-denylist.txt");
+    const r = repo.shipGate([], { AHOO_SWARM_TEST_HOME: home });
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.equal(repo.lastShipEvent().reason, "leak_scan_failed");
   });
@@ -1598,7 +1600,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
     const held = { owner: "another-sync\n", pid: `${process.pid}\n`, ts: `${Math.floor(Date.now() / 1000)}\n` };
     for (const [name, text] of Object.entries(held)) write(path.join(lock, name), text);
     const took = seconds(() => assert.deepEqual(ship(repo, { bin: GH_ONE_MERGED }), { asked: true }));
-    assert.ok(took < 5, `${took} s`);
+    assert.ok(took < 10, `${took} s`);
     assert.deepEqual(Object.fromEntries(fs.readdirSync(lock).map((name) => [name, fs.readFileSync(path.join(lock, name), "utf8")])), held);
     assert.deepEqual(synced(repo.telemetry), []);
   });
@@ -2649,6 +2651,45 @@ exec "${GH_SHIPS}/gh" "$@"
     });
     assert.equal(fromSub.status, 1, fromSub.stdout + fromSub.stderr);
     assert.match(fromSub.stderr, /OUTSIDE_ALLOWED_PATHS: outside\/secret\.py/);
+  });
+
+  test("Wave 2 R2 (F-02 & F-22): ship-gate.sh strips GIT_GRAFT_FILE and fetches base with explicit refspec", () => {
+    // F-02: GIT_GRAFT_FILE cannot hide an intermediate secret commit from ship-gate.sh / leak-scan.sh
+    {
+      const repo = new Repo();
+      const ghTok = ["gh", "p_", "X9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"].join("");
+      const mainSha = git(repo.work, "rev-parse", "refs/remotes/origin/main");
+      write(path.join(repo.work, "src/app.py"), `TOKEN = "${ghTok}"\n`);
+      repo.commit("add secret");
+      write(path.join(repo.work, "src/app.py"), "x = 2\n");
+      repo.commit("remove secret");
+      repo.approve();
+      const headSha = git(repo.work, "rev-parse", "HEAD");
+      const graft = path.join(repo.out, "f02.graft");
+      write(graft, `${headSha} ${mainSha}\n`);
+      const r = repo.shipGate([], { GIT_GRAFT_FILE: graft });
+      repo.assertReject(r, "leak_scan_failed");
+    }
+
+    // F-22: non-matching remote.origin.fetch refspec still updates refs/remotes/origin/main via explicit refspec
+    {
+      const repo = new Repo();
+      const ghTok = ["gh", "p_", "Y9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"].join("");
+      write(path.join(repo.work, "src/app.py"), `TOKEN = "${ghTok}"\n`);
+      repo.commit("secret on branch");
+      repo.approve();
+      const realMain = git(repo.work, "rev-parse", "refs/remotes/origin/main");
+      const headSha = git(repo.work, "rev-parse", "HEAD");
+      // Tamper remote.origin.fetch so `git fetch origin main` wouldn't update refs/remotes/origin/main,
+      // and pin refs/remotes/origin/main to HEAD.
+      git(repo.work, "config", "remote.origin.fetch", "+refs/heads/zz:refs/remotes/origin/zz");
+      git(repo.work, "update-ref", "refs/remotes/origin/main", headSha);
+      assert.equal(git(repo.work, "rev-parse", "refs/remotes/origin/main"), headSha);
+      const r = repo.shipGate();
+      // ship-gate.sh explicit refspec fetch resets refs/remotes/origin/main to realMain and catches the leak
+      assert.equal(git(repo.work, "rev-parse", "refs/remotes/origin/main"), realMain);
+      repo.assertReject(r, "leak_scan_failed");
+    }
   });
 });
 

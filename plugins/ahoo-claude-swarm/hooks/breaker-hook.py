@@ -238,7 +238,7 @@ def _is_arithmetic(text: str, i: int) -> bool:
     """Whether the `((` in front of `i` begins arithmetic, in which `<<` and `>` compute something.
 
     Without a `))` that closes it, these are two subshells. So they are when words stand side by side, which no
-    arithmetic allows: some shells run `((git push))`.
+    arithmetic allows: some shells run `((git push))`. A path or an option of several letters behind a word is one, too.
     """
     start, level = i, 0
     while i < len(text) and level < 64:
@@ -256,7 +256,7 @@ def _is_arithmetic(text: str, i: int) -> bool:
             level -= 1
         elif c == ")":
             inside = re.sub(r"\$\([^()]*\)|\$\{[^{}]*\}|`[^`]*`", "", text[start:i])
-            return text.startswith("))", i) and not re.search(r"\w\s+[A-Za-z_]", inside)
+            return text.startswith("))", i) and not re.search(r"\w\s+(?:[A-Za-z_/.]|-[A-Za-z]{2,})", inside)
         i += 1
     return False
 
@@ -695,7 +695,88 @@ _WRAPPERS = {
         ("--user", "--group", "--close-from", "--host", "--prompt", "--role", "--type", "--command-timeout",
          "--other-user", "--chdir", "--chroot"),
     ),
+    "doas": ("uC", ()),
+    "flock": ("wEc", ("--wait", "--timeout", "--conflict-exit-code", "--command")),
+    # That of BSD and of util-linux; -F and -k are no more than switches in the one, and unknown to the other.
+    "script": (
+        "ctTEIOBmo",
+        ("--command", "--echo", "--log-in", "--log-out", "--log-io", "--log-timing", "--logging-format", "--output-limit"),
+    ),
+    "watch": ("nqs", ("--interval", "--equexit", "--shotsdir")),  # -d may have a value, but only a joined one
 }
+_PARALLEL_OPTIONS = (
+    "jPaSNnLsIECJ",
+    ("--jobs", "--max-procs", "--procs", "--arg-file", "--sshlogin", "--sshloginfile", "--slf", "--max-args",
+     "--max-replace-args", "--max-chars", "--colsep", "--joblog", "--results", "--tmpdir", "--delay", "--timeout",
+     "--retries", "--halt", "--halt-on-error", "--wd", "--workdir", "--env", "--tagstring", "--load",
+     "--memfree", "--memsuspend", "--nice", "--block", "--recstart", "--recend", "--basefile", "--transferfile",
+     "--return", "--profile", "--rpl", "--compress-program", "--header", "--limit"),
+)
+MAX_PARALLEL = 256  # how many commands of one `parallel` are written out
+
+
+def _started(program: str, args: list) -> list[str]:
+    """The command that `flock`, `script` or `watch` starts. What is a whole line goes to a shell."""
+    opts, rest = _options(args, *_WRAPPERS[program])
+    if program == "watch":
+        # It makes one line of all its arguments, unless it is told not to.
+        is_plain = not rest or any(name in ("-x", "--exec") for name, _ in opts)
+        return rest if is_plain else ["sh", "-c", " ".join(rest)]
+    lines = [value for name, value in opts if name in ("-c", "--command")]
+    if not lines:
+        rest = rest[1:]  # behind the lock, or the file that gets the typescript
+        if rest[:1] in (["-c"], ["--command"]):
+            lines = rest[1:2]
+        elif rest[:1] == ["--"]:
+            rest = rest[1:]
+    return ["sh", "-c", lines[-1]] if lines else rest
+
+
+def _parallel_lines(args: list) -> list[str]:
+    """The command lines that `parallel` makes of its template and of the arguments behind each `:::`."""
+    import itertools
+    import shlex
+
+    opts, rest = _options(args, *_PARALLEL_OPTIONS)
+    words, groups, is_file = [], [], False
+    for word in rest:
+        if word in (":::", ":::+", "::::", "::::+"):
+            is_file = word.startswith("::::")
+            groups.append(["$_"] if is_file else [])  # only the shell knows what is in a file
+        elif not groups:
+            words.append(word)
+        elif not is_file:
+            groups[-1].append(word)
+    template = " ".join(words)
+    for name, value in opts:
+        if name == "-I" and value:
+            template = template.replace(value, "{}")
+
+    def filled(values: tuple) -> str:
+        if not template:
+            return " ".join(values)  # each of them is a command itself
+
+        def quoted(value: str, how: str) -> str:
+            if value == "$_":
+                return value
+            value = os.path.dirname(value) if how == "//" else os.path.basename(value) if how.startswith("/") else value
+            return shlex.quote(os.path.splitext(value)[0] if how.endswith(".") else value)
+
+        def put(m) -> str:
+            at = int(m.group(1) or 0)
+            chosen = values if not at else values[at - 1 : at] or ("$_",)
+            return " ".join(quoted(value, m.group(2)) for value in chosen)
+
+        line, count = re.subn(r"\{(\d*)(//|/\.|/|\.|)\}", put, template)
+        return line if count else line + "".join(" " + quoted(value, "") for value in values)
+
+    lines = []
+    # Without `:::` the arguments come by the standard input.
+    for values in itertools.product(*(groups or [["$_"]])):
+        if len(lines) == MAX_PARALLEL:
+            raise _Malformed("too many commands")
+        lines.append(filled(values))
+    return lines
 
 
 def _unwrap(cmd: _Command) -> _Command:
@@ -721,6 +802,8 @@ def _unwrap(cmd: _Command) -> _Command:
                 env[name] = value
                 rest = rest[1:]
             cmd = cmd.but(rest, env, cwd)
+        elif program in ("flock", "script", "watch"):
+            cmd = cmd.but(_started(program, args))
         elif program in _WRAPPERS:
             opts, rest = _options(args, *_WRAPPERS[program])
             if program == "command" and any(name in ("-v", "-V") for name, _ in opts):
@@ -745,14 +828,21 @@ def _unwrap(cmd: _Command) -> _Command:
     return cmd
 
 
-_SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
+_SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh", "fish")
 _SHELL_OPTIONS = ("oO", ("--rcfile", "--init-file"))
 _PYTHON_OPTIONS = ("WXcm", ())
 _STDIN_NAMES = ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+_FD_PATH_RE = re.compile(r"\A(?:/dev|/proc/self)/fd/\d+\Z")  # what the shell has opened for it, as by `3<<EOF`
+
+
+def _shell_line(cmd: _Command) -> str | None:
+    """The command line that a shell is given by `-c`, or None."""
+    opts, rest = _options(cmd.argv[1:], *_SHELL_OPTIONS) if cmd.program in _SHELLS else ([], [])
+    return rest[0] if rest and any(name == "-c" for name, _ in opts) else None
 
 
 def _reads_program(cmd: _Command) -> bool:
-    """Whether a shell or an interpreter takes its program from its standard input, or from a substitution as a file."""
+    """Whether a shell or an interpreter takes its program from an open file, or from a substitution as a file."""
     program, args = cmd.program, cmd.argv[1:]
     if program in _SHELLS:
         opts, rest = _options(args, *_SHELL_OPTIONS)
@@ -767,21 +857,28 @@ def _reads_program(cmd: _Command) -> bool:
         if {name for name, _ in opts} & {"-c", "-m", "-V", "-h", "--version", "--help"}:
             return False
     elif program in _AWKS:
-        opts, _ = _options(args, *_AWK_OPTIONS)
-        return any(name in ("-f", "--file") and value in _STDIN_NAMES for name, value in opts)
+        files = [value for name, value in _options(args, *_AWK_OPTIONS)[0] if name in ("-f", "--file")]
+        return any(name in _STDIN_NAMES or _FD_PATH_RE.match(name) for name in files)
+    elif program == "parallel":  # without a command of its own, each line that it reads is one
+        opts, rest = _options(args, *_PARALLEL_OPTIONS)
+        if any(name in ("-a", "--arg-file", "-h", "--help", "-V", "--version") for name, _ in opts):
+            return False
     elif program in _SCRIPT_RUNNERS:
         if _inline_codes(cmd) or any(arg in ("-v", "-h", "--version", "--help", "--test") for arg in args):
             return False
         rest = [arg for arg in args if arg == "-" or not arg.startswith("-")]
     else:
         return False
-    return not rest or rest[0] in _STDIN_NAMES or _SUBST_WORD_RE.match(rest[0]) is not None
+    if not rest or rest[0] in _STDIN_NAMES:
+        return True
+    return bool(_FD_PATH_RE.match(rest[0]) or _SUBST_WORD_RE.match(rest[0]))
 
 
 def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
     """What a command runs in the end, also behind an interpreter: `bash -c '...'`, `python3 script.py`.
 
-    A shell or an interpreter that reads its program from elsewhere stands for itself, unless that is a here-document.
+    A shell or an interpreter that reads its program from elsewhere stands for itself, unless that is a here-document. So
+    does a shell whose line holds a substitution, next to the commands of that line: what comes out of it may be more.
     """
     cmd = _unwrap(cmd)
 
@@ -794,13 +891,16 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
 
     if cmd.program == "eval":
         return script(" ".join(_options(cmd.argv[1:])[1]), cmd.variables, cmd.stdin_bodies)
-    if cmd.program in _SHELLS + ("source", ".") and _reads_program(cmd):
+    if cmd.program in _SHELLS + ("source", ".", "parallel") and _reads_program(cmd):
         return [run for body in cmd.stdin_bodies for run in script(body, cmd.variables)] if cmd.stdin_bodies else [cmd]
+    if cmd.program == "parallel":
+        return [run for line in _parallel_lines(cmd.argv[1:]) for run in script(line)] or [cmd]
     if cmd.program in _SHELLS:
         opts, rest = _options(cmd.argv[1:], *_SHELL_OPTIONS)
         names = {name for name, _ in opts}
         if "-c" in names:
-            return script(rest[0], None, cmd.stdin_bodies) if rest else []
+            runs = script(rest[0], None, cmd.stdin_bodies) if rest else []
+            return [cmd] + runs if rest and _SUBST_RE.search(rest[0]) else runs
         return [] if "-n" in names else [cmd.but(rest)]  # `-n` only checks the syntax
     if _is_python(cmd.program) and not _reads_program(cmd):
         opts, rest = _options(cmd.argv[1:], *_PYTHON_OPTIONS)
@@ -932,6 +1032,69 @@ def _git_configs(opts: list) -> list[tuple[str, str]]:
             key, _, setting = value.partition("=")
             found.append((key.lower(), setting if name == "-c" else ""))
     return found
+
+
+# What makes git run a program, read another configuration, or take something else for origin. In small letters.
+_DANGEROUS_KEYS = frozenset((
+    "core.fsmonitor", "core.hookspath", "core.pager", "core.editor", "core.sshcommand", "core.askpass", "diff.external",
+    "sequence.editor", "credential.helper", "include.path",
+))
+_DANGEROUS_KEY_RE = re.compile(
+    r"(?:alias|uploadpack|includeif)\..*|filter\..*\.(?:clean|smudge|process)|merge\..*\.driver"
+    r"|remote\..*\.(?:fetch|url|pushurl)|url\..*\.(?:insteadof|pushinsteadof)|credential\..*\.helper", re.DOTALL
+)
+# Sections that hold such keys, as --rename-section and --remove-section name them.
+_DANGEROUS_SECTION_RE = re.compile(
+    r"remote\.origin|(?:include|includeif|core|url|filter|merge|credential|alias)(?:\..*)?", re.DOTALL
+)
+
+
+def _is_dangerous_git_config_key(key: str) -> bool:
+    low = key.lower()
+    return low in _DANGEROUS_KEYS or _DANGEROUS_KEY_RE.fullmatch(low) is not None
+
+
+def _is_rerouting_key(key: str) -> bool:
+    """Whether a key leads git past its hooks, or to a file that may say anything: that is refused in any repository."""
+    low = key.lower()
+    return low in ("core.hookspath", "include.path") or low.startswith("includeif.")
+
+
+def _has_dangerous_config(opts: list) -> bool:
+    return any(_is_dangerous_git_config_key(key) for key, _ in _git_configs(opts))
+
+
+_CONFIG_OPTIONS = ("f", ("--file", "--blob", "--type", "--default", "--comment", "--value", "--url"))
+_CONFIG_VERBS = {  # those of newer versions of git: `git config set KEY VALUE`
+    "list": "read", "get": "read", "set": "set", "unset": "set", "edit": "edit",
+    "rename-section": "section", "remove-section": "section",
+}
+
+
+def _config_call(args: list) -> tuple[str, list, set]:
+    """(what `git config` does: read, set, edit or section; the words that this is about; the names of its options)."""
+    opts, words = _options(args, *_CONFIG_OPTIONS)  # behind the key even `--get` is a value
+    verb = _CONFIG_VERBS.get(words[0] if words else "", "")
+    if verb:
+        more, words = _options(words[1:], *_CONFIG_OPTIONS)
+        opts += more
+    names = {name for name, _ in opts}
+    if verb:
+        return verb, words, names
+    if "-e" in names or _is_given(names, "--edit"):
+        return "edit", words, names
+    if _is_given(names, "--rename-section", "--remove-section"):
+        return "section", words, names
+    if _is_given(names, "--add", "--replace-all", "--unset", "--unset-all"):
+        return "set", words, names
+    if "-l" in names or _is_given(names, "--list") or any(name.startswith("--get") for name in names):
+        return "read", words, names
+    return "set" if len(words) > 1 else "read", words, names
+
+
+def _is_given(names, *options: str) -> bool:
+    """Whether one of these long options is among `names`, also in a shorter form that git takes for it."""
+    return any(len(name) > 3 and option.startswith(name) for name in names for option in options)
 
 
 def _program_targets(cmd: _Command) -> list[tuple[str, str, int]]:
@@ -1218,13 +1381,14 @@ _SPAWN_RE = re.compile(
 )
 _CODE_PUSH_RE = re.compile(r"(?:\A|[ /])git (?:[^ ]+ ){0,8}?(?:push|send-pack|http-push)(?: |\Z)")
 
-# Programs that leave every file alone. What is missing here only costs a look at the worktree before and after.
+# Programs that leave every file alone. What is missing here costs a look at the worktree before and after, and may not be
+# given protected files, not even to read them.
 _READERS = frozenset(
     "ls cat head tail wc grep egrep fgrep zgrep rg ag ack echo printf pwd cd pushd popd true false : test [ [[ stat file du "
     "df date whoami id uname hostname which type whereis printenv set unset export declare typeset readonly local shift "
     "return exit break continue alias unalias sleep ps pgrep diff cmp comm cut tr nl fold paste join column basename dirname "
     "realpath readlink jq tree less more md5 md5sum shasum sha1sum sha256sum cksum od hexdump strings seq expr bc man "
-    "whatis history wait jobs clear trap ulimit umask "
+    "whatis history wait jobs clear trap ulimit umask tac rev zcat gzcat bzcat xzcat sha512sum b2sum read "
     "for case select in done fi esac } then else".split()
 )
 _SYSTEM_DIRS = ("", "/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin")
@@ -1238,9 +1402,6 @@ _GIT_PRINTERS = frozenset("log show diff whatchanged diff-tree diff-index diff-f
 _GIT_SAFE = frozenset(
     "checkout switch stash pull fetch merge rebase reset restore commit add branch tag worktree clean cherry-pick revert "
     "submodule".split()
-)
-_GIT_MOVES = frozenset(  # HEAD goes elsewhere, and the files with it; but `commit` only adds what is there
-    "checkout switch pull merge rebase reset cherry-pick revert am update-ref symbolic-ref bisect filter-branch".split()
 )
 
 
@@ -1263,6 +1424,10 @@ def _is_read_only(cmd: _Command) -> bool:
         return not any(name == "-o" or name.startswith("--o") for name, _ in _operands(args, *_SORT_OPTIONS)[0])
     if program == "uniq":
         return len(_operands(args, "fsw", ("--skip-fields", "--skip-chars", "--check-chars"))[1]) < 2
+    if program == "xxd":  # the second file is what it writes; its options are too odd to tell their values from files
+        return sum(not arg.startswith("-") for arg in args) < 2
+    if program == "yq":  # in place or split into files, also as in `yq -Pi`
+        return not any(re.match(r"-[A-Za-z]*[is]|--(?:in|sp)", arg) for arg in args)
     if program == "sed":
         opts, words = _operands(args, *_SED_OPTIONS)
         if any(_SED_IN_PLACE_RE.match(arg) for arg in args) or any(name in ("-f", "--file") for name, _ in opts):
@@ -1276,13 +1441,13 @@ def _is_read_only(cmd: _Command) -> bool:
 
 def _is_git_read(cmd: _Command) -> bool:
     opts, rest = _git_options(cmd)
-    if any(key.startswith("alias.") for key, _ in _git_configs(opts)):
+    if _has_dangerous_config(opts):
         return False
     name, args = rest[0] if rest else "", rest[1:]
     if name == "config":
-        return any(arg.startswith("--get") or arg in ("-l", "--list", "list", "get") for arg in args[:2])
+        return _config_call(args)[0] == "read"
     if name == "remote":
-        return args[:1] in ([], ["-v"], ["show"], ["get-url"])
+        return _operands(args)[1][:1] in ([], ["show"], ["get-url"])
     if name in _GIT_PRINTERS and any(arg.startswith(("-o", "--ou")) for arg in args):
         return False
     return not name or name in _GIT_READS
@@ -1293,7 +1458,7 @@ def _is_safe_git(cmd: _Command) -> bool:
     if cmd.program != "git" or os.path.dirname(cmd.argv[0]) not in _SYSTEM_DIRS:
         return False
     opts, rest = _git_options(cmd)
-    if not rest or rest[0] not in _GIT_SAFE or any(key.startswith("alias.") for key, _ in _git_configs(opts)):
+    if not rest or rest[0] not in _GIT_SAFE or _has_dangerous_config(opts):
         return False
     if rest[0] == "rebase" and any(arg.startswith(("-x", "--ex")) for arg in rest[1:]):
         return False
@@ -1313,7 +1478,11 @@ _PRIVATE_LISTS = ("private-denylist.txt", "leak-allowlist.txt")  # in ~/.gemini/
 _CODE_STATE_RE = {
     name: re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])") for name in _STATE_NAMES
 }
-_USER_VARIABLES = ("AHOO_SWARM_PROFILE", "AHOO_SWARM_SKIP_PUSH_GATE")
+_USER_VARIABLES = (
+    "AHOO_SWARM_PROFILE", "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+)
+# Whoever sets HOME for one of these has it read other lists and write its records elsewhere.
+_HOME_READERS = ("ship.sh", "ship-gate.sh", "leak-scan.sh", "circuit-breaker.py")
 
 # What a line may not mention that nobody can judge: in any repository, and where a swarm works. In small letters.
 _GUARDED_WORDS_RE = re.compile(
@@ -1346,6 +1515,17 @@ def _is_our_hook(path: str) -> bool:
         return os.path.isfile(path) and _push_gate().is_our_pre_push_hook(path)
     except Exception:  # without push-gate.py there is no such hook either
         return False
+
+
+def _is_protected_repo(cb, git_dir: str, root: str = "") -> bool:
+    """Whether a repository takes part in a swarm, has a policy or our push gate. In any other, the configuration, the
+    hooks and the refs of git are nobody's business here."""
+    return (
+        cb.has_swarm_state(git_dir)
+        or os.path.isfile(os.path.join(git_dir, "collab", "policy.json"))
+        or bool(root and os.path.isfile(os.path.join(root, _POLICY_NAME)))
+        or _is_our_hook(os.path.join(git_dir, "hooks", "pre-push"))
+    )
 
 
 def _globbed(name: str, pattern: str) -> bool:
@@ -1394,10 +1574,12 @@ class _Table:
 
     def __init__(self, places: frozenset) -> None:
         gits = [path for kind, path in places if kind == "git"]
+        guarded = [path for kind, path in places if kind == "guarded"]  # those of _is_protected_repo()
         entries = {os.path.join(path, _POLICY_NAME): _POLICY_NAME for kind, path in places if kind == "root"}
+        for git_dir in guarded:
+            entries.update((os.path.join(git_dir, name), "git/" + name) for name in ("config", "config.worktree"))
         for git_dir in gits:
             entries.update((os.path.join(git_dir, "collab", name), "collab/" + name) for name in _STATE_NAMES)
-            entries.update((os.path.join(git_dir, name), "git/" + name) for name in ("config", "config.worktree"))
             hook = os.path.join(git_dir, "hooks", "pre-push")
             if _is_our_hook(hook):
                 entries[hook] = "hooks/pre-push"
@@ -1414,8 +1596,9 @@ class _Table:
         self.above: dict = {}
         # These decide over the guards whatever is in them by now: a link to one is another way in, and without its mode
         # nobody sees what it holds.
-        inner = [(git_dir, "git") for git_dir in gits] + [(config, "gemini/config")] * os.path.isabs(config)
-        inner += [(os.path.join(git_dir, name), name) for git_dir in gits for name in ("collab", "hooks")]
+        inner = [(git_dir, "git") for git_dir in guarded] + [(config, "gemini/config")] * os.path.isabs(config)
+        inner += [(os.path.join(git_dir, "collab"), "collab") for git_dir in gits]
+        inner += [(os.path.join(git_dir, "hooks"), "hooks") for git_dir in guarded]
         for path, label in inner:
             self._hold(path, True, label)
         for path, label in entries.items():
@@ -1427,7 +1610,7 @@ class _Table:
             if holder is not None:
                 self.children.setdefault(holder, {})[os.path.basename(path).lower()] = label
             current = path
-            # Every repository has a config. Who removes a whole one loosens nothing by that, unless it has more to lose.
+            # Who removes a whole repository loosens nothing by that its config goes, too, unless it has more to lose.
             while exists and not label.startswith("git/") and current != os.path.dirname(current):
                 current = os.path.dirname(current)
                 self._hold(current, any(current == g or current.startswith(g + "/") for g in gits), label)
@@ -1471,9 +1654,14 @@ class _Protected:
     def __init__(self, cb, cwd: str) -> None:
         self.cb, self.around, self.tables = cb, {}, {}
         self.base = self._places(os.path.realpath(cwd)) if os.path.isabs(cwd) else frozenset()
+        kinds = {kind for kind, _ in self.base}
+        self.is_guarded = "guarded" in kinds or "git" not in kinds  # outside of any, a name may be that of any other
 
     def _repository(self, directory: str) -> frozenset:
-        """What a directory has to do with a repository: {("root", path), ("git", path), ...}, or nothing."""
+        """What a directory has to do with a repository: {("root", path), ("git", path), ...}, or nothing.
+
+        The git directories of a repository that _is_protected_repo() are there as ("guarded", path) as well.
+        """
         dot, root, git_dir = os.path.join(directory, ".git"), directory, ""
         if os.path.isdir(dot):
             git_dir = dot if os.path.lexists(os.path.join(dot, "HEAD")) else ""
@@ -1489,7 +1677,9 @@ class _Protected:
         git_dir = os.path.realpath(git_dir)
         shared = self.cb._read_text(os.path.join(git_dir, "commondir")).strip()
         gits = {git_dir, self.cb._common_dir(git_dir), os.path.realpath(os.path.join(git_dir, shared))}
-        return frozenset([("git", path) for path in gits] + ([("root", os.path.realpath(root))] if root else []))
+        is_guarded = any(_is_protected_repo(self.cb, path, root) for path in gits)
+        kinds = ("git", "guarded") if is_guarded else ("git",)
+        return frozenset([(kind, path) for kind in kinds for path in gits] + ([("root", os.path.realpath(root))] if root else []))
 
     def _places(self, start: str) -> frozenset:
         """The same for the nearest repository around a path, which need not exist."""
@@ -1575,7 +1765,9 @@ class _Protected:
                 return name
         if re.search(r"hooks\W{1,8}pre-push", low):
             return "hooks/pre-push"
-        if re.search(r"\.git\W{1,8}config\b", low):
+        # In a repository that is not guarded, only its own one may be written: whose another path leads to, nobody knows.
+        configs = re.findall(r"([^\s'\"`(=,]*)\.git\W{1,8}config\b", low)
+        if configs and (self.is_guarded or set(configs) - {"", "./"}):
             return "git/config"
         if "core.hookspath" in low:
             return "core.hooksPath"
@@ -1591,12 +1783,20 @@ def _refuse_state(label: str) -> dict:
         "deny",
         "PROTECTED_STATE target=%s\n"
         "Reason: this is protected state of the swarm. Its scripts alone write what is in collab/ of the git directory, "
-        "and only the user decides on the policy, on the private lists, on the configuration and the hooks of git, and on "
-        "refs that say what the trunk is or that replace a commit.\n"
+        "and only the user decides on the policy, on the private lists, on the configuration, the remote and the hooks of "
+        "git, and on refs that say what the trunk is or that replace a commit.\n"
         "Next: use the subcommand of %s that is there for it (slice-init, record-critic, main-broken, install-hooks, "
-        "status), and write files of your own to collab/runs. If the state itself is wrong, report it to the user."
-        % (label, _script("circuit-breaker.py")),
+        "status), and write files of your own to collab/runs. If the state itself is wrong, report it to the user.%s"
+        % (label, _script("circuit-breaker.py"), _INSTEAD.get(label, "")),
     )
+
+
+# What does the same as a setting that is refused, for those that are in daily use.
+_INSTEAD = {
+    "core.pager": "\nWithout a pager: git --no-pager ...",
+    "core.editor": "\nWithout an editor: GIT_EDITOR=true git ...",
+    "sequence.editor": "\nWithout an editor: GIT_SEQUENCE_EDITOR=true git ...",
+}
 
 
 def _judge_redirects(state: _Protected, line: str, cmd: _Command) -> dict:
@@ -1607,14 +1807,23 @@ def _judge_redirects(state: _Protected, line: str, cmd: _Command) -> dict:
     return {}
 
 
+_GUARDED_REFS = ("refs/remotes/origin/", "refs/replace")
+
+
 def _guarded_ref(name: str) -> str:
-    """The name of a ref that tells what the trunk is or that replaces a commit, or "" when it does neither."""
+    """The name of a ref that tells what the trunk is or that replaces a commit, or "" when it does neither.
+
+    Of a pattern, as `refs/*` in a refspec, whether it reaches one of them.
+    """
     low = name.lower()
-    return name if low.startswith(("refs/remotes/origin/", "refs/replace")) else ""
+    full = "refs/" + low if low.startswith("remotes/") else low
+    start, star, _ = full.partition("*")
+    is_guarded = full.startswith(_GUARDED_REFS) or (star and any(ref.startswith(start) for ref in _GUARDED_REFS))
+    return name if is_guarded else ""
 
 
 def _moved_ref(line: str, cmd: _Command) -> str:
-    """The guarded ref that a git command writes by itself, and not because the remote says so; else ""."""
+    """The guarded ref that a git command is told to write, and not by the configuration of the remote alone; else ""."""
     rest = _git_options(cmd)[1]
     kind, args = rest[0] if rest else "", rest[1:]
     # When only the shell knows which ref it is, the line may still say what it is about.
@@ -1631,22 +1840,67 @@ def _moved_ref(line: str, cmd: _Command) -> str:
         if kind == "symbolic-ref" and len(words) < 2 and not names & {"-d", "--delete"}:
             return ""  # it only asks
         return "".join(_guarded_ref(word) if _is_literal(word) else unknown for word in words[:1])
-    if kind == "remote" and args[:1] == ["set-head"]:
-        remote = "".join(_operands(args[1:])[1][:1])
+    if kind == "remote":
+        opts, words = _operands(args)
+        names = {name for name, _ in opts}
+        if words[:1] != ["set-head"]:
+            return ""
+        if len(words) == 2 and names & {"-a", "--auto"} and not names & {"-d", "--delete"}:
+            return ""  # the remote says what its default branch is
+        remote = "".join(words[1:2])
         return "refs/remotes/origin/HEAD" if remote == "origin" or not _is_literal(remote) else ""
     if kind in ("fetch", "pull"):
         with_value = ("--depth", "--deepen", "--shallow-since", "--refmap", "--upload-pack", "--negotiation-tip")
-        words = _operands(args, "jo", with_value)[1]
-        for spec in words[1:]:
-            source, _, target = spec.lstrip("+").partition(":")
-            if not _guarded_ref(target):
-                continue
-            # What origin has may lie under any name here, but for that of the trunk.
-            name = target.lower().partition("refs/remotes/origin/")[2]
-            is_same = re.sub(r"\A(?:refs/)?heads/", "", source.lower()) == name
-            if not name or words[0] != "origin" or (name in ("main", "master", "head") and not is_same):
-                return target
+        opts, words = _operands(args, "jo", with_value)
+        # `git fetch origin main` writes what the configuration says. With a target of its own, a refspec may give a branch
+        # of origin any commit, like that of a pull request.
+        specs = words[1:] + [value for name, value in opts if name == "--refmap"]
+        return next(filter(None, (_guarded_ref(spec.partition(":")[2]) for spec in specs)), "")
     return ""
+
+
+def _changed_config(args: list, is_protected: bool) -> str:
+    """The setting that `git config` changes and that is not for a model to change, or ""."""
+    kind, words, names = _config_call(args)
+    if kind == "read":
+        return ""
+    # What is set for the user or the computer holds in every repository.
+    is_held = is_protected or _is_given(names, "--global", "--system")
+    if kind == "edit":
+        return "git/config" if is_held else ""
+    if kind == "section":
+        return next((word for word in words[:2] if is_held and _DANGEROUS_SECTION_RE.fullmatch(word.lower())), "")
+    key = words[0] if words else ""
+    if key and not _is_literal(key):
+        return "git/config" if is_protected else ""  # only the shell knows which one
+    is_refused = _is_dangerous_git_config_key(key) and (is_held or _is_rerouting_key(key))
+    return key if is_refused else ""
+
+
+def _changed_remote(args: list) -> str:
+    """remote.origin when `git remote` makes it another one, or none; else ""."""
+    words = _operands(args)[1]
+    if words[:1] not in (["set-url"], ["remove"], ["rm"], ["rename"]):
+        return ""
+    names = words[1:3] if words[0] == "rename" else words[1:2]
+    return "remote.origin" if any(name == "origin" or not _is_literal(name) for name in names) else ""
+
+
+def _changed_repository(cb, line: str, cmd: _Command) -> str:
+    """The setting, the remote or the ref that a git command changes although others rest on it, or ""."""
+    opts, rest = _git_options(cmd)
+    kind, args = rest[0] if rest else "", rest[1:]
+    ctx = _git_context(cb, cmd, opts)
+    is_protected = ctx is not None and _is_protected_repo(cb, ctx["git_common_dir"], ctx["worktree_root"])
+    for key, _ in _git_configs(opts):
+        if _is_dangerous_git_config_key(key) and (is_protected or _is_rerouting_key(key)):
+            return key
+    if kind == "config":
+        return _changed_config(args, is_protected)
+    ref = _moved_ref(line, cmd)
+    if not is_protected:
+        return ref if "refs/replace" in ref.lower() else ""
+    return ref or (_changed_remote(args) if kind == "remote" else "")
 
 
 def _patched_state(state: _Protected, line: str, cmd: _Command) -> str:
@@ -1717,12 +1971,9 @@ def _patched_paths(text: str, strips: list) -> list[str]:
 def _judge_writes(state: _Protected, line: str, cmd: _Command) -> dict:
     """Whether a command writes protected state, by what it names or by the program text that it holds."""
     if cmd.program == "git":
-        rest = _git_options(cmd)[1]
-        if rest[:1] == ["config"] and any(arg.lower().partition("=")[0] == "core.hookspath" for arg in rest[1:]):
-            return _refuse_state("core.hooksPath")
-        ref = _moved_ref(line, cmd)
-        if ref:
-            return _refuse_state(_breaker().sanitize_message_token(ref))
+        label = _changed_repository(state.cb, line, cmd)
+        if label:
+            return _refuse_state(state.cb.sanitize_message_token(label))
     for directory, word, reach in _program_targets(cmd):
         label = state.judge(directory, word, reach, line)
         if label:
@@ -1735,7 +1986,72 @@ def _judge_writes(state: _Protected, line: str, cmd: _Command) -> dict:
         label = state.named_in(code, cmd.cwd if cmd.sure else "")
         if label:
             return _refuse_state(label)
+    for directory, word, reach in _unknown_targets(cmd, code):
+        label = state.judge(directory, word, reach, line)
+        if label:
+            return _refuse_state(label)
     return {}
+
+
+# The scripts of this plugin, which write its state by right.
+_OWN_SCRIPTS = (
+    "circuit-breaker.py", "claude-run.sh", "ship.sh", "ship-gate.sh", "leak-scan.sh", "slice-check.py", "push-gate.py",
+    "doctor.sh", "eval-replay.sh", "review-tree.sh",
+)
+# Programs of which _program_targets() or _executed() tells what they write.
+_GNU_MODELED = frozenset(_FILE_PROGRAMS) | frozenset(_COPIERS) | frozenset(
+    "sed dd find sort tar cpio patch".split()
+)
+_MODELED = _GNU_MODELED | frozenset(_AWKS) | frozenset(_SHELLS) | frozenset(
+    "bsdtar curl wget unzip source . eval parallel".split()
+)
+_PACKED_RE = re.compile(r"\.(?:gz|bz2|xz|zst|lz4)\Z", re.IGNORECASE)
+MAX_PATH = 4096
+
+
+def _unknown_targets(cmd: _Command, code: str) -> list[tuple[str, str, int]]:
+    """Whatever may be a path among the arguments of a program of which nobody here knows what it does with them.
+
+    `code` is the program text that it is given: one that writes nothing only reads the files behind it.
+    """
+    program, args, here = cmd.program, cmd.argv[1:], cmd.cwd if cmd.sure else ""
+    is_gnu_modeled = program[:1] == "g" and program[1:] in _GNU_MODELED  # gsed, grm, not gunzip
+    alone = cmd.but(cmd.argv)
+    alone.redirects = ()  # `cat FILE > COPY` only reads that file, and _judge_redirects() looks at the other
+    if program in _MODELED or is_gnu_modeled or program in _OWN_SCRIPTS or _is_read_only(alone):
+        return []
+    if program == "git":
+        opts, rest = _git_options(cmd)
+        if _is_safe_git(cmd) or not rest or rest[0] in _GIT_WRITERS:
+            return []
+        for name, value in opts:
+            if name == "-C":
+                here = _join(here, value) if _is_literal(value) and (here or os.path.isabs(value)) else ""
+        args = rest[1:]
+    elif code:
+        if not _WRITE_CALL_RE.search(code):
+            return []
+        codes = _inline_codes(cmd)
+        args = [arg for arg in args if arg not in codes]
+    elif _is_python(program) and args[:2] == ["-m", "json.tool"] and len(_operands(args[2:], "", ("--indent",))[1]) < 2:
+        return []  # it prints what it reads
+    # In an unknown directory a name alone, as in `npm run collab`, is no path to anything.
+    return [(here, word, _INTO if here or ".git" in word.lower() else _ITSELF) for word in _possible_paths(args)]
+
+
+def _possible_paths(args: list) -> list[str]:
+    """`FILE`, and the one in `-oFILE`, `--output=FILE` and `of=FILE`, also as it is called when it is unpacked."""
+    found = []
+    for arg in args:
+        name, eq, value = arg.partition("=")
+        if not arg.startswith("-"):
+            found.append(arg)
+        elif arg[1:2] != "-":
+            found.append(arg[2:])
+        if eq and not re.search(r"\s", name):
+            found.append(value)
+    found += [_PACKED_RE.sub("", word) for word in found if _PACKED_RE.search(word)]
+    return [word for word in dict.fromkeys(found) if 0 < len(word) <= MAX_PATH]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1829,7 +2145,7 @@ def _pre_command(payload: dict, args: dict) -> dict:
     if worst.get("decision") != "deny" and guarded and commands is not None:
         worst = _stricter(worst, _attempt(_judge_production, cb, payload, commands, guarded))
     if worst.get("decision") != "deny" and guarded and _may_write(commands):
-        _attempt(_take_baselines, cb, payload, line, cwd, commands, guarded)
+        _attempt(_take_baselines, cb, payload, line, cwd, guarded)
     return worst
 
 
@@ -1872,6 +2188,7 @@ def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: in
         worst = _stricter(worst, _attempt(_JUDGES[run.program], run))
     worst = _stricter(worst, _attempt(_judge_program, cb, run))
     worst = _stricter(worst, _attempt(_judge_fed, cb, line, run))
+    worst = _stricter(worst, _attempt(_judge_wrapped_push, cb, line, run))
     if state is not None:
         worst = _stricter(worst, _attempt(_judge_writes, state, line, run))
     if run.program in ("find", "gfind") and depth < _MAX_DEPTH:
@@ -1924,11 +2241,23 @@ def _judge_unparsed(cb, line: str, cwd: str) -> dict:
     )
 
 
-def _judge_fed(cb, line: str, cmd: _Command) -> dict:
-    """A shell or an interpreter that gets its program by a pipe, or from a substitution as a file."""
+def _is_fed(cmd: _Command) -> bool:
+    """Whether a shell or an interpreter gets its program, or a part of it, out of another command or of an open file."""
+    codes = _inline_codes(cmd)
+    if cmd.program in _AWKS:  # the values of its variables come first, and are no program
+        opts = _options(cmd.argv[1:], *_AWK_OPTIONS)[0]
+        codes = codes[sum(name in ("-v", "--assign") for name, _ in opts) :]
+    if any(_SUBST_RE.search(code) for code in codes + [_shell_line(cmd) or ""]):
+        return True
     if cmd.stdin_bodies or not _reads_program(cmd):
-        return {}
-    if cmd.before not in _PIPES and not any(_SUBST_WORD_RE.match(arg) for arg in cmd.argv[1:]):
+        return False
+    is_named = any(_SUBST_WORD_RE.match(arg) or _FD_PATH_RE.match(arg) for arg in cmd.argv[1:])
+    return cmd.before in _PIPES or is_named or any(op in ("<", "<&") for op, _ in cmd.redirects)
+
+
+def _judge_fed(cb, line: str, cmd: _Command) -> dict:
+    """A program that nobody can read here: refused only when the line mentions what is guarded."""
+    if not _is_fed(cmd):
         return {}
     text = _plain(line)
     is_guarded = _GUARDED_WORDS_RE.search(text) or ("circuit-breaker" in text and _GUARDED_CALLS_RE.search(text))
@@ -1937,8 +2266,35 @@ def _judge_fed(cb, line: str, cmd: _Command) -> dict:
     return _decision(
         "deny",
         "%s gets its program from another command here, so nobody can tell what it runs, and the line mentions a protected "
-        "operation or path.\nNext: write the commands out, or put them into a script file and run that." % cmd.program,
+        "operation or path.\nNext: write the commands out directly as plain shell commands." % cmd.program,
     )
+
+
+def _refuse_hidden_push(cb, detail: str) -> dict:
+    refusals = [{"ref": "-", "reason": "unresolved_ref", "detail": detail}]
+    return _decision("deny", _push_gate().format_refusals(cb, refusals))
+
+
+# The command lines of the forges. What stands behind their options is text, as in `gh pr create --title "git push ..."`.
+_FORGE_PROGRAMS = ("gh", "glab", "gt", "tea")
+
+
+def _judge_wrapped_push(cb, line: str, cmd: _Command) -> dict:
+    """A push that a program starts of which nobody here knows that it does: `unbuffer git push`, `tmux new "git push"`."""
+    if cmd.program == "git" or cmd.program in _READERS or _is_read_only(cmd):
+        return {}
+    args = cmd.argv[1:]
+    behind = [_options(args[i + 1 :], *_GIT_OPTIONS)[1] for i, arg in enumerate(args) if os.path.basename(arg) == "git"]
+    is_push = any(rest[:1] in (["push"], ["send-pack"], ["http-push"]) for rest in behind)
+    if not is_push:
+        # Elsewhere the words may be text: what is a program itself, others here judge, and a test only has it in its name.
+        is_text = cmd.program in _OWN_SCRIPTS + _FORGE_PROGRAMS or cmd.program in ("sed", "gsed") or _runs_tests(cmd.argv)
+        if is_text or _inline_codes(cmd) or _shell_line(cmd) is not None:
+            return {}
+        is_push = any(_CODE_PUSH_RE.search(arg) for arg in args)
+    if not is_push or not _in_swarm(cb, line, cmd.cwd):
+        return {}
+    return _refuse_hidden_push(cb, "%s starts this push, so nobody can tell which commit it is about" % cmd.program)
 
 
 def _judge_program(cb, cmd: _Command) -> dict:
@@ -1954,8 +2310,7 @@ def _judge_program(cb, cmd: _Command) -> dict:
     worst = _judge_circuit_breaker(cmd.but(call.group().split())) if call else {}
     if _CODE_PUSH_RE.search(words) and _in_swarm(cb, code, cmd.cwd):
         detail = "a program text starts this push, so nobody can tell which commit it is about"
-        refusals = [{"ref": "-", "reason": "unresolved_ref", "detail": detail}]
-        worst = _stricter(worst, _decision("deny", _push_gate().format_refusals(cb, refusals)))
+        worst = _stricter(worst, _refuse_hidden_push(cb, detail))
     return worst
 
 
@@ -1965,6 +2320,9 @@ def _judge_environment(cmd: _Command) -> dict:
     if cmd.argv[:1] and cmd.argv[0] in ("export", "declare", "typeset", "readonly", "local"):
         names.update(word.partition("=")[0].rstrip("+") for word in cmd.argv[1:])
     name = next((name for name in _USER_VARIABLES if name in names), "")
+    # HOME is exported already, so that `HOME=/x; ship.sh` changes it for the script as well.
+    if not name and cmd.program in _HOME_READERS and ("HOME" in names or "HOME" in cmd.variables):
+        name = "HOME"
     return _refuse_variable(name) if name else {}
 
 
@@ -2091,8 +2449,12 @@ def _is_production(cb, ctx: dict, info: dict, path: str, reach: int, artifacts: 
 
 
 def _ran(outer: _Command, inner: list[_Command]) -> list[_Command]:
-    """What a command runs, without losing an interpreter that reads its program from elsewhere, as `python3 <<EOF`."""
-    return [outer if not cmd.argv and _unwrap(outer).argv else cmd for cmd in inner or [outer]]
+    """What a command runs, without losing an interpreter that reads its program from elsewhere, as `python3 <<EOF`.
+
+    A shell that stands next to the commands of its line, as _executed() has it, adds nothing to them.
+    """
+    found = [cmd for cmd in inner if _shell_line(cmd) is None] or inner or [outer]
+    return [outer if not cmd.argv and _unwrap(outer).argv else cmd for cmd in found]
 
 
 def _may_write(commands: list | None) -> bool:
@@ -2116,42 +2478,17 @@ def _is_stashing(cmd: _Command) -> bool:
     return rest[:1] == ["stash"] and rest[1:2] not in (["list"], ["show"], ["drop"], ["clear"])
 
 
-def _moves_history(line: str, commands: list | None) -> bool:
-    """Whether a line has git check out something else, so that files change without anybody having written them.
-
-    Only when the line does nothing besides: behind `git checkout . && python3 gen.py && git commit -a`, the difference
-    between the commits is what gen.py has written. Of a line that nobody can parse, that is not known.
-    """
-    del line  # its words prove nothing: only commands that were understood can say that they are harmless
-    if commands is None:
-        return False
-    runs = []
-    for outer, inner in commands:
-        if not _is_read_only(outer.but([])):
-            return False  # `( ... ) > FILE`
-        runs += [run for cmd in _ran(outer, inner) for run in _attempt(_aliased, cmd) or [cmd]]
-
-    def is_harmless(run: _Command) -> bool:
-        if _is_read_only(run):
-            return True
-        if any(word != "/dev/null" for word in _redirect_targets(run)):
-            return False
-        rest = _git_options(run)[1] if run.program == "git" else []
-        return _is_safe_git(run) or (rest[:1] == ["bisect"] and "run" not in rest)
-
-    moves = any(run.program == "git" and _GIT_MOVES.intersection(_git_options(run)[1][:1]) for run in runs)
-    return moves and all(map(is_harmless, runs))
-
-
 def _baseline_path(payload: dict, ctx: dict, cwd: str, line: str) -> str:
     key = _digest(_text(payload, "conversationId") or "-", ctx["worktree_root"], cwd, line)[:24]
     # The dot keeps it from being a sign of a swarm by itself.
     return os.path.join(ctx["git_common_dir"], "collab", ".prodfp", key + ".json")
 
 
-def _take_baselines(cb, payload: dict, line: str, cwd: str, commands: list | None, guarded: list) -> None:
-    """Note down what the production code of each guarded worktree is, for the same call of post_tool_use()."""
-    moves = _moves_history(line, commands)
+def _take_baselines(cb, payload: dict, line: str, cwd: str, guarded: list) -> None:
+    """Note down what the production code of each guarded worktree is, for the same call of post_tool_use().
+
+    With it goes what git has by now, in commits and in stashes: whatever comes from there, the command has not written.
+    """
     for ctx, info in guarded:
         gitdir, root = ctx["git_common_dir"], ctx["worktree_root"]
         tests = (info["slice"] or {}).get("test_paths")
@@ -2162,9 +2499,10 @@ def _take_baselines(cb, payload: dict, line: str, cwd: str, commands: list | Non
         _drop_old_baselines(cb, os.path.dirname(path))
         stashes = _stashes(cb, root)
         row = {
-            "schema": 1, "guard": info["guard"], "branch": ctx["branch"], "test_paths": tests, "has_history_git": moves,
+            "schema": 1, "guard": info["guard"], "branch": ctx["branch"], "test_paths": tests,
             "implementing": _is_implementing(cb, gitdir, root), "fingerprint": fingerprint,
             "stash": stashes[0] if stashes else "", "stashes": stashes,
+            "tips": _tips(cb, root, fingerprint["head"], stashes), "elsewhere": _other_heads(cb, ctx),
         }
         cb.atomic_write_json(path, row, mode=0o600)
 
@@ -2178,29 +2516,227 @@ def _stashes(cb, root: str) -> list[str]:
     return list(dict.fromkeys([newest] + older))
 
 
-def _stashed_production(cb, ctx: dict, old: dict, known: list, tests: list | None) -> set[str]:
-    """The production files that a command has put into the stash, unless they were like that before it.
+def _stashed_production(cb, ctx: dict, old: dict, known: list, tests: list | None) -> list[tuple[str, str]]:
+    """[(production file, digest)] of what a command has put into the stash, unless it was like that before it.
 
     `known` are the entries that were there already: when a newer one is gone, they are no news.
     """
-    import hashlib
-
-    gitdir, root, found = ctx["git_common_dir"], ctx["worktree_root"], set()
+    gitdir, root, spots, indexes = ctx["git_common_dir"], ctx["worktree_root"], [], set()
     for stash in _stashes(cb, root):
         if stash in known:
             continue
-        listings = [cb._git(root, "diff", *cb.NAME_FLAGS, stash + "^1", stash)]
-        if cb._head(root, stash + "^3"):  # what was not tracked is a commit of its own
-            listings.append(cb._git(root, "ls-tree", "-r", "-z", "--name-only", stash + "^3"))
-        for raw in b"\0".join(listing or b"" for listing in listings).split(b"\0"):
-            rel = raw.decode("utf-8", "surrogateescape")
-            if not rel or rel in found or not cb.classify_path(rel, root, gitdir, None, tests)[0]:
-                continue
-            blobs = (cb._git(root, "cat-file", "blob", "%s:%s" % (place, rel)) for place in (stash, stash + "^3"))
-            blob = next((content for content in blobs if content is not None), None)
-            if rel not in old or old[rel] != (cb.GONE if blob is None else hashlib.sha256(blob).hexdigest()):
-                found.add(rel)
+        index, untracked = stash + "^2", stash + "^3"
+        indexes.add(index)
+        listings = [
+            (stash, cb._git(root, "diff", *cb.NAME_FLAGS, stash + "^1", stash)),
+            (index, cb._git(root, "diff", *cb.NAME_FLAGS, stash + "^1", index)),
+        ]
+        if cb._head(root, untracked):  # what was not tracked is a commit of its own
+            listings.append((untracked, cb._git(root, "ls-tree", "-r", "-z", "--name-only", untracked)))
+        for place, listing in listings:
+            names = [raw.decode("utf-8", "surrogateescape") for raw in (listing or b"").split(b"\0") if raw]
+            spots += [(place, rel) for rel in names if cb.classify_path(rel, root, gitdir, None, tests)[0]]
+    held, found = _digests(cb, root, spots), []
+    for place, rel in spots:
+        digest = held.get((place, rel), cb.GONE)
+        # What was only in the index before, nobody has noted down. But a file that was clean was so there as well.
+        if rel not in old or (place not in indexes and old[rel] != digest):
+            found.append((rel, digest))
     return found
+
+
+# --- What git has got while a command ran ---
+
+
+def _reflog(cb, root: str, ref: str) -> list[tuple[str, str]]:
+    """[(commit, what has brought the ref there)] for the newest entries of a reflog."""
+    log = ("log", "--walk-reflogs", "--no-show-signature", "-n", "200", "--format=%H %gs", ref, "--")
+    rows = (row.partition(" ")[::2] for row in cb._git_line(root, *log).splitlines())
+    return [(sha, action) for sha, action in rows if cb._is_full_sha(sha)]
+
+
+def _commits_beside(cb, root: str, known: list) -> list[str] | None:
+    """The commits that some ref or reflog has, the newest first, and neither a remote nor the `known` ones."""
+    # git applies a `--not` among its arguments to none of the names that it reads from its standard input, so that each
+    # of them needs a caret. They are read from there because a repository may have more refs than a command line holds.
+    names = "".join("^%s\n" % sha for sha in known).encode("ascii")
+    listing = ("rev-list", "--ignore-missing", "--all", "--reflog", "--not", "--remotes", "--stdin")
+    out = cb._git(root, *listing, data=names)
+    return None if out is None else out.decode("ascii", "replace").split()
+
+
+def _tips(cb, root: str, head: str | None, stashes: list) -> list[str]:
+    """Commits from which all can be reached that a repository has by now."""
+    refs = cb._git_line(root, "for-each-ref", "--format=%(objectname)").split()
+    listed = refs + [head] + [sha for sha, _ in _reflog(cb, root, "HEAD")] + stashes
+    tips = [sha for sha in dict.fromkeys(listed) if cb._is_full_sha(sha)]
+    # An older entry, or the reflog of another ref or worktree, may have more: what was amended away long ago is no news.
+    return list(dict.fromkeys(tips + (_commits_beside(cb, root, tips) or [])))
+
+
+def _other_heads(cb, ctx: dict) -> list[str]:
+    """What git calls HEAD of each other worktree of this repository."""
+    own = ctx["git_dir"]
+    shared = cb._read_text(os.path.join(own, "commondir")).strip()
+    common = os.path.realpath(os.path.join(own, shared)) if shared else own
+    linked = os.path.join(common, "worktrees")
+    names = ["worktrees/" + name for name in cb._list_names(linked) if os.path.realpath(os.path.join(linked, name)) != own]
+    return [name + "/HEAD" for name in (["main-worktree"] if common != own else []) + names]
+
+
+def _made_commits(cb, root: str, base: dict, head: str) -> list[str]:
+    """The commits that have come to be since the baseline `base`, but for those of a remote. `head` is HEAD now."""
+    known = [sha for sha in base["tips"] + [base["fingerprint"].get("head")] if cb._is_full_sha(sha)]
+    old, own = set(known), {}  # `own` are those that HEAD was on: whether they were made there
+    for sha, action in _reflog(cb, root, "HEAD"):
+        if sha not in old:
+            own[sha] = own.get(sha, False) or action.startswith("commit")
+    found = _commits_beside(cb, root, known)
+    if found is None:
+        found = [head] if head and head not in old else []
+    others = base.get("elsewhere") or []
+    if found and others:
+        # Meanwhile others commit in their worktrees, which all have the same refs. That is not what this command did.
+        theirs = [sha for ref in others for sha in [cb._head(root, ref)] + [sha for sha, _ in _reflog(cb, root, ref)]]
+        rest = _commits_beside(cb, root, known + [sha for sha in theirs if cb._is_full_sha(sha)])
+        kept = set(found if rest is None else rest) | set(own)
+        found = [sha for sha in found if sha in kept]
+    # What was committed here is not of a remote, even when a ref has it by now that is called like one.
+    made = [sha for sha, is_made in own.items() if is_made]
+    return sorted(dict.fromkeys(made + found), key=lambda sha: sha not in own)
+
+
+def _listed_commits(cb, root: str, commits: list) -> dict[str, tuple[str, list, list]]:
+    """{commit: (its tree, its parents, the files that it changes)}; of a merge those that differ from all its parents."""
+    if not commits:
+        return {}
+    # Nobody knows this mark, so that no name of a file passes for the line in front of the files of a commit.
+    mark = "\x1e" + os.urandom(8).hex()
+    log = ("-c", "log.showRoot=true", "log", "--no-walk=unsorted", "--no-show-signature", "--cc", *cb.NAME_FLAGS)
+    out = cb._git(root, *log, "--format=" + mark + "%H %T %P", *commits, "--")
+    rows: dict = {}
+    names: list[str] = []
+    is_first = False
+    for raw in (out or b"").split(b"\0"):
+        text = raw.decode("utf-8", "surrogateescape")
+        if text.lstrip("\n").startswith(mark):
+            sha, tree, *parents = text.lstrip("\n")[len(mark) :].split()
+            names, is_first = [], True
+            rows[sha] = (tree, parents, names)
+        elif text:
+            names.append(text[1:] if is_first and text.startswith("\n") else text)
+            is_first = False
+    return rows
+
+
+def _digests(cb, root: str, spots: list) -> dict[tuple[str, str], str]:
+    """{(commit, path): SHA-256 of what a file or a link holds in that commit}, without those that are none there."""
+    import hashlib
+
+    def asked(option: str, names: list) -> bytes:
+        text = "".join(name + "\n" for name in names)
+        return (cb._git(root, "cat-file", option, data=text.encode("utf-8", "surrogateescape")) or b"") if names else b""
+
+    spots = [spot for spot in dict.fromkeys(spots) if spot[0]]
+    plain = [spot for spot in spots if "\n" not in spot[1]]
+    objects = {}
+    for spot, row in zip(plain, asked("--batch-check", ["%s:%s" % spot for spot in plain]).split(b"\n")):
+        fields = row.split(b" ")
+        if len(fields) == 3 and fields[1] == b"blob" and fields[2].isdigit():
+            objects[spot] = fields[0].decode("ascii", "replace")
+    for spot in spots:
+        if "\n" in spot[1]:  # git reads a name up to the end of the line
+            fields = (cb._tracked_entry(root, *spot) or b"").split(b" ")
+            if fields[1:2] == [b"blob"]:
+                objects[spot] = fields[2].decode("ascii", "replace")
+
+    # Most of the stashes have the same files.
+    wanted, held, at = list(dict.fromkeys(objects.values())), {}, 0
+    out = asked("--batch", wanted)
+    for name in wanted:
+        end = out.find(b"\n", at)
+        if end < 0:
+            break
+        fields, at = out[at:end].split(b" "), end + 1
+        if len(fields) == 3 and fields[2].isdigit():
+            size = int(fields[2])
+            held[name] = hashlib.sha256(out[at : at + size]).hexdigest()
+            at += size + 1
+    return {spot: held[name] for spot, name in objects.items() if name in held}
+
+
+def _committed_production(cb, ctx: dict, base: dict, after: dict) -> list[tuple[str, object, bool]]:
+    """[(production file, digest, whether HEAD does not have that commit at its tip)] of what new commits hold.
+
+    Not counted is what was there before the command: what HEAD or the worktree had, what a merge takes from its parents,
+    and a commit of this branch that is only replayed, as by `git rebase`.
+    """
+    root, gitdir, before = ctx["worktree_root"], ctx["git_common_dir"], base["fingerprint"]
+    old, first, last, tests = before["files"], before["head"] or "", after["head"] or "", base.get("test_paths")
+    rows = _listed_commits(cb, root, _made_commits(cb, root, base, last)[: cb.MAX_PATCHES])
+    if not rows:
+        return []
+    for stash in _stashes(cb, root):  # a stash is a commit, too, with one for its index and one for what was not tracked
+        if stash in rows and stash not in (base.get("stashes") or []):
+            parents = rows.pop(stash)[1]
+            for sha, above in zip(parents[1:], (parents[:1], [])):
+                if sha in rows and rows[sha][1] == above:
+                    del rows[sha]
+
+    tree = cb._head(root, first + "^{tree}") if first else ""
+    spots = [
+        (sha, rel) for sha, row in rows.items() if not tree or row[0] != tree  # only the message is another one
+        for rel in row[2] if cb.classify_path(rel, root, gitdir, None, tests)[0]
+    ]
+    held = _digests(cb, root, spots + [(first, rel) for _, rel in spots])
+    found = []
+    for sha, rel in spots:
+        digest, was = held.get((sha, rel), cb.GONE), held.get((first, rel), cb.GONE)
+        if digest == was == cb.GONE:  # gone again, or a submodule, which is no file
+            digest, was = (cb._tracked_entry(root, commit, rel) for commit in (sha, first))
+        if digest == was or old.get(rel) == digest:
+            continue
+        # The same, when git stores a file otherwise than it writes it, as with other line ends.
+        if sha == last and rel in old and rel not in after["files"] and cb._content_digest(root, rel) == old[rel]:
+            continue
+        if len(rows[sha][1]) > 1 and _is_plain_merge(cb, root, sha, rel):
+            continue
+        found.append((sha, rel, digest))
+    replayed = _replayed(cb, root, first, list(dict.fromkeys(sha for sha, _, _ in found if len(rows[sha][1]) < 2)))
+    return [(rel, digest, sha != last) for sha, rel, digest in found if sha not in replayed]
+
+
+def _is_plain_merge(cb, root: str, merge: str, rel: str) -> bool:
+    """Whether a merge has each part of a file as one of its parents has it.
+
+    A list of names does not tell: it holds every file that both sides have changed, also when git has merged it by itself.
+    """
+    show = ("diff-tree", "--cc", "-p", "-r", "--no-commit-id", "--no-ext-diff", "--no-textconv", merge, "--", rel)
+    return cb._git(root, "--literal-pathspecs", *show) == b""
+
+
+def _replayed(cb, root: str, head: str, commits: list) -> set[str]:
+    """Those of these commits whose patch a commit has as well that `head` is made of."""
+    if not head or not commits:
+        return set()
+    earlier = set(cb._commit_patch_ids(root, head))
+    return {sha for patch_id, sha in cb._patch_ids_by_commit(root, "--no-walk", *commits) if patch_id in earlier}
+
+
+def _not_stashed(cb, root: str, stashes: list, claims: list) -> list:
+    """The claims but for those that an entry of the stash accounts for: `git stash pop` only brings back what it has."""
+    names = list(dict.fromkeys(rel for rel, _, _ in claims))
+    stashes = stashes[:50]
+    held = _digests(cb, root, [(stash + end, rel) for stash in stashes for end in ("", "^1", "^3") for rel in names])
+
+    def is_known(rel: str, digest) -> bool:
+        for stash in stashes:
+            kept, was, untracked = (held.get((stash + end, rel), cb.GONE) for end in ("", "^1", "^3"))
+            if digest == untracked != cb.GONE or digest == kept != was:
+                return True
+        return False
+
+    return [claim for claim in claims if not is_known(claim[0], claim[1])]
 
 
 def _drop_old_baselines(cb, directory: str) -> None:
@@ -2270,41 +2806,44 @@ def _check_production(cb, payload: dict, ctx: dict, cwd: str, line: str) -> None
     after = cb.production_fingerprint(root, gitdir, tests)
     if after is None:
         return
-    written = _written_production(cb, ctx, before, after, tests, bool(base.get("has_history_git")))
-    if isinstance(base.get("stashes"), list):
-        written |= _stashed_production(cb, ctx, before["files"], base["stashes"], tests)
+    claims = _written_production(cb, ctx, base, after)
     artifacts = _text(payload, "artifactDirectoryPath") or None
     if artifacts:
-        written = {rel for rel in written if cb.classify_path(rel, root, gitdir, artifacts, tests)[1] != "artifact_dir"}
-    if written:
+        claims = [c for c in claims if cb.classify_path(c[0], root, gitdir, artifacts, tests)[1] != "artifact_dir"]
+    if claims:
         cb.record_shell_write_bypass(
-            gitdir, base.get("branch") or ctx["branch"], root, base.get("guard"), before, after, sorted(written),
-            lock_timeout=LOCK_TIMEOUT,
+            gitdir, base.get("branch") or ctx["branch"], root, base.get("guard"), before, after,
+            sorted({rel for rel, _, _ in claims}), lock_timeout=LOCK_TIMEOUT, parked=any(parked for _, _, parked in claims),
         )
     else:
         _settle(cb, ctx)
 
 
-def _written_production(cb, ctx: dict, before: dict, after: dict, tests: list | None, moved: bool) -> set[str]:
-    """The production files that hold something else than before a command, unless that is what HEAD has for them."""
-    gitdir, root = ctx["git_common_dir"], ctx["worktree_root"]
-    old, new = before["files"], after["files"]
+def _written_production(cb, ctx: dict, base: dict, after: dict) -> list[tuple[str, object, bool]]:
+    """[(production file, what it holds, whether git keeps that beside HEAD)] for what a command has written.
+
+    Where the content comes from decides, and not what the command is called: whatever git had before is not written now,
+    wherever it is brought to, and what a command has written stays that, wherever git puts it away.
+    """
+    root, before = ctx["worktree_root"], base["fingerprint"]
+    old, first = before["files"], before["head"] or ""
     # A file that is only in `old` is back to what HEAD has. When a commit made it so, that one is looked at below.
-    written = {rel for rel, digest in new.items() if old.get(rel) != digest}
-    if before["head"] != after["head"] and after["head"] and not moved:
-        if before["head"]:
-            out = cb._git(root, "diff", *cb.NAME_FLAGS, before["head"], after["head"])
-        else:
-            out = cb._git(root, "ls-tree", "-r", "-z", "--name-only", after["head"])
-        for raw in (out or b"").split(b"\0"):
-            rel = raw.decode("utf-8", "surrogateescape")
-            if rel and rel not in written and cb.classify_path(rel, root, gitdir, None, tests)[0]:
-                # What was not in `old` was as HEAD had it, and the commit says that it is not any more.
-                if rel not in old or cb._content_digest(root, rel) != old[rel]:
-                    written.add(rel)
+    dirty = [(rel, digest) for rel, digest in after["files"].items() if old.get(rel) != digest]
+    if first != (after["head"] or ""):  # `git reset --soft HEAD~1` leaves in the worktree what was committed
+        had = _digests(cb, root, [(first, rel) for rel, _ in dirty])
+        dirty = [(rel, digest) for rel, digest in dirty if had.get((first, rel)) != digest]
+    claims: list = [(rel, digest, False) for rel, digest in dirty]
+    if isinstance(base.get("tips"), list):
+        claims += _attempt(_committed_production, cb, ctx, base, after) or []
+    stashes = base.get("stashes")
+    if isinstance(stashes, list):
+        stashed = _attempt(_stashed_production, cb, ctx, old, stashes, base.get("test_paths")) or []
+        claims += [(rel, digest, True) for rel, digest in stashed]
+        rest = _attempt(_not_stashed, cb, root, stashes, claims)
+        claims = claims if rest is None else rest
     if after["hidden"] and not before["hidden"]:
-        written |= set(_hidden_files(cb, root)) or {"<hidden-index>"}
-    return written
+        claims += [(rel, "", False) for rel in _hidden_files(cb, root) or ["<hidden-index>"]]
+    return claims
 
 
 def _hidden_files(cb, root: str) -> list[str]:
@@ -2497,8 +3036,9 @@ def _pushed(args: list, current: str) -> tuple[list, bool, bool]:
 
 
 # What git runs by itself, so that no alias can stand for it.
-_GIT_COMMANDS = _GIT_READS | _GIT_SAFE | _GIT_MOVES | frozenset(_GIT_WRITERS) | frozenset(
-    "archive bugreport bundle check-mailmap check-ref-format checkout-index citool clone column commit-graph commit-tree "
+_GIT_COMMANDS = _GIT_READS | _GIT_SAFE | frozenset(_GIT_WRITERS) | frozenset(
+    "am archive bisect bugreport bundle check-mailmap check-ref-format checkout-index citool clone column commit-graph "
+    "commit-tree filter-branch symbolic-ref update-ref "
     "config credential daemon describe diagnose difftool fast-export fast-import fetch-pack fmt-merge-msg format-patch "
     "gc get-tar-commit-id gui hash-object help hook http-push init init-db instaweb interpret-trailers mailinfo mailsplit "
     "maintenance merge-file merge-index merge-tree mergetool mktag mktree multi-pack-index notes pack-objects pack-refs "
@@ -2875,11 +3415,18 @@ def _is_default_branch(cb, gitdir: str, branch: str) -> bool:
     return branch == (name or cb.norm_branch(_origin_head(gitdir)))
 
 
+# As in circuit-breaker.py: they point git elsewhere, or change what it says.
+_GIT_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF",
+    "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+)
+
+
 def _origin_head(gitdir: str) -> str:
     """The full name of the ref that origin/HEAD points to, as git tells it, or "" when it does not in time."""
     import subprocess
 
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX")}
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         proc = subprocess.run(

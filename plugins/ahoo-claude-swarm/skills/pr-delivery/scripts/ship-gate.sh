@@ -23,6 +23,10 @@
 set -euo pipefail
 # git shows every commit as it is stored, and not what refs/replace/* puts in its place.
 export GIT_NO_REPLACE_OBJECTS=1
+# Nor may the caller point git to another repository, index or history than that of the working directory.
+unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX
 
 usage() {
   echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
@@ -179,10 +183,12 @@ if [ -n "$SLICE_FILE" ] && [ ! -f "$SLICE_FILE" ]; then
   exit 1
 fi
 
-# By its full name, which nothing else can be taken for.
+# By its full name, which nothing else can be taken for, and fetched by an explicit refspec: by the short name alone,
+# remote.origin.fetch decides which ref is brought up to date, if any.
 up="refs/remotes/origin/$BASE"
+base_refspec="+refs/heads/$BASE:$up"
 if [ "$LOCAL_ONLY" = 1 ]; then
-  git fetch -q origin "$BASE" 2>/dev/null || echo "NOTE: --local-only skipped offline/missing-origin fetch for $BASE" >&2
+  git fetch -q origin "$base_refspec" 2>/dev/null || echo "NOTE: --local-only skipped offline/missing-origin fetch for $BASE" >&2
   if ! git rev-parse --verify --quiet "$up^{commit}" >/dev/null; then
     if git rev-parse --verify --quiet "refs/heads/$BASE^{commit}" >/dev/null; then
       up="refs/heads/$BASE"
@@ -194,10 +200,19 @@ if [ "$LOCAL_ONLY" = 1 ]; then
       exit 1
     fi
   fi
-elif ! git fetch -q origin "$BASE" || ! git rev-parse --verify --quiet "$up^{commit}" >/dev/null; then
+elif ! git fetch -q origin "$base_refspec" || ! git rev-parse --verify --quiet "$up^{commit}" >/dev/null; then
   log_event "REJECT" "missing_base_ref"
   echo "REJECT: cannot fetch $up" >&2
   exit 1
+else
+  # What the remote has just said is in FETCH_HEAD. A ref that says anything else is not the base.
+  fetched_sha=$(git rev-parse --verify --quiet "FETCH_HEAD^{commit}" 2>/dev/null || echo "")
+  up_sha=$(git rev-parse --verify --quiet "$up^{commit}" 2>/dev/null || echo "")
+  if [ -z "$fetched_sha" ] || [ "$fetched_sha" != "$up_sha" ]; then
+    log_event "REJECT" "missing_base_ref" "" "" "fetch_head_mismatch"
+    echo "REJECT: $up is at ${up_sha:-nothing}, but origin has just sent ${fetched_sha:-nothing}" >&2
+    exit 1
+  fi
 fi
 # Now that the base is what the remote has: only it, and no local note of what the trunk is, can loosen the policy.
 read_policy --base "$up"

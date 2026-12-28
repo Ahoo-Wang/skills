@@ -5135,4 +5135,90 @@ out(cb._new_severe(before, st))
       assert.match(evHead.stdout, /^GATES_STATUS passed_head$/m);
     }
   });
+
+  test("Wave 2 R2 (F-20, W2-R2-N3, W2-R2-N4): PR refs ignored for inheritance, squash-merged reused branch settles critic, partial resets sum prev_rounds", () => {
+    // F-20: fetched origin/pr/*, origin/pull/*, origin/merge-requests/*, and arbitrary origin/zz do NOT switch off inheritance
+    {
+      const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+      assert.equal(repo.implement().code, 0);
+      const counts = [4, 2, 1];
+      for (let i = 0; i < counts.length; i++) {
+        repo.commit({ "src/app.py": `x = ${i + 2}\n` });
+        const fsList = Array.from({ length: counts[i] }, (_, k) => finding(`F-${k + 1}`, "src/app.py", "medium"));
+        repo.review(fsList);
+      }
+      assert.equal(repo.state().breaker.rule, "round3_non_convergence");
+      const sha = git(repo.work, "rev-parse", "HEAD");
+      for (const ref of [
+        "refs/remotes/origin/feat/sample",
+        "refs/remotes/origin/pr/12",
+        "refs/remotes/origin/pull/12",
+        "refs/remotes/origin/merge-requests/12",
+        "refs/remotes/origin/zz",
+      ]) {
+        git(repo.work, "update-ref", ref, sha);
+      }
+      git(repo.work, "checkout", "-qb", "feat/f20-renamed");
+      const ins = py("out(cb.inspect_scope(sys.argv[1], 'feat/f20-renamed', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      assert.equal(ins.guard?.rule, "round3_non_convergence", `F-20: PR/arbitrary refs must not drop breaker: ${JSON.stringify(ins)}`);
+    }
+
+    // W2-R2-N3: PR #1 on feat/reuse (C1 rejected, C2 approved by same critic, squash-merged into main) ->
+    // new PR #2 reusing branch name feat/reuse must NOT fail with critic_disagreement or critic_objection.
+    {
+      const repo = new Repo("feat/reuse");
+      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+      repo.commit({ "README.md": "pr1 buggy\n" });
+      assert.equal(recordCritic(repo, { model: "gemini-4-neon-high", verdict: "changes_requested", openBlocking: 1 }).status, 0);
+      repo.commit({ "README.md": "pr1 fixed\n" });
+      assert.equal(recordCritic(repo, { model: "gemini-4-neon-high", verdict: "approved", openBlocking: 0 }).status, 0);
+      // Squash-merge PR #1 into main (so C2's tree is in origin/main, but C1 is NOT)
+      git(repo.work, "checkout", "-q", "main");
+      write(path.join(repo.work, "README.md"), "pr1 fixed\n");
+      git(repo.work, "add", "-A");
+      git(repo.work, "commit", "-qm", "squash merge PR #1");
+      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+      git(repo.work, "branch", "-qD", "feat/reuse");
+
+      // PR #2 reuses feat/reuse on top of updated main (T1 slice, fresh Opus approval)
+      git(repo.work, "checkout", "-qb", "feat/reuse", "main");
+      repo.slice("s-reuse-2", "T1-trivial");
+      repo.commit({ "docs.md": "pr2 change\n" });
+      const rev2 = repo.review([], { receipt: approving(repo), base: "origin/main" });
+      assert.equal(rev2.code, 0);
+      assert.deepEqual(approve(repo, rev2.receipt, { base: "origin/main", critic: false }), [0, "APPROVED: approved"]);
+    }
+
+    // W2-R2-N4: repeated partial-diff fresh reviews under balanced (t4_or_r3) must sum prev_rounds (not max)
+    {
+      const repo = slicedRepo("T2-localized", { "src/app.py": "v = 1\n" });
+      write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+      // R1 fresh review on c1
+      const r1 = repo.review([], { receipt: approving(repo), base: "origin/main" });
+      assert.equal(r1.code, 0);
+      const fakeBase = git(repo.work, "rev-parse", "HEAD");
+      git(repo.work, "branch", "fakebase", fakeBase);
+
+      // c2 resumed (round 1), then partial fresh from fakebase
+      repo.commit({ "src/app.py": "v = 2\n" });
+      assert.equal(repo.run("rereview", { resume: r1.sid, base: "origin/main", findings: [], receipt: approving(repo, { independence: "resumed" }) }).code, 0);
+      assert.equal(repo.review([], { base: "fakebase", receipt: approving(repo, { base_sha: fakeBase }) }).code, 0);
+
+      // c3 resumed (round 2), then partial fresh from fakebase
+      repo.commit({ "src/app.py": "v = 3\n" });
+      assert.equal(repo.run("rereview", { resume: r1.sid, base: "origin/main", findings: [], receipt: approving(repo, { independence: "resumed" }) }).code, 0);
+      assert.equal(repo.review([], { base: "fakebase", receipt: approving(repo, { base_sha: fakeBase }) }).code, 0);
+
+      // c4 resumed (round 3 >= 3 under balanced t4_or_r3) -> MUST require fresh review!
+      repo.commit({ "src/app.py": "v = 4\n" });
+      const rFinal = repo.run("rereview", { resume: r1.sid, base: "origin/main", findings: [], receipt: approving(repo, { independence: "resumed" }) });
+      assert.equal(rFinal.code, 0);
+      const b = bindingOf(repo.work, "--base", "origin/main");
+      const ap = repo.cb(["approval", "--receipt", rFinal.receipt, "--base", "origin/main", "--tree", b.tree, "--patch-id", b.patch_id]);
+      assert.equal(ap.status, 75, `W2-R2-N4: 3 accumulated rounds across partial resets must hold: ${ap.stdout} ${ap.stderr}`);
+      assert.match(ap.stdout, /fresh_review_required/);
+    }
+  });
 });

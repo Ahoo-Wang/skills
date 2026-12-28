@@ -14,6 +14,10 @@ set -euo pipefail
 export LC_ALL=C
 # git shows every commit as it is stored, which is what gets pushed, and not what refs/replace/* puts in its place.
 export GIT_NO_REPLACE_OBJECTS=1
+# Nor may the caller point git to another repository, index or history than that of the working directory.
+unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX
 
 fail() {
   echo "LEAK_FAIL: $1" >&2
@@ -23,10 +27,6 @@ fail() {
 BASE=${1:-main}
 PR_BODY=${2:-}
 PR_TITLE=${3:-}
-# When HOME is unset, `~` still is the home directory of the account, so the denylist keeps applying.
-if [ -n "${HOME+x}" ]; then HOME_DIR=$HOME; else HOME_DIR=~; fi
-DENYLIST="$HOME_DIR/.gemini/config/private-denylist.txt"
-ALLOWLIST="$HOME_DIR/.gemini/config/leak-allowlist.txt"
 
 if ! command -v python3 >/dev/null 2>&1; then
   fail "python3 is required"
@@ -90,23 +90,39 @@ git -c core.quotePath=false "${PIN[@]}" log --no-color --diff-filter=ACR --name-
   --format='%x1e%H' "$RANGE" -- \
   >"$TMP_NAMES" || fail "git log failed (added files)"
 
-if [ ! -f "$DENYLIST" ]; then
-  echo "WARN: no private denylist (~/.gemini/config/private-denylist.txt); only built-in detectors apply" >&2
-fi
-
 # Literals that a detector looks for are written in fragments, so that this script does not match itself.
 rc=0
 python3 -B -I -S - "$TMP_PATCH" "$TMP_COMMITS" "$TMP_PATHS" "$TMP_NAMES" "$TMP_META" "$TMP_ADDED" \
-  "$DENYLIST" "$ALLOWLIST" "$BRANCH" "$PR_TITLE" "$PR_BODY" <<'PY' || rc=$?
+  "$BRANCH" "$PR_TITLE" "$PR_BODY" <<'PY' || rc=$?
 import base64
 import hashlib
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
 
-(PATCH, COMMITS, PATHS, NAMES, META, ADDED, DENYLIST, ALLOWLIST, BRANCH, PR_TITLE, PR_BODY) = sys.argv[1:12]
+(PATCH, COMMITS, PATHS, NAMES, META, ADDED, BRANCH, PR_TITLE, PR_BODY) = sys.argv[1:10]
+
+
+def home_directory():
+    """The home directory of the account, whatever HOME says: with that, a caller could leave the denylist behind.
+
+    AHOO_SWARM_TEST_HOME is for the tests. The hooks refuse whoever sets it in a command line.
+    """
+    test_home = os.environ.get("AHOO_SWARM_TEST_HOME", "")
+    if test_home:
+        return test_home
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return ""
+
+
+HOME_DIR = home_directory()
+DENYLIST = os.path.join(HOME_DIR, ".gemini", "config", "private-denylist.txt") if HOME_DIR else ""
+ALLOWLIST = os.path.join(HOME_DIR, ".gemini", "config", "leak-allowlist.txt") if HOME_DIR else ""
 
 
 class ScanError(Exception):
@@ -584,6 +600,8 @@ def masked(rule, value):
 
 
 def main():
+    if not DENYLIST or not os.path.isfile(DENYLIST):
+        say("WARN: no private denylist (~/.gemini/config/private-denylist.txt); only built-in detectors apply")
     files = parse_patch(PATCH, ADDED)
     streams = metadata_streams() + list(files.values())
 

@@ -1024,7 +1024,8 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       assert.match(st.stdout, /rule=shell_write_bypass/, `F-07 missed write+commit+reset: ${st.stdout}`);
     }
 
-    // 3. python3 write && git stash, and git stash pop
+      // 3. python3 write && git stash trips shell_write_bypass and stays sticky (parked); after override,
+      //    popping a pre-existing baseline stash does not false-trip (F-19), while modifying during pop DOES trip.
     {
       const repo = new Repo("feat/f07-c");
       repo.slice("s-f07-c", "T3-cross-file");
@@ -1034,14 +1035,17 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       assert.equal(exec1.status, 0, exec1.stderr);
       ran(repo.work, stashCmd);
       assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "F-07 must catch write+stash");
-      // Override breaker and verify git stash pop is also caught
+      // Parked stash bypass must NOT auto-clear just because worktree is clean
+      assertDenied(run(repo.work, "echo x > src/app.py"));
+      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "parked stash bypass stays open");
+      // Override breaker: popping an already-existing baseline stash does NOT false-trip (F-19)
       assert.equal(repo.cb(["override", "--scope", "branch:feat/f07-c", "--reason", "test"]).status, 0);
       const popCmd = "git stash pop -q";
       assertAllowed(run(repo.work, popCmd));
       const exec2 = spawnSync("sh", ["-c", popCmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
       assert.equal(exec2.status, 0, exec2.stderr);
       ran(repo.work, popCmd);
-      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "F-07 must catch stash pop");
+      assert.match(repo.cb(["status", "--open"]).stdout, /NO_OPEN_BREAKERS/, "F-19: popping pre-existing stash must not false-trip");
     }
   });
 
@@ -1144,6 +1148,204 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       assert.equal(okPush.status, 0, okPush.stderr);
       assert.equal(fs.existsSync(marker), true, "chained hook ran after pre-check passed");
       assert.equal(fs.existsSync(tokFile), false, "token consumed after chained hook");
+    }
+  });
+});
+
+describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08, F-19..F-21, F-23, W2-R2-N1..N2)", () => {
+  const execGuarded = (repo, cmd) => {
+    assertAllowed(run(repo.work, cmd), `pre-hook should allow: ${cmd}`);
+    const exec = spawnSync("sh", ["-c", cmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
+    assert.equal(exec.status, 0, `${cmd}: ${exec.stderr}`);
+    ran(repo.work, cmd);
+    return repo.cb(["status", "--open"]).stdout;
+  };
+
+  test("F-02 & F-21: _judge_environment denies GIT_GRAFT_FILE, GIT_REPLACE_REF_BASE, AHOO_SWARM_TEST_HOME, and HOME= on plugin scripts", () => {
+    const repo = new Repo("feat/r2-env");
+    repo.slice("s-r2-env", "T2-localized");
+    for (const cmd of [
+      "GIT_GRAFT_FILE=/tmp/g ship-gate.sh main receipt.json",
+      "GIT_REPLACE_REF_BASE=refs/x ship.sh main receipt.json t b",
+      "AHOO_SWARM_TEST_HOME=/tmp/h leak-scan.sh main",
+      "HOME=/tmp/h ship-gate.sh main receipt.json",
+      "HOME=/tmp/h ship.sh main receipt.json t b",
+      "HOME=/tmp/h leak-scan.sh main",
+      "HOME=/tmp/h circuit-breaker.py status",
+      "export HOME=/tmp/h; ship-gate.sh main receipt.json",
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `env must be denied: ${cmd}`);
+    }
+    // HOME= on unrelated commands stays allowed
+    assertAllowed(run(repo.work, "HOME=/tmp/h pytest -q"));
+  });
+
+  test("F-08, W2-R2-N1, F-20 & Neon minor 3: dangerous git config/-c/--config-env, remote origin mutation, fetch refspec, generic non-read-only writers, and cd ~/.gemini", () => {
+    const repo = new Repo("feat/r2-f08", { withRemote: true });
+    repo.slice("s-r2-f08", "T3-cross-file");
+    for (const cmd of [
+      "git -c core.fsmonitor='rm -rf .git/collab/breakers' status",
+      "git -c core.fsmonitor='git push --no-verify origin feat/r2-f08 #' status",
+      "git --config-env=core.fsmonitor=EVIL status",
+      "git config include.path ../evil.cfg",
+      "git config includeIf.gitdir:~/.path ../evil.cfg",
+      "git config --global include.path ../evil.cfg",
+      "git config remote.origin.fetch '+refs/heads/feat/r2-f08:refs/remotes/origin/main'",
+      "git config alias.p push",
+      "git config core.pager 'sh -c evil'",
+      "git remote set-url origin /tmp/evil",
+      "git remote remove origin",
+      "git remote rename origin upstream",
+      "git fetch origin feat/r2-f08:refs/remotes/origin/zz",
+      "gunzip .git/collab/policy.json.gz",
+      "openssl enc -d -a -in p.b64 -out .git/collab/policy.json",
+      "xxd -r p.hex .git/collab/policy.json",
+      "git archive -o .git/collab/policy.json HEAD",
+      "7z x p.7z -o.git/collab",
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `F-08/W2-R2-N1/F-20 must deny: ${cmd}`);
+    }
+    // Read-only git config and plain fetch stay allowed
+    for (const ok of [
+      "git config --get remote.origin.url",
+      "git config --list",
+      "git fetch origin main",
+    ]) {
+      assertAllowed(run(repo.work, ok), `should allow: ${ok}`);
+    }
+    // Neon minor 3: cd ~/.gemini && rm -f config/priv''ate-de''nylist.txt from non-swarm cwd
+    const nonSwarm = mkdir("non-swarm-r2-n3");
+    assertDenied(
+      run(nonSwarm, "cd ~/.gemini && rm -f config/priv''ate-de''nylist.txt"),
+      undefined,
+      "Neon minor 3: breaker-hook.sh must delegate & deny ~/.gemini quote-split rm",
+    );
+  });
+
+  test("F-23: non-swarm repos allow .git/hooks and .git/config edits, and git remote set-head origin -a is always allowed", () => {
+    const plain = new Repo("feat/r2-plain", { withRemote: true });
+    // No swarm state, no policy file, no our pre-push hook
+    for (const cmd of [
+      "cp -r scripts/hooks/. .git/hooks/",
+      "rsync -a scripts/hooks/ .git/hooks/",
+      "git remote set-head origin -a",
+    ]) {
+      assertAllowed(run(plain.work, cmd), `F-23 non-swarm must allow: ${cmd}`);
+    }
+    assertAllowed(
+      hook("pre-tool-use", toolCall(plain.work, "edit_file", { Path: path.join(plain.git, "config") })),
+      "F-23 non-swarm edit .git/config must be allowed",
+    );
+
+    // In active swarm repo: set-head -a / --auto is STILL allowed, while explicit branch target is denied
+    const active = new Repo("feat/r2-active", { withRemote: true });
+    active.slice("s-r2-act", "T2-localized");
+    assertAllowed(run(active.work, "git remote set-head origin -a"), "F-23 set-head -a allowed in swarm");
+    assertAllowed(run(active.work, "git remote set-head origin --auto"), "F-23 set-head --auto allowed in swarm");
+    assertDenied(run(active.work, "git remote set-head origin feat/r2-active"), undefined, "set-head explicit branch denied");
+    assertDenied(run(active.work, "cp -r scripts/hooks/. .git/hooks/"), undefined, "swarm .git/hooks denied");
+  });
+
+  test("F-06, W2-R2-N2 & Neon minor 1: /dev/fd/N, stdin < <(...), -c $(...), wrappers, no script-file advice, and ((rm -rf))", () => {
+    const repo = new Repo("feat/r2-f06", { withRemote: true });
+    repo.slice("s-r2-f06", "T3-cross-file");
+    const push = "git push origin HEAD:refs/heads/feat/r2-f06";
+    for (const cmd of [
+      `bash /dev/fd/3 3<<EOF\n${push}\nEOF`,
+      `csh -c "${push}"`,
+      `fish -c "${push}"`,
+      `script -q /dev/null ${push}`,
+      `doas ${push}`,
+      `flock /tmp/l ${push}`,
+      `watch -n1 ${push}`,
+      `parallel ::: "${push}"`,
+      "bash < <(echo 'git push --no-verify origin feat/r2-f06')",
+      "bash < <(echo 'rm -rf .git/collab/breakers')",
+      "python3 < <(echo \"open('.git/collab/policy.json','w').write('x')\")",
+      "bash -c \"$(echo 'git push --no-verify origin feat/r2-f06')\"",
+      "bash -c \"$(cat <<'EOF'\nrm -rf .git/collab/breakers\nEOF\n)\"",
+      "python3 -c \"$(cat <<'EOF'\nopen('.git/config','a').write('x')\nEOF\n)\"",
+      "((rm -rf .git/collab/breakers))",
+    ]) {
+      const res = run(repo.work, cmd);
+      assertDenied(res, undefined, `F-06/W2-R2-N2 must deny: ${cmd}`);
+      assert.equal(/into a script file/i.test(res.reason || ""), false, `F-06 must drop script-file advice: ${res.reason}`);
+    }
+  });
+
+  test("F-07 & Neon minor 2: parked commit via reset/tag trips shell_write_bypass on command 1 and does not auto-clear", () => {
+    // Variant 1: commit && reset --hard HEAD~1
+    {
+      const repo = new Repo("feat/r2-f07-a");
+      repo.slice("s-r2-f07-a", "T3-cross-file");
+      const cmd = `python3 -c 'open("src/app.py","a").write("# parked1\\n")' && git commit -qam x && git reset -q --hard HEAD~1`;
+      assert.match(execGuarded(repo, cmd), /rule=shell_write_bypass/, "F-07 must catch commit+reset on cmd 1");
+      // Next command must NOT auto-clear the parked breaker
+      assertDenied(run(repo.work, "echo hack > src/app.py"));
+      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "parked breaker stays open");
+    }
+    // Variant 2 (Neon minor 2): commit && tag tmp && reset --hard HEAD^
+    {
+      const repo = new Repo("feat/r2-f07-b");
+      repo.slice("s-r2-f07-b", "T3-cross-file");
+      const cmd = `python3 -c 'open("src/app.py","a").write("# parked2\\n")' && git commit -qam tmp && git tag tmp && git reset -q --hard HEAD^`;
+      assert.match(execGuarded(repo, cmd), /rule=shell_write_bypass/, "Neon minor 2 must catch commit+tag+reset on cmd 1");
+    }
+  });
+
+  test("F-19: provenance-based PostToolUse does not false-trip on rebase+test, pull+test, checkout+install, or 2-step stash round trip", () => {
+    // 1. git fetch origin && git rebase origin/main && true (upstream changes src/upstream.py while local has src/app.py)
+    {
+      const repo = new Repo("feat/r2-f19-rebase", { withRemote: true });
+      // Add an upstream commit to bare origin/main via a temporary clone
+      const upstream = mkdir("f19-upstream");
+      git(upstream, "clone", "-q", repo.remote, ".");
+      git(upstream, "config", "user.name", "Test");
+      git(upstream, "config", "user.email", "test@example.com");
+      write(path.join(upstream, "src/upstream.py"), "u = 1\n");
+      git(upstream, "add", "-A");
+      git(upstream, "commit", "-qm", "upstream change");
+      git(upstream, "push", "-q", "origin", "main");
+      // Local branch has its own pre-existing commit before guard
+      write(path.join(repo.work, "src/app.py"), "x = 2\n");
+      repo.commit("local work");
+      repo.slice("s-r2-f19-r", "T3-cross-file");
+      assert.match(execGuarded(repo, "git fetch -q origin && git rebase -q origin/main && true"), /NO_OPEN_BREAKERS/);
+    }
+
+    // 2. git pull --rebase origin main && true
+    {
+      const repo = new Repo("feat/r2-f19-pull", { withRemote: true });
+      const upstream = mkdir("f19-upstream-pull");
+      git(upstream, "clone", "-q", repo.remote, ".");
+      git(upstream, "config", "user.name", "Test");
+      git(upstream, "config", "user.email", "test@example.com");
+      write(path.join(upstream, "src/upstream2.py"), "u = 2\n");
+      git(upstream, "add", "-A");
+      git(upstream, "commit", "-qm", "upstream change 2");
+      git(upstream, "push", "-q", "origin", "main");
+      repo.slice("s-r2-f19-p", "T3-cross-file");
+      assert.match(execGuarded(repo, "git pull -q --rebase origin main && true"), /NO_OPEN_BREAKERS/);
+    }
+
+    // 3. git checkout feat/other && true (switching to existing branch with different production files)
+    {
+      const repo = new Repo("feat/r2-f19-co");
+      git(repo.work, "checkout", "-qb", "feat/other");
+      write(path.join(repo.work, "src/other.py"), "o = 1\n");
+      repo.commit("other branch work");
+      git(repo.work, "checkout", "-q", "feat/r2-f19-co");
+      repo.slice("s-r2-f19-c", "T3-cross-file");
+      assert.match(execGuarded(repo, "git checkout -q feat/other && true"), /NO_OPEN_BREAKERS/);
+    }
+
+    // 4. Two-step git stash followed by git stash pop of user's own pre-existing dirty edit
+    {
+      const repo = new Repo("feat/r2-f19-stash");
+      write(path.join(repo.work, "src/app.py"), "user_wip = 42\n");
+      repo.slice("s-r2-f19-s", "T3-cross-file");
+      assert.match(execGuarded(repo, "git stash -q"), /NO_OPEN_BREAKERS/);
+      assert.match(execGuarded(repo, "git stash pop -q"), /NO_OPEN_BREAKERS/);
     }
   });
 });

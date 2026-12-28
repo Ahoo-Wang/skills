@@ -205,7 +205,7 @@ def _is_full_sha(value) -> bool:
 # whatever its flags are.
 _GIT_ENV = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF",
-    "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
 )
 
 
@@ -916,7 +916,8 @@ def _new_scope_state(scope_key: str) -> dict:
         "heads": [],  # the newest commits that this work was seen on, the last one last: {sha, tree, patch_id} or its sha
         "lineage": _fresh_lineage(),
         "waivers": [],  # what the user has decided about one tree or patch: override --fresh and --critic
-        "shell_writes": None,  # {paths: {file: what it was before}, prev_breaker} while shell_write_bypass is open
+        # {paths: {file: what it was before}, prev_breaker, parked: whether git has more of it} while shell_write_bypass is open
+        "shell_writes": None,
         "breaker": None,
         "updated_at": None,
     }
@@ -938,7 +939,7 @@ def _reset_lineage(lineage: dict, base_sha: str) -> dict:
         "rework": None,
         "reset_base_sha": base_sha,
         "prev_rework": lineage.get("rework") or lineage.get("prev_rework"),
-        "prev_rounds": max(lineage.get("rounds", 0), lineage.get("prev_rounds", 0)),
+        "prev_rounds": lineage.get("rounds", 0) + lineage.get("prev_rounds", 0),
     }
 
 
@@ -1360,12 +1361,13 @@ def _add_head(st: dict, sha, tree: str = "", patch_id: str = "", cwd: str = "", 
     """Remember a commit that this work was seen on. `cwd` is where git knows it.
 
     A commit that another branch of origin has already, or `base` when that is given, is only where this work begins.
+    But the ref of a pull request has it because of this work.
     """
     if not _is_full_sha(sha):
         return
     is_known = any(_head_sha(entry) == sha for entry in st["heads"])
     if cwd and not is_known:
-        if _origin_branches_with(cwd, sha) - _branches_of(st):
+        if any(not _is_request_ref(name) for name in _origin_branches_with(cwd, sha) - _branches_of(st)):
             return
         if base and _git(cwd, "merge-base", "--is-ancestor", sha, _remote_name(base)) is not None:
             return
@@ -1599,14 +1601,47 @@ def _carry_base(run: dict) -> tuple[str, str]:
     return run["gitdir"], next((sha for sha in trunks if sha), "")
 
 
-def _other_remote_refs(gitdir: str, own_branches: set[str]) -> list[str]:
-    """The tips of all branches of origin but `own_branches`. origin/HEAD is only another name of one of them."""
+def _is_request_ref(name: str) -> bool:
+    """Whether a branch of origin only mirrors what somebody asks to merge, as `git fetch` can be told to do it."""
+    return name.lower().startswith(("pr/", "pull/", "merge-requests/"))
+
+
+def _is_base_branch(name: str, extra: set[str] | frozenset[str] = frozenset()) -> bool:
+    """Whether a branch of origin, by its short name, is one that changes are cut from. `extra` are more of them.
+
+    Any other may have been pushed or fetched there with the very commit that was stopped, and proves nothing about it.
+    """
+    if not name or name == "HEAD" or _is_request_ref(name):
+        return False
+    return name in ("main", "master", "develop") or name.startswith("release/") or name in extra
+
+
+def _origin_default_branch(gitdir: str) -> str:
+    """The short name of the branch that origin/HEAD leads to; "" without one, or when it is no branch to start from."""
+    remote = "refs/remotes/origin/"
+    full = _symbolic_target(gitdir, remote + "HEAD")
+    name = full[len(remote) :] if full.startswith(remote) else ""
+    return "" if _is_request_ref(name) else name
+
+
+def _extra_bases(run: dict) -> frozenset[str]:
+    """What else is a base branch for a run: what origin/HEAD names, unless some scope works on it, and its own base."""
+    default = _origin_default_branch(run["gitdir"])
+    if default == run["branch"] or default in run.setdefault("_merged_cache", {}).get("scoped", set()):
+        default = ""
+    return frozenset((default, norm_branch(run.get("base") or ""))) - {""}
+
+
+def _other_remote_refs(
+    gitdir: str, own_branches: set[str], extra_bases: set[str] | frozenset[str] = frozenset()
+) -> list[str]:
+    """The tips of all base branches of origin but `own_branches`. origin/HEAD is only another name of one of them."""
     found = []
     listing = _git_line(gitdir, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin")
     for line in listing.splitlines():
         sha, _, ref = line.strip().partition(" ")
         name = ref[len("refs/remotes/origin/") :]
-        if name != "HEAD" and name not in own_branches and _is_full_sha(sha):
+        if _is_base_branch(name, extra_bases) and name not in own_branches and _is_full_sha(sha):
             found.append(sha)
     return list(dict.fromkeys(found))
 
@@ -1619,29 +1654,35 @@ def _origin_branches_with(where: str, sha: str) -> set[str]:
 
 
 def _is_published(run: dict, sha: str) -> bool:
-    """Whether a branch of origin has a commit already that neither this run nor any scope is about.
+    """Whether a base branch of origin has a commit already that neither this run nor any scope is about.
 
     What a release or integration branch has is where a change begins, whoever was seen on it, and no part of it. But to
-    push a commit that was stopped, and then to rename its branch, does not make it such a one. Asked once per run.
+    push a commit that was stopped, and then to rename its branch, does not make it such a one, and neither does a pull
+    request that has it. Asked once per run.
     """
     cache, key = run.setdefault("_merged_cache", {}), ("origin", sha)
     if key not in cache:
         cache[key] = _origin_branches_with(run["gitdir"], sha)
-    return bool(cache[key] - cache.get("scoped", set()) - {run["branch"]})
+    names, extra = cache[key] - cache.get("scoped", set()) - {run["branch"]}, _extra_bases(run)
+    return any(_is_base_branch(name, extra) for name in names)
 
 
-def _commit_patch_ids(where: str, *revisions: str) -> dict[str, str]:
-    """{verbatim patch id: the newest commit that has it} of the commits that `git log` lists for these arguments."""
+def _patch_ids_by_commit(where: str, *revisions: str) -> list[tuple[str, str]]:
+    """[(verbatim patch id, commit)] of the commits that `git log` lists for these arguments, in its order."""
     clean_env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
     log = ("-c", "diff.suppressBlankEmpty=false", "-c", "log.showRoot=true", "log", "--no-show-signature", "--no-merges")
     log += ("-n", str(MAX_PATCHES), "--format=commit %H", "-p", *DIFF_FLAGS)
     diff = _git(where, *log, *revisions, "--", extra_env=clean_env)
     out = _git(where, "patch-id", "--verbatim", data=diff, extra_env=clean_env) if diff else None
+    pairs = (line.strip().partition(" ")[::2] for line in (out or b"").decode("ascii", "replace").splitlines())
+    return [(patch_id, sha) for patch_id, sha in pairs if _is_full_sha(patch_id) and _is_full_sha(sha)]
+
+
+def _commit_patch_ids(where: str, *revisions: str) -> dict[str, str]:
+    """{verbatim patch id: the newest commit that has it} of the commits that `git log` lists for these arguments."""
     found: dict[str, str] = {}
-    for line in (out or b"").decode("ascii", "replace").splitlines():
-        patch_id, _, sha = line.strip().partition(" ")
-        if _is_full_sha(patch_id) and _is_full_sha(sha):
-            found.setdefault(patch_id, sha)
+    for patch_id, sha in _patch_ids_by_commit(where, *revisions):
+        found.setdefault(patch_id, sha)
     return found
 
 
@@ -1649,7 +1690,7 @@ def _carried(run: dict) -> tuple[frozenset, frozenset]:
     """(the commits, their trees) that this change brings to its base. Asks git at most once per run.
 
     Without a known base that is all of the history: what somebody has stopped is not let go for that. But a trunk
-    without a remote one is no change of anything. When nobody has named the base, neither is what another branch of
+    without a remote one is no change of anything. When nobody has named the base, neither is what another base branch of
     origin has: this one may be cut from a release branch. As in _is_published(), those with a scope do not count.
     """
     cache = run.setdefault("_merged_cache", {})
@@ -1660,7 +1701,7 @@ def _carried(run: dict) -> tuple[frozenset, frozenset]:
         if where and (base or run["branch"] not in ("main", "master")):
             log = ("log", "--no-show-signature", "--topo-order", "--format=%H %T", tip)
             own = {run["branch"]} | cache.get("scoped", set())
-            others = [] if run.get("base") else _other_remote_refs(run["gitdir"], own)
+            others = [] if run.get("base") else _other_remote_refs(run["gitdir"], own, _extra_bases(run))
             out = _git(where, *log, "--not", *([base] if base else []), *others, "--") if others else None
             if out is None:
                 out = _git(where, *log, *(("--not", base) if base else ()), "--")
@@ -2086,7 +2127,7 @@ def _merge_base(root: str, head: str, ref: str) -> str:
     return _git_line(root, "merge-base", head if ref in ("HEAD", "@") else _remote_name(ref), head)
 
 
-def _is_base_branch(ctx: dict, root: str, head: str, ref: str, given: str) -> bool:
+def _names_base(ctx: dict, root: str, head: str, ref: str, given: str) -> bool:
     """Whether `ref`, whose merge base with HEAD is `given`, names a base branch as _change_base() describes it."""
 
     def full_name(name: str) -> str:
@@ -2125,7 +2166,7 @@ def _base_tip(ctx: dict, base_ref: str) -> str:
             return ""  # it shares no history with HEAD
         return _git_line(root, "rev-parse", "--verify", "--quiet", _remote_name(ref) + "^{commit}")
 
-    named = [base_ref] if _is_base_branch(ctx, root, head, base_ref, _merge_base(root, head, base_ref)) else []
+    named = [base_ref] if _names_base(ctx, root, head, base_ref, _merge_base(root, head, base_ref)) else []
     return next((found for found in map(tip, named + _trunks(ctx["branch"])) if found), "")
 
 
@@ -2148,7 +2189,7 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False)
     if base_ref and not given:
         _warn("WARNING: base %s has no merge base with HEAD" % sanitize_message_token(base_ref))
         return ""
-    if _is_base_branch(ctx, root, head, base_ref, given):
+    if _names_base(ctx, root, head, base_ref, given):
         return given
     trunk = next((found for found in map(merge_base, _trunks(ctx["branch"])) if found), "")
     # What the trunk holds is no part of this change, however old the base is that somebody has noted down.
@@ -3917,13 +3958,14 @@ def _own_entry(gitdir: str, branch: str, cwd: str) -> dict | None:
 
 def record_shell_write_bypass(
     gitdir: str, branch: str, cwd: str, guard: dict | None, before: dict | None, after: dict | None, paths,
-    lock_timeout: float = 1.0,
+    lock_timeout: float = 1.0, parked: bool = False,
 ) -> dict | None:
     """Block a scope in which a shell command has written production code that `guard` refuses to edit.
 
     `guard` is that of inspect_scope(), `before` and `after` are production_fingerprint() around the command, and `paths`
     are the files that it has written. What each of them was before the first such command is kept, for
-    settle_shell_writes(). Returns the breaker, or None when nothing was stored.
+    settle_shell_writes(). `parked` says that a stash or a commit beside HEAD has some of it, from where git brings it
+    back at any time. Returns the breaker, or None when nothing was stored.
     """
     del after  # `paths` says what has changed; the files themselves tell what they are when it is settled
     written = sorted({p for p in paths or () if isinstance(p, str) and p})
@@ -3955,7 +3997,9 @@ def record_shell_write_bypass(
             reason = "a shell command has written production code past the guard: " + names
             breaker = trip(st, SHELL_WRITE_RULE, action, "block", reason, head_sha=head, where=gitdir)
             breaker.update(paths=sorted(paths_map), baseline_head=baseline)
-            st["shell_writes"] = {"paths": paths_map, "prev_breaker": prev_breaker}
+            # Once parked, it stays so, whatever later commands write: only _close_breaker() forgets it.
+            is_parked = bool(writes.get("parked") or parked)
+            st["shell_writes"] = {"paths": paths_map, "prev_breaker": prev_breaker, "parked": is_parked}
             _mark_rework(st, "shell_write")
             _add_head(st, head, cwd=gitdir)
             _save_state(entry["path"], st, loaded_seq)
@@ -4004,13 +4048,17 @@ def _is_as_committed(root: str, rel: str, head: str, baseline: str) -> bool:
 def settle_shell_writes(gitdir: str, branch: str, cwd: str, lock_timeout: float = 1.0) -> bool:
     """Close shell_write_bypass once every file is back to what it was before a shell wrote it; whether it did.
 
-    The breaker that was open before, if any, is open again then.
+    The breaker that was open before, if any, is open again then. What was parked in a commit or a stash leaves the
+    worktree as it was, and comes back with one `git cherry-pick` or `git stash pop`: that is for an implement run or the
+    user to resolve.
     """
 
     def is_pending(entry: dict | None) -> bool:
         st = entry["state"] if entry else None
         breaker = st["breaker"] if st else None
-        return bool(breaker and breaker["rule"] == SHELL_WRITE_RULE and st["shell_writes"])
+        if not breaker or breaker["rule"] != SHELL_WRITE_RULE or not st["shell_writes"]:
+            return False
+        return not st["shell_writes"].get("parked")
 
     if _is_synthetic() or not is_pending(_own_entry(gitdir, branch, cwd)):
         return False
@@ -4638,13 +4686,31 @@ def decide_approval(
     def is_yes(c: dict) -> bool:
         return c["verdict"] == "approved" and c["open_blocking"] == 0
 
-    def is_settled(c: dict) -> bool:
+    def in_base(c: dict) -> bool:
         """Whether the base has already what a critic has judged. A commit that was amended away is in no base."""
         where, tip = _carry_base(run)
         sha = c.get("head_sha")
         if not _is_full_sha(tip) or not _is_full_sha(sha):
             return False
         return _has_commit(run, where, tip, sha) or _tree_in_base(run, where, tip, sha)
+
+    def is_settled(c: dict) -> bool:
+        """Whether an objection is history: the base has that code, or a later state that the same critic has approved.
+
+        The second one is what a squash merge leaves of a branch whose name is used again: what was objected to was
+        mended before the merge, so no base has ever had it.
+        """
+        if in_base(c):
+            return True
+        name, sid = norm_branch(c.get("branch")), c.get("slice_id")
+        return any(
+            s["model"] == c["model"]
+            and (s["ts_ns"], s["id"]) > (c["ts_ns"], c["id"])
+            and is_yes(s)
+            and (bool(name and norm_branch(s.get("branch")) == name) or bool(sid and s.get("slice_id") == sid))
+            and in_base(s)
+            for s in records
+        )
 
     def is_ours(c: dict) -> bool:
         commits, trees = _carried(run)
