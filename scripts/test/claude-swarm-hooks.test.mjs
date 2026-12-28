@@ -344,8 +344,8 @@ describe("hooks: commands", () => {
     assertAllowed(claude(repo, "review", '-B "$BRANCH"'));
     repo.arm("implement", { scope: "slice:s-7" });
     assertDenied(claude(repo, "review", "-S s-7"));
-    write(path.join(repo.work, "named.json"), JSON.stringify({ slice_id: "s-7" }));
-    write(path.join(repo.work, "s-7.json"), "{}");
+    write(path.join(repo.work, "named.json"), JSON.stringify({ slice_id: "s-7", tier: "T2-localized" }));
+    write(path.join(repo.work, "s-7.json"), JSON.stringify({ tier: "T2-localized" }));
     assertDenied(claude(repo, "review", "-l named.json"));
     assertDenied(claude(repo, "review", "-l ./s-7.json"), undefined, "the name of the file stands for a missing slice_id");
     assertAllowed(claude(repo, "review", "-l named.json -S s-8"));
@@ -1563,11 +1563,18 @@ describe("hooks: robustness", () => {
     ];
     for (const cwd of [none, plain.work]) for (const [event, input] of events(cwd)) assert.equal(starts(event, input), 0, `${event} ${cwd}`);
     for (const input of ["", "{}", "no\nnewline", '{"a": "*"}']) assert.equal(starts("pre-invocation", input), 0);
-    fs.mkdirSync(path.join(plain.collab, "runs"), { recursive: true });
-    assert.equal(starts("pre-invocation", payload(plain.work)), 0, "nothing to act on");
+    fs.mkdirSync(plain.collab, { recursive: true });
+    assert.equal(starts("pre-invocation", payload(plain.work)), 0, "empty collab dir has nothing to act on");
 
-    for (const make of [(r) => r.slice(), (r) => r.arm(), (r) => fs.mkdirSync(path.join(r.collab, "claims"), { recursive: true }),
-      (r) => write(path.join(r.collab, "main-broken.json"), "{}")]) {
+    for (const make of [
+      (r) => r.slice(),
+      (r) => r.arm(),
+      (r) => fs.mkdirSync(path.join(r.collab, "claims"), { recursive: true }),
+      (r) => fs.mkdirSync(path.join(r.collab, "runs"), { recursive: true }),
+      (r) => fs.mkdirSync(path.join(r.collab, "telemetry"), { recursive: true }),
+      (r) => fs.mkdirSync(path.join(r.collab, "evidence"), { recursive: true }),
+      (r) => write(path.join(r.collab, "main-broken.json"), "{}"),
+    ]) {
       const repo = new Repo();
       make(repo);
       for (const [event, input] of events(repo.work)) assert.equal(starts(event, input), 1, event);
@@ -1715,5 +1722,22 @@ describe("hooks: robustness", () => {
       write(path.join(repo.collab, "main-broken.json"), "{}");
       assertDenied(command("git push"), /MAIN_BROKEN/);
     }
+  });
+
+  test("F-19 & N3: hook forwards external -l SLICE_FILE to preflight (allows T2, denies T4 architect_routing)", () => {
+    const repo = new Repo();
+    // Swarm active via breakers dir, with production edit and no slice in collab/slices
+    fs.mkdirSync(path.join(repo.collab, "breakers"), { recursive: true });
+    repo.change();
+    repo.commit();
+
+    const extT2 = path.join(TMP, "ext-t2-n3.json");
+    write(extT2, JSON.stringify({ slice_id: "s-ext-t2", tier: "T2-localized", branch: "feat/sample", allowed_paths: ["**"] }));
+    const extT4 = path.join(TMP, "ext-t4-n3.json");
+    write(extT4, JSON.stringify({ slice_id: "s-ext-t4", tier: "T4-high-risk", branch: "feat/sample", allowed_paths: ["**"] }));
+
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p p.md -o out`), /rule=slice_missing/);
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT2} -p p.md -o out`));
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT4} -p p.md -o out`), /rule=architect_routing/);
   });
 });

@@ -41,6 +41,7 @@ probe() {
     if [ -d "$p/.git" ]; then
       collab=$p/.git/collab
       if [ -d "$collab/slices" ] || [ -d "$collab/breakers" ] || [ -d "$collab/claims" ] ||
+        [ -d "$collab/runs" ] || [ -d "$collab/telemetry" ] || [ -d "$collab/evidence" ] ||
         [ -f "$collab/main-broken.json" ] || [ -f "$p/.git/collab-gitdir" ]; then
         delegate
       fi

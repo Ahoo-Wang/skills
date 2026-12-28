@@ -13,8 +13,9 @@
 # claude may read neither the state of this runner nor the credential stores: those under $HOME, those that a
 # variable like KUBECONFIG has moved elsewhere, and what the symbolic links in them lead to. AHOO_SWARM_DENY_READ
 # adds paths to these, separated by colons: absolute, starting with ~/, or relative to -C DIR.
-# review, rereview and audit are blind as well: they may not read $GITDIR/collab, where other runs left their word, nor,
-# in a tree that review-tree.sh made, the repository and the worktree of the author.
+# review, rereview and audit are blind as well: they may not read $GITDIR/collab, where other runs left their word, nor
+# the global ledgers, the sessions of claude in other directories and their own OUTDIR, nor, in a tree that
+# review-tree.sh made, the repository and the worktree of the author.
 set -euo pipefail
 
 usage() {
@@ -197,7 +198,18 @@ if [ "$IN_GIT" = 1 ]; then
         base_ok=1
         case "$BASE_REF" in
           -*) base_ok=0 ;;
-          *) git -C "$CWD" merge-base "$BASE_REF" HEAD >/dev/null 2>&1 || base_ok=0 ;;
+          *)
+            if ! git -C "$CWD" merge-base "$BASE_REF" HEAD >/dev/null 2>&1; then
+              base_ok=0
+              if [ "$ISOLATED" = 1 ]; then
+                # An isolated tree has the commits that it needs, but hardly any ref of its author: a local base is there.
+                head_sha=$(git -C "$CWD" rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
+                if [ -n "$head_sha" ] && git --git-dir="$GITDIR" merge-base "$BASE_REF" "$head_sha" >/dev/null 2>&1; then
+                  base_ok=1
+                fi
+              fi
+            fi
+            ;;
         esac
         [ "$base_ok" = 1 ] || { echo "ERROR: base $BASE_REF has no merge base with HEAD" >&2; exit 64; }
       fi
@@ -313,7 +325,7 @@ ORIGIN=$ROLE
 if [ "$IS_RESUME" = 1 ]; then
   ORIGIN=unknown
   if command -v python3 >/dev/null 2>&1; then
-    ORIGIN=$(python3 -B -I -S "$CB" session-origin --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" \
+    ORIGIN=$(python3 -B -I -S "$CB" session-origin --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" \
       --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}")
   fi
   case "$ROLE:$ORIGIN" in
@@ -403,11 +415,12 @@ is_dev_path() {
   esac
 }
 
-# Adds the absolute path $1 to the denyRead list, and where it leads to, because the OS sandbox sees only that.
+# Adds the absolute path $1 to the denyRead list, and where it leads to, because the OS sandbox sees only that. The
+# built-in tools of claude see only the name: on a Mac, /tmp/x and /var/x are names of what is in /private as well.
 # Whatever leads to / is skipped (it would deny the whole filesystem), and /dev/* is skipped too.
 deny_read=()
 add_deny_read() {
-  local logical physical
+  local logical physical alias_path
   logical=$(lexical_path "$1")
   physical=$(physical_path "$1")
   if [ "$logical" = "/" ] || [ "$physical" = "/" ]; then
@@ -419,6 +432,14 @@ add_deny_read() {
   fi
   deny_read+=("$logical")
   [ "$physical" = "$logical" ] || deny_read+=("$physical")
+  case "$physical" in
+    /private/tmp/*|/private/var/*)
+      alias_path=${physical#/private}
+      if [ "$alias_path" != "$logical" ] && [ "$(physical_path "$alias_path")" = "$physical" ]; then
+        deny_read+=("$alias_path")
+      fi
+      ;;
+  esac
 }
 
 # The same for a path as a user writes it: `~` is $HOME, and leads nowhere without one, and a relative path starts at
@@ -496,6 +517,27 @@ add_user_path "${AWS_CONFIG_FILE:-}"
 add_user_path "${GH_CONFIG_DIR:-}"
 
 add_user_paths "${AHOO_SWARM_DENY_READ:-}"
+
+case "$CWD_ORIG" in
+  /*) CWD_LOGICAL=$(lexical_path "$CWD_ORIG") ;;
+  *) CWD_LOGICAL=$(lexical_path "$PWD/$CWD_ORIG") ;;
+esac
+
+# Denies the absolute path $1. Below -C DIR it has another name as well when a symbolic link led there.
+add_deny_read_here() {
+  add_deny_read "$1"
+  case "$1" in
+    "$CWD/"*) [ "$CWD_LOGICAL" = "$CWD" ] || add_deny_read "$CWD_LOGICAL/${1#"$CWD"/}" ;;
+  esac
+}
+
+# A review is worth something only when it is blind: to what other reviewers found, and to what the author asked for and
+# answered. This comes before the search below, which then finds the runs, slices and breakers that are links as well.
+if [ "$IN_GIT" = 1 ]; then
+  case "$ROLE" in
+    review|rereview|audit) add_deny_read_here "$GITDIR/collab" ;;
+  esac
+fi
 
 # A symbolic link in a denied directory may lead out of it, to a file that no rule covers yet. This looks at the
 # entries of each directory (sorted by name for deterministic coverage), the upper levels first, and follows no link
@@ -610,50 +652,87 @@ PY
   done <"$LINK_TARGETS"
 fi
 
-# A review is worth something only when it is blind: to what other reviewers found, to what the author asked for and
-# answered, and in an isolated review tree to the history and the worktree of the author as well.
-case "$CWD_ORIG" in
-  /*) CWD_LOGICAL=$(lexical_path "$CWD_ORIG") ;;
-  *) CWD_LOGICAL=$(lexical_path "$PWD/$CWD_ORIG") ;;
-esac
-
-# Denies the absolute path $1. Below -C DIR it has another name as well when a symbolic link led there.
-add_deny_read_here() {
-  add_deny_read "$1"
-  case "$1" in
-    "$CWD/"*) [ "$CWD_LOGICAL" = "$CWD" ] || add_deny_read "$CWD_LOGICAL/${1#"$CWD"/}" ;;
-  esac
+# Whether the directory $1 is one of the paths behind it, or holds one.
+path_covers() {
+  local top=${1%/} one
+  shift
+  for one in "$@"; do
+    case "$one/" in "$top/"*) return 0 ;; esac
+  done
+  return 1
 }
 
-if [ "$IN_GIT" = 1 ]; then
-  case "$ROLE" in
-    review|rereview|audit)
-      add_deny_read_here "$GITDIR/collab"
-      for entry in "$GITDIR/collab"/* "$GITDIR/collab"/.[!.]* "$GITDIR/collab"/..?*; do
-        [ -L "$entry" ] || continue
-        target=$(physical_path "$entry")
-        # As above: no link may take away the worktree or the scratch directory.
-        case "$CWD/:$SCRATCH/" in
-          "${target%/}/"*|*":${target%/}/"*)
-            printf 'WARNING: skipping denyRead symlink target covering worktree or scratch: %s -> %s\n' "$entry" "$target" >&2
-            continue
-            ;;
-        esac
-        add_deny_read "$entry"
+# Denies the absolute path $1, unless that, by the name given or by the real one, would take away the worktree or the
+# scratch directory.
+add_deny_read_beside() {
+  if path_covers "$(lexical_path "$1")" "$CWD" "$CWD_LOGICAL" "$SCRATCH" "$SCRATCH_LOGICAL" \
+    || path_covers "$(physical_path "$1")" "$CWD" "$CWD_LOGICAL" "$SCRATCH" "$SCRATCH_LOGICAL"; then
+    printf 'WARNING: skipping denyRead path covering worktree or scratch: %s\n' "$1" >&2
+    return 0
+  fi
+  add_deny_read "$1"
+}
+
+# Blind as well: in an isolated review tree to the history and the worktree of the author, and everywhere to the global
+# ledgers, to what other sessions of claude have written down, and to the receipt that an earlier run left in $OUT. No
+# links are looked for in these, which may be large.
+case "$ROLE" in
+  review|rereview|audit)
+    if [ "$ISOLATED" = 1 ]; then
+      add_deny_read "$GITDIR"
+      for name in collab-gitdir collab-worktree collab-branch collab-base; do
+        add_deny_read_here "$WT_GITDIR/$name"
       done
-      if [ "$ISOLATED" = 1 ]; then
-        add_deny_read "$GITDIR"
-        for name in collab-gitdir collab-worktree collab-branch collab-base; do
-          add_deny_read_here "$WT_GITDIR/$name"
-        done
-        if [ -f "$WT_GITDIR/collab-worktree" ]; then
-          wt_author=$(tr -d '\r\n' <"$WT_GITDIR/collab-worktree")
-          [ -z "$wt_author" ] || add_deny_read "$wt_author"
-        fi
+      if [ -f "$WT_GITDIR/collab-worktree" ]; then
+        wt_author=$(tr -d '\r\n' <"$WT_GITDIR/collab-worktree")
+        [ -z "$wt_author" ] || add_deny_read "$wt_author"
       fi
-      ;;
-  esac
-fi
+    fi
+
+    case "$STATE_DIR" in
+      '') ;;
+      /*) add_deny_read_beside "$STATE_DIR" ;;
+      *) add_deny_read_beside "$PWD/$STATE_DIR" ;; # where this script writes it
+    esac
+
+    # claude keeps a directory for each working directory, named after its path. A review needs that of its own.
+    project_slug() {
+      local s=$1 out='' i ch
+      for ((i = 0; i < ${#s}; i++)); do
+        ch=${s:i:1}
+        case "$ch" in
+          [A-Za-z0-9-]) out+=$ch ;;
+          *) out+=- ;;
+        esac
+      done
+      printf '%s\n' "$out"
+    }
+    claude_home=${CLAUDE_CONFIG_DIR:-${HOME_DIR:+$HOME_DIR/.claude}}
+    case "$claude_home" in
+      ''|/*) ;;
+      *) claude_home=$CWD/$claude_home ;; # claude starts there
+    esac
+    claude_projects=${claude_home:+$claude_home/projects}
+    if [ -n "$claude_projects" ] && [ -d "$claude_projects" ]; then
+      if [ "$ROLE" = audit ]; then
+        add_deny_read_beside "$claude_projects" # it runs with --no-session-persistence
+      else
+        cwd_slug=$(project_slug "$CWD")
+        cwd_logical_slug=$(project_slug "$CWD_LOGICAL")
+        for project in "$claude_projects"/*; do
+          [ -e "$project" ] || [ -L "$project" ] || continue
+          case "${project##*/}" in
+            "$cwd_slug"|"$cwd_logical_slug") ;;
+            *) add_deny_read_beside "$project" ;;
+          esac
+        done
+      fi
+    fi
+
+    # Its prompt comes by stdin, and claude itself reads the settings there, which no rule for its tools prevents.
+    add_deny_read_beside "$OUT"
+    ;;
+esac
 
 # denyRead holds for Bash and its child processes, permissions.deny for the built-in tools of claude.
 # There, /path is relative to the project and //path is absolute.
@@ -774,6 +853,13 @@ if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
 fi
 
 before=$(fp)
+# Looked at again, because it may have changed since: the receipt names a commit, and claude reads the files.
+case "$ROLE:$IN_GIT" in
+  review:1|rereview:1)
+    dirty=$(git -C "$CWD" status --porcelain -uall) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
+    [ -z "$dirty" ] || { echo "ERROR: $ROLE needs a clean tree; commit first ($CWD)" >&2; exit 64; }
+    ;;
+esac
 private_file "$OUT/session_id"
 printf '%s\n' "$SID" >"$OUT/session_id"
 
@@ -787,6 +873,16 @@ fi
 private_file "$OUT/raw.json"
 private_file "$OUT/stderr.log"
 
+# Noted down before claude starts, so that a session whose run gets interrupted can still go on in its role. A synthetic
+# run leaves no trace.
+if [ "$IN_GIT" = 1 ] && [ "$IS_RESUME" = 0 ] && [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ]; then
+  mkdir -p "$GITDIR/collab/sessions" 2>/dev/null || true
+  if [ -d "$GITDIR/collab/sessions" ]; then
+    private_file "$GITDIR/collab/sessions/$SID"
+    printf '%s\n' "$ROLE" >"$GITDIR/collab/sessions/$SID"
+  fi
+fi
+
 rc=0
 (
   cd "$CWD"
@@ -794,6 +890,9 @@ rc=0
   export CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1
   export CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1
   export CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1
+  # Both would win over --effort, and the receipt says what that was.
+  unset MAX_THINKING_TOKENS
+  export CLAUDE_CODE_EFFORT_LEVEL="$EFFORT"
   export GIT_OPTIONAL_LOCKS=0
   export TMPDIR="$SCRATCH"
   if [ -n "$TIMEOUT_BIN" ]; then
@@ -856,16 +955,17 @@ status=$(jq -r --arg m "$MODEL" --arg schema "$SCHEMA_ABS" '
   if .stop_reason == "refusal" then "refused"
   elif .subtype != "success" then (.subtype // "no_result")
   elif .is_error == true then "api_error"
-  elif ($k | length) == 0 or any($k[]; startswith($m) | not) then "wrong_model"
+  # A date may follow the name of the model, but no digit: that is another model.
+  elif ($k | length) == 0 or any($k[]; (startswith($m) and (ltrimstr($m) | test("^[0-9]") | not)) | not) then "wrong_model"
   elif $schema != "" and .structured_output == null then "no_structured_output"
   else "ok" end
 ' "$OUT/raw.json" 2>/dev/null) || status=''
 : "${status:=no_result}"
 
-# A CLI that failed has not finished, whatever it printed before.
+# A CLI that failed has not finished, whatever it printed before. That it ran another model weighs more than that.
 case "$rc" in
   0) ;;
-  124|137) status=timeout ;;
+  124|137) [ "$status" = wrong_model ] || status=timeout ;;
   *) [ "$status" != ok ] || status=cli_error ;;
 esac
 
@@ -873,6 +973,11 @@ after=$(fp)
 if [ "$RO" = 1 ] && [ "$before" != "$after" ]; then
   status=tree_modified
 fi
+case "$ROLE:$IN_GIT" in
+  review:1|rereview:1)
+    [ -z "$(git -C "$CWD" status --porcelain -uall 2>/dev/null || echo dirty)" ] || status=tree_modified
+    ;;
+esac
 
 # Check implement edits against frozen slice.json via shared slice-check.py unconditionally
 # (even when Claude exited via timeout, api_error, or budget cap, so dirty out-of-scope edits are never silently missed).

@@ -2,7 +2,7 @@
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
 #   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref
-#   2. REJECT  --slice names another branch
+#   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read; REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
 #   4. REJECT  merge conflict or leak
 #   5. REJECT  malformed slice contract, or a change outside of its paths
@@ -10,7 +10,8 @@
 #   7. HOLD    open circuit breaker, production code without a slice contract, or a T3/T4 slice without its runs
 #   8. REJECT  an acceptance gate of a slice has not passed on this code
 #   9. HOLD    file overlap with an open PR; REJECT when the forge cannot tell
-# The slice that the branch ships under is enforced without --slice too. --slice adds a contract, and replaces none.
+#  10. REJECT  HEAD is not what it was in step 2
+# Every slice of the branch is enforced without --slice too. --slice adds a contract, and replaces none.
 # Auto-logs gate verdicts to repo-local & global ship_events.jsonl, with the precise cause in `detail`.
 set -euo pipefail
 
@@ -143,18 +144,26 @@ elif ! git fetch -q origin "$BASE" || ! git rev-parse --verify --quiet "$up" >/d
   exit 1
 fi
 
-# 2. What is shipped, and the slices in force: the one that this branch ships under, and that of --slice.
+# 2. What is shipped, and the slices in force: all of this branch, and that of --slice.
+HEAD_SHA=$(git rev-parse HEAD)
 mb=$(git merge-base "$up" HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
 CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
 REPO=$(git rev-parse --show-toplevel)
 pid=$(python3 -B -I -S "$CB" binding --cwd "$REPO" --base "$up" --branch "$BRANCH" 2>/dev/null \
   | jq -r '.patch_id // ""' 2>/dev/null || echo "")
-ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" 2>/dev/null || echo "")
+# A contract that cannot be read may be one of this branch, so nobody can say what is in force.
+active_rc=0
+ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH") || active_rc=$?
+if [ "$active_rc" -ne 0 ] || ! printf '%s' "$ACTIVE" | jq -e 'type == "object"' >/dev/null 2>&1 \
+  || [ "$(printf '%s' "$ACTIVE" | jq -r '(.invalid_files // []) | length' 2>/dev/null || echo 1)" -gt 0 ]; then
+  log_event "HOLD" "circuit_breaker" "$tree" "$pid" "invalid_slice"
+  echo "HOLD: cannot determine active slice contracts (active-slice failed or invalid slice JSON in $GITDIR/collab/slices)"
+  exit 75
+fi
 active_field() {
   printf '%s' "$ACTIVE" | jq -r --arg field "$1" '.[$field] | strings' 2>/dev/null || echo ""
 }
-FOUND_FILE=$(active_field file)
 FOUND_SLICE_ID=$(active_field slice_id)
 FOUND_TIER=$(active_field tier)
 [ "$FOUND_TIER" != "unspecified" ] || FOUND_TIER=''
@@ -167,15 +176,30 @@ if [ -n "$SLICE_FILE" ]; then
   SLICE_ID=$(jq -r '.slice_id | strings' "$SLICE_FILE" 2>/dev/null || echo "")
 fi
 [ -n "$SLICE_ID" ] || SLICE_ID=$FOUND_SLICE_ID
-if [ -n "$FOUND_FILE" ] && [ -f "$FOUND_FILE" ]; then
-  if [ -z "$SLICE_FILE" ] || ! [ "$FOUND_FILE" -ef "$SLICE_FILE" ]; then
-    SLICES+=("$FOUND_FILE")
+FOUND_FILES=$(printf '%s' "$ACTIVE" | jq -r '.slices[]?.file, .file | strings | select(. != "")')
+while IFS= read -r found; do
+  [ -n "$found" ] || continue
+  if [ ! -f "$found" ]; then
+    log_event "HOLD" "circuit_breaker" "$tree" "$pid" "invalid_slice"
+    echo "HOLD: active slice file disappeared: $found"
+    exit 75
   fi
-fi
+  for one in ${SLICES[@]+"${SLICES[@]}"}; do
+    if [ "$found" -ef "$one" ]; then
+      continue 2
+    fi
+  done
+  SLICES+=("$found")
+done <<<"$FOUND_FILES"
 
 if [ -n "$SLICE_FILE" ]; then
-  slice_branch=$(jq -r '.branch | strings' "$SLICE_FILE" 2>/dev/null || echo "")
-  slice_branch=${slice_branch#refs/heads/}
+  # The short name, as norm_branch() of circuit-breaker.py makes it: at most one prefix goes.
+  slice_branch=$(jq -r '.branch | strings' "$SLICE_FILE" 2>/dev/null | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' || echo "")
+  case "$slice_branch" in
+    refs/heads/*) slice_branch=${slice_branch#refs/heads/} ;;
+    refs/remotes/origin/*) slice_branch=${slice_branch#refs/remotes/origin/} ;;
+    origin/*) slice_branch=${slice_branch#origin/} ;;
+  esac
   if [ -n "$slice_branch" ] && [ "$slice_branch" != "$BRANCH" ]; then
     log_event "REJECT" "slice_branch_mismatch" "$tree" "$pid"
     echo "REJECT: slice belongs to another branch" >&2
@@ -323,6 +347,15 @@ if [ "$LOCAL_ONLY" = 0 ]; then
     printf 'HOLD\n%s\n' "$hits"
     exit 75
   fi
+fi
+
+# 10. Some checks above name the commit of step 2, and others read HEAD: they have to be about the same one.
+CUR_HEAD=$(git rev-parse HEAD)
+CUR_TREE=$(git rev-parse 'HEAD^{tree}')
+if [ "$CUR_HEAD" != "$HEAD_SHA" ] || [ "$CUR_TREE" != "$tree" ]; then
+  log_event "REJECT" "head_moved" "$CUR_TREE" "$pid" "head_moved"
+  echo "REJECT: HEAD moved during ship-gate.sh ($HEAD_SHA -> $CUR_HEAD)" >&2
+  exit 1
 fi
 
 log_event "GATE_OK" "clear" "$tree" "$pid" "clear"

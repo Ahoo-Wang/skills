@@ -380,8 +380,8 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     repo.approve();
     repo.arm({ level: "directive" });
     const r = repo.shipGate([], { PATH: `${PYTHON_BROKEN}:${ENV.PATH}` });
-    repo.assertHold(r, "circuit_breaker", { detail: "circuit_breaker" });
-    assert.match(r.stdout, /HOLD: circuit breaker check failed \(exit 1\)/);
+    repo.assertHold(r, "circuit_breaker", { detail: "invalid_slice" });
+    assert.match(r.stdout, /HOLD: cannot determine active slice contracts/);
   });
 
   test("a synthetic receipt is rejected, however well it is bound, and so is one that nobody recorded", () => {
@@ -428,7 +428,9 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
       const repo = new Repo();
       repo.approve();
       fs.rmSync(path.join(repo.slices, "s-default.json"));
-      repo.slice({ slice_id: "s-1", tier });
+      const gates = tier.startsWith("T3") || tier.startsWith("T4") ? [{ id: "unit", argv: ["true"] }] : [];
+      repo.slice({ slice_id: "s-1", tier, acceptance_gates: gates });
+      if (gates.length) repo.mustCb("test", "--gate", "unit");
       const rows = runs.map((role) => ({ role, status: "ok", slice_id: "s-1", branch: "feat/x" }));
       if (rows.length) writeLines(path.join(repo.telemetry, "runs.jsonl"), rows);
       return repo;
@@ -457,9 +459,10 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
   test("F-16: ship-gate.sh still holds production code after an approved test-only review of an unrouted T3 slice", () => {
     const repo = new Repo();
     git(repo.work, "reset", "--hard", "-q", "main");
-    repo.slice({ slice_id: "s-1", tier: "T3-cross-file" });
+    repo.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
     write(path.join(repo.work, "tests/test_a.py"), "assert True\n");
     repo.commit();
+    repo.mustCb("test", "--gate", "unit");
     repo.approve({}, { defaultSlice: false });
     repo.assertOk(repo.shipGate());
 
@@ -481,8 +484,9 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     git(repo.work, "checkout", "-qB", "feat/x", "develop");
     write(path.join(repo.work, "docs/plan.md"), "# plan\n");
     repo.commit();
-    repo.slice({ slice_id: "s-1", tier: "T3-cross-file" });
+    repo.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
     repo.base = "develop";
+    repo.mustCb("test", "--gate", "unit");
     repo.approve({}, { defaultSlice: false });
     repo.assertOk(repo.shipGate());
 
@@ -753,7 +757,9 @@ describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
     repo.assertOk(repo.shipGate(), AUTO);
     repo.assertOk(repo.shipGate(named(NAMED)), NAMED);
     repo.assertOk(repo.shipGate(named({ tier: NAMED.tier })), { slice_id: AUTO.slice_id, tier: NAMED.tier });
-    repo.assertOk(repo.shipGate(named({ slice_id: NAMED.slice_id })), { slice_id: NAMED.slice_id, tier: AUTO.tier });
+    const tierless = named({ slice_id: NAMED.slice_id, acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    repo.mustCb("test", "--gate", "unit", "--slice-file", tierless[1]);
+    repo.assertOk(repo.shipGate(tierless), { slice_id: NAMED.slice_id, tier: AUTO.tier });
   });
 
   test("a base that cannot be fetched is rejected, and only --local-only goes on with what is there", () => {
@@ -2267,6 +2273,68 @@ describe("record-outcome.sh: omitted metrics come from runs.jsonl", () => {
     assert.deepEqual(metrics(repo, ["-B", "feat/x", "-u", "0"], NO_HOME), { ...FILLED, total_claude_usd: 0 });
     assert.deepEqual(metrics(new Repo(), [], NO_HOME), DEFAULTS);
     assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+  test("F-06, F-09, F-12, F-14, N12.1: gateless T3 reject, multi-slice enforcement, corrupt active-slice hold, HEAD pin TOCTOU, and origin/ branch norm", () => {
+    // F-06: gateless T3 slice rejected by ship-gate.sh with missing_gates
+    const gateless = new Repo();
+    gateless.approve();
+    fs.rmSync(path.join(gateless.slices, "s-default.json"));
+    gateless.slice({ slice_id: "s-t3", tier: "T3-cross-file", acceptance_gates: [] });
+    writeLines(path.join(gateless.telemetry, "runs.jsonl"), [{ role: "implement", status: "ok", slice_id: "s-t3", branch: "feat/x" }]);
+    const rGate = gateless.shipGate();
+    gateless.assertReject(rGate, "missing_gate_evidence", { detail: "missing_gates" });
+
+    // F-09: multi-slice branch enforces BOTH closed high-tier slice and open lower-tier slice (forbidden path & red gate)
+    const multi = new Repo();
+    multi.approve();
+    fs.rmSync(path.join(multi.slices, "s-default.json"));
+    multi.slice({ slice_id: "s-1", tier: "T2-localized", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    multi.slice({ slice_id: "s-2", tier: "T1-trivial", forbidden_paths: ["src/**"], acceptance_gates: [{ id: "check", argv: ["false"] }] });
+    multi.mustCb("test", "--gate", "unit", "--slice", "s-1");
+    const rMulti = multi.shipGate();
+    multi.assertReject(rMulti, "slice_scope_violation", { detail: "slice_scope_violation" });
+
+    // F-09 & F-14: corrupt slice JSON in collab/slices holds fail-closed
+    const bad = new Repo();
+    bad.approve();
+    write(path.join(bad.slices, "corrupt.json"), "{");
+    const rBad = bad.shipGate();
+    bad.assertHold(rBad, "circuit_breaker", { detail: "invalid_slice" });
+
+    // N12.1: --slice with "branch": "origin/feat/x" normalizes cleanly
+    const normed = new Repo();
+    normed.approve();
+    const normSlice = path.join(normed.out, "norm.json");
+    write(normSlice, JSON.stringify({ slice_id: "s-norm", tier: "T2-localized", branch: "origin/feat/x", allowed_paths: ["**"] }));
+    normed.assertOk(normed.shipGate(["--slice", normSlice]));
+
+    // F-12: HEAD moving during ship-gate.sh (simulated via stub forge committing during step 9) rejects and aborts push in ship.sh
+    const moved = new Repo();
+    moved.approve();
+    const mutatingBin = path.join(moved.out, "mut-gh");
+    fs.mkdirSync(mutatingBin, { recursive: true });
+    const mutGh = path.join(mutatingBin, "gh");
+    write(
+      mutGh,
+      `#!/usr/bin/env bash
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  echo "sneaky" > sneaky.txt
+  git add sneaky.txt
+  git commit -qm "unreviewed mid-gate commit"
+  echo "[]"
+  exit 0
+fi
+exec "${GH_SHIPS}/gh" "$@"
+`,
+    );
+    fs.chmodSync(mutGh, 0o755);
+    const beforePushSha = git(moved.work, "rev-parse", "HEAD");
+    const rShip = moved.ship([], { PATH: `${mutatingBin}:${ENV.PATH}` });
+    assert.equal(rShip.status, 1, rShip.stdout + rShip.stderr);
+    assert.match(rShip.stderr, /HEAD moved during ship-gate\.sh/);
+    const remoteRef = git(moved.work, "ls-remote", "origin", "refs/heads/feat/x");
+    assert.equal(remoteRef, "", "unapproved commit must never be pushed");
+    assert.notEqual(git(moved.work, "rev-parse", "HEAD"), beforePushSha);
   });
 });
 

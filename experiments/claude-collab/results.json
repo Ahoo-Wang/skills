@@ -50,7 +50,7 @@
   },
   {
     "date": "2026-12-28",
-    "skill": "4d6caefab2bb",
+    "skill": "13b4fcb9cf64",
     "change": "owner",
     "why": "Harden claude-collab for Wave 1 receipt authenticity, tree-bound gate evidence, mandatory T4 architecture routing, and isolated blind review: upgrade receipts to Receipt v2 (receipt_version=2, independence, session_origin_role, head_sha, base_sha, schema_sha256, cli_exit_code, open_minor, not_checked_count, not_checked_material, cli_error status, and circuit_breaker.ledger_open), add disposition_rationale and structured material/surface/reason not_checked to schemas/findings.json, lock claude-run.sh strictly to claude-opus-5-6 --effort xhigh across all roles (removing -e max), enforce session-origin role locking and clean-tree/non-collab review preconditions, implement findings_ledger and append-only review_log with approval/binding/active-slice/evidence/slice-init/test --gate (--merged)/override --review in circuit-breaker.py, enforce fail-closed slice_missing and T4 architect_routing before tier_routing, rebuild review-tree.sh as a standalone shallow isolated repository bridged via .git/collab-gitdir while denying $GITDIR/collab, author $GITDIR, author worktree, and bridge files to reviewers, and update SKILL.md and references (replacing the TTL budget section with gates-before-speed guidance).",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/51"

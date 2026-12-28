@@ -56,7 +56,9 @@ REPO_NAME=$(basename "$(dirname "$GITDIR")")
 
 # 1. Mandatory pre-push ship gate (approval of the receipt, merge-tree, leak-scan, slice scope, main-broken, circuit
 # breakers, evidence of the acceptance gates, overlap queue).
-# Preserves exit 75 (HOLD) and exit 1 (REJECT) without pushing.
+# Preserves exit 75 (HOLD) and exit 1 (REJECT) without pushing. What is pushed afterwards is the commit pinned here.
+PIN_SHA=$(git rev-parse HEAD)
+PIN_TREE=$(git rev-parse 'HEAD^{tree}')
 gate_args=()
 [ -z "$SLICE_FILE" ] || gate_args+=(--slice "$SLICE_FILE")
 gate_args+=("$BASE" "$RECEIPT" "$BODY_FILE" "$TITLE")
@@ -66,18 +68,25 @@ if [ "$gate_rc" -ne 0 ]; then
   exit "$gate_rc"
 fi
 
-FORGE=$(forge_detect)
-BRANCH=$(git branch --show-current)
 LOCAL_SHA=$(git rev-parse HEAD)
 TREE=$(git rev-parse 'HEAD^{tree}')
+if [ "$LOCAL_SHA" != "$PIN_SHA" ] || [ "$TREE" != "$PIN_TREE" ]; then
+  echo "ERROR: HEAD moved during ship-gate.sh (pinned $PIN_SHA, now $LOCAL_SHA); aborting push" >&2
+  exit 1
+fi
 
-# 2. Push once
-git push -u origin "$BRANCH"
+FORGE=$(forge_detect)
+BRANCH=$(git branch --show-current)
 
-# 3. Verify remote head matches local HEAD via git ls-remote
+# 2. Push once, and no other commit than the one that passed. git sets no upstream for a push by commit, whatever -u
+# says, so that follows by itself.
+git push -u origin "$PIN_SHA:refs/heads/$BRANCH"
+git branch -q --set-upstream-to="origin/$BRANCH" "$BRANCH" >/dev/null 2>&1 || true
+
+# 3. Verify that the remote head is the pinned commit via git ls-remote
 REMOTE_SHA=$(git ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')
-if [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then
-  echo "ERROR: remote SHA ($REMOTE_SHA) != local SHA ($LOCAL_SHA)" >&2
+if [ "$REMOTE_SHA" != "$PIN_SHA" ]; then
+  echo "ERROR: remote SHA ($REMOTE_SHA) != local SHA ($PIN_SHA)" >&2
   exit 1
 fi
 

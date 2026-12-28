@@ -826,3 +826,97 @@ describe("Wave 1 R13 — isolated blind review tree across two rounds and ship f
     );
   });
 });
+
+describe("Wave 1 R1 — end-to-end regressions (F-04/N1 branch rename + edit, F-07/N2 disjoint merged failure)", () => {
+  test("F-04 & N1: open findings still hold after branch rename + 1-byte edit (both same slice and new slice on ancestor commit)", () => {
+    const h = new Harness("feat/r1-n1-old");
+    h.slice({
+      slice_id: "s-n1",
+      tier: "T2-localized",
+      acceptance_gates: [{ id: "unit", argv: ["true"] }],
+    });
+
+    // Round 1 on feat/r1-n1-old blocks with F-01
+    const r1 = h.review({
+      verdict: "changes_requested",
+      findings: [makeFinding({ id: "F-01" })],
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+
+    // Rename branch, re-point slice, make 1-byte comment edit, pass gate, fresh approval omitting F-01
+    git(h.work, "branch", "-m", "feat/r1-n1-new");
+    h.slice({
+      slice_id: "s-n1",
+      tier: "T2-localized",
+      acceptance_gates: [{ id: "unit", argv: ["true"] }],
+    });
+    write(path.join(h.work, "src/app.py"), "line1 = 1\n# 1-byte edit\nline8 = 8\n");
+    h.commit("trivial edit after rename");
+    assert.equal(h.cb("test", "--gate", "unit").status, 0);
+
+    const r2 = h.review({ verdict: "approved", findings: [] });
+    assert.equal(r2.status, 0, r2.stderr);
+
+    const g1 = h.shipGate(r2.receiptPath);
+    assert.equal(g1.status, 75, g1.stdout + g1.stderr);
+    assert.match(g1.stdout, /HOLD: open_findings/);
+
+    // Even switching to a brand-new branch and brand-new slice ID on top of the ancestor commit still holds via head_sha ancestry!
+    git(h.work, "checkout", "-qb", "feat/r1-n1-brand-new");
+    fs.rmSync(path.join(h.collab, "slices/s-n1.json"));
+    h.slice({
+      slice_id: "s-brand-new",
+      tier: "T2-localized",
+      acceptance_gates: [{ id: "unit", argv: ["true"] }],
+    });
+    write(path.join(h.work, "src/app.py"), "line1 = 1\n# another 1-byte edit\nline8 = 8\n");
+    h.commit("second trivial edit");
+    assert.equal(h.cb("test", "--gate", "unit").status, 0);
+
+    const r3 = h.review({ verdict: "approved", findings: [] });
+    assert.equal(r3.status, 0, r3.stderr);
+
+    const g2 = h.shipGate(r3.receiptPath);
+    assert.equal(g2.status, 75, g2.stdout + g2.stderr);
+    assert.match(g2.stdout, /HOLD: open_findings/);
+  });
+
+  test("F-07 & N2: disjoint base movement rejects when --merged gate failed even though HEAD passed", () => {
+    const h = new Harness("feat/r1-n2");
+    write(path.join(h.work, "src/compat.txt"), "1\n");
+    h.commit("add compat file on branch");
+    // Ensure main has compat.txt=1 initially
+    git(h.work, "checkout", "-q", "main");
+    write(path.join(h.work, "src/other.txt"), "1\n");
+    h.commit("add other.txt=1 on main");
+    git(h.work, "push", "-q", "origin", "main");
+    git(h.work, "checkout", "-q", "feat/r1-n2");
+    git(h.work, "rebase", "-q", "origin/main");
+
+    h.slice({
+      slice_id: "s-n2",
+      tier: "T2-localized",
+      acceptance_gates: [{ id: "compat", argv: ["python3", "-c", "assert open('src/other.txt').read().strip() == '1'"] }],
+    });
+    assert.equal(h.cb("test", "--gate", "compat").status, 0);
+    const rev = h.review();
+    assert.equal(rev.status, 0, rev.stderr);
+
+    // Advance main in disjoint file src/other.txt -> "2"
+    git(h.work, "checkout", "-q", "main");
+    write(path.join(h.work, "src/other.txt"), "2\n");
+    h.commit("advance disjoint other.txt=2 on main");
+    git(h.work, "push", "-q", "origin", "main");
+    git(h.work, "checkout", "-q", "feat/r1-n2");
+
+    // Run --merged gate -> fails with exit 1
+    const mergedRun = h.cb("test", "--gate", "compat", "--merged", "--base", "origin/main");
+    assert.equal(mergedRun.status, 1);
+
+    // ship-gate.sh must reject with reason=failed despite HEAD passing earlier
+    const gate = h.shipGate(rev.receiptPath);
+    assert.equal(gate.status, 1, gate.stdout + gate.stderr);
+    assert.match(gate.stderr, /MISSING_GATE_EVIDENCE gate=compat reason=failed/);
+    assert.equal(h.lastShipEvent().detail, "failed");
+  });
+});

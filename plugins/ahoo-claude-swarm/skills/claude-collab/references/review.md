@@ -27,7 +27,7 @@ If Opus returns `status=refused` on a security review, do **not** reword the pro
 
 ## Round 2+ — Warm `--resume` Delta Re-Review
 
-1. Rebuild `$REVIEW_WT` at the **same path** via `review-tree.sh` and generate `git range-diff` between the previous neutral commit and the new neutral commit.
+1. Rebuild `$REVIEW_WT` at the **same path** via `review-tree.sh`, and generate `git range-diff` inside `$AUTHOR_WT` (the rebuilt `$REVIEW_WT` is a fresh 2-commit shallow repo and no longer holds the previous neutral commit) between the previous neutral commit (or previous branch `HEAD`) and the new commit.
 2. Invoke `claude-run.sh rereview -r "$(cat "$OUT_R1/session_id")" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$DELTA_MD" -o "$OUT_R2"`.
 3. Put the `range-diff` and every prior finding ID's disposition in stdin (`$DELTA_MD`); require Opus to check for secondary "fix A breaks B" regressions and emit updated statuses (`fixed` / `withdrawn` / `open`) with `evidence` (`executed` or `traced`) and concrete `disposition_rationale` for every prior blocking ID.
 4. **Findings ledger closure:** `circuit-breaker.py` tracks every blocking finding in `findings_ledger` (keyed by `<id>@<sid-prefix>`). Closing an open finding requires:
@@ -40,7 +40,7 @@ If Opus returns `status=refused` on a security review, do **not** reword the pro
 
 ## When the Loop Trips (Exit `76`)
 
-A round is one reviewed state of the tree: several reviews of the same tree count as one, and a changed tree or an uncommitted change makes a new one (only edits inside a file that is still untracked go unnoticed). A round converges only when every review in it is `approved` with no open blocker, so a review without `-s ./schemas/findings.json` never does.
+A round is one reviewed state of the tree: several reviews of the same tree count as one, and a changed tree makes a new round (`review` and `rereview` require a clean working tree and exit `64` on any uncommitted change, including untracked files). A round converges only when every review in it is `approved` with no open blocker, so a review without `-s ./schemas/findings.json` never does.
 
 | Rule | Trips when | Goes to |
 | :--- | :--- | :--- |

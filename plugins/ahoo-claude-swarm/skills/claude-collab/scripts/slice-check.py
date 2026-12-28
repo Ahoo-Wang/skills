@@ -24,7 +24,7 @@ import subprocess
 
 USAGE = """Usage: slice-check.py <command> ...
 
-  validate [--strict] SLICE                      check a slice contract; --strict wants every field that slice-init writes
+  validate [--strict] SLICE                      check a slice contract; --strict requires slice_id, branch, tier, and non-empty acceptance_gates for T3/T4
   check-stdin SLICE                              check NUL-separated paths from stdin against the paths of a slice
   snapshot CWD SLICE OUT                         write the state of the working tree to OUT
   check-run CWD BEFORE BEFORE_HEAD SLICE         check what changed since that snapshot
@@ -242,7 +242,7 @@ def check_contract(data: dict, strict: bool = False) -> list[str]:
     """What load_slice() does not look at: identity, tier, gates and test paths.
 
     Returns warnings, and raises ValueError on what is malformed. With `strict` every field that identifies
-    the slice has to be there as well.
+    the slice has to be there as well, and a gate when it is T3 or T4.
     """
     warnings: list[str] = []
     for key in ("slice_id", "branch"):
@@ -262,7 +262,13 @@ def check_contract(data: dict, strict: bool = False) -> list[str]:
         warnings.append("tier is missing: the slice is treated as T4-high-risk")
     elif not isinstance(data["tier"], str) or data["tier"] not in TIERS:
         raise ValueError("tier must be one of " + ", ".join(TIERS))
-    legacy = [g["id"] for g in parse_gates(data) if g["legacy"]]
+    gates = parse_gates(data)
+    rank = TIERS[data["tier"]] if "tier" in data else 4
+    if rank >= 3 and not gates:
+        if strict:
+            raise ValueError("acceptance_gates must be non-empty for %s" % data.get("tier", "T4-high-risk"))
+        warnings.append("acceptance_gates is empty; T3/T4 slices require at least one acceptance gate to ship")
+    legacy = [g["id"] for g in gates if g["legacy"]]
     if legacy:
         warnings.append("acceptance_gates holds plain strings; write them as {id, argv} (now %s)" % ", ".join(legacy))
     test_paths = data.get("test_paths")

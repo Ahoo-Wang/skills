@@ -679,8 +679,9 @@ def _judge_claude_run(cmd: _Command) -> dict:
     branch, slice_id, base, resume, slice_file = (
         given[flag] if _is_literal(given.get(flag, "")) else "" for flag in ("-B", "-S", "-M", "-r", "-l")
     )
-    if slice_file and not slice_id:
-        slice_id = _slice_id_of(_join(cmd.cwd, slice_file))
+    joined_slice = _join(cmd.cwd, slice_file) if slice_file else ""
+    if joined_slice and not slice_id:
+        slice_id = _slice_id_of(joined_slice)
     # In an unknown worktree another branch may be checked out than here: only the one that is named counts.
     directory = target if sure or not branch else ""
     kept = dict(os.environ)
@@ -688,7 +689,8 @@ def _judge_claude_run(cmd: _Command) -> dict:
         os.environ["AHOO_SWARM_NO_TELEMETRY"] = "1"  # judge the run as what it claims to be
     try:
         res = cb.check_preflight_decision(
-            gitdir, role, branch=branch, slice_id=slice_id, cwd=directory, base_ref=base, resume=resume
+            gitdir, role, branch=branch, slice_id=slice_id, cwd=directory, base_ref=base, resume=resume,
+            slice_path=joined_slice if joined_slice and os.path.isfile(joined_slice) else "",
         )
     finally:
         if synthetic:
