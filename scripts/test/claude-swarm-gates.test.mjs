@@ -2336,6 +2336,82 @@ exec "${GH_SHIPS}/gh" "$@"
     assert.equal(remoteRef, "", "unapproved commit must never be pushed");
     assert.notEqual(git(moved.work, "rev-parse", "HEAD"), beforePushSha);
   });
+
+  test("F-20 & PIN_BRANCH: multi-slice union scope, merged closed slice exclusion, explicit --slice strictness, and same-commit branch switch abort", () => {
+    // F-20 Case 1: disjoint allowed_paths across two slices on one branch succeed via check-union; forbidden in either rejects naming slice; explicit --slice stays strict
+    const union = new Repo();
+    write(path.join(union.work, "src/a/one.py"), "a = 1\n");
+    write(path.join(union.work, "src/b/two.py"), "b = 1\n");
+    union.commit();
+    union.approve({}, { defaultSlice: false });
+    const s1 = union.slice({
+      slice_id: "s-a", tier: "T2-localized", allowed_paths: ["src/a/**", "src/app.py"],
+      forbidden_paths: ["src/b/secret.py"], acceptance_gates: [{ id: "ga", argv: ["true"] }],
+    });
+    union.slice({
+      slice_id: "s-b", tier: "T2-localized", allowed_paths: ["src/b/**"],
+      acceptance_gates: [{ id: "gb", argv: ["true"] }],
+    });
+    union.mustCb("test", "--gate", "ga", "--slice", "s-a");
+    union.mustCb("test", "--gate", "gb", "--slice", "s-b");
+    union.assertOk(union.shipGate(), { slice_id: "s-b", tier: "T2-localized" });
+
+    // Explicit --slice s-a.json acts as an additional strict restriction (rejects src/b/two.py and names slice)
+    const strict = union.shipGate(["--slice", s1]);
+    union.assertReject(strict, "slice_scope_violation", { detail: "slice_scope_violation" });
+    assert.match(strict.stderr, /s-a/);
+    assert.match(strict.stderr, /OUTSIDE_ALLOWED_PATHS: src\/b\/two\.py/);
+
+    // Forbidden path in s-a still blocks even when s-b allows src/b/**
+    write(path.join(union.work, "src/b/secret.py"), "k = 1\n");
+    union.commit();
+    union.approve({}, { defaultSlice: false });
+    union.mustCb("test", "--gate", "ga", "--slice", "s-a");
+    union.mustCb("test", "--gate", "gb", "--slice", "s-b");
+    const forbid = union.shipGate();
+    union.assertReject(forbid, "slice_scope_violation", { detail: "slice_scope_violation" });
+    assert.match(forbid.stderr, /FORBIDDEN_PATH: src\/b\/secret\.py \(slice s-a /);
+
+    // F-20 Case 2: reused branch name after PR #1 merged into main excludes already-merged closed s-1
+    const reused = new Repo();
+    reused.slice({ slice_id: "s-old", tier: "T2-localized", allowed_paths: ["src/app.py"], acceptance_gates: [{ id: "old", argv: ["false"] }] });
+    reused.approve({}, { defaultSlice: false });
+    // Merge feat/x into main & push origin/main, then advance feat/x with new slice s-new touching only src/new.py
+    git(reused.work, "checkout", "-q", "main");
+    git(reused.work, "merge", "-q", "--ff-only", "feat/x");
+    git(reused.work, "push", "-q", "origin", "main");
+    git(reused.work, "checkout", "-q", "feat/x");
+    write(path.join(reused.work, "src/new.py"), "n = 1\n");
+    reused.commit();
+    reused.slice({ slice_id: "s-new", tier: "T2-localized", allowed_paths: ["src/new.py"], acceptance_gates: [{ id: "new", argv: ["true"] }] });
+    reused.mustCb("test", "--gate", "new", "--slice", "s-new");
+    reused.approve({}, { defaultSlice: false });
+    reused.assertOk(reused.shipGate(), { slice_id: "s-new", tier: "T2-localized" });
+
+    // Neon R2 minor 2 (PIN_BRANCH): switching to another branch at the exact same commit SHA during ship-gate.sh aborts push
+    const switched = new Repo();
+    switched.approve();
+    git(switched.work, "branch", "feat/other-same-sha");
+    const switchBin = path.join(switched.out, "switch-gh");
+    fs.mkdirSync(switchBin, { recursive: true });
+    write(
+      path.join(switchBin, "gh"),
+      `#!/usr/bin/env bash
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  git checkout -q feat/other-same-sha
+  echo "[]"
+  exit 0
+fi
+exec "${GH_SHIPS}/gh" "$@"
+`,
+    );
+    fs.chmodSync(path.join(switchBin, "gh"), 0o755);
+    const rSwitch = switched.ship([], { PATH: `${switchBin}:${ENV.PATH}` });
+    assert.equal(rSwitch.status, 1, rSwitch.stdout + rSwitch.stderr);
+    assert.match(rSwitch.stderr, /HEAD moved during ship-gate\.sh/);
+    assert.equal(git(switched.work, "ls-remote", "origin", "refs/heads/feat/other-same-sha"), "");
+    assert.equal(git(switched.work, "ls-remote", "origin", "refs/heads/feat/x"), "");
+  });
 });
 
 test("no script leaves compiled Python in the plugin", () => {

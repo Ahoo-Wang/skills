@@ -2856,7 +2856,7 @@ describe("acceptance gates", () => {
       return [r.status, ...r.stdout.trim().split("\n")];
     };
     const tree = headTree(repo);
-    const missing = (id, why) => `MISSING_GATE_EVIDENCE gate=${id} reason=${why} tree=${tree}`;
+    const missing = (id, why, slice = "s-1") => `MISSING_GATE_EVIDENCE gate=${id} reason=${why} tree=${tree} slice=${slice}`;
     assert.deepEqual(ask(), [1, missing("unit", "missing"), missing("lint", "missing")]);
     assert.equal(runGate(repo, "unit").status, 0);
     assert.equal(runGate(repo, "lint").status, 3);
@@ -2871,7 +2871,7 @@ describe("acceptance gates", () => {
     const broken = path.join(TMP, "broken-slice.json");
     write(broken, "[]");
     const legacy = `legacy-${digest("sha256", chain).slice(0, 12)}`;
-    assert.deepEqual(ask(file, other, broken), [1, missing(legacy, "invalid_slice"), missing("-", "invalid_slice")]);
+    assert.deepEqual(ask(file, other, broken), [1, missing(legacy, "invalid_slice", "s-2"), missing("-", "invalid_slice", "broken-slice.json")]);
 
     // Evidence is about a tree: with the next commit it is gone.
     repo.commit({ "src/app.py": "x = 2\n" });
@@ -2902,7 +2902,7 @@ describe("acceptance gates", () => {
 
     onMain({ "src/app.py": lines("a = 0", "b = 1") });
     const merged = git(repo.work, "merge-tree", "--write-tree", "main", "HEAD");
-    assert.deepEqual(ask(), [1, `MISSING_GATE_EVIDENCE gate=unit reason=needs_merged_tree tree=${merged}`]);
+    assert.deepEqual(ask(), [1, `MISSING_GATE_EVIDENCE gate=unit reason=needs_merged_tree tree=${merged} slice=s-1`]);
     assert.equal(runGate(repo, "unit").status, 0);
     assert.equal(ask()[0], 1, "HEAD alone does not say how the two get along");
 
@@ -3454,5 +3454,78 @@ describe("Wave 1 R1 adversarial regressions (F-01..F-18, N1..N12)", () => {
     assert.equal(dir.cb(["arm", "--scope", "branch:feat/sample", "--action", "architect", "--level", "directive", "--reason", "advisory"]).status, 0);
     assert.equal(dir.run("architect").code, 0);
     assert.equal(dir.openFindings().length, 1, "directive clear must not settle open findings");
+  });
+});
+
+describe("Wave 1 R2 adversarial regressions (F-20, F-22..F-25)", () => {
+  test("F-20: closed_head excludes already-merged closed slices from active-slice while keeping unmerged closed slices", () => {
+    const repo = slicedRepo("T2-localized", { "src/a.py": "a = 1\n" });
+    const closedCommit = git(repo.work, "rev-parse", "HEAD");
+    const rev1 = repo.review([], { receipt: approving(repo) });
+    assert.equal(rev1.code, 0);
+    assert.equal(repo.state().slices["s-1"].closed, true);
+    assert.equal(repo.state().slices["s-1"].closed_head, closedCommit);
+
+    // Unmerged branch: closed s-1 is STILL returned by active-slice alongside a new s-2
+    repo.slice("s-2", "T2-localized");
+    const unmerged = JSON.parse(repo.cb(["active-slice", "--base", "main"]).stdout);
+    assert.deepEqual(unmerged.slices.map((s) => s.slice_id).sort(), ["s-1", "s-2"]);
+
+    // Merge closedCommit into main and reuse branch name for s-2: s-1 is excluded, only s-2 stays
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "merge", "-q", "--ff-only", "feat/sample");
+    git(repo.work, "checkout", "-q", "feat/sample");
+    repo.commit({ "src/b.py": "b = 1\n" });
+    const merged = JSON.parse(repo.cb(["active-slice", "--base", "main"]).stdout);
+    assert.deepEqual(merged.slices.map((s) => s.slice_id), ["s-2"]);
+  });
+
+  test("F-22 & F-23: branch rename + amend without -S preserves open findings via slice IDs and names foreign owner/session", () => {
+    const repo = slicedRepo("T2-localized");
+    const revA = repo.review([finding("F-22", "src/app.py")], { receipt: approving(repo, { verdict: "changes_requested", open_blocking: 1 }) });
+    assert.equal(revA.code, 0);
+    assert.ok(!repo.state().aliases.includes("slice:s-1"), "without -S, s-1 is in st.slices rather than aliases");
+
+    // Rename branch, amend commit (rewriting SHA & tree), point s-1 at new branch, fresh reviewer approves
+    git(repo.work, "branch", "-m", "feat/renamed");
+    repo.branch = "feat/renamed";
+    repo.slice("s-1", "T2-localized");
+    write(path.join(repo.work, "src/app.py"), "x = 999\n");
+    git(repo.work, "add", "src/app.py");
+    git(repo.work, "commit", "--amend", "-qm", "rewritten commit after rename");
+
+    const revB = repo.review([], { receipt: approving(repo) });
+    assert.equal(revB.code, 0);
+    const bound = bindingOf(repo.work, "--base", "main");
+    const res = repo.cb(["approval", "--branch", "feat/renamed", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", revB.receipt]);
+    assert.equal(res.status, 75, res.stdout + res.stderr);
+    assert.match(res.stdout, /^HOLD: open_findings 1: F-22@/m);
+    assert.match(res.stdout, new RegExp(`from branch:feat/sample session ${revA.sid}`));
+    assert.match(res.stdout, new RegExp(`rereview -r ${revA.sid} or override --review ${revA.sid}`));
+  });
+
+  test("F-24: editing a locked T3 slice down to gateless T2 still fails cmd_evidence with missing_gates", () => {
+    const repo = slicedRepo("T3-cross-file");
+    assert.equal(repo.implement().code, 0);
+    // Downgrade slice file on disk to gateless T2-localized
+    const downgraded = repo.slice("s-1", "T2-localized", { acceptance_gates: [] });
+    const ev = repo.cb(["evidence", "--base", "main", "--slice-file", downgraded]);
+    assert.equal(ev.status, 1, ev.stdout + ev.stderr);
+    assert.match(ev.stdout, /MISSING_GATE_EVIDENCE gate=- reason=missing_gates tree=[0-9a-f]+ slice=s-1/);
+  });
+
+  test("F-25: raising T3 to T4 after implement -> architect clears pre-T4 routed and requires post-design implement", () => {
+    const repo = slicedRepo("T3-cross-file");
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.run("architect").code, 0);
+    assert.equal(repo.state().slices["s-1"].routed, "implement");
+    assert.equal(repo.state().slices["s-1"].arch_routed, "architect");
+
+    // Raise tier to T4-high-risk: routed must be cleared so post-design implement is required
+    repo.slice("s-1", "T4-high-risk");
+    assertGuard(repo.preflight("review"), "tier_routing", "implement");
+    assert.equal(repo.state().slices["s-1"].routed, null);
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.preflight("review").code, 0);
   });
 });

@@ -1108,8 +1108,13 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
             entry["arch_routed"] = "architect"
         st["slices"][sid] = entry
     else:
-        if tier_rank(info["tier"]) > _entry_rank(entry):
+        old_rank = _entry_rank(entry)
+        new_rank = tier_rank(info["tier"])
+        if new_rank > old_rank:
             entry["tier"] = info["tier"]
+            if old_rank < 4 <= new_rank:
+                entry["routed"] = None  # what was built while it was no T4 slice does not implement its design
+                st["implement"]["pending"] = None
         if _entry_rank(entry) >= 4 and not entry.get("arch_routed"):
             if _ran_before(gitdir, "architect", sid, branches, alone):
                 entry["arch_routed"] = "architect"
@@ -1834,8 +1839,26 @@ def _add_to_round(st: dict, sid: str, review: dict, subject: str) -> None:
     st["rounds"].append({"subject": subject, "reviews": {sid: review}})
 
 
-def _judge_round(st: dict, active: dict | None, review: dict, log) -> bool:
-    """What the last round means now that `review` is in it; True when it tripped the breaker."""
+def _reviewed_commit(gitdir: str, receipt: dict, aliases: list[str]) -> str:
+    """The commit that a review was about, or "" when the receipt names none.
+
+    That of an isolated review tree is a neutral one, which never gets merged. So the tip of the branch comes first,
+    when it has the very tree that was reviewed.
+    """
+    if _is_real(receipt.get("tree")):
+        for name in [a[len("branch:") :] for a in aliases if a.startswith("branch:")]:
+            tip = _git_line(gitdir, "rev-parse", "--verify", "--quiet", "refs/heads/" + name)
+            if tip and _git_line(gitdir, "rev-parse", "--verify", "--quiet", tip + "^{tree}") == receipt["tree"]:
+                return tip
+    head = receipt.get("head_sha")
+    return head if isinstance(head, str) else ""
+
+
+def _judge_round(st: dict, active: dict | None, review: dict, log, closed_head: str = "") -> bool:
+    """What the last round means now that `review` is in it; True when it tripped the breaker.
+
+    `closed_head` is the commit that was reviewed: a slice that this closes is done once that is merged.
+    """
     rounds = st["rounds"]
     slice_entry = st["slices"].get(active["slice_id"]) if active else None
 
@@ -1847,11 +1870,17 @@ def _judge_round(st: dict, active: dict | None, review: dict, log) -> bool:
             log("clear", "review approved", st["breaker"])
             st["breaker"] = None
         if slice_entry is not None:
-            slice_entry["closed"] = not _stage(_entry_rank(slice_entry), slice_entry)
+            is_closed = not _stage(_entry_rank(slice_entry), slice_entry)
+            slice_entry["closed"] = is_closed
+            if is_closed and closed_head:
+                slice_entry["closed_head"] = closed_head
+            elif not is_closed:
+                slice_entry.pop("closed_head", None)
         return False
 
     if slice_entry is not None:
         slice_entry["closed"] = False
+        slice_entry.pop("closed_head", None)
     if st["implement"]["pending"] == "fix":
         st["implement"]["stalls"] += 1
     st["implement"]["pending"] = None
@@ -2050,7 +2079,9 @@ def _record_locked(
     elif role in REVIEW_ROLES:
         _add_to_round(st, sid, review, subject)
         _apply_ledger(st, sid, raw, review, receipt, subject, ticket.get("cwd") or "")
-        tripped = _judge_round(st, active, review, log)
+        # The branch of this run before any other name of the scope.
+        closed_head = _reviewed_commit(gitdir, receipt, list(dict.fromkeys(names + st["aliases"])))
+        tripped = _judge_round(st, active, review, log, closed_head)
         left = _open_note(st)
         if left and converged(st["rounds"][-1]):
             _warn("REVIEW_NOT_SETTLED: " + _sanitize_text(left, 600))
@@ -2757,13 +2788,20 @@ def _is_whole_change(cwd: str, base_ref: str, reviewed_from) -> bool:
     return _git(cwd, "merge-base", "--is-ancestor", reviewed_from, now) is not None
 
 
-def _findings_against(states: list[dict], related: list[dict], names, cwd: str, base_ref: str) -> list[str]:
+def _findings_against(
+    states: list[dict], related: list[dict], names, cwd: str, base_ref: str, branch_slices=(), own: dict | None = None
+) -> tuple[list[str], list[tuple[str, list[str]]]]:
     """The open findings that concern HEAD: those of the `related` scopes, and of every other one that is about it.
 
-    That is one which shares a name with them or with this run (`names`), or which has an open finding in a commit
-    of this change: neither a new name for the branch nor another commit on top leaves a finding behind.
+    That is one which shares a name with them or with this run (`names`), which has worked on a slice of them or of
+    this branch (`branch_slices`), or which has an open finding in a commit of this change: neither a new name for the
+    branch nor another commit on top leaves a finding behind.
+
+    Returns their keys, and of each scope but `own` that holds some its key and the sessions that found them.
     """
     aliases = set(names).union(*(st["aliases"] for st in related))
+    slice_ids = set(branch_slices).union(*(st["slices"] for st in related))
+    slice_ids.update(a[len("slice:") :] for a in aliases if a.startswith("slice:"))
     fork = _git_line(cwd, "merge-base", base_ref, "HEAD") if not base_ref.startswith("-") else ""
     # A review in an isolated tree names the neutral commit there, and only its tree is that of a commit here.
     trees = set(_git_line(cwd, "log", "--format=%T", fork + "..HEAD").split()) if fork else set()
@@ -2783,14 +2821,22 @@ def _findings_against(states: list[dict], related: list[dict], names, cwd: str, 
         return known[sha]
 
     keys = {key for st in related for key in ledger_open(st)}
+    foreign = []
     for st in states:
         found = ledger_open(st)
-        if found and (aliases & set(st["aliases"]) or any(is_ours(st["findings_ledger"][key]) for key in found)):
-            keys.update(found)
-    return sorted(keys)
+        if not found:
+            continue
+        ledger = st["findings_ledger"]
+        named = aliases & set(st["aliases"]) or slice_ids & set(st["slices"])
+        if not named and not any(is_ours(ledger[key]) for key in found):
+            continue
+        keys.update(found)
+        if own is None or st["scope_key"] != own["scope_key"]:
+            foreign.append((st["scope_key"], sorted({ledger[key]["sid"] for key in found if ledger[key]["sid"]})))
+    return sorted(keys), foreign
 
 
-def _approve(gitdir: str, args, cwd: str, own: dict | None, view_aliases=()) -> tuple[int, str, str]:
+def _approve(gitdir: str, args, cwd: str, own: dict | None, view_aliases=(), branch_slices=()) -> tuple[int, str, str]:
     """(exit code, code word, explanation). `own` is the state of the scope that the branch works in."""
     try:
         r = _read_receipt(args.receipt)
@@ -2825,21 +2871,30 @@ def _approve(gitdir: str, args, cwd: str, own: dict | None, view_aliases=()) -> 
     if against:
         text = "of this code by session %s; only that session or the user can lift it" % ", ".join(against[:5])
         return EX_HOLD, "review_disagreement", text
-    keys = _findings_against(states, holding + ([own] if own else []), view_aliases, cwd, args.base)
+    related = holding + ([own] if own else [])
+    keys, foreign = _findings_against(states, related, view_aliases, cwd, args.base, branch_slices, own)
     if keys:
-        return EX_HOLD, "open_findings", "%d: %s" % (len(keys), ", ".join(keys[:20]))
+        text = "%d: %s" % (len(keys), ", ".join(keys[:20]))
+        if foreign:
+            # Nobody finds these in the state of this branch, so say where they are and who can settle them.
+            owners = ", ".join("%s session %s" % (key, "/".join(sids[:3]) or "unknown") for key, sids in foreign[:3])
+            first = next((sid for _, sids in foreign for sid in sids), "SID")
+            text += " (from %s: resolve with rereview -r %s or override --review %s)" % (owners, first, first)
+        return EX_HOLD, "open_findings", text
     return 0, "approved", ""
 
 
 def cmd_approval(args) -> int:
     gitdir, cwd = _need_gitdir(args), args.cwd or os.getcwd()
-    view = _view(gitdir, _resolve_run(gitdir, args.branch, args.slice, "", cwd), alias_fallback=True)
+    run = _resolve_run(gitdir, args.branch, args.slice, "", cwd, base=args.base)
+    view = _view(gitdir, run, alias_fallback=True)
     corrupt = _strictest([i for i in view["infos"] if i["corrupt"]])
     if corrupt is not None:
         print("HOLD: circuit_breaker")
         print(format_breaker_directive(corrupt))
         return EX_HOLD
-    code, word, text = _approve(gitdir, args, cwd, view["state"], view["aliases"])
+    branch_slices = [s["slice_id"] for s in ship_slices(gitdir, run)[1]] + ([args.slice] if args.slice else [])
+    code, word, text = _approve(gitdir, args, cwd, view["state"], view["aliases"], branch_slices)
     head = {0: "APPROVED", EX_ERROR: "REJECT", EX_HOLD: "HOLD"}[code]
     print(("%s: %s %s" % (head, word, _sanitize_text(text, 600))).rstrip())
     return code
@@ -2858,11 +2913,32 @@ def _contracts():
     return module
 
 
+def _fork_point(run: dict) -> tuple[str, str]:
+    """(a repository that knows it, the commit where the checkout of a run leaves its base), or ("", "").
+
+    The base is found as in binding(): that of the run, else what review-tree.sh has noted down, else a trunk.
+    """
+    ctx = resolve_git_context(run["cwd"]) if run.get("cwd") else None
+    head = _git_line(ctx["worktree_root"], "rev-parse", "--verify", "--quiet", "HEAD") if ctx else ""
+    if not head:
+        return "", ""
+    noted = _read_text(os.path.join(ctx["git_dir"], "collab-base")).strip()
+    refs = [run["base"]] if run.get("base") else ([noted] if noted else []) + _trunks(run["branch"] or ctx["branch"])
+    places = list(dict.fromkeys([ctx["worktree_root"], _history_dir(ctx)]))
+    for ref in refs:
+        for place in places if ref and not ref.startswith("-") else ():
+            found = _git_line(place, "merge-base", ref, head)
+            if found:
+                return place, found
+    return "", ""
+
+
 def ship_slices(gitdir: str, run: dict) -> tuple[dict | None, list[dict], list[str]]:
     """(the slice that a branch ships under, all slices of the branch, the names of the slice files nobody can read).
 
     The first one is what still needs a run, else what is open before what is closed, and then the highest tier. A
-    file that cannot be read may be a contract of this branch, so whoever ships has to stop at it.
+    file that cannot be read may be a contract of this branch, so whoever ships has to stop at it. A closed slice whose
+    reviewed commit the base has already is left out: nothing of it is shipped any more.
     """
     live, _, invalid_files = load_slices_detailed(gitdir)
     view = _view(gitdir, run, alias_fallback=True)
@@ -2873,6 +2949,19 @@ def ship_slices(gitdir: str, run: dict) -> tuple[dict | None, list[dict], list[s
 
     def is_closed(s: dict) -> bool:
         return bool(st["slices"].get(s["slice_id"], {}).get("closed")) and not _needs_routing(st, s["slice_id"])
+
+    def closed_at(s: dict) -> str:
+        sha = st["slices"].get(s["slice_id"], {}).get("closed_head") if is_closed(s) else None
+        return sha if isinstance(sha, str) and re.match(r"\A[0-9a-f]{40,64}\Z", sha) else ""
+
+    if any(map(closed_at, live)):
+        place, fork = _fork_point(run)
+
+        def is_merged(s: dict) -> bool:
+            sha = closed_at(s)
+            return bool(sha and fork) and _git(place, "merge-base", "--is-ancestor", sha, fork) is not None
+
+        live = [s for s in live if not is_merged(s)]
 
     def order(s: dict) -> tuple:
         return is_closed(s), -_rank_of(st, s), s["slice_id"] != st["current_slice"], -s["mtime_ns"], s["slice_id"]
@@ -2892,7 +2981,7 @@ def ship_slice(gitdir: str, run: dict) -> dict | None:
 
 def cmd_active_slice(args) -> int:
     gitdir = _need_gitdir(args)
-    run = _resolve_run(gitdir, args.branch, args.slice, "", args.cwd or os.getcwd())
+    run = _resolve_run(gitdir, args.branch, args.slice, "", args.cwd or os.getcwd(), base=args.base)
     primary, entries, invalid_files = ship_slices(gitdir, run)
     payload: dict = {}
     if primary is not None:
@@ -3045,7 +3134,7 @@ def cmd_evidence(args) -> int:
     """All gates of these slices have to have passed on the tree of HEAD, or on what its merge gives.
 
     When both sides have changed the same file, only the merged tree says how they get along. A T3/T4 slice without
-    any gate is proven by nothing.
+    any gate is proven by nothing, and it stays one when its file names a lower tier by now.
     """
     gitdir, cwd = _need_gitdir(args), args.cwd or os.getcwd()
     tree = _git_line(cwd, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
@@ -3055,28 +3144,35 @@ def cmd_evidence(args) -> int:
         raise UsageError("base %s does not resolve to a commit" % sanitize_message_token(args.base))
     merged = _merged_tree(cwd, args.base)
     if not merged:
-        print("MISSING_GATE_EVIDENCE gate=- reason=merge_conflict tree=%s" % tree)
+        print("MISSING_GATE_EVIDENCE gate=- reason=merge_conflict tree=%s slice=-" % tree)
         return EX_ERROR
     overlap = merged != tree and _touches_same_files(cwd, args.base)
+    known = [e["state"]["slices"] for e in _load_scopes(gitdir) if e["state"]]
     missing = []
     for path in [p for group in args.slice_file for p in group]:
+        name = os.path.basename(path)
         try:
             data, gates = _slice_data_and_gates(path)
         except (OSError, ValueError, RecursionError) as exc:
             _warn("ERROR: invalid slice file (%s): %s" % (path, exc))
-            missing.append(("-", "invalid_slice"))
+            missing.append(("-", "invalid_slice", name))
             continue
-        # A slice that names no tier is as strict as the highest one, and so is one that says null.
-        if tier_rank(data.get("tier") or "") >= 3 and not gates:
-            missing.append(("-", "missing_gates"))
+        slice_id = data.get("slice_id")
+        if not isinstance(slice_id, str) or not slice_id:
+            slice_id = name[: -len(".json")] if name.endswith(".json") else name
+        # A slice that names no tier is as strict as the highest one, and so is one that says null. What any scope has
+        # locked it at counts as well.
+        locked = max((_entry_rank(slices[slice_id]) for slices in known if slice_id in slices), default=0)
+        if max(tier_rank(data.get("tier") or ""), locked) >= 3 and not gates:
+            missing.append(("-", "missing_gates", slice_id))
             continue
-        slice_id = data["slice_id"] if isinstance(data.get("slice_id"), str) else ""
         for gate in gates:
             why = _why_no_evidence(gitdir, gate, tree, merged, overlap, slice_id)
             if why:
-                missing.append((gate["id"], why))
-    for gate_id, why in missing:
-        print("MISSING_GATE_EVIDENCE gate=%s reason=%s tree=%s" % (gate_id, why, merged if overlap else tree))
+                missing.append((gate["id"], why, slice_id))
+    for gate_id, why, label in missing:
+        about = (gate_id, why, merged if overlap else tree, sanitize_message_token(label))
+        print("MISSING_GATE_EVIDENCE gate=%s reason=%s tree=%s slice=%s" % about)
     if missing:
         return EX_ERROR
     print("GATE_EVIDENCE_OK tree=%s" % tree)
@@ -3790,7 +3886,8 @@ def _parser():
         p.add_argument(flag, required=True, help=text)
 
     text = "Print slice_id, tier and file of the slice that a branch ships under, and all its slices, or {}. Exit 1 when a "
-    add("active-slice", cmd_active_slice, text + "slice file cannot be read.", scope=True)
+    p = add("active-slice", cmd_active_slice, text + "slice file cannot be read.", scope=True)
+    p.add_argument("--base", default="", help="base branch; a closed slice that is merged into it is left out (default: a trunk)")
     p = add("evidence", cmd_evidence, "Exit 1 unless every acceptance gate has passed on this tree or on what its merge gives.")
     p.add_argument("--base", required=True, help="base branch that HEAD is to be merged into")
     p.add_argument("--slice-file", nargs="+", action="append", required=True, help="slice.json with the gates; repeatable")

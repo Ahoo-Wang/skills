@@ -1740,4 +1740,12 @@ describe("hooks: robustness", () => {
     assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT2} -p p.md -o out`));
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT4} -p p.md -o out`), /rule=architect_routing/);
   });
+
+  test("Neon R2 minor 3: breaker-hook.sh fast-path delegates when only collab/sessions exists", () => {
+    const repo = new Repo();
+    write(path.join(repo.collab, "sessions", "11111111-2222-4333-8444-555555555555"), "review\n");
+    repo.change();
+    repo.commit();
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p p.md -o out`), /rule=slice_missing/);
+  });
 });

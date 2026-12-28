@@ -50,7 +50,7 @@
   },
   {
     "date": "2026-12-28",
-    "skill": "c3e6be645156",
+    "skill": "1a59a30be1e2",
     "change": "owner",
     "why": "Document Wave 1 coordination contracts in SKILL.md and references/recovery.md: slice-init structured acceptance gates, fail-closed slice_missing and missing/malformed tier fallback to T4 architect_routing, two-stage T4 routing (architect_routing then tier_routing), tree-bound test --gate evidence, findings ledger and anti-verdict-shopping override --review, and role-locked session resume rules (rereview -r valid only for review-origin sessions; implement and architect resume with their own role).",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/51"

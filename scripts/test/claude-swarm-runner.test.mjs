@@ -1111,7 +1111,8 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
 
       // Nothing that was there before got lost.
       const settings = readJson(path.join(run.out, "settings.json"));
-      assert.deepEqual(Object.keys(settings).sort(), ["permissions", "sandbox"]);
+      assert.deepEqual(Object.keys(settings).sort(), ["env", "permissions", "sandbox"]);
+      assert.deepEqual(settings.env, { CLAUDE_CODE_EFFORT_LEVEL: "xhigh" });
       const { filesystem, ...sandbox } = settings.sandbox;
       assert.deepEqual(sandbox, { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false });
       assert.deepEqual(Object.keys(filesystem).sort(), ["allowWrite", "denyRead", "denyWrite"]);
@@ -2290,6 +2291,64 @@ describe("Wave 1 R1 — runner regressions (N4, N5, F-10, F-11, F-16, N7, N8)", 
     });
     assert.equal(dirtyRun.code, 76);
     assert.equal(dirtyRun.receipt.status, "tree_modified");
+  });
+});
+
+describe("Wave 1 R2 — runner regressions (F-21, F-26, F-28, F-29)", parallel, () => {
+  test("F-21, F-28 & F-29: own-project foreign sessions denied while $SID stays readable for rereview -r, LC_ALL=C slug, and settings.json env effort", async () => {
+    const repo = slicedRepo("T2-localized");
+    const claudeCfg = path.join(repo.home, "claude-cfg-r2");
+    const ownSlug = repo.work.replace(/[^A-Za-z0-9-]/g, "-");
+    const ownProj = path.join(claudeCfg, "projects", ownSlug);
+    const foreignJsonl = path.join(ownProj, "aaaa0000-0000-4000-8000-000000000001.jsonl");
+    const foreignDir = path.join(ownProj, "aaaa0000-0000-4000-8000-000000000001");
+    const memoryDir = path.join(ownProj, "memory");
+    write(foreignJsonl, '{"secret":"prior-author"}\n');
+    write(path.join(foreignDir, "sub.jsonl"), "{}\n");
+    write(path.join(memoryDir, "MEMORY.md"), "# note\n");
+
+    const env = { CLAUDE_CONFIG_DIR: claudeCfg, LC_ALL: "en_US.UTF-8" };
+    const rev = await repo.review([], { env });
+    assertClear(rev);
+    const revDenied = deniedReads(rev);
+    assert.ok(!revDenied.includes(ownProj), "own project dir itself stays readable");
+    assert.ok(revDenied.includes(foreignJsonl), "foreign session .jsonl in own project dir must be denied");
+    assert.ok(revDenied.includes(foreignDir), "foreign session dir in own project dir must be denied");
+    assert.ok(revDenied.includes(memoryDir), "memory subdir in own project dir must be denied");
+
+    // F-28: generated settings.json pins CLAUDE_CODE_EFFORT_LEVEL=xhigh inside env
+    const settings = readJson(path.join(rev.out, "settings.json"));
+    assert.deepEqual(settings.env, { CLAUDE_CODE_EFFORT_LEVEL: "xhigh" });
+
+    // Create rev's own session transcript & subdir, then run rereview -r: rev's own files stay readable while foreign stays denied
+    const ownJsonl = path.join(ownProj, `${rev.sid}.jsonl`);
+    const ownSubdir = path.join(ownProj, rev.sid);
+    write(ownJsonl, '{"turn":1}\n');
+    write(path.join(ownSubdir, "tool.txt"), "ok\n");
+    const rr = await repo.rereview(rev.sid, [], { env });
+    assertClear(rr);
+    const rrDenied = deniedReads(rr);
+    assert.ok(rrDenied.includes(foreignJsonl), "foreign .jsonl stays denied on rereview");
+    assert.ok(rrDenied.includes(foreignDir), "foreign dir stays denied on rereview");
+    assert.ok(!rrDenied.includes(ownJsonl), "own $SID.jsonl must NOT be denied on rereview -r");
+    assert.ok(!rrDenied.includes(ownSubdir), "own $SID/ subdir must NOT be denied on rereview -r");
+  });
+
+  test("F-26: 1100 files in collab/evidence never starve symlink discovery in collab/runs", async () => {
+    const repo = slicedRepo("T2-localized");
+    const extTarget = path.join(repo.home, "external-secret-run");
+    write(path.join(extTarget, "receipt.json"), '{"verdict":"approved"}');
+    fs.mkdirSync(path.join(repo.git, "collab/runs"), { recursive: true });
+    fs.symlinkSync(extTarget, path.join(repo.git, "collab/runs/linked-r0"));
+    const evDir = path.join(repo.git, "collab/evidence");
+    fs.mkdirSync(evDir, { recursive: true });
+    for (let i = 0; i < 1100; i++) {
+      fs.writeFileSync(path.join(evDir, `ev-${String(i).padStart(4, "0")}.json`), "{}");
+    }
+
+    const rev = await repo.review([]);
+    assertClear(rev);
+    assert.ok(deniedReads(rev).includes(extTarget), "symlink in collab/runs must still be denied despite >1000 evidence files");
   });
 });
 

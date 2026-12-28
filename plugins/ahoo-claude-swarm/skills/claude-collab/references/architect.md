@@ -32,9 +32,9 @@ Give the refuted patches and their counterexamples to the prompt as facts (rule 
 
 **What a successful `architect` run resolves:**
 
-- On a `T4-high-risk` slice, it satisfies `architect_routing` (`arch_routed = "architect"`), whether or not a breaker was OPEN.
-- With a breaker OPEN on the scope (whose rule is not `manual`), it clears the breaker, starts a new review cycle (clearing open findings from the refuted design), and resets the routing of the active T3/T4 slice (`routed = null`), so `implement` has to build the revised design before the next review.
-- With nothing OPEN, it leaves the review cycle and `routed` as they are.
+- On a `T4-high-risk` slice, it satisfies `architect_routing` (`arch_routed = "architect"`), whether or not a breaker was OPEN. If the slice had no prior `arch_routed` mark (for example, a T3 slice elevated to T4), that first T4 design also clears `routed = null` (and `implement.pending = null`), requiring a post-design `implement` run.
+- With a breaker OPEN on the scope, it clears the breaker, starts a new review cycle, and resets `routed = null` on the active T3/T4 slice so `implement` has to build the revised design before the next review. Only a **blocking** non-`manual` breaker settles `findings_ledger`; a non-blocking `directive` or `manual` breaker preserves open findings.
+- With nothing OPEN (and after the first T4 design), it leaves the review cycle and `routed` as they are.
 - It does not resolve `required_action=doctor`; only a passing `doctor.sh` does.
 
 **Detached worktrees:** pass `-B <branch>` (for example `-B feat/x`) whenever `-C` points at a detached worktree while a blocking breaker is OPEN. It names the breaker that the run is to clear; without any name for the scope `claude-run.sh` exits `64`.

@@ -14,8 +14,8 @@
 # variable like KUBECONFIG has moved elsewhere, and what the symbolic links in them lead to. AHOO_SWARM_DENY_READ
 # adds paths to these, separated by colons: absolute, starting with ~/, or relative to -C DIR.
 # review, rereview and audit are blind as well: they may not read $GITDIR/collab, where other runs left their word, nor
-# the global ledgers, the sessions of claude in other directories and their own OUTDIR, nor, in a tree that
-# review-tree.sh made, the repository and the worktree of the author.
+# the global ledgers, any other session of claude and their own OUTDIR, nor, in a tree that review-tree.sh made, the
+# repository and the worktree of the author.
 set -euo pipefail
 
 usage() {
@@ -540,11 +540,12 @@ if [ "$IN_GIT" = 1 ]; then
 fi
 
 # A symbolic link in a denied directory may lead out of it, to a file that no rule covers yet. This looks at the
-# entries of each directory (sorted by name for deterministic coverage), the upper levels first, and follows no link
-# to look further. The breadth-first search has two queues (collections.deque): subdirectories that usually hold bulk,
-# such as caches and logs, wait with everything below them until all others were read. They are not left out, because
-# credentials lie there as well (~/.aws/sso/cache). Both queues share one budget of 1000 entries, and a warning says
-# when it ran out with something still unread. Virtual environments of Python (gcloud keeps one next to its
+# entries of each directory (runs, slices and breakers first and bulk last, else by name, for deterministic coverage),
+# the upper levels first, and follows no link to look further. The breadth-first search has two queues
+# (collections.deque): subdirectories that usually hold bulk, such as caches, logs, evidence and sessions, wait with
+# everything below them until all others were read. They are not left out, because credentials lie there as well
+# (~/.aws/sso/cache). Both queues share one budget of 1000 entries, and a warning says when it ran out with something
+# still unread. Virtual environments of Python (gcloud keeps one next to its
 # credentials) are left out: their links lead to the python3 of this machine, which claude has to be able to run.
 # Targets under /dev or covering $CWD or $SCRATCH (including their ancestors) are skipped so a symlink cannot break
 # the worktree or scratch directory.
@@ -561,7 +562,8 @@ import sys
 
 MAX_DEPTH = 3
 MAX_ENTRIES = 1000
-DEFERRED_DIRS = frozenset({"cache", "http-cache", "logs", "__pycache__", "node_modules"})
+PRIORITY_DIRS = frozenset({"runs", "slices", "breakers"})
+DEFERRED_DIRS = frozenset({"cache", "http-cache", "logs", "__pycache__", "node_modules", "evidence", "sessions"})
 
 
 def is_dev(path):
@@ -605,6 +607,10 @@ def outside_targets(link, names):
             yield target
 
 
+def scan_order(entry):
+    return 0 if entry.name in PRIORITY_DIRS else 1, entry.name
+
+
 roots = {}  # the real path of each directory, and the names under which it is denied
 for given in sys.argv[4:]:
     root = os.path.realpath(given)
@@ -623,7 +629,7 @@ for root, names in roots.items():
             if os.path.lexists(os.path.join(directory, "pyvenv.cfg")):
                 continue
             with os.scandir(directory) as found:
-                all_entries = sorted(found, key=lambda entry: entry.name)
+                all_entries = sorted(found, key=scan_order)
         except OSError:
             continue
         if len(all_entries) > left:
@@ -695,9 +701,10 @@ case "$ROLE" in
       *) add_deny_read_beside "$PWD/$STATE_DIR" ;; # where this script writes it
     esac
 
-    # claude keeps a directory for each working directory, named after its path. A review needs that of its own.
+    # claude keeps a directory for each working directory, named after its path, with the sessions that ran there. A
+    # review needs only its own session: whoever else worked here may be the author, or another reviewer.
     project_slug() {
-      local s=$1 out='' i ch
+      local LC_ALL=C s=$1 out='' i ch # in other locales, [A-Za-z] matches accented letters too
       for ((i = 0; i < ${#s}; i++)); do
         ch=${s:i:1}
         case "$ch" in
@@ -722,7 +729,21 @@ case "$ROLE" in
         for project in "$claude_projects"/*; do
           [ -e "$project" ] || [ -L "$project" ] || continue
           case "${project##*/}" in
-            "$cwd_slug"|"$cwd_logical_slug") ;;
+            "$cwd_slug"|"$cwd_logical_slug")
+              [ -d "$project" ] || continue
+              for entry in "$project"/*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                case "${entry##*/}" in
+                  "$SID"|"$SID.jsonl") ;; # what `rereview -r` goes on with
+                  *.jsonl) add_deny_read_beside "$entry" ;;
+                  *)
+                    if [ -d "$entry" ] || [ -L "$entry" ]; then
+                      add_deny_read_beside "$entry"
+                    fi
+                    ;;
+                esac
+              done
+              ;;
             *) add_deny_read_beside "$project" ;;
           esac
         done
@@ -735,11 +756,13 @@ case "$ROLE" in
 esac
 
 # denyRead holds for Bash and its child processes, permissions.deny for the built-in tools of claude.
-# There, /path is relative to the project and //path is absolute.
+# There, /path is relative to the project and //path is absolute. The effort is pinned here as well as in the
+# environment of claude below.
 private_file "$OUT/settings.json"
-printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" '
+printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" --arg effort "$EFFORT" '
   (reduce $ARGS.positional[] as $p ([]; if any(.[]; . == $p) then . else . + [$p] end)) as $deny_read |
   {
+    env: { CLAUDE_CODE_EFFORT_LEVEL: $effort },
     sandbox: {
       enabled: true,
       failIfUnavailable: true,

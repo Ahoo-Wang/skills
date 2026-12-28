@@ -26,6 +26,7 @@ USAGE = """Usage: slice-check.py <command> ...
 
   validate [--strict] SLICE                      check a slice contract; --strict requires slice_id, branch, tier, and non-empty acceptance_gates for T3/T4
   check-stdin SLICE                              check NUL-separated paths from stdin against the paths of a slice
+  check-union SLICE [SLICE ...]                  the same against all slices of a branch: forbidden by none, allowed by one of them
   snapshot CWD SLICE OUT                         write the state of the working tree to OUT
   check-run CWD BEFORE BEFORE_HEAD SLICE         check what changed since that snapshot
 """
@@ -352,6 +353,29 @@ def check_paths(paths: list[str], allowed: list[CompiledPattern], forbidden: lis
     return violations
 
 
+def _slice_label(data: dict, path: str) -> str:
+    """How a message names a slice: by its id and file, or by its file alone."""
+    sid = data.get("slice_id")
+    return f"{sid} ({path})" if isinstance(sid, str) and sid else path
+
+
+def check_union(paths: list[str], slices: list[tuple[str, list[CompiledPattern], list[CompiledPattern]]]) -> list[str]:
+    """As check_paths(), for several slices as (label, allowed, forbidden): what one allows, any other may forbid."""
+    labels = ", ".join(label for label, _, _ in slices)
+    violations: list[str] = []
+    for p in sorted({norm_git_path(raw_p) for raw_p in paths}):
+        forbidding = [label for label, _, forbidden in slices if any(pat.matches(p) for pat in forbidden)]
+        if forbidding:
+            violations.append(f"FORBIDDEN_PATH: {p} (slice {forbidding[0]})")
+        elif not any(pat.matches(p) for _, allowed, _ in slices for pat in allowed):
+            violations.append(f"OUTSIDE_ALLOWED_PATHS: {p} (slices: {labels})")
+    return violations
+
+
+def read_stdin_paths() -> list[str]:
+    return [x.decode("utf-8", "surrogateescape") for x in sys.stdin.buffer.read().split(b"\0") if x]
+
+
 def git_toplevel(cwd: str) -> str:
     return subprocess.check_output(
         ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
@@ -426,10 +450,22 @@ def main() -> int:
     if cmd == "check-stdin":
         if len(sys.argv) != 3:
             return 64
-        allowed, forbidden = load_slice(sys.argv[2])
-        raw = sys.stdin.buffer.read()
-        paths = [x.decode("utf-8", "surrogateescape") for x in raw.split(b"\0") if x]
-        violations = check_paths(paths, allowed, forbidden)
+        data, allowed, forbidden = load_slice_file(sys.argv[2])
+        slice_label = _slice_label(data, sys.argv[2])
+        violations = check_paths(read_stdin_paths(), allowed, forbidden)
+        if violations:
+            sys.stderr.write(f"REJECT: slice scope violation ({slice_label}):\n" + "\n".join(violations) + "\n")
+            return 2
+        return 0
+
+    if cmd == "check-union":
+        if len(sys.argv) < 3:
+            return 64
+        slices = []
+        for sp in sys.argv[2:]:
+            data, allowed, forbidden = load_slice_file(sp)
+            slices.append((_slice_label(data, sp), allowed, forbidden))
+        violations = check_union(read_stdin_paths(), slices)
         if violations:
             sys.stderr.write("REJECT: slice scope violation:\n" + "\n".join(violations) + "\n")
             return 2

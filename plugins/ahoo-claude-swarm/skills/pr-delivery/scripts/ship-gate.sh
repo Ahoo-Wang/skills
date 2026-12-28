@@ -5,13 +5,15 @@
 #   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read; REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
 #   4. REJECT  merge conflict or leak
-#   5. REJECT  malformed slice contract, or a change outside of its paths
+#   5. REJECT  malformed slice contract, or a change that a slice of the branch forbids, that none of them allows, or
+#              that is outside of the paths of --slice
 #   6. HOLD    main-broken.json names this base
 #   7. HOLD    open circuit breaker, production code without a slice contract, or a T3/T4 slice without its runs
 #   8. REJECT  an acceptance gate of a slice has not passed on this code
 #   9. HOLD    file overlap with an open PR; REJECT when the forge cannot tell
 #  10. REJECT  HEAD is not what it was in step 2
-# Every slice of the branch is enforced without --slice too. --slice adds a contract, and replaces none.
+# Every slice of the branch is enforced without --slice too, but for a closed one that BASE has already. --slice adds a
+# contract, and replaces none.
 # Auto-logs gate verdicts to repo-local & global ship_events.jsonl, with the precise cause in `detail`.
 set -euo pipefail
 
@@ -154,7 +156,7 @@ pid=$(python3 -B -I -S "$CB" binding --cwd "$REPO" --base "$up" --branch "$BRANC
   | jq -r '.patch_id // ""' 2>/dev/null || echo "")
 # A contract that cannot be read may be one of this branch, so nobody can say what is in force.
 active_rc=0
-ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH") || active_rc=$?
+ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --base "$up") || active_rc=$?
 if [ "$active_rc" -ne 0 ] || ! printf '%s' "$ACTIVE" | jq -e 'type == "object"' >/dev/null 2>&1 \
   || [ "$(printf '%s' "$ACTIVE" | jq -r '(.invalid_files // []) | length' 2>/dev/null || echo 1)" -gt 0 ]; then
   log_event "HOLD" "circuit_breaker" "$tree" "$pid" "invalid_slice"
@@ -169,7 +171,8 @@ FOUND_TIER=$(active_field tier)
 [ "$FOUND_TIER" != "unspecified" ] || FOUND_TIER=''
 name_slice
 
-SLICES=()
+SLICES=()        # all in force: --slice, and those of the branch
+BRANCH_SLICES=() # those of the branch alone, which share its change among them
 SLICE_ID=''
 if [ -n "$SLICE_FILE" ]; then
   SLICES+=("$SLICE_FILE")
@@ -184,6 +187,12 @@ while IFS= read -r found; do
     echo "HOLD: active slice file disappeared: $found"
     exit 75
   fi
+  for one in ${BRANCH_SLICES[@]+"${BRANCH_SLICES[@]}"}; do
+    if [ "$found" -ef "$one" ]; then
+      continue 2
+    fi
+  done
+  BRANCH_SLICES+=("$found")
   for one in ${SLICES[@]+"${SLICES[@]}"}; do
     if [ "$found" -ef "$one" ]; then
       continue 2
@@ -253,7 +262,8 @@ if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   exit 1
 fi
 
-# 5. Every slice in force has to be well-formed, and its allowed_paths / forbidden_paths hold (shared slice-check.py).
+# 5. Every slice in force has to be well-formed (shared slice-check.py). The slices of the branch share its change: each
+# file has to be allowed by one of them, and forbidden by none. An explicit --slice has to cover all of it by itself.
 for one in ${SLICES[@]+"${SLICES[@]}"}; do
   val_rc=0
   val_out=$(python3 -B -I -S "$SLICE_CHECK" validate "$one" 2>&1) || val_rc=$?
@@ -264,14 +274,23 @@ for one in ${SLICES[@]+"${SLICES[@]}"}; do
     exit 1
   fi
   [ -z "$val_out" ] || printf '%s\n' "$val_out" >&2 # warnings
-  slice_rc=0
+done
+# check_scope COMMAND SLICE...: ends the gate unless this command of slice-check.py accepts the files that changed.
+check_scope() {
+  local scope_rc=0
   git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD \
-    | python3 -B -I -S "$SLICE_CHECK" check-stdin "$one" || slice_rc=$?
-  if [ "$slice_rc" -ne 0 ]; then
+    | python3 -B -I -S "$SLICE_CHECK" "$@" || scope_rc=$?
+  if [ "$scope_rc" -ne 0 ]; then
     log_event "REJECT" "slice_scope_violation" "$tree" "$pid" "slice_scope_violation"
     exit 1
   fi
-done
+}
+if [ ${#BRANCH_SLICES[@]} -gt 0 ]; then
+  check_scope check-union "${BRANCH_SLICES[@]}"
+fi
+if [ -n "$SLICE_FILE" ]; then
+  check_scope check-stdin "$SLICE_FILE"
+fi
 
 # 6. Respect repo-local MAIN-BROKEN circuit breaker unless explicitly shipping the P0 unblock PR.
 # If main-broken.json declares a non-empty .base (normalized by stripping refs/heads/, refs/remotes/origin/,
