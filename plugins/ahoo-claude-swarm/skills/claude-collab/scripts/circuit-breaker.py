@@ -7,16 +7,20 @@ the state machine, and the other subcommands inspect or resolve what is stored.
 State lives in `$GITDIR/collab/` (shared by all linked worktrees, impossible to commit):
   breakers/_repo.json            breaker of the whole repository (CLI integrity; cleared by doctor.sh)
   breakers/<slug>-<hash>.json    one file per scope (branch, else slice, else session)
+  slices/<id>.json               slice contracts, written by `slice-init`
+  evidence/<tree>-<gate>.json    what an acceptance gate said about a tree, with its output in the .log beside it
   telemetry/breaker_events.jsonl every transition
 
+An isolated review tree names the $GITDIR of its author in `collab-gitdir`; that one counts for it.
 Writers take breakers/.lock; every JSON file is replaced atomically, so readers take no lock.
 
 Exit codes:
-  0  - allowed / recorded / clear
+  0  - allowed / recorded / clear / approved
   64 - invalid usage or ambiguous scope
-  75 - HOLD (`gate` only)
+  75 - HOLD (`gate` and `approval`)
   76 - refused or tripped: do what `required_action` says
-  1  - internal error (state not readable, not lockable or not writable; nothing to override)
+  1  - internal error (state not readable, not lockable or not writable); nothing to override; the receipt is
+       rejected (`approval`), evidence is missing (`evidence`) or the slice exists already (`slice-init`)
 
 Standard library only (Python 3.9+), and runs under `python3 -B -I -S`. The functions under
 "Helpers for hooks" are the interface for breaker-hook.py, which loads this file by its path.
@@ -42,6 +46,14 @@ EX_REFUSED = 76
 ROLES = ("architect", "review", "rereview", "implement", "audit")
 REVIEW_ROLES = ("review", "rereview")
 INTEGRITY_STATUSES = ("wrong_model", "tree_modified")
+REVIEW_MODEL = "claude-opus-5-6"
+REVIEW_EFFORT = "xhigh"
+RECEIPT_VERSION = 2
+
+# As in slice-check.py, which is not loaded for every question of a hook.
+TIERS = {"T1-trivial": 1, "T2-localized": 2, "T3-cross-file": 3, "T4-high-risk": 4}
+# What a slice waits for before its production code is reviewed or shipped, and the run that provides it.
+STAGE_ACTION = {"architect_routing": "architect", "tier_routing": "implement"}
 
 # What a stored blocking breaker refuses, by its required_action. Any other action
 # (`doctor`, or none for state_corrupt) refuses every role.
@@ -53,6 +65,8 @@ ACTION_RANK = {"implement": 1, "architect": 2, "doctor": 3}
 LEVEL_RANK = {"directive": 1, "block": 2}
 
 MAX_SESSION_ALIASES = 20
+MAX_REVIEW_LOG = 500
+MIN_RATIONALE = 20  # characters that a reviewer has to spend on why a finding is closed
 MAX_STALLS = 2
 MAX_ROUNDS = 3
 RED_DIRECTIVE = 2
@@ -111,25 +125,39 @@ def norm_branch(name) -> str:
 
 
 def tier_rank(tier) -> int:
-    """The digit after `T` (any case); 0 for a missing or unknown tier."""
-    m = re.match(r"\s*[Tt](\d)", tier) if isinstance(tier, str) else None
-    return int(m.group(1)) if m else 0
+    """1 to 4 for the four names of a tier. Anything else that a slice says is as strict as the highest one.
+
+    None means that there is no slice file to ask, which decides nothing (0).
+    """
+    if tier is None:
+        return 0
+    return TIERS.get(tier, 4) if isinstance(tier, str) else 4
 
 
-def _git(cwd: str, *args: str) -> bytes | None:
-    """Output of a read-only git command, or None when it failed."""
+def _is_real(object_id) -> bool:
+    """Whether a tree or patch id of a receipt names something, and does not only say why there is none."""
+    return isinstance(object_id, str) and object_id not in ("", "empty", "unbound", "no-head", "non-git")
+
+
+# They point git elsewhere, or change what `git diff` prints whatever its flags are.
+_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF")
+
+
+def _git(cwd: str, *args: str, data: bytes | None = None, timeout: int = 60) -> bytes | None:
+    """Output of a git command that reads `data`, or None when it failed."""
     import subprocess
 
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX")}
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV}
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    source = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
     try:
         proc = subprocess.run(
             ["git", "-C", cwd or ".", "-c", "core.quotePath=false", *args],
-            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
-            timeout=60,
+            timeout=timeout,
+            **source,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -142,6 +170,10 @@ def _git_line(cwd: str, *args: str) -> str:
 
 
 def atomic_write_json(path: str, obj, mode: int = 0o666) -> None:
+    atomic_write(path, (json.dumps(obj, indent=2) + "\n").encode("utf-8"), mode)
+
+
+def atomic_write(path: str, data: bytes, mode: int = 0o666) -> None:
     """Replace `path` by way of a synced temporary file in the same directory.
 
     Any other `mode` than the default holds exactly, whatever the umask is, and before the first byte is written.
@@ -151,10 +183,10 @@ def atomic_write_json(path: str, obj, mode: int = 0o666) -> None:
     tmp = os.path.join(directory, ".tmp-%d-%d-%s" % (os.getpid(), time.time_ns(), os.path.basename(path)))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "wb") as f:
             if mode != 0o666:
                 os.fchmod(f.fileno(), mode)
-            f.write(json.dumps(obj, indent=2) + "\n")
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -175,7 +207,8 @@ def resolve_git_context(start_path: str) -> dict | None:
     """Find the worktree that holds `start_path` (which need not exist).
 
     Returns {worktree_root, git_dir, git_common_dir, branch}, or None outside of a repository.
-    `git_dir` belongs to this worktree alone; `git_common_dir` is the $GITDIR that holds `collab/`.
+    `git_dir` belongs to this worktree alone; `git_common_dir` is the $GITDIR that holds `collab/`, which for an
+    isolated review tree is that of its author.
     `branch` is "" on a detached HEAD, unless review-tree.sh has left a `collab-branch` there.
     """
     cur = os.path.realpath(start_path or ".")
@@ -217,7 +250,16 @@ def context_of_git_dir(git_dir: str, worktree_root: str) -> dict:
     }
 
 
+def _author_dir(git_dir: str) -> str:
+    """The $GITDIR of the author, when review-tree.sh has made this repository to review a copy in; else ""."""
+    author = _read_text(os.path.join(git_dir, "collab-gitdir")).strip()
+    return os.path.realpath(author) if os.path.isabs(author) and os.path.isdir(author) else ""
+
+
 def _common_dir(git_dir: str) -> str:
+    author = _author_dir(git_dir)
+    if author:
+        return author
     rel = _read_text(os.path.join(git_dir, "commondir")).strip()
     return os.path.realpath(os.path.join(git_dir, rel)) if rel else os.path.realpath(git_dir)
 
@@ -232,6 +274,18 @@ def _list_names(directory: str, suffix: str = "") -> list[str]:
 def has_swarm_state(git_common_dir: str) -> bool:
     """Whether this repository takes part in the collaboration at all (cheap first question of a hook)."""
     return bool(_list_names(os.path.join(git_common_dir, "collab")))
+
+
+def swarm_active(git_common_dir: str, own_run: str = "") -> bool:
+    """has_swarm_state(), but for the output directory of the run that asks: it alone is no collaboration yet."""
+    collab = os.path.join(git_common_dir, "collab")
+    for name in _list_names(collab):
+        if name != "runs" or not own_run:
+            return True
+        runs = os.path.join(collab, name)
+        if any(os.path.realpath(os.path.join(runs, n)) != os.path.realpath(own_run) for n in _list_names(runs)):
+            return True
+    return False
 
 
 def has_slices_or_claims(git_common_dir: str) -> bool:
@@ -290,7 +344,7 @@ _slice_check_module = None
 
 
 def _slice_check():
-    """slice-check.py, loaded only when test_paths have to be compiled; None when that fails."""
+    """slice-check.py, loaded only when test_paths or gates have to be read; None when that fails."""
     global _slice_check_module
     if _slice_check_module is None:
         import importlib.util
@@ -456,7 +510,11 @@ def _fresh_fixes() -> dict:
 
 
 def _fresh_tests() -> dict:
-    return {"last": None, "reds": 0, "head": None, "fp": None}
+    """`head` and `tree`: the commit that passed, and the tree that did when nothing uncommitted was there to help.
+
+    While a hook counts reds (`fp` is set), `head` is the commit of the last one that counted.
+    """
+    return {"last": None, "reds": 0, "head": None, "tree": None, "fp": None}
 
 
 def _new_scope_state(scope_key: str) -> dict:
@@ -473,6 +531,9 @@ def _new_scope_state(scope_key: str) -> dict:
         "tests": _fresh_tests(),
         "slices": {},
         "current_slice": None,
+        "findings_ledger": {},  # every blocking finding of this change, until a reviewer has accounted for it
+        "review_log": [],  # the newest reviews, whatever cycle they belong to: `approval` reads it
+        "session_roles": {},  # the role that each session began with
         "breaker": None,
         "updated_at": None,
     }
@@ -515,6 +576,14 @@ def _checked_state(data, template: dict) -> dict:
     counters = (st["implement"]["stalls"], st["fixes"]["blocked"], st["tests"]["reds"])
     _need(all(_is_int(n) for n in counters), "counters")
     _need(isinstance(st["slices"], dict) and all(isinstance(s, dict) for s in st["slices"].values()), "slices")
+    ledger, log, roles = st["findings_ledger"], st["review_log"], st["session_roles"]
+
+    def texts(row, *fields: str) -> bool:
+        return isinstance(row, dict) and all(isinstance(row.get(f), str) for f in fields)
+
+    _need(isinstance(ledger, dict) and all(texts(e, "id", "sid", "status") for e in ledger.values()), "findings_ledger")
+    _need(isinstance(log, list) and all(texts(row, "session_id", "ts") for row in log), "review_log")
+    _need(isinstance(roles, dict) and all(isinstance(r, str) for r in roles.values()), "session_roles")
     _need(isinstance(st["rounds"], list), "rounds")
     for rnd in st["rounds"]:
         _need(isinstance(rnd, dict) and isinstance(rnd.get("reviews"), dict) and "subject" in rnd, "round")
@@ -764,9 +833,12 @@ def trip(
     return new
 
 
-def _new_cycle(st: dict) -> None:
+def _new_cycle(st: dict, settled: bool) -> None:
+    """Begin anew. Only when the findings so far are `settled` are they forgotten as well."""
     st["cycle_id"] += 1
     st["rounds"] = []
+    if settled:
+        st["findings_ledger"] = {}
     st["implement"] = _fresh_implement()
     st["fixes"] = _fresh_fixes()
     st["tests"] = _fresh_tests()
@@ -832,15 +904,61 @@ def _on_branch(info: dict, branches: set) -> bool:
     return bool(info["branch"]) and info["branch"] in branches
 
 
+def _stage(rank: int, entry: dict) -> str:
+    """What a slice of this rank waits for: a design (T4), then an implementation (T3 and T4), then nothing ("")."""
+    if rank >= 4 and not entry.get("arch_routed"):
+        return "architect_routing"
+    return "tier_routing" if rank >= 3 and not entry.get("routed") else ""
+
+
+def _entry_rank(entry: dict) -> int:
+    return tier_rank(entry.get("tier") or "")
+
+
 def _needs_routing(st: dict, slice_id: str) -> bool:
-    entry = st["slices"].get(slice_id) or {}
-    return tier_rank(entry.get("tier")) >= 3 and not entry.get("routed")
+    entry = st["slices"].get(slice_id)
+    return entry is not None and bool(_stage(_entry_rank(entry), entry))
+
+
+def _rank_of(st: dict, info: dict) -> int:
+    """The tier of a slice file, or that of its snapshot when it is higher."""
+    entry = st["slices"].get(info["slice_id"])
+    return max(tier_rank(info["tier"]), _entry_rank(entry) if entry is not None else 0)
+
+
+def _is_pending(st: dict, info: dict) -> bool:
+    return bool(_stage(_rank_of(st, info), st["slices"].get(info["slice_id"]) or {}))
 
 
 def _locked_slice(st: dict) -> str:
-    """The unrouted T3/T4 slice that holds this scope until it is implemented or waived, or ""."""
+    """The current slice while it holds this scope until it is routed or waived, or ""."""
     current = st["current_slice"]
     return current if current and _needs_routing(st, current) else ""
+
+
+def _holding_slice(st: dict, live: list[dict], branches: set, claim: dict | None = None) -> dict | None:
+    """The T3/T4 slice of this branch that everything else has to wait for, touched before or not; None without one.
+
+    The highest tier comes first, then the slice that holds the scope already, then the one that a run claims.
+    """
+    current, found = st["current_slice"], {}
+    for info in sorted((s for s in live if _on_branch(s, branches)), key=lambda s: s["mtime_ns"]):
+        found[info["slice_id"]] = info
+    if current and current not in found:
+        # Its file is gone, lies elsewhere or names another branch by now. The snapshot holds: neither to
+        # delete a contract nor to move it away lowers a tier.
+        stored = _stored_slice(st, current)
+        if stored is not None:
+            found[current] = stored
+    if claim is not None:
+        found[claim["slice_id"]] = claim
+    claimed = claim["slice_id"] if claim is not None else None
+
+    def order(s: dict) -> tuple:
+        sid = s["slice_id"]
+        return -_rank_of(st, s), sid != current, sid != claimed, -s["mtime_ns"], sid
+
+    return min((s for s in found.values() if _is_pending(st, s)), key=order, default=None)
 
 
 def _live_slice(live: list[dict], branches: set, slice_id: str) -> dict | None:
@@ -853,7 +971,7 @@ def _stored_slice(st: dict, slice_id: str) -> dict | None:
     """A slice whose file cannot be used, for _touch_slice() to fill in from its snapshot; None without one."""
     if slice_id not in st["slices"]:
         return None
-    return {"slice_id": slice_id, "branch": "", "tier": "", "test_paths": [], "base_sha": "", "file": None, "mtime_ns": 0}
+    return {"slice_id": slice_id, "branch": "", "tier": None, "test_paths": [], "base_sha": "", "file": None, "mtime_ns": 0}
 
 
 def select_active_slice(
@@ -873,19 +991,15 @@ def select_active_slice(
         for info in matching:
             if info["slice_id"] == current:
                 return info
-        # Its file is gone, lies elsewhere or names another branch by now. The snapshot holds: neither to
-        # delete a contract nor to move it away lowers a tier.
         return _stored_slice(st, current)
 
-    # Once a T3/T4 slice is active and unrouted, claiming another slice cannot release the branch from it.
-    if _locked_slice(st):
-        if slice_file is not None and slice_file["slice_id"] == current and _claimable(slice_file, branches):
-            return slice_file
-        return current_info()
-
-    if slice_file is not None and _claimable(slice_file, branches):
-        return slice_file
-    named = _live_slice(live, branches, slice_id) if slice_id else None
+    named = slice_file if slice_file is not None and _claimable(slice_file, branches) else None
+    if named is None and slice_id:
+        named = _live_slice(live, branches, slice_id)
+    # While a T3/T4 slice of this branch is unrouted, claiming another slice cannot release the branch from it.
+    holder = _holding_slice(st, live, branches, named)
+    if holder is not None:
+        return holder
     if named is not None:
         return named
 
@@ -894,22 +1008,37 @@ def select_active_slice(
         return found
     if not matching:
         return None
-    return min(matching, key=lambda s: (tier_rank(s["tier"]), -s["mtime_ns"], s["slice_id"]))
+    return min(matching, key=lambda s: (-_rank_of(st, s), -s["mtime_ns"], s["slice_id"]))
 
 
-def _implemented_before(gitdir: str, slice_id: str, branches: set) -> bool:
-    """Whether the run ledger has an `implement` of this slice from before its first touch.
+def _pick_slice(
+    st: dict, live: list[dict], gitdir: str, branches: set, slice_file: dict | None = None, slice_id: str = ""
+) -> tuple[dict | None, str]:
+    """(select_active_slice(), its id when it holds the scope, else ""). What holds the scope is snapshotted.
+
+    A slice that nobody has touched yet may be routed already, by a run in the ledger. Then the next one is asked.
+    """
+    while True:
+        info = select_active_slice(st, live, branches, slice_file, slice_id)
+        if info is None or not _is_pending(st, info):
+            return info, ""
+        if _touch_slice(st, info, gitdir, branches)["stage"]:
+            return info, info["slice_id"]
+
+
+def _ran_before(gitdir: str, role: str, slice_id: str, branches: set) -> bool:
+    """Whether the run ledger has a finished `role` run of this slice.
 
     A run without a slice id counts for its branch, unless its receipt says which slice it was routed to.
     """
     for line in _read_text(_collab(gitdir, "telemetry", "runs.jsonl")).splitlines():
-        if '"implement"' not in line:
+        if '"%s"' % role not in line:
             continue
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("role") != "implement" or row.get("status") != "ok":
+        if not isinstance(row, dict) or row.get("role") != role or row.get("status") != "ok":
             continue
         cb = row.get("circuit_breaker") if isinstance(row.get("circuit_breaker"), dict) else {}
         if cb.get("synthetic") is True:
@@ -930,11 +1059,16 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
     sid = info["slice_id"]
     entry = st["slices"].get(sid)
     if entry is None:
-        routed = "implement" if _implemented_before(gitdir, sid, branches) else None
+        routed = "implement" if _ran_before(gitdir, "implement", sid, branches) else None
         entry = {"tier": info["tier"], "routed": routed, "closed": False}
         st["slices"][sid] = entry
     elif tier_rank(info["tier"]) > tier_rank(entry.get("tier")):
         entry["tier"] = info["tier"]
+    if _entry_rank(entry) >= 4 and not entry.get("arch_routed"):
+        # A design that names no slice was one for the first slice of this branch, and for no later one.
+        alone = set(st["slices"]) == {sid}
+        if _ran_before(gitdir, "architect", sid, branches if alone else set()):
+            entry["arch_routed"] = "architect"
     if not isinstance(entry.get("test_paths"), list):  # a new entry, or one that an older version has written
         entry["test_paths"] = list(info.get("test_paths") or [])
     if set_current:
@@ -943,6 +1077,8 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
         "slice_id": sid,
         "tier": entry.get("tier") or "",
         "routed": entry.get("routed"),
+        "arch_routed": entry.get("arch_routed"),
+        "stage": _stage(_entry_rank(entry), entry),
         "closed": bool(entry.get("closed")),
         "live_tier": info["tier"],
         "test_paths": entry["test_paths"],
@@ -952,8 +1088,19 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
 
 
 def routing_required(active: dict | None) -> bool:
-    """Whether production changes of this slice still need an `implement` run (or a waiver)."""
-    return active is not None and tier_rank(active["tier"]) >= 3 and not active["routed"]
+    """Whether production changes of this slice still need an `architect` or `implement` run (or a waiver)."""
+    return active is not None and bool(active["stage"])
+
+
+def _history_dir(ctx: dict) -> str:
+    """Where the branches are that a change can start from: an isolated review tree has hardly any of its own."""
+    return _author_dir(ctx["git_dir"]) or ctx["worktree_root"]
+
+
+def _trunks(branch: str) -> list[str]:
+    """What a branch starts from by default. A local trunk is no base of itself."""
+    trunks = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
+    return trunks + (["refs/heads/main", "refs/heads/master"] if branch not in ("main", "master") else [])
 
 
 def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False) -> str:
@@ -965,10 +1112,13 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False)
     hide commits.
     """
     del dirty  # uncommitted files never prove that HEAD has no committed production changes below it
-    root = ctx["worktree_root"]
+    root = _history_dir(ctx)
+    head = _git_line(ctx["worktree_root"], "rev-parse", "--verify", "--quiet", "HEAD")
 
     def merge_base(ref: str) -> str:
-        return _git_line(root, "merge-base", ref, "HEAD") if ref and not ref.startswith("-") else ""
+        if not ref or not head or ref.startswith("-"):
+            return ""
+        return _git_line(root, "merge-base", head if ref in ("HEAD", "@") else ref, head)
 
     def full_name(ref: str) -> str:
         if not ref or ref.startswith("-") or ref in ("HEAD", "@"):
@@ -992,17 +1142,13 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False)
         remotes = [full_name(local + "@{upstream}"), "refs/remotes/origin/" + local] if local else [full]
         return any(is_remote_base(remote) and merge_base(remote) == given for remote in remotes)
 
-    head = _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD")
     given = merge_base(base_ref)
     if base_ref and not given:
         _warn("WARNING: base %s has no merge base with HEAD" % sanitize_message_token(base_ref))
         return ""
     if is_base_branch(base_ref):
         return given
-    trunks = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
-    if ctx["branch"] not in ("main", "master"):
-        trunks += ["refs/heads/main", "refs/heads/master"]
-    trunk = next((found for found in map(merge_base, trunks) if found), "")
+    trunk = next((found for found in map(merge_base, _trunks(ctx["branch"])) if found), "")
     # What the trunk holds is no part of this change, however old the base is that somebody has noted down.
     noted = [] if trunk else [slice_base, _read_text(os.path.join(ctx["git_dir"], "collab-base")).strip()]
     known = [found for found in [trunk, given] + [merge_base(ref) for ref in noted] if found]
@@ -1011,7 +1157,7 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False)
     base = _git_line(root, "merge-base", "--octopus", *known)  # the oldest of them
     if given == head or (base == head and not trunk):
         # HEAD as its own base is valid only when a trunk confirms it or HEAD has no parent.
-        if base != head or (not trunk and _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD^")):
+        if base != head or (not trunk and _git_line(root, "rev-parse", "--verify", "--quiet", head + "^")):
             return ""
     return base
 
@@ -1027,7 +1173,8 @@ def _changed_files(cwd: str, base_ref: str, slice_base: str = "") -> tuple[str, 
     root = ctx["worktree_root"]
     status = _git(root, "status", "--porcelain=v1", "--no-renames", "-z", "-uall")
     base = _change_base(ctx, base_ref, slice_base, bool(status)) if status is not None else ""
-    diff = _git(root, "diff", "--no-renames", "--name-only", "-z", base, "HEAD") if base else None
+    head = _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    diff = _git(_history_dir(ctx), "diff", "--no-renames", "--name-only", "-z", base, head) if base and head else None
     if diff is None:
         return root, None
     changed = [p for p in diff.split(b"\0") if p] + [t[3:] for t in status.split(b"\0") if len(t) > 3]
@@ -1073,12 +1220,16 @@ def _strictest(infos: list[dict]) -> dict | None:
 def _run(
     branch: str = "", slice_id: str = "", slice_file: dict | None = None, resume: str = "", session_id: str = "",
     role: str = "", tier: str = "", cwd: str = "", base: str = "", synthetic: bool = False, claimed_branch: str = "",
+    own_run: str = "",
 ) -> dict:
-    """The identity of a run (or of a question about one), with the branch and slice already resolved."""
+    """The identity of a run (or of a question about one), with the branch and slice already resolved.
+
+    `own_run` is the directory that the run writes to.
+    """
     return {
         "role": role, "branch": norm_branch(branch), "claimed_branch": claimed_branch, "slice_id": slice_id,
         "slice_file": slice_file, "resume": resume, "session_id": session_id, "tier": tier, "cwd": cwd, "base": base,
-        "synthetic": synthetic,
+        "synthetic": synthetic, "own_run": own_run,
     }
 
 
@@ -1112,7 +1263,8 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
 
     Keys: scope_key ("" when unknown), path, state (a private copy, or None when that file is corrupt),
     loaded (its JSON before this run touched it), infos (open breakers that apply), claimed (the files of
-    those that apply only because of the branch that -B claims), active, warnings, ambiguous.
+    those that apply only because of the branch that -B claims), active, has_slice (whether any contract is about
+    this work), warnings, ambiguous.
     `alias_fallback` lets commands without a session find the scope of a renamed branch.
     """
     repo, scopes = _load_repo(gitdir), _load_scopes(gitdir)
@@ -1161,7 +1313,7 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
         "scope_key": scope_key, "path": path, "state": st, "loaded": json.dumps(st),
         "infos": [i for i in infos if i], "claimed": claimed, "active": None, "branches": set(), "warnings": warnings,
         "ambiguous": not own and not resumed and any(i and i["level"] == "block" for i in everything),
-        "aliases": aliases,
+        "aliases": aliases, "has_slice": True,
     }
     if st is None:
         return view
@@ -1175,12 +1327,12 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
     foreign = slice_file is not None and not _claimable(slice_file, branches)
     if foreign:
         warnings.append("WARNING: slice file ignored, it belongs to another branch than this run")
-    info = select_active_slice(st, live, branches, slice_file, run["slice_id"])
-    # Claiming another slice does not release the scope from the one that holds it. But an implement run works on
-    # what it claims: that slice gets the credit, and no other one does when it is not known here.
-    locked, claim = _locked_slice(st), slice_file["slice_id"] if slice_file else run["slice_id"]
+    info, locked = _pick_slice(st, live, gitdir, branches, slice_file, run["slice_id"])
+    # Claiming another slice does not release the scope from the one that holds it. But an architect or implement
+    # run works on what it claims: that slice gets the credit, and no other one does when it is not known here.
+    claim = slice_file["slice_id"] if slice_file else run["slice_id"]
     superseded = bool(locked and claim and claim != locked)
-    aside = superseded and run["role"] == "implement"
+    aside = superseded and run["role"] in ("architect", "implement")
     if aside and slice_file:
         info = None if foreign else slice_file
     elif aside:
@@ -1193,6 +1345,7 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
             text = "WARNING: slice %s is not known on this branch: the run counts for no slice, and %s slice %s stays unrouted"
         warnings.append(text % tuple(map(sanitize_message_token, (claim, st["slices"][locked]["tier"], locked))))
     view["branches"] = branches
+    view["has_slice"] = info is not None or any(_on_branch(s, branches) for s in live)
     return view
 
 
@@ -1201,21 +1354,47 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
 # --------------------------------------------------------------------------------------------------
 
 
-def _unrouted_change(gitdir: str, run: dict, active: dict | None, evidence: dict) -> str:
-    """Why this change still needs an `implement` run, or ""."""
-    if not routing_required(active):
-        return ""
+UNKNOWN_BASE = "cannot determine the base of this change; pass -M <base>"
+
+
+def _production_change(gitdir: str, run: dict, active: dict | None, evidence: dict) -> str:
+    """The production files that this change touches, in short; "" for none, and UNKNOWN_BASE when git cannot tell."""
     if "changed" not in evidence:
-        evidence["changed"] = _changed_files(run["cwd"], run["base"], active["base_sha"])
+        evidence["changed"] = _changed_files(run["cwd"], run["base"], active["base_sha"] if active else "")
     root, changed = evidence["changed"]
     if changed is None:
-        return "cannot determine the base of this change; pass -M <base>"
-    production = [p for p in changed if is_production_source(p, root, gitdir, None, active["test_paths"])]
-    if not production:
-        return ""
+        return UNKNOWN_BASE
+    test_paths = active["test_paths"] if active else None
+    production = [p for p in changed if is_production_source(p, root, gitdir, None, test_paths)]
     more = " and %d more" % (len(production) - 1) if len(production) > 1 else ""
-    what = "%s slice changes production code (%s%s) without an implement run"
-    return what % (active["tier"], production[0], more)
+    return production[0] + more if production else ""
+
+
+def _unrouted_change(gitdir: str, run: dict, active: dict | None, evidence: dict) -> str:
+    """Why this change still needs an `architect` or `implement` run, or ""."""
+    if not routing_required(active):
+        return ""
+    names = _production_change(gitdir, run, active, evidence)
+    if names in ("", UNKNOWN_BASE):
+        return names
+    what = "%s slice changes production code (%s) without an %s run"
+    return what % (active["tier"] or "tierless", names, STAGE_ACTION[active["stage"]])
+
+
+def _missing_slice(gitdir: str, run: dict, view: dict, evidence: dict, shipping: bool = False) -> str:
+    """Why this change needs a slice contract first, or "".
+
+    Only where a swarm works, and only for what is checked out from this repository. A base that nobody knows
+    does not refuse a run, whose receipt then approves nothing either; but it does hold what is to be shipped.
+    """
+    ctx = resolve_git_context(run["cwd"] or ".")
+    here = ctx is not None and ctx["git_common_dir"] == os.path.realpath(gitdir)
+    if view["has_slice"] or not here or not swarm_active(gitdir, run["own_run"]):
+        return ""
+    names = _production_change(gitdir, run, None, evidence)
+    if names in ("", UNKNOWN_BASE):
+        return names if shipping else ""
+    return "production code changed (%s), and no slice contract names this branch" % names
 
 
 def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
@@ -1251,6 +1430,9 @@ def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
         info.update(round=len(st["rounds"]), slice_id=active["slice_id"] if active else "", tier=active["tier"] if active else "")
         return refuse("GUARD", info)
 
+    if role == "implement" and active is not None and active["stage"] == "architect_routing":
+        # Whatever has changed so far: an implementation without a design is what this tier rules out.
+        return guard("architect_routing", "architect", "%s slice has no architect run yet" % (active["tier"] or "tierless"))
     if role == "implement" and st["implement"]["pending"] is not None:
         last = st["tests"]["last"]
         if last == "red":
@@ -1264,12 +1446,23 @@ def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
         elif last != "pass":
             return guard("implement_unverified", "verify", "the last implement run was neither tested nor reviewed")
 
-    why = _unrouted_change(gitdir, run, active, evidence) if role in REVIEW_ROLES else ""
-    return guard("tier_routing", "implement", why) if why else decision
+    if role not in REVIEW_ROLES:
+        return decision
+    why = _missing_slice(gitdir, run, view, evidence)
+    if why:
+        return guard("slice_missing", "slice_init", why)
+    why = _unrouted_change(gitdir, run, active, evidence)
+    return guard(active["stage"], STAGE_ACTION[active["stage"]], why) if why else decision
 
 
 def _routing_field(active: dict | None) -> dict | None:
-    return {k: active[k] for k in ("slice_id", "tier", "routed")} if active else None
+    """What a ticket and a receipt say of the slice. `arch_routed` is there only once the slice has it."""
+    if not active:
+        return None
+    field = {k: active[k] for k in ("slice_id", "tier", "routed")}
+    if active.get("arch_routed"):
+        field["arch_routed"] = active["arch_routed"]
+    return field
 
 
 def _circuit_field(
@@ -1290,20 +1483,26 @@ def _circuit_field(
         "scope_key": view.get("scope_key") or None,
         "breaker_file": (info or {}).get("breaker_file") or view.get("path") or None,
         "routing": _routing_field(view.get("active")),
+        "ledger_open": len(ledger_open(st)) if st and "findings_ledger" in st else 0,
     }
 
 
 def _refused_receipt(args, gitdir: str, run: dict, circuit: dict) -> dict:
     """receipt.json of a run that never started, with the fields that claude-run.sh writes."""
     row = {
+        "receipt_version": RECEIPT_VERSION,
         "ts": _now(), "plugin_version": _plugin_version(), "repo": _repo_name(gitdir), "branch": run["branch"],
         "slice_id": run["slice_id"], "tier": run["tier"] or "unspecified", "role": run["role"],
         "status": "breaker_refused", "scope_violated": None, "scope_check": None, "verdict": None,
         "session_id": run["resume"] or run["session_id"], "model": args.model, "effort": args.effort,
-        "tree": None, "patch_id": None, "resume_gap_sec": None, "duration_ms": 0, "session_cost_usd": 0,
+        "independence": "resumed" if run["resume"] else "fresh", "session_origin_role": None,
+        "head_sha": None, "base_sha": None, "tree": None, "patch_id": None,
+        "schema_sha256": None, "cli_exit_code": None,
+        "resume_gap_sec": None, "duration_ms": 0, "session_cost_usd": 0,
         "input_tokens": 0, "cache_read_tokens": 0, "cache_creation_tokens": 0, "cache_hit_pct": None,
-        "output_tokens": 0, "thinking_tokens": 0, "actual_models": [], "open_blocking": None,
+        "output_tokens": 0, "thinking_tokens": 0, "actual_models": [], "open_blocking": None, "open_minor": None,
         "findings_total": None, "findings_confirmed": None, "findings_suspected": None,
+        "not_checked_count": None, "not_checked_material": None,
     }
     row["circuit_breaker"] = circuit
     return row
@@ -1319,7 +1518,7 @@ def cmd_preflight(args) -> int:
     run = _resolve_run(
         gitdir, args.branch, args.slice, args.slice_file, args.cwd or os.getcwd(),
         role=args.role, tier=args.tier, base=args.base, resume=args.resume, session_id=args.session_id,
-        synthetic=synthetic,
+        synthetic=synthetic, own_run=os.path.dirname(os.path.abspath(args.receipt)),
     )
     evidence: dict = {}
     decision = _evaluate(gitdir, run, evidence)
@@ -1428,25 +1627,148 @@ def _read_review(raw, receipt: dict, cwd: str, receipt_path: str) -> dict:
     }
 
 
-def _record_review(st: dict, active: dict | None, sid: str, review: dict, subject: str, log) -> bool:
-    """Count a finished review; True when it tripped the breaker."""
+def ledger_open(st: dict) -> list[str]:
+    """The keys of all blocking findings that no reviewer has accounted for yet."""
+    return sorted(k for k, e in st["findings_ledger"].items() if e["status"] == "open")
+
+
+def _opening_key(ledger: dict, sid: str, fid: str) -> str:
+    """Where a review puts a finding that blocks. The ids of two reviewers have nothing to do with each other."""
+    for key, e in ledger.items():
+        if e["sid"] == sid and e["id"] == fid:
+            return key
+    if fid in ledger:
+        return fid  # that of another reviewer, by its key
+    short = "%s@%s" % (fid, sid[:8])
+    return short if short not in ledger else "%s@%s" % (fid, sid)
+
+
+def _closing_key(ledger: dict, sid: str, fid: str) -> str | None:
+    """The finding that a reviewer accounts for: its own, that of a key, or the only open one with this id."""
+    for key, e in ledger.items():
+        if e["sid"] == sid and e["id"] == fid:
+            return key
+    if fid in ledger:
+        return fid
+    others = [k for k, e in ledger.items() if e["id"] == fid and e["status"] == "open"]
+    return others[0] if len(others) == 1 else None
+
+
+def _why_held(e: dict, f: dict, sid: str, tree: str, patch_id) -> str:
+    """Why the word of a reviewer does not close a finding, or ""."""
+    rationale = f.get("disposition_rationale")
+    if len(" ".join(rationale.split()) if isinstance(rationale, str) else "") < MIN_RATIONALE:
+        return "no_rationale"
+    if f.get("evidence") not in ("executed", "traced"):
+        return "weak_evidence"
+    if f["status"] == "fixed":
+        same = tree == e.get("tree") or (_is_real(patch_id) and patch_id == e.get("patch_id"))
+        return "same_code" if same else ""
+    return "" if sid == e["sid"] else "not_its_reviewer"
+
+
+def _apply_ledger(st: dict, sid: str, raw, review: dict, receipt: dict, subject: str, cwd: str) -> None:
+    """Open what a review blocks on, and close what it accounts for.
+
+    An approval as such closes nothing, or a fresh reviewer that never heard of a finding would settle it. A
+    finding is closed by `fixed` (other code than it was found in), or by `withdrawn` or a lower severity (the
+    reviewer that found it), each with a rationale and evidence. `held` says why an open one is still open.
+    """
+    ledger = st["findings_ledger"]
+    tree = receipt["tree"] if _is_real(receipt.get("tree")) else subject
+    patch_id = receipt.get("patch_id")
+    output = raw.get("structured_output") if isinstance(raw, dict) else None
+    findings = output.get("findings") if isinstance(output, dict) else None
+    if isinstance(findings, list):
+        # Now that this session says what it found, the numbers that stood for it are of no use any more.
+        for key in [k for k, e in ledger.items() if e["sid"] == sid and e["id"].startswith("unlisted-")]:
+            del ledger[key]
+        findings = [f for f in findings if isinstance(f, dict)]
+    else:
+        findings = [dict(b, status="open", severity=None) for b in review["blockers"]]
+
+    named = set()
+    for f in findings:
+        if f.get("status") != "open" or f.get("severity") == "minor":
+            continue
+        fid = str(f.get("id"))
+        key = _opening_key(ledger, sid, fid)
+        named.add(key)
+        ledger[key] = dict(
+            ledger.get(key) or {"id": fid, "sid": sid}, status="open", severity=f.get("severity"),
+            file=_norm_finding_file(f.get("file"), cwd), reason=None, held=None, closed_by=None,
+            round=len(st["rounds"]), tree=tree, patch_id=patch_id, receipt=review["receipt"],
+        )
+    for f in findings:
+        word = f.get("status")
+        if word == "open" and f.get("severity") == "minor":
+            word = "downgraded"
+        if word not in ("fixed", "withdrawn", "downgraded"):
+            continue  # open and blocking, which is done, or no word that closes anything
+        key = _closing_key(ledger, sid, str(f.get("id")))
+        if key is None or key in named or ledger[key]["status"] != "open":
+            continue
+        named.add(key)
+        why = _why_held(ledger[key], f, sid, tree, patch_id)
+        if why:
+            ledger[key]["held"] = why
+        else:
+            ledger[key].update(status=word, reason=f["disposition_rationale"][:500], closed_by=sid, held=None)
+    for key, e in ledger.items():
+        if e["status"] == "open" and key not in named:
+            e["held"] = "omitted"
+
+
+def receipt_digest(receipt: dict) -> str:
+    """The identity of a receipt, whatever `record` has added to it."""
+    import hashlib
+
+    body = {k: v for k, v in receipt.items() if k != "circuit_breaker"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _log_review(st: dict, sid: str, receipt: dict, review: dict, receipt_path: str) -> None:
+    row = {
+        "session_id": sid, "tree": receipt.get("tree"), "patch_id": receipt.get("patch_id"), "base_sha": receipt.get("base_sha"),
+        "verdict": review["verdict"], "open_blocking": len(review["blockers"]),
+        "not_checked_material": receipt.get("not_checked_material"),
+        "receipt": receipt_path, "receipt_sha256": receipt_digest(receipt), "waived": False, "ts": _now(),
+    }
+    st["review_log"] = (st["review_log"] + [row])[-MAX_REVIEW_LOG:]
+
+
+def _is_veto(row: dict) -> bool:
+    """Whether a logged review stands against the code that it is about."""
+    return not row.get("waived") and bool(
+        row.get("verdict") != "approved" or row.get("open_blocking") or row.get("not_checked_material")
+    )
+
+
+def _add_to_round(st: dict, sid: str, review: dict, subject: str) -> None:
+    """Reviews of the same subject are one round. After an approved one that left nothing open, a new cycle begins."""
     rounds = st["rounds"]
     if rounds and rounds[-1]["subject"] == subject:
         rounds[-1]["reviews"][sid] = review
-    else:
-        if rounds and converged(rounds[-1]):
-            _new_cycle(st)
-            rounds = st["rounds"]
-        rounds.append({"subject": subject, "reviews": {sid: review}})
+        return
+    if rounds and converged(rounds[-1]) and not ledger_open(st):
+        _new_cycle(st, settled=True)
+    st["rounds"].append({"subject": subject, "reviews": {sid: review}})
+
+
+def _judge_round(st: dict, active: dict | None, review: dict, log) -> bool:
+    """What the last round means now that `review` is in it; True when it tripped the breaker."""
+    rounds = st["rounds"]
     slice_entry = st["slices"].get(active["slice_id"]) if active else None
 
     if converged(rounds[-1]):
+        st["implement"]["pending"] = None
+        if ledger_open(st):
+            return False  # approved, but nobody has accounted for what was found before: nothing is settled
         if st["breaker"] is not None and not _is_blocking(st["breaker"]):
             log("clear", "review approved", st["breaker"])
             st["breaker"] = None
-        st["implement"]["pending"] = None
         if slice_entry is not None:
-            slice_entry["closed"] = tier_rank(slice_entry.get("tier")) < 3 or bool(slice_entry.get("routed"))
+            slice_entry["closed"] = not _stage(_entry_rank(slice_entry), slice_entry)
         return False
 
     if slice_entry is not None:
@@ -1482,7 +1804,8 @@ def _record_implement(st: dict, active: dict | None, receipt: dict, receipt_path
         paid = False
     if not (is_scope or paid or receipt.get("status") in ("ok", "timeout")):
         return False  # it never got to work, so it did not stall either
-    if st["rounds"] and converged(st["rounds"][-1]) and st["breaker"] is None and not resolved_related:
+    settled = bool(st["rounds"]) and converged(st["rounds"][-1]) and not ledger_open(st)
+    if settled and st["breaker"] is None and not resolved_related:
         # What follows an approved review builds something new. It is no fix, and inherits no stall.
         st["rounds"], st["implement"], st["fixes"] = [], _fresh_implement(), _fresh_fixes()
 
@@ -1517,22 +1840,29 @@ def _record_implement(st: dict, active: dict | None, receipt: dict, receipt_path
     return True
 
 
-def _record_architect(st: dict, active: dict | None, resolved_related: bool, log) -> None:
-    """A new design starts over, but only when a breaker had asked for it."""
+def _record_architect(st: dict, active: dict | None, resolved_related: list, log) -> None:
+    """A slice has its design now. It starts over as well, but only when a breaker had asked for it."""
+    if active:
+        st["slices"][active["slice_id"]]["arch_routed"] = "architect"
     if st["breaker"] is None and not resolved_related:
         return
+    # What reviews have run into is moot in another design. A breaker armed by hand says nothing about findings.
+    rules = resolved_related if st["breaker"] is None else [st["breaker"]["rule"]]
     if st["breaker"] is not None:
         log("clear", "architect finished", st["breaker"])
         st["breaker"] = None
     st["reset_seq"] += 1
-    _new_cycle(st)
+    _new_cycle(st, settled=any(rule != "manual" for rule in rules))
     if active:
         st["slices"][active["slice_id"]]["routed"] = None
 
 
-def _resolve_related(gitdir: str, ticket: dict, role: str, events: list) -> bool:
-    """Clear the breakers that preflight found under another scope of this work, if `role` is their action."""
-    resolved = False
+def _resolve_related(gitdir: str, ticket: dict, role: str, events: list) -> list:
+    """Clear the breakers that preflight found under another scope of this work, if `role` is their action.
+
+    Returns their rules.
+    """
+    resolved = []
     for rel in ticket.get("related") or []:
         entry = _load_entry(os.path.join(_breakers_dir(gitdir), os.path.basename(rel["file"])), _new_scope_state(""))
         st = entry["state"]
@@ -1544,12 +1874,12 @@ def _resolve_related(gitdir: str, ticket: dict, role: str, events: list) -> bool
         loaded_seq = st["seq"]
         st["breaker"] = None
         st["reset_seq"] += 1
-        _new_cycle(st)
+        _new_cycle(st, settled=role == "architect" and breaker["rule"] != "manual")
         if role == "implement":
             st["implement"]["fix_ok"] = True
         _save_state(entry["path"], st, loaded_seq)
         events.append(_event("clear", st["scope_key"], "runner:" + role, role + " finished", breaker, st["seq"]))
-        resolved = True
+        resolved.append(breaker["rule"])
     return resolved
 
 
@@ -1599,7 +1929,7 @@ def _record_locked(
     # The slice that preflight chose. Its snapshot is there, unless the state file was moved aside meanwhile.
     active = ticket.get("routing")
     if active:
-        st["slices"].setdefault(active["slice_id"], {"tier": active["tier"], "routed": active["routed"], "closed": False})
+        st["slices"].setdefault(active["slice_id"], dict({k: v for k, v in active.items() if k != "slice_id"}, closed=False))
         view["active"] = active
 
     names = [a for a in ticket.get("aliases") or [] if not a.startswith("session:")]
@@ -1615,21 +1945,33 @@ def _record_locked(
         elif role == "implement":
             stale = st["reset_seq"] != ticket.get("reset_seq", 0)
     ok = status == "ok"
-    tripped, reason = False, ""
+    tripped, reason, left = False, "", ""
+    if ok and sid:
+        st["session_roles"].setdefault(sid, "review" if role == "rereview" else role)
+    if ok and role in REVIEW_ROLES:
+        # Also when it is stale for the rounds: what it says about this very code stays said.
+        review = _read_review(raw, receipt, ticket.get("cwd") or "", receipt_path)
+        _log_review(st, sid, receipt, review, receipt_path)
     if role in REVIEW_ROLES and not ok:
         reason = "not counted: status %s" % status
     elif stale:
         reason = "not counted: it belongs to cycle %s, now is %s" % (ticket.get("cycle_id"), st["cycle_id"])
         log("stale", reason, None)
     elif role in REVIEW_ROLES:
-        review = _read_review(raw, receipt, ticket.get("cwd") or "", receipt_path)
-        tripped = _record_review(st, active, sid, review, subject, log)
+        _add_to_round(st, sid, review, subject)
+        _apply_ledger(st, sid, raw, review, receipt, subject, ticket.get("cwd") or "")
+        tripped = _judge_round(st, active, review, log)
+        keys = ledger_open(st)
+        if keys:
+            left = "%d finding(s) stay open until a reviewer accounts for them: %s" % (len(keys), ", ".join(keys[:20]))
+            if converged(st["rounds"][-1]):
+                _warn("REVIEW_NOT_SETTLED: " + _sanitize_text(left, 600))
     elif role == "implement":
         escalated = _is_blocking(st["breaker"]) and st["breaker"]["required_action"] == "architect"
         if ok and escalated:
             reason = "escalated to the architect while implement was running"
         else:
-            related = ok and _resolve_related(gitdir, ticket, role, events)
+            related = ok and bool(_resolve_related(gitdir, ticket, role, events))
             tripped = _record_implement(st, active, receipt, receipt_path, related, log)
     elif role == "architect" and ok:
         _record_architect(st, active, _resolve_related(gitdir, ticket, role, events), log)
@@ -1648,16 +1990,22 @@ def _record_locked(
     blocked = [i for i in (info, _entry_info(_load_repo(gitdir))) if i and i["level"] == "block"]
     if blocked and ((ok and role in REVIEW_ROLES + ("implement",)) or (stale and role == "implement")):
         return finish(EX_REFUSED, False, _strictest(blocked), reason)
-    return finish(0, False, info, reason)
+    return finish(0, False, info, reason or ("" if info else left))
+
+
+def _read_receipt(path: str) -> dict:
+    """Raises OSError or ValueError."""
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+        receipt = json.load(f)
+    if not isinstance(receipt, dict):
+        raise ValueError("root is not an object")
+    return receipt
 
 
 def cmd_record(args) -> int:
     receipt_path = os.path.abspath(args.receipt)
     try:
-        with open(receipt_path, "r", encoding="utf-8", errors="surrogateescape") as f:
-            receipt = json.load(f)
-        if not isinstance(receipt, dict):
-            raise ValueError("root is not an object")
+        receipt = _read_receipt(receipt_path)
     except (OSError, ValueError) as exc:
         raise StateUnavailable("cannot read receipt %s: %s" % (receipt_path, exc))
 
@@ -1792,24 +2140,29 @@ def format_breaker_directive(info: dict) -> str:
 
 
 def format_routing_directive(info: dict) -> str:
-    """The instruction for a T3/T4 slice without an implement run: an inspect_scope() result or a guard info."""
+    """The instruction for a T3/T4 slice that still needs a run: an inspect_scope() result or a guard info."""
     nested = info.get("slice") if isinstance(info.get("slice"), dict) else {}
     slice_id = info.get("slice_id") or nested.get("slice_id")
+    # The rule of an inspect_scope() result is that of a stored breaker, and says nothing about the slice.
+    rule = info["rule"] if info.get("rule") in STAGE_ACTION else nested.get("stage") or "tier_routing"
     lines = [
-        "CIRCUIT_BREAKER_GUARD scope=%s rule=tier_routing required_action=implement slice=%s tier=%s"
+        "CIRCUIT_BREAKER_GUARD scope=%s rule=%s required_action=%s slice=%s tier=%s"
         % (
             sanitize_message_token(info.get("scope_key")),
+            rule,
+            STAGE_ACTION[rule],
             sanitize_message_token(slice_id),
             sanitize_message_token(info.get("tier") or nested.get("tier")),
         )
     ]
     if info.get("reason"):
         lines.append("Reason: " + _sanitize_text(info["reason"]))
-    commands = _resolve_commands(dict(info, required_action="implement"))
-    lines.append(
-        "Next: leave the production code of a T3/T4 slice to an implement run (tests, docs and build files need none): "
-        + commands[0]
-    )
+    commands = _resolve_commands(dict(info, required_action=STAGE_ACTION[rule]))
+    if rule == "architect_routing":
+        what = "a T4 slice begins with an architect run, before anybody implements, edits or reviews production code: "
+    else:
+        what = "leave the production code of a T3/T4 slice to an implement run (tests, docs and build files need none): "
+    lines.append("Next: " + what + commands[0])
     waive = "%s --slice %s" % (commands[-1], sanitize_message_token(slice_id))
     lines.append("Only when the user explicitly decides to waive it: " + waive)
     return "\n".join(lines)
@@ -1818,8 +2171,18 @@ def format_routing_directive(info: dict) -> str:
 def _refusal_message(state: str, info: dict) -> str:
     if state != "GUARD":
         return format_breaker_directive(info)
-    if info["rule"] == "tier_routing":
+    if info["rule"] in STAGE_ACTION:
         return format_routing_directive(info)
+    if info["rule"] == "slice_missing":
+        create = "%s slice-init --id <id> --tier <tier> --allowed <glob> --gate <id>=<command>" % _script("circuit-breaker.py")
+        return "\n".join(
+            [
+                "CIRCUIT_BREAKER_GUARD scope=%s rule=slice_missing required_action=slice_init"
+                % sanitize_message_token(info["scope_key"]),
+                "Reason: " + _sanitize_text(info["reason"]),
+                "Next: write the contract of this branch before it is reviewed or shipped: " + create,
+            ]
+        )
     return "\n".join(
         [
             "CIRCUIT_BREAKER_GUARD scope=%s rule=%s required_action=verify round=%s"
@@ -1847,7 +2210,8 @@ def inspect_scope(
 
     Keys: scope_key, breaker_file, state (CLOSED, OPEN), blocking, corrupt, breaker (the strictest one, or
     None), rule, required_action, level, round, open_blocking, reason, cycle_id, implement, tests, slice
-    ({slice_id, tier, routed, closed, live_tier, test_paths, file} or None), routing_required, warnings.
+    ({slice_id, tier, routed, arch_routed, stage, closed, live_tier, test_paths, file} or None), routing_required,
+    warnings. The `stage` of a slice is what it waits for: architect_routing, tier_routing or "".
     With `record_touch` a slice that needs routing is snapshotted, so that its tier cannot be lowered any more.
     """
     run = _resolve_run(gitdir, branch, slice_id, "", cwd or "")
@@ -1878,7 +2242,7 @@ def inspect_scope(
 def record_guard_touch(gitdir: str, branch: str, slice_info: dict, lock_timeout: float = 1.0) -> dict | None:
     """Snapshot a slice (the `slice` of inspect_scope) at its first touch by a hook that denies an edit.
 
-    Returns its stored entry {tier, routed, closed}, or None when there is nothing to store or no way to.
+    Returns its stored entry {tier, routed, closed, ...}, or None when there is nothing to store or no way to.
     """
     branch = norm_branch(branch)
     if _is_synthetic() or not slice_info or not (branch or slice_info.get("slice_id")):
@@ -1893,6 +2257,7 @@ def record_guard_touch(gitdir: str, branch: str, slice_info: dict, lock_timeout:
             sid = slice_info["slice_id"]
             if view["active"] is None or view["active"]["slice_id"] != sid:
                 live = dict(slice_info, tier=slice_info.get("live_tier") or slice_info.get("tier") or "")
+                # _view() has made the slice that holds this scope, if any, the current one.
                 _touch_slice(st, live, gitdir, view["branches"], set_current=not _locked_slice(st))
             if json.dumps(st) != view["loaded"]:
                 _save_state(view["path"], st, json.loads(view["loaded"])["seq"])
@@ -1996,10 +2361,11 @@ def record_hook_test_result(
             result = {"baseline": False, "counted": False, "tripped": False}
             events = []
             if not is_red:
-                tests.update(reds=0, head=None, fp=None)
+                tests.update(reds=0, fp=None)
                 if tests["last"] == "red":
-                    tests["last"] = None  # not red any more, but not proven either
+                    tests.update(last=None, head=None, tree=None)  # not red any more, but not proven either
             else:
+                tests["tree"] = None  # something fails, whatever has passed on it before
                 if tests["fp"] is None:
                     # The failing test that the next step starts from. It says nothing against the last one, so
                     # `last` stays what it was.
@@ -2108,7 +2474,7 @@ def cmd_gate(args) -> int:
     gitdir = _cli_gitdir(args)
     if not gitdir:
         return 0
-    run = _resolve_run(gitdir, args.branch, args.slice, "", args.cwd or os.getcwd(), base=args.base)
+    run = _resolve_run(gitdir, args.branch, args.slice, args.slice_file, args.cwd or os.getcwd(), base=args.base)
     view = _view(gitdir, run, alias_fallback=True)
     if view["ambiguous"]:
         raise UsageError("ambiguous scope; pass --branch <branch>")
@@ -2119,14 +2485,381 @@ def cmd_gate(args) -> int:
         print("HOLD: circuit breaker is OPEN")
         print(format_breaker_directive(worst))
         return EX_HOLD
-    # However the review came about: production code of a T3/T4 slice does not ship without its implement run.
-    active = view["active"]
-    why = _unrouted_change(gitdir, run, active, {})
+    # However the review came about: production code does not ship without a contract, nor that of a T3/T4 slice
+    # without its architect and implement runs.
+    active, evidence = view["active"], {}
+    about = {"scope_key": view["scope_key"], "breaker_file": view["path"], "round": 0}
+    why = _missing_slice(gitdir, run, view, evidence, shipping=True)
     if why:
-        print("HOLD: T3/T4 slice without an implement run")
-        about = {"scope_key": view["scope_key"], "breaker_file": view["path"], "reason": why}
-        print(format_routing_directive(dict(about, slice_id=active["slice_id"], tier=active["tier"])))
+        print("HOLD: production code without a slice contract")
+        print(_refusal_message("GUARD", dict(about, rule="slice_missing", reason=why)))
         return EX_HOLD
+    why = _unrouted_change(gitdir, run, active, evidence)
+    if why:
+        print("HOLD: T3/T4 slice without an %s run" % STAGE_ACTION[active["stage"]])
+        info = dict(about, rule=active["stage"], reason=why, slice_id=active["slice_id"], tier=active["tier"])
+        print(_refusal_message("GUARD", info))
+        return EX_HOLD
+    return 0
+
+
+# --------------------------------------------------------------------------------------------------
+# What a receipt is about, and whether it approves
+# --------------------------------------------------------------------------------------------------
+
+# Every option that a user, a repository or a version of git may have set otherwise. The same change has to get the
+# same patch id wherever it is computed.
+DIFF_FLAGS = (
+    "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
+    "-U3", "--inter-hunk-context=0", "--diff-algorithm=myers", "--indent-heuristic", "--submodule=short", "-O/dev/null",
+)
+
+
+def _patch_id(root: str, base: str, tip: str) -> str:
+    diff = _git(root, "diff", *DIFF_FLAGS, base, tip)
+    out = _git(root, "patch-id", "--verbatim", data=diff) if diff is not None else None
+    if out is None:
+        return "unbound"
+    return out.split()[0].decode("ascii", "replace") if out.split() else "empty"
+
+
+def binding(cwd: str, base_ref: str = "", branch: str = "") -> dict:
+    """What the HEAD of a checkout is: {head_sha, tree, base_sha, patch_id}.
+
+    The base is `base_ref`, else what review-tree.sh has noted down, else a trunk.
+    """
+    ctx = resolve_git_context(cwd)
+    if ctx is None:
+        raise UsageError("not inside a git repository: %s" % cwd)
+    root = ctx["worktree_root"]
+    head = _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    if not head:
+        return {"head_sha": None, "tree": "no-head", "base_sha": None, "patch_id": "empty"}
+    noted = _read_text(os.path.join(ctx["git_dir"], "collab-base")).strip()
+    refs = [base_ref] if base_ref else ([noted] if noted else []) + _trunks(norm_branch(branch) or ctx["branch"])
+    # An isolated review tree has the commits, but not every ref, of its author.
+    places = list(dict.fromkeys([root, _history_dir(ctx)]))
+    tries = (_git_line(place, "merge-base", ref, head) for ref in refs if not ref.startswith("-") for place in places)
+    base = next((found for found in tries if found), "")
+    return {
+        "head_sha": head,
+        "tree": _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD^{tree}"),
+        "base_sha": base or None,
+        "patch_id": _patch_id(root, base, head) if base else "unbound",
+    }
+
+
+def cmd_binding(args) -> int:
+    print(json.dumps(binding(args.cwd or os.getcwd(), args.base, args.branch)))
+    return 0
+
+
+def session_origin(gitdir: str, sid: str, ledgers: list[str]) -> str:
+    """The role that a session began with, or "unknown": what this repository has recorded, else the run ledgers."""
+    known = {e["state"]["session_roles"].get(sid) for e in (_load_scopes(gitdir) if gitdir else []) if e["state"]}
+    known.discard(None)
+    if known:
+        return known.pop() if len(known) == 1 else "unknown"
+    for path in [_collab(gitdir, "telemetry", "runs.jsonl")] if gitdir else ledgers:
+        for line in _read_text(path).splitlines():
+            if sid not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("session_id") != sid or row.get("role") not in ROLES:
+                continue
+            if row.get("status") == "breaker_refused":
+                continue  # it never started
+            # Only a runner that knew the origin wrote it down. A rereview without it has continued something.
+            return str(row.get("session_origin_role") or ("unknown" if row["role"] == "rereview" else row["role"]))
+    return "unknown"
+
+
+def cmd_session_origin(args) -> int:
+    print(session_origin(_cli_gitdir(args), _need_text(args.session, "--session"), [p for p in args.ledger if p]))
+    return 0
+
+
+def _rejection(r: dict, args) -> tuple[str, str] | None:
+    """Why a receipt cannot approve the tree in question whatever is known besides, as (code, text); else None."""
+    import hashlib
+
+    cb = r.get("circuit_breaker") if isinstance(r.get("circuit_breaker"), dict) else {}
+    models = r.get("actual_models") if isinstance(r.get("actual_models"), list) else []
+    models = [m for m in models if isinstance(m, str) and re.search("opus|sonnet|fable", m)]
+    is_model = re.compile(re.escape(REVIEW_MODEL) + r"(?!\d)").match
+    try:
+        with open(os.path.join(os.path.dirname(SCRIPT_DIR), "schemas", "findings.json"), "rb") as f:
+            schema = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        schema = ""
+
+    def number(field: str, wanted: int) -> bool:
+        return _is_int(r.get(field)) and r[field] == wanted
+
+    checks = (
+        ("receipt_version", number("receipt_version", RECEIPT_VERSION), "it is no receipt of version %d" % RECEIPT_VERSION),
+        ("synthetic_receipt", cb.get("synthetic") is False, "the circuit breaker did not count this run"),
+        (
+            "unrecorded_receipt",
+            cb.get("phase") == "record" and cb.get("state") in ("CLOSED", "OPEN"),
+            "the circuit breaker has not recorded this run",
+        ),
+        (
+            "role",
+            r.get("role") in REVIEW_ROLES and r.get("session_origin_role") == "review",
+            "it is no review, or its session did not begin as one",
+        ),
+        ("status", r.get("status") == "ok", "the run did not finish"),
+        ("cli_exit_code", number("cli_exit_code", 0), "the CLI failed"),
+        ("verdict", r.get("verdict") == "approved", "the reviewer did not approve"),
+        ("open_blocking", number("open_blocking", 0), "it has open findings"),
+        (
+            "model",
+            r.get("model") == REVIEW_MODEL and bool(models) and all(map(is_model, models)),
+            "it was not reviewed by %s" % REVIEW_MODEL,
+        ),
+        ("effort", r.get("effort") == REVIEW_EFFORT, "it was not reviewed with effort %s" % REVIEW_EFFORT),
+        ("schema_mismatch", bool(schema) and r.get("schema_sha256") == schema, "it was not asked by this findings schema"),
+        ("material_unchecked", number("not_checked_material", 0), "the reviewer left something material unchecked"),
+        (
+            "unbound_receipt",
+            (_is_real(args.tree) and r.get("tree") == args.tree)
+            or (_is_real(args.patch_id) and r.get("patch_id") == args.patch_id),
+            "it is about another tree and another patch",
+        ),
+    )
+    return next(((code, text) for code, ok, text in checks if not ok), None)
+
+
+def _is_whole_change(cwd: str, base_ref: str, reviewed_from) -> bool:
+    """Whether the reviewed range reaches back to where the change leaves `base_ref`, or further."""
+    now = _git_line(cwd, "merge-base", base_ref, "HEAD") if not base_ref.startswith("-") else ""
+    if not now or not isinstance(reviewed_from, str) or not re.match(r"\A[0-9a-f]{40,64}\Z", reviewed_from):
+        return False
+    return _git(cwd, "merge-base", "--is-ancestor", reviewed_from, now) is not None
+
+
+def _approve(gitdir: str, args, cwd: str, own: dict | None) -> tuple[int, str, str]:
+    """(exit code, code word, explanation). `own` is the state of the scope that the branch works in."""
+    try:
+        r = _read_receipt(args.receipt)
+    except (OSError, ValueError, RecursionError):
+        return EX_ERROR, "unreadable_receipt", "it cannot be read"
+    refused = _rejection(r, args)
+    if refused:
+        return (EX_ERROR, *refused)
+    if not _is_whole_change(cwd, args.base, r.get("base_sha")):
+        return EX_ERROR, "partial_diff", "the reviewed range does not reach back to the merge base with the base branch"
+    states = [e["state"] for e in _load_scopes(gitdir) if e["state"]]
+    digest = receipt_digest(r)
+    holding = [st for st in states if any(row.get("receipt_sha256") == digest for row in st["review_log"])]
+    if not holding:
+        return EX_ERROR, "unrecorded_receipt", "no breaker state of this repository knows it"
+
+    # The last word of every reviewer who has seen this code counts, wherever it was recorded.
+    latest: dict = {}
+    for st in states:
+        for row in st["review_log"]:
+            same_patch = _is_real(args.patch_id) and row.get("patch_id") == args.patch_id
+            if row.get("tree") != args.tree and not same_patch:
+                continue
+            sid = row["session_id"]
+            if sid not in latest or row["ts"] >= latest[sid]["ts"]:
+                latest[sid] = row
+    against = sorted(sid for sid, row in latest.items() if _is_veto(row))
+    if against:
+        text = "of this code by session %s; only that session or the user can lift it" % ", ".join(against[:5])
+        return EX_HOLD, "review_disagreement", text
+    keys = sorted({key for st in holding + ([own] if own else []) for key in ledger_open(st)})
+    if keys:
+        return EX_HOLD, "open_findings", "%d: %s" % (len(keys), ", ".join(keys[:20]))
+    return 0, "approved", ""
+
+
+def cmd_approval(args) -> int:
+    gitdir, cwd = _need_gitdir(args), args.cwd or os.getcwd()
+    view = _view(gitdir, _resolve_run(gitdir, args.branch, args.slice, "", cwd), alias_fallback=True)
+    corrupt = _strictest([i for i in view["infos"] if i["corrupt"]])
+    if corrupt is not None:
+        print("HOLD: circuit_breaker")
+        print(format_breaker_directive(corrupt))
+        return EX_HOLD
+    code, word, text = _approve(gitdir, args, cwd, view["state"])
+    head = {0: "APPROVED", EX_ERROR: "REJECT", EX_HOLD: "HOLD"}[code]
+    print(("%s: %s %s" % (head, word, _sanitize_text(text, 600))).rstrip())
+    return code
+
+
+# --------------------------------------------------------------------------------------------------
+# Slice contracts and the evidence of their gates
+# --------------------------------------------------------------------------------------------------
+
+
+def _contracts():
+    """slice-check.py, which knows what a contract may hold."""
+    module = _slice_check()
+    if module is None:
+        raise StateUnavailable("slice-check.py cannot be loaded")
+    return module
+
+
+def ship_slice(gitdir: str, run: dict) -> dict | None:
+    """The slice file that a branch ships under, closed or not: one that still needs a run, else the highest tier."""
+    view = _view(gitdir, run, alias_fallback=True)
+    st, branches = view["state"], view["branches"]
+    if st is None:
+        return None
+    live = [
+        s for s in load_slices(gitdir)[0]
+        if _on_branch(s, branches) or (s["slice_id"] == st["current_slice"] and _claimable(s, branches))
+    ]
+    holder = _holding_slice(st, live, branches)
+    if holder is not None and holder["file"]:
+        return holder
+    order = lambda s: (-_rank_of(st, s), s["slice_id"] != st["current_slice"], -s["mtime_ns"], s["slice_id"])
+    return min(live, key=order, default=None)
+
+
+def cmd_active_slice(args) -> int:
+    gitdir = _need_gitdir(args)
+    found = ship_slice(gitdir, _resolve_run(gitdir, args.branch, args.slice, "", args.cwd or os.getcwd()))
+    print(json.dumps({k: found[k] for k in ("slice_id", "tier", "file")} if found else {}))
+    return 0
+
+
+def _gate_of_flag(module, text: str) -> dict:
+    """--gate <id>=<command>, for a command that needs no shell."""
+    gid, eq, command = text.partition("=")
+    argv = module.split_command(command) if eq else None
+    if argv is None:
+        raise UsageError(
+            "--gate takes <id>=<plain command>, without shell syntax or an open quote. Anything else goes into "
+            '--gate-json \'{"id": "<id>", "argv": ["bash", "-c", "<script>"]}\''
+        )
+    return {"id": gid, "argv": argv}
+
+
+def _gate_of_json(text: str) -> dict:
+    try:
+        gate = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise UsageError("--gate-json is no JSON: %s" % exc)
+    if not isinstance(gate, dict):
+        raise UsageError('--gate-json must be an object: {"id": "<id>", "argv": ["<program>", "<argument>"]}')
+    return gate
+
+
+def cmd_slice_init(args) -> int:
+    gitdir, module = _need_gitdir(args), _contracts()
+    ctx = resolve_git_context(args.cwd or os.getcwd())
+    here = ctx["branch"] if ctx and ctx["git_common_dir"] == gitdir else ""
+    row = {"slice_id": args.id, "tier": args.tier, "branch": norm_branch(args.branch) or here}
+    if args.base_sha.strip():
+        row["base_sha"] = args.base_sha.strip()
+    for field, groups in (("allowed_paths", args.allowed), ("forbidden_paths", args.forbidden), ("test_paths", args.test_path)):
+        row[field] = [p for group in groups for p in group]
+    row["acceptance_gates"] = [_gate_of_flag(module, g) for g in args.gate] + [_gate_of_json(g) for g in args.gate_json]
+    try:
+        module.check_contract(row, strict=True)
+        for raw in row["allowed_paths"] + row["forbidden_paths"] + row["test_paths"]:
+            module.norm_pattern(raw)
+    except ValueError as exc:
+        raise UsageError("invalid slice: %s" % exc)
+    if tier_rank(args.tier) >= 3 and not row["acceptance_gates"]:
+        raise UsageError("a %s slice needs at least one acceptance gate: pass --gate or --gate-json" % args.tier)
+    path = _collab(gitdir, "slices", args.id + ".json")
+    with _Lock(gitdir, CLI_LOCK_TIMEOUT):
+        if os.path.lexists(path) and not args.force:
+            _warn("ERROR: slice exists: %s (pass --force to replace it)" % path)
+            return EX_ERROR
+        atomic_write_json(path, row)
+    print("SLICE_CREATED %s" % path)
+    return 0
+
+
+def _gates_of(path: str) -> list[dict]:
+    """The gates of a slice file; raises OSError or ValueError."""
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("root must be a JSON object")
+    return _contracts().parse_gates(data)
+
+
+def _evidence_path(gitdir: str, tree: str, gate_id: str, suffix: str = ".json") -> str:
+    return _collab(gitdir, "evidence", "%s-%s%s" % (tree, gate_id, suffix))
+
+
+def _merged_tree(cwd: str, base: str) -> str:
+    """The tree that HEAD gives when it is merged into `base`, or "" when that does not go without a conflict."""
+    if not base or base.startswith("-"):
+        return ""
+    return _git_line(cwd, "merge-tree", "--write-tree", base, "HEAD").split("\n")[0]
+
+
+def _touches_same_files(cwd: str, base: str) -> bool:
+    """Whether HEAD and `base` have both changed some file since they parted. True as well when git cannot tell."""
+    fork = _git_line(cwd, "merge-base", base, "HEAD")
+    names = [_git(cwd, "diff", "--no-renames", "--name-only", "-z", fork, tip) if fork else None for tip in (base, "HEAD")]
+    if None in names:
+        return True
+    theirs, ours = (set(n.split(b"\0")) - {b""} for n in names)
+    return bool(theirs & ours)
+
+
+def _why_no_evidence(gitdir: str, gate: dict, trees: list[str]) -> str:
+    """Why a gate is not proven on any of these trees, or ""."""
+    if gate["argv"] is None:
+        return "invalid_slice"  # only a shell could run it, and `test --gate` uses none
+    digest, why = _contracts().gate_digest(gate["argv"]), "missing"
+    for tree in trees:
+        try:
+            row = json.loads(_read_text(_evidence_path(gitdir, tree, gate["id"])) or "null")
+        except (ValueError, RecursionError):
+            row = None
+        if not isinstance(row, dict) or row.get("tree") != tree or row.get("gate_id") != gate["id"]:
+            continue
+        if row.get("cmd_sha256") != digest:
+            why = "stale_command"
+        elif not _is_int(row.get("exit_code")) or row["exit_code"] != 0:
+            why = "failed"
+        else:
+            return ""
+    return why
+
+
+def cmd_evidence(args) -> int:
+    """All gates of these slices have to have passed on the tree of HEAD, or on what its merge gives.
+
+    When both sides have changed the same file, only the merged tree says how they get along.
+    """
+    gitdir, cwd = _need_gitdir(args), args.cwd or os.getcwd()
+    tree = _git_line(cwd, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
+    if not tree:
+        raise UsageError("no commit in %s" % cwd)
+    merged = _merged_tree(cwd, args.base)
+    overlap = bool(merged) and merged != tree and _touches_same_files(cwd, args.base)
+    wanted = [merged] if overlap else [t for t in (tree, merged) if t]
+    missing = []
+    for path in [p for group in args.slice_file for p in group]:
+        try:
+            gates = _gates_of(path)
+        except (OSError, ValueError, RecursionError) as exc:
+            _warn("ERROR: invalid slice file (%s): %s" % (path, exc))
+            missing.append(("-", "invalid_slice"))
+            continue
+        for gate in gates:
+            why = _why_no_evidence(gitdir, gate, wanted)
+            if why:
+                missing.append((gate["id"], "needs_merged_tree" if overlap and why == "missing" else why))
+    for gate_id, why in missing:
+        print("MISSING_GATE_EVIDENCE gate=%s reason=%s tree=%s" % (gate_id, why, wanted[0]))
+    if missing:
+        return EX_ERROR
+    print("GATE_EVIDENCE_OK tree=%s" % tree)
     return 0
 
 
@@ -2176,21 +2909,32 @@ def cmd_doctor_passed(args) -> int:
 def cmd_status(args) -> int:
     gitdir = _cli_gitdir(args)
     rows = list_open_breakers(gitdir) if gitdir else []
-    if gitdir and not args.open:
-        for entry in [_load_repo(gitdir)] + _load_scopes(gitdir):
-            st = entry["state"]
-            if st is None or st["breaker"] is not None:
-                continue
-            row = {"scope_key": st["scope_key"], "breaker_file": entry["path"], "state": "CLOSED", "corrupt": False}
-            if "rounds" in st:
-                row.update(
-                    round=len(st["rounds"]), cycle_id=st["cycle_id"], implement=st["implement"], tests=st["tests"],
-                    slices=st["slices"], current_slice=st["current_slice"],
-                )
-            rows.append(row)
+    entries = [_load_repo(gitdir)] + _load_scopes(gitdir) if gitdir else []
+    for row in rows:
+        entry = _entry_at(entries, row["breaker_file"])
+        if entry and entry["state"] and "findings_ledger" in entry["state"]:
+            row["ledger_open"] = ledger_open(entry["state"])
+    for entry in entries if not args.open else []:
+        st = entry["state"]
+        if st is None or st["breaker"] is not None:
+            continue
+        row = {"scope_key": st["scope_key"], "breaker_file": entry["path"], "state": "CLOSED", "corrupt": False}
+        if "rounds" in st:
+            row.update(
+                round=len(st["rounds"]), cycle_id=st["cycle_id"], implement=st["implement"], tests=st["tests"],
+                slices=st["slices"], current_slice=st["current_slice"], ledger_open=ledger_open(st),
+            )
+        rows.append(row)
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
+
+    def print_ledger(row: dict) -> None:
+        keys = row.get("ledger_open")
+        if keys:
+            shown = [sanitize_message_token(key) for key in keys[:20]] + (["..."] if len(keys) > 20 else [])
+            print("        LEDGER open=%d: %s" % (len(keys), ", ".join(shown)))
+
     for row in rows:
         scope = sanitize_message_token(row["scope_key"])
         if row["state"] == "CLOSED":
@@ -2198,6 +2942,7 @@ def cmd_status(args) -> int:
             if "implement" in row:
                 detail = " round=%d cycle=%d stalls=%d" % (row["round"], row["cycle_id"], row["implement"]["stalls"])
             print("CLOSED  %s%s" % (scope, detail))
+            print_ledger(row)
             continue
         print(
             "%-7s %s rule=%s required_action=%s level=%s round=%d open_blocking=%d since=%s"
@@ -2208,6 +2953,7 @@ def cmd_status(args) -> int:
         )
         print("        file: %s" % row["breaker_file"])
         print("        reason: %s" % _sanitize_text(row["reason"]))
+        print_ledger(row)
         for command in row["resolve"]:
             print("        resolve: %s" % command)
     if not rows:
@@ -2215,22 +2961,188 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _is_clean(cwd: str, untracked: bool = True) -> bool:
+    return _git(cwd, "status", "--porcelain", "-uall" if untracked else "-uno") == b""
+
+
+def _head(cwd: str, what: str = "HEAD") -> str:
+    return _git_line(cwd, "rev-parse", "--verify", "--quiet", what)
+
+
+def _cannot_run(command: list[str], exc: OSError) -> int:
+    """The gate did not run, so it says nothing about the code."""
+    _warn("ERROR: cannot run %s: %s" % (command[0], exc))
+    return 127 if isinstance(exc, FileNotFoundError) else 126
+
+
+def _show(data: bytes) -> bool:
+    """Pass output on at once; False when nobody reads it any more."""
+    try:
+        while data:
+            try:
+                data = data[os.write(1, data) :]
+            except BlockingIOError:
+                time.sleep(0.01)
+    except OSError:
+        return False
+    return True
+
+
+def _run_tailed(argv: list[str], cwd: str) -> tuple[int, bytes | None]:
+    """(exit code, output) of a command that runs without a shell; no output (None) when it did not run to its end.
+
+    It writes to a file, which is shown as it grows. A daemon that it leaves behind would hold a pipe open for as
+    long as it lives.
+    """
+    import subprocess
+    import tempfile
+
+    fd, log = tempfile.mkstemp(prefix="gate-", suffix=".log")
+    try:
+        with os.fdopen(fd, "wb") as sink, open(log, "rb") as tail:
+            try:
+                child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT)
+            except OSError as exc:
+                return _cannot_run(argv, exc), None
+            output, running, watched = [], True, True
+            sys.stdout.flush()
+            try:
+                while running:
+                    try:
+                        child.wait(timeout=0.2)
+                        running = False
+                    except subprocess.TimeoutExpired:
+                        pass
+                    output.append(tail.read())
+                    watched = watched and _show(output[-1])
+            except KeyboardInterrupt:
+                child.kill()
+                child.wait()
+                return 130, None
+        code = child.returncode
+        return 128 - code if code < 0 else code, b"".join(output)
+    finally:
+        os.unlink(log)
+
+
+def _find_gate(gitdir: str, args, cwd: str) -> tuple[dict, list[str]]:
+    """(slice, argv) of --gate: in the slice that --slice names, else in the one that the branch ships under."""
+    run = _resolve_run(gitdir, args.branch, args.slice, "", cwd)
+    if args.slice:
+        found = _live_slice(load_slices(gitdir)[0], {run["branch"]} if run["branch"] else set(), args.slice)
+    else:
+        found = ship_slice(gitdir, run)
+    if found is None:
+        raise UsageError("no slice contract to take gate %s from; pass --slice <id>, or write one with slice-init" % args.gate)
+    try:
+        gates = {g["id"]: g["argv"] for g in _gates_of(found["file"])}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise UsageError("invalid slice file (%s): %s" % (found["file"], exc))
+    if args.gate not in gates:
+        names = ", ".join(gates) or "none"
+        raise UsageError("slice %s has no gate %s; it has: %s" % (found["slice_id"], args.gate, names))
+    if gates[args.gate] is None:
+        raise UsageError('gate %s needs a shell; write it as {"id": "<id>", "argv": ["bash", "-c", "<script>"]}' % args.gate)
+    return found, gates[args.gate]
+
+
+def _run_gate(gitdir: str, args, cwd: str) -> tuple[int, bool, str]:
+    """(exit code, whether it ran, the tree that it was proven on or "") of an acceptance gate.
+
+    A gate runs at the root of the worktree. What it says is evidence only when nothing but the commit was there
+    to help, and when the commit was still there afterwards. With --merged it runs in a worktree of its own, on what
+    a merge into --base gives.
+    """
+    import hashlib
+    import shutil
+    import tempfile
+
+    ctx = resolve_git_context(cwd)
+    if ctx is None or ctx["git_common_dir"] != gitdir:
+        raise UsageError("%s is no worktree of this repository" % cwd)
+    found, argv = _find_gate(gitdir, args, cwd)
+    root = ctx["worktree_root"]
+    head, tree = _head(root), _head(root, "HEAD^{tree}")
+    if not head:
+        raise UsageError("no commit in %s" % root)
+    bases = [args.base] if args.base else _trunks(ctx["branch"])
+    merged = next((t for t in (_merged_tree(root, base) for base in bases) if t), "")
+    clean, where, commit, place = _is_clean(root), root, head, ""
+    try:
+        if args.merged:
+            base = _head(root, args.base + "^{commit}") if merged else ""
+            if not base:
+                raise UsageError("HEAD does not merge cleanly into %s" % sanitize_message_token(args.base))
+            identity = ("-c", "user.name=gate", "-c", "user.email=gate@local")
+            parents = ("-p", base, "-p", head)
+            commit = _git_line(root, *identity, "commit-tree", merged, *parents, "-m", "merged tree under test")
+            place = os.path.realpath(tempfile.mkdtemp(prefix="gate-merged-"))
+            where, tree = os.path.join(place, "tree"), merged
+            hooks_off = ("-c", "core.hooksPath=" + os.devnull)
+            if not commit or _git(root, *hooks_off, "worktree", "add", "-q", "--detach", where, commit, timeout=600) is None:
+                raise StateUnavailable("cannot check out the merged tree in %s" % where)
+            clean = clean and _is_clean(where)
+        code, output = _run_tailed(argv, where)
+        untouched = _is_clean(where, untracked=False) and _head(where) == commit and _head(root) == head
+    finally:
+        if place:
+            # Not `git worktree prune`: that forgets every worktree which is out of reach at the moment.
+            remove = ("worktree", "remove", "--force", os.path.join(place, "tree"))
+            removed = _git(root, *remove)
+            shutil.rmtree(place, ignore_errors=True)
+            if removed is None:
+                _git(root, *remove)
+    if output is None:
+        return code, False, ""
+    if _is_synthetic():
+        return code, True, ""
+    if not clean or not untouched:
+        _warn("GATE_EVIDENCE_SKIPPED gate=%s reason=dirty_tree" % args.gate)
+        return code, True, ""
+    row = {
+        "schema": 1, "tree": tree, "merge_tree": merged or None, "gate_id": args.gate,
+        "cmd_sha256": _contracts().gate_digest(argv), "exit_code": code, "log_sha256": hashlib.sha256(output).hexdigest(),
+        "ts": _now(), "branch": found["branch"] or ctx["branch"], "slice_id": found["slice_id"],
+    }
+    try:
+        atomic_write(_evidence_path(gitdir, tree, args.gate, ".log"), output, mode=0o600)
+        atomic_write_json(_evidence_path(gitdir, tree, args.gate), row, mode=0o600)
+    except OSError as exc:
+        _warn("GATE_EVIDENCE_SKIPPED gate=%s reason=not_writable: %s" % (args.gate, exc))
+    return code, True, tree
+
+
 def cmd_test(args) -> int:
     import subprocess
 
-    if not args.command:
-        raise UsageError("test needs a command: circuit-breaker.py test -- CMD...")
     cwd = args.cwd or os.getcwd()
+    if args.gate:
+        if args.command:
+            raise UsageError("test --gate runs the command of the slice; leave out what follows --")
+        if args.merged and not args.base:
+            raise UsageError("--merged needs --base <branch>")
+        gitdir = _need_gitdir(args)
+        code, ran, tree = _run_gate(gitdir, args, cwd)
+        return _count_test(args, gitdir, cwd, code, tree) if ran else code
+    if args.merged or args.base:
+        raise UsageError("--merged and --base go with --gate")
+    if not args.command:
+        raise UsageError("test needs a command: circuit-breaker.py test -- CMD..., or test --gate ID")
     gitdir = _cli_gitdir(args)
+    before = _head(cwd, "HEAD^{tree}") if gitdir and _is_clean(cwd) else ""
     try:
         code = subprocess.run(args.command, cwd=cwd).returncode
     except KeyboardInterrupt:
         return 130
     except OSError as exc:
-        # The gate did not run, so it says nothing about the code.
-        _warn("ERROR: cannot run %s: %s" % (args.command[0], exc))
-        return 127 if isinstance(exc, FileNotFoundError) else 126
+        return _cannot_run(args.command, exc)
     code = 128 - code if code < 0 else code
+    untouched = before and _is_clean(cwd, untracked=False) and _head(cwd, "HEAD^{tree}") == before
+    return _count_test(args, gitdir, cwd, code, before if untouched else "")
+
+
+def _count_test(args, gitdir: str, cwd: str, code: int, tree: str) -> int:
+    """Tell the breaker what a gate said, and return its code. `tree` is what it ran on, "" when that was dirty."""
     if _is_synthetic():
         return code
     # From here on nothing may change the exit code: the caller asked for that of the command.
@@ -2246,7 +3158,7 @@ def cmd_test(args) -> int:
             st = json.loads(view["loaded"])
             events = [("test", "pass" if code == 0 else "red (exit %d)" % code, None)]
             if code == 0:
-                st["tests"] = dict(_fresh_tests(), last="pass")
+                st["tests"] = dict(_fresh_tests(), last="pass", head=_head(cwd) or None, tree=tree or None)
                 st["implement"]["pending"] = None  # it is verified; st["fixes"] still waits for the review
                 if not _is_blocking(st["breaker"]):
                     st["implement"]["stalls"] = 0
@@ -2254,7 +3166,7 @@ def cmd_test(args) -> int:
                         events.append(("clear", "tests pass", st["breaker"]))
                         st["breaker"] = None
             else:
-                st["tests"]["last"] = "red"
+                st["tests"].update(last="red", tree=None)
             _save_state(view["path"], st, st["seq"])
             for event, reason, breaker in events:
                 _log_event(gitdir, _event(event, view["scope_key"], "cli:test", reason, breaker, st["seq"]))
@@ -2293,7 +3205,7 @@ def _scope_of_slice(gitdir: str, slice_id: str, entry: dict) -> dict:
     """
 
     def unrouted(e: dict) -> bool:
-        return e["state"] is not None and not e["state"]["slices"].get(slice_id, {"routed": True}).get("routed")
+        return e["state"] is not None and _needs_routing(e["state"], slice_id)
 
     if unrouted(entry):
         return entry
@@ -2323,13 +3235,50 @@ def cmd_arm(args) -> int:
     return 0
 
 
-def cmd_override(args) -> int:
-    """Waive one thing: the open breaker, else the corrupt file, else the routing of an active T3/T4 slice.
+def _waive_review(gitdir: str, args, reason: str) -> int:
+    """Lift what one reviewer holds against this work, in every scope. That approves nothing: a receipt has to."""
+    sid = _need_text(args.review, "--review")
+    with _Lock(gitdir, CLI_LOCK_TIMEOUT):
+        key = _scope_entry(gitdir, args.scope)["scope_key"]
+        hits = []
+        for entry in _load_scopes(gitdir):
+            st = entry["state"]
+            if st is None:
+                continue
+            rows = [row for row in st["review_log"] if row["session_id"] == sid and _is_veto(row)]
+            findings = [e for e in st["findings_ledger"].values() if e["sid"] == sid and e["status"] == "open"]
+            if rows or findings:
+                hits.append((entry["path"], st, rows, findings))
+        if not hits:
+            _warn("ERROR: nothing to override: session %s has neither a veto nor an open finding" % sanitize_message_token(sid))
+            return EX_ERROR
+        info = {"rule": "review_veto", "required_action": None, "round": 0}
+        seq = next((st["seq"] for _, st, _, _ in hits if st["scope_key"] == key), hits[0][1]["seq"]) + 1
+        _log_event(gitdir, _event("override", key, "cli:override", reason, info, seq), must=True)
+        for path, st, rows, findings in hits:
+            for row in rows:
+                row["waived"] = True
+            for e in findings:
+                e.update(status="waived", reason=reason[:500], closed_by="cli:override", held=None)
+            _save_state(path, st, st["seq"])
+    counts = (sum(len(rows) for _, _, rows, _ in hits), sum(len(findings) for _, _, _, findings in hits))
+    names = (sanitize_message_token(key), sanitize_message_token(sid))
+    print("OVERRIDDEN %s: review veto of %s waived (%d review(s), %d finding(s))" % (names + counts))
+    return 0
 
+
+def cmd_override(args) -> int:
+    """Waive one thing: the open breaker, else the corrupt file, else what an active T3/T4 slice waits for.
+
+    With --review it is the veto of that reviewer instead. A T4 slice waits for two runs, and so takes two calls.
     The event comes first: what cannot be put on record is not waived.
     """
     reason = _need_text(args.reason, "--reason")
     gitdir = _need_gitdir(args)
+    if args.review is not None:
+        if args.slice:
+            raise UsageError("--review and --slice are two decisions; pass one of them")
+        return _waive_review(gitdir, args, reason)
     kind, _, value = args.scope.strip().partition(":")
     slice_id = args.slice or (value.strip() if kind == "slice" else "")
 
@@ -2370,16 +3319,19 @@ def cmd_override(args) -> int:
             if slice_id:  # this one and no other, even while another slice holds the scope and goes on holding it
                 found = _live_slice(live, branches, slice_id) or _stored_slice(st, slice_id)
             else:
-                found = select_active_slice(st, live, branches)
-            held = _locked_slice(st) not in ("", found["slice_id"]) if found else False
+                found = _pick_slice(st, live, gitdir, branches)[0]
+            holder = _holding_slice(st, live, branches)
+            held = bool(found and holder and holder["slice_id"] != found["slice_id"])
             active = _touch_slice(st, found, gitdir, branches, set_current=not held) if found else None
             if routing_required(active):
-                waived = {"rule": "tier_routing", "required_action": "implement", "round": len(st["rounds"])}
-                record(key, waived, st["seq"] + 1)
-                st["slices"][active["slice_id"]]["routed"] = "waived"
+                rule = active["stage"]
+                action = STAGE_ACTION[rule]
+                record(key, {"rule": rule, "required_action": action, "round": len(st["rounds"])}, st["seq"] + 1)
+                field = "arch_routed" if rule == "architect_routing" else "routed"
+                st["slices"][active["slice_id"]][field] = "waived"
                 _save_state(entry["path"], st, loaded_seq)
-                names = (sanitize_message_token(key), sanitize_message_token(active["slice_id"]))
-                print("OVERRIDDEN %s: slice %s may go without implement" % names)
+                names = (sanitize_message_token(key), sanitize_message_token(active["slice_id"]), action)
+                print("OVERRIDDEN %s: slice %s may go without %s" % names)
                 return 0
     _warn("ERROR: nothing to override in scope %s: no open breaker and no unrouted T3/T4 slice" % sanitize_message_token(key))
     return EX_ERROR
@@ -2444,7 +3396,8 @@ def _parser():
     parser = Parser(
         prog="circuit-breaker.py",
         description="Circuit breaker and T3/T4 routing guard of claude-run.sh.",
-        epilog="Exit codes: 0 allowed, 64 usage or ambiguous scope, 75 HOLD (gate), 76 refused or tripped, 1 internal error.",
+        epilog="Exit codes: 0 allowed, 64 usage or ambiguous scope, 75 HOLD (gate, approval), 76 refused or tripped, "
+        "1 internal error, rejected receipt, missing evidence or nothing to do.",
     )
     commands = parser.add_subparsers(dest="command_name", metavar="COMMAND", required=True)
 
@@ -2482,6 +3435,39 @@ def _parser():
 
     p = add("gate", cmd_gate, "Exit 75 while a blocking breaker or the T3/T4 guard applies to the branch.", scope=True)
     p.add_argument("--base", default="", help="base to diff against")
+    p.add_argument("--slice-file", default="", help="slice.json that the branch ships under")
+
+    p = add("binding", cmd_binding, "Print what HEAD is as JSON: head_sha, tree, base_sha and patch_id.")
+    p.add_argument("--base", default="", help="base to diff against (default: collab-base, else a trunk)")
+    p.add_argument("--branch", default="", help="branch that is reviewed or shipped (default: the one checked out)")
+    p = add("session-origin", cmd_session_origin, "Print the role that a session began with, or unknown.")
+    p.add_argument("--session", required=True, help="session id")
+    p.add_argument("--ledger", action="append", default=[], help="runs.jsonl to ask outside of a repository; repeatable")
+    p = add("approval", cmd_approval, "Decide whether a receipt approves a tree: 0 approved, 1 rejected, 75 HOLD.", scope=True)
+    for flag, text in (
+        ("--tree", "tree that is to be shipped"),
+        ("--patch-id", "its patch id, as `binding` prints it"),
+        ("--base", "base branch that it is to be merged into"),
+        ("--receipt", "receipt.json of the review"),
+    ):
+        p.add_argument(flag, required=True, help=text)
+
+    add("active-slice", cmd_active_slice, "Print slice_id, tier and file of the slice that a branch ships under, or {}.", scope=True)
+    p = add("evidence", cmd_evidence, "Exit 1 unless every acceptance gate has passed on this tree or on what its merge gives.")
+    p.add_argument("--base", required=True, help="base branch that HEAD is to be merged into")
+    p.add_argument("--slice-file", nargs="+", action="append", required=True, help="slice.json with the gates; repeatable")
+    p = add("slice-init", cmd_slice_init, "Write the contract of a slice.")
+    p.add_argument("--id", required=True, help="slice id")
+    p.add_argument("--tier", required=True, help=", ".join(TIERS))
+    p.add_argument("--allowed", nargs="+", action="append", required=True, help="patterns that it may change; repeatable")
+    p.add_argument("--forbidden", nargs="+", action="append", default=[], help="patterns that it must not change; repeatable")
+    p.add_argument("--test-path", nargs="+", action="append", default=[], help="patterns that hold tests; repeatable")
+    p.add_argument("--branch", default="", help="branch of the slice (default: the one checked out)")
+    p.add_argument("--base-sha", default="", help="commit that the slice starts from")
+    p.add_argument("--gate", action="append", default=[], metavar="ID=CMD", help="acceptance gate without a shell; repeatable")
+    p.add_argument("--gate-json", action="append", default=[], metavar="JSON", help='acceptance gate as {"id", "argv"}; repeatable')
+    p.add_argument("--force", action="store_true", help="replace a slice that exists")
+
     p = add("repo-ticket", cmd_repo_ticket, "Print the trip_seq of the open repository breaker, or 0.")
     p.add_argument("--json", action="store_true")
     p = add("doctor-passed", cmd_doctor_passed, "Clear the repository breaker if it has not tripped again since.")
@@ -2490,7 +3476,11 @@ def _parser():
     p.add_argument("--open", action="store_true", help="only what is open or corrupt")
     p.add_argument("--json", action="store_true")
     p = add("test", cmd_test, "Run a gate command, record pass or red, and exit with its code.", scope=True)
-    p.usage = "circuit-breaker.py test [--gitdir GITDIR] [--cwd CWD] [--branch BRANCH] [--slice SLICE] -- CMD..."
+    p.add_argument("--gate", default="", help="acceptance gate of the slice to run, which leaves evidence")
+    p.add_argument("--merged", action="store_true", help="run it on what a merge into --base gives")
+    p.add_argument("--base", default="", help="base branch that HEAD is to be merged into")
+    options = "[--gitdir GITDIR] [--cwd CWD] [--branch BRANCH] [--slice SLICE]"
+    p.usage = "circuit-breaker.py test %s -- CMD...\n       circuit-breaker.py test %s --gate ID [--merged --base BASE]" % (options, options)
     p = add("arm", cmd_arm, "Open a breaker by hand.")
     p.add_argument("--scope", required=True, help="branch:<name>, slice:<id>, session:<id> or file:<name>.json")
     p.add_argument("--action", required=True, choices=("implement", "architect"))
@@ -2500,6 +3490,8 @@ def _parser():
     p.add_argument("--scope", required=True, help="repo, branch:<name>, slice:<id>, session:<id> or file:<name>.json")
     p.add_argument("--reason", required=True)
     p.add_argument("--slice", default="", help="slice to waive, when no breaker is open")
+    # None, and not "": an empty variable must not turn this into a waiver of the breaker.
+    p.add_argument("--review", default=None, metavar="SESSION", help="waive the veto and the open findings of this reviewer")
 
     p = commands.add_parser("main-broken", help="Mark a base branch as broken, or as mended.")
     nested = p.add_subparsers(dest="main_broken_command", metavar="arm|clear", required=True)

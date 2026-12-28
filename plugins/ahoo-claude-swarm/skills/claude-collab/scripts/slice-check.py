@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Shared slice.json validator, working-tree snapshotter, and path-scope checker.
 
+circuit-breaker.py loads this file by its path for the patterns, the tiers and the acceptance gates of a slice.
+
 Exit codes:
   0  - valid / in scope
   2  - scope violation (forbidden path or outside allowed_paths)
@@ -10,12 +12,23 @@ Exit codes:
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True  # never leave __pycache__ in the plugin
+
 import hashlib
 import json
 import os
 import re
 import subprocess
-import sys
+
+USAGE = """Usage: slice-check.py <command> ...
+
+  validate [--strict] SLICE                      check a slice contract; --strict wants every field that slice-init writes
+  check-stdin SLICE                              check NUL-separated paths from stdin against the paths of a slice
+  snapshot CWD SLICE OUT                         write the state of the working tree to OUT
+  check-run CWD BEFORE BEFORE_HEAD SLICE         check what changed since that snapshot
+"""
 
 
 def norm_git_path(p: str) -> str:
@@ -151,7 +164,122 @@ class CompiledPattern:
         return False
 
 
+# What a slice contract may hold besides its paths. Any other tier counts as T4-high-risk where it is enforced.
+TIERS = {"T1-trivial": 1, "T2-localized": 2, "T3-cross-file": 3, "T4-high-risk": 4}
+SLICE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
+GATE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
+SHELL_SYNTAX = set("|&;<>()`$*?[]{}~#!" + "\n\r\\")
+ASSIGNMENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def gate_digest(argv: list[str]) -> str:
+    """The identity of a gate command: evidence of another command proves nothing about this one."""
+    text = json.dumps(argv, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def split_command(text: str) -> list[str] | None:
+    """The argv of a plain command line, or None when it needs a shell or is no command at all."""
+    import shlex
+
+    if SHELL_SYNTAX & set(text):
+        return None
+    try:
+        argv = shlex.split(text)
+    except ValueError:
+        return None
+    if argv and ASSIGNMENT_RE.match(argv[0]):
+        if all(ASSIGNMENT_RE.match(word) for word in argv):
+            return None  # `env A=1` without a command passes whatever the code does
+        argv = ["env"] + argv
+    return argv if argv and argv[0].strip() else None
+
+
+def legacy_gate(text: str) -> dict:
+    """A gate that is written as a plain string. Its `argv` is None when only a shell could run it."""
+    text = text.strip()
+    digest = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+    return {"id": "legacy-" + digest[:12], "argv": split_command(text), "legacy": True}
+
+
+def parse_gates(data: dict) -> list[dict]:
+    """The acceptance gates of a slice as [{id, argv, legacy}]; raises ValueError on a malformed one."""
+    raw = data.get("acceptance_gates")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("acceptance_gates must be an array")
+    gates = []
+    for n, item in enumerate(raw):
+        where = "acceptance_gates[%d]" % n
+        if isinstance(item, str):
+            if not item.strip():
+                raise ValueError(where + " must not be blank")
+            gate = legacy_gate(item)
+        else:
+            if not isinstance(item, dict) or set(item) != {"id", "argv"}:
+                raise ValueError(where + " must be an object with exactly the keys id and argv")
+            gid, argv = item["id"], item["argv"]
+            if not isinstance(gid, str) or not GATE_ID_RE.match(gid):
+                raise ValueError(where + ".id must match [a-z0-9][a-z0-9._-]{0,63}")
+            if gid.startswith("legacy-"):
+                raise ValueError(where + ".id must not start with legacy-, which names plain strings")
+            if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv) or not argv[0].strip():
+                raise ValueError(where + ".argv must be a non-empty array of non-empty strings")
+            gate = {"id": gid, "argv": list(argv), "legacy": False}
+        if any("\0" in word for word in gate["argv"] or []):
+            raise ValueError(where + " must not hold a NUL character")
+        gate_digest(gate["argv"] or [])  # raises on text that cannot be encoded, before anything relies on it
+        gates.append(gate)
+    ids = [g["id"] for g in gates]
+    twice = sorted({i for i in ids if ids.count(i) > 1})
+    if twice:
+        raise ValueError("acceptance_gates ids must be unique: " + ", ".join(twice))
+    return gates
+
+
+def check_contract(data: dict, strict: bool = False) -> list[str]:
+    """What load_slice() does not look at: identity, tier, gates and test paths.
+
+    Returns warnings, and raises ValueError on what is malformed. With `strict` every field that identifies
+    the slice has to be there as well.
+    """
+    warnings: list[str] = []
+    for key in ("slice_id", "branch"):
+        if key not in data:
+            if strict:
+                raise ValueError(key + " is required")
+            continue
+        if not isinstance(data[key], str):
+            raise ValueError(key + " must be a string")
+        if not data[key].strip() and (strict or key == "slice_id"):
+            raise ValueError(key + " must not be empty")
+    if strict and not SLICE_ID_RE.match(data["slice_id"]):
+        raise ValueError("slice_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+    if "tier" not in data:
+        if strict:
+            raise ValueError("tier is required")
+        warnings.append("tier is missing: the slice is treated as T4-high-risk")
+    elif not isinstance(data["tier"], str) or data["tier"] not in TIERS:
+        raise ValueError("tier must be one of " + ", ".join(TIERS))
+    legacy = [g["id"] for g in parse_gates(data) if g["legacy"]]
+    if legacy:
+        warnings.append("acceptance_gates holds plain strings; write them as {id, argv} (now %s)" % ", ".join(legacy))
+    test_paths = data.get("test_paths")
+    if test_paths is not None:
+        if not isinstance(test_paths, list):
+            raise ValueError("test_paths must be an array of non-empty strings")
+        for raw in test_paths:
+            norm_pattern(raw)
+    return warnings
+
+
 def load_slice(slice_path: str) -> tuple[list[CompiledPattern], list[CompiledPattern]]:
+    return load_slice_file(slice_path)[1:]
+
+
+def load_slice_file(slice_path: str) -> tuple[dict, list[CompiledPattern], list[CompiledPattern]]:
+    """(content, allowed patterns, forbidden patterns); exits with 64 when the file cannot be used."""
     try:
         with open(slice_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -186,7 +314,25 @@ def load_slice(slice_path: str) -> tuple[list[CompiledPattern], list[CompiledPat
         sys.stderr.write(f"ERROR: invalid slice file ({slice_path}): {exc}\n")
         sys.exit(64)
 
-    return allowed, forbidden
+    return data, allowed, forbidden
+
+
+def validate(args: list[str]) -> int:
+    paths = [a for a in args if a != "--strict"]
+    strict = len(paths) < len(args)
+    if len(paths) != 1 or len(args) > 2 or paths[0].startswith("--"):
+        sys.stderr.write(USAGE)
+        return 64
+    path = paths[0]
+    data = load_slice_file(path)[0]
+    try:
+        warnings = check_contract(data, strict=strict)
+    except ValueError as exc:
+        sys.stderr.write(f"ERROR: invalid slice file ({path}): {exc}\n")
+        return 64
+    for text in warnings:
+        sys.stderr.write(f"WARNING: slice file {path}: {text}\n")
+    return 0
 
 
 def check_paths(paths: list[str], allowed: list[CompiledPattern], forbidden: list[CompiledPattern]) -> list[str]:
@@ -260,15 +406,16 @@ def snapshot_repo(cwd: str, forbidden: list[CompiledPattern]) -> dict[str, str]:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: slice-check.py <validate|check-stdin|snapshot|check-run> ...\n")
+        sys.stderr.write(USAGE)
         return 64
 
     cmd = sys.argv[1]
-    if cmd == "validate":
-        if len(sys.argv) != 3:
-            return 64
-        load_slice(sys.argv[2])
+    if cmd in ("-h", "--help") or sys.argv[2:] in (["-h"], ["--help"]):
+        sys.stdout.write(USAGE)
         return 0
+
+    if cmd == "validate":
+        return validate(sys.argv[2:])
 
     if cmd == "check-stdin":
         if len(sys.argv) != 3:
