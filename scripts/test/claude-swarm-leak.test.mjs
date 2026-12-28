@@ -286,7 +286,7 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
         content: `GITEA_${"TOKEN"}=${giteaHex}\n`,
         rawSecret: giteaHex,
         fpValue: giteaHex,
-        passwordRule: false,
+        passwordRule: true,
       },
       {
         rule: "gitea_token",
@@ -294,7 +294,7 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
         content: `Authoriz${"ation"}: token ${giteaAuthHex}\n`,
         rawSecret: giteaAuthHex,
         fpValue: giteaAuthHex,
-        passwordRule: false,
+        passwordRule: true,
       },
       {
         rule: "anthropic_key",
@@ -727,5 +727,68 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
     assert.equal(r.status, 0, `F16 self-scan failed:\n${r.stderr}`);
     assert.equal(r.stdout.trim(), "LEAK_SCAN_OK");
     assert.equal(r.stderr.trim(), "");
+  });
+
+  test("R8-08 (Wave 2 R1: F-02, F-03, F-13, W2-N9): replace/grafts, shadowed origin/<base>, empty-user URLs, and RFC-2606 local host bounds", () => {
+    // F-13: empty-user URLs (redis://:pw@host, amqp://:pw@host) caught; http://host:8080/@x negative
+    const pw = ["Rk9", "mQp", "72Lx", "91z"].join("");
+    for (const [label, line] of [
+      ["redis-empty-user", `REDIS_URL=redis` + `://:${pw}@cache.prod.net:6379\n`],
+      ["amqp-empty-user", `AMQP_URL=amqps` + `://:${pw}@mq.prod.net:5672/vhost\n`],
+    ]) {
+      const w = makeRepo(label);
+      writeAndCommit(w, { "cfg.env.example": line });
+      const r = runScan(w);
+      assert.equal(r.status, 1, `${label} must fail`);
+      assert.match(r.stderr, /LEAK_FAIL: url_credentials /);
+      assert.ok(!r.stderr.includes(pw), `${label} must not leak raw password`);
+    }
+    const wNeg = makeRepo("url-neg-port");
+    writeAndCommit(wNeg, { "notes.txt": "URL=http" + "://host:8080/@user/pkg\n" });
+    assert.equal(runScan(wNeg).status, 0);
+
+    // W2-N9: non-RFC-2606 example.prod.corp is NOT exempted; example.com and sub.example.org ARE exempted
+    const wCorp = makeRepo("example-corp");
+    writeAndCommit(wCorp, { "db.txt": `DB=https` + `://svc:${pw}@example.prod.corp/db\n` });
+    const rCorp = runScan(wCorp);
+    assert.equal(rCorp.status, 1, "example.prod.corp must not be exempted");
+    assert.match(rCorp.stderr, /LEAK_FAIL: url_credentials /);
+
+    const wRfc = makeRepo("example-rfc2606");
+    writeAndCommit(wRfc, {
+      "docs.txt": [
+        `A=https` + `://svc:${pw}@example.com/db`,
+        `B=https` + `://svc:${pw}@sub.example.org/db`,
+        `C=https` + `://svc:${pw}@db.localhost/db`,
+      ].join("\n") + "\n",
+    });
+    assert.equal(runScan(wRfc).status, 0);
+
+    // F-03: local branch origin/main shadowing refs/remotes/origin/main fails closed
+    const wShadow = makeRepo("shadow-origin");
+    const ghTok = ["gh", "p_", "Q9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"].join("");
+    writeAndCommit(wShadow, { "leak.txt": `T=${ghTok}\n` });
+    git(wShadow, ["branch", "origin/main", "HEAD"]);
+    const rShadow = runScan(wShadow);
+    assert.equal(rShadow.status, 1);
+    assert.match(rShadow.stderr, /shadow/i);
+
+    // F-02: git replace ref or info/grafts fails closed
+    const wRep = makeRepo("replace-ref");
+    writeAndCommit(wRep, { "a.txt": "clean\n" }, "clean");
+    const cClean = git(wRep, ["rev-parse", "HEAD"]);
+    writeAndCommit(wRep, { "a.txt": `T=${ghTok}\n` }, "dirty");
+    const cDirty = git(wRep, ["rev-parse", "HEAD"]);
+    git(wRep, ["replace", cDirty, cClean]);
+    const rRep = runScan(wRep);
+    assert.equal(rRep.status, 1);
+    assert.match(rRep.stderr, /replace|grafts/i);
+    git(wRep, ["replace", "-d", cDirty]);
+    const gitDir = git(wRep, ["rev-parse", "--absolute-git-dir"]);
+    fs.mkdirSync(path.join(gitDir, "info"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "info/grafts"), `${cDirty}\n`);
+    const rGraft = runScan(wRep);
+    assert.equal(rGraft.status, 1);
+    assert.match(rGraft.stderr, /replace|grafts/i);
   });
 });

@@ -10,6 +10,8 @@
 # Supports GitHub (`gh`) and Gitea (`gt`, https://about.gitea.com/products/gitea-cli/).
 # Exit 0 = shipped, updated or nothing to update; 1 = refused or failed; 64 = wrong call or invalid policy; 75 = HOLD.
 set -euo pipefail
+# git shows every commit as it is stored, and not what refs/replace/* puts in its place.
+export GIT_NO_REPLACE_OBJECTS=1
 
 usage() {
   echo "Usage: ship.sh [--slice SLICE_JSON] [--no-auto-merge] BASE RECEIPT TITLE BODY_FILE [LABELS_CSV]" >&2
@@ -57,6 +59,12 @@ else
   [ -f "$BODY_FILE" ] || { echo "ERROR: PR body file not found: $BODY_FILE" >&2; exit 64; }
 fi
 BASE=${POSITIONAL[0]}
+# The short name of the base branch, as the forge knows it. At most one prefix goes.
+case "$BASE" in
+  refs/heads/*) BASE=${BASE#refs/heads/} ;;
+  refs/remotes/origin/*) BASE=${BASE#refs/remotes/origin/} ;;
+  origin/*) BASE=${BASE#origin/} ;;
+esac
 RECEIPT=${POSITIONAL[1]}
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
@@ -86,7 +94,7 @@ CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
 # policy cannot be asked at all, the strictest one is noted, and ship-gate.sh holds, because it cannot ask either.
 POLICY_PROFILE="quality"
 pol_rc=0
-pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO") || pol_rc=$?
+pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO" --base "refs/remotes/origin/$BASE") || pol_rc=$?
 [ "$pol_rc" -ne 64 ] || exit 64
 if [ "$pol_rc" -eq 0 ]; then
   case "$pol_out" in
@@ -186,8 +194,8 @@ log_shipped_event() {
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   # Each field for itself: --slice, else the slice that this branch ships under, else the receipt (as in ship-gate.sh).
   active_base=$BASE
-  if git rev-parse --verify --quiet "origin/$BASE" >/dev/null; then
-    active_base="origin/$BASE"
+  if git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null; then
+    active_base="refs/remotes/origin/$BASE"
   fi
   active=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$PIN_BRANCH" --base "$active_base" 2>/dev/null || echo "")
   found_slice_id=$(printf '%s' "$active" | jq -r '(.slice_id // "") | if type == "string" and . != "" then . else "" end' 2>/dev/null || echo "")
@@ -322,14 +330,21 @@ ship_create() {
 # --------------------------------------------------------------------------------------------------
 
 AUTO_MERGE_LEFT_OFF_NOTE=0
+PUSHED=0
 COMMENT_TMP=''
 cleanup_update() {
   if [ -n "$COMMENT_TMP" ]; then
     rm -f "$COMMENT_TMP" || true
   fi
-  if [ "$AUTO_MERGE_LEFT_OFF_NOTE" -eq 1 ]; then
+  [ "$AUTO_MERGE_LEFT_OFF_NOTE" -eq 1 ] || return 0
+  if [ "$PUSHED" -eq 0 ]; then
     echo "NOTE: PR #$PR_NUM auto-merge remains OFF after aborting update; re-enable only after fixing the issue and re-running ship.sh --update." >&2
+    return 0
   fi
+  # The PR has the commit by now, so another --update would find nothing to do and leave auto-merge off.
+  local command="gh pr merge $PR_NUM --auto --squash --match-head-commit $PIN_SHA"
+  [ "$FORGE" != "gitea" ] || command="gt pr merge $PR_NUM --auto --squash"
+  echo "NOTE: PR #$PR_NUM auto-merge remains OFF after pushing $PIN_SHA; verify the PR state and re-enable manually: $command" >&2
 }
 
 # pr_field JSON NAME: a field of what forge_pr_view prints.
@@ -340,7 +355,7 @@ pr_field() {
 # Tells the reviewers on the forge what stands behind the new head. The comment is public, so it names no model, slice or
 # path. Every failure is returned, because errexit is off where this is called.
 post_update_comment() {
-  local tok_profile tok_verdict tok_fresh tok_critic
+  local tok_profile tok_verdict tok_fresh tok_critic tok_gates
   tok_profile=$(printf '%s\n' "$TOKEN_JSON" | jq -r '.profile // "quality"') || return 1
   tok_verdict=$(printf '%s\n' "$TOKEN_JSON" | jq -r '.signoff.verdict // "approved"') || return 1
   tok_fresh=$(printf '%s\n' "$TOKEN_JSON" | jq -r 'if .signoff.fresh == true then "fresh" else "resumed" end') || return 1
@@ -348,13 +363,18 @@ post_update_comment() {
     .signoff.critic_status
     | if . == "approved" then "recorded" elif . == "waived" then "waived by the owner" else "not required" end
   ') || return 1
+  tok_gates=$(printf '%s\n' "$TOKEN_JSON" | jq -r '
+    .signoff.gates_status
+    | if . == "passed_merged" then "passed on the merge result" elif . == "passed_head" then "passed on this tree"
+      else "none declared" end
+  ') || return 1
   COMMENT_TMP=$(mktemp "${TMPDIR:-/tmp}/ship-comment.XXXXXX") || { COMMENT_TMP=''; return 1; }
   {
     printf 'Updated to %s (tree %s).\n' "$REMOTE_SHA" "$PIN_TREE"
     printf -- '- Policy profile: %s\n' "$tok_profile"
     printf -- '- Independent review: %s (%s)\n' "$tok_verdict" "$tok_fresh"
     printf -- '- Second-model sign-off: %s\n' "$tok_critic"
-    printf -- '- Acceptance gates: passed on this tree\n'
+    printf -- '- Acceptance gates: %s\n' "$tok_gates"
   } >"$COMMENT_TMP" || return 1
   forge_pr_comment "$FORGE" "$PR_NUM" "$COMMENT_TMP" || return 1
 }
@@ -444,7 +464,10 @@ ship_update() {
     echo "ERROR: auto_merge_still_enabled: auto-merge of PR #$PR_NUM is still on; nothing was pushed" >&2
     exit 1
   fi
-  AUTO_MERGE_LEFT_OFF_NOTE=1 # from here on, whatever fails leaves it off, and cleanup_update says so
+  # From here on, whatever fails leaves it off, and cleanup_update says so. On Gitea nobody can tell whether it was on.
+  if [ "$was_auto_merge_enabled" -eq 1 ] || [ "$FORGE" = "gitea" ]; then
+    AUTO_MERGE_LEFT_OFF_NOTE=1
+  fi
 
   # 6. The same gate as for a new PR. Preserves exit 75 (HOLD) and exit 1 (REJECT) without pushing.
   gate_args=(--update "$PR_NUM")
@@ -463,6 +486,7 @@ ship_update() {
     echo "ERROR: push to PR #$PR_NUM failed; its head was $old_sha when this update began" >&2
     exit 1
   }
+  PUSHED=1
 
   # 9. The remote branch has the commit, but that says nothing when somebody has merged the PR meanwhile.
   settle_push

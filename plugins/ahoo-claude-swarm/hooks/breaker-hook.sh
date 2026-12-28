@@ -46,6 +46,16 @@ probe() {
         [ -f "$collab/main-broken.json" ] || [ -f "$p/.git/collab-gitdir" ]; then
         delegate
       fi
+      # What nobody can look into is not known to be empty.
+      if [ -e "$collab" ] && { [ ! -r "$collab" ] || [ ! -x "$collab" ]; }; then
+        delegate
+      fi
+      # A policy or a push gate alone is no activity, but a tool may be about to touch it.
+      if [ "$event" = pre-tool-use ]; then
+        if [ -f "$collab/policy.json" ] || [ -f "$p/.ahoo-swarm.json" ] || [ -f "$p/.git/hooks/pre-push" ]; then
+          delegate
+        fi
+      fi
       return 0
     fi
     if [ -z "$p" ] || [ "$p" = "${2-}" ]; then
@@ -84,14 +94,31 @@ case $input in
   *circuit-breaker*install-hooks* | *install-hooks*circuit-breaker*) delegate ;;
   *circuit-breaker*push-token* | *push-token*circuit-breaker*) delegate ;;
   # What only the scripts or the user may write, in any repository and in any spelling that a Mac takes for the same.
+  # Also by a part of the name alone, which a pattern of the shell may end: `rm ~/.gemini/config/private-deny*`.
   *[Pp][Oo][Ll][Ii][Cc][Yy].[Jj][Ss][Oo][Nn]*) delegate ;;
-  *.[Aa][Hh][Oo][Oo]-[Ss][Ww][Aa][Rr][Mm].[Jj][Ss][Oo][Nn]*) delegate ;;
-  *[Pp][Rr][Ii][Vv][Aa][Tt][Ee]-[Dd][Ee][Nn][Yy][Ll][Ii][Ss][Tt]*) delegate ;;
-  *[Ll][Ee][Aa][Kk]-[Aa][Ll][Ll][Oo][Ww][Ll][Ii][Ss][Tt]*) delegate ;;
+  *.[Aa][Hh][Oo][Oo]-*) delegate ;;
+  *[Pp][Rr][Ii][Vv][Aa][Tt][Ee]-[Dd][Ee][Nn][Yy]*) delegate ;;
+  *[Ll][Ee][Aa][Kk]-[Aa][Ll][Ll][Oo][Ww]*) delegate ;;
+  *.[Gg][Ee][Mm][Ii][Nn][Ii]/[Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
   *[Pp][Rr][Ee]-[Pp][Uu][Ss][Hh]*) delegate ;;
+  *[Cc][Oo][Ll][Ll][Aa][Bb]*) delegate ;;
+  *.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss]*) delegate ;;
+  *.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
+  *[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh]*) delegate ;;
   *AHOO_SWARM_PROFILE* | *AHOO_SWARM_SKIP_PUSH_GATE*) delegate ;;
+  # The refs that say what the trunk is, and those that make git show another commit than it stores.
+  *[Ss][Yy][Mm][Bb][Oo][Ll][Ii][Cc]-[Rr][Ee][Ff]* | *[Uu][Pp][Dd][Aa][Tt][Ee]-[Rr][Ee][Ff]*) delegate ;;
+  *[Ss][Ee][Tt]-[Hh][Ee][Aa][Dd]* | *refs/replace*) delegate ;;
   # Some encoders write a slash as `\/`.
   *'\/'*) delegate ;;
+esac
+# In a file, `git` and `replace` may be any two words. Only a command can be `git -C DIR replace`.
+case $input in
+  *'"run_command"'*)
+    case $input in
+      *[Gg][Ii][Tt]*[Rr][Ee][Pp][Ll][Aa][Cc][Ee]*) delegate ;;
+    esac
+    ;;
 esac
 
 # The strings of the payload alternate with what stands between them, and `key` names what a string belongs to.

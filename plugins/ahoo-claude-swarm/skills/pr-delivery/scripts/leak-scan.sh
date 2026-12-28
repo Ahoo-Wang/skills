@@ -12,6 +12,8 @@
 # prints a secret, a denylist pattern or what one matched: only entry numbers, masks and fingerprints.
 set -euo pipefail
 export LC_ALL=C
+# git shows every commit as it is stored, which is what gets pushed, and not what refs/replace/* puts in its place.
+export GIT_NO_REPLACE_OBJECTS=1
 
 fail() {
   echo "LEAK_FAIL: $1" >&2
@@ -33,10 +35,32 @@ if [ -n "$PR_BODY" ] && [ ! -f "$PR_BODY" ]; then
   fail "PR body file not found: $PR_BODY"
 fi
 
-if git -c core.quotePath=false rev-parse --verify "origin/$BASE^{commit}" >/dev/null 2>&1; then
-  RANGE="origin/$BASE..HEAD"
-else
+# The variable above does not turn off grafts, which cut commits out of the history that is scanned.
+GITDIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "")
+if [ -n "$GITDIR" ]; then
+  REPLACED=$(git for-each-ref --count=1 refs/replace 2>/dev/null) || fail "git for-each-ref failed"
+  if [ -n "$REPLACED" ] || [ -s "$GITDIR/info/grafts" ]; then
+    fail "git replace refs or info/grafts present; remove them first"
+  fi
+fi
+
+# The base by its full name: git takes a local branch or tag called origin/BASE for the short one first.
+SHORT_BASE=$BASE
+case "$BASE" in
+  refs/heads/*) SHORT_BASE=${BASE#refs/heads/} ;;
+  refs/remotes/origin/*) SHORT_BASE=${BASE#refs/remotes/origin/} ;;
+  origin/*) SHORT_BASE=${BASE#origin/} ;;
+esac
+if git show-ref --verify --quiet "refs/heads/origin/$SHORT_BASE" \
+  || git show-ref --verify --quiet "refs/tags/origin/$SHORT_BASE"; then
+  fail "local ref origin/$SHORT_BASE shadows refs/remotes/origin/$SHORT_BASE"
+fi
+if git -c core.quotePath=false rev-parse --verify "refs/remotes/origin/$SHORT_BASE^{commit}" >/dev/null 2>&1; then
+  RANGE="refs/remotes/origin/$SHORT_BASE..HEAD"
+elif git -c core.quotePath=false rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1; then
   RANGE="$BASE..HEAD"
+else
+  RANGE="$SHORT_BASE..HEAD"
 fi
 BRANCH=$(git -c core.quotePath=false branch --no-color --show-current) || fail "git branch failed"
 
@@ -293,7 +317,7 @@ def added_files():
 
 PASSWORD_RULES = frozenset((
     "pem_private_key", "aws_secret_key", "gcp_service_account", "url_credentials", "maven_password",
-    "gradle_credential", "npm_auth", "sensitive_filename",
+    "gradle_credential", "npm_auth", "sensitive_filename", "gitea_token",
 ))
 
 # Rule, lowercase literals of which a matching line holds at least one (they keep large diffs fast),
@@ -323,7 +347,7 @@ RULES = tuple((rule, hints, re.compile(pattern, flags), group) for rule, hints, 
     # ASCII: a URL right behind a letter of another script starts at a word boundary too.
     ("url_credentials", ("://",),
      r"""(?i)\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|ftp)://"""
-     r"""[^\s/:@'"<>{}$]{1,128}:([^\s/@'"<>]{3,256})@([A-Za-z0-9.-]+)""", re.ASCII, 1),
+     r"""[^\s/:@'"<>{}$]{0,128}:([^\s/@'"<>]{3,256})@([A-Za-z0-9.-]+)""", re.ASCII, 1),
     ("maven_password", ("<pass",),
      r"<(?:password|passphrase)>([^<]{4,})</", 0, 1),
     ("gradle_credential", ("passw", "token", "secret", "api"),
@@ -384,8 +408,13 @@ def is_real_jwt(value):
 
 
 def is_local_host(host):
+    """This computer, or a name that RFC 2606 keeps for documentation. Anybody can register example.<another domain>."""
     host = host.lower().rstrip(".")
-    return host in ("localhost", "127.0.0.1") or host.startswith("example.") or host.endswith((".test", ".invalid"))
+    if host in ("localhost", "127.0.0.1", "::1", "example.com", "example.net", "example.org"):
+        return True
+    return host.endswith((
+        ".example", ".example.com", ".example.net", ".example.org", ".localhost", ".test", ".invalid",
+    ))
 
 
 def without_line_ends(text):

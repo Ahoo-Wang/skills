@@ -920,3 +920,230 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     }
   });
 });
+
+describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..F-09, F-17, W2-N2..W2-N4)", () => {
+  test("F-01: ANSI-C quoting, (( )), and unparseable sensitive commands fail closed", () => {
+    const repo = new Repo("feat/f01", { withRemote: true });
+    repo.slice("s-f01", "T2-localized");
+    repo.change();
+    repo.commit("f01");
+
+    assertPushGate(run(repo.work, "git commit -m $'it\\'s fine' && git push origin HEAD:refs/heads/feat/f01"));
+    assertPushGate(run(repo.work, "((n=1<<3)); git push origin HEAD:refs/heads/feat/f01"));
+    assertDecision(
+      run(repo.work, `${CB} override --scope branch:feat/f01 --reason $'it\\'s fine'`),
+      "force_ask",
+    );
+    assertDenied(run(repo.work, `${CB} push-token issue --receipt $'it\\'s fine'`));
+    assertDenied(run(repo.work, "echo $'it\\'s fine'; rm -rf .git/collab/breakers"));
+    // Unparseable commands mentioning protected ops fail closed; harmless unparseable commands pass.
+    assertDenied(run(repo.work, "git push 'unclosed"));
+    assertDecision(run(repo.work, `${CB} override --reason 'unclosed`), "force_ask");
+    assertDenied(run(repo.work, "rm -rf .git/collab/breakers 'unclosed"));
+    assertAllowed(run(repo.work, "echo 'harmless unclosed"));
+  });
+
+  test("F-06, F-08 & W2-N3: heredocs, here-strings, functions, find -exec, coproc, arch, ksh, piped shell, .git/config, symlink-parent, download/archive/patch, and ref-rewrite commands", () => {
+    const repo = new Repo("feat/f06", { withRemote: true });
+    repo.slice("s-f06", "T2-localized");
+    repo.change();
+    repo.commit("f06");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+
+    // Heredocs, here-strings, wrappers, functions, find -exec, piped shells
+    for (const cmd of [
+      "bash <<'EOF'\ngit push origin HEAD:refs/heads/feat/f06\nEOF",
+      "bash <<'EOF'\nrm -rf .git/collab/breakers\nEOF",
+      "sh <<< 'git push --no-verify origin feat/f06'",
+      "python3 - <<'EOF'\nopen('.git/collab/policy.json','w').write('{}')\nEOF",
+      'echo "git push origin feat/f06" | bash',
+      "function f { git push origin HEAD:refs/heads/feat/f06; }; f",
+      "find . -maxdepth 0 -exec git push origin HEAD:refs/heads/feat/f06 \\;",
+      "coproc git push origin HEAD:refs/heads/feat/f06",
+      "arch -arm64 git push origin HEAD:refs/heads/feat/f06",
+      'ksh -c "git push origin HEAD:refs/heads/feat/f06"',
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `must deny: ${cmd}`);
+    }
+
+    // .git/config protection (edit_file, write_file, bash)
+    assertDenied(edit(repo.work, path.join(repo.git, "config")));
+    assertDenied(writeTool(repo.work, path.join(repo.git, "config")));
+    assertDenied(run(repo.work, 'printf "[core]\\n\\thooksPath = /dev/null\\n" >> .git/config'));
+
+    // Symlink parent chaining
+    assertDenied(run(repo.work, 'ln -s "$PWD/.git/collab" /tmp/w2-link && rm -rf /tmp/w2-link/breakers'));
+    assertDenied(run(repo.work, "ln -s ~/.gemini/config /tmp/w2-cfg-link"));
+
+    // chmod on collab itself (F-05)
+    assertDenied(run(repo.work, "chmod 000 .git/collab"));
+
+    // F-08: download/extract/patch writers and git ref-rewrite commands
+    const pDiff = path.join(TMP, "f08-policy.diff");
+    write(pDiff, "--- a/.ahoo-swarm.json\n+++ b/.ahoo-swarm.json\n@@ -0,0 +1 @@\n+{}\n");
+    for (const cmd of [
+      "curl -s file:///tmp/p.json -o .git/collab/policy.json",
+      "wget -O .git/collab/policy.json http://127.0.0.1/p.json",
+      "tar -xf /tmp/p.tar -C .git/collab",
+      "unzip -o /tmp/p.zip -d .git/collab",
+      "patch .ahoo-swarm.json /tmp/p.diff",
+      `git apply ${pDiff}`,
+      "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/feat/f06",
+      "git update-ref refs/remotes/origin/HEAD HEAD",
+      "git remote set-head origin feat/f06",
+      "git replace HEAD HEAD~1",
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `F-08 must deny: ${cmd}`);
+    }
+  });
+
+  test("F-07 & W2-N2: PostToolUse shell_write_bypass catches _GIT_MOVES+commit evasion, git reset --soft HEAD, and git stash", () => {
+    // 1. git checkout . && python3 write && git commit -am
+    {
+      const repo = new Repo("feat/f07-a");
+      repo.slice("s-f07-a", "T3-cross-file");
+      const cmd = `git checkout . && python3 -c 'open("src/app.py","a").write("# bypassed1\\n")' && git commit -am sneaky`;
+      assertAllowed(run(repo.work, cmd));
+      const exec = spawnSync("sh", ["-c", cmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
+      assert.equal(exec.status, 0, exec.stderr);
+      ran(repo.work, cmd);
+      const st = repo.cb(["status", "--open"]);
+      assert.match(st.stdout, /rule=shell_write_bypass/, `W2-N2 missed checkout+write+commit: ${st.stdout}`);
+    }
+
+    // 2. python3 write && git commit && git reset --soft HEAD
+    {
+      const repo = new Repo("feat/f07-b");
+      repo.slice("s-f07-b", "T3-cross-file");
+      const cmd = `python3 -c 'open("src/app.py","a").write("# bypassed2\\n")' && git commit -qam wip && git reset -q --soft HEAD`;
+      assertAllowed(run(repo.work, cmd));
+      const exec = spawnSync("sh", ["-c", cmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
+      assert.equal(exec.status, 0, exec.stderr);
+      ran(repo.work, cmd);
+      const st = repo.cb(["status", "--open"]);
+      assert.match(st.stdout, /rule=shell_write_bypass/, `F-07 missed write+commit+reset: ${st.stdout}`);
+    }
+
+    // 3. python3 write && git stash, and git stash pop
+    {
+      const repo = new Repo("feat/f07-c");
+      repo.slice("s-f07-c", "T3-cross-file");
+      const stashCmd = `python3 -c 'open("src/app.py","a").write("# stashed\\n")' && git stash -q`;
+      assertAllowed(run(repo.work, stashCmd));
+      const exec1 = spawnSync("sh", ["-c", stashCmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
+      assert.equal(exec1.status, 0, exec1.stderr);
+      ran(repo.work, stashCmd);
+      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "F-07 must catch write+stash");
+      // Override breaker and verify git stash pop is also caught
+      assert.equal(repo.cb(["override", "--scope", "branch:feat/f07-c", "--reason", "test"]).status, 0);
+      const popCmd = "git stash pop -q";
+      assertAllowed(run(repo.work, popCmd));
+      const exec2 = spawnSync("sh", ["-c", popCmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
+      assert.equal(exec2.status, 0, exec2.stderr);
+      ran(repo.work, popCmd);
+      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "F-07 must catch stash pop");
+    }
+  });
+
+  test("W2-N4: breaker-hook.sh fast-path delegates on policy-only/hooks-installed repos and global config globs/quote-splits", () => {
+    const repo = new Repo("feat/w2n4");
+    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "quality" }));
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    const homeCfg = path.join(HOME, ".gemini", "config");
+    write(path.join(homeCfg, "private-denylist.txt"), "# secret\n");
+    write(path.join(homeCfg, "leak-allowlist.txt"), "# allow\n");
+
+    const nonSwarm = mkdir("non-swarm-w2n4");
+    for (const [cwd, cmd] of [
+      [repo.work, "git config core.hooksPath /dev/null"],
+      [repo.work, "rm -rf .git/collab"],
+      [repo.work, "rm -f .git/hooks/pre-p*"],
+      [repo.work, `echo '{"version":1,"profile":"balanced"}' > .ahoo-sw''arm.json`],
+      [nonSwarm, "rm -f ~/.gemini/config/private-deny*"],
+      [nonSwarm, "echo deadbeef01234567 >> ~/.gemini/config/leak-allow''list.txt"],
+    ]) {
+      assertDenied(run(cwd, cmd), undefined, `breaker-hook.sh must delegate & deny: ${cmd}`);
+    }
+  });
+
+  test("F-02, F-05 & F-17: push-gate refuses replace/grafts & unreadable collab, and handles slow chained pre-push hook", () => {
+    // F-02: git replace and info/grafts refuse push-token issue and pre-push
+    {
+      const repo = new Repo("feat/pg-f02", { withRemote: true });
+      repo.slice("s-f02", "T1-trivial");
+      repo.change();
+      const shaR = repo.commit("reviewed");
+      const rev = repo.approve("main");
+      assert.equal(repo.cb(["install-hooks"]).status, 0);
+      repo.change();
+      const shaE = repo.commit("unreviewed");
+      git(repo.work, "replace", shaE, shaR);
+      const iss = repo.cb([
+        "push-token", "issue", "--sha", shaE, "--tree", git(repo.work, "rev-parse", "HEAD^{tree}"),
+        "--branch", "feat/pg-f02", "--base", "refs/remotes/origin/main", "--receipt", rev.receipt,
+      ]);
+      assert.notEqual(iss.status, 0);
+      assert.match(iss.stderr + iss.stdout, /replace_or_grafts/);
+      const pushRes = gitRaw(repo.work, ["push", "origin", `${shaE}:refs/heads/feat/pg-f02`]);
+      assert.notEqual(pushRes.status, 0);
+      assert.match(pushRes.stderr, /replace_or_grafts/);
+      git(repo.work, "replace", "-d", shaE);
+    }
+
+    // F-05: unreadable .git/collab fails closed in pre-push and breaker-hook.sh
+    if (process.getuid() !== 0) {
+      const repo = new Repo("feat/pg-f05", { withRemote: true });
+      repo.slice("s-f05", "T1-trivial");
+      repo.change();
+      const sha = repo.commit("work");
+      assert.equal(repo.cb(["install-hooks"]).status, 0);
+      fs.chmodSync(repo.collab, 0o000);
+      try {
+        const pushRes = gitRaw(repo.work, ["push", "origin", `${sha}:refs/heads/feat/pg-f05`]);
+        assert.notEqual(pushRes.status, 0, "unreadable collab must fail closed on push");
+        assertPushGate(run(repo.work, "git push origin feat/pg-f05"));
+      } finally {
+        fs.chmodSync(repo.collab, 0o755);
+      }
+    }
+
+    // F-17: slow chained pre-push hook does not cause false expiry when token was valid at push start,
+    // and missing token fails fast before running the slow chained hook.
+    {
+      const repo = new Repo("feat/pg-f17", { withRemote: true });
+      repo.slice("s-f17", "T1-trivial");
+      repo.change();
+      const sha = repo.commit("work");
+      const rev = repo.approve("main");
+      const marker = path.join(TMP, "f17-chained-ran");
+      write(
+        path.join(repo.git, "hooks/pre-push"),
+        `#!/bin/sh\necho ran >> "${marker}"\nsleep 2\nexit 0\n`,
+      );
+      fs.chmodSync(path.join(repo.git, "hooks/pre-push"), 0o755);
+      assert.equal(repo.cb(["install-hooks", "--force"]).status, 0);
+
+      // Missing token: must fail fast WITHOUT running the chained hook
+      const failPush = gitRaw(repo.work, ["push", "origin", `${sha}:refs/heads/feat/pg-f17`]);
+      assert.notEqual(failPush.status, 0);
+      assert.equal(fs.existsSync(marker), false, "chained hook must not run when token is missing");
+
+      // Issue token and shrink expires_unix to now+1s so sleep 2 in chained hook finishes AFTER expires_unix
+      const tree = git(repo.work, "rev-parse", "HEAD^{tree}");
+      const iss = repo.cb([
+        "push-token", "issue", "--sha", sha, "--tree", tree,
+        "--branch", "feat/pg-f17", "--base", "refs/remotes/origin/main", "--receipt", rev.receipt,
+      ]);
+      assert.equal(iss.status, 0, iss.stderr);
+      const tokFile = path.join(repo.tokens, `${sha}.json`);
+      const tok = readJson(tokFile);
+      tok.expires_unix = Math.floor(Date.now() / 1000) + 1;
+      write(tokFile, JSON.stringify(tok, null, 2));
+
+      const okPush = gitRaw(repo.work, ["push", "origin", `${sha}:refs/heads/feat/pg-f17`]);
+      assert.equal(okPush.status, 0, okPush.stderr);
+      assert.equal(fs.existsSync(marker), true, "chained hook ran after pre-check passed");
+      assert.equal(fs.existsSync(tokFile), false, "token consumed after chained hook");
+    }
+  });
+});

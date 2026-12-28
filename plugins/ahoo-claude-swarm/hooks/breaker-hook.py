@@ -11,8 +11,9 @@ breaker-hook.sh starts this with the event as its argument and the payload on st
 
 This is the second layer. claude-run.sh and ship-gate.sh decide for themselves before they pay or push, so
 whatever this hook cannot read, parse or judge is allowed: it prints `{}` and exits with 0. For the same
-reason it never answers `allow`, which would skip the permission prompt of the user. The one exception is a raw
-`git push` where a swarm works: what the push gate cannot judge is not pushed.
+reason it never answers `allow`, which would skip the permission prompt of the user. There are two exceptions. One is a
+raw `git push` where a swarm works: what the push gate cannot judge is not pushed. The other is a command line that
+nobody can parse, or a program that a shell is fed with, when the line mentions what is protected.
 
 Standard library only (Python 3.9+), and runs under `python3 -B -I -S`.
 """
@@ -186,10 +187,22 @@ _REDIRECT_FD_RE = re.compile(r"\d+(?=[<>])")
 _HEREDOC_WORD_RE = re.compile(r"""[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>'"\\])+)""")
 _ASSIGNMENT_RE = re.compile(r"\A([A-Za-z_]\w*)=(.*)\Z", re.DOTALL)
 _SUBST_RE = re.compile(_SUBST + r"(\d+)" + _SUBST)
+_SUBST_WORD_RE = re.compile(r"\$" + _SUBST_RE.pattern + r"\Z")  # `$(...)` or `<(...)`, and nothing else
+_BODY_RE = re.compile(_SUBST + r"h(\d+)" + _SUBST)  # where the text of a here-document is
+_ANSI_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
+_ANSI_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|c(.)|(.))", re.DOTALL
+)
+_ANSI_LETTERS = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
 _NAME_RE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
 _MARKED_VAR_RE = re.compile("([%s%s])" % (_VAR, _QUOTED_VAR) + _NAME_RE.pattern)
 
 _KEYWORDS = ("{", "!", "if", "then", "elif", "else", "while", "until", "do")
+_GROUP_ENDS = ("}", "done", "fi", "esac")
+_PIPES = ("|", "|&")
 _MAX_DEPTH = 4
 
 
@@ -203,6 +216,49 @@ def _is_literal(value: str) -> bool:
 
 def _join(directory: str, path: str) -> str:
     return os.path.normpath(os.path.join(directory, os.path.expanduser(path)))
+
+
+def _ansi_text(body: str) -> str:
+    """What stands between the quotes of `$'...'`, as the shell reads it."""
+
+    def value(m) -> str:
+        code = m.group(1) or m.group(2) or m.group(3)
+        if code or m.group(4):
+            number = int(code, 16) if code else int(m.group(4), 8) & 255
+            return chr(number) if number < 0xD800 or 0xDFFF < number < 0x110000 else ""
+        if m.group(5):
+            return chr(ord(m.group(5)) & 31)
+        return _ANSI_LETTERS.get(m.group(6), m.group())
+
+    # A NUL ends the word, and the marks of this module must not come in by way of an escape.
+    return _MARKS_RE.sub("", _ANSI_ESCAPE_RE.sub(value, body).split("\0")[0])
+
+
+def _is_arithmetic(text: str, i: int) -> bool:
+    """Whether the `((` in front of `i` begins arithmetic, in which `<<` and `>` compute something.
+
+    Without a `))` that closes it, these are two subshells. So they are when words stand side by side, which no
+    arithmetic allows: some shells run `((git push))`.
+    """
+    start, level = i, 0
+    while i < len(text) and level < 64:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c in "'\"":
+            i = text.find(c, i + 1)
+            if i < 0:
+                return False
+        elif c == "(":
+            level += 1
+        elif c == ")" and level > 0:
+            level -= 1
+        elif c == ")":
+            inside = re.sub(r"\$\([^()]*\)|\$\{[^{}]*\}|`[^`]*`", "", text[start:i])
+            return text.startswith("))", i) and not re.search(r"\w\s+[A-Za-z_]", inside)
+        i += 1
+    return False
 
 
 def _scan_body(text: str, i: int, arithmetic: bool, scripts: list, depth: int, quoted: bool) -> tuple[str, int]:
@@ -219,6 +275,10 @@ def _scan_body(text: str, i: int, arithmetic: bool, scripts: list, depth: int, q
         if c == "`" or text.startswith(("$(", "${"), i):
             word, i = _scan_expansion(text, i, scripts, depth + 1, quoted or in_quotes)
             refs += "".join("$" + m.group() for m in _SUBST_RE.finditer(word))
+            continue
+        ansi = _ANSI_RE.match(text, i) if c == "$" and not (arithmetic or quoted or in_quotes) else None
+        if ansi:
+            i = ansi.end()
             continue
         if arithmetic:
             level += {"(": 1, ")": -1}.get(c, 0)
@@ -245,7 +305,7 @@ def _scan_expansion(text: str, i: int, scripts: list, depth: int, quoted: bool) 
         if plain:
             return (_QUOTED_VAR if quoted else _VAR) + plain.group(), plain.end()
         return _scan_body(text, i + 2, False, scripts, depth, quoted)
-    if text.startswith("$((", i):
+    if text.startswith("$((", i) and _is_arithmetic(text, i + 3):
         return _scan_body(text, i + 3, True, scripts, depth, quoted)
     if text[i] == "`":
         body = re.compile(r"((?:[^`\\]|\\.)*)`", re.DOTALL).match(text, i + 1)
@@ -259,11 +319,28 @@ def _scan_expansion(text: str, i: int, scripts: list, depth: int, quoted: bool) 
     return "$%s%d%s" % (_SUBST, len(scripts) - 1, _SUBST), i
 
 
-def _behind_heredocs(text: str, i: int, pending: list) -> int:
-    """The index behind the bodies of the here-documents that were announced on the line before `i`."""
-    for delimiter, strips_tabs in pending:
-        line = None
-        while line != delimiter:
+def _heredoc_references(body: str, scripts: list, depth: int) -> str:
+    """References to the commands in a here-document whose delimiter is not quoted, because the shell runs them."""
+    refs, i = "", 0
+    while True:
+        m = re.compile(r"\\|`|\$[({]").search(body, i)
+        if not m:
+            return refs
+        if m.group() == "\\":
+            i = m.end() + 1
+            continue
+        word, i = _scan_expansion(body, m.start(), scripts, depth + 1, True)
+        refs += "".join("$" + ref.group() for ref in _SUBST_RE.finditer(word))
+
+
+def _behind_heredocs(text: str, i: int, pending: list, scripts: list, out: list, depth: int) -> int:
+    """The index behind the bodies of the here-documents that were announced on the line before `i`.
+
+    Each body goes to its place in `scripts`, and what the shell runs in it behind the word in `out` that stands for it.
+    """
+    for delimiter, strips_tabs, is_quoted, body_at, word_at in pending:
+        lines: list[str] = []
+        while True:
             if i >= len(text):
                 raise _Malformed("unclosed here-document")
             end = text.find("\n", i)
@@ -271,6 +348,12 @@ def _behind_heredocs(text: str, i: int, pending: list) -> int:
             line = text[i:end].rstrip("\r")
             line = line.lstrip("\t") if strips_tabs else line
             i = end + 1
+            if line == delimiter:
+                break
+            lines.append(line + "\n")
+        scripts[body_at] = "".join(lines)
+        if not is_quoted:
+            out[word_at] += _heredoc_references(scripts[body_at], scripts, depth)
     return min(i, len(text))
 
 
@@ -278,13 +361,14 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
     """Rewrite shell text so that shlex can split it: (rewritten text, index behind it).
 
     Operators and redirections become marked words, which quoted ones cannot be mistaken for. Comments,
-    line continuations and here-documents disappear, and substitutions become a reference into `scripts`.
+    line continuations and arithmetic disappear, and substitutions and here-documents become a reference into `scripts`.
     With `nested` the text ends at the parenthesis that closes the substitution it is in.
     """
     if depth > 20:
         raise _Malformed("nested too deeply")
     out: list[str] = []
-    heredocs: list[tuple[str, bool]] = []
+    # (delimiter, whether tabs are stripped, whether it was quoted, index of the body in `scripts`, of its word in `out`)
+    heredocs: list[tuple[str, bool, bool, int, int]] = []
     parens, quoted, in_word = 0, False, False
     while i < len(text):
         c = text[i]
@@ -303,6 +387,17 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
             out.append((_QUOTED_VAR if quoted else _VAR) + c)
             in_word = True
             i += 1
+            continue
+        if not quoted and text.startswith("$'", i):
+            ansi = _ANSI_RE.match(text, i)
+            if not ansi:
+                raise _Malformed("unclosed quote")
+            out.append("'%s'" % _ansi_text(ansi.group(1)).replace("'", "'\\''"))
+            in_word = True
+            i = ansi.end()
+            continue
+        if not quoted and text.startswith('$"', i):
+            i += 1  # a text to be translated, which is quoted like any other
             continue
         if quoted or c == '"':
             quoted = quoted != (c == '"')
@@ -326,6 +421,10 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
             if heredocs:
                 raise _Malformed("unclosed here-document")
             return "".join(out), i + 1
+        if not in_word and text.startswith("((", i) and _is_arithmetic(text, i + 2):
+            word, i = _scan_body(text, i + 2, True, scripts, depth, False)
+            out.append(" : %s " % word)  # a command that does nothing but run what is substituted in it
+            continue
 
         fd = None if in_word else _REDIRECT_FD_RE.match(text, i)
         redirect = _REDIRECT_RE.match(text, fd.end() if fd else i)
@@ -336,10 +435,12 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
                 word = _HEREDOC_WORD_RE.match(text, i)
                 if not word:
                     raise _Malformed("here-document without a delimiter")
-                delimiter = re.sub(r"""\\(.)|['"]""", lambda m: m.group(1) or "", word.group(1))
-                heredocs.append((delimiter, redirect.group() == "<<-"))
+                delimiter = re.sub(r"""\\(.)|\$(?=['"])|['"]""", lambda m: m.group(1) or "", word.group(1))
+                is_quoted = re.search(r"""[\\'"]""", word.group(1)) is not None
+                scripts.append("")
+                out += [" %s<< " % _REDIRECT, "%sh%d%s" % (_SUBST, len(scripts) - 1, _SUBST), " "]
+                heredocs.append((delimiter, redirect.group() == "<<-", is_quoted, len(scripts) - 1, len(out) - 2))
                 i = word.end()
-                out.append(" ")
             else:
                 out.append(" %s%s " % (_REDIRECT, redirect.group()))
             continue
@@ -350,7 +451,7 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
             parens += {"(": 1, ")": -1}.get(c, 0)
             out.append(" %s%s " % (_OP, ";" if c == "\n" else operator.group()))
             if c == "\n" and heredocs:
-                i, heredocs = _behind_heredocs(text, i, heredocs), []
+                i, heredocs = _behind_heredocs(text, i, heredocs, scripts, out, depth), []
             continue
         out.append(c)
         in_word = not c.isspace()
@@ -363,10 +464,13 @@ def _scan(text: str, i: int, nested: bool, scripts: list, depth: int = 0) -> tup
 class _Command:
     """A simple command, with the directory and the environment that the commands before it have left."""
 
-    __slots__ = ("argv", "env", "variables", "cwd", "sure", "before", "after", "keyword", "nested", "redirects")
+    __slots__ = (
+        "argv", "env", "variables", "cwd", "sure", "before", "after", "keyword", "nested", "redirects", "stdin_bodies",
+    )
 
     def __init__(
-        self, argv, env, variables, cwd, sure, before="", after="", keyword=False, nested=False, redirects=()
+        self, argv, env, variables, cwd, sure, before="", after="", keyword=False, nested=False, redirects=(),
+        stdin_bodies=(),
     ) -> None:
         self.argv, self.env = argv, env  # `env` holds only what the command line itself sets
         self.variables = variables  # those of the shell, which only `eval` still sees
@@ -374,11 +478,13 @@ class _Command:
         self.before, self.after = before, after  # the operators around it
         self.keyword, self.nested = keyword, nested  # behind `if`, `!` and the like; in a substitution
         self.redirects = redirects  # (operator, the word behind it), without here-documents
+        self.stdin_bodies = stdin_bodies  # the texts of its here-documents and here-strings
 
     def but(self, argv: list, env: dict | None = None, cwd: str | None = None) -> "_Command":
         env, cwd = self.env if env is None else env, self.cwd if cwd is None else cwd
         return _Command(
-            argv, env, self.variables, cwd, self.sure, self.before, self.after, self.keyword, self.nested, self.redirects
+            argv, env, self.variables, cwd, self.sure, self.before, self.after, self.keyword, self.nested, self.redirects,
+            self.stdin_bodies,
         )
 
     @property
@@ -447,6 +553,11 @@ def _parse(
     clean = _scan(_MARKS_RE.sub("", text), 0, False, scripts)[0]
     commands: list[_Command] = []
     _collect(clean, scripts, _State(cwd, sure, dict(env or {}), dict(variables or {})), False, commands)
+    # `{ bash; } <<EOF`: what is fed to a group, any command in it may read.
+    loose = [body for c in commands if not c.argv or c.argv[0] in _GROUP_ENDS for body in c.stdin_bodies]
+    for c in commands if loose else ():
+        if not c.stdin_bodies and c.before not in _PIPES:
+            c.stdin_bodies = tuple(loose)
     return commands
 
 
@@ -480,18 +591,22 @@ def _collect_one(
     for word in words:
         for ref in _SUBST_RE.findall(word):
             _collect(scripts[int(ref)], scripts, state.copy(), True, commands)
-    plain, redirects, op = [], [], ""
+    plain, redirects, bodies, op = [], [], [], ""
     for word in words:
         if word.startswith(_REDIRECT):
             op = word[len(_REDIRECT) :]
+        elif op == "<<":
+            bodies.append(scripts[int(_BODY_RE.match(word).group(1))])
+            op = ""
         elif op:
             redirects.append((op, state.expand(word)))  # a file, or the number of another descriptor
+            bodies += [state.expand(word)] if op == "<<<" else []
             op = ""
         else:
             plain.append(word)
     start = 0
-    while start < len(plain) and plain[start] in _KEYWORDS:
-        start += 1
+    while start < len(plain) and (plain[start] in _KEYWORDS or plain[start] == "function"):
+        start += 2 if plain[start] == "function" else 1  # `function NAME { ... }`: what it does counts where it is defined
     keyword, assigned = start > 0, {}
     while start < len(plain):
         m = _ASSIGNMENT_RE.match(plain[start])
@@ -502,7 +617,9 @@ def _collect_one(
     argv = [part for word in plain[start:] for part in state.words(word)]
     env, variables = dict(state.env, **assigned), dict(state.variables)
     commands.append(
-        _Command(argv, env, variables, state.cwd, state.sure, before, after, keyword, nested, tuple(redirects))
+        _Command(
+            argv, env, variables, state.cwd, state.sure, before, after, keyword, nested, tuple(redirects), tuple(bodies)
+        )
     )
     if before != "||":  # in `cd DIR || exit` the first one is assumed to have worked
         state.apply(argv, assigned)
@@ -611,30 +728,82 @@ def _unwrap(cmd: _Command) -> _Command:
             cmd = cmd.but(rest)
         elif program in ("timeout", "gtimeout"):
             cmd = cmd.but(_options(args, "ks", ("--kill-after", "--signal"))[1][1:])
+        elif program == "arch":  # of macOS: runs a program as one of another processor
+            rest, env = args, dict(cmd.env)
+            while rest and rest[0].startswith("-"):
+                if rest[0] == "-e" and "=" in "".join(rest[1:2]):
+                    env.update([rest[1].split("=", 1)])
+                rest = rest[2 if rest[0] in ("-arch", "-d", "-e") else 1 :]
+            cmd = cmd.but(rest, env)
+        elif program == "coproc":  # behind it a command, or a group that may have a name
+            rest = args[1:] if args[1:2] == ["{"] else args
+            while rest and rest[0] in _KEYWORDS:
+                rest = rest[1:]
+            cmd = cmd.but(rest)
         else:
             break
     return cmd
 
 
+_SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
+_SHELL_OPTIONS = ("oO", ("--rcfile", "--init-file"))
+_PYTHON_OPTIONS = ("WXcm", ())
+_STDIN_NAMES = ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+
+
+def _reads_program(cmd: _Command) -> bool:
+    """Whether a shell or an interpreter takes its program from its standard input, or from a substitution as a file."""
+    program, args = cmd.program, cmd.argv[1:]
+    if program in _SHELLS:
+        opts, rest = _options(args, *_SHELL_OPTIONS)
+        names = {name for name, _ in opts}
+        if names & {"-c", "-n", "--version", "--help"}:
+            return False
+        rest = [] if "-s" in names else rest
+    elif program in ("source", "."):
+        rest = args or ["no file"]
+    elif _is_python(program):
+        opts, rest = _options(args, *_PYTHON_OPTIONS)
+        if {name for name, _ in opts} & {"-c", "-m", "-V", "-h", "--version", "--help"}:
+            return False
+    elif program in _AWKS:
+        opts, _ = _options(args, *_AWK_OPTIONS)
+        return any(name in ("-f", "--file") and value in _STDIN_NAMES for name, value in opts)
+    elif program in _SCRIPT_RUNNERS:
+        if _inline_codes(cmd) or any(arg in ("-v", "-h", "--version", "--help", "--test") for arg in args):
+            return False
+        rest = [arg for arg in args if arg == "-" or not arg.startswith("-")]
+    else:
+        return False
+    return not rest or rest[0] in _STDIN_NAMES or _SUBST_WORD_RE.match(rest[0]) is not None
+
+
 def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
-    """What a command runs in the end, also behind an interpreter: `bash -c '...'`, `python3 script.py`."""
+    """What a command runs in the end, also behind an interpreter: `bash -c '...'`, `python3 script.py`.
+
+    A shell or an interpreter that reads its program from elsewhere stands for itself, unless that is a here-document.
+    """
     cmd = _unwrap(cmd)
 
-    def script(text: str, variables: dict | None = None) -> list[_Command]:
+    def script(text: str, variables: dict | None = None, bodies: tuple = ()) -> list[_Command]:
         inner = _parse(text, cmd.cwd, cmd.sure, cmd.env, variables) if depth < _MAX_DEPTH else []
+        for c in inner if bodies else ():
+            if not c.stdin_bodies and c.before not in _PIPES:
+                c.stdin_bodies = bodies  # `bash -c bash <<EOF`
         return [found for c in inner for found in _executed(c, depth + 1)]
 
     if cmd.program == "eval":
-        return script(" ".join(_options(cmd.argv[1:])[1]), cmd.variables)
-    if cmd.program in ("bash", "sh", "zsh", "dash"):
-        opts, rest = _options(cmd.argv[1:], "oO", ("--rcfile", "--init-file"))
+        return script(" ".join(_options(cmd.argv[1:])[1]), cmd.variables, cmd.stdin_bodies)
+    if cmd.program in _SHELLS + ("source", ".") and _reads_program(cmd):
+        return [run for body in cmd.stdin_bodies for run in script(body, cmd.variables)] if cmd.stdin_bodies else [cmd]
+    if cmd.program in _SHELLS:
+        opts, rest = _options(cmd.argv[1:], *_SHELL_OPTIONS)
         names = {name for name, _ in opts}
         if "-c" in names:
-            return script(rest[0]) if rest else []
-        # `-n` only checks the syntax, and `-s` reads the script from elsewhere.
-        return [] if names & {"-n", "-s"} else [cmd.but(rest)]
-    if _is_python(cmd.program):
-        opts, rest = _options(cmd.argv[1:], "WXcm")
+            return script(rest[0], None, cmd.stdin_bodies) if rest else []
+        return [] if "-n" in names else [cmd.but(rest)]  # `-n` only checks the syntax
+    if _is_python(cmd.program) and not _reads_program(cmd):
+        opts, rest = _options(cmd.argv[1:], *_PYTHON_OPTIONS)
         return [cmd] if any(name in ("-c", "-m") for name, _ in opts) else [cmd.but(rest)]
     return [cmd]
 
@@ -687,10 +856,46 @@ _COPIERS = {
 }
 _SORT_OPTIONS = ("oktST", ("--output", "--key", "--field-separator", "--buffer-size", "--temporary-directory", "--parallel"))
 _SED_OPTIONS = ("ef", ("--expression", "--file", "--line-length"))
+_SCRIPT_RUNNERS = ("perl", "ruby", "node", "nodejs", "bun")
 _AWKS = ("awk", "gawk", "mawk", "nawk")
 _AWK_OPTIONS = ("Fvfi", ("--field-separator", "--assign", "--file", "--include"))
 _SED_IN_PLACE_RE = re.compile(r"-[nErsuzal]*[iI]|--i")
 _PERL_IN_PLACE_RE = re.compile(r"-[acnpsStTuUwWXl0-7]*i")  # -i, -pi, -0777pi
+
+# Programs that write what they fetch or unpack: their short and long options with a value.
+_CURL_OPTIONS = (
+    "AbcCdDeEFHKmoPQrtTuUwxXyYz",
+    ("--output", "--output-dir", "--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--stderr", "--etag-save",
+     "--etag-compare", "--libcurl", "--hsts", "--alt-svc", "--url", "--request", "--header", "--data", "--data-raw",
+     "--data-ascii", "--data-binary", "--data-urlencode", "--json", "--form", "--form-string", "--user", "--user-agent",
+     "--referer", "--cookie", "--config", "--proxy", "--noproxy", "--proxy-user", "--upload-file", "--write-out", "--range",
+     "--max-time", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time", "--limit-rate", "--max-filesize",
+     "--max-redirs", "--cert", "--key", "--cacert", "--capath", "--ciphers", "--resolve", "--connect-to", "--interface",
+     "--continue-at", "--time-cond", "--unix-socket", "--oauth2-bearer", "--netrc-file"),
+)
+_CURL_FILES = (
+    "-D", "-c", "--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--stderr", "--etag-save", "--libcurl",
+    "--hsts", "--alt-svc",
+)
+_WGET_OPTIONS = (
+    "aoeiBtOTwQPUlADRIX",
+    ("--output-document", "--output-file", "--append-output", "--directory-prefix", "--save-cookies", "--load-cookies",
+     "--input-file", "--execute", "--tries", "--timeout", "--wait", "--user-agent", "--header", "--post-data", "--post-file",
+     "--body-data", "--body-file", "--method", "--user", "--password", "--referer", "--level", "--accept", "--reject",
+     "--base", "--quota", "--limit-rate", "--domains", "--ca-certificate", "--certificate", "--private-key"),
+)
+_TAR_OPTIONS = (
+    "bCfFgHIKLNTVX",
+    ("--directory", "--cd", "--file", "--exclude", "--exclude-from", "--files-from", "--strip-components", "--transform",
+     "--use-compress-program", "--owner", "--group", "--mode", "--mtime", "--format", "--blocking-factor", "--newer",
+     "--starting-file", "--suffix", "--listed-incremental", "--label"),
+)
+_CPIO_OPTIONS = ("DEFOICHMR", ("--directory", "--file", "--pattern-file", "--format", "--io-size", "--message", "--owner"))
+_PATCH_OPTIONS = (
+    "BdDFgioprVxYz",
+    ("--directory", "--output", "--input", "--strip", "--reject-file", "--prefix", "--basename-prefix", "--suffix", "--fuzz",
+     "--ifdef", "--get", "--version-control", "--reject-format", "--quoting-style", "--read-only", "--debug"),
+)
 
 _FIND_RUN = ("-exec", "-execdir", "-ok", "-okdir")
 _FIND_PRINT = ("-fprint", "-fprint0", "-fprintf", "-fls")
@@ -733,14 +938,15 @@ def _program_targets(cmd: _Command) -> list[tuple[str, str, int]]:
     """[(directory that it starts from, or "" when only the shell knows, path as it is written, how far it reaches)]."""
     program, args, here = cmd.program, cmd.argv[1:], cmd.cwd if cmd.sure else ""
     plain = program[1:] if program[:1] == "g" else ""  # gsed, grm: the GNU programs of Homebrew
-    if plain in _FILE_PROGRAMS or plain in _COPIERS or plain in ("sed", "dd", "find", "sort"):
+    if plain in _FILE_PROGRAMS or plain in _COPIERS or plain in ("sed", "dd", "find", "sort", "tar", "cpio", "patch"):
         program = plain
     if program in _FILE_PROGRAMS:
         opts, words = _operands(args, *_FILE_PROGRAMS[program])
         names = {name for name, _ in opts}
         reach = _BELOW if program in _REMOVERS else _ITSELF
         if program in _MODE_FIRST:
-            reach = _BELOW if names & {"-R", "--recursive"} else _ITSELF
+            # Without its mode a directory shuts away all that is in it.
+            reach = _BELOW if names & {"-R", "--recursive"} else _INTO
             if "--reference" not in names and not (program == "chmod" and names & _MODE_OPTIONS):
                 words = words[1:]
         return [(here, word, reach) for word in words]
@@ -767,7 +973,94 @@ def _program_targets(cmd: _Command) -> list[tuple[str, str, int]]:
         return _find_targets(cmd, here)
     if program == "git":
         return _git_targets(cmd, here)
+    if program == "curl":
+        return _curl_targets(args, here)
+    if program == "wget":
+        return _wget_targets(args, here)
+    if program in ("tar", "bsdtar"):
+        return _tar_targets(args, here)
+    if program == "unzip":
+        opts, words = _operands(args, "dP")
+        if {name for name, _ in opts} & {"-l", "-v", "-t", "-p", "-Z", "-z", "-h"}:
+            return []  # it lists, tests or prints
+        return _unpacked([value for name, value in opts if name == "-d"], words[1:], here)
+    if program == "cpio":
+        opts, words = _operands(args, *_CPIO_OPTIONS)
+        names = {name for name, _ in opts}
+        if names & {"-p", "--pass-through"}:
+            return [(here, word, _INTO) for word in words]
+        if names & {"-i", "--extract"}:
+            return _unpacked([value for name, value in opts if name in ("-D", "--directory")], words, here)
+        return [(here, value, _ITSELF) for name, value in opts if name in ("-O", "-F", "--file")]
+    if program == "patch":
+        opts, words = _operands(args, *_PATCH_OPTIONS)
+        directory = next((value for name, value in opts if name in ("-d", "--directory")), "")
+        files = words[:1] + [value for name, value in opts if name in ("-o", "--output", "-r", "--reject-file")]
+        found = [(here, os.path.join(directory, word), _ITSELF) for word in files if word != "-"]
+        return found + [(here, directory or ".", _INTO)]
     return []
+
+
+def _unpacked(directories: list, members: list, here: str) -> list[tuple[str, str, int]]:
+    """What an archive may write that is unpacked in these directories, else where the command works."""
+    found = []
+    for directory in directories or ["."]:
+        found += [(here, directory, _INTO)] + [(here, os.path.join(directory, member), _INTO) for member in members]
+    return found
+
+
+def _url_file(url: str) -> str:
+    """The name under which a file is saved that is fetched from a URL, or ""."""
+    path = re.split(r"[?#]", url)[0].partition("://")
+    name = (path[2] or path[0]).partition("/")[2].rstrip("/").rpartition("/")[2]
+    return name if name not in (".", "..") else ""
+
+
+def _curl_targets(args: list, here: str) -> list[tuple[str, str, int]]:
+    opts, words = _operands(args, *_CURL_OPTIONS)
+    names = {name for name, _ in opts}
+    directory = next((value for name, value in reversed(opts) if name == "--output-dir"), "")
+    outputs = [value for name, value in opts if name in ("-o", "--output")]
+    if names & {"-O", "--remote-name", "--remote-name-all"}:
+        outputs += [_url_file(url) for url in words + [value for name, value in opts if name == "--url"]]
+    found = [(here, directory, _INTO)] if directory else []
+    found += [(here, os.path.join(directory, output), _ITSELF) for output in outputs if output not in ("", "-")]
+    return found + [(here, value, _ITSELF) for name, value in opts if name in _CURL_FILES and value not in ("", "-")]
+
+
+def _wget_targets(args: list, here: str) -> list[tuple[str, str, int]]:
+    opts, words = _operands(args, *_WGET_OPTIONS)
+    files = ("-O", "--output-document", "-o", "--output-file", "-a", "--append-output", "--save-cookies")
+    found = [(here, value, _ITSELF) for name, value in opts if name in files and value not in ("", "-")]
+    directory = next((value for name, value in reversed(opts) if name in ("-P", "--directory-prefix")), "")
+    found += [(here, directory, _INTO)] if directory else []
+    if not any(name in ("-O", "--output-document") for name, _ in opts):
+        found += [(here, os.path.join(directory, name), _ITSELF) for name in map(_url_file, words) if name]
+    return found
+
+
+def _tar_targets(args: list, here: str) -> list[tuple[str, str, int]]:
+    opts, rest = [], args
+    if args and not args[0].startswith("-"):  # `tar xfC FILE DIR`: the values stand behind all of the letters
+        rest = args[1:]
+        for letter in args[0]:
+            takes = letter in _TAR_OPTIONS[0]
+            opts.append(("-" + letter, "".join(rest[:1]) if takes else ""))
+            rest = rest[1:] if takes else rest
+    more, words = _operands(rest, *_TAR_OPTIONS)
+    opts += more
+    names = {name for name, _ in opts}
+    if names & {"-x", "--extract", "--get"}:
+        places: list[str] = []
+        for name, value in opts:
+            if name in ("-C", "--directory", "--cd"):
+                places.append(os.path.join(places[-1] if places else "", value))  # each is relative to the one before
+        places += [value for name, value in opts if name == "--one-top-level" and value]
+        return _unpacked(places, words, here)
+    if not names & {"-c", "--create", "-r", "--append", "-u", "--update", "-A", "--catenate", "--concatenate", "--delete"}:
+        return []
+    found = [(here, value, _ITSELF) for name, value in opts if name in ("-f", "--file") and value not in ("", "-")]
+    return found + ([(here, word, _BELOW) for word in words] if "--remove-files" in names else [])
 
 
 def _copy_targets(program: str, args: list, here: str) -> list[tuple[str, str, int]]:
@@ -843,6 +1136,7 @@ def _find_spares_state(args: list) -> bool:
     if len(patterns) != branches or any(arg in ("!", "-not") for arg in args) or not all(map(_is_literal, patterns)):
         return False
     names = _STATE_NAMES + _PRIVATE_LISTS + (_POLICY_NAME, "pre-push", "hooks", "collab", ".git", ".lock")
+    names += ("config", "config.worktree")
     names += ("s-1.json", "branch-x-0123456789ab.json", "0123456789ab-test-0123456789ab.log", "x.report", "x.jsonl")
     names += ("01234567-89ab-4def-8123-456789abcdef",)
     return not any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns for name in names)
@@ -867,34 +1161,43 @@ def _git_targets(cmd: _Command, here: str) -> list[tuple[str, str, int]]:
     for option, value in opts:
         if option == "-C":
             here = _join(here, value) if _is_literal(value) and (here or os.path.isabs(value)) else ""
-    words = _operands(rest[1:], *_GIT_WRITERS[name])[1]
+    opts, words = _operands(rest[1:], *_GIT_WRITERS[name])
     words = [re.sub(r"\A:(?:/|\([^)]*\))", "", word) for word in words]
+    if name == "apply":
+        directory = next((value for option, value in opts if option == "--directory"), "")
+        included = [(here, value, _ITSELF) for option, value in opts if option == "--include"]
+        return [(here, word, _ITSELF) for word in words] + included + [(here, directory or ".", _INTO)]
     if name == "mv" and len(words) > 1:
         return [(here, word, _BELOW) for word in words[:-1]] + [(here, words[-1], _INTO)]
     return [(here, word, _BELOW if name in ("rm", "mv") else _ITSELF) for word in words]
 
 
 def _inline_code(cmd: _Command) -> str:
-    """The program text among the arguments of an interpreter; several ones with a NUL between them."""
+    """The program text that an interpreter is given on the command line; several ones with a NUL between them."""
+    return "\0".join(_inline_codes(cmd) + (list(cmd.stdin_bodies) if cmd.stdin_bodies and _reads_program(cmd) else []))
+
+
+def _inline_codes(cmd: _Command) -> list[str]:
+    """The program texts among the arguments of an interpreter."""
     program, args = cmd.program, cmd.argv[1:]
     if _is_python(program):
-        return next((value for name, value in _options(args, "WXcm")[0] if name == "-c"), "")
+        return [value for name, value in _options(args, *_PYTHON_OPTIONS)[0] if name == "-c"]
     if program in _AWKS:
         opts, words = _options(args, *_AWK_OPTIONS)
         codes = [value for name, value in opts if name in ("-v", "--assign")]
-        return "\0".join(codes + ([] if any(name in ("-f", "--file") for name, _ in opts) else words[:1]))
+        return codes + ([] if any(name in ("-f", "--file") for name, _ in opts) else words[:1])
     if program in ("perl", "ruby"):
         option = re.compile(r"-[A-Za-z0-7]*?[eE](.*)\Z", re.DOTALL)
     elif program in ("node", "nodejs", "bun"):
         option = re.compile(r"(?:-p?e|-p|--eval|--print)(?:=(.*))?\Z", re.DOTALL)
     else:
-        return ""
+        return []
     codes = []
     for i, arg in enumerate(args):
         m = option.match(arg)
         if m:
             codes.append(m.group(1) or "".join(args[i + 1 : i + 2]))
-    return "\0".join(codes)
+    return codes
 
 
 _MODE_RE = r"""['"](?:[rbtU]{0,2}[wax][rbt+]{0,3}|[rbtU]{1,2}\+[bt]?)['"]"""
@@ -909,6 +1212,11 @@ _WRITE_CALL_RE = re.compile(
     r"""|\bfs(?:\.promises)?\.rm\s*\(|\bshutil\.\w+\s*\(|\bFileUtils\b|\bsubprocess\b"""
 )
 _AWK_WRITE_RE = re.compile(r">|\||\bsystem\s*\(")
+# What a program starts others with: subprocess, os.system(), child_process.exec(), `...`, %x{...}, qx(...).
+_SPAWN_RE = re.compile(
+    r"\b(?:subprocess|system|popen\w*|spawn\w*|exec\w*|check_call|check_output|child_process|qx)\b|`|%x", re.IGNORECASE
+)
+_CODE_PUSH_RE = re.compile(r"(?:\A|[ /])git (?:[^ ]+ ){0,8}?(?:push|send-pack|http-push)(?: |\Z)")
 
 # Programs that leave every file alone. What is missing here only costs a look at the worktree before and after.
 _READERS = frozenset(
@@ -1005,6 +1313,23 @@ _PRIVATE_LISTS = ("private-denylist.txt", "leak-allowlist.txt")  # in ~/.gemini/
 _CODE_STATE_RE = {
     name: re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])") for name in _STATE_NAMES
 }
+_USER_VARIABLES = ("AHOO_SWARM_PROFILE", "AHOO_SWARM_SKIP_PUSH_GATE")
+
+# What a line may not mention that nobody can judge: in any repository, and where a swarm works. In small letters.
+_GUARDED_WORDS_RE = re.compile(
+    r"\.ahoo-swarm|private-deny|leak-allow|hookspath|pre-push|\.git/(?:config|hooks)|%s|collab\W{1,8}(?:%s)"
+    % ("|".join(map(str.lower, _USER_VARIABLES)), "|".join(map(re.escape, _STATE_NAMES)))
+)
+_GUARDED_CALLS_RE = re.compile(r"push-token|install-hooks|\boverride\b")
+_SWARM_WORDS_RE = re.compile(
+    r"\bpush\b|send-pack|collab|policy|\breplace\b|symbolic-ref|update-ref|set-head|ahoo_swarm_|" + _GUARDED_CALLS_RE.pattern
+)
+# The names in a patch that are worth a closer look.
+_PATCH_PATH_RE = re.compile(r"^(?:\+\+\+|---|\*\*\*|Index:|rename to|copy to|diff --git) +(.+)$", re.MULTILINE)
+_PATCH_WORDS_RE = re.compile(
+    r"\.ahoo-swarm|\.git/|collab|pre-push|private-deny|leak-allow|config|" + "|".join(map(re.escape, _STATE_NAMES))
+)
+MAX_PATCH_BYTES = 4 * 1024 * 1024
 
 
 def _identity(path: str) -> tuple[int, int] | None:
@@ -1052,13 +1377,15 @@ def _named_state(word: str, reach: int) -> str:
         if part != "collab":
             continue
         if i + 1 == len(parts):
-            return "collab" if reach > 0 else ""
+            return "collab" if reach != _ITSELF else ""
         for name in _STATE_NAMES:
             if _globbed(name, parts[i + 1]):
                 return "collab/" + name
     for name in (_POLICY_NAME,) + _PRIVATE_LISTS:
         if parts[-1:] == [name]:
             return name
+    if parts[-2:] in ([".git", "config"], [".git", "config.worktree"]):
+        return "git/" + parts[-1]
     return "hooks/pre-push" if parts[-2:] == ["hooks", "pre-push"] else ""
 
 
@@ -1070,6 +1397,7 @@ class _Table:
         entries = {os.path.join(path, _POLICY_NAME): _POLICY_NAME for kind, path in places if kind == "root"}
         for git_dir in gits:
             entries.update((os.path.join(git_dir, "collab", name), "collab/" + name) for name in _STATE_NAMES)
+            entries.update((os.path.join(git_dir, name), "git/" + name) for name in ("config", "config.worktree"))
             hook = os.path.join(git_dir, "hooks", "pre-push")
             if _is_our_hook(hook):
                 entries[hook] = "hooks/pre-push"
@@ -1082,7 +1410,14 @@ class _Table:
         self.names: dict = {}  # path in small letters: (label, whether it exists)
         self.identities: dict = {}  # of what exists: its label
         self.children: dict = {}  # of a directory that holds protected names: {name in small letters: label}
-        self.above: dict = {}  # path in small letters, or identity, of what holds state: (is it a directory of git, label)
+        # Path in small letters, or identity, of what holds state: (whether it is there for nothing else, label).
+        self.above: dict = {}
+        # These decide over the guards whatever is in them by now: a link to one is another way in, and without its mode
+        # nobody sees what it holds.
+        inner = [(git_dir, "git") for git_dir in gits] + [(config, "gemini/config")] * os.path.isabs(config)
+        inner += [(os.path.join(git_dir, name), name) for git_dir in gits for name in ("collab", "hooks")]
+        for path, label in inner:
+            self._hold(path, True, label)
         for path, label in entries.items():
             exists = os.path.lexists(path)
             self.names[path.lower()] = (label, exists)
@@ -1092,12 +1427,15 @@ class _Table:
             if holder is not None:
                 self.children.setdefault(holder, {})[os.path.basename(path).lower()] = label
             current = path
-            while exists and current != os.path.dirname(current):
+            # Every repository has a config. Who removes a whole one loosens nothing by that, unless it has more to lose.
+            while exists and not label.startswith("git/") and current != os.path.dirname(current):
                 current = os.path.dirname(current)
-                is_inner = any(current == g or current.startswith(g + "/") for g in gits)
-                for key in (current.lower(), _identity(current)):
-                    if key is not None and not self.above.get(key, (False, ""))[0]:
-                        self.above[key] = (is_inner, label)
+                self._hold(current, any(current == g or current.startswith(g + "/") for g in gits), label)
+
+    def _hold(self, directory: str, is_inner: bool, label: str) -> None:
+        for key in (directory.lower(), _identity(directory)):
+            if key is not None and not self.above.get(key, (False, ""))[0]:
+                self.above[key] = (is_inner, label)
 
     def match(self, path: str, reach: int) -> str:
         """The label of what a normal absolute path is, lies in or, by its `reach`, holds; else ""."""
@@ -1120,7 +1458,7 @@ class _Table:
             if holder == current:
                 break
             current, below = holder, name.lower()
-        if reach > 0:
+        if reach != _ITSELF:
             is_inner, label = self.above.get(path.lower()) or self.above.get(_identity(path)) or (False, "")
             if is_inner or reach == _BELOW:
                 return label
@@ -1193,11 +1531,16 @@ class _Protected:
         start = "/" + "/".join(parts[:first])
         for base in dict.fromkeys((start, os.path.realpath(start))):
             have = [part for part in base.lower().split("/") if part] + [part.lower() for part in parts[first:]]
-            for name, (label, exists) in self._table(base).names.items():
+            table = self._table(base)
+            for name, (label, exists) in table.names.items():
                 want = name.split("/")[1:]
-                if len(have) < len(want) and not (reach == _BELOW and exists):
+                if len(have) < len(want) and not (reach == _BELOW and exists and not label.startswith("git/")):
                     continue
                 if all(map(_globbed, want, have)):
+                    return label
+            for name, (is_inner, label) in table.above.items() if reach != _ITSELF else ():
+                want = name.split("/")[1:] if is_inner and isinstance(name, str) else []
+                if want and len(want) == len(have) and all(map(_globbed, want, have)):
                     return label
         return ""
 
@@ -1206,6 +1549,10 @@ class _Protected:
         for spelled in _braces(word):
             if not _is_literal(spelled):
                 label = _named_state(spelled, reach)
+                holder, name = os.path.split(spelled.lower())
+                if not label and name in ("config", "config.worktree") and "$" in os.path.basename(holder):
+                    # "$(git rev-parse --git-common-dir)/config"
+                    label = "git/" + name if re.search(r"--(?:absolute-)?git-(?:common-)?dir\b", line) else ""
             else:
                 full = os.path.join(directory, os.path.expanduser(spelled))
                 if os.path.isabs(full):
@@ -1228,6 +1575,10 @@ class _Protected:
                 return name
         if re.search(r"hooks\W{1,8}pre-push", low):
             return "hooks/pre-push"
+        if re.search(r"\.git\W{1,8}config\b", low):
+            return "git/config"
+        if "core.hookspath" in low:
+            return "core.hooksPath"
         if "collab" in low or os.path.basename(directory).lower() == "collab":
             for name in _STATE_NAMES:
                 if _CODE_STATE_RE[name].search(low):
@@ -1240,7 +1591,8 @@ def _refuse_state(label: str) -> dict:
         "deny",
         "PROTECTED_STATE target=%s\n"
         "Reason: this is protected state of the swarm. Its scripts alone write what is in collab/ of the git directory, "
-        "and only the user decides on the policy, on the private lists and on the hooks of git.\n"
+        "and only the user decides on the policy, on the private lists, on the configuration and the hooks of git, and on "
+        "refs that say what the trunk is or that replace a commit.\n"
         "Next: use the subcommand of %s that is there for it (slice-init, record-critic, main-broken, install-hooks, "
         "status), and write files of your own to collab/runs. If the state itself is wrong, report it to the user."
         % (label, _script("circuit-breaker.py")),
@@ -1255,16 +1607,129 @@ def _judge_redirects(state: _Protected, line: str, cmd: _Command) -> dict:
     return {}
 
 
+def _guarded_ref(name: str) -> str:
+    """The name of a ref that tells what the trunk is or that replaces a commit, or "" when it does neither."""
+    low = name.lower()
+    return name if low.startswith(("refs/remotes/origin/", "refs/replace")) else ""
+
+
+def _moved_ref(line: str, cmd: _Command) -> str:
+    """The guarded ref that a git command writes by itself, and not because the remote says so; else ""."""
+    rest = _git_options(cmd)[1]
+    kind, args = rest[0] if rest else "", rest[1:]
+    # When only the shell knows which ref it is, the line may still say what it is about.
+    mentioned = re.search(r"refs/(?:remotes/origin|replace)\b\S*", line, re.IGNORECASE)
+    unknown = mentioned.group() if mentioned else ""
+    if kind == "replace":
+        is_listing = {"-l", "--list", "-h", "--help"} & set(args) or all(arg.startswith("--format") for arg in args)
+        return "" if is_listing else "refs/replace"
+    if kind in ("update-ref", "symbolic-ref"):
+        opts, words = _operands(args, "m")
+        names = {name for name, _ in opts}
+        if "--stdin" in names:
+            return unknown
+        if kind == "symbolic-ref" and len(words) < 2 and not names & {"-d", "--delete"}:
+            return ""  # it only asks
+        return "".join(_guarded_ref(word) if _is_literal(word) else unknown for word in words[:1])
+    if kind == "remote" and args[:1] == ["set-head"]:
+        remote = "".join(_operands(args[1:])[1][:1])
+        return "refs/remotes/origin/HEAD" if remote == "origin" or not _is_literal(remote) else ""
+    if kind in ("fetch", "pull"):
+        with_value = ("--depth", "--deepen", "--shallow-since", "--refmap", "--upload-pack", "--negotiation-tip")
+        words = _operands(args, "jo", with_value)[1]
+        for spec in words[1:]:
+            source, _, target = spec.lstrip("+").partition(":")
+            if not _guarded_ref(target):
+                continue
+            # What origin has may lie under any name here, but for that of the trunk.
+            name = target.lower().partition("refs/remotes/origin/")[2]
+            is_same = re.sub(r"\A(?:refs/)?heads/", "", source.lower()) == name
+            if not name or words[0] != "origin" or (name in ("main", "master", "head") and not is_same):
+                return target
+    return ""
+
+
+def _patched_state(state: _Protected, line: str, cmd: _Command) -> str:
+    """The protected state that a patch writes, as far as anybody can read it; else ""."""
+    here, files, directory = cmd.cwd if cmd.sure else "", [], ""
+    places = [here]
+    if cmd.program in ("patch", "gpatch"):
+        opts, words = _operands(cmd.argv[1:], *_PATCH_OPTIONS)
+        files = words[1:2] + [value for name, value in opts if name in ("-i", "--input")]
+        directory = next((value for name, value in opts if name in ("-d", "--directory")), "")
+        given = next((value for name, value in opts if name in ("-p", "--strip")), "")
+        strips = [int(given)] if given.isdigit() else [0, 1, 99]  # without -p it takes the last part of the name
+    elif cmd.program == "git" and _git_options(cmd)[1][:1] in (["apply"], ["am"]):
+        given_dirs, rest = _git_options(cmd)
+        for name, value in given_dirs:
+            if name == "-C":
+                here = _join(here, value) if _is_literal(value) and (here or os.path.isabs(value)) else ""
+        opts, files = _operands(rest[1:], "pC", _GIT_WRITERS["apply"][1])
+        directory = next((value for name, value in opts if name == "--directory"), "")
+        given = next((value for name, value in opts if name == "-p"), "")
+        strips = [int(given)] if given.isdigit() else [1]
+        # `rename to` names a file without the prefix, and all names count from the root of the worktree.
+        strips.append(max(strips[0] - 1, 0))
+        places = [here] + [path for kind, path in state.base if kind == "root"]
+    else:
+        return ""
+
+    texts = list(cmd.stdin_bodies)
+    for word in files + [word for op, word in cmd.redirects if op == "<"]:
+        full = os.path.join(here, os.path.expanduser(word))
+        if _is_literal(word) and os.path.isabs(full):
+            texts.append(_small_file(full))
+    if cmd.before in _PIPES and not any(texts):
+        found = _GUARDED_WORDS_RE.search(_plain(line))
+        return found.group() if found else ""
+    for path in dict.fromkeys(path for text in texts for path in _patched_paths(text, strips)):
+        for place in places:
+            label = state.judge(place, os.path.join(directory, path), _ITSELF, line)
+            if label:
+                return label
+    return ""
+
+
+def _small_file(path: str) -> str:
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) <= MAX_PATCH_BYTES:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def _patched_paths(text: str, strips: list) -> list[str]:
+    """The files that a patch names and that may be protected, without the first parts of their names."""
+    found: dict = {}
+    for m in _PATCH_PATH_RE.finditer(text):
+        name = m.group(1).split("\t")[0].strip()
+        for word in dict.fromkeys([name] + name.split()):
+            word = word.strip('"')
+            if not _PATCH_WORDS_RE.search(word.lower()):
+                continue
+            parts = [part for part in word.split("/") if part]
+            found.update(("/".join(parts[min(strip, len(parts) - 1) :]), None) for strip in strips)
+    return list(found)[:200]
+
+
 def _judge_writes(state: _Protected, line: str, cmd: _Command) -> dict:
     """Whether a command writes protected state, by what it names or by the program text that it holds."""
     if cmd.program == "git":
         rest = _git_options(cmd)[1]
         if rest[:1] == ["config"] and any(arg.lower().partition("=")[0] == "core.hookspath" for arg in rest[1:]):
             return _refuse_state("core.hooksPath")
+        ref = _moved_ref(line, cmd)
+        if ref:
+            return _refuse_state(_breaker().sanitize_message_token(ref))
     for directory, word, reach in _program_targets(cmd):
         label = state.judge(directory, word, reach, line)
         if label:
             return _refuse_state(label)
+    label = _patched_state(state, line, cmd)
+    if label:
+        return _refuse_state(label)
     code = _inline_code(cmd)
     if code and (_AWK_WRITE_RE if cmd.program in _AWKS else _WRITE_CALL_RE).search(code):
         label = state.named_in(code, cmd.cwd if cmd.sure else "")
@@ -1357,7 +1822,10 @@ def _pre_command(payload: dict, args: dict) -> dict:
     cb = _breaker()
     # First, because a breaker that is settled by now must not refuse this command.
     guarded = _attempt(_guarded_worktrees, cb, payload, cwd, commands) or []
-    worst = _judge_line(cb, line, cwd, commands or [])
+    if commands is None:
+        worst = _attempt(_judge_unparsed, cb, line, cwd) or {}
+    else:
+        worst = _judge_line(cb, line, cwd, commands)
     if worst.get("decision") != "deny" and guarded and commands is not None:
         worst = _stricter(worst, _attempt(_judge_production, cb, payload, commands, guarded))
     if worst.get("decision") != "deny" and guarded and _may_write(commands):
@@ -1391,17 +1859,104 @@ def _judge_line(cb, line: str, cwd: str, commands: list) -> dict:
             if state is not None and cmd.redirects is not outer.redirects:
                 worst = _stricter(worst, _attempt(_judge_redirects, state, line, cmd))
             for run in _attempt(_aliased, cmd) or [cmd]:
-                worst = _stricter(worst, _attempt(_judge_environment, run))
-                if run.program in _JUDGES:
-                    worst = _stricter(worst, _attempt(_JUDGES[run.program], run))
-                if state is not None:
-                    worst = _stricter(worst, _attempt(_judge_writes, state, line, run))
+                worst = _stricter(worst, _judge_run(cb, state, line, run))
         if worst.get("decision") == "deny":
             break
     return worst
 
 
-_USER_VARIABLES = ("AHOO_SWARM_PROFILE", "AHOO_SWARM_SKIP_PUSH_GATE")
+def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: int = 0) -> dict:
+    """The strictest answer to one command, and to those that `find` runs for it."""
+    worst = _attempt(_judge_environment, run) or {}
+    if run.program in _JUDGES:
+        worst = _stricter(worst, _attempt(_JUDGES[run.program], run))
+    worst = _stricter(worst, _attempt(_judge_program, cb, run))
+    worst = _stricter(worst, _attempt(_judge_fed, cb, line, run))
+    if state is not None:
+        worst = _stricter(worst, _attempt(_judge_writes, state, line, run))
+    if run.program in ("find", "gfind") and depth < _MAX_DEPTH:
+        for started in (_attempt(_find_actions, run) or ([], []))[1]:
+            for found in _attempt(_aliased, started) or [started]:
+                worst = _stricter(worst, _judge_run(cb, state, line, found, depth + 1))
+    return worst
+
+
+# --------------------------------------------------------------------------------------------------
+# What nobody can take apart: a line that cannot be parsed, and a program that comes out of another command. There the
+# words alone decide, because what is hidden may be anything.
+# --------------------------------------------------------------------------------------------------
+
+
+def _plain(line: str) -> str:
+    """A command line in small letters, as it is written and without what the shell would remove: pu''sh is push."""
+    low = line.lower()
+    return low + "\n" + re.sub(r"\\\n|[\\'\"]", "", low)
+
+
+def _in_swarm(cb, line: str, directory: str) -> bool:
+    """Whether a swarm works in the repository around a directory, or around some path that the line names."""
+    words = [word for word in re.split(r"[\s'\"\\;|&()<>`=,]+", line)[:200] if word]
+    places = [directory] + [_join(directory, word[2:] if word.startswith("-C") else word) for word in words]
+    for place in list(dict.fromkeys(places))[:100]:
+        ctx = _context(cb, place) if place == directory or os.path.lexists(place) else None
+        if ctx is not None and cb.has_swarm_state(ctx["git_common_dir"]):
+            return True
+    return False
+
+
+def _judge_unparsed(cb, line: str, cwd: str) -> dict:
+    """What the shell may understand and this hook does not. Refused only when it mentions what is guarded."""
+    text = _plain(line)
+    if "circuit-breaker" in text and re.search(r"\boverride\b", text):
+        return _decision(
+            "force_ask",
+            "This command line could not be parsed, and it mentions circuit-breaker.py override, which only the user can "
+            "decide on. Write it as a simpler command, or let the user give an explicit confirmation.",
+        )
+    is_guarded = _GUARDED_WORDS_RE.search(text) or ("circuit-breaker" in text and _GUARDED_CALLS_RE.search(text))
+    if not is_guarded:
+        is_push = re.search(r"\bgit\b", text) and re.search(r"\b(?:push|send-pack)\b", text)
+        if not is_push or not _in_swarm(cb, line, cwd):
+            return {}
+    return _decision(
+        "deny",
+        "Command line could not be parsed safely and mentions a protected operation or path; rewrite as a simpler command.",
+    )
+
+
+def _judge_fed(cb, line: str, cmd: _Command) -> dict:
+    """A shell or an interpreter that gets its program by a pipe, or from a substitution as a file."""
+    if cmd.stdin_bodies or not _reads_program(cmd):
+        return {}
+    if cmd.before not in _PIPES and not any(_SUBST_WORD_RE.match(arg) for arg in cmd.argv[1:]):
+        return {}
+    text = _plain(line)
+    is_guarded = _GUARDED_WORDS_RE.search(text) or ("circuit-breaker" in text and _GUARDED_CALLS_RE.search(text))
+    if not is_guarded and not (_SWARM_WORDS_RE.search(text) and _in_swarm(cb, line, cmd.cwd)):
+        return {}
+    return _decision(
+        "deny",
+        "%s gets its program from another command here, so nobody can tell what it runs, and the line mentions a protected "
+        "operation or path.\nNext: write the commands out, or put them into a script file and run that." % cmd.program,
+    )
+
+
+def _judge_program(cb, cmd: _Command) -> dict:
+    """What the program text of an interpreter starts, as far as its words tell."""
+    code = _inline_code(cmd)
+    if not code or not (_AWK_WRITE_RE if cmd.program in _AWKS else _SPAWN_RE).search(code):
+        return {}
+    name = next((name for name in _USER_VARIABLES if name in code), "")
+    if name:
+        return _refuse_variable(name)
+    words = " ".join(re.findall(r"[\w./:@=+-]+", code))
+    call = re.search(r"\S*circuit-breaker\.py\b.*", words)
+    worst = _judge_circuit_breaker(cmd.but(call.group().split())) if call else {}
+    if _CODE_PUSH_RE.search(words) and _in_swarm(cb, code, cmd.cwd):
+        detail = "a program text starts this push, so nobody can tell which commit it is about"
+        refusals = [{"ref": "-", "reason": "unresolved_ref", "detail": detail}]
+        worst = _stricter(worst, _decision("deny", _push_gate().format_refusals(cb, refusals)))
+    return worst
 
 
 def _judge_environment(cmd: _Command) -> dict:
@@ -1410,8 +1965,10 @@ def _judge_environment(cmd: _Command) -> dict:
     if cmd.argv[:1] and cmd.argv[0] in ("export", "declare", "typeset", "readonly", "local"):
         names.update(word.partition("=")[0].rstrip("+") for word in cmd.argv[1:])
     name = next((name for name in _USER_VARIABLES if name in names), "")
-    if not name:
-        return {}
+    return _refuse_variable(name) if name else {}
+
+
+def _refuse_variable(name: str) -> dict:
     return _decision(
         "deny",
         "%s is a decision of the user, who sets it outside of this session. Run the command without it.\n"
@@ -1546,19 +2103,44 @@ def _may_write(commands: list | None) -> bool:
         for cmd in _ran(outer, inner):
             if cmd.program == "claude-run.sh" or _is_read_only(cmd):
                 continue
-            if not _is_safe_git(cmd) or any(word != "/dev/null" for word in _redirect_targets(cmd)):
+            if not _is_safe_git(cmd) or _is_stashing(cmd) or any(word != "/dev/null" for word in _redirect_targets(cmd)):
                 return True
         if not _is_read_only(outer.but([])) and not any(cmd.program == "claude-run.sh" for cmd in inner):
             return True  # `bash -c '...' > FILE`
     return False
 
 
+def _is_stashing(cmd: _Command) -> bool:
+    """Whether a git command puts files away in a stash, or takes them out: neither of them is what HEAD has."""
+    rest = _git_options(cmd)[1] if cmd.program == "git" else []
+    return rest[:1] == ["stash"] and rest[1:2] not in (["list"], ["show"], ["drop"], ["clear"])
+
+
 def _moves_history(line: str, commands: list | None) -> bool:
-    """Whether a line has git check out something else, so that files change without anybody having written them."""
+    """Whether a line has git check out something else, so that files change without anybody having written them.
+
+    Only when the line does nothing besides: behind `git checkout . && python3 gen.py && git commit -a`, the difference
+    between the commits is what gen.py has written. Of a line that nobody can parse, that is not known.
+    """
+    del line  # its words prove nothing: only commands that were understood can say that they are harmless
     if commands is None:
-        return re.search(r"\bgit\b[^;&|\n]*\b(?:%s)\b" % "|".join(sorted(_GIT_MOVES)), line) is not None
-    runs = [run for _, inner in commands for cmd in inner for run in _attempt(_aliased, cmd) or [cmd]]
-    return any(run.program == "git" and _GIT_MOVES.intersection(_git_options(run)[1][:1]) for run in runs)
+        return False
+    runs = []
+    for outer, inner in commands:
+        if not _is_read_only(outer.but([])):
+            return False  # `( ... ) > FILE`
+        runs += [run for cmd in _ran(outer, inner) for run in _attempt(_aliased, cmd) or [cmd]]
+
+    def is_harmless(run: _Command) -> bool:
+        if _is_read_only(run):
+            return True
+        if any(word != "/dev/null" for word in _redirect_targets(run)):
+            return False
+        rest = _git_options(run)[1] if run.program == "git" else []
+        return _is_safe_git(run) or (rest[:1] == ["bisect"] and "run" not in rest)
+
+    moves = any(run.program == "git" and _GIT_MOVES.intersection(_git_options(run)[1][:1]) for run in runs)
+    return moves and all(map(is_harmless, runs))
 
 
 def _baseline_path(payload: dict, ctx: dict, cwd: str, line: str) -> str:
@@ -1578,11 +2160,47 @@ def _take_baselines(cb, payload: dict, line: str, cwd: str, commands: list | Non
             continue
         path = _baseline_path(payload, ctx, cwd, line)
         _drop_old_baselines(cb, os.path.dirname(path))
+        stashes = _stashes(cb, root)
         row = {
             "schema": 1, "guard": info["guard"], "branch": ctx["branch"], "test_paths": tests, "has_history_git": moves,
             "implementing": _is_implementing(cb, gitdir, root), "fingerprint": fingerprint,
+            "stash": stashes[0] if stashes else "", "stashes": stashes,
         }
         cb.atomic_write_json(path, row, mode=0o600)
+
+
+def _stashes(cb, root: str) -> list[str]:
+    """The commits of all entries of the stash, the newest first."""
+    newest = cb._git_line(root, "rev-parse", "--verify", "--quiet", "refs/stash")
+    if not newest:
+        return []
+    older = cb._git_line(root, "log", "--walk-reflogs", "--no-show-signature", "--format=%H", "refs/stash", "--").split()
+    return list(dict.fromkeys([newest] + older))
+
+
+def _stashed_production(cb, ctx: dict, old: dict, known: list, tests: list | None) -> set[str]:
+    """The production files that a command has put into the stash, unless they were like that before it.
+
+    `known` are the entries that were there already: when a newer one is gone, they are no news.
+    """
+    import hashlib
+
+    gitdir, root, found = ctx["git_common_dir"], ctx["worktree_root"], set()
+    for stash in _stashes(cb, root):
+        if stash in known:
+            continue
+        listings = [cb._git(root, "diff", *cb.NAME_FLAGS, stash + "^1", stash)]
+        if cb._head(root, stash + "^3"):  # what was not tracked is a commit of its own
+            listings.append(cb._git(root, "ls-tree", "-r", "-z", "--name-only", stash + "^3"))
+        for raw in b"\0".join(listing or b"" for listing in listings).split(b"\0"):
+            rel = raw.decode("utf-8", "surrogateescape")
+            if not rel or rel in found or not cb.classify_path(rel, root, gitdir, None, tests)[0]:
+                continue
+            blobs = (cb._git(root, "cat-file", "blob", "%s:%s" % (place, rel)) for place in (stash, stash + "^3"))
+            blob = next((content for content in blobs if content is not None), None)
+            if rel not in old or old[rel] != (cb.GONE if blob is None else hashlib.sha256(blob).hexdigest()):
+                found.add(rel)
+    return found
 
 
 def _drop_old_baselines(cb, directory: str) -> None:
@@ -1653,6 +2271,8 @@ def _check_production(cb, payload: dict, ctx: dict, cwd: str, line: str) -> None
     if after is None:
         return
     written = _written_production(cb, ctx, before, after, tests, bool(base.get("has_history_git")))
+    if isinstance(base.get("stashes"), list):
+        written |= _stashed_production(cb, ctx, before["files"], base["stashes"], tests)
     artifacts = _text(payload, "artifactDirectoryPath") or None
     if artifacts:
         written = {rel for rel in written if cb.classify_path(rel, root, gitdir, artifacts, tests)[1] != "artifact_dir"}

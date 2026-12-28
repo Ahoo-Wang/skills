@@ -719,7 +719,7 @@ describe("R7-01..R7-06: ship.sh --update on GitHub and Gitea", () => {
           "- Policy profile: quality",
           "- Independent review: approved (fresh)",
           "- Second-model sign-off: recorded",
-          "- Acceptance gates: passed on this tree",
+          "- Acceptance gates: none declared",
           "",
         ].join("\n"),
       );
@@ -1054,5 +1054,101 @@ esac
     assert.equal(byPr[103].slice_id, "s-103");
     assert.equal(byPr[103].first_ship_sha_matched, true);
     assert.equal(byPr[103].first_push_green_inferred, true, "created and merged at first SHA is first-push green");
+  });
+});
+
+describe("R7-08 (Wave 2 R1: F-02, F-03, F-12/W2-N7, F-14, F-15, W2-N10.3)", () => {
+  test("F-12/W2-N7: ship.sh --update and ship-gate.sh accept origin/main by normalizing BASE upfront", () => {
+    const repo = new Repo();
+    const oldSha = repo.seedRemote();
+    write(path.join(repo.work, "src/app.py"), "x = 2\n");
+    const newSha = repo.commit("update-with-origin-base");
+    repo.approve();
+    const stub = makeForgeStub(repo, { forge: "github", prNumber: 81, headSha: oldSha, autoMerge: true });
+    const r = repo.run(SCRIPTS.ship, ["--update", "81", "origin/main", repo.receipt], stub.env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(`UPDATED pr=#81 sha=${newSha}`));
+  });
+
+  test("F-03 & F-02: ship-gate.sh rejects shadowed origin/main local branch and git replace refs", () => {
+    const repo = new Repo();
+    repo.approve();
+    git(repo.work, "branch", "origin/main", "HEAD");
+    const rShadow = repo.run(SCRIPTS.shipGate, ["--local-only", "main", repo.receipt]);
+    assert.equal(rShadow.status, 1, rShadow.stdout + rShadow.stderr);
+    assert.match(rShadow.stderr, /shadow/i);
+    git(repo.work, "branch", "-D", "origin/main");
+
+    const reviewedSha = repo.head();
+    write(path.join(repo.work, "src/app.py"), "x = 999\n");
+    const sneakySha = repo.commit("unreviewed");
+    git(repo.work, "replace", sneakySha, reviewedSha);
+    const rRep = repo.run(SCRIPTS.shipGate, ["--local-only", "main", repo.receipt]);
+    assert.equal(rRep.status, 1, rRep.stdout + rRep.stderr);
+    assert.match(rRep.stderr, /replace_or_grafts|replace/i);
+    git(repo.work, "replace", "-d", sneakySha);
+  });
+
+  test("F-15: update comment accurately reports passed_head and passed_merged acceptance gates", () => {
+    // passed_head
+    {
+      const repo = new Repo({ sliceId: "s-head-gate", tier: "T2-localized" });
+      const oldSha = repo.seedRemote();
+      repo.slice({ slice_id: "s-head-gate", tier: "T2-localized", acceptance_gates: [{ id: "ok", argv: ["true"] }] });
+      write(path.join(repo.work, "src/app.py"), "x = 2\n");
+      repo.commit("with-gate");
+      repo.mustCb("test", "--gate", "ok");
+      repo.approve({}, { defaultSlice: false });
+      const stub = makeForgeStub(repo, { forge: "github", prNumber: 82, headSha: oldSha, autoMerge: false });
+      const r = repo.run(SCRIPTS.ship, ["--update", "82", "main", repo.receipt], stub.env);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.match(stub.comment(), /- Acceptance gates: passed on this tree\n/);
+    }
+
+    // passed_merged (main moves in same file, gate runs --merged)
+    {
+      const repo = new Repo({ sliceId: "s-merge-gate", tier: "T2-localized" });
+      const oldSha = repo.seedRemote();
+      repo.slice({ slice_id: "s-merge-gate", tier: "T2-localized", acceptance_gates: [{ id: "ok", argv: ["true"] }] });
+      write(path.join(repo.work, "src/app.py"), "x = 0\n# branch edit\n");
+      repo.commit("branch-edit");
+      // Advance main in same file (non-conflicting top line) and push to origin
+      git(repo.work, "checkout", "-q", "main");
+      write(path.join(repo.work, "src/app.py"), "# main top\nx = 0\n");
+      repo.commit("main-same-file");
+      git(repo.work, "push", "-q", "origin", "main");
+      git(repo.work, "checkout", "-q", "feat/x");
+      repo.mustCb("test", "--gate", "ok", "--merged", "--base", "refs/remotes/origin/main");
+      repo.approve({}, { defaultSlice: false });
+      const stub = makeForgeStub(repo, { forge: "github", prNumber: 83, headSha: oldSha, autoMerge: false });
+      const r = repo.run(SCRIPTS.ship, ["--update", "83", "main", repo.receipt], stub.env);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.match(stub.comment(), /- Acceptance gates: passed on the merge result\n/);
+    }
+  });
+
+  test("W2-N10.3 & F-14: auto-merge note omitted when GitHub auto-merge was OFF, and prints exact manual command on post-push failure", () => {
+    // W2-N10.3: auto_merge was OFF on GitHub -> gate HOLD must NOT claim auto-merge remains OFF
+    const rOff = new Repo();
+    rOff.seedRemote();
+    write(path.join(rOff.work, "src/app.py"), "x = 2\n");
+    rOff.commit("u-off");
+    rOff.approve({}, { critic: false }); // HOLD 75
+    const sOff = makeForgeStub(rOff, { forge: "github", prNumber: 84, autoMerge: false });
+    const resOff = rOff.run(SCRIPTS.ship, ["--update", "84", "main", rOff.receipt], sOff.env);
+    assert.equal(resOff.status, 75, resOff.stdout + resOff.stderr);
+    assert.equal(/auto-merge remains OFF/.test(resOff.stderr), false, `unexpected note: ${resOff.stderr}`);
+
+    // F-14: post-push auto-merge re-enable failure prints exact manual gh command for pinned SHA (not ship.sh --update)
+    const rPost = new Repo();
+    rPost.seedRemote();
+    write(path.join(rPost.work, "src/app.py"), "x = 3\n");
+    const newSha = rPost.commit("u-post");
+    rPost.approve();
+    const sPost = makeForgeStub(rPost, { forge: "github", prNumber: 85, autoMerge: true, enableFail: true });
+    const resPost = rPost.run(SCRIPTS.ship, ["--update", "85", "main", rPost.receipt], sPost.env);
+    assert.equal(resPost.status, 1, resPost.stdout + resPost.stderr);
+    assert.match(resPost.stderr, new RegExp(`gh pr merge 85 --auto --squash --match-head-commit ${newSha}`));
+    assert.equal(/re-running ship\.sh --update/.test(resPost.stderr), false, `stale rerun advice: ${resPost.stderr}`);
   });
 });

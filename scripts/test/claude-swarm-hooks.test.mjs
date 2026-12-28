@@ -1548,7 +1548,7 @@ describe("hooks: robustness", () => {
       "", "\n", "not json", "[]", "null", '"x"', "{", "{}", '{"toolCall":null}', '{"toolCall":{"name":"edit_file"}}', '{"toolCall":{"name":"edit_file","args":[]}}',
       JSON.stringify({ cwd: work }), JSON.stringify({ cwd: 5, workspacePaths: "x", toolCall: { name: "run_command", args: { CommandLine: 7 } } }),
       JSON.stringify(toolCall(work, "edit_file", { Path: "" })), JSON.stringify(toolCall(work, "edit_file", { Path: `${work}/a\0b` })), `${JSON.stringify(toolCall(work, "edit_file", { Path: repo.app }))}}`,
-      JSON.stringify(toolCall(work, "run_command", { CommandLine: "git push 'x" })), JSON.stringify(toolCall(work, "run_command", { CommandLine: "cat <<EOF; git push\nx" })),
+      JSON.stringify(toolCall(work, "run_command", { CommandLine: "echo 'x" })),
       JSON.stringify(toolCall(work, "other_tool", { Path: repo.app })), JSON.stringify({ toolCall: { name: "edit_file", args: { Path: "src/app.py" } } }),
     ];
     for (const input of inputs) {
@@ -1556,6 +1556,13 @@ describe("hooks: robustness", () => {
         assertAllowed(hook(event, input), input);
         assertAllowed(hook(event, input, { direct: ["python3"] }), input);
       }
+    }
+    // F-01: unparseable commands mentioning raw git push fail closed in a swarm repo.
+    for (const badPush of ["git push 'x", "cat <<EOF; git push\nx"]) {
+      const input = JSON.stringify(toolCall(work, "run_command", { CommandLine: badPush }));
+      assertDenied(hook("pre-tool-use", input), undefined, badPush);
+      assertDenied(hook("pre-tool-use", input, { direct: ["python3"] }), undefined, badPush);
+      assertAllowed(hook("post-tool-use", input), badPush);
     }
     for (const input of inputs.slice(0, 11)) assertAllowed(hook("pre-invocation", input), input);
     for (const event of ["", "nope", "--help"]) assertAllowed(hook(event, toolCall(work, "edit_file", { Path: repo.app })));

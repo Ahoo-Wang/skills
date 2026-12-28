@@ -31,6 +31,8 @@ import time
 TOKEN_VERSION = 1
 PUSH_TOKEN_TTL = 120  # seconds; there is no way to ask for more
 CLOCK_SKEW_MAX = 5
+CHAINED_HOOK_MAX = 3600  # seconds that another pre-push hook may take while a token that was valid before it stays so
+GATES_STATUSES = ("none_declared", "passed_head", "passed_merged")
 MAX_TOKEN_BYTES = 1 << 20
 
 HOOK_MARKER = "# ahoo-claude-swarm pre-push gate v1"
@@ -45,8 +47,9 @@ HOOK_TEMPLATE = """#!/bin/sh
 # Written by `circuit-breaker.py install-hooks`, which replaces it. A hook of your own goes into %(chained)s
 # beside this file: it runs first, and stops the push when it fails.
 gate=%(script)s
+export GIT_NO_REPLACE_OBJECTS=1
 
-# Both readers get what git says about the push, which can be read only once.
+# All readers get what git says about the push, which can be read only once.
 input=$(cat)
 feed() {
   if [ -n "$input" ]; then
@@ -56,13 +59,28 @@ feed() {
   fi
 }
 
+can_judge=
+if command -v python3 >/dev/null 2>&1 && [ -f "$gate" ]; then
+  can_judge=1
+fi
+
 chained=$(dirname -- "$0")/%(chained)s
+start_ts=
 if [ -x "$chained" ] && [ ! -d "$chained" ]; then
+  # The other hook may take longer than a token lasts. So the token is looked at before, and used up behind it, as of
+  # the time when that began.
+  if [ -n "$can_judge" ]; then
+    start_ts=$(date +%%s 2>/dev/null || echo "")
+    feed | python3 -B -I -S "$gate" pre-push --check-only --remote "$1" --url "$2" || exit $?
+  fi
   feed | "$chained" "$1" "$2" || exit $?
 fi
 
-if command -v python3 >/dev/null 2>&1 && [ -f "$gate" ]; then
-  feed | python3 -B -I -S "$gate" pre-push --remote "$1" --url "$2"
+if [ -n "$can_judge" ]; then
+  case $start_ts in
+    '' | *[!0-9]*) feed | python3 -B -I -S "$gate" pre-push --remote "$1" --url "$2" ;;
+    *) feed | python3 -B -I -S "$gate" pre-push --started-at "$start_ts" --remote "$1" --url "$2" ;;
+  esac
   exit $?
 fi
 
@@ -75,6 +93,11 @@ fi
 if [ ! -d "$gitdir" ]; then
   echo "PUSH_GATE ref=- reason=gate_unavailable" >&2
   echo "Next: python3 or $gate is missing, and the git directory was not found. Tell the user." >&2
+  exit 1
+fi
+if [ -e "$gitdir/collab" ] && { [ ! -r "$gitdir/collab" ] || [ ! -x "$gitdir/collab" ]; }; then
+  echo "PUSH_GATE ref=- reason=collab_unreadable" >&2
+  echo "Next: $gitdir/collab is not readable/searchable; fix permissions and push with ship.sh." >&2
   exit 1
 fi
 for entry in "$gitdir"/collab/*; do
@@ -167,8 +190,14 @@ def _load_token(path: str) -> tuple:
     return (data, "") if isinstance(data, dict) else (None, "unreadable")
 
 
-def _check_token(cb, path: str, sha: str, tree: str | None = None, branch: str | None = None) -> tuple:
-    """(token, "") when the file allows to push this commit right now, else (None, the first reason why not)."""
+def _check_token(
+    cb, path: str, sha: str, tree: str | None = None, branch: str | None = None, now: float | None = None
+) -> tuple:
+    """(token, "") when the file allows to push this commit right now, else (None, the first reason why not).
+
+    `now` is when the push began, if another hook has kept it waiting since. Only the end of the token is judged by it,
+    and only when it is a time at which this token was there and that is not long past.
+    """
     data, reason = _load_token(path)
     if data is None:
         return None, reason
@@ -179,10 +208,13 @@ def _check_token(cb, path: str, sha: str, tree: str | None = None, branch: str |
         return None, "unreadable"
     if not all(cb._is_int(data.get(field)) for field in ("created_unix", "expires_unix")):
         return None, "unreadable"
-    now = time.time()
-    if data["created_unix"] > now + CLOCK_SKEW_MAX:
+    real_now, created = time.time(), data["created_unix"]
+    if created > real_now + CLOCK_SKEW_MAX:
         return None, "not_yet_valid"
-    if now >= data["expires_unix"]:
+    check_now = real_now
+    if now is not None and max(created - CLOCK_SKEW_MAX, real_now - CHAINED_HOOK_MAX) <= now <= real_now + CLOCK_SKEW_MAX:
+        check_now = now
+    if check_now >= data["expires_unix"]:
         return None, "expired"
     if data["sha"] != sha:
         return None, "sha_mismatch"
@@ -219,12 +251,19 @@ def _cmd_issue(cb, args) -> int:
     ctx = cb.resolve_git_context(cwd)
     if ctx is None or ctx["git_common_dir"] != os.path.realpath(gitdir):
         raise cb.UsageError("--cwd is no checkout of this repository: %s" % cwd)
-    profile = cb._strict_profile(gitdir, cwd)
+    profile = cb._strict_profile(gitdir, cwd, base=base)
     root = ctx["worktree_root"]
 
     def refuse(text: str) -> int:
         cb._warn("PUSH_TOKEN_REFUSED " + text)
         return cb.EX_ERROR
+
+    disguise = cb._has_replace_or_grafts(gitdir)
+    if disguise:
+        return refuse("reason=replace_or_grafts: " + cb._replace_text(disguise))
+    shadow = cb._has_shadowed_origin_ref(gitdir, base)
+    if shadow:
+        return refuse("reason=shadowed_base_ref: " + cb._sanitize_text(cb._shadow_text(shadow), 300))
 
     def is_elsewhere() -> str:
         """What HEAD is instead of the commit that the token is asked for, or ""."""
@@ -278,7 +317,7 @@ def _cmd_issue(cb, args) -> int:
             "pid": os.getpid(),
             "action": args.action,
             "pr": pr,
-            "signoff": found["signoff"],
+            "signoff": dict(found["signoff"], gates_status=args.gates_status),
         }
         cb.atomic_write_json(_token_path(cb, gitdir, sha), token, mode=0o600)
     print(json.dumps(token))
@@ -497,17 +536,22 @@ def _is_zero(sha: str) -> bool:
 
 def judge_push(
     cb, gitdir: str, cwd: str, updates: list, consume: bool = False, remote: str = "", url: str = "",
-    use_ls_remote: bool | None = None,
+    use_ls_remote: bool | None = None, now: float | None = None,
 ) -> dict:
     """Whether these updates of refs may be pushed: {ok, refusals: [{ref, reason, detail}]}.
 
     An update is {local_ref, local_sha, remote_ref, remote_sha}, as git tells it to a pre-push hook. A branch needs a
     token for its very commit, tree and name. With `consume` the tokens are used up, all of them or, when anything is
     refused, none. The remote is asked for its default branch when a tag is pushed and, unless `use_ls_remote` says
-    otherwise, when a branch is deleted with `consume`.
+    otherwise, when a branch is deleted with `consume`. `now` is that of _check_token().
     """
     if not updates or not cb.has_swarm_state(gitdir):
         return {"ok": True, "refusals": []}
+    disguise = cb._has_replace_or_grafts(gitdir)
+    if disguise:
+        detail = cb._replace_text(disguise)
+        refs = dict.fromkeys(str(update.get("remote_ref") or "-") for update in updates)
+        return {"ok": False, "refusals": [{"ref": ref, "reason": "replace_or_grafts", "detail": detail} for ref in refs]}
     cwd = cwd or gitdir
     there = _Remote(cb, gitdir, cwd, remote, url, consume if use_ls_remote is None else use_ls_remote)
     refusals, needed = [], []
@@ -518,7 +562,7 @@ def judge_push(
     def fault(need: tuple) -> str:
         """Why the token of a branch does not let it through, or ""."""
         path, sha, tree, branch, ref = need
-        token, reason = _check_token(cb, path, sha, tree, branch)
+        token, reason = _check_token(cb, path, sha, tree, branch, now)
         # norm_branch() takes origin/x for x, but they are two branches of a remote.
         return reason or ("" if ref == "refs/heads/" + token["branch"] else "branch_mismatch")
 
@@ -600,19 +644,32 @@ def _updates_of(text: str) -> list:
 
 
 def _cmd_pre_push(cb, args) -> int:
+    """Decide on a push. With --check-only nothing is used up or put on record: the hook asks once more behind another one."""
     gitdir = ""
+    # What is no plain time says nothing, and then the present one counts.
+    started_at = float(args.started_at) if re.match(r"\A[0-9]{1,12}\Z", args.started_at or "") else None
     try:
         text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
         gitdir, cwd = _pushing_context(cb, args)
-        if not cb.has_swarm_state(gitdir):
+        collab = os.path.join(gitdir, "collab")
+        is_unreadable = os.path.lexists(collab) and not os.access(collab, os.R_OK | os.X_OK)
+        if not is_unreadable and not cb.has_swarm_state(gitdir):
             return 0
         if os.environ.get(SKIP_VARIABLE) == "1":
+            if args.check_only:
+                return 0
             info = {"rule": "push_gate", "required_action": None, "round": 0}
             event = cb._event("override", "repo", "env", SKIP_VARIABLE + "=1", info, 0, cb.effective_profile(gitdir, cwd))
             cb._log_event(gitdir, event)
             cb._warn("WARNING: %s=1 lets this push through without a token" % SKIP_VARIABLE)
             return 0
-        found = judge_push(cb, gitdir, cwd, _updates_of(text), consume=True, remote=args.remote, url=args.url)
+        if is_unreadable:
+            detail = "%s cannot be read or searched, so nobody knows what stands against this push; fix its permissions" % collab
+            cb._warn(format_refusals(cb, [{"ref": "-", "reason": "collab_unreadable", "detail": detail}]))
+            return cb.EX_ERROR
+        found = judge_push(
+            cb, gitdir, cwd, _updates_of(text), consume=not args.check_only, remote=args.remote, url=args.url, now=started_at
+        )
         if found["ok"]:
             return 0
         cb._warn(format_refusals(cb, found["refusals"]))
@@ -662,6 +719,9 @@ def _parser(cb, command: str):
         finish(parser, _cmd_pre_push)
         parser.add_argument("--remote", default="", help="name of the remote, as git passes it to the hook")
         parser.add_argument("--url", default="", help="URL of the remote, as git passes it to the hook")
+        parser.add_argument("--check-only", action="store_true", help="only look at the tokens, and use none up")
+        text = "Unix time at which the hook began to run another one, for a token that has expired meanwhile"
+        parser.add_argument("--started-at", default=None, metavar="SECONDS", help=text)
         return parser
 
     commands = parser.add_subparsers(dest="token_command", metavar="issue|verify|prune", required=True)
@@ -676,6 +736,10 @@ def _parser(cb, command: str):
     p.add_argument("--slice-file", default="", metavar="FILE", help="slice.json that the branch ships under")
     p.add_argument("--action", default="create", choices=("create", "update"), help="what happens to the pull request")
     p.add_argument("--pr", default=None, metavar="N", help="number of the pull request")
+    p.add_argument(
+        "--gates-status", default="none_declared", choices=GATES_STATUSES,
+        help="what `evidence --report-status` has said of the acceptance gates; it is noted down in the token",
+    )
 
     text = "Print the token of a commit, or exit 1 and say why there is no valid one."
     p = finish(commands.add_parser("verify", help=text, description=text), _cmd_verify)

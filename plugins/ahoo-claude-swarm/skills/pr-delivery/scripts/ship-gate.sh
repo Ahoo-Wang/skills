@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
-#   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref
+#   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref, and nothing that disguises a commit or
+#              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE
 #   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
@@ -20,6 +21,8 @@
 # contract, and replaces none.
 # Auto-logs gate verdicts to repo-local & global ship_events.jsonl, with the precise cause in `detail`.
 set -euo pipefail
+# git shows every commit as it is stored, and not what refs/replace/* puts in its place.
+export GIT_NO_REPLACE_OBJECTS=1
 
 usage() {
   echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
@@ -52,6 +55,12 @@ done
 [ -z "$UPDATE_PR" ] || [ "$LOCAL_ONLY" = 0 ] || usage
 [ ${#POSITIONAL[@]} -ge 2 ] && [ ${#POSITIONAL[@]} -le 4 ] || usage
 BASE=${POSITIONAL[0]}
+# The short name of the base branch, as the forge knows it. At most one prefix goes.
+case "$BASE" in
+  refs/heads/*) BASE=${BASE#refs/heads/} ;;
+  refs/remotes/origin/*) BASE=${BASE#refs/remotes/origin/} ;;
+  origin/*) BASE=${BASE#origin/} ;;
+esac
 RECEIPT=${POSITIONAL[1]}
 PR_BODY=${POSITIONAL[2]:-}
 PR_TITLE=${POSITIONAL[3]:-}
@@ -83,15 +92,20 @@ BRANCH=$(git branch --show-current 2>/dev/null || echo "")
 
 # The policy that this code is judged by. A faulty configuration ends the gate here. When the policy cannot be asked at
 # all, the strictest one goes into the events, and the checks below hold, because they cannot run either.
+# read_policy [--base REF]: sets POLICY_PROFILE. With the base, that has to grant `balanced` as well.
 POLICY_PROFILE="quality"
-pol_rc=0
-pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO") || pol_rc=$?
-[ "$pol_rc" -ne 64 ] || exit 64
-if [ "$pol_rc" -eq 0 ]; then
-  case "$pol_out" in
-    quality|balanced) POLICY_PROFILE=$pol_out ;;
-  esac
-fi
+read_policy() {
+  local pol_rc=0 pol_out
+  POLICY_PROFILE="quality"
+  pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO" ${1+"$@"}) || pol_rc=$?
+  [ "$pol_rc" -ne 64 ] || exit 64
+  if [ "$pol_rc" -eq 0 ]; then
+    case "$pol_out" in
+      quality|balanced) POLICY_PROFILE=$pol_out ;;
+    esac
+  fi
+}
+read_policy
 
 # Prints slice_id or tier of a slice.json or receipt.json, else what the circuit breaker routed; nothing when neither is set.
 slice_field() {
@@ -137,7 +151,19 @@ log_event() {
 
 # 1. Preconditions.
 [ -n "$BRANCH" ] || { log_event "REJECT" "detached_head"; echo "REJECT: detached HEAD; checkout a feature branch first" >&2; exit 1; }
-DEFAULT_BRANCH=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
+# Whatever is asked by the short name `origin/BASE`, here or by the user, git takes such a local ref for it first.
+if git show-ref --verify --quiet "refs/heads/origin/$BASE" || git show-ref --verify --quiet "refs/tags/origin/$BASE"; then
+  log_event "REJECT" "shadowed_base_ref"
+  echo "REJECT: local branch or tag 'origin/$BASE' shadows refs/remotes/origin/$BASE; delete it first" >&2
+  exit 1
+fi
+# The checks do not read by way of these, but the reviewer and the user may have.
+if [ -n "$(git for-each-ref --count=1 refs/replace 2>/dev/null || true)" ] || [ -s "$GITDIR/info/grafts" ]; then
+  log_event "REJECT" "replace_or_grafts"
+  echo "REJECT: git replace refs or info/grafts present" >&2
+  exit 1
+fi
+DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||' || echo "")
 if [ "$BRANCH" = "$BASE" ] || { [ -n "$DEFAULT_BRANCH" ] && [ "$BRANCH" = "$DEFAULT_BRANCH" ]; }; then
   log_event "REJECT" "push_to_base_branch"
   echo "REJECT: refusing to ship directly from base/default branch '$BRANCH'" >&2
@@ -153,11 +179,14 @@ if [ -n "$SLICE_FILE" ] && [ ! -f "$SLICE_FILE" ]; then
   exit 1
 fi
 
-up="origin/$BASE"
+# By its full name, which nothing else can be taken for.
+up="refs/remotes/origin/$BASE"
 if [ "$LOCAL_ONLY" = 1 ]; then
   git fetch -q origin "$BASE" 2>/dev/null || echo "NOTE: --local-only skipped offline/missing-origin fetch for $BASE" >&2
-  if ! git rev-parse --verify --quiet "$up" >/dev/null; then
-    if git rev-parse --verify --quiet "$BASE" >/dev/null; then
+  if ! git rev-parse --verify --quiet "$up^{commit}" >/dev/null; then
+    if git rev-parse --verify --quiet "refs/heads/$BASE^{commit}" >/dev/null; then
+      up="refs/heads/$BASE"
+    elif git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
       up="$BASE"
     else
       log_event "REJECT" "missing_base_ref"
@@ -165,11 +194,13 @@ if [ "$LOCAL_ONLY" = 1 ]; then
       exit 1
     fi
   fi
-elif ! git fetch -q origin "$BASE" || ! git rev-parse --verify --quiet "$up" >/dev/null; then
+elif ! git fetch -q origin "$BASE" || ! git rev-parse --verify --quiet "$up^{commit}" >/dev/null; then
   log_event "REJECT" "missing_base_ref"
   echo "REJECT: cannot fetch $up" >&2
   exit 1
 fi
+# Now that the base is what the remote has: only it, and no local note of what the trunk is, can loosen the policy.
+read_policy --base "$up"
 
 # 2. What is shipped, and the slices in force: all of this branch, and that of --slice.
 HEAD_SHA=$(git rev-parse HEAD)
@@ -302,7 +333,7 @@ if ! git merge-tree --write-tree "$up" HEAD >/dev/null 2>&1; then
   echo "REJECT: merge conflicts against $up" >&2
   exit 1
 fi
-if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
+if ! "$SCRIPT_DIR/leak-scan.sh" "$up" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   log_event "REJECT" "leak_scan_failed" "$tree" "$pid"
   exit 1
 fi
@@ -378,14 +409,15 @@ if [ -d "$GITDIR/collab" ] || [ -n "$SLICE_FILE" ]; then
 fi
 
 # 8. Every acceptance gate of every slice in force has to have passed on this tree, or on what its merge gives
-# (`circuit-breaker.py test --gate ID` leaves that evidence).
+# (`circuit-breaker.py test --gate ID` leaves that evidence). What was proven, and on which of them, goes into the token.
+GATES_STATUS="none_declared"
 if [ ${#SLICES[@]} -gt 0 ]; then
   ev_args=()
   for one in "${SLICES[@]}"; do
     ev_args+=(--slice-file "$one")
   done
   ev_rc=0
-  ev_out=$(python3 -B -I -S "$CB" evidence --gitdir "$GITDIR" --cwd "$REPO" --base "$up" "${ev_args[@]}") || ev_rc=$?
+  ev_out=$(python3 -B -I -S "$CB" evidence --gitdir "$GITDIR" --cwd "$REPO" --base "$up" --report-status "${ev_args[@]}") || ev_rc=$?
   if [ "$ev_rc" -ne 0 ]; then
     ev_detail=$(printf '%s\n' "$ev_out" | sed -n 's/^MISSING_GATE_EVIDENCE .*reason=\([^ ]*\).*/\1/p' | head -n 1 || true)
     : "${ev_detail:=missing_gate_evidence}"
@@ -393,6 +425,11 @@ if [ ${#SLICES[@]} -gt 0 ]; then
     printf 'REJECT: missing_gate_evidence\n%s\n' "$ev_out" >&2
     exit 1
   fi
+  GATES_STATUS=$(printf '%s\n' "$ev_out" | sed -n 's/^GATES_STATUS //p')
+  case "$GATES_STATUS" in
+    none_declared|passed_head|passed_merged) ;;
+    *) GATES_STATUS="passed_head" ;;
+  esac
 fi
 
 # 9. Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
@@ -430,7 +467,7 @@ fi
 # not printed here: ship.sh asks for it by itself.
 if [ "$LOCAL_ONLY" = 0 ]; then
   token_args=(--gitdir "$GITDIR" --cwd "$REPO" --sha "$HEAD_SHA" --tree "$tree" --branch "$BRANCH" --base "$up"
-    --receipt "$RECEIPT")
+    --receipt "$RECEIPT" --gates-status "$GATES_STATUS")
   [ -z "$SLICE_ID" ] || token_args+=(--slice "$SLICE_ID")
   [ -z "$SLICE_FILE" ] || token_args+=(--slice-file "$SLICE_FILE")
   if [ -n "$UPDATE_PR" ]; then

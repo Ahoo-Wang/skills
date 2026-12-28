@@ -57,7 +57,7 @@
   },
   {
     "date": "2026-12-28",
-    "skill": "42d65e6a0a6c",
+    "skill": "74064f037234",
     "change": "owner",
     "why": "Deliver Wave 2 policy profiles, dual-model critic sign-off, tiered fresh review, severe-blocker and ancestry triggers, and push-gate infrastructure in claude-collab: add POLICY_PROFILES (quality default vs balanced, resolved via circuit-breaker.py policy from write-protected policy.json or trunk-verified .ahoo-swarm.json with tighten-only AHOO_SWARM_PROFILE, wiring dual_critic_min_tier, fresh_final_review, and slice_missing_action while declaring Wave 3 keys) and stamp profile on receipts, runs, and breaker events; add immutable non-Claude record-critic sign-off (critic_missing on T2+ quality / T3+ balanced, critic_disagreement across all tiers with same-model lifting on carried commits), tiered fresh_review_required (after_rework_or_t3 in quality, t4_or_r3 in balanced) with scope lineage tracking and SIGNOFF output, and subject-bound override --fresh / --critic; add new_severe_blocker in Round 2+ and ancestry-based breaker and T3/T4 contract inheritance across branch renames (with QF-15/QF-16/QF-17 fixes); add push-gate.py (dispatched by circuit-breaker.py for push-token issue/verify/prune, install-hooks pre-push gate, and pre-push enforcement) plus implement lease and production fingerprinting helpers; and update SKILL.md and references.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/52"
