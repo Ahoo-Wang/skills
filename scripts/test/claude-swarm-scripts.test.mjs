@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,9 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PLUGIN = path.join(ROOT, "plugins", "ahoo-claude-swarm");
+const CB = path.join(PLUGIN, "skills/claude-collab/scripts/circuit-breaker.py");
+const FINDINGS_SCHEMA = path.join(PLUGIN, "skills/claude-collab/schemas/findings.json");
+const SCHEMA_SHA256 = createHash("sha256").update(fs.readFileSync(FINDINGS_SCHEMA)).digest("hex");
 const SCRIPTS = {
   claudeRun: path.join(PLUGIN, "skills/claude-collab/scripts/claude-run.sh"),
   reviewTree: path.join(PLUGIN, "skills/claude-collab/scripts/review-tree.sh"),
@@ -55,6 +59,65 @@ function makeStubBin(name, ghBody) {
   return bin;
 }
 
+let approveSeq = 0;
+function approve(work, file, more = {}, base = null, { record = true, defaultSlice = true } = {}) {
+  const branch = git(work, "branch", "--show-current");
+  const baseRef = base ?? (git(work, "for-each-ref", "refs/remotes/origin/main") ? "origin/main" : "main");
+  const cbEnv = { ...process.env, AHOO_SWARM_STATE_DIR: path.join(TMP, "cb-global-state") };
+  delete cbEnv.AHOO_SWARM_NO_TELEMETRY;
+  const runCb = (...args) => {
+    const r = spawnSync("python3", ["-B", "-I", "-S", CB, ...args], { cwd: work, env: cbEnv, encoding: "utf8" });
+    assert.equal(r.status, 0, `circuit-breaker.py ${args.join(" ")}: ${r.stdout}${r.stderr}`);
+    return r;
+  };
+  if (record && defaultSlice) {
+    const slicesDir = path.join(work, ".git/collab/slices");
+    if (!fs.existsSync(slicesDir) || !fs.readdirSync(slicesDir).some((n) => n.endsWith(".json"))) {
+      fs.mkdirSync(slicesDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(slicesDir, "s-default.json"),
+        JSON.stringify({ slice_id: "s-default", tier: "T2-localized", branch, allowed_paths: ["**"] }),
+      );
+    }
+  }
+  const bind = JSON.parse(runCb("binding", "--base", baseRef, "--branch", branch).stdout);
+  const sid = more.session_id || `scripts-sid-${++approveSeq}`;
+  const receipt = {
+    receipt_version: 2,
+    role: "review",
+    session_origin_role: "review",
+    status: "ok",
+    cli_exit_code: 0,
+    verdict: "approved",
+    open_blocking: 0,
+    open_minor: 0,
+    not_checked_count: 0,
+    not_checked_material: 0,
+    independence: more.role === "rereview" ? "resumed" : "fresh",
+    model: "claude-opus-5-6",
+    actual_models: ["claude-opus-5-6"],
+    effort: "xhigh",
+    schema_sha256: SCHEMA_SHA256,
+    session_id: sid,
+    ...bind,
+    ...more,
+  };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (!record) {
+    fs.writeFileSync(file, JSON.stringify(receipt));
+    return receipt;
+  }
+  const runDir = path.join(TMP, `approve-run-${approveSeq}`);
+  fs.mkdirSync(runDir, { recursive: true });
+  const ticket = path.join(runDir, "ticket.json");
+  const raw = path.join(runDir, "raw.json");
+  runCb("preflight", "--role", receipt.role, "--branch", branch, "--base", baseRef, "--session-id", sid, "--ticket", ticket, "--receipt", file);
+  fs.writeFileSync(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: receipt.verdict, findings: [], not_checked: [] } }));
+  fs.writeFileSync(file, JSON.stringify(receipt));
+  runCb("record", "--ticket", ticket, "--subject", bind.tree, "--receipt", file, "--raw", raw);
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
 describe("ahoo-claude-swarm scripts", () => {
   test("all 15 plugin scripts pass bash -n syntax check", () => {
     const scripts = [];
@@ -89,30 +152,22 @@ describe("ahoo-claude-swarm scripts", () => {
     git(work, "checkout", "-qb", "feat/test-gate");
     fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    if x:\n        a()\n        c()\n");
     git(work, "commit", "-qam", "call c inside if");
-    const tree = git(work, "rev-parse", "HEAD^{tree}");
-    const pid = execFileSync("bash", ["-c", `git -C "${work}" diff origin/main HEAD | git patch-id --verbatim | awk '{print $1}'`], { encoding: "utf8" }).trim();
 
-    const writeReceipt = (overrides = {}) =>
-      fs.writeFileSync(
-        receiptPath,
-        JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: pid, ...overrides }),
-      );
-
-    writeReceipt({ role: "review" });
+    approve(work, receiptPath, { role: "review" });
     r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], { cwd: work, env: envClean, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
 
-    writeReceipt({ role: "rereview" });
+    approve(work, receiptPath, { role: "rereview" });
     r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], { cwd: work, env: envClean, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
 
-    // F15: reject escalate_architecture even with open_blocking=0
-    writeReceipt({ verdict: "escalate_architecture" });
+    // F15: reject escalate_architecture even with open_blocking=0 (unrecorded copy so it does not trip the real breaker)
+    approve(work, receiptPath, { verdict: "escalate_architecture" }, null, { record: false });
     r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], { cwd: work, env: envClean, encoding: "utf8" });
     assert.equal(r.status, 1);
 
     // F4: dedenting c() outside `if` must NOT match previous verbatim patch-id
-    writeReceipt({ role: "review" });
+    approve(work, receiptPath, { role: "review" });
     fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    if x:\n        a()\n    c()\n");
     git(work, "commit", "-qam", "dedent c");
     r = spawnSync(SCRIPTS.shipGate, ["main", receiptPath], { cwd: work, env: envClean, encoding: "utf8" });
@@ -123,8 +178,7 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.writeFileSync(path.join(work, "中文.md"), "hello\n");
     git(work, "add", "-A");
     git(work, "commit", "-qm", "rename and utf8");
-    const tree2 = git(work, "rev-parse", "HEAD^{tree}");
-    writeReceipt({ tree: tree2, patch_id: "other" });
+    approve(work, receiptPath);
 
     const binOverlapRename = makeStubBin(
       "overlap-rename",
@@ -396,12 +450,8 @@ describe("ahoo-claude-swarm scripts", () => {
     git(work, "checkout", "-qb", "feat/disjoint-ts");
     fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 1\n");
     git(work, "commit", "-qam", "edit app.py");
-    const tree = git(work, "rev-parse", "HEAD^{tree}");
     const receiptPath = path.join(TMP, "receipt-v12.json");
-    fs.writeFileSync(
-      receiptPath,
-      JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "x" }),
-    );
+    approve(work, receiptPath);
 
     // 1. Disjoint truncated PR -> stub requires exact --paginate and repos/Ahoo-Wang/Wow/pulls/99/files (R1-07)
     const binDisjoint = makeStubBin(
@@ -717,7 +767,7 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(git(origin, "branch", "--list", "feat/ship-test"), "");
 
     // 1B (BR-01): failing gh pr list and non-JSON gh pr list must fail closed (exit 1) and NOT push
-    fs.writeFileSync(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "x" }));
+    approve(work, receipt);
     const binGhFailList = makeStubBin("ship-gh-faillist", 'echo "HTTP 401 Bad credentials" >&2; exit 1');
     r = spawnSync(SCRIPTS.ship, ["main", receipt, "feat: fail list", body], {
       cwd: work,
@@ -871,12 +921,11 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.writeFileSync(path.join(work, "svc/secrets/key.txt"), "k\n");
     git(work, "add", "-A");
     git(work, "commit", "-qm", "edit multiple paths");
-    const tree = git(work, "rev-parse", "HEAD^{tree}");
     const receipt = path.join(TMP, "slice-receipt.json");
-    fs.writeFileSync(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "x" }));
+    approve(work, receipt);
 
     const sliceOk = path.join(TMP, "slice-ok.json");
-    fs.writeFileSync(sliceOk, JSON.stringify({ allowed_paths: [".gitignore", "src/core", "app/[slug]", "svc/secrets"], forbidden_paths: ["src/core/secret.kt"] }));
+    fs.writeFileSync(sliceOk, JSON.stringify({ tier: "T2-localized", allowed_paths: [".gitignore", "src/core", "app/[slug]", "svc/secrets"], forbidden_paths: ["src/core/secret.kt"] }));
 
     // --local-only + --slice succeeds without needing gh AND works even when origin remote is removed (BR-10)
     const binNoGh = makeStubBin("slice-nogh", "exit 99");
@@ -902,7 +951,7 @@ describe("ahoo-claude-swarm scripts", () => {
       ["dot-slash", ["src/./core/a.kt"]],
     ]) {
       const sf = path.join(TMP, `slice-forb-${label}.json`);
-      fs.writeFileSync(sf, JSON.stringify({ allowed_paths: ["**"], forbidden_paths: forb }));
+      fs.writeFileSync(sf, JSON.stringify({ tier: "T2-localized", allowed_paths: ["**"], forbidden_paths: forb }));
       r = spawnSync(SCRIPTS.shipGate, ["--local-only", "--slice", sf, "main", receipt], {
         cwd: work,
         env: { ...process.env, PATH: `${binNoGh}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
@@ -915,7 +964,7 @@ describe("ahoo-claude-swarm scripts", () => {
     // BR-19 + BR-24: hyphenated bracket path 'app/[post-id]/page.tsx' does not crash regex compilation,
     // and allowed 'app/[slug]/**' accepts app/[slug]/page.tsx
     const sliceHyphenBracket = path.join(TMP, "slice-hyphen-bracket.json");
-    fs.writeFileSync(sliceHyphenBracket, JSON.stringify({ allowed_paths: ["app/[post-id]/page.tsx", "app/[slug]/**", ".gitignore", "src/core", "svc/secrets"], forbidden_paths: ["app/[post-id]/secret.tsx"] }));
+    fs.writeFileSync(sliceHyphenBracket, JSON.stringify({ tier: "T2-localized", allowed_paths: ["app/[post-id]/page.tsx", "app/[slug]/**", ".gitignore", "src/core", "svc/secrets"], forbidden_paths: ["app/[post-id]/secret.tsx"] }));
     r = spawnSync(SCRIPTS.shipGate, ["--local-only", "--slice", sliceHyphenBracket, "main", receipt], {
       cwd: work,
       env: { ...process.env, PATH: `${binNoGh}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
@@ -925,7 +974,7 @@ describe("ahoo-claude-swarm scripts", () => {
 
     // BR-21: allowed_paths ['src/*'] must NOT widen to nested src/core/a.kt
     const sliceShallow = path.join(TMP, "slice-shallow.json");
-    fs.writeFileSync(sliceShallow, JSON.stringify({ allowed_paths: ["src/*", ".gitignore", "app/[slug]", "svc/secrets"] }));
+    fs.writeFileSync(sliceShallow, JSON.stringify({ tier: "T2-localized", allowed_paths: ["src/*", ".gitignore", "app/[slug]", "svc/secrets"] }));
     r = spawnSync(SCRIPTS.shipGate, ["--local-only", "--slice", sliceShallow, "main", receipt], {
       cwd: work,
       env: { ...process.env, PATH: `${binNoGh}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
@@ -993,7 +1042,7 @@ describe("ahoo-claude-swarm scripts", () => {
     // BR-05 + BR-06: agent wiping $TMPDIR/* cannot break runner baseline; agent editing gitignored forbidden .env
     // or editing a dirty file from a subdirectory -C <repo>/src/core is caught as scope_violation!
     const sliceEnv = path.join(TMP, "slice-env.json");
-    fs.writeFileSync(sliceEnv, JSON.stringify({ allowed_paths: ["src/core"], forbidden_paths: [".env", "src/core/dirty.txt"] }));
+    fs.writeFileSync(sliceEnv, JSON.stringify({ tier: "T2-localized", allowed_paths: ["src/core"], forbidden_paths: [".env", "src/core/dirty.txt"] }));
 
     // (a) In-scope edit + rm -rf $TMPDIR/* -> status=ok (baseline lives in runner-private dir, BR-05)
     const binWipeTmp = path.join(TMP, "bin-wipe-tmp");
@@ -1044,7 +1093,7 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.mkdirSync(path.join(work, "secrets"), { recursive: true });
     fs.writeFileSync(path.join(work, "secrets/prod.env"), "A=1\n");
     const sliceIgnoredDir = path.join(TMP, "slice-ignored-dir.json");
-    fs.writeFileSync(sliceIgnoredDir, JSON.stringify({ allowed_paths: ["src/core"], forbidden_paths: ["**/*.env"] }));
+    fs.writeFileSync(sliceIgnoredDir, JSON.stringify({ tier: "T2-localized", allowed_paths: ["src/core"], forbidden_paths: ["**/*.env"] }));
     const binEditIgnoredDir = path.join(TMP, "bin-edit-ignored-dir");
     fs.mkdirSync(binEditIgnoredDir, { recursive: true });
     fs.writeFileSync(
@@ -1109,9 +1158,14 @@ describe("ahoo-claude-swarm scripts", () => {
       '#!/usr/bin/env bash\necho \'{"subtype":"success","is_error":false,"total_cost_usd":1.0,"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":0},"modelUsage":{"claude-opus-5-6":{}},"structured_output":{"verdict":"approved","summary":"ok","findings":[],"checked_sound":[],"not_checked":[]}}\'\n',
       { mode: 0o755 },
     );
+    fs.mkdirSync(path.join(work, ".git/collab/slices"), { recursive: true });
+    fs.writeFileSync(
+      path.join(work, ".git/collab/slices/s-multi.json"),
+      JSON.stringify({ slice_id: "s-multi", tier: "T2-localized", branch: "feat/multi", allowed_paths: ["**"] }),
+    );
     const stateDir = path.join(TMP, "gap-state");
     const outR1 = path.join(TMP, "out-multi-r1");
-    let r = spawnSync(SCRIPTS.claudeRun, ["review", "-M", "origin/main", "-C", work, "-p", prompt, "-o", outR1], {
+    let r = spawnSync(SCRIPTS.claudeRun, ["review", "-M", "origin/main", "-s", FINDINGS_SCHEMA, "-C", work, "-p", prompt, "-o", outR1], {
       cwd: TMP,
       env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_STATE_DIR: stateDir },
       encoding: "utf8",
@@ -1138,7 +1192,7 @@ describe("ahoo-claude-swarm scripts", () => {
 
     // Resume records integer resume_gap_sec; retro.sh separates expired (>3600s) TTL from low_cache_hit_alert
     const outR2 = path.join(TMP, "out-multi-r2");
-    r = spawnSync(SCRIPTS.claudeRun, ["rereview", "-r", sid, "-M", "origin/main", "-C", work, "-p", prompt, "-o", outR2], {
+    r = spawnSync(SCRIPTS.claudeRun, ["rereview", "-r", sid, "-M", "origin/main", "-s", FINDINGS_SCHEMA, "-C", work, "-p", prompt, "-o", outR2], {
       cwd: TMP,
       env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_STATE_DIR: stateDir },
       encoding: "utf8",
@@ -1248,7 +1302,7 @@ except ProcessLookupError:
     const tree = git(work, "rev-parse", "HEAD^{tree}");
     const headSha = git(work, "rev-parse", "HEAD");
     const receipt = path.join(TMP, "gt-receipt.json");
-    fs.writeFileSync(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "x" }));
+    approve(work, receipt);
 
     const binGt = path.join(TMP, "bin-gt-forge");
     fs.mkdirSync(binGt, { recursive: true });
@@ -1358,9 +1412,8 @@ except ProcessLookupError:
     git(work, "checkout", "-qb", "feat/v131");
     fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 99\n");
     git(work, "commit", "-qam", "v131 edit");
-    const tree = git(work, "rev-parse", "HEAD^{tree}");
     const receipt = path.join(TMP, "v131-receipt.json");
-    fs.writeFileSync(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "x" }));
+    approve(work, receipt);
 
     // 1. GT_BIN fallback to $HOME/.local/bin/gt when gt is NOT on PATH (non-login subshell) + AHOO_SWARM_GT_BIN override
     const fakeHome = path.join(TMP, "v131-home");
@@ -1456,7 +1509,7 @@ except ProcessLookupError:
     // preserving primary status while setting scope_violated=true, scope_check="violation", emitting SCOPE_VIOLATION,
     // and retro.sh flags scope_violation_alert=true for failed-run violations (R1-04, R1-05)
     const sliceFile = path.join(TMP, "v131-slice.json");
-    fs.writeFileSync(sliceFile, JSON.stringify({ allowed_paths: ["src/**"], forbidden_paths: ["forbidden.txt"] }));
+    fs.writeFileSync(sliceFile, JSON.stringify({ tier: "T2-localized", allowed_paths: ["src/**"], forbidden_paths: ["forbidden.txt"] }));
     const prompt = path.join(TMP, "v131-prompt.md");
     fs.writeFileSync(prompt, "implement\n");
     const binApiErrDirty = path.join(TMP, "bin-v131-apierr");
@@ -1594,6 +1647,7 @@ except ProcessLookupError:
     fs.writeFileSync(
       sliceRanges,
       JSON.stringify({
+        tier: "T2-localized",
         allowed_paths: ["app/[[...slug]]/**", "app/[a---b]/**", "ok/[!--0]/**"],
         forbidden_paths: ["config[--9]json", "plus[+--]txt"],
       }),

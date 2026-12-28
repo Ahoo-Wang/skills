@@ -29,13 +29,13 @@ Run it as well whenever `claude-run.sh` reports `required_action=doctor`: a `wro
 
 | Task | Role (`claude-run.sh`) | Model & Effort | Default Cap | Notes |
 | :--- | :--- | :--- | :---: | :--- |
-| Blank-slate architecture, state machines, protocols, full-backlog root-cause clustering | `architect` | `claude-opus-5-6` · **`xhigh`** | `$40` | Pair with `Gemini Neon (High)` critic. Escalate `-e max` only via `--resume` on one narrow unresolved invariant. |
-| Medium-to-high complexity core logic implementation (Strategy B: multi-file state machines, compilers, query engines, codecs) | `implement` | `claude-opus-5-6` · **`xhigh`** | `$25` | `Neon High` prepares context pack + confirms red test first, then runs all build/test/coverage/lint gates on Opus's uncommitted diff. Simple/boilerplate/test/CI edits stay in `Neon High`. |
-| Independent blind review (all tiers & surfaces) | `review` | `claude-opus-5-6` · **`xhigh`** | `$25` | Run against neutral checkout from `review-tree.sh` + `schemas/findings.json`. On high-risk surfaces, run `Neon High` critic in parallel (union merge). |
-| Round 2+ delta re-review (`git range-diff`) | `rereview` (`-r <session_id>`) | `claude-opus-5-6` · **`xhigh`** | `$25` | Preserves 1h prompt cache and Round 1 call-graph model. |
+| Blank-slate architecture, state machines, protocols, `T4-high-risk` design, full-backlog root-cause clustering | `architect` | `claude-opus-5-6` · **`xhigh`** | `$40` | Pair with `Gemini Neon (High)` critic. Mandatory before `implement` or production edits/reviews on `T4-high-risk` slices (`architect_routing`). |
+| Medium-to-high complexity core logic implementation (Strategy B: multi-file state machines, compilers, query engines, codecs) | `implement` | `claude-opus-5-6` · **`xhigh`** | `$25` | `Neon High` prepares context pack + confirms red test first, then runs all build/test/coverage/lint gates (`circuit-breaker.py test --gate <id>`) on Opus's uncommitted/committed diff. Simple/boilerplate/test/CI edits stay in `Neon High`. |
+| Independent blind review (all tiers & surfaces) | `review` | `claude-opus-5-6` · **`xhigh`** | `$25` | Run against isolated neutral checkout from `review-tree.sh` + `schemas/findings.json`. On high-risk surfaces, run `Neon High` critic in parallel (union merge). |
+| Round 2+ delta re-review (`git range-diff`) | `rereview` (`-r <session_id>`) | `claude-opus-5-6` · **`xhigh`** | `$25` | Requires `-r` from a `review`-origin session; rebuild `$REVIEW_WT` at the same path to reuse prompt cache. |
 | Cross-repo read-only downstream audit | `audit` (`-a <dir>`) | `claude-opus-5-6` · **`xhigh`** | `$25` | `--no-session-persistence`, sandbox `denyWrite` on external repo, `schemas/audit.json` confidentiality wall. |
 
-Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher headroom. `claude-run.sh` enforces a strict allowlist (`claude-opus-5-6` at `xhigh` or explicit `max`); `claude-sonnet-5-6` and other models are retired by owner decision ([FrontierCode 2.0](https://cognition.com/frontiercode)) and rejected with exit `64`.
+Use `-b <USD>` to raise any cap when a massive monorepo campaign needs higher headroom. `claude-run.sh` strictly enforces `claude-opus-5-6` at `--effort xhigh` in every role (any other model or effort, including `-e max`, exits `64`). `claude-sonnet-5-6` and other models are retired by owner decision ([FrontierCode 2.0](https://cognition.com/frontiercode)).
 
 ## 3. Standard Execution Flow
 
@@ -49,17 +49,18 @@ Every run, finished or refused, prints one line, `<status> <receipt.json>`, and 
    ```bash
    ./scripts/claude-run.sh implement -l "$SLICE_JSON" -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
    ```
-   Verify all build, test, coverage, lint, and ABI gates **outside** `claude-run.sh`, and record the deciding one, because a second `implement` is refused until something was verified:
+   Verify all build, test, coverage, lint, and ABI gates **outside** `claude-run.sh`, and record each slice acceptance gate on the clean committed tree (`test --gate <id>` writes tree-bound evidence required by `ship-gate.sh`, while `test -- <cmd>` only satisfies `implement_unverified`):
    ```bash
+   ./scripts/circuit-breaker.py test --gate <id> --cwd "$WT"
    ./scripts/circuit-breaker.py test --cwd "$WT" -- <gate command>
    ```
-3. **Blind Review Round 1 (`review`):** materialize a neutral detached checkout (fetches `origin/<base>` when online, omits author commit prose, keeps the author's worktree unblocked, and persists `collab-branch` + `collab-base` in the review worktree's git admin dir so `claude-run.sh` records `branch` and computes `patch_id` against the exact same merge-base as `ship-gate.sh`), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json). If reviewing a multi-commit branch directly without `review-tree.sh`, pass `-M origin/<base>` so `patch_id` matches `ship-gate.sh`. Read [references/review.md](./references/review.md).
+3. **Blind Review Round 1 (`review`):** materialize an isolated neutral detached repository (`review-tree.sh` creates a standalone shallow git repo holding only the base commit and one neutral commit — stripping author commit prose, branch refs, and history — and bridges state back to the author repo via `.git/collab-gitdir`, `collab-worktree`, `collab-base`, and `collab-branch`), then run a brand-new sandboxed session with [schemas/findings.json](./schemas/findings.json). Both the author worktree and `-C` review tree must be clean (dirty tree exits `64`), and `-C` must not lie inside `$GITDIR/collab` (exit `64`). If reviewing a multi-commit branch directly without `review-tree.sh`, pass `-M origin/<base>` so `base_sha` and `patch_id` match `ship-gate.sh` (partial ranges such as `-M HEAD^` are rejected at ship time with `partial_diff`). Read [references/review.md](./references/review.md).
    ```bash
    ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
    ./scripts/claude-run.sh review -B "$AUTHOR_BRANCH" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$PROMPT_MD" -o "$OUT_R1"
    ```
-   **Never `--resume` or `--fork-session` a reviewer from an architect or author session.**
-4. **Warm Delta Re-Review Round 2+ (`rereview`):** refresh `$REVIEW_WT`, compute `git range-diff` between the two neutral commits, and resume the **same** Round 1 reviewer `session_id` within the 1-hour cache window:
+   **Never `--resume` or `--fork-session` a reviewer from an architect or author session** (`review -r` and `audit -r` exit `64`; `rereview` requires `-r` whose origin role is `review`; `implement -r` and `architect -r` only resume their own role).
+4. **Warm Delta Re-Review Round 2+ (`rereview`):** rebuild `$REVIEW_WT` at the **same path** via `review-tree.sh`, compute `git range-diff` between the two neutral commits, and resume the **same** Round 1 reviewer `session_id` (passing updated statuses, `evidence`, and >= 20-char `disposition_rationale` for every prior blocking finding):
    ```bash
    ./scripts/claude-run.sh rereview -r "$(cat "$OUT_R1/session_id")" -B "$AUTHOR_BRANCH" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$DELTA_MD" -o "$OUT_R2"
    ```
@@ -80,42 +81,48 @@ Inside a git repository, `claude-run.sh` asks [circuit-breaker.py](./scripts/cir
 | `ok <receipt>` | `76` | The run finished and its result counts, but it tripped a blocking breaker or found one that another run had opened meanwhile. |
 | `<status> <receipt>` | `76` | The run failed and tripped a breaker: `wrong_model`, `tree_modified`, `scope_violation`, or an `implement` run that stalled for the second time. |
 | `breaker_refused <receipt>` | `76` | Refused before launch: `claude` never started, zero cost, not logged to `runs.jsonl`. |
-| `<status> <receipt>` | `1` | The run failed by itself (`timeout`, `api_error`, ...), or its outcome could not be recorded (`CIRCUIT_BREAKER_RECORD_FAILED` on stderr). |
-| empty | `64` | Usage error, or ambiguous scope: a blocking breaker is OPEN in the repository and a detached HEAD without `-B`, `-S`, or a known `-r` does not tell whether it applies. Pass `-B <branch>`. |
+| `<status> <receipt>` | `1` | The run failed by itself (`timeout`, `api_error`, `cli_error` for any non-zero `claude` exit code other than 124/137, ...), or its outcome could not be recorded (`CIRCUIT_BREAKER_RECORD_FAILED` on stderr). |
+| empty | `64` | Usage error, disallowed model/effort, role/resume mismatch (`review -r`, `audit -r`, `rereview` without `-r` or non-`review` origin, cross-role `-r`), dirty review tree, `-C` inside `$GITDIR/collab`, or ambiguous scope (detached HEAD without `-B`, `-S`, or known `-r` while a blocking breaker is OPEN). |
 
-`receipt.json` holds the details in `circuit_breaker`: `phase` (`preflight` or `record`), `synthetic`, `state` (`CLOSED`, `OPEN`, `GUARD`, `UNAVAILABLE`), `tripped`, `rule`, `required_action`, `round`, `cycle_id`, `reason`, `scope_key`, `breaker_file`, and `routing`. Outside a git repository nothing is guarded, and the state is `UNAVAILABLE`.
+`receipt.json` is **Receipt v2** (`receipt_version: 2`, `independence`: `"fresh"` | `"resumed"`, `session_origin_role`, `head_sha`, `base_sha`, `tree`, `patch_id`, `schema_sha256`, `cli_exit_code`, `open_minor`, `not_checked_count`, `not_checked_material`, plus `circuit_breaker` with `phase`, `synthetic`, `state`, `tripped`, `rule`, `required_action`, `round`, `cycle_id`, `reason`, `scope_key`, `breaker_file`, `routing`, and `ledger_open`). Outside a git repository nothing is guarded, and the state is `UNAVAILABLE`.
 
 On exit `76`, never retry or reword the same call. stderr names the rule and the command that resolves it: `CIRCUIT_BREAKER_OPEN` for a stored breaker, `CIRCUIT_BREAKER_GUARD` for a rule that is checked anew on every call.
 
 | `required_action` | Refused meanwhile | Opened by |
 | :--- | :--- | :--- |
-| `implement` | `review`, `rereview` | Round 2 regression, Round 3 non-convergence, first `scope_violation` |
-| `architect` | `implement`, `review`, `rereview` | `escalate_architecture`, `implement_stall`, a second `scope_violation`, or any of the above once an `implement` fix already ran |
+| `slice_init` | `review`, `rereview` (production changes) | `slice_missing`: swarm repository (`$GITDIR/collab` active) with production code changes and no slice contract for the branch |
+| `implement` | `review`, `rereview` | Round 2 regression, Round 3 non-convergence, first `scope_violation`, or T3/T4 `tier_routing` |
+| `architect` | `implement`, `review`, `rereview` | T4 `architect_routing`, `escalate_architecture`, `implement_stall`, a second `scope_violation`, or any review-loop trip after an `implement` fix already ran |
 | `doctor` | every role | `wrong_model`, `tree_modified` |
 
+- **Findings ledger & anti-verdict-shopping:** `circuit-breaker.py` maintains a per-scope `findings_ledger` (for every blocking finding, keyed `<id>@<sid-prefix>`) and an append-only `review_log` (last 500 entries, never reset). Closing a finding as `fixed` requires `executed`/`traced` evidence, >= 20-char `disposition_rationale`, and changed code (`tree` and `patch_id` differ); closing as `withdrawn` or downgrading to `minor` requires the originating session, `executed`/`traced` evidence, and >= 20-char `disposition_rationale`. Approving while ledger entries remain open emits `REVIEW_NOT_SETTLED` and holds shipping (`open_findings`); a fresh session approving a tree another session blocked holds shipping (`review_disagreement`), even after renaming the branch.
 - **Review loops go to `implement` first:** when Round 2 regresses or Round 3 still has open blockers, hand all of them to **one** bounded `implement` run. If the loop trips again after that fix, the breaker asks for `architect`. Rules: [references/review.md](./references/review.md).
-- **No blind `implement` series (`implement_unverified`):** after a successful `implement`, the next one is refused until a review ran or a gate was recorded with `circuit-breaker.py test -- <gate command>`. A `pass` clears the red-gate record, the stalls counted so far (unless a blocking breaker is open), and any directive (non-blocking) breaker. When the gate is still red after two `implement` runs in a row, the third is refused as `implement_stall`, which goes to `architect`. Details: [references/implement.md](./references/implement.md).
-- **T3/T4 slices need a real `implement` run (`tier_routing`):** a slice file in `$GITDIR/collab/slices/*.json` whose `branch` matches and whose `tier` is T3 or T4 activates this guard; `-T` alone never does. `review` and `rereview` are refused while production source files changed without a successful `implement` run. Changes of docs, configuration, and tests pass; `test_paths` in the slice file declares test directories with unusual names, and like `tier` it is locked by the first run or refusal. The change is measured from the default branch, or from an explicit, valid base branch in `-M` that is distinct from `HEAD` (e.g. `develop`, `origin/release/1.0`) or remote-backed; without a default branch, from the oldest of `-M`, `base_sha` of the slice, and `collab-base`. Relative revisions, tags, raw commits, the current branch, `-M HEAD`, a `-M` that does not resolve, and a local throwaway branch at `HEAD` that hides committed history never narrow the change: the guard still counts everything since the default branch, or fails closed.
+- **No blind `implement` series (`implement_unverified`) & tree-bound gate evidence:** after a successful `implement`, the next one is refused until a review ran or a gate was recorded with `circuit-breaker.py test --gate <id>` (which also writes tree-bound ship evidence on a clean tree; pass `--merged --base origin/<base>` when the base moved in the same file) or `circuit-breaker.py test -- <gate command>` (breaker only, no ship evidence). A `pass` clears the red-gate record, sets `tests.head` and `tests.tree`, clears stalls (unless a blocking breaker is open), and clears any directive breaker. When the gate is still red after two `implement` runs in a row, the third is refused as `implement_stall`, which goes to `architect`. Details: [references/implement.md](./references/implement.md).
+- **Fail-closed slice contracts (`slice_missing`), T4 `architect_routing`, and T3/T4 `tier_routing`:** once `$GITDIR/collab` has visible state, production changes without a slice contract are refused (`slice_missing`, no override — run `circuit-breaker.py slice-init`). A slice file in `$GITDIR/collab/slices/*.json` whose `branch` matches activates routing (`-T` alone never does); missing or malformed tiers fail closed to T4 rank. T4 requires a real `architect` run before `implement`, production edits, or production reviews (`architect_routing`), and T3/T4 require a real `implement` run before production reviews (`tier_routing`). Docs, configuration, tests, and `test_paths` pass before `implement` (`test_paths` and `tier` are locked by the first run or refusal). The change is measured from the default branch, or from an explicit, valid base branch in `-M` that is distinct from `HEAD` or remote-backed; without a default branch, from the oldest of `-M`, `base_sha` of the slice, and `collab-base`.
 
 Inspect and resolve from inside the repository, or with `--cwd <worktree>`:
 
 ```bash
-./scripts/circuit-breaker.py status --open            # what is open, and what resolves it; --json for scripts
-./scripts/circuit-breaker.py test -- <gate command>   # runs it, records pass or red, exits with its code
+./scripts/circuit-breaker.py slice-init --id s-1 --tier T3-cross-file --allowed "src/**" --gate "unit=npm test"
+./scripts/circuit-breaker.py status --open            # open breakers + ledger_open keys; --json for scripts
+./scripts/circuit-breaker.py test --gate unit         # runs slice gate (no shell), writes tree-bound evidence
+./scripts/circuit-breaker.py test --gate unit --merged --base origin/main  # runs on merged tree without moving HEAD
+./scripts/circuit-breaker.py test -- <gate command>   # ad-hoc verification for implement_unverified (no ship evidence)
 ./scripts/circuit-breaker.py arm --scope branch:feat/x --action architect --reason "<why>"
-./scripts/circuit-breaker.py override --scope branch:feat/x --reason "<why>" [--slice s-1]
+./scripts/circuit-breaker.py override --scope branch:feat/x --reason "<why>" [--slice s-1] [--review <sid>]
 ./scripts/circuit-breaker.py main-broken arm --base main --sha <sha> --symptom "<symptom>" --owner <owner>
 ./scripts/circuit-breaker.py main-broken clear --reason "<why>"
 ```
 
-- **`override` is a decision of the user, never yours.** Run it only when they explicitly said so, with their reason. It waives one thing per call: the open breaker (the counters stay, so the next blocked review trips again), else a corrupt state file (moved aside, not deleted), else the missing `implement` run of a T3/T4 slice (`--scope slice:s-1` finds the branch by itself).
-- **Synthetic runs (`AHOO_SWARM_NO_TELEMETRY=1`)** still stop at a stored OPEN breaker, but bypass the `GUARD` rules, record nothing, and trip nothing. Their receipts say `synthetic: true`: never ship on one.
+- **`override` is a decision of the user, never yours.** Run it only when they explicitly said so, with their reason. It waives one item per call: `--review <sid>` waives that session's existing blocking vetoes and open ledger findings across scopes (without creating an approval); otherwise it waives the open breaker (keeping counters), else a corrupt state file (moved aside), else one routing stage at a time (`architect_routing` first on T4, then `tier_routing`; `--scope slice:s-1` finds the branch by itself).
+- **Synthetic runs (`AHOO_SWARM_NO_TELEMETRY=1`)** still stop at a stored OPEN breaker, but bypass `GUARD` rules, record nothing, write no gate evidence, and trip nothing. Their receipts say `synthetic: true` and are always rejected by `ship-gate.sh`.
 
 ## 5. Non-Negotiable Runner Guardrails & CLI Pitfalls
 
 - **OS sandbox is the read-only boundary, not `--permission-mode plan`:** `claude-run.sh` uses `--permission-mode dontAsk`, `--safe-mode`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `--strict-mcp-config`, sandbox `denyWrite` on `CWD` + `$GITDIR` + `--add-dir`, a before/after git tree SHA-256 fingerprint (`tree_modified` voids the receipt), and a `timeout`/`gtimeout`/Python3 process-group SIGINT+SIGKILL watchdog (never silently dropping `-t`).
 - **Credential stores are not readable, in every role:** `claude-run.sh` writes each path below into the `settings.json` of the run twice, because each rule covers what the other does not: `sandbox.filesystem.denyRead` stops Bash and its child processes at the OS level, however the path is spelled, and `permissions.deny` stops the built-in `Read`, `Grep`, and `Glob` tools (`Read(//abs/path)` and `Read(//abs/path/**)`; the double slash makes a path absolute, a single one is relative to the project).
   - **Always:** the private state directory of the runner (`$RUNNER_STATE`: frozen slice, breaker ticket).
+  - **In `review`, `rereview`, and `audit`:** `$GITDIR/collab` (and targets of symlinks directly inside it), and inside an isolated review tree from `review-tree.sh` also the entire author `$GITDIR`, the author worktree, and the four `collab-*` bridge files. Prompts stored under `$GITDIR/collab/runs/` still work because the parent shell opens `-p` before `claude` starts.
   - **When `HOME` is set (18 stores; a warning on stderr says when it is not):** `~/.gradle/gradle.properties`, `~/.m2/settings.xml`, `~/.m2/settings-security.xml`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.docker/config.json`, `~/.kube`, `~/.config/gh`, `~/.config/gitea`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.azure`, `~/.config/gcloud`, `~/.vault-token`. Commands that need one of them fail inside `claude`: run these outside, like every other gate.
   - **Where a variable has moved a store, also without `HOME`:** `$GRADLE_USER_HOME/gradle.properties`, every path in `KUBECONFIG`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `$DOCKER_CONFIG/config.json`, and the directory `GH_CONFIG_DIR`.
   - **Your own:** `AHOO_SWARM_DENY_READ="~/extra/secret.env:/abs/dir"` adds paths, separated by colons. `~` and `~/` work when `HOME` is set and are skipped otherwise, and a relative path starts at `-C DIR` (`~name` is a file of that name there). Any other secret on the machine is **not** covered until you name it here.

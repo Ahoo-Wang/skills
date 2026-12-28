@@ -2,18 +2,22 @@
 
 ## Round 1 — Brand-New Blank Blind Review
 
-1. **Materialize a neutral detached checkout** (omits author commit prose from the reviewed commit and frees the author's worktree):
+1. **Materialize an isolated neutral detached checkout** (`review-tree.sh` creates a standalone shallow repository containing only the base commit and one neutral commit — omitting author commit prose, branch refs, and repo history — while bridging state back to the author repository via `.git/collab-gitdir` and freeing the author's worktree):
    ```bash
    ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
    ```
+   The author tree and `-C` review tree must be clean (`git status --porcelain -uall` non-empty exits `64`). Never point `-C` inside `$GITDIR/collab` (exit `64`).
 2. **Start a brand-new, zero-history sandboxed session** (`--safe-mode`, auto-memory off, write-denied sandbox, `schemas/findings.json`):
-   - All review tiers & surfaces: `claude-opus-5-6` · `xhigh` (default; `claude-sonnet-5-6` is deprecated).
-   - **Never `--resume` or `--fork-session` a reviewer from an architect or author session.**
+   - Strictly `claude-opus-5-6` · `xhigh` for every role and tier (`claude-run.sh` rejects any other model or effort with exit `64`).
+   - **Never `--resume` or `--fork-session` a reviewer from an architect or author session** (`review -r` and `audit -r` exit `64`; `rereview` requires `-r` pointing to a session whose origin role is `review`).
+   - In `review`, `rereview`, and `audit`, `claude-run.sh` also denies reading `$GITDIR/collab` (and in an isolated review tree, the entire author `$GITDIR`, the author worktree, and the four `collab-*` bridge files).
 3. **Prompt contents (English only):**
    - Issue/task contract, "read repository `AGENTS.md` / redlines first", and explicit attack surfaces (auth/tenant bypass, payload/secret log leaks, concurrency/cancellation/fatal-error propagation, cross-version parity, modified-assertion audit, sibling call-site sweep).
    - **Omit the author's self-justification and design prose** to eliminate confirmation bias.
-   - Require executable probes (`node -e`, `jshell`, truth-table/mutation checks inside the sandbox scratch dir) whenever feasible, and require `checked_sound` + `not_checked` transparency.
-4. **Approval is decided by `receipt.json`, not prose:** `status == "ok"`, `verdict == "approved"`, AND `open_blocking == 0` (every finding with `severity != "minor"` must be `fixed` or `withdrawn`).
+   - Require executable probes (`node -e`, `jshell`, truth-table/mutation checks inside the sandbox scratch dir) whenever feasible.
+   - Require structured `not_checked` entries (`{surface, material, reason}`); any item with `material: true` blocks approval at `ship-gate.sh` (`material_unchecked`).
+   - Require concrete `disposition_rationale` (empty for new/unchanged findings; at least one concrete sentence, >= 20 characters, whenever a prior finding becomes `fixed`, `withdrawn`, or downgraded to `minor`).
+4. **Approval is decided by recorded Receipt v2 and the findings ledger, not prose:** `receipt_version == 2`, `status == "ok"`, `cli_exit_code == 0`, `verdict == "approved"`, `open_blocking == 0`, `not_checked_material == 0`, matching `schemas/findings.json` SHA-256, valid base ancestry (partial diffs such as `-M HEAD^` are rejected with `partial_diff`), zero dissenting sessions on the same tree/patch (`review_disagreement`), and zero open ledger findings (`open_findings`).
 
 ## Dual-Model Heterogeneous Review (High-Risk Surfaces)
 
@@ -23,12 +27,16 @@ If Opus returns `status=refused` on a security review, do **not** reword the pro
 
 ## Round 2+ — Warm `--resume` Delta Re-Review
 
-1. Update `$REVIEW_WT` via `review-tree.sh` and generate `git range-diff` between the previous neutral commit and the new neutral commit.
-2. Invoke `claude-run.sh rereview -r "$(cat "$OUT_R1/session_id")" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$DELTA_MD" -o "$OUT_R2"` within the 1-hour cache window.
-3. Put the `range-diff` and every prior finding ID's disposition in stdin (`$DELTA_MD`); require Opus to check for secondary "fix A breaks B" regressions and emit updated statuses for every prior ID.
-4. **Circuit breaker:** `claude-run.sh` counts the rounds itself through `circuit-breaker.py` and exits `76` when the loop does not converge. Stop patching then, and do what `required_action` in `receipt.json` (and on stderr) says.
+1. Rebuild `$REVIEW_WT` at the **same path** via `review-tree.sh` and generate `git range-diff` between the previous neutral commit and the new neutral commit.
+2. Invoke `claude-run.sh rereview -r "$(cat "$OUT_R1/session_id")" -C "$REVIEW_WT" -s ./schemas/findings.json -p "$DELTA_MD" -o "$OUT_R2"`.
+3. Put the `range-diff` and every prior finding ID's disposition in stdin (`$DELTA_MD`); require Opus to check for secondary "fix A breaks B" regressions and emit updated statuses (`fixed` / `withdrawn` / `open`) with `evidence` (`executed` or `traced`) and concrete `disposition_rationale` for every prior blocking ID.
+4. **Findings ledger closure:** `circuit-breaker.py` tracks every blocking finding in `findings_ledger` (keyed by `<id>@<sid-prefix>`). Closing an open finding requires:
+   - `fixed`: any reviewer, `evidence` in `{"executed", "traced"}`, `disposition_rationale` >= 20 characters, AND changed code (both `tree` and `patch_id` differ from when it was open).
+   - `withdrawn` or downgrade to open `minor`: **only the originating session**, `evidence` in `{"executed", "traced"}`, and `disposition_rationale` >= 20 characters (allowed on the same tree).
+   - Omitting a prior blocker, downgrading without rationale, claiming `fixed` on unchanged code, or having another session withdraw it leaves the finding open (`REVIEW_NOT_SETTLED` on stderr; `ship-gate.sh` holds with `open_findings` or `review_disagreement`). A fresh reviewer approving the same tree after a blocker also holds with `review_disagreement`, even across branch renames; only `rereview -r <blocking-sid>` (with valid withdrawal), a real fix + `fixed`, or an explicit user `circuit-breaker.py override --scope <scope> --reason "<why>" --review <sid>` resolves it.
+5. **Circuit breaker:** `claude-run.sh` counts the rounds itself through `circuit-breaker.py` and exits `76` when the loop does not converge. Stop patching then, and do what `required_action` in `receipt.json` (and on stderr) says.
 
-**1-Hour Prompt-Cache TTL Budget (`< 50 min` target):** keeping a warm `--resume` `rereview` within the 1-hour prompt-cache window preserves prompt-cache hits (target `>= 80%` in `swarm-coordination/references/kpis.md`) and avoids cold cache re-warming. After fixing blockers, run fast targeted module tests first and dispatch `rereview` within `< 50 min`; run slow full-repository, Docker, or cross-module suites in parallel or once R1/R2 blockers converge (and always before `ship-gate.sh`).
+**Gates before speed:** every acceptance gate of the slice has to pass on the exact tree that is reviewed and shipped (`circuit-breaker.py test --gate <id>`), including full-repository, Docker and cross-module suites. A warm prompt cache is a saving, never a reason to defer a gate. Resume the reviewer from the same `$REVIEW_WT` path.
 
 ## When the Loop Trips (Exit `76`)
 
@@ -49,4 +57,7 @@ Tell the two kinds of `76` apart by stdout:
 - `ok <receipt>`: the review ran and its findings count, but it tripped the breaker (`circuit_breaker.phase == "record"`). Use its findings for the `implement` run.
 - `breaker_refused <receipt>`: refused before launch, so there are no findings (`circuit_breaker.phase == "preflight"`, zero cost). Resolve the breaker instead of calling again.
 
-**T3/T4 slices (`tier_routing`):** when a T3/T4 slice in `$GITDIR/collab/slices/*.json` matches the branch, `review` and `rereview` are refused with `76` as long as production source files changed without a successful `implement` run. Diffs that only touch docs, configuration, or tests pass. If the guard cannot tell what changed, it refuses as well: pass `-M origin/<base>`. An explicit, valid base branch replaces the default branch as the comparison base when it is distinct from `HEAD` (e.g. `develop`, `origin/release/1.0`) or remote-backed. Relative revisions, tags, raw commits, the current branch, `-M HEAD`, a `-M` that does not resolve, and a local throwaway branch at `HEAD` that hides committed history never narrow the change: the guard still counts everything since the default branch, or fails closed.
+**T3/T4 slices and missing slices (`architect_routing`, `tier_routing`, `slice_missing`):**
+- Once `$GITDIR/collab` has visible swarm state, production source changes with no slice contract for the branch are refused with `76` (`slice_missing`, `required_action=slice_init`; create one with `circuit-breaker.py slice-init`).
+- When a `T4-high-risk` slice (or a slice with a missing or malformed tier) matches the branch, `architect_routing` requires a real, non-synthetic `architect` run before `implement` or production reviews.
+- When a `T3-cross-file` or `T4-high-risk` slice matches the branch, `review` and `rereview` are refused with `76` (`tier_routing`) as long as production source files changed without a successful `implement` run. Diffs that only touch docs, configuration, or tests pass. If the guard cannot tell what changed, it refuses as well: pass `-M origin/<base>`. An explicit, valid base branch replaces the default branch as the comparison base when it is distinct from `HEAD` (e.g. `develop`, `origin/release/1.0`) or remote-backed. Relative revisions, tags, raw commits, the current branch, `-M HEAD`, a `-M` that does not resolve, and a local throwaway branch at `HEAD` that hides committed history never narrow the change: the guard still counts everything since the default branch, or fails closed.
