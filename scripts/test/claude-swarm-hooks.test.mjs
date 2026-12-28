@@ -1299,7 +1299,9 @@ describe("hooks: T3/T4 routing", () => {
   test("19: lowering the tier after a refusal does not help", () => {
     const repo = slicedRepo();
     assertDenied(edit(repo.work, repo.app));
-    assert.deepEqual(repo.state().slices["s-1"], { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
+    const { contract_sha256: shaHook19, ...s1Hook19 } = repo.state().slices["s-1"];
+    assert.match(shaHook19, /^[0-9a-f]{64}$/);
+    assert.deepEqual(s1Hook19, { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
     repo.slice("s-1", "T2-localized");
     assertDenied(edit(repo.work, repo.app), /tier=T3-cross-file/);
   });

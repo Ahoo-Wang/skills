@@ -703,16 +703,39 @@ case "$ROLE" in
 
     # claude keeps a directory for each working directory, named after its path, with the sessions that ran there. A
     # review needs only its own session: whoever else worked here may be the author, or another reviewer.
-    project_slug() {
-      local LC_ALL=C s=$1 out='' i ch # in other locales, [A-Za-z] matches accented letters too
-      for ((i = 0; i < ${#s}; i++)); do
-        ch=${s:i:1}
-        case "$ch" in
-          [A-Za-z0-9-]) out+=$ch ;;
-          *) out+=- ;;
+    #
+    # The name has a dash for every UTF-16 unit that is no ASCII letter or digit. Prints one line per spelling of the
+    # paths; without python3 there is a dash per byte.
+    project_slugs() {
+      python3 -B -I -S -c 'import os, re, sys, unicodedata
+for a in sys.argv[1:]:
+    s = os.fsencode(a).decode("utf-8", "replace")
+    for t in (unicodedata.normalize("NFC", s), s):
+        print(re.sub("[^A-Za-z0-9]", "-", re.sub("[\U00010000-\U0010ffff]", "--", t)))' "$@" 2>/dev/null ||
+        for a in "$@"; do printf '%s' "$a" | LC_ALL=C tr -c 'A-Za-z0-9' '-'; echo; done
+    }
+    # Whether claude keeps the sessions of this working directory in $1: the resumed one lies there, or the name says
+    # so, of which a long one is cut after 200 characters and ends with a hash.
+    is_own_project() {
+      local dir=$1 name=${1##*/} slug
+      [ -d "$dir" ] || return 1
+      if [ "$IS_RESUME" = 1 ] && [ -n "$SID" ]; then
+        case "$SID" in
+          */*) ;;
+          *) [ -f "$dir/$SID.jsonl" ] && return 0 ;;
         esac
-      done
-      printf '%s\n' "$out"
+      fi
+      while IFS= read -r slug; do
+        [ -n "$slug" ] || continue
+        if [ "${#slug}" -le 200 ]; then
+          [ "$name" = "$slug" ] && return 0
+        else
+          case "$name" in
+            "${slug:0:200}"-*) return 0 ;;
+          esac
+        fi
+      done <<<"$own_slugs"
+      return 1
     }
     claude_home=${CLAUDE_CONFIG_DIR:-${HOME_DIR:+$HOME_DIR/.claude}}
     case "$claude_home" in
@@ -724,28 +747,20 @@ case "$ROLE" in
       if [ "$ROLE" = audit ]; then
         add_deny_read_beside "$claude_projects" # it runs with --no-session-persistence
       else
-        cwd_slug=$(project_slug "$CWD")
-        cwd_logical_slug=$(project_slug "$CWD_LOGICAL")
+        own_slugs=$(project_slugs "$CWD" "$CWD_LOGICAL")
         for project in "$claude_projects"/*; do
           [ -e "$project" ] || [ -L "$project" ] || continue
-          case "${project##*/}" in
-            "$cwd_slug"|"$cwd_logical_slug")
-              [ -d "$project" ] || continue
-              for entry in "$project"/*; do
-                [ -e "$entry" ] || [ -L "$entry" ] || continue
-                case "${entry##*/}" in
-                  "$SID"|"$SID.jsonl") ;; # what `rereview -r` goes on with
-                  *.jsonl) add_deny_read_beside "$entry" ;;
-                  *)
-                    if [ -d "$entry" ] || [ -L "$entry" ]; then
-                      add_deny_read_beside "$entry"
-                    fi
-                    ;;
-                esac
-              done
-              ;;
-            *) add_deny_read_beside "$project" ;;
-          esac
+          if is_own_project "$project"; then
+            for entry in "$project"/* "$project"/.[!.]* "$project"/..?*; do
+              [ -e "$entry" ] || [ -L "$entry" ] || continue
+              case "${entry##*/}" in
+                "$SID"|"$SID.jsonl") ;; # what `rereview -r` goes on with
+                *) add_deny_read_beside "$entry" ;;
+              esac
+            done
+          else
+            add_deny_read_beside "$project"
+          fi
         done
       fi
     fi

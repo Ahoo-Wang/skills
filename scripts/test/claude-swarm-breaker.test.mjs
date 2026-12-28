@@ -1271,7 +1271,9 @@ describe("T3/T4 routing guard", () => {
     assert.match(r.stderr, /slice=s-1 tier=T3-cross-file/);
     assert.match(r.stderr, /src\/app\.py/);
     assert.equal(repo.state().breaker, null, "a guard is no stored breaker");
-    assert.deepEqual(repo.state().slices, { "s-1": { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] } });
+    const { contract_sha256: sha26, ...s1State26 } = repo.state().slices["s-1"];
+    assert.match(sha26, /^[0-9a-f]{64}$/);
+    assert.deepEqual(s1State26, { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
     assert.equal(repo.events("refuse")[0].rule, "tier_routing");
 
     // Uncommitted and untracked production files count as well.
@@ -1610,7 +1612,12 @@ describe("T3/T4 routing guard", () => {
       assertGuard(repo.preflight("review"), "tier_routing", "implement");
       assert.equal(repo.cb(["gate"]).status, 75);
       assert.equal(repo.override().status, 0);
-      assert.equal(repo.preflight("review").code, 0);
+      if (more.branch) {
+        // After waiving tier_routing on a slice moved to another branch, no contract remains for feat/sample.
+        assertGuard(repo.preflight("review"), "slice_missing", "slice_init");
+      } else {
+        assert.equal(repo.preflight("review").code, 0);
+      }
     }
 
     // A state file of an older version has no test_paths yet: they are locked at the next touch.
@@ -2147,7 +2154,9 @@ describe("helpers for hooks", () => {
     assert.deepEqual(repo.scopes(), {}, "nothing was stored");
 
     inspect(", record_touch=True");
-    assert.deepEqual(repo.state().slices["s-1"], { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
+    const { contract_sha256: shaInspect, ...s1Inspect } = repo.state().slices["s-1"];
+    assert.match(shaInspect, /^[0-9a-f]{64}$/);
+    assert.deepEqual(s1Inspect, { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
     repo.slice("s-1", "T1-trivial");
     assert.equal(inspect().routing_required, true, "the recorded touch holds the tier");
 
@@ -3527,5 +3536,115 @@ describe("Wave 1 R2 adversarial regressions (F-20, F-22..F-25)", () => {
     assert.equal(repo.state().slices["s-1"].routed, null);
     assert.equal(repo.implement().code, 0);
     assert.equal(repo.preflight("review").code, 0);
+  });
+});
+
+describe("Wave 1 R3 adversarial regressions (F-30/R3-1, F-31, R3-2)", () => {
+  test("F-30/R3-1 sub-case A: merge + follow-up prod commit on reused branch without new slice triggers slice_missing", () => {
+    const repo = slicedRepo("T2-localized", { "src/a.py": "a = 1\n" });
+    assert.equal(repo.review([], { receipt: approving(repo) }).code, 0);
+    assert.equal(repo.state().slices["s-1"].closed, true);
+
+    // Fast-forward merge s-1 into main and add new production code on the same branch without a new slice
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "merge", "-q", "--ff-only", "feat/sample");
+    git(repo.work, "checkout", "-q", "feat/sample");
+    repo.commit({ "src/b.py": "b = 1\n" });
+
+    assert.deepEqual(JSON.parse(repo.cb(["active-slice", "--base", "main"]).stdout), {});
+    assertGuard(repo.preflight("review", { base: "main" }), "slice_missing", "slice_init");
+    const held = repo.cb(["gate", "--base", "main"]);
+    assert.equal(held.status, 75, held.stdout + held.stderr);
+    assert.match(held.stdout, /rule=slice_missing required_action=slice_init/);
+  });
+
+  test("F-30/R3-1 sub-case B: approved review on empty branch (HEAD == base) never closes slice or records closed_head", () => {
+    const repo = new Repo();
+    repo.slice("s-1", "T2-localized", { forbidden_paths: ["secrets/**"] });
+    const emptyRev = repo.review([], { receipt: approving(repo) });
+    assert.equal(emptyRev.code, 0);
+    assert.equal(repo.state().slices["s-1"].closed, false);
+    assert.equal(repo.state().slices["s-1"].closed_head, undefined);
+
+    // Subsequent production commit on the branch still sees s-1 in force (never excluded as merged)
+    repo.commit({ "secrets/prod.env": "KEY=1\n" });
+    const active = JSON.parse(repo.cb(["active-slice", "--base", "main"]).stdout);
+    assert.deepEqual(active.slices.map((s) => s.slice_id), ["s-1"]);
+    assert.equal(active.slices[0].closed, false);
+  });
+
+  test("F-30 Variant A & F-31: slice-init --force and contract edits reopen a closed/merged slice; squash merge keeps old slice until removed or overwritten", () => {
+    // Variant A1: direct contract edit changes contract_sha256 -> reopens closed/merged slice
+    const edited = slicedRepo("T2-localized", { "src/a.py": "a = 1\n" });
+    assert.equal(edited.review([], { receipt: approving(edited) }).code, 0);
+    git(edited.work, "checkout", "-q", "main");
+    git(edited.work, "merge", "-q", "--ff-only", "feat/sample");
+    git(edited.work, "checkout", "-q", "feat/sample");
+    edited.commit({ "src/b.py": "b = 1\n" });
+    assert.deepEqual(JSON.parse(edited.cb(["active-slice", "--base", "main"]).stdout), {});
+    // Rewriting s-1 with a new contract automatically reopens it
+    edited.slice("s-1", "T2-localized", { allowed_paths: ["src/b.py"] });
+    const reopened = JSON.parse(edited.cb(["active-slice", "--base", "main"]).stdout);
+    assert.deepEqual(reopened.slices.map((s) => [s.slice_id, s.closed]), [["s-1", false]]);
+
+    // Variant A2: slice-init --force (even byte-identical!) clears closed/closed_head/contract_sha256 in state
+    const forced = slicedRepo("T2-localized", { "src/a.py": "a = 1\n" });
+    const initArgs = ["slice-init", "--force", "--id", "s-1", "--tier", "T2-localized", "--allowed", "src/**"];
+    assert.equal(forced.cb(initArgs).status, 0);
+    assert.equal(forced.review([], { receipt: approving(forced) }).code, 0);
+    git(forced.work, "checkout", "-q", "main");
+    git(forced.work, "merge", "-q", "--ff-only", "feat/sample");
+    git(forced.work, "checkout", "-q", "feat/sample");
+    forced.commit({ "src/b.py": "b = 1\n" });
+    assert.deepEqual(JSON.parse(forced.cb(["active-slice", "--base", "main"]).stdout), {});
+    assert.equal(forced.cb(initArgs).status, 0);
+    assert.equal(forced.state().slices["s-1"].closed, false);
+    assert.equal(forced.state().slices["s-1"].closed_head, undefined);
+    const afterForce = JSON.parse(forced.cb(["active-slice", "--base", "main"]).stdout);
+    assert.deepEqual(afterForce.slices.map((s) => [s.slice_id, s.closed]), [["s-1", false]]);
+
+    // F-31: squash merge does NOT auto-retire s-1; deleting s-1.json triggers slice_missing
+    const squashed = slicedRepo("T2-localized", { "src/a.py": "a = 1\n" });
+    assert.equal(squashed.review([], { receipt: approving(squashed) }).code, 0);
+    git(squashed.work, "checkout", "-q", "main");
+    git(squashed.work, "merge", "-q", "--squash", "feat/sample");
+    git(squashed.work, "commit", "-qm", "squash PR #1");
+    git(squashed.work, "checkout", "-q", "feat/sample");
+    squashed.commit({ "src/b.py": "b = 1\n" });
+    const stillActive = JSON.parse(squashed.cb(["active-slice", "--base", "main"]).stdout);
+    assert.deepEqual(stillActive.slices.map((s) => s.slice_id), ["s-1"]);
+    fs.rmSync(path.join(squashed.git, "collab/slices/s-1.json"));
+    assert.deepEqual(JSON.parse(squashed.cb(["active-slice", "--base", "main"]).stdout), {});
+    assert.equal(squashed.cb(["gate", "--base", "main"]).status, 75);
+  });
+
+  test("R3-2: T3 slice with prior implement + architect elevated to T4 holds even when a second slice s-2 is claimed (both open and closed)", () => {
+    for (const closeBeforeRaise of [false, true]) {
+      const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+      assert.equal(repo.implement().code, 0);
+      assert.equal(repo.run("architect").code, 0);
+      if (closeBeforeRaise) {
+        assert.equal(repo.review([], { receipt: approving(repo) }).code, 0);
+        assert.equal(repo.state().slices["s-1"].closed, true);
+      }
+
+      // Elevate s-1 to T4 and add a second T2 slice s-2 on the same branch
+      repo.slice("s-1", "T4-high-risk");
+      const s2File = repo.slice("s-2", "T2-localized");
+
+      // Claiming s-2 by id or file MUST NOT bypass s-1's post-design implement requirement
+      const pre = repo.preflight("review", { sliceFile: s2File });
+      assertGuard(pre, "tier_routing", "implement");
+      assert.equal(pre.cb.routing.slice_id, "s-1", `closeBeforeRaise=${closeBeforeRaise}`);
+
+      const held = repo.cb(["gate", "--slice-file", s2File]);
+      assert.equal(held.status, 75, `closeBeforeRaise=${closeBeforeRaise}: ${held.stdout + held.stderr}`);
+      assert.match(held.stdout, /rule=tier_routing .*slice=s-1/);
+
+      // active-slice also reports s-1 as open (reopened) and primary holder
+      const active = JSON.parse(repo.cb(["active-slice", "--base", "main"]).stdout);
+      assert.equal(active.slice_id, "s-1");
+      assert.equal(active.slices.find((s) => s.slice_id === "s-1").closed, false);
+    }
   });
 });

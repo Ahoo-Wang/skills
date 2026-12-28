@@ -141,6 +141,10 @@ def _is_real(object_id) -> bool:
     return isinstance(object_id, str) and object_id not in ("", "empty", "unbound", "no-head", "non-git")
 
 
+def _is_full_sha(value) -> bool:
+    return isinstance(value, str) and re.match(r"\A[0-9a-f]{40,64}\Z", value) is not None
+
+
 # They point git elsewhere, or change what `git diff` prints whatever its flags are.
 _GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF")
 
@@ -893,9 +897,12 @@ def _add_aliases(st: dict, aliases: list[str]) -> None:
 
 def _slice_info(path: str) -> dict:
     """What the guard needs of a slice file; raises OSError or ValueError."""
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    import hashlib
+
+    with open(path, "rb") as f:
+        raw = f.read()
         mtime_ns = os.fstat(f.fileno()).st_mtime_ns
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("root must be a JSON object")
     sid = data.get("slice_id")
@@ -909,6 +916,7 @@ def _slice_info(path: str) -> dict:
         "base_sha": base_sha.strip() if isinstance(base_sha, str) else "",
         "file": path,
         "mtime_ns": mtime_ns,
+        "contract_sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
@@ -962,7 +970,68 @@ def _rank_of(st: dict, info: dict) -> int:
 
 
 def _is_pending(st: dict, info: dict) -> bool:
-    return bool(_stage(_rank_of(st, info), st["slices"].get(info["slice_id"]) or {}))
+    entry = st["slices"].get(info["slice_id"]) or {}
+    if entry and _entry_rank(entry) < 4 <= tier_rank(info["tier"]):
+        entry = dict(entry, routed=None)  # as _touch_slice() will do
+    return bool(_stage(_rank_of(st, info), entry))
+
+
+def _is_closed(st: dict, info: dict) -> bool:
+    """Whether an approved review has closed this slice, and its file asks for no further run since."""
+    return bool(st["slices"].get(info["slice_id"], {}).get("closed")) and not _is_pending(st, info)
+
+
+def _sync_contract(entry: dict, info: dict) -> None:
+    """Note in `entry` which contract it is about. A closed slice whose contract has changed since is open again.
+
+    One that a version without digests has closed stays closed, but nothing proves that its file is still the same.
+    """
+    digest = info.get("contract_sha256")
+    if not digest or entry.get("contract_sha256") == digest:
+        return
+    if entry.get("closed"):
+        if not entry.get("contract_sha256"):
+            return
+        entry["closed"] = False
+        entry.pop("closed_head", None)
+    entry["contract_sha256"] = digest
+
+
+def _merged_slices(st: dict, infos: list[dict], run: dict) -> set[str]:
+    """The ids of the closed slices among `infos` whose reviewed commit the base of this checkout has already.
+
+    Nothing of such a slice is left to ship, so it stands for no further change. The base is never the one that a slice
+    names: a contract could retire itself with it. What git says is kept in `run`, so that asking again while the
+    lock is held starts no git.
+    """
+    for info in infos:
+        if info["slice_id"] in st["slices"]:
+            _sync_contract(st["slices"][info["slice_id"]], info)
+    heads = {}
+    for info in infos:
+        entry = st["slices"].get(info["slice_id"]) or {}
+        digest = entry.get("contract_sha256")
+        same = bool(digest) and digest == info.get("contract_sha256")
+        if same and _is_closed(st, info) and _is_full_sha(entry.get("closed_head")):
+            heads[info["slice_id"]] = entry["closed_head"]
+    if not heads or not run.get("cwd"):
+        return set()
+
+    cache = run.setdefault("_merged_cache", {})
+    if "base" not in cache:
+        ctx = resolve_git_context(run["cwd"])
+        cache["base"] = (_history_dir(ctx), _change_base(ctx, run["base"], "")) if ctx else ("", "")
+    history_dir, base = cache["base"]
+    if not base:
+        return set()
+
+    def is_merged(sha: str) -> bool:
+        key = (history_dir, base, sha)
+        if key not in cache:
+            cache[key] = _git(history_dir, "merge-base", "--is-ancestor", sha, base) is not None
+        return cache[key]
+
+    return {sid for sid, sha in heads.items() if is_merged(sha)}
 
 
 def _locked_slice(st: dict) -> str:
@@ -1006,7 +1075,10 @@ def _stored_slice(st: dict, slice_id: str) -> dict | None:
     """A slice whose file cannot be used, for _touch_slice() to fill in from its snapshot; None without one."""
     if slice_id not in st["slices"]:
         return None
-    return {"slice_id": slice_id, "branch": "", "tier": None, "test_paths": [], "base_sha": "", "file": None, "mtime_ns": 0}
+    return {
+        "slice_id": slice_id, "branch": "", "tier": None, "test_paths": [], "base_sha": "", "file": None, "mtime_ns": 0,
+        "contract_sha256": "",
+    }
 
 
 def select_active_slice(
@@ -1014,19 +1086,20 @@ def select_active_slice(
 ) -> dict | None:
     """The slice that the guard looks at, as its live description, or None."""
 
-    def is_open(sid: str) -> bool:
-        return not st["slices"].get(sid, {}).get("closed") or _needs_routing(st, sid)
+    def is_open(info: dict) -> bool:
+        return not _is_closed(st, info)
 
-    matching = [s for s in live if _on_branch(s, branches) and is_open(s["slice_id"])]
+    matching = [s for s in live if _on_branch(s, branches) and is_open(s)]
     current = st["current_slice"]
 
     def current_info() -> dict | None:
-        if not current or not is_open(current):
+        if not current:
             return None
         for info in matching:
             if info["slice_id"] == current:
                 return info
-        return _stored_slice(st, current)
+        stored = _stored_slice(st, current)
+        return stored if stored is not None and is_open(stored) else None
 
     named = slice_file if slice_file is not None and _claimable(slice_file, branches) else None
     if named is None and slice_id:
@@ -1092,7 +1165,8 @@ def _ran_before(gitdir: str, role: str, slice_id: str, branches: set, alone: boo
 def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: bool = True) -> dict:
     """Snapshot the slice in `st` (which the caller may or may not save), and describe it.
 
-    From the first touch on, the tier can only be raised, and `test_paths` stay what they were.
+    From the first touch on, the tier can only be raised, and `test_paths` stay what they were. A slice that waits
+    for a run is open, whatever has closed it before.
     Without `set_current`, the slice that holds the scope goes on holding it.
     """
     sid = info["slice_id"]
@@ -1106,8 +1180,11 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
         entry = {"tier": info["tier"], "routed": "implement" if built else None, "closed": False}
         if designed:
             entry["arch_routed"] = "architect"
+        if info.get("contract_sha256"):
+            entry["contract_sha256"] = info["contract_sha256"]
         st["slices"][sid] = entry
     else:
+        _sync_contract(entry, info)
         old_rank = _entry_rank(entry)
         new_rank = tier_rank(info["tier"])
         if new_rank > old_rank:
@@ -1122,17 +1199,22 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
         entry["test_paths"] = list(info.get("test_paths") or [])
     if set_current:
         st["current_slice"] = sid
+    stage = _stage(_entry_rank(entry), entry)
+    if stage:
+        entry["closed"] = False
+        entry.pop("closed_head", None)
     return {
         "slice_id": sid,
         "tier": entry.get("tier") or "",
         "routed": entry.get("routed"),
         "arch_routed": entry.get("arch_routed"),
-        "stage": _stage(_entry_rank(entry), entry),
+        "stage": stage,
         "closed": bool(entry.get("closed")),
         "live_tier": info["tier"],
         "test_paths": entry["test_paths"],
         "base_sha": info.get("base_sha") or "",
         "file": info.get("file"),
+        "contract_sha256": info.get("contract_sha256") or "",
     }
 
 
@@ -1313,8 +1395,9 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
     Keys: scope_key ("" when unknown), path, state (a private copy, or None when that file is corrupt),
     loaded (its JSON before this run touched it), infos (open breakers that apply), claimed (the files of
     those that apply only because of the branch that -B claims), active, holder ({slice_id, tier, stage} of the slice
-    that holds the scope, whatever the run claims, or None), has_slice (whether any contract is about this work),
-    warnings, ambiguous.
+    that holds the scope, whatever the run claims, or None), in_force (the slice files of this branch, without those
+    that are merged already), invalid_files (the names of the slice files nobody can read), has_slice (whether any
+    contract is about this work), warnings, ambiguous.
     `alias_fallback` lets commands without a session find the scope of a renamed branch.
     """
     repo, scopes = _load_repo(gitdir), _load_scopes(gitdir)
@@ -1359,11 +1442,12 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
     st = None
     if scope_key and not (entry and entry["corrupt"] is not None):
         st = _clone(entry["state"]) if entry else _new_scope_state(scope_key)
+    live, slice_warnings, invalid_files = load_slices_detailed(gitdir)
     view = {
         "scope_key": scope_key, "path": path, "state": st, "loaded": json.dumps(st),
         "infos": [i for i in infos if i], "claimed": claimed, "active": None, "branches": set(), "warnings": warnings,
         "ambiguous": not own and not resumed and any(i and i["level"] == "block" for i in everything),
-        "aliases": aliases, "holder": None, "has_slice": True,
+        "aliases": aliases, "holder": None, "has_slice": True, "in_force": [], "invalid_files": invalid_files,
     }
     if st is None:
         return view
@@ -1371,22 +1455,36 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
     branches = {run["branch"]} if run["branch"] else set()
     if (resumed or alias_fallback or not branches) and scope_key.startswith("branch:"):
         branches.add(scope_key[len("branch:") :])
-    live, slice_warnings = load_slices(gitdir)
     warnings += slice_warnings
-    slice_file = run["slice_file"]
+    slice_file, slice_id = run["slice_file"], run["slice_id"]
+    claim = slice_file["slice_id"] if slice_file else slice_id
     foreign = slice_file is not None and not _claimable(slice_file, branches)
     if foreign:
         warnings.append("WARNING: slice file ignored, it belongs to another branch than this run")
-    info, locked = _pick_slice(st, live, gitdir, branches, slice_file, run["slice_id"])
+    # A slice that is merged covers no further change of this branch, not even for a run that claims it.
+    candidates = [s for s in live if _claimable(s, branches)]
+    if slice_file is not None and not foreign:
+        candidates.append(slice_file)
+    retired = _merged_slices(st, candidates, run)
+    live = [s for s in live if s["slice_id"] not in retired]
+    for sid in sorted({claim, slice_id} & retired):
+        text = "WARNING: slice %s is merged already and covers no further change (slice-init --force opens it again)"
+        warnings.append(text % sanitize_message_token(sid))
+    if slice_file is not None and slice_file["slice_id"] in retired:
+        slice_file = None
+    if slice_id in retired:
+        slice_id = ""
+    info, locked = _pick_slice(st, live, gitdir, branches, slice_file, slice_id)
     if locked:
         entry = st["slices"][locked]
         view["holder"] = {"slice_id": locked, "tier": entry.get("tier") or "", "stage": _stage(_entry_rank(entry), entry)}
     # Claiming another slice does not release the scope from the one that holds it. But an architect or implement
     # run works on what it claims: that slice gets the credit, and no other one does when it is not known here.
-    claim = slice_file["slice_id"] if slice_file else run["slice_id"]
     superseded = bool(locked and claim and claim != locked)
     aside = superseded and run["role"] in ("architect", "implement")
-    if aside and slice_file:
+    if aside and claim in retired:
+        info = None
+    elif aside and slice_file:
         info = None if foreign else slice_file
     elif aside:
         info = _live_slice(live, branches, claim) or _stored_slice(st, claim)
@@ -1396,9 +1494,15 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
         text = "WARNING: slice %s is superseded by locked unrouted %s slice %s on this branch"
         if aside:
             text = "WARNING: slice %s is not known on this branch: the run counts for no slice, and %s slice %s stays unrouted"
+            if claim in retired:
+                text = text.replace("not known on this branch", "merged already")
         warnings.append(text % tuple(map(sanitize_message_token, (claim, st["slices"][locked]["tier"], locked))))
     view["branches"] = branches
-    view["has_slice"] = info is not None or any(_on_branch(s, branches) for s in live)
+    view["in_force"] = [
+        s for s in live if _on_branch(s, branches) or (s["slice_id"] == st["current_slice"] and _claimable(s, branches))
+    ]
+    active = view["active"]
+    view["has_slice"] = bool(view["in_force"]) or (active is not None and bool(active["file"] or active["stage"]))
     return view
 
 
@@ -1624,6 +1728,7 @@ def cmd_preflight(args) -> int:
             "session_id": run["resume"] or run["session_id"],
             "cwd": os.path.realpath(run["cwd"]),
             "routing": _routing_field(active),
+            "contract_sha256": (active.get("contract_sha256") or "") if active else "",
             # Blocking breakers of the same branch, slice or session that are stored under another scope.
             # They refused other roles, so the run that they asked for has to be able to resolve them.
             "related": [
@@ -1854,10 +1959,27 @@ def _reviewed_commit(gitdir: str, receipt: dict, aliases: list[str]) -> str:
     return head if isinstance(head, str) else ""
 
 
-def _judge_round(st: dict, active: dict | None, review: dict, log, closed_head: str = "") -> bool:
+def _closing_head(gitdir: str, receipt: dict, aliases: list[str]) -> str | None:
+    """The commit with which an approved review closes its slice.
+
+    None when the review saw no change, which closes nothing, and "" when git cannot tell which commit it was.
+    """
+    if receipt.get("patch_id") == "empty":
+        return None
+    head, base_sha = _reviewed_commit(gitdir, receipt, aliases), receipt.get("base_sha")
+    for sha in (head, base_sha):
+        if not _is_full_sha(sha) or not _git_line(gitdir, "rev-parse", "--verify", "--quiet", sha + "^{commit}"):
+            return ""
+    return None if _git(gitdir, "merge-base", "--is-ancestor", head, base_sha) is not None else head
+
+
+def _judge_round(
+    st: dict, active: dict | None, review: dict, log, closed_head: str | None = "", contract_sha256: str = ""
+) -> bool:
     """What the last round means now that `review` is in it; True when it tripped the breaker.
 
-    `closed_head` is the commit that was reviewed: a slice that this closes is done once that is merged.
+    `closed_head` is that of _closing_head(): a slice that this closes is done once that commit is merged.
+    `contract_sha256` is the contract that the review was started under.
     """
     rounds = st["rounds"]
     slice_entry = st["slices"].get(active["slice_id"]) if active else None
@@ -1869,13 +1991,14 @@ def _judge_round(st: dict, active: dict | None, review: dict, log, closed_head: 
         if st["breaker"] is not None and not _is_blocking(st["breaker"]):
             log("clear", "review approved", st["breaker"])
             st["breaker"] = None
-        if slice_entry is not None:
+        if slice_entry is not None and closed_head is not None:
             is_closed = not _stage(_entry_rank(slice_entry), slice_entry)
             slice_entry["closed"] = is_closed
+            slice_entry.pop("closed_head", None)
             if is_closed and closed_head:
                 slice_entry["closed_head"] = closed_head
-            elif not is_closed:
-                slice_entry.pop("closed_head", None)
+            if is_closed and contract_sha256:
+                slice_entry["contract_sha256"] = contract_sha256
         return False
 
     if slice_entry is not None:
@@ -2080,8 +2203,9 @@ def _record_locked(
         _add_to_round(st, sid, review, subject)
         _apply_ledger(st, sid, raw, review, receipt, subject, ticket.get("cwd") or "")
         # The branch of this run before any other name of the scope.
-        closed_head = _reviewed_commit(gitdir, receipt, list(dict.fromkeys(names + st["aliases"])))
-        tripped = _judge_round(st, active, review, log, closed_head)
+        closed_head = _closing_head(gitdir, receipt, list(dict.fromkeys(names + st["aliases"])))
+        contract_sha256 = ticket.get("contract_sha256") or ""
+        tripped = _judge_round(st, active, review, log, closed_head, contract_sha256)
         left = _open_note(st)
         if left and converged(st["rounds"][-1]):
             _warn("REVIEW_NOT_SETTLED: " + _sanitize_text(left, 600))
@@ -2913,26 +3037,6 @@ def _contracts():
     return module
 
 
-def _fork_point(run: dict) -> tuple[str, str]:
-    """(a repository that knows it, the commit where the checkout of a run leaves its base), or ("", "").
-
-    The base is found as in binding(): that of the run, else what review-tree.sh has noted down, else a trunk.
-    """
-    ctx = resolve_git_context(run["cwd"]) if run.get("cwd") else None
-    head = _git_line(ctx["worktree_root"], "rev-parse", "--verify", "--quiet", "HEAD") if ctx else ""
-    if not head:
-        return "", ""
-    noted = _read_text(os.path.join(ctx["git_dir"], "collab-base")).strip()
-    refs = [run["base"]] if run.get("base") else ([noted] if noted else []) + _trunks(run["branch"] or ctx["branch"])
-    places = list(dict.fromkeys([ctx["worktree_root"], _history_dir(ctx)]))
-    for ref in refs:
-        for place in places if ref and not ref.startswith("-") else ():
-            found = _git_line(place, "merge-base", ref, head)
-            if found:
-                return place, found
-    return "", ""
-
-
 def ship_slices(gitdir: str, run: dict) -> tuple[dict | None, list[dict], list[str]]:
     """(the slice that a branch ships under, all slices of the branch, the names of the slice files nobody can read).
 
@@ -2940,35 +3044,17 @@ def ship_slices(gitdir: str, run: dict) -> tuple[dict | None, list[dict], list[s
     file that cannot be read may be a contract of this branch, so whoever ships has to stop at it. A closed slice whose
     reviewed commit the base has already is left out: nothing of it is shipped any more.
     """
-    live, _, invalid_files = load_slices_detailed(gitdir)
     view = _view(gitdir, run, alias_fallback=True)
-    st, branches = view["state"], view["branches"]
+    st, branches, in_force, invalid_files = view["state"], view["branches"], view["in_force"], view["invalid_files"]
     if st is None:
         return None, [], invalid_files
-    live = [s for s in live if _on_branch(s, branches) or (s["slice_id"] == st["current_slice"] and _claimable(s, branches))]
-
-    def is_closed(s: dict) -> bool:
-        return bool(st["slices"].get(s["slice_id"], {}).get("closed")) and not _needs_routing(st, s["slice_id"])
-
-    def closed_at(s: dict) -> str:
-        sha = st["slices"].get(s["slice_id"], {}).get("closed_head") if is_closed(s) else None
-        return sha if isinstance(sha, str) and re.match(r"\A[0-9a-f]{40,64}\Z", sha) else ""
-
-    if any(map(closed_at, live)):
-        place, fork = _fork_point(run)
-
-        def is_merged(s: dict) -> bool:
-            sha = closed_at(s)
-            return bool(sha and fork) and _git(place, "merge-base", "--is-ancestor", sha, fork) is not None
-
-        live = [s for s in live if not is_merged(s)]
 
     def order(s: dict) -> tuple:
-        return is_closed(s), -_rank_of(st, s), s["slice_id"] != st["current_slice"], -s["mtime_ns"], s["slice_id"]
+        return _is_closed(st, s), -_rank_of(st, s), s["slice_id"] != st["current_slice"], -s["mtime_ns"], s["slice_id"]
 
-    ordered = sorted(live, key=order)
-    entries = [dict({k: s[k] for k in ("slice_id", "tier", "file")}, closed=is_closed(s)) for s in ordered]
-    holder = _holding_slice(st, live, branches)
+    ordered = sorted(in_force, key=order)
+    entries = [dict({k: s[k] for k in ("slice_id", "tier", "file")}, closed=_is_closed(st, s)) for s in ordered]
+    holder = _holding_slice(st, in_force, branches)
     if holder is not None and holder["file"]:
         return holder, entries, invalid_files
     return ordered[0] if ordered else None, entries, invalid_files
@@ -3040,6 +3126,17 @@ def cmd_slice_init(args) -> int:
         if os.path.lexists(path) and not args.force:
             _warn("ERROR: slice exists: %s (pass --force to replace it)" % path)
             return EX_ERROR
+        # Whatever a slice of this name was closed for, this contract is a new one. The state comes first: when only
+        # that gets written, the old contract is open again, which hides nothing.
+        for scope in _load_scopes(gitdir):
+            st = scope["state"]
+            if st is None or args.id not in st["slices"]:
+                continue
+            loaded_seq, entry = st["seq"], st["slices"][args.id]
+            entry["closed"] = False
+            entry.pop("closed_head", None)
+            entry.pop("contract_sha256", None)
+            _save_state(scope["path"], st, loaded_seq)
         atomic_write_json(path, row)
     print("SLICE_CREATED %s" % path)
     return 0

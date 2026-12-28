@@ -2412,6 +2412,53 @@ exec "${GH_SHIPS}/gh" "$@"
     assert.equal(git(switched.work, "ls-remote", "origin", "refs/heads/feat/other-same-sha"), "");
     assert.equal(git(switched.work, "ls-remote", "origin", "refs/heads/feat/x"), "");
   });
+
+  test("F-30/R3-1 & F-31: ship-gate.sh holds with slice_missing after merge+reuse without new slice, catches empty-branch approval, and reopens via slice-init --force", () => {
+    // Sub-case A: merge PR #1 into main, commit new prod code on reused branch without a new slice -> ship-gate.sh HOLDs (slice_missing)
+    const reused = new Repo();
+    reused.slice({ slice_id: "s-1", tier: "T2-localized", allowed_paths: ["src/app.py"] });
+    reused.approve({}, { defaultSlice: false });
+    git(reused.work, "checkout", "-q", "main");
+    git(reused.work, "merge", "-q", "--ff-only", "feat/x");
+    git(reused.work, "push", "-q", "origin", "main");
+    git(reused.work, "checkout", "-q", "feat/x");
+    write(path.join(reused.work, "src/followup.py"), "y = 1\n");
+    reused.commit();
+    // First confirm preflight itself refuses review with slice_missing (exit 76)
+    const preMiss = reused.cb(
+      "preflight", "--role", "review", "--branch", "feat/x", "--base", "origin/main",
+      "--session-id", "sid-miss", "--ticket", path.join(reused.out, "t-miss.json"), "--receipt", path.join(reused.out, "r-miss.json"),
+    );
+    assert.equal(preMiss.status, 76, preMiss.stdout + preMiss.stderr);
+    assert.match(preMiss.stderr, /rule=slice_missing/);
+    // Even with a valid recorded receipt from another branch, ship-gate.sh step 7 MUST HOLD with slice_missing
+    reused.approveElsewhere();
+    const rMissing = reused.shipGate();
+    reused.assertHold(rMissing, "slice_missing", { detail: "slice_missing" });
+    assert.match(rMissing.stdout, /rule=slice_missing/);
+
+    // Variant A: overwriting s-1 via slice-init --force reopens it and enforces its new scope/gates
+    reused.mustCb("slice-init", "--force", "--id", "s-1", "--tier", "T2-localized", "--allowed", "src/followup.py", "--gate", "check=false");
+    const rReopened = reused.shipGate();
+    reused.assertReject(rReopened, "missing_gate_evidence", { detail: "missing" });
+    reused.mustCb("slice-init", "--force", "--id", "s-1", "--tier", "T2-localized", "--allowed", "src/followup.py", "--gate", "check=true");
+    reused.mustCb("test", "--gate", "check", "--slice", "s-1");
+    reused.assertOk(reused.shipGate(), { slice_id: "s-1", tier: "T2-localized" });
+
+    // Sub-case B: approved review on empty branch (HEAD == main) does NOT close s-1; subsequent forbidden_paths commit is rejected
+    const emptyBr = new Repo();
+    git(emptyBr.work, "reset", "-q", "--hard", "main");
+    emptyBr.slice({
+      slice_id: "s-empty", tier: "T2-localized", allowed_paths: ["**"], forbidden_paths: ["secrets/**"],
+      acceptance_gates: [{ id: "g1", argv: ["false"] }],
+    });
+    emptyBr.approve({}, { defaultSlice: false });
+    write(path.join(emptyBr.work, "secrets/prod.env"), "SECRET=1\n");
+    emptyBr.commit();
+    emptyBr.approve({}, { defaultSlice: false });
+    const rForbid = emptyBr.shipGate();
+    emptyBr.assertReject(rForbid, "slice_scope_violation", { detail: "slice_scope_violation" });
+  });
 });
 
 test("no script leaves compiled Python in the plugin", () => {

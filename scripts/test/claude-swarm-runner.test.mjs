@@ -2352,6 +2352,71 @@ describe("Wave 1 R2 — runner regressions (F-21, F-26, F-28, F-29)", parallel, 
   });
 });
 
+describe("Wave 1 R3 — runner regressions (F-29/R3-3, F-33)", parallel, () => {
+  test("F-29/R3-3 & F-33: non-ASCII path project_slugs does not byte-split UTF-8, $SID.jsonl resume fallback works, and all non-$SID entries (incl. sessions-index.json and dotfiles) in own project dir are denied", async () => {
+    const repo = slicedRepo("T2-localized");
+    const unicodeWt = path.join(repo.home, "café", "repo-wt");
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "worktree", "add", "-q", unicodeWt, "feat/x");
+    const realUnicodeWt = fs.realpathSync(unicodeWt);
+
+    // Claude Code replaces each non-ASCII BMP character (1 UTF-16 code unit) with a single '-' (NOT 2 UTF-8 bytes!)
+    const ownSlug = realUnicodeWt.normalize("NFC").replace(/[^A-Za-z0-9]/g, "-");
+    assert.ok(ownSlug.includes("caf--repo-wt"), `expected 1 dash for é + 1 for / = '--', got ${ownSlug}`);
+    assert.ok(!ownSlug.includes("caf---repo-wt"), `must not byte-split UTF-8 é into '--' + '/': ${ownSlug}`);
+
+    const claudeCfg = path.join(repo.home, "claude-cfg-r3");
+    const ownProj = path.join(claudeCfg, "projects", ownSlug);
+    const otherProj = path.join(claudeCfg, "projects", "-some-other-repo");
+    const sessionsIndex = path.join(ownProj, "sessions-index.json");
+    const hiddenFile = path.join(ownProj, ".cache-meta");
+    const foreignJsonl = path.join(ownProj, "bbbb0000-0000-4000-8000-000000000002.jsonl");
+    write(sessionsIndex, '{"sessions":[]}\n');
+    write(hiddenFile, "secret\n");
+    write(foreignJsonl, '{"secret":"other"}\n');
+    write(path.join(otherProj, "other.jsonl"), "{}\n");
+
+    const env = { CLAUDE_CONFIG_DIR: claudeCfg, LC_ALL: "en_US.UTF-8" };
+    const rev = await repo.review([], { cwd: unicodeWt, env });
+    assertClear(rev);
+    const revDenied = deniedReads(rev);
+    assert.ok(!revDenied.includes(ownProj), "non-ASCII own project dir must stay readable (not byte-split)");
+    assert.ok(revDenied.includes(otherProj), "sibling project dir must be denied");
+    assert.ok(revDenied.includes(sessionsIndex), "F-33: sessions-index.json in own project dir must be denied");
+    assert.ok(revDenied.includes(hiddenFile), "F-33: hidden dotfile in own project dir must be denied");
+    assert.ok(revDenied.includes(foreignJsonl), "foreign .jsonl in own project dir must be denied");
+
+    // Plant rev's own session files in ownProj and verify rereview -r keeps $SID and $SID.jsonl readable while denying sessions-index.json
+    const ownJsonl = path.join(ownProj, `${rev.sid}.jsonl`);
+    const ownSubdir = path.join(ownProj, rev.sid);
+    write(ownJsonl, '{"turn":1}\n');
+    write(path.join(ownSubdir, "sub.txt"), "ok\n");
+    const rr = await repo.rereview(rev.sid, [], { cwd: unicodeWt, env });
+    assertClear(rr);
+    const rrDenied = deniedReads(rr);
+    assert.ok(!rrDenied.includes(ownProj), "own project dir stays readable on rereview");
+    assert.ok(!rrDenied.includes(ownJsonl), "own $SID.jsonl stays readable on rereview");
+    assert.ok(!rrDenied.includes(ownSubdir), "own $SID/ stays readable on rereview");
+    assert.ok(rrDenied.includes(sessionsIndex), "sessions-index.json stays denied on rereview");
+    assert.ok(rrDenied.includes(hiddenFile), "hidden dotfile stays denied on rereview");
+    assert.ok(rrDenied.includes(foreignJsonl), "foreign .jsonl stays denied on rereview");
+
+    // F-29 resume fallback: even if Claude used a hashed/unmatched project dir name, presence of $SID.jsonl identifies own project dir on rereview -r
+    const claudeCfgFallback = path.join(repo.home, "claude-cfg-r3-fallback");
+    const hashedProj = path.join(claudeCfgFallback, "projects", "-long-hashed-dir-9a8b7c6d");
+    const fbOwnJsonl = path.join(hashedProj, `${rev.sid}.jsonl`);
+    const fbIndex = path.join(hashedProj, "sessions-index.json");
+    write(fbOwnJsonl, '{"turn":1}\n');
+    write(fbIndex, '{"sessions":[]}\n');
+    const rrFallback = await repo.rereview(rev.sid, [], { cwd: unicodeWt, env: { CLAUDE_CONFIG_DIR: claudeCfgFallback } });
+    assertClear(rrFallback);
+    const fbDenied = deniedReads(rrFallback);
+    assert.ok(!fbDenied.includes(hashedProj), "resume fallback via $SID.jsonl must recognize hashed project dir");
+    assert.ok(!fbDenied.includes(fbOwnJsonl), "own $SID.jsonl stays readable in fallback dir");
+    assert.ok(fbDenied.includes(fbIndex), "sessions-index.json denied in fallback dir");
+  });
+});
+
 test("no run leaves bytecode in the plugin", () => {
   assert.deepEqual(fs.readdirSync(PLUGIN, { recursive: true }).filter((n) => /__pycache__|\.pyc$/.test(n)), []);
 });
