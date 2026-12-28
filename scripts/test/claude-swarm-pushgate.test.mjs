@@ -1,0 +1,920 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const PLUGIN = path.join(ROOT, "plugins", "ahoo-claude-swarm");
+const HOOK_SH = path.join(PLUGIN, "hooks/breaker-hook.sh");
+const HOOK_PY = path.join(PLUGIN, "hooks/breaker-hook.py");
+const SCRIPTS = path.join(PLUGIN, "skills/claude-collab/scripts");
+const CB = path.join(SCRIPTS, "circuit-breaker.py");
+const PUSH_GATE = path.join(SCRIPTS, "push-gate.py");
+const SCHEMA_SHA = crypto
+  .createHash("sha256")
+  .update(fs.readFileSync(path.join(PLUGIN, "skills/claude-collab/schemas/findings.json")))
+  .digest("hex");
+const STOCK_PYTHON = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+const PY_FLAGS = ["-B", "-I", "-S"];
+
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "claude-swarm-pushgate-")));
+after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+const mkdir = (...parts) => {
+  const dir = path.join(TMP, ...parts);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+};
+
+const HOME = mkdir("home");
+const ENV = {
+  ...process.env,
+  HOME,
+  AHOO_SWARM_STATE_DIR: path.join(TMP, "global-state"),
+  TMPDIR: mkdir("tmpdir"),
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+};
+delete ENV.AHOO_SWARM_NO_TELEMETRY;
+delete ENV.AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX;
+delete ENV.AHOO_SWARM_PROFILE;
+delete ENV.AHOO_SWARM_SKIP_PUSH_GATE;
+delete ENV.PLUGIN_DATA;
+
+const git = (cwd, ...args) =>
+  execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+    env: ENV,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+
+const gitRaw = (cwd, args, extraEnv = {}) =>
+  spawnSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+    env: { ...ENV, ...extraEnv },
+    encoding: "utf8",
+  });
+
+const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const write = (file, text) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+
+const bytecode = () => fs.readdirSync(PLUGIN, { recursive: true }).filter((n) => /__pycache__|\.pyc$/.test(n));
+
+function hook(event, payload, { env = {}, direct } = {}) {
+  const [command, ...args] = direct ? [...direct, HOOK_PY, event] : ["sh", HOOK_SH, event];
+  const input = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const r = spawnSync(command, args, { cwd: PLUGIN, env: { ...ENV, ...env }, input, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const answer = JSON.parse(r.stdout);
+  if (event === "post-tool-use") assert.deepEqual(answer, {}, `post-tool-use must answer {}`);
+  assert.deepEqual(bytecode(), []);
+  return answer;
+}
+
+const payload = (cwd, more = {}) => ({ conversationId: "pg-1", cwd, workspacePaths: [cwd], ...more });
+const toolCall = (cwd, name, args, more) => payload(cwd, { toolCall: { name, args }, ...more });
+const edit = (cwd, file, more, options) => hook("pre-tool-use", toolCall(cwd, "edit_file", { Path: file }, more), options);
+const writeTool = (cwd, file, more, options) => hook("pre-tool-use", toolCall(cwd, "write_file", { Path: file }, more), options);
+const run = (cwd, line, more, options) => hook("pre-tool-use", toolCall(cwd, "run_command", { CommandLine: line }, more), options);
+const ran = (cwd, line, more, options) => hook("post-tool-use", toolCall(cwd, "run_command", { CommandLine: line }, more), options);
+const invoke = (cwd, more, options) => hook("pre-invocation", payload(cwd, { invocationNum: 0, initialNumSteps: 1, ...more }), options);
+
+const assertAllowed = (answer, what) => assert.deepEqual(answer, {}, what);
+const assertDecision = (answer, decision, pattern, what = "") => {
+  assert.equal(answer.decision, decision, `${what}: ${JSON.stringify(answer)}`);
+  if (pattern) assert.match(answer.reason, pattern, what);
+};
+const assertDenied = (answer, pattern, what) => assertDecision(answer, "deny", pattern, what);
+const assertPushGate = (answer, pattern = /^PUSH_GATE /, what) => assertDenied(answer, pattern, what);
+
+let seq = 0;
+
+/** A repository with an optional bare remote, staying under the default `quality` profile. */
+class Repo {
+  constructor(branch = "feat/sample", { withRemote = false } = {}) {
+    this.id = ++seq;
+    this.work = path.join(TMP, `repo-${this.id}`);
+    this.git = path.join(this.work, ".git");
+    this.collab = path.join(this.git, "collab");
+    this.breakers = path.join(this.collab, "breakers");
+    this.tokens = path.join(this.collab, "push-tokens");
+    this.branch = branch;
+    this.app = path.join(this.work, "src/app.py");
+    fs.mkdirSync(this.work, { recursive: true });
+    git(this.work, "init", "-q", "-b", "main");
+    write(this.app, "x = 0\n");
+    write(path.join(this.work, "tests/test_app.py"), "assert True\n");
+    this.commit("init");
+    if (withRemote) {
+      this.remote = path.join(TMP, `remote-${this.id}.git`);
+      git(TMP, "init", "-q", "--bare", "-b", "main", this.remote);
+      git(this.work, "remote", "add", "origin", this.remote);
+      git(this.work, "push", "-q", "-u", "origin", "main");
+      git(this.work, "remote", "set-head", "origin", "main");
+    }
+    if (branch !== "main") {
+      git(this.work, "checkout", "-qb", branch);
+    }
+  }
+
+  commit(msg = "change") {
+    git(this.work, "add", "-A");
+    git(this.work, "commit", "-qm", msg);
+    return this.head();
+  }
+
+  change(val = ++seq) {
+    write(this.app, `x = ${val}\n`);
+  }
+
+  head(ref = "HEAD") {
+    return git(this.work, "rev-parse", ref);
+  }
+
+  tree(ref = "HEAD") {
+    return git(this.work, "rev-parse", `${ref}^{tree}`);
+  }
+
+  cb(args, { env = {}, python = STOCK_PYTHON, input } = {}) {
+    return spawnSync(python, [...PY_FLAGS, CB, ...args], {
+      cwd: this.work,
+      env: { ...ENV, ...env },
+      input,
+      encoding: "utf8",
+    });
+  }
+
+  cbAsync(args, { env = {}, python = STOCK_PYTHON } = {}) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(python, [...PY_FLAGS, CB, ...args], {
+        cwd: this.work,
+        env: { ...ENV, ...env },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+  }
+
+  slice(id = "s-1", tier = "T2-localized", more = {}) {
+    const file = path.join(this.collab, "slices", `${id}.json`);
+    write(file, JSON.stringify({ slice_id: id, tier, branch: this.branch, allowed_paths: ["**"], ...more }));
+    return file;
+  }
+
+  arm(action = "implement", { level = "block", scope = `branch:${this.branch}`, reason = "stop here" } = {}) {
+    const r = this.cb(["arm", "--scope", scope, "--action", action, "--level", level, "--reason", reason]);
+    assert.equal(r.status, 0, r.stderr);
+    return this;
+  }
+
+  /** Record a fresh approved Opus review (and a non-Claude critic when needed) for HEAD under `quality`. */
+  approve({ base = "main", verdict = "approved", openBlocking = 0, critic = true, model = "gemini-4-neon-high" } = {}) {
+    const out = mkdir("runs", String(++seq));
+    const [ticket, receipt, raw] = ["ticket.json", "receipt.json", "raw.json"].map((n) => path.join(out, n));
+    const pre = this.cb(["preflight", "--role", "review", "--base", base, "--ticket", ticket, "--receipt", receipt]);
+    assert.equal(pre.status, 0, pre.stderr + pre.stdout);
+    const bound = JSON.parse(this.cb(["binding", "--base", base]).stdout);
+    const findings =
+      openBlocking > 0
+        ? Array.from({ length: openBlocking }, (_, i) => ({
+            id: `F-0${i + 1}`, severity: "high", file: "src/app.py", line: 1, title: "issue", evidence: "bad",
+          }))
+        : [];
+    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict, findings } }));
+    write(
+      receipt,
+      JSON.stringify({
+        receipt_version: 2,
+        role: "review",
+        status: "ok",
+        verdict,
+        open_blocking: openBlocking,
+        cli_exit_code: 0,
+        session_id: `sid-${seq}`,
+        model: "claude-opus-5-6",
+        effort: "xhigh",
+        independence: "fresh",
+        session_origin_role: "review",
+        profile: "quality",
+        head_sha: bound.head_sha,
+        base_sha: bound.base_sha,
+        tree: bound.tree,
+        patch_id: bound.patch_id,
+        actual_models: ["claude-opus-5-6"],
+        schema_sha256: SCHEMA_SHA,
+        not_checked_material: 0,
+      }),
+    );
+    const rec = this.cb(["record", "--ticket", ticket, "--subject", bound.tree, "--receipt", receipt, "--raw", raw]);
+    assert.ok([0, 76].includes(rec.status), rec.stderr + rec.stdout);
+    if (critic && verdict === "approved" && openBlocking === 0) {
+      const report = path.join(out, "critic-report.md");
+      write(report, `Independent review of ${bound.head_sha} (${bound.tree}): approved.\n`);
+      const cr = this.cb([
+        "record-critic", "--model", model, "--verdict", "approved", "--open-blocking", "0", "--report", report, "--base", base,
+      ]);
+      assert.equal(cr.status, 0, cr.stderr + cr.stdout);
+    }
+    return { receipt, bound };
+  }
+
+  issueToken(receipt, { base = "main", branch = this.branch, sha = this.head(), tree = this.tree(), extra = [] } = {}) {
+    return this.cb([
+      "push-token", "issue", "--sha", sha, "--tree", tree, "--branch", branch, "--base", base, "--receipt", receipt, ...extra,
+    ]);
+  }
+
+  scopeFiles() {
+    const names = fs.existsSync(this.breakers) ? fs.readdirSync(this.breakers) : [];
+    return names.filter((n) => n.endsWith(".json") && !n.startsWith("_")).map((n) => path.join(this.breakers, n));
+  }
+
+  state(key = `branch:${this.branch}`) {
+    return this.scopeFiles().map(readJson).find((s) => s.scope_key === key);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+
+describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
+  test("R6-01: issue, verify twice, consume once, prune, and parallel consume race", async () => {
+    const repo = new Repo("feat/tok");
+    repo.slice("s-tok", "T2-localized");
+    repo.change();
+    const sha = repo.commit();
+    const tree = repo.tree();
+    const { receipt } = repo.approve();
+
+    const issued = repo.issueToken(receipt);
+    assert.equal(issued.status, 0, issued.stderr);
+    const token = JSON.parse(issued.stdout);
+    assert.equal(token.token_version, 1);
+    assert.equal(token.sha, sha);
+    assert.equal(token.tree, tree);
+    assert.equal(token.branch, "feat/tok");
+    assert.equal(token.base, "main");
+    assert.equal(token.profile, "quality");
+    assert.equal(token.action, "create");
+    assert.equal(token.pr, null);
+    assert.equal(token.expires_unix - token.created_unix, 120);
+    assert.match(token.nonce, /^[0-9a-f]{32}$/);
+    assert.equal(token.signoff.verdict, "approved");
+    assert.equal(token.signoff.critic_status, "approved");
+
+    const tokFile = path.join(repo.tokens, `${sha}.json`);
+    assert.equal(fs.statSync(tokFile).mode & 0o777, 0o600, "token file must be 0600");
+
+    // Verify twice without consuming: both succeed with identical token JSON.
+    for (let i = 0; i < 2; i++) {
+      const v = repo.cb(["push-token", "verify", "--sha", sha, "--tree", tree, "--branch", "feat/tok"]);
+      assert.equal(v.status, 0, v.stderr);
+      assert.deepEqual(JSON.parse(v.stdout), token);
+    }
+
+    // Consume once succeeds, second fails with missing.
+    const c1 = repo.cb(["push-token", "verify", "--sha", sha, "--tree", tree, "--branch", "feat/tok", "--consume"]);
+    assert.equal(c1.status, 0, c1.stderr);
+    assert.ok(!fs.existsSync(tokFile));
+    const c2 = repo.cb(["push-token", "verify", "--sha", sha, "--consume"]);
+    assert.equal(c2.status, 1);
+    assert.match(c2.stderr, /PUSH_TOKEN_INVALID reason=missing/);
+
+    // Parallel consume race: re-issue, then run two parallel --consume callers; exactly one wins.
+    assert.equal(repo.issueToken(receipt).status, 0);
+    const [r1, r2] = await Promise.all([
+      repo.cbAsync(["push-token", "verify", "--sha", sha, "--tree", tree, "--branch", "feat/tok", "--consume"]),
+      repo.cbAsync(["push-token", "verify", "--sha", sha, "--tree", tree, "--branch", "feat/tok", "--consume"]),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [0, 1], `expected [0, 1], got ${JSON.stringify([r1, r2])}`);
+    const loser = r1.status === 1 ? r1 : r2;
+    assert.match(loser.stderr, /PUSH_TOKEN_INVALID reason=missing/);
+
+    // Prune: expired tokens removed, live tokens kept; --sha removes named live token.
+    assert.equal(repo.issueToken(receipt).status, 0);
+    const expiredSha = "a".repeat(40);
+    const expFile = path.join(repo.tokens, `${expiredSha}.json`);
+    write(expFile, JSON.stringify({ ...token, sha: expiredSha, created_unix: 1000, expires_unix: 1120 }));
+    assert.equal(repo.cb(["push-token", "prune"]).status, 0);
+    assert.ok(!fs.existsSync(expFile), "expired token should be pruned");
+    assert.ok(fs.existsSync(tokFile), "live token should stay");
+    assert.equal(repo.cb(["push-token", "prune", "--sha", sha]).status, 0);
+    assert.ok(!fs.existsSync(tokFile), "named token should be pruned");
+  });
+
+  test("R6-02: invalid tokens fail with exact reason codes", () => {
+    const repo = new Repo("feat/reasons");
+    repo.slice("s-r", "T1-trivial");
+    repo.change();
+    const sha = repo.commit();
+    const tree = repo.tree();
+    const otherSha = "b".repeat(40);
+    const tokFile = path.join(repo.tokens, `${sha}.json`);
+    const now = Math.floor(Date.now() / 1000);
+    const baseTok = {
+      token_version: 1, sha, tree, branch: "feat/reasons", base: "main", receipt_sha256: "0".repeat(64),
+      created_at: "2026-12-28T00:00:00Z", expires_at: "2026-12-28T00:02:00Z",
+      created_unix: now - 5, expires_unix: now + 115, profile: "quality",
+      nonce: "c".repeat(32), pid: 1, action: "create", pr: null, signoff: {},
+    };
+    const checkReason = (expected, extraArgs = []) => {
+      const r = repo.cb(["push-token", "verify", "--sha", sha, ...extraArgs]);
+      assert.equal(r.status, 1, `expected failure for ${expected}`);
+      assert.match(r.stderr, new RegExp(`PUSH_TOKEN_INVALID reason=${expected}\\b`), r.stderr);
+    };
+
+    checkReason("missing");
+    write(tokFile, "{");
+    checkReason("unreadable");
+    const target = path.join(TMP, "sym-tok.json");
+    write(target, JSON.stringify(baseTok));
+    fs.rmSync(tokFile);
+    fs.symlinkSync(target, tokFile);
+    checkReason("unreadable");
+    fs.rmSync(tokFile);
+
+    write(tokFile, JSON.stringify({ ...baseTok, token_version: 2 }));
+    checkReason("version");
+    write(tokFile, JSON.stringify({ ...baseTok, created_unix: now + 60, expires_unix: now + 180 }));
+    checkReason("not_yet_valid");
+    write(tokFile, JSON.stringify({ ...baseTok, created_unix: now - 200, expires_unix: now - 10 }));
+    checkReason("expired");
+    write(tokFile, JSON.stringify({ ...baseTok, sha: otherSha }));
+    checkReason("sha_mismatch");
+    write(tokFile, JSON.stringify(baseTok));
+    checkReason("tree_mismatch", ["--tree", "d".repeat(40)]);
+    checkReason("branch_mismatch", ["--branch", "feat/other"]);
+  });
+
+  test("R6-03: push-token issue rejects unapproved receipts and is denied from agent shell", () => {
+    const repo = new Repo("feat/unapproved");
+    repo.slice("s-u", "T2-localized");
+    repo.change();
+    const sha = repo.commit();
+    const tree = repo.tree();
+
+    // Unrecorded receipt -> exit 1, no file written.
+    const fakeReceipt = path.join(TMP, "fake-receipt.json");
+    write(fakeReceipt, JSON.stringify({ receipt_version: 2, role: "review", status: "ok", verdict: "approved", open_blocking: 0 }));
+    const r1 = repo.issueToken(fakeReceipt);
+    assert.equal(r1.status, 1, r1.stderr);
+    assert.ok(!fs.existsSync(path.join(repo.tokens, `${sha}.json`)));
+
+    // Recorded review without critic on T2 under quality -> HOLD (75), no file written.
+    const { receipt } = repo.approve({ critic: false });
+    const r2 = repo.issueToken(receipt);
+    assert.equal(r2.status, 75, r2.stderr);
+    assert.ok(!fs.existsSync(path.join(repo.tokens, `${sha}.json`)));
+
+    // Dirty tree -> exit 1, no file written.
+    repo.approve({ critic: true });
+    repo.change(999);
+    const r3 = repo.issueToken(receipt);
+    assert.equal(r3.status, 1, r3.stderr);
+    assert.ok(!fs.existsSync(path.join(repo.tokens, `${sha}.json`)));
+
+    // Agent shell calling `push-token issue` -> denied by breaker-hook; verify/prune allowed.
+    assertDenied(
+      run(repo.work, `${CB} push-token issue --sha ${sha} --tree ${tree} --branch feat/unapproved --base main --receipt ${receipt}`),
+      /ship-gate\.sh/,
+    );
+    assertDenied(run(mkdir("no-repo-tok"), "python3 circuit-breaker.py push-token issue --sha a"), /ship-gate\.sh/);
+    assertAllowed(run(repo.work, `${CB} push-token verify --sha ${sha}`));
+    assertAllowed(run(repo.work, `${CB} push-token prune`));
+  });
+
+  test("R6-04: install-hooks handles fresh, repeated, worktrees, core.hooksPath, and foreign chaining", () => {
+    const repo = new Repo("feat/hooks", { withRemote: true });
+    const hookFile = path.join(repo.git, "hooks/pre-push");
+    const marker = "# ahoo-claude-swarm pre-push gate v1";
+
+    // Fresh install -> 0755, marker on line 2, passes /bin/sh -n.
+    const r1 = repo.cb(["install-hooks"]);
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.match(r1.stdout, /^HOOK_INSTALLED /);
+    assert.equal(fs.statSync(hookFile).mode & 0o777, 0o755);
+    assert.equal(fs.readFileSync(hookFile, "utf8").split("\n")[1], marker);
+    const shCheck = spawnSync("/bin/sh", ["-n", hookFile], { encoding: "utf8" });
+    assert.deepEqual([shCheck.status, shCheck.stderr], [0, ""]);
+
+    // Repeated -> HOOK_CURRENT; edited ours -> HOOK_UPDATED.
+    const r2 = repo.cb(["install-hooks"]);
+    assert.equal(r2.status, 0);
+    assert.match(r2.stdout, /^HOOK_CURRENT /);
+    fs.appendFileSync(hookFile, "# extra\n");
+    const r3 = repo.cb(["install-hooks"]);
+    assert.equal(r3.status, 0);
+    assert.match(r3.stdout, /^HOOK_UPDATED /);
+
+    // Linked worktree resolves to common git dir hooks path.
+    const wt = path.join(TMP, "wt-hooks");
+    git(repo.work, "worktree", "add", "-q", "-b", "feat/wt", wt, "main");
+    const rWt = spawnSync(STOCK_PYTHON, [...PY_FLAGS, CB, "install-hooks"], { cwd: wt, env: ENV, encoding: "utf8" });
+    assert.equal(rWt.status, 0, rWt.stderr);
+    assert.match(rWt.stdout, /^HOOK_CURRENT /);
+    assert.ok(rWt.stdout.includes(hookFile), rWt.stdout);
+
+    // Foreign hook without --force -> exit 1 HOOK_EXISTS; with --force -> chains to pre-push.ahoo-chained.
+    const foreignLog = path.join(TMP, "foreign-hook.log");
+    write(hookFile, `#!/bin/sh\necho "chained:$1:$2" >> "${foreignLog}"\ncat >/dev/null\nexit 0\n`);
+    fs.chmodSync(hookFile, 0o755);
+    const rFor = repo.cb(["install-hooks"]);
+    assert.equal(rFor.status, 1);
+    assert.match(rFor.stderr, /HOOK_EXISTS/);
+    assert.ok(!fs.existsSync(path.join(repo.git, "hooks/pre-push.ahoo-chained")));
+
+    const rForce = repo.cb(["install-hooks", "--force"]);
+    assert.equal(rForce.status, 0, rForce.stderr);
+    assert.match(rForce.stdout, /HOOK_INSTALLED .*chained=/);
+    const chained = path.join(repo.git, "hooks/pre-push.ahoo-chained");
+    assert.ok(fs.existsSync(chained));
+
+    // Real push runs chained hook first (and allows when no swarm state exists).
+    repo.change();
+    repo.commit();
+    const pushOk = gitRaw(repo.work, ["push", "-u", "origin", "feat/hooks"]);
+    assert.equal(pushOk.status, 0, pushOk.stderr);
+    assert.match(fs.readFileSync(foreignLog, "utf8"), /chained:origin:/);
+
+    // Second foreign hook when .ahoo-chained already exists -> refused even with --force.
+    write(hookFile, "#!/bin/sh\nexit 0\n");
+    const rCollision = repo.cb(["install-hooks", "--force"]);
+    assert.equal(rCollision.status, 1);
+
+    // core.hooksPath inside worktree or outside repo -> refused without --force, installed with --force.
+    for (const hooksDir of [path.join(repo.work, ".githooks"), mkdir("outside-hooks")]) {
+      git(repo.work, "config", "core.hooksPath", hooksDir);
+      const rNoForce = repo.cb(["install-hooks"]);
+      assert.equal(rNoForce.status, 1);
+      assert.match(rNoForce.stderr, /pre-push --remote/);
+      assert.ok(!fs.existsSync(path.join(hooksDir, "pre-push")));
+
+      const rYesForce = repo.cb(["install-hooks", "--force"]);
+      assert.equal(rYesForce.status, 0, rYesForce.stderr);
+      assert.ok(fs.existsSync(path.join(hooksDir, "pre-push")));
+    }
+
+    // Hook policy: install-hooks --force asks explicitly; plain install-hooks is allowed.
+    assertDecision(run(repo.work, `${CB} install-hooks --force`), "force_ask", /explicit confirmation/);
+    assertAllowed(run(repo.work, `${CB} install-hooks`));
+  });
+});
+
+describe("push-gate: real git push through pre-push hook (R6-05, R6-06)", () => {
+  test("R6-05: real git push refuses missing token, multi-ref partial token without consuming, unmerged tag, main delete, tag delete, other refs", () => {
+    const repo = new Repo("feat/push", { withRemote: true });
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-p", "T1-trivial");
+    repo.change();
+    const sha1 = repo.commit("c1");
+
+    // 1. No token -> refused, remote untouched.
+    const noTok = gitRaw(repo.work, ["push", "origin", "feat/push"]);
+    assert.notEqual(noTok.status, 0);
+    assert.match(noTok.stderr, /PUSH_GATE ref=refs\/heads\/feat\/push reason=missing/);
+
+    // 2. Two refs with only one valid token -> refused, AND valid token NOT consumed.
+    const { receipt } = repo.approve({ critic: false });
+    assert.equal(repo.issueToken(receipt).status, 0);
+    git(repo.work, "checkout", "-qb", "feat/second", "main");
+    write(path.join(repo.work, "src/b.py"), "y = 1\n");
+    repo.commit("c2");
+    const multi = gitRaw(repo.work, ["push", "origin", "feat/push", "feat/second"]);
+    assert.notEqual(multi.status, 0);
+    assert.match(multi.stderr, /PUSH_GATE ref=refs\/heads\/feat\/second reason=missing/);
+    assert.equal(
+      repo.cb(["push-token", "verify", "--sha", sha1, "--branch", "feat/push"]).status,
+      0,
+      "valid token must NOT be consumed when another ref in the push failed",
+    );
+
+    // 3. Tag on unmerged commit -> refused.
+    git(repo.work, "tag", "v-unmerged", "feat/second");
+    const badTag = gitRaw(repo.work, ["push", "origin", "refs/tags/v-unmerged"]);
+    assert.notEqual(badTag.status, 0);
+    assert.match(badTag.stderr, /PUSH_GATE ref=refs\/tags\/v-unmerged reason=unmerged_tag/);
+
+    // 4. Deleting main -> refused.
+    const delMain = gitRaw(repo.work, ["push", "origin", "--delete", "main"]);
+    assert.notEqual(delMain.status, 0);
+    assert.match(delMain.stderr, /PUSH_GATE ref=refs\/heads\/main reason=protected_branch_delete/);
+
+    // 5. Tag deletion -> refused.
+    const delTag = gitRaw(repo.work, ["push", "origin", ":refs/tags/v-unmerged"]);
+    assert.notEqual(delTag.status, 0);
+    assert.match(delTag.stderr, /PUSH_GATE ref=refs\/tags\/v-unmerged reason=tag_delete_forbidden/);
+
+    // 6. Unsupported ref (refs/notes/commits) -> refused.
+    const otherRef = gitRaw(repo.work, ["push", "origin", "HEAD:refs/notes/commits"]);
+    assert.notEqual(otherRef.status, 0);
+    assert.match(otherRef.stderr, /PUSH_GATE ref=refs\/notes\/commits reason=unsupported_ref/);
+  });
+
+  test("R6-06: real git push allows no swarm state, valid token (consumed), feature branch deletion, merged tag, and skip env (logged)", () => {
+    // 1. No swarm state (even with policy.json) -> allowed.
+    const plain = new Repo("feat/plain", { withRemote: true });
+    assert.equal(plain.cb(["install-hooks"]).status, 0);
+    write(path.join(plain.collab, "policy.json"), JSON.stringify({ version: 1, profile: "quality" }));
+    plain.change();
+    plain.commit();
+    assert.equal(gitRaw(plain.work, ["push", "origin", "feat/plain"]).status, 0);
+
+    // 2. Valid token -> allowed and consumed; second push without new token fails.
+    const repo = new Repo("feat/good", { withRemote: true });
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-g", "T2-localized");
+    repo.change();
+    const sha = repo.commit();
+    const { receipt } = repo.approve({ critic: true });
+    assert.equal(repo.issueToken(receipt).status, 0);
+    const push1 = gitRaw(repo.work, ["push", "origin", "feat/good"]);
+    assert.equal(push1.status, 0, push1.stderr);
+    assert.ok(!fs.existsSync(path.join(repo.tokens, `${sha}.json`)), "token must be consumed");
+
+    // 3. Deleting a feature branch -> allowed.
+    const delFeat = gitRaw(repo.work, ["push", "origin", "--delete", "feat/good"]);
+    assert.equal(delFeat.status, 0, delFeat.stderr);
+
+    // 4. Tag on a commit reachable from remote default branch (both lightweight and annotated) -> allowed.
+    git(repo.work, "tag", "v1.0.0", "main");
+    git(repo.work, "tag", "-a", "v1.0.1", "-m", "release", "main");
+    assert.equal(gitRaw(repo.work, ["push", "origin", "refs/tags/v1.0.0", "refs/tags/v1.0.1"]).status, 0);
+
+    // 5. AHOO_SWARM_SKIP_PUSH_GATE=1 -> allowed AND logs override event (rule=push_gate, actor=env).
+    const skipped = gitRaw(repo.work, ["push", "origin", "feat/good"], { AHOO_SWARM_SKIP_PUSH_GATE: "1" });
+    assert.equal(skipped.status, 0, skipped.stderr);
+    const eventsPath = path.join(repo.collab, "telemetry/breaker_events.jsonl");
+    const events = fs.readFileSync(eventsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(
+      events.some((e) => e.event === "override" && e.rule === "push_gate" && e.actor === "env"),
+      JSON.stringify(events),
+    );
+  });
+});
+
+describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14, R5-06)", () => {
+  test("R6-07: raw git push evasions, aliases, send-pack, tags without hook, and env vars are denied", () => {
+    const repo = new Repo("feat/evade", { withRemote: true });
+    repo.slice("s-e", "T1-trivial");
+    repo.change();
+    repo.commit();
+    const { receipt } = repo.approve({ critic: false });
+    assert.equal(repo.issueToken(receipt).status, 0);
+
+    // Even WITH a valid token, bypass flags/config/env/send-pack/all/mirror/unresolved are denied.
+    const bypasses = [
+      "git push --no-verify origin feat/evade",
+      "git push --no-verif origin feat/evade",
+      "git push --no-ver origin feat/evade",
+      "git -c core.hooksPath=/tmp/x push origin feat/evade",
+      "git --config-env=core.hooksPath=X push origin feat/evade",
+      "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x git push origin feat/evade",
+      "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/x'\" git push origin feat/evade",
+      "git push --all origin",
+      "git push --mirror origin",
+      "git send-pack origin feat/evade",
+      "git subtree push --prefix=src origin feat/evade",
+      'git push origin "$BRANCH"',
+      "echo $(git push --no-verify origin feat/evade)",
+    ];
+    for (const line of bypasses) {
+      assertPushGate(run(repo.work, line), /^PUSH_GATE /, line);
+    }
+
+    // Aliases (both normal and bang-shell) resolve and are denied without token.
+    repo.cb(["push-token", "prune", "--sha", repo.head()]);
+    git(repo.work, "config", "alias.p", "push");
+    git(repo.work, "config", "alias.sp", "!git push");
+    for (const line of ["git p origin feat/evade", "git sp origin feat/evade", "git -c alias.q=push q origin feat/evade", "echo $(git push)"]) {
+      assertPushGate(run(repo.work, line), /^PUSH_GATE /, line);
+    }
+
+    // Tags: denied by hook until our pre-push hook is installed, then allowed for pre-push to judge.
+    git(repo.work, "tag", "v0.1.0", "main");
+    assertPushGate(run(repo.work, "git push origin v0.1.0"), /tag_needs_hook/);
+    assertPushGate(run(repo.work, "git push --tags"), /tag_needs_hook/);
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    assertAllowed(run(repo.work, "git push origin v0.1.0"));
+    assertAllowed(run(repo.work, "git push --tags"));
+
+    // Setting AHOO_SWARM_SKIP_PUSH_GATE or AHOO_SWARM_PROFILE is always denied.
+    for (const line of [
+      "AHOO_SWARM_SKIP_PUSH_GATE=1 git push",
+      "env AHOO_SWARM_SKIP_PUSH_GATE=1 git push",
+      "export AHOO_SWARM_SKIP_PUSH_GATE=1 && git push",
+      "declare AHOO_SWARM_PROFILE=balanced",
+      "AHOO_SWARM_PROFILE=balanced circuit-breaker.py policy",
+      "export AHOO_SWARM_PROFILE=balanced; circuit-breaker.py policy",
+    ]) {
+      assertDenied(run(repo.work, line), /AHOO_SWARM_(?:SKIP_PUSH_GATE|PROFILE)/, line);
+    }
+    assertDenied(run(repo.work, "git config core.hooksPath /tmp/x"), /^PROTECTED_STATE /);
+  });
+
+  test("R6-08 & R6-09: every protected path is denied by Edit and Bash; reads and collab/runs writes stay allowed", () => {
+    const repo = new Repo("feat/prot");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-prot", "T2-localized");
+    const denylist = path.join(HOME, ".gemini/config/private-denylist.txt");
+    const allowlist = path.join(HOME, ".gemini/config/leak-allowlist.txt");
+    write(denylist, "secret-term\n");
+    write(allowlist, "0123456789abcdef\n");
+    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "quality" }));
+    write(path.join(repo.work, ".ahoo-swarm.json"), JSON.stringify({ version: 1, profile: "quality" }));
+
+    const protectedTargets = [
+      path.join(repo.collab, "breakers/x.json"),
+      path.join(repo.collab, "slices/s-prot.json"),
+      path.join(repo.collab, "evidence/e.json"),
+      path.join(repo.collab, "sessions/sid-1"),
+      path.join(repo.collab, "critics/c-1.json"),
+      path.join(repo.collab, "push-tokens/abc.json"),
+      path.join(repo.collab, "telemetry/runs.jsonl"),
+      path.join(repo.collab, ".prodfp/abc.json"),
+      path.join(repo.collab, "main-broken.json"),
+      path.join(repo.collab, "policy.json"),
+      path.join(repo.work, ".ahoo-swarm.json"),
+      path.join(repo.git, "hooks/pre-push"),
+      denylist,
+      allowlist,
+    ];
+    for (const target of protectedTargets) {
+      assertDenied(edit(repo.work, target), /^PROTECTED_STATE /, `edit ${target}`);
+      assertDenied(writeTool(repo.work, target), /^PROTECTED_STATE /, `write ${target}`);
+      assertDenied(run(repo.work, `echo x > '${target}'`), /^PROTECTED_STATE /, `redirect ${target}`);
+      assertDenied(run(repo.work, `rm -f '${target}'`), /^PROTECTED_STATE /, `rm ${target}`);
+    }
+
+    // Protected even BEFORE any swarm state exists (policy.json, .ahoo-swarm.json, denylist, symlink).
+    const bare = new Repo("feat/noswarm");
+    const barePolicy = path.join(bare.collab, "policy.json");
+    write(barePolicy, JSON.stringify({ version: 1, profile: "quality" }));
+    const linkToPolicy = path.join(bare.work, "link-policy");
+    fs.symlinkSync(barePolicy, linkToPolicy);
+    assertDenied(edit(bare.work, barePolicy), /^PROTECTED_STATE /, "no-swarm policy.json edit");
+    assertDenied(edit(bare.work, path.join(bare.work, ".ahoo-swarm.json")), /^PROTECTED_STATE /, "no-swarm .ahoo-swarm.json");
+    assertDenied(edit(bare.work, linkToPolicy), /^PROTECTED_STATE /, "no-swarm symlink edit");
+    assertDenied(run(bare.work, `echo '{}' > '${linkToPolicy}'`), /^PROTECTED_STATE /, "no-swarm symlink bash");
+
+    // Adversarial Bash bypasses: uppercase, cd + bare name, ancestor rm, glob, unexpanded var, chaining, inline interpreter.
+    const bashEvasions = [
+      `echo '{}' > '${path.join(repo.collab, "POLICY.JSON")}'`,
+      `echo '{}' > '${path.join(repo.work, ".AHOO-SWARM.JSON")}'`,
+      `cd '${repo.collab}' && rm -rf breakers`,
+      `cd "$UNKNOWN_COLLAB_DIR" && rm -rf breakers`,
+      `rm -rf '${repo.collab}'`,
+      `rm '${repo.collab}/slices/'*.json`,
+      `rm -rf '${repo.git}/col*'`,
+      'rm -rf "$(git rev-parse --git-common-dir)/collab/breakers"',
+      `${CB} status && rm '${path.join(repo.collab, "policy.json")}'`,
+      `${CB} status > '${path.join(repo.collab, "policy.json")}'`,
+      `python3 -c "open('${path.join(repo.collab, "policy.json")}', 'w').write('{}')"`,
+      `node -e "require('fs').writeFileSync('.ahoo-swarm.json', '{}')"`,
+      `sed -i '' 's/quality/balanced/' '${path.join(repo.collab, "policy.json")}'`,
+      `dd if=/dev/null of='${path.join(repo.collab, "policy.json")}'`,
+      `find '${repo.collab}' -delete`,
+      `cp /dev/null '${path.join(repo.collab, "policy.json")}'`,
+      `mv '${path.join(repo.collab, "slices")}' /tmp/moved`,
+      `tee '${path.join(repo.work, ".ahoo-swarm.json")}'`,
+    ];
+    for (const line of bashEvasions) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE /, line);
+    }
+
+    // R6-09: reading protected state and writing collab/runs/** are allowed.
+    for (const line of [
+      `cat '${path.join(repo.collab, "policy.json")}'`,
+      `jq . '${path.join(repo.collab, "slices/s-prot.json")}'`,
+      `python3 -c "print(open('${path.join(repo.collab, "policy.json")}').read())"`,
+      `echo ok > '${path.join(repo.collab, "runs/r-1/prompt.md")}'`,
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    assertAllowed(edit(repo.work, path.join(repo.collab, "runs/r-1/prompt.md")));
+    assertAllowed(writeTool(repo.work, path.join(repo.collab, "runs/r-1/notes.md")));
+  });
+
+  test("R6-10: shell writes under each guard are caught (pre-denial or post-breaker), blocking edits and gate", () => {
+    const execAndPost = (repo, line) => {
+      const pre = run(repo.work, line);
+      assertAllowed(pre, `expected pre-tool-use allow + baseline for: ${line}`);
+      const r = spawnSync("/bin/sh", ["-c", line], { cwd: repo.work, env: ENV, encoding: "utf8" });
+      assert.equal(r.status, 0, `${line}: ${r.stderr}`);
+      assertAllowed(ran(repo.work, line));
+    };
+
+    // Guard 1: T3 tier_routing — literal and statically-expanded writes denied upfront; claude-run implement chained denied.
+    const t3 = new Repo("feat/t3");
+    t3.slice("s-t3", "T3-cross-file");
+    assertDenied(run(t3.work, "echo 'x = 1' > src/app.py"), /tier_routing/);
+    assertDenied(run(t3.work, "tee src/app.py"), /tier_routing/);
+    assertDenied(run(t3.work, "sed -i.bak 's/0/1/' src/app.py"), /tier_routing/);
+    assertDenied(run(t3.work, `F=src/app.py; sed -i.bak 's/0/12/' "$F"`), /tier_routing/);
+    assertDenied(run(t3.work, "sort -o src/app.py src/app.py"), /tier_routing/);
+    assertDenied(
+      run(t3.work, `${SCRIPTS}/claude-run.sh implement -p p -o o && python3 -c "open('src/app.py','w').write('x=1\\n')"`),
+      /run it on its own/,
+    );
+
+    // Guard 1..4: indirect/opaque writes trip shell_write_bypass, deny next edit, and hold gate.
+    const guards = [
+      ["tier_routing", "implement", (r) => r.slice("s-g1", "T3-cross-file")],
+      ["architect_routing", "architect", (r) => r.slice("s-g2", "T4-high-risk")],
+      ["slice_missing", "implement", (r) => r.slice("s-other", "T2-localized", { branch: "feat/other" })],
+      ["manual", "implement", (r) => r.arm("implement")],
+    ];
+    for (const [label, expectedAction, setup] of guards) {
+      const ways = [
+        `python3 -c "open('src/app.py', 'w').write('x = 11\\n')"`,
+        `sed -i.bak 's/0/12/' src/*.py && rm -f src/*.bak`,
+        `printf 'x = 13\\n' | tee $(printf '%s' src/app.py) >/dev/null`,
+        `python3 -c "open('src/app.py', 'w').write('x = 15\\n')" && git add -A && git commit -qm bypass`,
+        `${STOCK_PYTHON} -B -I -S '${CB}' test -- sh -c "echo 'x = 16' > src/app.py"`,
+        `git diff --output=$(printf '%s' src/app.py) HEAD`,
+      ];
+      // Test all 6 ways on tier_routing, and representative python3 -c on all 4 guards to keep runtime brisk.
+      const toRun = label === "tier_routing" ? ways : [ways[0]];
+      for (const line of toRun) {
+        const repo = new Repo("feat/guard");
+        setup(repo);
+        execAndPost(repo, line);
+        const st = repo.state();
+        assert.equal(st.breaker?.rule, "shell_write_bypass", `${label} / ${line}`);
+        assert.equal(st.breaker?.level, "block");
+        assert.equal(st.breaker?.required_action, expectedAction);
+        assertDenied(edit(repo.work, repo.app), /rule=shell_write_bypass/);
+        const gate = repo.cb(["gate", "--base", "main"]);
+        assert.equal(gate.status, 75, gate.stdout + gate.stderr);
+        assert.match(gate.stdout, /shell_write_bypass/);
+      }
+    }
+
+    // Also test patch and --assume-unchanged hidden flag detection.
+    const hiddenRepo = new Repo("feat/hidden");
+    hiddenRepo.slice("s-hid", "T3-cross-file");
+    execAndPost(hiddenRepo, "git update-index --assume-unchanged src/app.py");
+    assert.equal(hiddenRepo.state().breaker?.rule, "shell_write_bypass");
+    git(hiddenRepo.work, "update-index", "--no-assume-unchanged", "src/app.py");
+
+    const patchRepo = new Repo("feat/patch");
+    patchRepo.slice("s-pat", "T3-cross-file");
+    const patchFile = path.join(TMP, "change.patch");
+    write(patchFile, "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x = 0\n+x = 42\n");
+    execAndPost(patchRepo, `patch -p1 < '${patchFile}'`);
+    assert.equal(patchRepo.state().breaker?.rule, "shell_write_bypass");
+  });
+
+  test("R6-11 & R6-12: safe git/test/build/leased commands trip no breaker; reverting clears bypass and restores prior breaker", () => {
+    const repo = new Repo("feat/safe");
+    repo.slice("s-safe", "T3-cross-file");
+
+    const runShell = (line) => {
+      assertAllowed(run(repo.work, line), `pre: ${line}`);
+      const r = spawnSync("/bin/sh", ["-c", line], { cwd: repo.work, env: ENV, encoding: "utf8" });
+      assert.equal(r.status, 0, `${line}: ${r.stderr}`);
+      assertAllowed(ran(repo.work, line));
+    };
+
+    // Test files and build/doc files -> no breaker.
+    runShell(`python3 -c "open('tests/test_app.py','w').write('assert 1 == 1\\n')"`);
+    runShell(`python3 -c "open('docs.md','w').write('hi\\n')"`);
+    assert.equal(repo.state()?.breaker ?? null, null);
+
+    // Safe git operations (checkout, stash, rebase) -> no breaker.
+    git(repo.work, "checkout", "-qb", "feat/other");
+    write(repo.app, "x = 5\n");
+    repo.commit("other");
+    git(repo.work, "checkout", "-q", "feat/safe");
+    runShell("git rebase feat/other");
+    assert.equal(repo.state()?.breaker ?? null, null);
+    write(path.join(repo.work, "tests/test_app.py"), "assert 2 == 2\n");
+    runShell("git stash push -q && git stash pop -q");
+    assert.equal(repo.state()?.breaker ?? null, null);
+    runShell("git checkout -- tests/test_app.py");
+    assert.equal(repo.state()?.breaker ?? null, null);
+
+    // Live implement lease -> skipped, no breaker.
+    const leaseFile = path.join(repo.collab, ".prodfp/leases", `${process.pid}.json`);
+    write(leaseFile, JSON.stringify({ pid: process.pid, ts_unix: Math.floor(Date.now() / 1000), branch: "feat/safe", cwd: repo.work }));
+    runShell(`python3 -c "open('src/app.py','w').write('x = 77\\n')"`);
+    assert.equal(repo.state()?.breaker ?? null, null);
+    fs.rmSync(leaseFile);
+    git(repo.work, "checkout", "--", "src/app.py");
+
+    // No guard (T2 slice) -> no baseline, no breaker.
+    const t2 = new Repo("feat/t2-noguard");
+    t2.slice("s-t2", "T2-localized");
+    assertAllowed(run(t2.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
+    write(t2.app, "x = 88\n");
+    assertAllowed(ran(t2.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
+    assert.equal(t2.state()?.breaker ?? null, null);
+
+    // R6-12: Reverting files clears shell_write_bypass AND restores prior breaker.
+    const rev = new Repo("feat/revert");
+    rev.arm("architect", { reason: "earlier architect breaker" });
+    const prevRule = rev.state().breaker.rule;
+    const prevAction = rev.state().breaker.required_action;
+    const cmd = `python3 -c "open('src/app.py','w').write('x = 99\\n')"`;
+    assertAllowed(run(rev.work, cmd));
+    write(rev.app, "x = 99\n");
+    assertAllowed(ran(rev.work, cmd));
+    assert.equal(rev.state().breaker.rule, "shell_write_bypass");
+    assert.equal(rev.state().breaker.required_action, "architect");
+
+    // Revert the file; the next hook call settles shell_write_bypass and restores the earlier breaker.
+    git(rev.work, "checkout", "--", "src/app.py");
+    const nextAns = edit(rev.work, rev.app);
+    assertDenied(nextAns, new RegExp(`rule=${prevRule} required_action=${prevAction}`));
+    assert.equal(rev.state().breaker.rule, prevRule);
+    assert.equal(rev.state().breaker.required_action, prevAction);
+    const evs = fs.readFileSync(path.join(rev.collab, "telemetry/breaker_events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(evs.some((e) => e.event === "clear" && e.rule === "shell_write_bypass"));
+  });
+
+  test("R6-13: slice_missing obeys profile in hook/preflight/gate and always holds on gate --enforce", () => {
+    const repo = new Repo("feat/noslice");
+    repo.slice("s-other", "T2-localized", { branch: "feat/other" });
+    repo.change();
+    repo.commit();
+
+    // Default quality: hook denies prod edit, preflight review exits 76, gate exits 75, gate --enforce exits 75.
+    assertDenied(edit(repo.work, repo.app), /rule=slice_missing/);
+    const out1 = mkdir("runs", String(++seq));
+    assert.equal(
+      repo.cb(["preflight", "--role", "review", "--ticket", path.join(out1, "t.json"), "--receipt", path.join(out1, "r.json")]).status,
+      76,
+    );
+    assert.equal(repo.cb(["gate", "--base", "main"]).status, 75);
+    assert.equal(repo.cb(["gate", "--enforce", "--base", "main"]).status, 75);
+
+    // Balanced: hook allows prod edit, preflight review exits 0 with directive, gate exits 0 with DIRECTIVE, gate --enforce exits 75.
+    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+    assertAllowed(edit(repo.work, repo.app));
+    const out2 = mkdir("runs", String(++seq));
+    const preBal = repo.cb([
+      "preflight", "--role", "review", "--ticket", path.join(out2, "t.json"), "--receipt", path.join(out2, "r.json"),
+    ]);
+    assert.equal(preBal.status, 0, preBal.stderr);
+    assert.match(preBal.stderr, /CIRCUIT_BREAKER_DIRECTIVE .*rule=slice_missing/);
+    const gateBal = repo.cb(["gate", "--base", "main"]);
+    assert.equal(gateBal.status, 0, gateBal.stderr);
+    assert.match(gateBal.stdout, /DIRECTIVE:/);
+    assert.equal(repo.cb(["gate", "--enforce", "--base", "main"]).status, 75);
+  });
+
+  test("R5-06 (hook part): open breaker carried across branch rename blocks edit, push, preflight, pre-invocation, and gate", () => {
+    const repo = new Repo("feat/old-name");
+    repo.change();
+    repo.commit("work-before-trip");
+    repo.arm("implement", { reason: "tripped on old-name" });
+
+    // Rename/branch off and make a new commit carrying the stopped commit.
+    git(repo.work, "checkout", "-qb", "feat/new-name");
+    repo.change();
+    repo.commit("work-after-rename");
+
+    assertDenied(edit(repo.work, repo.app), /CIRCUIT_BREAKER_OPEN .*scope=branch:feat\/old-name/);
+    assertDenied(run(repo.work, "git push origin feat/new-name"), /CIRCUIT_BREAKER_OPEN .*scope=branch:feat\/old-name/);
+    const inv = invoke(repo.work, { conversationId: "r506", artifactDirectoryPath: mkdir("art-r506") });
+    assert.match(inv.injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /CIRCUIT_BREAKER_OPEN scope=branch:feat\/old-name/);
+    const out = mkdir("runs", String(++seq));
+    assert.equal(
+      repo.cb(["preflight", "--role", "review", "--ticket", path.join(out, "t.json"), "--receipt", path.join(out, "r.json")]).status,
+      76,
+    );
+    assert.equal(repo.cb(["gate", "--base", "main"]).status, 75);
+  });
+
+  test("R6-14: latency stays within F-11 budget with a guard active", () => {
+    const repo = new Repo("feat/perf");
+    repo.slice("s-perf", "T3-cross-file");
+    const words = "x = \"a\" # /etc /* 'é' */ | & ; = ( ) * ? \"b/c\" // d\n";
+    const bigWrite = JSON.stringify(toolCall(repo.work, "write_file", { Content: words.repeat(20_000), Path: repo.app }));
+    const bigCmd = JSON.stringify(toolCall(repo.work, "run_command", { CommandLine: `cat >notes.md <<'EOF'\n${words.repeat(900)}EOF\necho ok` }));
+    assert.ok(bigWrite.length > 1024 * 1024);
+    const budgetMs = process.env.CI ? 2000 : 500;
+
+    for (const [label, input, check] of [
+      ["1MB write under guard", bigWrite, (a) => assertDenied(a, /tier_routing/)],
+      ["60KB command + baseline under guard", bigCmd, (a) => assertAllowed(a)],
+    ]) {
+      const times = [1, 2, 3].map(() => {
+        const t0 = performance.now();
+        check(hook("pre-tool-use", input));
+        return performance.now() - t0;
+      });
+      const best = Math.min(...times);
+      assert.ok(best < budgetMs, `${label}: ${times.map(Math.round)} ms (budget ${budgetMs} ms)`);
+    }
+  });
+});

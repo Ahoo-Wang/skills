@@ -42,7 +42,7 @@ probe() {
       collab=$p/.git/collab
       if [ -d "$collab/slices" ] || [ -d "$collab/breakers" ] || [ -d "$collab/claims" ] ||
         [ -d "$collab/runs" ] || [ -d "$collab/telemetry" ] || [ -d "$collab/evidence" ] ||
-        [ -d "$collab/sessions" ] ||
+        [ -d "$collab/sessions" ] || [ -d "$collab/critics" ] || [ -d "$collab/push-tokens" ] ||
         [ -f "$collab/main-broken.json" ] || [ -f "$p/.git/collab-gitdir" ]; then
         delegate
       fi
@@ -55,11 +55,18 @@ probe() {
   done
 }
 
-# Looks at $1 as at a path. Where a relative one starts is known only at the end.
+# Looks at $1 as at a path. Where a relative one starts is known only at the end. A symbolic link may lead to a file
+# that is protected everywhere, and only Python follows it.
 try() {
   case $1 in
-    /*) probe "$1" ;;
-    '~' | '~/'*) probe "${HOME-}${1#?}" ;;
+    /*)
+      [ ! -L "$1" ] || delegate
+      probe "$1"
+      ;;
+    '~' | '~/'*)
+      [ ! -L "${HOME-}${1#?}" ] || delegate
+      probe "${HOME-}${1#?}"
+      ;;
     *)
       below=$below$1$nl
       count=$((count + 1))
@@ -72,8 +79,17 @@ try() {
 [ "${#input}" -le 65536 ] || delegate
 
 case $input in
-  # An override asks the user even before there is any state.
+  # An override asks the user even before there is any state, and so do the hook of git and its tokens.
   *circuit-breaker*override* | *override*circuit-breaker*) delegate ;;
+  *circuit-breaker*install-hooks* | *install-hooks*circuit-breaker*) delegate ;;
+  *circuit-breaker*push-token* | *push-token*circuit-breaker*) delegate ;;
+  # What only the scripts or the user may write, in any repository and in any spelling that a Mac takes for the same.
+  *[Pp][Oo][Ll][Ii][Cc][Yy].[Jj][Ss][Oo][Nn]*) delegate ;;
+  *.[Aa][Hh][Oo][Oo]-[Ss][Ww][Aa][Rr][Mm].[Jj][Ss][Oo][Nn]*) delegate ;;
+  *[Pp][Rr][Ii][Vv][Aa][Tt][Ee]-[Dd][Ee][Nn][Yy][Ll][Ii][Ss][Tt]*) delegate ;;
+  *[Ll][Ee][Aa][Kk]-[Aa][Ll][Ll][Oo][Ww][Ll][Ii][Ss][Tt]*) delegate ;;
+  *[Pp][Rr][Ee]-[Pp][Uu][Ss][Hh]*) delegate ;;
+  *AHOO_SWARM_PROFILE* | *AHOO_SWARM_SKIP_PUSH_GATE*) delegate ;;
   # Some encoders write a slash as `\/`.
   *'\/'*) delegate ;;
 esac
@@ -146,6 +162,7 @@ done
 IFS=$nl
 for base in $bases; do
   for path in $below; do
+    [ ! -L "$base/$path" ] || delegate
     if [ -e "$base/${path%%/*}" ]; then
       probe "$base/$path" "$base"
     fi

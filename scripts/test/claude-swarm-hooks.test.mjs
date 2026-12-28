@@ -93,6 +93,7 @@ const assertDecision = (answer, decision, pattern, what = "") => {
   if (pattern) assert.match(answer.reason, pattern, what);
 };
 const assertDenied = (answer, pattern, what) => assertDecision(answer, "deny", pattern, what);
+const assertPushGate = (answer, what) => assertDenied(answer, /^PUSH_GATE /, what);
 
 /** The text that an answer to PreInvocation injects, or null. */
 const injected = (answer) => answer.injectSteps?.[0].systemMessage.systemMessage ?? null;
@@ -211,6 +212,26 @@ class Repo {
     return this;
   }
 
+  /** A valid push token for `branch` (default: checked-out branch) at its current commit and tree. */
+  writeToken(branch = this.branch) {
+    const ref = branch ? `refs/heads/${branch}` : "HEAD";
+    const sha = git(this.work, "rev-parse", ref);
+    const tree = git(this.work, "rev-parse", `${ref}^{tree}`);
+    const now = Math.floor(Date.now() / 1000);
+    const token = {
+      token_version: 1, sha, tree, branch, base: "main", receipt_sha256: "0".repeat(64),
+      created_at: new Date(now * 1000).toISOString().replace(/\.\d+Z$/, "Z"),
+      expires_at: new Date((now + 120) * 1000).toISOString().replace(/\.\d+Z$/, "Z"),
+      created_unix: now, expires_unix: now + 120, profile: "quality",
+      nonce: "a".repeat(32), pid: process.pid, action: "create", pr: null,
+      signoff: { tier_rank: 1, fresh: true, critic_status: "not_required", critics: [], profile: "quality", verdict: "approved" },
+    };
+    const file = path.join(this.collab, "push-tokens", `${sha}.json`);
+    write(file, JSON.stringify(token));
+    fs.chmodSync(file, 0o600);
+    return file;
+  }
+
   scopeFiles() {
     const names = fs.existsSync(this.breakers) ? fs.readdirSync(this.breakers) : [];
     return names.filter((n) => n.endsWith(".json") && !n.startsWith("_")).map((n) => path.join(this.breakers, n));
@@ -317,7 +338,7 @@ describe("hooks: edits while a breaker is open", () => {
     assertDenied(edit(repo.work, repo.app), /scope=branch:feat\/sample/);
     fs.writeFileSync(repo.scopeFiles()[0], "{");
     assertAllowed(edit(repo.work, repo.app));
-    assertAllowed(run(repo.work, "git push"));
+    assertPushGate(run(repo.work, "git push"), "corrupt scope state does not hold the push; the push gate does");
     repo.armRepo();
     assertDenied(run(repo.work, "git push"), /scope=repo/);
   });
@@ -407,7 +428,10 @@ describe("hooks: commands", () => {
     const push = (line = "git push -u origin HEAD") => run(repo.work, line);
     assertAllowed(push());
     repo.arm("implement", { level: "directive" });
-    assertAllowed(push(), "a directive refuses nothing");
+    assertPushGate(push(), "a directive refuses nothing; the push gate holds the raw push");
+    const dirToken = repo.writeToken();
+    assertAllowed(push(), "a directive refuses nothing with a valid token");
+    fs.rmSync(dirToken);
     repo.arm();
     const away = mkdir("away");
     const lines = [
@@ -434,9 +458,11 @@ describe("hooks: commands", () => {
     assertDenied(refused, /main-broken\.json[^]*AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1/);
     assert.match(refused.reason, /base=main sha=abc123 owner=lane_1_id_\n/);
     assert.ok(!/Ignore|rm -rf|[`$"]/.test(refused.reason), refused.reason);
-    for (const line of ["AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git push", "export AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1\ngit push", "env AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git push"]) {
-      assertAllowed(run(broken.work, line), line);
-    }
+    const fixLines = ["AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git push", "export AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1\ngit push", "env AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git push"];
+    for (const line of fixLines) assertPushGate(run(broken.work, line), line);
+    const fixToken = broken.writeToken();
+    for (const line of fixLines) assertAllowed(run(broken.work, line), `${line} (with token)`);
+    fs.rmSync(fixToken);
     for (const line of ["AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=0 git push", "AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git status; git push", "AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1; git push"]) {
       assertDenied(run(broken.work, line), /MAIN_BROKEN/, line);
     }
@@ -444,7 +470,9 @@ describe("hooks: commands", () => {
     fs.writeFileSync(path.join(broken.collab, "main-broken.json"), "[");
     assertDenied(run(broken.work, "git push"), /MAIN_BROKEN base=- sha=- owner=-/);
     fs.rmSync(path.join(broken.collab, "main-broken.json"));
-    assertAllowed(run(broken.work, "git push"));
+    assertPushGate(run(broken.work, "git push"));
+    broken.writeToken();
+    assertAllowed(run(broken.work, "git push"), "allowed with a valid token once main-broken is cleared");
   });
 
   test("F-09: a push is judged by the branches that it names", () => {
@@ -454,27 +482,33 @@ describe("hooks: commands", () => {
     const push = (more) => run(repo.work, `git push ${more}`);
     const OPEN = /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x /;
     for (const more of ["", "origin", "origin HEAD", "origin @", "origin HEAD:feat/ok", "origin feat/ok feat/x", "--tags"]) assertDenied(push(more), OPEN, more);
-    const clean = ["origin feat/ok", "-u origin feat/ok", "origin +feat/ok", "origin feat/ok --force", "origin refs/heads/feat/ok:refs/heads/feat/ok", "origin :feat/ok"];
-    for (const more of clean) assertAllowed(push(more), more);
-    assertAllowed(run(repo.work, 'B=feat/ok; git push origin "$B"'));
+    const cleanPush = ["origin feat/ok", "-u origin feat/ok", "origin +feat/ok", "origin feat/ok --force", "origin refs/heads/feat/ok:refs/heads/feat/ok"];
+    const clean = [...cleanPush, "origin :feat/ok"];
+    for (const more of cleanPush) assertPushGate(push(more), more);
+    assertAllowed(push("origin :feat/ok"), "pure deletion of a feature branch stays allowed");
+    assertPushGate(run(repo.work, 'B=feat/ok; git push origin "$B"'));
 
-    const named = [
+    const namedDeletes = ["origin :feat/x", "origin --delete feat/x", "origin -d feat/x"];
+    const namedPushes = [
       "origin feat/x", "origin feat/x:feat/x", "origin refs/heads/feat/x", "origin heads/feat/x", "origin +feat/x:refs/heads/other", "origin feat/x~0:refs/heads/other",
-      "origin feat/ok:feat/x", "origin :feat/x", "origin --delete feat/x", "origin -d feat/x", "-o ci.skip origin feat/x", "--push-option ci.skip origin feat/x",
+      "origin feat/ok:feat/x", "-o ci.skip origin feat/x", "--push-option ci.skip origin feat/x",
       "origin feat/ok feat/x --force-with-lease",
     ];
+    const named = [...namedPushes, ...namedDeletes];
     const all = ["--all origin", "origin --all", "--mirror origin", "origin --mir", "--branches origin", "origin :", "origin 'refs/heads/*:refs/heads/*'"];
     const unknown = ['origin "$BRANCH"', "origin $(git branch --show-current)", `origin ${sha}:refs/heads/other`];
     for (const branch of ["main", "feat/ok"]) {
       git(repo.work, "checkout", "-q", branch);
-      for (const more of ["", "origin", "origin HEAD", "origin HEAD:refs/heads/main", ...clean]) assertAllowed(push(more), `${branch}: ${more}`);
+      for (const more of ["", "origin", "origin HEAD", "origin HEAD:refs/heads/main", ...cleanPush]) assertPushGate(push(more), `${branch}: ${more}`);
+      assertAllowed(push("origin :feat/ok"), `${branch}: pure feature branch deletion`);
       for (const more of [...named, ...all]) assertDenied(push(more), OPEN, `${branch}: ${more}`);
       for (const more of unknown) assertDenied(push(more), /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x [^]*name that one literally/, `${branch}: ${more}`);
       assertDenied(run(repo.work, "B=feat/x; git push origin ${B}"), OPEN);
     }
-    // Nothing open, nothing refused; and the breaker of the repository holds every branch.
+    // Nothing open: pure feature branch deletions pass, while raw pushes hit the push gate; and repo breaker holds every branch.
     repo.override();
-    for (const more of [...named, ...all, ...unknown]) assertAllowed(push(more), more);
+    for (const more of namedDeletes) assertAllowed(push(more), more);
+    for (const more of [...namedPushes, ...all, ...unknown]) assertPushGate(push(more), more);
     repo.armRepo();
     for (const more of [...clean, ...all, ...unknown]) assertDenied(push(more), /scope=repo/, more);
   });
@@ -492,7 +526,7 @@ describe("hooks: commands", () => {
     const linked = path.join(TMP, "linked-git-dir");
     git(repo.work, "checkout", "-q", "main");
     git(repo.work, "worktree", "add", "-q", linked, "feat/sample");
-    assertAllowed(run(away, `git --git-dir=${repo.git} push`));
+    assertPushGate(run(away, `git --git-dir=${repo.git} push`));
     assertDenied(run(away, `git --git-dir=${repo.git}/worktrees/linked-git-dir push`), /scope=branch:feat\/sample/);
     assertDenied(run(repo.work, `git --git-dir=${linked}/.git push`), /scope=branch:feat\/sample/);
   });
@@ -1282,7 +1316,8 @@ describe("hooks: T3/T4 routing", () => {
     assert.match(refused.reason, /claude-run\.sh implement/);
     assertDenied(edit(repo.work, path.join(repo.work, "src/new.py")));
     for (const file of ["tests/test_app.py", "docs/guide.md", "build.gradle.kts"]) assertAllowed(edit(repo.work, path.join(repo.work, file)), file);
-    for (const file of ["slices/s-1.json", "runs/r-1/prompt.md"]) assertAllowed(edit(repo.work, path.join(repo.collab, file)), file);
+    assertDenied(edit(repo.work, path.join(repo.collab, "slices/s-1.json")), /^PROTECTED_STATE /, "slices/s-1.json");
+    assertAllowed(edit(repo.work, path.join(repo.collab, "runs/r-1/prompt.md")), "runs/r-1/prompt.md");
   });
 
   test("18: a slice that was implemented or waived, or is of a lower tier, is free", () => {
@@ -1339,10 +1374,15 @@ describe("hooks: T3/T4 routing", () => {
     git(repo.work, "worktree", "add", "-q", tree, "feat/sample");
     assertDenied(edit(repo.work, path.join(tree, "src/app.py")), /tier_routing/);
     assertAllowed(edit(repo.work, path.join(tree, "tests/test_app.py")));
-    for (const file of ["slices/s-1.json", "runs/r-1/probe.py"]) assertAllowed(edit(tree, path.join(repo.collab, file)), file);
+    assertDenied(edit(tree, path.join(repo.collab, "slices/s-1.json")), /^PROTECTED_STATE /, "slices/s-1.json");
+    assertAllowed(edit(tree, path.join(repo.collab, "runs/r-1/probe.py")), "runs/r-1/probe.py");
     repo.arm();
     assertDenied(edit(repo.work, path.join(tree, "tests/test_app.py")), /scope=branch:feat\/sample/);
-    assertAllowed(edit(repo.work, repo.app), "main is another scope");
+    const mainEdit = edit(repo.work, repo.app);
+    assertDenied(mainEdit, /rule=slice_missing/, "main has no slice while a swarm works under quality");
+    assert.ok(!mainEdit.reason.includes("CIRCUIT_BREAKER_OPEN"), mainEdit.reason);
+    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+    assertAllowed(edit(repo.work, repo.app), "main is allowed under balanced");
   });
 
   test("F-16 & F-21: approved test-only review and lower-tier slice files do not unlock production edits", () => {
@@ -1453,13 +1493,15 @@ describe("hooks: T3/T4 routing", () => {
     const app = path.join(tree, "src/app.py");
     const claude = (cwd, role) => run(cwd, `claude-run.sh ${role} -p p -o o`);
     const said = (work) => new Session({ work }).invoke(0, 1);
-    const assertFree = (what) => {
+    const assertFree = (what, hasSwarm = false) => {
       for (const cwd of places) {
-        for (const answer of [edit(cwd, app), run(cwd, "git push"), claude(cwd, "implement")]) assertAllowed(answer, `${what}: ${cwd}`);
+        for (const answer of [edit(cwd, app), claude(cwd, "implement")]) assertAllowed(answer, `${what}: ${cwd}`);
+        if (hasSwarm) assertPushGate(run(cwd, "git push"), `${what}: ${cwd}`);
+        else assertAllowed(run(cwd, "git push"), `${what}: ${cwd}`);
         assert.equal(said(cwd), null, `${what}: ${cwd}`);
       }
     };
-    assertFree("no swarm state");
+    assertFree("no swarm state", false);
     assertAllowed(claude(tree, "review"), "no swarm state");
 
     repo.arm();
@@ -1471,7 +1513,7 @@ describe("hooks: T3/T4 routing", () => {
     }
     assertDenied(run(mkdir("away"), `git -C ${tree} push`), OPEN);
     repo.override();
-    assertFree("the breaker is closed");
+    assertFree("the breaker is closed", true);
     assertDenied(claude(tree, "review"), /rule=slice_missing [^]*src\/app\.py/, "the author's repository has swarm state by now, and no slice");
 
     repo.slice("s-1", "T4-high-risk");
