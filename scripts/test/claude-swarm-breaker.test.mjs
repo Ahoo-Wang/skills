@@ -3079,18 +3079,21 @@ describe("slice contracts", () => {
     assert.equal(repo.implement({ slice: "s-2" }).code, 0);
     assert.equal(repo.review([], { slice: "s-2" }).code, 0);
     assert.equal(repo.state().slices["s-2"].closed, true);
-    assert.equal(repo.preflight("review", { slice: "s-1" }).code, 0);
-    assert.equal(repo.state().current_slice, "s-1");
-    // Open/current slice s-1 is preferred over closed s-2, and both appear in slices[].
+    assert.equal(repo.state().slices["s-1"].closed, true);
+    // A new open slice added after the approved review is preferred over closed s-2, and all appear in slices[].
+    const next = repo.slice("s-3", "T1-trivial");
+    assert.equal(repo.preflight("review", { slice: "s-3" }).code, 0);
+    assert.equal(repo.state().current_slice, "s-3");
     assert.deepEqual(active(), {
-      slice_id: "s-1", tier: "T1-trivial", file: low,
+      slice_id: "s-3", tier: "T1-trivial", file: next,
       slices: [
-        { slice_id: "s-1", tier: "T1-trivial", file: low, closed: false },
+        { slice_id: "s-3", tier: "T1-trivial", file: next, closed: false },
         { slice_id: "s-2", tier: "T3-cross-file", file: high, closed: true },
+        { slice_id: "s-1", tier: "T1-trivial", file: low, closed: true },
       ],
       invalid_files: [],
     });
-    assert.equal(active("--branch", "feat/sample").slice_id, "s-1");
+    assert.equal(active("--branch", "feat/sample").slice_id, "s-3");
     assert.deepEqual(JSON.parse(cb(["active-slice", "--gitdir", repo.git, "--branch", "feat/other"]).stdout).slice_id, "s-0");
 
     // Corrupt slice JSON causes non-zero exit and reports invalid_files.
@@ -3869,5 +3872,151 @@ describe("Wave 1 Final Fresh-Review regressions (QF-01, QF-02, QF-03, QF-07)", (
     assert.equal(approvedWarn.status, 0, approvedWarn.stdout + approvedWarn.stderr);
     assert.match(approvedWarn.stdout, /^APPROVED: approved$/m);
     assert.match(approvedWarn.stderr, /WARNING: breaker state of another scope is corrupt/);
+  });
+
+  test("QF-08 / R5-N1: deleted closed T3 contract fails closed after rebase or amend without merge, and retires only when base tip contains the commit or squashed tree", () => {
+    // A. Approve + rebase onto moved main + delete slice (NOT merged) -> HOLD missing_contract
+    const rebased = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(rebased.implement().code, 0);
+    assert.equal(rebased.review([], { receipt: approving(rebased) }).code, 0);
+    assert.equal(rebased.state().slices["s-1"].closed, true);
+
+    git(rebased.work, "checkout", "-q", "main");
+    write(path.join(rebased.work, "docs/other.md"), "unrelated main change\n");
+    git(rebased.work, "add", "-A");
+    git(rebased.work, "commit", "-qm", "main moves");
+    git(rebased.work, "checkout", "-q", "feat/sample");
+    git(rebased.work, "rebase", "-q", "main");
+    fs.rmSync(path.join(rebased.git, "collab/slices/s-1.json"));
+
+    const actReb = rebased.cb(["active-slice", "--base", "main"]);
+    assert.equal(actReb.status, 75, actReb.stdout + actReb.stderr);
+    assert.deepEqual(JSON.parse(actReb.stdout).missing_contracts, [{ slice_id: "s-1", tier: "T3-cross-file" }]);
+    const gateReb = rebased.cb(["gate", "--base", "main"]);
+    assert.equal(gateReb.status, 75, gateReb.stdout + gateReb.stderr);
+    assert.match(gateReb.stdout, /rule=missing_contract .*slice=s-1/);
+
+    // B. Approve + amend + delete slice (NOT merged) -> HOLD missing_contract
+    const amended = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(amended.implement().code, 0);
+    assert.equal(amended.review([], { receipt: approving(amended) }).code, 0);
+    write(path.join(amended.work, "src/app.py"), "x = 2\n");
+    git(amended.work, "add", "-A");
+    git(amended.work, "commit", "-q", "--amend", "--no-edit");
+    fs.rmSync(path.join(amended.git, "collab/slices/s-1.json"));
+
+    const gateAmend = amended.cb(["gate", "--base", "main"]);
+    assert.equal(gateAmend.status, 75, gateAmend.stdout + gateAmend.stderr);
+    assert.match(gateAmend.stdout, /rule=missing_contract .*slice=s-1/);
+
+    // C. Squash-merge into main + delete slice retires cleanly (even before resetting feat/sample onto main, and after)
+    const squashed = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(squashed.implement().code, 0);
+    assert.equal(squashed.review([], { receipt: approving(squashed) }).code, 0);
+    fs.rmSync(path.join(squashed.git, "collab/slices/s-1.json"));
+    assert.equal(squashed.cb(["gate", "--base", "main"]).status, 75);
+
+    git(squashed.work, "checkout", "-q", "main");
+    git(squashed.work, "merge", "-q", "--squash", "feat/sample");
+    git(squashed.work, "commit", "-qm", "squash PR");
+    // Main also advances with another unrelated commit; merge-tree with main tip still yields main^{tree}
+    write(path.join(squashed.work, "docs/later.md"), "later\n");
+    git(squashed.work, "add", "-A");
+    git(squashed.work, "commit", "-qm", "later main commit");
+    git(squashed.work, "checkout", "-q", "feat/sample");
+
+    const beforeReset = squashed.cb(["active-slice", "--base", "main"]);
+    assert.equal(beforeReset.status, 0, beforeReset.stdout + beforeReset.stderr);
+    assert.deepEqual(JSON.parse(beforeReset.stdout), {});
+
+    git(squashed.work, "reset", "-q", "--hard", "main");
+    const afterReset = squashed.cb(["active-slice", "--base", "main"]);
+    assert.equal(afterReset.status, 0, afterReset.stdout + afterReset.stderr);
+    assert.deepEqual(JSON.parse(afterReset.stdout), {});
+  });
+
+  test("R5-N2: --skip-worktree + rm in non-sparse checkout skips gate evidence, while sparseCheckout=true stays clean", () => {
+    // Non-sparse checkout: --skip-worktree + deleting tracked file must count as dirty_tree
+    const nonSparse = new Repo();
+    nonSparse.slice("s-rm", "T2-localized", { acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    git(nonSparse.work, "update-index", "--skip-worktree", "src/app.py");
+    fs.rmSync(path.join(nonSparse.work, "src/app.py"));
+    assert.equal(git(nonSparse.work, "status", "--porcelain"), "");
+    const rRm = nonSparse.cb(["test", "--gate", "unit", "--slice", "s-rm"]);
+    assert.equal(rRm.status, 0);
+    assert.match(rRm.stderr, /^GATE_EVIDENCE_SKIPPED gate=unit reason=dirty_tree$/m);
+    assert.equal(fs.existsSync(path.join(nonSparse.git, "collab/evidence")), false);
+
+    // Sparse checkout (core.sparseCheckout=true): absent S entry is legitimate and writes evidence cleanly
+    const sparse = new Repo();
+    sparse.commit({ "docs/keep.md": "keep\n" });
+    sparse.slice("s-sp", "T2-localized", { acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    git(sparse.work, "config", "core.sparseCheckout", "true");
+    git(sparse.work, "update-index", "--skip-worktree", "src/app.py");
+    fs.rmSync(path.join(sparse.work, "src/app.py"));
+    const rSp = sparse.cb(["test", "--gate", "unit", "--slice", "s-sp"]);
+    assert.equal(rSp.status, 0, rSp.stdout + rSp.stderr);
+    assert.doesNotMatch(rSp.stderr, /GATE_EVIDENCE_SKIPPED/);
+    assert.equal(fs.existsSync(path.join(sparse.git, "collab/evidence")), true);
+  });
+
+  test("QF-10: approved review closes every routed slice in force on the branch so 2-slice T3 merge+cleanup does not leave a permanent HOLD", () => {
+    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    repo.slice("s-2", "T3-cross-file", { allowed_paths: ["src/**"], acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    assert.equal(repo.implement({ slice: "s-1" }).code, 0);
+    assert.equal(repo.cb(["test", "--", "true"]).status, 0);
+    assert.equal(repo.implement({ slice: "s-2" }).code, 0);
+
+    const rev = repo.review([], { receipt: approving(repo) });
+    assert.equal(rev.code, 0);
+    const st = repo.state();
+    assert.equal(st.slices["s-1"].closed, true);
+    assert.equal(st.slices["s-2"].closed, true);
+    assert.equal(st.slices["s-1"].closed_head, st.slices["s-2"].closed_head);
+    assert.ok(st.slices["s-1"].contract_sha256);
+    assert.ok(st.slices["s-2"].contract_sha256);
+    assert.notEqual(st.slices["s-1"].contract_sha256, st.slices["s-2"].contract_sha256);
+
+    // Squash-merge into main and clean up both slice files
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "merge", "-q", "--squash", "feat/sample");
+    git(repo.work, "commit", "-qm", "squash 2-slice PR");
+    git(repo.work, "checkout", "-q", "feat/sample");
+    git(repo.work, "reset", "-q", "--hard", "main");
+    fs.rmSync(path.join(repo.git, "collab/slices/s-1.json"));
+    fs.rmSync(path.join(repo.git, "collab/slices/s-2.json"));
+
+    const act = repo.cb(["active-slice", "--base", "main"]);
+    assert.equal(act.status, 0, act.stdout + act.stderr);
+    assert.deepEqual(JSON.parse(act.stdout), {});
+    assert.equal(repo.cb(["gate", "--base", "main"]).status, 0);
+  });
+
+  test("QF-11: printed override command waives missing_contract on a multi-alias scope when a contract moved to an older alias", () => {
+    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(repo.implement().code, 0);
+    // Give the scope two more branch aliases: feat/mid and feat/new (scope_key remains branch:feat/sample)
+    const st = repo.state();
+    st.aliases.push("branch:feat/mid", "branch:feat/new");
+    const breakerFile = path.join(repo.breakers, fs.readdirSync(repo.breakers).find((n) => n.includes("feat-sample")));
+    fs.writeFileSync(breakerFile, JSON.stringify(st, null, 2) + "\n");
+
+    // Move s-1.json to the older alias feat/mid while checked out on feat/new
+    git(repo.work, "checkout", "-q", "-b", "feat/new");
+    repo.branch = "feat/new";
+    repo.slice("s-1", "T3-cross-file", { branch: "feat/mid" });
+    repo.slice("s-2", "T1-trivial", { branch: "feat/new" });
+
+    const gated = repo.cb(["gate", "--base", "main"]);
+    assert.equal(gated.status, 75, gated.stdout + gated.stderr);
+    assert.match(gated.stdout, /rule=missing_contract .*slice=s-1/);
+    const m = gated.stdout.match(/override --scope (\S+)/);
+    assert.ok(m, "gate output must include printed override --scope command");
+
+    // Running the exact printed scope waives s-1 cleanly
+    const waived = repo.override("moved to old alias", { scope: m[1] });
+    assert.equal(waived.status, 0, waived.stdout + waived.stderr);
+    assert.match(waived.stdout, /missing contract for slice s-1 waived/);
+    assert.equal(repo.cb(["gate", "--base", "main"]).status, 0);
   });
 });

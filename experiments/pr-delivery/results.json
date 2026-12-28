@@ -43,7 +43,7 @@
   },
   {
     "date": "2026-12-28",
-    "skill": "e7df8e9b586f",
+    "skill": "9f03af01b10a",
     "change": "owner",
     "why": "Wire ship-gate.sh and ship.sh into Wave 1 circuit-breaker.py verification: verify recorded non-synthetic Receipt v2 authenticity, base ancestry (rejecting partial-diff reviews), schema digest, material not_checked items, anti-verdict-shopping review_disagreement, unsettled findings_ledger entries, and corrupt foreign scopes via circuit-breaker.py approval; automatically discover and enforce the branch's active slices via active-slice (additive with --slice, rejecting slice_branch_mismatch and invalid_slice, and holding on missing_contract for deleted/moved unmerged T3/T4 contracts); enforce --ignore-submodules=none and --no-relative across worktree cleanliness, scope, and overlap diffs from any subdirectory; hold on slice_missing, missing_contract, T4 architect_routing, and T3/T4 tier_routing via gate; enforce tree-bound acceptance gate evidence via evidence (including needs_merged_tree on same-file base movement); record detail, slice_id, and tier on ship_events.jsonl; and update SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/51"

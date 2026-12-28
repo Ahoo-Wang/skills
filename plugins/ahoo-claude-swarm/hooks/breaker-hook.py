@@ -702,6 +702,15 @@ def _judge_claude_run(cmd: _Command) -> dict:
     if res["tripped"]:
         # Nothing is stored yet, so nobody could resolve it: claude-run.sh opens this breaker, free of charge.
         return {}
+    if res["rule"] == "slice_missing" and "-o" in given and not own_run:
+        # Only the shell knows where this run writes to, and that alone is no swarm yet. Where there is nothing but
+        # runs, claude-run.sh decides: its preflight knows the directory, and asks before it pays.
+        try:
+            collab_entries = [n for n in os.listdir(os.path.join(gitdir, "collab")) if not n.startswith(".")]
+        except OSError:
+            collab_entries = []
+        if set(collab_entries) <= {"runs"}:
+            return {}
     if res["rule"] in ("tier_routing", "architect_routing", "slice_missing") and not sure:
         return {}
     return _decision("deny", res["message"])

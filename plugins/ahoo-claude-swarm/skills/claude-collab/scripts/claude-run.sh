@@ -152,31 +152,47 @@ case "$claude_home" in
   *) claude_home=$CWD/$claude_home ;;
 esac
 
+# The project settings of the whole repository count too when -C is a directory below its root.
+REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null || echo "")
+[ -z "$REPO_ROOT" ] || REPO_ROOT=$(cd "$REPO_ROOT" 2>/dev/null && pwd -P) || REPO_ROOT=''
+[ "$REPO_ROOT" != "$CWD" ] || REPO_ROOT=''
+
 # claude sets the `env` of its settings files after it has started, so what is unset below would come back from there and
-# cap the thinking, while the receipt still says what --effort was. A file that is no JSON is not applied.
+# cap the thinking or turn it off, as alwaysThinkingEnabled does, while the receipt still says what --effort was. A file
+# that is no JSON is not applied.
 for sf in \
   "${claude_home:+$claude_home/settings.json}" \
   "${claude_home:+$claude_home/settings.local.json}" \
   "$CWD/.claude/settings.json" \
-  "$CWD/.claude/settings.local.json"; do
+  "$CWD/.claude/settings.local.json" \
+  "${REPO_ROOT:+$REPO_ROOT/.claude/settings.json}" \
+  "${REPO_ROOT:+$REPO_ROOT/.claude/settings.local.json}"; do
   [ -n "$sf" ] && [ -f "$sf" ] && [ -r "$sf" ] || continue
   thinking=$(jq -r '
-    .env | objects |
-    if has("MAX_THINKING_TOKENS") and .MAX_THINKING_TOKENS != null and (.MAX_THINKING_TOKENS | tostring | length) > 0 then "capped"
-    elif has("ALWAYS_THINKING_ENABLED") and (.ALWAYS_THINKING_ENABLED
-      | . == false or (type == "string" and ascii_downcase == "false")) then "off"
+    def is_truthy:
+      if type == "boolean" then .
+      elif type == "number" then . != 0
+      elif type == "string" then (ascii_downcase | . == "1" or . == "true" or . == "yes" or . == "on")
+      else false end;
+    objects |
+    (if (.env | type) == "object" then .env else {} end) as $vars |
+    if .alwaysThinkingEnabled == false then "always_thinking_off"
+    elif ($vars.MAX_THINKING_TOKENS | . != null and (tostring | length) > 0) then "max_thinking_tokens"
+    elif ($vars.CLAUDE_CODE_DISABLE_THINKING | is_truthy) then "disable_thinking"
+    elif ($vars.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING | is_truthy) then "disable_adaptive_thinking"
     else empty end
   ' "$sf" 2>/dev/null) || continue
   case "$thinking" in
-    capped*)
-      echo "ERROR: Claude settings file $sf sets env.MAX_THINKING_TOKENS, which overrides --effort $EFFORT; remove it before running claude-run.sh" >&2
-      exit 64
+    always_thinking_off) thinking="alwaysThinkingEnabled=false, which disables thinking under --effort $EFFORT" ;;
+    max_thinking_tokens) thinking="env.MAX_THINKING_TOKENS, which overrides --effort $EFFORT" ;;
+    disable_thinking) thinking="env.CLAUDE_CODE_DISABLE_THINKING, which disables thinking under --effort $EFFORT" ;;
+    disable_adaptive_thinking)
+      thinking="env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING, which disables adaptive thinking under --effort $EFFORT"
       ;;
-    off*)
-      echo "ERROR: Claude settings file $sf sets env.ALWAYS_THINKING_ENABLED=false, which disables thinking under --effort $EFFORT; remove it before running claude-run.sh" >&2
-      exit 64
-      ;;
+    *) continue ;;
   esac
+  echo "ERROR: Claude settings file $sf sets $thinking; remove it before running claude-run.sh" >&2
+  exit 64
 done
 
 IN_GIT=0
@@ -907,7 +923,7 @@ fp() {
     {
       git -C "$CWD" rev-parse HEAD 2>/dev/null || echo "NO_HEAD"
       git -C "$CWD" status --porcelain=v2 -uall --ignore-submodules=none
-      git -C "$CWD" diff --ignore-submodules=none HEAD 2>/dev/null || true
+      git -C "$CWD" diff --no-relative --ignore-submodules=none HEAD 2>/dev/null || true
     } | shasum -a 256 | awk '{print $1}'
   else
     echo "non-git"
@@ -963,8 +979,8 @@ rc=0
   export CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1
   export CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1
   export CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1
-  # Both would win over --effort, and the receipt says what that was.
-  unset MAX_THINKING_TOKENS
+  # All of these would win over --effort, and the receipt says what that was.
+  unset MAX_THINKING_TOKENS CLAUDE_CODE_DISABLE_THINKING CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING
   export CLAUDE_CODE_EFFORT_LEVEL="$EFFORT"
   export GIT_OPTIONAL_LOCKS=0
   export TMPDIR="$SCRATCH"

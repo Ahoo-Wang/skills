@@ -1768,4 +1768,21 @@ describe("hooks: robustness", () => {
     write(path.join(repo.collab, "runs", "r-2", "prompt.md"), "another run\n");
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o ${firstRun}`), /rule=slice_missing/);
   });
+
+  test("QF-12: unresolved -o variable defers to claude-run.sh when collab only contains runs, and still denies once other swarm state exists", () => {
+    const repo = new Repo();
+    repo.change();
+    repo.commit();
+
+    const firstRun = path.join(repo.collab, "runs", "r-1");
+    write(path.join(firstRun, "prompt.md"), "review this\n");
+
+    // Unresolved shell variable or command substitution in -o when collab/ has only runs/ -> allowed (defers to claude-run.sh)
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`));
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$(git rev-parse --git-common-dir)/collab/runs/r-1"`));
+
+    // Once another collab entry exists (e.g. claims/), unresolved -o still denies slice_missing
+    write(path.join(repo.collab, "claims", "bucket.json"), '{"owner":"w1"}\n');
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`), /rule=slice_missing/);
+  });
 });

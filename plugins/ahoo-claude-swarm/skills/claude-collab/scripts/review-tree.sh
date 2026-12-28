@@ -137,6 +137,19 @@ GIT_LFS_SKIP_SMUDGE=1 git -C "$NEW" -c advice.detachedHead=false -c core.logAllR
 git -C "$NEW" config core.logAllRefUpdates false
 rm -rf "$NEW/.git/logs"
 
+# A plain `git diff` in the review tree shows every submodule that moved, whatever .gitmodules or the user has set: only
+# the config of the repository wins over the `ignore` in .gitmodules.
+git -C "$NEW" config diff.ignoreSubmodules none
+if [ -f "$NEW/.gitmodules" ]; then
+  submodule_keys=$(git -C "$NEW" config --file .gitmodules --name-only --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    name=${key#submodule.}
+    name=${name%.path}
+    git -C "$NEW" config "submodule.$name.ignore" none
+  done <<<"$submodule_keys"
+fi
+
 # claude-run.sh works on the breaker state of the author, records its branch, and computes the patch_id from the same
 # base as ship-gate.sh, even when -B/-M are omitted. It denies all four files to the reviewer.
 printf '%s\n' "$AUTHOR_GITDIR" >"$NEW/.git/collab-gitdir"

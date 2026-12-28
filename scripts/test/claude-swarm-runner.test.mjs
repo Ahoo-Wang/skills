@@ -59,6 +59,8 @@ fs.appendFileSync(log, JSON.stringify({
   env: {
     CLAUDE_CODE_EFFORT_LEVEL: process.env.CLAUDE_CODE_EFFORT_LEVEL ?? null,
     MAX_THINKING_TOKENS: process.env.MAX_THINKING_TOKENS ?? null,
+    CLAUDE_CODE_DISABLE_THINKING: process.env.CLAUDE_CODE_DISABLE_THINKING ?? null,
+    CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING: process.env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING ?? null,
   },
 }) + "\\n");
 if (args[0] === "--version") {
@@ -2451,7 +2453,7 @@ describe("Wave 1 Final Fresh-Review regressions (QF-02, QF-05, QF-06)", parallel
     assert.match(rt.stderr, /^ERROR: author worktree has uncommitted changes/m);
   });
 
-  test("QF-05: claude-run.sh fails closed (exit 64) when user or project settings files cap or disable thinking", async () => {
+  test("QF-05 / QF-09: claude-run.sh checks real thinking switches across user/-C/repo-root settings and unsets disable env vars", async () => {
     const repo = slicedRepo("T2-localized");
     const cfgDir = path.join(repo.home, "claude-cfg-qf05");
 
@@ -2462,17 +2464,84 @@ describe("Wave 1 Final Fresh-Review regressions (QF-02, QF-05, QF-06)", parallel
     assert.match(capped.stderr, /settings\.json.*env\.MAX_THINKING_TOKENS/);
     assert.equal(repo.launches().length, 0);
 
-    // 2. Empty MAX_THINKING_TOKENS and ALWAYS_THINKING_ENABLED="true" are allowed
-    write(path.join(cfgDir, "settings.json"), JSON.stringify({ env: { MAX_THINKING_TOKENS: "", ALWAYS_THINKING_ENABLED: "true" } }));
-    const ok = await repo.review([], { env: { CLAUDE_CONFIG_DIR: cfgDir } });
+    // 2. Empty MAX_THINKING_TOKENS, alwaysThinkingEnabled: true, and falsy disable env vars are allowed;
+    //    caller env disable vars are unset in the claude launch subshell
+    write(path.join(cfgDir, "settings.json"), JSON.stringify({
+      alwaysThinkingEnabled: true,
+      env: { MAX_THINKING_TOKENS: "", CLAUDE_CODE_DISABLE_THINKING: "0", CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING: "false" },
+    }));
+    const ok = await repo.review([], {
+      env: {
+        CLAUDE_CONFIG_DIR: cfgDir,
+        MAX_THINKING_TOKENS: "1024",
+        CLAUDE_CODE_DISABLE_THINKING: "1",
+        CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING: "true",
+      },
+    });
     assertClear(ok);
+    const launchEnv = fs.readFileSync(repo.log, "utf8").trim().split("\n").map((l) => JSON.parse(l)).at(-1).env;
+    assert.equal(launchEnv.MAX_THINKING_TOKENS, null);
+    assert.equal(launchEnv.CLAUDE_CODE_DISABLE_THINKING, null);
+    assert.equal(launchEnv.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING, null);
 
-    // 3. Project .claude/settings.local.json with env.ALWAYS_THINKING_ENABLED="false" -> exit 64
-    write(path.join(repo.work, ".claude/settings.local.json"), JSON.stringify({ env: { ALWAYS_THINKING_ENABLED: "false" } }));
+    // 3. Top-level alwaysThinkingEnabled=false in project .claude/settings.local.json -> exit 64
+    write(path.join(repo.work, ".claude/settings.local.json"), JSON.stringify({ alwaysThinkingEnabled: false }));
     const off = await repo.implement({ reply: null, env: { CLAUDE_CONFIG_DIR: cfgDir } });
     assert.equal(off.code, 64, off.stdout + off.stderr);
-    assert.match(off.stderr, /settings\.local\.json.*env\.ALWAYS_THINKING_ENABLED=false/);
+    assert.match(off.stderr, /settings\.local\.json.*alwaysThinkingEnabled=false/);
+
+    // 4. Truthy env.CLAUDE_CODE_DISABLE_THINKING in repo-root .claude/settings.json caught even when -C is a subdir
     fs.rmSync(path.join(repo.work, ".claude"), { recursive: true, force: true });
+    write(path.join(repo.work, ".claude/settings.json"), JSON.stringify({ env: { CLAUDE_CODE_DISABLE_THINKING: "1" } }));
+    const subDir = path.join(repo.work, "src");
+    fs.mkdirSync(subDir, { recursive: true });
+    const disThink = await repo.run("implement", { reply: null, cwd: subDir, env: { CLAUDE_CONFIG_DIR: cfgDir } });
+    assert.equal(disThink.code, 64, disThink.stdout + disThink.stderr);
+    assert.match(disThink.stderr, /settings\.json.*env\.CLAUDE_CODE_DISABLE_THINKING/);
+
+    // 5. Truthy env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING in user settings.local.json -> exit 64
+    fs.rmSync(path.join(repo.work, ".claude"), { recursive: true, force: true });
+    write(path.join(cfgDir, "settings.local.json"), JSON.stringify({ env: { CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING: "true" } }));
+    const disAdapt = await repo.implement({ reply: null, env: { CLAUDE_CONFIG_DIR: cfgDir } });
+    assert.equal(disAdapt.code, 64, disAdapt.stdout + disAdapt.stderr);
+    assert.match(disAdapt.stderr, /settings\.local\.json.*env\.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING/);
+  });
+
+  test("QF-13: review-tree.sh overrides submodule.<name>.ignore=all so plain git diff HEAD^ HEAD shows submodule bumps", async () => {
+    const repo = slicedRepo("T2-localized");
+    const subOrigin = path.join(repo.home, "sub-origin-qf13");
+    fs.mkdirSync(subOrigin, { recursive: true });
+    git(subOrigin, "init", "-q", "-b", "main");
+    write(path.join(subOrigin, "lib.py"), "v = 1\n");
+    git(subOrigin, "add", "-A");
+    git(subOrigin, "commit", "-qm", "init sub");
+
+    git(repo.work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "vendor/sub");
+    git(repo.work, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all");
+    git(repo.work, "add", "-A");
+    git(repo.work, "commit", "-qm", "add ignored submodule");
+
+    // Fast-forward main to include the submodule baseline, then bump ONLY the submodule pointer on feat/x
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "merge", "-q", "--ff-only", "feat/x");
+    git(repo.work, "checkout", "-q", "feat/x");
+    write(path.join(subOrigin, "lib.py"), "v = 2\n");
+    git(subOrigin, "add", "-A");
+    git(subOrigin, "commit", "-qm", "bump sub");
+    const newSubSha = git(subOrigin, "rev-parse", "HEAD");
+    git(path.join(repo.work, "vendor/sub"), "-c", "protocol.file.allow=always", "fetch", "-q", "origin", "main");
+    git(path.join(repo.work, "vendor/sub"), "checkout", "-q", newSubSha);
+    git(repo.work, "update-index", "--cacheinfo", `160000,${newSubSha},vendor/sub`);
+    git(repo.work, "commit", "-qm", "bump submodule pointer");
+
+    const revWt = path.join(repo.home, "rev-qf13");
+    const rt = await repo.reviewTree(revWt);
+    assert.equal(rt.code, 0, rt.stdout + rt.stderr);
+
+    // Plain `git diff HEAD^ HEAD` in $REVIEW_WT MUST show the submodule pointer bump
+    const diff = git(revWt, "diff", "HEAD^", "HEAD");
+    assert.match(diff, /Subproject commit/);
+    assert.ok(diff.includes(newSubSha), `expected submodule SHA ${newSubSha} in diff:\n${diff}`);
   });
 
   test("QF-06: blind roles deny history.jsonl, file-history, plans, todos, and tasks under CLAUDE_CONFIG_DIR", async () => {
