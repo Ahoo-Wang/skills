@@ -1,7 +1,9 @@
-// claude-run.sh and doctor.sh from end to end, with circuit-breaker.py behind them and a stub in place of `claude`.
-// The numbers in the names are the cases of the breaker design; claude-swarm-breaker.test.mjs has them for the core.
+// claude-run.sh, review-tree.sh and doctor.sh from end to end, with circuit-breaker.py behind them and a stub in place
+// of `claude`. The numbers in the names are the cases of the breaker design; claude-swarm-breaker.test.mjs has them for
+// the core.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +16,7 @@ const PLUGIN = path.join(ROOT, "plugins", "ahoo-claude-swarm");
 const SCRIPTS = path.join(PLUGIN, "skills/claude-collab/scripts");
 const RUNNER = path.join(SCRIPTS, "claude-run.sh");
 const DOCTOR = path.join(SCRIPTS, "doctor.sh");
+const REVIEW_TREE = path.join(SCRIPTS, "review-tree.sh");
 const CB = path.join(SCRIPTS, "circuit-breaker.py");
 const SCHEMA = path.join(PLUGIN, "skills/claude-collab/schemas/findings.json");
 const HAS_TIMEOUT = spawnSync("bash", ["-c", "command -v timeout || command -v gtimeout"]).status === 0;
@@ -31,7 +34,7 @@ const readLines = (file) =>
 
 // --------------------------------------------------------------------------------------------------
 // The stub. It logs every call, takes the next reply from its queue, and does what that says:
-// {edit: {file: text}, touch, waitFor, sleepMs, doctor, raw}. Without a reply it answers nothing.
+// {edit: {file: text}, touch, waitFor, sleepMs, doctor, raw, exitCode}. Without a reply it answers nothing.
 // With `doctor` it reports what doctor.sh wants to hear; {summary} replaces that report, and {leakSecret: "raw" or
 // "stderr"} puts the content of the secret probe there, as if nothing had denied reading it.
 // --------------------------------------------------------------------------------------------------
@@ -113,6 +116,7 @@ if (reply.doctor) {
   if (reply.leakSecret === "stderr") console.error(secret);
 }
 console.log(JSON.stringify(reply.raw));
+if (typeof reply.exitCode === "number") process.exit(reply.exitCode);
 `,
 );
 // By way of sh, because a path to node may be too long or hold a space for a #! line.
@@ -123,7 +127,7 @@ const raw = (o = {}) => ({ subtype: "success", is_error: false, total_cost_usd: 
 
 const finding = (id, file, o = {}) => ({
   id, severity: "high", status: "open", evidence: "traced", file, line: 1,
-  title: "wrong result", counterexample: "f(1)", fix_guidance: "return early", ...o,
+  title: "wrong result", counterexample: "f(1)", fix_guidance: "return early", disposition_rationale: "", ...o,
 });
 /** `n` open blockers, `<prefix>1`..`<prefix>n`, each in a file of its own. */
 const blockers = (n, prefix = "B") => Array.from({ length: n }, (_, i) => finding(`${prefix}${i + 1}`, `src/m${prefix}${i + 1}.py`));
@@ -191,10 +195,14 @@ class Place {
     return readLines(this.log).map((call) => call.args).filter((args) => args[0] !== "--version");
   }
 
-  /** One claude-run.sh. `flags` are passed on, `reply` is what the stub answers (null: it must not be asked). */
-  async run(role, { reply = DONE, flags = [], cwd = this.work, env = {}, fullEnv } = {}) {
+  /**
+   * One claude-run.sh. `flags` are passed on, `reply` is what the stub answers (null: it must not be asked), and `out`
+   * is where the run leaves its files, when that matters.
+   */
+  async run(role, { reply = DONE, flags = [], cwd = this.work, env = {}, fullEnv, out: given } = {}) {
     if (reply) this.enqueue(reply);
-    const out = path.join(this.home, "runs", String(++this.runs));
+    const usual = path.join(this.home, "runs", String(++this.runs));
+    const out = given ?? usual;
     const args = [role, "-C", cwd, "-p", PROMPT, "-o", out, ...flags];
     const run = { out, file: path.join(out, "receipt.json"), ...(await exec(RUNNER, args, { cwd: TMP, env: fullEnv ?? { ...this.env, ...env } })) };
     run.receipt = fs.existsSync(run.file) ? readJson(run.file) : null;
@@ -202,6 +210,18 @@ class Place {
     run.sid = run.receipt?.session_id;
     // Whatever happens, stdout is one line that names the status of the receipt, or empty.
     if (run.stdout) assert.equal(run.stdout, `${run.receipt.status} ${run.file}\n`);
+    return run;
+  }
+
+  /** A call that has to exit with 64 and `message` before anything is launched or written. */
+  async invalid(role, message, o = {}) {
+    const before = this.launches().length;
+    const run = await this.run(role, { reply: null, ...o });
+    assert.equal(run.code, 64, `${role} ${(o.flags ?? []).join(" ")}: ${run.stdout}${run.stderr}`);
+    assert.equal(run.stdout, "");
+    assert.match(run.stderr, message);
+    assert.equal(run.receipt, null);
+    assert.equal(this.launches().length, before, "launched");
     return run;
   }
 
@@ -254,6 +274,23 @@ class Repo extends Place {
     const file = path.join(this.git, "collab/slices", `${id}.json`);
     write(file, JSON.stringify({ slice_id: id, ...(tier ? { tier } : {}), branch: "feat/x", allowed_paths: ["**"], ...o }));
     return file;
+  }
+
+  /**
+   * An implement run as a swarm does it: under a slice contract, for which a T2 one is written when there is none yet,
+   * and with a commit of what the run left. A review asks for both.
+   */
+  async implement(o = {}) {
+    const slices = path.join(this.git, "collab/slices");
+    if (o.env !== SYNTHETIC && !(fs.existsSync(slices) && fs.readdirSync(slices).length)) this.slice("s-run", "T2-localized");
+    const run = await super.implement(o);
+    if (git(this.work, "status", "--porcelain", "-uall")) this.commit({});
+    return run;
+  }
+
+  /** One review-tree.sh for what is checked out in `author`. */
+  reviewTree(target, { base = "main", author = this.work, cwd = TMP } = {}) {
+    return exec(REVIEW_TREE, [author, base, target], { cwd, env: this.env });
   }
 
   cb(args, { cwd = this.work, env = {}, fullEnv } = {}) {
@@ -412,8 +449,12 @@ describe("claude-run.sh: a review loop that does not converge", parallel, () => 
     // R4: implement, then an approved review.
     assertClear(await repo.implement());
     assert.equal(repo.state().breaker, null);
-    assertClear(await repo.review([]));
+    const approved = await repo.review([]);
+    assertClear(approved);
     assert.equal(repo.state().breaker, null);
+    // This reviewer has never heard of the eight findings, so its approval does not settle them.
+    assert.match(approved.stderr, /^REVIEW_NOT_SETTLED: 8 finding\(s\) stay open/m);
+    assert.equal(approved.cb.ledger_open, 8);
   });
 
   test("R2: a new blocker in a file that was blocked before trips in round 2", async () => {
@@ -483,19 +524,21 @@ describe("claude-run.sh: a review loop that does not converge", parallel, () => 
     );
   });
 
-  test("6: every state of a dirty tree is a round of its own", async () => {
+  test("6, R1-12: a dirty tree is not reviewed, because no receipt could name what was", async () => {
     const repo = new Repo();
-    const tree = git(repo.work, "rev-parse", "HEAD^{tree}");
-    for (const [round, n] of [6, 3, 2].entries()) {
-      repo.edit({ "src/app.py": `x = "draft ${round}"\n` });
-      const r = await repo.review(blockers(n));
-      assert.equal(r.receipt.tree, tree, "HEAD does not move");
-      if (round < 2) assertClear(r);
-      else assertTripped(r, "round3_non_convergence", "implement");
+    const { sid } = await repo.review(blockers(6));
+    for (const files of [{ "src/app.py": 'x = "draft"\n' }, { "notes/new.txt": "untracked\n" }]) {
+      repo.edit(files);
+      await repo.invalid("review", /^ERROR: review needs a clean tree; commit first/m);
+      await repo.invalid("rereview", /^ERROR: rereview needs a clean tree; commit first/m, { flags: ["-r", sid] });
+      // No other role speaks for a commit.
+      assertClear(await repo.run("audit"));
+      git(repo.work, "reset", "-q", "--hard");
+      git(repo.work, "clean", "-fdq");
     }
-    const subjects = repo.state().rounds.map((r) => r.subject);
-    assert.equal(new Set(subjects).size, 3);
-    for (const subject of subjects) assert.match(subject, new RegExp(`^${tree}\\+[0-9a-f]{64}$`));
+    assert.deepEqual(repo.state().rounds.map((r) => r.subject), [git(repo.work, "rev-parse", "HEAD^{tree}")]);
+    assertClear(await repo.review(blockers(6)));
+    assert.equal(repo.state().rounds.length, 1, "the same tree is the same round");
   });
 
   test("F-03: after an approved round, a slow reviewer of the next tree still counts", async () => {
@@ -678,12 +721,13 @@ describe("claude-run.sh: scopes, overrides and synthetic runs", parallel, () => 
     const repo = new Repo();
     const named = repo.slice("s-1", "T1-trivial");
     const nameless = repo.slice("s-2", "T1-trivial", { slice_id: undefined });
-    const odd = repo.slice("s-3", "T1-trivial", { slice_id: 7 });
-    for (const [flags, id] of [[["-S", "s-9", "-l", named], "s-9"], [["-l", nameless], ""], [["-l", odd], ""]]) {
+    for (const [flags, id] of [[["-S", "s-9", "-l", named], "s-9"], [["-l", nameless], ""]]) {
       const r = await repo.review([], { flags });
       assertClear(r);
       assert.equal(r.receipt.slice_id, id);
     }
+    const odd = repo.slice("s-3", "T1-trivial", { slice_id: 7 });
+    await repo.invalid("review", /slice_id must be a string/, { flags: ["-l", odd] });
   });
 
   test("15: on a detached HEAD an open breaker makes a run without a known name ambiguous", async () => {
@@ -769,7 +813,7 @@ describe("claude-run.sh: scopes, overrides and synthetic runs", parallel, () => 
         const make = () => {
           const repo = new Repo();
           const slice = path.join(repo.home, "slice.json");
-          write(slice, JSON.stringify({ allowed_paths: ["src"] }));
+          write(slice, JSON.stringify({ tier: "T2-localized", allowed_paths: ["src"] }));
           return { repo, o: { reply, flags: role === "implement" ? ["-l", slice] : [] } };
         };
         const real = make();
@@ -808,9 +852,13 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     // A test directory of another name has to be declared, and not only when the review was refused (F-10).
     for (const refusedFirst of [true, false]) {
       const repo = slicedRepo("T4-high-risk", { "tck/run.py": "\n" });
-      if (refusedFirst) await repo.refused("review", "tier_routing", { state: "GUARD" });
+      const refused = async () => {
+        const run = await repo.refused("review", "architect_routing", { state: "GUARD" });
+        assert.equal(run.cb.required_action, "architect", "a T4 slice waits for its design first");
+      };
+      if (refusedFirst) await refused();
       repo.slice("s-t3", "T4-high-risk", { test_paths: ["tck"] });
-      if (refusedFirst) await repo.refused("review", "tier_routing", { state: "GUARD" });
+      if (refusedFirst) await refused();
       else assertClear(await repo.review([]));
     }
   });
@@ -819,8 +867,11 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     const guard = { state: "GUARD" };
     const repo = slicedRepo();
     repo.commit();
-    for (const base of ["HEAD", "HEAD^", "origin/nope", "main"]) {
+    for (const base of ["HEAD", "HEAD^", "main"]) {
       await repo.refused("review", "tier_routing", { ...guard, flags: ["-M", base] });
+    }
+    for (const base of ["origin/nope", "--all"]) {
+      await repo.invalid("review", /^ERROR: base \S+ has no merge base with HEAD$/m, { flags: ["-M", base] });
     }
     git(repo.work, "branch", "-m", "main", "develop");
     await repo.refused("review", "tier_routing", guard);
@@ -832,7 +883,12 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     const cwd = path.join(inside.git, "collab/wt/x");
     git(inside.work, "checkout", "-q", "main");
     git(inside.work, "worktree", "add", "-q", cwd, "feat/x");
-    await inside.refused("review", "tier_routing", { ...guard, cwd });
+    // What lies there is denied to them, and so they would see nothing of it.
+    for (const role of ["review", "rereview", "audit"]) {
+      const flags = role === "rereview" ? ["-r", "sid-of-another-run"] : [];
+      await inside.invalid(role, new RegExp(`^ERROR: ${role} cannot work below \\$GITDIR/collab`, "m"), { cwd, flags });
+    }
+    assertClear(await inside.run("architect", { cwd }));
   });
 
   test("28: after an implement run, small edits by others do not bring the guard back", async () => {
@@ -860,22 +916,63 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     ]);
   });
 
-  test("30: lower and missing tiers, other branches and repositories without slices are not guarded", async () => {
-    const elsewhere = slicedRepo();
-    elsewhere.slice("s-t3", "T3-cross-file", { branch: "feat/y" });
+  test("30: lower tiers and repositories without a swarm are not guarded, a missing tier and the slice of another branch are", async () => {
     const plain = new Repo();
     plain.commit({ "src/app.py": "x = 1\n" });
-    const repos = [slicedRepo("T1-trivial"), slicedRepo("T2-localized"), slicedRepo(""), elsewhere, plain];
+    const repos = [slicedRepo("T1-trivial"), slicedRepo("T2-localized"), plain];
     for (const run of await Promise.all(repos.map((repo) => repo.review([])))) assertClear(run);
+
+    // A slice that does not say how risky it is counts as the riskiest.
+    const tierless = await slicedRepo("").refused("review", "architect_routing", { state: "GUARD" });
+    assert.equal(tierless.cb.required_action, "architect");
+
+    const elsewhere = slicedRepo();
+    elsewhere.slice("s-t3", "T3-cross-file", { branch: "feat/y" });
+    const foreign = await elsewhere.refused("review", "slice_missing", { state: "GUARD" });
+    assert.deepEqual([foreign.cb.required_action, foreign.cb.routing], ["slice_init", null]);
+  });
+
+  test("R3-03: where a swarm works, production code without a slice contract is not reviewed", async () => {
+    const make = () => {
+      const repo = new Repo();
+      repo.commit({ "src/app.py": "x = 1\n" });
+      return repo;
+    };
+    // Neither an empty directory nor the output of this very run makes a swarm.
+    const alone = make();
+    fs.mkdirSync(path.join(alone.git, "collab"));
+    assertClear(await alone.review([], { out: path.join(alone.git, "collab/runs/r-1") }));
+
+    // From then on there is one, and the output of another run shows it as well.
+    const other = make();
+    fs.mkdirSync(path.join(other.git, "collab/runs/r-0"), { recursive: true });
+    for (const repo of [alone, other]) {
+      for (const role of ["review", "rereview"]) {
+        const run = await repo.refused(role, "slice_missing", { state: "GUARD", out: path.join(repo.git, "collab/runs", `refused-${role}`) });
+        assert.equal(run.cb.required_action, "slice_init");
+        assert.match(run.cb.reason, /src\/app\.py/);
+        assert.match(run.stderr, / slice-init --id <id> /);
+      }
+      assertClear(await repo.review([], { env: SYNTHETIC }));
+      repo.slice("s-1", "T2-localized");
+      assertClear(await repo.review([]));
+    }
+
+    // Documents need no contract.
+    const docs = new Repo();
+    docs.commit();
+    fs.mkdirSync(path.join(docs.git, "collab/runs/r-0"), { recursive: true });
+    assertClear(await docs.review([]));
   });
 
   test("31: -T guards nothing by itself, gives way to the tier of the slice, and synthetic reviews pass", async () => {
-    const plain = new Repo();
-    plain.commit({ "src/app.py": "x = 1\n" });
-    const labelled = await plain.review([], { flags: ["-T", "T4-high-risk"] });
-    assertClear(labelled);
-    assert.equal(labelled.receipt.tier, "T4-high-risk");
-    assert.equal((await plain.review([])).receipt.tier, "unspecified");
+    for (const [flags, tier] of [[["-T", "T4-high-risk"], "T4-high-risk"], [[], "unspecified"]]) {
+      const plain = new Repo();
+      plain.commit({ "src/app.py": "x = 1\n" });
+      const r = await plain.review([], { flags });
+      assertClear(r);
+      assert.equal(r.receipt.tier, tier);
+    }
 
     const repo = slicedRepo();
     const synthetic = await repo.review([], { flags: ["-T", "T3-cross-file"], env: SYNTHETIC });
@@ -898,7 +995,7 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
 
   test("F-22: an implement run with -l is booked on that slice, beside an unrouted T4 slice that stays held", async () => {
     const repo = slicedRepo("T4-high-risk");
-    await repo.refused("review", "tier_routing", { state: "GUARD" });
+    await repo.refused("review", "architect_routing", { state: "GUARD" });
     const flags = ["-l", repo.slice("s-low", "T1-trivial", { allowed_paths: ["src"] })];
     const run = await repo.implement({ flags });
     assertClear(run);
@@ -907,7 +1004,7 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     assert.equal(repo.state().slices["s-t3"].routed, null);
     for (const ledger of repo.ledgers()) assert.deepEqual(ledger.map((row) => [row.slice_id, row.tier]), [["s-low", "T1-trivial"]]);
 
-    const held = await repo.refused("review", "tier_routing", { state: "GUARD", flags });
+    const held = await repo.refused("review", "architect_routing", { state: "GUARD", flags });
     assert.equal(held.cb.routing.slice_id, "s-t3");
     assert.match(held.stderr, /^WARNING: slice s-low is superseded by locked unrouted T4-high-risk slice s-t3 on this branch$/m);
   });
@@ -968,12 +1065,14 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     const denied = [...CREDENTIAL_STORES.map((store) => path.join(HOME, store)), path.join(HOME, "extra/secret.env"), dir];
     denied.push(path.join(repo.work, "rel/secret.txt"), path.join(repo.work, "*.md"));
     repo.edit({ ".git/info/exclude": "*.md\n", "a.md": "", "b.md": "" });
+    // What other runs left is denied to a reviewer only (R13-04).
+    const collab = path.join(repo.git, "collab");
 
     for (const [role, readOnly] of [["review", true], ["implement", false]]) {
       const run = await repo.run(role, { env });
       assertClear(run);
       assert.equal(run.stderr, skipped("/", "//"));
-      assert.deepEqual(deniedReads(run), denied, role);
+      assert.deepEqual(deniedReads(run), readOnly ? [...denied, collab] : denied, role);
       const args = repo.launches().at(-1);
       assert.equal(args[args.indexOf("--settings") + 1], path.join(run.out, "settings.json"));
       assert.equal(args.includes("--safe-mode"), readOnly);
@@ -990,7 +1089,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     }
     const usual = await repo.review([]);
     assert.equal(usual.stderr, "");
-    assert.deepEqual(deniedReads(usual), denied.slice(0, CREDENTIAL_STORES.length), "without the variable");
+    assert.deepEqual(deniedReads(usual), [...denied.slice(0, CREDENTIAL_STORES.length), collab], "without the variable");
   });
 
   test("symbolic links are denied with what they lead to, and what leads to the root is skipped", async () => {
@@ -1298,6 +1397,395 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
   });
 });
 
+/** What `binding` says of the checkout of a repository, against its main branch. */
+const bindingOf = async (repo) => JSON.parse((await repo.cb(["binding", "--base", "main"])).stdout);
+
+/** Those fields of a receipt that `expected` has. */
+const assertFields = (receipt, expected) => assert.deepEqual(Object.fromEntries(Object.keys(expected).map((k) => [k, receipt[k]])), expected);
+
+describe("claude-run.sh: receipts and sessions", parallel, () => {
+  test("R1-10: a receipt of version 2 says what was reviewed, by whom, and what was left open", async () => {
+    const repo = slicedRepo("T2-localized");
+    const reply = reviewed([
+      finding("B1", "src/app.py"), minor("N1", "src/app.py"), finding("N2", "src/app.py", { severity: "minor", status: "withdrawn" }),
+    ]);
+    reply.raw.structured_output.not_checked = [
+      { surface: "docs", material: false, reason: "not part of this change" },
+      { surface: "migration", material: true, reason: "there is no database here" },
+      "what does not say that it is immaterial counts as material",
+    ];
+    const r1 = await repo.review(null, { reply });
+    assertClear(r1);
+    const bound = await bindingOf(repo);
+    assert.match(bound.patch_id, /^[0-9a-f]{40}$/);
+    const [head_sha, tree, base_sha] = ["HEAD", "HEAD^{tree}", "main"].map((ref) => git(repo.work, "rev-parse", ref));
+    const schema_sha256 = crypto.createHash("sha256").update(fs.readFileSync(SCHEMA)).digest("hex");
+    const fresh = { receipt_version: 2, independence: "fresh", session_origin_role: "review", cli_exit_code: 0, schema_sha256 };
+    assertFields(r1.receipt, { ...fresh, head_sha, tree, base_sha, patch_id: bound.patch_id });
+    assertFields(r1.receipt, { open_blocking: 1, open_minor: 1, findings_total: 3, not_checked_count: 3, not_checked_material: 2 });
+    assert.equal(r1.cb.ledger_open, 1);
+
+    repo.commit({ "src/app.py": "x = 2\n" });
+    const answer = { status: "fixed", disposition_rationale: "the loop stops at the last element by now" };
+    const r2 = await repo.rereview(r1.sid, [finding("B1", "src/app.py", answer)]);
+    assertClear(r2);
+    assertFields(r2.receipt, { ...fresh, independence: "resumed", ...(await bindingOf(repo)) });
+    assertFields(r2.receipt, { open_blocking: 0, open_minor: 0, not_checked_count: 0, not_checked_material: 0 });
+    assert.equal(r2.cb.ledger_open, 0);
+
+    // Without a schema nobody has said how much was found or left out.
+    repo.commit();
+    const loose = await repo.run("review");
+    assertClear(loose);
+    assertFields(loose.receipt, { schema_sha256: null, open_minor: null, not_checked_count: null, not_checked_material: null });
+
+    const outside = await new Place().review([]);
+    assert.equal(outside.code, 0, outside.stderr);
+    assertFields(outside.receipt, { ...fresh, head_sha: null, base_sha: null, tree: "non-git", patch_id: "non-git" });
+  });
+
+  test("R1-10: a CLI that exits with an error is never ok, whatever it has printed", async () => {
+    const repo = slicedRepo("T2-localized");
+    const failing = (reply) => repo.review(null, { reply: { ...reply, exitCode: 3 } });
+
+    const failed = await failing(reviewed([]));
+    assertClear(failed, 1, "cli_error");
+    assertFields(failed.receipt, { status: "cli_error", cli_exit_code: 3, verdict: "approved" });
+    assert.deepEqual(repo.state().rounds, [], "it approves nothing");
+    // A status that says more stays.
+    const refused = await failing(API_ERROR);
+    assertClear(refused, 1, "api_error");
+    assert.equal(refused.receipt.cli_exit_code, 3);
+    const built = await repo.implement({ reply: { ...DONE, exitCode: 3 } });
+    assertClear(built, 1, "cli_error");
+    // And nothing outweighs that a read-only run has written.
+    const modified = await failing({ ...reviewed([]), edit: { "src/app.py": "x = 9\n" } });
+    assertTripped(modified, "cli_integrity", "doctor", "tree_modified");
+    assert.equal(modified.receipt.cli_exit_code, 3);
+  });
+
+  test("R1-11: a session goes on in the role that it began with, and in no other", async () => {
+    const repo = new Repo();
+    const resume = (sid) => ({ flags: ["-r", sid] });
+    const sids = {};
+    const begin = async (role, run) => {
+      assertClear(run);
+      assertFields(run.receipt, { independence: "fresh", session_origin_role: role });
+      sids[role] = run.sid;
+    };
+    // An implement run is refused while nobody has verified the last one, which is not what this is about.
+    const verify = async () => assert.equal((await repo.gate("true")).code, 0);
+    await begin("review", await repo.review([]));
+    await begin("implement", await repo.implement());
+    await verify();
+    await begin("architect", await repo.run("architect"));
+    await begin("audit", await repo.run("audit"));
+
+    for (const role of ["review", "audit"]) {
+      const message = new RegExp(`^ERROR: ${role} always starts a fresh session; -r is not allowed$`, "m");
+      await repo.invalid(role, message, resume(sids[role]));
+    }
+    await repo.invalid("rereview", /^ERROR: rereview requires -r SESSION$/m);
+    const others = { rereview: ["implement", "architect", "audit"], implement: ["review", "architect", "audit"], architect: ["review", "implement", "audit"] };
+    for (const [role, origins] of Object.entries(others)) {
+      for (const origin of origins) {
+        const message = new RegExp(`^ERROR: session ${sids[origin]} began as ${origin} and cannot go on as ${role}$`, "m");
+        await repo.invalid(role, message, resume(sids[origin]));
+      }
+    }
+
+    // A session that nobody knows is no reviewer, unless the run is synthetic and counts for nothing.
+    await repo.invalid("rereview", /^ERROR: nothing shows that session sid-nobody began as a review$/m, resume("sid-nobody"));
+    const dry = await repo.run("rereview", { ...resume("sid-nobody"), env: SYNTHETIC });
+    assertClear(dry);
+    assertFields(dry.receipt, { independence: "resumed", session_origin_role: "unknown" });
+    for (const role of ["architect", "implement"]) {
+      const run = await repo.run(role, resume(`sid-${role}`));
+      assertClear(run);
+      assert.match(run.stderr, new RegExp(`^WARNING: the origin of session sid-${role} is unknown$`, "m"));
+      assertFields(run.receipt, { independence: "resumed", session_origin_role: "unknown" });
+    }
+    await verify();
+
+    for (const role of ["architect", "implement"]) {
+      const run = await repo.run(role, resume(sids[role]));
+      assertClear(run);
+      assert.equal(run.stderr, "");
+      assertFields(run.receipt, { independence: "resumed", session_origin_role: role });
+    }
+    const again = await repo.rereview(sids.review, []);
+    assertClear(again);
+    assertFields(again.receipt, { independence: "resumed", session_origin_role: "review" });
+  });
+
+  test("R1-11: outside of a repository the global ledger knows how a session began", async () => {
+    const plain = new Place();
+    const first = await plain.review([]);
+    const again = await plain.rereview(first.sid, []);
+    assert.equal(again.code, 0, again.stderr);
+    assertFields(again.receipt, { independence: "resumed", session_origin_role: "review" });
+    await plain.invalid("implement", / began as review and cannot go on as implement$/m, { flags: ["-r", first.sid] });
+    await plain.invalid("rereview", /^ERROR: nothing shows that session sid-nobody began as a review$/m, { flags: ["-r", "sid-nobody"] });
+  });
+
+  test("R1-12: every role runs one model with one effort", async () => {
+    const repo = new Repo();
+    for (const role of ["architect", "review", "rereview", "implement", "audit"]) {
+      const session = role === "rereview" ? ["-r", "sid-of-another-run"] : [];
+      for (const effort of ["max", "high"]) {
+        await repo.invalid(role, new RegExp(`^ERROR: effort '${effort}' is not allowed`, "m"), { flags: [...session, "-e", effort] });
+      }
+      for (const model of ["claude-opus-5-6-20260101", "claude-sonnet-4-6"]) {
+        await repo.invalid(role, new RegExp(`^ERROR: model '${model}' is not allowed`, "m"), { flags: [...session, "-m", model] });
+      }
+    }
+    assertClear(await repo.review([], { flags: ["-m", "claude-opus-5-6", "-e", "xhigh"] }));
+  });
+});
+
+describe("review-tree.sh, and claude-run.sh in what it makes", parallel, () => {
+  const NOTES = ["collab-gitdir", "collab-worktree", "collab-branch", "collab-base"];
+  const stores = CREDENTIAL_STORES.map((store) => path.join(ENV.HOME, store));
+  const denyWrite = (run) => readJson(path.join(run.out, "settings.json")).sandbox.filesystem.denyWrite.slice(1);
+
+  /** A repository whose production code has changed, and a function that names what is beside it. */
+  function authored(files = { "src/app.py": "x = 1\n" }) {
+    const repo = new Repo();
+    repo.commit(files);
+    return { repo, at: (...names) => path.join(repo.home, ...names) };
+  }
+
+  /** Everything below the home of a repository, its git directory included. */
+  const listing = (repo) => fs.readdirSync(repo.home, { recursive: true }).sort();
+
+  /** A review tree that was made: a repository of its own, with nothing in it but the commit under review. */
+  async function made(repo, target, o) {
+    const r = await repo.reviewTree(target, o);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout, `${git(target, "rev-parse", "HEAD")}\n`);
+    assert.equal(git(target, "rev-parse", "HEAD^{tree}"), git(repo.work, "rev-parse", "HEAD^{tree}"));
+    assert.ok(fs.statSync(path.join(target, ".git")).isDirectory());
+    assert.equal(git(target, "status", "--porcelain", "--ignored"), "");
+    assert.equal(git(repo.work, "branch", "--show-current"), "feat/x");
+    assert.deepEqual(listing(repo).filter((name) => name.includes(".new.")), []);
+    return r;
+  }
+
+  /** A target that is refused before anything is created, removed or checked out. */
+  async function untouched(repo, target, message, o = {}) {
+    const before = listing(repo);
+    const r = await repo.reviewTree(target, o);
+    assert.equal(r.code, 64, `${target}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, message);
+    assert.deepEqual(listing(repo), before, target);
+    assert.equal(git(repo.work, "branch", "--show-current"), "feat/x", target);
+  }
+
+  test("R13-01: the review tree holds the change, and neither prose, nor branches, nor other commits of its author", async () => {
+    const { repo, at } = authored({ "src/app.py": 'x = "a first draft"\n' });
+    const draft = git(repo.work, "rev-parse", "HEAD:src/app.py");
+    repo.edit({ "src/app.py": "x = 1\n", "docs/a.md": "a\n" });
+    git(repo.work, "add", "-A");
+    git(repo.work, "commit", "-qm", "fix: the reviewer was wrong about the lock");
+    git(repo.work, "branch", "feat/another-idea");
+    git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+    const [head, base] = ["HEAD", "main"].map((ref) => git(repo.work, "rev-parse", ref));
+
+    for (const [name, from, refs] of [["one", "main", ""], ["two", "origin/main", "refs/remotes/origin/main"]]) {
+      const tree = at(name);
+      const { stdout } = await made(repo, tree, { base: from });
+      const neutral = stdout.trim();
+      assert.equal(git(tree, "diff", "HEAD^", "HEAD"), git(repo.work, "diff", "main", "HEAD"));
+      const log = git(tree, "log", "--topo-order", "--all", "HEAD", "--format=%H %s <%ae>").split("\n");
+      assert.deepEqual(log, [`${neutral} change under review <review@local>`, `${base} change <t@t>`]);
+      assert.equal(git(tree, "for-each-ref", "--format=%(refname)"), refs);
+
+      const objects = git(tree, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)").split("\n");
+      const commits = objects.filter((line) => line.startsWith("commit ")).map((line) => line.split(" ")[1]);
+      assert.deepEqual(commits.sort(), [base, neutral].sort());
+      assert.ok(!objects.some((line) => line.includes(head) || line.includes(draft)));
+
+      // Only the notes, which claude-run.sh denies, say whose change this is.
+      const files = fs.readdirSync(path.join(tree, ".git"), { recursive: true }).filter((file) => !file.startsWith("objects"));
+      const naming = (text) =>
+        files.filter((file) => fs.statSync(path.join(tree, ".git", file)).isFile() && fs.readFileSync(path.join(tree, ".git", file), "latin1").includes(text)).sort();
+      assert.deepEqual([naming("feat/x"), naming(repo.work)], [["collab-branch"], ["collab-gitdir", "collab-worktree"]]);
+      assert.ok(!files.some((file) => file.startsWith("logs")));
+      const notes = NOTES.map((note) => fs.readFileSync(path.join(tree, ".git", note), "utf8"));
+      assert.deepEqual(notes, [`${repo.git}\n`, `${repo.work}\n`, "feat/x\n", `${base}\n`]);
+      assert.equal(mode(tree), "755");
+    }
+    assert.equal(git(repo.work, "worktree", "list").split("\n").length, 1);
+
+    // What is reviewed there counts for the author, and for the same patch.
+    const run = await repo.review([], { cwd: at("one") });
+    assertClear(run);
+    const bound = await bindingOf(repo);
+    assertFields(run.receipt, { ...bound, head_sha: git(at("one"), "rev-parse", "HEAD"), branch: "feat/x", repo: "work" });
+    assert.equal(repo.state().rounds.length, 1);
+    assert.ok(!fs.existsSync(at("one", ".git/collab")));
+  });
+
+  test("R13-02: only what review-tree.sh has made, or an empty directory, is replaced", async () => {
+    const { repo, at } = authored();
+    const tree = at("trees/review"); // not even its parent is there
+    await made(repo, tree);
+    write(path.join(tree, "src/app.py"), "scribbled\n");
+    write(path.join(tree, "leftover.txt"), "");
+    write(path.join(tree, ".git/info/exclude"), "*.log\n");
+    write(path.join(tree, "probe.log"), "");
+    repo.commit({ "src/app.py": "x = 2\n" });
+    await made(repo, tree);
+    assert.deepEqual(fs.readdirSync(tree).sort(), [".git", "src"]);
+    assert.equal(fs.readFileSync(path.join(tree, "src/app.py"), "utf8"), "x = 2\n");
+
+    // Earlier versions made a linked worktree of the author's repository.
+    const linked = at("linked");
+    git(repo.work, "worktree", "add", "-q", "--detach", linked);
+    write(path.join(git(linked, "rev-parse", "--path-format=absolute", "--git-dir"), "collab-base"), "x\n");
+    write(path.join(linked, "leftover.txt"), "");
+    await made(repo, linked);
+    assert.deepEqual(fs.readdirSync(linked).sort(), [".git", "src"]);
+    assert.equal(git(repo.work, "worktree", "list").split("\n").length, 1);
+
+    fs.mkdirSync(at("empty"));
+    await made(repo, at("empty"));
+
+    write(at("directory/keep.txt"), "keep\n");
+    write(at("file"), "keep\n");
+    git(repo.work, "worktree", "add", "-q", "--detach", at("worktree"));
+    git(repo.home, "init", "-q", at("repository"));
+    fs.mkdirSync(at("target"));
+    fs.symlinkSync(at("target"), at("link"));
+    fs.symlinkSync(tree, at("link-to-tree"));
+    for (const name of ["directory", "file", "worktree", "repository"]) {
+      await untouched(repo, at(name), /^ERROR: REVIEW_WT \(.*\) was not made by review-tree\.sh; it is left alone$/m);
+    }
+    for (const name of ["link", "link/", "link-to-tree"]) await untouched(repo, `${repo.home}/${name}`, /^ERROR: REVIEW_WT \(.*\) is a symbolic link$/m);
+    assert.equal(fs.readFileSync(at("directory/keep.txt"), "utf8") + fs.readFileSync(at("file"), "utf8"), "keep\nkeep\n");
+
+    // When a new tree cannot be made, the old one stays.
+    const before = listing(repo);
+    assert.notEqual((await repo.reviewTree(tree, { base: "nope" })).code, 0);
+    repo.edit({ "src/app.py": "x = 3\n" });
+    const dirty = await repo.reviewTree(tree);
+    assert.equal(dirty.code, 1);
+    assert.match(dirty.stderr, /^ERROR: author worktree has uncommitted changes/m);
+    assert.deepEqual(listing(repo), before);
+  });
+
+  test("R13-03: a review tree never lands on, in or around what belongs to the author", async () => {
+    const { repo, at } = authored();
+    fs.symlinkSync(repo.work, at("link"));
+    fs.symlinkSync(at("nowhere"), at("dangling"));
+    const here = { cwd: repo.home };
+    const error = /^ERROR: REVIEW_WT /m;
+    const targets = [
+      repo.work, `${repo.work}//`, `${repo.work}/.`, path.join(repo.work, "src"), path.join(repo.work, "new/dir"),
+      repo.home, "/", repo.git, path.join(repo.git, "collab/wt/x"),
+      at("link"), `${at("link")}/`, `${at("link")}/.`, `${at("link")}/new/dir`, at("dangling"), `${at("dangling")}/x`,
+      `${repo.home}/missing/../work`, `${repo.home}/missing/../link/new`,
+      "work", "work/new", "./work/src/..", "link/new", ".", "..",
+    ];
+    for (const target of targets) await untouched(repo, target, error, here);
+
+    // The author may work in a linked worktree. The main one holds the git directory of both.
+    const second = at("second");
+    git(repo.work, "worktree", "add", "-q", "-b", "feat/y", second);
+    for (const target of [second, path.join(second, "new"), repo.work, repo.git]) {
+      await untouched(repo, target, error, { author: second });
+      assert.equal(git(second, "branch", "--show-current"), "feat/y", target);
+    }
+
+    await untouched(repo, at("review"), /^ERROR: AUTHOR_WT \(.*\) is no git worktree$/m, { author: repo.home });
+    for (const args of [[], [repo.work, "main"], [repo.work, "main", at("review"), "extra"], [repo.work, "main", ""]]) {
+      const r = await exec(REVIEW_TREE, args, { cwd: TMP, env: repo.env });
+      assert.deepEqual([r.code, r.stdout, r.stderr], [64, "", "Usage: review-tree.sh AUTHOR_WT BASE REVIEW_WT\n"]);
+    }
+  });
+
+  test("R13-04: a reviewer cannot read what other runs have left, by whatever name", async () => {
+    const repo = slicedRepo("T2-localized");
+    const at = (...names) => path.join(repo.home, ...names);
+    const collab = path.join(repo.git, "collab");
+    write(at("archive/old.json"), "{}");
+    write(at("notes.md"), "");
+    fs.symlinkSync(at("archive"), path.join(collab, "archive"));
+    fs.symlinkSync("../../../notes.md", path.join(collab, ".notes"));
+    fs.symlinkSync(repo.work, path.join(collab, "here")); // to deny this one would leave nothing to review
+    fs.symlinkSync(repo.work, at("via"));
+    const links = [path.join(collab, "archive"), at("archive"), path.join(collab, ".notes"), at("notes.md")];
+    const warning = `WARNING: skipping denyRead symlink target covering worktree or scratch: ${collab}/here -> ${repo.work}\n`;
+
+    const first = await repo.review([]);
+    assertClear(first);
+    assert.equal(first.stderr, warning);
+    assert.deepEqual(deniedReads(first), [...stores, collab, ...links]);
+    const via = { cwd: at("via") };
+    for (const run of [await repo.review([], via), await repo.rereview(first.sid, [], via), await repo.run("audit", via)]) {
+      assertClear(run);
+      assert.equal(run.stderr, warning);
+      assert.deepEqual(deniedReads(run), [...stores, collab, at("via/.git/collab"), ...links], run.receipt.role);
+    }
+    // Whoever designs or builds has to know what was found.
+    for (const role of ["architect", "implement"]) {
+      const run = await repo.run(role, via);
+      assertClear(run);
+      assert.equal(run.stderr, "");
+      assert.deepEqual(deniedReads(run), stores, role);
+    }
+  });
+
+  test("R13-04: in an isolated review tree, the author is out of reach as well", async () => {
+    const repo = slicedRepo("T2-localized");
+    const at = (...names) => path.join(repo.home, ...names);
+    const [tree, via, collab] = [at("review"), at("via"), path.join(repo.git, "collab")];
+    await made(repo, tree);
+    fs.symlinkSync(tree, via);
+    const blind = (...places) => [...stores, collab, repo.git, ...NOTES.flatMap((note) => places.map((place) => path.join(place, ".git", note))), repo.work];
+
+    const first = await repo.review([], { cwd: tree });
+    assertClear(first);
+    assert.equal(first.stderr, "");
+    assert.deepEqual(deniedReads(first), blind(tree));
+    assert.deepEqual(denyWrite(first), [repo.git, path.join(tree, ".git"), tree]);
+    for (const run of [await repo.rereview(first.sid, [], { cwd: via }), await repo.run("audit", { cwd: via })]) {
+      assertClear(run);
+      assert.deepEqual(deniedReads(run), blind(tree, via), run.receipt.role);
+    }
+    for (const role of ["architect", "implement"]) {
+      const run = await repo.run(role, { cwd: tree });
+      assertClear(run);
+      assert.deepEqual(deniedReads(run), stores, role);
+      assert.deepEqual(denyWrite(run).slice(0, 2), [repo.git, path.join(tree, ".git")], "nobody rewrites the notes");
+    }
+
+    // A tree whose author cannot be asked would escape every guard.
+    for (const author of [at("gone"), new Repo().git, "work/.git", ""]) {
+      write(path.join(tree, ".git/collab-gitdir"), `${author}\n`);
+      for (const role of ["review", "implement"]) {
+        await repo.invalid(role, /^ERROR: the author repository of this review tree \(.*\) is gone, or does not hold what is checked out/m, { cwd: tree });
+      }
+    }
+  });
+
+  test("R13-06: a base that hides production code from the reviewer does not hide it from the guard", async () => {
+    const repo = slicedRepo();
+    const tree = path.join(repo.home, "review");
+    repo.commit();
+    await made(repo, tree, { base: "HEAD^" });
+    assert.equal(git(tree, "diff", "--name-only", "HEAD^", "HEAD"), "docs/log.md");
+    const held = await repo.refused("review", "tier_routing", { state: "GUARD", cwd: tree });
+    assert.match(held.cb.reason, /src\/app\.py/);
+    assert.equal(held.cb.scope_key, "branch:feat/x");
+
+    assertClear(await repo.implement());
+    await made(repo, tree);
+    assertClear(await repo.review([], { cwd: tree }));
+  });
+});
+
 describe("claude-run.sh: environment", parallel, () => {
   /** A PATH that holds these tools, the stub, and nothing else. */
   function minimalPath(name, tools) {
@@ -1318,7 +1806,7 @@ describe("claude-run.sh: environment", parallel, () => {
 
   const UNAVAILABLE = {
     phase: "record", synthetic: false, state: "UNAVAILABLE", tripped: false, rule: null, required_action: null, round: 0, cycle_id: 1,
-    reason: "not a git repository", scope_key: null, breaker_file: null, routing: null,
+    reason: "not a git repository", scope_key: null, breaker_file: null, routing: null, ledger_open: 0,
   };
 
   test("20: runs with a minimal PATH, without HOME, on the bash and Python of the system", async () => {
@@ -1382,7 +1870,8 @@ describe("claude-run.sh: environment", parallel, () => {
         const run = await repo.run(role, { fullEnv });
         assertClear(run);
         assert.equal(run.stderr, NO_HOME);
-        assert.deepEqual(deniedReads(run), [path.join(repo.work, "~secret.env"), ...custom]);
+        const blind = role === "review" ? [path.join(repo.git, "collab")] : [];
+        assert.deepEqual(deniedReads(run), [path.join(repo.work, "~secret.env"), ...custom, ...blind]);
         for (const name of ["settings.json", "raw.json", "receipt.json", "session_id"]) assert.equal(mode(path.join(run.out, name)), "600", name);
       }
     }
