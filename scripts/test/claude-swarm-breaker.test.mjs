@@ -312,15 +312,22 @@ describe("circuit breaker: incident traces", () => {
 });
 
 describe("circuit breaker: review rounds", () => {
-  test("1: halving the blockers is progress, even with a new one in the same file", () => {
+  test("1: halving the blockers is progress, even with a new medium one in the same file; a new high trips new_severe_blocker", () => {
     for (const [before, now] of [[3, 1], [4, 2], [5, 2]]) {
       const repo = new Repo();
       const first = blockers(before);
       const r1 = repo.review(first);
-      const findings = [...first.slice(0, now - 1), finding("N1", "src/mB1.py")];
+      const findings = [...first.slice(0, now - 1), finding("N1", "src/mB1.py", { severity: "medium" })];
       const r2 = repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings });
       assert.equal(r2.code, 0, `${before} -> ${now}: ${r2.stderr}`);
     }
+    const repo = new Repo();
+    const first = blockers(5);
+    const r1 = repo.review(first);
+    const r2 = repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings: [...first.slice(0, 1), finding("N1", "src/mB1.py", { severity: "high" })] });
+    assert.equal(r2.code, 76);
+    assert.equal(r2.cb.rule, "new_severe_blocker");
+    assert.equal(r2.cb.required_action, "implement");
   });
 
   test("2: as many blockers as before is no progress, whatever files they are in", () => {
@@ -459,9 +466,9 @@ describe("circuit breaker: review rounds", () => {
 
   test("findings that name no file are not in the same one", () => {
     const repo = new Repo();
-    const nowhere = (...ids) => ids.map((id) => finding(id, ""));
-    assert.equal(repo.review(nowhere("A", "B", "C")).code, 0);
-    const r2 = repo.review(nowhere("D", "E"));
+    const nowhere = (severity, ...ids) => ids.map((id) => finding(id, "", { severity }));
+    assert.equal(repo.review(nowhere("high", "A", "B", "C")).code, 0);
+    const r2 = repo.review(nowhere("medium", "D", "E"));
     assert.equal(r2.code, 0, r2.stderr);
     assert.equal(repo.state().rounds.length, 2);
   });
@@ -912,7 +919,7 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     assert.match(local[0].reason, /src\/app\.py/);
     assert.equal(global[1].reason, "see <path> <path> and <path>");
     assert.equal(global[2].scope_key, "unknown");
-    const keys = ["ts", "plugin_version", "repo", "scope_key", "event", "rule", "required_action", "round", "seq", "actor", "reason"];
+    const keys = ["ts", "plugin_version", "repo", "scope_key", "event", "rule", "required_action", "round", "seq", "actor", "reason", "profile"];
     for (const e of [...local, ...global]) assert.deepEqual(Object.keys(e), keys);
     for (const e of global) assert.ok(!/\.(py|json|md)\b|\/repo-/.test(JSON.stringify(e)), JSON.stringify(e));
   });
@@ -1134,16 +1141,24 @@ describe("circuit breaker: repository, scopes and overrides", () => {
 describe("circuit breaker: subcommands", () => {
   test("every subcommand explains itself, and wrong usage exits with 64", () => {
     const names = [
-      "preflight", "record", "gate", "binding", "session-origin", "approval", "active-slice", "evidence", "slice-init",
-      "repo-ticket", "doctor-passed", "status", "test", "arm", "override", "main-broken",
+      "preflight", "record", "gate", "policy", "binding", "session-origin", "approval", "record-critic",
+      "active-slice", "evidence", "slice-init", "repo-ticket", "doctor-passed", "status", "test", "arm",
+      "override", "main-broken", "push-token", "install-hooks", "pre-push",
     ];
+    const forwarded = new Set(["push-token", "install-hooks", "pre-push"]);
+    const hasPushGate = fs.existsSync(path.join(PLUGIN, "skills/claude-collab/scripts/push-gate.py"));
     const help = cb(["--help"]);
     assert.equal(help.status, 0);
     for (const name of names) {
       assert.match(help.stdout, new RegExp(`^ +${name}\\b`, "m"));
       const r = cb([name, "--help"]);
-      assert.equal(r.status, 0, name);
-      assert.match(r.stdout, /^usage: /);
+      if (forwarded.has(name) && !hasPushGate) {
+        assert.equal(r.status, 1, name);
+        assert.match(r.stderr, /push-gate\.py/);
+      } else {
+        assert.equal(r.status, 0, name);
+        assert.match(r.stdout, /^usage: /);
+      }
     }
     const wrong = [
       [], ["nope"], ["gate", "--nope"], ["arm", "--scope", "branch:x"], ["test"], ["gate", "--gitdir", path.join(TMP, "missing")],
@@ -2275,10 +2290,40 @@ const approving = (repo, overrides = {}) => ({
   ...overrides,
 });
 
+let criticSeq = 0;
+
+function recordCritic(repo, { model = "gemini-4-neon-high", verdict = "approved", openBlocking = 0, reportText, base = "main", extra = [], env = {} } = {}) {
+  const id = ++criticSeq;
+  const report = path.join(TMP, `critic-${id}.md`);
+  write(report, reportText ?? `Critic verdict #${id} on ${git(repo.work, "rev-parse", "HEAD")}.\n`);
+  return repo.cb(
+    ["record-critic", "--model", model, "--verdict", verdict, "--open-blocking", String(openBlocking), "--report", report, ...(base ? ["--base", base] : []), ...extra],
+    { env },
+  );
+}
+
+function hasCriticForHead(repo) {
+  const dir = path.join(repo.git, "collab/critics");
+  if (!fs.existsSync(dir)) return false;
+  const tree = git(repo.work, "rev-parse", "HEAD^{tree}");
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      if (readJson(path.join(dir, name)).tree === tree) return true;
+    } catch {
+      // ignore corrupt files
+    }
+  }
+  return false;
+}
+
 /** [exit code, "WORD: code"] of `approval` for HEAD as it is now. */
-function approve(repo, receipt) {
-  const now = bindingOf(repo.work, "--base", "main");
-  const r = repo.cb(["approval", "--tree", now.tree, "--patch-id", now.patch_id, "--base", "main", "--receipt", receipt]);
+function approve(repo, receipt, { critic = true, base = "main", extra = [], env = {} } = {}) {
+  const now = bindingOf(repo.work, "--base", base);
+  if (critic && !hasCriticForHead(repo) && !git(repo.work, "status", "--porcelain", "-uall")) {
+    recordCritic(repo, { base, env });
+  }
+  const r = repo.cb(["approval", "--tree", now.tree, "--patch-id", now.patch_id, "--base", base, "--receipt", receipt, ...extra], { env });
   return [r.status, r.stdout.match(/^\w+: \w+/)?.[0] ?? r.stdout + r.stderr];
 }
 
@@ -2530,6 +2575,7 @@ describe("findings ledger", () => {
     assert.ok(log[1].ts_ns > 0);
     assert.deepEqual({ ...log[1], receipt_sha256: 0, ts: 0, ts_ns: 0, verdict: 0, open_blocking: 0, not_checked_material: 0, waived: 0 }, {
       session_id, tree, patch_id, base_sha, verdict: 0, open_blocking: 0, not_checked_material: 0, receipt: late.receipt, receipt_sha256: 0, waived: 0, ts: 0, ts_ns: 0,
+      role: "review", independence: "resumed", head_sha: git(repo.work, "rev-parse", "HEAD"), sound: false, profile: "quality",
     });
 
     const newest = py(
@@ -3863,6 +3909,7 @@ describe("Wave 1 Final Fresh-Review regressions (QF-01, QF-02, QF-03, QF-07)", (
     }
 
     // 3. Unrelated corrupt foreign scope that is readable and does NOT mention tree/patch_id -> APPROVED with stderr warning
+    assert.equal(recordCritic(repo).status, 0);
     fs.writeFileSync(oldBreaker, '{"scope_key":"branch:feat/unrelated","broken":');
     const approvedWarn = repo.cb([
       "approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", ok.receipt,
@@ -4108,5 +4155,775 @@ out(st["slices"])
     assert.equal(judged["s-4"].closed, false, "T3->T4 elevated slice without arch_routed must not be closed");
     assert.equal(judged["s-8"].closed, false, "non-active tracked T2 slice must not be closed by s-1 approval");
     assert.equal("s-9" in judged, false, "untouched planned T2 slice must not be added to st.slices");
+  });
+});
+
+describe("Wave 2 S1 — policy profiles (P-01..P-04, P-06)", () => {
+  test("P-01: default profile is quality with all seven keys and wired list; policy.json does not count as swarm activity", () => {
+    const repo = new Repo();
+    const plain = repo.cb(["policy"]);
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal(plain.stdout.trim(), "quality");
+
+    const json = JSON.parse(repo.cb(["policy", "--json"]).stdout);
+    assert.equal(json.policy_version, 1);
+    assert.equal(json.profile, "quality");
+    assert.equal(json.source, "default");
+    assert.deepEqual(json.warnings, []);
+    assert.deepEqual(json.wired, ["dual_critic_min_tier", "fresh_final_review", "slice_missing_action"]);
+    assert.deepEqual(Object.keys(json.policy).sort(), [
+      "dual_critic_min_tier",
+      "fresh_final_review",
+      "red_test_block_threshold",
+      "red_test_warn_threshold",
+      "slice_missing_action",
+      "t2_requires_opus_impl",
+      "t3_requires_architect_evidence",
+    ]);
+
+    // Writing policy.json alone does NOT activate swarm state
+    write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "quality" }));
+    const active = py("out([cb.has_swarm_state(sys.argv[1]), cb.swarm_active(sys.argv[1])])", [repo.git]);
+    assert.deepEqual(active, [false, false]);
+  });
+
+  test("P-02: malformed or symlinked policy.json exits 64 from strict callers (policy, preflight, approval, gate, record-critic)", () => {
+    const badContents = [
+      JSON.stringify({ version: 1, profile: "ultra" }),
+      "{",
+      JSON.stringify({ version: 1, profile: "quality", extra: true }),
+      JSON.stringify({ version: 2, profile: "quality" }),
+      JSON.stringify({ version: true, profile: "quality" }),
+      "[]",
+    ];
+    for (const content of badContents) {
+      const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+      const rev = repo.review([], { receipt: approving(repo) });
+      assert.equal(rev.code, 0);
+      const bound = bindingOf(repo.work, "--base", "main");
+      const report = path.join(TMP, `p02-${++criticSeq}.md`);
+      write(report, "valid report\n");
+
+      write(path.join(repo.git, "collab/policy.json"), content);
+      assert.equal(repo.cb(["policy"]).status, 64, content);
+      assert.equal(repo.preflight("review").code, 64, content);
+      assert.equal(repo.cb(["gate"]).status, 64, content);
+      assert.equal(repo.cb(["approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", rev.receipt]).status, 64, content);
+      assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "0", "--report", report, "--base", "main"]).status, 64, content);
+    }
+
+    // Symlinked policy.json (valid target and dangling) -> 64
+    for (const target of [path.join(TMP, "real-policy.json"), path.join(TMP, "dangling-policy.json")]) {
+      if (target.endsWith("real-policy.json")) write(target, JSON.stringify({ version: 1, profile: "balanced" }));
+      const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+      fs.mkdirSync(path.join(repo.git, "collab"), { recursive: true });
+      fs.symlinkSync(target, path.join(repo.git, "collab/policy.json"));
+      assert.equal(repo.cb(["policy"]).status, 64, target);
+      assert.equal(repo.preflight("review").code, 64, target);
+      assert.equal(repo.cb(["gate"]).status, 64, target);
+    }
+  });
+
+  test("P-03: AHOO_SWARM_PROFILE is tighten-only (balanced never loosens, quality overrides balanced, unknown exits 64)", () => {
+    const repo = new Repo();
+    // Env balanced with no file -> stays quality with warning
+    const envBal = repo.cb(["policy", "--json"], { env: { AHOO_SWARM_PROFILE: "balanced" } });
+    assert.equal(envBal.status, 0, envBal.stderr);
+    const parsedBal = JSON.parse(envBal.stdout);
+    assert.equal(parsedBal.profile, "quality");
+    assert.ok(parsedBal.warnings.length > 0);
+
+    // File balanced + env quality -> quality (source=env)
+    write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+    const fileBal = JSON.parse(repo.cb(["policy", "--json"]).stdout);
+    assert.equal(fileBal.profile, "balanced");
+    assert.equal(fileBal.source, "policy.json");
+
+    const envQual = JSON.parse(repo.cb(["policy", "--json"], { env: { AHOO_SWARM_PROFILE: "quality" } }).stdout);
+    assert.equal(envQual.profile, "quality");
+    assert.equal(envQual.source, "env");
+
+    // Invalid env value -> 64
+    assert.equal(repo.cb(["policy"], { env: { AHOO_SWARM_PROFILE: "fast" } }).status, 64);
+  });
+
+  test("P-04: .ahoo-swarm.json grants balanced only when trunk committed copy also says balanced; slice profile key warns", () => {
+    const repo = new Repo();
+    // Only on feature branch -> stays quality with warning
+    repo.commit({ ".ahoo-swarm.json": JSON.stringify({ version: 1, profile: "balanced" }) });
+    const branchOnly = JSON.parse(repo.cb(["policy", "--json"]).stdout);
+    assert.equal(branchOnly.profile, "quality");
+    assert.ok(branchOnly.warnings.length > 0);
+
+    // Also committed on trunk -> balanced stands
+    git(repo.work, "checkout", "-q", "main");
+    repo.commit({ ".ahoo-swarm.json": JSON.stringify({ version: 1, profile: "balanced" }) });
+    git(repo.work, "checkout", "-q", "feat/sample");
+    const bothBal = JSON.parse(repo.cb(["policy", "--json"]).stdout);
+    assert.equal(bothBal.profile, "balanced");
+
+    // Branch quality tightens over trunk balanced
+    repo.commit({ ".ahoo-swarm.json": JSON.stringify({ version: 1, profile: "quality" }) });
+    const tightened = JSON.parse(repo.cb(["policy", "--json"]).stdout);
+    assert.equal(tightened.profile, "quality");
+
+    // Slice file with a "profile" key is ignored with a warning
+    const sliceRepo = slicedRepo("T2-localized", { "src/app.py": "x = 2\n" });
+    sliceRepo.slice("s-1", "T2-localized", { profile: "balanced" });
+    const pre = sliceRepo.preflight("review");
+    assert.equal(pre.code, 0, pre.stderr);
+    assert.match(pre.stderr, /profile/i);
+  });
+
+  test("P-06: breaker_events.jsonl stamps profile last, and record with broken policy.json still saves as quality", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+    write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+    const run = repo.preflight("review");
+    assert.equal(run.code, 0);
+    assert.equal(readJson(run.ticket).profile, "balanced");
+
+    // Corrupt policy.json before record: paid run MUST NOT be lost, falls back to quality
+    write(path.join(repo.git, "collab/policy.json"), "{");
+    const rec = repo.record(run, { findings: blockers(1) });
+    assert.equal(rec.code, 0, rec.stderr);
+    assert.equal(repo.state().review_log.length, 1);
+
+    // Status and test also succeed under broken policy.json
+    assert.equal(repo.cb(["status"]).status, 0);
+    assert.equal(repo.test(...PASS).status, 0);
+    const ev = repo.events().at(-1);
+    assert.equal(ev.profile, "quality");
+    assert.equal(Object.keys(ev).at(-1), "profile");
+  });
+});
+
+describe("Wave 2 R4 — dual-model critic records and tiered fresh review (R4-01..R4-12)", () => {
+  test("R4-01 & R4-02: T1-T4 fresh R1 + critic (T2+ in quality, T3+ in balanced) emits SIGNOFF line", () => {
+    // T1 under quality needs no critic
+    {
+      const repo = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n" });
+      const rev = repo.review([], { receipt: approving(repo) });
+      const bound = bindingOf(repo.work, "--base", "main");
+      const res = repo.cb(["approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", rev.receipt]);
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+      const lines = res.stdout.trim().split("\n");
+      assert.equal(lines[0], "APPROVED: approved");
+      assert.ok(lines[1].startsWith("SIGNOFF "));
+      const signoff = JSON.parse(lines[1].slice("SIGNOFF ".length));
+      assert.deepEqual(signoff, {
+        tier_rank: 1, fresh: true, critic_status: "not_required", critics: [], profile: "quality", verdict: "approved",
+      });
+    }
+
+    // T2 under quality: critic_missing without critic; APPROVED with critic (1 Opus review); APPROVED without critic under balanced
+    {
+      const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+      const rev = repo.review([], { receipt: approving(repo) });
+      assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+
+      write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+      assert.deepEqual(approve(repo, rev.receipt, { critic: false }), APPROVED);
+
+      fs.rmSync(path.join(repo.git, "collab/policy.json"));
+      const cr = recordCritic(repo, { model: "gemini-4-neon-high" });
+      assert.equal(cr.status, 0, cr.stderr);
+      const criticId = cr.stdout.match(/^CRITIC_RECORDED (\S+)/)[1];
+      const bound = bindingOf(repo.work, "--base", "main");
+      const ok = repo.cb(["approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", rev.receipt]);
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      const signoff = JSON.parse(ok.stdout.trim().split("\n")[1].slice("SIGNOFF ".length));
+      assert.deepEqual(signoff, {
+        tier_rank: 2, fresh: true, critic_status: "approved", critics: [criticId], profile: "quality", verdict: "approved",
+      });
+    }
+
+    // T3 under balanced: still requires critic, passes with 1 fresh Opus review + critic
+    {
+      const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+      write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+      assert.equal(repo.implement().code, 0);
+      const rev = repo.review([], { receipt: approving(repo) });
+      assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+      assert.deepEqual(approve(repo, rev.receipt, { critic: true }), APPROVED);
+    }
+
+    // T4 under quality: architect + implement + 1 fresh Opus review + critic -> APPROVED
+    {
+      const repo = slicedRepo("T4-high-risk", { "src/app.py": "x = 1\n" });
+      assert.equal(repo.run("architect").code, 0);
+      assert.equal(repo.implement().code, 0);
+      const rev = repo.review([], { receipt: approving(repo) });
+      assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+      assert.deepEqual(approve(repo, rev.receipt, { critic: true }), APPROVED);
+    }
+  });
+
+  test("R4-03: adverse critic on same tree holds with critic_disagreement even after approval by same or another model, including T1", () => {
+    for (const tier of ["T1-trivial", "T2-localized"]) {
+      const repo = slicedRepo(tier, { "src/app.py": "x = 1\n" });
+      const rev = repo.review([], { receipt: approving(repo) });
+      assert.equal(recordCritic(repo, { model: "gemini-4-neon-high", verdict: "changes_requested", openBlocking: 1 }).status, 0);
+      // Same model approves same tree -> still critic_disagreement
+      assert.equal(recordCritic(repo, { model: "gemini-4-neon-high", verdict: "approved", openBlocking: 0 }).status, 0);
+      assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_disagreement"], `${tier} same model`);
+      // Another model approves same tree -> still critic_disagreement
+      assert.equal(recordCritic(repo, { model: "gpt-5.4-high", verdict: "approved", openBlocking: 0 }).status, 0);
+      assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_disagreement"], `${tier} other model`);
+    }
+  });
+
+  test("R4-04: D7 same-model lift: model B approving after a 1-byte commit does not lift model A's objection until model A approves", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+    assert.equal(recordCritic(repo, { model: "model-a", verdict: "changes_requested", openBlocking: 1 }).status, 0);
+
+    // 1-byte edit commit
+    repo.commit({ "src/app.py": "x = 2\n" });
+    const rev = repo.review([], { receipt: approving(repo) });
+    assert.equal(rev.code, 0);
+
+    // Model B approves new commit -> STILL held by model-a's unlifted objection
+    assert.equal(recordCritic(repo, { model: "model-b", verdict: "approved", openBlocking: 0 }).status, 0);
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_disagreement"]);
+
+    // Model A approves new commit -> lifts its earlier objection -> APPROVED
+    assert.equal(recordCritic(repo, { model: "model-a", verdict: "approved", openBlocking: 0 }).status, 0);
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false }), APPROVED);
+  });
+
+  test("R4-05: record-critic rejects forbidden/invalid models, dirty trees, empty reports, inconsistent counts, and reused reports (exit 64, writes nothing), and works on corrupt breaker state", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+    const criticsDir = path.join(repo.git, "collab/critics");
+    const validReport = path.join(TMP, "r405-valid.md");
+    write(validReport, "Detailed independent review findings.\n");
+
+    const badModels = ["Opus", " claude-x", "anthropic/x", "\u0441ritic-model", "", "default", "best", "auto", "unknown", "none", "test", "human", "sonnet-4", "haiku", "fable-1"];
+    for (const model of badModels) {
+      const r = repo.cb(["record-critic", "--model", model, "--verdict", "approved", "--open-blocking", "0", "--report", validReport, "--base", "main"]);
+      assert.equal(r.status, 64, `model ${JSON.stringify(model)} should exit 64`);
+    }
+
+    // Invalid verdict & inconsistent approved + open_blocking > 0
+    assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "lgtm", "--open-blocking", "0", "--report", validReport, "--base", "main"]).status, 64);
+    assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "1", "--report", validReport, "--base", "main"]).status, 64);
+    assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "-1", "--report", validReport, "--base", "main"]).status, 64);
+
+    // Empty and whitespace-only reports
+    const emptyRep = path.join(TMP, "r405-empty.md");
+    const wsRep = path.join(TMP, "r405-ws.md");
+    write(emptyRep, "");
+    write(wsRep, "   \n\t  \n");
+    assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "0", "--report", emptyRep, "--base", "main"]).status, 64);
+    assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "0", "--report", wsRep, "--base", "main"]).status, 64);
+
+    // Dirty tree (untracked file) and hidden index entry (--assume-unchanged edit)
+    repo.edit({ "dirty.tmp": "1\n" });
+    assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "0", "--report", validReport, "--base", "main"]).status, 64);
+    fs.rmSync(path.join(repo.work, "dirty.tmp"));
+
+    git(repo.work, "update-index", "--assume-unchanged", "src/app.py");
+    repo.edit({ "src/app.py": "x = 999\n" });
+    assert.equal(repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "0", "--report", validReport, "--base", "main"]).status, 64);
+    git(repo.work, "update-index", "--no-assume-unchanged", "src/app.py");
+    git(repo.work, "checkout", "--", "src/app.py");
+
+    assert.equal(fs.existsSync(criticsDir), false, "no critic record written on any 64 failure");
+
+    // Valid write succeeds with 0600 permissions
+    const ok = repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "0", "--report", validReport, "--base", "main"]);
+    assert.equal(ok.status, 0, ok.stderr);
+    const id = ok.stdout.match(/^CRITIC_RECORDED (\S+)/)[1];
+    assert.equal(mode(path.join(criticsDir, `${id}.json`)), "600");
+    assert.equal(mode(path.join(criticsDir, `${id}.report`)), "600");
+
+    // Reusing exact same report on a DIFFERENT tree AND patch is refused (64)
+    repo.commit({ "src/app.py": "x = 2\n" });
+    const reused = repo.cb(["record-critic", "--model", "gemini-4-neon-high", "--verdict", "approved", "--open-blocking", "0", "--report", validReport, "--base", "main"]);
+    assert.equal(reused.status, 64, reused.stdout + reused.stderr);
+
+    // Works even when breaker state file is corrupt
+    repo.review([]);
+    fs.writeFileSync(repo.scopeFile(), "{");
+    const okCorrupt = recordCritic(repo, { model: "gpt-5.4-high" });
+    assert.equal(okCorrupt.status, 0, okCorrupt.stderr);
+  });
+
+  test("R4-06: critic survives a pure rebase by patch_id; partial-base critic does not satisfy approval", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+    const first = git(repo.work, "rev-parse", "HEAD");
+    repo.commit({ "src/app.py": "x = 2\n" });
+    const rev = repo.review([], { receipt: approving(repo) });
+
+    // Partial-base critic (--base first) -> critic_missing against main
+    assert.equal(recordCritic(repo, { base: first }).status, 0);
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+
+    // Full-base critic -> APPROVED
+    assert.equal(recordCritic(repo, { base: "main" }).status, 0);
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false }), APPROVED);
+
+    // Pure rebase onto moved main changes tree while keeping patch_id -> critic survives!
+    git(repo.work, "checkout", "-q", "main");
+    repo.commit({ "docs/upstream.md": "hello\n" });
+    git(repo.work, "checkout", "-q", "feat/sample");
+    git(repo.work, "rebase", "-q", "main");
+    assert.notEqual(git(repo.work, "rev-parse", "HEAD^{tree}"), rev.after.tree);
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false }), APPROVED);
+  });
+
+  test("R4-10: balanced profile allows resumed T3 in round 2, holds round 3, and always requires fresh on T4", () => {
+    // T3 balanced: round 2 resumed approval passes (with critic)
+    {
+      const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+      write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+      assert.equal(repo.implement().code, 0);
+      const r1 = repo.review([finding("B1")], { subject: "tree-1", receipt: approving(repo, { verdict: "changes_requested", open_blocking: 1 }) });
+      repo.commit({ "src/app.py": "x = 2\n" });
+      const r2 = repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings: [fixed("B1")], receipt: approving(repo, { independence: "resumed" }) });
+      assert.equal(r2.code, 0, r2.stderr);
+      assert.deepEqual(approve(repo, r2.receipt), APPROVED);
+    }
+
+    // T3 balanced: round 3 resumed approval holds fresh_review_required
+    {
+      const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+      write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+      assert.equal(repo.implement().code, 0);
+      const r1 = repo.review([finding("B1"), finding("B2", "src/b.py")], { subject: "tree-1", receipt: approving(repo, { verdict: "changes_requested", open_blocking: 2 }) });
+      repo.commit({ "src/app.py": "x = 2\n" });
+      const r2 = repo.run("rereview", {
+        resume: r1.sid,
+        subject: "tree-2",
+        findings: [fixed("B1"), finding("B2", "src/b.py")],
+        receipt: approving(repo, { independence: "resumed", verdict: "changes_requested", open_blocking: 1 }),
+      });
+      assert.equal(r2.code, 0, r2.stderr);
+      repo.commit({ "src/app.py": "x = 3\n" });
+      const r3 = repo.run("rereview", { resume: r1.sid, subject: "tree-3", findings: [fixed("B2", { file: "src/b.py" })], receipt: approving(repo, { independence: "resumed" }) });
+      assert.equal(r3.code, 0, r3.stderr);
+      assert.deepEqual(approve(repo, r3.receipt), [75, "HOLD: fresh_review_required"]);
+    }
+
+    // T4 balanced: resumed approval in round 2 STILL holds fresh_review_required
+    {
+      const repo = slicedRepo("T4-high-risk", { "src/app.py": "x = 1\n" });
+      write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+      assert.equal(repo.run("architect").code, 0);
+      assert.equal(repo.implement().code, 0);
+      const r1 = repo.review([finding("B1")], { subject: "tree-1", receipt: approving(repo, { verdict: "changes_requested", open_blocking: 1 }) });
+      repo.commit({ "src/app.py": "x = 2\n" });
+      const r2 = repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings: [fixed("B1")], receipt: approving(repo, { independence: "resumed" }) });
+      assert.equal(r2.code, 0, r2.stderr);
+      assert.deepEqual(approve(repo, r2.receipt), [75, "HOLD: fresh_review_required"]);
+    }
+  });
+
+  test("R4-11: override --fresh and --critic waive this tree only, log events, and reject mutually exclusive flags", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+    const r1 = repo.review([finding("B1")], { receipt: approving(repo, { verdict: "changes_requested", open_blocking: 1 }) });
+    repo.commit({ "src/app.py": "x = 2\n" });
+    const r2 = repo.run("rereview", { resume: r1.sid, findings: [fixed("B1")], receipt: approving(repo, { independence: "resumed" }) });
+    assert.equal(r2.code, 0);
+
+    // Mutually exclusive flags -> 64
+    assert.equal(repo.cb(["override", "--scope", "branch:feat/sample", "--reason", "x", "--fresh", "--critic", "missing"]).status, 64);
+    assert.equal(repo.cb(["override", "--scope", "branch:feat/sample", "--reason", "x", "--fresh", "--review", r1.sid]).status, 64);
+    assert.equal(repo.cb(["override", "--scope", "branch:feat/sample", "--reason", "x", "--critic", "missing", "--slice", "s-1"]).status, 64);
+
+    // Without critic -> critic_missing; waive critic missing
+    assert.deepEqual(approve(repo, r2.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+    const wCritic = repo.cb(["override", "--scope", "branch:feat/sample", "--reason", "owner approves without critic", "--critic", "missing", "--base", "main"]);
+    assert.equal(wCritic.status, 0, wCritic.stderr);
+
+    // Now holds on fresh_review_required; waive fresh
+    assert.deepEqual(approve(repo, r2.receipt, { critic: false }), [75, "HOLD: fresh_review_required"]);
+    const wFresh = repo.cb(["override", "--scope", "branch:feat/sample", "--reason", "owner waives fresh", "--fresh", "--base", "main"]);
+    assert.equal(wFresh.status, 0, wFresh.stderr);
+
+    // Both waived -> APPROVED with critic_status="waived"
+    const bound = bindingOf(repo.work, "--base", "main");
+    const ok = repo.cb(["approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", r2.receipt]);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    const signoff = JSON.parse(ok.stdout.trim().split("\n")[1].slice("SIGNOFF ".length));
+    assert.equal(signoff.critic_status, "waived");
+
+    // Next commit invalidates tree-bound critic_missing and fresh waivers
+    repo.commit({ "src/app.py": "x = 3\n" });
+    const r3 = repo.run("rereview", { resume: r1.sid, subject: "tree-3", findings: [], receipt: approving(repo, { independence: "resumed" }) });
+    assert.deepEqual(approve(repo, r3.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+    assert.deepEqual(approve(repo, r3.receipt, { critic: true }), [75, "HOLD: fresh_review_required"]);
+
+    // Adverse critic record can be waived by record id for this tree only
+    const badCritic = recordCritic(repo, { model: "gemini-4-neon-high", verdict: "changes_requested", openBlocking: 1 });
+    assert.equal(badCritic.status, 0);
+    const badId = badCritic.stdout.match(/^CRITIC_RECORDED (\S+)/)[1];
+    assert.deepEqual(approve(repo, r3.receipt, { critic: false }), [75, "HOLD: critic_disagreement"]);
+    assert.equal(repo.cb(["override", "--scope", "branch:feat/sample", "--reason", "owner disagrees with critic", "--critic", badId, "--base", "main"]).status, 0);
+    // Still needs fresh waiver on tree 3, and critic_disagreement is now lifted
+    assert.deepEqual(approve(repo, r3.receipt, { critic: false }), [75, "HOLD: fresh_review_required"]);
+    // Next commit invalidates the critic_record waiver too (adverse critic on ancestor stays unlifted)
+    repo.commit({ "src/app.py": "x = 4\n" });
+    const r4 = repo.run("rereview", { resume: r1.sid, subject: "tree-4", findings: [], receipt: approving(repo, { independence: "resumed" }) });
+    assert.deepEqual(approve(repo, r4.receipt, { critic: false }), [75, "HOLD: critic_disagreement"]);
+
+    // Verify override events were logged with rules & profile
+    const rules = repo.events("override").map((e) => [e.rule, e.profile]);
+    assert.deepEqual(rules, [
+      ["critic_missing", "quality"],
+      ["fresh_review_required", "quality"],
+      ["critic_disagreement", "quality"],
+    ]);
+  });
+
+  test("R4-12: effective tier takes highest rank over slices, --slice-file, and inherited T3; waived contract and receipt tier do not count", () => {
+    const repo = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n" });
+    // Receipt's own tier="T4-high-risk" does NOT raise effective tier above T1
+    const rev = repo.review([], { receipt: approving(repo, { tier: "T4-high-risk" }) });
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false }), APPROVED);
+
+    // Passing --slice-file with T2 raises effective tier -> critic_missing
+    const extSlice = path.join(TMP, "ext-t2.json");
+    write(extSlice, JSON.stringify({ slice_id: "s-ext", tier: "T2-localized", branch: "feat/sample", allowed_paths: ["**"] }));
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false, extra: ["--slice-file", extSlice] }), [75, "HOLD: critic_missing"]);
+
+    // Second T2 slice on branch also raises effective tier
+    repo.slice("s-2", "T2-localized");
+    assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+    fs.rmSync(path.join(repo.git, "collab/slices/s-2.json"));
+
+    // Inherited T3 from parent branch raises effective tier unless waived
+    const inherited = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(inherited.implement().code, 0);
+    assert.equal(inherited.review([], { receipt: approving(inherited) }).code, 0);
+    git(inherited.work, "checkout", "-qb", "feat/child");
+    inherited.branch = "feat/child";
+    inherited.slice("s-child", "T1-trivial");
+    inherited.commit({ "src/app.py": "x = 2\n" });
+    // Waive inherited T3 contract -> effective tier drops back to T1 -> no critic required
+    assert.equal(inherited.cb(["override", "--scope", "branch:feat/child", "--slice", "s-1", "--reason", "waived inherited T3"]).status, 0);
+    const childRev = inherited.review([], { receipt: approving(inherited) });
+    assert.deepEqual(approve(inherited, childRev.receipt, { critic: false }), APPROVED);
+  });
+});
+
+describe("Wave 2 R5 — new_severe_blocker, ancestry inheritance, QF-15/16/17, and R6-13 (R5-01..R5-08)", () => {
+  test("R5-01, R5-02, R5-03: 8->3 with new high trips new_severe_blocker (implement, then architect after fix); medium/same-file pass; foreign F-01 in other file trips", () => {
+    // R5-01: 8 -> 3 with new high -> new_severe_blocker, implement
+    const repo = new Repo();
+    const first = blockers(8);
+    const r1 = repo.review(first);
+    const r2 = repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings: [...first.slice(0, 2), finding("N1", "src/new.py", { severity: "high" })] });
+    assert.equal(r2.code, 76);
+    assert.equal(r2.cb.rule, "new_severe_blocker");
+    assert.equal(r2.cb.required_action, "implement");
+
+    // After a fix (fix_ok=True), another new_severe_blocker routes to architect
+    assert.equal(repo.implement().code, 0);
+    const r3 = repo.review(blockers(6, "X"), { subject: "tree-3" });
+    assert.equal(r3.code, 0);
+    const r4 = repo.run("rereview", { resume: r3.sid, subject: "tree-4", findings: [...blockers(6, "X").slice(0, 1), finding("Z1", "src/z.py", { severity: "critical" })] });
+    assert.equal(r4.code, 76);
+    assert.equal(r4.cb.rule, "new_severe_blocker");
+    assert.equal(r4.cb.required_action, "architect");
+
+    // R5-02: new medium OR same id in same file -> no trip
+    const medRepo = new Repo();
+    const fMed = blockers(4);
+    const rm1 = medRepo.review(fMed);
+    const rm2 = medRepo.run("rereview", { resume: rm1.sid, subject: "tree-2", findings: [fMed[0], finding("N1", "src/other.py", { severity: "medium" })] });
+    assert.equal(rm2.code, 0, rm2.stderr);
+
+    const sameRepo = new Repo();
+    const fSame = [finding("F-01", "src/a.py"), finding("F-02", "src/b.py"), finding("F-03", "src/c.py")];
+    sameRepo.review(fSame);
+    // Different reviewer reports F-01 in the SAME file src/a.py -> counts as known, no new_severe_blocker
+    const rs2 = sameRepo.review([finding("F-01", "src/a.py")], { subject: "tree-2" });
+    assert.equal(rs2.code, 0, rs2.stderr);
+
+    // R5-03: different reviewer reports F-01 in a DIFFERENT file -> trips new_severe_blocker
+    const diffRepo = new Repo();
+    diffRepo.review(fSame);
+    const rd2 = diffRepo.review([finding("F-01", "src/different.py")], { subject: "tree-2" });
+    assert.equal(rd2.code, 76);
+    assert.equal(rd2.cb.rule, "new_severe_blocker");
+  });
+
+  test("R5-04: escalate_architecture, implement_stall, round3_non_convergence, round2_no_progress, and round2_same_file keep precedence", () => {
+    // 1. escalate_architecture beats new_severe_blocker
+    {
+      const repo = new Repo();
+      const first = blockers(4);
+      repo.review(first);
+      const r2 = repo.review([finding("NEW1", "src/new.py", { severity: "critical" })], { verdict: "escalate_architecture", subject: "tree-2" });
+      assert.equal(r2.code, 76);
+      assert.equal(r2.cb.rule, "escalate_architecture");
+      assert.equal(r2.cb.required_action, "architect");
+    }
+    // 2. round2_no_progress beats new_severe_blocker
+    {
+      const repo = new Repo();
+      repo.review(blockers(2));
+      const r2 = repo.review([finding("N1", "src/n1.py"), finding("N2", "src/n2.py")], { subject: "tree-2" });
+      assert.equal(r2.code, 76);
+      assert.equal(r2.cb.rule, "round2_no_progress");
+    }
+    // 3. round2_same_file beats new_severe_blocker
+    {
+      const repo = new Repo();
+      const first = blockers(8);
+      const r1 = repo.review(first);
+      const r2 = repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings: [...first.slice(0, 6), finding("N1", "src/mB1.py")] });
+      assert.equal(r2.code, 76);
+      assert.equal(r2.cb.rule, "round2_same_file");
+    }
+    // 4. round3_non_convergence beats new_severe_blocker
+    {
+      const repo = new Repo();
+      const first = blockers(8);
+      const r1 = repo.review(first);
+      assert.equal(repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings: first.slice(0, 4) }).code, 0);
+      const r3 = repo.run("rereview", { resume: r1.sid, subject: "tree-3", findings: [finding("N3", "src/n3.py", { severity: "high" })] });
+      assert.equal(r3.code, 76);
+      assert.equal(r3.cb.rule, "round3_non_convergence");
+    }
+  });
+
+  test("QF-15 & R5-05: T3 contract survives branch rename under a new T1 slice, and slice-init --force as T1 adopts it as T3", () => {
+    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(repo.implement().code, 0);
+    const r1 = repo.review([], { receipt: approving(repo) });
+    assert.equal(r1.code, 0);
+
+    // Rename branch, create new T1 slice s-2 -> active-slice, gate, approval all hold missing_contract
+    git(repo.work, "branch", "-m", "feat/renamed-qf15");
+    repo.branch = "feat/renamed-qf15";
+    assert.equal(repo.cb(["slice-init", "--id", "s-2", "--tier", "T1-trivial", "--allowed", "src/**"]).status, 0);
+    repo.commit({ "src/app.py": "x = 2\n" });
+
+    const act = repo.cb(["active-slice", "--base", "main"]);
+    assert.equal(act.status, 75, act.stdout + act.stderr);
+    assert.ok(JSON.parse(act.stdout).missing_contracts.some((m) => m.slice_id === "s-1"));
+
+    const gated = repo.cb(["gate", "--base", "main"]);
+    assert.equal(gated.status, 75, gated.stdout + gated.stderr);
+    assert.match(gated.stdout, /rule=missing_contract /);
+
+    const rev2 = repo.review([], { receipt: approving(repo) });
+    assert.equal(rev2.code, 0, rev2.stderr);
+    assert.deepEqual(approve(repo, rev2.receipt, { critic: false }), [75, "HOLD: missing_contract"]);
+
+    // R5-05: slice-init --force --id s-1 --tier T1-trivial on new branch adopts the inherited T3 tier (cannot downgrade!)
+    const forced = repo.cb(["slice-init", "--force", "--id", "s-1", "--tier", "T1-trivial", "--allowed", "src/**"]);
+    assert.equal(forced.status, 0, forced.stderr);
+    // Because s-1 was adopted as T3, approval without critic MUST hold critic_missing (rank 3 >= 2)
+    assert.deepEqual(approve(repo, rev2.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+    // And under balanced profile (dual_critic_min_tier=3), T3 STILL holds without critic!
+    write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+    assert.deepEqual(approve(repo, rev2.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+  });
+
+  test("R5-06: open breaker on parent branch is inherited on checkout -b + new commit (preflight 76, inspect_scope guard, gate 75)", () => {
+    const repo = new Repo("feat/parent");
+    repo.slice("s-p", "T2-localized");
+    repo.commit({ "src/app.py": "x = 1\n" });
+    repo.tripRound3();
+    assert.equal(repo.state("branch:feat/parent").breaker.level, "block");
+    assert.ok(repo.state("branch:feat/parent").breaker.head_sha);
+
+    git(repo.work, "checkout", "-qb", "feat/child");
+    repo.branch = "feat/child";
+    repo.slice("s-c", "T2-localized");
+    repo.commit({ "src/app.py": "x = 2\n" });
+
+    assert.equal(repo.preflight("review").code, 76);
+    assert.equal(repo.cb(["gate"]).status, 75);
+
+    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/child', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    assert.equal(inspected.profile, "quality");
+    assert.ok(inspected.inherited.length >= 1, "inherited breaker file must be listed");
+    assert.equal(inspected.guard.rule, "round3_non_convergence");
+    assert.equal(inspected.guard.required_action, "implement");
+  });
+
+  test("R5-07: merged, squash-merged, GC'd, and base=parent scopes are not inherited; detached HEAD inherits", () => {
+    // 1. Detached HEAD inherits open breaker from feat/a
+    {
+      const repo = new Repo("feat/a");
+      repo.slice("s-a", "T2-localized");
+      repo.commit({ "src/app.py": "x = 1\n" });
+      repo.tripRound3();
+      git(repo.work, "checkout", "-q", "--detach", "HEAD");
+      const inspected = py("out(cb.inspect_scope(sys.argv[1], '', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      assert.ok(inspected.inherited.length >= 1, "detached HEAD must inherit open breaker");
+      assert.equal(inspected.guard.rule, "round3_non_convergence");
+    }
+
+    // 2. Stacked branch: base=main inherits parent's open breaker; base=feat/a does NOT
+    {
+      const repo = new Repo("feat/a");
+      repo.slice("s-a", "T2-localized");
+      repo.commit({ "src/app.py": "x = 1\n" });
+      repo.tripRound3();
+      git(repo.work, "checkout", "-qb", "feat/stacked");
+      repo.branch = "feat/stacked";
+      repo.slice("s-st", "T2-localized");
+      repo.commit({ "src/other.py": "y = 1\n" });
+      assert.equal(repo.cb(["gate", "--base", "main"]).status, 75);
+      assert.equal(repo.cb(["gate", "--base", "feat/a"]).status, 0);
+    }
+
+    // 3. Merged and squash-merged commits are NOT inherited on a new branch off main
+    {
+      const repo = new Repo("feat/sq");
+      repo.slice("s-sq", "T2-localized");
+      repo.commit({ "src/app.py": "x = 1\n" });
+      repo.tripRound3();
+      git(repo.work, "checkout", "-q", "main");
+      git(repo.work, "merge", "-q", "--squash", "feat/sq");
+      git(repo.work, "commit", "-qm", "squash merge feat/sq");
+      git(repo.work, "checkout", "-qb", "feat/after-sq");
+      repo.branch = "feat/after-sq";
+      repo.slice("s-after", "T2-localized");
+      repo.commit({ "src/b.py": "b = 1\n" });
+      assert.equal(repo.cb(["gate", "--base", "main"]).status, 0);
+    }
+
+    // 4. Garbage-collected / missing commit SHA is safely ignored
+    {
+      const repo = new Repo("feat/gc");
+      repo.slice("s-gc", "T2-localized");
+      repo.commit({ "src/app.py": "x = 1\n" });
+      repo.tripRound3();
+      const sf = repo.scopeFile("branch:feat/gc");
+      const st = readJson(sf);
+      st.breaker.head_sha = "f".repeat(40);
+      st.heads = ["f".repeat(40)];
+      write(sf, JSON.stringify(st, null, 2));
+      git(repo.work, "checkout", "-qb", "feat/other-gc");
+      repo.branch = "feat/other-gc";
+      repo.slice("s-other", "T2-localized");
+      assert.equal(repo.cb(["gate", "--base", "main"]).status, 0);
+    }
+  });
+
+  test("R5-08: QF-16 keeps a closed non-active T2 closed on blocked review; QF-17 canonical override ignores older-alias slices without --slice", () => {
+    // QF-16: blocked review on s-2 does NOT reopen closed non-active T2 slice s-1
+    const qf16 = py(`
+st = cb._new_scope_state("branch:feat/sample")
+st["rounds"] = [{"reviews": {"r1": {"verdict": "changes_requested", "blockers": [{"id": "B1", "file": "src/a.py"}]}}}]
+st["slices"] = {
+    "s-1": {"tier": "T2-localized", "routed": None, "arch_routed": None, "closed": True, "closed_head": "aaa"},
+    "s-2": {"tier": "T2-localized", "routed": None, "arch_routed": None, "closed": True, "closed_head": "bbb"},
+}
+in_force = [
+    {"slice_id": "s-1", "tier": "T2-localized"},
+    {"slice_id": "s-2", "tier": "T2-localized"},
+]
+cb._judge_round(st, {"slice_id": "s-2", "tier": "T2-localized"}, {"receipt": "r.json"}, lambda *a: None, "ccc", "h2", in_force)
+out(st["slices"])
+`);
+    assert.equal(qf16["s-1"].closed, true, "closed non-active T2 slice must stay closed");
+    assert.equal(qf16["s-1"].closed_head, "aaa");
+    assert.equal(qf16["s-2"].closed, false, "active slice reopens on blocked review");
+
+    // QF-17: override without --slice picks only current branch's contract_branches, not an older alias's unrouted slice
+    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(repo.implement().code, 0);
+    const sf = repo.scopeFile();
+    const st = readJson(sf);
+    st.aliases.push("branch:feat/old-alias", "branch:feat/current");
+    write(sf, JSON.stringify(st, null, 2));
+    git(repo.work, "checkout", "-qb", "feat/current");
+    repo.branch = "feat/current";
+    repo.slice("s-1", "T3-cross-file", { branch: "feat/current" });
+    repo.slice("s-old", "T3-cross-file", { branch: "feat/old-alias" });
+    // Nothing on feat/current needs override -> must exit 1 instead of waiving s-old on feat/old-alias
+    const res = repo.override("should not touch old alias", { scope: "branch:feat/sample" });
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    // Explicit --slice s-old still finds and waives it across aliases
+    const explicit = repo.override("explicit old alias", { scope: "branch:feat/sample", slice: "s-old" });
+    assert.equal(explicit.status, 0, explicit.stdout + explicit.stderr);
+  });
+
+  test("R6-13 (S1): slice_missing blocks in quality, directs in balanced, and gate --enforce holds in both", () => {
+    const repo = new Repo();
+    repo.commit({ "src/app.py": "x = 1\n" });
+    fs.mkdirSync(path.join(repo.git, "collab/claims"), { recursive: true });
+    write(path.join(repo.git, "collab/claims/other.json"), "{}");
+
+    // quality: guard set, preflight 76, gate 75, gate --enforce 75
+    const qInspect = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    assert.equal(qInspect.guard.rule, "slice_missing");
+    assert.equal(repo.preflight("review").code, 76);
+    assert.equal(repo.cb(["gate"]).status, 75);
+    assert.equal(repo.cb(["gate", "--enforce"]).status, 75);
+
+    // balanced: guard is null, preflight allows with directive on stderr, gate prints DIRECTIVE exit 0, gate --enforce exits 75
+    write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
+    const bInspect = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    assert.equal(bInspect.profile, "balanced");
+    assert.equal(bInspect.guard, null);
+    const bPre = repo.preflight("review");
+    assert.equal(bPre.code, 0, bPre.stderr);
+    assert.match(bPre.stderr, /CIRCUIT_BREAKER_DIRECTIVE .*rule=slice_missing/);
+    const bGate = repo.cb(["gate"]);
+    assert.equal(bGate.status, 0, bGate.stdout + bGate.stderr);
+    assert.match(bGate.stdout, /^DIRECTIVE:/m);
+    const bEnforce = repo.cb(["gate", "--enforce"]);
+    assert.equal(bEnforce.status, 75, bEnforce.stdout + bEnforce.stderr);
+  });
+
+  test("S1->S2 frozen exports: production_fingerprint, record_shell_write_bypass, settle_shell_writes, and decide_approval", () => {
+    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    const res = py(`
+gitdir, cwd = sys.argv[1], sys.argv[2]
+fp0 = cb.production_fingerprint(cwd, gitdir, None)
+with open(os.path.join(cwd, "src/app.py"), "w") as f:
+    f.write("x = 99\\n")
+os.makedirs(os.path.join(cwd, "tests"), exist_ok=True)
+with open(os.path.join(cwd, "tests/test_x.py"), "w") as f:
+    f.write("assert True\\n")
+fp1 = cb.production_fingerprint(cwd, gitdir, None)
+br = cb.record_shell_write_bypass(gitdir, "feat/sample", cwd, {"rule": "tier_routing", "required_action": "implement"}, fp0, fp1, ["src/app.py"])
+st_after_trip = cb.inspect_scope(gitdir, "feat/sample", cwd=cwd)
+# Still dirty -> settle returns False
+settled_dirty = cb.settle_shell_writes(gitdir, "feat/sample", cwd)
+# Revert src/app.py back to HEAD -> settle restores prev_breaker and returns True
+with open(os.path.join(cwd, "src/app.py"), "w") as f:
+    f.write("x = 1\\n")
+settled_clean = cb.settle_shell_writes(gitdir, "feat/sample", cwd)
+st_after_settle = cb.inspect_scope(gitdir, "feat/sample", cwd=cwd)
+out({
+    "fp0_files": fp0["files"],
+    "fp1_keys": sorted(fp1["files"].keys()),
+    "br_rule": br["rule"],
+    "br_action": br["required_action"],
+    "guard_after_trip": st_after_trip["guard"]["rule"],
+    "settled_dirty": settled_dirty,
+    "settled_clean": settled_clean,
+    "guard_after_settle": st_after_settle["guard"]["rule"],
+})
+`, [repo.git, repo.work]);
+    assert.deepEqual(res.fp0_files, {});
+    assert.deepEqual(res.fp1_keys, ["src/app.py"]);
+    assert.equal(res.br_rule, "shell_write_bypass");
+    assert.equal(res.br_action, "implement");
+    assert.equal(res.guard_after_trip, "shell_write_bypass");
+    assert.equal(res.settled_dirty, false);
+    assert.equal(res.settled_clean, true);
+    assert.equal(res.guard_after_settle, "tier_routing");
+
+    // Direct decide_approval export check
+    const apprRepo = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n" });
+    const rev = apprRepo.review([], { receipt: approving(apprRepo) });
+    const decided = py(
+      "out(cb.decide_approval(sys.argv[1], sys.argv[2], 'feat/sample', 's-1', '', 'main', sys.argv[3]))",
+      [apprRepo.git, apprRepo.work, rev.receipt],
+    );
+    assert.equal(decided.code, 0);
+    assert.equal(decided.word, "approved");
+    assert.equal(decided.text, "");
+    assert.equal(decided.signoff.tier_rank, 1);
+    assert.equal(decided.signoff.fresh, true);
+    assert.equal(decided.signoff.critic_status, "not_required");
   });
 });
