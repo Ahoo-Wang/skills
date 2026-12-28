@@ -27,8 +27,8 @@ delegate() {
   exit 0
 }
 
-# Delegates when the absolute path $1 lies in a linked worktree, or in a repository with swarm state.
-# Looks no higher than $2.
+# Delegates when the absolute path $1 lies in a linked worktree, in a repository with swarm state, or in an isolated
+# review tree, whose `collab-gitdir` names the repository that has the state. Looks no higher than $2.
 probe() {
   p=${1%%\\[nrt]*} # up to an escaped line break
   case $p in
@@ -41,7 +41,7 @@ probe() {
     if [ -d "$p/.git" ]; then
       collab=$p/.git/collab
       if [ -d "$collab/slices" ] || [ -d "$collab/breakers" ] || [ -d "$collab/claims" ] ||
-        [ -f "$collab/main-broken.json" ]; then
+        [ -f "$collab/main-broken.json" ] || [ -f "$p/.git/collab-gitdir" ]; then
         delegate
       fi
       return 0

@@ -699,7 +699,7 @@ def _judge_claude_run(cmd: _Command) -> dict:
     if res["tripped"]:
         # Nothing is stored yet, so nobody could resolve it: claude-run.sh opens this breaker, free of charge.
         return {}
-    if res["rule"] == "tier_routing" and not sure:
+    if res["rule"] in ("tier_routing", "architect_routing", "slice_missing") and not sure:
         return {}
     return _decision("deny", res["message"])
 
@@ -1107,6 +1107,14 @@ def _main_broken_lines(gitdir: str) -> list[str]:
 
 
 def _routing_lines(branch: str, active: dict) -> list[str]:
+    """What the slice of this branch waits for: a design (T4), then an implement run (T3 and T4)."""
+    if active.get("stage") == "architect_routing":
+        names = (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"]))
+        return [
+            "CIRCUIT_BREAKER_GUARD scope=%s rule=architect_routing required_action=architect slice=%s tier=%s" % names,
+            "Now: this T4 slice has no design yet. Neither edit its production code nor start an implement run.",
+            "Next: " + _run_command("architect", ("-B", branch), ("-S", active["slice_id"])),
+        ]
     return [
         "CIRCUIT_BREAKER_GUARD scope=%s rule=tier_routing required_action=implement slice=%s tier=%s"
         % (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"])),
