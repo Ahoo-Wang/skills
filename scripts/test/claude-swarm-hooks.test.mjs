@@ -1750,4 +1750,22 @@ describe("hooks: robustness", () => {
     repo.commit();
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p p.md -o out`), /rule=slice_missing/);
   });
+
+  test("QF-04: hook forwards literal -o as own_run so a first review in collab/runs/<own> is allowed, while a second run triggers slice_missing", () => {
+    const repo = new Repo();
+    repo.change();
+    repo.commit();
+
+    const firstRun = path.join(repo.collab, "runs", "r-1");
+    write(path.join(firstRun, "prompt.md"), "review this\n");
+
+    // Only collab/runs/r-1 exists: hook forwards -o as own_run, matching claude-run.sh preflight (allowed)
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o ${firstRun}`));
+    const relOut = path.relative(repo.work, firstRun);
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o ${relOut}`));
+
+    // Once a second run directory exists under collab/runs/, swarm_active() is True -> denied with slice_missing
+    write(path.join(repo.collab, "runs", "r-2", "prompt.md"), "another run\n");
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o ${firstRun}`), /rule=slice_missing/);
+  });
 });

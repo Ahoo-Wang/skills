@@ -101,7 +101,7 @@ elif [ -e "$REVIEW_WT" ]; then
 fi
 
 # Ensure author worktree has no uncommitted edits that would diverge from reviewed HEAD.
-dirty=$(git -C "$AUTHOR_WT" status --porcelain)
+dirty=$(git -C "$AUTHOR_WT" status --porcelain --ignore-submodules=none)
 if [ -n "$dirty" ]; then
   echo "ERROR: author worktree has uncommitted changes; commit cleanly before review" >&2
   exit 1

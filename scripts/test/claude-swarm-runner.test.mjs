@@ -391,6 +391,9 @@ const CREDENTIAL_STORES = [
   ".docker/config.json", ".kube", ".config/gh", ".config/gitea", ".git-credentials", ".config/git/credentials", ".azure",
   ".config/gcloud", ".vault-token",
 ];
+/** What blind roles may not read below $CLAUDE_CONFIG_DIR (else $HOME/.claude). */
+const CLAUDE_SESSION_STORES = ["history.jsonl", "file-history", "plans", "todos", "tasks"];
+const claudeStores = (base) => CLAUDE_SESSION_STORES.map((store) => path.join(base, store));
 
 /** What the runner says on stderr about paths that it cannot deny. */
 const NO_HOME = "WARNING: HOME is unset; default home credential stores are not denied\n";
@@ -1100,11 +1103,12 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     // What other runs left is denied to a reviewer only (R13-04).
     const collab = path.join(repo.git, "collab");
 
+    const blindExtra = claudeStores(path.join(HOME, ".claude"));
     for (const [role, readOnly] of [["review", true], ["implement", false]]) {
       const run = await repo.run(role, { env });
       assertClear(run);
       assert.equal(run.stderr, skipped("/", "//"));
-      assert.deepEqual(deniedReads(run), expandMac(readOnly ? [...denied, collab, repo.global, run.out] : denied), role);
+      assert.deepEqual(deniedReads(run), expandMac(readOnly ? [...denied, collab, repo.global, ...blindExtra, run.out] : denied), role);
       const args = repo.launches().at(-1);
       assert.equal(args[args.indexOf("--settings") + 1], path.join(run.out, "settings.json"));
       assert.equal(args.includes("--safe-mode"), readOnly);
@@ -1122,7 +1126,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     }
     const usual = await repo.review([]);
     assert.equal(usual.stderr, "");
-    assert.deepEqual(deniedReads(usual), expandMac([...denied.slice(0, CREDENTIAL_STORES.length), collab, repo.global, usual.out]), "without the variable");
+    assert.deepEqual(deniedReads(usual), expandMac([...denied.slice(0, CREDENTIAL_STORES.length), collab, repo.global, ...blindExtra, usual.out]), "without the variable");
   });
 
   test("symbolic links are denied with what they lead to, and what leads to the root is skipped", async () => {
@@ -1140,7 +1144,8 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, skipped(at("root"), "/.."));
     const denied = CREDENTIAL_STORES.flatMap((store) => [at("home", store), store === ".npmrc" ? at("dotfiles/npmrc") : at("real-home", store)]);
-    assert.deepEqual(deniedReads(run), expandMac([...denied, at("home/not/yet.env"), at("real-home/not/yet.env"), at("dotfiles"), at("loop"), place.global, run.out]));
+    const claudeDenied = CLAUDE_SESSION_STORES.flatMap((store) => [at("home/.claude", store), at("real-home/.claude", store)]);
+    assert.deepEqual(deniedReads(run), expandMac([...denied, at("home/not/yet.env"), at("real-home/not/yet.env"), at("dotfiles"), at("loop"), place.global, ...claudeDenied, run.out]));
   });
 
   /** A place with a home, and a way to put symbolic links there; `fs.symlinkSync` wants the directory to exist. */
@@ -1152,11 +1157,12 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
       fs.symlinkSync(target, at(name));
     };
     const stores = CREDENTIAL_STORES.map((store) => at("home", store));
-    return { place, at, link, stores, env: { HOME: at("home") } };
+    const blindClaude = claudeStores(at("home/.claude"));
+    return { place, at, link, stores, blindClaude, env: { HOME: at("home") } };
   }
 
   test("what a link in a denied directory leads to is denied, too, unless that is the root", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     write(at("home/.ssh/id_real"), "");
     link("id_real", "home/.ssh/id"); // stays inside
     link(at("home/.ssh/id_real"), "home/.ssh/same");
@@ -1177,7 +1183,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, skipped(at("home/.gnupg/root")));
     const targets = [at("keys"), at("dotfiles/aws/credentials"), at("etc/k3s.yaml"), at("hop"), at("dotfiles/gh/hosts.yml")];
-    assert.deepEqual(deniedReads(run), expandMac([...stores, ...targets, place.global, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...stores, ...targets, place.global, ...blindClaude, run.out]));
   });
 
   test("the home may be a link itself, and its links are followed from where they really are", async () => {
@@ -1190,11 +1196,12 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, "");
     const stores = CREDENTIAL_STORES.flatMap((store) => [at("home", store), at("disk/home", store)]);
-    assert.deepEqual(deniedReads(run), expandMac([...stores, at("disk/secrets/aws"), place.global, run.out]));
+    const claudeDenied = CLAUDE_SESSION_STORES.flatMap((store) => [at("home/.claude", store), at("disk/home/.claude", store)]);
+    assert.deepEqual(deniedReads(run), expandMac([...stores, at("disk/secrets/aws"), place.global, ...claudeDenied, run.out]));
   });
 
   test("the search for links has bounds, and gets by what it cannot read", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     link(at("out/3"), "home/.aws/1/2/link");
     link(at("out/4"), "home/.aws/1/2/3/link");
     // Many files further down hide nothing that is above them.
@@ -1211,11 +1218,11 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     fs.chmodSync(at("home/.azure/locked"), 0o755);
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, `WARNING: denyRead symlink scan truncated at 1000 entries in ${at("home/.kube")}\n`);
-    assert.deepEqual(deniedReads(run), expandMac([...stores, at("out/3"), at("out/kube"), at("out/gcloud"), place.global, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...stores, at("out/3"), at("out/kube"), at("out/gcloud"), place.global, ...blindClaude, run.out]));
   });
 
   test("the link scan sorts entries before capping, and skips /dev and worktree or scratch targets", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     fs.mkdirSync(at("tmp"));
     // 1010 files named f0000..f1009 plus a_link (sorts before the cap) and z_link (past the 1000-entry cap).
     for (let n = 0; n < 1010; n++) write(at(`home/.aws/f${String(n).padStart(4, "0")}`), "");
@@ -1239,7 +1246,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     });
     assert.equal(run.code, 0, run.stderr);
     const denied = deniedReads(run);
-    assert.deepEqual(denied, expandMac([...stores, at("kube/real.yaml"), at("out/early"), at("out/kube-real"), place.global, run.out]));
+    assert.deepEqual(denied, expandMac([...stores, at("kube/real.yaml"), at("out/early"), at("out/kube-real"), place.global, ...blindClaude, run.out]));
     for (const forbidden of ["/dev/null", "/dev/zero", place.work, place.home, at("tmp"), at("out/late")]) {
       assert.ok(!denied.includes(forbidden), `must not deny ${forbidden}`);
     }
@@ -1254,7 +1261,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
   const truncated = (...roots) => roots.map((root) => `WARNING: denyRead symlink scan truncated at 1000 entries in ${root}\n`).join("");
 
   test("the link scan looks into caches, logs and modules as well, after everything else", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     link(at("out/sso"), "home/.aws/sso/cache/token.json");
     link(at("out/cli"), "home/.aws/cli/cache/creds.json");
     link(at("out/oidc"), "home/.kube/cache/oidc-login/tok");
@@ -1267,11 +1274,11 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, "");
     const targets = ["cli", "sso", "oidc", "z", ...bulk].map((name) => at("out", name));
-    assert.deepEqual(deniedReads(run), expandMac([...stores, ...targets, place.global, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...stores, ...targets, place.global, ...blindClaude, run.out]));
   });
 
   test("a full cache or log directory hides no link elsewhere, and its unread rest is reported", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     const full = { ".aws": "cache", ".kube": "http-cache", ".config/gcloud": "logs" };
     for (const [store, dir] of Object.entries(full)) {
       for (let n = 0; n < 1005; n++) write(at("home", store, dir, `f${String(n).padStart(4, "0")}`), "");
@@ -1285,16 +1292,16 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, truncated(...Object.keys(full).map((store) => at("home", store))));
     const targets = Object.keys(full).flatMap((store) => ["top", "below", "read"].map((name) => at("out", store, name)));
-    assert.deepEqual(deniedReads(run), expandMac([...stores, ...targets, place.global, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...stores, ...targets, place.global, ...blindClaude, run.out]));
   });
 
   test("the link scan warns only when something is left unread after 1000 entries", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     const scan = async (expected, what) => {
       const run = await place.run("review", { env });
       assert.equal(run.code, 0, run.stderr);
       assert.equal(run.stderr, expected, what);
-      assert.deepEqual(deniedReads(run), expandMac([...stores, at("out/last"), place.global, run.out]), what);
+      assert.deepEqual(deniedReads(run), expandMac([...stores, at("out/last"), place.global, ...blindClaude, run.out]), what);
     };
     // 997 files, a link, and two directories that are still queued when nothing is left of the budget.
     for (let n = 0; n < 997; n++) write(at(`home/.aws/f${String(n).padStart(4, "0")}`), "");
@@ -1312,7 +1319,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
   });
 
   test("the link scan preserves BFS order with a 1000-entry bound when subdir a/ exceeds 1000 entries", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     for (let n = 0; n < 1005; n++) write(at(`home/.aws/a/f${String(n).padStart(4, "0")}`), "");
     write(at("external/creds"), "secret\n");
     link(at("external/creds"), "home/.aws/z_creds");
@@ -1320,11 +1327,11 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     const run = await place.run("review", { env });
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, `WARNING: denyRead symlink scan truncated at 1000 entries in ${at("home/.aws")}\n`);
-    assert.deepEqual(deniedReads(run), expandMac([...stores, at("external/creds"), place.global, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...stores, at("external/creds"), place.global, ...blindClaude, run.out]));
   });
 
   test("the link scan still records symlinks named cache or logs pointing outside", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     fs.mkdirSync(at("external/secret_dir"), { recursive: true });
     fs.mkdirSync(at("external/secret_logs"), { recursive: true });
     link(at("external/secret_dir"), "home/.kube/cache");
@@ -1333,11 +1340,11 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     const run = await place.run("review", { env });
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, "");
-    assert.deepEqual(deniedReads(run), expandMac([...stores, at("external/secret_dir"), at("external/secret_logs"), place.global, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...stores, at("external/secret_dir"), at("external/secret_logs"), place.global, ...blindClaude, run.out]));
   });
 
   test("the state of the runner is denied under both names when TMPDIR is a link", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     fs.mkdirSync(at("real-tmp"));
     link("real-tmp", "tmp");
     // The runner is started in TMP, where the second one is a relative path.
@@ -1353,13 +1360,13 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
       assert.deepEqual(stateEntries, expandMac([at("real-tmp", name), at("tmp", name)]));
       assert.equal(denyWrite[0], at("real-tmp", name));
       for (const dir of ["real-tmp", "tmp"]) for (const rule of denyRules(at(dir, name))) assert.ok(permissions.deny.includes(rule), rule);
-      assert.deepEqual(deniedReads(run), expandMac([...stores, place.global, run.out]));
+      assert.deepEqual(deniedReads(run), expandMac([...stores, place.global, ...blindClaude, run.out]));
       assert.deepEqual(fs.readdirSync(at("real-tmp")).filter((n) => n.startsWith("claude-")), [], "left behind");
     }
   });
 
   test("credential stores that a variable has moved are denied where they are, also without HOME", async () => {
-    const { place, at, link, stores, env } = placeWithLinks();
+    const { place, at, link, stores, blindClaude, env } = placeWithLinks();
     const moved = {
       GRADLE_USER_HOME: at("gradle"),
       KUBECONFIG: `:${at("kube/a")}::rel/kube.yaml:~/kube.yaml:`,
@@ -1377,7 +1384,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(usual.code, 0, usual.stderr);
     assert.equal(usual.stderr, "");
     assert.deepEqual(deniedReads(usual), expandMac([
-      ...stores, at("gradle/gradle.properties"), ...kube, at("home/kube.yaml"), fixed[0], at("home/aws.conf"), ...fixed.slice(1), place.global, usual.out,
+      ...stores, at("gradle/gradle.properties"), ...kube, at("home/kube.yaml"), fixed[0], at("home/aws.conf"), ...fixed.slice(1), place.global, ...blindClaude, usual.out,
     ]));
 
     const homeless = await place.run("review", { env: { HOME: "", ...moved } });
@@ -1387,7 +1394,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
 
     const empty = await place.run("review", { env: { ...env, ...Object.fromEntries(RELOCATED.map((name) => [name, ""])) } });
     assert.equal(empty.stderr, "");
-    assert.deepEqual(deniedReads(empty), expandMac([...stores, place.global, empty.out]));
+    assert.deepEqual(deniedReads(empty), expandMac([...stores, place.global, ...blindClaude, empty.out]));
   });
 
   test("only the owner may read what a run leaves, and claude writes the repository as ever", async () => {
@@ -1580,6 +1587,7 @@ describe("claude-run.sh: receipts and sessions", parallel, () => {
 describe("review-tree.sh, and claude-run.sh in what it makes", parallel, () => {
   const NOTES = ["collab-gitdir", "collab-worktree", "collab-branch", "collab-base"];
   const stores = CREDENTIAL_STORES.map((store) => path.join(ENV.HOME, store));
+  const blindClaude = claudeStores(path.join(ENV.HOME, ".claude"));
   const denyWrite = (run) => readJson(path.join(run.out, "settings.json")).sandbox.filesystem.denyWrite.slice(1);
 
   /** A repository whose production code has changed, and a function that names what is beside it. */
@@ -1755,12 +1763,12 @@ describe("review-tree.sh, and claude-run.sh in what it makes", parallel, () => {
     const first = await repo.review([]);
     assertClear(first);
     assert.equal(first.stderr, warning);
-    assert.deepEqual(deniedReads(first), expandMac([...stores, collab, ...links, repo.global, first.out]));
+    assert.deepEqual(deniedReads(first), expandMac([...stores, collab, ...links, repo.global, ...blindClaude, first.out]));
     const via = { cwd: at("via") };
     for (const run of [await repo.review([], via), await repo.rereview(first.sid, [], via), await repo.run("audit", via)]) {
       assertClear(run);
       assert.equal(run.stderr, warning);
-      assert.deepEqual(deniedReads(run), expandMac([...stores, collab, at("via/.git/collab"), ...links, repo.global, run.out]), run.receipt.role);
+      assert.deepEqual(deniedReads(run), expandMac([...stores, collab, at("via/.git/collab"), ...links, repo.global, ...blindClaude, run.out]), run.receipt.role);
     }
     // Whoever designs or builds has to know what was found.
     for (const role of ["architect", "implement"]) {
@@ -1778,7 +1786,7 @@ describe("review-tree.sh, and claude-run.sh in what it makes", parallel, () => {
     await made(repo, tree);
     fs.symlinkSync(tree, via);
     const blind = (run, ...places) =>
-      expandMac([...stores, collab, repo.git, ...NOTES.flatMap((note) => places.map((place) => path.join(place, ".git", note))), repo.work, repo.global, run.out]);
+      expandMac([...stores, collab, repo.git, ...NOTES.flatMap((note) => places.map((place) => path.join(place, ".git", note))), repo.work, repo.global, ...blindClaude, run.out]);
 
     const first = await repo.review([], { cwd: tree });
     assertClear(first);
@@ -1890,7 +1898,7 @@ describe("claude-run.sh: environment", parallel, () => {
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, "");
     const denied = CREDENTIAL_STORES.flatMap((store) => [at("home", store), ...(store === ".npmrc" ? [at("dotfiles/npmrc")] : [])]);
-    assert.deepEqual(deniedReads(run), expandMac([...denied, at("home", ".gemini/config/state/ahoo-claude-swarm"), run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...denied, at("home", ".gemini/config/state/ahoo-claude-swarm"), ...claudeStores(at("home/.claude")), run.out]));
   });
 
   test("without HOME there is no ~ to deny, and the rest of AHOO_SWARM_DENY_READ still is", async () => {
@@ -2414,6 +2422,87 @@ describe("Wave 1 R3 — runner regressions (F-29/R3-3, F-33)", parallel, () => {
     assert.ok(!fbDenied.includes(hashedProj), "resume fallback via $SID.jsonl must recognize hashed project dir");
     assert.ok(!fbDenied.includes(fbOwnJsonl), "own $SID.jsonl stays readable in fallback dir");
     assert.ok(fbDenied.includes(fbIndex), "sessions-index.json denied in fallback dir");
+  });
+});
+
+describe("Wave 1 Final Fresh-Review regressions (QF-02, QF-05, QF-06)", parallel, () => {
+  test("QF-02: dirty submodule under submodule.<name>.ignore=dirty is rejected by claude-run.sh review and review-tree.sh", async () => {
+    const repo = slicedRepo("T2-localized");
+    const subOrigin = path.join(repo.home, "sub-origin");
+    fs.mkdirSync(subOrigin, { recursive: true });
+    git(subOrigin, "init", "-q", "-b", "main");
+    write(path.join(subOrigin, "lib.py"), "v = 1\n");
+    git(subOrigin, "add", "-A");
+    git(subOrigin, "commit", "-qm", "init sub");
+
+    git(repo.work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "vendor/sub");
+    git(repo.work, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "dirty");
+    git(repo.work, "config", "diff.ignoreSubmodules", "dirty");
+    git(repo.work, "add", "-A");
+    git(repo.work, "commit", "-qm", "add ignored submodule");
+
+    // Plain `git status --porcelain` hides the dirty submodule edit, but claude-run.sh and review-tree.sh must catch it.
+    write(path.join(repo.work, "vendor/sub/lib.py"), "v = 2\n");
+    assert.equal(git(repo.work, "status", "--porcelain"), "");
+
+    await repo.invalid("review", /^ERROR: review needs a clean tree/m);
+    const rt = await repo.reviewTree(path.join(repo.home, "rev-dirty-sub"));
+    assert.equal(rt.code, 1, rt.stdout + rt.stderr);
+    assert.match(rt.stderr, /^ERROR: author worktree has uncommitted changes/m);
+  });
+
+  test("QF-05: claude-run.sh fails closed (exit 64) when user or project settings files cap or disable thinking", async () => {
+    const repo = slicedRepo("T2-localized");
+    const cfgDir = path.join(repo.home, "claude-cfg-qf05");
+
+    // 1. User settings.json with env.MAX_THINKING_TOKENS -> exit 64 before invoking claude
+    write(path.join(cfgDir, "settings.json"), JSON.stringify({ env: { MAX_THINKING_TOKENS: "0" } }));
+    const capped = await repo.review([], { reply: null, env: { CLAUDE_CONFIG_DIR: cfgDir } });
+    assert.equal(capped.code, 64, capped.stdout + capped.stderr);
+    assert.match(capped.stderr, /settings\.json.*env\.MAX_THINKING_TOKENS/);
+    assert.equal(repo.launches().length, 0);
+
+    // 2. Empty MAX_THINKING_TOKENS and ALWAYS_THINKING_ENABLED="true" are allowed
+    write(path.join(cfgDir, "settings.json"), JSON.stringify({ env: { MAX_THINKING_TOKENS: "", ALWAYS_THINKING_ENABLED: "true" } }));
+    const ok = await repo.review([], { env: { CLAUDE_CONFIG_DIR: cfgDir } });
+    assertClear(ok);
+
+    // 3. Project .claude/settings.local.json with env.ALWAYS_THINKING_ENABLED="false" -> exit 64
+    write(path.join(repo.work, ".claude/settings.local.json"), JSON.stringify({ env: { ALWAYS_THINKING_ENABLED: "false" } }));
+    const off = await repo.implement({ reply: null, env: { CLAUDE_CONFIG_DIR: cfgDir } });
+    assert.equal(off.code, 64, off.stdout + off.stderr);
+    assert.match(off.stderr, /settings\.local\.json.*env\.ALWAYS_THINKING_ENABLED=false/);
+    fs.rmSync(path.join(repo.work, ".claude"), { recursive: true, force: true });
+  });
+
+  test("QF-06: blind roles deny history.jsonl, file-history, plans, todos, and tasks under CLAUDE_CONFIG_DIR", async () => {
+    const repo = slicedRepo("T2-localized");
+    const cfgDir = path.join(repo.home, "claude-cfg-qf06");
+    for (const store of CLAUDE_SESSION_STORES) {
+      if (store.endsWith(".jsonl")) write(path.join(cfgDir, store), '{"prompt":"secret"}\n');
+      else write(path.join(cfgDir, store, "item.txt"), "secret\n");
+    }
+    const env = { CLAUDE_CONFIG_DIR: cfgDir };
+
+    const rev = await repo.review([], { env });
+    assertClear(rev);
+    const rr = await repo.rereview(rev.sid, [], { env });
+    assertClear(rr);
+    const aud = await repo.run("audit", { env });
+    assertClear(aud);
+    for (const run of [rev, rr, aud]) {
+      const denied = deniedReads(run);
+      for (const store of CLAUDE_SESSION_STORES) {
+        assert.ok(denied.includes(path.join(cfgDir, store)), `${run.receipt.role} must deny ${store}`);
+      }
+    }
+
+    const impl = await repo.implement({ env });
+    assertClear(impl);
+    const implDenied = deniedReads(impl);
+    for (const store of CLAUDE_SESSION_STORES) {
+      assert.ok(!implDenied.includes(path.join(cfgDir, store)), `implement should not deny blind-only ${store}`);
+    }
   });
 });
 

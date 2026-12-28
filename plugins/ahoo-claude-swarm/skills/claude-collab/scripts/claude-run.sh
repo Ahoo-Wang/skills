@@ -14,8 +14,9 @@
 # variable like KUBECONFIG has moved elsewhere, and what the symbolic links in them lead to. AHOO_SWARM_DENY_READ
 # adds paths to these, separated by colons: absolute, starting with ~/, or relative to -C DIR.
 # review, rereview and audit are blind as well: they may not read $GITDIR/collab, where other runs left their word, nor
-# the global ledgers, any other session of claude and their own OUTDIR, nor, in a tree that review-tree.sh made, the
-# repository and the worktree of the author.
+# the global ledgers, their own OUTDIR and what other sessions of claude have left in its directory ($CLAUDE_CONFIG_DIR,
+# else ~/.claude): projects, history.jsonl, file-history, plans, todos and tasks; nor, in a tree that review-tree.sh made,
+# the repository and the worktree of the author. What somebody has copied elsewhere, as to /tmp, is not covered.
 set -euo pipefail
 
 usage() {
@@ -139,6 +140,45 @@ if [ -n "$SCHEMA" ]; then
   SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
 fi
 
+# Where claude keeps its settings and sessions. It starts in -C DIR, so that is where a relative path begins.
+HOME_DIR=${HOME:-}
+case "$HOME_DIR" in
+  ''|/*) ;;
+  *) HOME_DIR=$CWD/$HOME_DIR ;;
+esac
+claude_home=${CLAUDE_CONFIG_DIR:-${HOME_DIR:+$HOME_DIR/.claude}}
+case "$claude_home" in
+  ''|/*) ;;
+  *) claude_home=$CWD/$claude_home ;;
+esac
+
+# claude sets the `env` of its settings files after it has started, so what is unset below would come back from there and
+# cap the thinking, while the receipt still says what --effort was. A file that is no JSON is not applied.
+for sf in \
+  "${claude_home:+$claude_home/settings.json}" \
+  "${claude_home:+$claude_home/settings.local.json}" \
+  "$CWD/.claude/settings.json" \
+  "$CWD/.claude/settings.local.json"; do
+  [ -n "$sf" ] && [ -f "$sf" ] && [ -r "$sf" ] || continue
+  thinking=$(jq -r '
+    .env | objects |
+    if has("MAX_THINKING_TOKENS") and .MAX_THINKING_TOKENS != null and (.MAX_THINKING_TOKENS | tostring | length) > 0 then "capped"
+    elif has("ALWAYS_THINKING_ENABLED") and (.ALWAYS_THINKING_ENABLED
+      | . == false or (type == "string" and ascii_downcase == "false")) then "off"
+    else empty end
+  ' "$sf" 2>/dev/null) || continue
+  case "$thinking" in
+    capped*)
+      echo "ERROR: Claude settings file $sf sets env.MAX_THINKING_TOKENS, which overrides --effort $EFFORT; remove it before running claude-run.sh" >&2
+      exit 64
+      ;;
+    off*)
+      echo "ERROR: Claude settings file $sf sets env.ALWAYS_THINKING_ENABLED=false, which disables thinking under --effort $EFFORT; remove it before running claude-run.sh" >&2
+      exit 64
+      ;;
+  esac
+done
+
 IN_GIT=0
 ISOLATED=0
 GITDIR=''
@@ -192,7 +232,7 @@ if [ "$IN_GIT" = 1 ]; then
   # A receipt names the tree and the patch of HEAD, and can only stand for a review of exactly these.
   case "$ROLE" in
     review|rereview)
-      dirty=$(git -C "$CWD" status --porcelain -uall) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
+      dirty=$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
       [ -z "$dirty" ] || { echo "ERROR: $ROLE needs a clean tree; commit first ($CWD)" >&2; exit 64; }
       if [ -n "$BASE_REF" ]; then
         base_ok=1
@@ -468,12 +508,6 @@ add_user_paths() {
   done
 }
 
-HOME_DIR=${HOME:-}
-case "$HOME_DIR" in
-  ''|/*) ;;
-  *) HOME_DIR=$CWD/$HOME_DIR ;;
-esac
-
 # The first one is the real path. TMPDIR may name it by another one, like /var/folders/... on a Mac.
 add_deny_read "$RUNNER_STATE"
 case "$RUNNER_STATE_RAW" in
@@ -737,11 +771,6 @@ for a in sys.argv[1:]:
       done <<<"$own_slugs"
       return 1
     }
-    claude_home=${CLAUDE_CONFIG_DIR:-${HOME_DIR:+$HOME_DIR/.claude}}
-    case "$claude_home" in
-      ''|/*) ;;
-      *) claude_home=$CWD/$claude_home ;; # claude starts there
-    esac
     claude_projects=${claude_home:+$claude_home/projects}
     if [ -n "$claude_projects" ] && [ -d "$claude_projects" ]; then
       if [ "$ROLE" = audit ]; then
@@ -763,6 +792,12 @@ for a in sys.argv[1:]:
           fi
         done
       fi
+    fi
+    # What all sessions share: the prompts, the files as they were before each edit, the plans and the task lists.
+    if [ -n "$claude_home" ]; then
+      for store in history.jsonl file-history plans todos tasks; do
+        add_deny_read_beside "$claude_home/$store"
+      done
     fi
 
     # Its prompt comes by stdin, and claude itself reads the settings there, which no rule for its tools prevents.
@@ -871,8 +906,8 @@ fp() {
   if [ "$IN_GIT" = 1 ]; then
     {
       git -C "$CWD" rev-parse HEAD 2>/dev/null || echo "NO_HEAD"
-      git -C "$CWD" status --porcelain=v2 -uall
-      git -C "$CWD" diff HEAD 2>/dev/null || true
+      git -C "$CWD" status --porcelain=v2 -uall --ignore-submodules=none
+      git -C "$CWD" diff --ignore-submodules=none HEAD 2>/dev/null || true
     } | shasum -a 256 | awk '{print $1}'
   else
     echo "non-git"
@@ -894,7 +929,7 @@ before=$(fp)
 # Looked at again, because it may have changed since: the receipt names a commit, and claude reads the files.
 case "$ROLE:$IN_GIT" in
   review:1|rereview:1)
-    dirty=$(git -C "$CWD" status --porcelain -uall) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
+    dirty=$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
     [ -z "$dirty" ] || { echo "ERROR: $ROLE needs a clean tree; commit first ($CWD)" >&2; exit 64; }
     ;;
 esac
@@ -1013,7 +1048,7 @@ if [ "$RO" = 1 ] && [ "$before" != "$after" ]; then
 fi
 case "$ROLE:$IN_GIT" in
   review:1|rereview:1)
-    [ -z "$(git -C "$CWD" status --porcelain -uall 2>/dev/null || echo dirty)" ] || status=tree_modified
+    [ -z "$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none 2>/dev/null || echo dirty)" ] || status=tree_modified
     ;;
 esac
 
@@ -1163,7 +1198,7 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
 cb_rc=0
 if [ "$IN_GIT" = 1 ]; then
   SUBJECT=$TREE
-  if [ -n "$(git -C "$CWD" status --porcelain -uall 2>/dev/null || true)" ]; then
+  if [ -n "$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none 2>/dev/null || true)" ]; then
     SUBJECT="$TREE+$before"
   fi
   python3 -B -I -S "$CB" record \

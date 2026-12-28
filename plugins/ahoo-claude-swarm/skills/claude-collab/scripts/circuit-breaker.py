@@ -19,7 +19,7 @@ Writers take breakers/.lock; every JSON file is replaced atomically, so readers 
 Exit codes:
   0  - allowed / recorded / clear / approved
   64 - invalid usage or ambiguous scope
-  75 - HOLD (`gate` and `approval`)
+  75 - HOLD (`gate` and `approval`), or the contract of a T3/T4 slice is gone (`active-slice`)
   76 - refused or tripped: do what `required_action` says
   1  - internal error (state not readable, not lockable or not writable); nothing to override; the receipt is
        rejected (`approval`), evidence is missing (`evidence`) or the slice exists already (`slice-init`)
@@ -947,6 +947,11 @@ def _on_branch(info: dict, branches: set) -> bool:
     return bool(info["branch"]) and info["branch"] in branches
 
 
+def _in_force(st: dict, info: dict, branches: set) -> bool:
+    """Whether a slice file is a contract of this branch: it names it, or it names none and holds the scope."""
+    return _on_branch(info, branches) or (info["slice_id"] == st["current_slice"] and _claimable(info, branches))
+
+
 def _stage(rank: int, entry: dict) -> str:
     """What a slice of this rank waits for: a design (T4), then an implementation (T3 and T4), then nothing ("")."""
     if rank >= 4 and not entry.get("arch_routed"):
@@ -997,12 +1002,31 @@ def _sync_contract(entry: dict, info: dict) -> None:
     entry["contract_sha256"] = digest
 
 
+def _own_base(run: dict) -> tuple[str, str]:
+    """(where the history is, the commit that this change starts from) of the checkout of a run; "" for what is unknown.
+
+    The base is never the one that a slice names: a contract could retire itself with it. What git says is kept in
+    `run`, so that asking again while the lock is held starts no git.
+    """
+    cache = run.setdefault("_merged_cache", {})
+    if "base" not in cache:
+        ctx = resolve_git_context(run["cwd"])
+        cache["base"] = (_history_dir(ctx), _change_base(ctx, run["base"], "")) if ctx else ("", "")
+    return cache["base"]
+
+
+def _has_commit(run: dict, history_dir: str, tip: str, sha: str) -> bool:
+    """Whether `tip` is or descends from `sha`, asked once per run as well."""
+    cache, key = run.setdefault("_merged_cache", {}), (history_dir, tip, sha)
+    if key not in cache:
+        cache[key] = _git(history_dir, "merge-base", "--is-ancestor", sha, tip) is not None
+    return cache[key]
+
+
 def _merged_slices(st: dict, infos: list[dict], run: dict) -> set[str]:
     """The ids of the closed slices among `infos` whose reviewed commit the base of this checkout has already.
 
-    Nothing of such a slice is left to ship, so it stands for no further change. The base is never the one that a slice
-    names: a contract could retire itself with it. What git says is kept in `run`, so that asking again while the
-    lock is held starts no git.
+    Nothing of such a slice is left to ship, so it stands for no further change.
     """
     for info in infos:
         if info["slice_id"] in st["slices"]:
@@ -1017,21 +1041,48 @@ def _merged_slices(st: dict, infos: list[dict], run: dict) -> set[str]:
     if not heads or not run.get("cwd"):
         return set()
 
-    cache = run.setdefault("_merged_cache", {})
-    if "base" not in cache:
-        ctx = resolve_git_context(run["cwd"])
-        cache["base"] = (_history_dir(ctx), _change_base(ctx, run["base"], "")) if ctx else ("", "")
-    history_dir, base = cache["base"]
+    history_dir, base = _own_base(run)
     if not base:
         return set()
+    return {sid for sid, sha in heads.items() if _has_commit(run, history_dir, base, sha)}
 
-    def is_merged(sha: str) -> bool:
-        key = (history_dir, base, sha)
-        if key not in cache:
-            cache[key] = _git(history_dir, "merge-base", "--is-ancestor", sha, base) is not None
-        return cache[key]
 
-    return {sid for sid, sha in heads.items() if is_merged(sha)}
+def _missing_contracts(
+    st: dict | None, in_force: list[dict], retired: set[str], run: dict, branches: set
+) -> list[dict]:
+    """The T3/T4 slices that this scope has worked on and whose contract is gone, as {slice_id, tier}.
+
+    Without the file nobody enforces the gates and forbidden paths of a slice, so neither deleting it nor moving it to
+    another branch may release what it stands for. A closed slice is missed only while its reviewed commit is part of
+    HEAD and not of the base yet: to clean up after a merge, squashed or not, is no loss.
+    """
+    if st is None:
+        return []
+    known = {s["slice_id"] for s in in_force} | set(retired)
+    claimed = run.get("slice_file")
+    if claimed is not None and _claimable(claimed, branches):
+        known.add(claimed["slice_id"])
+
+    def is_unmerged(sha) -> bool:
+        if not _is_full_sha(sha) or not run.get("cwd"):
+            return False
+        history_dir, base = _own_base(run)
+        cache = run["_merged_cache"]
+        if "head" not in cache:
+            ctx = resolve_git_context(run["cwd"])
+            cache["head"] = _git_line(ctx["worktree_root"], "rev-parse", "--verify", "--quiet", "HEAD") if ctx else ""
+        head = cache["head"]
+        if not head or not _has_commit(run, history_dir, head, sha):
+            return False
+        return not (base and _has_commit(run, history_dir, base, sha))
+
+    missing = []
+    for sid, entry in sorted(st["slices"].items()):
+        if sid in known or _entry_rank(entry) < 3 or entry.get("contract_waived"):
+            continue
+        if not entry.get("closed") or is_unmerged(entry.get("closed_head")):
+            missing.append({"slice_id": sid, "tier": entry.get("tier") or ""})
+    return missing
 
 
 def _locked_slice(st: dict) -> str:
@@ -1293,6 +1344,10 @@ def _change_base(ctx: dict, base_ref: str, slice_base: str, dirty: bool = False)
     return base
 
 
+# The names of all files that differ between two commits, whatever diff.relative and submodule.<name>.ignore say.
+NAME_FLAGS = ("--no-relative", "--no-renames", "--ignore-submodules=none", "--name-only", "-z")
+
+
 def _changed_files(cwd: str, base_ref: str, slice_base: str = "") -> tuple[str, list[str] | None]:
     """(worktree root, paths changed since the merge base, uncommitted ones included).
 
@@ -1302,10 +1357,10 @@ def _changed_files(cwd: str, base_ref: str, slice_base: str = "") -> tuple[str, 
     if ctx is None:
         return "", None
     root = ctx["worktree_root"]
-    status = _git(root, "status", "--porcelain=v1", "--no-renames", "-z", "-uall")
+    status = _git(root, "status", "--porcelain=v1", "--no-renames", "-z", "-uall", "--ignore-submodules=none")
     base = _change_base(ctx, base_ref, slice_base, bool(status)) if status is not None else ""
     head = _git_line(root, "rev-parse", "--verify", "--quiet", "HEAD")
-    diff = _git(_history_dir(ctx), "diff", "--no-renames", "--name-only", "-z", base, head) if base and head else None
+    diff = _git(_history_dir(ctx), "diff", *NAME_FLAGS, base, head) if base and head else None
     if diff is None:
         return root, None
     changed = [p for p in diff.split(b"\0") if p] + [t[3:] for t in status.split(b"\0") if len(t) > 3]
@@ -1396,8 +1451,8 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
     loaded (its JSON before this run touched it), infos (open breakers that apply), claimed (the files of
     those that apply only because of the branch that -B claims), active, holder ({slice_id, tier, stage} of the slice
     that holds the scope, whatever the run claims, or None), in_force (the slice files of this branch, without those
-    that are merged already), invalid_files (the names of the slice files nobody can read), has_slice (whether any
-    contract is about this work), warnings, ambiguous.
+    that are merged already), missing_contracts (_missing_contracts() of this branch), invalid_files (the names of the
+    slice files nobody can read), has_slice (whether any contract is about this work), warnings, ambiguous.
     `alias_fallback` lets commands without a session find the scope of a renamed branch.
     """
     repo, scopes = _load_repo(gitdir), _load_scopes(gitdir)
@@ -1448,6 +1503,7 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
         "infos": [i for i in infos if i], "claimed": claimed, "active": None, "branches": set(), "warnings": warnings,
         "ambiguous": not own and not resumed and any(i and i["level"] == "block" for i in everything),
         "aliases": aliases, "holder": None, "has_slice": True, "in_force": [], "invalid_files": invalid_files,
+        "missing_contracts": [],
     }
     if st is None:
         return view
@@ -1498,9 +1554,8 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
                 text = text.replace("not known on this branch", "merged already")
         warnings.append(text % tuple(map(sanitize_message_token, (claim, st["slices"][locked]["tier"], locked))))
     view["branches"] = branches
-    view["in_force"] = [
-        s for s in live if _on_branch(s, branches) or (s["slice_id"] == st["current_slice"] and _claimable(s, branches))
-    ]
+    view["in_force"] = [s for s in live if _in_force(st, s, branches)]
+    view["missing_contracts"] = _missing_contracts(st, view["in_force"], retired, run, branches)
     active = view["active"]
     view["has_slice"] = bool(view["in_force"]) or (active is not None and bool(active["file"] or active["stage"]))
     return view
@@ -2426,6 +2481,18 @@ def _refusal_message(state: str, info: dict) -> str:
                 "Next: write the contract of this branch before it is reviewed or shipped: " + create,
             ]
         )
+    if info["rule"] == "missing_contract":
+        slice_id = sanitize_message_token(info["slice_id"])
+        waive = "%s override --scope %s --slice %s --reason <why>" % (_script("circuit-breaker.py"), _scope_argument(info), slice_id)
+        return "\n".join(
+            [
+                "CIRCUIT_BREAKER_GUARD scope=%s rule=missing_contract required_action=restore_slice slice=%s tier=%s"
+                % (sanitize_message_token(info["scope_key"]), slice_id, sanitize_message_token(info["tier"])),
+                "Reason: " + _sanitize_text(info["reason"]),
+                "Next: restore the missing slice contract file in $GITDIR/collab/slices/%s.json before shipping." % slice_id,
+                "Only when the user explicitly decides to retire it: " + waive,
+            ]
+        )
     return "\n".join(
         [
             "CIRCUIT_BREAKER_GUARD scope=%s rule=%s required_action=verify round=%s"
@@ -2525,7 +2592,8 @@ def _non_test_worktree_fingerprint(
 
     head = _git_line(cwd, "rev-parse", "--verify", "--quiet", "HEAD")
     root = _git_line(cwd, "rev-parse", "--show-toplevel")
-    status = _git(root, "status", "--porcelain=v1", "--no-renames", "-z", "-uall") if root else None
+    listing = ("status", "--porcelain=v1", "--no-renames", "-z", "-uall", "--ignore-submodules=none")
+    status = _git(root, *listing) if root else None
     if status is None:
         return head, root, "unknown-%d" % time.time_ns()
     digest = hashlib.sha256()
@@ -2565,7 +2633,7 @@ def _committed_non_test_changed(
     if not old_head:
         out = _git(root, "-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", new_head)
     else:
-        out = _git(root, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", old_head, new_head)
+        out = _git(root, "-c", "core.quotePath=false", "diff", *NAME_FLAGS, old_head, new_head)
     if out is None:
         return True
     for raw in out.split(b"\0"):
@@ -2648,9 +2716,11 @@ def record_hook_test_result(
 
 def check_preflight_decision(
     gitdir: str, role: str, branch: str = "", slice_id: str = "", cwd: str | None = None, base_ref: str = "",
-    resume: str = "", slice_path: str = "",
+    resume: str = "", slice_path: str = "", own_run: str = "",
 ) -> dict:
     """What `preflight` would say now, without storing anything. `slice_path` is the slice file that the run claims.
+
+    `own_run` is the directory that the run is to write to, which alone does not make a swarm of a repository.
 
     Returns {allow, exit_code, state, tripped, rule, required_action, scope_key, breaker_file, reason, message}.
     With `tripped` it is `preflight` itself that would open the breaker: nothing is stored yet that an
@@ -2663,7 +2733,8 @@ def check_preflight_decision(
             raise UsageError("unknown role: " + sanitize_message_token(role))
         synthetic = _is_synthetic()
         run = _resolve_run(
-            gitdir, branch, slice_id, slice_path, cwd or "", role=role, base=base_ref, resume=resume, synthetic=synthetic
+            gitdir, branch, slice_id, slice_path, cwd or "", role=role, base=base_ref, resume=resume, synthetic=synthetic,
+            own_run=os.path.abspath(own_run) if own_run else "",
         )
         decision = _evaluate(gitdir, run, {})
     except UsageError as exc:
@@ -2728,22 +2799,37 @@ def cmd_gate(args) -> int:
         print("HOLD: circuit breaker is OPEN")
         print(format_breaker_directive(worst))
         return EX_HOLD
-    # However the review came about: production code does not ship without a contract, nor that of a T3/T4 slice
-    # without its architect and implement runs.
+    # However the review came about: production code of a T3/T4 slice does not ship without its architect and implement
+    # runs, nor without the contract that it was built under, and none ships without any contract. An unrouted slice
+    # counts as one, so the first and the last of these never apply together. What names a contract that is gone comes
+    # before the last, which would ask for a new one.
     active, evidence = view["active"], {}
     about = {"scope_key": view["scope_key"], "breaker_file": view["path"], "round": 0}
-    why = _missing_slice(gitdir, run, view, evidence, shipping=True)
-    if why:
-        print("HOLD: production code without a slice contract")
-        print(_refusal_message("GUARD", dict(about, rule="slice_missing", reason=why)))
-        return EX_HOLD
     why = _unrouted_change(gitdir, run, active, evidence)
     if why:
         print("HOLD: T3/T4 slice without an %s run" % STAGE_ACTION[active["stage"]])
         info = dict(about, rule=active["stage"], reason=why, slice_id=active["slice_id"], tier=active["tier"])
         print(_refusal_message("GUARD", info))
         return EX_HOLD
+    missing = view["missing_contracts"]
+    if missing:
+        first = missing[0]
+        why = "%s slice %s was worked on here, but no slice file has its contract for this branch any more"
+        info = dict(about, rule="missing_contract", slice_id=first["slice_id"], tier=first["tier"])
+        info["reason"] = why % (first["tier"] or "tierless", sanitize_message_token(first["slice_id"]))
+        print("HOLD: " + _missing_contracts_text(missing))
+        print(_refusal_message("GUARD", info))
+        return EX_HOLD
+    why = _missing_slice(gitdir, run, view, evidence, shipping=True)
+    if why:
+        print("HOLD: production code without a slice contract")
+        print(_refusal_message("GUARD", dict(about, rule="slice_missing", reason=why)))
+        return EX_HOLD
     return 0
+
+
+def _missing_contracts_text(missing: list[dict]) -> str:
+    return "missing T3/T4 slice contract(s): " + ", ".join(sanitize_message_token(m["slice_id"]) for m in missing)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -2755,6 +2841,7 @@ def cmd_gate(args) -> int:
 DIFF_FLAGS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
     "-U3", "--inter-hunk-context=0", "--diff-algorithm=myers", "--indent-heuristic", "--submodule=short", "-O/dev/null",
+    "--ignore-submodules=none", "--no-relative",
 )
 
 
@@ -2971,7 +3058,8 @@ def _approve(gitdir: str, args, cwd: str, own: dict | None, view_aliases=(), bra
         return (EX_ERROR, *refused)
     if not _is_whole_change(cwd, args.base, r.get("base_sha")):
         return EX_ERROR, "partial_diff", "the reviewed range does not reach back to the merge base with the base branch"
-    states = [e["state"] for e in _load_scopes(gitdir) if e["state"]]
+    scopes = _load_scopes(gitdir)
+    states = [e["state"] for e in scopes if e["state"]]
     digest = receipt_digest(r)
     holding = [st for st in states if any(row.get("receipt_sha256") == digest for row in st["review_log"])]
     if not holding:
@@ -2995,6 +3083,20 @@ def _approve(gitdir: str, args, cwd: str, own: dict | None, view_aliases=(), bra
     if against:
         text = "of this code by session %s; only that session or the user can lift it" % ", ".join(against[:5])
         return EX_HOLD, "review_disagreement", text
+    # A state that cannot be evaluated may hold a veto as well. It counts when it names this code, or when nobody can
+    # even see whether it does.
+    subjects = [s.encode("utf-8", "surrogateescape") for s in (args.tree, args.patch_id) if _is_real(s)]
+    for e in scopes:
+        if e["corrupt"] is None:
+            continue
+        try:
+            with open(e["path"], "rb") as f:
+                raw = f.read()
+        except OSError:
+            raw = None
+        if raw is None or any(subject in raw for subject in subjects):
+            text = "rule=state_corrupt corrupt breaker state in %s; inspect with `circuit-breaker.py status`"
+            return EX_HOLD, "circuit_breaker", text % sanitize_message_token(os.path.basename(e["path"]))
     related = holding + ([own] if own else [])
     keys, foreign = _findings_against(states, related, view_aliases, cwd, args.base, branch_slices, own)
     if keys:
@@ -3012,6 +3114,8 @@ def cmd_approval(args) -> int:
     gitdir, cwd = _need_gitdir(args), args.cwd or os.getcwd()
     run = _resolve_run(gitdir, args.branch, args.slice, "", cwd, base=args.base)
     view = _view(gitdir, run, alias_fallback=True)
+    for text in view["warnings"]:
+        _warn(text)
     corrupt = _strictest([i for i in view["infos"] if i["corrupt"]])
     if corrupt is not None:
         print("HOLD: circuit_breaker")
@@ -3037,17 +3141,20 @@ def _contracts():
     return module
 
 
-def ship_slices(gitdir: str, run: dict) -> tuple[dict | None, list[dict], list[str]]:
-    """(the slice that a branch ships under, all slices of the branch, the names of the slice files nobody can read).
+def ship_slices(gitdir: str, run: dict) -> tuple[dict | None, list[dict], list[str], list[dict]]:
+    """(the slice that a branch ships under, all slices of the branch, the names of the slice files nobody can read,
+    the T3/T4 slices whose contract is gone).
 
     The first one is what still needs a run, else what is open before what is closed, and then the highest tier. A
-    file that cannot be read may be a contract of this branch, so whoever ships has to stop at it. A closed slice whose
-    reviewed commit the base has already is left out: nothing of it is shipped any more.
+    file that cannot be read may be a contract of this branch, so whoever ships has to stop at it, and at a contract
+    that is gone. A closed slice whose reviewed commit the base has already is left out: nothing of it is shipped any
+    more.
     """
     view = _view(gitdir, run, alias_fallback=True)
     st, branches, in_force, invalid_files = view["state"], view["branches"], view["in_force"], view["invalid_files"]
+    missing_contracts = view["missing_contracts"]
     if st is None:
-        return None, [], invalid_files
+        return None, [], invalid_files, missing_contracts
 
     def order(s: dict) -> tuple:
         return _is_closed(st, s), -_rank_of(st, s), s["slice_id"] != st["current_slice"], -s["mtime_ns"], s["slice_id"]
@@ -3056,8 +3163,8 @@ def ship_slices(gitdir: str, run: dict) -> tuple[dict | None, list[dict], list[s
     entries = [dict({k: s[k] for k in ("slice_id", "tier", "file")}, closed=_is_closed(st, s)) for s in ordered]
     holder = _holding_slice(st, in_force, branches)
     if holder is not None and holder["file"]:
-        return holder, entries, invalid_files
-    return ordered[0] if ordered else None, entries, invalid_files
+        return holder, entries, invalid_files, missing_contracts
+    return ordered[0] if ordered else None, entries, invalid_files, missing_contracts
 
 
 def ship_slice(gitdir: str, run: dict) -> dict | None:
@@ -3068,16 +3175,21 @@ def ship_slice(gitdir: str, run: dict) -> dict | None:
 def cmd_active_slice(args) -> int:
     gitdir = _need_gitdir(args)
     run = _resolve_run(gitdir, args.branch, args.slice, "", args.cwd or os.getcwd(), base=args.base)
-    primary, entries, invalid_files = ship_slices(gitdir, run)
+    primary, entries, invalid_files, missing_contracts = ship_slices(gitdir, run)
     payload: dict = {}
     if primary is not None:
         payload = {k: primary[k] for k in ("slice_id", "tier", "file")}
-    if primary is not None or invalid_files:
+    if primary is not None or invalid_files or missing_contracts:
         payload.update(slices=entries, invalid_files=invalid_files)
+    if missing_contracts:
+        payload["missing_contracts"] = missing_contracts
     print(json.dumps(payload))
     if invalid_files:
         _warn("ERROR: invalid slice file(s): " + ", ".join(map(sanitize_message_token, invalid_files)))
         return EX_ERROR
+    if missing_contracts:
+        _warn("ERROR: " + _missing_contracts_text(missing_contracts))
+        return EX_HOLD
     return 0
 
 
@@ -3136,6 +3248,7 @@ def cmd_slice_init(args) -> int:
             entry["closed"] = False
             entry.pop("closed_head", None)
             entry.pop("contract_sha256", None)
+            entry.pop("contract_waived", None)
             _save_state(scope["path"], st, loaded_seq)
         atomic_write_json(path, row)
     print("SLICE_CREATED %s" % path)
@@ -3175,7 +3288,7 @@ def _merged_tree(cwd: str, base: str) -> str:
 def _touches_same_files(cwd: str, base: str) -> bool:
     """Whether HEAD and `base` have both changed some file since they parted. True as well when git cannot tell."""
     fork = _git_line(cwd, "merge-base", base, "HEAD")
-    names = [_git(cwd, "diff", "--no-renames", "--name-only", "-z", fork, tip) if fork else None for tip in (base, "HEAD")]
+    names = [_git(cwd, "diff", *NAME_FLAGS, fork, tip) if fork else None for tip in (base, "HEAD")]
     if None in names:
         return True
     theirs, ours = (set(n.split(b"\0")) - {b""} for n in names)
@@ -3374,8 +3487,30 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _has_hidden_index_entries(cwd: str) -> bool:
+    """Whether `git status` was told to say nothing about some file that is there. True as well when git cannot tell.
+
+    That is one marked --assume-unchanged, which `ls-files -v` prints with a small letter, or --skip-worktree (S). A
+    sparse checkout marks what it leaves out with S too, but then there is no such file.
+    """
+    root = _git_line(cwd, "rev-parse", "--show-toplevel") or cwd
+    out = _git(root, "ls-files", "-v", "-z")
+    if out is None:
+        return True
+    for item in out.split(b"\0"):
+        if len(item) < 3 or item[1:2] != b" ":
+            continue
+        tag = chr(item[0])
+        if tag.islower() or tag == "?":
+            return True
+        if tag == "S" and os.path.lexists(os.path.join(root, item[2:].decode("utf-8", "surrogateescape"))):
+            return True
+    return False
+
+
 def _is_clean(cwd: str, untracked: bool = True) -> bool:
-    return _git(cwd, "status", "--porcelain", "-uall" if untracked else "-uno") == b""
+    status = _git(cwd, "status", "--porcelain", "--ignore-submodules=none", "-uall" if untracked else "-uno")
+    return status == b"" and not _has_hidden_index_entries(cwd)
 
 
 def _head(cwd: str, what: str = "HEAD") -> str:
@@ -3724,10 +3859,37 @@ def _scope_entry(gitdir: str, key: str) -> dict:
     return entry or {"path": path, "state": None, "corrupt": None, "scope_key": key}
 
 
+def _branches_of(st: dict) -> set[str]:
+    return {a[len("branch:") :] for a in st["aliases"] if a.startswith("branch:")}
+
+
+def _lacks_contract(st: dict, live: list[dict], slice_id: str) -> bool:
+    """Whether a T3/T4 slice of this scope has no slice file for its branches any more, which nobody has waived yet."""
+    entry, branches = st["slices"].get(slice_id), _branches_of(st)
+    if entry is None or _entry_rank(entry) < 3 or entry.get("contract_waived"):
+        return False
+    return not any(s["slice_id"] == slice_id and _in_force(st, s, branches) for s in live)
+
+
+def _contract_to_waive(gitdir: str, st: dict, live: list[dict], slice_id: str, cwd: str) -> str:
+    """The slice whose missing contract an override means: the one that it names, else the first one; "" for none.
+
+    Where the branch is checked out, git tells which contracts were only cleaned up after a merge.
+    """
+    lacking = [sid for sid in ([slice_id] if slice_id else sorted(st["slices"])) if _lacks_contract(st, live, sid)]
+    ctx, branches = resolve_git_context(cwd) if lacking and not slice_id else None, _branches_of(st)
+    if ctx and ctx["git_common_dir"] == os.path.realpath(gitdir) and ctx["branch"] in branches:
+        in_force = [s for s in live if _in_force(st, s, branches)]
+        missing = _missing_contracts(st, in_force, set(), _run(ctx["branch"], cwd=cwd), branches)
+        lacking = [m["slice_id"] for m in missing]
+    return lacking[0] if lacking else ""
+
+
 def _scope_of_slice(gitdir: str, slice_id: str, entry: dict) -> dict:
     """Where the routing of a slice is checked, and so has to be waived: in the scope of the branch it is worked on.
 
-    `entry` is that of `slice:<id>`, which holds breakers of the slice, but seldom the slice itself.
+    `entry` is that of `slice:<id>`, which holds breakers of the slice, but seldom the slice itself. When no scope waits
+    for a run of it, it is the scope that misses its contract.
     """
 
     def unrouted(e: dict) -> bool:
@@ -3735,11 +3897,15 @@ def _scope_of_slice(gitdir: str, slice_id: str, entry: dict) -> dict:
 
     if unrouted(entry):
         return entry
-    live = [s for s in load_slices(gitdir)[0] if s["slice_id"] == slice_id and s["branch"]]
+    slices, scopes = load_slices(gitdir)[0], _load_scopes(gitdir)
+    live = [s for s in slices if s["slice_id"] == slice_id and s["branch"]]
     named = _scope_entry(gitdir, "branch:" + max(live, key=lambda s: s["mtime_ns"])["branch"]) if live else entry
     if unrouted(named):
         return named
-    touched = [e for e in _load_scopes(gitdir) if unrouted(e)]  # before its file was deleted or moved to `named`
+    # Before its file was deleted or moved to `named`.
+    touched = [e for e in scopes if unrouted(e)]
+    if not touched:
+        touched = [e for e in scopes if e["state"] and _lacks_contract(e["state"], slices, slice_id)]
     return max(touched, key=lambda e: e["state"]["updated_at"] or "") if touched else named
 
 
@@ -3794,7 +3960,8 @@ def _waive_review(gitdir: str, args, reason: str) -> int:
 
 
 def cmd_override(args) -> int:
-    """Waive one thing: the open breaker, else the corrupt file, else what an active T3/T4 slice waits for.
+    """Waive one thing: the open breaker, else the corrupt file, else what an active T3/T4 slice waits for, else the
+    contract of one that is gone.
 
     With --review it is the veto of that reviewer instead. A T4 slice waits for two runs, and so takes two calls.
     The event comes first: what cannot be put on record is not waived.
@@ -3839,8 +4006,8 @@ def cmd_override(args) -> int:
                 if entry["corrupt"] is not None:
                     raise StateUnavailable("breaker state of %s is corrupt: %s" % (sanitize_message_token(key), entry["path"]))
             st = st or _new_scope_state(key)
-            loaded_seq = st["seq"]
-            branches = {a[len("branch:") :] for a in st["aliases"] if a.startswith("branch:")}
+            loaded_seq, untouched = st["seq"], _clone(st)
+            branches = _branches_of(st)
             live = load_slices(gitdir)[0]
             if slice_id:  # this one and no other, even while another slice holds the scope and goes on holding it
                 found = _live_slice(live, branches, slice_id) or _stored_slice(st, slice_id)
@@ -3858,6 +4025,23 @@ def cmd_override(args) -> int:
                 _save_state(entry["path"], st, loaded_seq)
                 names = (sanitize_message_token(key), sanitize_message_token(active["slice_id"]), action)
                 print("OVERRIDDEN %s: slice %s may go without %s" % names)
+                return 0
+            target_sid = _contract_to_waive(gitdir, untouched, live, slice_id, args.cwd or os.getcwd())
+            if target_sid and held:
+                # In the order of `gate`: what is unrouted holds the branch before a contract that is gone does.
+                names = (sanitize_message_token(holder["slice_id"]), sanitize_message_token(target_sid))
+                _warn("ERROR: nothing to override yet: slice %s is unrouted and comes before the missing contract of %s" % names)
+                return EX_ERROR
+            if target_sid:
+                st = untouched  # to retire one slice is no work on another
+                info = {"rule": "missing_contract", "required_action": "restore_slice", "round": len(st["rounds"])}
+                record(key, info, st["seq"] + 1)
+                st["slices"][target_sid]["contract_waived"] = True
+                if st["current_slice"] == target_sid:
+                    st["current_slice"] = None  # it stands for no further work on this branch
+                _save_state(entry["path"], st, loaded_seq)
+                names = (sanitize_message_token(key), sanitize_message_token(target_sid))
+                print("OVERRIDDEN %s: missing contract for slice %s waived" % names)
                 return 0
     _warn("ERROR: nothing to override in scope %s: no open breaker and no unrouted T3/T4 slice" % sanitize_message_token(key))
     return EX_ERROR
@@ -3922,8 +4106,8 @@ def _parser():
     parser = Parser(
         prog="circuit-breaker.py",
         description="Circuit breaker and T3/T4 routing guard of claude-run.sh.",
-        epilog="Exit codes: 0 allowed, 64 usage or ambiguous scope, 75 HOLD (gate, approval), 76 refused or tripped, "
-        "1 internal error, rejected receipt, missing evidence or nothing to do.",
+        epilog="Exit codes: 0 allowed, 64 usage or ambiguous scope, 75 HOLD (gate, approval, active-slice), "
+        "76 refused or tripped, 1 internal error, rejected receipt, missing evidence or nothing to do.",
     )
     commands = parser.add_subparsers(dest="command_name", metavar="COMMAND", required=True)
 
@@ -3983,7 +4167,8 @@ def _parser():
         p.add_argument(flag, required=True, help=text)
 
     text = "Print slice_id, tier and file of the slice that a branch ships under, and all its slices, or {}. Exit 1 when a "
-    p = add("active-slice", cmd_active_slice, text + "slice file cannot be read.", scope=True)
+    text += "slice file cannot be read, 75 when the contract of a T3/T4 slice is gone."
+    p = add("active-slice", cmd_active_slice, text, scope=True)
     p.add_argument("--base", default="", help="base branch; a closed slice that is merged into it is left out (default: a trunk)")
     p = add("evidence", cmd_evidence, "Exit 1 unless every acceptance gate has passed on this tree or on what its merge gives.")
     p.add_argument("--base", required=True, help="base branch that HEAD is to be merged into")

@@ -2459,6 +2459,107 @@ exec "${GH_SHIPS}/gh" "$@"
     const rForbid = emptyBr.shipGate();
     emptyBr.assertReject(rForbid, "slice_scope_violation", { detail: "slice_scope_violation" });
   });
+
+  test("QF-01, QF-02, QF-03: ship-gate.sh missing T3 contract hold, dirty ignored submodule reject, submodule scope violation, and diff.relative from subdir", () => {
+    const SLICE_CHECK = path.join(PLUGIN, "skills/claude-collab/scripts/slice-check.py");
+
+    // QF-01: routed T3 slice deleted + T1 slice added -> ship-gate.sh HOLDs with missing_contract; override clears it
+    const qf1 = new Repo();
+    qf1.slice({
+      slice_id: "s-t3", tier: "T3-cross-file", allowed_paths: ["src/**"], forbidden_paths: ["secrets/**"],
+      acceptance_gates: [{ id: "unit", argv: ["true"] }],
+    });
+    // Record a real implement run so s-t3 is routed in state
+    const implTicket = path.join(qf1.out, "t-impl.json");
+    const implReceipt = path.join(qf1.out, "r-impl.json");
+    qf1.mustCb("preflight", "--role", "implement", "--branch", "feat/x", "--slice", "s-t3", "--base", "origin/main", "--session-id", "sid-impl", "--ticket", implTicket, "--receipt", implReceipt);
+    write(implReceipt, JSON.stringify({
+      receipt_version: 2, role: "implement", status: "ok", cli_exit_code: 0, verdict: null,
+      session_id: "sid-impl", session_origin_role: "implement", model: "claude-opus-5-6", actual_models: ["claude-opus-5-6"],
+      effort: "xhigh", branch: "feat/x", slice_id: "s-t3", tier: "T3-cross-file",
+    }));
+    qf1.mustCb("record", "--ticket", implTicket, "--subject", git(qf1.work, "rev-parse", "HEAD^{tree}"), "--receipt", implReceipt);
+    qf1.approve({}, { defaultSlice: false });
+    fs.rmSync(path.join(qf1.slices, "s-t3.json"));
+    qf1.slice({ slice_id: "s-t1", tier: "T1-trivial", allowed_paths: ["**"] });
+
+    const holdMissing = qf1.shipGate();
+    qf1.assertHold(holdMissing, "missing_contract", { detail: "missing_contract" });
+    assert.match(holdMissing.stdout, /HOLD: missing T3\/T4 slice contract\(s\): s-t3/);
+
+    qf1.mustCb("override", "--scope", "branch:feat/x", "--slice", "s-t3", "--reason", "owner retired");
+    qf1.assertOk(qf1.shipGate(), { slice_id: "s-t1", tier: "T1-trivial" });
+
+    // QF-02 & QF-03: submodule with ignore=all + diff.ignoreSubmodules=all
+    const subRepo = new Repo();
+    const subOrigin = path.join(TMP, `gates-sub-origin-${++repoCount}`);
+    fs.mkdirSync(subOrigin, { recursive: true });
+    git(subOrigin, "init", "-q", "-b", "main");
+    write(path.join(subOrigin, "mod.py"), "v = 1\n");
+    git(subOrigin, "add", "-A");
+    git(subOrigin, "commit", "-qm", "init sub");
+
+    git(subRepo.work, "checkout", "-q", "main");
+    git(subRepo.work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "vendor/sub");
+    git(subRepo.work, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all");
+    git(subRepo.work, "add", "-A");
+    git(subRepo.work, "commit", "-qm", "add ignored submodule on main");
+    git(subRepo.work, "push", "-q", "origin", "main");
+    git(subRepo.work, "checkout", "-q", "feat/x");
+    git(subRepo.work, "rebase", "-q", "origin/main");
+    git(subRepo.work, "config", "diff.ignoreSubmodules", "all");
+
+    subRepo.slice({
+      slice_id: "s-sub", tier: "T2-localized", allowed_paths: ["src/**"], forbidden_paths: ["vendor/**"],
+    });
+    subRepo.approve({}, { defaultSlice: false });
+
+    // QF-02: uncommitted edit inside ignored submodule is rejected as dirty_worktree
+    write(path.join(subRepo.work, "vendor/sub/mod.py"), "v = 999\n");
+    assert.equal(git(subRepo.work, "status", "--porcelain"), "");
+    const dirtySub = subRepo.shipGate();
+    subRepo.assertReject(dirtySub, "dirty_worktree");
+    git(path.join(subRepo.work, "vendor/sub"), "checkout", "--", "mod.py");
+
+    // QF-03a: committed submodule pointer bump into forbidden vendor/** is caught by ship-gate.sh AND slice-check.py check-run
+    const snapFile = path.join(subRepo.out, "before-snap.json");
+    const beforeHead = git(subRepo.work, "rev-parse", "HEAD");
+    const slicePath = path.join(subRepo.slices, "s-sub.json");
+    assert.equal(spawnSync("python3", ["-B", "-I", "-S", SLICE_CHECK, "snapshot", subRepo.work, slicePath, snapFile], { env: ENV }).status, 0);
+
+    write(path.join(subOrigin, "mod.py"), "v = 2\n");
+    git(subOrigin, "add", "-A");
+    git(subOrigin, "commit", "-qm", "bump sub");
+    const newSubSha = git(subOrigin, "rev-parse", "HEAD");
+    git(path.join(subRepo.work, "vendor/sub"), "-c", "protocol.file.allow=always", "fetch", "-q", "origin", "main");
+    git(path.join(subRepo.work, "vendor/sub"), "checkout", "-q", newSubSha);
+    git(subRepo.work, "update-index", "--cacheinfo", `160000,${newSubSha},vendor/sub`);
+    git(subRepo.work, "commit", "-qm", "bump vendor/sub");
+
+    const checkRun = spawnSync("python3", ["-B", "-I", "-S", SLICE_CHECK, "check-run", subRepo.work, snapFile, beforeHead, slicePath], { env: ENV, encoding: "utf8" });
+    assert.equal(checkRun.status, 2, checkRun.stdout + checkRun.stderr);
+    assert.match(checkRun.stderr, /FORBIDDEN_PATH: vendor\/sub/);
+
+    subRepo.approve({}, { defaultSlice: false });
+    const subForbid = subRepo.shipGate();
+    subRepo.assertReject(subForbid, "slice_scope_violation", { detail: "slice_scope_violation" });
+
+    // QF-03b: ship-gate.sh invoked from a subdirectory with diff.relative=true still enforces scope on files outside that subdir
+    const relRepo = new Repo();
+    write(path.join(relRepo.work, "sub/ok.py"), "a = 1\n");
+    write(path.join(relRepo.work, "outside/secret.py"), "s = 1\n");
+    relRepo.commit();
+    git(relRepo.work, "config", "diff.relative", "true");
+    relRepo.slice({ slice_id: "s-rel", tier: "T2-localized", allowed_paths: ["sub/**", "src/**"] });
+    relRepo.approve({}, { defaultSlice: false });
+    const fromSub = spawnSync("/bin/bash", [SCRIPTS.shipGate, "--local-only", "main", relRepo.receipt], {
+      cwd: path.join(relRepo.work, "sub"),
+      env: { ...ENV, AHOO_SWARM_STATE_DIR: relRepo.stateDir },
+      encoding: "utf8",
+    });
+    assert.equal(fromSub.status, 1, fromSub.stdout + fromSub.stderr);
+    assert.match(fromSub.stderr, /OUTSIDE_ALLOWED_PATHS: outside\/secret\.py/);
+  });
 });
 
 test("no script leaves compiled Python in the plugin", () => {

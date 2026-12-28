@@ -3648,3 +3648,226 @@ describe("Wave 1 R3 adversarial regressions (F-30/R3-1, F-31, R3-2)", () => {
     }
   });
 });
+
+describe("Wave 1 Final Fresh-Review regressions (QF-01, QF-02, QF-03, QF-07)", () => {
+  const addSubmodule = (repo, relPath = "vendor/sub", ignoreMode = "dirty") => {
+    const subOrigin = path.join(TMP, `sub-origin-${++repoCount}`);
+    fs.mkdirSync(subOrigin, { recursive: true });
+    git(subOrigin, "init", "-q", "-b", "main");
+    write(path.join(subOrigin, "mod.py"), "v = 1\n");
+    git(subOrigin, "add", "-A");
+    git(subOrigin, "commit", "-qm", "sub init");
+
+    git(repo.work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, relPath);
+    git(repo.work, "config", "-f", ".gitmodules", `submodule.${relPath}.ignore`, ignoreMode);
+    git(repo.work, "add", "-A");
+    git(repo.work, "commit", "-qm", "add submodule");
+    return subOrigin;
+  };
+
+  test("QF-01: deleting or moving a T3/T4 contract fails closed across active-slice and gate, override waives it, and squash-merge cleanup works", () => {
+    // 1. Delete open routed T3 contract + add T1 slice -> active-slice exits 75 with missing_contracts, gate HOLDs missing_contract
+    const deleted = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(deleted.implement().code, 0);
+    fs.rmSync(path.join(deleted.git, "collab/slices/s-1.json"));
+    deleted.slice("s-2", "T1-trivial");
+
+    const actDel = deleted.cb(["active-slice", "--base", "main"]);
+    assert.equal(actDel.status, 75, actDel.stdout + actDel.stderr);
+    assert.deepEqual(JSON.parse(actDel.stdout).missing_contracts, [{ slice_id: "s-1", tier: "T3-cross-file" }]);
+    const gateDel = deleted.cb(["gate", "--base", "main"]);
+    assert.equal(gateDel.status, 75, gateDel.stdout + gateDel.stderr);
+    assert.match(gateDel.stdout, /rule=missing_contract required_action=restore_slice slice=s-1/);
+
+    // override --scope slice:s-1 finds the branch scope and waives missing_contract
+    const waived = deleted.override("retired old T3 slice", { scope: "slice:s-1" });
+    assert.equal(waived.status, 0, waived.stdout + waived.stderr);
+    assert.match(waived.stdout, /missing contract for slice s-1 waived/);
+    assert.equal(deleted.cb(["active-slice", "--base", "main"]).status, 0);
+    assert.equal(deleted.cb(["gate", "--base", "main"]).status, 0);
+
+    // 2. Move open routed T3 contract to another branch + add T1 slice -> also HOLDs missing_contract
+    const moved = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(moved.implement().code, 0);
+    moved.slice("s-1", "T3-cross-file", { branch: "feat/elsewhere" });
+    moved.slice("s-2", "T1-trivial");
+    const actMoved = moved.cb(["active-slice", "--base", "main"]);
+    assert.equal(actMoved.status, 75, actMoved.stdout + actMoved.stderr);
+    assert.deepEqual(JSON.parse(actMoved.stdout).missing_contracts, [{ slice_id: "s-1", tier: "T3-cross-file" }]);
+    const gateMoved = moved.cb(["gate", "--base", "main"]);
+    assert.equal(gateMoved.status, 75, gateMoved.stdout + gateMoved.stderr);
+    assert.match(gateMoved.stdout, /rule=missing_contract .*slice=s-1/);
+
+    // 3. Closed T3 contract: deleting while closed_head is still unmerged HOLDs, but deleting after squash-merge + reset onto main succeeds
+    const closed = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(closed.implement().code, 0);
+    assert.equal(closed.review([], { receipt: approving(closed) }).code, 0);
+    assert.equal(closed.state().slices["s-1"].closed, true);
+    fs.rmSync(path.join(closed.git, "collab/slices/s-1.json"));
+    assert.equal(closed.cb(["active-slice", "--base", "main"]).status, 75);
+    assert.equal(closed.cb(["gate", "--base", "main"]).status, 75);
+
+    // Squash-merge into main and reset feat/sample onto main so closed_head is no longer an ancestor of HEAD
+    git(closed.work, "checkout", "-q", "main");
+    git(closed.work, "merge", "-q", "--squash", "feat/sample");
+    git(closed.work, "commit", "-qm", "squash PR");
+    git(closed.work, "checkout", "-q", "feat/sample");
+    git(closed.work, "reset", "-q", "--hard", "main");
+    const afterSquash = closed.cb(["active-slice", "--base", "main"]);
+    assert.equal(afterSquash.status, 0, afterSquash.stdout + afterSquash.stderr);
+    assert.deepEqual(JSON.parse(afterSquash.stdout), {});
+  });
+
+  test("QF-02: test --gate skips evidence on dirty ignored submodule, --skip-worktree edit, and --assume-unchanged edit", () => {
+    // A. Dirty submodule hidden by submodule.<name>.ignore=dirty and diff.ignoreSubmodules=all
+    const subRepo = new Repo();
+    subRepo.slice("s-sub", "T2-localized", { acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    addSubmodule(subRepo, "vendor/sub", "dirty");
+    git(subRepo.work, "config", "diff.ignoreSubmodules", "all");
+    write(path.join(subRepo.work, "vendor/sub/mod.py"), "v = 999\n");
+    assert.equal(git(subRepo.work, "status", "--porcelain"), "");
+    const rSub = subRepo.cb(["test", "--gate", "unit", "--slice", "s-sub"]);
+    assert.equal(rSub.status, 0);
+    assert.match(rSub.stderr, /^GATE_EVIDENCE_SKIPPED gate=unit reason=dirty_tree$/m);
+    assert.equal(fs.existsSync(path.join(subRepo.git, "collab/evidence")), false);
+
+    // B. Tracked file marked --skip-worktree and edited locally
+    const skipRepo = new Repo();
+    skipRepo.slice("s-skip", "T2-localized", { acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    git(skipRepo.work, "update-index", "--skip-worktree", "src/app.py");
+    write(path.join(skipRepo.work, "src/app.py"), "x = 999\n");
+    assert.equal(git(skipRepo.work, "status", "--porcelain"), "");
+    const rSkip = skipRepo.cb(["test", "--gate", "unit", "--slice", "s-skip"]);
+    assert.equal(rSkip.status, 0);
+    assert.match(rSkip.stderr, /^GATE_EVIDENCE_SKIPPED gate=unit reason=dirty_tree$/m);
+    assert.equal(fs.existsSync(path.join(skipRepo.git, "collab/evidence")), false);
+
+    // C. Tracked file marked --assume-unchanged and edited locally
+    const assumeRepo = new Repo();
+    assumeRepo.slice("s-assume", "T2-localized", { acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    git(assumeRepo.work, "update-index", "--assume-unchanged", "src/app.py");
+    write(path.join(assumeRepo.work, "src/app.py"), "x = 888\n");
+    assert.equal(git(assumeRepo.work, "status", "--porcelain"), "");
+    const rAssume = assumeRepo.cb(["test", "--gate", "unit", "--slice", "s-assume"]);
+    assert.equal(rAssume.status, 0);
+    assert.match(rAssume.stderr, /^GATE_EVIDENCE_SKIPPED gate=unit reason=dirty_tree$/m);
+    assert.equal(fs.existsSync(path.join(assumeRepo.git, "collab/evidence")), false);
+  });
+
+  test("QF-03: submodule pointer bump under ignore=all changes patch_id, invalidates old approval, and is seen by preflight", () => {
+    const repo = new Repo();
+    const subOrigin = addSubmodule(repo, "vendor/sub", "all");
+    git(repo.work, "config", "diff.ignoreSubmodules", "all");
+    // Merge submodule baseline into main so the branch change is a pure submodule pointer bump
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "merge", "-q", "--ff-only", "feat/sample");
+    git(repo.work, "checkout", "-q", "feat/sample");
+    repo.slice("s-1", "T3-cross-file", { allowed_paths: ["src/**", "vendor/sub"], acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+
+    // Commit a production change, implement + approve it
+    repo.commit({ "src/app.py": "x = 1\n" });
+    assert.equal(repo.implement().code, 0);
+    const bindBefore = JSON.parse(repo.cb(["binding", "--base", "main"]).stdout);
+    const rev = repo.review([], { receipt: approving(repo, { base_sha: bindBefore.base_sha, tree: bindBefore.tree, patch_id: bindBefore.patch_id }) });
+    assert.equal(rev.code, 0);
+
+    // Now bump ONLY the submodule pointer on top
+    write(path.join(subOrigin, "mod.py"), "v = 2\n");
+    git(subOrigin, "add", "-A");
+    git(subOrigin, "commit", "-qm", "sub bump");
+    const newSubSha = git(subOrigin, "rev-parse", "HEAD");
+    git(path.join(repo.work, "vendor/sub"), "-c", "protocol.file.allow=always", "fetch", "-q", "origin", "main");
+    git(path.join(repo.work, "vendor/sub"), "checkout", "-q", newSubSha);
+    git(repo.work, "update-index", "--cacheinfo", `160000,${newSubSha},vendor/sub`);
+    git(repo.work, "commit", "-qm", "bump submodule");
+
+    const bindAfter = JSON.parse(repo.cb(["binding", "--base", "main"]).stdout);
+    assert.notEqual(bindAfter.tree, bindBefore.tree);
+    assert.notEqual(bindAfter.patch_id, bindBefore.patch_id, "submodule bump under ignore=all must change patch_id");
+
+    // Old receipt MUST be rejected by approval
+    const ap = repo.cb([
+      "approval", "--tree", bindAfter.tree, "--patch-id", bindAfter.patch_id, "--base", "main", "--receipt", rev.receipt,
+    ]);
+    assert.equal(ap.status, 1, ap.stdout + ap.stderr);
+    assert.match(ap.stdout, /^REJECT: unbound_receipt/);
+
+    // And a fresh unrouted T3 branch with ONLY a submodule bump triggers tier_routing in preflight
+    const fresh = new Repo();
+    const sub2 = addSubmodule(fresh, "vendor/sub", "all");
+    git(fresh.work, "config", "diff.ignoreSubmodules", "all");
+    git(fresh.work, "checkout", "-q", "main");
+    git(fresh.work, "merge", "-q", "--ff-only", "feat/sample");
+    git(fresh.work, "checkout", "-q", "feat/sample");
+    fresh.slice("s-sub", "T3-cross-file", { allowed_paths: ["vendor/sub"], acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    write(path.join(sub2, "mod.py"), "v = 2\n");
+    git(sub2, "add", "-A");
+    git(sub2, "commit", "-qm", "sub2 bump");
+    const newSub2Sha = git(sub2, "rev-parse", "HEAD");
+    git(path.join(fresh.work, "vendor/sub"), "-c", "protocol.file.allow=always", "fetch", "-q", "origin", "main");
+    git(path.join(fresh.work, "vendor/sub"), "checkout", "-q", newSub2Sha);
+    git(fresh.work, "update-index", "--cacheinfo", `160000,${newSub2Sha},vendor/sub`);
+    git(fresh.work, "commit", "-qm", "submodule-only change");
+    assertGuard(fresh.preflight("review", { base: "main" }), "tier_routing", "implement");
+  });
+
+  test("QF-07: approval holds on corrupt foreign scope mentioning shipped tree/patch_id or unreadable, and warns on unrelated corrupt scope", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+    const bound = JSON.parse(repo.cb(["binding", "--base", "main"]).stdout);
+
+    // Session A blocks tree T on feat/sample
+    const blocked = repo.review(blockers(1), {
+      sid: "sid-veto-a",
+      receipt: approving(repo, {
+        verdict: "changes_requested", open_blocking: 1,
+        base_sha: bound.base_sha, tree: bound.tree, patch_id: bound.patch_id,
+      }),
+    });
+    assert.equal(blocked.code, 0);
+    const oldBreaker = path.join(repo.breakers, fs.readdirSync(repo.breakers).find((n) => n.includes("feat-sample")));
+
+    // Rename branch to feat/renamed and have fresh Session B approve tree T
+    git(repo.work, "branch", "-m", "feat/renamed");
+    repo.branch = "feat/renamed";
+    repo.slice("s-1", "T2-localized", { branch: "feat/renamed" });
+    const ok = repo.review([], {
+      sid: "sid-ok-b",
+      receipt: approving(repo, { base_sha: bound.base_sha, tree: bound.tree, patch_id: bound.patch_id }),
+    });
+    assert.equal(ok.code, 0);
+
+    // 1. Corrupt feat/sample breaker file so JSON is truncated while still containing tree T -> HOLD circuit_breaker + warning
+    const savedRaw = fs.readFileSync(oldBreaker, "utf8");
+    const treeIdx = savedRaw.indexOf(bound.tree);
+    assert.ok(treeIdx > 0, "old scope state must contain tree sha");
+    fs.writeFileSync(oldBreaker, savedRaw.slice(0, treeIdx + bound.tree.length));
+    const heldTrunc = repo.cb([
+      "approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", ok.receipt,
+    ]);
+    assert.equal(heldTrunc.status, 75, heldTrunc.stdout + heldTrunc.stderr);
+    assert.match(heldTrunc.stdout, /^HOLD: circuit_breaker rule=state_corrupt /);
+    assert.match(heldTrunc.stderr, /WARNING: breaker state of another scope is corrupt/);
+
+    // 2. Unreadable corrupt foreign scope file (chmod 000, non-root) -> HOLD circuit_breaker + warning
+    if (process.getuid() !== 0) {
+      fs.writeFileSync(oldBreaker, "{");
+      fs.chmodSync(oldBreaker, 0);
+      const heldUnreadable = repo.cb([
+        "approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", ok.receipt,
+      ]);
+      fs.chmodSync(oldBreaker, 0o600);
+      assert.equal(heldUnreadable.status, 75, heldUnreadable.stdout + heldUnreadable.stderr);
+      assert.match(heldUnreadable.stdout, /^HOLD: circuit_breaker rule=state_corrupt /);
+      assert.match(heldUnreadable.stderr, /WARNING: breaker state of another scope is corrupt/);
+    }
+
+    // 3. Unrelated corrupt foreign scope that is readable and does NOT mention tree/patch_id -> APPROVED with stderr warning
+    fs.writeFileSync(oldBreaker, '{"scope_key":"branch:feat/unrelated","broken":');
+    const approvedWarn = repo.cb([
+      "approval", "--tree", bound.tree, "--patch-id", bound.patch_id, "--base", "main", "--receipt", ok.receipt,
+    ]);
+    assert.equal(approvedWarn.status, 0, approvedWarn.stdout + approvedWarn.stderr);
+    assert.match(approvedWarn.stdout, /^APPROVED: approved$/m);
+    assert.match(approvedWarn.stderr, /WARNING: breaker state of another scope is corrupt/);
+  });
+});

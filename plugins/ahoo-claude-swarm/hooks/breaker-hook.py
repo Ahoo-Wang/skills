@@ -676,10 +676,11 @@ def _judge_claude_run(cmd: _Command) -> dict:
         )
     if role not in ROLES:
         return {}
-    branch, slice_id, base, resume, slice_file = (
-        given[flag] if _is_literal(given.get(flag, "")) else "" for flag in ("-B", "-S", "-M", "-r", "-l")
+    branch, slice_id, base, resume, slice_file, out_dir = (
+        given[flag] if _is_literal(given.get(flag, "")) else "" for flag in ("-B", "-S", "-M", "-r", "-l", "-o")
     )
     joined_slice = _join(cmd.cwd, slice_file) if slice_file else ""
+    own_run = _join(cmd.cwd, out_dir) if out_dir and (cmd.sure or os.path.isabs(out_dir)) else ""
     if joined_slice and not slice_id:
         slice_id = _slice_id_of(joined_slice)
     # In an unknown worktree another branch may be checked out than here: only the one that is named counts.
@@ -690,7 +691,7 @@ def _judge_claude_run(cmd: _Command) -> dict:
     try:
         res = cb.check_preflight_decision(
             gitdir, role, branch=branch, slice_id=slice_id, cwd=directory, base_ref=base, resume=resume,
-            slice_path=joined_slice if joined_slice and os.path.isfile(joined_slice) else "",
+            slice_path=joined_slice if joined_slice and os.path.isfile(joined_slice) else "", own_run=own_run,
         )
     finally:
         if synthetic:

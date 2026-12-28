@@ -404,7 +404,8 @@ def snapshot_repo(cwd: str, forbidden: list[CompiledPattern]) -> dict[str, str]:
 
     def scan(extra_args: list[str], only_forbidden: bool) -> None:
         out = subprocess.check_output(
-            ["git", "-C", repo_root, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall"] + extra_args
+            ["git", "-C", repo_root, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"]
+            + extra_args
         )
         tokens = out.split(b"\0")
         i = 0
@@ -525,7 +526,8 @@ def main() -> int:
                     raise RuntimeError(f"symbolic HEAD {ref} exists yet failed rev-parse")
             if before_head and after_head and before_head != after_head:
                 diff_out = subprocess.check_output(
-                    ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", before_head, after_head]
+                    ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "--no-relative", "--no-renames", "--ignore-submodules=none"]
+                    + ["--name-only", "-z", before_head, after_head]
                 )
                 for item in diff_out.split(b"\0"):
                     if item:

@@ -2,7 +2,8 @@
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
 #   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref
-#   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read; REJECT when --slice names another branch
+#   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
+#              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
 #   4. REJECT  merge conflict or leak
 #   5. REJECT  malformed slice contract, or a change that a slice of the branch forbids, that none of them allows, or
@@ -120,7 +121,7 @@ if [ "$BRANCH" = "$BASE" ] || { [ -n "$DEFAULT_BRANCH" ] && [ "$BRANCH" = "$DEFA
 fi
 
 [ -f "$RECEIPT" ] || { log_event "REJECT" "missing_receipt"; echo "REJECT: receipt not found: $RECEIPT" >&2; exit 1; }
-[ -z "$(git status --porcelain)" ] || { log_event "REJECT" "dirty_worktree"; echo "REJECT: working tree is dirty" >&2; exit 1; }
+[ -z "$(git status --porcelain --ignore-submodules=none)" ] || { log_event "REJECT" "dirty_worktree"; echo "REJECT: working tree is dirty" >&2; exit 1; }
 
 if [ -n "$SLICE_FILE" ] && [ ! -f "$SLICE_FILE" ]; then
   log_event "REJECT" "missing_slice_file"
@@ -157,6 +158,25 @@ pid=$(python3 -B -I -S "$CB" binding --cwd "$REPO" --base "$up" --branch "$BRANC
 # A contract that cannot be read may be one of this branch, so nobody can say what is in force.
 active_rc=0
 ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --base "$up") || active_rc=$?
+# Nor does a T3/T4 contract that is gone release its gates and forbidden paths. That of --slice may lie anywhere: it is
+# in force below, and step 7 asks for all others again. Prints `missing` and the ids that nothing stands for, one a line.
+missing=$(printf '%s' "$ACTIVE" | jq -r --arg own "$(slice_field slice_id "$SLICE_FILE")" '
+  select(type == "object" and ((.invalid_files // []) | length) == 0 and ((.missing_contracts // []) | length) > 0)
+  | "missing", (.missing_contracts[].slice_id | select(. != $own) | gsub("[^A-Za-z0-9_./:@+=,#-]+"; "_"))
+' 2>/dev/null || echo "")
+if [ "$missing" = missing ]; then
+  active_rc=0
+elif [ -n "$missing" ]; then
+  missing_ids=${missing#*$'\n'}
+  shown=${missing_ids//$'\n'/, }
+  log_event "HOLD" "missing_contract" "$tree" "$pid" "missing_contract"
+  echo "HOLD: missing T3/T4 slice contract(s): $shown"
+  echo "Restore each file in $GITDIR/collab/slices. Only when the user explicitly decides to retire a slice:"
+  while IFS= read -r one; do
+    echo "  circuit-breaker.py override --scope branch:$BRANCH --slice $one --reason <why>"
+  done <<<"$missing_ids"
+  exit 75
+fi
 if [ "$active_rc" -ne 0 ] || ! printf '%s' "$ACTIVE" | jq -e 'type == "object"' >/dev/null 2>&1 \
   || [ "$(printf '%s' "$ACTIVE" | jq -r '(.invalid_files // []) | length' 2>/dev/null || echo 1)" -gt 0 ]; then
   log_event "HOLD" "circuit_breaker" "$tree" "$pid" "invalid_slice"
@@ -278,7 +298,7 @@ done
 # check_scope COMMAND SLICE...: ends the gate unless this command of slice-check.py accepts the files that changed.
 check_scope() {
   local scope_rc=0
-  git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD \
+  git -C "$REPO" -c core.quotePath=false diff --no-relative --no-renames --ignore-submodules=none --name-only -z "$mb" HEAD \
     | python3 -B -I -S "$SLICE_CHECK" "$@" || scope_rc=$?
   if [ "$scope_rc" -ne 0 ]; then
     log_event "REJECT" "slice_scope_violation" "$tree" "$pid" "slice_scope_violation"
@@ -321,7 +341,9 @@ if [ -d "$GITDIR/collab" ] || [ -n "$SLICE_FILE" ]; then
   if [ "$cb_rc" -ne 0 ]; then
     cb_rule=$(printf '%s\n' "$cb_out" | sed -n 's/.*rule=\([^ ]*\).*/\1/p' | head -n 1 || true)
     hold=circuit_breaker
-    [ "$cb_rule" != "slice_missing" ] || hold=slice_missing
+    case "$cb_rule" in
+      slice_missing|missing_contract) hold=$cb_rule ;;
+    esac
     log_event "HOLD" "$hold" "$tree" "$pid" "${cb_rule:-$hold}"
     if [ "$cb_rc" -ne 75 ]; then
       echo "HOLD: circuit breaker check failed (exit $cb_rc)"
@@ -355,7 +377,8 @@ if [ "$LOCAL_ONLY" = 0 ]; then
     log_event "REJECT" "forge_detect_failed" "$tree" "$pid"
     exit 1
   fi
-  mine=$(git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))')
+  mine=$(git -C "$REPO" -c core.quotePath=false diff --no-relative --no-renames --ignore-submodules=none --name-only -z "$mb" HEAD \
+    | jq -Rs 'split("\u0000") | map(select(length > 0))')
   if ! hits=$(forge_open_pr_overlaps "$FORGE" "$BASE" "$BRANCH" "$mine"); then
     log_event "REJECT" "forge_api_failed" "$tree" "$pid"
     echo "REJECT: failed to query open PRs on forge '$FORGE'" >&2
