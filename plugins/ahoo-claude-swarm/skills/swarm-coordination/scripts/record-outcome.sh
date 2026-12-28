@@ -79,6 +79,16 @@ OUT_FILE="$TEL_DIR/outcomes.jsonl"
 RUNS_FILE="$TEL_DIR/runs.jsonl"
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
+# The policy that applies here. The work is done and paid for, so a policy that is not valid, or cannot be asked, loses
+# no outcome: the strictest one is noted then, without a word.
+CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+REPO=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+POLICY_PROFILE="quality"
+pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO" 2>/dev/null || true)
+if [ "$pol_out" = "quality" ] || [ "$pol_out" = "balanced" ]; then
+  POLICY_PROFILE=$pol_out
+fi
+
 HOTSPOTS_JSON='[]'
 if [ -n "$HOTSPOTS" ]; then
   HOTSPOTS_JSON=$(printf '%s' "$HOTSPOTS" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -s .)
@@ -162,6 +172,7 @@ line=$(jq -nc \
   --argjson usd "$USD" \
   --argjson hs "$HOTSPOTS_JSON" \
   --arg note "$NOTE" \
+  --arg prof "$POLICY_PROFILE" \
   --argjson auto "$AUTO" \
   '{
     ts: $ts, plugin_version: $ver, repo: $repo, slice_id: $slice, tier: $tier,
@@ -169,7 +180,7 @@ line=$(jq -nc \
     review_rounds: ($auto.rounds // $rounds), blockers_found: ($auto.found // $bf), blockers_confirmed: $bc,
     first_push_green: $fpg, ci_failure_class: $ci, escaped_defect: $esc,
     dirty_conflict: $dirty, review_wait_min: $wmin, wall_clock_min: ($auto.wall // $wall),
-    total_claude_usd: ($auto.usd // $usd), conflict_files: $hs, note: $note
+    total_claude_usd: ($auto.usd // $usd), conflict_files: $hs, note: $note, profile: $prof
   }')
 
 printf '%s\n' "$line" >>"$OUT_FILE"
@@ -184,7 +195,6 @@ fi
 
 # A broken base holds the pushes of every lane, so arming it stays a decision of the coordinator: only say how.
 if [ "$CI_CLASS" = "main_regression" ] && [ ! -f "$GITDIR/collab/main-broken.json" ]; then
-  CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
   BASE_GUESS=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
   : "${BASE_GUESS:=main}"
   SHA_GUESS=$(git rev-parse --short "origin/$BASE_GUESS" 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "<sha>")

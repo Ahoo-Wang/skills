@@ -83,6 +83,7 @@ class Repo {
     this.work = path.join(dir, "work");
     this.git = path.join(this.work, ".git");
     this.breakers = path.join(this.git, "collab/breakers");
+    this.critics = path.join(this.git, "collab/critics");
     this.slices = path.join(this.git, "collab/slices");
     this.telemetry = path.join(this.git, "collab/telemetry");
     this.mainBroken = path.join(this.git, "collab/main-broken.json");
@@ -129,12 +130,44 @@ class Repo {
     this.slice({ slice_id: "s-default" });
   }
 
+  hasCriticForHead() {
+    if (!fs.existsSync(this.critics)) return false;
+    const headTree = git(this.work, "rev-parse", "HEAD^{tree}");
+    for (const name of fs.readdirSync(this.critics)) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        if (readJson(path.join(this.critics, name)).tree === headTree) return true;
+      } catch {
+        // ignore unreadable critic files
+      }
+    }
+    return false;
+  }
+
+  /** Records a non-Claude critic review for HEAD. */
+  recordCritic({ model = "gemini-4-neon-high", verdict = "approved", openBlocking = 0, base, reportText } = {}) {
+    const remote = `origin/${this.base}`;
+    const baseRef = base ?? (git(this.work, "for-each-ref", `refs/remotes/${remote}`) ? remote : this.base);
+    const seq = ++this.sidCount;
+    const report = path.join(this.out, `critic-${seq}.md`);
+    write(report, reportText ?? `Critic review #${seq}: diff verified.\n`);
+    return this.mustCb(
+      "record-critic",
+      "--model", model,
+      "--verdict", verdict,
+      "--open-blocking", String(openBlocking),
+      "--report", report,
+      "--base", baseRef,
+    );
+  }
+
   /**
    * A review of HEAD that approves it, recorded as claude-run.sh does it. `more` goes into the receipt, also over what
    * `record` says in `circuit_breaker`, and `findings` into the output of the reviewer.
    * With `record: false` only the receipt is written, and no circuit breaker knows it.
+   * Records a second-model critic unless `critic: false`, the review did not approve, or the diff is empty.
    */
-  approve(more = {}, { defaultSlice = true, record = true, base, findings = [] } = {}) {
+  approve(more = {}, { defaultSlice = true, record = true, critic = true, base, findings = [] } = {}) {
     if (record && defaultSlice) this.defaultSlice();
     const branch = this.branch();
     const remote = `origin/${this.base}`;
@@ -176,16 +209,47 @@ class Repo {
       const recorded = readJson(this.receipt);
       write(this.receipt, JSON.stringify({ ...recorded, circuit_breaker: { ...recorded.circuit_breaker, ...more.circuit_breaker } }));
     }
+    if (
+      critic
+      && receipt.verdict === "approved"
+      && (receipt.open_blocking ?? 0) === 0
+      && bind.patch_id
+      && bind.patch_id !== "empty"
+      && !this.hasCriticForHead()
+    ) {
+      this.recordCritic({ base: baseRef });
+    }
   }
 
-  /** Has HEAD reviewed on another branch, whose slice waits for no run, as if its code had come from there. */
+  /**
+   * Has HEAD reviewed on another branch, whose slice waits for no run, as if its code had come from there.
+   * Existing scope files are moved aside during the elsewhere review and restored afterwards so ship-time defences
+   * remain testable even though preflight now blocks the QF-15 evasion directly.
+   */
   approveElsewhere() {
     const branch = this.branch();
-    git(this.work, "checkout", "-qB", "feat/other");
-    const file = this.slice({ slice_id: "s-other" });
-    this.approve();
-    fs.rmSync(file);
-    git(this.work, "checkout", "-q", branch);
+    const stashDir = path.join(this.out, `stash-breakers-${++this.sidCount}`);
+    const stashed = [];
+    if (fs.existsSync(this.breakers)) {
+      for (const name of fs.readdirSync(this.breakers)) {
+        if (!name.endsWith(".json") || name.startsWith("_")) continue;
+        fs.mkdirSync(stashDir, { recursive: true });
+        fs.renameSync(path.join(this.breakers, name), path.join(stashDir, name));
+        stashed.push(name);
+      }
+    }
+    try {
+      git(this.work, "checkout", "-qB", "feat/other");
+      const file = this.slice({ slice_id: "s-other" });
+      this.approve();
+      fs.rmSync(file);
+    } finally {
+      git(this.work, "checkout", "-q", branch);
+      for (const name of stashed) {
+        fs.renameSync(path.join(stashDir, name), path.join(this.breakers, name));
+      }
+      fs.rmSync(stashDir, { recursive: true, force: true });
+    }
   }
 
   /** `env` entries that are undefined are unset. */
@@ -474,6 +538,24 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     const r = repo.shipGate();
     repo.assertHold(r, "circuit_breaker", { detail: "tier_routing" });
     assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1/);
+    // Without moving feat/x's scope aside, preflight itself blocks the elsewhere review (QF-15).
+    const qf15 = new Repo();
+    git(qf15.work, "reset", "--hard", "-q", "main");
+    qf15.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    write(path.join(qf15.work, "tests/test_a.py"), "assert True\n");
+    qf15.commit();
+    qf15.mustCb("test", "--gate", "unit");
+    qf15.approve({}, { defaultSlice: false });
+    write(path.join(qf15.work, "src/a.py"), "x = 1\n");
+    qf15.commit();
+    git(qf15.work, "checkout", "-qB", "feat/other");
+    qf15.slice({ slice_id: "s-other", tier: "T1-trivial" });
+    const preRefused = qf15.cb(
+      "preflight", "--role", "review", "--branch", "feat/other", "--base", "origin/main",
+      "--session-id", "sid-evade", "--ticket", path.join(qf15.out, "t-evade.json"), "--receipt", path.join(qf15.out, "r-evade.json"),
+    );
+    assert.equal(preRefused.status, 76, preRefused.stdout + preRefused.stderr);
+    assert.match(preRefused.stderr, /rule=missing_contract/);
   });
 
   test("F-18: ship-gate.sh passes a docs-only T3 branch targeting a non-default base branch ahead of main", () => {
@@ -554,12 +636,15 @@ describe("ship-gate.sh: AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 (case 22)", () => {
     repo.assertOk(repo.shipGate([], FIX));
 
     repo.arm();
-    repo.assertHold(repo.shipGate(), "main_broken");
+    // Step 3 (approval) now catches an open scope breaker before step 6 (main-broken.json), with or without FIX.
+    repo.assertHold(repo.shipGate(), "circuit_breaker");
     repo.assertHold(repo.shipGate([], FIX), "circuit_breaker");
     repo.assertHold(repo.shipGate(["--local-only"], FIX), "circuit_breaker");
 
-    repo.mustCb("main-broken", "clear", "--reason", "unblock PR merged");
     repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertHold(repo.shipGate(), "main_broken");
+    repo.assertOk(repo.shipGate([], FIX));
+    repo.mustCb("main-broken", "clear", "--reason", "unblock PR merged");
     repo.assertOk(repo.shipGate());
   });
 
@@ -747,7 +832,7 @@ describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
     repo.approve({}, { defaultSlice: false });
     repo.assertOk(repo.shipGate(), NONE);
     assert.deepEqual(Object.keys(repo.lastShipEvent()), [
-      "ts", "plugin_version", "repo", "branch", "event", "reason", "detail", "tree", "patch_id", "slice_id", "tier",
+      "ts", "plugin_version", "repo", "branch", "event", "reason", "detail", "tree", "patch_id", "slice_id", "tier", "profile",
     ]);
 
     repo.approve(REVIEWED, { defaultSlice: false });
@@ -1390,6 +1475,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
       assert.deepEqual(event, {
         repo: "work", forge: "github", branch: "feat/x", event: "SHIPPED", pr: 7, sha: git(repo.work, "rev-parse", "HEAD"),
         tree: git(repo.work, "rev-parse", "HEAD^{tree}"), merge_mode: "open_manual", ...expected,
+        profile: "quality", action: "create",
       }, name);
       assert.deepEqual(repo.lastShipEvent(repo.stateDir), repo.lastShipEvent(), name);
     }

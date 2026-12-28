@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
+# ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
 #   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref
 #   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
@@ -12,19 +12,23 @@
 #   7. HOLD    open circuit breaker, production code without a slice contract, or a T3/T4 slice without its runs
 #   8. REJECT  an acceptance gate of a slice has not passed on this code
 #   9. HOLD    file overlap with an open PR; REJECT when the forge cannot tell
-#  10. REJECT  HEAD is not what it was in step 2
+#  10. REJECT  HEAD or its branch is not what it was in step 2
+#  11. REJECT  no push token can be issued for this commit (not asked for under --local-only, which pushes nothing)
+# Exit 64 before all of these = wrong call, or a policy configuration that is not valid.
+# --update PR says that the push updates this open PR; it goes into the push token, and waives no check.
 # Every slice of the branch is enforced without --slice too, but for a closed one that BASE has already. --slice adds a
 # contract, and replaces none.
 # Auto-logs gate verdicts to repo-local & global ship_events.jsonl, with the precise cause in `detail`.
 set -euo pipefail
 
 usage() {
-  echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
+  echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
   exit 64
 }
 
 SLICE_FILE=''
 LOCAL_ONLY=0
+UPDATE_PR=''
 POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -33,6 +37,11 @@ while [ $# -gt 0 ]; do
       SLICE_FILE=$2; shift 2 ;;
     --local-only)
       LOCAL_ONLY=1; shift ;;
+    --update)
+      [ $# -ge 2 ] || usage
+      UPDATE_PR=$2
+      case "$UPDATE_PR" in ''|0|0*|*[!0-9]*) usage ;; esac
+      shift 2 ;;
     -*)
       usage ;;
     *)
@@ -40,6 +49,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -z "$UPDATE_PR" ] || [ "$LOCAL_ONLY" = 0 ] || usage
 [ ${#POSITIONAL[@]} -ge 2 ] && [ ${#POSITIONAL[@]} -le 4 ] || usage
 BASE=${POSITIONAL[0]}
 RECEIPT=${POSITIONAL[1]}
@@ -67,7 +77,21 @@ PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSO
 STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
+REPO=$(git rev-parse --show-toplevel)
+CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
 BRANCH=$(git branch --show-current 2>/dev/null || echo "")
+
+# The policy that this code is judged by. A faulty configuration ends the gate here. When the policy cannot be asked at
+# all, the strictest one goes into the events, and the checks below hold, because they cannot run either.
+POLICY_PROFILE="quality"
+pol_rc=0
+pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO") || pol_rc=$?
+[ "$pol_rc" -ne 64 ] || exit 64
+if [ "$pol_rc" -eq 0 ]; then
+  case "$pol_out" in
+    quality|balanced) POLICY_PROFILE=$pol_out ;;
+  esac
+fi
 
 # Prints slice_id or tier of a slice.json or receipt.json, else what the circuit breaker routed; nothing when neither is set.
 slice_field() {
@@ -101,8 +125,8 @@ log_event() {
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   line=$(jq -nc --arg ts "$ts" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" \
     --arg br "${BRANCH:-detached}" --arg ev "$ev" --arg r "$reason" --arg d "$why" --arg t "$t_sha" --arg p "$p_id" \
-    --arg sid "$TELEM_SLICE_ID" --arg tier "$TELEM_TIER" \
-    '{ts:$ts, plugin_version:$ver, repo:$repo, branch:$br, event:$ev, reason:$r, detail:$d, tree:$t, patch_id:$p, slice_id:$sid, tier:$tier}')
+    --arg sid "$TELEM_SLICE_ID" --arg tier "$TELEM_TIER" --arg prof "$POLICY_PROFILE" \
+    '{ts:$ts, plugin_version:$ver, repo:$repo, branch:$br, event:$ev, reason:$r, detail:$d, tree:$t, patch_id:$p, slice_id:$sid, tier:$tier, profile:$prof}')
   mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
   printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/ship_events.jsonl" 2>/dev/null || true
   if [ -n "$STATE_DIR" ]; then
@@ -151,8 +175,6 @@ fi
 HEAD_SHA=$(git rev-parse HEAD)
 mb=$(git merge-base "$up" HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
-CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
-REPO=$(git rev-parse --show-toplevel)
 pid=$(python3 -B -I -S "$CB" binding --cwd "$REPO" --base "$up" --branch "$BRANCH" 2>/dev/null \
   | jq -r '.patch_id // ""' 2>/dev/null || echo "")
 # A contract that cannot be read may be one of this branch, so nobody can say what is in force.
@@ -238,10 +260,13 @@ fi
 
 # 3. The receipt has to be that of a recorded review of this exact tree or verbatim patch-id, and nobody may hold
 # anything against this code. The circuit breaker did not count a synthetic run (AHOO_SWARM_NO_TELEMETRY=1), so its
-# receipt approves nothing. A check that cannot run holds.
+# receipt approves nothing. By the tier of the slices, the policy may ask for a second model or a fresh review as well.
+# A check that cannot run holds.
+ap_args=(--gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID"
+  --tree "$tree" --patch-id "$pid" --base "$up" --receipt "$RECEIPT")
+[ -z "$SLICE_FILE" ] || ap_args+=(--slice-file "$SLICE_FILE")
 ap_rc=0
-ap_out=$(python3 -B -I -S "$CB" approval --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" \
-  --tree "$tree" --patch-id "$pid" --base "$up" --receipt "$RECEIPT") || ap_rc=$?
+ap_out=$(python3 -B -I -S "$CB" approval "${ap_args[@]}") || ap_rc=$?
 ap_first=${ap_out%%$'\n'*} # not `| head -n 1`, which can end this script by SIGPIPE under pipefail
 case "$ap_rc:$ap_first" in
   0:APPROVED*) ;;
@@ -331,12 +356,12 @@ fi
 
 # 7. Respect open circuit breakers of this branch, slice or repository, under --local-only as well, and hold
 # production code that no slice contract covers, or whose T3/T4 slice still lacks its architect or implement run,
-# wherever its review came from. AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not waive them. A breaker of level "directive"
-# does not hold; a state that cannot be evaluated does.
+# wherever its review came from and whatever the policy profile is (--enforce). AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not
+# waive them. A breaker of level "directive" does not hold; a state that cannot be evaluated does.
 if [ -d "$GITDIR/collab" ] || [ -n "$SLICE_FILE" ]; then
   cb_rc=0
   cb_out=$(python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" \
-    --slice-file "$SLICE_FILE" --base "$up") || cb_rc=$?
+    --slice-file "$SLICE_FILE" --base "$up" --enforce) || cb_rc=$?
   [ -z "$cb_out" ] || printf '%s\n' "$cb_out"
   if [ "$cb_rc" -ne 0 ]; then
     cb_rule=$(printf '%s\n' "$cb_out" | sed -n 's/.*rule=\([^ ]*\).*/\1/p' | head -n 1 || true)
@@ -391,13 +416,36 @@ if [ "$LOCAL_ONLY" = 0 ]; then
   fi
 fi
 
-# 10. Some checks above name the commit of step 2, and others read HEAD: they have to be about the same one.
+# 10. Some checks above name the commit and the branch of step 2, and others read HEAD: they have to be about the same.
 CUR_HEAD=$(git rev-parse HEAD)
 CUR_TREE=$(git rev-parse 'HEAD^{tree}')
-if [ "$CUR_HEAD" != "$HEAD_SHA" ] || [ "$CUR_TREE" != "$tree" ]; then
+CUR_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
+if [ "$CUR_HEAD" != "$HEAD_SHA" ] || [ "$CUR_TREE" != "$tree" ] || [ "$CUR_BRANCH" != "$BRANCH" ]; then
   log_event "REJECT" "head_moved" "$CUR_TREE" "$pid" "head_moved"
-  echo "REJECT: HEAD moved during ship-gate.sh ($HEAD_SHA -> $CUR_HEAD)" >&2
+  echo "REJECT: HEAD moved during ship-gate.sh ($HEAD_SHA on '$BRANCH' -> $CUR_HEAD on '$CUR_BRANCH')" >&2
   exit 1
+fi
+
+# 11. The pre-push hook lets this commit through only for a token, which is good for one push within two minutes. It is
+# not printed here: ship.sh asks for it by itself.
+if [ "$LOCAL_ONLY" = 0 ]; then
+  token_args=(--gitdir "$GITDIR" --cwd "$REPO" --sha "$HEAD_SHA" --tree "$tree" --branch "$BRANCH" --base "$up"
+    --receipt "$RECEIPT")
+  [ -z "$SLICE_ID" ] || token_args+=(--slice "$SLICE_ID")
+  [ -z "$SLICE_FILE" ] || token_args+=(--slice-file "$SLICE_FILE")
+  if [ -n "$UPDATE_PR" ]; then
+    token_args+=(--action update --pr "$UPDATE_PR")
+  else
+    token_args+=(--action create)
+  fi
+  token_rc=0
+  token_out=$(python3 -B -I -S "$CB" push-token issue "${token_args[@]}" 2>&1) || token_rc=$?
+  if [ "$token_rc" -ne 0 ]; then
+    log_event "REJECT" "push_token_unavailable" "$tree" "$pid" "push_token_unavailable"
+    echo "REJECT: push_token_unavailable" >&2
+    [ -z "$token_out" ] || printf '%s\n' "$token_out" >&2
+    exit 1
+  fi
 fi
 
 log_event "GATE_OK" "clear" "$tree" "$pid" "clear"
