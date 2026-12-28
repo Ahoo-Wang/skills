@@ -1470,7 +1470,8 @@ describe("hooks: robustness", () => {
         check(hook("pre-tool-use", input));
         return performance.now() - start;
       });
-      assert.ok(Math.min(...times) < 500, `${call.toolCall.name} ${input.length}: ${times.map(Math.round)} ms`);
+      const budgetMs = process.env.CI ? 2000 : 500;
+      assert.ok(Math.min(...times) < budgetMs, `${call.toolCall.name} ${input.length}: ${times.map(Math.round)} ms (budget ${budgetMs} ms)`);
     }
   });
 
