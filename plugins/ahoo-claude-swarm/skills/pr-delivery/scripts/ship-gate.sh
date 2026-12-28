@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
-# Exit 0 = safe to push; Exit 1 = REJECT;
-# Exit 75 = HOLD (active main-broken.json, open circuit breaker of this branch, slice or repository, T3/T4 slice
-# without an implement run, or file overlap with an open PR).
-# Auto-logs gate verdicts to repo-local & global ship_events.jsonl.
+# Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
+#   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref
+#   2. REJECT  --slice names another branch
+#   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
+#   4. REJECT  merge conflict or leak
+#   5. REJECT  malformed slice contract, or a change outside of its paths
+#   6. HOLD    main-broken.json names this base
+#   7. HOLD    open circuit breaker, production code without a slice contract, or a T3/T4 slice without its runs
+#   8. REJECT  an acceptance gate of a slice has not passed on this code
+#   9. HOLD    file overlap with an open PR; REJECT when the forge cannot tell
+# The slice that the branch ships under is enforced without --slice too. --slice adds a contract, and replaces none.
+# Auto-logs gate verdicts to repo-local & global ship_events.jsonl, with the precise cause in `detail`.
 set -euo pipefail
 
 usage() {
@@ -57,13 +65,40 @@ GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 BRANCH=$(git branch --show-current 2>/dev/null || echo "")
 
+# Prints slice_id or tier of a slice.json or receipt.json, else what the circuit breaker routed; nothing when neither is set.
+slice_field() {
+  local field=$1 file=$2
+  [ -n "$file" ] && [ -f "$file" ] || return 0
+  jq -r --arg field "$field" '
+    [(.[$field], (.circuit_breaker | objects | .routing | objects | .[$field]))
+      | strings | select(. != "" and ($field != "tier" or . != "unspecified"))][0] // ""
+  ' "$file" 2>/dev/null || true
+}
+
+# What every event says about the slice, each field for itself: --slice, else the slice that the branch ships under
+# (FOUND_*, known from step 2 on), else the receipt.
+FOUND_SLICE_ID=''
+FOUND_TIER=''
+name_slice() {
+  TELEM_SLICE_ID=$(slice_field slice_id "$SLICE_FILE")
+  [ -n "$TELEM_SLICE_ID" ] || TELEM_SLICE_ID=$FOUND_SLICE_ID
+  [ -n "$TELEM_SLICE_ID" ] || TELEM_SLICE_ID=$(slice_field slice_id "$RECEIPT")
+  TELEM_TIER=$(slice_field tier "$SLICE_FILE")
+  [ -n "$TELEM_TIER" ] || TELEM_TIER=$FOUND_TIER
+  [ -n "$TELEM_TIER" ] || TELEM_TIER=$(slice_field tier "$RECEIPT")
+  : "${TELEM_TIER:=unspecified}"
+}
+name_slice
+
+# log_event EVENT REASON [TREE] [PATCH_ID] [DETAIL]; DETAIL is the precise cause, and REASON when there is no other.
 log_event() {
   [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ] || return 0
-  ev=$1; reason=$2; t_sha=${3:-}; p_id=${4:-}
+  local ev=$1 reason=$2 t_sha=${3:-} p_id=${4:-} why=${5:-$2} ts line
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   line=$(jq -nc --arg ts "$ts" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" \
-    --arg br "${BRANCH:-detached}" --arg ev "$ev" --arg r "$reason" --arg t "$t_sha" --arg p "$p_id" \
-    '{ts:$ts, plugin_version:$ver, repo:$repo, branch:$br, event:$ev, reason:$r, tree:$t, patch_id:$p}')
+    --arg br "${BRANCH:-detached}" --arg ev "$ev" --arg r "$reason" --arg d "$why" --arg t "$t_sha" --arg p "$p_id" \
+    --arg sid "$TELEM_SLICE_ID" --arg tier "$TELEM_TIER" \
+    '{ts:$ts, plugin_version:$ver, repo:$repo, branch:$br, event:$ev, reason:$r, detail:$d, tree:$t, patch_id:$p, slice_id:$sid, tier:$tier}')
   mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
   printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/ship_events.jsonl" 2>/dev/null || true
   if [ -n "$STATE_DIR" ]; then
@@ -72,6 +107,7 @@ log_event() {
   fi
 }
 
+# 1. Preconditions.
 [ -n "$BRANCH" ] || { log_event "REJECT" "detached_head"; echo "REJECT: detached HEAD; checkout a feature branch first" >&2; exit 1; }
 DEFAULT_BRANCH=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
 if [ "$BRANCH" = "$BASE" ] || { [ -n "$DEFAULT_BRANCH" ] && [ "$BRANCH" = "$DEFAULT_BRANCH" ]; }; then
@@ -101,54 +137,119 @@ if [ "$LOCAL_ONLY" = 1 ]; then
       exit 1
     fi
   fi
-else
-  git fetch -q origin "$BASE"
-fi
-
-mb=$(git merge-base "$up" HEAD)
-tree=$(git rev-parse 'HEAD^{tree}')
-pid=$(git diff "$mb" HEAD | git patch-id --verbatim | awk '{print $1}')
-
-# 1. Verify machine-readable review receipt binds to this exact tree or verbatim patch-id.
-# The circuit breaker did not count a synthetic run (AHOO_SWARM_NO_TELEMETRY=1), so its receipt approves nothing.
-if ! jq -e --arg t "$tree" --arg p "$pid" '
-  (.role == "review" or .role == "rereview")
-  and .status == "ok"
-  and .verdict == "approved"
-  and .open_blocking == 0
-  and (.tree == $t or .patch_id == $p)
-  and ((.circuit_breaker.synthetic // false) | not)
-' "$RECEIPT" >/dev/null; then
-  log_event "REJECT" "invalid_or_unbound_receipt" "$tree" "$pid"
-  echo "REJECT: no valid approved, non-synthetic review receipt bound to current tree ($tree) or verbatim patch-id ($pid)" >&2
+elif ! git fetch -q origin "$BASE" || ! git rev-parse --verify --quiet "$up" >/dev/null; then
+  log_event "REJECT" "missing_base_ref"
+  echo "REJECT: cannot fetch $up" >&2
   exit 1
 fi
 
-# 2. Verify conflict-free merge-tree against latest base ref
+# 2. What is shipped, and the slices in force: the one that this branch ships under, and that of --slice.
+mb=$(git merge-base "$up" HEAD)
+tree=$(git rev-parse 'HEAD^{tree}')
+CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+REPO=$(git rev-parse --show-toplevel)
+pid=$(python3 -B -I -S "$CB" binding --cwd "$REPO" --base "$up" --branch "$BRANCH" 2>/dev/null \
+  | jq -r '.patch_id // ""' 2>/dev/null || echo "")
+ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" 2>/dev/null || echo "")
+active_field() {
+  printf '%s' "$ACTIVE" | jq -r --arg field "$1" '.[$field] | strings' 2>/dev/null || echo ""
+}
+FOUND_FILE=$(active_field file)
+FOUND_SLICE_ID=$(active_field slice_id)
+FOUND_TIER=$(active_field tier)
+[ "$FOUND_TIER" != "unspecified" ] || FOUND_TIER=''
+name_slice
+
+SLICES=()
+SLICE_ID=''
+if [ -n "$SLICE_FILE" ]; then
+  SLICES+=("$SLICE_FILE")
+  SLICE_ID=$(jq -r '.slice_id | strings' "$SLICE_FILE" 2>/dev/null || echo "")
+fi
+[ -n "$SLICE_ID" ] || SLICE_ID=$FOUND_SLICE_ID
+if [ -n "$FOUND_FILE" ] && [ -f "$FOUND_FILE" ]; then
+  if [ -z "$SLICE_FILE" ] || ! [ "$FOUND_FILE" -ef "$SLICE_FILE" ]; then
+    SLICES+=("$FOUND_FILE")
+  fi
+fi
+
+if [ -n "$SLICE_FILE" ]; then
+  slice_branch=$(jq -r '.branch | strings' "$SLICE_FILE" 2>/dev/null || echo "")
+  slice_branch=${slice_branch#refs/heads/}
+  if [ -n "$slice_branch" ] && [ "$slice_branch" != "$BRANCH" ]; then
+    log_event "REJECT" "slice_branch_mismatch" "$tree" "$pid"
+    echo "REJECT: slice belongs to another branch" >&2
+    exit 1
+  fi
+fi
+
+# 3. The receipt has to be that of a recorded review of this exact tree or verbatim patch-id, and nobody may hold
+# anything against this code. The circuit breaker did not count a synthetic run (AHOO_SWARM_NO_TELEMETRY=1), so its
+# receipt approves nothing. A check that cannot run holds.
+ap_rc=0
+ap_out=$(python3 -B -I -S "$CB" approval --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" \
+  --tree "$tree" --patch-id "$pid" --base "$up" --receipt "$RECEIPT") || ap_rc=$?
+ap_first=${ap_out%%$'\n'*} # not `| head -n 1`, which can end this script by SIGPIPE under pipefail
+case "$ap_rc:$ap_first" in
+  0:APPROVED*) ;;
+  1:REJECT*)
+    ap_rest=${ap_first#REJECT: }
+    ap_detail=${ap_rest%% *}
+    : "${ap_detail:=invalid_or_unbound_receipt}"
+    log_event "REJECT" "invalid_or_unbound_receipt" "$tree" "$pid" "$ap_detail"
+    echo "REJECT: no valid approved, non-synthetic review receipt bound to current tree ($tree) or verbatim patch-id ($pid): $ap_rest" >&2
+    exit 1 ;;
+  75:HOLD*)
+    ap_rest=${ap_first#HOLD: }
+    ap_why=${ap_rest%% *}
+    : "${ap_why:=circuit_breaker}"
+    ap_detail=$ap_why
+    if [ "$ap_why" = "circuit_breaker" ]; then
+      ap_detail=$(printf '%s\n' "$ap_out" | sed -n 's/.*rule=\([^ ]*\).*/\1/p' | head -n 1 || true)
+      : "${ap_detail:=circuit_breaker}"
+    fi
+    log_event "HOLD" "$ap_why" "$tree" "$pid" "$ap_detail"
+    printf '%s\n' "$ap_out"
+    exit 75 ;;
+  *)
+    log_event "HOLD" "circuit_breaker" "$tree" "$pid" "circuit_breaker"
+    echo "HOLD: circuit breaker check failed (exit $ap_rc)"
+    exit 75 ;;
+esac
+
+# 4. Verify conflict-free merge-tree against latest base ref, and scan every commit patch, messages, branch, PR title,
+# and PR body for leaks.
 if ! git merge-tree --write-tree "$up" HEAD >/dev/null 2>&1; then
   log_event "REJECT" "merge_tree_conflict" "$tree" "$pid"
   echo "REJECT: merge conflicts against $up" >&2
   exit 1
 fi
-
-# 3. Scan every commit patch, messages, branch, PR title, and PR body for leaks.
 if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   log_event "REJECT" "leak_scan_failed" "$tree" "$pid"
   exit 1
 fi
 
-# 3B. Enforce slice.json allowed_paths / forbidden_paths via shared slice-check.py when --slice is supplied
-if [ -n "$SLICE_FILE" ]; then
-  slice_rc=0
-  git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD \
-    | python3 "$SLICE_CHECK" check-stdin "$SLICE_FILE" || slice_rc=$?
-  if [ "$slice_rc" -ne 0 ]; then
-    log_event "REJECT" "slice_scope_violation" "$tree" "$pid"
+# 5. Every slice in force has to be well-formed, and its allowed_paths / forbidden_paths hold (shared slice-check.py).
+for one in ${SLICES[@]+"${SLICES[@]}"}; do
+  val_rc=0
+  val_out=$(python3 -B -I -S "$SLICE_CHECK" validate "$one" 2>&1) || val_rc=$?
+  if [ "$val_rc" -ne 0 ]; then
+    log_event "REJECT" "invalid_slice" "$tree" "$pid" "invalid_slice"
+    echo "REJECT: invalid slice file $one" >&2
+    [ -z "$val_out" ] || printf '%s\n' "$val_out" >&2
     exit 1
   fi
-fi
+  [ -z "$val_out" ] || printf '%s\n' "$val_out" >&2 # warnings
+  slice_rc=0
+  git -c core.quotePath=false diff --no-renames --name-only -z "$mb" HEAD \
+    | python3 -B -I -S "$SLICE_CHECK" check-stdin "$one" || slice_rc=$?
+  if [ "$slice_rc" -ne 0 ]; then
+    log_event "REJECT" "slice_scope_violation" "$tree" "$pid" "slice_scope_violation"
+    exit 1
+  fi
+done
 
-# 4. Respect repo-local MAIN-BROKEN circuit breaker unless explicitly shipping the P0 unblock PR.
+# 6. Respect repo-local MAIN-BROKEN circuit breaker unless explicitly shipping the P0 unblock PR.
 # If main-broken.json declares a non-empty .base (normalized by stripping refs/heads/, refs/remotes/origin/,
 # or origin/), hold only pushes targeting that base; otherwise hold all bases.
 if [ -f "$GITDIR/collab/main-broken.json" ] && [ "${AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX:-0}" != "1" ]; then
@@ -165,21 +266,20 @@ if [ -f "$GITDIR/collab/main-broken.json" ] && [ "${AHOO_SWARM_ALLOW_MAIN_BROKEN
   fi
 fi
 
-# 4B. Respect open circuit breakers of this branch, slice or repository, under --local-only as well, and hold
-# production code of a T3/T4 slice that no implement run has touched, wherever its review came from.
-# AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not waive them. A breaker of level "directive" does not hold; a state that
-# cannot be evaluated does.
-CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
-REPO=$(git rev-parse --show-toplevel)
-SLICE_ID=''
-if [ -n "$SLICE_FILE" ]; then
-  SLICE_ID=$(jq -r '.slice_id // ""' "$SLICE_FILE" 2>/dev/null || echo "")
-fi
-if [ -d "$GITDIR/collab/breakers" ] || [ -d "$GITDIR/collab/slices" ]; then
+# 7. Respect open circuit breakers of this branch, slice or repository, under --local-only as well, and hold
+# production code that no slice contract covers, or whose T3/T4 slice still lacks its architect or implement run,
+# wherever its review came from. AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not waive them. A breaker of level "directive"
+# does not hold; a state that cannot be evaluated does.
+if [ -d "$GITDIR/collab" ] || [ -n "$SLICE_FILE" ]; then
   cb_rc=0
-  python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" --base "$up" || cb_rc=$?
+  cb_out=$(python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" \
+    --slice-file "$SLICE_FILE" --base "$up") || cb_rc=$?
+  [ -z "$cb_out" ] || printf '%s\n' "$cb_out"
   if [ "$cb_rc" -ne 0 ]; then
-    log_event "HOLD" "circuit_breaker" "$tree" "$pid"
+    cb_rule=$(printf '%s\n' "$cb_out" | sed -n 's/.*rule=\([^ ]*\).*/\1/p' | head -n 1 || true)
+    hold=circuit_breaker
+    [ "$cb_rule" != "slice_missing" ] || hold=slice_missing
+    log_event "HOLD" "$hold" "$tree" "$pid" "${cb_rule:-$hold}"
     if [ "$cb_rc" -ne 75 ]; then
       echo "HOLD: circuit breaker check failed (exit $cb_rc)"
     fi
@@ -187,7 +287,25 @@ if [ -d "$GITDIR/collab/breakers" ] || [ -d "$GITDIR/collab/slices" ]; then
   fi
 fi
 
-# 5. Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
+# 8. Every acceptance gate of every slice in force has to have passed on this tree, or on what its merge gives
+# (`circuit-breaker.py test --gate ID` leaves that evidence).
+if [ ${#SLICES[@]} -gt 0 ]; then
+  ev_args=()
+  for one in "${SLICES[@]}"; do
+    ev_args+=(--slice-file "$one")
+  done
+  ev_rc=0
+  ev_out=$(python3 -B -I -S "$CB" evidence --gitdir "$GITDIR" --cwd "$REPO" --base "$up" "${ev_args[@]}") || ev_rc=$?
+  if [ "$ev_rc" -ne 0 ]; then
+    ev_detail=$(printf '%s\n' "$ev_out" | sed -n 's/^MISSING_GATE_EVIDENCE .*reason=\([^ ]*\).*/\1/p' | head -n 1 || true)
+    : "${ev_detail:=missing_gate_evidence}"
+    log_event "REJECT" "missing_gate_evidence" "$tree" "$pid" "$ev_detail"
+    printf 'REJECT: missing_gate_evidence\n%s\n' "$ev_out" >&2
+    exit 1
+  fi
+fi
+
+# 9. Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
 # Explicitly fail closed if forge detection or PR listing fails (never rely on errexit inside $(...)).
 if [ "$LOCAL_ONLY" = 0 ]; then
   if ! FORGE=$(forge_detect); then
@@ -207,5 +325,5 @@ if [ "$LOCAL_ONLY" = 0 ]; then
   fi
 fi
 
-log_event "GATE_OK" "clear" "$tree" "$pid"
+log_event "GATE_OK" "clear" "$tree" "$pid" "clear"
 echo "SHIP_GATE_OK tree=$tree patch_id=$pid"

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +21,9 @@ const SCRIPTS = {
   syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
   evalReplay: path.join(PLUGIN, "skills/claude-collab/scripts/eval-replay.sh"),
 };
+const SCHEMA_SHA256 = createHash("sha256")
+  .update(fs.readFileSync(path.join(PLUGIN, "skills/claude-collab/schemas/findings.json")))
+  .digest("hex");
 
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "claude-swarm-gates-")));
 after(() => fs.rmSync(TMP, { recursive: true, force: true }));
@@ -67,20 +71,26 @@ const git = (cwd, ...args) =>
 
 let repoCount = 0;
 
-/** A clone with a reviewed commit on feat/x, and a way to run the scripts in it with the bash that macOS ships. */
+/**
+ * A clone with a commit on feat/x, and a way to run the scripts in it with the bash that macOS ships. Its review is
+ * recorded by approve(), at the latest when it is shipped: before that nothing is in .git/collab.
+ */
 class Repo {
   constructor({ base = "main", origin = true } = {}) {
     const dir = path.join(TMP, `repo-${++repoCount}`);
+    this.sidCount = 0;
     this.base = base;
     this.work = path.join(dir, "work");
     this.git = path.join(this.work, ".git");
     this.breakers = path.join(this.git, "collab/breakers");
+    this.slices = path.join(this.git, "collab/slices");
     this.telemetry = path.join(this.git, "collab/telemetry");
     this.mainBroken = path.join(this.git, "collab/main-broken.json");
     this.stateDir = path.join(dir, "state");
     this.out = path.join(dir, "out");
     this.receipt = path.join(this.out, "receipt.json");
     fs.mkdirSync(this.work, { recursive: true });
+    fs.mkdirSync(this.out, { recursive: true });
     git(this.work, "init", "-q", "-b", base);
     write(path.join(this.work, "src/app.py"), "x = 0\n");
     this.commit();
@@ -93,7 +103,6 @@ class Repo {
     git(this.work, "checkout", "-qb", "feat/x");
     write(path.join(this.work, "src/app.py"), "x = 1\n");
     this.commit();
-    this.approve();
   }
 
   commit() {
@@ -101,11 +110,80 @@ class Repo {
     git(this.work, "commit", "-qm", "change");
   }
 
-  /** An approved receipt that is bound to the present tree. */
-  approve(more = {}) {
-    const tree = git(this.work, "rev-parse", "HEAD^{tree}");
-    const receipt = { role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree, patch_id: "other", ...more };
+  branch() {
+    return git(this.work, "branch", "--show-current");
+  }
+
+  /** Writes a slice contract of the branch that is checked out, and returns its file. */
+  slice({ slice_id, ...more }) {
+    const file = path.join(this.slices, `${slice_id}.json`);
+    write(file, JSON.stringify({ slice_id, tier: "T2-localized", branch: this.branch(), allowed_paths: ["**"], ...more }));
+    return file;
+  }
+
+  /** A contract that asks for nothing, unless there is one already: a swarm reviews no production code without one. */
+  defaultSlice() {
+    if (fs.existsSync(this.slices) && fs.readdirSync(this.slices).some((n) => n.endsWith(".json"))) return;
+    this.slice({ slice_id: "s-default" });
+  }
+
+  /**
+   * A review of HEAD that approves it, recorded as claude-run.sh does it. `more` goes into the receipt, also over what
+   * `record` says in `circuit_breaker`, and `findings` into the output of the reviewer.
+   * With `record: false` only the receipt is written, and no circuit breaker knows it.
+   */
+  approve(more = {}, { defaultSlice = true, record = true, base, findings = [] } = {}) {
+    if (record && defaultSlice) this.defaultSlice();
+    const branch = this.branch();
+    const remote = `origin/${this.base}`;
+    const baseRef = base ?? (git(this.work, "for-each-ref", `refs/remotes/${remote}`) ? remote : this.base);
+    const bind = JSON.parse(this.mustCb("binding", "--base", baseRef, "--branch", branch).stdout);
+    const sid = more.session_id || `sid-${++this.sidCount}`;
+    const receipt = {
+      receipt_version: 2,
+      role: "review",
+      session_origin_role: "review",
+      status: "ok",
+      cli_exit_code: 0,
+      verdict: "approved",
+      open_blocking: 0,
+      open_minor: 0,
+      not_checked_count: 0,
+      not_checked_material: 0,
+      independence: "fresh",
+      model: "claude-opus-5-6",
+      actual_models: ["claude-opus-5-6"],
+      effort: "xhigh",
+      schema_sha256: SCHEMA_SHA256,
+      session_id: sid,
+      ...bind,
+      ...more,
+    };
+    if (!record) return write(this.receipt, JSON.stringify(receipt));
+
+    const ticket = path.join(this.out, "ticket.json");
+    const raw = path.join(this.out, "raw.json");
+    this.mustCb(
+      "preflight", "--role", receipt.role, "--branch", branch, "--base", baseRef, "--session-id", sid,
+      "--ticket", ticket, "--receipt", this.receipt,
+    );
+    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: receipt.verdict, findings, not_checked: [] } }));
     write(this.receipt, JSON.stringify(receipt));
+    this.mustCb("record", "--ticket", ticket, "--subject", bind.tree, "--receipt", this.receipt, "--raw", raw);
+    if (more.circuit_breaker) {
+      const recorded = readJson(this.receipt);
+      write(this.receipt, JSON.stringify({ ...recorded, circuit_breaker: { ...recorded.circuit_breaker, ...more.circuit_breaker } }));
+    }
+  }
+
+  /** Has HEAD reviewed on another branch, whose slice waits for no run, as if its code had come from there. */
+  approveElsewhere() {
+    const branch = this.branch();
+    git(this.work, "checkout", "-qB", "feat/other");
+    const file = this.slice({ slice_id: "s-other" });
+    this.approve();
+    fs.rmSync(file);
+    git(this.work, "checkout", "-q", branch);
   }
 
   /** `env` entries that are undefined are unset. */
@@ -118,7 +196,15 @@ class Repo {
   }
 
   shipGate(args = [], env) {
+    if (!fs.existsSync(this.receipt)) this.approve();
     return this.run(SCRIPTS.shipGate, [...args, this.base, this.receipt], env);
+  }
+
+  ship(args = [], env) {
+    if (!fs.existsSync(this.receipt)) this.approve();
+    const body = path.join(this.out, "body.md");
+    write(body, "A summary.\n");
+    return this.run(SCRIPTS.ship, [...args, this.base, this.receipt, "feat: change", body], env);
   }
 
   cb(...args) {
@@ -145,6 +231,7 @@ class Repo {
 
   /** The repository breaker cannot be armed by hand: feed back a run that another model answered. */
   tripRepo() {
+    this.defaultSlice();
     const ticket = path.join(this.out, "ticket.json");
     const receipt = path.join(this.out, "run/receipt.json");
     const run = ["--role", "review", "--branch", "feat/x", "--session-id", "sid-1", "--ticket", ticket, "--receipt", receipt];
@@ -164,20 +251,42 @@ class Repo {
     return readLines(path.join(dir, "ship_events.jsonl")).at(-1);
   }
 
-  assertHold(r, reason) {
+  /** The last ship event has these fields, whatever its others say, and both ledgers have it. */
+  assertEvent(expected) {
+    const last = this.lastShipEvent();
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map((key) => [key, last[key]])), expected);
+    assert.deepEqual(this.lastShipEvent(this.stateDir) ?? last, last);
+  }
+
+  /** `more` holds other fields of the event, such as its `detail`. */
+  assertHold(r, reason, more = {}) {
     assert.equal(r.status, 75, r.stdout + r.stderr);
     assert.match(r.stdout, /^HOLD/m);
     assert.doesNotMatch(r.stdout, /SHIP_GATE_OK/);
-    const { event, reason: logged } = this.lastShipEvent();
-    assert.deepEqual({ event, reason: logged }, { event: "HOLD", reason });
+    this.assertEvent({ event: "HOLD", reason, ...more });
   }
 
-  assertOk(r) {
+  assertReject(r, reason, more = {}) {
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stdout, /SHIP_GATE_OK/);
+    this.assertEvent({ event: "REJECT", reason, ...more });
+  }
+
+  assertOk(r, more = {}) {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /SHIP_GATE_OK/);
-    assert.equal(this.lastShipEvent().event, "GATE_OK");
+    this.assertEvent({ event: "GATE_OK", reason: "clear", detail: "clear", ...more });
   }
 }
+
+/** feat/x changes a document only, which needs no slice. */
+const docsRepo = () => {
+  const repo = new Repo();
+  git(repo.work, "reset", "--hard", "-q", "main");
+  write(path.join(repo.work, "docs/note.md"), "# note\n");
+  repo.commit();
+  return repo;
+};
 
 /** The text of one `=== <title> ... ===` section of a report. */
 const section = (stdout, title) => {
@@ -196,7 +305,7 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     repo.assertOk(repo.shipGate());
     repo.arm();
     const r = repo.shipGate();
-    repo.assertHold(r, "circuit_breaker");
+    repo.assertHold(r, "circuit_breaker", { detail: "manual" });
     assert.match(r.stdout, /HOLD: circuit breaker is OPEN/);
     assert.match(r.stdout, /scope=branch:feat\/x rule=manual required_action=implement/);
     const event = repo.lastShipEvent();
@@ -216,38 +325,44 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
 
   test("a breaker of the slice holds when --slice names it", () => {
     const repo = new Repo();
+    repo.approve();
     const slice = path.join(repo.out, "s-1.json");
     write(slice, JSON.stringify({ slice_id: "s-1", tier: "T2-localized", branch: "feat/x", allowed_paths: ["src/app.py"] }));
     repo.arm({ scope: "slice:s-1", action: "architect" });
     repo.assertOk(repo.shipGate());
     const r = repo.shipGate(["--slice", slice]);
-    repo.assertHold(r, "circuit_breaker");
+    repo.assertHold(r, "circuit_breaker", { detail: "manual", slice_id: "s-1" });
     assert.match(r.stdout, /scope=slice:s-1 .*required_action=architect/);
   });
 
   test("an open repository breaker holds every branch", () => {
     const repo = new Repo();
+    repo.approve(); // the breaker refuses every review from then on
     repo.tripRepo();
     const r = repo.shipGate();
-    repo.assertHold(r, "circuit_breaker");
+    repo.assertHold(r, "circuit_breaker", { detail: "cli_integrity" });
     assert.match(r.stdout, /scope=repo rule=cli_integrity required_action=doctor/);
   });
 
   test("corrupt state of this scope or of the repository holds, that of another scope only warns", () => {
     const repo = new Repo();
+    repo.approve();
     repo.arm();
     const own = repo.scopeFile();
     fs.writeFileSync(own, "{broken");
     let r = repo.shipGate();
-    repo.assertHold(r, "circuit_breaker");
+    repo.assertHold(r, "circuit_breaker", { detail: "state_corrupt" });
     assert.match(r.stdout, /rule=state_corrupt/);
 
     fs.renameSync(own, path.join(repo.breakers, "_repo.json"));
     r = repo.shipGate();
-    repo.assertHold(r, "circuit_breaker");
+    repo.assertHold(r, "circuit_breaker", { detail: "state_corrupt" });
     assert.match(r.stdout, /scope=repo rule=state_corrupt/);
 
     fs.renameSync(path.join(repo.breakers, "_repo.json"), path.join(repo.breakers, "feat-y-0123456789ab.json"));
+    // What was recorded is lost with the state, and nothing else knows the receipt.
+    repo.assertReject(repo.shipGate(), "invalid_or_unbound_receipt", { detail: "unrecorded_receipt" });
+    repo.approve();
     r = repo.shipGate();
     repo.assertOk(r);
     assert.match(r.stderr, /WARNING: breaker state of another scope is corrupt/);
@@ -255,31 +370,36 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
 
   test("a breaker that only directs does not hold", () => {
     const repo = new Repo();
+    repo.approve(); // a review that approves clears it
     repo.arm({ level: "directive" });
     repo.assertOk(repo.shipGate());
   });
 
   test("a check that cannot run holds as well", () => {
     const repo = new Repo();
+    repo.approve();
     repo.arm({ level: "directive" });
     const r = repo.shipGate([], { PATH: `${PYTHON_BROKEN}:${ENV.PATH}` });
-    repo.assertHold(r, "circuit_breaker");
+    repo.assertHold(r, "circuit_breaker", { detail: "circuit_breaker" });
     assert.match(r.stdout, /HOLD: circuit breaker check failed \(exit 1\)/);
   });
 
-  test("a synthetic receipt is rejected, however well it is bound", () => {
+  test("a synthetic receipt is rejected, however well it is bound, and so is one that nobody recorded", () => {
     const repo = new Repo();
-    repo.approve({ circuit_breaker: { synthetic: true, state: "CLOSED" } });
-    const r = repo.shipGate();
-    assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stderr, /REJECT: .*non-synthetic/);
-    const { event, reason } = repo.lastShipEvent();
-    assert.deepEqual({ event, reason }, { event: "REJECT", reason: "invalid_or_unbound_receipt" });
-
-    for (const circuit of [{ synthetic: false, state: "CLOSED" }, {}, null]) {
-      repo.approve({ circuit_breaker: circuit });
-      repo.assertOk(repo.shipGate());
+    for (const [circuit_breaker, detail] of [
+      [{ synthetic: true, state: "CLOSED" }, "synthetic_receipt"],
+      [{}, "synthetic_receipt"],
+      [null, "synthetic_receipt"],
+      [{ synthetic: false, state: "CLOSED" }, "unrecorded_receipt"],
+      [{ synthetic: false, phase: "record", state: "CLOSED" }, "unrecorded_receipt"],
+    ]) {
+      repo.approve({ circuit_breaker }, { record: false });
+      const r = repo.shipGate();
+      repo.assertReject(r, "invalid_or_unbound_receipt", { detail });
+      assert.match(r.stderr, /REJECT: .*non-synthetic/);
     }
+    repo.approve();
+    repo.assertOk(repo.shipGate());
   });
 
   test("--local-only and AHOO_SWARM_NO_TELEMETRY=1 do not get past an open breaker", () => {
@@ -302,16 +422,21 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 
-  test("production code of a T3/T4 slice without an implement run holds, wherever its review came from", () => {
-    const slicedRepo = (tier) => {
+  test("production code of a T3/T4 slice without its architect or implement run holds, wherever its review came from", () => {
+    /** Approved under a slice that waits for no run, which this one then replaces. */
+    const slicedRepo = (tier, runs = []) => {
       const repo = new Repo();
-      write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier, branch: "feat/x", allowed_paths: ["**"] }));
+      repo.approve();
+      fs.rmSync(path.join(repo.slices, "s-default.json"));
+      repo.slice({ slice_id: "s-1", tier });
+      const rows = runs.map((role) => ({ role, status: "ok", slice_id: "s-1", branch: "feat/x" }));
+      if (rows.length) writeLines(path.join(repo.telemetry, "runs.jsonl"), rows);
       return repo;
     };
     const repo = slicedRepo("T3-cross-file");
     for (const args of [[], ["--local-only"]]) {
       const r = repo.shipGate(args);
-      repo.assertHold(r, "circuit_breaker");
+      repo.assertHold(r, "circuit_breaker", { detail: "tier_routing", slice_id: "s-1", tier: "T3-cross-file" });
       assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1 tier=T3-cross-file/);
       assert.match(r.stdout, /src\/app\.py/);
     }
@@ -320,29 +445,29 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
 
     const lower = slicedRepo("T2-localized");
     lower.assertOk(lower.shipGate());
-    const implemented = slicedRepo("T4-high-risk");
-    writeLines(path.join(implemented.telemetry, "runs.jsonl"), [{ role: "implement", status: "ok", slice_id: "s-1", branch: "feat/x" }]);
+
+    const undesigned = slicedRepo("T4-high-risk", ["implement"]);
+    const r = undesigned.shipGate();
+    undesigned.assertHold(r, "circuit_breaker", { detail: "architect_routing", slice_id: "s-1", tier: "T4-high-risk" });
+    assert.match(r.stdout, /rule=architect_routing required_action=architect slice=s-1 tier=T4-high-risk/);
+    const implemented = slicedRepo("T4-high-risk", ["architect", "implement"]);
     implemented.assertOk(implemented.shipGate());
   });
 
   test("F-16: ship-gate.sh still holds production code after an approved test-only review of an unrouted T3 slice", () => {
     const repo = new Repo();
     git(repo.work, "reset", "--hard", "-q", "main");
-    write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T3-cross-file", branch: "feat/x", allowed_paths: ["**"] }));
+    repo.slice({ slice_id: "s-1", tier: "T3-cross-file" });
     write(path.join(repo.work, "tests/test_a.py"), "assert True\n");
     repo.commit();
-
-    const [ticket, rec, raw] = ["ticket.json", "review-receipt.json", "raw.json"].map((n) => path.join(repo.out, n));
-    repo.mustCb("preflight", "--role", "review", "--ticket", ticket, "--receipt", rec);
-    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: "approved", findings: [] } }));
-    write(rec, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, session_id: "sid-f16" }));
-    repo.mustCb("record", "--ticket", ticket, "--subject", "tree-1", "--receipt", rec, "--raw", raw);
+    repo.approve({}, { defaultSlice: false });
+    repo.assertOk(repo.shipGate());
 
     write(path.join(repo.work, "src/a.py"), "x = 1\n");
     repo.commit();
-    repo.approve();
+    repo.approveElsewhere();
     const r = repo.shipGate();
-    repo.assertHold(r, "circuit_breaker");
+    repo.assertHold(r, "circuit_breaker", { detail: "tier_routing" });
     assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1/);
   });
 
@@ -356,24 +481,22 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     git(repo.work, "checkout", "-qB", "feat/x", "develop");
     write(path.join(repo.work, "docs/plan.md"), "# plan\n");
     repo.commit();
-    write(path.join(repo.git, "collab/slices/s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T3-cross-file", branch: "feat/x", allowed_paths: ["**"] }));
+    repo.slice({ slice_id: "s-1", tier: "T3-cross-file" });
     repo.base = "develop";
-    repo.approve();
+    repo.approve({}, { defaultSlice: false });
     repo.assertOk(repo.shipGate());
 
     // Adding production code on feat/x still holds.
     write(path.join(repo.work, "src/a.py"), "x = 1\n");
     repo.commit();
-    repo.approve();
-    repo.assertHold(repo.shipGate(), "circuit_breaker");
+    repo.approveElsewhere();
+    repo.assertHold(repo.shipGate(), "circuit_breaker", { detail: "tier_routing" });
   });
 
   test("F-14: ship.sh works without HOME, and logs to the repository only", () => {
     const repo = new Repo();
-    const body = path.join(repo.out, "body.md");
-    write(body, "A summary.\n");
     const PATH = `${GH_SHIPS}:${ENV.PATH}`;
-    const r = repo.run(SCRIPTS.ship, [repo.base, repo.receipt, "feat: change", body], { ...NO_HOME, PATH });
+    const r = repo.ship([], { ...NO_HOME, PATH });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /^SHIPPED pr=#7 /m);
     assert.equal(repo.lastShipEvent().event, "SHIPPED");
@@ -381,8 +504,7 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
 
     // With a directory for it, the global ledger gets the same event.
     const other = new Repo();
-    write(path.join(other.out, "body.md"), "A summary.\n");
-    assert.equal(other.run(SCRIPTS.ship, [other.base, other.receipt, "feat: change", path.join(other.out, "body.md")], { PATH }).status, 0);
+    assert.equal(other.ship([], { PATH }).status, 0);
     assert.deepEqual(other.lastShipEvent(other.stateDir), other.lastShipEvent());
   });
 
@@ -437,9 +559,209 @@ describe("ship-gate.sh: AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 (case 22)", () => {
 
   test("does not get past the repository breaker", () => {
     const repo = new Repo();
+    repo.approve();
     repo.armMainBroken();
     repo.tripRepo();
-    repo.assertHold(repo.shipGate([], FIX), "circuit_breaker");
+    repo.assertHold(repo.shipGate([], FIX), "circuit_breaker", { detail: "cli_integrity" });
+  });
+});
+
+describe("ship-gate.sh and ship.sh: the slice contract that a branch ships under", () => {
+  const AUTO = { slice_id: "s-auto", tier: "T2-localized" };
+  const UNIT = { id: "unit", argv: ["true"] };
+  const SHIPS = { PATH: `${GH_SHIPS}:${ENV.PATH}` };
+
+  test("R3-06: ship without --slice enforces discovered slice scope, gate evidence, and telemetry", () => {
+    const repo = new Repo();
+    repo.slice({ ...AUTO, allowed_paths: ["src/app.py"], acceptance_gates: [UNIT] });
+    write(path.join(repo.work, "extra/bad.txt"), "bad\n");
+    repo.commit();
+    repo.approve({}, { defaultSlice: false });
+    let r = repo.shipGate();
+    repo.assertReject(r, "slice_scope_violation", { detail: "slice_scope_violation", ...AUTO });
+    assert.match(r.stderr, /OUTSIDE_ALLOWED_PATHS: extra\/bad\.txt/);
+
+    git(repo.work, "reset", "--hard", "-q", "HEAD~1");
+    repo.approve({}, { defaultSlice: false });
+    r = repo.shipGate();
+    repo.assertReject(r, "missing_gate_evidence", { detail: "missing", ...AUTO });
+    assert.match(r.stderr, /^REJECT: missing_gate_evidence\nMISSING_GATE_EVIDENCE gate=unit reason=missing /m);
+
+    repo.mustCb("test", "--gate", "unit");
+    repo.assertOk(repo.shipGate(), AUTO);
+
+    r = repo.ship([], SHIPS);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    repo.assertEvent({ event: "SHIPPED", ...AUTO });
+    assert.deepEqual(repo.lastShipEvent(repo.stateDir), repo.lastShipEvent());
+  });
+
+  test("R3-06: --slice adds its contract to that of the branch, and goes first in the telemetry", () => {
+    const repo = new Repo();
+    const branchSlice = (more) => repo.slice({ ...AUTO, acceptance_gates: [UNIT], ...more });
+    const own = branchSlice();
+    repo.approve({}, { defaultSlice: false });
+    const NAMED = { slice_id: "s-named", tier: "T1-trivial" };
+    const file = path.join(repo.out, "s-named.json");
+    const gateNamed = (more) => {
+      write(file, JSON.stringify({ ...NAMED, branch: "feat/x", allowed_paths: ["**"], ...more }));
+      return repo.shipGate(["--slice", file]);
+    };
+
+    // The paths of both hold.
+    const outside = (r) => {
+      repo.assertReject(r, "slice_scope_violation", { detail: "slice_scope_violation", ...NAMED });
+      assert.match(r.stderr, /OUTSIDE_ALLOWED_PATHS: src\/app\.py/);
+    };
+    outside(gateNamed({ allowed_paths: ["docs/**"] }));
+    branchSlice({ allowed_paths: ["docs/**"] });
+    outside(gateNamed());
+    branchSlice();
+
+    // And so do the gates of both.
+    const unproven = (r, gate) => {
+      repo.assertReject(r, "missing_gate_evidence", { detail: "missing", ...NAMED });
+      assert.deepEqual(r.stderr.match(/gate=\S+ reason=\S+/g), [`gate=${gate} reason=missing`]);
+    };
+    unproven(gateNamed(), "unit");
+    repo.mustCb("test", "--gate", "unit");
+    unproven(gateNamed({ acceptance_gates: [{ id: "lint", argv: ["true"] }] }), "lint");
+    repo.assertOk(gateNamed(), NAMED);
+    const r = repo.ship(["--slice", file], SHIPS);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    repo.assertEvent({ event: "SHIPPED", ...NAMED });
+
+    repo.assertOk(repo.shipGate(["--slice", own]), AUTO);
+  });
+
+  test("a malformed contract is rejected, whether --slice names it or the branch ships under it", () => {
+    const repo = new Repo();
+    repo.approve();
+    const file = repo.slice({ slice_id: "s-default", acceptance_gates: "make test" });
+    for (const args of [[], ["--slice", file]]) {
+      const r = repo.shipGate(args);
+      repo.assertReject(r, "invalid_slice", { detail: "invalid_slice", slice_id: "s-default" });
+      assert.match(r.stderr, /REJECT: invalid slice file .*s-default\.json\n.*acceptance_gates must be an array/);
+    }
+  });
+
+  test("--slice of another branch is rejected", () => {
+    const repo = new Repo();
+    const SLICE = { slice_id: "s-1", tier: "T2-localized" };
+    const file = path.join(repo.out, "s-1.json");
+    const gateOn = (branch) => {
+      write(file, JSON.stringify({ ...SLICE, branch, allowed_paths: ["**"] }));
+      return repo.shipGate(["--slice", file]);
+    };
+    for (const branch of ["feat/other", "refs/heads/feat/other"]) {
+      const r = gateOn(branch);
+      repo.assertReject(r, "slice_branch_mismatch", { detail: "slice_branch_mismatch", ...SLICE });
+      assert.match(r.stderr, /^REJECT: slice belongs to another branch$/m);
+    }
+    for (const branch of ["feat/x", "refs/heads/feat/x", undefined]) repo.assertOk(gateOn(branch), SLICE);
+  });
+
+  test("production code that no contract covers holds as slice_missing", () => {
+    const repo = new Repo();
+    repo.approve({}, { defaultSlice: false }); // the very first review: until it is recorded, no swarm works here
+    const r = repo.shipGate();
+    repo.assertHold(r, "slice_missing", { detail: "slice_missing", slice_id: "", tier: "unspecified" });
+    assert.match(r.stdout, /rule=slice_missing required_action=slice_init/);
+    repo.defaultSlice();
+    repo.assertOk(repo.shipGate(), { slice_id: "s-default", tier: "T2-localized" });
+  });
+});
+
+describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
+  test("`detail` says why a receipt approves nothing", () => {
+    const repo = new Repo();
+    const RECORDED = { synthetic: false, phase: "record", state: "CLOSED" };
+    const ZEROS = "0".repeat(40);
+    for (const [detail, more] of [
+      ["receipt_version", { receipt_version: 1 }],
+      ["synthetic_receipt", { circuit_breaker: { ...RECORDED, synthetic: true } }],
+      ["unrecorded_receipt", { circuit_breaker: { ...RECORDED, phase: "preflight" } }],
+      ["verdict", { verdict: "changes_requested" }],
+      ["material_unchecked", { not_checked_material: 1 }],
+      ["unbound_receipt", { tree: ZEROS, patch_id: ZEROS }],
+      ["unrecorded_receipt", {}], // it looks well, but no circuit breaker knows it
+    ]) {
+      repo.approve({ circuit_breaker: RECORDED, ...more }, { record: false });
+      const r = repo.shipGate();
+      repo.assertReject(r, "invalid_or_unbound_receipt", { detail, slice_id: "", tier: "unspecified" });
+      assert.ok(r.stderr.includes(`): ${detail} `), r.stderr);
+    }
+  });
+
+  test("a veto and open findings hold, each under its own name", () => {
+    const vetoed = new Repo();
+    vetoed.approve({ verdict: "changes_requested", session_id: "rev-a" });
+    vetoed.approve({ session_id: "rev-b" });
+    let r = vetoed.shipGate();
+    vetoed.assertHold(r, "review_disagreement", { detail: "review_disagreement" });
+    assert.match(r.stdout, /^HOLD: review_disagreement .*rev-a/m);
+
+    const unsettled = new Repo();
+    const finding = { id: "F-1", severity: "blocker", status: "open", file: "src/app.py" };
+    unsettled.approve({ verdict: "changes_requested", open_blocking: 1, session_id: "rev-a" }, { findings: [finding] });
+    write(path.join(unsettled.work, "src/app.py"), "x = 2\n");
+    unsettled.commit();
+    unsettled.approve({ session_id: "rev-b" }); // it does not say what became of F-1
+    r = unsettled.shipGate();
+    unsettled.assertHold(r, "open_findings", { detail: "open_findings" });
+    assert.match(r.stdout, /^HOLD: open_findings .*F-1/m);
+
+    for (const repo of [vetoed, unsettled]) {
+      repo.mustCb("override", "--scope", "branch:feat/x", "--review", "rev-a", "--reason", "accepted by the owner");
+      repo.assertOk(repo.shipGate());
+    }
+  });
+
+  test("slice_id and tier come from --slice, else the slice of the branch, else the receipt, each for itself", () => {
+    const REVIEWED = { slice_id: "s-r", tier: "T3-cross-file" };
+    const AUTO = { slice_id: "s-auto", tier: "T2-localized" };
+    const NAMED = { slice_id: "s-1", tier: "T1-trivial" };
+    const NONE = { slice_id: "", tier: "unspecified" };
+    const repo = docsRepo();
+    const named = (fields) => {
+      const file = path.join(repo.out, "s-1.json");
+      write(file, JSON.stringify({ allowed_paths: ["**"], ...fields }));
+      return ["--slice", file];
+    };
+    /** An event of the first step, which comes before the slice of the branch is looked up. */
+    const rejectDirty = (args, expected) => {
+      const dirt = path.join(repo.work, "dirt.txt");
+      write(dirt, "dirt\n");
+      repo.assertReject(repo.shipGate(args), "dirty_worktree", { detail: "dirty_worktree", ...expected });
+      fs.rmSync(dirt);
+    };
+
+    const r = repo.run(SCRIPTS.shipGate, [repo.base, path.join(repo.out, "none.json")]);
+    repo.assertReject(r, "missing_receipt", { detail: "missing_receipt", ...NONE });
+    repo.approve({}, { defaultSlice: false });
+    repo.assertOk(repo.shipGate(), NONE);
+    assert.deepEqual(Object.keys(repo.lastShipEvent()), [
+      "ts", "plugin_version", "repo", "branch", "event", "reason", "detail", "tree", "patch_id", "slice_id", "tier",
+    ]);
+
+    repo.approve(REVIEWED, { defaultSlice: false });
+    rejectDirty([], REVIEWED);
+    rejectDirty(named(NAMED), NAMED);
+    repo.assertOk(repo.shipGate(), REVIEWED);
+
+    repo.slice(AUTO);
+    repo.assertOk(repo.shipGate(), AUTO);
+    repo.assertOk(repo.shipGate(named(NAMED)), NAMED);
+    repo.assertOk(repo.shipGate(named({ tier: NAMED.tier })), { slice_id: AUTO.slice_id, tier: NAMED.tier });
+    repo.assertOk(repo.shipGate(named({ slice_id: NAMED.slice_id })), { slice_id: NAMED.slice_id, tier: AUTO.tier });
+  });
+
+  test("a base that cannot be fetched is rejected, and only --local-only goes on with what is there", () => {
+    const repo = new Repo();
+    repo.approve();
+    git(repo.work, "remote", "set-url", "origin", path.join(repo.out, "none.git"));
+    repo.assertReject(repo.shipGate(), "missing_base_ref", { detail: "missing_base_ref" });
+    repo.assertOk(repo.shipGate(["--local-only"]));
   });
 });
 
@@ -1021,24 +1343,22 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
   const GH_ONE_MERGED = ghWithMerged("bin-gh-one-merged", [MERGED_PR]);
   const GH_MERGED_FAILS = ghWithMerged("bin-gh-merged-fails", 'echo "forge is offline" >&2; exit 1');
 
+  const mergedCalls = (repo) => path.join(repo.out, "merged-calls");
+  /** Runs ship.sh on feat/x of this repository, with --slice when there are fields for one. */
+  const tryShip = (repo, { bin = GH_NONE_MERGED, slice, env = {} } = {}) => {
+    const file = path.join(repo.out, "slice.json");
+    if (slice) write(file, JSON.stringify({ branch: "feat/x", allowed_paths: ["src/app.py"], ...slice }));
+    return repo.ship(slice ? ["--slice", file] : [], { PATH: `${bin}:${ENV.PATH}`, MERGED_CALLS: mergedCalls(repo), ...env });
+  };
   /** Ships feat/x of this repository; the last line of stdout is the same whatever the sync does. */
-  const ship = (repo, { bin = GH_NONE_MERGED, slice, env = {} } = {}) => {
-    const body = path.join(repo.out, "body.md");
-    write(body, "A summary.\n");
-    const args = [repo.base, repo.receipt, "feat: change", body];
-    if (slice) {
-      const file = path.join(repo.out, "slice.json");
-      write(file, JSON.stringify({ branch: "feat/x", allowed_paths: ["src/app.py"], ...slice }));
-      args.unshift("--slice", file);
-    }
-    const calls = path.join(repo.out, "merged-calls");
-    const r = repo.run(SCRIPTS.ship, args, { PATH: `${bin}:${ENV.PATH}`, MERGED_CALLS: calls, ...env });
+  const ship = (repo, options) => {
+    const r = tryShip(repo, options);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     const sha = git(repo.work, "rev-parse", "HEAD");
     const line = `SHIPPED pr=#7 sha=${sha} mode=open_manual forge=github url=https://github.com/org/repo/pull/7\n`;
     assert.ok(r.stdout.endsWith(`\n${line}`), r.stdout);
     assert.doesNotMatch(r.stdout + r.stderr, /SYNCED|forge is offline/);
-    return { asked: fs.existsSync(calls) };
+    return { asked: fs.existsSync(mergedCalls(repo)) };
   };
   const synced = (dir) => readLines(path.join(dir, "synced_prs.jsonl"));
 
@@ -1050,13 +1370,12 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
       ["--slice goes first", S1, REVIEWED, S1],
       ["the receipt", undefined, REVIEWED, REVIEWED],
       ["the routing in the receipt", undefined, { slice_id: "", tier: "unspecified", circuit_breaker: { synthetic: false, routing } }, { slice_id: "s-q", tier: "T1-trivial" }],
-      ["a slice without a tier", { slice_id: "s-1" }, REVIEWED, { slice_id: "s-1", tier: "T3-cross-file" }],
-      ["a slice of unspecified tier", { slice_id: "s-1", tier: "unspecified" }, {}, { slice_id: "s-1", tier: "unspecified" }],
       ["neither", undefined, {}, { slice_id: "", tier: "unspecified" }],
       ["fields of another shape", undefined, { slice_id: 7, tier: ["T1-trivial"], circuit_breaker: { routing: "s-q" } }, { slice_id: "", tier: "unspecified" }],
     ]) {
-      const repo = new Repo();
-      repo.approve(receipt);
+      // Only a change without production code ships without any contract, and so with nothing but the receipt to ask.
+      const repo = slice ? new Repo() : docsRepo();
+      repo.approve(receipt, { defaultSlice: Boolean(slice) });
       ship(repo, { slice });
       const { ts, plugin_version, ...event } = repo.lastShipEvent();
       assert.ok(ts && plugin_version, name);
@@ -1065,6 +1384,26 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
         tree: git(repo.work, "rev-parse", "HEAD^{tree}"), merge_mode: "open_manual", ...expected,
       }, name);
       assert.deepEqual(repo.lastShipEvent(repo.stateDir), repo.lastShipEvent(), name);
+    }
+  });
+
+  test("ships nothing under a slice whose tier is missing or no tier", () => {
+    const untiered = new Repo();
+    untiered.approve({ slice_id: "s-r", tier: "T3-cross-file" });
+    let r = tryShip(untiered, { slice: { slice_id: "s-1" } });
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+    assert.match(r.stdout, /rule=architect_routing/); // it counts as the highest tier
+    untiered.assertEvent({ event: "HOLD", reason: "circuit_breaker", detail: "architect_routing", slice_id: "s-1" });
+
+    const unspecified = new Repo();
+    unspecified.approve();
+    r = tryShip(unspecified, { slice: { slice_id: "s-1", tier: "unspecified" } });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /REJECT: invalid slice file .*\n.*tier must be one of/);
+    unspecified.assertEvent({ event: "REJECT", reason: "invalid_slice", detail: "invalid_slice", slice_id: "s-1" });
+
+    for (const repo of [untiered, unspecified]) {
+      assert.equal(git(repo.work, "ls-remote", "origin", "refs/heads/feat/x"), "", "nothing was pushed");
     }
   });
 
@@ -1097,6 +1436,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
   /** Ships while the forge hangs, and says how long it took. Nothing may be left of the sync. */
   const shipHung = (bin, env) => {
     const repo = new Repo();
+    repo.approve(); // before the clock starts
     const pidFile = path.join(repo.out, "hung.pid");
     const took = seconds(() => assert.deepEqual(ship(repo, { bin, env: { HUNG_PID: pidFile, ...env } }), { asked: true }));
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
@@ -1159,6 +1499,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
 
   test("does not wait for a sync that holds the lock, and leaves its lock alone", () => {
     const repo = new Repo();
+    repo.approve(); // before the clock starts
     const lock = path.join(repo.telemetry, ".synced_prs.lock");
     const held = { owner: "another-sync\n", pid: `${process.pid}\n`, ts: `${Math.floor(Date.now() / 1000)}\n` };
     for (const [name, text] of Object.entries(held)) write(path.join(lock, name), text);

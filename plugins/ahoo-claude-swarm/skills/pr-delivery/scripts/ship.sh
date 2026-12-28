@@ -54,7 +54,8 @@ REPO_NAME=$(basename "$(dirname "$GITDIR")")
 
 [ -f "$BODY_FILE" ] || { echo "ERROR: PR body file not found: $BODY_FILE" >&2; exit 64; }
 
-# 1. Mandatory pre-push ship gate (receipt binding, merge-tree, leak-scan, slice scope, main-broken, overlap queue).
+# 1. Mandatory pre-push ship gate (approval of the receipt, merge-tree, leak-scan, slice scope, main-broken, circuit
+# breakers, evidence of the acceptance gates, overlap queue).
 # Preserves exit 75 (HOLD) and exit 1 (REJECT) without pushing.
 gate_args=()
 [ -z "$SLICE_FILE" ] || gate_args+=(--slice "$SLICE_FILE")
@@ -116,9 +117,17 @@ slice_field() {
 
 if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ]; then
   TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  # Each field for itself: --slice, else the slice that this branch ships under, else the receipt (as in ship-gate.sh).
+  CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+  REPO=$(git rev-parse --show-toplevel)
+  ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" 2>/dev/null || echo "")
+  FOUND_SLICE_ID=$(printf '%s' "$ACTIVE" | jq -r '(.slice_id // "") | if type == "string" and . != "" then . else "" end' 2>/dev/null || echo "")
+  FOUND_TIER=$(printf '%s' "$ACTIVE" | jq -r '(.tier // "") | if type == "string" and . != "" and . != "unspecified" then . else "" end' 2>/dev/null || echo "")
   SLICE_ID=$(slice_field slice_id "$SLICE_FILE")
+  [ -n "$SLICE_ID" ] || SLICE_ID=$FOUND_SLICE_ID
   [ -n "$SLICE_ID" ] || SLICE_ID=$(slice_field slice_id "$RECEIPT")
   SLICE_TIER=$(slice_field tier "$SLICE_FILE")
+  [ -n "$SLICE_TIER" ] || SLICE_TIER=$FOUND_TIER
   [ -n "$SLICE_TIER" ] || SLICE_TIER=$(slice_field tier "$RECEIPT")
   : "${SLICE_TIER:=unspecified}"
   line=$(jq -nc --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg forge "$FORGE" \
