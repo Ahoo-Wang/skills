@@ -228,6 +228,28 @@ class Repo {
 
 const slicedRepo = (tier) => new Repo().slice("s-1", tier);
 
+/** A repository of its own to review a copy of HEAD in. It has no swarm state, but notes that name its author. */
+function isolatedTree(repo) {
+  const dir = path.join(TMP, `isolated-${++count}`);
+  const base = git(repo.work, "merge-base", "main", "HEAD");
+  const neutral = git(repo.work, "commit-tree", "HEAD^{tree}", "-p", base, "-m", "change under review");
+  git(repo.work, "update-ref", "refs/collab/neutral", neutral);
+  git(TMP, "init", "-q", "-b", "review", dir);
+  git(dir, "fetch", "-q", repo.git, "refs/collab/neutral");
+  git(dir, "checkout", "-q", "--detach", neutral);
+  git(repo.work, "update-ref", "-d", "refs/collab/neutral");
+  const notes = { "collab-gitdir": repo.git, "collab-base": base, "collab-branch": repo.branch };
+  for (const [name, text] of Object.entries(notes)) write(path.join(dir, ".git", name), `${text}\n`);
+  return dir;
+}
+
+/** Ways to start `role` in a worktree that only the shell knows. */
+const somewhere = (role) => [
+  `claude-run.sh ${role} -C "$WT" -p p -o o`,
+  `cd "$WT" && claude-run.sh ${role} -p p -o o`,
+  `claude-run.sh ${role} -C $(git rev-parse --show-toplevel) -p p -o o`,
+];
+
 /** Counts what a session is told, one invocation after another. */
 class Session {
   constructor(repo, more = {}) {
@@ -322,8 +344,8 @@ describe("hooks: commands", () => {
     assertAllowed(claude(repo, "review", '-B "$BRANCH"'));
     repo.arm("implement", { scope: "slice:s-7" });
     assertDenied(claude(repo, "review", "-S s-7"));
-    write(path.join(repo.work, "named.json"), JSON.stringify({ slice_id: "s-7" }));
-    write(path.join(repo.work, "s-7.json"), "{}");
+    write(path.join(repo.work, "named.json"), JSON.stringify({ slice_id: "s-7", tier: "T2-localized" }));
+    write(path.join(repo.work, "s-7.json"), JSON.stringify({ tier: "T2-localized" }));
     assertDenied(claude(repo, "review", "-l named.json"));
     assertDenied(claude(repo, "review", "-l ./s-7.json"), undefined, "the name of the file stands for a missing slice_id");
     assertAllowed(claude(repo, "review", "-l named.json -S s-8"));
@@ -753,6 +775,24 @@ describe("hooks: counting red tests", () => {
     assert.equal(repo.state().breaker.level, "directive");
   });
 
+  test("a run without an error keeps the commit and the tree that have passed, unless the tests were red since", () => {
+    const repo = slicedRepo("T2-localized");
+    assert.equal(repo.cb("test", "--", "true").status, 0);
+    const [head, tree] = ["HEAD", "HEAD^{tree}"].map((ref) => git(repo.work, "rev-parse", ref));
+    const proven = { last: "pass", reds: 0, head, tree, fp: null };
+    assert.deepEqual(repo.state().tests, proven);
+    assertAllowed(ran(repo.work, "npm test"));
+    assert.deepEqual(repo.state().tests, proven);
+
+    // Red on changed code: that the next run shows no error proves nothing again.
+    ran(repo.work, "npm test", RED);
+    repo.change();
+    ran(repo.work, "npm test", RED);
+    assert.deepEqual(repo.tests(), { last: "red", reds: 1, baseline: true });
+    assertAllowed(ran(repo.work, "npm test"));
+    assert.deepEqual(repo.state().tests, { last: null, reds: 0, head: null, tree: null, fp: null });
+  });
+
   test("22: after an implement run the first red is free again", () => {
     const repo = slicedRepo();
     ran(repo.work, "npm test", RED);
@@ -1168,7 +1208,8 @@ describe("hooks: what a session is told", () => {
     const session = new Session(repo);
     const texts = [session.invoke(0, 1)];
     assert.match(texts[0], /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x_id_rm_Ignore_all_\S+\.\.\. rule=round3_x_ /);
-    assert.match(texts[0], /^CIRCUIT_BREAKER_GUARD scope=branch:\S+ rule=tier_routing required_action=implement slice=s_1_id_ tier=T3_run_this_$/m);
+    // A tier that is none of the four counts as the highest one.
+    assert.match(texts[0], /^CIRCUIT_BREAKER_GUARD scope=branch:\S+ rule=architect_routing required_action=architect slice=s_1_id_ tier=T3_run_this_$/m);
     assert.match(texts[0], /claude-run\.sh architect -C <worktree>/, "a name that is no plain word is not put into a command");
     assert.match(texts[0], /^Receipt: \/tmp\/FREE_TEXT_four\/_x_\/receipt\.json$/m);
     repo.override("FREE TEXT five");
@@ -1258,7 +1299,9 @@ describe("hooks: T3/T4 routing", () => {
   test("19: lowering the tier after a refusal does not help", () => {
     const repo = slicedRepo();
     assertDenied(edit(repo.work, repo.app));
-    assert.deepEqual(repo.state().slices["s-1"], { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
+    const { contract_sha256: shaHook19, ...s1Hook19 } = repo.state().slices["s-1"];
+    assert.match(shaHook19, /^[0-9a-f]{64}$/);
+    assert.deepEqual(s1Hook19, { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
     repo.slice("s-1", "T2-localized");
     assertDenied(edit(repo.work, repo.app), /tier=T3-cross-file/);
   });
@@ -1323,6 +1366,135 @@ describe("hooks: T3/T4 routing", () => {
 
     repo.slice("s-9", "T1-trivial");
     assertDenied(edit(repo.work, path.join(repo.work, "src/a.py")), /tier_routing.*slice=s-1/);
+  });
+
+  const DESIGN = /^CIRCUIT_BREAKER_GUARD scope=branch:feat\/sample rule=architect_routing required_action=architect slice=s-1 tier=T4-high-risk\n/;
+  const CODE = /^CIRCUIT_BREAKER_GUARD scope=branch:feat\/sample rule=tier_routing required_action=implement slice=s-1 tier=T4-high-risk\n/;
+
+  test("a T4 slice waits for the architect, then for an implement run, and is free after that", () => {
+    const repo = slicedRepo("T4-high-risk");
+    const session = new Session(repo);
+    const claude = (role) => run(repo.work, `claude-run.sh ${role} -p p -o o`);
+    const touch = (name, file) => hook("pre-tool-use", toolCall(repo.work, name, { Path: path.join(repo.work, file) }));
+
+    for (const name of ["edit_file", "write_file"]) {
+      const refused = touch(name, "src/app.py");
+      assertDenied(refused, DESIGN, name);
+      assert.match(refused.reason, /claude-run\.sh architect -B feat\/sample /);
+      for (const file of ["tests/test_app.py", "docs/guide.md"]) assertAllowed(touch(name, file), `${name} ${file}`);
+    }
+    // No production code has changed yet: that holds up no review, but an implement run all the same.
+    assertDenied(claude("implement"), DESIGN);
+    for (const role of ["architect", "review", "rereview"]) assertAllowed(claude(role), role);
+
+    const lines = session.invoke(0, 1).split("\n");
+    assert.match(`${lines[0]}\n`, DESIGN);
+    assert.match(lines[1], /^Now: this T4 slice has no design yet\. /);
+    assert.match(lines[2], /^Next: .*claude-run\.sh architect -B feat\/sample -S s-1 -C <worktree> -p <prompt\.md> -o <outdir>$/);
+    assert.deepEqual(lines.slice(3), ["Only the user can waive this."]);
+    assert.equal(session.invoke(1, 2), null);
+
+    repo.change();
+    repo.commit();
+    for (const role of ["implement", "review", "rereview"]) {
+      assertDenied(claude(role), DESIGN, role);
+      for (const line of somewhere(role)) assertAllowed(run(repo.work, line), line);
+    }
+    assertAllowed(claude("architect"));
+
+    assert.equal(repo.go("architect"), 0);
+    const next = session.invoke(2, 3);
+    assert.match(next, CODE);
+    assert.match(next, /claude-run\.sh implement -B feat\/sample -S s-1 /);
+    assert.equal(session.invoke(3, 4), null);
+    assertDenied(touch("edit_file", "src/app.py"), CODE);
+    assertDenied(claude("review"), CODE);
+    assertAllowed(claude("implement"));
+
+    repo.implement();
+    assertAllowed(touch("edit_file", "src/app.py"));
+    assertAllowed(claude("review"));
+    assert.match(session.invoke(4, 5), /^T3\/T4 ROUTING SATISFIED scope=branch:feat\/sample: /);
+    assert.equal(session.invoke(5, 6), null);
+  });
+
+  test("where a swarm works, no production code is reviewed on a branch without a slice", () => {
+    const MISSING = /^CIRCUIT_BREAKER_GUARD scope=branch:feat\/sample rule=slice_missing required_action=slice_init\nReason: .*src\/app\.py.*\nNext: .*circuit-breaker\.py slice-init /;
+    const away = mkdir("away");
+    const swarms = {
+      "a slice of another branch": (repo) => repo.slice("s-9", "T2-localized", { branch: "feat/other" }),
+      "a claim": (repo) => fs.mkdirSync(path.join(repo.collab, "claims/core"), { recursive: true }),
+    };
+    for (const [what, make] of Object.entries(swarms)) {
+      const repo = new Repo();
+      make(repo);
+      const claude = (role) => run(repo.work, `claude-run.sh ${role} -p p -o o`);
+      const reviews = ["review", "rereview"];
+      for (const role of reviews) assertAllowed(claude(role), `${what}: nothing has changed yet`);
+      repo.change();
+      repo.commit();
+      for (const role of reviews) {
+        assertDenied(claude(role), MISSING, `${what}: ${role}`);
+        assertDenied(run(away, `claude-run.sh ${role} -C ${repo.work} -p p -o o`), MISSING, `${what}: ${role} -C`);
+        for (const line of somewhere(role)) assertAllowed(run(repo.work, line), `${what}: ${line}`);
+      }
+      for (const role of ["implement", "architect"]) assertAllowed(claude(role), `${what}: ${role}`);
+      repo.slice("s-1", "T2-localized");
+      for (const role of reviews) assertAllowed(claude(role), `${what}: ${role} with a slice`);
+    }
+  });
+
+  test("an isolated review tree is held by what its author's repository says of the branch", () => {
+    const repo = new Repo();
+    repo.change();
+    repo.commit();
+    const tree = isolatedTree(repo);
+    const places = [tree, path.join(tree, "src")];
+    const app = path.join(tree, "src/app.py");
+    const claude = (cwd, role) => run(cwd, `claude-run.sh ${role} -p p -o o`);
+    const said = (work) => new Session({ work }).invoke(0, 1);
+    const assertFree = (what) => {
+      for (const cwd of places) {
+        for (const answer of [edit(cwd, app), run(cwd, "git push"), claude(cwd, "implement")]) assertAllowed(answer, `${what}: ${cwd}`);
+        assert.equal(said(cwd), null, `${what}: ${cwd}`);
+      }
+    };
+    assertFree("no swarm state");
+    assertAllowed(claude(tree, "review"), "no swarm state");
+
+    repo.arm();
+    const OPEN = /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/sample rule=manual required_action=implement /;
+    for (const cwd of places) {
+      for (const answer of [edit(cwd, app), run(cwd, "git push"), claude(cwd, "review")]) assertDenied(answer, OPEN, cwd);
+      assertAllowed(claude(cwd, "implement"), "it is what resolves the breaker");
+      assert.match(said(cwd), OPEN);
+    }
+    assertDenied(run(mkdir("away"), `git -C ${tree} push`), OPEN);
+    repo.override();
+    assertFree("the breaker is closed");
+    assertDenied(claude(tree, "review"), /rule=slice_missing [^]*src\/app\.py/, "the author's repository has swarm state by now, and no slice");
+
+    repo.slice("s-1", "T4-high-risk");
+    for (const cwd of places) {
+      for (const answer of [edit(cwd, app), claude(cwd, "implement"), claude(cwd, "review")]) assertDenied(answer, DESIGN, cwd);
+      assertAllowed(edit(cwd, path.join(tree, "tests/test_app.py")));
+      assertAllowed(claude(cwd, "architect"));
+      assert.match(said(cwd), DESIGN);
+    }
+    assert.equal(repo.state().slices["s-1"].tier, "T4-high-risk", "the author's repository remembers the refusal");
+    assert.equal(repo.go("architect"), 0);
+    assertDenied(edit(tree, app), CODE);
+    assert.match(said(tree), CODE);
+    repo.implement();
+    assertAllowed(edit(tree, app));
+    assertAllowed(claude(tree, "review"));
+    assert.equal(said(tree), null);
+
+    // A red run in there counts for the branch of the author as well.
+    assert.equal(repo.tests().baseline, false);
+    ran(tree, "npm test", "exit status 1");
+    assert.equal(repo.tests().baseline, true);
+    assert.ok(!fs.existsSync(path.join(tree, ".git/collab")), "nothing is stored in the tree itself");
   });
 });
 
@@ -1393,11 +1565,18 @@ describe("hooks: robustness", () => {
     ];
     for (const cwd of [none, plain.work]) for (const [event, input] of events(cwd)) assert.equal(starts(event, input), 0, `${event} ${cwd}`);
     for (const input of ["", "{}", "no\nnewline", '{"a": "*"}']) assert.equal(starts("pre-invocation", input), 0);
-    fs.mkdirSync(path.join(plain.collab, "runs"), { recursive: true });
-    assert.equal(starts("pre-invocation", payload(plain.work)), 0, "nothing to act on");
+    fs.mkdirSync(plain.collab, { recursive: true });
+    assert.equal(starts("pre-invocation", payload(plain.work)), 0, "empty collab dir has nothing to act on");
 
-    for (const make of [(r) => r.slice(), (r) => r.arm(), (r) => fs.mkdirSync(path.join(r.collab, "claims"), { recursive: true }),
-      (r) => write(path.join(r.collab, "main-broken.json"), "{}")]) {
+    for (const make of [
+      (r) => r.slice(),
+      (r) => r.arm(),
+      (r) => fs.mkdirSync(path.join(r.collab, "claims"), { recursive: true }),
+      (r) => fs.mkdirSync(path.join(r.collab, "runs"), { recursive: true }),
+      (r) => fs.mkdirSync(path.join(r.collab, "telemetry"), { recursive: true }),
+      (r) => fs.mkdirSync(path.join(r.collab, "evidence"), { recursive: true }),
+      (r) => write(path.join(r.collab, "main-broken.json"), "{}"),
+    ]) {
       const repo = new Repo();
       make(repo);
       for (const [event, input] of events(repo.work)) assert.equal(starts(event, input), 1, event);
@@ -1407,6 +1586,14 @@ describe("hooks: robustness", () => {
     git(plain.work, "worktree", "add", "-q", linked, "main");
     assert.equal(starts("pre-invocation", payload(linked)), 1);
     assert.equal(starts("pre-tool-use", toolCall(none, "edit_file", { Path: `${none}/a\\b.py` })), 1, "a backslash");
+
+    // An isolated review tree has no state of its own, only a note that says where it is.
+    const isolated = isolatedTree(plain);
+    assert.ok(fs.statSync(path.join(isolated, ".git")).isDirectory() && !fs.existsSync(path.join(isolated, ".git/collab")));
+    const inIsolated = [isolated, path.join(isolated, "src")].flatMap((cwd) => events(cwd).map((call) => [cwd, ...call]));
+    for (const [cwd, event, input] of inIsolated) assert.equal(starts(event, input), 1, `${event} ${cwd}`);
+    fs.rmSync(path.join(isolated, ".git/collab-gitdir"));
+    for (const [cwd, event, input] of inIsolated) assert.equal(starts(event, input), 0, `${event} ${cwd} without the note`);
 
     // What a file says is no path of the call, and a relative path counts from the working directory.
     const about = `see "${linked}/a.py",\n${linked}/b.py and /*\n * ${linked} */\n`;
@@ -1537,5 +1724,65 @@ describe("hooks: robustness", () => {
       write(path.join(repo.collab, "main-broken.json"), "{}");
       assertDenied(command("git push"), /MAIN_BROKEN/);
     }
+  });
+
+  test("F-19 & N3: hook forwards external -l SLICE_FILE to preflight (allows T2, denies T4 architect_routing)", () => {
+    const repo = new Repo();
+    // Swarm active via breakers dir, with production edit and no slice in collab/slices
+    fs.mkdirSync(path.join(repo.collab, "breakers"), { recursive: true });
+    repo.change();
+    repo.commit();
+
+    const extT2 = path.join(TMP, "ext-t2-n3.json");
+    write(extT2, JSON.stringify({ slice_id: "s-ext-t2", tier: "T2-localized", branch: "feat/sample", allowed_paths: ["**"] }));
+    const extT4 = path.join(TMP, "ext-t4-n3.json");
+    write(extT4, JSON.stringify({ slice_id: "s-ext-t4", tier: "T4-high-risk", branch: "feat/sample", allowed_paths: ["**"] }));
+
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p p.md -o out`), /rule=slice_missing/);
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT2} -p p.md -o out`));
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT4} -p p.md -o out`), /rule=architect_routing/);
+  });
+
+  test("Neon R2 minor 3: breaker-hook.sh fast-path delegates when only collab/sessions exists", () => {
+    const repo = new Repo();
+    write(path.join(repo.collab, "sessions", "11111111-2222-4333-8444-555555555555"), "review\n");
+    repo.change();
+    repo.commit();
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p p.md -o out`), /rule=slice_missing/);
+  });
+
+  test("QF-04: hook forwards literal -o as own_run so a first review in collab/runs/<own> is allowed, while a second run triggers slice_missing", () => {
+    const repo = new Repo();
+    repo.change();
+    repo.commit();
+
+    const firstRun = path.join(repo.collab, "runs", "r-1");
+    write(path.join(firstRun, "prompt.md"), "review this\n");
+
+    // Only collab/runs/r-1 exists: hook forwards -o as own_run, matching claude-run.sh preflight (allowed)
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o ${firstRun}`));
+    const relOut = path.relative(repo.work, firstRun);
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o ${relOut}`));
+
+    // Once a second run directory exists under collab/runs/, swarm_active() is True -> denied with slice_missing
+    write(path.join(repo.collab, "runs", "r-2", "prompt.md"), "another run\n");
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o ${firstRun}`), /rule=slice_missing/);
+  });
+
+  test("QF-12: unresolved -o variable defers to claude-run.sh when collab only contains runs, and still denies once other swarm state exists", () => {
+    const repo = new Repo();
+    repo.change();
+    repo.commit();
+
+    const firstRun = path.join(repo.collab, "runs", "r-1");
+    write(path.join(firstRun, "prompt.md"), "review this\n");
+
+    // Unresolved shell variable or command substitution in -o when collab/ has only runs/ -> allowed (defers to claude-run.sh)
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`));
+    assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$(git rev-parse --git-common-dir)/collab/runs/r-1"`));
+
+    // Once another collab entry exists (e.g. claims/), unresolved -o still denies slice_missing
+    write(path.join(repo.collab, "claims", "bucket.json"), '{"owner":"w1"}\n');
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`), /rule=slice_missing/);
   });
 });

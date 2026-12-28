@@ -676,11 +676,13 @@ def _judge_claude_run(cmd: _Command) -> dict:
         )
     if role not in ROLES:
         return {}
-    branch, slice_id, base, resume, slice_file = (
-        given[flag] if _is_literal(given.get(flag, "")) else "" for flag in ("-B", "-S", "-M", "-r", "-l")
+    branch, slice_id, base, resume, slice_file, out_dir = (
+        given[flag] if _is_literal(given.get(flag, "")) else "" for flag in ("-B", "-S", "-M", "-r", "-l", "-o")
     )
-    if slice_file and not slice_id:
-        slice_id = _slice_id_of(_join(cmd.cwd, slice_file))
+    joined_slice = _join(cmd.cwd, slice_file) if slice_file else ""
+    own_run = _join(cmd.cwd, out_dir) if out_dir and (cmd.sure or os.path.isabs(out_dir)) else ""
+    if joined_slice and not slice_id:
+        slice_id = _slice_id_of(joined_slice)
     # In an unknown worktree another branch may be checked out than here: only the one that is named counts.
     directory = target if sure or not branch else ""
     kept = dict(os.environ)
@@ -688,7 +690,8 @@ def _judge_claude_run(cmd: _Command) -> dict:
         os.environ["AHOO_SWARM_NO_TELEMETRY"] = "1"  # judge the run as what it claims to be
     try:
         res = cb.check_preflight_decision(
-            gitdir, role, branch=branch, slice_id=slice_id, cwd=directory, base_ref=base, resume=resume
+            gitdir, role, branch=branch, slice_id=slice_id, cwd=directory, base_ref=base, resume=resume,
+            slice_path=joined_slice if joined_slice and os.path.isfile(joined_slice) else "", own_run=own_run,
         )
     finally:
         if synthetic:
@@ -699,7 +702,16 @@ def _judge_claude_run(cmd: _Command) -> dict:
     if res["tripped"]:
         # Nothing is stored yet, so nobody could resolve it: claude-run.sh opens this breaker, free of charge.
         return {}
-    if res["rule"] == "tier_routing" and not sure:
+    if res["rule"] == "slice_missing" and "-o" in given and not own_run:
+        # Only the shell knows where this run writes to, and that alone is no swarm yet. Where there is nothing but
+        # runs, claude-run.sh decides: its preflight knows the directory, and asks before it pays.
+        try:
+            collab_entries = [n for n in os.listdir(os.path.join(gitdir, "collab")) if not n.startswith(".")]
+        except OSError:
+            collab_entries = []
+        if set(collab_entries) <= {"runs"}:
+            return {}
+    if res["rule"] in ("tier_routing", "architect_routing", "slice_missing") and not sure:
         return {}
     return _decision("deny", res["message"])
 
@@ -1107,6 +1119,14 @@ def _main_broken_lines(gitdir: str) -> list[str]:
 
 
 def _routing_lines(branch: str, active: dict) -> list[str]:
+    """What the slice of this branch waits for: a design (T4), then an implement run (T3 and T4)."""
+    if active.get("stage") == "architect_routing":
+        names = (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"]))
+        return [
+            "CIRCUIT_BREAKER_GUARD scope=%s rule=architect_routing required_action=architect slice=%s tier=%s" % names,
+            "Now: this T4 slice has no design yet. Neither edit its production code nor start an implement run.",
+            "Next: " + _run_command("architect", ("-B", branch), ("-S", active["slice_id"])),
+        ]
     return [
         "CIRCUIT_BREAKER_GUARD scope=%s rule=tier_routing required_action=implement slice=%s tier=%s"
         % (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"])),

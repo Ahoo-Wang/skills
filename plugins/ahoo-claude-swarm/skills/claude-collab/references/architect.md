@@ -1,6 +1,6 @@
 # Blank-Slate Architecture & Root-Cause Clustering (`architect`)
 
-Use `claude-run.sh architect` (`claude-opus-5-6`, `--effort xhigh`, default cap `$40`) for cross-module changes, core state machines, concurrency/leases/locks, auth/security boundaries, serialization/protocol/schema contracts, storage/query semantics, and full-backlog root-cause clustering.
+Use `claude-run.sh architect` (strictly `claude-opus-5-6`, `--effort xhigh`, default cap `$40`; any other model or effort exits `64`) for cross-module changes, core state machines, concurrency/leases/locks, auth/security boundaries, serialization/protocol/schema contracts, storage/query semantics, all `T4-high-risk` slices, and full-backlog root-cause clustering.
 
 ## Prompt Construction Rules (English Only)
 
@@ -15,11 +15,13 @@ Use `claude-run.sh architect` (`claude-opus-5-6`, `--effort xhigh`, default cap 
 
 ## Cross-Family Adversarial Design Loop
 
-For foundational architectural changes, run a fast `Gemini Neon (High)` heterogeneous critic against Opus's blueprint before writing code. Feed any concrete counterexample back into the **same** Opus session via `--resume` (`claude-run.sh architect -r <session_id> ...`) so Opus revises with full context. Escalate to `-e max` only when a single narrow formal/concurrency invariant remains unresolved.
+For foundational architectural changes, run a fast `Gemini Neon (High)` heterogeneous critic against Opus's blueprint before writing code. Feed any concrete counterexample back into the **same** Opus session via `--resume` (`claude-run.sh architect -r <session_id> ...`) so Opus revises with full context at `--effort xhigh`. Never pass `-e max` (rejected with exit `64`), and never resume a non-`architect` session as `architect`.
 
-## When the Circuit Breaker Asks for `architect`
+## Mandatory T4 Architecture Gate (`architect_routing`) & Circuit Breaker
 
-`claude-run.sh` exits `76` with `required_action=architect`, and refuses `implement`, `review`, and `rereview` until it ran, after:
+`T4-high-risk` slices (and slices with missing or malformed tiers) **require** a real, non-synthetic `architect` run before any `implement` run, production-source edit, or production review (`architect_routing`, exit `76` / hook deny). Any successful, non-synthetic `architect` run on the slice sets `arch_routed` even when no breaker is open, unlocking the next stage (`tier_routing` → `implement`).
+
+`claude-run.sh` also exits `76` with `required_action=architect`, and refuses `implement`, `review`, and `rereview` until it ran, after:
 
 - a review with the verdict `escalate_architecture`, in any round;
 - `implement_stall`: two stalls of `implement`, such as a gate still red after two runs, two timeouts, or two fixes that each end in a blocked review;
@@ -30,8 +32,9 @@ Give the refuted patches and their counterexamples to the prompt as facts (rule 
 
 **What a successful `architect` run resolves:**
 
-- With a breaker OPEN on the scope, it clears the breaker, starts a new review cycle, and resets the routing of the active T3/T4 slice (`routed = null`), so `implement` has to build the revised design before the next review.
-- With nothing OPEN, it leaves the review cycle and the routing as they are.
+- On a `T4-high-risk` slice, it satisfies `architect_routing` (`arch_routed = "architect"`), whether or not a breaker was OPEN. If the slice had no prior `arch_routed` mark (for example, a T3 slice elevated to T4), that first T4 design also clears `routed = null` (and `implement.pending = null`), requiring a post-design `implement` run.
+- With a breaker OPEN on the scope, it clears the breaker, starts a new review cycle, and resets `routed = null` on the active T3/T4 slice so `implement` has to build the revised design before the next review. Only a **blocking** non-`manual` breaker settles `findings_ledger`; a non-blocking `directive` or `manual` breaker preserves open findings.
+- With nothing OPEN (and after the first T4 design), it leaves the review cycle and `routed` as they are.
 - It does not resolve `required_action=doctor`; only a passing `doctor.sh` does.
 
 **Detached worktrees:** pass `-B <branch>` (for example `-B feat/x`) whenever `-C` points at a detached worktree while a blocking breaker is OPEN. It names the breaker that the run is to clear; without any name for the scope `claude-run.sh` exits `64`.

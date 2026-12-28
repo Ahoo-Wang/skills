@@ -54,8 +54,13 @@ REPO_NAME=$(basename "$(dirname "$GITDIR")")
 
 [ -f "$BODY_FILE" ] || { echo "ERROR: PR body file not found: $BODY_FILE" >&2; exit 64; }
 
-# 1. Mandatory pre-push ship gate (receipt binding, merge-tree, leak-scan, slice scope, main-broken, overlap queue).
-# Preserves exit 75 (HOLD) and exit 1 (REJECT) without pushing.
+# 1. Mandatory pre-push ship gate (approval of the receipt, merge-tree, leak-scan, slice scope, main-broken, circuit
+# breakers, evidence of the acceptance gates, overlap queue).
+# Preserves exit 75 (HOLD) and exit 1 (REJECT) without pushing. What is pushed afterwards is the commit pinned here, to
+# the branch pinned here.
+PIN_SHA=$(git rev-parse HEAD)
+PIN_TREE=$(git rev-parse 'HEAD^{tree}')
+PIN_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
 gate_args=()
 [ -z "$SLICE_FILE" ] || gate_args+=(--slice "$SLICE_FILE")
 gate_args+=("$BASE" "$RECEIPT" "$BODY_FILE" "$TITLE")
@@ -65,23 +70,30 @@ if [ "$gate_rc" -ne 0 ]; then
   exit "$gate_rc"
 fi
 
-FORGE=$(forge_detect)
-BRANCH=$(git branch --show-current)
 LOCAL_SHA=$(git rev-parse HEAD)
 TREE=$(git rev-parse 'HEAD^{tree}')
+BRANCH=$(git branch --show-current 2>/dev/null || echo "")
+if ! { [ "$LOCAL_SHA" = "$PIN_SHA" ] && [ "$TREE" = "$PIN_TREE" ] && [ "$BRANCH" = "$PIN_BRANCH" ]; }; then
+  echo "ERROR: HEAD moved during ship-gate.sh (pinned $PIN_SHA on '$PIN_BRANCH', now $LOCAL_SHA on '$BRANCH'); aborting push" >&2
+  exit 1
+fi
 
-# 2. Push once
-git push -u origin "$BRANCH"
+FORGE=$(forge_detect)
 
-# 3. Verify remote head matches local HEAD via git ls-remote
-REMOTE_SHA=$(git ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')
-if [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then
-  echo "ERROR: remote SHA ($REMOTE_SHA) != local SHA ($LOCAL_SHA)" >&2
+# 2. Push once, and no other commit than the one that passed. git sets no upstream for a push by commit, whatever -u
+# says, so that follows by itself.
+git push -u origin "$PIN_SHA:refs/heads/$PIN_BRANCH"
+git branch -q --set-upstream-to="origin/$PIN_BRANCH" "$PIN_BRANCH" >/dev/null 2>&1 || true
+
+# 3. Verify that the remote head is the pinned commit via git ls-remote
+REMOTE_SHA=$(git ls-remote origin "refs/heads/$PIN_BRANCH" | awk '{print $1}')
+if [ "$REMOTE_SHA" != "$PIN_SHA" ]; then
+  echo "ERROR: remote SHA ($REMOTE_SHA) != local SHA ($PIN_SHA)" >&2
   exit 1
 fi
 
 # 4. Open ready PR (auto-merge OFF)
-pr_info=$(forge_create_pr "$FORGE" "$BASE" "$BRANCH" "$TITLE" "$BODY_FILE" "$LABELS_CSV")
+pr_info=$(forge_create_pr "$FORGE" "$BASE" "$PIN_BRANCH" "$TITLE" "$BODY_FILE" "$LABELS_CSV")
 PR_NUM=$(printf '%s\n' "$pr_info" | awk -F '\t' '{print $1}')
 PR_URL=$(printf '%s\n' "$pr_info" | awk -F '\t' '{print $2}')
 
@@ -116,13 +128,25 @@ slice_field() {
 
 if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ]; then
   TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  # Each field for itself: --slice, else the slice that this branch ships under, else the receipt (as in ship-gate.sh).
+  CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+  REPO=$(git rev-parse --show-toplevel)
+  ACTIVE_BASE=$BASE
+  if git rev-parse --verify --quiet "origin/$BASE" >/dev/null; then
+    ACTIVE_BASE="origin/$BASE"
+  fi
+  ACTIVE=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$PIN_BRANCH" --base "$ACTIVE_BASE" 2>/dev/null || echo "")
+  FOUND_SLICE_ID=$(printf '%s' "$ACTIVE" | jq -r '(.slice_id // "") | if type == "string" and . != "" then . else "" end' 2>/dev/null || echo "")
+  FOUND_TIER=$(printf '%s' "$ACTIVE" | jq -r '(.tier // "") | if type == "string" and . != "" and . != "unspecified" then . else "" end' 2>/dev/null || echo "")
   SLICE_ID=$(slice_field slice_id "$SLICE_FILE")
+  [ -n "$SLICE_ID" ] || SLICE_ID=$FOUND_SLICE_ID
   [ -n "$SLICE_ID" ] || SLICE_ID=$(slice_field slice_id "$RECEIPT")
   SLICE_TIER=$(slice_field tier "$SLICE_FILE")
+  [ -n "$SLICE_TIER" ] || SLICE_TIER=$FOUND_TIER
   [ -n "$SLICE_TIER" ] || SLICE_TIER=$(slice_field tier "$RECEIPT")
   : "${SLICE_TIER:=unspecified}"
   line=$(jq -nc --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg forge "$FORGE" \
-    --arg br "$BRANCH" --arg sha "$REMOTE_SHA" --arg tree "$TREE" --arg mode "$merge_mode" --argjson pr "$PR_NUM" \
+    --arg br "$PIN_BRANCH" --arg sha "$REMOTE_SHA" --arg tree "$TREE" --arg mode "$merge_mode" --argjson pr "$PR_NUM" \
     --arg sid "$SLICE_ID" --arg tier "$SLICE_TIER" \
     '{ts:$ts, plugin_version:$ver, repo:$repo, forge:$forge, branch:$br, event:"SHIPPED", pr:$pr, sha:$sha, tree:$tree, merge_mode:$mode, slice_id:$sid, tier:$tier}')
   mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
