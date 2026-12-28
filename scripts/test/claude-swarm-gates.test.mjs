@@ -92,6 +92,8 @@ class Repo {
     fs.mkdirSync(this.work, { recursive: true });
     fs.mkdirSync(this.out, { recursive: true });
     git(this.work, "init", "-q", "-b", base);
+    git(this.work, "config", "user.name", "t");
+    git(this.work, "config", "user.email", "t@t");
     write(path.join(this.work, "src/app.py"), "x = 0\n");
     this.commit();
     if (origin) {
@@ -2317,10 +2319,11 @@ describe("record-outcome.sh: omitted metrics come from runs.jsonl", () => {
     write(
       mutGh,
       `#!/usr/bin/env bash
+set -e
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
   echo "sneaky" > sneaky.txt
   git add sneaky.txt
-  git commit -qm "unreviewed mid-gate commit"
+  git -c user.name=t -c user.email=t@t commit -qm "unreviewed mid-gate commit"
   echo "[]"
   exit 0
 fi
@@ -2397,6 +2400,7 @@ exec "${GH_SHIPS}/gh" "$@"
     write(
       path.join(switchBin, "gh"),
       `#!/usr/bin/env bash
+set -e
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
   git checkout -q feat/other-same-sha
   echo "[]"
