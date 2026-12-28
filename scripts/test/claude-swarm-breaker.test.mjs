@@ -3079,21 +3079,19 @@ describe("slice contracts", () => {
     assert.equal(repo.implement({ slice: "s-2" }).code, 0);
     assert.equal(repo.review([], { slice: "s-2" }).code, 0);
     assert.equal(repo.state().slices["s-2"].closed, true);
-    assert.equal(repo.state().slices["s-1"].closed, true);
-    // A new open slice added after the approved review is preferred over closed s-2, and all appear in slices[].
-    const next = repo.slice("s-3", "T1-trivial");
-    assert.equal(repo.preflight("review", { slice: "s-3" }).code, 0);
-    assert.equal(repo.state().current_slice, "s-3");
+    assert.equal("s-1" in repo.state().slices, false);
+    assert.equal(repo.preflight("review", { slice: "s-1" }).code, 0);
+    assert.equal(repo.state().current_slice, "s-1");
+    // Open/current slice s-1 is preferred over closed s-2, and both appear in slices[].
     assert.deepEqual(active(), {
-      slice_id: "s-3", tier: "T1-trivial", file: next,
+      slice_id: "s-1", tier: "T1-trivial", file: low,
       slices: [
-        { slice_id: "s-3", tier: "T1-trivial", file: next, closed: false },
+        { slice_id: "s-1", tier: "T1-trivial", file: low, closed: false },
         { slice_id: "s-2", tier: "T3-cross-file", file: high, closed: true },
-        { slice_id: "s-1", tier: "T1-trivial", file: low, closed: true },
       ],
       invalid_files: [],
     });
-    assert.equal(active("--branch", "feat/sample").slice_id, "s-3");
+    assert.equal(active("--branch", "feat/sample").slice_id, "s-1");
     assert.deepEqual(JSON.parse(cb(["active-slice", "--gitdir", repo.git, "--branch", "feat/other"]).stdout).slice_id, "s-0");
 
     // Corrupt slice JSON causes non-zero exit and reports invalid_files.
@@ -4018,5 +4016,97 @@ describe("Wave 1 Final Fresh-Review regressions (QF-01, QF-02, QF-03, QF-07)", (
     assert.equal(waived.status, 0, waived.stdout + waived.stderr);
     assert.match(waived.stdout, /missing contract for slice s-1 waived/);
     assert.equal(repo.cb(["gate", "--base", "main"]).status, 0);
+  });
+
+  test("R6-N1: override --scope branch:<scope_key> on an alias checkout resolves cwd so live T3 slices are never waived and older-alias holders do not block missing_contract", () => {
+    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    repo.slice("s-2", "T3-cross-file", { allowed_paths: ["src/**"], acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    repo.slice("s-3", "T3-cross-file", { allowed_paths: ["src/**"], acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    assert.equal(repo.implement({ slice: "s-1" }).code, 0);
+    assert.equal(repo.cb(["test", "--", "true"]).status, 0);
+    assert.equal(repo.implement({ slice: "s-2" }).code, 0);
+    assert.equal(repo.cb(["test", "--", "true"]).status, 0);
+    assert.equal(repo.implement({ slice: "s-3" }).code, 0);
+
+    // Give scope branch:feat/sample two aliases (feat/mid, feat/new) and check out feat/new
+    const st0 = repo.state();
+    st0.aliases.push("branch:feat/mid", "branch:feat/new");
+    const breakerFile = path.join(repo.breakers, fs.readdirSync(repo.breakers).find((n) => n.includes("feat-sample")));
+    fs.writeFileSync(breakerFile, JSON.stringify(st0, null, 2) + "\n");
+
+    git(repo.work, "checkout", "-q", "-b", "feat/new");
+    repo.branch = "feat/new";
+    repo.slice("s-1", "T3-cross-file", { branch: "feat/new" });
+    repo.slice("s-2", "T3-cross-file", { branch: "feat/mid" });
+    repo.slice("s-3", "T3-cross-file", { branch: "feat/mid" });
+
+    // Gate holds only on s-2 / s-3 (missing on feat/new), never on live s-1
+    const gated = repo.cb(["gate", "--base", "main"]);
+    assert.equal(gated.status, 75, gated.stdout + gated.stderr);
+    assert.match(gated.stdout, /rule=missing_contract .*slice=s-2/);
+
+    // Override with canonical scope_key (no --slice) waives s-2 and NEVER waives live s-1
+    const w2 = repo.override("retire s-2", { scope: "branch:feat/sample" });
+    assert.equal(w2.status, 0, w2.stdout + w2.stderr);
+    assert.match(w2.stdout, /missing contract for slice s-2 waived/);
+    assert.equal(readJson(breakerFile).slices["s-2"].contract_waived, true);
+    assert.ok(!readJson(breakerFile).slices["s-1"].contract_waived, "live s-1 on feat/new must never be waived");
+
+    // An unrelated unrouted T3 slice on older alias feat/mid must not block waiving s-3's missing_contract
+    repo.slice("s-old", "T3-cross-file", { branch: "feat/mid" });
+    const w3 = repo.override("retire s-3", { scope: "branch:feat/sample", slice: "s-3" });
+    assert.equal(w3.status, 0, w3.stdout + w3.stderr);
+    assert.match(w3.stdout, /missing contract for slice s-3 waived/);
+    assert.equal(readJson(breakerFile).slices["s-3"].contract_waived, true);
+    assert.ok(!readJson(breakerFile).slices["s-1"].contract_waived, "live s-1 must still not be waived");
+    assert.equal(repo.cb(["gate", "--base", "main"]).status, 0);
+
+    // Once nothing is missing on feat/new, canonical-scope override must fail with nothing to override and keep s-1 armed
+    fs.rmSync(path.join(repo.git, "collab/slices/s-old.json"));
+    const noop = repo.override("nothing missing", { scope: "branch:feat/sample" });
+    assert.equal(noop.status, 1, noop.stdout + noop.stderr);
+    assert.match(noop.stderr, /nothing to override/);
+    assert.ok(!readJson(breakerFile).slices["s-1"].contract_waived, "live s-1 must remain protected");
+  });
+
+  test("QF-14: approving s-1 does not create or close an untouched planned T2 slice s-9 and respects elevated T3->T4 tiers", () => {
+    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(repo.implement({ slice: "s-1" }).code, 0);
+    // Add an untouched planned T2 slice s-9 on the same branch before approving s-1
+    repo.slice("s-9", "T2-localized", { allowed_paths: ["src/**"] });
+
+    const rev = repo.review([], { receipt: approving(repo) });
+    assert.equal(rev.code, 0);
+    const st = repo.state();
+    assert.equal(st.slices["s-1"].closed, true);
+    assert.equal("s-9" in st.slices, false, "approving s-1 must not create a state entry for untouched planned s-9");
+
+    // s-9 remains the active open slice on the branch
+    const act = repo.cb(["active-slice", "--base", "main"]);
+    assert.equal(act.status, 0, act.stdout + act.stderr);
+    assert.equal(JSON.parse(act.stdout).slice_id, "s-9");
+
+    // Direct _judge_round check: non-active T2 (even if tracked) stays unclosed, and elevated T3->T4 without arch_routed stays unclosed
+    const judged = py(`
+st = cb._new_scope_state("branch:feat/sample")
+st["rounds"] = [{"reviews": {"r1": {"verdict": "approved", "blockers": []}}}]
+st["slices"] = {
+    "s-1": {"tier": "T3-cross-file", "routed": "implement", "arch_routed": None, "closed": False},
+    "s-4": {"tier": "T3-cross-file", "routed": "implement", "arch_routed": None, "closed": False},
+    "s-8": {"tier": "T2-localized", "routed": None, "arch_routed": None, "closed": False},
+}
+in_force = [
+    {"slice_id": "s-1", "tier": "T3-cross-file", "contract_sha256": "h1"},
+    {"slice_id": "s-4", "tier": "T4-high-risk", "contract_sha256": "h4"},
+    {"slice_id": "s-8", "tier": "T2-localized", "contract_sha256": "h8"},
+    {"slice_id": "s-9", "tier": "T2-localized", "contract_sha256": "h9"},
+]
+cb._judge_round(st, {"slice_id": "s-1", "tier": "T3-cross-file"}, {"receipt": "r.json"}, lambda *a: None, "deadbeef", "h1", in_force)
+out(st["slices"])
+`, []);
+    assert.equal(judged["s-1"].closed, true);
+    assert.equal(judged["s-4"].closed, false, "T3->T4 elevated slice without arch_routed must not be closed");
+    assert.equal(judged["s-8"].closed, false, "non-active tracked T2 slice must not be closed by s-1 approval");
+    assert.equal("s-9" in judged, false, "untouched planned T2 slice must not be added to st.slices");
   });
 });

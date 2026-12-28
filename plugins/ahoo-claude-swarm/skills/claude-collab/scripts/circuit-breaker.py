@@ -2090,8 +2090,8 @@ def _judge_round(
     """
     rounds = st["rounds"]
     targets = [(s["slice_id"], s.get("tier") or "", s.get("contract_sha256") or "") for s in in_force or []]
+    own = active["slice_id"] if active else None
     if active:
-        own = active["slice_id"]
         targets = [(sid, tier, digest or (contract_sha256 if sid == own else "")) for sid, tier, digest in targets]
         if own not in {sid for sid, _, _ in targets}:
             targets.append((own, active.get("tier") or "", contract_sha256))
@@ -2106,10 +2106,13 @@ def _judge_round(
         for sid, tier, digest in targets if closed_head is not None else []:
             entry = st["slices"].get(sid)
             if entry is None:
-                if tier_rank(tier) >= 3:
-                    continue  # nobody has noted down yet which runs it had, so it may still wait for one
+                if sid != own or tier_rank(tier) >= 3:
+                    continue  # only planned so far, or nobody has noted down yet which runs it had
                 entry = st["slices"][sid] = {"tier": tier, "routed": None}
-            is_closed = not _stage(_entry_rank(entry), entry)
+            rank = max(_entry_rank(entry), tier_rank(tier))  # its file may have raised the tier since
+            if sid != own and rank < 3:
+                continue
+            is_closed = not _stage(rank, entry)
             entry["closed"] = is_closed
             entry.pop("closed_head", None)
             if is_closed and closed_head:
@@ -3941,9 +3944,13 @@ def _scope_branches(st: dict, branch: str = "") -> set[str]:
 
 
 def _override_branches(gitdir: str, st: dict, scope_branch: str, cwd: str) -> set[str]:
-    """_scope_branches() of the branch that --scope names, else of the one checked out in `cwd` if this scope is its."""
+    """_scope_branches() of the branch that --scope names, else of the one checked out in `cwd` if this scope is its.
+
+    A --scope that names the scope itself says no more than none does: as in _view(), the checked-out alias counts too.
+    """
     branch = norm_branch(scope_branch)
-    if not branch:
+    scope_own = st["scope_key"][len("branch:") :] if st["scope_key"].startswith("branch:") else ""
+    if not branch or branch == scope_own:
         ctx = resolve_git_context(cwd)
         if ctx and ctx["git_common_dir"] == os.path.realpath(gitdir) and ctx["branch"]:
             if ctx["branch"] in _branches_of(st) or not st["scope_key"].startswith("branch:"):
@@ -4110,7 +4117,8 @@ def cmd_override(args) -> int:
                 found = _live_slice(live, branches, slice_id) or _stored_slice(st, slice_id)
             else:
                 found = _pick_slice(st, live, gitdir, branches)[0]
-            holder = _holding_slice(st, live, branches)
+            contract_branches = _override_branches(gitdir, untouched, scope_branch, cwd)
+            holder = _holding_slice(st, live, contract_branches)
             held = bool(found and holder and holder["slice_id"] != found["slice_id"])
             active = _touch_slice(st, found, gitdir, branches, set_current=not held) if found else None
             if routing_required(active):
@@ -4123,7 +4131,6 @@ def cmd_override(args) -> int:
                 names = (sanitize_message_token(key), sanitize_message_token(active["slice_id"]), action)
                 print("OVERRIDDEN %s: slice %s may go without %s" % names)
                 return 0
-            contract_branches = _override_branches(gitdir, untouched, scope_branch, cwd)
             target_sid = _contract_to_waive(gitdir, untouched, live, slice_id, cwd, contract_branches)
             if target_sid and held:
                 # In the order of `gate`: what is unrouted holds the branch before a contract that is gone does.
