@@ -17,11 +17,23 @@
    - Require executable probes (`node -e`, `jshell`, truth-table/mutation checks inside the sandbox scratch dir) whenever feasible.
    - Require structured `not_checked` entries (`{surface, material, reason}`); any item with `material: true` blocks approval at `ship-gate.sh` (`material_unchecked`).
    - Require concrete `disposition_rationale` (empty for new/unchanged findings; at least one concrete sentence, >= 20 characters, whenever a prior finding becomes `fixed`, `withdrawn`, or downgraded to `minor`).
-4. **Approval is decided by recorded Receipt v2 and the findings ledger, not prose:** `receipt_version == 2`, `status == "ok"`, `cli_exit_code == 0`, `verdict == "approved"`, `open_blocking == 0`, `not_checked_material == 0`, matching `schemas/findings.json` SHA-256, valid base ancestry (partial diffs such as `-M HEAD^` are rejected with `partial_diff`), zero dissenting sessions on the same tree/patch (`review_disagreement`), and zero open ledger findings (`open_findings`).
+4. **Approval is decided by recorded Receipt v2, critic sign-off, fresh-review policy, and the findings ledger — not prose:** `receipt_version == 2`, `status == "ok"`, `cli_exit_code == 0`, `verdict == "approved"`, `open_blocking == 0`, `not_checked_material == 0`, matching `schemas/findings.json` SHA-256, valid base ancestry (partial diffs such as `-M HEAD^` are rejected with `partial_diff`), zero dissenting sessions on the same tree/patch (`review_disagreement`), zero inherited blocking breakers (`circuit_breaker`), zero open ledger findings (`open_findings`), zero missing/inherited unmerged T3/T4 contracts (`missing_contract`), zero unwaived critic objections (`critic_disagreement`), required non-Claude critic sign-off (`critic_missing`), and tiered fresh final review (`fresh_review_required`).
 
-## Dual-Model Heterogeneous Review (High-Risk Surfaces)
+## Dual-Model Heterogeneous Review (`record-critic`) & Tiered Fresh Final Review
 
-For concurrency, auth/security, storage consistency, and serialization/protocol changes, run **`Claude Opus 5.6 (xhigh)`** and **`Gemini Neon (High)`** in parallel, blind to each other. Merge findings by **union, never by vote**: a concrete counterexample from either model blocks approval.
+- **Record non-Claude critic sign-off (`record-critic`):** run **`Claude Opus 5.6 (xhigh)`** and **`Gemini Neon (High)`** in parallel, blind to each other, and store the critic's verdict on the clean committed tree:
+  ```bash
+  ./scripts/circuit-breaker.py record-critic \
+    --model gemini-4-neon-high --verdict approved --open-blocking 0 --report "$CRITIC_MD" --base origin/main
+  ```
+  - Required when effective tier >= `dual_critic_min_tier` (`T2+` under `quality`, `T3+` under `balanced`; effective tier is the max rank across active/closed unmerged branch slices, `--slice-file`, missing contracts, and inherited contracts).
+  - Model name must be ASCII non-Claude (rejects `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `fable`, and generic placeholders like `default`, `auto`, `unknown`, `none`, `test`, `human`). Verdict must be `approved`, `changes_requested`, or `escalate_architecture` (`approved` requires `--open-blocking 0`). Report must be a non-empty regular file (1 B–4 MiB); reusing a report digest for a different tree **and** patch is refused (`exit 64`). Records are immutable `0600` files in write-protected `$GITDIR/collab/critics/` and survive pure rebase via `patch_id`.
+  - **Merge by union, never by vote:** any unwaived adverse critic record (`verdict != approved` or `open_blocking > 0`) on the shipped tree/patch holds with `critic_disagreement` on **every** tier including T1 — no later critic record on the same subject lifts it (only user `override --critic <record-id>` does). An adverse critic on an earlier carried commit of the same change stays blocking until the **same model** records a later approval on the shipped subject.
+- **Tiered fresh final blind review (`fresh_review_required`):**
+  - `quality` (`after_rework_or_t3`): requires a **fresh** blind `review` (not resumed `rereview`) on the exact shipped `tree`/`patch_id` whenever effective tier >= T3 **or** any rework occurred (round >= 2, prior blocked/non-approved/material-unchecked review, an `implement` fix, an `architect` breaker resolution, or a `shell_write_bypass` trip).
+  - `balanced` (`t4_or_r3`): requires a fresh blind `review` when effective tier >= T4 **or** rounds >= 3 (resumed T3 in round 2 passes).
+  - An R1 fresh approval with zero blockers passes on every tier with no second run. A trivial commit does not clear rework — only a fresh, sound, approved, converged review with an empty ledger resets lineage.
+  - User-only subject-bound waivers (`force_ask`, bound to `HEAD`'s tree/patch): `circuit-breaker.py override --scope <scope> --reason "<why>" --fresh [--base REF]` and `--critic <record-id>|missing [--base REF]`.
 
 If Opus returns `status=refused` on a security review, do **not** reword the prompt to evade the classifier; route the review cleanly to `Gemini Neon (High)` and document the disposition.
 
@@ -45,10 +57,11 @@ A round is one reviewed state of the tree: several reviews of the same tree coun
 
 | Rule | Trips when | Goes to |
 | :--- | :--- | :--- |
+| `escalate_architecture` | any review returns that verdict, in any round (highest precedence) | `architect` at once |
+| `round3_non_convergence` | Round 3 has not converged | `implement` first |
 | `round2_no_progress` | Round 2 has at least as many open blockers as Round 1 | `implement` first |
 | `round2_same_file` | Round 2 has more than half as many as Round 1, and a new one lies in a file that was blocked before | `implement` first |
-| `round3_non_convergence` | Round 3 has not converged | `implement` first |
-| `escalate_architecture` | any review returns that verdict, in any round | `architect` at once |
+| `new_severe_blocker` | Round 2+ opens any new `critical` or `high` blocker not open in the prior round (a same-ID finding from another reviewer counts as known only if it names the same file; a closed finding that reopens counts as new), even when total blockers dropped | `implement` first |
 
 - **`implement` first:** hand **all** open blockers to one bounded `implement` run instead of patching them one by one. A successful run clears the breaker and starts a new cycle of rounds.
 - **`architect` second:** if an `implement` fix already ran and the loop trips again, the same rules ask for `architect`. The run that built the slice before its first review is no such fix. Two fixes in a row that each end in a blocked review trip `implement_stall`, which goes there as well.
@@ -58,7 +71,9 @@ Tell the two kinds of `76` apart by stdout:
 - `ok <receipt>`: the review ran and its findings count, but it tripped the breaker (`circuit_breaker.phase == "record"`). Use its findings for the `implement` run.
 - `breaker_refused <receipt>`: refused before launch, so there are no findings (`circuit_breaker.phase == "preflight"`, zero cost). Resolve the breaker instead of calling again.
 
-**T3/T4 slices and missing slices (`architect_routing`, `tier_routing`, `slice_missing`):**
-- Once `$GITDIR/collab` has visible swarm state, production source changes with no slice contract for the branch are refused with `76` (`slice_missing`, `required_action=slice_init`; create one with `circuit-breaker.py slice-init`).
+**T3/T4 slices, missing/inherited slices & policy profiles (`architect_routing`, `tier_routing`, `slice_missing`, `missing_contract`):**
+- Always create or update slice contracts via `circuit-breaker.py slice-init` (never hand-edit `$GITDIR/collab/slices/*.json`, which hooks write-protect).
+- Once `$GITDIR/collab` has visible swarm state (excluding `policy.json`), production source changes with no slice contract for the branch are refused with `76` under `quality` (`slice_missing`, `required_action=slice_init`); under `balanced`, `preflight` emits `CIRCUIT_BREAKER_DIRECTIVE` on stderr while `ship-gate.sh` still holds (`gate --enforce`).
+- Renaming a branch or checking out a detached `HEAD` inherits any carried ancestor commit's open blocking breaker and unmerged T3/T4 slice contract (`missing_contract` / `required_action=restore_slice` on unrouted production reviews; resolve via `circuit-breaker.py slice-init --force --id <id> --tier <tier> --branch <this>` — cannot lower tier — or user `override --scope branch:<this> --slice <id>`).
 - When a `T4-high-risk` slice (or a slice with a missing or malformed tier) matches the branch, `architect_routing` requires a real, non-synthetic `architect` run before `implement` or production reviews.
 - When a `T3-cross-file` or `T4-high-risk` slice matches the branch, `review` and `rereview` are refused with `76` (`tier_routing`) as long as production source files changed without a successful `implement` run. Diffs that only touch docs, configuration, or tests pass. If the guard cannot tell what changed, it refuses as well: pass `-M origin/<base>`. An explicit, valid base branch replaces the default branch as the comparison base when it is distinct from `HEAD` (e.g. `develop`, `origin/release/1.0`) or remote-backed. Relative revisions, tags, raw commits, the current branch, `-M HEAD`, a `-M` that does not resolve, and a local throwaway branch at `HEAD` that hides committed history never narrow the change: the guard still counts everything since the default branch, or fails closed.

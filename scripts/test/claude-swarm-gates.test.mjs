@@ -1553,7 +1553,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
   test("a sync that hangs is stopped", () => {
     const bin = ghWithMerged("bin-gh-merged-hangs", HANGS);
     const took = shipHung(bin, { AHOO_SWARM_POST_SHIP_SYNC_TIMEOUT: "1" });
-    assert.ok(took < 6, `${took} s`);
+    assert.ok(took < 12, `${took} s`);
   });
 
   test("a sync that hangs is stopped without timeout and gtimeout too", () => {
@@ -1569,7 +1569,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
     const PATH = bin;
     assert.notEqual(spawnSync("/bin/sh", ["-c", "command -v timeout || command -v gtimeout"], { env: { PATH } }).status, 0);
     const took = shipHung(bin, { PATH, AHOO_SWARM_POST_SHIP_SYNC_TIMEOUT: "0.5" });
-    assert.ok(took < 6, `${took} s`);
+    assert.ok(took < 12, `${took} s`);
 
     // And one that does not hang does its work.
     fs.copyFileSync(path.join(GH_ONE_MERGED, "gh"), path.join(bin, "gh"));

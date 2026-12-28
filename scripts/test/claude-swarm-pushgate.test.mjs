@@ -108,6 +108,8 @@ class Repo {
     this.app = path.join(this.work, "src/app.py");
     fs.mkdirSync(this.work, { recursive: true });
     git(this.work, "init", "-q", "-b", "main");
+    git(this.work, "config", "user.name", "t");
+    git(this.work, "config", "user.email", "t@t");
     write(this.app, "x = 0\n");
     write(path.join(this.work, "tests/test_app.py"), "assert True\n");
     this.commit("init");

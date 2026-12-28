@@ -54,5 +54,12 @@
     "change": "owner",
     "why": "Document Wave 1 coordination contracts in SKILL.md and references/recovery.md: slice-init structured acceptance gates, fail-closed slice_missing and missing/malformed tier fallback to T4 architect_routing, two-stage T4 routing (architect_routing then tier_routing), tree-bound test --gate evidence, findings ledger and anti-verdict-shopping override --review, and role-locked session resume rules (rereview -r valid only for review-origin sessions; implement and architect resume with their own role).",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/51"
+  },
+  {
+    "date": "2026-12-28",
+    "skill": "01aeb70da10e",
+    "change": "owner",
+    "why": "Deliver Wave 2 policy profile telemetry and coordination runbook updates in swarm-coordination: stamp effective policy profile on outcomes.jsonl rows written by record-outcome.sh; exclude SHIPPED action=update events from first_ship_sha_matched in sync-outcomes.sh so updated PRs are not miscounted as first-push green; and update SKILL.md and references (self-iteration.md, kpis.md, recovery.md) to document slice-init-only contract management, quality/balanced policy profiles, mandatory record-critic and tiered fresh_review_required, new_severe_blocker and ancestry-based inheritance across branch renames, write-protected control state and PostToolUse shell_write_bypass auto-clear, push tokens and install-hooks pre-push, and override --fresh / --critic.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/52"
   }
 ]
