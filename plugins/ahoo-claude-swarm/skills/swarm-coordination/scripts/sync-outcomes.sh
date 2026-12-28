@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # sync-outcomes.sh [--refresh] [base-branch] [limit=50]
 # Pulls objective merged PR ground truth from GitHub (`gh`) or Gitea (`gt`) and joins it with local
-# auto-logged runs.jsonl and ship_events.jsonl using --slurpfile (immune to ARG_MAX), branch/tree
+# auto-logged runs.jsonl and ship_events.jsonl using --slurpfile (immune to ARG_MAX), branch/tree/slice
 # matching, and atomic mkdir locking (with owner token & safe stale takeover) for concurrent safety.
+# slice_id and tier come from the matching runs, else from the ship events of the PR.
 # Pass --refresh once per base after upgrading to recompute deduplicated session costs for existing PR rows.
 set -euo pipefail
 
@@ -134,13 +135,26 @@ new_lines=$(jq -nc \
     ) + (
       ([.[] | select((.session_id // "") == "") | (.session_cost_usd // 0)] | add) // 0
     );
+  def str: if type == "string" then . else "" end;
+  def routing:
+    if (.circuit_breaker | type) == "object" and (.circuit_breaker.routing | type) == "object" then .circuit_breaker.routing
+    else {} end;
+  # The first name in a row, and the last one in a list of rows; null without any.
+  def slice_name: [(.slice_id, routing.slice_id) | str | select(. != "")][0];
+  def tier_name: [(.tier, routing.tier) | str | select(. != "" and . != "unspecified")][0];
+  def last_name(name): [.[] | name | select(. != null)] | last;
   ($prs_wrap[0] // []) as $prs |
   ($seen_wrap[0] // []) as $seen |
   $prs[] | select(.number as $n | ($seen | index($n)) == null) |
   .headRefName as $br | .number as $pr |
   ([$ships[] | select(((.forge // $forge) == $forge) and (.branch == $br or .pr == $pr))]) as $s |
   ([$s[] | .tree | select(. != null and . != "")] | unique) as $trees |
-  ([$runs[] | . as $run | select($run.branch == $br or ($run.tree != null and ($trees | index($run.tree)) != null))]) as $r |
+  ([$s[] | .slice_id | select(type == "string" and . != "")] | unique) as $ship_slices |
+  ([$runs[] | . as $run | select(
+    $run.branch == $br
+    or ($run.tree != null and ($trees | index($run.tree)) != null)
+    or (($run.slice_id | type) == "string" and $run.slice_id != "" and ($ship_slices | index($run.slice_id)) != null)
+  )]) as $r |
   select(($r | length) > 0 or ($s | length) > 0) |
   ([$s[] | select(.event == "SHIPPED") | .sha | select(. != null and . != "")]) as $shipped_shas |
   ($shipped_shas[0] // null) as $first_ship_sha |
@@ -155,7 +169,8 @@ new_lines=$(jq -nc \
     pr: $pr,
     branch: $br,
     plugin_version: (($s[-1].plugin_version) // ($r[-1].plugin_version) // "unknown"),
-    tier: (([$r[] | select(.tier != "unspecified") | .tier] | last) // "unspecified"),
+    slice_id: (($r | last_name(slice_name)) // ($s | last_name(slice_name)) // ""),
+    tier: (($r | last_name(tier_name)) // ($s | last_name(tier_name)) // "unspecified"),
     commits_count: (if (.commits | type) == "array" then (.commits | length) else null end),
     files_changed: (if (.files | type) == "array" then (.files | length) else null end),
     ship_holds: ([$s[] | select(.event == "HOLD")] | length),

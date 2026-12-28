@@ -40,5 +40,12 @@
     "change": "owner",
     "why": "Auto-attribute omitted total_claude_usd (-u), wall_clock_min (-m), review_rounds (-n), and blockers_found (-f) in record-outcome.sh from matching non-synthetic runs in repo-local telemetry/runs.jsonl (resolving slice_id then circuit_breaker.routing.slice_id with optional -B branch fallback when both are empty, computing per-run session cost deltas across the full stream before slice filtering, allowing explicit flag overrides including 0, and warning on stderr when -w exceeds auto-filled wall_clock_min without -m), document the attribution rules in SKILL.md and references/kpis.md, and add a forge-sync hint in retro.sh section 4C when synced_prs.jsonl has no non-whitespace rows and --sync was not passed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/48"
+  },
+  {
+    "date": "2026-12-27",
+    "skill": "e3b065a89811",
+    "change": "owner",
+    "why": "Align retro.sh section 0 anomaly triggers with --strict windows (evaluating escaped_defects_alert, escaped_defects_recent_count, and recurring_gate_escapes over the last 20 outcomes while retaining lifetime escaped_defects_count, and evaluating wrong_model_alert, tree_modified_alert, and scope_violation_alert over the last 50 runs), exclude event == test gate runs from section 0B circuit-breaker rule totals, surface up to 10 most recent unrecorded approved slices in section 0C when missing from outcomes.jsonl (keyed by slice_id in repo mode and (repo, slice_id) in --global mode), extend sync-outcomes.sh to join by ship_events.jsonl slice_id and populate slice_id and tier from runs.jsonl with ship_events.jsonl fallback, and document these behaviors in SKILL.md, references/kpis.md, and references/self-iteration.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/49"
   }
 ]

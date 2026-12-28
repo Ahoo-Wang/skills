@@ -16,7 +16,23 @@ Track outcomes that map directly to engineering quality and delivery throughputâ
 | **Override rate** (`overrides` against `trips` + `refusals`) | Trend | `breaker_events.jsonl` | Breakers are waived instead of resolved, or a rule trips on sound work and needs a fix. |
 | **Repo breaker trips** (`cli_integrity`: `wrong_model` / `tree_modified`) | `0` | `breaker_events.jsonl` | The Claude CLI ran another model or changed a read-only tree; no receipt of that run can be trusted. |
 
-`retro.sh` prints the breaker counts by rule in section 0B (`--global` across repositories). `retro.sh --strict` enforces the two zero-tolerance targets on a recent window: it exits `1` if any of the last 20 outcomes in `outcomes.jsonl` has `escaped_defect == true`, or any of the last 50 runs in `runs.jsonl` is `wrong_model` / `tree_modified`. Older breaches stay in the report but no longer fail it.
+Section 0 of `retro.sh` evaluates these alerts on recent windows, so an older breach no longer triggers them or counts in `anomalies_detected`:
+
+| Alert | Window | Triggered by |
+| :--- | :--- | :--- |
+| `escaped_defects_alert` | Last 20 outcomes | `escaped_defects_recent_count > 0`. `escaped_defects_count` beside it counts all recorded outcomes. |
+| `recurring_gate_escapes` | Last 20 outcomes | The same `ci_failure_class` at least twice with `first_push_green == false`; `none`, `flake`, and `main_regression` do not count. |
+| `low_first_push_green_alert` | Last 10 outcomes | Rate below 90%, once at least 5 outcomes are recorded. |
+| `wrong_model_alert`, `tree_modified_alert` | Last 50 runs | Any run with that `status`. |
+| `scope_violation_alert` | Last 50 runs | Any run with `status == "scope_violation"` or `scope_violated == true`. |
+
+`low_cache_hit_alert` is computed over all recorded `rereview` runs within the cache TTL.
+
+`retro.sh` prints the breaker counts by rule in section 0B (`--global` across repositories). Events with `event == "test"`, which record gate runs, are left out; if there are no others, the section prints `[]`.
+
+Section 0C lists slices that have a `review` or `rereview` run with `verdict == "approved"` and no row in `outcomes.jsonl`, the 10 most recent first, with the `tier` and `branch` to pass to `record-outcome.sh`. The slice of a run is its `slice_id`, else `circuit_breaker.routing.slice_id`; synthetic runs are left out. Slices are matched by `slice_id`, and with `--global` by `repo` and `slice_id`. The section is printed only when there is such a slice.
+
+`retro.sh --strict` enforces the two zero-tolerance targets on the same windows: it exits `1` if any of the last 20 outcomes in `outcomes.jsonl` has `escaped_defect == true`, or any of the last 50 runs in `runs.jsonl` is `wrong_model` / `tree_modified`.
 
 While `synced_prs.jsonl` is missing or has no rows, section 4C of `retro.sh` prints `NO_SYNCED_PRS_RECORDED` and one hint line: run `retro.sh --sync` (or `sync-outcomes.sh`) to populate forge PR truth. With `--sync` the hint is left out, because a sync was just tried. Once it has rows, the section prints only the summary.
 

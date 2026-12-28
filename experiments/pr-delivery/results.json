@@ -33,5 +33,12 @@
     "change": "owner",
     "why": "Enforce automatic circuit-breaker gating in ship-gate.sh (HOLD exit 75 via circuit-breaker.py gate when a blocking scope or repo-wide _repo.json breaker is open or corrupt, including under --local-only and unbypassable by AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1), reject synthetic receipts (circuit_breaker.synthetic == true) in ship-gate.sh, and replace manual main-broken.json edits in pr-delivery docs with circuit-breaker.py main-broken arm/clear.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/46"
+  },
+  {
+    "date": "2026-12-27",
+    "skill": "6e7256c51f95",
+    "change": "owner",
+    "why": "Record slice_id and tier (from --slice, falling back to the review receipt or its circuit_breaker.routing metadata) on SHIPPED events written by ship.sh to ship_events.jsonl, run a best-effort non-fatal sync-outcomes.sh <base> 30 sync after a successful ship (skippable via AHOO_SWARM_SKIP_POST_SHIP_SYNC=1 or AHOO_SWARM_NO_TELEMETRY=1), and document the step in SKILL.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/49"
   }
 ]

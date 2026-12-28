@@ -2,6 +2,7 @@
 # retro.sh [--global] [--sync] [--strict] [--compare-versions OLD NEW]
 # Stratified empirical A/B retrospective, anomaly trigger detector, circuit breaker summary, P95*2 cap
 # calibrator, and lexicographic quality-first canary/rollback comparator.
+# The defect, gate escape, wrong_model, tree_modified and scope alerts look at the last 20 outcomes and the last 50 runs.
 # Anomalies are only reported. With --strict they also exit 1, after the full report, when the last 20 outcomes
 # hold an escaped defect or the last 50 runs a wrong_model or tree_modified.
 set -euo pipefail
@@ -75,12 +76,15 @@ anomalies=0 # triggered alerts of both blocks below
 if has_rows "$OUT_FILE"; then
   alerts=$(jq -s '
     (.[-10:] | if length > 0 then (([.[] | select(.first_push_green == true)] | length) * 1000 / length | round / 10) else 100 end) as $last10_fpg |
+    (.[-20:]) as $last20 |
     ([.[] | select(.escaped_defect == true)] | length) as $esc |
-    ([.[] | select(.first_push_green == false and .ci_failure_class != "none" and .ci_failure_class != "flake" and .ci_failure_class != "main_regression") | .ci_failure_class]
+    ([$last20[] | select(.escaped_defect == true)] | length) as $esc_recent |
+    ([$last20[] | select(.first_push_green == false and .ci_failure_class != "none" and .ci_failure_class != "flake" and .ci_failure_class != "main_regression") | .ci_failure_class]
       | group_by(.) | map(select(length >= 2) | {class: .[0], count: length})) as $rec_esc |
     {
-      escaped_defects_alert: ($esc > 0),
+      escaped_defects_alert: ($esc_recent > 0),
       escaped_defects_count: $esc,
+      escaped_defects_recent_count: $esc_recent,
       last10_first_push_green_pct: $last10_fpg,
       low_first_push_green_alert: (length >= 5 and $last10_fpg < 90),
       recurring_gate_escapes: $rec_esc
@@ -98,9 +102,10 @@ fi
 
 if has_rows "$RUNS_FILE"; then
   alerts=$(jq -s '
-    ([.[] | select(.status == "wrong_model")] | length) as $wm |
-    ([.[] | select(.status == "tree_modified")] | length) as $tm |
-    ([.[] | select(.status == "scope_violation" or .scope_violated == true)] | length) as $sv |
+    (.[-50:]) as $last50 |
+    ([$last50[] | select(.status == "wrong_model")] | length) as $wm |
+    ([$last50[] | select(.status == "tree_modified")] | length) as $tm |
+    ([$last50[] | select(.status == "scope_violation" or .scope_violated == true)] | length) as $sv |
     ([.[] | select(.role == "rereview" and .resume_gap_sec != null and .resume_gap_sec > 3600)] | length) as $exp_ttl |
     ([.[] | select(.role == "rereview" and .cache_hit_pct != null and (.resume_gap_sec == null or .resume_gap_sec <= 3600))]
       | if length > 0 then (map(.cache_hit_pct) | add / length * 10 | round / 10) else null end) as $ch |
@@ -127,7 +132,8 @@ echo "=== 0B. CIRCUIT BREAKER EVENTS (BY RULE) ==="
 if has_rows "$BREAKER_FILE"; then
   jq -s '
     def count($event): [.[] | select(.event == $event)] | length;
-    group_by(.rule // "unspecified")
+    map(select(.event != "test")) # gate runs, which are no transition of a breaker
+    | group_by(.rule // "unspecified")
     | map({
         rule: (.[0].rule // "unspecified"),
         trips: count("trip"),
@@ -142,6 +148,57 @@ if has_rows "$BREAKER_FILE"; then
   ' "$BREAKER_FILE" || echo "BREAKER_EVENTS_UNREADABLE ($BREAKER_FILE)"
 else
   echo "NO_BREAKER_EVENTS_RECORDED"
+fi
+
+# Slices with an approved review and no outcome; the section is left out when there are none. What cannot be read
+# counts as empty here, and lines that are not a JSON object are skipped.
+if has_rows "$RUNS_FILE"; then
+  recorded_file=/dev/null
+  if [ -f "$OUT_FILE" ] && [ -r "$OUT_FILE" ]; then recorded_file=$OUT_FILE; fi
+  unrecorded=$(jq -Rn --argjson global "$GLOBAL" --rawfile outcomes "$recorded_file" '
+    def str: if type == "string" then . else "" end;
+    def routing:
+      if (.circuit_breaker | type) == "object" and (.circuit_breaker.routing | type) == "object" then .circuit_breaker.routing
+      else {} end;
+    # The slice that the run names, else the one that the circuit breaker found active on its branch.
+    def row_slice: (.slice_id | str) as $s | if $s != "" then $s else (routing.slice_id | str) end;
+    def row_tier: [(.tier, routing.tier) | str | select(. != "" and . != "unspecified")][0] // "";
+    # Slice names are unique within a repository only.
+    def key($slice): if $global == 1 then [(.repo | str), $slice] else [$slice] end;
+    def last_named: map(select(. != "")) | last // "";
+    (reduce ($outcomes | split("\n")[] | fromjson? | select(type == "object")) as $o
+      ({}; .[$o | key(.slice_id | str) | tojson] = true)) as $recorded
+    | [
+        inputs | fromjson? | select(type == "object")
+        | select((.synthetic == true or ((.circuit_breaker | type) == "object" and .circuit_breaker.synthetic == true)) | not)
+        | select((.role == "review" or .role == "rereview") and .verdict == "approved")
+        | row_slice as $slice
+        | select($slice != "")
+        | {key: key($slice), slice_id: $slice, repo: (.repo | str), tier: row_tier, branch: (.branch | str), ts: (.ts | str)}
+        | select($recorded[.key | tojson] | not)
+      ]
+    | group_by(.key)
+    | map({
+        repo: (map(.repo) | last_named),
+        slice_id: .[0].slice_id,
+        tier: (map(.tier) | last_named | if . == "" then "unspecified" else . end),
+        branch: (map(.branch) | last_named),
+        last_ts: (map(.ts) | max)
+      })
+    | {total: length, slices: (sort_by(.repo, .slice_id) | group_by(.last_ts) | reverse | (add // [])[:10])}
+  ' "$RUNS_FILE" 2>/dev/null) || {
+    echo "WARN: could not look for unrecorded approved slices in $RUNS_FILE" >&2
+    unrecorded='{}'
+  }
+  unrecorded_count=$(printf '%s\n' "$unrecorded" | jq -r '.total // 0')
+  if [ "$unrecorded_count" -gt 0 ]; then
+    echo ""
+    echo "=== 0C. UNRECORDED APPROVED SLICES ==="
+    printf '%s\n' "$unrecorded" | jq '.slices'
+    hint="Hint: run record-outcome.sh -s <slice_id> -T <tier> -B <branch> -c <impl_combo> -r <reviewer_combo> to record each slice outcome."
+    [ "$unrecorded_count" -le 10 ] || hint="$hint Showing 10 most recent of $unrecorded_count unrecorded slices."
+    printf '%s\n' "$hint"
+  fi
 fi
 
 echo ""
