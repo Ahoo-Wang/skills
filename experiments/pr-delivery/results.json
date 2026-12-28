@@ -36,9 +36,9 @@
   },
   {
     "date": "2026-12-27",
-    "skill": "6e7256c51f95",
+    "skill": "c0acc23685fa",
     "change": "owner",
-    "why": "Record slice_id and tier (from --slice, falling back to the review receipt or its circuit_breaker.routing metadata) on SHIPPED events written by ship.sh to ship_events.jsonl, run a best-effort non-fatal sync-outcomes.sh <base> 30 sync after a successful ship (skippable via AHOO_SWARM_SKIP_POST_SHIP_SYNC=1 or AHOO_SWARM_NO_TELEMETRY=1), and document the step in SKILL.md.",
+    "why": "Record slice_id and tier (from --slice, falling back to the review receipt or its circuit_breaker.routing metadata) on SHIPPED events written by ship.sh to ship_events.jsonl, run a best-effort non-fatal sync-outcomes.sh <base> 30 sync after a successful ship with a hard 15s timeout (process-group kill fallback) and single-try lock policy (skippable via AHOO_SWARM_SKIP_POST_SHIP_SYNC=1 or AHOO_SWARM_NO_TELEMETRY=1), and document the step in SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/49"
   }
 ]

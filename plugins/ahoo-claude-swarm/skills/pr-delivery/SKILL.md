@@ -47,7 +47,7 @@ Sequence enforced by `ship.sh`:
 3. Open a **ready** PR on GitHub (`gh`) or Gitea (`gt`) (auto-merge OFF, never draft).
 4. Verify the remote head commit SHA via `git ls-remote origin "refs/heads/$BRANCH"`.
 5. Enable squash auto-merge **only when `<base>` enforces required status checks** (GitHub: `gh pr merge "$PR" --squash --auto --match-head-commit "$REMOTE_SHA"`; Gitea: re-verify `gt pr view "$PR" --json head_sha` equals `$REMOTE_SHA` then `gt pr merge "$PR" --squash --auto --yes`, since Gitea forbids combining `--match-head-commit` with `--auto`). If `<base>` has no required checks (or protection cannot be verified), `ship.sh` leaves the PR open (`open_manual`) and prints a note.
-6. Log the `SHIPPED` event with `slice_id` and `tier` (from `--slice`, else from the receipt) to `ship_events.jsonl`, then run `swarm-coordination/scripts/sync-outcomes.sh <base> 30` as a best effort to record recently merged PRs. A failed sync changes neither the output nor the exit code of `ship.sh`. `AHOO_SWARM_SKIP_POST_SHIP_SYNC=1` skips the sync; `AHOO_SWARM_NO_TELEMETRY=1` skips the event and the sync.
+6. Log the `SHIPPED` event with `slice_id` and `tier` (from `--slice`, else from the receipt) to `ship_events.jsonl`, then run `swarm-coordination/scripts/sync-outcomes.sh <base> 30` as a best effort, for at most 15 s, to record recently merged PRs. A failed or timed-out sync changes neither the output nor the exit code of `ship.sh`. `AHOO_SWARM_SKIP_POST_SHIP_SYNC=1` skips the sync; `AHOO_SWARM_NO_TELEMETRY=1` skips the event and the sync.
 
 Use `Addresses #N` (never `Fixes #N`) when an issue is only partially resolved.
 

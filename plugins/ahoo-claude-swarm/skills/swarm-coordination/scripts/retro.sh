@@ -66,6 +66,38 @@ else
   SCOPE="REPO ($(basename "$(dirname "$GITDIR")"))"
 fi
 
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/retro.XXXXXX")
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Copies the lines of a ledger that are a JSON object, so that a torn line costs neither a section nor the report.
+# Sets SANITIZED to the copy (empty without a readable ledger), and LEDGER_BROKEN=1 when nothing in the ledger can be used.
+sanitize_jsonl() {
+  local src=$1 dst=$2 lines valid skipped
+  SANITIZED='' LEDGER_BROKEN=0
+  [ -n "$src" ] && [ -e "$src" ] || return 0
+  if [ ! -f "$src" ] || [ ! -r "$src" ]; then
+    echo "WARN: cannot read $src" >&2
+    LEDGER_BROKEN=1
+    return 0
+  fi
+  # Counted before the copy: a row that is appended meanwhile must not look like a malformed one.
+  lines=$(LC_ALL=C grep -c '[^[:space:]]' "$src" || true)
+  jq -Rnc 'inputs | fromjson? | objects' "$src" >"$dst" 2>/dev/null || true
+  valid=$(wc -l <"$dst" | tr -d ' ')
+  skipped=$((lines - valid))
+  if [ "$skipped" -gt 0 ]; then
+    echo "WARN: skipped $skipped malformed line(s) in $src" >&2
+    [ "$valid" -gt 0 ] || LEDGER_BROKEN=1
+  fi
+  SANITIZED=$dst
+}
+
+ORIG_BREAKER_FILE=$BREAKER_FILE
+sanitize_jsonl "$OUT_FILE" "$TMP_DIR/outcomes.jsonl"; OUT_FILE=$SANITIZED
+sanitize_jsonl "$RUNS_FILE" "$TMP_DIR/runs.jsonl"; RUNS_FILE=$SANITIZED
+sanitize_jsonl "$SYNCED_FILE" "$TMP_DIR/synced_prs.jsonl"; SYNCED_FILE=$SANITIZED
+sanitize_jsonl "$BREAKER_FILE" "$TMP_DIR/breaker_events.jsonl"; BREAKER_FILE=$SANITIZED BREAKER_BROKEN=$LEDGER_BROKEN
+
 echo "============================================================"
 echo "  EMPIRICAL SELF-ITERATION RETROSPECTIVE [$SCOPE]"
 echo "============================================================"
@@ -129,7 +161,9 @@ echo "anomalies_detected=$anomalies"
 
 echo ""
 echo "=== 0B. CIRCUIT BREAKER EVENTS (BY RULE) ==="
-if has_rows "$BREAKER_FILE"; then
+if [ "$BREAKER_BROKEN" = 1 ]; then
+  echo "BREAKER_EVENTS_UNREADABLE ($ORIG_BREAKER_FILE)"
+elif has_rows "$BREAKER_FILE"; then
   jq -s '
     def count($event): [.[] | select(.event == $event)] | length;
     map(select(.event != "test")) # gate runs, which are no transition of a breaker
@@ -145,17 +179,15 @@ if has_rows "$BREAKER_FILE"; then
         total: length
       })
     | sort_by(-.total, .rule)
-  ' "$BREAKER_FILE" || echo "BREAKER_EVENTS_UNREADABLE ($BREAKER_FILE)"
+  ' "$BREAKER_FILE" || echo "BREAKER_EVENTS_UNREADABLE ($ORIG_BREAKER_FILE)"
 else
   echo "NO_BREAKER_EVENTS_RECORDED"
 fi
 
-# Slices with an approved review and no outcome; the section is left out when there are none. What cannot be read
-# counts as empty here, and lines that are not a JSON object are skipped.
+# Slices whose latest review approved them without an open blocker, and that have no outcome; the section is left out
+# when there are none.
 if has_rows "$RUNS_FILE"; then
-  recorded_file=/dev/null
-  if [ -f "$OUT_FILE" ] && [ -r "$OUT_FILE" ]; then recorded_file=$OUT_FILE; fi
-  unrecorded=$(jq -Rn --argjson global "$GLOBAL" --rawfile outcomes "$recorded_file" '
+  unrecorded=$(jq -s --argjson global "$GLOBAL" --slurpfile outcomes "${OUT_FILE:-/dev/null}" '
     def str: if type == "string" then . else "" end;
     def routing:
       if (.circuit_breaker | type) == "object" and (.circuit_breaker.routing | type) == "object" then .circuit_breaker.routing
@@ -166,18 +198,26 @@ if has_rows "$RUNS_FILE"; then
     # Slice names are unique within a repository only.
     def key($slice): if $global == 1 then [(.repo | str), $slice] else [$slice] end;
     def last_named: map(select(. != "")) | last // "";
-    (reduce ($outcomes | split("\n")[] | fromjson? | select(type == "object")) as $o
-      ({}; .[$o | key(.slice_id | str) | tojson] = true)) as $recorded
-    | [
-        inputs | fromjson? | select(type == "object")
+    (reduce $outcomes[] as $o ({}; .[$o | key(.slice_id | str) | tojson] = true)) as $recorded
+    | to_entries
+    | map(
+        .key as $idx | .value
         | select((.synthetic == true or ((.circuit_breaker | type) == "object" and .circuit_breaker.synthetic == true)) | not)
-        | select((.role == "review" or .role == "rereview") and .verdict == "approved")
+        # A review of any other status (wrong_model, tree_modified, timeout) says nothing about the slice.
+        | select((.role == "review" or .role == "rereview") and .status == "ok")
         | row_slice as $slice
         | select($slice != "")
-        | {key: key($slice), slice_id: $slice, repo: (.repo | str), tier: row_tier, branch: (.branch | str), ts: (.ts | str)}
-        | select($recorded[.key | tojson] | not)
-      ]
+        | {
+            key: key($slice), slice_id: $slice, repo: (.repo | str), tier: row_tier, branch: (.branch | str), ts: (.ts | str),
+            _idx: $idx, verdict, open_blocking
+          }
+      )
     | group_by(.key)
+    | map(
+        sort_by(.ts, ._idx)
+        | select($recorded[.[0].key | tojson] | not)
+        | select(last | .verdict == "approved" and (.open_blocking == null or .open_blocking == 0))
+      )
     | map({
         repo: (map(.repo) | last_named),
         slice_id: .[0].slice_id,
@@ -187,7 +227,7 @@ if has_rows "$RUNS_FILE"; then
       })
     | {total: length, slices: (sort_by(.repo, .slice_id) | group_by(.last_ts) | reverse | (add // [])[:10])}
   ' "$RUNS_FILE" 2>/dev/null) || {
-    echo "WARN: could not look for unrecorded approved slices in $RUNS_FILE" >&2
+    echo "WARN: could not look for unrecorded approved slices" >&2
     unrecorded='{}'
   }
   unrecorded_count=$(printf '%s\n' "$unrecorded" | jq -r '.total // 0')
@@ -195,7 +235,10 @@ if has_rows "$RUNS_FILE"; then
     echo ""
     echo "=== 0C. UNRECORDED APPROVED SLICES ==="
     printf '%s\n' "$unrecorded" | jq '.slices'
-    hint="Hint: run record-outcome.sh -s <slice_id> -T <tier> -B <branch> -c <impl_combo> -r <reviewer_combo> to record each slice outcome."
+    # record-outcome.sh reads the runs of the repository that it is run in.
+    where=''
+    [ "$GLOBAL" = 0 ] || where=" inside each slice's repo directory"
+    hint="Hint: run record-outcome.sh -s <slice_id> -T <tier> -B <branch> -c <impl_combo> -r <reviewer_combo>$where to record each slice outcome."
     [ "$unrecorded_count" -le 10 ] || hint="$hint Showing 10 most recent of $unrecorded_count unrecorded slices."
     printf '%s\n' "$hint"
   fi
@@ -345,7 +388,7 @@ fi
 
 echo ""
 echo "=== 4C. FORGE SYNCED PR TRUTH (OBJECTIVE) ==="
-if has_rows "$SYNCED_FILE" && grep -q '[^[:space:]]' "$SYNCED_FILE"; then # blank lines are no rows
+if has_rows "$SYNCED_FILE"; then
   jq -s '
     group_by(.tier // "unspecified") | map(
       ([.[] | select(.first_push_green_inferred != null)]) as $known |

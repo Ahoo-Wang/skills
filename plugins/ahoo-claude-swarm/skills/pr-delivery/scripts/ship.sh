@@ -140,11 +140,56 @@ fi
 
 echo "SHIPPED pr=#$PR_NUM sha=$REMOTE_SHA mode=$merge_mode forge=$FORGE url=$PR_URL"
 
-# 6. Best effort: join the PRs that merged recently with the local telemetry. The PR is out, so nothing here may fail
-# or print; it runs in the foreground, so that no lock and no process outlives this script.
+# 6. Best effort: join the PRs that merged recently with the local telemetry. The PR is out, so nothing here may fail,
+# print, or hold the caller up: the sync gets 15 s, and leaves a held lock to the sync that holds it. It runs in the
+# foreground, so that no lock and no process outlives this script.
 if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ] && [ "${AHOO_SWARM_SKIP_POST_SHIP_SYNC:-0}" != "1" ]; then
   SYNC_SCRIPT="$PLUGIN_ROOT/skills/swarm-coordination/scripts/sync-outcomes.sh"
   if [ -x "$SYNC_SCRIPT" ]; then
-    "$SYNC_SCRIPT" "$BASE" 30 </dev/null >/dev/null 2>&1 || true
+    sync_timeout=${AHOO_SWARM_POST_SHIP_SYNC_TIMEOUT:-15}
+    number_re='^[0-9]+(\.[0-9]+)?$'
+    # `timeout 0` would wait forever.
+    [[ $sync_timeout =~ $number_re && $sync_timeout == *[1-9]* ]] || sync_timeout=15
+    TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo '')
+    (
+      export AHOO_SWARM_SYNC_LOCK_TRIES="${AHOO_SWARM_SYNC_LOCK_TRIES:-1}"
+      if [ -n "$TIMEOUT_BIN" ]; then
+        exec "$TIMEOUT_BIN" -k 2 "$sync_timeout" "$SYNC_SCRIPT" "$BASE" 30
+      else
+        exec python3 -B -I -S -c '
+import os, signal, subprocess, sys
+
+proc = None
+
+def stop():
+    if proc is None or proc.poll() is not None:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+
+def handle_signal(signum, _frame):
+    stop()
+    sys.exit(128 + signum)
+
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, handle_signal)
+
+proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=float(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    stop()
+    sys.exit(124)
+' "$sync_timeout" "$SYNC_SCRIPT" "$BASE" 30
+      fi
+    ) </dev/null >/dev/null 2>&1 || true
   fi
 fi

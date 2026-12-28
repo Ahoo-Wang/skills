@@ -30,7 +30,7 @@ Section 0 of `retro.sh` evaluates these alerts on recent windows, so an older br
 
 `retro.sh` prints the breaker counts by rule in section 0B (`--global` across repositories). Events with `event == "test"`, which record gate runs, are left out; if there are no others, the section prints `[]`.
 
-Section 0C lists slices that have a `review` or `rereview` run with `verdict == "approved"` and no row in `outcomes.jsonl`, the 10 most recent first, with the `tier` and `branch` to pass to `record-outcome.sh`. The slice of a run is its `slice_id`, else `circuit_breaker.routing.slice_id`; synthetic runs are left out. Slices are matched by `slice_id`, and with `--global` by `repo` and `slice_id`. The section is printed only when there is such a slice.
+Section 0C checks the latest non-synthetic `review` or `rereview` run with `status == "ok"` of each slice. It lists the slice only when that review has `verdict == "approved"` and no open blockers (`open_blocking` is null or `0`), and the slice has no row in `outcomes.jsonl`; so an approval that a later review took back does not count. It shows the 10 most recent slices, newest first, with the `tier` and `branch` to pass to `record-outcome.sh`. The slice of a run is its `slice_id`, else `circuit_breaker.routing.slice_id`. Slices are matched by `slice_id`, and with `--global` by `repo` and `slice_id`; then `record-outcome.sh` must be run inside the `repo` directory of the slice. The section is printed only when there is such a slice.
 
 `retro.sh --strict` enforces the two zero-tolerance targets on the same windows: it exits `1` if any of the last 20 outcomes in `outcomes.jsonl` has `escaped_defect == true`, or any of the last 50 runs in `runs.jsonl` is `wrong_model` / `tree_modified`.
 

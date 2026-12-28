@@ -3,7 +3,10 @@
 # Pulls objective merged PR ground truth from GitHub (`gh`) or Gitea (`gt`) and joins it with local
 # auto-logged runs.jsonl and ship_events.jsonl using --slurpfile (immune to ARG_MAX), branch/tree/slice
 # matching, and atomic mkdir locking (with owner token & safe stale takeover) for concurrent safety.
+# A ship event that names a PR belongs to that PR only, and a run that another PR claims is not counted twice.
 # slice_id and tier come from the matching runs, else from the ship events of the PR.
+# A merged PR whose checks have not concluded is left for a later sync, because a synced row is not recomputed.
+# AHOO_SWARM_SYNC_LOCK_TRIES (default 50, 0.2 s apart) is the number of attempts to get a lock.
 # Pass --refresh once per base after upgrading to recompute deduplicated session costs for existing PR rows.
 set -euo pipefail
 
@@ -56,13 +59,14 @@ trap cleanup EXIT
 
 dir_mtime() {
   local p=$1 m=''
-  m=$(python3 -c 'import os,sys; print(int(os.path.getmtime(sys.argv[1])))' "$p" 2>/dev/null || echo "0")
+  m=$(python3 -B -I -S -c 'import os,sys; print(int(os.path.getmtime(sys.argv[1])))' "$p" 2>/dev/null || echo "0")
   case "$m" in ''|*[!0-9]*) m=0 ;; esac
   printf '%s' "$m"
 }
 
 acquire_lock() {
-  local lock_dir=$1 stale_sec=${2:-120} max_age_sec=$(( ${2:-120} * 3 )) wait_loops=50 i=0 now created age lpid old_owner moved_owner stale_mv
+  local lock_dir=$1 stale_sec=${2:-120} max_age_sec=$(( ${2:-120} * 3 )) wait_loops=${AHOO_SWARM_SYNC_LOCK_TRIES:-50} i=0 now created age lpid old_owner moved_owner stale_mv
+  case "$wait_loops" in 0*|*[!0-9]*) wait_loops=50 ;; esac
   while [ "$i" -lt "$wait_loops" ]; do
     if mkdir "$lock_dir" 2>/dev/null; then
       printf '%s\n' "$LOCK_OWNER" >"$lock_dir/owner" 2>/dev/null || true
@@ -94,8 +98,8 @@ acquire_lock() {
         fi
       fi
     fi
-    sleep 0.2
     i=$((i + 1))
+    [ "$i" -ge "$wait_loops" ] || sleep 0.2
   done
   echo "ERROR: timed out waiting for lock: $lock_dir" >&2
   return 1
@@ -143,20 +147,45 @@ new_lines=$(jq -nc \
   def slice_name: [(.slice_id, routing.slice_id) | str | select(. != "")][0];
   def tier_name: [(.tier, routing.tier) | str | select(. != "" and . != "unspecified")][0];
   def last_name(name): [.[] | name | select(. != null)] | last;
+  # Whether a check run (status, conclusion) or a commit status (state) is still to report its result.
+  def check_unconcluded:
+    ((.status | str | ascii_upcase) as $st
+      | $st == "IN_PROGRESS" or $st == "QUEUED" or $st == "PENDING" or $st == "WAITING" or $st == "REQUESTED")
+    or ((.state | str | ascii_upcase) as $cs | $cs == "PENDING" or $cs == "EXPECTED")
+    or ((has("conclusion") or has("status")) and (.conclusion | str) == "");
   ($prs_wrap[0] // []) as $prs |
   ($seen_wrap[0] // []) as $seen |
+  ([$ships[] | select((.forge // $forge) == $forge)]) as $forge_ships |
   $prs[] | select(.number as $n | ($seen | index($n)) == null) |
+  select(((.statusCheckRollup | type) == "array" and any(.statusCheckRollup[] | objects; check_unconcluded)) | not) |
   .headRefName as $br | .number as $pr |
-  ([$ships[] | select(((.forge // $forge) == $forge) and (.branch == $br or .pr == $pr))]) as $s |
-  ([$s[] | .tree | select(. != null and . != "")] | unique) as $trees |
-  ([$s[] | .slice_id | select(type == "string" and . != "")] | unique) as $ship_slices |
-  ([$runs[] | . as $run | select(
-    $run.branch == $br
-    or ($run.tree != null and ($trees | index($run.tree)) != null)
-    or (($run.slice_id | type) == "string" and $run.slice_id != "" and ($ship_slices | index($run.slice_id)) != null)
+  # The name of a branch can be used again, so an event of the branch counts only when it names no PR. $s_ship says what
+  # the PR shipped; the holds and rejects in $s come before there is a PR, and never name one.
+  ([$forge_ships[] | select(.pr == $pr)]) as $s_by_pr |
+  ([$forge_ships[] | select(.pr == null and .branch == $br)]) as $s_no_pr |
+  (if ($s_by_pr | length) > 0 then $s_by_pr else $s_no_pr end) as $s_ship |
+  ($s_by_pr + $s_no_pr) as $s |
+  ([$s_ship[] | .tree | str | select(. != "")] | unique) as $trees |
+  ([$s_ship[] | slice_name | select(. != null)] | unique) as $ship_slices |
+  # What the other PRs claim.
+  ([$forge_ships[] | select(.event == "SHIPPED" and .pr != null and .pr != $pr)]) as $other_ships |
+  ([($other_ships[] | .branch), ($prs[] | select(.number != $pr) | .headRefName) | str | select(. != "" and . != $br)]
+    | unique) as $other_ship_branches |
+  ([$other_ships[] | .tree | str | select(. != "" and (. as $t | $trees | index($t)) == null)] | unique) as $other_ship_trees |
+  ([$other_ships[] | select((.branch | str) == $br) | slice_name | select(. != null and (. as $o | $ship_slices | index($o)) == null)]
+    | unique) as $other_same_branch_slices |
+  ([$runs[] | . as $run | ($run.tree | str) as $rt | ($run.branch | str) as $rb | ($run | slice_name) as $rs | select(
+    ($rt != "" and ($trees | index($rt)) != null)
+    or (($rt == "" or ($other_ship_trees | index($rt)) == null) and (
+      ($rb == $br and ($rs == null or ($ship_slices | index($rs)) != null or ($other_same_branch_slices | index($rs)) == null))
+      # On no branch of another PR. Of several PRs that shipped the slice, the one with the lowest number gets such a run.
+      or ($rs != null and ($ship_slices | index($rs)) != null
+        and ($rb == "" or ($other_ship_branches | index($rb)) == null)
+        and ([$forge_ships[] | select(.event == "SHIPPED" and .pr != null and slice_name == $rs) | .pr] | length == 0 or min == $pr))
+    ))
   )]) as $r |
   select(($r | length) > 0 or ($s | length) > 0) |
-  ([$s[] | select(.event == "SHIPPED") | .sha | select(. != null and . != "")]) as $shipped_shas |
+  ([$s_ship[] | select(.event == "SHIPPED") | .sha | select(. != null and . != "")]) as $shipped_shas |
   ($shipped_shas[0] // null) as $first_ship_sha |
   (if (.statusCheckRollup | type) == "array" then
     ([.statusCheckRollup[] | select(.conclusion == "FAILURE" or .conclusion == "TIMED_OUT")] | length)
@@ -168,9 +197,9 @@ new_lines=$(jq -nc \
     forge: $forge,
     pr: $pr,
     branch: $br,
-    plugin_version: (($s[-1].plugin_version) // ($r[-1].plugin_version) // "unknown"),
-    slice_id: (($r | last_name(slice_name)) // ($s | last_name(slice_name)) // ""),
-    tier: (($r | last_name(tier_name)) // ($s | last_name(tier_name)) // "unspecified"),
+    plugin_version: (($s_ship[-1].plugin_version) // ($s[-1].plugin_version) // ($r[-1].plugin_version) // "unknown"),
+    slice_id: (($r | last_name(slice_name)) // ($s_ship | last_name(slice_name)) // ""),
+    tier: (($r | last_name(tier_name)) // ($s_ship | last_name(tier_name)) // "unspecified"),
     commits_count: (if (.commits | type) == "array" then (.commits | length) else null end),
     files_changed: (if (.files | type) == "array" then (.files | length) else null end),
     ship_holds: ([$s[] | select(.event == "HOLD")] | length),
