@@ -5,12 +5,15 @@
 # tree/branch/slice matching, and atomic mkdir locking (with owner token & safe stale takeover) for concurrent safety.
 # A ship event that names a PR belongs to that PR only.
 # A sync gives a run to at most one PR: the one that shipped its tree, else one of its branch, else one of its slice when no
-# PR has its branch. It never belongs to a PR that shipped another slice or merged before the run; without a shipped tree it
-# also has to be no later than the SHIPPED event of the PR (its merge when there is none). Of several the earliest gets it.
-# So a run at or before the SHIPPED event of a PR that has not merged stays with that PR, and is not counted twice when a
-# PR that is still open merges later. Only a run that names no slice goes to a merged PR of its branch first.
+# PR has its branch. It never belongs to a PR that shipped another slice or merged before the run.
+# By branch a PR gets the runs up to its merge, so that rework after its SHIPPED event counts; while it has not merged, those
+# up to that event. By slice alone it gets those up to its SHIPPED event (its merge when there is none), because a later run
+# can be the start of a follow-up PR that has not shipped yet, and would be counted again there.
+# Of several PRs the one that shipped first gets the run, also when another one merges first. Only a run that names no slice
+# goes to a merged PR of its branch first.
 # A row that is synced already does not learn that a run of it went to another PR, because that one shipped or merged only
-# later (a run on a branch that no PR had, taken for a renamed one; a run that names no slice): --refresh corrects it.
+# later (a run on a branch that no PR had, taken for a renamed one; a run that names no slice): --refresh corrects it when
+# the limit covers that row. --refresh recomputes only the PRs that the forge lists; the other rows stay and keep their runs.
 # slice_id and tier come from the ship events of the PR, else from its runs.
 # A merged PR whose checks have not concluded is left for a later sync, because a synced row is not recomputed. From 24 h
 # after the merge on it is synced all the same, with ci_failed_checks and first_push_green_inferred null (unknown).
@@ -214,6 +217,8 @@ jq -nc \
   def slice_compatible($p; $rs): $rs == null or ($p.slices | length) == 0 or ($p.slices | index($rs)) != null;
   def within_merged($p; $rts): $rts == null or $p.merged_ts == null or $rts <= $p.merged_ts;
   def within_boundary($p; $rts): within_merged($p; $rts) and ($rts == null or $p.boundary_ts == null or $rts <= $p.boundary_ts);
+  # By branch: up to the merge once it is known, because a PR is reworked after it shipped; until then up to SHIPPED.
+  def within_branch($p; $rts): if $p.merged_ts != null then within_merged($p; $rts) else within_boundary($p; $rts) end;
   def pick_earliest: sort_by([(.boundary_ts == null), (.boundary_ts // 0), .pr]) | .[0].pr;
   # The PRs of the catalog by each of these names, so that a run does not have to look at every PR.
   def by_name(names): [.[] | {name: names[], pr: .}] | group_by(.name) | map({key: .[0].name, value: map(.pr)}) | from_entries;
@@ -222,13 +227,14 @@ jq -nc \
   def assign_run($by_tree; $by_branch; $by_slice):
     (.tree | str) as $rt | (.branch | str) as $rb | slice_name as $rs | (.ts | parse_ts) as $rts |
     [$by_tree[$rt][]? | select(slice_compatible(.; $rs) and within_merged(.; $rts))] as $of_tree |
-    [$by_branch[$rb][]? | select(slice_compatible(.; $rs) and within_boundary(.; $rts))] as $of_branch |
+    [$by_branch[$rb][]? | select(slice_compatible(.; $rs) and within_branch(.; $rts))] as $of_branch |
     if ($of_tree | length) > 0 then $of_tree | pick_earliest
     elif ($of_branch | length) > 0 then
       # Rather a PR that names the slice of the run; for a run without a slice, rather one that merged.
       [$of_branch[] | select(if $rs != null then (.slices | index($rs)) != null else .is_merged end)] as $rather |
       (if ($rather | length) > 0 then $rather else $of_branch end) | pick_earliest
     # On no branch, or on one that no PR has, because it was renamed.
+    # Not up to the merge: a run after SHIPPED can be the start of a follow-up PR that has not shipped yet.
     elif $rs != null and ($by_branch | has($rb) | not) then
       [$by_slice[$rs][]? | select(within_boundary(.; $rts))] | pick_earliest
     else null end;
@@ -236,9 +242,9 @@ jq -nc \
   ($prs_wrap[0] // []) as $prs |
   ($seen_wrap[0] // []) as $seen |
   ([$ships[] | select((.forge // $forge) == $forge)]) as $forge_ships |
-  # --refresh recomputes the rows, so it does not rely on them.
-  ([$synced[] | select($refresh == 0 and (.forge // "github") == $forge)]) as $synced_forge |
   INDEX($prs[]; .number) as $merged_by_pr |
+  # --refresh recomputes the PRs that the forge lists, so it does not rely on their rows. Every other row keeps its runs.
+  ([$synced[] | select((.forge // "github") == $forge and ($refresh == 0 or $merged_by_pr[.pr | tostring] == null))]) as $synced_forge |
   INDEX($synced_forge[]; .pr) as $synced_by_pr |
   ([$forge_ships[] | select((.pr | type) == "number")] | group_by(.pr) | INDEX(.[]; .[0].pr)) as $ships_by_pr |
 

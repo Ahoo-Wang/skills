@@ -1257,8 +1257,8 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
   const runSync = (repo, prs, args = ["main"]) =>
     repo.run(SCRIPTS.syncOutcomes, args, { PATH: `${ghWithMerged(`bin-gh-prs-${++stubs}`, prs)}:${ENV.PATH}` });
   /** Syncs these merged PRs, and gives the rows of the ledger by the number of the PR, which has one row at most. */
-  const sync = (repo, prs) => {
-    const r = runSync(repo, prs);
+  const sync = (repo, prs, args) => {
+    const r = runSync(repo, prs, args);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     const rows = readLines(path.join(repo.telemetry, "synced_prs.jsonl"));
     const byPr = Object.fromEntries(rows.map((row) => [row.pr, row]));
@@ -1307,26 +1307,28 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
       assert.deepEqual(sync(repo, prs), together);
     });
 
-    test("runs after a PR has shipped wait for the PR that ships them", () => {
-      const own = run({ branch: "feat/x", ts: at("00:30") });
+    test("runs after the merge of a PR wait for the PR that ships them, and those before it are its own", () => {
+      const own = [
+        run({ branch: "feat/x", ts: at("00:30") }),
+        run({ branch: "feat/x", ts: at("01:30"), tree: "t6", role: "rereview", session_cost_usd: 8 }), // shipped, not merged yet
+      ];
       const later = [
         run({ ...OF_SECOND, branch: "feat/x", ts: at("03:00"), session_cost_usd: 2 }),
         run({ tier: OF_SECOND.tier, branch: "feat/x", ts: at("03:30"), session_cost_usd: 4 }),
-        run({ tier: OF_SECOND.tier, branch: "feat/x", ts: at("01:30"), session_cost_usd: 8 }), // PR 5 had not merged yet
       ];
       const prs = [merged(9, "feat/x", { mergedAt: at("05:00") }), merged(5, "feat/x", { mergedAt: at("02:00") })];
       for (const names of [{ slice_id: "s-1", tier: "T1-trivial" }, { slice_id: "", tier: "unspecified" }]) {
         const first = { ...FIRST, ...names, ts: at("01:00") };
-        const repo = withTelemetry([first], [own, ...later]);
+        const repo = withTelemetry([first], [...own, ...later]);
         const before = sync(repo, [prs[1]]);
-        assert.deepEqual(pick(before[5]), { pr: 5, ...names, claude_runs: 1, total_claude_usd: 1 });
+        assert.deepEqual(pick(before[5]), { pr: 5, ...names, claude_runs: 2, total_claude_usd: 9 });
 
         const ships = [first, { ...SECOND, ts: at("04:00") }];
         writeLines(path.join(repo.telemetry, "ship_events.jsonl"), ships);
         const after = sync(repo, prs);
         assert.deepEqual(after[5], before[5]);
-        assert.deepEqual(pick(after[9]), { pr: 9, ...OF_SECOND, claude_runs: 3, total_claude_usd: 14 });
-        assert.deepEqual(sync(withTelemetry(ships, [own, ...later]), prs), after, "the same when they merge together");
+        assert.deepEqual(pick(after[9]), { pr: 9, ...OF_SECOND, claude_runs: 2, total_claude_usd: 6 });
+        assert.deepEqual(sync(withTelemetry(ships, [...own, ...later]), prs), after, "the same when they merge together");
       }
     });
 
@@ -1351,6 +1353,39 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
       assert.deepEqual(claimed(sync(repo, [merged(5, "feat/x", { mergedAt: at("03:00") })])), [[5, 1, 1]]);
       writeLines(path.join(repo.telemetry, "ship_events.jsonl"), [{ ...SECOND, ts: at("06:00") }]);
       assert.deepEqual(claimed(sync(repo, [merged(9, "feat/x", { mergedAt: at("07:00") })])), [[5, 1, 1], [9, 1, 4]]);
+    });
+
+    test("--refresh leaves the runs of a PR that it does not recompute with that PR", () => {
+      const runs = [run({ branch: "feat/x", ts: at("01:00") }), run({ branch: "feat/x", ts: at("04:00"), session_cost_usd: 4 })];
+      const five = merged(5, "feat/x", { mergedAt: at("03:00") });
+      const nine = merged(9, "feat/x", { mergedAt: at("07:00") });
+      // PR 5 is known by its row alone, or also by a SHIPPED event, which does not say that it merged.
+      for (const ships of [[], [shippedEvent({ pr: 5, branch: "feat/x", tree: "t5", ts: at("02:00") })]]) {
+        const repo = withTelemetry(ships, runs);
+        sync(repo, [five]);
+        writeLines(path.join(repo.telemetry, "ship_events.jsonl"), [...ships, { ...SECOND, ts: at("06:00") }]);
+        const rows = sync(repo, [nine]);
+        assert.deepEqual(claimed(rows), [[5, 1, 1], [9, 1, 4]]);
+        assert.deepEqual(sync(repo, [nine], ["--refresh", "main", "1"]), rows);
+        assert.deepEqual(sync(repo, [nine, five], ["--refresh", "main"]), rows);
+      }
+    });
+
+    test("--refresh takes a PR that the forge lists from the forge, not from its old row", () => {
+      const five = merged(5, "feat/x", { mergedAt: ago(3) });
+      const stale = withTelemetry([], [run({ slice_id: "s-1", branch: "feat/x", ts: ago(4) })]);
+      const right = sync(stale, [five]);
+      writeLines(path.join(stale.telemetry, "synced_prs.jsonl"), [{ ...right[5], slice_id: "s-old", claude_runs: 9 }]);
+      assert.deepEqual(sync(stale, [five], ["--refresh", "main"]), right);
+
+      // While its checks run again its old row stays, and no other PR gets its run.
+      const nine = merged(9, "feat/x", { mergedAt: ago(1) });
+      const repo = withTelemetry([{ ...SECOND, ts: ago(1.5) }], [
+        run({ branch: "feat/x", ts: ago(4) }), run({ branch: "feat/x", ts: ago(2), session_cost_usd: 4 }),
+      ]);
+      const rows = sync(repo, [nine, five]);
+      assert.deepEqual(claimed(rows), [[5, 1, 1], [9, 1, 4]]);
+      assert.deepEqual(sync(repo, [nine, { ...five, statusCheckRollup: [{ state: "PENDING" }] }], ["--refresh", "main"]), rows);
     });
 
     test("holds and rejects, which name no PR, still count", () => {
@@ -1399,20 +1434,48 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
     });
   });
 
+  test("rework between the SHIPPED event of a PR and its merge counts, and nothing after the merge does", () => {
+    const on = (time, session_cost_usd, more = {}) =>
+      run({ branch: "feat/old", tree: "t6", role: "rereview", ts: at(time), session_cost_usd, ...more });
+    const repo = withTelemetry([shippedEvent({ tree: "t5", slice_id: "s-1", ts: at("01:00") })], [
+      on("00:30", 1, { tree: "t5", role: "review" }),
+      on("01:30", 2),
+      on("02:00", 4, { slice_id: "s-1", role: "implement" }), // at the time of the merge
+      on("01:30", 8, { slice_id: "s-2" }),
+      on("02:01", 16),
+    ]);
+    const prs = [merged(5, "feat/old", { mergedAt: at("02:00") })];
+    const rows = sync(repo, prs);
+    assert.deepEqual([rows[5].claude_runs, rows[5].review_rounds, rows[5].total_claude_usd], [3, 2, 7]);
+    assert.deepEqual(sync(repo, prs, ["--refresh", "main"]), rows);
+  });
+
+  test("a run goes to the PR of its slice that shipped first, also when another one merges first", () => {
+    const ships = [
+      shippedEvent({ pr: 5, branch: "feat/a", tree: "t5", slice_id: "s-1", ts: at("01:00") }),
+      shippedEvent({ pr: 6, branch: "feat/b", tree: "t6", slice_id: "s-1", ts: at("02:00") }),
+    ];
+    const prs = [merged(5, "feat/a", { mergedAt: at("06:00") }), merged(6, "feat/b", { mergedAt: at("03:00") })];
+    const repo = withTelemetry(ships, [run({ slice_id: "s-1", ts: at("00:30") })]);
+    assert.deepEqual(claimed(sync(repo, [prs[1]])), [[6, 0, 0]]);
+    assert.deepEqual(claimed(sync(repo, prs)), [[5, 1, 1], [6, 0, 0]]);
+  });
+
   test("a follow-up PR on another branch gets its own runs, though they were there before it shipped", () => {
     const ships = [
       shippedEvent({ pr: 5, branch: "feat/a", tree: "t5", slice_id: "s-1", ts: at("02:00") }),
       shippedEvent({ pr: 6, branch: "feat/b", tree: "t6", slice_id: "s-1", ts: at("06:00") }),
     ];
-    const runs = [["01:00", "feat/a", 1], ["03:00", "feat/b", 2], ["04:00", "feat/b", 4], ["04:30", "", 8]].map(
+    // PR 5 merges at 05:00: until then a run on its branch is its own, and one of its slice elsewhere is not.
+    const runs = [["01:00", "feat/a", 1], ["03:00", "feat/b", 2], ["03:30", "feat/a", 16], ["04:00", "feat/b", 4], ["04:30", "", 8]].map(
       ([time, branch, session_cost_usd]) => run({ slice_id: "s-1", ts: at(time), branch, tree: "t0", session_cost_usd }),
     );
     const prs = [merged(6, "feat/b", { mergedAt: at("07:00") }), merged(5, "feat/a", { mergedAt: at("05:00") })];
     const repo = withTelemetry([ships[0]], runs);
-    assert.deepEqual(claimed(sync(repo, [prs[1]])), [[5, 1, 1]]);
+    assert.deepEqual(claimed(sync(repo, [prs[1]])), [[5, 2, 17]]);
     writeLines(path.join(repo.telemetry, "ship_events.jsonl"), ships);
-    assert.deepEqual(claimed(sync(repo, prs)), [[5, 1, 1], [6, 3, 14]]);
-    assert.deepEqual(claimed(sync(withTelemetry(ships, runs), prs)), [[5, 1, 1], [6, 3, 14]], "the same when they merge together");
+    assert.deepEqual(claimed(sync(repo, prs)), [[5, 2, 17], [6, 3, 14]]);
+    assert.deepEqual(claimed(sync(withTelemetry(ships, runs), prs)), [[5, 2, 17], [6, 3, 14]], "the same when they merge together");
   });
 
   test("runs after a PR that was closed without a merge go to the next PR of the slice", () => {
@@ -1426,6 +1489,10 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
       run({ slice_id: "s-1", ts: at("00:30"), session_cost_usd: 8 }), // stays with PR 5, which may be open still
     ];
     assert.deepEqual(claimed(sync(withTelemetry(ships, runs), [merged(6, "feat/b", { mergedAt: at("04:00") })])), [[6, 2, 6]]);
+    // On one branch too: of a PR that has not merged, only the time of its SHIPPED event is known.
+    const reused = ships.map((event) => ({ ...event, branch: "feat/x" }));
+    const onX = [["00:30", 8], ["02:00", 2]].map(([time, session_cost_usd]) => run({ slice_id: "s-1", branch: "feat/x", ts: at(time), session_cost_usd }));
+    assert.deepEqual(claimed(sync(withTelemetry(reused, onX), [merged(6, "feat/x", { mergedAt: at("04:00") })])), [[6, 1, 2]]);
   });
 
   test("times are compared as times, and one that cannot be read rules nothing out", () => {
@@ -1433,10 +1500,13 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
     // 02:00Z and 04:00Z: as text, both are later than the run.
     assert.deepEqual(sync(withTelemetry([], [late]), [merged(5, "feat/old", { mergedAt: "2026-12-26T10:00:00+08:00" })]), {});
     assert.deepEqual(claimed(sync(withTelemetry([], [late]), [merged(5, "feat/old", { mergedAt: "2026-12-26T12:00:00+08:00" })])), [[5, 1, 1]]);
-    const ship = shippedEvent({ ts: "2026-12-25T19:00:00.250-08:00" }); // 03:00Z, with a fraction
+    const ZONED = "2026-12-25T19:00:00.250-08:00"; // 03:00Z, with a fraction
     const odd = [undefined, null, 7, "", "soon", "2026-13-45T99:00:00Z"].map((ts) => run({ branch: "feat/old", ts }));
-    const after = run({ branch: "feat/old", ts: at("03:01") });
-    assert.deepEqual(claimed(sync(withTelemetry([ship], [late, after, ...odd]), [merged(5, "feat/old")])), [[5, 7, 7]]);
+    const runs = [late, run({ branch: "feat/old", ts: at("03:01") }), ...odd];
+    assert.deepEqual(claimed(sync(withTelemetry([], runs), [merged(5, "feat/old", { mergedAt: ZONED })])), [[5, 7, 7]]);
+    // The time of a SHIPPED event too, which limits the runs that match by their slice alone.
+    const bySlice = runs.map((r) => ({ ...r, slice_id: "s-5", branch: "" }));
+    assert.deepEqual(claimed(sync(withTelemetry([shippedEvent({ slice_id: "s-5", ts: ZONED })], bySlice), [merged(5, "feat/old")])), [[5, 7, 7]]);
   });
 
   describe("ledgers that are damaged", () => {
