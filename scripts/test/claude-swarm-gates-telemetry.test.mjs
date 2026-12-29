@@ -5,9 +5,13 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  SCRIPTS, write, readLines, writeLines, stubBin, GH_BROKEN, ENV, git, Repo, docsRepo, section, NO_HOME, ghWithMerged,
-  MERGED_PR, shippedEvent,
+  PLUGIN, CB, SCRIPTS, TMP, write, readLines, writeLines, stubBin, GH_BROKEN, ENV, git, Repo, docsRepo, section, NO_HOME,
+  ghWithMerged, MERGED_PR, shippedEvent,
 } from "./lib/claude-swarm-gates-helpers.mjs";
+
+const TELEMETRY = path.join(PLUGIN, "skills/swarm-coordination/scripts/telemetry.py");
+/** A HOME that is not there, and in no directory for temporary files: whoever tried to write there would fail. */
+const NOBODY = "/nonexistent-claude-swarm-home";
 
 describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
   const outcome = (more = {}) => ({
@@ -134,6 +138,33 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
           `${bad.status}, ${name}`,
         );
         assert.equal(anomalies(r), alert ? 1 : 0, `${bad.status}, ${name}`);
+      }
+    }
+  });
+
+  test("W4-6: section 0 and --strict also look at every run of the last 24 h, however many came after it", () => {
+    const ago = (hours) => new Date(Date.now() - hours * 3600_000).toISOString().replace(/\.\d+Z$/, "Z");
+    const offset = (hours) => ago(hours - 8).replace("Z", "+08:00"); // the same time on a clock that is 8 h ahead
+    const BAD = [
+      ["wrong_model_alert", { status: "wrong_model" }, 1],
+      ["tree_modified_alert", { status: "tree_modified" }, 1],
+      ["scope_violation_alert", { status: "scope_violation" }, 0],
+      ["scope_violation_alert", { status: "error_max_budget_usd", scope_violated: true }, 0],
+    ];
+    const repo = new Repo();
+    for (const [field, bad, strict] of BAD) {
+      for (const [name, ts, alert] of [
+        ["just now", ago(0), true], ["23 h ago", ago(23), true], ["23 h ago elsewhere", offset(23), true],
+        ["25 h ago", ago(25), false], ["25 h ago elsewhere", offset(25), false], ["at no time", "soon", false],
+      ]) {
+        const label = `${field}, ${name}`;
+        writeLines(path.join(repo.telemetry, "runs.jsonl"), [run({ ...bad, ts }), ...times(60, run({ ts: ago(0) }))]);
+        const r = retro(repo, ["--strict"]);
+        assert.equal(r.status, alert ? strict : 0, `${label}: ${r.stdout}${r.stderr}`);
+        assert.equal(alerts(r)[field], alert, label);
+        assert.equal(anomalies(r), alert ? 1 : 0, label);
+        const breach = "STRICT_BREACH: 0 unresolved escaped defect(s) in all outcomes, 1 wrong_model/tree_modified run(s) in the last 50 runs or 24h\n";
+        assert.equal(r.stderr, alert && strict ? breach : "", label);
       }
     }
   });
@@ -377,8 +408,9 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
         assert.deepEqual(byRule(r), [counts("tier_routing", { trips: 1, refusals: 1, total: 2 })]);
         const unrecorded = section(r.stdout, "0C. UNRECORDED APPROVED SLICES");
         assert.deepEqual(JSON.parse(unrecorded.slice(0, unrecorded.lastIndexOf("\n"))).map((slice) => slice.slice_id), ["s-3"]);
-        assert.deepEqual(list(r, "1. ").map((row) => row.slices), [2]);
-        assert.deepEqual(list(r, "2. ").map((row) => row.slices), [2]);
+        // PR 7 has no outcome, so it counts with what the forge knows of it.
+        assert.deepEqual(list(r, "1. ").map((row) => [row.combo, row.slices]), [["forge-synced", 1], ["neon-only", 2]]);
+        assert.deepEqual(list(r, "2. ").map((row) => [row.reviewer, row.slices]), [["forge-synced", 1], ["opus-xhigh", 2]]);
         assert.deepEqual(list(r, "3. ").map((row) => row.file), ["a.txt"]);
         const perRole = [["implement", 1], ["review", 2]];
         assert.deepEqual(list(r, "4. ").map((row) => [row.role, row.runs]), perRole);
@@ -476,7 +508,7 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
     });
   });
 
-  test("--strict fails on every unresolved escaped defect, and on breaches in the last 50 runs only", () => {
+  test("--strict fails on every unresolved escaped defect, and on breaches in the last 50 runs, but on no older one", () => {
     const WRONG = run({ status: "wrong_model" });
     const MODIFIED = run({ status: "tree_modified" });
     const cases = [
@@ -1229,21 +1261,430 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
     assert.match(waiting.said, /\(1 skipped pending checks\)$/);
   });
 
-  test("AHOO_SWARM_SYNC_LOCK_TRIES limits the attempts, and does not wait after the last one", () => {
-    const repo = withTelemetry([shippedEvent()]);
+  /** Has another sync, which is still running, hold the lock of this repository; gives the lock. */
+  const holdLock = (repo) => {
     const lock = path.join(repo.telemetry, ".synced_prs.lock");
     write(path.join(lock, "owner"), "another-sync\n");
     write(path.join(lock, "pid"), `${process.pid}\n`);
     write(path.join(lock, "ts"), `${Math.floor(Date.now() / 1000)}\n`);
-    const naps = path.join(repo.out, "naps");
-    const bin = stubBin("bin-sleep", "sleep", 'echo "$1" >>"$NAPS"');
-    for (const [value, expected] of [["1", 0], ["3", 2], ["0", 49], ["many", 49], [undefined, 49]]) {
-      fs.rmSync(naps, { force: true });
-      const r = repo.run(SCRIPTS.syncOutcomes, ["main"], { PATH: `${bin}:${ENV.PATH}`, NAPS: naps, AHOO_SWARM_SYNC_LOCK_TRIES: value });
-      assert.equal(r.status, 1, r.stdout);
-      assert.match(r.stderr, /^ERROR: timed out waiting for lock: /m);
-      assert.equal(fs.existsSync(naps) ? fs.readFileSync(naps, "utf8").split("\n").length - 1 : 0, expected, `${value}`);
+    return lock;
+  };
+
+  test("AHOO_SWARM_SYNC_LOCK_TRIES limits the attempts to 5 unless told otherwise, and does not wait after the last one", () => {
+    const repo = withTelemetry([shippedEvent()]);
+    const lock = holdLock(repo);
+    // What it waits is counted, and not waited for.
+    const code = `
+import importlib.util, json, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("telemetry", sys.argv[1])
+telemetry = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(telemetry)
+naps = []
+telemetry.time.sleep = naps.append
+try:
+    telemetry.Locks().acquire(sys.argv[2])
+except telemetry.Failure as failure:
+    print(json.dumps([failure.code, failure.text, naps]))
+`;
+    for (const [value, attempts] of [["1", 1], ["3", 3], ["12", 12], ["0", 5], ["05", 5], ["-1", 5], ["2.5", 5], ["many", 5], ["", 5], [undefined, 5]]) {
+      const env = value === undefined ? ENV : { ...ENV, AHOO_SWARM_SYNC_LOCK_TRIES: value };
+      const r = spawnSync("python3", ["-B", "-I", "-S", "-c", code, TELEMETRY, lock], { env, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(JSON.parse(r.stdout), [1, `ERROR: timed out waiting for lock: ${lock}`, Array(attempts - 1).fill(0.2)], `${value}`);
     }
+
+    const r = repo.run(SCRIPTS.syncOutcomes, ["main"], { AHOO_SWARM_SYNC_LOCK_TRIES: "1" });
+    assert.deepEqual([r.status, r.stdout], [1, ""], r.stderr);
+    assert.ok(r.stderr.endsWith(`ERROR: timed out waiting for lock: ${lock}\n`), r.stderr);
     assert.equal(fs.readFileSync(path.join(lock, "owner"), "utf8"), "another-sync\n");
+  });
+
+  test("W4-5: PRs that share a resumed session cost each what its own runs have added", () => {
+    const shared = (branch, time, session_cost_usd, more = {}) => run({ branch, ts: at(time), session_id: "shared", session_cost_usd, ...more });
+    const ships = [shippedEvent({ pr: 5, branch: "feat/a", tree: "t5" }), shippedEvent({ pr: 6, branch: "feat/b", tree: "t6" })];
+    const prs = [merged(6, "feat/b"), merged(5, "feat/a")];
+    const costs = (runs) => claimed(sync(withTelemetry(ships, runs), prs)).map(([pr, , cost]) => [pr, cost]);
+    assert.deepEqual(costs([shared("feat/a", "01:00", 5), shared("feat/b", "02:00", 7)]), [[5, 5], [6, 2]]);
+    assert.deepEqual(costs([shared("feat/b", "02:00", 7), shared("feat/a", "01:00", 5)]), [[5, 5], [6, 2]], "by the time, not by the place");
+    assert.deepEqual(costs([shared("feat/a", "01:00", 3), shared("feat/b", "02:00", 5), shared("feat/a", "03:00", 8)]), [[5, 6], [6, 2]], "there and back");
+    // A run of no PR has its share too, and a synthetic one has none.
+    assert.deepEqual(costs([shared("feat/a", "01:00", 5), shared("feat/c", "02:00", 6), shared("feat/b", "03:00", 7)]), [[5, 5], [6, 1]]);
+    assert.deepEqual(costs([shared("feat/a", "01:00", 5), shared("feat/a", "02:00", 50, { synthetic: true }), shared("feat/b", "03:00", 7)]), [[5, 5], [6, 2]]);
+
+    // The same when the PRs merge one after the other.
+    const repo = withTelemetry(ships, [shared("feat/a", "01:00", 5), shared("feat/b", "02:00", 7)]);
+    assert.deepEqual(claimed(sync(repo, [prs[1]])), [[5, 1, 5]]);
+    assert.deepEqual(claimed(sync(repo, prs)), [[5, 1, 5], [6, 1, 2]]);
+  });
+
+  test("W4-4: the merged PRs are mirrored to where AHOO_SWARM_STATE_DIR says, also when that is nowhere", () => {
+    const PATH = `${ghWithMerged("bin-gh-mirror", [merged(5, "feat/old")])}:${ENV.PATH}`;
+    const synced = (repo) => readLines(path.join(repo.telemetry, "synced_prs.jsonl")).map((row) => row.pr);
+    const syncWith = (env) => {
+      const repo = withTelemetry([shippedEvent()]);
+      const r = repo.run(SCRIPTS.syncOutcomes, ["main"], { PATH, ...env });
+      assert.deepEqual([r.status, r.stderr], [0, ""], r.stdout);
+      assert.deepEqual(synced(repo), [5]);
+      return repo;
+    };
+    const HOME = path.join(TMP, "home-mirror");
+    syncWith({ HOME, AHOO_SWARM_STATE_DIR: "" });
+    assert.equal(fs.existsSync(HOME), false);
+    // The HOME of a user is none of the directories for temporary files, and this repository lies in one.
+    syncWith({ HOME: NOBODY, AHOO_SWARM_STATE_DIR: undefined });
+    assert.equal(fs.existsSync(NOBODY), false);
+    const told = syncWith({ HOME: NOBODY });
+    assert.deepEqual(readLines(path.join(told.stateDir, "synced_prs.jsonl")).map((row) => row.pr), [5]);
+    assert.equal(fs.existsSync(NOBODY), false);
+  });
+
+  test("a row is written once when AHOO_SWARM_STATE_DIR is the directory of the repository, by whatever name", () => {
+    const PATH = `${ghWithMerged("bin-gh-same-place", [merged(5, "feat/old")])}:${ENV.PATH}`;
+    for (const name of ["itself", "a link", "another spelling"]) {
+      const repo = withTelemetry([shippedEvent()]);
+      const link = path.join(repo.out, "state-link");
+      fs.symlinkSync(repo.telemetry, link);
+      const AHOO_SWARM_STATE_DIR = { itself: repo.telemetry, "a link": link, "another spelling": `${repo.telemetry}/../telemetry/` }[name];
+      const count = (ledger) => readLines(path.join(repo.telemetry, `${ledger}.jsonl`)).length;
+      const go = (script, args) => {
+        const r = repo.run(script, args, { PATH, AHOO_SWARM_STATE_DIR });
+        assert.deepEqual([r.status, r.stderr], [0, ""], `${name}: ${r.stdout}`);
+      };
+      go(SCRIPTS.recordOutcome, ["-s", "s-1", "-c", "neon+opus-xhigh", "-r", "opus-xhigh"]);
+      assert.equal(count("outcomes"), 1, name);
+      // Two locks in one directory would be the same one, and the sync would wait for itself.
+      for (const args of [["main"], ["main"], ["--refresh", "main"]]) {
+        go(SCRIPTS.syncOutcomes, args);
+        assert.equal(count("synced_prs"), 1, `${name}: ${args}`);
+      }
+    }
+  });
+
+  test("W4-5: --if-stale asks the forge only when the last sync is a while ago", () => {
+    const repo = withTelemetry([shippedEvent()]);
+    const calls = path.join(repo.out, "merged-calls");
+    const file = path.join(repo.telemetry, "synced_prs.jsonl");
+    const none = ghWithMerged("bin-gh-stale-none", []);
+    const one = ghWithMerged("bin-gh-stale-one", [merged(5, "feat/old")]);
+    /** What the script says, and whether it has asked the forge. */
+    const go = (args, bin = one, env = {}) => {
+      fs.rmSync(calls, { force: true });
+      const r = repo.run(SCRIPTS.syncOutcomes, [...args, "main"], { PATH: `${bin}:${ENV.PATH}`, MERGED_CALLS: calls, ...env });
+      assert.deepEqual([r.status, r.stderr], [0, ""], r.stdout);
+      return [r.stdout.trim().replace(file, "<ledger>"), fs.existsSync(calls)];
+    };
+    const age = (seconds) => fs.utimesSync(file, Date.now() / 1000 - seconds, Date.now() / 1000 - seconds);
+    const FRESH = ["SYNCED 0 new PRs (fresh)", false];
+    const NOTHING_NEW = ["SYNCED 0 new PRs (up to date)", true];
+
+    assert.deepEqual(go(["--if-stale"], none), NOTHING_NEW, "there is no ledger yet");
+    assert.equal(fs.existsSync(file), false, "and none is made for nothing");
+    assert.deepEqual(go(["--if-stale"]), ["SYNCED 1 merged PR(s) -> <ledger>", true]);
+    assert.deepEqual(go(["--if-stale"]), FRESH);
+    assert.deepEqual(go([]), NOTHING_NEW, "without the flag");
+    age(290);
+    assert.deepEqual(go(["--if-stale"]), FRESH);
+    age(310);
+    assert.deepEqual(go(["--if-stale"]), NOTHING_NEW);
+    assert.deepEqual(go(["--if-stale"]), FRESH, "a sync without a new PR counts as well");
+    assert.equal(readLines(file).length, 1);
+
+    for (const [value, expected] of [["30", NOTHING_NEW], ["90", FRESH], ["0", NOTHING_NEW], ["soon", FRESH], ["", FRESH]]) {
+      age(60);
+      assert.deepEqual(go(["--if-stale"], one, { AHOO_SWARM_SYNC_STALE_SEC: value }), expected, value);
+    }
+    age(1);
+    assert.deepEqual(go(["--if-stale", "--refresh"]), ["SYNCED 1 merged PR(s) -> <ledger>", true], "--refresh always asks");
+  });
+
+  test("W4-5: --timeout ends a forge that hangs, with everything that it has started, and leaves no lock", () => {
+    const repo = withTelemetry([shippedEvent()]);
+    const [parent, child] = ["parent", "child"].map((name) => path.join(repo.out, `${name}.pid`));
+    // It does not listen to SIGTERM, and what it waits for does not either.
+    const HANGS = `trap '' TERM; echo $$ >"${parent}"; sleep 30 & echo $! >"${child}"; wait; sleep 30`;
+    const PATH = `${ghWithMerged("bin-gh-sync-hangs", HANGS)}:${ENV.PATH}`;
+    const start = performance.now();
+    const r = repo.run(SCRIPTS.syncOutcomes, ["--timeout", "3", "main"], { PATH }); // the calls before that one take a while too
+    const took = (performance.now() - start) / 1000;
+    assert.deepEqual([r.status, r.stdout], [1, ""], r.stderr);
+    assert.match(r.stderr, /^ERROR: the forge has not answered within 3 s \(forge\.sh list-merged-prs\)$/m);
+    assert.ok(took < 20, `${took} s`);
+    const isGone = (file) => {
+      try {
+        process.kill(Number(fs.readFileSync(file, "utf8")), 0);
+        return false;
+      } catch (error) {
+        return error.code === "ESRCH";
+      }
+    };
+    for (const file of [parent, child]) {
+      for (let i = 0; i < 40 && !isGone(file); i++) spawnSync("sleep", ["0.05"]); // until init has collected it
+      assert.ok(isGone(file), file);
+    }
+    for (const dir of [repo.telemetry, repo.stateDir]) {
+      assert.deepEqual(fs.readdirSync(dir).filter((name) => name.includes("synced_prs")), [], dir);
+    }
+
+    // One that answers in time is not disturbed, and what is no number of seconds is no call.
+    const answers = `${ghWithMerged("bin-gh-sync-answers", [merged(5, "feat/old")])}:${ENV.PATH}`;
+    assert.equal(repo.run(SCRIPTS.syncOutcomes, ["--timeout", "60", "main"], { PATH: answers }).status, 0);
+    for (const args of [["--timeout"], ["--timeout", "0"], ["--timeout", "-1"], ["--timeout", "0.0"], ["--timeout", "soon"], ["--timeout", "5m"], ["--timeout", "main"], ["--bogus"]]) {
+      const refused = repo.run(SCRIPTS.syncOutcomes, args, { PATH: answers });
+      assert.deepEqual([refused.status, refused.stdout], [64, ""], `${args}`);
+      assert.match(refused.stderr, /^Usage: sync-outcomes\.sh \[--refresh\] \[--if-stale\] \[--timeout SEC\] /, `${args}`);
+    }
+  });
+
+  test("W4-5: reconcile.sh brings the merged PRs up to date, and neither waits for them nor fails with them", () => {
+    const one = ghWithMerged("bin-gh-reconcile", [merged(5, "feat/old")]);
+    const noProcesses = stubBin("bin-no-processes", "ps", "exit 0"); // whatever runs beside this test
+    const reconcile = (repo, bin = one, env = {}) => {
+      const calls = path.join(repo.out, "merged-calls");
+      fs.rmSync(calls, { force: true });
+      const r = repo.run(SCRIPTS.reconcile, ["main"], { PATH: `${noProcesses}:${bin}:${ENV.PATH}`, MERGED_CALLS: calls, ...env });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.ok(r.stdout.endsWith("\n=== 5. LIVE LOCAL CLAUDE / BUILD PROCESSES ===\nNONE\n"), "the report says nothing about it");
+      assert.doesNotMatch(r.stderr, /SYNCED|forge is offline|timed out/);
+      return { asked: fs.existsSync(calls), synced: readLines(path.join(repo.telemetry, "synced_prs.jsonl")).map((row) => row.pr) };
+    };
+    const repo = withTelemetry([shippedEvent()]);
+    assert.deepEqual(reconcile(repo, one, { AHOO_SWARM_NO_TELEMETRY: "1" }), { asked: false, synced: [] });
+    assert.deepEqual(reconcile(repo), { asked: true, synced: [5] });
+    assert.deepEqual(reconcile(repo), { asked: false, synced: [5] }, "a moment later");
+
+    const offline = withTelemetry([shippedEvent()]);
+    assert.deepEqual(reconcile(offline, ghWithMerged("bin-gh-reconcile-fails", 'echo "forge is offline" >&2; exit 1')), { asked: true, synced: [] });
+    const locked = withTelemetry([shippedEvent()]);
+    holdLock(locked);
+    assert.deepEqual(reconcile(locked), { asked: true, synced: [] });
+
+    // Where no swarm is at work it leaves nothing that looks like one.
+    const quiet = new Repo();
+    assert.deepEqual(reconcile(quiet), { asked: false, synced: [] });
+    assert.equal(fs.existsSync(quiet.telemetry), false);
+  });
+});
+
+describe("a plugin that is not installed completely", () => {
+  const PY = "skills/swarm-coordination/scripts/telemetry.py";
+  const FORGE = "skills/pr-delivery/scripts/forge.sh";
+  const source = (file) => fs.readFileSync(path.join(PLUGIN, file), "utf8");
+  let copies = 0;
+  /** A copy of the plugin, whose files can be damaged. */
+  const copyPlugin = () => {
+    const dir = path.join(TMP, `plugin-${++copies}`);
+    fs.cpSync(PLUGIN, dir, { recursive: true });
+    return dir;
+  };
+  const script = (plugin, name) => path.join(plugin, "skills/swarm-coordination/scripts", name);
+  const LEDGERS = ["outcomes", "synced_prs"];
+  const PATH = `${ghWithMerged("bin-gh-incomplete", [MERGED_PR])}:${ENV.PATH}`;
+  const shipped = (...events) => {
+    const repo = new Repo();
+    writeLines(path.join(repo.telemetry, "ship_events.jsonl"), events);
+    return repo;
+  };
+
+  test("F1: kpi.sh, retro.sh, sync-outcomes.sh and record-outcome.sh fail without a whole telemetry.py, and write nothing", () => {
+    const CALLS = [
+      ["kpi.sh", []], ["retro.sh", ["--strict"]], ["sync-outcomes.sh", ["main"]],
+      ["record-outcome.sh", ["-s", "s1", "-c", "neon+opus-xhigh", "-r", "opus-xhigh"]],
+    ];
+    const plugin = copyPlugin();
+    const telemetry = path.join(plugin, PY);
+    const whole = source(PY);
+    const MAIN = '\nif __name__ == "__main__":\n';
+    assert.ok(whole.includes(MAIN));
+    const written = (repo) =>
+      [repo.telemetry, repo.stateDir].flatMap((dir) => LEDGERS.filter((name) => fs.existsSync(path.join(dir, `${name}.jsonl`))));
+
+    for (const [name, text, isSilent] of [
+      ["missing", null, false],
+      ["empty", "", true],
+      ["cut after 100 lines", `${whole.split("\n").slice(0, 100).join("\n")}\n`, true],
+      ["cut before the call of main()", whole.slice(0, whole.indexOf(MAIN)), true],
+      ["cut within the call of main()", whole.trimEnd().slice(0, -1), false],
+    ]) {
+      if (text === null) fs.rmSync(telemetry);
+      else fs.writeFileSync(telemetry, text);
+      if (isSilent) {
+        const alone = spawnSync("python3", ["-B", "-I", "-S", telemetry, "kpi"], { env: ENV, encoding: "utf8" });
+        assert.deepEqual([alone.status, alone.stdout, alone.stderr], [0, "", ""], `${name}: Python alone finds nothing wrong with it`);
+      }
+      for (const [wrapper, args] of CALLS) {
+        const repo = shipped(shippedEvent());
+        const r = repo.run(script(plugin, wrapper), args, { PATH });
+        const said = `ERROR: ${telemetry} is missing or was cut short; is the plugin installed completely?\n`;
+        assert.deepEqual([r.status, r.stdout, r.stderr], [1, "", said], `${wrapper}, ${name}`);
+        assert.deepEqual(written(repo), [], `${wrapper}, ${name}`);
+      }
+    }
+
+    // The same calls do their work with a whole one.
+    fs.writeFileSync(telemetry, whole);
+    const repo = shipped(shippedEvent());
+    for (const [wrapper, args] of CALLS) {
+      const r = repo.run(script(plugin, wrapper), args, { PATH });
+      assert.deepEqual([r.status, r.stderr], [0, ""], `${wrapper}: ${r.stdout}`);
+    }
+    assert.deepEqual(written(repo), [...LEDGERS, ...LEDGERS]);
+  });
+
+  test("F2: sync-outcomes.sh takes the silence of the forge for no answer, and leaves the ledger as it is", () => {
+    const plugin = copyPlugin();
+    const forge = path.join(plugin, FORGE);
+    const whole = source(FORGE);
+    const ENTRY = "\n# Only when executed: ";
+    assert.ok(whole.includes(ENTRY));
+    const files = (repo) => [repo.telemetry, repo.stateDir].map((dir) => path.join(dir, "synced_prs.jsonl"));
+    const SIX = shippedEvent({ pr: 6, branch: "feat/six", tree: "tree-6" });
+    const both = ghWithMerged("bin-gh-incomplete-both", [{ ...MERGED_PR, number: 6, headRefName: "feat/six" }, MERGED_PR]);
+    const go = (repo, bin = both) => repo.run(script(plugin, "sync-outcomes.sh"), ["main"], { PATH: `${bin}:${ENV.PATH}` });
+
+    const NO_FORGE = `ERROR: ${forge} has named neither github nor gitea as the forge; is the plugin installed completely?\n`;
+    const NO_LIST = "ERROR: the forge has answered nothing instead of a list of merged PRs\n";
+    for (const [name, text, bin, said] of [
+      ["an empty forge.sh", "", both, NO_FORGE],
+      ["one that was cut before its entry point", whole.slice(0, whole.indexOf(ENTRY)), both, NO_FORGE],
+      ["one that names another forge", "echo gitlab\n", both, NO_FORGE],
+      ["one that names two", "echo github; echo gitea\n", both, NO_FORGE],
+      ["one that says nothing about the merged PRs", '[ "$1" != detect ] || echo github\n', both, NO_LIST],
+      ["a CLI that says nothing", whole, ghWithMerged("bin-gh-silent", ":"), NO_LIST],
+      ["a CLI that says a blank line", whole, ghWithMerged("bin-gh-blank", "echo '  '"), NO_LIST],
+    ]) {
+      const repo = shipped(shippedEvent(), SIX);
+      // PR 5 was synced a while ago, and PR 6 is still to come.
+      fs.writeFileSync(forge, whole);
+      assert.equal(go(repo, ghWithMerged("bin-gh-incomplete-one", [MERGED_PR])).status, 0, name);
+      const old = Math.floor(Date.now() / 1000) - 1000;
+      for (const file of files(repo)) fs.utimesSync(file, old, old);
+      const before = files(repo).map((file) => fs.readFileSync(file, "utf8"));
+
+      fs.writeFileSync(forge, text);
+      const r = go(repo, bin);
+      assert.deepEqual([r.status, r.stdout, r.stderr], [1, "", said], name);
+      // --if-stale would take a new time for a sync that went well.
+      for (const file of files(repo)) assert.equal(fs.statSync(file).mtimeMs, old * 1000, name);
+      assert.deepEqual(files(repo).map((file) => fs.readFileSync(file, "utf8")), before, name);
+
+      fs.writeFileSync(forge, whole);
+      assert.equal(go(repo).status, 0, name);
+      for (const file of files(repo)) assert.deepEqual(readLines(file).map((row) => row.pr), [5, 6], name);
+    }
+
+    // `[]` is an answer: nothing was merged.
+    const r = go(shipped(shippedEvent()), ghWithMerged("bin-gh-incomplete-none", []));
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, "SYNCED 0 new PRs (up to date)\n", ""]);
+  });
+});
+
+describe("circuit-breaker.py: where its events go", () => {
+  const BLOCKED = ["arm", "--scope", "branch:feat/x", "--action", "implement", "--level", "block", "--reason", "rounds do not converge"];
+  const OVERRIDE = ["override", "--scope", "branch:feat/x", "--reason", "accepted by the owner"];
+  const MAIN_BROKEN = ["main-broken", "arm", "--base", "main", "--sha", "abc1234", "--symptom", "build is red", "--owner", "lane-1"];
+  /** Runs it with these variables; those that are undefined are unset. */
+  const breaker = (repo, args, env = {}) => {
+    const merged = { ...ENV, AHOO_SWARM_STATE_DIR: repo.stateDir, ...env };
+    for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
+    const r = spawnSync("python3", ["-B", "-I", "-S", CB, ...args], { cwd: repo.work, env: merged, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stderr, /not logged/);
+  };
+  const events = (dir) => readLines(path.join(dir, "breaker_events.jsonl")).map((row) => row.event);
+
+  test("W4-4: a synthetic run leaves an override on record in its repository, and nothing anywhere else", () => {
+    const SYNTHETIC = { AHOO_SWARM_NO_TELEMETRY: "1" };
+    const repo = new Repo();
+    for (const args of [BLOCKED, MAIN_BROKEN, ["main-broken", "clear", "--reason", "it is green again"]]) breaker(repo, args, SYNTHETIC);
+    assert.deepEqual([events(repo.telemetry), events(repo.stateDir)], [[], []]);
+    breaker(repo, OVERRIDE, SYNTHETIC);
+    assert.deepEqual([events(repo.telemetry), events(repo.stateDir)], [["override"], []]);
+    const HOME = path.join(repo.out, "home");
+    breaker(repo, BLOCKED, { ...SYNTHETIC, HOME, AHOO_SWARM_STATE_DIR: undefined });
+    breaker(repo, OVERRIDE, { ...SYNTHETIC, HOME, AHOO_SWARM_STATE_DIR: undefined });
+    assert.deepEqual([events(repo.telemetry), events(repo.stateDir)], [["override", "override"], []]);
+    assert.equal(fs.existsSync(HOME), false);
+
+    // A real run leaves both, here and there.
+    for (const args of [BLOCKED, OVERRIDE, MAIN_BROKEN]) breaker(repo, args);
+    assert.deepEqual(events(repo.stateDir), ["arm", "override", "arm"]);
+    assert.deepEqual(events(repo.telemetry), ["override", "override", "arm", "override", "arm"]);
+  });
+
+  test("W4-4: an override that cannot be put on record waives nothing, in a synthetic run too", () => {
+    const repo = new Repo();
+    breaker(repo, BLOCKED);
+    fs.rmSync(repo.telemetry, { recursive: true });
+    write(repo.telemetry, "in the way\n");
+    const before = fs.readFileSync(repo.scopeFile(), "utf8");
+    for (const env of [{}, { AHOO_SWARM_NO_TELEMETRY: "1" }]) {
+      const r = spawnSync("python3", ["-B", "-I", "-S", CB, ...OVERRIDE], {
+        cwd: repo.work, env: { ...ENV, AHOO_SWARM_STATE_DIR: repo.stateDir, ...env }, encoding: "utf8",
+      });
+      assert.notEqual(r.status, 0, r.stdout);
+      assert.match(r.stderr, /cannot write breaker telemetry/);
+      assert.equal(fs.readFileSync(repo.scopeFile(), "utf8"), before);
+    }
+  });
+
+  test("W4-4: an empty AHOO_SWARM_STATE_DIR means nowhere, and a repository among temporary files leaves nothing in the HOME of a user", () => {
+    const HOME = path.join(TMP, "home-breaker");
+    const inHome = path.join(HOME, ".gemini/config/state/ahoo-claude-swarm");
+    const armed = (env) => {
+      const repo = new Repo();
+      breaker(repo, BLOCKED, env);
+      assert.deepEqual(events(repo.telemetry), ["arm"]);
+      return repo;
+    };
+    armed({ HOME, AHOO_SWARM_STATE_DIR: "" });
+    assert.equal(fs.existsSync(HOME), false);
+    armed({ HOME: NOBODY, AHOO_SWARM_STATE_DIR: undefined });
+    assert.deepEqual(events(armed({ HOME: NOBODY }).stateDir), ["arm"], "where it is told, it writes");
+    assert.equal(fs.existsSync(NOBODY), false);
+    armed({ HOME, AHOO_SWARM_STATE_DIR: undefined }); // this one is among temporary files itself
+    assert.deepEqual(events(inHome), ["arm"]);
+  });
+
+  test("W4-4: circuit-breaker.py and telemetry.py agree about where that is", () => {
+    const code = `
+import importlib.util, json, os, sys, tempfile
+sys.dont_write_bytecode = True
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, file)
+    sys.modules[name] = module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+cb, telemetry = load("cb", sys.argv[1]), load("telemetry", sys.argv[2])
+temp = tempfile.gettempdir()
+places = ["/tmp", "/tmp/x/.git", "/tmpfoo/.git", "/private/tmp/x", "/var/folders/a/b/T/x", "/var/foldersx", "/srv/work/.git", "/", temp, temp + "/x", sys.argv[3] + "/x"]
+found = {place: [cb._is_temp_path(place), telemetry.is_temp_path(place)] for place in places}
+mirrors = []
+for state in (None, "", "/srv/state"):
+    for home in (None, "", "/srv/home", "/tmp/home"):
+        for name, value in (("AHOO_SWARM_STATE_DIR", state), ("HOME", home)):
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+        for gitdir in ("/srv/work/.git", "/tmp/work/.git"):
+            mirrors.append([state, home, gitdir, cb._mirror_dir(gitdir), telemetry.mirror_dir(gitdir)])
+print(json.dumps([temp, found, mirrors]))
+`;
+    const scratch = path.join(TMP, "scratch"); // a TMPDIR of its own
+    fs.mkdirSync(scratch);
+    const r = spawnSync("python3", ["-B", "-I", "-S", "-c", code, CB, TELEMETRY, scratch], { cwd: TMP, env: { ...ENV, TMPDIR: scratch }, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const [temp, found, mirrors] = JSON.parse(r.stdout);
+    const TEMPORARY = ["/tmp", "/tmp/x/.git", "/private/tmp/x", "/var/folders/a/b/T/x", temp, `${temp}/x`, `${scratch}/x`];
+    for (const [place, said] of Object.entries(found)) {
+      const expected = TEMPORARY.includes(place);
+      assert.deepEqual(said, [expected, expected], place);
+    }
+    const IN_HOME = ".gemini/config/state/ahoo-claude-swarm";
+    for (const [state, home, gitdir, ...said] of mirrors) {
+      const isScratch = gitdir.startsWith("/tmp/") && home === "/srv/home";
+      const expected = state ?? (home && !isScratch ? `${home}/${IN_HOME}` : "");
+      assert.deepEqual(said, [expected, expected], JSON.stringify([state, home, gitdir]));
+    }
   });
 });

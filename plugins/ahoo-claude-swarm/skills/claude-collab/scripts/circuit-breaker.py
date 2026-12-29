@@ -1139,11 +1139,46 @@ def _event(event: str, scope_key: str, actor: str, reason: str = "", info: dict 
     }
 
 
+def _is_temp_path(path: str) -> bool:
+    """Whether a path lies in a directory for temporary files. The same as is_temp_path in telemetry.py."""
+    import tempfile
+
+    bases = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", os.environ.get("TMPDIR") or ""]
+    try:
+        found = tempfile.gettempdir()
+        if os.path.realpath(found) != os.path.realpath(os.getcwd()):  # its last resort, which is no such directory
+            bases.append(found)
+    except OSError:
+        pass
+    real = os.path.realpath(path)
+    for base in (os.path.realpath(base) for base in bases if base):
+        if real == base or real.startswith(base + os.sep):
+            return True
+    return False
+
+
+def _mirror_dir(gitdir: str) -> str:
+    """Where the events of all repositories go, or nothing: AHOO_SWARM_STATE_DIR as it is, also when it is empty, else HOME.
+
+    A repository among temporary files is a test or a scratch copy, and has no business in the HOME of a user.
+    """
+    if "AHOO_SWARM_STATE_DIR" in os.environ:
+        return os.environ["AHOO_SWARM_STATE_DIR"]
+    home = os.environ.get("HOME") or ""
+    if not home or (_is_temp_path(gitdir) and not _is_temp_path(home)):
+        return ""
+    return os.path.join(home, ".gemini/config/state/ahoo-claude-swarm")
+
+
 def _log_event(gitdir: str, ev: dict, must: bool = False) -> None:
     """Append to the ledger of the repository, then mirror it, without paths, to the global one.
 
     Best effort, except with `must`: then a ledger that cannot be written raises StateUnavailable.
+    A synthetic run leaves no event, except with `must`: that one is put on record here, and is mirrored nowhere.
     """
+    is_synthetic = _is_synthetic()
+    if is_synthetic and not must:
+        return
     row = {
         "ts": _now(),
         "plugin_version": _plugin_version(),
@@ -1163,9 +1198,7 @@ def _log_event(gitdir: str, ev: dict, must: bool = False) -> None:
         if must:
             raise StateUnavailable("cannot write breaker telemetry: %s" % exc)
         _warn("WARNING: breaker event not logged: %s" % exc)
-    state_dir = os.environ.get("AHOO_SWARM_STATE_DIR") or ""
-    if not state_dir and os.environ.get("HOME"):
-        state_dir = os.path.join(os.environ["HOME"], ".gemini/config/state/ahoo-claude-swarm")
+    state_dir = "" if is_synthetic else _mirror_dir(gitdir)
     if not state_dir:
         return
     row["reason"] = _redact_paths(row["reason"])
