@@ -89,11 +89,12 @@ PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
 [ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
 PLUGIN_VER=$(jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-# When AHOO_SWARM_STATE_DIR is set to nothing, the SHIPPED rows that this script writes itself go only into the ledger of
-# the repository. It says nothing about what other scripts write, also those that are called from here.
-DEFAULT_STATE_DIR="${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}"
-STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
+# When AHOO_SWARM_STATE_DIR is set to nothing, or is not set and the repository lies among temporary files, the rows that
+# this script writes itself go only into the ledger of the repository. It says nothing about what other scripts write, also
+# those that are called from here.
+DEFAULT_STATE_DIR=$(default_state_dir "$GITDIR")
+STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 git rev-parse --show-toplevel >/dev/null # ends here outside of a worktree
 CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
@@ -152,16 +153,37 @@ prune_token() {
   [ -z "$PIN_SHA" ] || python3 -B -I -S "$CB" push-token prune --gitdir "$GITDIR" --sha "$PIN_SHA" >/dev/null 2>&1 || true
 }
 
-# After the push: a token that no hook has used up goes, and the remote branch has to be at the pinned commit. Sets
-# REMOTE_SHA.
+# The commit is out, but nobody has used its token up, so git ran no push gate for it, or was told to skip it. Puts that on
+# record in the ledgers of the circuit breaker, with the fields that circuit-breaker.py gives its events.
+report_unused_token() {
+  echo "WARNING: push_gate_not_run: $PIN_SHA was pushed, but the pre-push hook has not used up its push token (AHOO_SWARM_SKIP_PUSH_GATE=1, or git ran no such hook); run circuit-breaker.py install-hooks" >&2
+  [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ] || return 0
+  local line
+  line=$(jq -nc --arg ts "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg br "$PIN_BRANCH" \
+    '{ts:$ts, plugin_version:$ver, repo:$repo, scope_key:("branch:" + $br), event:"push_gate_not_run", rule:"push_gate",
+      required_action:null, round:0, seq:0, actor:"ship.sh", reason:"the push token was not used up by the pre-push hook"}') || return 0
+  mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
+  printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/breaker_events.jsonl" 2>/dev/null || true
+  if [ -n "$STATE_DIR" ]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\n' "$line" >>"$STATE_DIR/breaker_events.jsonl" 2>/dev/null || true
+  fi
+}
+
+# settle_push PREV_SHA: after the push the remote branch has to be at the pinned commit, and a token that no hook has used
+# up is reported and goes. When PREV_SHA, where the branch was before, is that commit already, git had nothing to push and
+# asked no hook about it. When this ends the script, the trap removes the token. Sets REMOTE_SHA.
 REMOTE_SHA=''
 settle_push() {
-  prune_token
   REMOTE_SHA=$(git ls-remote origin "refs/heads/$PIN_BRANCH" | awk '{print $1}') || REMOTE_SHA=''
   if [ "$REMOTE_SHA" != "$PIN_SHA" ]; then
     echo "ERROR: remote SHA ($REMOTE_SHA) != local SHA ($PIN_SHA)" >&2
     exit 1
   fi
+  if [ "$1" != "$PIN_SHA" ] && [ -f "$GITDIR/collab/push-tokens/$PIN_SHA.json" ]; then
+    report_unused_token
+  fi
+  prune_token
 }
 
 # pr_field JSON NAME: a field of what forge_pr_view prints.
@@ -359,7 +381,7 @@ except subprocess.TimeoutExpired:
 # --------------------------------------------------------------------------------------------------
 
 ship_create() {
-  local gate_args gate_rc=0 pr_info
+  local gate_args gate_rc=0 pr_info prev_sha
 
   # 1. Mandatory pre-push ship gate (approval of the receipt, merge-tree, leak-scan, slice scope, main-broken, circuit
   # breakers, evidence of the acceptance gates, overlap queue, push token).
@@ -379,11 +401,12 @@ ship_create() {
 
   # 2. Push once, and no other commit than the one that passed. git sets no upstream for a push by commit, whatever -u
   # says, so that follows by itself.
+  prev_sha=$(git ls-remote origin "refs/heads/$PIN_BRANCH" 2>/dev/null | awk 'NR == 1 {print $1}') || prev_sha=''
   git push -u origin "$PIN_SHA:refs/heads/$PIN_BRANCH"
   git branch -q --set-upstream-to="origin/$PIN_BRANCH" "$PIN_BRANCH" >/dev/null 2>&1 || true
 
   # 3. Verify that the remote head is the pinned commit via git ls-remote
-  settle_push
+  settle_push "$prev_sha"
 
   # 4. Open ready PR (auto-merge OFF)
   pr_info=$(forge_create_pr "$FORGE" "$BASE" "$PIN_BRANCH" "$TITLE" "$BODY_FILE" "$LABELS_CSV")
@@ -454,7 +477,7 @@ post_update_comment() {
 }
 
 ship_update() {
-  local pr_json pr_state pr_head pr_base old_sha pr_cross_repo pr_auto_merge seen_remote_sha
+  local pr_json pr_state pr_head pr_base old_sha pr_cross_repo pr_auto_merge seen_remote_sha before_push_sha
   local was_auto_merge_enabled=0 disable_out gate_args gate_rc=0
   trap cleanup_update EXIT
 
@@ -555,7 +578,9 @@ ship_update() {
   # 7. Still the same commit and the same base, and a token for it.
   recheck_pin
 
-  # 8. Compare-and-swap: the push is refused when the remote branch is not at the head that was looked at in step 2.
+  # 8. Compare-and-swap: the push is refused when the remote branch is not at the head that was looked at in step 2, unless
+  # it has the pinned commit already. The forge may lag behind and not know that, so settle_push hears it from origin.
+  before_push_sha=$(git ls-remote origin "refs/heads/$PIN_BRANCH" 2>/dev/null | awk 'NR == 1 {print $1}') || before_push_sha=''
   git push --force-with-lease="refs/heads/$PIN_BRANCH:$old_sha" origin "$PIN_SHA:refs/heads/$PIN_BRANCH" || {
     echo "ERROR: push to PR #$PR_NUM failed; its head was $old_sha when this update began" >&2
     exit 1
@@ -563,7 +588,7 @@ ship_update() {
   PUSHED=1
 
   # 9. The remote branch has the commit, but that says nothing when somebody has merged the PR meanwhile.
-  settle_push
+  settle_push "$before_push_sha"
   pr_json=$(forge_pr_view "$FORGE" "$PR_NUM") || {
     echo "ERROR: pushed $REMOTE_SHA, but cannot read PR #$PR_NUM again; check by hand that it is still open" >&2
     exit 1

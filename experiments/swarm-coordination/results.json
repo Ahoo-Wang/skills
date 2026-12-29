@@ -89,5 +89,12 @@
     "change": "owner",
     "why": "Align the swarm-coordination docs with Wave 4 PR 4: SKILL.md calls the git pre-push gate mandatory once per repository for shipping without --local-only (ship-gate.sh holds with push_hook_missing until it is installed or wired into core.hooksPath) and describes the deterministic PreToolUse guard in place of the removed PostToolUse shell_write_bypass detection; kpis.md names ship-gate.sh among the scripts that take an empty AHOO_SWARM_STATE_DIR for no global ledger; recovery.md adds what to do about push_hook_missing (with Husky v9 in the committed .husky/pre-push), says that a shell_write_bypass breaker left over from an earlier version is no longer cleared by reverting the files, which gate answers collab_unreadable, and that the user restores its permissions outside the agent, because the hook denies that chmod; and self-iteration.md says that only tests run through circuit-breaker.py test count toward neon_test_stall.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/57"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "859e72ca04cd",
+    "change": "owner",
+    "why": "Take the lessons of the last rounds into swarm-coordination: self-iteration.md and SKILL.md get a stop-the-line rule (after 4 reviewed rounds on one change without an approval, or when fixes after the first review let a refactored file grow by more than 15%, the next run is an architect run that first asks whether the mechanism can be deleted or replaced; no script enforces it) and an order of verification for one change (before the commit only the tests that the change reaches, then review, critic, and test --gate in parallel on the clean tree, then one implement run for all findings); self-iteration.md calls the agent hook a guard against mistakes and no fence and names the bridge files of a review tree among the protected state; recovery.md says what to do about push_hook_missing now that a trial push decides it, and adds push_hook_unproven and push_gate_not_run; and kpis.md says that claude-run.sh, ship-gate.sh, and ship.sh too write no global ledger from a repository in a directory for temporary files while AHOO_SWARM_STATE_DIR is not set.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/58"
   }
 ]

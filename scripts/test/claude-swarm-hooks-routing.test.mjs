@@ -400,7 +400,7 @@ describe("hooks: robustness", () => {
     assert.equal(loads("pre-invocation", payload(isolated)), false, "without the note");
   });
 
-  test("F-11: a large file is judged within half a second, and so is a long command", () => {
+  test("F-11: a large file is judged within the latency budget (1500 ms, 2000 ms in CI), and so is a long command", () => {
     const repo = new Repo().arm();
     const none = mkdir("no-repo");
     // All kinds of words, and the path behind them.
@@ -904,7 +904,7 @@ describe("Wave 3 S2 — the lowest tier of a change, what is for the user to say
       "reading the state": [
         `cat ${SLICE} | jq .`, `jq -r .tier < ${SLICE}`, "ls -la .git/collab/breakers", "grep -rn trip .git/collab/telemetry", `python3 -m json.tool ${SLICE}`,
         "tail -n 5 .git/collab/telemetry/runs.jsonl", "find .git/collab -name '*.json'", "sed -n 1,5p .git/config", "cat .git/hooks/pre-push ~/.gitconfig",
-        'cat "$(git rev-parse --git-common-dir)/collab/slices/s-1.json"', `cp ${SLICE} copy.json`, `diff ${SLICE} copy.json`, `[ -f ${SLICE} ] && echo there`,
+        'cat "$(git rev-parse --git-common-dir)/collab/slices/s-1.json"', `diff ${SLICE} copy.json`, `[ -f ${SLICE} ] && echo there`,
         `for f in .git/collab/slices/*.json; do jq .tier "$f"; done`, `grep -n token ${SCRIPTS}/push-gate.py`, "wc -l .git/collab/evidence/*",
       ],
       "writing what is ours": [

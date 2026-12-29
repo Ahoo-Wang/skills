@@ -505,6 +505,69 @@ def fingerprint(cwd: str) -> str:
     return digest.hexdigest()
 
 
+def check_run(cwd: str, before_path: str, before_head: str, slice_path: str) -> int:
+    """Judges what has changed since a snapshot, by what the slice allows and forbids. Returns the exit code."""
+    allowed, forbidden = load_slice(slice_path)
+    try:
+        with open(before_path, "r", encoding="utf-8") as f:
+            before_map = json.load(f)
+        after_map = snapshot_repo(cwd, forbidden)
+        repo_root = git_toplevel(cwd)
+        touched = {
+            k for k in (set(before_map.keys()) | set(after_map.keys()))
+            if before_map.get(k) != after_map.get(k)
+        }
+        after_head_proc = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        after_head = after_head_proc.stdout.decode().strip() if after_head_proc.returncode == 0 else ""
+        if before_head and not after_head:
+            raise RuntimeError("HEAD is no longer resolvable after run")
+        if not before_head and not after_head:
+            sym = subprocess.run(
+                ["git", "-C", repo_root, "symbolic-ref", "-q", "HEAD"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            ref = sym.stdout.decode().strip() if sym.returncode == 0 else ""
+            if not ref:
+                raise RuntimeError("HEAD is neither a valid commit nor a symbolic unborn branch")
+            ref_exists = subprocess.run(
+                ["git", "-C", repo_root, "show-ref", "--verify", "--quiet", ref],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ).returncode == 0
+            if ref_exists:
+                raise RuntimeError(f"symbolic HEAD {ref} exists yet failed rev-parse")
+        if before_head and after_head and before_head != after_head:
+            diff_out = subprocess.check_output(
+                ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "--no-relative", "--no-renames", "--ignore-submodules=none"]
+                + ["--name-only", "-z", before_head, after_head]
+            )
+            for item in diff_out.split(b"\0"):
+                if item:
+                    touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
+        elif not before_head and after_head:
+            # Repository had no initial commit before the run and the run created commit(s) on HEAD.
+            tree_out = subprocess.check_output(
+                ["git", "-C", repo_root, "-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", after_head]
+            )
+            for item in tree_out.split(b"\0"):
+                if item:
+                    touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
+    except Exception as exc:
+        sys.stderr.write(f"ERROR: failed to evaluate slice scope: {exc}\n")
+        return 1
+
+    violations = check_paths(sorted(touched), allowed, forbidden)
+    if violations:
+        sys.stderr.write("SCOPE_VIOLATION:\n" + "\n".join(violations) + "\n")
+        return 2
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         sys.stderr.write(USAGE)
@@ -557,68 +620,7 @@ def main() -> int:
         return 0
 
     if cmd == "check-run":
-        if len(sys.argv) != 6:
-            return 64
-        cwd, before_path, before_head, slice_path = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-        allowed, forbidden = load_slice(slice_path)
-        try:
-            with open(before_path, "r", encoding="utf-8") as f:
-                before_map = json.load(f)
-            after_map = snapshot_repo(cwd, forbidden)
-            repo_root = git_toplevel(cwd)
-            touched = {
-                k for k in (set(before_map.keys()) | set(after_map.keys()))
-                if before_map.get(k) != after_map.get(k)
-            }
-            after_head_proc = subprocess.run(
-                ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", "HEAD"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            after_head = after_head_proc.stdout.decode().strip() if after_head_proc.returncode == 0 else ""
-            if before_head and not after_head:
-                raise RuntimeError("HEAD is no longer resolvable after run")
-            if not before_head and not after_head:
-                sym = subprocess.run(
-                    ["git", "-C", repo_root, "symbolic-ref", "-q", "HEAD"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                ref = sym.stdout.decode().strip() if sym.returncode == 0 else ""
-                if not ref:
-                    raise RuntimeError("HEAD is neither a valid commit nor a symbolic unborn branch")
-                ref_exists = subprocess.run(
-                    ["git", "-C", repo_root, "show-ref", "--verify", "--quiet", ref],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                ).returncode == 0
-                if ref_exists:
-                    raise RuntimeError(f"symbolic HEAD {ref} exists yet failed rev-parse")
-            if before_head and after_head and before_head != after_head:
-                diff_out = subprocess.check_output(
-                    ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "--no-relative", "--no-renames", "--ignore-submodules=none"]
-                    + ["--name-only", "-z", before_head, after_head]
-                )
-                for item in diff_out.split(b"\0"):
-                    if item:
-                        touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
-            elif not before_head and after_head:
-                # Repository had no initial commit before the run and the run created commit(s) on HEAD.
-                tree_out = subprocess.check_output(
-                    ["git", "-C", repo_root, "-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", after_head]
-                )
-                for item in tree_out.split(b"\0"):
-                    if item:
-                        touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
-        except Exception as exc:
-            sys.stderr.write(f"ERROR: failed to evaluate slice scope: {exc}\n")
-            return 1
-
-        violations = check_paths(sorted(touched), allowed, forbidden)
-        if violations:
-            sys.stderr.write("SCOPE_VIOLATION:\n" + "\n".join(violations) + "\n")
-            return 2
-        return 0
+        return check_run(*sys.argv[2:]) if len(sys.argv) == 6 else 64
 
     if cmd == "fingerprint":
         if len(sys.argv) != 3:

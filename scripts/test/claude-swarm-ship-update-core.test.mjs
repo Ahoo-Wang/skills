@@ -404,6 +404,23 @@ describe("R7-01..R7-06: ship.sh --update on GitHub and Gitea", () => {
     assert.equal(readLines(path.join(repo.telemetry, "ship_events.jsonl")).length, eventsBefore);
   });
 
+  test("SHIP-01: when origin has the commit already and the forge does not know it yet, no push past the gate is reported", () => {
+    const repo = new Repo();
+    const oldSha = repo.seedRemote();
+    write(path.join(repo.work, "src/app.py"), "x = 2\n");
+    const newSha = repo.commit("second change");
+    repo.seedRemote();
+    repo.approve();
+    const stub = makeForgeStub(repo, { forge: "github", prNumber: 65, headSha: oldSha, autoMerge: false });
+    const r = repo.run(SCRIPTS.ship, ["--update", "65", "main", repo.receipt], stub.env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(`^UPDATED pr=#65 sha=${newSha} prev=${oldSha} `, "m"));
+    assert.doesNotMatch(r.stderr, /push_gate_not_run/);
+    const events = readLines(path.join(repo.telemetry, "breaker_events.jsonl"));
+    assert.deepEqual(events.filter((row) => row.event === "push_gate_not_run"), []);
+    assert.equal(fs.existsSync(path.join(repo.tokens, `${newSha}.json`)), false, "the unused token goes all the same");
+  });
+
   test("R7-06: --no-auto-merge or base without required checks leaves PR open without auto-merge", () => {
     // 1. --update with --no-auto-merge (even when PR originally had auto-merge ON and base has required checks)
     const r1 = new Repo();

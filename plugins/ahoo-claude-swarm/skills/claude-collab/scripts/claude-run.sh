@@ -19,8 +19,9 @@
 # spend: a resumed session gets that on top of what it has cost already. -T takes one of the four tiers, and without it
 # the receipt says `unspecified`, unless a slice knows better.
 #
-# AHOO_SWARM_STATE_DIR is where the global ledger is. When that is set to nothing, the rows that this script writes itself
-# (runs.jsonl) go only into the ledger of the repository. It says nothing about what other scripts write.
+# AHOO_SWARM_STATE_DIR is where the global ledger is. When that is set to nothing, or is not set and the repository lies
+# among temporary files, the rows that this script writes itself (runs.jsonl) go only into the ledger of the repository. It
+# says nothing about what other scripts write.
 #
 # claude gets only the environment variables that claude-exec.py knows. AHOO_SWARM_PASS_ENV names more, separated by
 # commas, but no tokens of a forge, no credentials of a cloud, and nothing that changes the thinking.
@@ -63,8 +64,9 @@ PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
 [ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
 [ -f "$PLUGIN_JSON" ] || PLUGIN_JSON=''
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-# Empty when AHOO_SWARM_STATE_DIR is set to nothing, or is not set and there is no HOME either: then the runs.jsonl rows of
-# this script go into no global ledger, only into the one of the repository.
+# Empty when AHOO_SWARM_STATE_DIR is set to nothing, or is not set and there is no HOME either, or the repository lies among
+# temporary files (looked at further below): then the runs.jsonl rows of this script go into no global ledger, only into the
+# one of the repository.
 DEFAULT_STATE_DIR="${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}"
 STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 
@@ -251,6 +253,16 @@ fi
 [ -z "$BRANCH_OVR" ] || BRANCH_NAME=$BRANCH_OVR
 [ -z "$BASE_OVR" ] || BASE_REF=$BASE_OVR
 
+# What runs among temporary files is a test or a scratch copy, and no work that the ledger of a user has to know. In a tree
+# of review-tree.sh the repository of its author decides. default_state_dir() in env-hardening.sh does the same.
+if [ -z "${AHOO_SWARM_STATE_DIR+set}" ]; then
+  tmp_root=$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || tmp_root=${TMPDIR:-}
+  tmp_root=${tmp_root%/}
+  case "${GITDIR_REAL:-$CWD}/" in
+    /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*|"${tmp_root:-/tmp}"/*) STATE_DIR='' ;;
+  esac
+fi
+
 if [ "$IN_GIT" = 1 ]; then
   # What lies in $GITDIR/collab is denied to these roles below, and so would be the tree that they are to look at.
   case "$ROLE" in
@@ -371,47 +383,31 @@ mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || abort "cannot create $RUNTIME_
 # has nothing to say against such a file and exits 0.
 python3 -B -I -S - "$SCRIPT_DIR" "$RUNTIME_SCRIPTS" "$PLUGIN_ROOT" \
   circuit-breaker.py slice-check.py claude-exec.py lib/sandbox.py lib/receipt.py <<'PY' || abort
-import os
-import stat
-import sys
-
+import os, stat, sys
 source, target, plugin = sys.argv[1:4]
-
-
 def fail(path, why):
     sys.stderr.write("ERROR: cannot copy %s for this run (%s); is the plugin installed completely?\n" % (path, why))
     sys.exit(1)
-
-
-def inside(path):
-    """The real path of something that has to lie in the plugin."""
+def inside(path):  # the real path of something that has to lie in the plugin
     real = os.path.realpath(path)
     if not real.startswith(os.path.realpath(plugin).rstrip("/") + "/"):
         fail(path, "it leads out of the plugin")
     return real
-
-
 def copy_modules(directory, copy, above):
     real = inside(directory)
     if real in above:
         fail(directory, "it leads back to where it lies")
     os.makedirs(copy, exist_ok=True)
-    for name in sorted(os.listdir(real)):
+    for name in sorted(n for n in os.listdir(real) if not n.startswith((".", "__pycache__"))):
         path = os.path.join(directory, name)
-        if name.startswith(".") or name == "__pycache__":
-            continue
         if os.path.isdir(path):
             copy_modules(path, os.path.join(copy, name), above + [real])
         elif name.endswith(".py"):
             module = inside(path)
             if not stat.S_ISREG(os.stat(module).st_mode):
                 fail(path, "it is no file")
-            with open(module, "rb") as f:
-                text = f.read()
-            with open(os.path.join(copy, name), "xb") as f:
-                f.write(text)
-
-
+            with open(module, "rb") as f, open(os.path.join(copy, name), "xb") as out:
+                out.write(f.read())
 try:
     copy_modules(source, target, [])
 except OSError as exc:
@@ -419,15 +415,13 @@ except OSError as exc:
 # lib/*.py print a marker, which is looked for below. The others print none, so they have to end whole.
 ENDS = tuple(b'\nif __name__ == "__main__":\n    sys.exit(main(%s))\n' % a for a in (b"", b"sys.argv[1:]"))
 for name in sys.argv[4:]:
-    copy = os.path.join(target, name)
+    path, copy = os.path.join(source, name), os.path.join(target, name)
     if not os.path.isfile(copy):
-        fail(os.path.join(source, name), "it is missing")
+        fail(path, "it is missing")
     with open(copy, "rb") as f:
         text = f.read()
-    if not text:
-        fail(os.path.join(source, name), "it is empty")
-    if not name.startswith("lib/") and not text.endswith(ENDS):
-        fail(os.path.join(source, name), "it was cut short")
+    if not text or not (name.startswith("lib/") or text.endswith(ENDS)):
+        fail(path, "it was cut short" if text else "it is empty")
 PY
 DEFAULT_SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
 [ ! -e "$DEFAULT_SCHEMA" ] || snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"

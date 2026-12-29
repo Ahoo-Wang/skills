@@ -1,0 +1,45 @@
+{
+  "files": {
+    "plugins/ahoo-claude-swarm/hooks/breaker-hook.py": 1450,
+    "plugins/ahoo-claude-swarm/hooks/breaker-hook.sh": 30,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/change-evidence.py": 300,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/circuit-breaker.py": 7550,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/claude-exec.py": 350,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/claude-run.sh": 920,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/doctor.sh": 210,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/lib/receipt.py": 420,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/lib/sandbox.py": 620,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/push-gate.py": 880,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/review-tree.sh": 200,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/slice-check.py": 670,
+    "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/env-hardening.sh": 50,
+    "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/forge.sh": 620,
+    "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/leak-scan.py": 630,
+    "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/leak-scan.sh": 160,
+    "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/ship-gate.sh": 600,
+    "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/ship.sh": 650,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/claim-check.py": 420,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/claim.sh": 260,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/kpi.sh": 30,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/reconcile.sh": 110,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/record-outcome.sh": 30,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/retro.sh": 30,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/sync-outcomes.sh": 30,
+    "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts/telemetry.py": 1750
+  },
+  "max_embedded_script_lines": 40,
+  "max_cyclomatic_complexity": 40,
+  "cc_allowlist": {
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/circuit-breaker.py": {
+      "_checked_state": 65,
+      "_evaluate": 42,
+      "_inherited": 93,
+      "_judge_round": 46,
+      "_record_locked": 83,
+      "_view": 99,
+      "cmd_evidence": 42,
+      "cmd_override": 42,
+      "decide_approval": 147
+    }
+  }
+}

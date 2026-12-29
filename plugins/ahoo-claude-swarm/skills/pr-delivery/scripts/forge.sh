@@ -367,7 +367,7 @@ forge_required_check_names() {
       found=$(printf '%s\n' "$rules_json" | python3 -B -I -S -c '
 import json, re, sys
 
-base = sys.argv[1]
+WILD = {"**": ".*", "*": "[^/]*", "?": "[^/]"}
 
 def answer(determined, names=()):
     print(json.dumps({"determined": determined, "names": list(names)}, separators=(",", ":")))
@@ -377,52 +377,21 @@ try:
     rules = json.load(sys.stdin)
 except Exception:
     answer(False)
-if rules is None:
-    answer(True)
-if not isinstance(rules, list):
+if rules is not None and not isinstance(rules, list):
     answer(False)
-
-def compile_glob(pat):
-    if any(ch in pat for ch in ("{", "}", "[", "]")):
-        return None
-    i, n, out = 0, len(pat), ["\\A"]
-    while i < n:
-        c = pat[i]
-        if c == "*":
-            if i + 1 < n and pat[i + 1] == "*":
-                out.append(".*")
-                i += 2
-            else:
-                out.append("[^/]*")
-                i += 1
-        elif c == "?":
-            out.append("[^/]")
-            i += 1
-        else:
-            out.append(re.escape(c))
-            i += 1
-    out.append("\\Z")
-    return re.compile("".join(out))
-
-for r in rules:
-    if not isinstance(r, dict):
+for r in rules or []:
+    pat = r.get("rule") if isinstance(r, dict) else None
+    if not isinstance(pat, str) or any(ch in pat for ch in "{}[]"):
         answer(False)
-    pat = r.get("rule")
-    if not isinstance(pat, str):
-        answer(False)
-    if not pat:
-        continue
-    rx = compile_glob(pat)
-    if rx is None:
-        answer(False)
-    if rx.match(base):
+    parts = re.split(r"(\*\*|\*|\?)", pat)
+    regex = "".join(WILD.get(part) or re.escape(part) for part in parts)
+    if pat and re.match(regex + r"\Z", sys.argv[1]):
         checks = r.get("status_checks") if r.get("status_check_required") else None
         if checks is None:
             answer(True)
         if not isinstance(checks, list) or not all(isinstance(x, str) for x in checks):
             answer(False)
         answer(True, sorted({x for x in checks if x}))
-
 answer(True)
 ' "$base" 2>/dev/null) || found=''
     fi

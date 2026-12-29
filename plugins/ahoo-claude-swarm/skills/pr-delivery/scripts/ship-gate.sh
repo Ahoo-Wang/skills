@@ -2,14 +2,11 @@
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
 #   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref, and nothing that disguises a commit or
-#              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE; nor a core.hooksPath that
-#              leads git past the push gate that is installed here.
-#      HOLD    push_hook_missing: git runs no push gate before a push, neither the pre-push hook of `circuit-breaker.py
-#              install-hooks` nor a shared one of core.hooksPath, or the .husky/pre-push behind the wrapper of Husky v9,
-#              with a command `circuit-breaker.py pre-push` whose failure ends the hook, as with `|| exit $?` behind it, so
-#              not one in `echo`, in front of `|| true`, or in front of other commands that run all the same; nor one that is
-#              never reached, or whose standard input another command has used up (not asked for under --local-only).
-#              Nothing is installed by itself
+#              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE.
+#      HOLD    push_hook_missing: a trial `git push --dry-run` without a push token went through, so git runs no push gate:
+#              install it with `circuit-breaker.py install-hooks`. push_hook_unproven: the trial push failed for another
+#              reason than our gate, as a broken hook or a remote that cannot be reached. Neither is asked for under
+#              --local-only, and nothing is installed by itself
 #   2. HOLD   a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
@@ -30,21 +27,19 @@
 # contract, and replaces none.
 # Auto-logs gate verdicts to repo-local & global ship_events.jsonl, with the precise cause in `detail`.
 set -euo pipefail
-# git shows every commit as it is stored, and not what refs/replace/* puts in its place.
-export GIT_NO_REPLACE_OBJECTS=1
-# Nor may the caller point git to another repository, index or history than that of the working directory.
-unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
-  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
-  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX GIT_SHALLOW_FILE
-# Nor to another configuration, program or repository on the forge. gh keeps its login where XDG_CONFIG_HOME says.
-if [ -z "${GH_CONFIG_DIR-}" ] && [ -n "${XDG_CONFIG_HOME-}" ]; then
-  export GH_CONFIG_DIR="$XDG_CONFIG_HOME/gh"
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+ENV_HARDENING="$SCRIPT_DIR/env-hardening.sh"
+if ! { [ -f "$ENV_HARDENING" ] && [ -r "$ENV_HARDENING" ]; }; then
+  echo "REJECT: env-hardening.sh not found: $ENV_HARDENING" >&2
+  exit 1
 fi
-unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_SSH_COMMAND GIT_SSH GIT_PROXY_COMMAND GIT_EXEC_PATH \
-  XDG_CONFIG_HOME GH_REPO
-for _v in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$_v"; done
-[ "${GIT_CONFIG_GLOBAL-}" = "/dev/null" ] || unset GIT_CONFIG_GLOBAL
-[ "${GIT_CONFIG_SYSTEM-}" = "/dev/null" ] || unset GIT_CONFIG_SYSTEM
+unset AHOO_SWARM_ENV_HARDENED # only the file itself may say that it ran to its end, not the caller
+# shellcheck source=env-hardening.sh
+. "$ENV_HARDENING"
+if [ "${AHOO_SWARM_ENV_HARDENED:-0}" != "1" ]; then
+  echo "REJECT: env-hardening.sh did not complete: $ENV_HARDENING" >&2
+  exit 1
+fi
 
 usage() {
   echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
@@ -87,28 +82,19 @@ RECEIPT=${POSITIONAL[1]}
 PR_BODY=${POSITIONAL[2]:-}
 PR_TITLE=${POSITIONAL[3]:-}
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 # shellcheck source=forge.sh
 . "$SCRIPT_DIR/forge.sh"
 
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 SLICE_CHECK="$PLUGIN_ROOT/skills/claude-collab/scripts/slice-check.py"
 CLAIM_CHECK="$PLUGIN_ROOT/skills/swarm-coordination/scripts/claim-check.py"
-PLUGIN_JSON=''
-for candidate in \
-  "$PLUGIN_ROOT/plugin.json" \
-  "$PLUGIN_ROOT/.antigravity-plugin/plugin.json" \
-  "$PLUGIN_ROOT/.claude-plugin/plugin.json" \
-  "$PLUGIN_ROOT/.codex-plugin/plugin.json"; do
-  if [ -f "$candidate" ]; then
-    PLUGIN_JSON=$candidate
-    break
-  fi
-done
-PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-# Empty means: no copy of the events outside of this repository.
-STATE_DIR="${AHOO_SWARM_STATE_DIR-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
+PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
+[ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
+PLUGIN_VER=$(jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
+# Empty means: no copy of the events outside of this repository.
+DEFAULT_STATE_DIR=$(default_state_dir "$GITDIR")
+STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 REPO=$(git rev-parse --show-toplevel)
 CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
@@ -179,571 +165,6 @@ if [ -n "$(git for-each-ref --count=1 refs/replace 2>/dev/null || true)" ] || [ 
   echo "REJECT: git replace refs or info/grafts present" >&2
   exit 1
 fi
-# Whatever is pushed passes the push gate once more, so git really has to run it: as the hook that `install-hooks` writes,
-# or by the line that a shared hook of core.hooksPath has for it. This script installs neither, which is up to the user.
-HOOK_MARKER='# ahoo-claude-swarm pre-push gate v1'
-is_gate_hook() {
-  [ -f "$1" ] && [ "$(sed -n '2{p;q;}' "$1" 2>/dev/null || true)" = "$HOOK_MARKER" ]
-}
-# Whether the script $1 runs `circuit-breaker.py pre-push` as a command, and ends with a failure when that refuses the push:
-# by `|| exit $?`, `|| { echo ...; exit 1; }`, `if ! ...; then exit 1; fi`, a later `exit $rc` or `[ $rc -ne 0 ] && exit 1`,
-# `set -e`, or because no other command follows. $2 is `errexit` when `sh -e` runs the script. No gate are a comment, a hint in
-# `echo`, and a call in `( ... )`, in front of `|| true`, `|| echo ...`, `|| exit 0`, `| tee log` or `&`, or in front of
-# another command that runs all the same. Nor is one that is never reached (behind `exit 0`, in `if false`, in a function that
-# nobody calls), or that does not get what git writes to the hook: with an input of its own (`</dev/null`), or behind
-# `exec </dev/null`, `cat`, `read`, `git lfs pre-push` or a filter that names no file, as `grep -q x` and `ref=$(cut -f3)`,
-# unless a pipe feeds it. What cannot be read as a script has none.
-has_manual_gate_line() {
-  python3 -B -I -S - "$1" "${2-}" 2>/dev/null <<'PY'
-import os
-import re
-import sys
-
-ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
-TOKEN = re.compile(
-    r"(?P<gap>(?:[ \t\r]|\\\n)+|#[^\n]*)|(?P<sent>\d*(?:&>>?|<<<|<<-?|<>|[<>]&|>>|>\||[<>]))|(?P<op>&&|\|\||[;&|()\n])"
-    r"""|(?P<word>(?:'[^']*'|"(?:[^"\\]|\\.)*"|\$\((?:[^()'"]|'[^']*'|"(?:[^"\\]|\\.)*")*\)|`[^`]*`|\\."""
-    r"""|[^\s;&|()<>'"\\`])+)""",
-    re.DOTALL,
-)
-PART = re.compile(r"""'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)|([^'"\\]+)""", re.DOTALL)
-INNER = re.compile(  # what a word starts by `$(...)` or backquotes: within "...", or outside of any quotes
-    r"""'[^']*'|\\.|"((?:[^"\\]|\\.)*)"|\$\(((?:[^()'"]|'[^']*'|"(?:[^"\\]|\\.)*")*)\)|`([^`]*)`""", re.DOTALL
-)
-ENDS = {"{": "}", "if": "fi", "while": "done", "until": "done", "for": "done", "select": "done", "case": "esac"}
-LEADS = ("{", "!", "if", "then", "elif", "else", "while", "until", "do")
-DEAD, FRESH, SPENT = range(3)  # a command is never reached, or finds what git writes to the hook, or finds that used up
-known = {}  # the variables that the script has set so far; `$?` becomes `$?N`, the exit code of command N
-defs = []  # the functions of the script, each as the group that is its body
-
-
-class Node:
-    def __init__(self, **fields):
-        self.__dict__.update(fields)
-
-
-def filled_in(text):
-    return re.sub(r"\$(?:(\w+|\?)|\{(\w+|\?)\})", lambda m: known.get(m.group(1) or m.group(2), m.group()), text)
-
-
-def plain(m):
-    single, double, escaped, bare = m.groups()
-    if double is not None:
-        return re.sub(r'\\([$`"\\\n])', lambda m: m.group(1).strip("\n"), filled_in(double))
-    if single is None:
-        return filled_in(bare) if escaped is None else escaped.strip("\n")
-    return single
-
-
-def with_set(options, args):
-    """The options of the shell after `set` with these words."""
-    args = list(args)
-    while args and re.match(r"[-+][A-Za-z]", args[0]):
-        word = args.pop(0)
-        names = {"errexit"} if "e" in word else set()
-        if "o" in word and args:
-            names.add(args.pop(0))
-        options = options | names if word[0] == "-" else options - names
-    return options
-
-
-def uses_up(raw, options):
-    """Whether what a word starts reads the standard input, as in `input=$(cat)`."""
-    texts = []
-    for double, bare, quoted in INNER.findall(raw):
-        texts += [bare, quoted, *(a or b for a, b in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", double))]
-    kept = dict(known)
-    try:
-        return any([commands_of(text + "\n", options)[1] for text in texts if text])
-    except ValueError:
-        return False
-    finally:
-        known.clear()
-        known.update(kept)
-
-
-# What reads the standard input unless a file is named: the letters of its options that take a value, those among them that
-# give the pattern or program (None when it has none, else that is its first word), and those with which it reads no input.
-FILTERS = {
-    "cat": ("", None, ""), "head": ("cn", None, ""), "tail": ("bcns", None, ""), "wc": ("", None, ""), "cut": ("bcdf", None, ""),
-    "sort": ("koSTt", None, ""), "uniq": ("fsw", None, ""), "sed": ("ef", "ef", "iI"), "jq": ("L", "", "n"),
-    **dict.fromkeys(("grep", "egrep", "fgrep"), ("ABCDdefm", "ef", "rR")),
-    **dict.fromkeys(("awk", "gawk", "mawk"), ("Ffv", "f", "")),
-}
-# The same for whole words, which may have their value behind `=` as well.
-LONG_VALUES = {
-    **dict.fromkeys("--arg --argjson --slurpfile --rawfile".split(), 2),
-    **dict.fromkeys(
-        "--regexp --file --expression --max-count --after-context --before-context --context --include --exclude --exclude-from "
-        "--exclude-dir --label --binary-files --directories --devices --lines --bytes --characters --fields --delimiter "
-        "--output-delimiter --sleep-interval --pid --key --field-separator --output --buffer-size --temporary-directory "
-        "--parallel --batch-size --sort --skip-fields --skip-chars --check-chars --assign --line-length --indent --library-path".split(), 1
-    ),
-}
-LONG_GIVING = ("--regexp", "--file", "--expression")
-LONG_IDLE = ("--recursive", "--dereference-recursive", "--in-place", "--null-input", "--help", "--version")
-
-
-def reads_input(program, args):
-    """Whether one of FILTERS reads the standard input, because no file is named for it, or `-` is."""
-    valued, giving, idle = FILTERS[program]
-    left, words, needs_first, is_idle = list(args), [], giving is not None, False
-    while left:
-        word = left.pop(0)
-        if word == "--":
-            words += left
-            break
-        if word[:1] != "-" or word == "-":
-            words.append(word)
-        elif word[:2] == "--":
-            name, eq, _ = word.partition("=")
-            del left[: LONG_VALUES.get(name, 0) if valued and not eq else 0]  # to `wc`, --bytes is a mere switch
-            needs_first, is_idle = needs_first and name not in LONG_GIVING, is_idle or name in LONG_IDLE
-        else:  # `-qe x`, `-d:`: each letter is an option, up to the first with a value
-            at = next((i for i, letter in enumerate(word) if letter in valued), len(word))
-            del left[: 1 if at == len(word) - 1 else 0]
-            is_idle = is_idle or any(letter in idle for letter in word[1:at])
-            needs_first = needs_first and word[at : at + 1] not in tuple(giving)
-    first, files = words[:1] if needs_first else [], words[1:] if needs_first else words
-    if program == "jq":
-        files = [] if {"--args", "--jsonargs"} & set(args) else files
-        if is_idle:  # `jq -n` reads only what `input` and `inputs` ask for
-            is_idle = not any(re.search(r"\binputs?\b", word) for word in first)
-    elif program.endswith("awk"):
-        files = [word for word in files if not ASSIGNMENT.match(word)]
-        is_idle = is_idle or any(re.fullmatch(r"\s*BEGIN\s*\{[^{}]*\}\s*", word) for word in first)
-    return not is_idle and (not files or bool({"-", "/dev/stdin"} & set(files)))
-
-
-def drains(c, function, is_nested, raws):
-    """Whether a command uses up the standard input of the hook, or puts another one in its place."""
-    if c.argv == ["exec"]:
-        return c.is_redirected and not is_nested
-    if c.from_pipe:
-        return False
-    if any(uses_up(raw, c.options) for raw in raws):
-        return True
-    if c.is_redirected or not c.argv:
-        return False
-    if function:
-        return function.spent
-    argv = list(c.argv)
-    while argv[:1] == ["command"]:
-        del argv[0]
-        while argv and re.match(r"-[A-Za-z-]", argv[0]):
-            option = argv.pop(0)
-            if re.search(r"[vV]", option):  # it only looks for one
-                return False
-            if option == "--":
-                break
-    if not argv:
-        return False
-    program, args = os.path.basename(argv[0]), argv[1:]
-    if program in ("read", "mapfile", "readarray"):  # with -u from another place
-        return not any(re.match(r"-[A-Za-z]*u", arg) for arg in args)
-    if program in FILTERS:
-        return reads_input(program, args)
-    is_lfs = program == "git-lfs" and args[:1] == ["pre-push"] or program == "git" and args[:2] == ["lfs", "pre-push"]
-    return is_lfs or program in ("tee", "xargs", "tr") or is_gate(c.words)
-
-
-def commands_of(text, options):
-    """The commands of a script, and whether they use up its standard input. Each has its `words` (`argv`: without the
-    assignments in front), the operator `op` behind it, the keywords `lead` in front, the `groups` around it, up to the
-    `function` that it belongs to (`base` of them open before those keywords, and the branch of each in `arms`), the shell
-    `options` that hold there, and `flow`: whether it is reached, and what it then finds on the standard input."""
-    commands, stack, top, lead, name = [], [], Node(spent=False), [], ""
-    words, raws, base, at, is_target, is_redirected, truth, flow = [], [], 0, 0, False, False, None, FRESH
-
-    def link():
-        """The operator in front of what comes next, unless a keyword stands between them."""
-        return commands[-1].op if commands and not set(lead) - {"!"} else ";"
-
-    def is_skipped(by):  # `true || x` and `false && x` never run x; `truth` is what the last command surely says
-        return by in ("&&", "||") and truth is (by == "||")
-
-    def begin(word, end, is_sub):
-        nonlocal flow, name
-        by, is_piped = link(), bool(commands) and commands[-1].op == "|"
-        group = Node(word=word, end=end, name=name, number=len(commands), after="", arm=0, ends=[], entry=flow)
-        group.is_sub, group.is_piped, group.hangs = is_sub or is_piped, is_piped, by in ("&&", "||")
-        group.tests, group.status = word in ("if", "while", "until"), known.get("?", "0")
-        group.is_redirected = group.has_else = group.spent = group.returns = group.stops = False
-        if name:  # what is in a function runs when it is called
-            defs.append(group)
-            flow, known["?"] = FRESH, ""
-        elif is_skipped(by):
-            flow = DEAD
-        group.rest, name = flow, ""  # rest: how the branch is reached that no test has let run so far
-        stack.append(group)
-
-    def turn(word):
-        """Go on to `then`, `do`, `elif` or `else` of the innermost group."""
-        nonlocal flow
-        group = stack[-1]
-        group.tests = word == "elif"
-        if word in ("elif", "else"):
-            group.ends.append(flow)
-            group.arm, group.has_else, flow = group.arm + 1, word == "else", group.rest
-        elif group.word in ("if", "while", "until"):
-            group.rest = DEAD if truth is True else flow
-            if truth is (group.word == "until"):
-                flow = DEAD
-
-    def close(op, is_redirected):
-        nonlocal flow, truth
-        group, truth = stack.pop(), None
-        group.after, group.is_redirected = op, is_redirected
-        has_own_input = is_redirected or group.is_piped or bool(group.name)
-        if group.end in ("fi", "esac"):
-            flow = max([*group.ends, flow, DEAD if group.has_else else group.rest])
-        if group.name:
-            group.stops, known["?"] = flow == DEAD and not group.returns, group.status
-        if has_own_input:
-            flow = min(flow, group.entry)
-        elif group.spent:
-            (stack[-1] if stack else top).spent = True
-        if group.name or group.end in (")", "done") or group.is_sub or op in ("|", "&"):  # to leave it leaves not the hook
-            flow = SPENT if group.entry and group.spent and not has_own_input else group.entry
-        elif group.hangs:
-            flow = max(flow, group.entry)
-
-    while at < len(text):
-        m = TOKEN.match(text, at)
-        if m is None:
-            raise ValueError("this is no word of a shell")
-        at, kind, op = m.end(), m.lastgroup, m.group()
-        if kind == "sent":
-            is_target, is_redirected = True, is_redirected or re.match(r"0?<", op) is not None
-        elif kind == "word":
-            words += [] if is_target else [PART.sub(plain, op)]
-            raws.append(op)
-            is_target = False
-        elif kind == "op":
-            parens = re.compile(r"[ \t]*\)").match(text, at)
-            if op == "(" and parens and words and re.fullmatch(r"[\w.:-]+", words[-1]):
-                at, name = parens.end(), words.pop()  # `name()`: its body follows
-                continue
-            if words and words[0] in ENDS.values():
-                if stack and stack[-1].end == words[0]:
-                    close(op, is_redirected)
-                words = []
-            if not words:
-                if op != "(" and commands and commands[-1].op in (")", ";", "\n"):
-                    commands[-1].op = op  # what follows a group follows its last command
-            else:
-                base = base if lead else len(stack)
-                while words and words[0] in LEADS:
-                    if words[0] in ENDS:
-                        begin(words[0], ENDS[words[0]], False)
-                    elif stack and words[0] != "!":
-                        turn(words[0])
-                    lead.append(words.pop(0))
-                if words:
-                    if words[0] in ENDS:
-                        begin(words[0], ENDS[words[0]], False)
-                    if words in (["exit"], ["return"]):
-                        words.append(known.get("?", "0"))
-                    by, before = link(), truth
-                    argv = words[next((i for i, word in enumerate(words) if not ASSIGNMENT.match(word)), len(words)) :]
-                    if op == ")" and stack and stack[-1].end == "esac":  # the pattern of a branch
-                        group, argv = stack[-1], []
-                        group.ends += [flow] if group.arm else []
-                        group.arm, group.has_else, flow = group.arm + 1, group.has_else or words[-1] == "*", group.rest
-                    depth = max((i + 1 for i, group in enumerate(stack) if group.name), default=0)
-                    c = Node(words=words, argv=argv, op=op, lead=lead, base=max(base - depth, 0), options=options)
-                    c.function, c.groups = stack[depth - 1] if depth else None, tuple(stack[depth:])
-                    c.arms, c.is_test = tuple((g.arm, g.tests) for g in c.groups), any(g.tests for g in c.groups)
-                    c.number, c.flow = len(commands), DEAD if is_skipped(by) else flow
-                    c.from_pipe, c.is_redirected = bool(commands) and commands[-1].op == "|", is_redirected
-                    called = next((d for d in reversed(defs) if argv[:1] == [d.name]), None)
-                    if c.flow and drains(c, called, any(g.is_sub for g in stack), raws):
-                        flow = (stack[-1] if stack else top).spent = SPENT
-                    if c.flow and depth and argv[:1] == ["return"]:
-                        c.function.returns = True
-                    is_end = argv[:1] in (["exit"], ["return"]) or argv[:1] == ["exec"] and len(argv) > 1
-                    is_sure = by not in ("&&", "||") or before is not None
-                    if c.flow and (is_end or called and called.stops) and is_sure and "|" not in (by, op) and op != "&":
-                        flow = DEAD
-                    truth = {":": True, "true": True, "false": False}.get("".join(argv[:1]))
-                    truth = not truth if truth is not None and lead[-1:] == ["!"] else truth
-                    if by in ("&&", "||") and before is not (by == "&&") and truth is not (by == "||"):
-                        truth = before
-                    commands.append(c)
-                    known["?"] = "$?%d" % c.number
-                    if words[0] == "set":  # where it may not run, it only takes away
-                        changed = with_set(options, words[1:])
-                        options = options & changed if stack or by in ("&&", "||") else changed
-                    given = words[1:] if words[0] in ("export", "readonly", "local", "declare") else words
-                    if all(map(ASSIGNMENT.match, given)):
-                        known.update(word.split("=", 1) for word in given)
-                    lead, name = [], ""
-            if op == "(":
-                name = ""
-                begin("(", ")", not words)
-            elif op == ")" and stack and stack[-1].end == ")":
-                close(op, False)
-            words, raws, is_target, is_redirected = [], [], False, False
-    return commands, top.spent
-
-
-def is_gate(words):
-    words = list(words)
-    while words and ASSIGNMENT.match(words[0]):
-        del words[0]
-    if words[:1] == ["exec"]:
-        del words[0]
-    if words and os.path.basename(words[0]) == "env":
-        del words[0]
-        while words and ASSIGNMENT.match(words[0]):
-            del words[0]
-    if words and re.fullmatch(r"python3(?:\.\d+)?", os.path.basename(words[0])):
-        del words[0]
-        while words and re.fullmatch(r"-[BIESsu]+", words[0]):
-            del words[0]
-    return len(words) > 1 and os.path.basename(words[0]) == "circuit-breaker.py" and words[1] == "pre-push"
-
-
-def in_subshell(c):  # where `exit` does not end the hook
-    return any(g.is_sub or g.after in ("|", "&") for g in c.groups)
-
-
-def reads(words, chain):
-    return any(int(n) in chain for word in words for n in re.findall(r"\$\?(\d+)", word))
-
-
-def says_refused(c, chain):
-    """What `[ $? -ne 0 ]` tells of a command in `chain`: True when it holds for a failure, False when it holds for a
-    success, as `[ $? -eq 0 ]` does, and None for any other command or comparison."""
-    m = re.fullmatch(r"(?:\[\[?|test) \$\?(\d+) (-ne|!=|-eq|==?) 0(?: \]\]?)?", " ".join(c.words))
-    if m is None or int(m.group(1)) not in chain:
-        return None
-    return (m.group(2) in ("-ne", "!=")) != (c.lead[-1:] == ["!"])
-
-
-# How commands end when the gate among them fails (`mode`): "hook" are those of the script itself, which has to end with a
-# failure; a function either ends the whole hook ("exit"), or at least fails, which its caller has to heed ("return").
-
-
-def is_stop(c, chain, mode):
-    """`exit`, or `return` in a function, with a nonzero number or with the exit code of one of the commands in `chain`.
-    Outside of a function, bash only complains about `return`, and goes on."""
-    stops = ("exit", "return") if mode == "return" else ("exit",)
-    if c.words[0] not in stops or c.op in ("|", "&") or in_subshell(c):
-        return False
-    return reads(c.words[1:2], chain) or c.words[1].isdigit() and int(c.words[1]) % 256 > 0
-
-
-def branch_stops(run, at, groups, chain, mode):
-    """Whether the `then` branch or `{ ...; }` that begins here surely ends them with a failure."""
-    body = []
-    for c in run[at:]:
-        is_other = c.base == len(groups) and c.lead[:1] in (["else"], ["elif"])
-        if c.groups[: len(groups)] != groups or body and is_other:
-            break
-        body.append(c)
-    exits = [i for i, c in enumerate(body) if c.flow and (c.words[0] in ("exit", "return") or c.argv[:1] == ["exec"] != c.argv)]
-    return all(is_stop(body[i], chain, mode) for i in exits) and any(
-        body[i].groups == groups and (i == 0 or body[i - 1].op in (";", "\n")) for i in exits
-    )
-
-
-def reacts(run, at, chain, mode):
-    """Whether what stands behind `||` ends them with a failure."""
-    if at >= len(run):
-        return False
-    c = run[at]
-    if c.lead[:1] == ["{"]:
-        return branch_stops(run, at, c.groups[: c.base + 1], chain, mode)
-    return not c.lead and is_stop(c, chain, mode)
-
-
-def aborts(run, at, mode):
-    """Whether they end with a failure when the gate at this place does."""
-    gate, head, end = run[at], at, at
-    while head and run[head - 1].op == "|":
-        head -= 1
-    lead = run[head].lead
-    if in_subshell(gate) or gate.op == "|" and "pipefail" not in gate.options:
-        return False
-    if gate.is_test:  # `$?` is 0 behind `if ! gate; then`, so only a number counts there
-        return lead[-2:] == ["if", "!"] and gate.op in (";", "\n") and branch_stops(run, at + 1, gate.groups, (), mode)
-    if "!" in lead:
-        return False
-    if gate.argv[:1] == ["exec"] and head == at and gate.op not in ("|", "&"):
-        return True
-    while run[end].op in ("|", "&&"):
-        end += 1
-        if end == len(run) or run[end].groups != gate.groups:
-            return False
-    last, behind, chain = run[end], end + 1, {c.number for c in run[at : end + 1]}
-    if last.op == "&":
-        return False
-    is_alone = all(c.op == "|" for c in run[at:end])  # errexit ignores a failure in front of `&&`
-    is_strict = mode == "hook" and "errexit" in gate.options and not any(g.after in ("||", "&&") for g in gate.groups)
-    if last.op == "||":
-        if reacts(run, behind, chain, mode):
-            return True
-    elif is_alone and is_strict:
-        return True
-    elif behind == len(run):
-        return mode != "exit" and not any(g.end == "done" for g in gate.groups)
-    for i in range(behind, len(run)):  # `rc=$?`, and what is made of it, on the way that leads on from the gate
-        c = run[i]
-        is_ahead = (c.groups[: c.base], c.arms[: c.base]) == (gate.groups[: c.base], gate.arms[: c.base])
-        if not c.flow or not is_ahead or run[i - 1].op in ("|", "&&") or run[i - 1].op == "||" and i > behind:
-            continue
-        if reads(c.words, chain) and is_stop(c, chain, mode) and run[i - 1].op != "||":
-            return True
-        is_refused = says_refused(c, chain)
-        if c.lead[:1] == ["if"]:
-            if is_refused and c.op in (";", "\n") and branch_stops(run, i + 1, c.groups, chain, mode):
-                return True
-        elif (is_refused and c.op == "&&" or is_refused is False and c.op == "||") and reacts(run, i + 1, chain, mode):
-            return True
-    return False
-
-
-asked = {}  # the answers of `has_gate` so far
-
-
-def has_gate(name, mode, has_input, place):
-    """What `guards` says of the body of a function; of two by the same name, either may be the one that is called. Each way
-    to call it is looked into once, or nested helpers would take forever. Until the answer is known it is a no: no function
-    has a gate because it calls itself."""
-    key = (name, mode, has_input, place)
-    if key not in asked:
-        asked[key] = False
-        bodies = [[c for c in commands if c.function is d] for d in defs if d.name == name and d.number <= place]
-        asked[key] = all(guards(body, mode, has_input, place) for body in bodies)
-    return asked[key]
-
-
-def guards(run, mode, has_input=True, place=None):
-    """Whether these commands, the script itself or the body of a function, come to a gate that gets what git has written to
-    the hook, and end with a failure when that refuses. The functions that are defined up to `place` can be called."""
-    for at, c in enumerate(run):
-        limit = c.number if place is None else place
-        is_call = any(c.argv[:1] == [d.name] and d.number <= limit for d in defs)
-        if not c.flow or not is_call and not is_gate(c.words):
-            continue
-        is_left = has_input and c.flow == FRESH and not any(g.is_redirected for g in c.groups)
-        is_fed = not c.is_redirected and (c.from_pipe or is_left)
-        if not is_call:
-            if is_fed and aborts(run, at, mode):
-                return True
-            continue
-        # By the last function that can be called, so that all calls behind it share their answers.
-        name, last = c.argv[0], max(d.number for d in defs if d.number <= limit)
-        is_own = not in_subshell(c) and not c.from_pipe and c.op not in ("|", "&")
-        if is_own and has_gate(name, "exit", is_fed, last) or has_gate(name, "return", is_fed, last) and aborts(run, at, mode):
-            return True
-    return False
-
-
-def script_guards():
-    """What `guards` says of the script itself. Where functions call each other, a no may rest on one whose answer was not
-    known yet, so every no is asked again as long as that brings a new yes."""
-    run = [c for c in commands if c.function is None]
-    while True:
-        before = sum(asked.values())
-        if guards(run, "hook"):
-            return True
-        if sum(asked.values()) == before:
-            return False
-        for key in [key for key, answer in asked.items() if not answer]:
-            del asked[key]
-
-
-with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-    text = f.read(1 << 20) + "\n"
-options = frozenset(sys.argv[2:])
-flags = re.match(r"#![^\n]*?\s(-(?!S\b)[A-Za-z][^\n]*)", text)  # `#!/bin/sh -e`, `#!/usr/bin/env -S bash -eu`
-options = with_set(options, flags.group(1).split()) if flags else options
-text = re.sub(r"(?m)(^|;)([ \t]*)function[ \t]+([\w.:-]+)[ \t]*(?:\([ \t]*\))?", r"\1\2\3() ", text)
-# The text of a here-document is no command.
-heredoc = r"(?<!<)(<<-?[ \t]*(['\"]?)([\w.-]+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n)"
-commands = commands_of(re.sub(heredoc, r"\1", text, flags=re.DOTALL), options)[0]
-sys.exit(0 if script_guards() else 1)
-PY
-}
-# Husky v9 has core.hooksPath lead to .husky/_, whose files it generates anew whenever it is installed. Each of them runs
-# the hook of the user by the same name in .husky with `sh`, so that one need not be executable. Prints it for the wrapper
-# $1, and nothing for any other hook.
-husky_user_hook() {
-  local dir=${1%/*}
-  [ "${dir##*/}" = _ ] || return 0
-  if [ -f "$dir/h" ] || [ -f "$dir/husky.sh" ] || [ "$(basename "${dir%/*}")" = .husky ]; then
-    printf '%s/%s\n' "${dir%/*}" "${1##*/}"
-  fi
-}
-is_gate() {
-  is_gate_hook "$1" || has_manual_gate_line "$1"
-}
-# Whether the hook of the user behind the wrapper of Husky has the gate. `h` of Husky v9 runs it with `sh -e`, and will do
-# so in a fresh worktree, where .husky/_ is not there yet.
-is_husky_gate() {
-  local dir=${eff_hook%/*} opts=''
-  if [ ! -e "$dir" ] || grep -Eq '^[^#]*sh[[:space:]]+-e' "$dir/h" 2>/dev/null; then opts=errexit; fi
-  [ -f "$user_hook" ] && { is_gate_hook "$user_hook" || has_manual_gate_line "$user_hook" "$opts"; }
-}
-is_effective_gate_hook() {
-  [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ] || return 1
-  if is_gate "$1"; then
-    return 0
-  fi
-  [ -n "$user_hook" ] && grep -Eq '^[^#]*(/h([^[:alnum:]_.-]|$)|husky\.sh|dirname)' "$1" 2>/dev/null && is_husky_gate
-}
-# What to do when .husky/pre-push has the gate line already, and only the wrapper that runs it is at fault. Else it fails.
-husky_wrapper_hint() {
-  [ -n "$user_hook" ] && is_husky_gate || return 1
-  if [ ! -e "$eff_hook" ]; then
-    echo "The gate line is already in $user_hook, but the Husky wrapper $eff_hook is missing (it is not committed), so git runs no pre-push hook in this worktree."
-    echo "Run the Husky install step in this worktree, e.g.:"
-    echo "  (cd \"$REPO\" && npm install)"
-  elif [ ! -x "$eff_hook" ]; then
-    echo "The gate line is already in $user_hook, but the Husky wrapper $eff_hook is not executable, so git does not run it."
-    echo "Make it executable, or remove ${eff_hook%/*} and run the Husky install step (e.g. npm install) in this worktree:"
-    echo "  chmod +x \"$eff_hook\""
-  else
-    return 1
-  fi
-}
-# The line that a hook of the user needs, where it belongs, and what to write when another command wants the same input.
-gate_line_hint() {
-  local line="python3 -B -I -S \"$CB\" pre-push --remote \"\$1\" --url \"\$2\" || exit \$?"
-  printf '%s\n' "  $line" \
-    "It belongs at the top of the hook, before any exit, exec, or command that reads standard input (e.g. git lfs pre-push)." \
-    "When such a command runs in the hook as well, read the input once, and pass it on to both:" \
-    "  input=\$(cat)" \
-    "  printf '%s\\n' \"\$input\" | $line" \
-    "  printf '%s\\n' \"\$input\" | git lfs pre-push \"\$@\" || exit \$?"
-}
-eff_hook=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null || echo "")
-user_hook=$(husky_user_hook "$eff_hook")
-if is_gate_hook "$GITDIR/hooks/pre-push"; then
-  if ! is_effective_gate_hook "$eff_hook"; then
-    log_event "REJECT" "hooks_path_bypass"
-    echo "REJECT: hooks_path_bypass: git runs ${user_hook:-${eff_hook:-no hook}} before a push, and not the push gate in $GITDIR/hooks/pre-push; unset core.hooksPath, or run circuit-breaker.py install-hooks again" >&2
-    husky_wrapper_hint >&2 || true
-    exit 1
-  fi
-elif [ "$LOCAL_ONLY" = 0 ] && ! is_effective_gate_hook "$eff_hook"; then
-  log_event "HOLD" "push_hook_missing"
-  echo "HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${user_hook:-${eff_hook:-no effective hook}})"
-  if husky_wrapper_hint; then
-    :
-  elif [ -n "$user_hook" ]; then
-    echo "Husky runs $user_hook before a push. Add this line to that file, and not to the wrapper that Husky generates:"
-    gate_line_hint
-  else
-    echo "Install it once in this repository (or add the pre-push line to your shared core.hooksPath hook):"
-    echo "  python3 -B -I -S \"$CB\" install-hooks --cwd \"$REPO\""
-    echo "The pre-push line for a shared hook is:"
-    gate_line_hint
-  fi
-  exit 75
-fi
 DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||' || echo "")
 if [ "$BRANCH" = "$BASE" ] || { [ -n "$DEFAULT_BRANCH" ] && [ "$BRANCH" = "$DEFAULT_BRANCH" ]; }; then
   log_event "REJECT" "push_to_base_branch"
@@ -794,6 +215,53 @@ fi
 # The commit that every check below is about. Another process can move the ref meanwhile, so step 10 looks again, and
 # ship.sh compares it with the remote before it pushes.
 BASE_SHA=$(git rev-parse --verify "$up^{commit}")
+
+# Whatever is pushed passes the push gate once more, so git really has to run it. No text of a hook proves that, but a trial
+# push does, with the configuration and the hooks of the real one. Nobody has a token for its branch, so our gate refuses
+# and names it. Because of --dry-run nothing is sent, and nothing is installed here either: that is up to the user.
+if [ "$LOCAL_ONLY" = 0 ]; then
+  mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true # without swarm state the hook allows everything
+  probe="refs/heads/ahoo-gate-probe-$$-$(date +%s)"       # never created
+  probe_rc=0
+  probe_out=$(env -u AHOO_SWARM_SKIP_PUSH_GATE git -C "$REPO" \
+    push --dry-run origin "HEAD:$probe" 2>&1 </dev/null) || probe_rc=$?
+  # The line that a shared hook needs, as `install-hooks` prints it too.
+  # shellcheck disable=SC2016
+  delegate='h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?'
+  if [ "$probe_rc" -eq 0 ]; then
+    log_event "HOLD" "push_hook_missing"
+    echo "HOLD: push_hook_missing: git runs no push gate here: a trial push (--dry-run) without a push token went through"
+    echo "Install it once in this repository:"
+    echo "  python3 -B -I -S \"$CB\" install-hooks --cwd \"$REPO\""
+    hooks_dir=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks)
+    hooks_dir=$(cd "$hooks_dir" 2>/dev/null && pwd -P || printf '%s\n' "$hooks_dir")
+    case "$hooks_dir/" in
+      "$GITDIR"/*|"$(cd "$GITDIR" && pwd -P)"/*) ;;
+      # .git/hooks is a link to there, so that line would call itself. install-hooks says what to do.
+      "$(cd "$GITDIR/hooks" 2>/dev/null && pwd -P || printf '%s\n' "$GITDIR")"/) ;;
+      *)
+        hook_file="$hooks_dir/pre-push"
+        # Husky writes all that is in `_` anew, and runs the hook beside that directory.
+        [ "${hooks_dir##*/}" != _ ] || hook_file="${hooks_dir%/_}/pre-push, which Husky runs,"
+        echo "core.hooksPath leads git to shared hooks. Then add this line to $hook_file"
+        echo "before any exit, exec, or command that reads standard input:"
+        printf '  %s\n' "$delegate" ;;
+    esac
+    exit 75
+  fi
+  case "$probe_out" in
+    *"PUSH_GATE ref=$probe reason="*) ;;
+    *)
+      log_event "HOLD" "push_hook_unproven"
+      echo "HOLD: push_hook_unproven: a trial push (--dry-run) failed (exit $probe_rc) before the push gate could refuse it:"
+      LC_ALL=C sed -E -e 's|://[^/@[:space:]]+@|://|g' -e 's/^(.{200}).*/\1.../' -e 's/^/  /' -e 12q <<<"$probe_out"
+      echo "Next: mend what it says. Either origin cannot be reached or refuses you, or a pre-push hook fails by itself. A gate"
+      echo "that is unavailable is installed anew by: python3 -B -I -S \"$CB\" install-hooks --cwd \"$REPO\""
+      echo "A shared hook has to run the push gate first, by this line at its top:"
+      printf '  %s\n' "$delegate"
+      exit 75 ;;
+  esac
+fi
 
 # 2. What is shipped, and the slices in force: all of this branch, and that of --slice.
 HEAD_SHA=$(git rev-parse HEAD)

@@ -1458,10 +1458,10 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.deepEqual(global, []);
     assert.ok(!fs.existsSync(ledger));
 
-    // Only when nobody has said anything is it the one below HOME.
+    // Nor does a repository among temporary files write to the one below HOME when nobody has said anything.
     const usual = await repo.run("audit", { env: { HOME, AHOO_SWARM_STATE_DIR: undefined } });
     assertClear(usual);
-    assert.deepEqual(readLines(ledger), [usual.receipt]);
+    assert.ok(!fs.existsSync(ledger));
   });
 
   test("only the owner may read what a run leaves, and claude writes the repository as ever", async () => {

@@ -13,6 +13,14 @@ Use `claude-run.sh architect` (strictly `claude-opus-5-6`, `--effort xhigh`, def
    - Exact red-before-fix reproduction and contract test matrix.
 4. **Skip `--json-schema` for `architect`:** long-form architectural prose and tables degrade inside rigid JSON schemas.
 
+## Design Rules for Gates, Guards & Wrappers
+
+Put these into the prompt whenever the design holds a check that decides whether something may run, ship, or pass:
+
+1. **Never decide a security question by interpreting shell or program text.** Accept only an exact literal, a constant block that is compared as a whole, or behavior that was observed at run time. Whether git runs a hook is shown by `git push --dry-run`, not by reading the hook.
+2. **At the third fix for the same root cause, remove the premise.** A check that needs one more parser layer, option table, or special case for the same reason as twice before rests on something it cannot know. Ask what has to be true for the check to be needed at all, and design that away.
+3. **A wrapper fails closed when its child is missing, truncated, or empty.** An interpreter exits `0` on an empty file, so an exit code of `0` alone proves nothing. Require a completion marker that the child prints last, or a result that only a whole run can produce.
+
 ## Cross-Family Adversarial Design Loop
 
 For foundational architectural changes, run a fast `Gemini Neon (High)` heterogeneous critic against Opus's blueprint before writing code. Feed any concrete counterexample back into the **same** Opus session via `--resume` (`claude-run.sh architect -r <session_id> ...`) so Opus revises with full context at `--effort xhigh`. Never pass `-e max` (rejected with exit `64`), and never resume a non-`architect` session as `architect`.
