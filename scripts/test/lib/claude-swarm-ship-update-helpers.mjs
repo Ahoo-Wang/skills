@@ -54,9 +54,10 @@ let repoCount = 0;
  * recording reviews/critics and running S3 delivery scripts with stateful forge stubs.
  */
 export class Repo {
-  constructor({ base = "main", sliceId = "s-default", tier = "T2-localized" } = {}) {
+  constructor({ base = "main", sliceId = "s-default", tier = "T2-localized", installHook = true } = {}) {
     const dir = path.join(TMP, `repo-${++repoCount}`);
     this.dir = dir;
+    this.autoInstallHook = installHook;
     this.base = base;
     this.defaultSliceId = sliceId;
     this.defaultTier = tier;
@@ -179,6 +180,8 @@ export class Repo {
   }
 
   approve(more = {}, { defaultSlice = true, critic = true, base = `origin/${this.base}` } = {}) {
+    // ship-gate.sh holds without it. Not before now: some tests push by hand while they build the branch.
+    if (this.autoInstallHook && !fs.existsSync(path.join(this.git, "hooks/pre-push"))) this.mustCb("install-hooks");
     if (defaultSlice && (!fs.existsSync(this.slices) || !fs.readdirSync(this.slices).some((n) => n.endsWith(".json")))) {
       this.slice();
     }

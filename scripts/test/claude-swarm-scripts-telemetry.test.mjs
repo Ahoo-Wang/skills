@@ -8,7 +8,7 @@ import { describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
-  PLUGIN, CB, FINDINGS_SCHEMA, SCRIPTS, TMP, git, makeRepoWithOrigin, recordCritic, seedImplement, approve,
+  PLUGIN, CB, FINDINGS_SCHEMA, SCRIPTS, TMP, git, makeRepoWithOrigin, installPushHook, recordCritic, seedImplement, approve,
 } from "./lib/claude-swarm-scripts-helpers.mjs";
 
 describe("ahoo-claude-swarm scripts", () => {
@@ -176,6 +176,7 @@ except ProcessLookupError:
 
   test("v1.3.0: Gitea (gt) forge adapter works in ship-gate.sh, reconcile.sh, and sync-outcomes.sh", () => {
     const { work } = makeRepoWithOrigin("gitea-v13");
+    installPushHook(work);
     git(work, "checkout", "-qb", "feat/gt-work");
     fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 7\n");
     git(work, "commit", "-qam", "gitea edit");

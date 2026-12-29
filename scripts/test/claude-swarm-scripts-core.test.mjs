@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  PLUGIN, SCRIPTS, TMP, git, makeRepoWithOrigin, makeStubBin, seedImplement, approve,
+  PLUGIN, SCRIPTS, TMP, git, makeRepoWithOrigin, installPushHook, makeStubBin, seedImplement, approve,
 } from "./lib/claude-swarm-scripts-helpers.mjs";
 
 describe("ahoo-claude-swarm scripts", () => {
@@ -31,6 +31,7 @@ describe("ahoo-claude-swarm scripts", () => {
 
   test("ship-gate.sh accepts review and rereview receipts, rejects escalate_architecture, whitespace drift, base branch, and catches rename/UTF-8 overlap", () => {
     const { work } = makeRepoWithOrigin("gate");
+    installPushHook(work);
     const binClean = makeStubBin("clean", 'echo "[]"');
     const envClean = { ...process.env, PATH: `${binClean}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" };
 
@@ -452,6 +453,7 @@ describe("ahoo-claude-swarm scripts", () => {
 
   test("v1.2.0: ship-gate.sh resolves truncated >100-file PRs via REST API pagination and enforces base-scoped main-broken.json", () => {
     const { work } = makeRepoWithOrigin("gate-v12");
+    installPushHook(work);
     git(work, "checkout", "-qb", "feat/disjoint-ts");
     fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 1\n");
     git(work, "commit", "-qam", "edit app.py");
@@ -746,6 +748,7 @@ describe("ahoo-claude-swarm scripts", () => {
 
   test("v1.3.0: ship.sh enforces ship-gate.sh internally (zero bypass) and handles GitHub + Gitea auto-merge/open_manual", () => {
     const { origin, work } = makeRepoWithOrigin("ship-v13");
+    installPushHook(work);
     git(work, "checkout", "-qb", "feat/ship-test");
     fs.writeFileSync(path.join(work, "app.py"), "def f(x):\n    return 42\n");
     git(work, "commit", "-qam", "answer 42");

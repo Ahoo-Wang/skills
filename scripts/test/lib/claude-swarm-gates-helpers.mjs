@@ -66,8 +66,10 @@ ENV.HOME = path.join(TMP, "home");
 ENV.PATH = `${GH_NO_PRS}:${process.env.PATH}`;
 fs.mkdirSync(ENV.HOME);
 
+/** A push by the tests themselves stands for what the forge has merged: it runs no pre-push hook, as nothing there does. */
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 export const git = (cwd, ...args) =>
-  execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+  execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...(args[0] === "push" ? NO_HOOKS : []), ...args], {
     encoding: "utf8",
     env: ENV,
     stdio: ["ignore", "pipe", "pipe"],
@@ -82,7 +84,7 @@ export const nextRepoCount = () => ++repoCount;
  * recorded by approve(), at the latest when it is shipped: before that nothing is in .git/collab.
  */
 export class Repo {
-  constructor({ base = "main", origin = true } = {}) {
+  constructor({ base = "main", origin = true, installHook = origin } = {}) {
     const dir = path.join(TMP, `repo-${++repoCount}`);
     this.sidCount = 0;
     this.base = base;
@@ -112,6 +114,7 @@ export class Repo {
     git(this.work, "checkout", "-qb", "feat/x");
     write(path.join(this.work, "src/app.py"), "x = 1\n");
     this.commit();
+    if (installHook) this.mustCb("install-hooks"); // ship-gate.sh holds without it, and it leaves .git/collab alone
   }
 
   commit() {

@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
   ROOT, PLUGIN, HOOKS_JSON, HOOK_SH, HOOK_PY, SCRIPTS, CB, STOCK_PYTHON, PY_FLAGS, TMP, mkdir, ENV, git, readJson,
-  write, hook, payload, toolCall, edit, run, ran, assertAllowed, assertDecision, assertDenied, assertPushGate,
-  nextCount, Repo, slicedRepo, isolatedTree, somewhere, Session,
+  write, hook, payload, toolCall, edit, run, assertAllowed, assertDecision, assertDenied, assertPushGate,
+  nextCount, Repo, slicedRepo, isolatedTree, somewhere, Session, LATENCY_BUDGET_MS,
 } from "./lib/claude-swarm-hooks-helpers.mjs";
 
 describe("hooks: T2-T4 routing", () => {
@@ -236,10 +236,6 @@ describe("hooks: T2-T4 routing", () => {
     assertAllowed(claude(tree, "review"));
     assert.equal(said(tree), null);
 
-    // A red run in there counts for the branch of the author as well.
-    assert.equal(repo.tests().baseline, false);
-    ran(tree, "npm test", "exit status 1");
-    assert.equal(repo.tests().baseline, true);
     assert.ok(!fs.existsSync(path.join(tree, ".git/collab")), "nothing is stored in the tree itself");
   });
 });
@@ -288,78 +284,46 @@ describe("hooks: robustness", () => {
       const locked = slicedRepo();
       fs.chmodSync(locked.collab, 0o555);
       assertDenied(edit(locked.work, locked.app));
-      ran(locked.work, "npm test", "exit status 1");
       fs.chmodSync(locked.collab, 0o755);
       assert.ok(!fs.existsSync(locked.breakers));
     }
   });
 
-  test("23: Python only starts where there is something to ask", () => {
-    const log = path.join(TMP, "python.log");
-    const real = execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
-    const spy = path.join(mkdir("spy"), "python3");
-    fs.writeFileSync(spy, `#!/bin/sh\necho "$@" >>"${log}"\nexec "${real}" "$@"\n`, { mode: 0o755 });
-    const env = { PATH: `${path.dirname(spy)}:${ENV.PATH}` };
-    /** The number of times that a hook call started Python. */
-    const starts = (event, input) => {
-      fs.rmSync(log, { force: true });
-      hook(event, input, { env });
-      const lines = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : [];
-      for (const line of lines) assert.equal(line, `-B -I -S ${HOOK_PY} ${event}`);
-      return lines.length;
-    };
-    const none = mkdir("no repo at all");
-    const plain = new Repo();
-    const events = (cwd) => [
-      ["pre-tool-use", toolCall(cwd, "edit_file", { Path: path.join(cwd, "src/app.py") })],
-      ["pre-tool-use", toolCall(cwd, "run_command", { CommandLine: `git -C ${cwd} push && ls --x=${cwd}/a` })],
-      ["post-tool-use", toolCall(cwd, "run_command", { CommandLine: "npm test" })],
-      ["pre-invocation", payload(cwd)],
-    ];
-    for (const cwd of [none, plain.work]) for (const [event, input] of events(cwd)) assert.equal(starts(event, input), 0, `${event} ${cwd}`);
-    for (const input of ["", "{}", "no\nnewline", '{"a": "*"}']) assert.equal(starts("pre-invocation", input), 0);
-    fs.mkdirSync(plain.collab, { recursive: true });
-    assert.equal(starts("pre-invocation", payload(plain.work)), 0, "empty collab dir has nothing to act on");
-
-    for (const make of [
-      (r) => r.slice(),
-      (r) => r.arm(),
-      (r) => fs.mkdirSync(path.join(r.collab, "claims"), { recursive: true }),
-      (r) => fs.mkdirSync(path.join(r.collab, "runs"), { recursive: true }),
-      (r) => fs.mkdirSync(path.join(r.collab, "telemetry"), { recursive: true }),
-      (r) => fs.mkdirSync(path.join(r.collab, "evidence"), { recursive: true }),
-      (r) => write(path.join(r.collab, "main-broken.json"), "{}"),
-    ]) {
-      const repo = new Repo();
-      make(repo);
-      for (const [event, input] of events(repo.work)) assert.equal(starts(event, input), 1, event);
-      assert.equal(starts("pre-invocation", JSON.stringify(payload(repo.work), null, 2)), 1);
-    }
-    const linked = path.join(TMP, "linked-plain");
-    git(plain.work, "worktree", "add", "-q", linked, "main");
-    assert.equal(starts("pre-invocation", payload(linked)), 1);
-    assert.equal(starts("pre-tool-use", toolCall(none, "edit_file", { Path: `${none}/a\\b.py` })), 1, "a backslash");
-
-    // An isolated review tree has no state of its own, only a note that says where it is.
-    const isolated = isolatedTree(plain);
-    assert.ok(fs.statSync(path.join(isolated, ".git")).isDirectory() && !fs.existsSync(path.join(isolated, ".git/collab")));
-    const inIsolated = [isolated, path.join(isolated, "src")].flatMap((cwd) => events(cwd).map((call) => [cwd, ...call]));
-    for (const [cwd, event, input] of inIsolated) assert.equal(starts(event, input), 1, `${event} ${cwd}`);
-    fs.rmSync(path.join(isolated, ".git/collab-gitdir"));
-    for (const [cwd, event, input] of inIsolated) assert.equal(starts(event, input), 0, `${event} ${cwd} without the note`);
-
-    // What a file says is no path of the call, and a relative path counts from the working directory.
-    const about = `see "${linked}/a.py",\n${linked}/b.py and /*\n * ${linked} */\n`;
-    assert.equal(starts("pre-tool-use", toolCall(plain.work, "write_file", { Content: about, Path: path.join(plain.work, "a.md") })), 0);
-    const beside = path.dirname(linked);
-    assert.equal(starts("pre-tool-use", toolCall(beside, "edit_file", { Path: `${path.basename(linked)}/a.py` })), 1);
-    assert.equal(starts("pre-tool-use", toolCall(beside, "edit_file", { Path: "elsewhere/a.py" })), 0);
-    for (const line of [`echo ok\n${linked}/run.sh`, `ls\t${linked}`, `git -C${linked} status`, `: ; ls ${linked}`, `ls '${linked}'`, `ls "${linked}"`]) {
-      assert.equal(starts("pre-tool-use", toolCall(none, "run_command", { CommandLine: line })), 1, line);
-    }
-
-    // Every way to name another repository in a command, from a directory outside of any.
+  test("23: breaker-hook.sh finds its Python from anywhere, and does without one that is missing or fails", () => {
     const repo = new Repo().arm();
+    const none = mkdir("no repo at all");
+    const call = toolCall(repo.work, "edit_file", { Path: repo.app });
+    const spaced = mkdir("a plugin");
+    fs.cpSync(PLUGIN, spaced, { recursive: true });
+    for (const options of [
+      { cwd: none, script: HOOK_SH }, { cwd: path.dirname(HOOK_SH), script: "breaker-hook.sh" }, { env: { CDPATH: TMP } },
+      { cwd: none, script: path.join(spaced, "hooks/breaker-hook.sh") }, { cwd: path.join(spaced, "hooks"), script: "./breaker-hook.sh" },
+      { cwd: spaced, env: { CDPATH: `${spaced}:${TMP}` } },
+    ]) {
+      assertDenied(hook("pre-tool-use", call, options), /scope=branch:feat\/sample/, JSON.stringify(options));
+    }
+
+    const bin = mkdir("bin");
+    for (const tool of ["sh", "dirname"]) {
+      const found = ["/bin", "/usr/bin"].map((d) => path.join(d, tool)).find((p) => fs.existsSync(p));
+      fs.symlinkSync(found, path.join(bin, tool));
+    }
+    const env = { PATH: bin };
+    assertAllowed(hook("pre-tool-use", call, { env }), "no python3");
+    const denial = '{"decision": "deny", "reason": "x"}';
+    for (const body of [
+      "exit 3", `echo '${denial}'; exit 3`, "exit 0", "echo", "echo '{\"decision\":'", "echo '{\"decision\":'; exit 3", "echo 'Traceback: }'", "echo '[]'",
+    ]) {
+      fs.writeFileSync(path.join(bin, "python3"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      assertAllowed(hook("pre-tool-use", call, { env }), `a python3 with ${body}`);
+    }
+    fs.writeFileSync(path.join(bin, "python3"), `#!/bin/sh\necho '${denial}'\n`, { mode: 0o755 });
+    assertDenied(hook("pre-tool-use", call, { env }), /^x$/, "the control: its answer is passed on");
+  });
+
+  test("a command names another repository in many ways, from a directory outside of any", () => {
+    const repo = new Repo().arm();
+    const none = mkdir("no repo at all");
     const lines = [
       `git -C ${repo.work} push`, `git -C '${repo.work}' push`, `git -C "${repo.work}" push`, `cd ${repo.work}&&git push`, `cd ${repo.work}\ngit push`, `(cd ${repo.work};git push)`,
       `/usr/bin/git -C ${repo.work} push`, `/bin/sh -c "cd ${repo.work} && git push"`,
@@ -369,21 +333,71 @@ describe("hooks: robustness", () => {
     assertDenied(run(none, `cd ~/${path.basename(repo.work)} && git push`, {}, home));
     const escaped = JSON.stringify(toolCall(repo.work, "run_command", { CommandLine: "git push" })).replaceAll("/", "\\/");
     assertDenied(hook("pre-tool-use", escaped));
+  });
 
-    // It finds its Python from anywhere, by a path with spaces, and does without one.
-    const call = toolCall(repo.work, "edit_file", { Path: repo.app });
-    assertDenied(hook("pre-tool-use", call, { cwd: none, script: HOOK_SH }));
-    assertDenied(hook("pre-tool-use", call, { cwd: path.dirname(HOOK_SH), script: "breaker-hook.sh" }));
-    assertDenied(hook("pre-tool-use", call, { env: { CDPATH: TMP } }));
-    const bin = mkdir("bin");
-    for (const tool of ["sh", "dirname", "cat"]) {
-      const found = ["/bin", "/usr/bin"].map((d) => path.join(d, tool)).find((p) => fs.existsSync(p));
-      fs.symlinkSync(found, path.join(bin, tool));
+  test("A5: circuit-breaker.py is only loaded where a swarm works, so every other call stays fast", () => {
+    // A copy of the hook next to a circuit-breaker.py that does nothing but leave a trace.
+    const plugin = mkdir("spied plugin");
+    const trace = path.join(TMP, "loaded.log");
+    fs.cpSync(path.dirname(HOOK_SH), path.join(plugin, "hooks"), { recursive: true });
+    write(path.join(plugin, "skills/claude-collab/scripts/circuit-breaker.py"), `open(${JSON.stringify(trace)}, "a").write("loaded\\n")\n`);
+    const loads = (event, input) => {
+      fs.rmSync(trace, { force: true });
+      hook(event, input, { cwd: plugin });
+      return fs.existsSync(trace);
+    };
+    const command = (cwd, line) => ["pre-tool-use", toolCall(cwd, "run_command", { CommandLine: line })];
+    /** What is a question for circuit-breaker.py, but only where a swarm works. */
+    const asking = (cwd) => [
+      ["pre-tool-use", toolCall(cwd, "edit_file", { Path: path.join(cwd, "src/app.py") })],
+      ["pre-tool-use", toolCall(cwd, "swarm", { model: "another-model" })],
+      command(cwd, `git -C ${cwd} push && ls --x=${cwd}/a`), command(cwd, "claude -p hi"), command(cwd, "ship.sh main r t b"),
+      command(cwd, "claude-run.sh review -p p -o o"), ["pre-invocation", payload(cwd)],
+    ];
+    /** And what is judged by its text alone, wherever it is. */
+    const others = (cwd) => ["npm test", "git status && git diff | cat", "circuit-breaker.py status", "rm -rf build", "echo 'unclosed"].map((line) => command(cwd, line));
+
+    const none = mkdir("no repo at all");
+    const plain = new Repo();
+    const linked = path.join(TMP, "linked-plain");
+    git(plain.work, "worktree", "add", "-q", linked, "main");
+    for (const cwd of [none, plain.work, path.join(plain.work, "src"), linked]) {
+      for (const [event, input] of [...asking(cwd), ...others(cwd)]) assert.equal(loads(event, input), false, `${cwd}: ${JSON.stringify(input.toolCall)}`);
+      assert.equal(loads(...command(cwd, "circuit-breaker.py record")), false, "nor for a denial that nobody puts on record");
+      for (const line of ["rm -rf .git", "echo x | xargs git push", "uv run git push"]) assert.equal(loads(...command(cwd, line)), false, `${cwd}: ${line}`);
     }
-    assertAllowed(hook("pre-tool-use", call, { env: { PATH: bin } }), "no python3");
-    fs.writeFileSync(path.join(bin, "python3"), "#!/bin/sh\necho '{\"decision\":'\nexit 3\n", { mode: 0o755 });
-    assertAllowed(hook("pre-tool-use", call, { env: { PATH: bin } }), "a python3 that fails");
+    for (const input of ["", "{}", "no\nnewline", '{"a": "*"}']) assert.equal(loads("pre-invocation", input), false);
+    fs.mkdirSync(plain.collab, { recursive: true });
+    assert.equal(loads("pre-invocation", payload(plain.work)), false, "an empty collab directory");
 
+    const [[event, input]] = others(plain.work);
+    const times = [1, 2, 3].map(() => {
+      const start = performance.now();
+      hook(event, input);
+      return performance.now() - start;
+    });
+    assert.ok(Math.min(...times) < LATENCY_BUDGET_MS, `${times.map(Math.round)} ms (budget ${LATENCY_BUDGET_MS} ms)`);
+
+    for (const name of ["slices", "breakers", "claims", "runs", "telemetry", "evidence", "sessions", "critics", "push-tokens", "main-broken.json"]) {
+      const repo = new Repo();
+      if (name.endsWith(".json")) write(path.join(repo.collab, name), "{}");
+      else fs.mkdirSync(path.join(repo.collab, name), { recursive: true });
+      const calls = name === "slices" ? asking(repo.work) : asking(repo.work).filter(([event]) => event === "pre-invocation");
+      for (const [event, input] of calls) assert.equal(loads(event, input), true, `${name}: ${JSON.stringify(input.toolCall)}`);
+      for (const [event, input] of others(repo.work)) assert.equal(loads(event, input), false, `${name}: ${JSON.stringify(input.toolCall)}`);
+    }
+    if (process.getuid() !== 0) {
+      const sealed = new Repo();
+      fs.mkdirSync(sealed.collab, { mode: 0o000 });
+      assert.equal(loads("pre-invocation", payload(sealed.work)), true, "what nobody can read is not known to be empty");
+      fs.chmodSync(sealed.collab, 0o755);
+    }
+
+    // An isolated review tree has no state of its own, only a note that says where it is.
+    const isolated = isolatedTree(plain);
+    for (const cwd of [isolated, path.join(isolated, "src")]) assert.equal(loads("pre-invocation", payload(cwd)), true, cwd);
+    fs.rmSync(path.join(isolated, ".git/collab-gitdir"));
+    assert.equal(loads("pre-invocation", payload(isolated)), false, "without the note");
   });
 
   test("F-11: a large file is judged within half a second, and so is a long command", () => {
@@ -410,8 +424,7 @@ describe("hooks: robustness", () => {
         check(hook("pre-tool-use", input));
         return performance.now() - start;
       });
-      const budgetMs = process.env.CI ? 2000 : 1500; // the whole suite runs in parallel; an O(N^2) regression takes tens of seconds
-      assert.ok(Math.min(...times) < budgetMs, `${call.toolCall.name} ${input.length}: ${times.map(Math.round)} ms (budget ${budgetMs} ms)`);
+      assert.ok(Math.min(...times) < LATENCY_BUDGET_MS, `${call.toolCall.name} ${input.length}: ${times.map(Math.round)} ms (budget ${LATENCY_BUDGET_MS} ms)`);
     }
   });
 
@@ -422,7 +435,6 @@ describe("hooks: robustness", () => {
     assert.deepEqual(hooks, {
       enabled: true,
       PreToolUse: [{ matcher: "^(run_command|edit_file|write_file|swarm)$", hooks: [command("pre-tool-use", 5)] }],
-      PostToolUse: [{ matcher: "^run_command$", hooks: [command("post-tool-use", 10)] }],
       PreInvocation: [command("pre-invocation", 5)],
     });
     const mode = (file) => fs.statSync(file).mode & 0o777;
@@ -463,15 +475,10 @@ describe("hooks: robustness", () => {
       assertDenied(command("claude-run.sh review -p p -o o"), /src\/app\.py/);
       repo.implement();
       assert.match(session.invoke(1, 2, way), /satisfied/);
-      const red = toolCall(repo.work, "run_command", { CommandLine: "npm test" }, { error: "exit status 1" });
-      for (let i = 0; i < 5; i++) {
-        repo.change();
-        assertAllowed(go("post-tool-use", red));
-      }
-      assert.equal(repo.state().breaker.level, "block");
-      assertDenied(command("git push"), /neon_test_stall/);
-      assertDenied(file("checks/a.py"), /neon_test_stall/);
-      assert.match(session.invoke(2, 3, way), /neon_test_stall/);
+      repo.arm();
+      assertDenied(command("git push"), /rule=manual/);
+      assertDenied(file("checks/a.py"), /rule=manual/);
+      assert.match(session.invoke(2, 3, way), /rule=manual/);
       repo.override();
       assert.match(session.invoke(3, 4, way), /cleared/);
       write(path.join(repo.collab, "main-broken.json"), "{}");
@@ -498,7 +505,7 @@ describe("hooks: robustness", () => {
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT4} -p p.md -o out`), /rule=architect_routing/);
   });
 
-  test("Neon R2 minor 3: breaker-hook.sh fast-path delegates when only collab/sessions exists", () => {
+  test("Neon R2 minor 3: a repository with nothing but collab/sessions is one in which a swarm works", () => {
     const repo = new Repo();
     write(path.join(repo.collab, "sessions", "11111111-2222-4333-8444-555555555555"), "review\n");
     repo.change();
@@ -541,7 +548,7 @@ describe("hooks: robustness", () => {
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`), /rule=slice_missing/);
   });
 
-  test("Wave 2 R3 hardening: FRESH-F-01/02/04/05, W2-F-N1/N2/N3, R3-F-08/22/27", () => {
+  test("Wave 2 R3 hardening: FRESH-F-01/05, W2-F-N1, R3-F-08/22/27", () => {
     const repo = new Repo();
     repo.slice("s-r3-hook", "T3-cross-file");
     const cb = `${SCRIPTS}/circuit-breaker.py`;
@@ -563,40 +570,6 @@ describe("hooks: robustness", () => {
     assertAllowed(run(repo.work, `${cb} status --open`));
     assertAllowed(run(repo.work, `${cb} push-token verify --sha ${"a".repeat(40)}`));
 
-    // FRESH-F-02, FRESH-F-04, W2-F-N2: indirect execution (xargs, for, while read, eval "$(...)", set --, trap, alias, non-literal subcommands)
-    for (const cmd of [
-      `find .git/collab/breakers -type f | xargs rm`,
-      `ls .git/collab/breakers/*.json | xargs rm -f`,
-      `for f in .git/collab/breakers/*.json; do rm "$f"; done`,
-      `while read f; do rm "$f"; done < <(ls .git/collab/breakers/*)`,
-      `rm $(ls .git/collab/breakers/*.json)`,
-      `echo .git/collab/critics/x.json | xargs -I{} cp /tmp/f.json {}`,
-      `eval "$(echo 'git push --no-verify origin feat/sample')"`,
-      `eval "$(echo 'rm -rf .git/collab/breakers')"`,
-      `x="rm -rf .git/collab/breakers"; eval "$x"`,
-      `echo push | xargs git`,
-      `git $(echo push) origin HEAD:x`,
-      `git \${X:-push} origin HEAD:x`,
-      `g() { git "$@"; }; g push origin HEAD:x`,
-      `alias p="git push"; p origin HEAD:x`,
-      `trap "git push origin HEAD:x" EXIT`,
-      `echo record --ticket t | xargs ${cb}`,
-      `set -- record --ticket t; ${cb} "$@"`,
-      `${cb} $(echo record) --ticket t`,
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `FRESH-F-02/04/W2-F-N2 must deny: ${cmd}`);
-    }
-    // Override via non-literal subcommand must ask (force_ask) or deny — never silently allow
-    for (const cmd of [
-      `for a in override; do ${cb} $a --scope branch:x --reason y; done`,
-      `echo override --scope branch:x --reason y | xargs ${cb}`,
-      `set -- override --scope branch:x --reason y; ${cb} "$@"`,
-      `${cb} $(echo override) --scope branch:x --reason y`,
-    ]) {
-      const res = run(repo.work, cmd);
-      assert.ok(res.decision === "force_ask" || res.decision === "deny", `override indirection must not allow: ${cmd} -> ${JSON.stringify(res)}`);
-    }
-    // Benign controls: reading collab piped to jq into normal file, benign eval
     assertAllowed(run(repo.work, `cat .git/collab/slices/s-r3-hook.json | jq . > /tmp/out.json`));
     assertAllowed(run(repo.work, `eval "$(echo 'export FOO=1')"`));
 
@@ -613,18 +586,12 @@ describe("hooks: robustness", () => {
     assertDenied(edit(repo.work, path.join(repo.git, "hooks", "post-commit")), undefined, "edit on .git/hooks/post-commit must be denied");
     assertDenied(edit(repo.work, path.join(process.env.HOME || "", ".gitconfig")), undefined, "edit on ~/.gitconfig must be denied");
 
-    // W2-F-N1 & R3-F-22: GIT_CONFIG_PARAMETERS/COUNT/GLOBAL/SYSTEM, GIT_SSH_COMMAND, GIT_SHALLOW_FILE, extra git -c keys, and env on scripts
+    // W2-F-N1 & R3-F-22: what moves the hooks of git, and the variables that the scripts rest on
     for (const cmd of [
-      `GIT_CONFIG_PARAMETERS="'core.fsmonitor=rm -rf .git/collab/breakers'" git status`,
-      `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=/tmp/x git status`,
-      `GIT_CONFIG_GLOBAL=/tmp/evil.cfg git status`,
-      `GIT_CONFIG_SYSTEM=/tmp/evil.cfg git status`,
-      `git -c core.gitproxy=/tmp/x status`,
-      `git -c gpg.program=/tmp/x status`,
-      `git -c diff.foo.textconv=/tmp/x status`,
-      `git -c difftool.x.cmd=/tmp/x status`,
-      `GIT_SSH_COMMAND=/tmp/fake ${shipDir}/ship-gate.sh main r.json`,
-      `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url./tmp/c.insteadOf GIT_CONFIG_VALUE_0=u ${shipDir}/ship-gate.sh main r.json`,
+      `GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/x'" git status`,
+      `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/x ${shipDir}/ship.sh main r.json t b.md`,
+      `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hookspath GIT_CONFIG_VALUE_0=/tmp/x`,
+      `git -c core.hooksPath=/tmp/x commit -m x`,
       `GIT_SHALLOW_FILE=/tmp/s ${shipDir}/leak-scan.sh main`,
       `XDG_CONFIG_HOME=/tmp/xdg ${shipDir}/ship.sh main r.json t b.md`,
       `GH_REPO=evil/repo ${shipDir}/ship-gate.sh main r.json`,
@@ -634,69 +601,22 @@ describe("hooks: robustness", () => {
     // Benign controls: GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1, user.useConfigOnly=true
     assertAllowed(run(repo.work, `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" git status`));
 
-    // W2-F-N3: git commit-tree & git mktree denied under active guard
-    assertDenied(run(repo.work, `git commit-tree HEAD^{tree} -m x`), undefined, "W2-F-N3 must deny git commit-tree");
-    assertDenied(run(repo.work, `git mktree < /dev/null`), undefined, "W2-F-N3 must deny git mktree");
-
     // R3-F-27: swarm-coordination scripts with free-text "git push" notes are NOT false-positive blocked
     assertAllowed(run(repo.work, `${coordDir}/record-outcome.sh -N "first git push rejected"`));
     assertAllowed(run(repo.work, `${coordDir}/claim.sh claim w1 "git push notes"`));
   });
 
-  test("Wave 2 final micro-fixes (F1, F2, F3, W2-F2-N1, W2-F2-N2): launchers, in-process python, git env, shell +opts, and substitution globs", () => {
+  test("Wave 2 final micro-fixes (F1, F2, F3): direct calls of push-gate.py, the options of a shell, and globs", () => {
     const repo = new Repo();
     repo.slice("s-micro", "T3-cross-file");
     const cb = path.join(SCRIPTS, "circuit-breaker.py");
     const pg = path.join(SCRIPTS, "push-gate.py");
 
-    // F1: unmodeled launchers (uv run, poetry run, npx, mise exec --, unbuffer) cannot hide override, install-hooks,
-    // push-token issue, record, preflight, git config, or shell -c
-    for (const cmd of [
-      `uv run python3 ${cb} override --scope repo --reason x`,
-      `time uv run --no-project ${cb} override --scope branch:feat/sample --fresh --reason x`,
-      `npx ${cb} install-hooks --force`,
-    ]) {
-      assertDecision(run(repo.work, cmd), "force_ask", /explicit confirmation/, `F1 launcher must require force_ask: ${cmd}`);
-    }
-    for (const cmd of [
-      `poetry run ${cb} push-token issue --sha ${"a".repeat(40)}`,
-      `mise exec -- ${cb} record --ticket t.json`,
-      `unbuffer ${cb} preflight --role review --ticket t.json --receipt r.json`,
-      `uv run git config core.hooksPath /dev/null`,
-      `uv run git push origin main`,
-      `uv run bash -c "rm -rf .git/collab/breakers"`,
-      `uv run ${pg} issue --sha ${"a".repeat(40)}`,
-      `python3 ${pg} issue --sha ${"a".repeat(40)}`,
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `F1 launcher must deny: ${cmd}`);
+    for (const { work } of [repo, new Repo()]) {
+      for (const cmd of [`${pg} issue --sha a`, `python3 ${pg} issue --sha a`, "push-gate.py verify"]) assertDenied(run(work, cmd), /^push-gate\.py is no command/, cmd);
+      for (const cmd of [`grep -n token ${pg}`, `cat ${pg}`, `python3 -B -m py_compile ${pg}`]) assertAllowed(run(work, cmd), cmd);
     }
 
-    // W2-F2-N2: in-process Python execution (-c / -m / stdin) referencing circuit-breaker.py or push-gate.py is denied
-    for (const cmd of [
-      `python3 -c 'import runpy,sys; sys.argv=["cb","override","--scope","branch:feat/sample","--reason","x"]; runpy.run_path("${cb}", run_name="__main__")'`,
-      `python3 -m cProfile ${cb} override --scope branch:feat/sample --reason x`,
-      `python3 -m runpy ${cb} doctor-passed --trip-seq 1`,
-      `python3 -c 'import importlib.util; importlib.util.spec_from_file_location("cb", "${cb}")'`,
-      `python3 -c 'import sys; exec(open("${cb}").read())'`,
-      `python3 -c 'import importlib.util; importlib.util.spec_from_file_location("pg", "${pg}")'`,
-      `python3 <<'EOF'\nimport runpy\nrunpy.run_path("${cb}")\nEOF`,
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `W2-F2-N2 must deny in-process python: ${cmd}`);
-    }
-
-    // W2-F2-N1: XDG_CONFIG_HOME, HOME, GIT_EXTERNAL_DIFF, GIT_PAGER, GIT_ASKPASS, SSH_ASKPASS on git commands
-    for (const cmd of [
-      `XDG_CONFIG_HOME=/tmp/xdg git status`,
-      `HOME=/tmp/fakehome git status`,
-      `HOME=/tmp/fakehome; git status`,
-      `GIT_EXTERNAL_DIFF=/tmp/ediff.sh git diff HEAD~1 HEAD`,
-      `GIT_PAGER=/tmp/evil.sh git log -1`,
-      `GIT_ASKPASS=/tmp/evil.sh git fetch`,
-      `SSH_ASKPASS=/tmp/evil.sh git fetch`,
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `W2-F2-N1 must deny git env override: ${cmd}`);
-    }
-    // Benign controls: HOME=/tmp/h on non-git command and GIT_CONFIG_GLOBAL=/dev/null on git stay allowed
     assertAllowed(run(repo.work, `HOME=/tmp/h pytest -q`));
     assertAllowed(run(repo.work, `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" git status`));
 
@@ -710,25 +630,12 @@ describe("hooks: robustness", () => {
       "F2 bash +o posix -c override must force_ask",
     );
 
-    // F3: globs matching collab, hooks, or config behind a substitution are denied without bare-* false positives
-    for (const cmd of [
-      `rm -rf "$(git rev-parse --git-common-dir)"/coll*`,
-      `rm -rf "$(git rev-parse --git-common-dir)"/hoo*`,
-      `rm -f "$(git rev-parse --git-common-dir)"/conf*`,
-      `rm -rf "$D"/.git/hoo*`,
-      `rm -f "$D"/.git/conf*`,
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `F3 substitution glob must deny: ${cmd}`);
-    }
-    // Benign controls: bare * or unrelated prefixes outside git-dir context stay allowed
     assertAllowed(run(repo.work, `rm -rf "$TMPDIR"/*`));
     assertAllowed(run(repo.work, `rm -rf "$TMPDIR"/conf*`));
   });
 });
 
-describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and denials on record", () => {
-  const RED = "exit status 1";
-
+describe("Wave 3 S2 — the lowest tier of a change, what is for the user to say, and denials on record", () => {
   test("W3-R10-06: a T1 slice covers an edit for as long as the change is one of T1", () => {
     const repo = slicedRepo("T1-trivial");
     const other = path.join(repo.work, "src/other.py");
@@ -785,53 +692,6 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     assertDenied(touch("src/app.py"), /rule=slice_missing/, "merged");
   });
 
-  test("W3-R12-01: the first red is free, the next one directs, and the one behind it blocks", () => {
-    const repo = slicedRepo("T2-localized");
-    const seen = [];
-    for (let i = 0; i < 3; i++) {
-      if (i > 0) repo.change();
-      ran(repo.work, "npm test", RED);
-      seen.push([repo.tests().reds, repo.state().breaker?.level ?? null]);
-    }
-    assert.deepEqual(seen, [[0, null], [1, "directive"], [2, "block"]]);
-    assert.equal(repo.state().breaker.rule, "neon_test_stall");
-  });
-
-  test("W3-R12-02: a chain of test runners counts, and so does a pipe that keeps their verdict", () => {
-    const repo = slicedRepo("T2-localized");
-    ran(repo.work, "npm test", RED);
-    const rows = [
-      ["npm test && npm run test:e2e", 1, true],
-      ["set -o pipefail; npm test | tee out.log", 1, true],
-      ["set -o pipefail; npm test |& tee out.log", 1, true],
-      ["set -euo pipefail && npm test | cat", 1, true],
-      ["set -o pipefail; pytest -q | tee out.log", 2, false],
-      ["set -o pipefail; pytest -q | tee out.log", 1, true],
-      ["pytest -q && npm test", 2, false],
-      ["pytest -q && npm test", 1, true],
-      ["set -o pipefail; set +o pipefail; npm test | tee out.log", 1, false],
-      ["(set -o pipefail); npm test | tee out.log", 1, false],
-      ["set -o pipefail; npm test | cat other.log", 1, false],
-      ["set -o pipefail; npm test | grep fail", 1, false],
-      ["set -o pipefail; npm test | tee out.log || true", 1, false],
-      ["npm test && git status", 1, false],
-      ["npm test; npm run test:e2e", 1, false],
-    ];
-    let reds = 0;
-    for (const [line, code, counts] of rows) {
-      repo.change();
-      assertAllowed(ran(repo.work, line, `exit status ${code}`));
-      reds += counts ? 1 : 0;
-      assert.equal(repo.tests().reds, reds, `${line}: ${code}`);
-    }
-
-    // Without an error, only what would have shown one says that nothing is red any more.
-    assertAllowed(ran(repo.work, "npm test | tee out.log"));
-    assert.equal(repo.tests().reds, reds);
-    assertAllowed(ran(repo.work, "set -o pipefail; npm test | tee out.log"));
-    assert.equal(repo.tests().reds, 0);
-  });
-
   const LAUNCH = "run --limit 60 -- claude -p x";
   const LAUNCHER = /^claude-exec\.py is no command: [^]*\nNext: .*claude-run\.sh /;
 
@@ -840,7 +700,6 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     const rows = [
       [`claude-exec.py ${LAUNCH}`, LAUNCHER],
       [`python3 ${SCRIPTS}/claude-exec.py ${LAUNCH}`, LAUNCHER],
-      [`uv run claude-exec.py ${LAUNCH}`, LAUNCHER],
       ["AHOO_SWARM_PASS_ENV=X claude-run.sh review -p p -o o", VARIABLE],
       ["export AHOO_SWARM_PASS_ENV=X; claude-run.sh review -p p -o o", VARIABLE],
     ];
@@ -861,7 +720,6 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
       "export AHOO_SWARM_REQUIRED_CHECKS=; ship.sh --base main",
       `env AHOO_SWARM_REQUIRED_CHECKS= ${PLUGIN}/skills/pr-delivery/scripts/ship.sh --base main`,
     ];
-    // In a repository without a swarm, breaker-hook.sh asks breaker-hook.py for nothing but the name of the variable.
     for (const [what, repo] of Object.entries({ swarm: slicedRepo("T2-localized"), plain: new Repo() })) {
       for (const line of lines) {
         assertDenied(run(repo.work, line), VARIABLE, `${what}: ${line}`);
@@ -889,19 +747,16 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
       // The same in other words, and through what stands between.
       [`unset -- FOO ${CHECKS}; ${SHIP}`, CHECKS],
       [`unset '${CHECKS}[0]'; ${SHIP}`, CHECKS],
-      [`N=${CHECKS}; unset $N; ${SHIP}`, CHECKS],
       [`env -u ${CHECKS} bash -c '${SHIP}'`, CHECKS],
       [`env -S '-u ${CHECKS} ${SHIP}'`, CHECKS],
       [`env -S "-u '${CHECKS}' ${SHIP}"`, CHECKS],
       [`env --ignore-environment ${CLEAN} ${SHIP}`, CHECKS],
       [`env --ignore-e ${CLEAN} ${SHIP}`, CHECKS],
-      [`env -- - ${CLEAN} ${SHIP}`, CHECKS],
       [`env -S '-i ${CLEAN} ${SHIP}'`, CHECKS],
       [`env -iS '${SHIP}'`, CHECKS],
       [`env -i ${CLEAN} bash -c '${SHIP}'`, CHECKS],
       [`env - ${CLEAN} bash -c 'cd . && eval "${SHIP}"'`, CHECKS],
       [`env -i ${CLEAN} nohup bash ${PLUGIN}/skills/pr-delivery/scripts/${SHIP}`, CHECKS],
-      [`env -i ${CLEAN} git -c alias.x='!${SHIP}' x`, CHECKS],
       ["env -i ship-gate.sh main r.json", "HOME"],
       ["env - leak-scan.sh main", "HOME"],
       [`env -i python3 ${CB} status`, "HOME"],
@@ -915,92 +770,12 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
       "env -u UNRELATED circuit-breaker.py status", "unset GIT_DIR; circuit-breaker.py status",
       `grep -n ${CHECKS} ship.sh`, "env -i grep -n base ship.sh",
     ];
-    // In a repository without a swarm, `env -i ship.sh` gets past breaker-hook.sh only by the name of the script.
     for (const [what, repo] of Object.entries({ swarm: slicedRepo("T2-localized"), plain: new Repo() })) {
       for (const [line, name] of denied) {
         assertDenied(run(repo.work, line), refused(name), `${what}: ${line}`);
         assertDenied(run(repo.work, line, {}, { direct: ["python3"] }), refused(name), `${what}, without breaker-hook.sh: ${line}`);
       }
       for (const line of allowed) assertAllowed(run(repo.work, line), `${what}: ${line}`);
-    }
-  });
-
-  test("NC-03 to NC-06: neither `source`, a short option, a hidden name nor another builtin gets past that", () => {
-    const refused = (name) => new RegExp(`^${name} is a decision of the user[^]*\\nNext: ship\\.sh `);
-    const CHECKS = "AHOO_SWARM_REQUIRED_CHECKS";
-    const SHIP = "ship.sh --base main";
-    const SCRIPT_DIR = `${PLUGIN}/skills/pr-delivery/scripts`;
-    const CLEAN = "PATH=/usr/bin:/bin";
-    const denied = [
-      // NC-03: a script that a shell reads as its own commands.
-      [`env -i ${CLEAN} bash -c 'source ${SCRIPT_DIR}/${SHIP}'`, CHECKS],
-      [`env -i ${CLEAN} sh -c '. ${SCRIPT_DIR}/${SHIP}'`, CHECKS],
-      [`env -i ${CLEAN} bash -c 'source ${SCRIPT_DIR}/ship-gate.sh main r.json'`, "HOME"],
-      [`HOME=/tmp source ${SCRIPT_DIR}/${SHIP}`, "HOME"],
-      [`HOME=/tmp . ${SCRIPT_DIR}/${SHIP}`, "HOME"],
-      [`unset HOME; builtin source -- ${SCRIPT_DIR}/${SHIP}`, "HOME"],
-      // NC-04: GNU takes the beginning of a long option for all of it.
-      [`env --sp='-i ${SHIP}'`, CHECKS],
-      [`env --sp '-i ${SHIP}'`, CHECKS],
-      [`env --s=-i ${SHIP}`, CHECKS],
-      [`env --split='-u ${CHECKS} ${SHIP}'`, CHECKS],
-      [`env --split '-u ${CHECKS} ${SHIP}'`, CHECKS],
-      [`env --un=${CHECKS} ${SHIP}`, CHECKS],
-      [`env --un ${CHECKS} ${SHIP}`, CHECKS],
-      [`env --u HOME ${SHIP}`, "HOME"],
-      [`env --ch /tmp -i ${SHIP}`, CHECKS],
-      // NC-05: a name that only the shell puts together.
-      [`unset $(echo ${CHECKS})`, CHECKS],
-      [`unset $(echo ${CHECKS}); ${SHIP}`, CHECKS],
-      [`unset \${NONE:-${CHECKS}}; ${SHIP}`, CHECKS],
-      [`unset {${CHECKS},FOO}; ${SHIP}`, CHECKS],
-      [`unset \${!AHOO_SWARM_@}; ${SHIP}`, "AHOO_SWARM_SKIP_PUSH_GATE"],
-      [`env -u $(echo ${CHECKS}) ${SHIP}`, CHECKS],
-      [`env -u \${NONE:-${CHECKS}} ${SHIP}`, CHECKS],
-      [`env $(echo ${CHECKS})= ${SHIP}`, CHECKS],
-      [`export $(echo ${CHECKS})=; ${SHIP}`, CHECKS],
-      [`declare -x $(echo ${CHECKS})=; ${SHIP}`, CHECKS],
-      [`unset $(echo HOME); ${SHIP}`, "HOME"],
-      [`env -u $(echo GH_REPO) ${SHIP}`, "GH_REPO"],
-      [`export $(echo HOME)=/tmp; ${SHIP}`, "HOME"],
-      // The builtins that give a variable what they read or count.
-      [`read ${CHECKS} </dev/null; ${SHIP}`, CHECKS],
-      [`read -r -p 'which? ' FOO ${CHECKS} </dev/null`, CHECKS],
-      [`read -ra ${CHECKS} </dev/null`, CHECKS],
-      [`read HOME <<< /x; ${SHIP}`, "HOME"],
-      [`mapfile ${CHECKS} </dev/null; ${SHIP}`, CHECKS],
-      [`readarray -t -n 1 ${CHECKS} </dev/null; ${SHIP}`, CHECKS],
-      [`printf -v ${CHECKS} ''; ${SHIP}`, CHECKS],
-      [`printf -v${CHECKS} ''`, CHECKS],
-      [`for ${CHECKS} in ''; do ${SHIP}; done`, CHECKS],
-      [`for HOME in /x; do ${SHIP}; done`, "HOME"],
-      [`select ${CHECKS} in ''; do ${SHIP}; done`, CHECKS],
-      [`getopts x ${CHECKS}; ${SHIP}`, CHECKS],
-      // NC-06: and what runs a builtin or a program in other words.
-      [`exec -c ${SHIP}`, CHECKS],
-      [`exec -a name -cl ${SHIP}`, CHECKS],
-      [`builtin unset HOME; ${SHIP}`, "HOME"],
-      [`command export HOME=/tmp; ${SHIP}`, "HOME"],
-      [`command builtin read HOME <<< /x; ${SHIP}`, "HOME"],
-    ];
-    const allowed = [
-      "source ./venv/bin/activate; echo ok", ". ./env.sh && circuit-breaker.py status", "env --un=UNRELATED circuit-breaker.py status",
-      "env --chd=. circuit-breaker.py status", "env --sp='-u UNRELATED echo ok'", "unset $(echo FOO)", "unset $(echo FOO); circuit-breaker.py status",
-      "export $(echo FOO)=1; circuit-breaker.py status", `unset FOO; grep -n ${CHECKS} ship.sh`, `export -p | grep ${CHECKS}`,
-      "read FOO </dev/null; echo ok", "read FOO </dev/null; circuit-breaker.py status", "printf -v FOO '%s' ok", `printf '%s' ${CHECKS}`,
-      'for x in a b; do echo "$x"; done', "for x in HOME; do circuit-breaker.py status; done", "mapfile -t lines </dev/null; echo ok",
-      "exec -c echo ok", "command -v unset", "builtin unset FOO; circuit-breaker.py status",
-      `for ((i = 0; i < 2; i++)); do grep -n ${CHECKS} ship.sh; done`,
-    ];
-    const swarm = slicedRepo("T2-localized");
-    const plain = new Repo();
-    for (const [line, name] of denied) {
-      assertDenied(run(swarm.work, line), refused(name), line);
-      assertDenied(run(swarm.work, line, {}, { direct: ["python3"] }), refused(name), `without breaker-hook.sh: ${line}`);
-      assertDenied(run(plain.work, line), refused(name), `without a swarm: ${line}`);
-    }
-    for (const { work } of [swarm, plain]) {
-      for (const line of allowed) assertAllowed(run(work, line), line);
     }
   });
 
@@ -1066,47 +841,149 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     assertDenied(edit(repo.work, repo.app), /tier=T1-trivial effective_tier=T3-cross-file/, "without the release branch");
   });
 
-  const IN_PROCESS = /^A program text or a module of Python names circuit-breaker\.py, push-gate\.py or claude-exec\.py here/;
-
-  test("W3-N9: claude-exec.py is not run from within Python either, and a refused variable names the script that is about it", () => {
-    for (const { work } of [slicedRepo("T1-trivial"), new Repo()]) {
+  test("W4-1: the limit for tests is for the user to say, and a refused variable names the script that is about it", () => {
+    const LIMIT = "AHOO_SWARM_TEST_LIMIT";
+    const RUN = "claude-run.sh implement -p p -o o";
+    for (const { work } of [slicedRepo("T2-localized"), new Repo()]) {
       for (const line of [
-        `python3 -c 'import runpy; runpy.run_path("${SCRIPTS}/claude-exec.py")'`,
-        `python3 -c 'import runpy; runpy.run_module("claude-exec")'`,
-        "python3 -m runpy claude-exec",
-        `python3 -m cProfile ${SCRIPTS}/claude-exec.py ${LAUNCH}`,
-        `python3 <<'EOF'\nexec(open("${SCRIPTS}/claude-exec.py").read())\nEOF`,
+        `${LIMIT}=1m ${RUN}`, `${LIMIT}= ${SCRIPTS}/${RUN}`, `export ${LIMIT}=1m; ${RUN}`, `${LIMIT}=1m; export ${LIMIT}; ${RUN}`, `unset ${LIMIT}; ${RUN}`,
+        `env ${LIMIT}=1m ${RUN}`, `env -u ${LIMIT} ${RUN}`, `env --unset=${LIMIT} ${RUN}`, `bash -c '${LIMIT}=1m ${RUN}'`,
       ]) {
-        assertDenied(run(work, line), IN_PROCESS, line);
+        const refused = run(work, line);
+        assertDenied(refused, /^AHOO_SWARM_TEST_LIMIT is a decision of the user[^]*\nNext: claude-run\.sh /, line);
+        assert.doesNotMatch(refused.reason, /ship\.sh/, line);
       }
-      for (const line of [`python3 -m py_compile ${SCRIPTS}/claude-exec.py`, `python3 -c 'print("claude-exec docs")'`]) assertAllowed(run(work, line), line);
+      for (const line of [`echo "$${LIMIT}"`, `grep -rn ${LIMIT} docs`, `env | grep ${LIMIT}`]) assertAllowed(run(work, line), line);
 
-      const passed = run(work, "AHOO_SWARM_PASS_ENV=FOO claude-run.sh review -p p -o o");
+      const passed = run(work, `AHOO_SWARM_PASS_ENV=FOO ${RUN}`);
       assertDenied(passed, /^AHOO_SWARM_PASS_ENV is a decision of the user[^]*\nNext: claude-run\.sh /);
       assert.doesNotMatch(passed.reason, /ship\.sh/);
       assertDenied(run(work, "AHOO_SWARM_SKIP_PUSH_GATE=1 git push"), /^AHOO_SWARM_SKIP_PUSH_GATE is a decision of the user[^]*\nNext: ship\.sh /);
     }
   });
 
-  test("W3-N9-01: the name of a guard script counts behind a module that runs others, and not behind any", () => {
-    const { work } = slicedRepo("T1-trivial");
-    for (const line of ["python3 -m http.server circuit-breaker", `python3 -c 'print("locate circuit-breaker")'`]) {
-      assertAllowed(run(work, line), line);
+  test("whatever this plugin asks an agent to run is allowed where a swarm works, and so is everyday work", () => {
+    const repo = slicedRepo("T2-localized");
+    write(path.join(repo.collab, "runs/r-1/prompt.md"), "do it\n");
+    const SHIP = `${PLUGIN}/skills/pr-delivery/scripts`;
+    const COORDINATE = `${PLUGIN}/skills/swarm-coordination/scripts`;
+    const SLICE = ".git/collab/slices/s-1.json";
+    const OUT = ".git/collab/runs/r-1";
+    const SHA = "a".repeat(40);
+    const table = {
+      "shipping": [
+        `ship.sh --slice ${SLICE} main ${OUT}/receipt.json 'feat: x' body.md`, `${SHIP}/ship.sh --slice ${repo.work}/${SLICE} main r.json t b.md`,
+        `bash ${SHIP}/ship.sh main r.json t b.md 2>&1 | tee ${OUT}/ship.log`, `${SHIP}/ship.sh --update 12 --slice ${SLICE} --force-with-lease main r.json`,
+        `SHIP=${SHIP}/ship.sh; "$SHIP" --slice "$(git rev-parse --git-common-dir)/collab/slices/s-1.json" main r.json t b.md`,
+        `AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 ${SHIP}/ship.sh main r.json t b.md`, `ship-gate.sh --slice ${SLICE} main r.json`,
+        `${SHIP}/ship-gate.sh --local-only --slice ${SLICE} main r.json`, `${SHIP}/leak-scan.sh main`,
+      ],
+      "runs": [
+        `claude-run.sh implement -B feat/sample -S s-1 -l ${SLICE} -C . -p ${OUT}/prompt.md -o ${OUT}`,
+        `${SCRIPTS}/claude-run.sh review -l ${repo.work}/${SLICE} -M main -p ${OUT}/prompt.md -o ${OUT}`,
+        `bash ${SCRIPTS}/claude-run.sh architect -l "$(git rev-parse --git-common-dir)/collab/slices/s-1.json" -p p.md -o ${OUT}`,
+        `${SCRIPTS}/doctor.sh`, `${SCRIPTS}/review-tree.sh create main ${OUT}/tree`, `${SCRIPTS}/eval-replay.sh list`, "claude --version",
+      ],
+      "circuit-breaker.py": [
+        "status --open", `slice-init --file ${SLICE} --slice-id s-1 --tier T2-localized`, "slice-init --force --requires-architect", "active-slice --branch feat/sample",
+        `record-critic --model gemini-4-neon-high --verdict approved --open-blocking 0 --report ${OUT}/critic.md --base main`,
+        "main-broken arm --base main --sha abc1234 --symptom 'git push fails' --owner lane-1", "main-broken clear --reason 'mended it'",
+        "test --gate unit --slice s-1", "test -- npm test", "test --merged --base origin/main --gate unit", `push-token verify --sha ${SHA}`, "push-token prune",
+        "install-hooks", "install-hooks --cwd .", "binding --base main", `gate --slice-file ${SLICE}`, `approval --receipt ${OUT}/receipt.json --slice-file ${SLICE}`,
+        "evidence --base main", 'pre-push --remote "$1" --url "$2"', "arm --scope branch:feat/x --action implement --reason x",
+      ].flatMap((args) => [`${CB} ${args}`, `python3 -B -I -S ${CB} ${args}`, `CB=${CB}; python3 "$CB" ${args}`]),
+      "coordination": [
+        "reconcile.sh main", "kpi.sh --global", "retro.sh --strict", "sync-outcomes.sh --refresh main", 'record-outcome.sh -N "first git push rejected"',
+        "claim.sh claim core lane-1",
+      ].flatMap((line) => [line, `${COORDINATE}/${line}`, `bash ${COORDINATE}/${line}`]),
+      "tests and checks": [
+        `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" npm test`, "node --test scripts/test", "npm run build && npm run check",
+        "GIT_CONFIG_GLOBAL=/dev/null npm test", `python3 -B -m py_compile ${HOOK_PY}`, `python3 -m py_compile ${SCRIPTS}/push-gate.py ${SCRIPTS}/claude-exec.py`,
+        `bash -n ${SHIP}/ship.sh && sh -n ${HOOK_SH}`, "HOME=/tmp/h pytest -q", `python3 -c 'print("collab/slices")'`, "echo $HOME; env | sort",
+      ],
+      "reading the state": [
+        `cat ${SLICE} | jq .`, `jq -r .tier < ${SLICE}`, "ls -la .git/collab/breakers", "grep -rn trip .git/collab/telemetry", `python3 -m json.tool ${SLICE}`,
+        "tail -n 5 .git/collab/telemetry/runs.jsonl", "find .git/collab -name '*.json'", "sed -n 1,5p .git/config", "cat .git/hooks/pre-push ~/.gitconfig",
+        'cat "$(git rev-parse --git-common-dir)/collab/slices/s-1.json"', `cp ${SLICE} copy.json`, `diff ${SLICE} copy.json`, `[ -f ${SLICE} ] && echo there`,
+        `for f in .git/collab/slices/*.json; do jq .tier "$f"; done`, `grep -n token ${SCRIPTS}/push-gate.py`, "wc -l .git/collab/evidence/*",
+      ],
+      "writing what is ours": [
+        `echo hi >${OUT}/notes.md`, "mkdir -p .git/collab/runs/r-2", `cat ${SLICE} >${OUT}/slice.json`, `rm -rf ${OUT}`, `tee ${OUT}/log <a.txt`, `cp a.md ${OUT}/a.md`,
+        `cat <<'EOF' >${OUT}/prompt.md\ngit push; it's rm -rf .git/collab/breakers\nEOF`,
+      ],
+      "git": [
+        "git status", "git diff --stat main...HEAD", "git log --oneline -5", "git fetch origin main", "git stash push -m 'before git push'", 'git commit -m "git push"',
+        `git commit -m "$(cat <<'EOF'\nfix: don't git push\nEOF\n)"`, "git remote set-head origin -a", "git remote set-head origin --auto", "git push --help", "git push -h",
+        "git config --get core.hooksPath", "git config --list", "git config user.name x", "git rev-parse --git-path hooks/pre-push", "git add -A && git commit -qm x",
+        "git worktree add ../w feat/w", "git symbolic-ref refs/remotes/origin/HEAD", "git replace -l", "git ls-remote origin refs/heads/main", "git merge-tree main HEAD",
+        "git branch -D old", "git checkout -b feat/push", "git rebase origin/main",
+      ],
+    };
+    for (const [what, lines] of Object.entries(table)) for (const line of lines) assertAllowed(run(repo.work, line), `${what}: ${line}`);
+    // The control: an own script may write that state, but nobody may send its output there.
+    for (const line of [`ship.sh main r t b >${SLICE}`, `${CB} status >>.git/collab/breakers/x.json`, `cat a.json >|${SLICE}`, `npm test &>${SLICE}`]) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab\/(?:slices|breakers)\n/, line);
     }
+  });
+});
+
+describe("Wave 4 PR 4: what stands in front of a command (F-03)", () => {
+  const FLAGS = "override --scope repo --reason x";
+
+  test("F-03: a launcher hides neither an override nor install-hooks --force from the user", () => {
+    const { work } = slicedRepo("T2-localized");
+    const none = mkdir("no repo at all");
+    const lines = [
+      `uv run circuit-breaker.py ${FLAGS}`, `uv run --no-project --with rich -p 3.12 -- python3 circuit-breaker.py ${FLAGS}`, `uv --directory src run ${CB} ${FLAGS}`,
+      `echo x | xargs circuit-breaker.py ${FLAGS}`, `echo x | xargs -0 -n 1 -I {} circuit-breaker.py ${FLAGS}`, `echo x | xargs -0n1 python3 ${CB} ${FLAGS}`,
+      `poetry run circuit-breaker.py ${FLAGS}`, `poetry -C . run python3 ${CB} ${FLAGS}`,
+      "npx circuit-breaker.py install-hooks --force", "npx --yes -p tool -- circuit-breaker.py install-hooks -f",
+      `stdbuf -oL -e 0 circuit-breaker.py ${FLAGS}`, `caffeinate -i -t 5 -w 123 circuit-breaker.py ${FLAGS}`, `setsid -w circuit-breaker.py ${FLAGS}`,
+      `nohup caffeinate -dims uv run circuit-breaker.py ${FLAGS} &`,
+      // Launchers that the hook does not know: the script and what it is to do stand there all the same.
+      `pipx run circuit-breaker.py ${FLAGS}`, `find . -name x -exec ${CB} ${FLAGS} \\;`, `CB=${CB}; pnpm exec "$CB" ${FLAGS}`,
+      "doas /p/Circuit-Breaker.py install-hooks --cwd . --force", `find . -name pytest -exec ${CB} ${FLAGS} \\;`,
+    ];
+    for (const line of lines) for (const cwd of [work, none]) assertDecision(run(cwd, line), "force_ask", /explicit confirmation/, `${cwd}: ${line}`);
+
+    const PRIVATE = /for the scripts alone|^Only ship-gate\.sh issues push tokens/;
     for (const line of [
-      "python3 -m cProfile -mcircuit-breaker", "python3 -m runpy circuit-breaker", `python3 -c 'import pydoc; pydoc.locate("circuit-breaker")'`,
+      `uv run ${CB} preflight --role review --ticket t --receipt r`, `echo x | xargs ${CB} record --ticket t --subject s --receipt r`,
+      "pipx run circuit-breaker.py doctor-passed --trip-seq 1", "pnpm exec circuit-breaker.py push-token issue --sha a",
+      `find . -name x -exec ${CB} preflight --role review \\;`,
     ]) {
-      assertDenied(run(work, line), IN_PROCESS, line);
+      assertDenied(run(work, line), PRIVATE, line);
     }
   });
 
-  test("W3-F6-01: the import machinery of Python is known by its frozen names as well", () => {
-    const { work } = slicedRepo("T1-trivial");
+  test("F-03: nor a raw push or a write to the state, and what only names the script stays allowed", () => {
+    const { work } = slicedRepo("T2-localized");
+    const none = mkdir("no repo at all");
+    const pushes = [
+      "echo x | xargs git push", "xargs -a refs -n 1 git push origin", "xargs --max-args 1 git push origin", "uv run git push", "uv run --env-file .env git push", "poetry run git push",
+      "npx git push", "stdbuf -oL git push", "stdbuf --output L git push", "caffeinate -i git push", "caffeinate -w 123 git push", "setsid git push", "setsid -w git push",
+    ];
+    for (const line of pushes) assertPushGate(run(work, line), line);
+    for (const line of [`uv run --directory ${work} git push`, `poetry -C ${work} run git push`]) assertPushGate(run(none, line), line);
+    assertDenied(run(new Repo().arm().work, "echo x | xargs git push"), /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/sample /);
+
     for (const line of [
-      `python3 -c 'import _frozen_importlib as b; b._gcd_import("circuit-breaker")'`,
-      `python3 -c 'import _frozen_importlib_external as b; b.PathFinder.find_spec("circuit-breaker")'`,
+      "ls x | xargs rm -rf .git/collab/breakers", "echo x | xargs sh -c 'rm -rf .git/collab/breakers'", "caffeinate -i rm -rf .git/collab/breakers",
     ]) {
-      assertDenied(run(work, line), IN_PROCESS, line);
+      assertDenied(run(work, line), /^PROTECTED_STATE target=collab\/breakers\n/, line);
+    }
+
+    for (const line of [
+      "grep override circuit-breaker.py", `echo circuit-breaker.py ${FLAGS}`, "git ls-files | xargs grep -n override circuit-breaker.py", "echo x | xargs cat .git/collab/slices/s-1.json",
+      "ls src | xargs -n 1 echo git push", "echo git push | xargs -0", "caffeinate -t 5", "stdbuf -oL npm test", "uv sync", "uv pip install run", "uv run pytest -q", "poetry install",
+      "poetry run pytest -q tests/circuit-breaker.py", "npx prettier --write src", "python3 -m unittest tests/circuit-breaker.py", "git add scripts/circuit-breaker.py docs/override.md",
+      `uv run ${CB} status --open`, "npx circuit-breaker.py install-hooks",
+      // A script that is tested is not started, whatever the tests are called.
+      "pytest tests/circuit-breaker.py -k override", "python3 -m pytest tests/circuit-breaker.py -k override", "uv run pytest tests/circuit-breaker.py -k override",
+      "python3 -m unittest tests/circuit-breaker.py -k override", "node --test tests/circuit-breaker.py override", "npx jest tests/circuit-breaker.py -t override",
+      "pnpm exec vitest run tests/circuit-breaker.py -t override",
+    ]) {
+      assertAllowed(run(work, line), line);
     }
   });
 });

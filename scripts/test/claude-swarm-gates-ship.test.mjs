@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  PLUGIN, SCRIPTS, TMP, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo, section, NO_HOME,
+  CB, PLUGIN, SCRIPTS, TMP, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo, section, NO_HOME,
 } from "./lib/claude-swarm-gates-helpers.mjs";
 
 describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () => {
@@ -310,6 +310,428 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     const r = repo.shipGate([], { AHOO_SWARM_TEST_HOME: home });
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.equal(repo.lastShipEvent().reason, "leak_scan_failed");
+  });
+});
+
+describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger is not (W4-4)", () => {
+  const MANUAL = `python3 -B -I -S '${CB}' pre-push --remote "$1" --url "$2"`;
+  /** Has git run this pre-push hook, which belongs to a manager that several repositories share. */
+  const shareHook = (repo, text, mode = 0o755) => {
+    const hook = path.join(repo.out, "shared-hooks/pre-push");
+    write(hook, text);
+    fs.chmodSync(hook, mode);
+    git(repo.work, "config", "core.hooksPath", path.dirname(hook));
+  };
+  const assertMissing = (repo, r) => {
+    repo.assertHold(r, "push_hook_missing", { detail: "push_hook_missing" });
+    assert.match(r.stdout, /^HOLD: push_hook_missing: mandatory pre-push gate hook is not installed \(/m);
+    assert.ok(r.stdout.includes(`python3 -B -I -S "${CB}" install-hooks --cwd "${repo.work}"`), r.stdout);
+  };
+
+  test("without the hook nothing ships, and nobody installs it silently; --local-only needs none", () => {
+    const repo = new Repo({ installHook: false });
+    const hook = path.join(repo.git, "hooks/pre-push");
+    assertMissing(repo, repo.shipGate());
+    const shipped = repo.ship([], { PATH: `${GH_SHIPS}:${ENV.PATH}` });
+    assert.equal(shipped.status, 75, shipped.stdout + shipped.stderr);
+    assert.equal(git(repo.work, "ls-remote", "origin", "refs/heads/feat/x"), "");
+    assert.equal(fs.existsSync(hook), false);
+
+    repo.assertOk(repo.shipGate(["--local-only"]));
+    assert.equal(fs.existsSync(hook), false);
+
+    repo.mustCb("install-hooks");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a hook of somebody else is no gate, and neither is one that git does not run", () => {
+    const repo = new Repo({ installHook: false });
+    const hook = path.join(repo.git, "hooks/pre-push");
+    write(hook, "#!/bin/sh\nexit 0\n", 0o755);
+    assertMissing(repo, repo.shipGate());
+    assert.equal(fs.readFileSync(hook, "utf8"), "#!/bin/sh\nexit 0\n");
+    fs.rmSync(hook);
+
+    for (const [text, mode] of [
+      [`#!/bin/sh\n${MANUAL}\n`, 0o644],
+      [`#!/bin/sh\n# ${MANUAL}\nexit 0\n`],
+      [`#!/bin/sh\nexit 0 # ${MANUAL}\n`],
+      [`#!/bin/sh\n${MANUAL.replace("circuit-breaker.py", "circuit-breaker.py.old")}\n`],
+      ["#!/bin/sh\npython3 circuit-breaker.py status\n"],
+    ]) {
+      shareHook(repo, text, mode);
+      assertMissing(repo, repo.shipGate());
+      repo.assertOk(repo.shipGate(["--local-only"]));
+    }
+  });
+
+  test("the line in a shared hook of core.hooksPath counts, with and without the hook of install-hooks", () => {
+    for (const installHook of [false, true]) {
+      const repo = new Repo({ installHook });
+      shareHook(repo, `#!/bin/sh\nset -e\n${MANUAL}\n`);
+      repo.assertOk(repo.shipGate());
+      assert.equal(fs.existsSync(path.join(repo.git, "hooks/pre-push")), installHook);
+    }
+  });
+
+  test("F-03: the line counts as a command of its own, however it is written", () => {
+    const repo = new Repo({ installHook: false });
+    const ARGS = 'pre-push --remote "$1" --url "$2"';
+    const DIR = path.dirname(CB);
+    for (const text of [
+      `python3 -B -I -S \\\n  '${CB}' \\\n  pre-push \\\n  --remote "$1" --url "$2"`,
+      `CB='${CB}'\npython3 -B -I -S "$CB" ${ARGS}`,
+      `DIR="${DIR}"; CB="\${DIR}/circuit-breaker.py"\nexport CB\nexec /usr/bin/python3 -BIS "$CB" ${ARGS}`,
+      `CB="$(cd "$(dirname "$0")" && pwd)/circuit-breaker.py"\npython3.12 -u "$CB" ${ARGS}`,
+      `exec '${CB}' ${ARGS}`,
+      `env LC_ALL=C PYTHONUTF8=1 python3 '${CB}' ${ARGS} # || true`,
+      `input=$(cat)\nprintf '%s\\n' "$input" | ${MANUAL} 2>&1 || exit $?\necho pushed`,
+      `if command -v python3 >/dev/null 2>&1; then\n  ${MANUAL} || { echo 'refused' >&2; exit 1; }\nfi`,
+      `cat <<'EOF' >/dev/null\nit's a note\nEOF\n${MANUAL}`,
+      `set -o pipefail\n${MANUAL} | tee /dev/null`,
+    ]) {
+      shareHook(repo, `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 0, `${text}\n${r.stdout}${r.stderr}`);
+    }
+  });
+
+  test("F-03: a hint about the line is no gate, and neither is a call whose exit code is thrown away", () => {
+    const repo = new Repo({ installHook: false });
+    for (const text of [
+      'echo "hint: run circuit-breaker.py install-hooks for the pre-push gate"',
+      `echo ${MANUAL}`,
+      `echo '${MANUAL.replaceAll("'", "")}'`,
+      `cat <<EOF\n${MANUAL}\nEOF`,
+      "python3 circuit-breaker.py status pre-push",
+      `python3 -m py_compile '${CB}' pre-push`,
+      "grep pre-push circuit-breaker.py",
+      `CB='${CB}'; echo "$CB" pre-push`,
+      `CB='${CB}.old'; python3 "$CB" pre-push`,
+      `${MANUAL} || true`,
+      `${MANUAL} || :`,
+      `${MANUAL} \\\n  || true`,
+      `${MANUAL} ||\n  /usr/bin/true`,
+      `${MANUAL} 2>/dev/null && echo ok || :`,
+      `{ ${MANUAL}; } || true`,
+      `(\n${MANUAL}\n) || :`,
+      `${MANUAL} || { true; }`,
+      `${MANUAL} || exit 0`,
+      `${MANUAL} || echo 'not reviewed' >&2`,
+      `${MANUAL} | tee /dev/null`,
+      `${MANUAL} &`,
+      `echo "unclosed\n${MANUAL}`,
+    ]) {
+      shareHook(repo, `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 75, `${text}\n${r.stdout}${r.stderr}`);
+      assertMissing(repo, r);
+    }
+  });
+
+  test("F-06: the line counts with other commands behind it when its failure ends the hook", () => {
+    const repo = new Repo({ installHook: false });
+    for (const text of [
+      `#!/bin/sh\nset -e\n${MANUAL}\necho x`,
+      `#!/bin/sh\nset -o errexit\n${MANUAL}\necho x`,
+      `#!/bin/sh -e\n${MANUAL}\necho x`,
+      `#!/bin/sh\n${MANUAL} || exit $?\ngit lfs pre-push "$@"`,
+      `#!/bin/sh\n${MANUAL} || { rc=$?; echo no; exit $rc; }\necho x`,
+      `#!/bin/sh\nif ! ${MANUAL}; then echo no; exit 1; fi\necho x`,
+      `#!/bin/sh\n${MANUAL}\nrc=$?\necho x\nexit $rc`,
+      `#!/bin/sh\n${MANUAL}\nif [ $? -ne 0 ]; then exit 1; fi\necho x`,
+    ]) {
+      shareHook(repo, `${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 0, `${text}\n${r.stdout}${r.stderr}`);
+    }
+  });
+
+  test("F-06: it is no gate when the hook goes on after a refusal, or ends well", () => {
+    const repo = new Repo({ installHook: false });
+    for (const text of [
+      `${MANUAL}\necho lint ok`,
+      `${MANUAL}; git lfs pre-push "$@"`,
+      `set -e\nset +e\n${MANUAL}\necho x`,
+      `set -e\n${MANUAL} && echo ok\necho x`,
+      `set -e\n{ ${MANUAL}; echo x; } || true`,
+      `${MANUAL} || { echo no; }\necho x`,
+      `${MANUAL} || { echo no; exit $?; }\necho x`, // the exit code of `echo`
+      `if ! ${MANUAL}; then exit $?; fi`, // 0, because of the `!`
+      `if ! ${MANUAL}; then echo no; fi`,
+      `${MANUAL}\nrc=$?\necho x`,
+      `(${MANUAL} || exit 1)\necho x`,
+    ]) {
+      shareHook(repo, `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 75, `${text}\n${r.stdout}${r.stderr}`);
+      assertMissing(repo, r);
+    }
+  });
+
+  /** Whether the shared hooks with these texts count as the gate, or hold what is shipped. */
+  const assertGates = (repo, texts, isGate) => {
+    for (const text of texts) {
+      shareHook(repo, text.startsWith("#!") ? text : `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, isGate ? 0 : 75, `${text}\n${r.stdout}${r.stderr}`);
+      if (!isGate) assertMissing(repo, r);
+    }
+  };
+
+  /** The shape of the pre-push.sample of git: a loop that reads what is pushed, and `exit 0` at the end. */
+  const SAMPLE = [
+    "#!/bin/sh", 'remote="$1"', 'url="$2"', "", "zero=$(git hash-object --stdin </dev/null | tr '[0-9a-f]' '0')", "",
+    "while read local_ref local_oid remote_ref remote_oid", "do", '\tif test "$local_oid" = "$zero"', "\tthen", "\t\t# Handle delete", "\t\t:", "\telse",
+    '\t\tif test "$remote_oid" = "$zero"', "\t\tthen", '\t\t\trange="$local_oid"', "\t\telse", '\t\t\trange="$remote_oid..$local_oid"', "\t\tfi", "",
+    "\t\tcommit=$(git rev-list -n 1 --grep '^WIP' \"$range\")", '\t\tif test -n "$commit"', "\t\tthen",
+    '\t\t\techo >&2 "Found WIP commit in $local_ref, not pushing"', "\t\t\texit 1", "\t\tfi", "\tfi", "done", "", "exit 0", "",
+  ].join("\n");
+
+  test("CR-01: a line that the hook never reaches is no gate", () => {
+    const repo = new Repo({ installHook: false });
+    const shipped = path.join(repo.git, "hooks/pre-push.sample"); // only where git has its templates
+    const samples = [SAMPLE, ...(fs.existsSync(shipped) ? [fs.readFileSync(shipped, "utf8")] : [])];
+    assertGates(repo, [
+      ...samples.map((text) => `${text}${MANUAL} || exit $?\n`),
+      `exit 0\n${MANUAL} || exit $?`,
+      `return 0\n${MANUAL} || exit $?`,
+      `exec git-lfs pre-push "$@"\n${MANUAL} || exit $?`,
+      `if command -v a >/dev/null; then exec a; else exit 1; fi\n${MANUAL} || exit $?`,
+      `if false; then ${MANUAL} || exit $?; fi`,
+      `if :; then npm test; else ${MANUAL} || exit $?; fi`,
+      `false && ${MANUAL}`,
+      `pre() { ${MANUAL} || exit $?; }\nnpm test`,
+      `function pre { ${MANUAL} || exit $?; }\nnpm test`,
+      `pre() { ${MANUAL} || exit $?; }\nexit 0\npre || exit $?`,
+      `pre() { ${MANUAL} || exit $?; }\nif false; then pre || exit $?; fi`,
+    ], false);
+    // The control: it is reached, or at least nothing says that it is not.
+    assertGates(repo, [
+      `pre() { ${MANUAL} || exit $?; }\npre || exit $?`,
+      `function pre { ${MANUAL} || exit $?; }\npre\nnpm test`,
+      `pre() { ${MANUAL} || return 1; }\npre || exit $?\nnpm test`,
+      `exec 2>&1\n${MANUAL} || exit $?`,
+      `if [ -t 1 ]; then echo hi; else exit 1; fi\n${MANUAL} || exit $?`,
+      `[ -n "$NOTHING" ] && exit 0\n${MANUAL} || exit $?`,
+    ], true);
+  });
+
+  test("CR-09: helper functions that call each other many times are read quickly", () => {
+    const repo = new Repo({ installHook: false });
+    /** Six levels of functions, each of which calls the next one six times. */
+    const nested = (last) => [
+      ...Array.from({ length: 6 }, (_, i) => `step${i}() { ${`step${i + 1}; `.repeat(6)}}`), `step6() { ${last}; }`, "step0 || exit $?",
+    ].join("\n");
+    const start = Date.now();
+    assertGates(repo, [nested("npm test"), nested("step0")], false); // the second one goes round in a circle
+    const took = Date.now() - start;
+    assert.ok(took < 10_000, `${took} ms`);
+    assertGates(repo, [
+      nested(`${MANUAL} || exit $?`),
+      `a() { [ -n "$AGAIN" ] && b; ${MANUAL} || exit $?; }\nb() { a; }\nb`,
+    ], true);
+  });
+
+  test("CR-05: what is made of its exit code has to end the hook after a refusal, and not after a success", () => {
+    const repo = new Repo({ installHook: false });
+    assertGates(repo, [
+      `${MANUAL}; rc=$?; [ $rc -ne 0 ] || exit $rc; npm test`,
+      `${MANUAL}; rc=$?; [ $rc -eq 0 ] && exit $rc; npm test`,
+      `${MANUAL}; if [ $? -gt 1 ]; then exit 1; fi; npm test`,
+      `${MANUAL}; if [ $? -ne 0 ] && [ -t 0 ]; then exit 1; fi; npm test`,
+      `${MANUAL}; if [ $? = 0 ]; then exit 1; fi; npm test`,
+      `${MANUAL}; if [ $? -ne 0 ]; then exit 0; fi; npm test`,
+      `${MANUAL} || return 1; npm test`,
+    ], false);
+    assertGates(repo, [
+      `${MANUAL}; rc=$?; [ $rc -eq 0 ] || exit $rc; npm test`,
+      `${MANUAL}; rc=$?; [ "$rc" != "0" ] && exit $rc; npm test`,
+      `${MANUAL}; if [ $? -ne 0 ]; then exit 1; fi; npm test`,
+    ], true);
+  });
+
+  test("CR-02: it is no gate without what git writes to the hook", () => {
+    const repo = new Repo({ installHook: false });
+    assertGates(repo, [
+      `git lfs pre-push "$@"\n${MANUAL} || exit $?`,
+      `while read -r a b c d; do echo "$a"; done\n${MANUAL} || exit $?`,
+      `cat >/dev/null\n${MANUAL} || exit $?`,
+      `input=$(cat)\n${MANUAL} || exit $?`,
+      `exec </dev/null\n${MANUAL} || exit $?`,
+      `exec 0</dev/null\n${MANUAL} || exit $?`,
+      `${MANUAL} < /dev/null || exit $?`,
+      `${MANUAL} <<< "" || exit $?`,
+      `${MANUAL} <<EOF || exit $?\nEOF`,
+      `input=$(cat)\nprintf '%s\\n' "$input" | ${MANUAL} </dev/null || exit $?`,
+    ], false);
+    assertGates(repo, [
+      `input=$(cat)\nprintf '%s\\n' "$input" | ${MANUAL} || exit $?\nprintf '%s\\n' "$input" | git lfs pre-push "$@"`,
+      `cat README.md\n${MANUAL} || exit $?`,
+      `cat </dev/null\n${MANUAL} || exit $?`,
+      `while read -r a; do echo "$a"; done </dev/null\n${MANUAL} || exit $?`,
+      `exec 3</dev/null\n${MANUAL} || exit $?`,
+    ], true);
+  });
+
+  test("FR4 R-02: a filter that names no file uses up what git writes to the hook", () => {
+    const repo = new Repo({ installHook: false });
+    const behind = (text) => `${text}\n${MANUAL} || exit $?`;
+    assertGates(repo, [
+      "grep -q refs/heads/main", "grep -qe x", "grep -m 1 x", "grep --max-count 1 x", "grep --regexp=x", "grep -qF -- -x", "grep -q x -", "if grep -q refs/heads/main; then echo main; fi",
+      "refs=$(awk '{print $3}')", "awk -F: '{print $1}'", "awk -v a=b '{print a}' x=1", "ref=$(cut -d' ' -f3)", 'ref="$(cut -d \' \' -f 3)"', "cut --delimiter ' ' --fields 3",
+      "sed -n '1p'", "sed -n -e 1p", "sed --expression 1p", "head -n 1", "head -n1", "tail -n 1", "wc -l", "wc --lines", "sort", "sort -k 1,1", "uniq -c", "uniq -f 1", "tr a b",
+      "jq .", "jq --arg a b .x", "jq --slurpfile a f .x", "jq -n '[inputs]'", "cat /dev/stdin", "command cat", "command -p cat", "command -- cat", "command grep -q x",
+    ].map(behind), false);
+    // The control: each of these leaves it alone, so all of them together do.
+    assertGates(repo, [[
+      "grep -q x README.md", "grep -qe x README.md", "grep -m 1 x README.md", "grep --max-count 1 x README.md", "grep --regexp x -- README.md", "grep -rq x", "grep --recursive x",
+      "echo x | grep -q x", "awk '{print $3}' README.md", "awk -F: -f prog.awk README.md", "awk 'BEGIN { print 1 }'", "ref=$(git rev-parse HEAD | cut -d' ' -f3)", "cut -d' ' -f3 README.md",
+      "sed -n '1p' README.md", "sed -ne 1p README.md", "sed -i '' s/a/b/ README.md", "head -n 1 README.md", "head -n1 README.md", "tail -n 1 README.md", "wc -l README.md", "wc --lines README.md",
+      "wc -l < README.md", "sort -k 1,1 README.md", "uniq -f 1 README.md", "echo a | tr a b", "tr a b </dev/null", "jq . package.json", "jq --arg a b .x package.json",
+      "jq -n '{a: 1}'", "jq -rn --arg a b '$a'", "command -v cat", "command -pv grep", "command cat README.md", "command cat </dev/null", "echo grep -q x",
+    ].join("\n")].map(behind), true);
+  });
+
+  test("CR-01 & CR-02: the hold says where the line belongs, and its form for a hook with another reader is a gate", () => {
+    const repo = new Repo({ installHook: false });
+    const said = repo.shipGate();
+    assertMissing(repo, said);
+    assert.match(said.stdout, /at the top of the hook, before any exit, exec, or command that reads standard input \(e\.g\. git lfs pre-push\)/);
+    const [, form] = /\n( {2}input=\$\(cat\)\n(?: {2}printf .*\n)+)/.exec(said.stdout) ?? [];
+    assert.ok(form, said.stdout);
+    assertGates(repo, [form.trimEnd()], true);
+  });
+
+  /**
+   * What `husky` (v9) leaves: git runs the wrapper that it has generated in .husky/_, and that runs .husky/pre-push of the
+   * user with `sh`, executable or not.
+   */
+  const useHusky = (repo, text, { mode = 0o644, wrapper = '. "$(dirname "$0")/h"', wrapperMode = 0o755 } = {}) => {
+    const dir = path.join(repo.work, ".husky");
+    write(path.join(dir, "_/h"), [
+      "#!/usr/bin/env sh", 'n=$(basename "$0")', 's=$(dirname "$(dirname "$0")")/$n', '[ ! -f "$s" ] && exit 0', 'sh -e "$s" "$@"', "",
+    ].join("\n"));
+    write(path.join(dir, "_/pre-push"), `#!/usr/bin/env sh\n${wrapper}\n`);
+    fs.chmodSync(path.join(dir, "_/pre-push"), wrapperMode);
+    fs.rmSync(path.join(dir, "pre-push"), { force: true });
+    if (text !== null) {
+      write(path.join(dir, "pre-push"), text);
+      fs.chmodSync(path.join(dir, "pre-push"), mode);
+    }
+    write(path.join(repo.git, "info/exclude"), ".husky/\n"); // committed in reality, and nothing that this test is about
+    git(repo.work, "config", "core.hooksPath", ".husky/_");
+  };
+
+  test("F-02: behind the wrapper of Husky v9, the line in .husky/pre-push counts, and ship.sh pushes through it", () => {
+    for (const installHook of [false, true]) {
+      const repo = new Repo({ installHook });
+      for (const [mode, text] of [
+        [0o644, `${MANUAL}\n`],
+        [0o644, `${MANUAL}\nnpm test\n`], // F-06: Husky runs it with `sh -e`
+        [0o755, `#!/bin/sh\nnpm test --if-present\nCB='${CB}'\npython3 -B -I -S "$CB" pre-push --remote "$1" --url "$2"\n`],
+      ]) {
+        useHusky(repo, text, { mode });
+        repo.assertOk(repo.shipGate());
+      }
+      useHusky(repo, `${MANUAL}\n`);
+      const shipped = repo.ship([], { PATH: `${GH_SHIPS}:${ENV.PATH}` });
+      assert.equal(shipped.status, 0, shipped.stdout + shipped.stderr);
+      assert.equal(git(repo.work, "ls-remote", "origin", "refs/heads/feat/x").split("\t")[0], git(repo.work, "rev-parse", "HEAD"));
+    }
+  });
+
+  test("F-02: without it, the hold names .husky/pre-push and not the generated wrapper", () => {
+    const repo = new Repo({ installHook: false });
+    const durable = path.join(repo.work, ".husky/pre-push");
+    for (const [text, options] of [
+      [null], ["npm test\n"], [`${MANUAL} || true\n`], ['echo "run circuit-breaker.py pre-push"\n'],
+      [`${MANUAL}\n`, { wrapper: "exit 0" }], // git runs it, but it does not run .husky/pre-push
+    ]) {
+      useHusky(repo, text, options);
+      const r = repo.shipGate();
+      repo.assertHold(r, "push_hook_missing", { detail: "push_hook_missing" });
+      assert.ok(r.stdout.startsWith(`HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${durable})\n`), r.stdout);
+      assert.ok(r.stdout.includes(`\n  python3 -B -I -S "${CB}" pre-push --remote "$1" --url "$2" || exit $?\n`), r.stdout);
+      assert.ok(!r.stdout.includes(".husky/_"), r.stdout);
+      repo.assertOk(repo.shipGate(["--local-only"]));
+    }
+
+    // With the hook of install-hooks beside it, that is a bypass.
+    git(repo.work, "config", "--unset", "core.hooksPath");
+    repo.mustCb("install-hooks");
+    useHusky(repo, "npm test\n");
+    const r = repo.shipGate();
+    repo.assertReject(r, "hooks_path_bypass");
+    assert.ok(r.stderr.includes(`git runs ${durable} before a push`), r.stderr);
+  });
+
+  test("F-09: with the line in .husky/pre-push, a wrapper that is missing or not executable is what has to be mended", () => {
+    const repo = new Repo({ installHook: false });
+    const durable = path.join(repo.work, ".husky/pre-push");
+    const wrapper = path.join(repo.work, ".husky/_/pre-push");
+    const removeWrappers = () => fs.rmSync(path.dirname(wrapper), { recursive: true });
+    const assertMissingWrapper = (said) => {
+      assert.ok(said.includes(`The gate line is already in ${durable}, but the Husky wrapper ${wrapper} is missing`), said);
+      assert.ok(said.includes(`\n  (cd "${repo.work}" && npm install)\n`), said);
+    };
+    const holds = () => {
+      const r = repo.shipGate();
+      repo.assertHold(r, "push_hook_missing", { detail: "push_hook_missing" });
+      assert.ok(r.stdout.startsWith(`HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${durable})\n`), r.stdout);
+      return r.stdout;
+    };
+
+    // A fresh worktree has what is committed, and `.husky/_` is not.
+    for (const text of [`${MANUAL}\n`, `${MANUAL} || exit $?\nnpm test\n`, `${MANUAL}\nnpm test\n`]) {
+      useHusky(repo, text);
+      removeWrappers();
+      const said = holds();
+      assertMissingWrapper(said);
+      assert.ok(!said.includes("Add this line"), said);
+    }
+    // Without the line, that is still what comes first.
+    useHusky(repo, "npm test\n");
+    removeWrappers();
+    const unwired = holds();
+    assert.ok(unwired.includes("Add this line to that file"), unwired);
+    assert.ok(!unwired.includes("is missing"), unwired);
+
+    useHusky(repo, `${MANUAL}\n`, { wrapperMode: 0o644 });
+    const said = holds();
+    assert.ok(said.includes(`the Husky wrapper ${wrapper} is not executable`), said);
+    assert.ok(said.includes(`\n  chmod +x "${wrapper}"\n`), said);
+    assert.ok(!said.includes("Add this line"), said);
+    fs.chmodSync(wrapper, 0o755);
+    repo.assertOk(repo.shipGate());
+
+    // The same behind the bypass of an installed hook.
+    git(repo.work, "config", "--unset", "core.hooksPath");
+    repo.mustCb("install-hooks");
+    useHusky(repo, `${MANUAL}\n`);
+    removeWrappers();
+    const r = repo.shipGate();
+    repo.assertReject(r, "hooks_path_bypass");
+    assertMissingWrapper(r.stderr);
+  });
+
+  test("W4-4: an empty AHOO_SWARM_STATE_DIR turns the global ledger off, and without one it is below HOME", () => {
+    const repo = new Repo();
+    const HOME = path.join(repo.out, "home");
+    const ledger = path.join(HOME, ".gemini/config/state/ahoo-claude-swarm");
+    fs.mkdirSync(HOME);
+    repo.approve();
+
+    let r = repo.shipGate([], { HOME, AHOO_SWARM_STATE_DIR: "" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const event = repo.lastShipEvent();
+    assert.equal(event.event, "GATE_OK");
+    assert.equal(fs.existsSync(path.join(ledger, "ship_events.jsonl")), false);
+    assert.equal(fs.existsSync(path.join(repo.stateDir, "ship_events.jsonl")), false);
+
+    r = repo.shipGate([], { HOME, AHOO_SWARM_STATE_DIR: undefined });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(repo.lastShipEvent(ledger), repo.lastShipEvent());
   });
 });
 

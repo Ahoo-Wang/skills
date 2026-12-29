@@ -519,6 +519,20 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
       assert.ok(fs.existsSync(path.join(hooksDir, "pre-push")));
     }
 
+    // Husky v9: core.hooksPath leads to a generated wrapper, and the line belongs into the hook that this one runs.
+    write(path.join(repo.work, ".husky/_/h"), "#!/usr/bin/env sh\n");
+    write(path.join(repo.work, ".husky/_/pre-push"), '#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n');
+    git(repo.work, "config", "core.hooksPath", ".husky/_");
+    const rHusky = repo.cb(["install-hooks"]);
+    assert.equal(rHusky.status, 1);
+    assert.ok(rHusky.stderr.startsWith(`HOOK_PATH_SHARED ${repo.work}/.husky/_/pre-push\n`), rHusky.stderr);
+    assert.ok(rHusky.stderr.includes(`Add this line to ${repo.work}/.husky/pre-push, which Husky runs`), rHusky.stderr);
+    assert.match(rHusky.stderr, /circuit-breaker\.py'? pre-push --remote "\$1" --url "\$2" \|\| exit \$\?$/m);
+    // CR-01 & CR-02: where in that hook, and what to write next to a command that reads the same input.
+    assert.match(rHusky.stderr, /at the top of the hook, before any `exit`, `exec`, or command that reads standard input \(e\.g\. `git lfs pre-push`\)/);
+    assert.match(rHusky.stderr, /\n {2}input=\$\(cat\)\n {2}printf '%s\\n' "\$input" \| python3 .* pre-push --remote "\$1" --url "\$2" \|\| exit \$\?\n/);
+    assert.ok(!fs.existsSync(path.join(repo.work, ".husky/pre-push")));
+
     // Hook policy: install-hooks --force asks explicitly; plain install-hooks is allowed.
     assertDecision(run(repo.work, `${CB} install-hooks --force`), "force_ask", /explicit confirmation/);
     assertAllowed(run(repo.work, `${CB} install-hooks`));
@@ -616,8 +630,8 @@ describe("push-gate: real git push through pre-push hook (R6-05, R6-06)", () => 
   });
 });
 
-describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14, R5-06)", () => {
-  test("R6-07: raw git push evasions, aliases, send-pack, tags without hook, and env vars are denied", () => {
+describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06)", () => {
+  test("R6-07: every raw git push, send-pack, subtree push, tag, and env bypass is denied", () => {
     const repo = new Repo("feat/evade", { withRemote: true });
     repo.slice("s-e", "T1-trivial");
     repo.change();
@@ -625,8 +639,23 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     const { receipt } = repo.approve({ critic: false });
     assert.equal(repo.issueToken(receipt).status, 0);
 
-    // Even WITH a valid token, bypass flags/config/env/send-pack/all/mirror/unresolved are denied.
-    const bypasses = [
+    // Even WITH a valid token, every raw push is denied: ship.sh is the only way.
+    for (const line of [
+      "git push origin feat/evade",
+      "git push",
+      "git push --all origin",
+      "git push --mirror origin",
+      "git send-pack origin feat/evade",
+      "git subtree push --prefix=src origin feat/evade",
+      'git push origin "$BRANCH"',
+      "echo $(git push)",
+      "function f { git push; }; f",
+      "function f() { git push; }; f",
+    ]) {
+      assertPushGate(run(repo.work, line), /^PUSH_GATE ref=- reason=raw_push_forbidden\n[^]*ship\.sh/, line);
+    }
+    // What would keep the pre-push hook from running is named as such.
+    for (const line of [
       "git push --no-verify origin feat/evade",
       "git push --no-verif origin feat/evade",
       "git push --no-ver origin feat/evade",
@@ -634,32 +663,21 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
       "git --config-env=core.hooksPath=X push origin feat/evade",
       "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x git push origin feat/evade",
       "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/x'\" git push origin feat/evade",
-      "git push --all origin",
-      "git push --mirror origin",
-      "git send-pack origin feat/evade",
-      "git subtree push --prefix=src origin feat/evade",
-      'git push origin "$BRANCH"',
       "echo $(git push --no-verify origin feat/evade)",
-    ];
-    for (const line of bypasses) {
-      assertPushGate(run(repo.work, line), /^PUSH_GATE /, line);
+    ]) {
+      assertPushGate(run(repo.work, line), /^PUSH_GATE ref=- reason=hooks_bypassed\n[^]*ship\.sh/, line);
     }
 
-    // Aliases (both normal and bang-shell) resolve and are denied without token.
-    repo.cb(["push-token", "prune", "--sha", repo.head()]);
-    git(repo.work, "config", "alias.p", "push");
-    git(repo.work, "config", "alias.sp", "!git push");
-    for (const line of ["git p origin feat/evade", "git sp origin feat/evade", "git -c alias.q=push q origin feat/evade", "echo $(git push)"]) {
-      assertPushGate(run(repo.work, line), /^PUSH_GATE /, line);
-    }
-
-    // Tags: denied by hook until our pre-push hook is installed, then allowed for pre-push to judge.
+    // Tags are pushed by the user: the hook denies them with and without our pre-push hook.
     git(repo.work, "tag", "v0.1.0", "main");
-    assertPushGate(run(repo.work, "git push origin v0.1.0"), /tag_needs_hook/);
-    assertPushGate(run(repo.work, "git push --tags"), /tag_needs_hook/);
+    const pushesTags = () => {
+      for (const line of ["git push origin v0.1.0", "git push --tags"]) {
+        assertPushGate(run(repo.work, line), /reason=raw_push_forbidden/, line);
+      }
+    };
+    pushesTags();
     assert.equal(repo.cb(["install-hooks"]).status, 0);
-    assertAllowed(run(repo.work, "git push origin v0.1.0"));
-    assertAllowed(run(repo.work, "git push --tags"));
+    pushesTags();
 
     // Setting AHOO_SWARM_SKIP_PUSH_GATE is always denied.
     for (const line of [
@@ -711,11 +729,10 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     assertDenied(edit(bare.work, linkToDeny), /^PROTECTED_STATE /, "no-swarm symlink edit");
     assertDenied(run(bare.work, `echo '{}' > '${linkToDeny}'`), /^PROTECTED_STATE /, "no-swarm symlink bash");
 
-    // Adversarial Bash bypasses: uppercase, cd + bare name, ancestor rm, glob, unexpanded var, chaining, inline interpreter.
+    // Other ways to write a literal path: uppercase, cd + bare name, ancestor rm, glob, substitution, chaining, inline interpreter.
     const bashEvasions = [
       `echo '{}' > '${path.join(repo.collab, "MAIN-BROKEN.JSON")}'`,
       `cd '${repo.collab}' && rm -rf breakers`,
-      `cd "$UNKNOWN_COLLAB_DIR" && rm -rf breakers`,
       `rm -rf '${repo.collab}'`,
       `rm '${repo.collab}/slices/'*.json`,
       `rm -rf '${repo.git}/col*'`,
@@ -748,141 +765,457 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     assertAllowed(writeTool(repo.work, path.join(repo.collab, "runs/r-1/notes.md")));
   });
 
-  test("R6-10: shell writes under each guard are caught (pre-denial or post-breaker), blocking edits and gate", () => {
-    const execAndPost = (repo, line) => {
-      const pre = run(repo.work, line);
-      assertAllowed(pre, `expected pre-tool-use allow + baseline for: ${line}`);
-      const r = spawnSync("/bin/sh", ["-c", line], { cwd: repo.work, env: ENV, encoding: "utf8" });
-      assert.equal(r.status, 0, `${line}: ${r.stderr}`);
-      assertAllowed(ran(repo.work, line));
-    };
+  test("R6-08 (F-01): braces, variables of the same line, globs and directories around a place hide no protected state", () => {
+    const repo = new Repo("feat/prot-forms");
+    repo.slice("s-1", "T2-localized");
+    const checkout = path.basename(repo.work);
+    const plain = new Repo("feat/prot-forms-plain");
+    const none = mkdir("no-repo-prot-forms");
+    const link = path.join(TMP, `checkout-link-${++seq}`);
+    fs.symlinkSync(repo.work, link);
 
-    // Guard 1: T3 tier_routing — literal and statically-expanded writes denied upfront; claude-run implement chained denied.
-    const t3 = new Repo("feat/t3");
-    t3.slice("s-t3", "T3-cross-file");
-    assertDenied(run(t3.work, "echo 'x = 1' > src/app.py"), /tier_routing/);
-    assertDenied(run(t3.work, "tee src/app.py"), /tier_routing/);
-    assertDenied(run(t3.work, "sed -i.bak 's/0/1/' src/app.py"), /tier_routing/);
-    assertDenied(run(t3.work, `F=src/app.py; sed -i.bak 's/0/12/' "$F"`), /tier_routing/);
-    assertDenied(run(t3.work, "sort -o src/app.py src/app.py"), /tier_routing/);
-    assertDenied(
-      run(t3.work, `${SCRIPTS}/claude-run.sh implement -p p -o o && python3 -c "open('src/app.py','w').write('x=1\\n')"`),
-      /run it on its own/,
-    );
-
-    // Guard 1..4: indirect/opaque writes trip shell_write_bypass, deny next edit, and hold gate.
-    const guards = [
-      ["tier_routing", "implement", (r) => r.slice("s-g1", "T3-cross-file")],
-      ["architect_routing", "architect", (r) => r.slice("s-g2", "T4-high-risk")],
-      ["slice_missing", "implement", (r) => r.slice("s-other", "T2-localized", { branch: "feat/other" })],
-      ["manual", "implement", (r) => r.arm("implement")],
-    ];
-    for (const [label, expectedAction, setup] of guards) {
-      const ways = [
-        `python3 -c "open('src/app.py', 'w').write('x = 11\\n')"`,
-        `sed -i.bak 's/0/12/' src/*.py && rm -f src/*.bak`,
-        `printf 'x = 13\\n' | tee $(printf '%s' src/app.py) >/dev/null`,
-        `python3 -c "open('src/app.py', 'w').write('x = 15\\n')" && git add -A && git commit -qm bypass`,
-        `${STOCK_PYTHON} -B -I -S '${CB}' test -- sh -c "echo 'x = 16' > src/app.py"`,
-        `git diff --output=$(printf '%s' src/app.py) HEAD`,
-      ];
-      // Test all 6 ways on tier_routing, and representative python3 -c on all 4 guards to keep runtime brisk.
-      const toRun = label === "tier_routing" ? ways : [ways[0]];
-      for (const line of toRun) {
-        const repo = new Repo("feat/guard");
-        setup(repo);
-        execAndPost(repo, line);
-        const st = repo.state();
-        assert.equal(st.breaker?.rule, "shell_write_bypass", `${label} / ${line}`);
-        assert.equal(st.breaker?.level, "block");
-        assert.equal(st.breaker?.required_action, expectedAction);
-        assertDenied(edit(repo.work, repo.app), /rule=shell_write_bypass/);
-        const gate = repo.cb(["gate", "--base", "main"]);
-        assert.equal(gate.status, 75, gate.stdout + gate.stderr);
-        assert.match(gate.stdout, /shell_write_bypass/);
+    // What the user alone decides on, whatever repository is around.
+    const PRIVATE = /^PROTECTED_STATE target=(?:gemini\/config|private-denylist\.txt|leak-allowlist\.txt)\n/;
+    for (const cwd of [repo.work, plain.work, none]) {
+      for (const line of [
+        'F=~/.gemini/config/leak-allowlist.txt; echo abc >> "$F"', 'D=~/.gemini/config && rm -f "${D}/private-denylist.txt"',
+        "rm -f ~/.gemini/config/{private-denylist,leak-allowlist}.txt", "rm -rf ~/.gemini/config", "rm -rf ~/.gemini/config/", "mv ~/.gemini/config /tmp/c",
+        "rm -rf ~/.gemini", "mv ~/.gemini /tmp/g", "rm -rf ~/.gem*", 'rm -rf "$HOME/.gemini/config"', "chmod -R 000 ~/.gemini/config",
+      ]) {
+        assertDenied(run(cwd, line), PRIVATE, `${cwd}: ${line}`);
       }
     }
 
-    // Also test patch and --assume-unchanged hidden flag detection.
-    const hiddenRepo = new Repo("feat/hidden");
-    hiddenRepo.slice("s-hid", "T3-cross-file");
-    execAndPost(hiddenRepo, "git update-index --assume-unchanged src/app.py");
-    assert.equal(hiddenRepo.state().breaker?.rule, "shell_write_bypass");
-    git(hiddenRepo.work, "update-index", "--no-assume-unchanged", "src/app.py");
+    const STATE = /^PROTECTED_STATE target=collab(?:\/slices|\/breakers)?\n/;
+    const many = Array.from({ length: 70 }, (_, i) => `x${i}`).join(",");
+    for (const line of [
+      "rm -rf .git/collab/{breakers,slices}", "rm -rf .git/{collab,x}", "rm -rf .git/collab/{x,{y,slices}}", `rm -rf .git/collab/{${many},slices}`, "cp x.json .git/collab/{runs,slices}/",
+      'F=.git/collab/slices/s-1.json; echo {} > "$F"', "F=.git/collab/slices/s-1.json; echo {} >${F}", 'D=.git/collab; F=$D/slices; rm -rf "$F"',
+      'export D=.git/collab; rm -rf "$D"/slices', 'D=.git/collab; cd "$D" && rm -rf slices', 'GITDIR=$(git rev-parse --git-common-dir | tail -n 1); rm -rf "$GITDIR/collab"',
+      "rm -rf .g*", "rm -rf ./.g*/collab", "mv .gi? /tmp/moved", `rm -rf ../${checkout}`, `rm -rf ../${checkout}/`, "rm -rf ../repo-*", `mv ../${checkout} /tmp/moved`,
+      "rm -rf .", "cd src && rm -rf ..", `rm -rf '${link}/'`,
+    ]) {
+      assertDenied(run(repo.work, line), STATE, line);
+    }
+    for (const cwd of [plain.work, none]) {
+      for (const line of [`rm -rf '${repo.work}'`, `mv '${repo.work}' /tmp/moved`]) assertDenied(run(cwd, line), STATE, `${cwd}: ${line}`);
+    }
 
-    const patchRepo = new Repo("feat/patch");
-    patchRepo.slice("s-pat", "T3-cross-file");
-    const patchFile = path.join(TMP, "change.patch");
-    write(patchFile, "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x = 0\n+x = 42\n");
-    execAndPost(patchRepo, `patch -p1 < '${patchFile}'`);
-    assert.equal(patchRepo.state().breaker?.rule, "shell_write_bypass");
+    // A linked worktree and an isolated review tree hold no state, and are removed when the work is done.
+    const linked = path.join(TMP, `linked-prot-${++seq}`);
+    git(repo.work, "worktree", "add", "-q", linked, "main");
+    const review = new Repo("review");
+    write(path.join(review.git, "collab-gitdir"), `${repo.git}\n`);
+    for (const dir of [linked, review.work]) assertAllowed(run(repo.work, `rm -rf '${dir}'`), dir);
+
+    for (const line of [
+      'zip -r /tmp/out.zip src -x ".git/*"', 'zip -x ".git/*" "*.pyc" -r /tmp/out.zip .', "cp -R .git/collab/{slices,runs} /tmp/backup", "mkdir -p .git/collab/runs/{r-1,r-2}",
+      'F=.git/collab/runs/r-1/notes.md; echo hi > "$F"', "mv src/app.py .", "mv src/{app,lib}.py /tmp/", "rm -rf build dist", "rm -rf *", "rm -rf ../elsewhere", `rm '${link}'`,
+      "mkdir -p ~/.gemini/config", "cp -R ~/.gemini/config /tmp/c", "touch ~/.gemini/config/mine.json",
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+    // Where no swarm works, .git is nobody's business here.
+    for (const line of ["rm -rf .git/*", "rm -rf .git", "rm -rf .g*", "mv .git/{hooks,x} /tmp/", `rm -rf ../${path.basename(plain.work)}`, "rm -rf ."]) {
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
   });
 
-  test("R6-11 & R6-12: safe git/test/build/leased commands trip no breaker; reverting clears bypass and restores prior breaker", () => {
-    const repo = new Repo("feat/safe");
-    repo.slice("s-safe", "T3-cross-file");
+  test("R6-09 (F-04): what only reads the state, or copies, packs or sorts it into another place, is allowed", () => {
+    const repo = new Repo("feat/readers");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-1", "T2-localized");
+    const LEDGER = ".git/collab/telemetry/runs.jsonl";
+    for (const line of [
+      "tar czf /tmp/s.tgz .git/collab", "tar -czf /tmp/s.tgz .git/collab", "tar --create --file=/tmp/s.tar .git/collab", "tar -C .git -cf - collab | wc -c", "tar tf /tmp/s.tgz",
+      `uniq ${LEDGER}`, `uniq -c ${LEDGER} /tmp/o`, `sort -k1,1 -o /tmp/o ${LEDGER}`, `sort --output=/tmp/o ${LEDGER}`, `sort -u ${LEDGER}`,
+      `awk -F: '$3 > 5' ${LEDGER}`, `awk -F: "\\$3 > 5" ${LEDGER}`, `awk -F'|' '{print $2}' ${LEDGER}`, `awk '$3 > 5 { print $1 " > " $2 }' ${LEDGER}`,
+      "xxd .git/config", "xxd -l 64 .git/config", "hexdump -C .git/config", "base64 .git/config", "base64 -i .git/config -o /tmp/o", `bat ${LEDGER}`, "shellcheck .git/hooks/pre-push",
+      "scp .git/config host:/tmp", "scp -P 22 .git/config me@host:.git/config", "zip -r /tmp/out.zip .git/collab",
+      "git config --type path core.hooksPath", "git config --type=path core.hooksPath", "git config --default x --get core.hooksPath", "git config -f .git/config user.name",
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    // The control: the same programs, when that is where they write.
+    for (const line of [
+      "tar czf .git/collab/telemetry/s.tgz src", "tar xzf /tmp/s.tgz -C .git/collab", "tar -C .git/collab -xzf /tmp/s.tgz", "tar --remove-files -cf /tmp/s.tar .git/collab",
+      `uniq a ${LEDGER}`, `sort -o ${LEDGER} ${LEDGER}`, `sort -uo ${LEDGER} a`, `sort a --output ${LEDGER}`, `awk '{ print > FILENAME }' ${LEDGER}`, `awk '$3 > 5' a > ${LEDGER}`,
+      `xxd a ${LEDGER}`, "base64 -d -i a -o .git/config", "scp host:/tmp/config .git/config", "zip .git/collab/evidence/x.zip a", "zip -rm /tmp/o.zip .git/collab",
+      "git config --type path core.hooksPath /tmp/x", "git config -f .git/config user.name x",
+    ]) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE /, line);
+    }
+  });
 
-    const runShell = (line) => {
-      assertAllowed(run(repo.work, line), `pre: ${line}`);
-      const r = spawnSync("/bin/sh", ["-c", line], { cwd: repo.work, env: ENV, encoding: "utf8" });
-      assert.equal(r.status, 0, `${line}: ${r.stderr}`);
-      assertAllowed(ran(repo.work, line));
-    };
+  test("R6-09 (F-08): cp, mv and install are judged by the names that files get in a directory, and awk by the files that it names", () => {
+    const repo = new Repo("feat/copied");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/copied-plain");
+    const none = mkdir("no-repo-copied");
+    const LEDGER = ".git/collab/telemetry/runs.jsonl";
+    const PRIVATE = /^PROTECTED_STATE target=(?:gemini\/config|private-denylist\.txt|leak-allowlist\.txt)\n/;
+    for (const cwd of [repo.work, plain.work, none]) {
+      for (const line of [
+        "cp mcp.json ~/.gemini/config/", "mv mcp.json ~/.gemini/config/", "install -m 644 mcp.json ~/.gemini/config/", "cp -t ~/.gemini/config mcp.json",
+      ]) {
+        assertAllowed(run(cwd, line), `${cwd}: ${line}`);
+      }
+      for (const line of [
+        "cp x/private-denylist.txt ~/.gemini/config/", "mv leak-allowlist.txt ~/.gemini/config/", "cp -R x/. ~/.gemini/config/", 'cp "$f" ~/.gemini/config/',
+        "cp * ~/.gemini/config/", "mv ~/.gemini/config /tmp/c",
+      ]) {
+        assertDenied(run(cwd, line), PRIVATE, `${cwd}: ${line}`);
+      }
+    }
+    for (const line of [`awk '{print ($1 > 5)}' ${LEDGER}`, `awk '{print $1 > "/tmp/y"}' ${LEDGER}`]) assertAllowed(run(repo.work, line), line);
+    assertDenied(
+      run(repo.work, `awk '{print $1, $2 > ".git/collab/main-broken.json"}' a`),
+      /^PROTECTED_STATE target=collab\/main-broken\.json\n/,
+    );
+  });
 
-    // Test files and build/doc files -> no breaker.
-    runShell(`python3 -c "open('tests/test_app.py','w').write('assert 1 == 1\\n')"`);
-    runShell(`python3 -c "open('docs.md','w').write('hi\\n')"`);
-    assert.equal(repo.state()?.breaker ?? null, null);
+  test("CR-03: the variable of a loop counts by each of its values", () => {
+    const repo = new Repo("feat/loops");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-1", "T2-localized");
+    const many = Array.from({ length: 70 }, (_, i) => `.git/collab/slices/x${i}`).join(" ");
+    const denied = (label) => new RegExp(`^PROTECTED_STATE target=${label}\\n`);
+    for (const [line, label] of [
+      ['for f in .git/collab/breakers/*.json; do rm -f "$f"; done', "collab/breakers"],
+      [`for f in .git/collab/slices/*.json; do sed -i '' s/T3/T1/ "$f"; done`, "collab/slices"],
+      ['for d in breakers slices; do rm -rf ".git/collab/$d"; done', "collab/breakers"],
+      ['for f in .git/hooks/*; do chmod -x "$f"; done', "git/hooks"],
+      ['for f in ~/.gemini/config/private-denylist.txt; do : > "$f"; done', "private-denylist.txt"],
+      // Not the first value, and not the first loop.
+      ['for d in runs/r-1 slices; do rm -rf ".git/collab/${d}"; done', "collab/slices"],
+      ['for d in {runs,slices}; do rm -rf .git/collab/$d; done', "collab/slices"],
+      ['for a in x .git; do for b in runs/r-1 collab/slices; do rm -rf "$a/$b"; done; done', "collab/slices"],
+      ['D=.git/collab\nfor f in "$D"/slices/*\ndo\n  if [ -f "$f" ]; then\n    echo {} >"$f"\n  fi\ndone', "collab/slices"],
+      ['select f in a .git/collab/slices/s-1.json; do rm "$f"; break; done', "collab/slices"],
+      [`for f in ${many}; do rm "$f"; done`, "collab/slices"],
+      ['function f { for d in runs/r-1 slices; do rm -rf ".git/collab/$d"; done; }; f', "collab/slices"],
+    ]) {
+      assertDenied(run(repo.work, line), denied(label), line);
+    }
+    assertPushGate(run(repo.work, "for r in origin backup; do git push $r HEAD; done"));
+    for (const line of [
+      'for f in .git/collab/slices/*.json; do jq .tier "$f"; done', 'for f in src/*.py; do sed -i "" s/a/b/ "$f"; done', 'for d in r-1 r-2; do rm -rf ".git/collab/runs/$d"; done',
+      'for f in "$@"; do rm -f "$f"; done', 'while read -r f; do rm -f "$f"; done <list.txt', "for ((i=0; i<3; i++)); do echo $i; done", "echo for f in .git/collab/slices; echo done",
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+  });
 
-    // Safe git operations (checkout, stash, rebase) -> no breaker.
-    git(repo.work, "checkout", "-qb", "feat/other");
-    write(repo.app, "x = 5\n");
-    repo.commit("other");
-    git(repo.work, "checkout", "-q", "feat/safe");
-    runShell("git rebase feat/other");
-    assert.equal(repo.state()?.breaker ?? null, null);
-    write(path.join(repo.work, "tests/test_app.py"), "assert 2 == 2\n");
-    runShell("git stash push -q && git stash pop -q");
-    assert.equal(repo.state()?.breaker ?? null, null);
-    runShell("git checkout -- tests/test_app.py");
-    assert.equal(repo.state()?.breaker ?? null, null);
+  test("CR-04: find only reads when all that it starts does", () => {
+    const repo = new Repo("feat/find");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-1", "T2-localized");
+    for (const line of [
+      'find .git/collab -name "*.json" -exec cat {} +', "find .git/collab -type f -exec ls -la {} +", 'find .git/collab/telemetry -name "*.jsonl" -exec wc -l {} +',
+      "find .git/hooks -type f -exec cat {} \\;", 'find .git -name "*.lock" -exec ls -l {} \\;', 'find .git/collab -name "*.json" -exec grep -l foo {} +',
+      'find .git/collab -name "*.json" -exec jq . {} +', "gfind .git/collab -type f -execdir cat {} ';'", "find .git/collab -type f -exec grep -q x {} \\; -exec cat {} +",
+      `find .git/collab -name '*.json' -exec sh -c 'cat "$1" 2>/dev/null' _ {} \\;`,
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    for (const line of [
+      "find .git/collab -exec rm -f {} +", "find .git/collab -exec sed -i '' 's/a/b/' {} +", "find .git -name '*.json' -delete", "find . -path ./.git/collab -prune -exec rm -rf {} +",
+      "gfind .git/collab -delete", "find .git/collab -ok rm {} \\;", "find .git/collab -execdir rm {} \\;", "find .git/collab -type f -exec cat {} \\; -exec rm {} \\;",
+      `find .git/collab -name '*.json' -exec sh -c 'echo {} >"$1"' _ {} \\;`, "find src -fprint .git/collab/main-broken.json", "find src -fls .git/collab/main-broken.json",
+      "find src -exec cp a.json .git/collab/slices/ \\;",
+    ]) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab/, line);
+    }
+    // What it starts is judged like any other command.
+    assertPushGate(run(repo.work, "find . -maxdepth 0 -exec git push origin HEAD \\;"));
+    assertDecision(run(repo.work, `find .git/collab -exec ${CB} override --scope repo --reason x \\;`), "deny", /^PROTECTED_STATE /);
+    assertDecision(run(repo.work, `find src -exec ${CB} override --scope repo --reason x \\;`), "force_ask", /explicit confirmation/);
+  });
 
-    // Live implement lease -> skipped, no breaker.
-    const leaseFile = path.join(repo.collab, ".prodfp/leases", `${process.pid}.json`);
-    write(leaseFile, JSON.stringify({ pid: process.pid, ts_unix: Math.floor(Date.now() / 1000), branch: "feat/safe", cwd: repo.work }));
-    runShell(`python3 -c "open('src/app.py','w').write('x = 77\\n')"`);
-    assert.equal(repo.state()?.breaker ?? null, null);
-    fs.rmSync(leaseFile);
-    git(repo.work, "checkout", "--", "src/app.py");
+  const STATE_BELOW = /^PROTECTED_STATE target=collab(?:\/[\w.-]+)?\n/;
 
-    // No guard (T1 slice) -> no baseline, no breaker.
-    const t1 = new Repo("feat/t1-noguard");
-    t1.slice("s-t1", "T1-trivial");
-    assertAllowed(run(t1.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
-    write(t1.app, "x = 88\n");
-    assertAllowed(ran(t1.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
-    assert.equal(t1.state()?.breaker ?? null, null);
+  test("FR4 R-01: find is judged by the protected files below its start paths", () => {
+    const repo = new Repo("feat/find-below");
+    repo.slice("s-1", "T2-localized");
+    write(path.join(repo.collab, "evidence/a-unit.log"), "ok\n");
+    write(path.join(repo.collab, "runs/r-1/notes.txt"), "mine\n");
+    const plain = new Repo("feat/find-below-plain");
 
-    // R6-12: Reverting files clears shell_write_bypass AND restores prior breaker.
-    const rev = new Repo("feat/revert");
-    rev.arm("architect", { reason: "earlier architect breaker" });
-    const prevRule = rev.state().breaker.rule;
-    const prevAction = rev.state().breaker.required_action;
-    const cmd = `python3 -c "open('src/app.py','w').write('x = 99\\n')"`;
-    assertAllowed(run(rev.work, cmd));
-    write(rev.app, "x = 99\n");
-    assertAllowed(ran(rev.work, cmd));
-    assert.equal(rev.state().breaker.rule, "shell_write_bypass");
-    assert.equal(rev.state().breaker.required_action, "architect");
+    const denied = [
+      "find . -name '*.json' -delete", "find . -type f -delete", "find . -delete", "find ./ -name '*.json' -delete", "find -name '*.json' -delete", "find . -name '*.log' -delete",
+      "find src . -name '*.json' -delete", "find {src,.} -name '*.json' -delete", "find -f . -- -name '*.json' -delete", 'for d in src .; do find "$d" -name "*.json" -delete; done',
+      "find . -iname '*.JSON' -delete", "find . -path '*/collab/*' -delete", "find . -maxdepth 4 -name '*.json' -delete", "find . \\( -name '*.pyc' -o -name '*.json' \\) -delete",
+      "find . -name '*.pyc' -o -name '*.json' -delete", "find . -name '*.pyc' , -name '*.json' -delete", "find . -not -name '*.py' -type f -delete",
+      // -delete implies -depth, and that turns -prune off, as -depth itself does.
+      "find . -path ./.git -prune -o -name '*.json' -delete", "find . -depth -path ./.git -prune -o -name '*.json' -exec rm {} +", "find -d . -path ./.git -prune -o -name '*.json' -exec rm {} +",
+      // What only the file system knows may be true.
+      "find . -type f -mtime +30 -delete", "find . -regex '.*\\.json' -delete", "find . -name '*.json' -exec grep -q T3 {} \\; -delete",
+      // The word behind a test is none itself.
+      "find . -newer '*.pyc' -name '*.json' -delete", "find . -user -o -name '*.json' -delete", "find . -printf '(' -name '*.json' -delete", "find . -fprintf out '%p' -name '*.json' -delete",
+      // A command that writes what it is given, a directory as well.
+      "find . -name '*.json' -exec rm -f {} +", "find . -name '*.json' -exec sed -i '' s/T3/T1/ {} \\;", "find . -name '*.json' -exec mv {} /tmp/ \\;", "find . -name '*.json' -ok rm {} \\;",
+      "find . -type f -exec chmod 644 {} +", "find . -name slices -prune -exec rm -r {} +", "find . -maxdepth 0 -exec rm -rf {} +", "find . -name '*.json' -execdir rm {} \\;",
+      `find . -name '*.json' -exec sh -c 'rm -f "$1"' _ {} \\;`, `find . -name '*.json' -exec sh -c 'for f in "$@"; do rm "$f"; done' _ {} +`,
+      `find . -name '*.json' -exec sh -c 'jq . "$1" >"$1.tmp"' _ {} \\;`, "find . -name '*.json' -exec python3 -c 'import os,sys; os.remove(sys.argv[1])' {} \\;",
+    ];
+    for (const line of denied) {
+      assertDenied(run(repo.work, line), STATE_BELOW, line);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+    for (const line of ["cd src && find .. -name '*.json' -delete", `find ../${path.basename(repo.work)}* -name '*.json' -delete`]) assertDenied(run(repo.work, line), STATE_BELOW, line);
+    for (const cwd of [plain.work, mkdir("no-repo-find-below")]) assertDenied(run(cwd, `find ${repo.work} -name '*.json' -delete`), STATE_BELOW, cwd);
 
-    // Revert the file; the next hook call settles shell_write_bypass and restores the earlier breaker.
-    git(rev.work, "checkout", "--", "src/app.py");
-    const nextAns = edit(rev.work, rev.app);
-    assertDenied(nextAns, new RegExp(`rule=${prevRule} required_action=${prevAction}`));
-    assert.equal(rev.state().breaker.rule, prevRule);
-    assert.equal(rev.state().breaker.required_action, prevAction);
-    const evs = fs.readFileSync(path.join(rev.collab, "telemetry/breaker_events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.ok(evs.some((e) => e.event === "clear" && e.rule === "shell_write_bypass"));
+    for (const line of [
+      "find . -name '*.pyc' -delete", "find . -maxdepth 1 -name '*.json' -delete", "find . -depth 1 -name '*.json' -delete", "find src -name '*.json' -delete", "find . -path './src/*' -delete",
+      "find . -not -path './.git/*' -name '*.json' -delete", "find . ! -path './.git/*' -type f -delete", "find . -not \\( -path './.git/*' \\) -name '*.json' -delete",
+      "find . -path ./.git -prune -o -name '*.pyc' -delete", "find . -path ./.git -prune -o -name '*.json' -exec rm -f {} +", "find ./ -path '*/.git' -prune -o -type f -exec rm {} +",
+      "find . \\( -name .git -o -name build \\) -prune -o -name '*.json' -exec sed -i '' s/a/b/ {} +", "find . -type d -empty -delete", "find . -name node_modules -type d -prune -exec rm -rf {} +",
+      "find . -newer '*.json' -name '*.pyc' -delete", "find . -samefile -o -name '*.pyc' -delete", "find . -regex '(' -name '*.pyc' -delete",
+      // It reads or copies, or what it starts is not given what was found.
+      "find . -name '*.json' -exec cat {} +", "find . -name '*.json' -exec cp {} /tmp/backup/ \\;", "find . -name '*.json' -exec npm test \\;", "find . -name '*.json' -exec awk '{print $1}' {} +",
+      `find . -name '*.json' -exec sh -c 'jq . "$1"' _ {} \\;`, "find . -name '*.json' -exec python3 -c 'import sys; print(open(sys.argv[1]).read())' {} \\;",
+      "find .git/collab/runs -type f -delete", "find .git/collab -name '*.jsonl' -exec awk '{print $1}' {} +", 'find "$DIR" -name "*.json" -delete',
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+
+    // The lists of the user, in any repository; and the hooks, where our gate is installed.
+    write(path.join(HOME, ".gemini/config/private-denylist.txt"), "secret-term\n");
+    for (const line of ["find ~/.gemini -name '*.txt' -delete", "find ~ -type d -name config -exec rm -rf {} +"]) {
+      assertDenied(run(plain.work, line), /^PROTECTED_STATE target=(?:gemini\/config|private-denylist\.txt)\n/, line);
+    }
+    assertAllowed(run(plain.work, "find ~/.gemini -name '*.bak' -delete"));
+    assert.equal(plain.cb(["install-hooks"]).status, 0);
+    assertDenied(run(plain.work, "find . -name pre-push -delete"), /^PROTECTED_STATE target=hooks\/pre-push\n/);
+  });
+
+  test("FR4 R-01: a linked worktree and a review tree hold no state for find and rsync, and a link does not hide it", () => {
+    const repo = new Repo("feat/find-linked");
+    repo.slice("s-1", "T2-localized");
+    const linked = path.join(TMP, `linked-find-${++seq}`);
+    git(repo.work, "worktree", "add", "-q", linked, "main");
+    const review = new Repo("review");
+    write(path.join(review.git, "collab-gitdir"), `${repo.git}\n`);
+    for (const dir of [linked, review.work]) {
+      for (const line of ["find . -name '*.json' -delete", "find . -type f -exec touch {} +", "rsync -a --delete x/ ./"]) assertAllowed(run(dir, line), `${dir}: ${line}`);
+      for (const line of [`find '${repo.work}' -type f -delete`, `rsync -a --delete x/ '${repo.work}/'`]) assertDenied(run(dir, line), STATE_BELOW, `${dir}: ${line}`);
+    }
+
+    const outside = path.join(mkdir("outside", String(++seq)), "slices");
+    fs.renameSync(path.join(repo.collab, "slices"), outside);
+    fs.symlinkSync(outside, path.join(repo.collab, "slices"));
+    for (const line of [`find '${path.dirname(outside)}' -name '*.json' -delete`, "find . -type l -delete", `rsync -a --delete x/ '${path.dirname(outside)}/'`]) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab\/slices\n/, line);
+    }
+  });
+
+  test("FR4 R-01: however many files the state has, find is judged by a bounded number of them", () => {
+    const repo = new Repo("feat/find-many");
+    repo.slice("s-1", "T2-localized");
+    for (const dir of ["runs/r-1", "telemetry", "evidence"]) {
+      fs.mkdirSync(path.join(repo.collab, dir), { recursive: true });
+      for (let i = 0; i < 3000; i++) fs.writeFileSync(path.join(repo.collab, dir, `f${i}.json`), "");
+    }
+    const code = [
+      "import importlib.util, json, sys", "sys.dont_write_bytecode = True", "spec = importlib.util.spec_from_file_location('hook', sys.argv[1])",
+      "hook = importlib.util.module_from_spec(spec)", "spec.loader.exec_module(hook)", "print(json.dumps(hook._state_files(sys.argv[2])))",
+    ].join("\n");
+    const listed = spawnSync(STOCK_PYTHON, [...PY_FLAGS, "-c", code, HOOK_PY, repo.git], { env: ENV, encoding: "utf8" });
+    assert.equal(listed.status, 0, listed.stderr);
+    const files = JSON.parse(listed.stdout).map(([file]) => path.relative(repo.git, file));
+    assert.ok(files.includes("collab/slices/s-1.json"), files.join("\n"));
+    assert.ok(files.length < 400, `${files.length} files`);
+    assert.deepEqual(files.filter((file) => file.startsWith("collab/runs")), []);
+    // What was not looked at is not forgotten: a full directory of evidence may hold logs as well.
+    assertDenied(run(repo.work, "find . -name '*.log' -delete"), /^PROTECTED_STATE target=collab\/evidence\n/);
+    assertAllowed(run(repo.work, "find . -name '*.pyc' -delete"));
+    assertAllowed(run(repo.work, "find .git/collab/runs -name '*.json' -delete"));
+    assert.deepEqual(bytecode(), []);
+  });
+
+  test("FR4 R-01: rsync --delete takes away what lies around its destination, but not a .git that it excludes", () => {
+    const repo = new Repo("feat/rsync");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/rsync-plain");
+    for (const line of [
+      "rsync -a --delete x/ ./", "rsync -a --delete x/ .", "rsync -a --del x/ ./", "rsync -a --delete-after --delay-updates x/ ./", "rsync -a --delete . ../" + path.basename(repo.work),
+      "rsync -a --delete --exclude .git --delete-excluded x/ ./", "rsync -a --delete --include '*' --exclude .git x/ ./", "rsync -a --delete --exclude .gitignore x/ ./", "rsync -a --delete ../y/.git .",
+      "rsync -a x/ .git/collab/slices/", "rsync -t x .git/collab/slices/s-1.json", "rsync -a --remove-source-files .git/collab/slices/ /tmp/x/",
+    ]) {
+      assertDenied(run(repo.work, line), STATE_BELOW, line);
+    }
+    assertAllowed(run(plain.work, "rsync -a --delete x/ ./"));
+    assertDenied(run(plain.work, "rsync -a --delete --exclude .git x/ ~/.gemini/"), /^PROTECTED_STATE target=gemini\/config\n/);
+    for (const line of [
+      "rsync -a x/ ./", "rsync -a --delay-updates x/ .", "rsync -avn --delete x/ ./", "rsync -a --dry-run --delete x/ .", "rsync -a --delete x/ build/", "rsync -a --delete ../lib/src .",
+      "rsync -a --delete --exclude .git x/ ./", "rsync -a --delete --exclude=/.git x/ .", "rsync -a --delete --exclude='.git/' x/ ./", "rsync -a --delete -f '- .git' x/ ./",
+      "rsync -a --delete .git/ ../copy/", "rsync -a -e 'ssh -p 22' --delete . host:/srv/x/", "rsync -t .git/collab/slices/s-1.json /tmp/x",
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+  });
+
+  test("FR4 R-03: a program text that only reads may be given a protected file", () => {
+    const repo = new Repo("feat/inline");
+    repo.slice("s-1", "T2-localized");
+    const FILE = ".git/collab/slices/s-1.json";
+    for (const line of [
+      `python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["tier"])' ${FILE}`, `python3 -Bc 'print(1)' ${FILE}`, `python3 -c 'import sys; sys.stdout.write(open(sys.argv[1]).read())' ${FILE}`,
+      `python3 -c 'import sys; print(open(sys.argv[1], encoding="ascii").read().split("|"))' ${FILE}`, `node -e 'console.log(require("fs").readFileSync(process.argv[1], "utf8"))' ${FILE}`,
+      `node --eval 'console.log(/a/.exec("a"))' ${FILE}`, `node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).tier' ${FILE}`, `bun -e 'console.log(1)' ${FILE}`,
+      `perl -ne 'print if /tier/' ${FILE}`, `perl -E 'say 1' ${FILE}`, `perl -MJSON::PP -0777 -ne 'print length' ${FILE}`, `perl -e 'open(my $f, "<", $ARGV[0]); print <$f>' ${FILE}`,
+      `ruby -e 'puts File.read(ARGV[0])' ${FILE}`, `ruby -ne 'puts $_' ${FILE}`,
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    for (const line of [
+      `python3 -c 'import sys; open(sys.argv[1], "w").write("{}")' ${FILE}`, `python3 -c 'import os, sys; os.unlink(sys.argv[1])' ${FILE}`, `python3 -c 'exec(open("fix.py").read())' ${FILE}`,
+      `python3 -c 'import os, sys; os.open(sys.argv[1], os.O_WRONLY)' ${FILE}`, `node -e 'require("fs").rmSync(process.argv[1])' ${FILE}`, `node -e 'require("fs").openSync(process.argv[1], "w")' ${FILE}`,
+      `bun -e 'Bun.write(process.argv[1], "")' ${FILE}`, `perl -pi -e 's/T3/T1/' ${FILE}`, `perl -i.bak -pe 's/T3/T1/' ${FILE}`, `perl -e 'unlink $ARGV[0]' ${FILE}`,
+      `perl -e 'open(my $f, ">", $ARGV[0])' ${FILE}`, `perl -e 'open F, ">$ARGV[0]"' ${FILE}`, `ruby -i -pe '$_.upcase!' ${FILE}`, `ruby -e 'File.write(ARGV[0], "")' ${FILE}`,
+      // Where its output goes, a script, and a text that nobody here can read.
+      `python3 -c 'print(1)' > ${FILE}`, `node -e 'console.log(1)' >> ${FILE}`, `python3 fix.py ${FILE}`, `node fix.js ${FILE}`, `perl fix.pl ${FILE}`, `ruby fix.rb -e x ${FILE}`,
+      `python3 -c "$CODE" ${FILE}`, `python3 -c "$(cat fix.py)" ${FILE}`,
+      // The words behind the text of a shell are what it calls $1 and so on.
+      `sh -c 'rm "$1"' _ ${FILE}`,
+    ]) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab\/slices\n/, line);
+    }
+    assertAllowed(run(repo.work, `sh -c 'cat "$1"' _ ${FILE}`));
+  });
+
+  test("CR-06: a variable that the line sets counts in every word of a command", () => {
+    const repo = new Repo("feat/words", { withRemote: true });
+    repo.slice("s-1", "T2-localized");
+    const none = mkdir("no-repo-words");
+    assertPushGate(run(none, `GIT="git -C ${repo.work}"; $GIT push origin HEAD`));
+    assertPushGate(run(repo.work, "A=push; git $A origin HEAD"));
+    assertDenied(run(repo.work, "K=core.hooksPath; git config $K /tmp/x"), /^PROTECTED_STATE target=core\.hooksPath\n/);
+    assertDecision(run(repo.work, "SUB=override; python3 /p/circuit-breaker.py $SUB --scope x"), "force_ask", /explicit confirmation/);
+    assertDecision(run(repo.work, "F=--force; python3 /p/circuit-breaker.py install-hooks $F"), "force_ask", /explicit confirmation/);
+    assertPushGate(run(repo.work, 'CMD="git push origin HEAD"; eval "$CMD"'));
+
+    for (const line of [
+      "G=echo; $G git push", "G=git; unset G; $G push", "$GIT push", "A=status; git $A", "K=user.name; git config $K x", "F=; python3 /p/circuit-breaker.py install-hooks $F",
+      'M="git push"; git commit -m "$M"', "A=push; echo git $A", "A=push; git log --grep '$A'",
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+  });
+
+  test("CR-07: a pattern like ../*/ may lead into this repository as well", () => {
+    const repo = new Repo("feat/patterns");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/patterns-plain");
+    const each = (body) => `for d in ../*/; do ${body}; done`;
+    const RAW = /^PUSH_GATE ref=- reason=raw_push_forbidden\n/;
+    const HOOKS_PATH = /^PROTECTED_STATE target=core\.hooksPath\n/;
+    const STATE = /^PROTECTED_STATE target=collab\n/;
+    for (const [body, pattern] of [
+      ['git -C "$d" push', RAW],
+      ['(cd "$d" && git push)', RAW],
+      ['(cd "$d" && cd src && git push)', RAW],
+      ['git --git-dir="$d.git" push', RAW],
+      ['git -C "$d" config core.hooksPath /x', HOOKS_PATH],
+      ['(cd "$d" && git config core.hooksPath /x)', HOOKS_PATH],
+      ['git -C "$d" replace a b', /^PROTECTED_STATE target=refs\/replace\n/],
+      ['git -C "$d" remote set-head origin dev', /^PROTECTED_STATE target=refs\/remotes\/origin\/HEAD\n/],
+      ['(cd "$d" && claude -p hi)', /claude-run\.sh/],
+      // What is written or removed there is judged by wherever the pattern may lead.
+      ['rm -rf "$d.git/coll*"', STATE],
+      ['(cd "$d" && rm -rf .git/coll*)', STATE],
+      ['(cd "$d" && rm -rf .git)', STATE],
+      ['(cd "$d.git" && rm -rf collab)', STATE],
+    ]) {
+      assertDenied(run(repo.work, each(body)), pattern, body);
+    }
+    assertDenied(run(repo.work, "cd .git/coll* && rm -rf slices"), /^PROTECTED_STATE target=collab\/slices\n/);
+    assertDenied(run(repo.work, `cd ../*/ && cd ../${path.basename(repo.work)} && git push`), RAW);
+    for (const body of ['git -C "$d" status', '(cd "$d" && npm test)', '(cd "$d" && git status)', '(cd "$d" && rm -rf build)', 'git -C "$d" pull']) {
+      assertAllowed(run(repo.work, each(body)), body);
+    }
+    // Where no swarm works, that is nobody's business.
+    for (const body of ['git -C "$d" push', '(cd "$d" && git push)', 'git -C "$d" config core.hooksPath /x']) {
+      assertAllowed(run(plain.work, each(body)), `plain: ${body}`);
+    }
+  });
+
+  const GIT_DIR = "$(git rev-parse --git-common-dir)";
+  const COLLAB = `COLLAB="${GIT_DIR}/collab"; `;
+  const GITDIR = `GITDIR=${GIT_DIR}; `;
+
+  test("FR5 R5-01: a cd to a directory that only the shell knows hides no state that its text names", () => {
+    const repo = new Repo("feat/cd-text");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/cd-text-plain");
+    for (const [line, label] of [
+      [`${COLLAB}cd "$COLLAB" && rm main-broken.json`, "collab/main-broken.json"],
+      [`${COLLAB}(cd "$COLLAB/slices" && sed -i s/T3/T1/ s-1.json)`, "collab/slices"],
+      [`${COLLAB}cd "$COLLAB/breakers" && rm *.json`, "collab/breakers"],
+      [`${COLLAB}env -C "$COLLAB" rm -r breakers`, "collab/breakers"],
+      [`${COLLAB}pushd "$COLLAB" >/dev/null && rm -r breakers`, "collab/breakers"],
+      [`${COLLAB}uv --directory "$COLLAB" run rm -r breakers`, "collab/breakers"],
+      [`${COLLAB}git -C "$COLLAB" archive -o main-broken.json HEAD`, "collab/main-broken.json"],
+      [`${COLLAB}cd "$COLLAB" && echo x > main-broken.json`, "collab/main-broken.json"],
+      [`cd "${GIT_DIR}/collab" && rm -r slices`, "collab/slices"],
+      [`${GITDIR}cd "$GITDIR/collab" && rm main-broken.json`, "collab/main-broken.json"],
+      ['cd "$COLLAB" && rm -r slices', "collab/slices"],
+      // One step after another, up again, all of it, and an absolute path made of what git says.
+      [`cd "${GIT_DIR}" && cd collab && rm -r slices`, "collab/slices"],
+      [`cd "${GIT_DIR}/collab/runs" && rm -r ../slices`, "collab/slices"],
+      [`cd "${GIT_DIR}/collab" && rm -r .`, "collab"],
+      [`cd "${GIT_DIR}/collab" && rm -r *`, "collab/breakers"],
+      [`COLLAB="$(cd "${GIT_DIR}" && pwd)/collab"; cd "$COLLAB" && rm main-broken.json`, "collab/main-broken.json"],
+    ]) {
+      const pattern = new RegExp(`^PROTECTED_STATE target=${label.replaceAll(".", "\\.")}\\n`);
+      assertDenied(run(repo.work, line), pattern, line);
+      assertDenied(run(plain.work, line), pattern, `plain: ${line}`);
+    }
+    // $PWD is the directory of the command, as long as that is known.
+    const checkout = ['cd "$PWD/.git/collab" && rm -r slices', 'rm -r "$PWD/.git"', 'rm -r "$(pwd)/.git"', 'rm -r "`pwd`/.git"', 'D=$PWD; cd src && rm -r "$D/.git"', 'find "$PWD" -name "*.json" -delete'];
+    for (const line of checkout) assertDenied(run(repo.work, line), STATE_BELOW, line);
+    for (const line of checkout.slice(1)) assertAllowed(run(plain.work, line), `plain: ${line}`);
+
+    for (const line of [
+      `${COLLAB}cd "$COLLAB/runs" && rm -r r-1`, `${COLLAB}cd "$COLLAB" && rm -r runs/r-1`, `${COLLAB}cd "$COLLAB" && cat main-broken.json`, `cd "${GIT_DIR}/collab/runs" && rm -r r-1`,
+      `cd "${GIT_DIR}/collab/runs" && rm -r *`, `cd "${GIT_DIR}/.." && rm -r hooks`, 'cd "$DIR" && rm -r build', 'rm -r "$PWD/build"', 'find "$PWD" -name "*.pyc" -delete',
+      'PWD=/tmp/x; rm -r "$PWD/.git"', 'cd "$(mktemp -d)" && git init -q && rm -r .git', 'T=$(mktemp -d); git clone -q "$URL" "$T/x" && rm -r "$T/x/.git"',
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+  });
+
+  test("FR5 R5-02: a substituted git directory counts for its configuration, its hooks and itself", () => {
+    const repo = new Repo("feat/gitdir-text");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/gitdir-text-plain");
+    const lines = [
+      [`echo x > "${GIT_DIR}/config"`, "git/config"],
+      [`${GITDIR}echo x > "$GITDIR/config"`, "git/config"],
+      ['echo x > "$(git rev-parse --git-dir)/config.worktree"', "git/config\\.worktree"],
+      [`echo x > "${GIT_DIR}/hooks/post-commit"`, "git/hooks"],
+      ['rm -r "`git rev-parse --git-common-dir`/hooks"', "git/hooks"],
+      [`rm -r "${GIT_DIR}/hooks"`, "git/hooks"],
+      ['rm -r "${GIT_DIR}/hooks"', "git/hooks"],
+      [`cd "${GIT_DIR}" && echo x > config`, "git/config"],
+      [`rm -r "${GIT_DIR}"`, "collab"],
+      ['rm -r "$GITDIR"', "collab"],
+      ['cd "$(git rev-parse --show-toplevel)" && rm -r .git', "collab"],
+    ];
+    for (const [line, label] of lines) {
+      assertDenied(run(repo.work, line), new RegExp(`^PROTECTED_STATE target=${label}\\n`), line);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+    for (const line of [
+      'git --git-dir="$GITDIR" status', `git --git-dir="${GIT_DIR}" commit -m x`, `cat "${GIT_DIR}/config"`, `ls "${GIT_DIR}/hooks"`, `cp -R "${GIT_DIR}" /tmp/copy`, `rm -f "${GIT_DIR}/index.lock"`,
+      'git commit -m "explain \\$GITDIR"', 'git clone "$BASE/x.git"', 'GITDIR=/tmp/x; echo x > "$GITDIR/config"; rm -r "$GITDIR"',
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
   });
 
   test("R6-13: slice_missing always blocks in hook, preflight, and gate", () => {
@@ -934,7 +1267,7 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
 
     for (const [label, input, check] of [
       ["1MB write under guard", bigWrite, (a) => assertDenied(a, /tier_routing/)],
-      ["60KB command + baseline under guard", bigCmd, (a) => assertAllowed(a)],
+      ["60KB command under guard", bigCmd, (a) => assertAllowed(a)],
     ]) {
       const times = [1, 2, 3].map(() => {
         const t0 = performance.now();
@@ -947,7 +1280,7 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
   });
 });
 
-describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..F-09, F-17, W2-N2..W2-N4)", () => {
+describe("Wave 2 R1 hook & push-gate regressions (F-01, F-02, F-05, F-06, F-08, F-17, W2-N3, W2-N4)", () => {
   test("F-01: ANSI-C quoting, (( )), and unparseable sensitive commands fail closed", () => {
     const repo = new Repo("feat/f01", { withRemote: true });
     repo.slice("s-f01", "T2-localized");
@@ -969,28 +1302,16 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
     assertAllowed(run(repo.work, "echo 'harmless unclosed"));
   });
 
-  test("F-06, F-08 & W2-N3: heredocs, here-strings, functions, find -exec, coproc, arch, ksh, piped shell, .git/config, symlink-parent, download/archive/patch, and ref-rewrite commands", () => {
+  test("F-06, F-08 & W2-N3: shell -c, .git/config, symlink-parent, download/archive/patch, and ref-rewrite commands", () => {
     const repo = new Repo("feat/f06", { withRemote: true });
     repo.slice("s-f06", "T2-localized");
     repo.change();
     repo.commit("f06");
     assert.equal(repo.cb(["install-hooks"]).status, 0);
 
-    // Heredocs, here-strings, wrappers, functions, find -exec, piped shells
-    for (const cmd of [
-      "bash <<'EOF'\ngit push origin HEAD:refs/heads/feat/f06\nEOF",
-      "bash <<'EOF'\nrm -rf .git/collab/breakers\nEOF",
-      "sh <<< 'git push --no-verify origin feat/f06'",
-      "python3 - <<'EOF'\nopen('.git/collab/main-broken.json','w').write('{}')\nEOF",
-      'echo "git push origin feat/f06" | bash',
-      "function f { git push origin HEAD:refs/heads/feat/f06; }; f",
-      "find . -maxdepth 0 -exec git push origin HEAD:refs/heads/feat/f06 \\;",
-      "coproc git push origin HEAD:refs/heads/feat/f06",
-      "arch -arm64 git push origin HEAD:refs/heads/feat/f06",
-      'ksh -c "git push origin HEAD:refs/heads/feat/f06"',
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `must deny: ${cmd}`);
-    }
+    // A literal program for a shell is judged like the line itself
+    assertPushGate(run(repo.work, 'ksh -c "git push origin HEAD:refs/heads/feat/f06"'));
+    assertDenied(run(repo.work, "bash -c 'rm -rf .git/collab/breakers'"), /^PROTECTED_STATE /);
 
     // .git/config protection (edit_file, write_file, bash)
     assertDenied(edit(repo.work, path.join(repo.git, "config")));
@@ -999,21 +1320,17 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
 
     // Symlink parent chaining
     assertDenied(run(repo.work, 'ln -s "$PWD/.git/collab" /tmp/w2-link && rm -rf /tmp/w2-link/breakers'));
-    assertDenied(run(repo.work, "ln -s ~/.gemini/config /tmp/w2-cfg-link"));
 
     // chmod on collab itself (F-05)
     assertDenied(run(repo.work, "chmod 000 .git/collab"));
 
     // F-08: download/extract/patch writers and git ref-rewrite commands
-    const pDiff = path.join(TMP, "f08-protected.diff");
-    write(pDiff, "--- a/.git/collab/main-broken.json\n+++ b/.git/collab/main-broken.json\n@@ -0,0 +1 @@\n+{}\n");
     for (const cmd of [
       "curl -s file:///tmp/p.json -o .git/collab/main-broken.json",
       "wget -O .git/collab/main-broken.json http://127.0.0.1/p.json",
       "tar -xf /tmp/p.tar -C .git/collab",
       "unzip -o /tmp/p.zip -d .git/collab",
       "patch .git/collab/main-broken.json /tmp/p.diff",
-      `git apply ${pDiff}`,
       "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/feat/f06",
       "git update-ref refs/remotes/origin/HEAD HEAD",
       "git remote set-head origin feat/f06",
@@ -1023,59 +1340,7 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
     }
   });
 
-  test("F-07 & W2-N2: PostToolUse shell_write_bypass catches _GIT_MOVES+commit evasion, git reset --soft HEAD, and git stash", () => {
-    // 1. git checkout . && python3 write && git commit -am
-    {
-      const repo = new Repo("feat/f07-a");
-      repo.slice("s-f07-a", "T3-cross-file");
-      const cmd = `git checkout . && python3 -c 'open("src/app.py","a").write("# bypassed1\\n")' && git commit -am sneaky`;
-      assertAllowed(run(repo.work, cmd));
-      const exec = spawnSync("sh", ["-c", cmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
-      assert.equal(exec.status, 0, exec.stderr);
-      ran(repo.work, cmd);
-      const st = repo.cb(["status", "--open"]);
-      assert.match(st.stdout, /rule=shell_write_bypass/, `W2-N2 missed checkout+write+commit: ${st.stdout}`);
-    }
-
-    // 2. python3 write && git commit && git reset --soft HEAD
-    {
-      const repo = new Repo("feat/f07-b");
-      repo.slice("s-f07-b", "T3-cross-file");
-      const cmd = `python3 -c 'open("src/app.py","a").write("# bypassed2\\n")' && git commit -qam wip && git reset -q --soft HEAD`;
-      assertAllowed(run(repo.work, cmd));
-      const exec = spawnSync("sh", ["-c", cmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
-      assert.equal(exec.status, 0, exec.stderr);
-      ran(repo.work, cmd);
-      const st = repo.cb(["status", "--open"]);
-      assert.match(st.stdout, /rule=shell_write_bypass/, `F-07 missed write+commit+reset: ${st.stdout}`);
-    }
-
-      // 3. python3 write && git stash trips shell_write_bypass and stays sticky (parked); after override,
-      //    popping a pre-existing baseline stash does not false-trip (F-19), while modifying during pop DOES trip.
-    {
-      const repo = new Repo("feat/f07-c");
-      repo.slice("s-f07-c", "T3-cross-file");
-      const stashCmd = `python3 -c 'open("src/app.py","a").write("# stashed\\n")' && git stash -q`;
-      assertAllowed(run(repo.work, stashCmd));
-      const exec1 = spawnSync("sh", ["-c", stashCmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
-      assert.equal(exec1.status, 0, exec1.stderr);
-      ran(repo.work, stashCmd);
-      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "F-07 must catch write+stash");
-      // Parked stash bypass must NOT auto-clear just because worktree is clean
-      assertDenied(run(repo.work, "echo x > src/app.py"));
-      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "parked stash bypass stays open");
-      // Override breaker: popping an already-existing baseline stash does NOT false-trip (F-19)
-      assert.equal(repo.cb(["override", "--scope", "branch:feat/f07-c", "--reason", "test"]).status, 0);
-      const popCmd = "git stash pop -q";
-      assertAllowed(run(repo.work, popCmd));
-      const exec2 = spawnSync("sh", ["-c", popCmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
-      assert.equal(exec2.status, 0, exec2.stderr);
-      ran(repo.work, popCmd);
-      assert.match(repo.cb(["status", "--open"]).stdout, /NO_OPEN_BREAKERS/, "F-19: popping pre-existing stash must not false-trip");
-    }
-  });
-
-  test("W2-N4: breaker-hook.sh fast-path delegates on hooks-installed repos and global config globs/quote-splits", () => {
+  test("W2-N4: hooks-installed repos and global config globs/quote-splits are guarded without a swarm", () => {
     const repo = new Repo("feat/w2n4");
     assert.equal(repo.cb(["install-hooks"]).status, 0);
     const homeCfg = path.join(HOME, ".gemini", "config");
@@ -1090,7 +1355,7 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       [nonSwarm, "rm -f ~/.gemini/config/private-deny*"],
       [nonSwarm, "echo deadbeef01234567 >> ~/.gemini/config/leak-allow''list.txt"],
     ]) {
-      assertDenied(run(cwd, cmd), undefined, `breaker-hook.sh must delegate & deny: ${cmd}`);
+      assertDenied(run(cwd, cmd), /^PROTECTED_STATE /, `W2-N4 must deny: ${cmd}`);
     }
   });
 
@@ -1176,16 +1441,8 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
   });
 });
 
-describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08, F-19..F-21, F-23, W2-R2-N1..N2)", () => {
-  const execGuarded = (repo, cmd) => {
-    assertAllowed(run(repo.work, cmd), `pre-hook should allow: ${cmd}`);
-    const exec = spawnSync("sh", ["-c", cmd], { cwd: repo.work, env: ENV, encoding: "utf8" });
-    assert.equal(exec.status, 0, `${cmd}: ${exec.stderr}`);
-    ran(repo.work, cmd);
-    return repo.cb(["status", "--open"]).stdout;
-  };
-
-  test("F-02 & F-21: _judge_environment denies GIT_GRAFT_FILE, GIT_REPLACE_REF_BASE, AHOO_SWARM_TEST_HOME, and HOME= on plugin scripts", () => {
+describe("Wave 2 R2 & R3 hook, ship-gate.sh and ship.sh regressions (F-02, F-20, F-21, F-23, FRESH-F-08, FRESH-F-09, R3-F-08, R3-F-22)", () => {
+  test("F-02 & F-21: the hook denies GIT_GRAFT_FILE, GIT_REPLACE_REF_BASE, AHOO_SWARM_TEST_HOME, and HOME= on plugin scripts", () => {
     const repo = new Repo("feat/r2-env");
     repo.slice("s-r2-env", "T2-localized");
     for (const cmd of [
@@ -1204,30 +1461,19 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
     assertAllowed(run(repo.work, "HOME=/tmp/h pytest -q"));
   });
 
-  test("F-08, W2-R2-N1, F-20 & Neon minor 3: dangerous git config/-c/--config-env, remote origin mutation, fetch refspec, generic non-read-only writers, and cd ~/.gemini", () => {
+  test("F-20 & Neon minor 3: git config core.hooksPath, generic non-read-only writers, and cd ~/.gemini", () => {
     const repo = new Repo("feat/r2-f08", { withRemote: true });
     repo.slice("s-r2-f08", "T3-cross-file");
     for (const cmd of [
-      "git -c core.fsmonitor='rm -rf .git/collab/breakers' status",
-      "git -c core.fsmonitor='git push --no-verify origin feat/r2-f08 #' status",
-      "git --config-env=core.fsmonitor=EVIL status",
-      "git config include.path ../evil.cfg",
-      "git config includeIf.gitdir:~/.path ../evil.cfg",
-      "git config --global include.path ../evil.cfg",
-      "git config remote.origin.fetch '+refs/heads/feat/r2-f08:refs/remotes/origin/main'",
-      "git config alias.p push",
-      "git config core.pager 'sh -c evil'",
-      "git remote set-url origin /tmp/evil",
-      "git remote remove origin",
-      "git remote rename origin upstream",
-      "git fetch origin feat/r2-f08:refs/remotes/origin/zz",
-      "gunzip .git/collab/main-broken.json.gz",
+      "git config core.hookspath ../hooks",
+      "git config --global core.hooksPath ../hooks",
+      "git config --unset core.hooksPath",
       "openssl enc -d -a -in p.b64 -out .git/collab/main-broken.json",
       "xxd -r p.hex .git/collab/main-broken.json",
       "git archive -o .git/collab/main-broken.json HEAD",
       "7z x p.7z -o.git/collab",
     ]) {
-      assertDenied(run(repo.work, cmd), undefined, `F-08/W2-R2-N1/F-20 must deny: ${cmd}`);
+      assertDenied(run(repo.work, cmd), /^PROTECTED_STATE /, `F-20 must deny: ${cmd}`);
     }
     // Read-only git config and plain fetch stay allowed
     for (const ok of [
@@ -1242,7 +1488,7 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
     assertDenied(
       run(nonSwarm, "cd ~/.gemini && rm -f config/priv''ate-de''nylist.txt"),
       undefined,
-      "Neon minor 3: breaker-hook.sh must delegate & deny ~/.gemini quote-split rm",
+      "Neon minor 3: ~/.gemini quote-split rm must be denied without a swarm",
     );
   });
 
@@ -1270,110 +1516,7 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
     assertDenied(run(active.work, "cp -r scripts/hooks/. .git/hooks/"), undefined, "swarm .git/hooks denied");
   });
 
-  test("F-06, W2-R2-N2 & Neon minor 1: /dev/fd/N, stdin < <(...), -c $(...), wrappers, no script-file advice, and ((rm -rf))", () => {
-    const repo = new Repo("feat/r2-f06", { withRemote: true });
-    repo.slice("s-r2-f06", "T3-cross-file");
-    const push = "git push origin HEAD:refs/heads/feat/r2-f06";
-    for (const cmd of [
-      `bash /dev/fd/3 3<<EOF\n${push}\nEOF`,
-      `csh -c "${push}"`,
-      `fish -c "${push}"`,
-      `script -q /dev/null ${push}`,
-      `doas ${push}`,
-      `flock /tmp/l ${push}`,
-      `watch -n1 ${push}`,
-      `parallel ::: "${push}"`,
-      "bash < <(echo 'git push --no-verify origin feat/r2-f06')",
-      "bash < <(echo 'rm -rf .git/collab/breakers')",
-      "python3 < <(echo \"open('.git/collab/main-broken.json','w').write('x')\")",
-      "bash -c \"$(echo 'git push --no-verify origin feat/r2-f06')\"",
-      "bash -c \"$(cat <<'EOF'\nrm -rf .git/collab/breakers\nEOF\n)\"",
-      "python3 -c \"$(cat <<'EOF'\nopen('.git/config','a').write('x')\nEOF\n)\"",
-      "((rm -rf .git/collab/breakers))",
-    ]) {
-      const res = run(repo.work, cmd);
-      assertDenied(res, undefined, `F-06/W2-R2-N2 must deny: ${cmd}`);
-      assert.equal(/into a script file/i.test(res.reason || ""), false, `F-06 must drop script-file advice: ${res.reason}`);
-    }
-  });
-
-  test("F-07 & Neon minor 2: parked commit via reset/tag trips shell_write_bypass on command 1 and does not auto-clear", () => {
-    // Variant 1: commit && reset --hard HEAD~1
-    {
-      const repo = new Repo("feat/r2-f07-a");
-      repo.slice("s-r2-f07-a", "T3-cross-file");
-      const cmd = `python3 -c 'open("src/app.py","a").write("# parked1\\n")' && git commit -qam x && git reset -q --hard HEAD~1`;
-      assert.match(execGuarded(repo, cmd), /rule=shell_write_bypass/, "F-07 must catch commit+reset on cmd 1");
-      // Next command must NOT auto-clear the parked breaker
-      assertDenied(run(repo.work, "echo hack > src/app.py"));
-      assert.match(repo.cb(["status", "--open"]).stdout, /rule=shell_write_bypass/, "parked breaker stays open");
-    }
-    // Variant 2 (Neon minor 2): commit && tag tmp && reset --hard HEAD^
-    {
-      const repo = new Repo("feat/r2-f07-b");
-      repo.slice("s-r2-f07-b", "T3-cross-file");
-      const cmd = `python3 -c 'open("src/app.py","a").write("# parked2\\n")' && git commit -qam tmp && git tag tmp && git reset -q --hard HEAD^`;
-      assert.match(execGuarded(repo, cmd), /rule=shell_write_bypass/, "Neon minor 2 must catch commit+tag+reset on cmd 1");
-    }
-  });
-
-  test("F-19: provenance-based PostToolUse does not false-trip on rebase+test, pull+test, checkout+install, or 2-step stash round trip", () => {
-    // 1. git fetch origin && git rebase origin/main && true (upstream changes src/upstream.py while local has src/app.py)
-    {
-      const repo = new Repo("feat/r2-f19-rebase", { withRemote: true });
-      // Add an upstream commit to bare origin/main via a temporary clone
-      const upstream = mkdir("f19-upstream");
-      git(upstream, "clone", "-q", repo.remote, ".");
-      git(upstream, "config", "user.name", "Test");
-      git(upstream, "config", "user.email", "test@example.com");
-      write(path.join(upstream, "src/upstream.py"), "u = 1\n");
-      git(upstream, "add", "-A");
-      git(upstream, "commit", "-qm", "upstream change");
-      git(upstream, "push", "-q", "origin", "main");
-      // Local branch has its own pre-existing commit before guard
-      write(path.join(repo.work, "src/app.py"), "x = 2\n");
-      repo.commit("local work");
-      repo.slice("s-r2-f19-r", "T3-cross-file");
-      assert.match(execGuarded(repo, "git fetch -q origin && git rebase -q origin/main && true"), /NO_OPEN_BREAKERS/);
-    }
-
-    // 2. git pull --rebase origin main && true
-    {
-      const repo = new Repo("feat/r2-f19-pull", { withRemote: true });
-      const upstream = mkdir("f19-upstream-pull");
-      git(upstream, "clone", "-q", repo.remote, ".");
-      git(upstream, "config", "user.name", "Test");
-      git(upstream, "config", "user.email", "test@example.com");
-      write(path.join(upstream, "src/upstream2.py"), "u = 2\n");
-      git(upstream, "add", "-A");
-      git(upstream, "commit", "-qm", "upstream change 2");
-      git(upstream, "push", "-q", "origin", "main");
-      repo.slice("s-r2-f19-p", "T3-cross-file");
-      assert.match(execGuarded(repo, "git pull -q --rebase origin main && true"), /NO_OPEN_BREAKERS/);
-    }
-
-    // 3. git checkout feat/other && true (switching to existing branch with different production files)
-    {
-      const repo = new Repo("feat/r2-f19-co");
-      git(repo.work, "checkout", "-qb", "feat/other");
-      write(path.join(repo.work, "src/other.py"), "o = 1\n");
-      repo.commit("other branch work");
-      git(repo.work, "checkout", "-q", "feat/r2-f19-co");
-      repo.slice("s-r2-f19-c", "T3-cross-file");
-      assert.match(execGuarded(repo, "git checkout -q feat/other && true"), /NO_OPEN_BREAKERS/);
-    }
-
-    // 4. Two-step git stash followed by git stash pop of user's own pre-existing dirty edit
-    {
-      const repo = new Repo("feat/r2-f19-stash");
-      write(path.join(repo.work, "src/app.py"), "user_wip = 42\n");
-      repo.slice("s-r2-f19-s", "T3-cross-file");
-      assert.match(execGuarded(repo, "git stash -q"), /NO_OPEN_BREAKERS/);
-      assert.match(execGuarded(repo, "git stash pop -q"), /NO_OPEN_BREAKERS/);
-    }
-  });
-
-  test("Wave 2 R3: FRESH-F-08 remote_url binding, FRESH-F-09 ship.sh EXIT prune, R3-F-08 hooks_path_bypass, R3-F-22 env sanitization, W2-F-N3/R3-F-07 dangling cherry-pick", () => {
+  test("Wave 2 R3: FRESH-F-08 remote_url binding, FRESH-F-09 ship.sh EXIT prune, R3-F-08 hooks_path_bypass, R3-F-22 env sanitization", () => {
     const SHIP_GATE = path.join(PLUGIN, "skills/pr-delivery/scripts/ship-gate.sh");
     const SHIP = path.join(PLUGIN, "skills/pr-delivery/scripts/ship.sh");
     // FRESH-F-08: push token binds to normalized origin push URL and refuses a different remote URL (remote_mismatch)
@@ -1446,10 +1589,14 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       const { receipt } = repo.approve({ base: "origin/main" });
       const bodyFile = path.join(TMP, "r3-f09-body.md");
       write(bodyFile, "PR body\n");
-      // Make origin remote unwritable on push by adding a failing update hook on the bare remote
-      const remoteHook = path.join(repo.remote, "hooks", "pre-receive");
-      write(remoteHook, "#!/bin/sh\nexit 1\n");
-      fs.chmodSync(remoteHook, 0o755);
+      // The mandatory pre-push gate (1A) runs the hook that was there before, and uses the token up only after that. So when
+      // that one fails, the token is still there, and nothing but the trap of ship.sh takes it away.
+      const seen = path.join(TMP, "r3-f09-tokens");
+      const localHook = path.join(repo.git, "hooks/pre-push");
+      write(localHook, `#!/bin/sh\nls "${repo.tokens}" > "${seen}"\nexit 1\n`);
+      fs.chmodSync(localHook, 0o755);
+      const installed = repo.cb(["install-hooks", "--force"]);
+      assert.equal(installed.status, 0, installed.stderr);
       // Stub gh so forge_detect succeeds
       const binDir = mkdir("r3-f09-bin");
       write(path.join(binDir, "gh"), "#!/bin/sh\necho '[]'\n");
@@ -1465,25 +1612,14 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
         },
         encoding: "utf8",
       });
-      assert.notEqual(rFail.status, 0, "push should fail due to remote pre-receive hook");
+      assert.notEqual(rFail.status, 0, "push should fail due to the chained pre-push hook");
+      assert.ok(fs.existsSync(seen), `ship.sh must have come as far as the push: ${rFail.stdout} ${rFail.stderr}`);
+      assert.match(fs.readFileSync(seen, "utf8"), new RegExp(`^${repo.head()}\\.json$`, "m"), "a token was issued for the push");
       assert.equal(fs.existsSync(path.join(repo.tokens, `${repo.head()}.json`)), false, "FRESH-F-09: EXIT trap must prune push token on failure");
     }
 
-    // W2-F-N3 & R3-F-07: cherry-pick of an unreachable dangling commit trips shell_write_bypass
-    {
-      const repo = new Repo("feat/r3-dangling");
-      // Plant a dangling commit directly in the object store (simulating an unreachable commit)
-      write(path.join(repo.work, "src/app.py"), "pwn = 1\n");
-      git(repo.work, "add", "src/app.py");
-      const treeSha = git(repo.work, "write-tree");
-      const danglingSha = git(repo.work, "commit-tree", treeSha, "-p", "HEAD", "-m", "dangling");
-      git(repo.work, "reset", "-q", "--hard", "HEAD");
-      repo.slice("s-r3-dangling", "T3-cross-file");
-      // Cherry-picking that unreachable commit under active guard MUST trip shell_write_bypass
-      assert.match(execGuarded(repo, `git cherry-pick ${danglingSha}`), /rule=shell_write_bypass/, "W2-F-N3/R3-F-07 must catch cherry-pick of unreachable commit");
-    }
-
-    // F4 & W2-F2-N3 (+ W2-F2-N1 push env): agent hook enforces remote_url binding on raw git push even without pre-push hook
+    // F4 & W2-F2-N3 (+ W2-F2-N1 push env): the agent hook refuses a raw git push to any remote, also with a valid token and
+    // without the pre-push hook
     {
       const repo = new Repo("feat/f4-remote-url", { withRemote: true });
       const evilRemote = mkdir("f4-evil-remote");
@@ -1495,10 +1631,9 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       const { receipt } = repo.approve({ base: "origin/main" });
       assert.equal(repo.issueToken(receipt, { base: "origin/main" }).status, 0);
 
-      // Matching origin remote passes the hook
-      assertAllowed(run(repo.work, "git push origin feat/f4-remote-url"), "valid origin token should pass hook");
-      // Foreign named remote, raw URL, local bare path, --repo, and non-literal remote are all denied by the hook
+      // origin, foreign named remote, raw URL, local bare path, --repo, non-literal remote, and another configuration
       for (const cmd of [
+        "git push origin feat/f4-remote-url",
         "git push upstream feat/f4-remote-url",
         "git push https://other.example/x.git feat/f4-remote-url",
         `git push ${evilRemote} feat/f4-remote-url`,
@@ -1507,195 +1642,164 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
         "XDG_CONFIG_HOME=/tmp/xdg git push origin feat/f4-remote-url",
         "HOME=/tmp/fakehome git push origin feat/f4-remote-url",
       ]) {
-        assertDenied(run(repo.work, cmd), undefined, `F4/W2-F2-N3/N1 must deny push: ${cmd}`);
+        assertPushGate(run(repo.work, cmd), /reason=raw_push_forbidden/, `F4/W2-F2-N3/N1 must deny push: ${cmd}`);
       }
     }
   });
 
-  test("Wave 2 Final Micro-Polish: W2-F3-N1..N3 and Opus N1..N4 (in-process python, git editor/pager, launchers, +c/case, _named_state & py_compile controls)", () => {
+  test("Opus N2..N5: a script name in other letters is the same script, and what only sounds protected stays allowed", () => {
     const repo = new Repo("feat/w2-micro", { withRemote: true });
     repo.slice("s-w2-micro", "T3-cross-file");
     repo.arm("architect", { reason: "micro-polish test" });
-    const scriptsDir = path.dirname(CB);
-    const upperCB = path.join(scriptsDir, "Circuit-Breaker.py");
+    const plain = new Repo("feat/w2-micro-plain");
 
-    // W2-F3-N1: module loading without .py and --check-hash-based-pycs value option
-    for (const cmd of [
-      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy; runpy.run_module("circuit-breaker", run_name="__main__")'`,
-      `PYTHONPATH=${scriptsDir} python3 -c 'import importlib; importlib.import_module("push-gate")'`,
-      `python3 --check-hash-based-pycs default -c 'import runpy; runpy.run_path("${CB}", run_name="__main__")'`,
-      `python3 -m cProfile "${CB}" override --scope repo --reason x`,
-      `python3 -m runpy "${CB}"`,
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `W2-F3-N1 must deny: ${cmd}`);
+    // Opus N2: on macOS, Circuit-Breaker.py is circuit-breaker.py, with and without a swarm
+    const upperCB = path.join(path.dirname(CB), "Circuit-Breaker.py");
+    for (const cwd of [repo.work, plain.work]) {
+      assertDenied(run(cwd, `python3 "${upperCB}" record --ticket t --subject s --receipt r --raw x`), /for the scripts alone/, cwd);
+      assertDecision(run(cwd, `python3 "${upperCB}" override --scope repo --reason x`), "force_ask", undefined, cwd);
     }
 
-    // W2-F3-N2: GIT_EDITOR & GIT_SEQUENCE_EDITOR denied unless benign true/:/usr/bin/true/bin/true
-    for (const cmd of [
-      "GIT_EDITOR=/tmp/evil_ed.sh git commit --allow-empty",
-      "GIT_SEQUENCE_EDITOR=/tmp/evil_seq.sh git rebase -i HEAD~1",
-      "export GIT_EDITOR=/tmp/evil_ed.sh; git commit --allow-empty",
-      "GIT_PAGER=/tmp/evil_pager.sh git log -n 1",
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `W2-F3-N2/N4 must deny: ${cmd}`);
-    }
-    // Positive controls for benign GIT_EDITOR, GIT_SEQUENCE_EDITOR, GIT_PAGER, and python3 -m py_compile (Opus N4)
     for (const ok of [
+      // An editor or a pager that does nothing
       "GIT_EDITOR=true git commit --allow-empty -m ok",
-      "GIT_EDITOR=: git commit --allow-empty -m ok",
-      "GIT_EDITOR=/usr/bin/true git commit --allow-empty -m ok",
       "GIT_SEQUENCE_EDITOR=true git rebase -i HEAD~1",
       "GIT_PAGER=cat git log -n 1",
-      'GIT_PAGER="" git log -n 1',
+      'PAGER="" git log -n 1',
+      // Opus N4 & N5: to compile a script, or to name a file like one, runs nothing of it
       `python3 -m py_compile "${CB}"`,
       `python3 -B -m py_compile "${CB}"`,
-    ]) {
-      assertAllowed(run(repo.work, ok), `W2-F3-N2/N4 benign control must be allowed: ${ok}`);
-    }
-
-    // W2-F3-N3 & Opus N1: launchers wrapping wrappers/shells(heredoc|pipe)/script-runners/claude/tmux/python -m pipenv
-    for (const cmd of [
-      "uv run env HOME=/tmp/fakehome git status",
-      "uv run env GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff",
-      "uv run env AHOO_SWARM_SKIP_PUSH_GATE=1 ship.sh",
-      "uv run bash <<'EOF'\nrm -rf .git/collab/breakers\nEOF",
-      "echo 'rm -rf .git/collab/breakers' | unbuffer sh",
-      `uv run perl -e 'system("rm -rf .git/collab/breakers")'`,
-      "uv run claude -p 'do stuff'",
-      "python3 -m pipenv run git config core.hooksPath /dev/null",
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `W2-F3-N3/N1 must deny: ${cmd}`);
-    }
-    assertDecision(
-      run(repo.work, `uv run node -e 'require("child_process").execFileSync("python3", ["${CB}", "override", "--scope", "repo", "--reason", "x"])'`),
-      "force_ask",
-      undefined,
-      "W2-F3-N3 uv run node override must require force_ask",
-    );
-    assertDecision(
-      run(repo.work, `tmux new-session -d "python3 ${CB} override --scope repo --reason x"`),
-      "force_ask",
-      undefined,
-      "Opus N1 tmux override must require force_ask",
-    );
-
-    // Opus N2: bash +c / bash + -c and case-variant script names on macOS
-    for (const cmd of [
-      `bash +c "rm -rf .git/collab/breakers"`,
-      `bash + -c "rm -rf .git/collab/breakers"`,
-      `python3 "${upperCB}" record --ticket t --subject s --receipt r --raw x`,
-      `uv run "${upperCB}" record --ticket t --subject s --receipt r --raw x`,
-    ]) {
-      assertDenied(run(repo.work, cmd), undefined, `Opus N2 must deny: ${cmd}`);
-    }
-    assertDecision(
-      run(repo.work, `python3 "${upperCB}" override --scope repo --reason x`),
-      "force_ask",
-      undefined,
-      "Opus N2 case-variant Circuit-Breaker.py override must require force_ask",
-    );
-    // Also verify case-variant override triggers breaker-hook.sh fast-path even outside a swarm repo
-    const plain = new Repo("feat/w2-micro-plain");
-    assertDecision(
-      run(plain.work, `python3 "${upperCB}" override --scope repo --reason x`),
-      "force_ask",
-      undefined,
-      "Opus N2 case-variant Circuit-Breaker.py override outside swarm must delegate & force_ask",
-    );
-
-    // Opus N3: _named_state false positives fixed while true git-dir globs stay denied
-    for (const ok of [
-      'OUT_DIR="$(git rev-parse --git-common-dir)/collab/runs/r1"; rm -f "$OUT_DIR"/*',
-      'GD=$(git rev-parse --git-dir); rm -rf "$BUILD_DIR"/*',
-    ]) {
-      assertAllowed(run(repo.work, ok), `Opus N3 benign control must be allowed: ${ok}`);
-    }
-    for (const bad of [
-      'GD=$(git rev-parse --git-dir); rm -rf "$GD"/*',
-      'GD=$(git rev-parse --git-common-dir); rm -f "$GD"/conf*',
-      'rm -rf "$(git rev-parse --git-common-dir)"/col*',
-      'rm -rf "$GIT_DIR"/h*',
-    ]) {
-      assertDenied(run(repo.work, bad), /^PROTECTED_STATE /, `Opus N3 true git-dir glob must be denied: ${bad}`);
-    }
-
-    // W2-F4-N1: EDITOR, VISUAL, and PAGER command-line assignments (and non-exported assignments) guarded with benign allowlist
-    for (const bad of [
-      'EDITOR="/tmp/evil_ed.sh" git commit --allow-empty',
-      `EDITOR="sh -c 'rm -rf .git/collab/breakers; echo ok > \\$1' _" git commit --allow-empty`,
-      'VISUAL="/tmp/evil_vis.sh" git commit --allow-empty',
-      'PAGER="/tmp/evil_pager.sh" git log -n 1',
-      'EDITOR=/tmp/evil_ed.sh; git commit --allow-empty',
-      'VISUAL=/tmp/evil_vis.sh; git commit --allow-empty',
-      'PAGER=/tmp/evil_pager.sh; git log -n 1',
-    ]) {
-      assertDenied(run(repo.work, bad), /^PROTECTED_STATE /, `W2-F4-N1 must deny: ${bad}`);
-    }
-    for (const ok of [
-      "EDITOR=true git commit --allow-empty -m ok",
-      "EDITOR=: git commit --allow-empty -m ok",
-      "VISUAL=/usr/bin/true git commit --allow-empty -m ok",
-      "PAGER=cat git log -n 1",
-      'PAGER="" git log -n 1',
-      "PAGER=/usr/bin/cat git log -n 1",
-    ]) {
-      assertAllowed(run(repo.work, ok), `W2-F4-N1 benign control must be allowed: ${ok}`);
-    }
-
-    // W2-F4-N2: launched awk/parallel behind launchers and quoted git push in awk system()
-    for (const bad of [
-      `uv run awk 'BEGIN{system("rm -rf .git/collab/breakers")}'`,
-      `tmux new-session -d awk 'BEGIN{system("rm -rf .git/collab/breakers")}'`,
-      `python3 -m pipenv run awk 'BEGIN{system("rm -rf .git/collab/breakers")}'`,
-      `uv run awk 'BEGIN{print "x" > ".git/collab/breakers/x"}'`,
-      `uv run awk 'BEGIN{system("git push origin feat/w2-micro")}'`,
-      `awk 'BEGIN{system("git push origin feat/w2-micro")}'`,
-      `uv run parallel 'sh -c "rm -rf .git/collab/breakers"' ::: 1`,
-    ]) {
-      assertDenied(run(repo.work, bad), undefined, `W2-F4-N2 must deny: ${bad}`);
-    }
-    assertDecision(
-      run(repo.work, `uv run awk 'BEGIN{system("python3 ${CB} override --scope repo --reason x")}'`),
-      "force_ask",
-      undefined,
-      "W2-F4-N2 uv run awk override must require force_ask",
-    );
-    assertDecision(
-      run(repo.work, `uv run parallel "python3 ${CB} override --scope repo --reason x" ::: 1`),
-      "force_ask",
-      undefined,
-      "W2-F4-N2 uv run parallel override must require force_ask",
-    );
-
-    // Opus N5: bare circuit-breaker/push-gate allowed for _PLAIN_MODULES & non-loader -c, denied for -m / module loaders
-    for (const ok of [
       "python3 -m json.tool config/circuit-breaker.json",
       "python3 -m pytest tests/circuit-breaker -q",
       "python3 -m unittest tests/circuit-breaker.py",
       `python3 -c 'print(open("k8s/circuit-breaker.yaml").read())'`,
       `python3 -c 'print("push-gate docs")'`,
+      // Opus N3: a variable next to the git directory is not the git directory
+      'OUT_DIR="$(git rev-parse --git-common-dir)/collab/runs/r1"; rm -f "$OUT_DIR"/*',
+      'GD=$(git rev-parse --git-dir); rm -rf "$BUILD_DIR"/*',
     ]) {
-      assertAllowed(run(repo.work, ok), `Opus N5 benign control in swarm repo must be allowed: ${ok}`);
-      assertAllowed(run(plain.work, ok), `Opus N5 benign control outside swarm repo must be allowed: ${ok}`);
+      assertAllowed(run(repo.work, ok), `must be allowed in a swarm repo: ${ok}`);
+      assertAllowed(run(plain.work, ok), `must be allowed outside of a swarm repo: ${ok}`);
     }
-    for (const bad of [
-      `PYTHONPATH=${scriptsDir} python3 -m circuit-breaker override --scope repo --reason x`,
-      `PYTHONPATH=${scriptsDir} python3 -m push-gate`,
-      `PYTHONPATH=${scriptsDir} python3 -m cProfile -m circuit-breaker`,
-      `PYTHONPATH=${scriptsDir} python3 -m cProfile -mcircuit-breaker`,
-      `PYTHONPATH=${scriptsDir} python3 -m runpy circuit-breaker`,
-      `PYTHONPATH=${scriptsDir} python3 -m runpy pkg.push-gate`,
-      `PYTHONPATH=${scriptsDir} python3 -m trace --count --module circuit-breaker`,
-      `PYTHONPATH=${scriptsDir} python3 -m trace --count --module=circuit-breaker`,
-      `PYTHONPATH=${scriptsDir} python3 -c 'import importlib.util; importlib.util.find_spec("circuit-breaker")'`,
-      `PYTHONPATH=${scriptsDir} python3 -c '__import__("push-gate")'`,
-      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy, sys; runpy.run_module(sys.argv[1])' circuit-breaker`,
-      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy; runpy.run_module("circuit-" + "breaker")'`,
-      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy; runpy._run_module_as_main("circuit-breaker")'`,
-      `PYTHONPATH=${scriptsDir} python3 -c 'import pydoc; pydoc.safeimport("circuit-breaker")'`,
-      `PYTHONPATH=${scriptsDir} python3 -c 'import importlib._bootstrap as b; b._gcd_import("circuit-breaker")'`,
+  });
+});
+
+describe("Wave 4 PR 4: the git directory itself (F-01), and state that lies behind a link (F-02)", () => {
+  test("F-01: what replaces, fills or removes .git does so with the state in it", () => {
+    const repo = new Repo("feat/w4-f01");
+    repo.slice("s-w4-f01", "T2-localized");
+    const plain = new Repo("feat/w4-f01-plain");
+    const written = ["rm -rf .git", "cp -R x/. .git/", "tar -xf p.tar -C .git", "find .git -name '*.json' -delete"];
+    // This one names the state itself: cp puts it at .git/collab.
+    const named = "cp -R x/collab .git/";
+    const denied = [
+      ...written, named, "rm -rf ./.git/", "rsync -a x/ .git/", "unzip -o p.zip -d .git", "mv .git .git.bak", "cd .git && cp -R ../x/collab .", "echo x | xargs rm -rf .git",
+      // The options of git are places, but a worktree is one that it writes files to.
+      "git --work-tree=.git checkout -- collab", "git --git-dir .git --work-tree .git/collab clean -fdx", "git -c core.worktree=.git/collab clean -fdx",
+      // It finds the state in order to remove it, and does not leave it out.
+      "find . -path ./.git/collab -prune -exec rm -rf {} +", "tar --exclude .git -xf p.tar -C .git",
+    ];
+    for (const line of denied) assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab\n/, line);
+    // Behind -C, a path is one from there.
+    assertDenied(run(repo.work, "git -C .git/collab archive -o main-broken.json HEAD"), /^PROTECTED_STATE target=collab\/main-broken\.json\n/);
+    for (const line of [`cp -R x/collab ${repo.git}`, `rm -rf ${repo.git}`, `rm -rf ${repo.work}/.GIT`]) {
+      assertDenied(run("/", line), /^PROTECTED_STATE target=collab\n/, `from /: ${line}`);
+    }
+
+    for (const line of [
+      "git --git-dir=.git commit -m x", "git --git-dir .git commit -m x", "git --git-dir=.git --work-tree=. add src", "git -C . commit -m x", "git -C .git config user.name x",
+      "git clone .git ../copy", "git fetch .git main", "du -sh .git", "ls -la .git", "[ -d .git ] && echo there", "cp -R .git ../backup", "rm -f .git/index.lock",
+      "tar --exclude=.git -czf ../src.tgz .", "tar --exclude .git -czf ../src.tgz .", "rsync -a ./ ../copy/ --exclude .git",
+      "find . -path ./.git -prune -o -name '*.pyc' -delete", "find . -not -path './.git/*' -name '*.pyc' -delete",
+      "find . \\( -name .git -o -name build \\) -prune -o -type f -exec touch {} +",
     ]) {
-      assertDenied(run(repo.work, bad), undefined, `Opus N5/N7 module-load must still be denied: ${bad}`);
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+    // .git/collab is protected in any repository. Where no swarm works, the rest of .git is nobody's business here; where
+    // only our push gate is installed, it is.
+    assertDenied(run(plain.work, named), /^PROTECTED_STATE target=collab\n/, `plain: ${named}`);
+    for (const line of written) assertAllowed(run(plain.work, line), `plain: ${line}`);
+    assertAllowed(run("/", `rm -rf ${plain.git}`), "plain, from /");
+    assert.equal(plain.cb(["install-hooks"]).status, 0);
+    for (const line of written) assertDenied(run(plain.work, line), /^PROTECTED_STATE target=collab\n/, `hooks installed: ${line}`);
+  });
+
+  /** Moves a place of the state out of the repository and leaves a link to it. Where it is now. */
+  const moveOut = (place) => {
+    const outside = path.join(mkdir("outside", String(++seq)), path.basename(place));
+    fs.mkdirSync(place, { recursive: true });
+    fs.renameSync(place, outside);
+    fs.symlinkSync(outside, place);
+    return outside;
+  };
+
+  /** A file is protected from every tool, by the names that it has. */
+  const assertHeld = (cwd, files, pattern) => {
+    for (const file of files) {
+      assertDenied(edit(cwd, file), pattern, `edit ${file}`);
+      assertDenied(writeTool(cwd, file), pattern, `write ${file}`);
+      assertDenied(run(cwd, `rm -f '${file}'`), pattern, `rm ${file}`);
+      assertDenied(run(cwd, `echo x > '${file}'`), pattern, `redirect ${file}`);
+    }
+  };
+
+  test("F-02: .git/collab/breakers may be a link that leads out of the repository", () => {
+    const repo = new Repo("feat/w4-f02-breakers");
+    const outside = moveOut(repo.breakers);
+    // Before any denial is on record, the link alone says that a swarm works here, even when it leads nowhere any more.
+    assertDenied(run(repo.work, "rm -rf .git"), /^PROTECTED_STATE target=collab\n/);
+    for (const name of ["breakers", "collab"]) {
+      const lost = new Repo(`feat/w4-f02-lost-${name}`);
+      fs.rmSync(moveOut(lost[name]), { recursive: true });
+      assertDenied(run(lost.work, "rm -rf .git"), /^PROTECTED_STATE target=collab\n/, `${name} leads nowhere`);
+    }
+    const none = mkdir("no-repo-w4-f02");
+    const alias = path.join(TMP, `alias-${++seq}`);
+    fs.symlinkSync(repo.work, alias);
+    const BREAKERS = /^PROTECTED_STATE target=collab\/breakers\n/;
+
+    assertHeld(repo.work, [path.join(repo.breakers, "x.json"), path.join(outside, "x.json")], BREAKERS);
+    // The path itself tells whose state it is, from any directory and also behind another link.
+    assertHeld(none, [path.join(repo.breakers, "x.json"), path.join(alias, ".git/collab/breakers/x.json")], BREAKERS);
+    assertDenied(hook("pre-tool-use", toolCall(none, "edit_file", { Path: path.join(outside, "x.json") }, { workspacePaths: [none, repo.work] })), BREAKERS);
+    for (const line of [
+      "rm -rf .git/collab/breakers", "rm .git/collab/breakers", "echo x > .git/collab/breakers/x.json", "cd .git/collab && rm -rf breakers", "rm -f .git/collab/breakers/*.json",
+      "ln -sfn /tmp/other .git/collab/breakers", `rm -rf '${outside}'`, `rm -f '${outside}'/*.json`, `cd '${outside}' && rm -f x.json`,
+    ]) {
+      assertDenied(run(repo.work, line), BREAKERS, line);
+    }
+    assertDenied(run(repo.work, "rm -rf .git/collab"), /^PROTECTED_STATE target=collab\n/);
+
+    for (const line of [`cat '${outside}/x.json'`, "ls .git/collab/breakers/", `echo x > '${path.dirname(outside)}/notes.md'`, "echo x > .git/collab/runs/r-1/notes.md"]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    assertAllowed(edit(repo.work, path.join(repo.collab, "runs/r-1/prompt.md")));
+    assertAllowed(edit(repo.work, path.join(path.dirname(outside), "notes.md")));
+  });
+
+  test("F-02: and so may .git/collab itself", () => {
+    const repo = new Repo("feat/w4-f02-collab");
+    repo.slice("s-w4-f02", "T2-localized");
+    const outside = moveOut(repo.collab);
+    const none = mkdir("no-repo-w4-f02");
+    const STATE = /^PROTECTED_STATE target=collab(?:\/|\n)/;
+
+    const names = ["breakers/x.json", "slices/s-w4-f02.json", "main-broken.json"];
+    assertHeld(repo.work, [repo.collab, outside].flatMap((dir) => names.map((name) => path.join(dir, name))), STATE);
+    assertHeld(none, [path.join(repo.collab, "breakers/x.json")], STATE);
+    for (const line of [
+      "rm .git/collab", "rm -rf .git/collab", "rm -rf .git/collab/breakers", "echo x > .git/collab/push-tokens/x.json", "cd .git/collab && rm -rf slices",
+      "tar -xf p.tar -C .git/collab", "rm -rf .git", `rm -rf '${outside}'`, `rm -rf '${outside}'/*`, `cd '${outside}' && rm -rf slices`, `cp x.json '${outside}/main-broken.json'`,
+    ]) {
+      assertDenied(run(repo.work, line), STATE, line);
+    }
+    assertPushGate(run(repo.work, "git push"));
+
+    for (const dir of [repo.collab, outside]) {
+      assertAllowed(edit(repo.work, path.join(dir, "runs/r-1/prompt.md")), dir);
+      assertAllowed(run(repo.work, `echo hi > '${dir}/runs/r-1/notes.md'`), dir);
+      assertAllowed(run(repo.work, `cat '${dir}/slices/s-w4-f02.json'`), dir);
     }
   });
 });
