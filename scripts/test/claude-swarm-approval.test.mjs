@@ -51,7 +51,7 @@ const makeFinding = (overrides = {}) => ({
   counterexample: "Calling f(None) raises TypeError",
   fix_guidance: "Guard against None before dereferencing",
   disposition_rationale: "",
-  minor_disposition: "none",
+  minor_disposition: "not_minor",
   ...overrides,
 });
 
@@ -111,7 +111,7 @@ class Harness {
       ...BASE_ENV,
       PATH: `${CLAUDE_BIN}:${BASE_ENV.PATH}`,
       AHOO_SWARM_STATE_DIR: this.stateDir,
-      AHOO_SWARM_PASS_ENV: "STUB_CLAUDE_OUTPUT STUB_CLAUDE_SCRIPT", // what the stub of claude needs of this environment
+      AHOO_SWARM_PASS_ENV: "STUB_CLAUDE_SCRIPT,STUB_CLAUDE_OUTPUT", // what the stub of claude needs of this environment
       ...extra,
     };
   }

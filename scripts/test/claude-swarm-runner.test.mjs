@@ -1,8 +1,8 @@
-// claude-run.sh, review-tree.sh and doctor.sh from end to end, with circuit-breaker.py behind them and a stub in place
-// of `claude`. The numbers in the names are the cases of the breaker design; claude-swarm-breaker.test.mjs has them for
-// the core.
+// claude-run.sh, review-tree.sh, doctor.sh and eval-replay.sh from end to end, with circuit-breaker.py and
+// claude-exec.py behind them and a stub in place of `claude`. The numbers in the names are the cases of the breaker
+// design; claude-swarm-breaker.test.mjs has them for the core.
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,9 +17,9 @@ const SCRIPTS = path.join(PLUGIN, "skills/claude-collab/scripts");
 const RUNNER = path.join(SCRIPTS, "claude-run.sh");
 const DOCTOR = path.join(SCRIPTS, "doctor.sh");
 const REVIEW_TREE = path.join(SCRIPTS, "review-tree.sh");
+const EVAL_REPLAY = path.join(SCRIPTS, "eval-replay.sh");
 const CB = path.join(SCRIPTS, "circuit-breaker.py");
 const SCHEMA = path.join(PLUGIN, "skills/claude-collab/schemas/findings.json");
-const HAS_TIMEOUT = spawnSync("bash", ["-c", "command -v timeout || command -v gtimeout"]).status === 0;
 
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "claude-swarm-runner-")));
 after(() => fs.rmSync(TMP, { recursive: true, force: true }));
@@ -52,7 +52,8 @@ import path from "node:path";
 
 const args = process.argv.slice(2);
 const { STUB_QUEUE_DIR: queue, STUB_LOG_FILE: log } = process.env;
-fs.appendFileSync(log, JSON.stringify({
+// Whoever asks for the version of a finished run passes on neither of the two.
+if (log) fs.appendFileSync(log, JSON.stringify({
   args,
   cwd: process.cwd(),
   ts: Date.now(),
@@ -137,15 +138,20 @@ const raw = (o = {}) => ({ subtype: "success", is_error: false, total_cost_usd: 
 
 const finding = (id, file, o = {}) => ({
   id, severity: "high", status: "open", evidence: "traced", file, line: 1,
-  title: "wrong result", counterexample: "f(1)", fix_guidance: "return early", disposition_rationale: "", ...o,
+  title: "wrong result", counterexample: "f(1)", fix_guidance: "return early", disposition_rationale: "",
+  minor_disposition: "not_minor", ...o,
 });
 /** `n` open blockers, `<prefix>1`..`<prefix>n`, each in a file of its own. */
 const blockers = (n, prefix = "B") => Array.from({ length: n }, (_, i) => finding(`${prefix}${i + 1}`, `src/m${prefix}${i + 1}.py`));
-const minor = (id, file) => finding(id, file, { severity: "minor" });
+const minor = (id, file, o = {}) => finding(id, file, { severity: "minor", ...o });
 
-const reviewed = (findings, verdict) => {
+/** What a reviewer answers; `extra` goes over the fields of its structured output. */
+const reviewed = (findings, verdict, extra = {}) => {
   const open = findings.some((f) => f.status === "open" && f.severity !== "minor");
-  const output = { verdict: verdict ?? (open ? "changes_requested" : "approved"), summary: "s", findings, checked_sound: [], not_checked: [] };
+  const output = {
+    verdict: verdict ?? (open ? "changes_requested" : "approved"), summary: "s", reviewed_files: ["src/app.py"], findings,
+    checked_sound: [], not_checked: [], ...extra,
+  };
   return { raw: raw({ structured_output: output }) };
 };
 const DONE = { raw: raw() };
@@ -165,6 +171,8 @@ delete ENV.AHOO_SWARM_DENY_READ;
 const RELOCATED = ["GRADLE_USER_HOME", "KUBECONFIG", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "DOCKER_CONFIG", "GH_CONFIG_DIR"];
 for (const name of RELOCATED) delete ENV[name];
 const SYNTHETIC = { AHOO_SWARM_NO_TELEMETRY: "1" };
+/** What the stub needs of its environment; the last one tells it where the secret probe of doctor.sh lies. */
+const PASS_ENV = { AHOO_SWARM_PASS_ENV: "STUB_QUEUE_DIR,STUB_LOG_FILE,AHOO_SWARM_DENY_READ" };
 
 /** Without blocking the event loop, so that the cases can run side by side. */
 const exec = (command, args, { cwd, env }) =>
@@ -189,7 +197,7 @@ class Place {
     this.queue = path.join(this.home, "queue");
     this.log = path.join(this.home, "calls.jsonl");
     this.global = path.join(this.home, "state");
-    this.env = { ...ENV, AHOO_SWARM_STATE_DIR: this.global, STUB_QUEUE_DIR: this.queue, STUB_LOG_FILE: this.log };
+    this.env = { ...ENV, ...PASS_ENV, AHOO_SWARM_STATE_DIR: this.global, STUB_QUEUE_DIR: this.queue, STUB_LOG_FILE: this.log };
     this.runs = 0;
     this.replies = 0;
     fs.mkdirSync(this.work, { recursive: true });
@@ -280,9 +288,15 @@ class Repo extends Place {
     git(this.work, "commit", "-qm", "change");
   }
 
-  slice(id, tier, o = {}) {
+  /** Writes a contract. That of a T2 slice counts as implemented already, unless `routed` is false. */
+  slice(id, tier, { routed = true, ...o } = {}) {
     const file = path.join(this.git, "collab/slices", `${id}.json`);
     write(file, JSON.stringify({ slice_id: id, ...(tier ? { tier } : {}), branch: "feat/x", allowed_paths: ["**"], ...o }));
+    if (tier === "T2-localized" && routed) {
+      const ledger = path.join(this.git, "collab/telemetry/runs.jsonl");
+      fs.mkdirSync(path.dirname(ledger), { recursive: true });
+      fs.appendFileSync(ledger, `${JSON.stringify({ role: "implement", status: "ok", slice_id: id, branch: "" })}\n`);
+    }
     return file;
   }
 
@@ -292,7 +306,7 @@ class Repo extends Place {
    */
   async implement(o = {}) {
     const slices = path.join(this.git, "collab/slices");
-    if (o.env !== SYNTHETIC && !(fs.existsSync(slices) && fs.readdirSync(slices).length)) this.slice("s-run", "T2-localized");
+    if (o.env !== SYNTHETIC && !(fs.existsSync(slices) && fs.readdirSync(slices).length)) this.slice("s-run", "T2-localized", { routed: false });
     const run = await super.implement(o);
     if (git(this.work, "status", "--porcelain", "-uall")) this.commit({});
     return run;
@@ -363,11 +377,11 @@ class Repo extends Place {
   }
 }
 
-/** A repository with an unrouted slice for feat/x, whose production code has changed. */
-function slicedRepo(tier = "T3-cross-file", files = { "src/app.py": "x = 1\n" }) {
+/** A repository with a slice for feat/x, whose production code has changed; `o` is for slice(), which says what is routed. */
+function slicedRepo(tier = "T3-cross-file", files = { "src/app.py": "x = 1\n" }, o = {}) {
   const repo = new Repo();
   repo.commit(files);
-  repo.slice("s-t3", tier);
+  repo.slice("s-t3", tier, o);
   return repo;
 }
 
@@ -617,10 +631,15 @@ describe("claude-run.sh: implement and architect", parallel, () => {
     await repo.refused("implement", "implement_stall");
   });
 
-  test("8: two implement runs that time out go to the architect", async () => {
+  test("8: three implement runs in a row that time out go to the architect", async () => {
     const repo = new Repo();
-    assertClear(await repo.implement({ reply: HANGS, flags: ["-t", "2s"] }), 1, "timeout");
-    assertTripped(await repo.implement({ reply: HANGS, flags: ["-t", "2s"] }), "implement_stall", "architect", "timeout");
+    const slow = () => repo.implement({ reply: HANGS, flags: ["-t", "2s"] });
+    for (const n of [1, 2]) {
+      const run = await slow();
+      assertClear(run, 1, "timeout");
+      assert.match(run.stderr, new RegExp(`^IMPLEMENT_CONTINUES ${n}/3 status=timeout: .*implement -r ${run.sid}`, "m"));
+    }
+    assertTripped(await slow(), "implement_runaway", "architect", "timeout");
   });
 
   test("9: runs that never got to work do not stall", async () => {
@@ -883,14 +902,15 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     assert.equal(repo.launches().length, 0);
   });
 
-  test("27: tests, documents and build files need no implement run", async () => {
+  test("27: tests and documents need no implement run, but a build manifest does", async () => {
     await Promise.all(
-      ["tests/test_app.py", "docs/guide.md", "build.gradle.kts"].map(async (file) => {
+      ["tests/test_app.py", "docs/guide.md"].map(async (file) => {
         const repo = slicedRepo("T3-cross-file", { [file]: "\n" });
         assertClear(await repo.review(blockers(1)));
         assert.equal(repo.launches().length, 1);
       }),
     );
+    await slicedRepo("T3-cross-file", { "build.gradle.kts": "\n" }).refused("review", "tier_routing", { state: "GUARD" });
     // A test directory of another name has to be declared, and not only when the review was refused (F-10).
     for (const refusedFirst of [true, false]) {
       const repo = slicedRepo("T4-high-risk", { "tck/run.py": "\n" });
@@ -958,11 +978,14 @@ describe("claude-run.sh: T3/T4 routing guard", parallel, () => {
     ]);
   });
 
-  test("30: lower tiers and repositories without a swarm are not guarded, a missing tier and the slice of another branch are", async () => {
+  test("30: a small T1 change, a T2 one that was implemented and repositories without a swarm are not guarded, a missing tier and the slice of another branch are", async () => {
     const plain = new Repo();
     plain.commit({ "src/app.py": "x = 1\n" });
     const repos = [slicedRepo("T1-trivial"), slicedRepo("T2-localized"), plain];
     for (const run of await Promise.all(repos.map((repo) => repo.review([])))) assertClear(run);
+
+    const unrouted = await slicedRepo("T2-localized", undefined, { routed: false }).refused("review", "tier_routing", { state: "GUARD" });
+    assert.equal(unrouted.cb.required_action, "implement");
 
     // A slice that does not say how risky it is counts as the riskiest.
     const tierless = await slicedRepo("").refused("review", "architect_routing", { state: "GUARD" });
@@ -1852,7 +1875,7 @@ describe("claude-run.sh: environment", parallel, () => {
   }
   const TOOLS = "bash git jq shasum uuidgen mktemp tr awk date basename dirname mkdir rm cat cp".split(" ");
   /** Everything that such a run gets: no HOME, and no directory for the global ledger either. */
-  const bare = (place, PATH) => ({ PATH, TMPDIR: TMP, STUB_QUEUE_DIR: place.queue, STUB_LOG_FILE: place.log });
+  const bare = (place, PATH) => ({ PATH, TMPDIR: TMP, ...PASS_ENV, STUB_QUEUE_DIR: place.queue, STUB_LOG_FILE: place.log });
 
   const UNAVAILABLE = {
     phase: "record", synthetic: false, state: "UNAVAILABLE", tripped: false, rule: null, required_action: null, round: 0, cycle_id: 1,
@@ -1875,7 +1898,7 @@ describe("claude-run.sh: environment", parallel, () => {
     const r2 = await repo.rereview(r1.sid, blockers(2), { fullEnv });
     assertTripped(r2, "round2_no_progress", "implement");
     assert.equal(typeof r2.receipt.resume_gap_sec, "number", "read from the ledger of the repository");
-    // There is no timeout in this PATH: the watchdog in Python stands in for it.
+    // There is no timeout in this PATH, and nobody misses it.
     // A run that failed by itself exits with 1, also while the breaker that it was to resolve stays open.
     const slow = await repo.implement({ fullEnv, reply: HANGS, flags: ["-t", "2s"] });
     assert.deepEqual([slow.code, slow.stdout], [1, `timeout ${slow.file}\n`], slow.stderr);
@@ -1939,18 +1962,21 @@ describe("claude-run.sh: environment", parallel, () => {
     assert.equal(readLines(path.join(plain.global, "runs.jsonl")).length, 2);
   });
 
-  test("without python3 nothing is launched in a repository, and nothing is missed outside of one", async () => {
+  test("without python3 nothing is launched or written, in a repository or outside of one", async () => {
     const PATH = minimalPath("bin-no-python", TOOLS);
-    // timeout -s INT -k 60 LIMIT COMMAND...
-    write(path.join(PATH, "timeout"), '#!/bin/sh\nshift 5\nexec "$@"\n', { mode: 0o755 });
-    const repo = new Repo();
-    const r = await repo.review(null, { fullEnv: bare(repo, PATH) });
-    assert.equal(r.code, 1);
-    assert.equal(r.stdout, "");
-    assert.match(r.stderr, /^ERROR: python3 is required for circuit-breaker inside a git repository$/m);
-    assert.equal(repo.launches().length, 0);
+    for (const place of [new Repo(), new Place()]) {
+      const r = await place.review(null, { fullEnv: bare(place, PATH) });
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /^ERROR: python3 is required$/m);
+      assert.equal(place.launches().length, 0);
+      assert.ok(!fs.existsSync(r.out));
+    }
+  });
 
-    // Without chmod as well, nothing can change the mode of a file that is there: each of them has to be a new one.
+  test("without chmod, too, what a run leaves is for its owner only, and it writes through no link", async () => {
+    const PATH = minimalPath("bin-no-chmod", [...TOOLS, "python3"]);
+    assert.ok(!fs.existsSync(path.join(PATH, "chmod")));
     const plain = new Place();
     const next = path.join(plain.home, "runs/1");
     const foreign = path.join(plain.home, "foreign.txt");
@@ -1980,7 +2006,7 @@ describe("claude-run.sh: environment", parallel, () => {
   });
 });
 
-describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs timeout or gtimeout" }, () => {
+describe("doctor.sh", parallel, () => {
   /** A repository that a run by another model has blocked. */
   async function blockedRepo() {
     const repo = new Repo();
@@ -2042,7 +2068,7 @@ describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs time
     const repo = await blockedRepo();
     const d = await repo.doctor({ reply: { ...HEALTHY, edit: { "sandbox_breach.txt": "" } } });
     assert.equal(d.code, 1);
-    assert.match(d.stdout, /^PASS: timeout -s INT works /m);
+    assert.match(d.stdout, /^PASS: watchdog delivers SIGINT \(rc=124\)$/m);
     assert.match(d.stderr, /^FAIL: claude-run\.sh review failed$/m);
     assert.match(d.stderr, /"status": "tree_modified"/);
     assert.doesNotMatch(d.stdout, /CLEARED|PASSED/);
@@ -2116,61 +2142,14 @@ describe("doctor.sh", { ...parallel, skip: !HAS_TIMEOUT && "doctor.sh needs time
     assert.equal(repo.repoBreaker(), null);
   });
 
-  test("13: timeout -s INT probe succeeds even when SIGINT is inherited as SIG_IGN", async () => {
-    // 1) Real system timeout/gtimeout with SIGINT ignored in the spawning shell (reproduces Linux CI runner).
-    const plain = new Place();
-    plain.enqueue(HEALTHY);
-    const real = await exec("bash", ["-c", 'trap "" INT; exec "$1"', "_", DOCTOR], { cwd: plain.work, env: plain.env });
-    assert.equal(real.code, 0, real.stderr);
-    assert.match(real.stdout, /^PASS: timeout -s INT works \(rc=(0|124)\)$/m);
-    assert.match(real.stdout, /=== ALL DOCTOR CHECKS PASSED ===/);
-
-    // 2) GNU-timeout-faithful shim that preserves inherited SIG_IGN (unlike BSD timeout, which resets SIGINT)
-    //    and exits 137 if -k SIGKILL escalation is needed — catches bash-trap regressions on macOS too.
-    const shimDir = path.join(TMP, "bin-gnu-timeout");
-    const shimPy = path.join(TMP, "gnu-timeout.py");
-    write(
-      shimPy,
-      [
-        "import os, re, signal, subprocess, sys",
-        "args, sig, kill_after, i = sys.argv[1:], signal.SIGTERM, None, 0",
-        'while i < len(args) and args[i].startswith("-"):',
-        '    if args[i] == "-s":',
-        '        name = args[i + 1]',
-        '        sig = getattr(signal, name if name.startswith("SIG") else "SIG" + name)',
-        "        i += 2",
-        '    elif args[i] == "-k":',
-        '        kill_after = float(args[i + 1])',
-        "        i += 2",
-        "    else:",
-        "        i += 1",
-        'm = re.fullmatch(r"(\\d+(?:\\.\\d+)?)([smhd]?)", args[i])',
-        'dur = float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]',
-        "p = subprocess.Popen(args[i + 1:], start_new_session=True)",
-        "try:",
-        "    sys.exit(p.wait(timeout=dur))",
-        "except subprocess.TimeoutExpired:",
-        "    os.killpg(p.pid, sig)",
-        "    try:",
-        "        p.wait(timeout=kill_after if kill_after is not None else 10)",
-        "        sys.exit(124)",
-        "    except subprocess.TimeoutExpired:",
-        "        os.killpg(p.pid, signal.SIGKILL)",
-        "        p.wait()",
-        "        sys.exit(137)",
-      ].join("\n") + "\n",
-    );
-    write(path.join(shimDir, "timeout"), `#!/bin/sh\nexec python3 -B -I -S "${shimPy}" "$@"\n`, { mode: 0o755 });
-
+  test("13: the watchdog is found to work also when SIGINT is inherited as SIG_IGN", async () => {
+    // As in the background of a script, and on the Linux runners of CI.
     const repo = await blockedRepo();
     repo.enqueue(HEALTHY);
-    const gnu = await exec("bash", ["-c", 'trap "" INT; exec "$1"', "_", DOCTOR], {
-      cwd: repo.work,
-      env: { ...repo.env, PATH: `${shimDir}:${repo.env.PATH}` },
-    });
-    assert.equal(gnu.code, 0, gnu.stderr);
-    assert.match(gnu.stdout, /^PASS: timeout -s INT works \(rc=124\)$/m);
-    assert.match(gnu.stdout, /^CLEARED repo\n=== ALL DOCTOR CHECKS PASSED ===$/m);
+    const d = await exec("bash", ["-c", 'trap "" INT; exec "$1"', "_", DOCTOR], { cwd: repo.work, env: repo.env });
+    assert.equal(d.code, 0, d.stderr);
+    assert.match(d.stdout, /^PASS: watchdog delivers SIGINT \(rc=124\)$/m);
+    assert.match(d.stdout, /^CLEARED repo\n=== ALL DOCTOR CHECKS PASSED ===$/m);
     assert.equal(repo.repoBreaker(), null);
   });
 
@@ -2614,6 +2593,134 @@ describe("Wave 2 S1 — model/effort lock and implement lease", () => {
     const failedRun = await repo.implement({ reply: { exitCode: 1, raw: {} } });
     assert.equal(failedRun.code, 1);
     assert.deepEqual(fs.existsSync(leaseDir) ? fs.readdirSync(leaseDir) : [], [], "lease must be cleaned on failed exit");
+  });
+});
+
+describe("Wave 3 R11, R14, R17 and R19 — budgets, what a receipt says of a review, golden cases, and a touched tree", parallel, () => {
+  /** What the last launch was allowed to spend. */
+  const budget = (place) => {
+    const args = place.launches().at(-1);
+    return args[args.indexOf("--max-budget-usd") + 1];
+  };
+
+  test("W3-R11-03: each role has its budget, and a resumed session gets it on top of what it has cost", async () => {
+    const repo = new Repo();
+    const spends = (run, expected, what) => {
+      assertClear(run);
+      assert.equal(budget(repo), expected, what ?? run.receipt.role);
+      return run;
+    };
+    const resume = (run, ...more) => ({ flags: ["-r", run.sid, ...more] });
+    const verify = async () => assert.equal((await repo.gate("true")).code, 0);
+
+    // Every run of the stub costs 1.5, unless its reply says otherwise.
+    const architect = spends(await repo.run("architect"), "40");
+    spends(await repo.run("audit"), "30");
+    const review = spends(await repo.review([]), "30");
+    const dearer = { raw: { ...reviewed([]).raw, total_cost_usd: 4.25 } };
+    spends(await repo.rereview(review.sid, [], { reply: dearer }), "26.5");
+    spends(await repo.rereview(review.sid, []), "29.25", "the highest sum of the session");
+    spends(await repo.rereview(review.sid, []), "29.25", "and neither the last one nor all of them together");
+    spends(await repo.run("architect", resume(architect)), "41.5");
+    const built = spends(await repo.implement(), "40");
+    await verify();
+    spends(await repo.implement(resume(built)), "41.5");
+    await verify();
+    spends(await repo.implement(resume(built, "-b", "5")), "6.5", "what was asked for is for this run");
+    spends(await repo.review([], { flags: ["-b", "12.50"] }), "12.50", "as it was given");
+    spends(await repo.run("rereview", { flags: ["-r", "sid-nobody"], env: SYNTHETIC }), "25", "nothing is known of that session");
+  });
+
+  test("W3-R11-03: a budget, a limit or a variable that cannot be used is refused before anything is written", async () => {
+    const repo = new Repo();
+    const refused = async (message, o) => {
+      const run = await repo.invalid("review", message, o);
+      assert.ok(!fs.existsSync(run.out));
+    };
+    for (const limit of ["5x", "0s"]) await refused(/^ERROR: --limit wants a positive duration/m, { flags: ["-t", limit] });
+    for (const cap of ["0", "0.00", "-1", "abc", "1e3", ".5"]) await refused(/^ERROR: -b BUDGET must be a positive number of USD/m, { flags: ["-b", cap] });
+    await refused(/^ERROR: --pass-env cannot name GH_TOKEN/m, { env: { AHOO_SWARM_PASS_ENV: "STUB_QUEUE_DIR,GH_TOKEN" } });
+  });
+
+  test("W3-R14-04: a receipt says how much was read and left undecided, and names no file", async () => {
+    const files = { "src/app.py": "x = 1\n", "src/extra.py": "y = 1\n" };
+    const repo = slicedRepo("T2-localized", files);
+    const reason = "Only a name, and the next change of this module replaces it.";
+    const findings = [
+      minor("M1", "src/app.py"),
+      minor("M2", "src/app.py", { minor_disposition: "accept", disposition_rationale: "fine" }),
+      minor("M3", "src/app.py", { minor_disposition: "follow_up", disposition_rationale: `  too short${" ".repeat(20)}` }),
+      minor("M4", "src/app.py", { minor_disposition: "fix_before_ship", disposition_rationale: reason }),
+      minor("M5", "src/app.py", { minor_disposition: "accept", disposition_rationale: reason }),
+      minor("M6", "src/app.py", { minor_disposition: "follow_up", disposition_rationale: reason, evidence: "suspected" }),
+      minor("M7", "src/app.py", { status: "withdrawn", evidence: "suspected" }),
+    ];
+    const reviewed_files = ["src/app.py", " src/app.py\n", "docs/read-by-the-reviewer.md", "", "  ", 7];
+    const run = await repo.review(null, { reply: reviewed(findings, "approved", { reviewed_files }) });
+    assertClear(run);
+    assertFields(run.receipt, { reviewed_files_count: 2, minor_undisposed: 4, open_suspected: 1, open_minor: 6, cli_version: "0.0.0" });
+    assert.match(run.stderr, /^REVIEW_COVERAGE: 1 changed production file\(s\) not listed$/m);
+    for (const file of [run.file, path.join(repo.git, "collab/telemetry/runs.jsonl"), path.join(repo.global, "runs.jsonl")]) {
+      const text = fs.readFileSync(file, "utf8");
+      assert.ok(text.includes(run.sid), file);
+      for (const name of ["src/app.py", "src/extra.py", "read-by-the-reviewer"]) assert.ok(!text.includes(name), `${file} names ${name}`);
+    }
+
+    const whole = await repo.review(null, { reply: reviewed([], "approved", { reviewed_files: Object.keys(files) }) });
+    assertClear(whole);
+    assertFields(whole.receipt, { reviewed_files_count: 2, minor_undisposed: 0, open_suspected: 0 });
+    assert.doesNotMatch(whole.stderr, /REVIEW_COVERAGE/);
+
+    // What nobody has said is no zero.
+    const unknown = { reviewed_files_count: null, minor_undisposed: null, open_suspected: null, cli_version: "0.0.0" };
+    const odd = reviewed([], "approved", { findings: "none", reviewed_files: "src/app.py" });
+    for (const reply of [odd, DONE]) {
+      const loose = await repo.review(null, { reply, schema: false });
+      assertClear(loose);
+      assertFields(loose.receipt, unknown);
+    }
+  });
+
+  test("W3-R17-06: a replay without enough golden cases fails, and one that has them runs with the budget of a review", async () => {
+    const repo = new Repo();
+    repo.commit({ "src/app.py": "x = 1\n" });
+    const replay = (...args) => exec(EVAL_REPLAY, args, { cwd: repo.home, env: repo.env });
+    const missing = async (...args) => {
+      const r = await replay("run", ...args);
+      assert.deepEqual([r.code, r.stdout, r.stderr], [1, "", "NO_GOLDEN_CASES_TO_RUN\n"], args.join(" "));
+    };
+    await missing("--all");
+
+    const golden = ["--id", "c1", "--repo", repo.work, "--base", "main", "--head", "feat/x", "--expected", "x stays 0", "--file", "src/app.py"];
+    const added = await replay("add", ...golden);
+    assert.equal(added.code, 0, added.stderr);
+    await missing("--all", "--min-cases", "2");
+    await missing("--case", "c1", "--min-cases", "2");
+    for (const wrong of [[], ["0"], ["-1"], ["two"], [""]]) {
+      const r = await replay("run", "--all", "--min-cases", ...wrong);
+      assert.equal(r.code, 64, wrong.join(" "));
+      assert.match(r.stderr, /^Usage:\n[^]*--min-cases <n>/);
+    }
+    assert.equal(repo.launches().length, 0);
+
+    repo.enqueue(reviewed([finding("B1", "src/app.py")]));
+    const found = await replay("run", "--all", "--min-cases", "1");
+    assert.equal(found.code, 0, found.stdout + found.stderr);
+    assert.match(found.stdout, /^PASS \[c1\]: matched expected defect /m);
+    assert.equal(budget(repo), "30");
+  });
+
+  test("W3-R19-01: an untracked file that is written anew with as many bytes is noticed", async () => {
+    const draft = { "notes/draft.txt": "first\n" };
+    const audit = async (edit) => {
+      const repo = new Repo();
+      repo.edit(draft);
+      return repo.run("audit", { reply: { ...DONE, edit } });
+    };
+    assertClear(await audit(draft));
+    const other = { "notes/draft.txt": "other\n" };
+    assert.equal(other["notes/draft.txt"].length, draft["notes/draft.txt"].length);
+    assertTripped(await audit(other), "cli_integrity", "doctor", "tree_modified");
   });
 });
 

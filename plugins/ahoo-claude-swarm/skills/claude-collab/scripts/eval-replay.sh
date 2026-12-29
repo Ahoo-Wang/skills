@@ -8,7 +8,8 @@ usage() {
 Usage:
   eval-replay.sh add --id <id> --repo <path> --base <sha> --head <sha> --tier <T1..T4> --expected <desc> [--file <relpath>] [--pattern <regex>]
   eval-replay.sh list
-  eval-replay.sh run [--case <id> | --all] [--model <model>] [--prompt <file>]
+  eval-replay.sh run [--case <id> | --all] [--min-cases <n>] [--model <model>] [--prompt <file>]
+      Fails when there are fewer cases than --min-cases (1 or more, 1 by default): no case proves nothing.
 EOF
   exit 64
 }
@@ -63,28 +64,33 @@ case "$CMD" in
     [ "$found" = 1 ] || echo "NO_GOLDEN_CASES"
     ;;
   run)
-    TARGET_CASE='' RUN_ALL=0 MODEL='claude-opus-5-6' CUSTOM_PROMPT=''
+    TARGET_CASE='' RUN_ALL=0 MIN_CASES=1 MODEL='claude-opus-5-6' CUSTOM_PROMPT=''
     while [ $# -gt 0 ]; do
       case "$1" in
         --case) TARGET_CASE=$2; shift 2 ;;
         --all) RUN_ALL=1; shift ;;
+        --min-cases) [ $# -ge 2 ] || usage; MIN_CASES=$2; shift 2 ;;
         --model) MODEL=$2; shift 2 ;;
         --prompt) CUSTOM_PROMPT=$2; shift 2 ;;
         *) usage ;;
       esac
     done
+    [[ "$MIN_CASES" =~ ^[0-9]+$ ]] && [ "$MIN_CASES" -ge 1 ] || usage
     cases=()
     if [ -n "$TARGET_CASE" ]; then
       [ -f "$CASES_DIR/$TARGET_CASE.json" ] || { echo "ERROR: case not found: $TARGET_CASE" >&2; exit 1; }
       cases+=("$CASES_DIR/$TARGET_CASE.json")
     elif [ "$RUN_ALL" = 1 ]; then
       for f in "$CASES_DIR"/*.json; do
-        [ -f "$f" ] && cases+=("$f")
+        [ ! -f "$f" ] || cases+=("$f")
       done
     else
       usage
     fi
-    [ ${#cases[@]} -gt 0 ] || { echo "NO_GOLDEN_CASES_TO_RUN"; exit 0; }
+    if [ ${#cases[@]} -eq 0 ] || [ ${#cases[@]} -lt "$MIN_CASES" ]; then
+      echo "NO_GOLDEN_CASES_TO_RUN" >&2
+      exit 1
+    fi
 
     TMP_RAW=$(mktemp -d "${TMPDIR:-/tmp}/eval-replay.XXXXXX") || { echo "ERROR: mktemp -d failed" >&2; exit 1; }
     [ -n "$TMP_RAW" ] && [ -d "$TMP_RAW" ] || { echo "ERROR: invalid temp dir" >&2; exit 1; }
@@ -132,7 +138,7 @@ EOF
       fi
 
       out_dir="$TMP/out_$id"
-      if AHOO_SWARM_NO_TELEMETRY=1 "$RUNNER" review -m "$MODEL" -T "$tier" -S "replay-$id" -C "$wt_rev" -s "$SCHEMA" -p "$prompt_file" -o "$out_dir" -b 15 -t 15m; then
+      if AHOO_SWARM_NO_TELEMETRY=1 "$RUNNER" review -m "$MODEL" -T "$tier" -S "replay-$id" -C "$wt_rev" -s "$SCHEMA" -p "$prompt_file" -o "$out_dir"; then
         ob=$(jq -r '.open_blocking // 0' "$out_dir/receipt.json")
         cost=$(jq -r '.session_cost_usd // 0' "$out_dir/receipt.json")
         total_cost=$(awk -v a="$total_cost" -v b="$cost" 'BEGIN { printf "%.4f", a + b }')

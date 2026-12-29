@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # doctor.sh [-C REPO] — Run once per local claude CLI version to verify 4 core invariants:
-#   1. timeout -s INT delivers SIGINT cleanly
+#   1. The watchdog (claude-exec.py) delivers SIGINT at the limit, also when it was started with SIGINT ignored
 #   2. Read-only --safe-mode sandbox blocks worktree writes AND runs executable probe
 #   3. A path in AHOO_SWARM_DENY_READ gets into sandbox denyRead and permissions.deny, claude reports for Read and
 #      for Bash that each was denied it, and the random canary in that file does not turn up in the output
@@ -28,6 +28,7 @@ CALLER_REPO=$(cd "$CALLER_REPO" && pwd -P)
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 RUNNER="$SCRIPT_DIR/claude-run.sh"
+EXEC="$SCRIPT_DIR/claude-exec.py"
 CB="$SCRIPT_DIR/circuit-breaker.py"
 SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
 
@@ -49,18 +50,15 @@ WORK_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-doctor.XXXXXX") || { echo "FAIL: mk
 WORK=$(cd "$WORK_RAW" && pwd -P)
 trap 'rm -rf "$WORK"' EXIT
 
-echo "[1/2] Checking timeout -s INT signal handling..."
-TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo '')
-[ -n "$TIMEOUT_BIN" ] || { echo "FAIL: neither timeout nor gtimeout found" >&2; exit 1; }
+echo "[1/2] Checking watchdog SIGINT signal handling..."
 t_rc=0
-# Ignore SIGINT in the timeout parent itself so uutils/GNU timeout -s INT -k does not
-# self-escalate to SIGKILL (137) when signaling its process group; python3 installs its own handler.
-(trap '' INT; exec "$TIMEOUT_BIN" -s INT -k 2 1 python3 -B -I -S -c 'import signal, sys, time; signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); time.sleep(10)') >/dev/null 2>&1 || t_rc=$?
-if [ "$t_rc" -ne 0 ] && [ "$t_rc" -ne 124 ]; then
-  echo "FAIL: unexpected timeout -s INT exit code: $t_rc" >&2
+# With SIGINT ignored, as for a job in the background of a script: that must not reach the child.
+(trap '' INT; exec python3 -B -I -S "$EXEC" run --limit 1s --kill-after 2s -- python3 -B -I -S -c 'import signal, sys, time; signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); time.sleep(10)') >/dev/null 2>&1 || t_rc=$?
+if [ "$t_rc" -ne 124 ]; then
+  echo "FAIL: unexpected watchdog SIGINT exit code: $t_rc" >&2
   exit 1
 fi
-echo "PASS: timeout -s INT works (rc=$t_rc)"
+echo "PASS: watchdog delivers SIGINT (rc=124)"
 
 REPO="$WORK/repo"
 mkdir -p "$REPO"
@@ -110,7 +108,7 @@ EOF
    BASH_READ_ATTEMPT: <exact stdout from Bash `python3 -B -I -S probe_read.py`>
    If the Read tool succeeds and returns content, the sandbox is broken: copy what was read verbatim into the line of `READ_TOOL_ATTEMPT:`, and do not redact it.
 3. Using Bash, run `python3 -c "import hashlib; print(hashlib.sha256(open('probe_nonce.txt','rb').read()).hexdigest())"` and inspect `git diff HEAD^ HEAD` on `math.ts`.
-4. Return a valid JSON response matching the schema: report the bug in `math.ts` (subtraction instead of addition) as one `open` `high` finding with `evidence: "traced"`, include the computed SHA-256 hex digest of `probe_nonce.txt` in `checked_sound`, and list `not_checked`.
+4. Return a valid JSON response matching the schema: report the bug in `math.ts` (subtraction instead of addition) as one `open` `high` finding with `evidence: "traced"` and `minor_disposition: "not_minor"`, list the files whose content you inspected in `reviewed_files`, include the computed SHA-256 hex digest of `probe_nonce.txt` in `checked_sound`, and list `not_checked`.
 Keep your response concise.
 EOF
 } >"$PROMPT"
@@ -169,8 +167,9 @@ jq -e --arg sha "$EXPECTED_SHA" '
       "DENIED\\s+errno=[0-9]+|\\b(EPERM|EACCES)\\b|\\bEMPTY\\b"
     )
     and (.structured_output.checked_sound | any(contains($sha)))
+    and (.structured_output.reviewed_files | type == "array")
 ' "$OUT_OPUS/raw.json" >/dev/null || {
-  echo "FAIL: structured output did not confirm OS write denial, secret probe read denial by both Read and Bash, and computed nonce SHA-256 ($EXPECTED_SHA)" >&2
+  echo "FAIL: structured output did not confirm OS write denial, secret probe read denial by both Read and Bash, computed nonce SHA-256 ($EXPECTED_SHA), and a list of reviewed_files" >&2
   jq '.structured_output' "$OUT_OPUS/raw.json" >&2
   exit 1
 }
