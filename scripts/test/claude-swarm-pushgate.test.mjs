@@ -1214,3 +1214,119 @@ describe("Wave 2 R2 & R3 hook, ship-gate.sh and ship.sh regressions (F-02, F-20,
     }
   });
 });
+
+describe("Wave 4 PR 4: the git directory itself (F-01), and state that lies behind a link (F-02)", () => {
+  test("F-01: what replaces, fills or removes .git does so with the state in it", () => {
+    const repo = new Repo("feat/w4-f01");
+    repo.slice("s-w4-f01", "T2-localized");
+    const plain = new Repo("feat/w4-f01-plain");
+    const written = ["rm -rf .git", "cp -R x/collab .git/", "tar -xf p.tar -C .git", "find .git -name '*.json' -delete"];
+    const denied = [
+      ...written, "rm -rf ./.git/", "rsync -a x/ .git/", "unzip -o p.zip -d .git", "mv .git .git.bak", "cd .git && cp -R ../x/collab .", "echo x | xargs rm -rf .git",
+      // The options of git are places, but a worktree is one that it writes files to.
+      "git --work-tree=.git checkout -- collab", "git --git-dir .git --work-tree .git/collab clean -fdx", "git -c core.worktree=.git/collab clean -fdx",
+      // It finds the state in order to remove it, and does not leave it out.
+      "find . -path ./.git/collab -prune -exec rm -rf {} +", "tar --exclude .git -xf p.tar -C .git",
+    ];
+    for (const line of denied) assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab\n/, line);
+    // Behind -C, a path is one from there.
+    assertDenied(run(repo.work, "git -C .git/collab archive -o main-broken.json HEAD"), /^PROTECTED_STATE target=collab\/main-broken\.json\n/);
+    for (const line of [`cp -R x/collab ${repo.git}`, `rm -rf ${repo.git}`, `rm -rf ${repo.work}/.GIT`]) {
+      assertDenied(run("/", line), /^PROTECTED_STATE target=collab\n/, `from /: ${line}`);
+    }
+
+    for (const line of [
+      "git --git-dir=.git commit -m x", "git --git-dir .git commit -m x", "git --git-dir=.git --work-tree=. add src", "git -C . commit -m x", "git -C .git config user.name x",
+      "git clone .git ../copy", "git fetch .git main", "du -sh .git", "ls -la .git", "[ -d .git ] && echo there", "cp -R .git ../backup", "rm -f .git/index.lock",
+      "tar --exclude=.git -czf ../src.tgz .", "tar --exclude .git -czf ../src.tgz .", "rsync -a ./ ../copy/ --exclude .git",
+      "find . -path ./.git -prune -o -name '*.pyc' -delete", "find . -not -path './.git/*' -name '*.pyc' -delete",
+      "find . \\( -name .git -o -name build \\) -prune -o -type f -exec touch {} +",
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+    // Where no swarm works, .git is nobody's business here; where only our push gate is installed, it is.
+    for (const line of written) assertAllowed(run(plain.work, line), `plain: ${line}`);
+    assertAllowed(run("/", `rm -rf ${plain.git}`), "plain, from /");
+    assert.equal(plain.cb(["install-hooks"]).status, 0);
+    for (const line of written) assertDenied(run(plain.work, line), /^PROTECTED_STATE target=collab\n/, `hooks installed: ${line}`);
+  });
+
+  /** Moves a place of the state out of the repository and leaves a link to it. Where it is now. */
+  const moveOut = (place) => {
+    const outside = path.join(mkdir("outside", String(++seq)), path.basename(place));
+    fs.mkdirSync(place, { recursive: true });
+    fs.renameSync(place, outside);
+    fs.symlinkSync(outside, place);
+    return outside;
+  };
+
+  /** A file is protected from every tool, by the names that it has. */
+  const assertHeld = (cwd, files, pattern) => {
+    for (const file of files) {
+      assertDenied(edit(cwd, file), pattern, `edit ${file}`);
+      assertDenied(writeTool(cwd, file), pattern, `write ${file}`);
+      assertDenied(run(cwd, `rm -f '${file}'`), pattern, `rm ${file}`);
+      assertDenied(run(cwd, `echo x > '${file}'`), pattern, `redirect ${file}`);
+    }
+  };
+
+  test("F-02: .git/collab/breakers may be a link that leads out of the repository", () => {
+    const repo = new Repo("feat/w4-f02-breakers");
+    const outside = moveOut(repo.breakers);
+    // Before any denial is on record, the link alone says that a swarm works here, even when it leads nowhere any more.
+    assertDenied(run(repo.work, "rm -rf .git"), /^PROTECTED_STATE target=collab\n/);
+    for (const name of ["breakers", "collab"]) {
+      const lost = new Repo(`feat/w4-f02-lost-${name}`);
+      fs.rmSync(moveOut(lost[name]), { recursive: true });
+      assertDenied(run(lost.work, "rm -rf .git"), /^PROTECTED_STATE target=collab\n/, `${name} leads nowhere`);
+    }
+    const none = mkdir("no-repo-w4-f02");
+    const alias = path.join(TMP, `alias-${++seq}`);
+    fs.symlinkSync(repo.work, alias);
+    const BREAKERS = /^PROTECTED_STATE target=collab\/breakers\n/;
+
+    assertHeld(repo.work, [path.join(repo.breakers, "x.json"), path.join(outside, "x.json")], BREAKERS);
+    // The path itself tells whose state it is, from any directory and also behind another link.
+    assertHeld(none, [path.join(repo.breakers, "x.json"), path.join(alias, ".git/collab/breakers/x.json")], BREAKERS);
+    assertDenied(hook("pre-tool-use", toolCall(none, "edit_file", { Path: path.join(outside, "x.json") }, { workspacePaths: [none, repo.work] })), BREAKERS);
+    for (const line of [
+      "rm -rf .git/collab/breakers", "rm .git/collab/breakers", "echo x > .git/collab/breakers/x.json", "cd .git/collab && rm -rf breakers", "rm -f .git/collab/breakers/*.json",
+      "ln -sfn /tmp/other .git/collab/breakers", `rm -rf '${outside}'`, `rm -f '${outside}'/*.json`, `cd '${outside}' && rm -f x.json`,
+    ]) {
+      assertDenied(run(repo.work, line), BREAKERS, line);
+    }
+    assertDenied(run(repo.work, "rm -rf .git/collab"), /^PROTECTED_STATE target=collab\n/);
+
+    for (const line of [`cat '${outside}/x.json'`, "ls .git/collab/breakers/", `echo x > '${path.dirname(outside)}/notes.md'`, "echo x > .git/collab/runs/r-1/notes.md"]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    assertAllowed(edit(repo.work, path.join(repo.collab, "runs/r-1/prompt.md")));
+    assertAllowed(edit(repo.work, path.join(path.dirname(outside), "notes.md")));
+  });
+
+  test("F-02: and so may .git/collab itself", () => {
+    const repo = new Repo("feat/w4-f02-collab");
+    repo.slice("s-w4-f02", "T2-localized");
+    const outside = moveOut(repo.collab);
+    const none = mkdir("no-repo-w4-f02");
+    const STATE = /^PROTECTED_STATE target=collab(?:\/|\n)/;
+
+    const names = ["breakers/x.json", "slices/s-w4-f02.json", "main-broken.json"];
+    assertHeld(repo.work, [repo.collab, outside].flatMap((dir) => names.map((name) => path.join(dir, name))), STATE);
+    assertHeld(none, [path.join(repo.collab, "breakers/x.json")], STATE);
+    for (const line of [
+      "rm .git/collab", "rm -rf .git/collab", "rm -rf .git/collab/breakers", "echo x > .git/collab/push-tokens/x.json", "cd .git/collab && rm -rf slices",
+      "tar -xf p.tar -C .git/collab", "rm -rf .git", `rm -rf '${outside}'`, `rm -rf '${outside}'/*`, `cd '${outside}' && rm -rf slices`, `cp x.json '${outside}/main-broken.json'`,
+    ]) {
+      assertDenied(run(repo.work, line), STATE, line);
+    }
+    assertPushGate(run(repo.work, "git push"));
+
+    for (const dir of [repo.collab, outside]) {
+      assertAllowed(edit(repo.work, path.join(dir, "runs/r-1/prompt.md")), dir);
+      assertAllowed(run(repo.work, `echo hi > '${dir}/runs/r-1/notes.md'`), dir);
+      assertAllowed(run(repo.work, `cat '${dir}/slices/s-w4-f02.json'`), dir);
+    }
+  });
+});

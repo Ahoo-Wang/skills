@@ -171,7 +171,9 @@ def _head(path: str) -> bytes:
 
 
 @functools.lru_cache(maxsize=None)
-def _dirs_around(directory: str) -> tuple[str, str] | None:
+def _dirs_around(directory: str) -> tuple[str, str, str] | None:
+    """(git_dir, git_common_dir, git_dir as spelled) of the repository that a path lies in by its letters: no link is
+    followed on the way up, so `.git/collab/breakers` lies in `.git` wherever it leads."""
     dot, git_dir = os.path.join(directory, ".git"), ""
     if os.path.isdir(dot):
         git_dir = dot if os.path.lexists(os.path.join(dot, "HEAD")) else ""
@@ -181,14 +183,15 @@ def _dirs_around(directory: str) -> tuple[str, str] | None:
     elif os.path.isfile(os.path.join(directory, "HEAD")):  # a path in the git directory itself
         git_dir = directory if any(os.path.exists(os.path.join(directory, n)) for n in ("objects", "commondir")) else ""
     if git_dir:
-        git_dir = os.path.realpath(git_dir)
-        return git_dir, os.path.realpath(os.path.join(git_dir, os.fsdecode(_head(os.path.join(git_dir, "commondir"))).strip()))
+        spelled, git_dir = os.path.normpath(git_dir), os.path.realpath(git_dir)
+        common = os.fsdecode(_head(os.path.join(git_dir, "commondir"))).strip()
+        return git_dir, os.path.realpath(os.path.join(git_dir, common)), spelled
     holder = os.path.dirname(directory)
     return None if holder == directory else _dirs_around(holder)
 
 
-def _find_git_dirs(start_path: str) -> tuple[str, str] | None:
-    """(git_dir, git_common_dir) of the repository around a path, which need not exist; or None."""
+def _find_git_dirs(start_path: str) -> tuple[str, str, str] | None:
+    """The same for the place that a path leads to, which need not exist; or None."""
     return _dirs_around(os.path.realpath(start_path)) if os.path.isabs(start_path) else None
 
 
@@ -235,14 +238,31 @@ def _user_places() -> list[tuple[str, str]]:
 
 def _matches(name: str, pattern: str) -> bool:
     """As in the shell, `*` finds no name that begins with a dot."""
-    return fnmatch.fnmatchcase(name, pattern) and (name[0] != "." or pattern[:1] == ".")
+    return fnmatch.fnmatchcase(name, pattern) and (name[:1] != "." or pattern[:1] == ".")
 
 
-def _protected(path: str, is_guarded: bool) -> str:
+@functools.lru_cache(maxsize=None)
+def _linked_state(git_dir: str) -> list[tuple[str, str]]:
+    """Where the state in a guarded git directory lies when a link leads there: (path in small letters, label)."""
+    collab = os.path.join(git_dir, "collab")
+    is_moved = os.path.islink(collab)
+    paths = [(os.path.join(collab, name), "collab/" + name) for name in _STATE_NAMES]
+    linked = [(collab, "collab")] if is_moved else []
+    linked += [(path, label) for path, label in paths if is_moved or os.path.islink(path)]
+    return [(os.path.realpath(path).lower(), label) for path, label in linked] if linked and _is_guarded(git_dir) else []
+
+
+def _common_dirs(places: list[str]) -> list[str]:
+    """The common git directories of the repositories around these places."""
+    return list(dict.fromkeys(found[1] for found in map(_find_git_dirs, places) if found))
+
+
+def _protected(path: str, is_guarded: bool, near=()) -> str:
     """The protected state that an absolute path is or lies in, by a label like collab/breakers; else "".
 
     Its parts may be patterns of the shell. `is_guarded` says whether that is asked in a guarded repository, where the
-    configuration that the user has for all of them counts as well.
+    configuration that the user has for all of them counts as well. `near` are the git directories that the session works
+    with: no path tells by itself that a link in one of them leads to it.
     """
     holder, name = os.path.split(path.rstrip("/") or "/")
     beside = os.path.join(os.path.realpath(holder), name)  # a link as such, where it lies
@@ -252,7 +272,10 @@ def _protected(path: str, is_guarded: bool) -> str:
             if (is_guarded or label in _PRIVATE_LISTS) and os.path.dirname(low) == os.path.dirname(place):
                 if _matches(os.path.basename(place), os.path.basename(low)):
                     return label
-        for git_dir in dict.fromkeys(_find_git_dirs(spelled) or ()):
+        around = dict.fromkeys([*(_dirs_around(spelled) or ()), *(_find_git_dirs(spelled) or ())])
+        for git_dir in around:
+            if low == git_dir.lower() and _is_guarded(git_dir):
+                return "collab"  # whoever replaces, fills or removes all of it does so with the state
             if not low.startswith(git_dir.lower() + "/"):
                 continue
             first, *rest = low[len(git_dir) + 1 :].split("/")
@@ -265,6 +288,12 @@ def _protected(path: str, is_guarded: bool) -> str:
             for name in ("config", "config.worktree"):
                 if not rest and _matches(name, first) and _is_guarded(git_dir):
                     return "git/" + name
+        for place, label in (row for git_dir in dict.fromkeys([*near, *around]) for row in _linked_state(git_dir)):
+            holder, name = os.path.split(place)
+            head = holder.rstrip("/") + "/"
+            first, *rest = low[len(head) :].split("/")
+            if low.startswith(head) and _matches(name, first) and (label != "collab" or not rest):
+                return label
         if os.path.basename(low) == "pre-push" and _is_our_hook(spelled):  # wherever core.hooksPath leads
             return "hooks/pre-push"
     return ""
@@ -312,9 +341,16 @@ _PYTHON_TEXT_RE = re.compile(r"-[BIESsuvOqbdPx]*[cm]")
 # What starts the command behind its options, and the options of those that take a value.
 _WRAPPERS = {
     "env": "uCS", "nohup": "", "timeout": "ks", "gtimeout": "ks", "nice": "n", "time": "fo", "sudo": "ughpCDRTrt",
-    "command": "", "builtin": "", "exec": "a",
+    "command": "", "builtin": "", "exec": "a", "xargs": "aEIJLnPRSsd", "stdbuf": "ioe", "caffeinate": "tw", "setsid": "",
+    "uv": "pwifPC", "poetry": "CP", "npx": "pcw",
 }
-_LONG_VALUES = ("--unset", "--chdir", "--split-string", "--signal", "--kill-after", "--adjustment", "--user", "--group")
+_RUNNERS = ("uv", "poetry")  # they start a command only behind `run`
+_LONG_VALUES = frozenset(
+    "--unset --chdir --split-string --signal --kill-after --adjustment --user --group --arg-file --delimiter --max-args "
+    "--max-procs --max-chars --process-slot-var --input --output --error --directory --project --package --python --with "
+    "--with-requirements --with-editable --extra --only-group --no-group --env-file --index --index-url --default-index "
+    "--extra-index-url --find-links --cache-dir --config-file --workspace --call".split()
+)
 
 
 def _is_literal(value: str) -> bool:
@@ -339,8 +375,10 @@ class _Call:
 
     @property
     def program(self) -> str:
-        """The name of the program in small letters, also of `CB=.../circuit-breaker.py; python3 "$CB" status`."""
-        word = self.argv[0] if self.argv else ""
+        return self.name_of(self.argv[0] if self.argv else "")
+
+    def name_of(self, word: str) -> str:
+        """The name of a program in small letters, also of `CB=.../circuit-breaker.py; python3 "$CB" status`."""
         name = word.strip("${}") if re.fullmatch(r"\$(?:\w+|\{\w+\})", word) else ""
         return os.path.basename(self.env.get(name) or self.own.get(name) or word).lower()
 
@@ -466,8 +504,14 @@ def _unwrap(call: _Call) -> None:
         program, rest = call.program, call.argv[1:]
         if program == "command" and "".join(rest[:1]) in ("-v", "-V"):
             return  # it only looks for one
-        while rest and (rest[0][:1] == "-" or program in ("env", "sudo") and _ASSIGNMENT_RE.match(rest[0])):
+        starts_nothing, takes_variables = program in _RUNNERS, program in ("env", "sudo")
+        while rest and (
+            rest[0][:1] == "-" or starts_nothing and rest[0] == "run" or takes_variables and _ASSIGNMENT_RE.match(rest[0])
+        ):
             word = rest.pop(0)
+            if word == "run":
+                starts_nothing = False
+                continue
             name, eq, value = word.partition("=")
             if word[:1] != "-":
                 call.env[name] = value
@@ -489,6 +533,10 @@ def _unwrap(call: _Call) -> None:
                     call.go(value)
                 elif name in ("-S", "--split-string"):
                     rest = shlex.split(value) + rest
+            elif name == "--directory" or program == "poetry" and name == "-C":
+                call.go(value)
+        if starts_nothing:
+            return  # `uv sync`
         call.argv = rest[1:] if program in ("timeout", "gtimeout") else rest
     if call.program in _SHELLS or _PYTHON_RE.match(call.program):
         kinds = (_SHELL_TEXT_RE, "oO") if call.program in _SHELLS else (_PYTHON_TEXT_RE, "WX")
@@ -561,8 +609,9 @@ def _pre_edit(payload: dict, args: dict) -> dict:
     directory = _cwd(payload, args)
     # In any repository, and before the git directory is exempted: this is what the other answers rest on.
     written = os.path.join(directory, os.path.expanduser(target))  # with its `..`, which may stand behind a link
-    is_guarded = any(map(_is_guarded, [directory, *_workspaces(payload)]))
-    label = _protected(written, is_guarded) if os.path.isabs(written) else ""
+    places = [directory, *_workspaces(payload)]
+    is_guarded = any(map(_is_guarded, places))
+    label = _protected(written, is_guarded, _common_dirs(places)) if os.path.isabs(written) else ""
     if label:
         return _refuse_state(label)
     target = _join(directory, target)
@@ -618,7 +667,7 @@ def _pre_command(payload: dict, args: dict) -> dict:
         return _judge_unparsed(line, cwd)
     for call in calls:
         try:
-            found = _judge_call(call)
+            found = _judge_call(call, [cwd, *_workspaces(payload)])
         except Exception as exc:  # a question without an answer must not silence the others
             _note(exc)
             continue
@@ -655,9 +704,10 @@ def _judge_unparsed(line: str, cwd: str) -> dict:
     )
 
 
-def _judge_call(call: _Call) -> dict:
-    is_guarded = _is_guarded(call.cwd)
-    label = next(filter(None, (_label(call, word, is_guarded) for word in call.targets)), "")
+def _judge_call(call: _Call, places: list[str]) -> dict:
+    """The answer to one command of a session that works in these places."""
+    is_guarded, near = _is_guarded(call.cwd), _common_dirs([call.cwd, *places])
+    label = next(filter(None, (_label(call, word, is_guarded, near) for word in call.targets)), "")
     if not label and is_guarded and call.program != "git" and _moves_hooks(call):
         label = "core.hooksPath"
     if label:
@@ -670,9 +720,18 @@ def _judge_call(call: _Call) -> dict:
     found = judge(call) if judge else {}
     if not call.argv or found.get("decision") == "deny" or _is_own_script(call) or _is_reading(call):
         return found
-    paths = (_label(call, word, is_guarded) for word in _written_paths(call))
+    writer = _behind_git_options(call) if call.program == "git" else call
+    paths = (_label(writer, word, is_guarded, near) for word in [*writer.targets, *_written_paths(writer)])
     label = _coded_state(call, is_guarded) or next(filter(None, paths), "")
-    return _refuse_state(label) if label and (label, call.program) != ("collab", "mkdir") else found
+    if label and (label, call.program) != ("collab", "mkdir"):
+        return _refuse_state(label)
+    return max([found, *_judge_started(call)], key=lambda answer: DECISION_RANK.get(answer.get("decision"), 0))
+
+
+def _judge_started(call: _Call) -> list[dict]:
+    """The answers to circuit-breaker.py where another program is given it with what to do, and may well start it."""
+    starts = [i for i, word in enumerate(call.argv) if i and call.name_of(word) == "circuit-breaker.py"]
+    return [_judge_circuit_breaker(call.but(call.argv[i:])) for i in starts]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -737,10 +796,48 @@ def _is_reading(call: _Call) -> bool:
     return program in _READERS or program in _SHELLS  # what a shell runs is judged by itself
 
 
+def _behind_git_options(call: _Call) -> _Call:
+    """A git command without the options of git itself. They say where it works, so `--git-dir=.git` names no file that it
+    writes. A worktree that they name is where its files go."""
+    opts, rest = _git_call(call.argv[1:])
+    settings = [value.partition("=") for name, value in opts if name == "-c"]
+    trees = [value for name, value in opts if name == "--work-tree"]
+    trees += [value for name, _, value in settings if name.lower() == "core.worktree"]
+    moved = call.but([call.argv[0], *rest], trees)
+    for value in (value for name, value in opts if name == "-C" and _is_literal(value)):
+        moved.go(value)
+    return moved
+
+
+# What follows these is left alone, or is the repository that a program works for.
+_LEFT_ALONE_RE = re.compile(r"(?:--(?:exclude|ignore|skip)(?:-(?:dirs?|patterns?))?|--git-dir|GIT_DIR)\Z")
+_FIND_TESTS = ("-path", "-ipath", "-wholename", "-name", "-iname")
+
+
+def _touched(call: _Call) -> list[str]:
+    """The arguments of a command but for what it leaves alone: `tar --exclude=.git`, `find . -path ./.git -prune -o ...`."""
+    args, pruned, is_find = call.argv[1:], 0, call.program == "find"
+    for i, arg in enumerate(args if is_find else ()):
+        if arg == "-prune" and next((word for word in args[i + 1 :] if word != ")"), "") in ("-o", "-or"):
+            pruned = i  # any test before that names what is left out
+
+    def is_left_alone(i: int) -> bool:
+        option = args[i - 1] if i else ""
+        if is_find and option in _FIND_TESTS:
+            return i < pruned or next((word for word in reversed(args[: i - 1]) if word != "("), "") in ("!", "-not")
+        return bool(_LEFT_ALONE_RE.match(option) or _LEFT_ALONE_RE.match(args[i].partition("=")[0]))
+
+    return [arg for i, arg in enumerate(args) if not is_left_alone(i)]
+
+
 def _written_paths(call: _Call) -> list[str]:
     """`FILE`, and the one in `-oFILE`, `--output=FILE` and `of=FILE`. Of what is copied, only where it goes."""
-    args, found = call.argv[1:], []
-    if call.program in ("cp", "rsync") and not any(arg.startswith(("-t", "--target", "--remove")) for arg in args):
+    args, found = _touched(call), []
+    kind = args.pop(0) if call.program == "git" and args else ""
+    if kind in ("fetch", "pull", "push"):
+        return []  # these name a repository, like ../other/.git, and no file
+    is_copy = call.program in ("cp", "rsync") or kind == "clone"
+    if is_copy and not any(arg.startswith(("-t", "--target", "--remove")) for arg in args):
         args = [arg for arg in args if not arg.startswith("-")][-1:]
     for arg in args:
         name, _, value = arg.partition("=")
@@ -748,11 +845,11 @@ def _written_paths(call: _Call) -> list[str]:
     return [word for word in dict.fromkeys(found) if word]
 
 
-def _label(call: _Call, word: str, is_guarded: bool) -> str:
+def _label(call: _Call, word: str, is_guarded: bool, near=()) -> str:
     """The protected state that a word of a command names, or ""."""
     path = os.path.join(call.cwd if call.sure else "", _at_home(word))
     if _is_literal(_at_home(word)) and os.path.isabs(path):
-        return _protected(path, is_guarded)
+        return _protected(path, is_guarded, near)
     if re.search(r"(?:\.git|git-(?:common-)?dir\)|git_?dir\}?)/+collab/*\Z", word, re.IGNORECASE):
         return "collab"
     bare = re.sub(r"\$\([^()]*\)|`[^`]*`", "$", word)  # what is in there is judged by itself
@@ -1032,8 +1129,8 @@ def _judge_push(cb, call: _Call, args: list, places: tuple, moves_hooks: bool) -
             "deny",
             "MAIN_BROKEN base=%s sha=%s owner=%s\n" % said
             + "Reason: collab/main-broken.json in the common git directory says that the base branch is broken.\n"
-            "Next: wait until its owner has mended it. Only for the push that mends it, put "
-            "AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 in front of the command.",
+            "Next: wait until its owner has mended it. Only for the push that mends it, ship the fix with "
+            "AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 ship.sh ...",
         )
     if not cb.has_swarm_state(gitdir):
         return {}

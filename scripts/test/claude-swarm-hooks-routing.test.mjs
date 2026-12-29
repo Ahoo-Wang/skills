@@ -364,6 +364,7 @@ describe("hooks: robustness", () => {
     for (const cwd of [none, plain.work, path.join(plain.work, "src"), linked]) {
       for (const [event, input] of [...asking(cwd), ...others(cwd)]) assert.equal(loads(event, input), false, `${cwd}: ${JSON.stringify(input.toolCall)}`);
       assert.equal(loads(...command(cwd, "circuit-breaker.py record")), false, "nor for a denial that nobody puts on record");
+      for (const line of ["rm -rf .git", "echo x | xargs git push", "uv run git push"]) assert.equal(loads(...command(cwd, line)), false, `${cwd}: ${line}`);
     }
     for (const input of ["", "{}", "no\nnewline", '{"a": "*"}']) assert.equal(loads("pre-invocation", input), false);
     fs.mkdirSync(plain.collab, { recursive: true });
@@ -922,6 +923,63 @@ describe("Wave 3 S2 — the lowest tier of a change, what is for the user to say
     // The control: an own script may write that state, but nobody may send its output there.
     for (const line of [`ship.sh main r t b >${SLICE}`, `${CB} status >>.git/collab/breakers/x.json`, `cat a.json >|${SLICE}`, `npm test &>${SLICE}`]) {
       assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab\/(?:slices|breakers)\n/, line);
+    }
+  });
+});
+
+describe("Wave 4 PR 4: what stands in front of a command (F-03)", () => {
+  const FLAGS = "override --scope repo --reason x";
+
+  test("F-03: a launcher hides neither an override nor install-hooks --force from the user", () => {
+    const { work } = slicedRepo("T2-localized");
+    const none = mkdir("no repo at all");
+    const lines = [
+      `uv run circuit-breaker.py ${FLAGS}`, `uv run --no-project --with rich -p 3.12 -- python3 circuit-breaker.py ${FLAGS}`, `uv --directory src run ${CB} ${FLAGS}`,
+      `echo x | xargs circuit-breaker.py ${FLAGS}`, `echo x | xargs -0 -n 1 -I {} circuit-breaker.py ${FLAGS}`, `echo x | xargs -0n1 python3 ${CB} ${FLAGS}`,
+      `poetry run circuit-breaker.py ${FLAGS}`, `poetry -C . run python3 ${CB} ${FLAGS}`,
+      "npx circuit-breaker.py install-hooks --force", "npx --yes -p tool -- circuit-breaker.py install-hooks -f",
+      `stdbuf -oL -e 0 circuit-breaker.py ${FLAGS}`, `caffeinate -i -t 5 -w 123 circuit-breaker.py ${FLAGS}`, `setsid -w circuit-breaker.py ${FLAGS}`,
+      `nohup caffeinate -dims uv run circuit-breaker.py ${FLAGS} &`,
+      // Launchers that the hook does not know: the script and what it is to do stand there all the same.
+      `pipx run circuit-breaker.py ${FLAGS}`, `find . -name x -exec ${CB} ${FLAGS} \\;`, `CB=${CB}; pnpm exec "$CB" ${FLAGS}`,
+      "doas /p/Circuit-Breaker.py install-hooks --cwd . --force",
+    ];
+    for (const line of lines) for (const cwd of [work, none]) assertDecision(run(cwd, line), "force_ask", /explicit confirmation/, `${cwd}: ${line}`);
+
+    const PRIVATE = /for the scripts alone|^Only ship-gate\.sh issues push tokens/;
+    for (const line of [
+      `uv run ${CB} preflight --role review --ticket t --receipt r`, `echo x | xargs ${CB} record --ticket t --subject s --receipt r`,
+      "pipx run circuit-breaker.py doctor-passed --trip-seq 1", "pnpm exec circuit-breaker.py push-token issue --sha a",
+      `find . -name x -exec ${CB} preflight --role review \\;`,
+    ]) {
+      assertDenied(run(work, line), PRIVATE, line);
+    }
+  });
+
+  test("F-03: nor a raw push or a write to the state, and what only names the script stays allowed", () => {
+    const { work } = slicedRepo("T2-localized");
+    const none = mkdir("no repo at all");
+    const pushes = [
+      "echo x | xargs git push", "xargs -a refs -n 1 git push origin", "xargs --max-args 1 git push origin", "uv run git push", "uv run --env-file .env git push", "poetry run git push",
+      "npx git push", "stdbuf -oL git push", "stdbuf --output L git push", "caffeinate -i git push", "caffeinate -w 123 git push", "setsid git push", "setsid -w git push",
+    ];
+    for (const line of pushes) assertPushGate(run(work, line), line);
+    for (const line of [`uv run --directory ${work} git push`, `poetry -C ${work} run git push`]) assertPushGate(run(none, line), line);
+    assertDenied(run(new Repo().arm().work, "echo x | xargs git push"), /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/sample /);
+
+    for (const line of [
+      "ls x | xargs rm -rf .git/collab/breakers", "echo x | xargs sh -c 'rm -rf .git/collab/breakers'", "caffeinate -i rm -rf .git/collab/breakers",
+    ]) {
+      assertDenied(run(work, line), /^PROTECTED_STATE target=collab\/breakers\n/, line);
+    }
+
+    for (const line of [
+      "grep override circuit-breaker.py", `echo circuit-breaker.py ${FLAGS}`, "git ls-files | xargs grep -n override circuit-breaker.py", "echo x | xargs cat .git/collab/slices/s-1.json",
+      "ls src | xargs -n 1 echo git push", "echo git push | xargs -0", "caffeinate -t 5", "stdbuf -oL npm test", "uv sync", "uv pip install run", "uv run pytest -q", "poetry install",
+      "poetry run pytest -q tests/circuit-breaker.py", "npx prettier --write src", "python3 -m unittest tests/circuit-breaker.py", "git add scripts/circuit-breaker.py docs/override.md",
+      `uv run ${CB} status --open`, "npx circuit-breaker.py install-hooks",
+    ]) {
+      assertAllowed(run(work, line), line);
     }
   });
 });
