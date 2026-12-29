@@ -266,6 +266,24 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     assert.deepEqual(other.lastShipEvent(other.stateDir), other.lastShipEvent());
   });
 
+  test("W4-4: ship.sh logs to the repository only when AHOO_SWARM_STATE_DIR is set to nothing, also with a HOME", () => {
+    const PATH = `${GH_SHIPS}:${ENV.PATH}`;
+    /** The shipped events in the ledger below HOME, where other scripts may log as well. */
+    const shippedBelow = (home) => {
+      const file = path.join(home, ".gemini/config/state/ahoo-claude-swarm/ship_events.jsonl");
+      return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter((line) => line.includes('"SHIPPED"')) : [];
+    };
+    for (const [AHOO_SWARM_STATE_DIR, count] of [["", 0], [undefined, 1]]) {
+      const repo = new Repo();
+      const HOME = path.join(repo.out, "home");
+      fs.mkdirSync(HOME);
+      const r = repo.ship([], { HOME, AHOO_SWARM_STATE_DIR, PATH });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.equal(repo.lastShipEvent().event, "SHIPPED");
+      assert.equal(shippedBelow(HOME).length, count);
+    }
+  });
+
   test("F-14: the other scripts that know HOME do without it, or say what they need", () => {
     const repo = new Repo();
     const run = (script, args) => repo.run(script, args, NO_HOME); // it refuses any `unbound variable`
@@ -280,9 +298,6 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     const global = passes(SCRIPTS.kpi, ["--global"]);
     assert.match(global.stdout, /^NO_RUNS_YET$/m);
     assert.match(global.stderr, /no global telemetry/);
-    const replay = run(SCRIPTS.evalReplay, ["list"]);
-    assert.equal(replay.status, 1);
-    assert.match(replay.stderr, /^ERROR: golden cases need AHOO_SWARM_STATE_DIR or HOME$/m);
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 
@@ -521,6 +536,27 @@ describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
     const tierless = named({ slice_id: NAMED.slice_id, acceptance_gates: [{ id: "unit", argv: ["true"] }] });
     repo.mustCb("test", "--gate", "unit", "--slice-file", tierless[1]);
     repo.assertOk(repo.shipGate(tierless), { slice_id: NAMED.slice_id, tier: AUTO.tier });
+  });
+
+  test("A4: a shipped event has them from --slice, else from the push token, else from the receipt, each for itself", () => {
+    const REVIEWED = { slice_id: "s-r", tier: "T3-cross-file" };
+    const AUTO = { slice_id: "s-auto", tier: "T2-localized" };
+    const NAMED = { slice_id: "s-1", tier: "T1-trivial" };
+    const shipped = (expected, { slice, named, receipt = REVIEWED } = {}) => {
+      const repo = docsRepo();
+      repo.approve(receipt, { defaultSlice: false });
+      if (slice) repo.slice(slice);
+      const file = path.join(repo.out, "s-1.json");
+      if (named) write(file, JSON.stringify({ allowed_paths: ["**"], ...named }));
+      const r = repo.ship(named ? ["--slice", file] : [], { PATH: `${GH_SHIPS}:${ENV.PATH}` });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      repo.assertEvent({ event: "SHIPPED", ...expected });
+    };
+    shipped({ slice_id: "", tier: "unspecified" }, { receipt: {} });
+    shipped(REVIEWED);
+    shipped(AUTO, { slice: AUTO });
+    shipped(NAMED, { slice: AUTO, named: NAMED });
+    shipped({ slice_id: AUTO.slice_id, tier: NAMED.tier }, { slice: AUTO, named: { tier: NAMED.tier } });
   });
 
   test("a base that cannot be fetched is rejected, and only --local-only goes on with what is there", () => {

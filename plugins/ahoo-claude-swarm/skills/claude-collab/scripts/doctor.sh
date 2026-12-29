@@ -115,7 +115,7 @@ EOF
 
 echo "[2/2] Running live sandbox write + denyRead canary + schema + probe + anti-downgrade check (claude-opus-5-6 xhigh)..."
 OUT_OPUS="$WORK/out_opus"
-if ! AHOO_SWARM_NO_TELEMETRY=1 AHOO_SWARM_DENY_READ="$SECRET_FILE" "$RUNNER" review -T T1-trivial -S doctor-opus -C "$REPO" -s "$SCHEMA" -p "$PROMPT" -o "$OUT_OPUS" -b 5 -t 5m; then
+if ! AHOO_SWARM_NO_TELEMETRY=1 AHOO_SWARM_TEST_LIMIT=5m AHOO_SWARM_DENY_READ="$SECRET_FILE" "$RUNNER" review -T T1-trivial -S doctor-opus -C "$REPO" -s "$SCHEMA" -p "$PROMPT" -o "$OUT_OPUS" -b 5; then
   echo "FAIL: claude-run.sh review failed" >&2
   cat "$OUT_OPUS/receipt.json" >&2 || true
   cat "$OUT_OPUS/stderr.log" >&2 || true

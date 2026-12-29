@@ -132,10 +132,11 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /invalid regex in private-denylist entry #1/);
 
-    // F16: scanning leak-scan.sh itself as an added file passes cleanly
+    // F16: scanning leak-scan.sh and leak-scan.py themselves as added files passes cleanly
     fs.rmSync(denylist);
     fs.copyFileSync(SCRIPTS.leakScan, path.join(work, "leak-scan-copy.sh"));
-    git(work, "add", "leak-scan-copy.sh");
+    fs.copyFileSync(path.join(path.dirname(SCRIPTS.leakScan), "leak-scan.py"), path.join(work, "leak-scan-copy.py"));
+    git(work, "add", "leak-scan-copy.sh", "leak-scan-copy.py");
     git(work, "commit", "-qm", "add scanner copy");
     r = spawnSync(SCRIPTS.leakScan, ["main"], { cwd: work, env, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
@@ -600,15 +601,20 @@ describe("ahoo-claude-swarm scripts", () => {
       { mode: 0o755 },
     );
 
-    // Strict 2-model allowlist (R2-03): reject sonnet alias, claude-sonnet-5-6, claude-fable-5-2, and claude-opus-4-8
-    for (const badModel of ["claude-sonnet-5-6", "sonnet", "claude-fable-5-2", "claude-opus-4-8"]) {
-      r = spawnSync(SCRIPTS.claudeRun, ["review", "-m", badModel, "-C", revWt, "-p", prompt, "-o", path.join(TMP, `out-bad-${badModel}`)], {
+    // Strict 2-model stack (R2-03, W4-1): no option names a model, an effort or a limit, not even the one that is used
+    for (const [option, value] of [
+      ["-m", "claude-sonnet-5-6"], ["-m", "sonnet"], ["-m", "claude-fable-5-2"], ["-m", "claude-opus-4-8"], ["-m", "claude-opus-5-6"],
+      ["-e", "max"], ["-e", "xhigh"], ["-t", "5m"],
+    ]) {
+      const outBad = path.join(TMP, `out-bad${option}-${value}`);
+      r = spawnSync(SCRIPTS.claudeRun, ["review", option, value, "-C", revWt, "-p", prompt, "-o", outBad], {
         cwd: TMP,
         env: { ...process.env, PATH: `${binClaude}:${process.env.PATH}`, AHOO_SWARM_NO_TELEMETRY: "1" },
         encoding: "utf8",
       });
-      assert.equal(r.status, 64, `model=${badModel}`);
-      assert.match(r.stderr, /not allowed/);
+      assert.equal(r.status, 64, `${option} ${value}: ${r.stderr}`);
+      assert.match(r.stderr, /^Usage: claude-run\.sh ROLE /m);
+      assert.ok(!fs.existsSync(outBad), `${option} ${value}`);
     }
 
     // implement defaults to claude-opus-5-6 xhigh
