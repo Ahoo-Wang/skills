@@ -519,6 +519,17 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
       assert.ok(fs.existsSync(path.join(hooksDir, "pre-push")));
     }
 
+    // Husky v9: core.hooksPath leads to a generated wrapper, and the line belongs into the hook that this one runs.
+    write(path.join(repo.work, ".husky/_/h"), "#!/usr/bin/env sh\n");
+    write(path.join(repo.work, ".husky/_/pre-push"), '#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n');
+    git(repo.work, "config", "core.hooksPath", ".husky/_");
+    const rHusky = repo.cb(["install-hooks"]);
+    assert.equal(rHusky.status, 1);
+    assert.ok(rHusky.stderr.startsWith(`HOOK_PATH_SHARED ${repo.work}/.husky/_/pre-push\n`), rHusky.stderr);
+    assert.ok(rHusky.stderr.includes(`Add this line to ${repo.work}/.husky/pre-push, which Husky runs`), rHusky.stderr);
+    assert.match(rHusky.stderr, /circuit-breaker\.py'? pre-push --remote "\$1" --url "\$2"$/m);
+    assert.ok(!fs.existsSync(path.join(repo.work, ".husky/pre-push")));
+
     // Hook policy: install-hooks --force asks explicitly; plain install-hooks is allowed.
     assertDecision(run(repo.work, `${CB} install-hooks --force`), "force_ask", /explicit confirmation/);
     assertAllowed(run(repo.work, `${CB} install-hooks`));
@@ -747,6 +758,89 @@ describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06
     }
     assertAllowed(edit(repo.work, path.join(repo.collab, "runs/r-1/prompt.md")));
     assertAllowed(writeTool(repo.work, path.join(repo.collab, "runs/r-1/notes.md")));
+  });
+
+  test("R6-08 (F-01): braces, variables of the same line, globs and directories around a place hide no protected state", () => {
+    const repo = new Repo("feat/prot-forms");
+    repo.slice("s-1", "T2-localized");
+    const checkout = path.basename(repo.work);
+    const plain = new Repo("feat/prot-forms-plain");
+    const none = mkdir("no-repo-prot-forms");
+    const link = path.join(TMP, `checkout-link-${++seq}`);
+    fs.symlinkSync(repo.work, link);
+
+    // What the user alone decides on, whatever repository is around.
+    const PRIVATE = /^PROTECTED_STATE target=(?:gemini\/config|private-denylist\.txt|leak-allowlist\.txt)\n/;
+    for (const cwd of [repo.work, plain.work, none]) {
+      for (const line of [
+        'F=~/.gemini/config/leak-allowlist.txt; echo abc >> "$F"', 'D=~/.gemini/config && rm -f "${D}/private-denylist.txt"',
+        "rm -f ~/.gemini/config/{private-denylist,leak-allowlist}.txt", "rm -rf ~/.gemini/config", "rm -rf ~/.gemini/config/", "mv ~/.gemini/config /tmp/c",
+        "rm -rf ~/.gemini", "mv ~/.gemini /tmp/g", "rm -rf ~/.gem*", 'rm -rf "$HOME/.gemini/config"', "chmod -R 000 ~/.gemini/config",
+      ]) {
+        assertDenied(run(cwd, line), PRIVATE, `${cwd}: ${line}`);
+      }
+    }
+
+    const STATE = /^PROTECTED_STATE target=collab(?:\/slices|\/breakers)?\n/;
+    const many = Array.from({ length: 70 }, (_, i) => `x${i}`).join(",");
+    for (const line of [
+      "rm -rf .git/collab/{breakers,slices}", "rm -rf .git/{collab,x}", "rm -rf .git/collab/{x,{y,slices}}", `rm -rf .git/collab/{${many},slices}`, "cp x.json .git/collab/{runs,slices}/",
+      'F=.git/collab/slices/s-1.json; echo {} > "$F"', "F=.git/collab/slices/s-1.json; echo {} >${F}", 'D=.git/collab; F=$D/slices; rm -rf "$F"',
+      'export D=.git/collab; rm -rf "$D"/slices', 'D=.git/collab; cd "$D" && rm -rf slices', 'GITDIR=$(git rev-parse --git-common-dir | tail -n 1); rm -rf "$GITDIR/collab"',
+      "rm -rf .g*", "rm -rf ./.g*/collab", "mv .gi? /tmp/moved", `rm -rf ../${checkout}`, `rm -rf ../${checkout}/`, "rm -rf ../repo-*", `mv ../${checkout} /tmp/moved`,
+      "rm -rf .", "cd src && rm -rf ..", `rm -rf '${link}/'`,
+    ]) {
+      assertDenied(run(repo.work, line), STATE, line);
+    }
+    for (const cwd of [plain.work, none]) {
+      for (const line of [`rm -rf '${repo.work}'`, `mv '${repo.work}' /tmp/moved`]) assertDenied(run(cwd, line), STATE, `${cwd}: ${line}`);
+    }
+
+    // A linked worktree and an isolated review tree hold no state, and are removed when the work is done.
+    const linked = path.join(TMP, `linked-prot-${++seq}`);
+    git(repo.work, "worktree", "add", "-q", linked, "main");
+    const review = new Repo("review");
+    write(path.join(review.git, "collab-gitdir"), `${repo.git}\n`);
+    for (const dir of [linked, review.work]) assertAllowed(run(repo.work, `rm -rf '${dir}'`), dir);
+
+    for (const line of [
+      'zip -r /tmp/out.zip src -x ".git/*"', 'zip -x ".git/*" "*.pyc" -r /tmp/out.zip .', "cp -R .git/collab/{slices,runs} /tmp/backup", "mkdir -p .git/collab/runs/{r-1,r-2}",
+      'F=.git/collab/runs/r-1/notes.md; echo hi > "$F"', "mv src/app.py .", "mv src/{app,lib}.py /tmp/", "rm -rf build dist", "rm -rf *", "rm -rf ../elsewhere", `rm '${link}'`,
+      "mkdir -p ~/.gemini/config", "cp -R ~/.gemini/config /tmp/c", "touch ~/.gemini/config/mine.json",
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+    // Where no swarm works, .git is nobody's business here.
+    for (const line of ["rm -rf .git/*", "rm -rf .git", "rm -rf .g*", "mv .git/{hooks,x} /tmp/", `rm -rf ../${path.basename(plain.work)}`, "rm -rf ."]) {
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+  });
+
+  test("R6-09 (F-04): what only reads the state, or copies, packs or sorts it into another place, is allowed", () => {
+    const repo = new Repo("feat/readers");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-1", "T2-localized");
+    const LEDGER = ".git/collab/telemetry/runs.jsonl";
+    for (const line of [
+      "tar czf /tmp/s.tgz .git/collab", "tar -czf /tmp/s.tgz .git/collab", "tar --create --file=/tmp/s.tar .git/collab", "tar -C .git -cf - collab | wc -c", "tar tf /tmp/s.tgz",
+      `uniq ${LEDGER}`, `uniq -c ${LEDGER} /tmp/o`, `sort -k1,1 -o /tmp/o ${LEDGER}`, `sort --output=/tmp/o ${LEDGER}`, `sort -u ${LEDGER}`,
+      `awk -F: '$3 > 5' ${LEDGER}`, `awk -F: "\\$3 > 5" ${LEDGER}`, `awk -F'|' '{print $2}' ${LEDGER}`, `awk '$3 > 5 { print $1 " > " $2 }' ${LEDGER}`,
+      "xxd .git/config", "xxd -l 64 .git/config", "hexdump -C .git/config", "base64 .git/config", "base64 -i .git/config -o /tmp/o", `bat ${LEDGER}`, "shellcheck .git/hooks/pre-push",
+      "scp .git/config host:/tmp", "scp -P 22 .git/config me@host:.git/config", "zip -r /tmp/out.zip .git/collab",
+      "git config --type path core.hooksPath", "git config --type=path core.hooksPath", "git config --default x --get core.hooksPath", "git config -f .git/config user.name",
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    // The control: the same programs, when that is where they write.
+    for (const line of [
+      "tar czf .git/collab/telemetry/s.tgz src", "tar xzf /tmp/s.tgz -C .git/collab", "tar -C .git/collab -xzf /tmp/s.tgz", "tar --remove-files -cf /tmp/s.tar .git/collab",
+      `uniq a ${LEDGER}`, `sort -o ${LEDGER} ${LEDGER}`, `sort -uo ${LEDGER} a`, `sort a --output ${LEDGER}`, `awk '{ print > FILENAME }' ${LEDGER}`, `awk '$3 > 5' a > ${LEDGER}`,
+      `xxd a ${LEDGER}`, "base64 -d -i a -o .git/config", "scp host:/tmp/config .git/config", "zip .git/collab/evidence/x.zip a", "zip -rm /tmp/o.zip .git/collab",
+      "git config --type path core.hooksPath /tmp/x", "git config -f .git/config user.name x",
+    ]) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE /, line);
+    }
   });
 
   test("R6-13: slice_missing always blocks in hook, preflight, and gate", () => {

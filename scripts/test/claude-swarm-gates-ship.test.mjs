@@ -374,6 +374,121 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
     }
   });
 
+  test("F-03: the line counts as a command of its own, however it is written", () => {
+    const repo = new Repo({ installHook: false });
+    const ARGS = 'pre-push --remote "$1" --url "$2"';
+    const DIR = path.dirname(CB);
+    for (const text of [
+      `python3 -B -I -S \\\n  '${CB}' \\\n  pre-push \\\n  --remote "$1" --url "$2"`,
+      `CB='${CB}'\npython3 -B -I -S "$CB" ${ARGS}`,
+      `DIR="${DIR}"; CB="\${DIR}/circuit-breaker.py"\nexport CB\nexec /usr/bin/python3 -BIS "$CB" ${ARGS}`,
+      `CB="$(cd "$(dirname "$0")" && pwd)/circuit-breaker.py"\npython3.12 -u "$CB" ${ARGS}`,
+      `exec '${CB}' ${ARGS}`,
+      `env LC_ALL=C PYTHONUTF8=1 python3 '${CB}' ${ARGS} # || true`,
+      `input=$(cat)\nprintf '%s\\n' "$input" | ${MANUAL} 2>&1 || exit $?\necho pushed`,
+      `if command -v python3 >/dev/null 2>&1; then\n  ${MANUAL} || { echo 'refused' >&2; exit 1; }\nfi`,
+      `cat <<'EOF' >/dev/null\nit's a note\nEOF\n${MANUAL}`,
+      `set -o pipefail\n${MANUAL} | tee /dev/null`,
+    ]) {
+      shareHook(repo, `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 0, `${text}\n${r.stdout}${r.stderr}`);
+    }
+  });
+
+  test("F-03: a hint about the line is no gate, and neither is a call whose exit code is thrown away", () => {
+    const repo = new Repo({ installHook: false });
+    for (const text of [
+      'echo "hint: run circuit-breaker.py install-hooks for the pre-push gate"',
+      `echo ${MANUAL}`,
+      `echo '${MANUAL.replaceAll("'", "")}'`,
+      `cat <<EOF\n${MANUAL}\nEOF`,
+      "python3 circuit-breaker.py status pre-push",
+      `python3 -m py_compile '${CB}' pre-push`,
+      "grep pre-push circuit-breaker.py",
+      `CB='${CB}'; echo "$CB" pre-push`,
+      `CB='${CB}.old'; python3 "$CB" pre-push`,
+      `${MANUAL} || true`,
+      `${MANUAL} || :`,
+      `${MANUAL} \\\n  || true`,
+      `${MANUAL} ||\n  /usr/bin/true`,
+      `${MANUAL} 2>/dev/null && echo ok || :`,
+      `{ ${MANUAL}; } || true`,
+      `(\n${MANUAL}\n) || :`,
+      `${MANUAL} || { true; }`,
+      `${MANUAL} || exit 0`,
+      `${MANUAL} || echo 'not reviewed' >&2`,
+      `${MANUAL} | tee /dev/null`,
+      `${MANUAL} &`,
+      `echo "unclosed\n${MANUAL}`,
+    ]) {
+      shareHook(repo, `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 75, `${text}\n${r.stdout}${r.stderr}`);
+      assertMissing(repo, r);
+    }
+  });
+
+  /**
+   * What `husky` (v9) leaves: git runs the wrapper that it has generated in .husky/_, and that runs .husky/pre-push of the
+   * user with `sh`, executable or not.
+   */
+  const useHusky = (repo, text, { mode = 0o644, wrapper = '. "$(dirname "$0")/h"', wrapperMode = 0o755 } = {}) => {
+    const dir = path.join(repo.work, ".husky");
+    write(path.join(dir, "_/h"), [
+      "#!/usr/bin/env sh", 'n=$(basename "$0")', 's=$(dirname "$(dirname "$0")")/$n', '[ ! -f "$s" ] && exit 0', 'sh -e "$s" "$@"', "",
+    ].join("\n"));
+    write(path.join(dir, "_/pre-push"), `#!/usr/bin/env sh\n${wrapper}\n`);
+    fs.chmodSync(path.join(dir, "_/pre-push"), wrapperMode);
+    fs.rmSync(path.join(dir, "pre-push"), { force: true });
+    if (text !== null) {
+      write(path.join(dir, "pre-push"), text);
+      fs.chmodSync(path.join(dir, "pre-push"), mode);
+    }
+    write(path.join(repo.git, "info/exclude"), ".husky/\n"); // committed in reality, and nothing that this test is about
+    git(repo.work, "config", "core.hooksPath", ".husky/_");
+  };
+
+  test("F-02: behind the wrapper of Husky v9, the line in .husky/pre-push counts, and ship.sh pushes through it", () => {
+    for (const installHook of [false, true]) {
+      const repo = new Repo({ installHook });
+      for (const [mode, text] of [[0o644, `${MANUAL}\n`], [0o755, `#!/bin/sh\nnpm test --if-present\nCB='${CB}'\npython3 -B -I -S "$CB" pre-push --remote "$1" --url "$2"\n`]]) {
+        useHusky(repo, text, { mode });
+        repo.assertOk(repo.shipGate());
+      }
+      useHusky(repo, `${MANUAL}\n`);
+      const shipped = repo.ship([], { PATH: `${GH_SHIPS}:${ENV.PATH}` });
+      assert.equal(shipped.status, 0, shipped.stdout + shipped.stderr);
+      assert.equal(git(repo.work, "ls-remote", "origin", "refs/heads/feat/x").split("\t")[0], git(repo.work, "rev-parse", "HEAD"));
+    }
+  });
+
+  test("F-02: without it, the hold names .husky/pre-push and not the generated wrapper", () => {
+    const repo = new Repo({ installHook: false });
+    const durable = path.join(repo.work, ".husky/pre-push");
+    for (const [text, options] of [
+      [null], ["npm test\n"], [`${MANUAL} || true\n`], ['echo "run circuit-breaker.py pre-push"\n'],
+      [`${MANUAL}\n`, { wrapperMode: 0o644 }], // git does not run it
+      [`${MANUAL}\n`, { wrapper: "exit 0" }], // and this one does not run .husky/pre-push
+    ]) {
+      useHusky(repo, text, options);
+      const r = repo.shipGate();
+      repo.assertHold(r, "push_hook_missing", { detail: "push_hook_missing" });
+      assert.ok(r.stdout.startsWith(`HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${durable})\n`), r.stdout);
+      assert.ok(r.stdout.includes(`\n  python3 -B -I -S "${CB}" pre-push --remote "$1" --url "$2"\n`), r.stdout);
+      assert.ok(!r.stdout.includes(".husky/_"), r.stdout);
+      repo.assertOk(repo.shipGate(["--local-only"]));
+    }
+
+    // With the hook of install-hooks beside it, that is a bypass.
+    git(repo.work, "config", "--unset", "core.hooksPath");
+    repo.mustCb("install-hooks");
+    useHusky(repo, "npm test\n");
+    const r = repo.shipGate();
+    repo.assertReject(r, "hooks_path_bypass");
+    assert.ok(r.stderr.includes(`git runs ${durable} before a push`), r.stderr);
+  });
+
   test("W4-4: an empty AHOO_SWARM_STATE_DIR turns the global ledger off, and without one it is below HOME", () => {
     const repo = new Repo();
     const HOME = path.join(repo.out, "home");

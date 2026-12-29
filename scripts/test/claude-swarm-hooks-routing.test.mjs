@@ -942,7 +942,7 @@ describe("Wave 4 PR 4: what stands in front of a command (F-03)", () => {
       `nohup caffeinate -dims uv run circuit-breaker.py ${FLAGS} &`,
       // Launchers that the hook does not know: the script and what it is to do stand there all the same.
       `pipx run circuit-breaker.py ${FLAGS}`, `find . -name x -exec ${CB} ${FLAGS} \\;`, `CB=${CB}; pnpm exec "$CB" ${FLAGS}`,
-      "doas /p/Circuit-Breaker.py install-hooks --cwd . --force",
+      "doas /p/Circuit-Breaker.py install-hooks --cwd . --force", `find . -name pytest -exec ${CB} ${FLAGS} \\;`,
     ];
     for (const line of lines) for (const cwd of [work, none]) assertDecision(run(cwd, line), "force_ask", /explicit confirmation/, `${cwd}: ${line}`);
 
@@ -978,6 +978,10 @@ describe("Wave 4 PR 4: what stands in front of a command (F-03)", () => {
       "ls src | xargs -n 1 echo git push", "echo git push | xargs -0", "caffeinate -t 5", "stdbuf -oL npm test", "uv sync", "uv pip install run", "uv run pytest -q", "poetry install",
       "poetry run pytest -q tests/circuit-breaker.py", "npx prettier --write src", "python3 -m unittest tests/circuit-breaker.py", "git add scripts/circuit-breaker.py docs/override.md",
       `uv run ${CB} status --open`, "npx circuit-breaker.py install-hooks",
+      // A script that is tested is not started, whatever the tests are called.
+      "pytest tests/circuit-breaker.py -k override", "python3 -m pytest tests/circuit-breaker.py -k override", "uv run pytest tests/circuit-breaker.py -k override",
+      "python3 -m unittest tests/circuit-breaker.py -k override", "node --test tests/circuit-breaker.py override", "npx jest tests/circuit-breaker.py -t override",
+      "pnpm exec vitest run tests/circuit-breaker.py -t override",
     ]) {
       assertAllowed(run(work, line), line);
     }

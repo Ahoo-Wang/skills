@@ -159,6 +159,7 @@ _STATE_NAMES = (  # in $GITDIR/collab; everything else in there, like runs/, may
 )
 _ACTIVITY = tuple(name for name in _STATE_NAMES if name[0] != ".") + ("claims", "runs")
 _PRIVATE_LISTS = ("private-denylist.txt", "leak-allowlist.txt")  # in ~/.gemini/config
+_PRIVATE_LABELS = ("gemini/config", *_PRIVATE_LISTS)
 _HOOK_MARKER = b"# ahoo-claude-swarm pre-push gate v1"  # the second line of the hook that `install-hooks` writes
 
 
@@ -230,7 +231,7 @@ def _swarm_at(path: str) -> tuple:
 def _user_places() -> list[tuple[str, str]]:
     """What the user alone changes, wherever a link leads: (path in small letters, label)."""
     config = os.path.join(os.environ.get("XDG_CONFIG_HOME") or "~/.config", "git", "config")
-    found = [("~/.gemini/config/" + name, name) for name in _PRIVATE_LISTS]
+    found = [("~/.gemini/config", "gemini/config")] + [("~/.gemini/config/" + name, name) for name in _PRIVATE_LISTS]
     found += [(path, "git/global-config") for path in ("~/.gitconfig", "~/.config/git/config", config)]
     paths = [(os.path.expanduser(path), label) for path, label in found]
     return [(p.lower(), label) for path, label in paths for p in (path, os.path.realpath(path))]
@@ -238,7 +239,19 @@ def _user_places() -> list[tuple[str, str]]:
 
 def _matches(name: str, pattern: str) -> bool:
     """As in the shell, `*` finds no name that begins with a dot."""
-    return fnmatch.fnmatchcase(name, pattern) and (name[:1] != "." or pattern[:1] == ".")
+    if name == pattern or not ("*" in pattern or "?" in pattern or "[" in pattern):
+        return name == pattern
+    try:
+        return fnmatch.fnmatchcase(name, pattern) and (name[:1] != "." or pattern[:1] == ".")
+    except re.error:  # `[z-a]` finds nothing
+        return False
+
+
+def _depth(place: str, parts: list[str]) -> int | None:
+    """How far below a path a place lies: 0 when they are the same, and less when the path lies in the place. None when
+    they are apart. The parts of the path may be patterns of the shell."""
+    names = place.split("/")
+    return len(names) - len(parts) if all(map(_matches, names, parts)) else None
 
 
 @functools.lru_cache(maxsize=None)
@@ -257,29 +270,40 @@ def _common_dirs(places: list[str]) -> list[str]:
     return list(dict.fromkeys(found[1] for found in map(_find_git_dirs, places) if found))
 
 
-def _protected(path: str, is_guarded: bool, near=()) -> str:
+def _protected(path: str, is_guarded: bool, near=(), is_removed: bool = False) -> str:
     """The protected state that an absolute path is or lies in, by a label like collab/breakers; else "".
 
     Its parts may be patterns of the shell. `is_guarded` says whether that is asked in a guarded repository, where the
     configuration that the user has for all of them counts as well. `near` are the git directories that the session works
-    with: no path tells by itself that a link in one of them leads to it.
+    with: no path tells by itself that a link in one of them leads to it. When the path `is_removed`, whatever lies in it
+    goes as well, so then it may also be a directory around protected state, like the checkout.
     """
     holder, name = os.path.split(path.rstrip("/") or "/")
     beside = os.path.join(os.path.realpath(holder), name)  # a link as such, where it lies
+    takes_all = is_removed and not os.path.islink(path)  # of a link, only the link goes
+
+    def is_hit(depth: int | None) -> bool:
+        return depth is not None and (depth == 0 or takes_all and depth > 0)
+
     for spelled in dict.fromkeys(map(os.path.normpath, (path, beside, os.path.realpath(path)))):
-        low = spelled.lower()
+        parts = spelled.lower().rstrip("/").split("/")
         for place, label in _user_places():
-            if (is_guarded or label in _PRIVATE_LISTS) and os.path.dirname(low) == os.path.dirname(place):
-                if _matches(os.path.basename(place), os.path.basename(low)):
-                    return label
-        around = dict.fromkeys([*(_dirs_around(spelled) or ()), *(_find_git_dirs(spelled) or ())])
-        for git_dir in around:
-            if low == git_dir.lower() and _is_guarded(git_dir):
-                return "collab"  # whoever replaces, fills or removes all of it does so with the state
-            if not low.startswith(git_dir.lower() + "/"):
+            if (is_guarded or label in _PRIVATE_LABELS) and is_hit(_depth(place, parts)):
+                return label
+        git_dirs = dict.fromkeys([*(_dirs_around(spelled) or ()), *(_find_git_dirs(spelled) or ()), *near])
+        for git_dir in git_dirs:
+            depth = _depth(git_dir.lower(), parts)
+            if depth is None:
                 continue
-            first, *rest = low[len(git_dir) + 1 :].split("/")
-            if _matches("collab", first):
+            if depth >= 0:
+                # Whoever replaces, fills or removes all of it does so with the state. An isolated tree in which work is
+                # reviewed has none, only a note that says where it is, and is removed when the review is done.
+                is_borrowed = depth > 0 and os.path.lexists(os.path.join(git_dir, "collab-gitdir"))
+                if is_hit(depth) and not is_borrowed and _is_guarded(git_dir):
+                    return "collab"
+                continue
+            first, *rest = parts[depth:]
+            if _matches("collab", first) and (first == "collab" or _is_guarded(git_dir)):
                 named = [name for name in _STATE_NAMES if rest and _matches(name, rest[0])]
                 if named or not rest:
                     return "/".join(["collab"] + named[:1])
@@ -288,13 +312,11 @@ def _protected(path: str, is_guarded: bool, near=()) -> str:
             for name in ("config", "config.worktree"):
                 if not rest and _matches(name, first) and _is_guarded(git_dir):
                     return "git/" + name
-        for place, label in (row for git_dir in dict.fromkeys([*near, *around]) for row in _linked_state(git_dir)):
-            holder, name = os.path.split(place)
-            head = holder.rstrip("/") + "/"
-            first, *rest = low[len(head) :].split("/")
-            if low.startswith(head) and _matches(name, first) and (label != "collab" or not rest):
+        for place, label in (row for git_dir in git_dirs for row in _linked_state(git_dir)):
+            depth = _depth(place, parts)
+            if is_hit(depth) or depth is not None and depth < 0 and label != "collab":
                 return label
-        if os.path.basename(low) == "pre-push" and _is_our_hook(spelled):  # wherever core.hooksPath leads
+        if parts[-1] == "pre-push" and _is_our_hook(spelled):  # wherever core.hooksPath leads
             return "hooks/pre-push"
     return ""
 
@@ -332,6 +354,10 @@ _QUOTED_RE = re.compile("(" + _DOUBLE + r")|'[^']*'|\$'((?:[^'\\]|\\.)*)'|\\.", 
 _INNERMOST_RE = re.compile(r"[$<>]\(([^()]*)\)|`([^`]*)`")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(-?)(?!<)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([\w.-]+))")
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
+_VARIABLE_RE = re.compile(r"\$(?:(\w+)|\{(\w+)\})")
+_BRACES_RE = re.compile(r"(?<!\$)\{([^{},]*(?:,[^{},]*)+)\}")
+_MAX_SPELLINGS = 64
+_MAX_PATH = 4096  # what is longer names no file
 
 _KEYWORDS = ("{", "!", "if", "then", "elif", "else", "while", "until", "do")
 _SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "source", ".")
@@ -361,6 +387,22 @@ def _at_home(word: str) -> str:
     return os.path.expanduser(re.sub(r"\A\$(?:HOME|\{HOME\})(?=/|\Z)", "~", word))
 
 
+def _spellings(word: str) -> list[str]:
+    """`a/{b,c}` as the shell writes it out, in its order. What would become too many words is one pattern: `a/*`."""
+    done, left = [], [word]
+    while left:
+        current = left.pop(0)
+        m = _BRACES_RE.search(current)
+        if m is None:
+            done.append(current)
+            continue
+        parts = m.group(1).split(",")
+        if len(done) + len(left) + len(parts) > _MAX_SPELLINGS:
+            return [re.sub(r"(?<!\$)\{.*\}", "*", word, count=1, flags=re.DOTALL)]
+        left[:0] = [current[: m.start()] + part + current[m.end() :] for part in parts]
+    return done
+
+
 class _Call:
     """A command: its words, the files that its output goes to, its directory, and what the line has done to its environment.
     Without words, it is what the next commands of a line begin with."""
@@ -382,8 +424,19 @@ class _Call:
         name = word.strip("${}") if re.fullmatch(r"\$(?:\w+|\{\w+\})", word) else ""
         return os.path.basename(self.env.get(name) or self.own.get(name) or word).lower()
 
+    def filled_in(self, word: str) -> str:
+        """A word with the values that the line itself gives to `$NAME` and `${NAME}`. What only the shell knows stays."""
+
+        def value_of(m) -> str:
+            name = m.group(1) or m.group(2)
+            value = self.env.get(name, self.own.get(name))
+            return m.group() if value is None else value
+
+        text = _VARIABLE_RE.sub(value_of, word) if "$" in word else word
+        return text if len(text) <= _MAX_PATH else word
+
     def go(self, word: str) -> None:
-        word = _at_home(word)
+        word = _at_home(self.filled_in(word))
         is_known = word != "-" and _is_literal(word)
         self.sure = is_known and (self.sure or os.path.isabs(word))
         self.cwd = _join(self.cwd, word) if is_known else self.cwd
@@ -460,8 +513,8 @@ def _calls_of(scope: _Call, words: list, targets: list, depth: int) -> list[_Cal
     while call.argv and call.argv[0] in _KEYWORDS:
         del call.argv[0]
     while call.argv and _ASSIGNMENT_RE.match(call.argv[0]):
-        name, _, given[name] = call.argv.pop(0).partition("=")
-    call.env.update(given)
+        name, _, value = call.argv.pop(0).partition("=")
+        call.env[name] = given[name] = call.filled_in(value)
     if not call.argv:
         scope.own.update(given)  # one that is exported already stays so
         scope.env.update((name, value) for name, value in given.items() if name in scope.env or name in _HOME_VARIABLES)
@@ -474,7 +527,8 @@ def _calls_of(scope: _Call, words: list, targets: list, depth: int) -> list[_Cal
     elif program in ("export", "declare", "typeset", "readonly", "local", "unset"):
         for name, eq, value in (arg.partition("=") for arg in names):
             name = name.partition("[")[0]
-            call.env[name] = scope.env[name] = None if program == "unset" else value if eq else scope.own.get(name, "")
+            value = scope.filled_in(value) if eq else scope.own.get(name, "")
+            call.env[name] = scope.env[name] = None if program == "unset" else value
     elif program == "eval":
         return [call] + _parse(" ".join(args), scope, depth + 1)
     elif program in _SHELLS:
@@ -707,7 +761,8 @@ def _judge_unparsed(line: str, cwd: str) -> dict:
 def _judge_call(call: _Call, places: list[str]) -> dict:
     """The answer to one command of a session that works in these places."""
     is_guarded, near = _is_guarded(call.cwd), _common_dirs([call.cwd, *places])
-    label = next(filter(None, (_label(call, word, is_guarded, near) for word in call.targets)), "")
+    targets = [word for target in call.targets for word in _spellings(target)]
+    label = next(filter(None, (_label(call, word, is_guarded, near) for word in targets)), "")
     if not label and is_guarded and call.program != "git" and _moves_hooks(call):
         label = "core.hooksPath"
     if label:
@@ -720,18 +775,32 @@ def _judge_call(call: _Call, places: list[str]) -> dict:
     found = judge(call) if judge else {}
     if not call.argv or found.get("decision") == "deny" or _is_own_script(call) or _is_reading(call):
         return found
-    writer = _behind_git_options(call) if call.program == "git" else call
-    paths = (_label(writer, word, is_guarded, near) for word in [*writer.targets, *_written_paths(writer)])
+    writer = call.but([word for arg in call.argv for word in _spellings(arg)], targets)
+    writer = _behind_git_options(writer) if call.program == "git" else writer
+    words, removed = [*writer.targets, *_written_paths(writer)], set(_removed_paths(writer))
+    paths = (_label(writer, word, is_guarded, near, word in removed) for word in words)
     label = _coded_state(call, is_guarded) or next(filter(None, paths), "")
-    if label and (label, call.program) != ("collab", "mkdir"):
+    if label and not (call.program == "mkdir" and label in ("collab", "gemini/config")):
         return _refuse_state(label)
     return max([found, *_judge_started(call)], key=lambda answer: DECISION_RANK.get(answer.get("decision"), 0))
+
+
+_TEST_RUNNERS = ("pytest", "py.test", "unittest", "jest", "vitest", "mocha")
 
 
 def _judge_started(call: _Call) -> list[dict]:
     """The answers to circuit-breaker.py where another program is given it with what to do, and may well start it."""
     starts = [i for i, word in enumerate(call.argv) if i and call.name_of(word) == "circuit-breaker.py"]
-    return [_judge_circuit_breaker(call.but(call.argv[i:])) for i in starts]
+    return [_judge_circuit_breaker(call.but(call.argv[i:])) for i in starts if not _runs_tests(call, call.argv[:i])]
+
+
+def _runs_tests(call: _Call, words: list) -> bool:
+    """Whether a command that begins with these words runs tests, as `pytest`, `python3 -m pytest` and `pnpm exec jest` do.
+    A script that it names is one to test, and is not started: `pytest tests/circuit-breaker.py -k override`."""
+    for before, word in zip(["", *words], words):
+        if call.name_of(word) in _TEST_RUNNERS and (before == "-m" or before[:1] != "-"):
+            return True
+    return call.program in ("node", "nodejs") and any(word.startswith("--test") for word in words)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -741,11 +810,14 @@ def _judge_started(call: _Call) -> list[dict]:
 _READERS = frozenset(
     "ls cat head tail less more grep egrep fgrep rg jq stat file wc diff cmp comm cut tr nl column od strings tac du readlink "
     "realpath basename dirname pwd echo printf test [ [[ man which type command shasum sha1sum sha256sum md5 md5sum cksum : "
-    "true false cd pushd popd export declare typeset readonly local unset set eval read for case select } done fi esac".split()
+    "true false cd pushd popd export declare typeset readonly local unset set eval read for case select } done fi esac "
+    "hexdump bat shellcheck".split()
 )
-_READERS_UNLESS = {  # they only read as long as no option matches
-    "find": r"-(?:exec|ok|delete|fprint|fls)", "sed": r"-[nErsuz]*[iI]|--in-place", "sort": r"-[A-Za-z]*o|--output",
-    "yq": r"-[A-Za-z]*i|--in-?place", "tree": r"-o", "awk": r"(?s).*(?:>|\||system)",
+_READERS_UNLESS = {  # they only read as long as no word matches
+    "find": r"-(?:exec|ok|delete|fprint|fls)", "sed": r"-[nErsuz]*[iI]|--in-place", "yq": r"-[A-Za-z]*i|--in-?place",
+    "tree": r"-o",
+    # `print > "file"` writes, but `$3 > 5` compares.
+    "awk": r"""(?s)(?:-i)?inplace\Z|.*\b(?:printf?\b(?:"(?:[^"\\]|\\.)*"|[^;}"])*[>|]|system\s*\()""",
 }
 _GIT_READS = frozenset(
     "status log diff show rev-parse rev-list branch for-each-ref show-ref merge-base merge-tree ls-remote ls-files ls-tree "
@@ -830,8 +902,93 @@ def _touched(call: _Call) -> list[str]:
     return [arg for i, arg in enumerate(args) if not is_left_alone(i)]
 
 
+def _options_of(args: list, valued: str, long_valued=()) -> tuple[list, list]:
+    """The options of a command, each with its value or "", and its other words. A value belongs to the letters in `valued`
+    and to the names in `long_valued`, which may be cut short."""
+    options, words, rest = [], [], list(args)
+    while rest:
+        word = rest.pop(0)
+        if word == "--":
+            words += rest
+            break
+        if word[:1] != "-" or word == "-":
+            words.append(word)
+            continue
+        name, eq, value = word.partition("=")
+        takes_value = not eq and any(known.startswith(name) for known in long_valued)
+        if word[:2] != "--" and not takes_value:  # `-czf FILE`: each letter is an option, up to the first with a value
+            i = next((i for i, letter in enumerate(word) if letter in valued), len(word))
+            options += [("-" + letter, "") for letter in word[1:i]]
+            if i == len(word):
+                continue
+            name, value, takes_value = "-" + word[i], word[i + 1 :], i + 1 == len(word)
+        options.append((name, rest.pop(0) if takes_value and rest else value))
+    return options, words
+
+
+def _stated_outputs(program: str, args: list) -> list[str] | None:
+    """What a program writes that has a place of its own for that, and only reads its other words. None for all others."""
+    if program in ("sort", "base64"):
+        options = _options_of(args, "koStT" if program == "sort" else "biow", ("--output",))[0]
+        return [value for name, value in options if name == "-o" or name.startswith("--o")]
+    if program == "uniq":  # uniq [INPUT [OUTPUT]]
+        return _options_of(args, "fsw", ("--skip-fields", "--skip-chars", "--check-chars"))[1][1:2]
+    if program == "xxd":  # xxd [INFILE [OUTFILE]], with -r as well; it takes no letters together
+        return _options_of(args, "", ("-cols", "-groupsize", "-len", "-name", "-offset", "-seek"))[1][1:2]
+    if program == "scp":
+        return _options_of(args, "cDFiJloPSX")[1][-1:]
+    return {"tar": _tar_outputs, "zip": _zip_outputs}[program](args) if program in ("tar", "zip") else None
+
+
+_TAR_VALUED = "bfgCIKNTVX"
+
+
+def _tar_outputs(args: list) -> list[str] | None:
+    """The archive that tar makes, and nothing when it only looks into one. None when it unpacks, which writes anywhere."""
+    if args and args[0][:1] != "-":  # `tar czf FILE src`: the values follow in the order of their letters
+        rest, head = args[1:], []
+        for letter in args[0]:
+            head += ["-" + letter, *([rest.pop(0)] if letter in _TAR_VALUED and rest else [])]
+        args = head + rest
+    options = _options_of(args, _TAR_VALUED, ("--file", "--listed-incremental"))[0]
+    names = {name for name, _ in options}
+    if names & {"-x", "--extract", "--get", "--remove-files"}:
+        return None
+    if names & {"-c", "-r", "-u", "-A", "--create", "--append", "--update", "--concatenate", "--catenate", "--delete"}:
+        return [value for name, value in options if name in ("-f", "--file", "-g", "--listed-incremental", "--index-file")]
+    return [] if names & {"-t", "-d", "--list", "--diff", "--compare"} else None
+
+
+def _zip_outputs(args: list) -> list[str]:
+    """The archive that zip makes, and with -m also what it takes away into that."""
+    kept, is_pattern = [], False
+    for arg in args:
+        if arg[:1] == "-" and arg != "-":  # behind -x and -i stand patterns, up to the next option or `@`
+            is_pattern = re.fullmatch(r"-(?:[A-Za-z0-9]*[xi]|-(?:ex|in)clude)", arg) is not None
+        elif is_pattern:
+            is_pattern = arg != "@"
+            continue
+        kept.append(arg)
+    options, words = _options_of(kept, "bnPstO", ("-tt", "--out", "--output-file", "--password", "--temp-path"))
+    is_moving = any(name in ("-m", "--move") for name, _ in options)
+    return (words if is_moving else words[:1]) + [value for name, value in options if name == "-O" or name.startswith("--ou")]
+
+
+def _removed_paths(call: _Call) -> list[str]:
+    """What `rm` and `mv` take from its place, with all that lies in it. Where `mv` puts it is none of that."""
+    if call.program not in ("rm", "mv"):
+        return []
+    options, words = _options_of(call.argv[1:], "tS", ("--target-directory", "--suffix"))
+    has_target = any(name == "-t" or name.startswith("--t") for name, _ in options)
+    return words if call.program == "rm" or has_target else words[:-1]
+
+
 def _written_paths(call: _Call) -> list[str]:
-    """`FILE`, and the one in `-oFILE`, `--output=FILE` and `of=FILE`. Of what is copied, only where it goes."""
+    """`FILE`, and the one in `-oFILE`, `--output=FILE` and `of=FILE`. Of what is copied, packed or sorted, only where it
+    goes."""
+    stated = _stated_outputs(call.program, call.argv[1:])
+    if stated is not None:
+        return [word for word in stated if word]
     args, found = _touched(call), []
     kind = args.pop(0) if call.program == "git" and args else ""
     if kind in ("fetch", "pull", "push"):
@@ -845,11 +1002,17 @@ def _written_paths(call: _Call) -> list[str]:
     return [word for word in dict.fromkeys(found) if word]
 
 
-def _label(call: _Call, word: str, is_guarded: bool, near=()) -> str:
-    """The protected state that a word of a command names, or ""."""
+def _label(call: _Call, word: str, is_guarded: bool, near=(), is_removed: bool = False) -> str:
+    """The protected state that a word of a command names, or "". A variable that the line sets counts by its value, and by
+    its name when only that tells something: `GITDIR=$(...)`."""
+    forms = dict.fromkeys((call.filled_in(word), word))
+    return next(filter(None, (_label_of(call, form, is_guarded, near, is_removed) for form in forms)), "")
+
+
+def _label_of(call: _Call, word: str, is_guarded: bool, near, is_removed: bool) -> str:
     path = os.path.join(call.cwd if call.sure else "", _at_home(word))
     if _is_literal(_at_home(word)) and os.path.isabs(path):
-        return _protected(path, is_guarded, near)
+        return _protected(path, is_guarded, near, is_removed)
     if re.search(r"(?:\.git|git-(?:common-)?dir\)|git_?dir\}?)/+collab/*\Z", word, re.IGNORECASE):
         return "collab"
     bare = re.sub(r"\$\([^()]*\)|`[^`]*`", "$", word)  # what is in there is judged by itself
@@ -1145,8 +1308,11 @@ def _judge_push(cb, call: _Call, args: list, places: tuple, moves_hooks: bool) -
     )
 
 
+_CONFIG_VALUED = ("--type", "--default", "--file", "-f", "--blob")
+
+
 def _writes_config(args: list) -> bool:
-    words = [arg for arg in args if not arg.startswith("-")]
+    words = [arg for before, arg in zip(["", *args], args) if not arg.startswith("-") and before not in _CONFIG_VALUED]
     if any(arg.startswith(("--get", "--list")) or arg == "-l" for arg in args) or words[:1] in (["get"], ["list"]):
         return False
     options = ("--unset", "--add", "--replace", "--edit", "--remove", "--rename")

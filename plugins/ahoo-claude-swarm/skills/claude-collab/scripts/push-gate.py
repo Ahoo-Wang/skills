@@ -441,6 +441,17 @@ def _is_private(directory: str, ctx: dict | None, gitdir: str) -> bool:
     return False
 
 
+def _husky_user_hook(hook_path: str) -> str:
+    """The hook of the user that a wrapper of Husky runs: .husky/pre-push for .husky/_/pre-push; "" when it is no such
+    wrapper. `husky` writes all that is in `_` anew, and a line that was added there is lost."""
+    directory, name = os.path.split(hook_path)
+    holder = os.path.dirname(directory)
+    if os.path.basename(directory) != "_":
+        return ""
+    has_runner = any(os.path.isfile(os.path.join(directory, runner)) for runner in ("h", "husky.sh"))
+    return os.path.join(holder, name) if has_runner or os.path.basename(holder) == ".husky" else ""
+
+
 def _cmd_install_hooks(cb, args) -> int:
     gitdir = os.path.realpath(cb._need_gitdir(args))
     ctx = cb.resolve_git_context(args.cwd or os.getcwd())
@@ -459,11 +470,15 @@ def _cmd_install_hooks(cb, args) -> int:
 
     if not args.force and not _is_private(os.path.dirname(hook_path), ctx, gitdir):
         line = 'python3 -B -I -S %s pre-push --remote "$1" --url "$2"' % shlex.quote(cb.SCRIPT_PATH)
+        user_hook, where = _husky_user_hook(hook_path), "the pre-push hook there"
+        if user_hook:
+            where = "%s, which Husky runs by way of that generated wrapper (do not edit the wrapper)" % user_hook
         cb._warn(
             "HOOK_PATH_SHARED %s\n"
             "core.hooksPath leads out of the git directory, to hooks that are committed or that other repositories use as "
-            "well, so nothing was written. Add this line to the pre-push hook there, which has to pass on its standard "
-            "input, or let the user decide on install-hooks --force:\n  %s" % (hook_path, line)
+            "well, so nothing was written. Add this line to %s. That hook has to pass on its standard input, and must not "
+            "swallow the exit code (`|| true`). Or let the user decide on install-hooks --force:\n  %s"
+            % (hook_path, where, line)
         )
         return cb.EX_ERROR
 

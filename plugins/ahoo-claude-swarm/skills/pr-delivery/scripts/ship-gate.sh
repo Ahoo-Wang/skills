@@ -5,8 +5,9 @@
 #              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE; nor a core.hooksPath that
 #              leads git past the push gate that is installed here.
 #      HOLD    push_hook_missing: git runs no push gate before a push, neither the pre-push hook of `circuit-breaker.py
-#              install-hooks` nor a shared one of core.hooksPath that calls `circuit-breaker.py pre-push` (not asked for
-#              under --local-only). Nothing is installed by itself
+#              install-hooks` nor a shared one of core.hooksPath, or the .husky/pre-push behind the wrapper of Husky v9,
+#              with a command `circuit-breaker.py pre-push` whose exit code counts, so not one in `echo` or in front of
+#              `|| true` (not asked for under --local-only). Nothing is installed by itself
 #   2. HOLD   a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
@@ -182,24 +183,143 @@ HOOK_MARKER='# ahoo-claude-swarm pre-push gate v1'
 is_gate_hook() {
   [ -f "$1" ] && [ "$(sed -n '2{p;q;}' "$1" 2>/dev/null || true)" = "$HOOK_MARKER" ]
 }
+# Whether the script $1 runs `circuit-breaker.py pre-push` as a command, and stops the push when that refuses it. A comment,
+# a hint in `echo`, and a call in front of `|| true`, `|| :`, `|| echo ...`, `|| exit 0`, `| tee log` or `&` are no gate, nor
+# is a call that is the condition of an `if`. What cannot be read as a script has none.
 has_manual_gate_line() {
-  grep -Eq '^[[:space:]]*[^#]*circuit-breaker\.py([^[:alnum:]_.-]|$)[^#]*pre-push' "$1" 2>/dev/null
+  python3 -B -I -S - "$1" 2>/dev/null <<'PY'
+import os
+import re
+import sys
+
+ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+TOKEN = re.compile(
+    r"(?P<gap>(?:[ \t\r]|\\\n)+|#[^\n]*)|(?P<sent>\d*(?:&>>?|<<<|<<-?|<>|[<>]&|>>|>\||[<>]))|(?P<op>&&|\|\||[;&|()\n])"
+    r"""|(?P<word>(?:'[^']*'|"(?:[^"\\]|\\.)*"|\$\((?:[^()'"]|'[^']*'|"(?:[^"\\]|\\.)*")*\)|`[^`]*`|\\."""
+    r"""|[^\s;&|()<>'"\\`])+)""",
+    re.DOTALL,
+)
+PART = re.compile(r"""'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)|([^'"\\]+)""", re.DOTALL)
+known = {}  # the variables that the script itself has set so far
+
+
+def filled_in(text):
+    return re.sub(r"\$(?:(\w+)|\{(\w+)\})", lambda m: known.get(m.group(1) or m.group(2), m.group()), text)
+
+
+def plain(m):
+    single, double, escaped, bare = m.groups()
+    if double is not None:
+        return re.sub(r'\\([$`"\\\n])', lambda m: m.group(1).strip("\n"), filled_in(double))
+    if single is None:
+        return filled_in(bare) if escaped is None else escaped.strip("\n")
+    return single
+
+
+def commands_of(text):
+    """The commands of a script, each as [its words, the operator behind it]."""
+    commands, words, at, is_target = [], [], 0, False
+    while at < len(text):
+        m = TOKEN.match(text, at)
+        if m is None:
+            sys.exit(1)
+        at, kind = m.end(), m.lastgroup
+        if kind == "sent":
+            is_target = True
+        elif kind == "word":
+            words += [] if is_target else [PART.sub(plain, m.group())]
+            is_target = False
+        elif kind == "op":
+            if words in ([], ["}"], ["fi"], ["done"], ["esac"]):  # what follows a group follows its last command
+                if commands and commands[-1][1] in (")", ";", "\n"):
+                    commands[-1][1] = m.group()
+            else:
+                commands.append([words, m.group()])
+                given = words[1:] if words[0] in ("export", "readonly") else words
+                if all(map(ASSIGNMENT.match, given)):
+                    known.update(word.split("=", 1) for word in given)
+            words, is_target = [], False
+    return commands
+
+
+def is_gate(words):
+    words = list(words)
+    while words and (words[0] in ("then", "else", "do", "{") or ASSIGNMENT.match(words[0])):
+        del words[0]
+    if words[:1] == ["exec"]:
+        del words[0]
+    if words and os.path.basename(words[0]) == "env":
+        del words[0]
+        while words and ASSIGNMENT.match(words[0]):
+            del words[0]
+    if words and re.fullmatch(r"python3(?:\.\d+)?", os.path.basename(words[0])):
+        del words[0]
+        while words and re.fullmatch(r"-[BIESsu]+", words[0]):
+            del words[0]
+    return len(words) > 1 and os.path.basename(words[0]) == "circuit-breaker.py" and words[1] == "pre-push"
+
+
+def is_swallowed(commands, at, has_pipefail):
+    """Whether the script goes on as if all were well when the command at this place fails."""
+    while commands[at][1] == "&&" and at + 1 < len(commands):
+        at += 1
+    if commands[at][1] != "||":
+        return commands[at][1] == "&" or commands[at][1] == "|" and not has_pipefail
+    after = commands[at + 1][0] if at + 1 < len(commands) else []
+    is_group = after[:1] == ["{"]  # `|| { echo refused; exit 1; }` does stop
+    after = after[1:] if is_group else after
+    name = os.path.basename(after[0]) if after else ""
+    return name in ("true", ":") or after[:2] in (["exit", "0"], ["return", "0"]) or name in ("echo", "printf") and not is_group
+
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    text = f.read(1 << 20) + "\n"
+# The text of a here-document is no command.
+heredoc = r"(?<!<)(<<-?[ \t]*(['\"]?)([\w.-]+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n)"
+commands = commands_of(re.sub(heredoc, r"\1", text, flags=re.DOTALL))
+gates = [at for at, (words, _) in enumerate(commands) if is_gate(words)]
+sys.exit(0 if any(not is_swallowed(commands, at, "pipefail" in text) for at in gates) else 1)
+PY
+}
+# Husky v9 has core.hooksPath lead to .husky/_, whose files it generates anew whenever it is installed. Each of them runs
+# the hook of the user by the same name in .husky with `sh`, so that one need not be executable. Prints it for the wrapper
+# $1, and nothing for any other hook.
+husky_user_hook() {
+  local dir=${1%/*}
+  [ "${dir##*/}" = _ ] || return 0
+  if [ -f "$dir/h" ] || [ -f "$dir/husky.sh" ] || [ "$(basename "${dir%/*}")" = .husky ]; then
+    printf '%s/%s\n' "${dir%/*}" "${1##*/}"
+  fi
+}
+is_gate() {
+  is_gate_hook "$1" || has_manual_gate_line "$1"
 }
 is_effective_gate_hook() {
-  [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ] && { is_gate_hook "$1" || has_manual_gate_line "$1"; }
+  [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ] || return 1
+  if is_gate "$1"; then
+    return 0
+  fi
+  [ -n "$user_hook" ] && [ -f "$user_hook" ] \
+    && grep -Eq '^[^#]*(/h([^[:alnum:]_.-]|$)|husky\.sh|dirname)' "$1" 2>/dev/null && is_gate "$user_hook"
 }
 eff_hook=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null || echo "")
+user_hook=$(husky_user_hook "$eff_hook")
 if is_gate_hook "$GITDIR/hooks/pre-push"; then
   if ! is_effective_gate_hook "$eff_hook"; then
     log_event "REJECT" "hooks_path_bypass"
-    echo "REJECT: hooks_path_bypass: git runs ${eff_hook:-no hook} before a push, and not the push gate in $GITDIR/hooks/pre-push; unset core.hooksPath, or run circuit-breaker.py install-hooks again" >&2
+    echo "REJECT: hooks_path_bypass: git runs ${user_hook:-${eff_hook:-no hook}} before a push, and not the push gate in $GITDIR/hooks/pre-push; unset core.hooksPath, or run circuit-breaker.py install-hooks again" >&2
     exit 1
   fi
 elif [ "$LOCAL_ONLY" = 0 ] && ! is_effective_gate_hook "$eff_hook"; then
   log_event "HOLD" "push_hook_missing"
-  echo "HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${eff_hook:-no effective hook})"
-  echo "Install it once in this repository (or add the pre-push line to your shared core.hooksPath hook):"
-  echo "  python3 -B -I -S \"$CB\" install-hooks --cwd \"$REPO\""
+  echo "HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${user_hook:-${eff_hook:-no effective hook}})"
+  if [ -n "$user_hook" ]; then
+    echo "Husky runs $user_hook before a push. Add this line to that file, and not to the wrapper that Husky generates:"
+    echo "  python3 -B -I -S \"$CB\" pre-push --remote \"\$1\" --url \"\$2\""
+  else
+    echo "Install it once in this repository (or add the pre-push line to your shared core.hooksPath hook):"
+    echo "  python3 -B -I -S \"$CB\" install-hooks --cwd \"$REPO\""
+  fi
   exit 75
 fi
 DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||' || echo "")
