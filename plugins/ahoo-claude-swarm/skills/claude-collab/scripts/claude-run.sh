@@ -332,6 +332,49 @@ RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
 # An implement run says there that it is at work, for the hooks. `record` removes it, and this does when nothing is recorded.
 LEASE_FILE=''
 trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"; [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true' EXIT
+! command -v chmod >/dev/null 2>&1 || chmod 700 "$RUNNER_STATE" # as mktemp has made it already
+
+# From here on this run calls copies of the scripts. An upgrade of the plugin replaces the installed ones in place, also
+# while claude is at work, and then `record` would be of another version than the `preflight` that wrote its ticket.
+# They lie as in the plugin, because circuit-breaker.py finds the other scripts, the schema and its own version by that.
+ORIG_SCRIPT_DIR=$SCRIPT_DIR
+RUNTIME_DIR="$RUNNER_STATE/runtime"
+RUNTIME_SCRIPTS="$RUNTIME_DIR/skills/claude-collab/scripts"
+RUNTIME_SCHEMAS="$RUNTIME_DIR/skills/claude-collab/schemas"
+
+# Copies the file $1 to $2, or ends the run before anything is paid for. Not every PATH has a cp.
+snapshot_file() {
+  if [ ! -f "$1" ] || ! cat <"$1" >"$2"; then
+    echo "ERROR: cannot copy $1 for this run; is the plugin installed completely?" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || { echo "ERROR: cannot create $RUNTIME_DIR" >&2; exit 1; }
+for name in circuit-breaker.py slice-check.py claude-exec.py; do
+  snapshot_file "$SCRIPT_DIR/$name" "$RUNTIME_SCRIPTS/$name"
+done
+for name in push-gate.py change-evidence.py; do
+  [ ! -e "$SCRIPT_DIR/$name" ] || snapshot_file "$SCRIPT_DIR/$name" "$RUNTIME_SCRIPTS/$name"
+done
+DEFAULT_SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
+if [ -e "$DEFAULT_SCHEMA" ]; then
+  snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"
+  # The same file, by whatever path -s has named it.
+  if [ -n "$SCHEMA_ABS" ] && [ "$SCHEMA_ABS" -ef "$DEFAULT_SCHEMA" ]; then
+    SCHEMA_ABS="$RUNTIME_SCHEMAS/findings.json"
+    SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
+  fi
+fi
+if [ -n "$PLUGIN_JSON" ] && [ -f "$PLUGIN_JSON" ]; then
+  mkdir -p "$RUNTIME_DIR/.antigravity-plugin" || { echo "ERROR: cannot create $RUNTIME_DIR/.antigravity-plugin" >&2; exit 1; }
+  snapshot_file "$PLUGIN_JSON" "$RUNTIME_DIR/.antigravity-plugin/plugin.json"
+fi
+# circuit-breaker.py prints commands for later, when these copies are gone. Each call of it, and nothing else, is told by
+# AHOO_SWARM_SCRIPTS_DIR where the installed scripts are.
+CB="$RUNTIME_SCRIPTS/circuit-breaker.py"
+SLICE_CHECK="$RUNTIME_SCRIPTS/slice-check.py"
+CLAUDE_EXEC="$RUNTIME_SCRIPTS/claude-exec.py"
 
 # What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
 lock_file() {
@@ -369,7 +412,7 @@ if [ "$IN_GIT" = 1 ]; then
     lease_args=(--lease-pid "$$")
   fi
   cb_rc=0
-  python3 -B -I -S "$CB" preflight \
+  AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" preflight \
     --gitdir "$GITDIR" \
     --cwd "$CWD" \
     --role "$ROLE" \
@@ -409,8 +452,8 @@ ORIGIN=$ROLE
 if [ "$IS_RESUME" = 1 ]; then
   ORIGIN=unknown
   if command -v python3 >/dev/null 2>&1; then
-    ORIGIN=$(python3 -B -I -S "$CB" session-origin --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" \
-      --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}")
+    ORIGIN=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" session-origin \
+      --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}")
   fi
   case "$ROLE:$ORIGIN" in
     rereview:review|architect:architect|implement:implement) ;;
@@ -1082,7 +1125,8 @@ jq -e . "$OUT/raw.json" >/dev/null 2>&1 || printf '{}\n' >"$OUT/raw.json"
 # that was paid for keeps its receipt also when nobody can tell, but that is bound to nothing then.
 BIND=null
 if [ "$IN_GIT" = 1 ]; then
-  BIND=$(python3 -B -I -S "$CB" binding --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") \
+  BIND=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" binding \
+    --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") \
     || BIND='{"head_sha":null,"tree":"no-head","base_sha":null,"patch_id":"unbound"}'
 fi
 TREE=$(printf '%s' "$BIND" | jq -r '.tree // "non-git"')
@@ -1227,7 +1271,7 @@ if [ "$IN_GIT" = 1 ]; then
   if [ -n "$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none 2>/dev/null || true)" ]; then
     SUBJECT="$TREE+$before"
   fi
-  python3 -B -I -S "$CB" record \
+  AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" record \
     --ticket "$CB_TICKET" \
     --subject "$SUBJECT" \
     --receipt "$OUT/receipt.json" \

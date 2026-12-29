@@ -1868,4 +1868,383 @@ except ProcessLookupError:
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout.trim(), "OK");
   });
+
+  test("Bug 1 regression: claude-run.sh snapshots runtime assets against mid-run plugin upgrade skew and _checked_ticket reports version skew", () => {
+    const { work } = makeRepoWithOrigin("bug1-skew");
+    git(work, "checkout", "-qb", "feat/parent");
+    fs.mkdirSync(path.join(work, "src"), { recursive: true });
+    fs.writeFileSync(path.join(work, "src/app.py"), "def work():\n    return 1\n");
+    git(work, "add", "src/app.py");
+    git(work, "commit", "-qm", "parent work");
+
+    // Copy plugin runtime layout into an isolated temp directory so the mock claude can corrupt it mid-run.
+    const tmpPlugin = path.join(TMP, "bug1-plugin-copy");
+    fs.cpSync(path.join(PLUGIN, "skills/claude-collab"), path.join(tmpPlugin, "skills/claude-collab"), { recursive: true });
+    fs.mkdirSync(path.join(tmpPlugin, ".antigravity-plugin"), { recursive: true });
+    fs.copyFileSync(
+      path.join(PLUGIN, ".antigravity-plugin/plugin.json"),
+      path.join(tmpPlugin, ".antigravity-plugin/plugin.json"),
+    );
+    const expectedPluginVer = JSON.parse(
+      fs.readFileSync(path.join(tmpPlugin, ".antigravity-plugin/plugin.json"), "utf8"),
+    ).version;
+    const tmpRunner = path.join(tmpPlugin, "skills/claude-collab/scripts/claude-run.sh");
+    const tmpCb = path.join(tmpPlugin, "skills/claude-collab/scripts/circuit-breaker.py");
+    const tmpSchema = path.join(tmpPlugin, "skills/claude-collab/schemas/findings.json");
+    const stateDir = path.join(TMP, "bug1-state");
+
+    const baseEnv = { ...process.env, AHOO_SWARM_STATE_DIR: stateDir };
+    delete baseEnv.AHOO_SWARM_NO_TELEMETRY;
+
+    const si = spawnSync(
+      "python3",
+      ["-B", "-I", "-S", tmpCb, "slice-init", "--id", "slice-a", "--tier", "T3-cross-file", "--branch", "feat/parent", "--allowed", "src/**", "--gate", "ok=true"],
+      { cwd: work, env: baseEnv, encoding: "utf8" },
+    );
+    assert.equal(si.status, 0, si.stdout + si.stderr);
+
+    const prompt = path.join(TMP, "bug1-prompt.md");
+    fs.writeFileSync(prompt, "implement slice-a\n");
+
+    const binMutate = path.join(TMP, "bin-bug1-mutate");
+    fs.mkdirSync(binMutate, { recursive: true });
+    fs.writeFileSync(
+      path.join(binMutate, "claude"),
+      `#!/usr/bin/env bash
+      if [ "\${1:-}" = "--version" ]; then
+        echo "claude 2.0.0-test"
+        exit 0
+      fi
+      # Simulate an in-place plugin upgrade overwriting/corrupting scripts and schema mid-run.
+      printf 'SYNTAX ERROR <<< mid-run in-place upgrade >>>\\n' > ${JSON.stringify(tmpCb)}
+      printf 'CORRUPT SCHEMA\\n' > ${JSON.stringify(tmpSchema)}
+      echo '{"subtype":"success","is_error":false,"total_cost_usd":0.42,"modelUsage":{"claude-opus-5-6":{}}}'
+      `,
+      { mode: 0o755 },
+    );
+
+    const outImpl = path.join(TMP, "out-bug1-impl");
+    const runRes = spawnSync(
+      tmpRunner,
+      ["implement", "-C", work, "-B", "feat/parent", "-S", "slice-a", "-T", "T3-cross-file", "-p", prompt, "-o", outImpl],
+      { cwd: TMP, env: { ...baseEnv, PATH: `${binMutate}:${process.env.PATH}` }, encoding: "utf8" },
+    );
+    // Confirm the mock claude actually mutated the live plugin files on disk during execution.
+    assert.match(fs.readFileSync(tmpCb, "utf8"), /SYNTAX ERROR/, "mock claude must mutate on-disk circuit-breaker.py");
+    assert.match(fs.readFileSync(tmpSchema, "utf8"), /CORRUPT SCHEMA/, "mock claude must mutate on-disk findings.json");
+    assert.equal(runRes.status, 0, `record must succeed from startup snapshot: ${runRes.stdout}\n${runRes.stderr}`);
+
+    const rec = JSON.parse(fs.readFileSync(path.join(outImpl, "receipt.json"), "utf8"));
+    assert.equal(rec.status, "ok");
+    assert.equal(rec.circuit_breaker?.phase, "record");
+    assert.equal(rec.circuit_breaker?.state, "CLOSED");
+    assert.equal(rec.circuit_breaker?.routing?.routed, "implement");
+
+    // Verify breaker state persisted routed="implement" for slice-a.
+    assert.ok(rec.circuit_breaker?.breaker_file, "receipt must name breaker_file");
+    const stJson = JSON.parse(fs.readFileSync(rec.circuit_breaker.breaker_file, "utf8"));
+    assert.equal(stJson.slices?.["slice-a"]?.routed, "implement");
+
+    // Part 2: ticket carries ticket_schema=2 + plugin_version, and _checked_ticket() fails closed with clear version-skew diagnostic.
+    const preDir = path.join(TMP, "bug1-ticket-check");
+    fs.mkdirSync(preDir, { recursive: true });
+    const ticketPath = path.join(preDir, "ticket.json");
+    const preReceipt = path.join(preDir, "pre-receipt.json");
+    const pre = spawnSync(
+      "python3",
+      [
+        "-B", "-I", "-S", CB, "preflight",
+        "--role", "architect", "--branch", "feat/parent", "--slice", "slice-a", "--base", "origin/main",
+        "--session-id", "bug1-sid-1", "--model", "claude-opus-5-6", "--effort", "xhigh",
+        "--ticket", ticketPath, "--receipt", preReceipt,
+      ],
+      { cwd: work, env: baseEnv, encoding: "utf8" },
+    );
+    assert.equal(pre.status, 0, pre.stdout + pre.stderr);
+    const mintedTicket = JSON.parse(fs.readFileSync(ticketPath, "utf8"));
+    assert.equal(mintedTicket.ticket_schema, 2, "preflight ticket must declare ticket_schema=2");
+    assert.equal(mintedTicket.plugin_version, expectedPluginVer, "preflight ticket must record plugin_version");
+
+    // Simulate a legacy pre-nonce ticket from an older plugin_version / ticket_schema.
+    const legacyTicketPath = path.join(preDir, "legacy-ticket.json");
+    const { nonce: _droppedNonce, ...withoutNonce } = mintedTicket;
+    fs.writeFileSync(
+      legacyTicketPath,
+      JSON.stringify({ ...withoutNonce, ticket_schema: 1, plugin_version: "1.0.0+oldpreflight00" }),
+    );
+    const recPath = path.join(preDir, "record-receipt.json");
+    const rawPath = path.join(preDir, "record-raw.json");
+    fs.writeFileSync(recPath, JSON.stringify({ status: "ok", role: "architect", session_id: "bug1-sid-1" }));
+    fs.writeFileSync(rawPath, JSON.stringify({ subtype: "success" }));
+    const recLegacy = spawnSync(
+      "python3",
+      ["-B", "-I", "-S", CB, "record", "--ticket", legacyTicketPath, "--subject", "tree-skew", "--receipt", recPath, "--raw", rawPath],
+      { cwd: work, env: baseEnv, encoding: "utf8" },
+    );
+    assert.notEqual(recLegacy.status, 0, "legacy ticket lacking nonce must still fail closed");
+    const updatedRec = JSON.parse(fs.readFileSync(recPath, "utf8"));
+    assert.equal(updatedRec.circuit_breaker?.state, "UNAVAILABLE");
+    const skewReason = updatedRec.circuit_breaker?.reason || "";
+    assert.match(skewReason, /this ticket has no nonce of preflight/, `must preserve substring: ${skewReason}`);
+    assert.match(skewReason, /1\.0\.0\+oldpreflight00/, `must name preflight plugin_version: ${skewReason}`);
+    assert.ok(
+      skewReason.includes(expectedPluginVer),
+      `must name current plugin_version (${expectedPluginVer}): ${skewReason}`,
+    );
+
+    // Ticket with a nonce present but older ticket_schema must also fail closed with version-skew diagnostic.
+    const schemaSkewTicket = path.join(preDir, "schema-skew-ticket.json");
+    fs.writeFileSync(
+      schemaSkewTicket,
+      JSON.stringify({ ...mintedTicket, ticket_schema: 1, plugin_version: "1.0.0+oldpreflight00" }),
+    );
+    const recSchemaSkew = spawnSync(
+      "python3",
+      ["-B", "-I", "-S", CB, "record", "--ticket", schemaSkewTicket, "--subject", "tree-skew", "--receipt", recPath, "--raw", rawPath],
+      { cwd: work, env: baseEnv, encoding: "utf8" },
+    );
+    assert.notEqual(recSchemaSkew.status, 0, "ticket with older ticket_schema must fail closed");
+    const schemaSkewRec = JSON.parse(fs.readFileSync(recPath, "utf8"));
+    assert.equal(schemaSkewRec.circuit_breaker?.state, "UNAVAILABLE");
+    assert.match(schemaSkewRec.circuit_breaker?.reason || "", /1\.0\.0\+oldpreflight00/);
+    assert.ok((schemaSkewRec.circuit_breaker?.reason || "").includes(expectedPluginVer));
+  });
+
+  test("Bug 2 regression: stacked child architect before first commit does not block parent (2a, 2a-bis) while preserving anti-bypass invariants (2b, 2c, 2d)", () => {
+    const stateDir = path.join(TMP, "bug2-state");
+    const baseEnv = { ...process.env, AHOO_SWARM_STATE_DIR: stateDir };
+    delete baseEnv.AHOO_SWARM_NO_TELEMETRY;
+
+    let runSeq = 0;
+    const runCb = (cwd, args) =>
+      spawnSync("python3", ["-B", "-I", "-S", CB, ...args], { cwd, env: baseEnv, encoding: "utf8" });
+
+    const preflightOnly = (cwd, role, branch, sliceId, base = "origin/main") => {
+      const dir = path.join(TMP, `bug2-pre-${++runSeq}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const ticket = path.join(dir, "ticket.json");
+      const receipt = path.join(dir, "receipt.json");
+      const res = runCb(cwd, [
+        "preflight", "--role", role, "--branch", branch, "--slice", sliceId, "--base", base,
+        "--session-id", `bug2-sid-${runSeq}`, "--model", "claude-opus-5-6", "--effort", "xhigh",
+        "--ticket", ticket, "--receipt", receipt,
+      ]);
+      return { res, ticket, receipt, dir };
+    };
+
+    const runRole = (cwd, role, branch, sliceId, base = "origin/main") => {
+      const { res, ticket, receipt, dir } = preflightOnly(cwd, role, branch, sliceId, base);
+      assert.equal(res.status, 0, `preflight ${role} on ${branch}/${sliceId}: ${res.stdout}\n${res.stderr}`);
+      const bind = JSON.parse(runCb(cwd, ["binding", "--base", base, "--branch", branch]).stdout);
+      const raw = path.join(dir, "raw.json");
+      fs.writeFileSync(raw, JSON.stringify({ subtype: "success" }));
+      fs.writeFileSync(
+        receipt,
+        JSON.stringify({
+          receipt_version: 2,
+          role,
+          session_origin_role: role,
+          status: "ok",
+          cli_exit_code: 0,
+          model: "claude-opus-5-6",
+          actual_models: ["claude-opus-5-6"],
+          effort: "xhigh",
+          session_id: `bug2-sid-${runSeq}`,
+          ...bind,
+        }),
+      );
+      const rec = runCb(cwd, ["record", "--ticket", ticket, "--subject", bind.tree, "--receipt", receipt, "--raw", raw]);
+      assert.equal(rec.status, 0, `record ${role} on ${branch}/${sliceId}: ${rec.stdout}\n${rec.stderr}`);
+    };
+
+    // Test 2a: stacked child architect before first commit + parent rebase onto updated main
+    {
+      const { work } = makeRepoWithOrigin("bug2-2a");
+      git(work, "checkout", "-qb", "feat/parent");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/app.py"), "def parent_fn():\n    return 1\n");
+      git(work, "add", "src/app.py");
+      git(work, "commit", "-qm", "parent C1");
+
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-a", "--tier", "T3-cross-file", "--branch", "feat/parent", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "implement", "feat/parent", "slice-a");
+
+      // Stack child off parent with 0 commits of its own (HEAD == C1)
+      git(work, "checkout", "-qb", "feat/child", "feat/parent");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-b", "--tier", "T4-high-risk", "--branch", "feat/child", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "architect", "feat/child", "slice-b");
+
+      // Switch back to parent: review MUST NOT be refused with missing_contract for slice-b
+      git(work, "checkout", "-q", "feat/parent");
+      const revBeforeRebase = preflightOnly(work, "review", "feat/parent", "slice-a");
+      assert.equal(
+        revBeforeRebase.res.status,
+        0,
+        `2a: parent review before rebase must not be blocked by stacked child: ${revBeforeRebase.res.stdout}\n${revBeforeRebase.res.stderr}`,
+      );
+
+      // Advance main and rebase parent onto origin/main (C1 -> C1' with same patch_id)
+      git(work, "checkout", "-q", "main");
+      fs.writeFileSync(path.join(work, "unrelated.txt"), "main moved\n");
+      git(work, "add", "unrelated.txt");
+      git(work, "commit", "-qm", "main advance");
+      git(work, "push", "-q", "origin", "main");
+      git(work, "checkout", "-q", "feat/parent");
+      git(work, "rebase", "-q", "origin/main");
+
+      const revAfterRebase = preflightOnly(work, "review", "feat/parent", "slice-a");
+      assert.equal(
+        revAfterRebase.res.status,
+        0,
+        `2a: parent review after rebase must not be blocked by stacked child: ${revAfterRebase.res.stdout}\n${revAfterRebase.res.stderr}`,
+      );
+    }
+
+    // Test 2a-bis: parent has NOT run claude-run.sh yet (parent.heads is empty, parent is an existing local branch at C1)
+    {
+      const { work } = makeRepoWithOrigin("bug2-2a-bis");
+      git(work, "checkout", "-qb", "feat/parent");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/app.py"), "def parent_unrun():\n    return 2\n");
+      git(work, "add", "src/app.py");
+      git(work, "commit", "-qm", "parent C1 without prior breaker run");
+
+      // Stack child off parent (HEAD == C1), init T4 slice-b, run architect on child
+      git(work, "checkout", "-qb", "feat/child", "feat/parent");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-b", "--tier", "T4-high-risk", "--branch", "feat/child", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "architect", "feat/child", "slice-b");
+
+      // Switch back to parent: slice-init + implement + review on parent MUST NOT be blocked by slice-b
+      git(work, "checkout", "-q", "feat/parent");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-a", "--tier", "T3-cross-file", "--branch", "feat/parent", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "implement", "feat/parent", "slice-a");
+      const revParent = preflightOnly(work, "review", "feat/parent", "slice-a");
+      assert.equal(
+        revParent.res.status,
+        0,
+        `2a-bis: parent review must not be blocked by stacked child when parent had no prior breaker state: ${revParent.res.stdout}\n${revParent.res.stderr}`,
+      );
+    }
+
+    // Test 2b: anti-bypass — real cherry-pick of child's new commit C2 onto parent MUST still be refused with missing_contract for slice-b
+    {
+      const { work } = makeRepoWithOrigin("bug2-2b");
+      git(work, "checkout", "-qb", "feat/parent");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/app.py"), "def parent_fn():\n    return 1\n");
+      git(work, "add", "src/app.py");
+      git(work, "commit", "-qm", "parent C1");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-a", "--tier", "T3-cross-file", "--branch", "feat/parent", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "implement", "feat/parent", "slice-a");
+
+      git(work, "checkout", "-qb", "feat/child", "feat/parent");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-b", "--tier", "T4-high-risk", "--branch", "feat/child", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "architect", "feat/child", "slice-b");
+
+      // Child makes a real new commit C2 for slice-b and records work on C2
+      fs.writeFileSync(path.join(work, "src/child.py"), "def child_fn():\n    return 42\n");
+      git(work, "add", "src/child.py");
+      git(work, "commit", "-qm", "child C2");
+      const childC2 = git(work, "rev-parse", "HEAD");
+      runRole(work, "implement", "feat/child", "slice-b");
+
+      // Parent cherry-picks C2 -> parent review MUST be refused with missing_contract for slice-b
+      git(work, "checkout", "-q", "feat/parent");
+      git(work, "cherry-pick", childC2);
+      const revCherry = preflightOnly(work, "review", "feat/parent", "slice-a");
+      assert.equal(revCherry.res.status, 76, `2b: cherry-picking child C2 must refuse parent review: ${revCherry.res.stdout}\n${revCherry.res.stderr}`);
+      assert.match(revCherry.res.stderr, /rule=missing_contract/);
+      assert.match(revCherry.res.stderr, /slice=slice-b/);
+    }
+
+    // Test 2c: anti-bypass — forward parent->child inheritance of unrouted/unclosed T3/T4 commit C1 MUST still refuse child review
+    {
+      const { work } = makeRepoWithOrigin("bug2-2c");
+      git(work, "checkout", "-qb", "feat/parent");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/app.py"), "def parent_unclosed():\n    return 3\n");
+      git(work, "add", "src/app.py");
+      git(work, "commit", "-qm", "parent C1");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-a", "--tier", "T3-cross-file", "--branch", "feat/parent", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "architect", "feat/parent", "slice-a");
+
+      // Child stacks off parent, adds C2, routes its own T2 slice-b, and tries to review
+      git(work, "checkout", "-qb", "feat/child", "feat/parent");
+      fs.writeFileSync(path.join(work, "src/child.py"), "def child_extra():\n    return 4\n");
+      git(work, "add", "src/child.py");
+      git(work, "commit", "-qm", "child C2");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-b", "--tier", "T2-localized", "--branch", "feat/child", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "implement", "feat/child", "slice-b");
+
+      const revChild = preflightOnly(work, "review", "feat/child", "slice-b");
+      assert.equal(revChild.res.status, 76, `2c: child carrying parent unclosed T3 C1 must be refused: ${revChild.res.stdout}\n${revChild.res.stderr}`);
+      assert.match(revChild.res.stderr, /rule=missing_contract/);
+      assert.match(revChild.res.stderr, /slice=slice-a/);
+    }
+
+    // Test 2d: anti-bypass — single-branch commit-before-slice-init rename/rebranch evasion MUST still be refused
+    {
+      const { work } = makeRepoWithOrigin("bug2-2d");
+      git(work, "checkout", "-qb", "feat/solo");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/solo.py"), "def solo_work():\n    return 9\n");
+      git(work, "add", "src/solo.py");
+      git(work, "commit", "-qm", "solo C9 before slice-init");
+
+      // No other branch or scope owns C9; now slice-init T4 slice-x and run architect on feat/solo
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-x", "--tier", "T4-high-risk", "--branch", "feat/solo", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "architect", "feat/solo", "slice-x");
+
+      // Branch off feat/solo -> feat/evade with a T1 slice -> review MUST still be refused with missing_contract for slice-x
+      git(work, "checkout", "-qb", "feat/evade", "feat/solo");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-y", "--tier", "T1-trivial", "--branch", "feat/evade", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      const revEvade = preflightOnly(work, "review", "feat/evade", "slice-y");
+      assert.equal(revEvade.res.status, 76, `2d: rebranching solo C9 must still inherit slice-x: ${revEvade.res.stdout}\n${revEvade.res.stderr}`);
+      assert.match(revEvade.res.stderr, /rule=missing_contract/);
+      assert.match(revEvade.res.stderr, /slice=slice-x/);
+
+      // Also verify direct branch rename feat/solo -> feat/renamed refuses review with missing_contract for slice-x
+      git(work, "checkout", "-q", "feat/solo");
+      git(work, "branch", "-D", "feat/evade");
+      git(work, "branch", "-m", "feat/solo", "feat/renamed");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-z", "--tier", "T1-trivial", "--branch", "feat/renamed", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      const revRenamed = preflightOnly(work, "review", "feat/renamed", "slice-z");
+      assert.equal(revRenamed.res.status, 76, `2d: renaming solo C9 must still inherit slice-x: ${revRenamed.res.stdout}\n${revRenamed.res.stderr}`);
+      assert.match(revRenamed.res.stderr, /rule=missing_contract/);
+      assert.match(revRenamed.res.stderr, /slice=slice-x/);
+    }
+  });
 });
