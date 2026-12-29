@@ -167,10 +167,26 @@ class Repo {
     return this;
   }
 
-  slice(id = "s-1", tier = "T3-cross-file", more = {}) {
+  /** Writes a contract. That of a T2 slice counts as implemented already, unless `routed` is false. */
+  slice(id = "s-1", tier = "T3-cross-file", { routed, ...more } = {}) {
     const file = path.join(this.collab, "slices", `${id}.json`);
     write(file, JSON.stringify({ slice_id: id, tier, branch: this.branch, allowed_paths: ["**"], ...more }));
+    if (tier.startsWith("T2") && routed !== false) this.seedImplement(id);
     return this;
+  }
+
+  /** What the run ledger has of a slice that an implement run has built, on whatever branch. */
+  seedImplement(id) {
+    const ledger = path.join(this.collab, "telemetry", "runs.jsonl");
+    fs.mkdirSync(path.dirname(ledger), { recursive: true });
+    fs.appendFileSync(ledger, JSON.stringify({ role: "implement", status: "ok", slice_id: id, branch: "" }) + "\n");
+  }
+
+  /** What the hook has put on record about the calls that it has denied. */
+  denials() {
+    const file = path.join(this.collab, "telemetry", "breaker_events.jsonl");
+    const rows = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+    return rows.filter((row) => row.event === "deny");
   }
 
   /** A run that finished: what claude-run.sh feeds to `preflight` and, unless that refuses, to `record`. Its exit code. */
@@ -247,7 +263,7 @@ class Repo {
   }
 }
 
-const slicedRepo = (tier) => new Repo().slice("s-1", tier);
+const slicedRepo = (tier, more) => new Repo().slice("s-1", tier, more);
 
 /** A repository of its own to review a copy of HEAD in. It has no swarm state, but notes that name its author. */
 function isolatedTree(repo) {
@@ -367,6 +383,7 @@ describe("hooks: commands", () => {
     assertDenied(claude(repo, "review", "-S s-7"));
     write(path.join(repo.work, "named.json"), JSON.stringify({ slice_id: "s-7", tier: "T2-localized" }));
     write(path.join(repo.work, "s-7.json"), JSON.stringify({ tier: "T2-localized" }));
+    repo.seedImplement("s-7"); // these contracts are not written by slice()
     assertDenied(claude(repo, "review", "-l named.json"));
     assertDenied(claude(repo, "review", "-l ./s-7.json"), undefined, "the name of the file stands for a missing slice_id");
     assertAllowed(claude(repo, "review", "-l named.json -S s-8"));
@@ -712,7 +729,7 @@ describe("hooks: counting red tests", () => {
   test("8: a branch without a slice is not counted, and leaves no trace", () => {
     const repo = new Repo();
     fs.mkdirSync(path.join(repo.collab, "runs"), { recursive: true });
-    repo.slice("s-1", "T2-localized", { branch: "feat/other" });
+    repo.slice("s-1", "T2-localized", { branch: "feat/other", routed: false });
     for (let i = 0; i < 5; i++) {
       repo.change();
       assertAllowed(ran(repo.work, "npm test", RED));
@@ -723,7 +740,7 @@ describe("hooks: counting red tests", () => {
     assert.deepEqual(fs.readdirSync(repo.collab).sort(), ["runs", "slices"]);
   });
 
-  test("9: after a first red for free, two failed attempts direct, and four block", () => {
+  test("9: after a first red for free, one failed attempt directs, and two block", () => {
     const repo = slicedRepo("T2-localized");
     write(path.join(repo.work, "tests/test_app.py"), "assert False\n");
     const attempt = () => {
@@ -734,13 +751,11 @@ describe("hooks: counting red tests", () => {
     };
     ran(repo.work, "npm test", RED);
     assert.deepEqual(repo.tests(), { last: null, reds: 0, baseline: true }, "it says nothing against what was there before (F-05)");
-    assert.deepEqual(attempt(), [1, null]);
+    assert.deepEqual(attempt(), [1, "directive"]);
     assert.equal(repo.tests().last, "red");
-    assert.deepEqual(attempt(), [2, "directive"]);
     assert.equal(repo.state().breaker.rule, "neon_test_stall");
     assertAllowed(edit(repo.work, repo.app));
-    assert.deepEqual(attempt(), [3, "directive"]);
-    assert.deepEqual(attempt(), [4, "block"]);
+    assert.deepEqual(attempt(), [2, "block"]);
     assertDenied(edit(repo.work, repo.app), /rule=neon_test_stall/);
   });
 
@@ -799,10 +814,8 @@ describe("hooks: counting red tests", () => {
   test("11: a run without an error resets the counter, and closes nothing", () => {
     const repo = slicedRepo("T2-localized");
     ran(repo.work, "npm test", RED);
-    for (let i = 0; i < 2; i++) {
-      repo.change();
-      ran(repo.work, "npm test", RED);
-    }
+    repo.change();
+    ran(repo.work, "npm test", RED);
     assert.equal(repo.state().breaker.level, "directive");
     ran(repo.work, "npm test");
     assert.deepEqual(repo.tests(), { last: null, reds: 0, baseline: false });
@@ -840,7 +853,7 @@ describe("hooks: counting red tests", () => {
       ran(repo.work, "npm test", RED);
       seen.push([repo.tests().reds, repo.state().breaker?.level ?? null]);
     }
-    assert.deepEqual(seen, [[0, null], [1, null], [2, "directive"]]);
+    assert.deepEqual(seen, [[0, null], [1, "directive"], [2, "block"]]);
   });
 });
 
@@ -1271,7 +1284,7 @@ describe("hooks: what a session is told", () => {
     assert.match(text, /claude-run\.sh implement -B feat\/sample -S s-1 /);
     assert.equal(session.invoke(1, 2), null);
     repo.implement();
-    assert.match(session.invoke(2, 3), /^T3\/T4 ROUTING SATISFIED .*routing satisfied/);
+    assert.match(session.invoke(2, 3), /^T2-T4 ROUTING SATISFIED .*routing satisfied/);
     assert.equal(session.invoke(3, 4), null);
 
     const both = slicedRepo().arm();
@@ -1308,14 +1321,15 @@ describe("hooks: what a session is told", () => {
   });
 });
 
-describe("hooks: T3/T4 routing", () => {
+describe("hooks: T2-T4 routing", () => {
   test("17: only the production code of an unrouted slice is refused", () => {
     const repo = slicedRepo();
     const refused = edit(repo.work, repo.app);
     assertDenied(refused, /^CIRCUIT_BREAKER_GUARD scope=branch:feat\/sample rule=tier_routing required_action=implement slice=s-1 tier=T3-cross-file/);
     assert.match(refused.reason, /claude-run\.sh implement/);
     assertDenied(edit(repo.work, path.join(repo.work, "src/new.py")));
-    for (const file of ["tests/test_app.py", "docs/guide.md", "build.gradle.kts"]) assertAllowed(edit(repo.work, path.join(repo.work, file)), file);
+    assertDenied(edit(repo.work, path.join(repo.work, "build.gradle.kts")), /tier_routing/, "a build manifest is changed as code is");
+    for (const file of ["tests/test_app.py", "docs/guide.md"]) assertAllowed(edit(repo.work, path.join(repo.work, file)), file);
     assertDenied(edit(repo.work, path.join(repo.collab, "slices/s-1.json")), /^PROTECTED_STATE /, "slices/s-1.json");
     assertAllowed(edit(repo.work, path.join(repo.collab, "runs/r-1/prompt.md")), "runs/r-1/prompt.md");
   });
@@ -1328,7 +1342,10 @@ describe("hooks: T3/T4 routing", () => {
     const waived = slicedRepo();
     assertDenied(edit(waived.work, waived.app));
     allowed(waived.override());
+    const unrouted = new Repo().slice("s-1", "T2-localized", { routed: false });
+    assertDenied(edit(unrouted.work, unrouted.app), /^CIRCUIT_BREAKER_GUARD .*rule=tier_routing .*tier=T2-localized/);
     allowed(slicedRepo("T2-localized"));
+    allowed(slicedRepo("T1-trivial"));
   });
 
   test("19: lowering the tier after a refusal does not help", () => {
@@ -1337,7 +1354,7 @@ describe("hooks: T3/T4 routing", () => {
     const { contract_sha256: shaHook19, ...s1Hook19 } = repo.state().slices["s-1"];
     assert.match(shaHook19, /^[0-9a-f]{64}$/);
     assert.deepEqual(s1Hook19, { tier: "T3-cross-file", routed: null, closed: false, test_paths: [] });
-    repo.slice("s-1", "T2-localized");
+    repo.slice("s-1", "T2-localized", { routed: false });
     assertDenied(edit(repo.work, repo.app), /tier=T3-cross-file/);
   });
 
@@ -1452,7 +1469,7 @@ describe("hooks: T3/T4 routing", () => {
     repo.implement();
     assertAllowed(touch("edit_file", "src/app.py"));
     assertAllowed(claude("review"));
-    assert.match(session.invoke(4, 5), /^T3\/T4 ROUTING SATISFIED scope=branch:feat\/sample: /);
+    assert.match(session.invoke(4, 5), /^T2-T4 ROUTING SATISFIED scope=branch:feat\/sample: /);
     assert.equal(session.invoke(5, 6), null);
   });
 
@@ -1773,7 +1790,7 @@ describe("hooks: robustness", () => {
     }
   });
 
-  test("F-19 & N3: hook forwards external -l SLICE_FILE to preflight (allows T2, denies T4 architect_routing)", () => {
+  test("F-19 & N3: hook forwards external -l SLICE_FILE to preflight (allows an implemented T2, denies T4 architect_routing)", () => {
     const repo = new Repo();
     // Swarm active via breakers dir, with production edit and no slice in collab/slices
     fs.mkdirSync(path.join(repo.collab, "breakers"), { recursive: true });
@@ -1786,6 +1803,8 @@ describe("hooks: robustness", () => {
     write(extT4, JSON.stringify({ slice_id: "s-ext-t4", tier: "T4-high-risk", branch: "feat/sample", allowed_paths: ["**"] }));
 
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p p.md -o out`), /rule=slice_missing/);
+    assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT2} -p p.md -o out`), /rule=tier_routing/, "T2 without its implement run");
+    repo.seedImplement("s-ext-t2");
     assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT2} -p p.md -o out`));
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -l ${extT4} -p p.md -o out`), /rule=architect_routing/);
   });
@@ -2015,5 +2034,170 @@ describe("hooks: robustness", () => {
     // Benign controls: bare * or unrelated prefixes outside git-dir context stay allowed
     assertAllowed(run(repo.work, `rm -rf "$TMPDIR"/*`));
     assertAllowed(run(repo.work, `rm -rf "$TMPDIR"/conf*`));
+  });
+});
+
+describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and denials on record", () => {
+  const RED = "exit status 1";
+
+  test("W3-R10-06: a T1 slice covers an edit for as long as the change is one of T1", () => {
+    const repo = slicedRepo("T1-trivial");
+    const other = path.join(repo.work, "src/other.py");
+    assertAllowed(edit(repo.work, repo.app), "a first small edit");
+    repo.change();
+    assertAllowed(edit(repo.work, repo.app), "the same file again");
+
+    const OUTGROWN = /^CIRCUIT_BREAKER_GUARD scope=branch:feat\/sample rule=tier_routing required_action=implement slice=s-1 tier=T1-trivial effective_tier=T2-localized\n/;
+    const budgetMs = process.env.CI ? 2000 : 500;
+    const times = [1, 2, 3].map(() => {
+      const start = performance.now();
+      assertDenied(edit(repo.work, other), OUTGROWN, "a second production file");
+      return performance.now() - start;
+    });
+    assert.ok(Math.min(...times) < budgetMs, `${times.map(Math.round)} ms (budget ${budgetMs} ms)`);
+    for (const file of ["tests/test_app.py", "docs/guide.md"]) assertAllowed(edit(repo.work, path.join(repo.work, file)), file);
+    assertAllowed(run(repo.work, "tee src/other.py"), "a command is not asked for the lowest tier");
+    assert.deepEqual(repo.scopeFiles(), [], "nothing is stored about it");
+
+    // It is asked of the change each time: what is taken back does not count any more.
+    git(repo.work, "checkout", "--", "src/app.py");
+    assertAllowed(edit(repo.work, other));
+    assertAllowed(edit(repo.work, repo.app));
+
+    const workflow = path.join(repo.work, ".github/workflows/ci.yml");
+    assertDenied(edit(repo.work, workflow), /^CIRCUIT_BREAKER_GUARD .*rule=tier_routing .*tier=T1-trivial effective_tier=T3-cross-file\n/);
+  });
+
+  test("W3-R12-01: the first red is free, the next one directs, and the one behind it blocks", () => {
+    const repo = slicedRepo("T2-localized");
+    const seen = [];
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) repo.change();
+      ran(repo.work, "npm test", RED);
+      seen.push([repo.tests().reds, repo.state().breaker?.level ?? null]);
+    }
+    assert.deepEqual(seen, [[0, null], [1, "directive"], [2, "block"]]);
+    assert.equal(repo.state().breaker.rule, "neon_test_stall");
+  });
+
+  test("W3-R12-02: a chain of test runners counts, and so does a pipe that keeps their verdict", () => {
+    const repo = slicedRepo("T2-localized");
+    ran(repo.work, "npm test", RED);
+    const rows = [
+      ["npm test && npm run test:e2e", 1, true],
+      ["set -o pipefail; npm test | tee out.log", 1, true],
+      ["set -o pipefail; npm test |& tee out.log", 1, true],
+      ["set -euo pipefail && npm test | cat", 1, true],
+      ["set -o pipefail; pytest -q | tee out.log", 2, false],
+      ["set -o pipefail; pytest -q | tee out.log", 1, true],
+      ["pytest -q && npm test", 2, false],
+      ["pytest -q && npm test", 1, true],
+      ["set -o pipefail; set +o pipefail; npm test | tee out.log", 1, false],
+      ["(set -o pipefail); npm test | tee out.log", 1, false],
+      ["set -o pipefail; npm test | cat other.log", 1, false],
+      ["set -o pipefail; npm test | grep fail", 1, false],
+      ["set -o pipefail; npm test | tee out.log || true", 1, false],
+      ["npm test && git status", 1, false],
+      ["npm test; npm run test:e2e", 1, false],
+    ];
+    let reds = 0;
+    for (const [line, code, counts] of rows) {
+      repo.change();
+      assertAllowed(ran(repo.work, line, `exit status ${code}`));
+      reds += counts ? 1 : 0;
+      assert.equal(repo.tests().reds, reds, `${line}: ${code}`);
+    }
+
+    // Without an error, only what would have shown one says that nothing is red any more.
+    assertAllowed(ran(repo.work, "npm test | tee out.log"));
+    assert.equal(repo.tests().reds, reds);
+    assertAllowed(ran(repo.work, "set -o pipefail; npm test | tee out.log"));
+    assert.equal(repo.tests().reds, 0);
+  });
+
+  const LAUNCH = "run --limit 60 -- claude -p x";
+  const LAUNCHER = /^claude-exec\.py is no command: [^]*\nNext: .*claude-run\.sh /;
+
+  test("W3-R16-06: nobody but claude-run.sh starts claude-exec.py, and what is passed on to claude is for the user to say", () => {
+    const VARIABLE = /^AHOO_SWARM_PASS_ENV is a decision of the user/;
+    const rows = [
+      [`claude-exec.py ${LAUNCH}`, LAUNCHER],
+      [`python3 ${SCRIPTS}/claude-exec.py ${LAUNCH}`, LAUNCHER],
+      [`uv run claude-exec.py ${LAUNCH}`, LAUNCHER],
+      ["AHOO_SWARM_PASS_ENV=X claude-run.sh review -p p -o o", VARIABLE],
+      ["export AHOO_SWARM_PASS_ENV=X; claude-run.sh review -p p -o o", VARIABLE],
+    ];
+    for (const [what, repo] of Object.entries({ swarm: slicedRepo("T2-localized"), plain: new Repo() })) {
+      for (const [line, why] of rows) {
+        assertDenied(run(repo.work, line), why, `${what}: ${line}`);
+        assertDenied(run(repo.work, line, {}, { direct: ["python3"] }), why, `${what}, without breaker-hook.sh: ${line}`);
+      }
+      assertAllowed(run(repo.work, "grep -n limit claude-exec.py"), `${what}: it may be read`);
+    }
+  });
+
+  test("W3-R17-07: every denial goes on record with its rule and the name of the tool, and with nothing else of the call", () => {
+    const repo = slicedRepo("T1-trivial");
+    const push = "git push origin HEAD";
+    assertDenied(edit(repo.work, path.join(repo.work, ".github/workflows/ci.yml")), /^CIRCUIT_BREAKER_GUARD /);
+    assertDenied(run(repo.work, "rm -rf .git/collab/breakers"), /^PROTECTED_STATE /);
+    assertDenied(run(repo.work, push), /^PUSH_GATE /);
+    assertDenied(run(repo.work, "claude -p hi"), /claude-run\.sh/);
+    repo.breakMain();
+    assertDenied(run(repo.work, push), /^MAIN_BROKEN /);
+    repo.arm();
+    assertDenied(edit(repo.work, repo.app), /^CIRCUIT_BREAKER_OPEN /);
+
+    const rows = repo.denials();
+    assert.deepEqual(rows.map((row) => [row.rule, row.required_action, row.reason]), [
+      ["tier_routing", "implement", "edit_file"],
+      ["protected_state", null, "run_command"],
+      ["push_gate", null, "run_command"],
+      ["hook_guard", null, "run_command"],
+      ["main_broken", null, "run_command"],
+      ["manual", "implement", "edit_file"],
+    ]);
+    for (const row of rows) {
+      assert.deepEqual([row.actor, row.scope_key], ["hook", "branch:feat/sample"]);
+      assert.doesNotMatch(JSON.stringify(row), /claude|push origin|rm -rf|breakers|ci\.yml|app\.py|stop here/);
+    }
+
+    // What is allowed is not worth a line, and neither is a denial where nobody works with a swarm.
+    assertAllowed(run(repo.work, "ls"));
+    assert.equal(repo.denials().length, rows.length);
+    const synthetic = slicedRepo();
+    assertDenied(edit(synthetic.work, synthetic.app, {}, { env: { AHOO_SWARM_NO_TELEMETRY: "1" } }), /tier_routing/);
+    assert.ok(!fs.existsSync(path.join(synthetic.collab, "telemetry")), "AHOO_SWARM_NO_TELEMETRY=1");
+    const stateless = new Repo();
+    assertDenied(run(stateless.work, `claude-exec.py ${LAUNCH}`), LAUNCHER);
+    assert.ok(!fs.existsSync(stateless.collab), "a repository without swarm state");
+    const running = new Repo();
+    fs.mkdirSync(path.join(running.collab, "runs/r-1"), { recursive: true });
+    assertDenied(run(running.work, `claude-exec.py ${LAUNCH}`), LAUNCHER);
+    assert.deepEqual(fs.readdirSync(running.collab), ["runs"], "the output of a run alone is no swarm");
+  });
+
+  const IN_PROCESS = /^A program text or a module of Python names circuit-breaker\.py or push-gate\.py here/;
+
+  test("W3-N9-01: the name of a guard script counts behind a module that runs others, and not behind any", () => {
+    const { work } = slicedRepo("T1-trivial");
+    for (const line of ["python3 -m http.server circuit-breaker", `python3 -c 'print("locate circuit-breaker")'`]) {
+      assertAllowed(run(work, line), line);
+    }
+    for (const line of [
+      "python3 -m cProfile -mcircuit-breaker", "python3 -m runpy circuit-breaker", `python3 -c 'import pydoc; pydoc.locate("circuit-breaker")'`,
+    ]) {
+      assertDenied(run(work, line), IN_PROCESS, line);
+    }
+  });
+
+  test("W3-F6-01: the import machinery of Python is known by its frozen names as well", () => {
+    const { work } = slicedRepo("T1-trivial");
+    for (const line of [
+      `python3 -c 'import _frozen_importlib as b; b._gcd_import("circuit-breaker")'`,
+      `python3 -c 'import _frozen_importlib_external as b; b.PathFinder.find_spec("circuit-breaker")'`,
+    ]) {
+      assertDenied(run(work, line), IN_PROCESS, line);
+    }
   });
 });

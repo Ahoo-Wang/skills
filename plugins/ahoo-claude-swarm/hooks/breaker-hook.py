@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle hooks of the circuit breaker and the T3/T4 routing guard.
+"""Antigravity lifecycle hooks of the circuit breaker and the T2-T4 routing guard.
 
 breaker-hook.sh starts this with the event as its argument and the payload on stdin:
   pre-tool-use     refuse edits and commands that an open breaker, the guard of a slice or the push gate forbids, and
@@ -1633,7 +1633,7 @@ _CODE_STATE_RE = {
     name: re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])") for name in _STATE_NAMES
 }
 _USER_VARIABLES = (
-    "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+    "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "AHOO_SWARM_PASS_ENV", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
 )
 # Whoever sets HOME for one of these has it read other lists and write its records elsewhere, and with the others git or gh
 # asks another configuration or repository.
@@ -2304,19 +2304,76 @@ def _decision(kind: str, reason: str) -> dict:
     return {"decision": kind, "reason": reason}
 
 
+_EDIT_TOOLS = ("edit_file", "write_file")
+
+
 def pre_tool_use(payload: dict) -> dict:
     name, args = _tool_call(payload)
-    if name in ("edit_file", "write_file"):
-        return _pre_edit(payload, args)
-    if name == "swarm":
-        return _pre_swarm(payload, args)
-    if name == "run_command":
-        return _pre_command(payload, args)
-    return {}
+    result: dict = {}
+    if name in _EDIT_TOOLS:
+        result = _pre_edit(payload, args)
+    elif name == "swarm":
+        result = _pre_swarm(payload, args)
+    elif name == "run_command":
+        result = _pre_command(payload, args)
+    if result.get("decision") == "deny":
+        _record_denial(payload, name, args, result.get("reason") or "")
+    return result
+
+
+def _edit_target(args: dict) -> str:
+    return _text(args, "Path", "path", "TargetFile", "target_file", "file_path")
+
+
+def _command_line(args: dict) -> str:
+    return _text(args, "CommandLine", "commandLine", "command")
+
+
+# The rule that a denial goes on record under, by how its reason begins, when that names none itself.
+_DENIAL_RULES = (("PROTECTED_STATE", "protected_state"), ("PUSH_GATE", "push_gate"), ("MAIN_BROKEN", "main_broken"))
+
+
+def _denial_meta(reason: str) -> tuple[str, str | None, str]:
+    """(rule, required action, scope) of a denial, by the first line of its reason. The scope is "" when it names none."""
+    first = reason.partition("\n")[0]
+    if first.startswith(("CIRCUIT_BREAKER_GUARD ", "CIRCUIT_BREAKER_OPEN ")):
+
+        def field(name: str) -> str | None:
+            m = re.search(r" %s=(\S+)" % name, first)
+            return m.group(1) if m else None
+
+        return field("rule") or "hook_guard", field("required_action"), field("scope") or ""
+    return next((rule for head, rule in _DENIAL_RULES if first.startswith(head)), "hook_guard"), None, ""
+
+
+def _record_denial(payload: dict, tool: str, args: dict, reason: str) -> None:
+    """Put a denial on record where a swarm works: the name of the tool, and nothing of what it was to do.
+
+    Whatever goes wrong here changes nothing about the answer.
+    """
+    try:
+        if os.environ.get("AHOO_SWARM_NO_TELEMETRY") == "1":
+            return
+        cb, cwd, ctx = _breaker(), _cwd(payload, args), None
+        target = _edit_target(args) if tool in _EDIT_TOOLS else ""
+        if target:
+            ctx = _context(cb, _join(cwd, target))
+        if ctx is None:
+            ctx = _session_context(cb, payload, cwd)
+        line = _command_line(args) if tool == "run_command" else ""
+        if ctx is None and line:
+            ctx = next(iter(_worktrees(cb, payload, cwd, _attempt(_commands, line, cwd))), None)
+        if ctx is None:
+            return
+        rule, required_action, scope_key = _denial_meta(reason)
+        scope_key = scope_key or ("branch:" + ctx["branch"] if ctx.get("branch") else "repo")
+        cb.record_hook_denial(ctx["git_common_dir"], scope_key, rule, required_action, tool)
+    except Exception:
+        pass
 
 
 def _pre_edit(payload: dict, args: dict) -> dict:
-    target = _text(args, "Path", "path", "TargetFile", "target_file", "file_path")
+    target = _edit_target(args)
     if not target:
         return {}
     directory = _cwd(payload, args)
@@ -2343,11 +2400,19 @@ def _pre_edit(payload: dict, args: dict) -> dict:
     breaker = _blocking_breaker(cb, gitdir, info, with_repo=False)
     if breaker is not None:
         return _decision("deny", cb.format_breaker_directive(breaker))
-    if info.get("guard"):
-        tests = (info["slice"] or {}).get("test_paths")
-        if cb.classify_path(target, root, gitdir, artifacts, tests)[0]:
-            return _refuse_production(cb, ctx, info)
-    return {}
+    active = info["slice"] or {}
+    is_guarded = bool(info.get("guard"))
+    # A T1 slice asks for no run, but its change may be none of T1 any more. No command is asked that: it takes git.
+    may_outgrow = bool(active) and not active.get("routed") and cb.tier_rank(active.get("tier") or "") < cb.ROUTED_MIN_TIER
+    if not is_guarded and not may_outgrow:
+        return {}
+    if not cb.classify_path(target, root, gitdir, artifacts, active.get("test_paths"))[0]:
+        return {}
+    if is_guarded:
+        return _refuse_production(cb, ctx, info)
+    # Nothing is stored about it: whoever takes back what was too much may go on.
+    guard = cb.floor_guard(gitdir, ctx, info, target)
+    return _decision("deny", guard["message"]) if guard is not None else {}
 
 
 def _refuse_production(cb, ctx: dict, info: dict) -> dict:
@@ -2373,7 +2438,7 @@ def _pre_swarm(payload: dict, args: dict) -> dict:
 
 
 def _pre_command(payload: dict, args: dict) -> dict:
-    line = _text(args, "CommandLine", "commandLine", "command")
+    line = _command_line(args)
     if not line:
         return {}
     cwd = _cwd(payload, args)
@@ -2764,7 +2829,8 @@ _FORGE_PROGRAMS = ("gh", "glab", "gt", "tea")
 # What is judged as well behind a program that nobody here knows, next to an interpreter, a shell that is given commands,
 # and what _unwrap() takes off.
 _LAUNCHED = (
-    "circuit-breaker.py", "push-gate.py", "git", "ship.sh", "ship-gate.sh", "leak-scan.sh", "claude-run.sh", "claude",
+    "circuit-breaker.py", "push-gate.py", "git", "ship.sh", "ship-gate.sh", "leak-scan.sh", "claude-run.sh", "claude-exec.py",
+    "claude",
 )
 _LAUNCHABLE_WRAPPERS = frozenset(_WRAPPERS) | frozenset(("timeout", "gtimeout", "arch", "coproc"))
 # Modules of Python that start none of the programs that their arguments name.
@@ -2848,8 +2914,13 @@ def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, 
 _GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)\.py", re.IGNORECASE)
 # Without `.py` the name counts only as that of a module: other files, as k8s/circuit-breaker.yaml, are called so as well.
 _GUARD_MODULE_RE = re.compile(r"(?:circuit-breaker|push-gate)", re.IGNORECASE)
+# Modules of Python that run or load another one that their arguments name.
+_RUNNER_MODULES = frozenset((
+    "runpy", "cProfile", "profile", "trace", "pdb", "bdb", "timeit", "pydoc", "doctest", "coverage",
+))
+# `importlib` counts within a word as well: Python has the same machinery as _frozen_importlib.
 _MODULE_LOADER_RE = re.compile(
-    r"\b(?:runpy|importlib|pkgutil|pydoc|meta_path|__import__|import_module|find_spec|find_module|load_module|exec_module|get_loader|find_loader|safeimport|locate)\b|run_module",
+    r"\b(?:runpy|pkgutil|pydoc|meta_path|__import__|import_module|find_spec|find_module|load_module|exec_module|get_loader|find_loader|safeimport)\b|run_module|importlib",
     re.IGNORECASE,
 )
 _TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
@@ -2858,7 +2929,7 @@ _TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
 def _names_guard_script(cmd: _Command) -> bool:
     """Whether Python is given a program or a module, and with it one of these scripts, which it may run in itself: as in
     `python3 -m runpy circuit-breaker.py override`. There no command shows what the script is asked for. The
-    _PLAIN_MODULES run none of them."""
+    _PLAIN_MODULES run none of them, and a name without `.py` counts as any argument only behind the _RUNNER_MODULES."""
     if not _is_python(cmd.program):
         return False
     args = cmd.argv[1:]
@@ -2870,7 +2941,8 @@ def _names_guard_script(cmd: _Command) -> bool:
         return False
     # Also behind another module, as in `python3 -m cProfile -o FILE -m circuit-breaker`, and in a package.
     modules = [value for name, value in opts + list(zip(args, args[1:])) if name == "-m"]
-    if first[0] == "-m":  # and as any argument of that module: `-m runpy circuit-breaker`, `-m trace --module=push-gate`
+    # And as any argument of a module that runs others: `-m runpy circuit-breaker`, `-m trace --module=push-gate`.
+    if first[0] == "-m" and first[1].partition(".")[0] in _RUNNER_MODULES:
         modules += args + [arg[2:] for arg in args if arg.startswith("-m") and len(arg) > 2]
         modules += [arg.partition("=")[2] for arg in args if arg.startswith("--") and "=" in arg]
     if any(_GUARD_MODULE_RE.fullmatch(module.rpartition(".")[2]) for module in modules):
@@ -3607,7 +3679,7 @@ def _judge_circuit_breaker(cmd: _Command, line: str = "") -> dict:
         return {}
     return _decision(
         "force_ask",
-        "circuit-breaker.py override waives a circuit breaker or the T3/T4 routing guard. "
+        "circuit-breaker.py override waives a circuit breaker or the T2-T4 routing guard. "
         "Only the user can decide that, so it requires explicit confirmation.",
     )
 
@@ -3618,6 +3690,16 @@ def _judge_push_gate_cli(cmd: _Command) -> dict:
         "deny",
         "push-gate.py is no command: circuit-breaker.py loads it, and ship-gate.sh alone issues push tokens.\n"
         "Next: push the reviewed commit with ship.sh, or ask %s push-token verify." % _script("circuit-breaker.py"),
+    )
+
+
+def _judge_claude_exec_cli(cmd: _Command) -> dict:
+    """claude-exec.py is a part of claude-run.sh, which starts it: nobody else has to call it, in no repository."""
+    return _decision(
+        "deny",
+        "claude-exec.py is no command: it is the internal launcher of claude-run.sh, and to call it directly bypasses the "
+        "sandbox, the receipt and the circuit breaker of a run.\n"
+        "Next: %s <role> -C <worktree> -p <prompt.md> -o <outdir>" % _script("claude-run.sh"),
     )
 
 
@@ -4014,6 +4096,7 @@ def _judge_claude(cmd: _Command) -> dict:
 _JUDGES = {
     "circuit-breaker.py": _judge_circuit_breaker,
     "push-gate.py": _judge_push_gate_cli,
+    "claude-exec.py": _judge_claude_exec_cli,
     "claude-run.sh": _judge_claude_run,
     "ship.sh": _judge_ship,
     "ship-gate.sh": _judge_ship,
@@ -4102,7 +4185,7 @@ def _runs_tests(argv: list) -> str:
 def post_tool_use(payload: dict) -> dict:
     """Always answers {}: the command has run already, and what it has done is told by pre_invocation()."""
     name, args = _tool_call(payload)
-    line = _text(args, "CommandLine", "commandLine", "command")
+    line = _command_line(args)
     if name != "run_command" or not line:
         return {}
     cwd = _cwd(payload, args)
@@ -4117,29 +4200,59 @@ def post_tool_use(payload: dict) -> dict:
     return {}
 
 
+def _tested(commands: list[_Command]) -> tuple[list[str], str]:
+    """(the kinds of test runners that a line is about, the directory that the last of them works in); ([], "") for none.
+
+    The error is that of the whole line: it tells about the tests only when nothing else could have failed. So behind the
+    _PRELUDE there may be nothing but test runners, each behind the `&&` of the one before. Or there is one whose output
+    goes to `tee` or `cat`, when `set -o pipefail` stands in front of it: without that its verdict is lost.
+    """
+    start = next((i for i, c in enumerate(commands) if c.argv and c.argv[0] not in _PRELUDE), len(commands))
+    prelude, rest = commands[:start], commands[start:]
+    if not rest or any(c.keyword or c.before in _PIPES + ("||",) or c.after in _PIPES + ("||", "&") for c in prelude):
+        return [], ""
+    if any(c.keyword or not c.sure for c in rest):
+        return [], ""
+    if rest[0].before in _PIPES + ("||",) or rest[-1].after in _PIPES + ("&",):
+        return [], ""
+
+    pipefail = False
+    for c in prelude:
+        for option in _shell_options(c.argv[1:])[0] if c.argv[:1] == ["set"] else ():
+            if option in (("-o", "pipefail"), ("+o", "pipefail")):
+                pipefail = option[0] == "-o"
+        if c.after == ")":
+            pipefail = False  # what is set in a subshell ends with it
+
+    runs = [_unwrap(c) for c in rest]
+    kinds = [_runs_tests(run.argv) for run in runs]
+    if not kinds[0] or not os.path.isdir(runs[0].cwd):  # without the directory it was the `cd` that failed
+        return [], ""
+    if len(rest) == 2 and rest[0].after in _PIPES and rest[1].before in _PIPES:
+        behind = runs[1]
+        files = [arg for arg in behind.argv[1:] if arg != "-" and not arg.startswith("-")]
+        passes_on = behind.program == "tee" or (behind.program == "cat" and not files)
+        return (kinds[:1], runs[0].cwd) if pipefail and passes_on else ([], "")
+    if any(one.after != "&&" or other.before != "&&" for one, other in zip(rest, rest[1:])):
+        return [], ""
+    is_known = all(kinds) and all(os.path.isdir(run.cwd) for run in runs)
+    return (kinds, runs[-1].cwd) if is_known else ([], "")
+
+
 def _count_tests(payload: dict, commands: list[_Command]) -> None:
     """Count a failing test run, or a passing one, for the branch that it was about."""
-    if not commands:
-        return
-    # The error is that of the whole line: it tells about the tests only when nothing else could have failed.
-    last = commands.pop()
-    if last.keyword or not last.sure or last.before in ("|", "|&", "||") or last.after in ("|", "|&", "&"):
-        return
-    if any(c.keyword or (c.argv and c.argv[0] not in _PRELUDE) for c in commands):
-        return
-    last = _unwrap(last)
-    runner = _runs_tests(last.argv)
-    if not runner or not os.path.isdir(last.cwd):  # without the directory it was the `cd` that failed
+    runners, target_cwd = _tested(commands)
+    if not runners:
         return
     error = payload.get("error")
     if error:
         m = re.search(r"exit (?:status|code) (\d+)", error) if isinstance(error, str) else None
         code = int(m.group(1)) if m else 0
         # pytest exits with 2 to 5 when it was interrupted, was called wrongly or found no tests.
-        if code in _NO_VERDICT or (runner == "pytest" and code != 1):
+        if code in _NO_VERDICT or ("pytest" in runners and code != 1):
             return
     cb = _breaker()
-    ctx = _context(cb, last.cwd)
+    ctx = _context(cb, target_cwd)
     # Only a branch with a slice takes part. Anywhere else a hook leaves no trace.
     if ctx is None or not ctx["branch"] or _inspect(cb, ctx)["slice"] is None:
         return
@@ -4286,18 +4399,22 @@ def _main_broken_lines(gitdir: str) -> list[str]:
 
 
 def _routing_lines(branch: str, active: dict) -> list[str]:
-    """What the slice of this branch waits for: a design (T4), then an implement run (T3 and T4)."""
+    """What the slice of this branch waits for: a design (T4, or a lower tier that asks for one), then an implement run
+    (T2 to T4)."""
     if active.get("stage") == "architect_routing":
         names = (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"]))
+        now = "this slice requires an architect design first"
+        if str(active.get("tier") or "").startswith("T4"):
+            now = "this T4 slice has no design yet"
         return [
             "CIRCUIT_BREAKER_GUARD scope=%s rule=architect_routing required_action=architect slice=%s tier=%s" % names,
-            "Now: this T4 slice has no design yet. Neither edit its production code nor start an implement run.",
+            "Now: %s. Neither edit its production code nor start an implement run." % now,
             "Next: " + _run_command("architect", ("-B", branch), ("-S", active["slice_id"])),
         ]
     return [
         "CIRCUIT_BREAKER_GUARD scope=%s rule=tier_routing required_action=implement slice=%s tier=%s"
         % (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"])),
-        "Now: do not edit the production code of this T3/T4 slice yourself. It comes from one implement run. Write the "
+        "Now: do not edit the production code of this T2-T4 slice yourself. It comes from one implement run. Write the "
         "prompt for that, and add tests or docs if they help.",
         "Next: " + _run_command("implement", ("-B", branch), ("-S", active["slice_id"])),
     ]
@@ -4413,11 +4530,11 @@ def _debounced(payload: dict, now: dict, text: str, may_clear: bool, summary_onl
 def _cleared_text(prev: dict) -> str:
     label = _scope_label(prev.get("scope_label"))
     if prev.get("had_breaker") and prev.get("had_routing"):
-        text = "CIRCUIT BREAKER CLEARED, T3/T4 ROUTING SATISFIED scope=%s: breaker cleared and routing satisfied."
+        text = "CIRCUIT BREAKER CLEARED, T2-T4 ROUTING SATISFIED scope=%s: breaker cleared and routing satisfied."
     elif prev.get("had_breaker"):
         text = "CIRCUIT BREAKER CLEARED scope=%s: what was reported open here is cleared."
     else:
-        text = "T3/T4 ROUTING SATISFIED scope=%s: routing satisfied, production code may be edited again."
+        text = "T2-T4 ROUTING SATISFIED scope=%s: routing satisfied, production code may be edited again."
     return text % label
 
 
