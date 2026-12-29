@@ -855,6 +855,7 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /SHIPPED pr=#102 .* mode=open_manual forge=github/);
     assert.match(r.stderr, /NOTE: base branch 'main' has no required status checks/);
+    assert.doesNotMatch(r.stderr, /push_gate_not_run/, "origin had the commit already, so no hook was asked for the token");
 
     // 5. Gitea (`gt`) protected branch -> verifies --no-input, head_sha, then schedules --auto --yes (no --match-head-commit)
     const binGt = path.join(TMP, "bin-ship-gt");

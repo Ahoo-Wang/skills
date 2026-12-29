@@ -980,7 +980,7 @@ describe("the files that leak-scan.sh and ship.sh cannot do without (A4)", () =>
     assert.doesNotMatch(invalid.stderr, /did not complete cleanly/);
   });
 
-  test("leak-scan.sh and ship.sh stop when env-hardening.sh did not run to its end, whatever the caller says", () => {
+  test("leak-scan.sh, ship-gate.sh and ship.sh stop when env-hardening.sh did not run to its end, whatever the caller says", () => {
     const work = makeRepo("cut-hardening");
     writeAndCommit(work, { "ok.txt": "hello world\n" });
     const whole = fs.readFileSync(path.join(DELIVERY, "env-hardening.sh"), "utf8");
@@ -989,7 +989,7 @@ describe("the files that leak-scan.sh and ship.sh cannot do without (A4)", () =>
     const hardening = path.join(scripts, "env-hardening.sh");
     for (const text of ["", whole.slice(0, whole.lastIndexOf("AHOO_SWARM_ENV_HARDENED=1"))]) {
       fs.writeFileSync(hardening, text);
-      for (const [name, args, label] of [["leak-scan.sh", ["main"], "LEAK_FAIL"], ["ship.sh", [], "ERROR"]]) {
+      for (const [name, args, label] of [["leak-scan.sh", ["main"], "LEAK_FAIL"], ["ship-gate.sh", [], "REJECT"], ["ship.sh", [], "ERROR"]]) {
         for (const extraEnv of [{}, { AHOO_SWARM_ENV_HARDENED: "1" }]) {
           const r = runCopy(path.join(scripts, name), args, work, extraEnv);
           assert.deepEqual([r.status, r.stdout], [1, ""], `${name}, ${text.length} bytes: ${r.stderr}`);
@@ -1010,7 +1010,7 @@ describe("the files that leak-scan.sh and ship.sh cannot do without (A4)", () =>
   });
 
   test("the scripts are executable, and leave no bytecode", () => {
-    for (const name of ["leak-scan.sh", "ship.sh", "env-hardening.sh"]) {
+    for (const name of ["leak-scan.sh", "ship-gate.sh", "ship.sh", "env-hardening.sh"]) {
       const file = path.join(DELIVERY, name);
       assert.notEqual(fs.statSync(file).mode & 0o111, 0, name);
       assert.match(fs.readFileSync(file, "utf8"), /^#!\/usr\/bin\/env bash\n/, name);

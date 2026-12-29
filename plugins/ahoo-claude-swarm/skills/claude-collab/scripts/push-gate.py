@@ -36,6 +36,9 @@ MAX_TOKEN_BYTES = 1 << 20
 
 HOOK_MARKER = "# ahoo-claude-swarm pre-push gate v1"
 CHAINED_NAME = "pre-push.ahoo-chained"
+# What a shared hook runs, on any clone: the hook of the repository that is pushed from, where one is installed.
+# ship-gate.sh prints the same line.
+HOOK_DELEGATE = 'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || "$h" "$@" || exit $?'
 
 PROTECTED_BRANCHES = frozenset(("main", "master", "develop"))
 SKIP_VARIABLE = "AHOO_SWARM_SKIP_PUSH_GATE"
@@ -451,41 +454,8 @@ def _husky_user_hook(hook_path: str) -> str:
     return os.path.join(holder, name) if has_runner or os.path.basename(holder) == ".husky" else ""
 
 
-def _cmd_install_hooks(cb, args) -> int:
-    gitdir = os.path.realpath(cb._need_gitdir(args))
-    ctx = cb.resolve_git_context(args.cwd or os.getcwd())
-    if ctx is None or ctx["git_common_dir"] != gitdir:
-        ctx = cb.resolve_git_context(gitdir)  # with --gitdir alone: the checkout around it, if it has one
-        if ctx is not None and ctx["git_common_dir"] != gitdir:
-            ctx = None
-    # From the root: git takes a relative core.hooksPath from there, but answers relative to where it was asked.
-    place = ctx["worktree_root"] if ctx else gitdir
-    hook_path = cb._git_line(place, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push")
-    if not os.path.isabs(hook_path):
-        cb._warn("ERROR: git does not tell where its hooks are (it takes git 2.31 or later)")
-        return cb.EX_ERROR
-
-    import shlex
-
-    if not args.force and not _is_private(os.path.dirname(hook_path), ctx, gitdir):
-        line = 'python3 -B -I -S %s pre-push --remote "$1" --url "$2" || exit $?' % shlex.quote(cb.SCRIPT_PATH)
-        user_hook, where = _husky_user_hook(hook_path), "the pre-push hook there"
-        if user_hook:
-            where = "%s, which Husky runs by way of that generated wrapper (do not edit the wrapper)" % user_hook
-        cb._warn(
-            "HOOK_PATH_SHARED %s\n"
-            "core.hooksPath leads out of the git directory, to hooks that are committed or that other repositories use as "
-            "well, so nothing was written. Add this line to %s, at the top of the hook, before any `exit`, `exec`, or command "
-            "that reads standard input (e.g. `git lfs pre-push`), and keep its `|| exit $?`, without which a command behind it "
-            "swallows a refusal:\n  %s\n"
-            "When such a command runs in the hook as well, read the input once, and pass it on to both:\n"
-            "  input=$(cat)\n"
-            "  printf '%%s\\n' \"$input\" | %s\n"
-            "  printf '%%s\\n' \"$input\" | git lfs pre-push \"$@\" || exit $?\n"
-            "Or let the user decide on install-hooks --force." % (hook_path, where, line, line)
-        )
-        return cb.EX_ERROR
-
+def _install_hook(cb, hook_path: str, force: bool) -> int:
+    """Write our hook to `hook_path`. With `force` another one that is there is kept beside it, and runs first."""
     text = _hook_text(cb)
     if not os.path.lexists(hook_path):
         cb.atomic_write(hook_path, text, 0o755)
@@ -501,7 +471,7 @@ def _cmd_install_hooks(cb, args) -> int:
             cb.atomic_write(hook_path, text, 0o755)
             print("HOOK_UPDATED %s" % hook_path)
         return 0
-    if not args.force:
+    if not force:
         cb._warn(
             "HOOK_EXISTS %s\nThere is another pre-push hook. install-hooks --force keeps it as %s beside the new one, which "
             "runs it first; that is a decision of the user." % (hook_path, CHAINED_NAME)
@@ -519,6 +489,48 @@ def _cmd_install_hooks(cb, args) -> int:
         raise
     print("HOOK_INSTALLED %s chained=%s" % (hook_path, chained))
     return 0
+
+
+def _cmd_install_hooks(cb, args) -> int:
+    """Write the hook of this repository. Shared hooks, to which core.hooksPath leads, are written only with --force: without
+    it they need a line that runs the one of the repository, and exit code 1 says that somebody has to add it."""
+    gitdir = os.path.realpath(cb._need_gitdir(args))
+    ctx = cb.resolve_git_context(args.cwd or os.getcwd())
+    if ctx is None or ctx["git_common_dir"] != gitdir:
+        ctx = cb.resolve_git_context(gitdir)  # with --gitdir alone: the checkout around it, if it has one
+        if ctx is not None and ctx["git_common_dir"] != gitdir:
+            ctx = None
+    # From the root: git takes a relative core.hooksPath from there, but answers relative to where it was asked.
+    place = ctx["worktree_root"] if ctx else gitdir
+    hook_path = cb._git_line(place, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push")
+    if not os.path.isabs(hook_path):
+        cb._warn("ERROR: git does not tell where its hooks are (it takes git 2.31 or later)")
+        return cb.EX_ERROR
+    if _is_private(os.path.dirname(hook_path), ctx, gitdir):
+        return _install_hook(cb, hook_path, args.force)
+
+    _install_hook(cb, os.path.join(gitdir, "hooks", "pre-push"), args.force)
+    if args.force:
+        return _install_hook(cb, hook_path, True)
+    user_hook, where = _husky_user_hook(hook_path), "the pre-push hook there"
+    if user_hook:
+        where = "%s, which Husky runs by way of that generated wrapper (do not edit the wrapper)" % user_hook
+    fed_delegate = HOOK_DELEGATE.replace('|| "$h"', "|| printf '%s\\n' \"$input\" | \"$h\"")
+    cb._warn(
+        "HOOK_PATH_SHARED %s\n"
+        "core.hooksPath leads out of the git directory, to hooks that are committed or that other repositories use as "
+        "well, so nothing was written there. Add this line to %s, at the top of the hook, before any `exit`, `exec`, or "
+        "command that reads standard input (e.g. `git lfs pre-push`), and keep its `|| exit $?`, without which a command "
+        "behind it swallows a refusal. It names no path of this machine, and does nothing in a clone without the hook:\n"
+        "  %s\n"
+        "When such a command runs in the hook as well, read the input once, and pass it on to both:\n"
+        "  input=$(cat)\n"
+        "  %s\n"
+        "  printf '%%s\\n' \"$input\" | git lfs pre-push \"$@\" || exit $?\n"
+        "Or let the user decide on install-hooks --force, which writes there as well."
+        % (hook_path, where, HOOK_DELEGATE, fed_delegate)
+    )
+    return cb.EX_ERROR
 
 
 # --------------------------------------------------------------------------------------------------
@@ -593,6 +605,20 @@ def _is_zero(sha: str) -> bool:
     return bool(sha) and set(sha) == {"0"} and len(sha) in (40, 64)
 
 
+def _token_fault(cb, need: tuple, url: str, now: float | None) -> str:
+    """Why the token of a branch does not let it through to `url`, or ""."""
+    path, sha, tree, branch, ref = need
+    token, reason = _check_token(cb, path, sha, tree, branch, now)
+    if token is None:
+        return reason
+    # norm_branch() takes origin/x for x, but they are two branches of a remote.
+    if ref != "refs/heads/" + token["branch"]:
+        return "branch_mismatch"
+    # git tells its hook where the push really goes. A token that an earlier version has issued does not say where it may.
+    there_url, noted_url = _normal_url(url), _normal_url(token.get("remote_url"))
+    return "remote_mismatch" if there_url and noted_url and there_url != noted_url else ""
+
+
 def judge_push(
     cb, gitdir: str, cwd: str, updates: list, consume: bool = False, remote: str = "", url: str = "",
     use_ls_remote: bool | None = None, now: float | None = None,
@@ -618,19 +644,6 @@ def judge_push(
     def refuse(ref: str, reason: str, detail: str = "") -> None:
         refusals.append({"ref": ref or "-", "reason": reason, "detail": detail})
 
-    def fault(need: tuple) -> str:
-        """Why the token of a branch does not let it through, or ""."""
-        path, sha, tree, branch, ref = need
-        token, reason = _check_token(cb, path, sha, tree, branch, now)
-        if token is None:
-            return reason
-        # norm_branch() takes origin/x for x, but they are two branches of a remote.
-        if ref != "refs/heads/" + token["branch"]:
-            return "branch_mismatch"
-        # git tells its hook where the push really goes. A token that an earlier version has issued does not say where it may.
-        there_url, noted_url = _normal_url(url), _normal_url(token.get("remote_url"))
-        return "remote_mismatch" if there_url and noted_url and there_url != noted_url else ""
-
     for update in updates:
         ref, sha = str(update.get("remote_ref") or ""), str(update.get("local_sha") or "")
         is_deleted = _is_zero(sha)
@@ -655,7 +668,7 @@ def judge_push(
         else:
             refuse(ref, "unsupported_ref", "only branches and tags are pushed")
     for need in needed:
-        reason = fault(need)
+        reason = _token_fault(cb, need, url, now)
         if reason:
             refuse(need[4], reason, "there is no valid push token for this commit on this branch")
     if refusals or not consume or not needed:
@@ -663,7 +676,7 @@ def judge_push(
 
     with cb._Lock(gitdir, cb.CLI_LOCK_TIMEOUT):
         for need in needed:  # again: another push may have used one up meanwhile
-            reason = fault(need)
+            reason = _token_fault(cb, need, url, now)
             if reason:
                 refuse(need[4], reason, "there is no valid push token for this commit on this branch")
         if not refusals:

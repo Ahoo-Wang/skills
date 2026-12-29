@@ -82,5 +82,12 @@
     "change": "owner",
     "why": "Make the git pre-push gate mandatory in pr-delivery (Wave 4 PR 4, owner decision 1A): without --local-only, ship-gate.sh holds with push_hook_missing (exit 75) unless git runs an executable pre-push gate, either the hook of circuit-breaker.py install-hooks or a core.hooksPath hook that runs circuit-breaker.py pre-push as a command whose exit code counts (which also satisfies hooks_path_bypass now; a comment, an echo, a call in front of || true, or one behind a command that has used up the standard input, such as a filter that names no file, does not, and behind the generated wrapper of Husky v9 the committed .husky/pre-push is read), and prints the install command, or for Husky the line and the file it belongs into, without ever installing the hook itself; take an empty AHOO_SWARM_STATE_DIR in ship-gate.sh for no global ledger (W4-4); and align SKILL.md, which also says that agent hooks deny every raw git push in a swarm-active repository with or without a token, and no longer names shell_write_bypass.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/57"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "8ab40ccfcc6a",
+    "change": "owner",
+    "why": "Prove the git pre-push gate by asking git instead of reading hooks: ship-gate.sh no longer analyzes the shell text of a hook, but tries a git push --dry-run of HEAD to a branch name that is never created, before it issues a token; it goes on only when the push gate refuses that very ref, holds with push_hook_missing (exit 75) when the trial goes through, and with push_hook_unproven (exit 75) when it fails before the gate, with the lines of git that say why; hooks_path_bypass is gone, because the trial runs under the core.hooksPath in force; push_hook_missing prints the same one-line delegate for shared hooks as install-hooks. Source env-hardening.sh in ship-gate.sh in place of its own copy, read the plugin version from .antigravity-plugin/plugin.json with one fallback, add default_state_dir to env-hardening.sh so that ship-gate.sh and ship.sh write no global ledger for a repository in a directory for temporary files while AHOO_SWARM_STATE_DIR is not set, have ship.sh warn and log push_gate_not_run when its push moved the branch and no hook used up the token, shorten the matching of required check names in forge.sh to keep the budget for embedded scripts (meant to give the same answers), and align SKILL.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/58"
   }
 ]
