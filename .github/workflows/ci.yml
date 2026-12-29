@@ -14,12 +14,43 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Run test shard ${{ matrix.shard }}/4
+        run: node --test --test-shard=${{ matrix.shard }}/4 'scripts/test/*.test.mjs'
+
+  # GitHub takes a skipped job for a passed one. So this one also runs when a
+  # shard has failed, and then fails itself.
   validate:
     name: Validate marketplace
+    needs: test
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
+      - name: Fail if any test shard did not succeed
+        if: needs.test.result != 'success'
+        run: exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,8 +64,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Test and check the marketplace
-        run: npm test
+      - name: Check the marketplace
+        run: node scripts/skills.mjs check
 
       - name: Check that results of experiments are only added
         if: github.event_name == 'pull_request'

@@ -884,7 +884,7 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     const bigWrite = JSON.stringify(toolCall(repo.work, "write_file", { Content: words.repeat(20_000), Path: repo.app }));
     const bigCmd = JSON.stringify(toolCall(repo.work, "run_command", { CommandLine: `cat >notes.md <<'EOF'\n${words.repeat(900)}EOF\necho ok` }));
     assert.ok(bigWrite.length > 1024 * 1024);
-    const budgetMs = process.env.CI ? 2000 : 500;
+    const budgetMs = process.env.CI ? 2000 : 1500; // the whole suite runs in parallel; an O(N^2) regression takes tens of seconds
 
     for (const [label, input, check] of [
       ["1MB write under guard", bigWrite, (a) => assertDenied(a, /tier_routing/)],
