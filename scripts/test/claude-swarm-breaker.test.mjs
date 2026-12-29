@@ -224,10 +224,19 @@ class Repo {
     return kind ? rows.filter((e) => e.event === kind) : rows;
   }
 
-  slice(id, tier, o = {}) {
+  /** Writes a contract. That of a T2 slice counts as implemented already, unless `routed` is false. */
+  slice(id, tier, { routed = true, ...o } = {}) {
     const file = path.join(this.git, "collab/slices", `${id}.json`);
     write(file, JSON.stringify({ slice_id: id, ...(tier ? { tier } : {}), branch: this.branch, allowed_paths: ["**"], ...o }));
+    if (tier === "T2-localized" && routed) this.seedImplement(id);
     return file;
+  }
+
+  /** What the run ledger has of a slice that an implement run has built, whatever its branch was called then. */
+  seedImplement(id) {
+    const ledger = path.join(this.git, "collab/telemetry/runs.jsonl");
+    fs.mkdirSync(path.dirname(ledger), { recursive: true });
+    fs.appendFileSync(ledger, `${JSON.stringify({ role: "implement", status: "ok", slice_id: id, branch: "" })}\n`);
   }
 
   test(...command) {
@@ -488,12 +497,18 @@ describe("circuit breaker: implement and architect", () => {
     assert.equal(r.cb.required_action, "architect");
   });
 
-  test("8: two implement runs that time out go to the architect", () => {
+  test("8: two implement runs that fail go to the architect, and so do three in a row that time out", () => {
+    const failed = new Repo();
+    assert.equal(failed.implement({ status: "api_error" }).code, 0);
+    const stalled = failed.implement({ status: "api_error" });
+    assert.deepEqual([stalled.code, stalled.cb.rule, stalled.cb.required_action], [76, "implement_stall", "architect"]);
+
     const repo = new Repo();
-    assert.equal(repo.implement({ status: "timeout", cost: 0 }).code, 0);
+    for (let i = 0; i < 2; i++) assert.equal(repo.implement({ status: "timeout", cost: 0 }).code, 0);
+    assert.equal(repo.state().implement.stalls, 0, "a run that was cut short is no stall");
     const r = repo.implement({ status: "timeout", cost: 0 });
     assert.equal(r.code, 76);
-    assert.equal(r.cb.rule, "implement_stall");
+    assert.equal(r.cb.rule, "implement_runaway");
     assert.equal(r.cb.required_action, "architect");
   });
 
@@ -650,7 +665,7 @@ describe("circuit breaker: implement and architect", () => {
     assert.equal(repo.implement().code, 0, "the one that was let through");
     assert.equal(repo.test(...RED).status, 3);
     stall();
-    assert.equal(repo.implement({ status: "timeout" }).cb.rule, "implement_stall", "it may not fail either");
+    assert.equal(repo.implement({ status: "api_error" }).cb.rule, "implement_stall", "it may not fail either");
     assert.equal(repo.override().status, 0);
     assert.equal(repo.implement().code, 0);
     assert.equal(repo.test(...PASS).status, 0);
@@ -1185,8 +1200,10 @@ describe("circuit breaker: subcommands", () => {
     assert.match(repo.cb(["status"]).stdout, /^NO_BREAKERS/);
 
     assert.equal(arm("directive").status, 0);
-    assert.equal(repo.cb(["gate"]).status, 0, "a directive holds nothing");
-    assert.equal(repo.preflight("review").code, 0, "and refuses nothing");
+    const directed = repo.cb(["gate"]);
+    assert.equal(directed.status, 75, "nothing ships while a directive is open");
+    assert.match(directed.stdout, /^HOLD: circuit breaker directive is unresolved\nCIRCUIT_BREAKER_DIRECTIVE .*rule=manual /);
+    assert.equal(repo.preflight("review").code, 0, "but it refuses nothing");
     let rows = JSON.parse(repo.cb(["status", "--open", "--json"]).stdout);
     assert.deepEqual(rows.map((r) => [r.scope_key, r.level, r.rule, r.required_action]), [["branch:feat/sample", "directive", "manual", "implement"]]);
 
@@ -1263,10 +1280,10 @@ describe("circuit breaker: subcommands", () => {
 });
 
 /** A branch with a T3 slice (unless told otherwise) that changes production code. */
-function slicedRepo(tier = "T3-cross-file", files = { "src/app.py": "x = 1\n" }) {
+function slicedRepo(tier = "T3-cross-file", files = { "src/app.py": "x = 1\n" }, o = {}) {
   const repo = new Repo();
   repo.commit(files);
-  repo.slice("s-1", tier);
+  repo.slice("s-1", tier, o);
   return repo;
 }
 
@@ -1416,8 +1433,8 @@ describe("T3/T4 routing guard", () => {
     assertGuard(repo.preflight("review", { cwd: tree }), "tier_routing", "implement");
   });
 
-  test("27: tests, documents and build files need no implement run", () => {
-    const files = { "tests/test_app.py": "", "docs/guide.md": "", "build.gradle.kts": "", "tck/run.py": "" };
+  test("27: tests, documents and the settings of a tool need no implement run, but a build manifest does", () => {
+    const files = { "tests/test_app.py": "", "docs/guide.md": "", "vite.config.ts": "", "tck/run.py": "" };
     const review = (test_paths) => {
       const repo = slicedRepo("T3-cross-file", files);
       repo.slice("s-1", "T3-cross-file", { test_paths });
@@ -1426,6 +1443,7 @@ describe("T3/T4 routing guard", () => {
     assert.equal(review(), 76, "tck/ is not known to hold tests");
     assert.equal(review(["tck"]), 0);
     assert.equal(review(["**"]), 76, "a pattern for everything declares nothing");
+    assertGuard(slicedRepo("T3-cross-file", { "build.gradle.kts": "" }).preflight("review"), "tier_routing", "implement");
   });
 
   test("28: after an implement run, small edits by others do not bring the guard back", () => {
@@ -1448,8 +1466,9 @@ describe("T3/T4 routing guard", () => {
     assertGuard(repo.preflight("review"), "tier_routing", "implement");
   });
 
-  test("30: lower tiers and repositories without a swarm are not guarded, and what is no tier counts as T4", () => {
+  test("30: a small T1 change and repositories without a swarm are not guarded, and what is no tier counts as T4", () => {
     for (const tier of ["T1-trivial", "T2-localized"]) assert.equal(slicedRepo(tier).preflight("review").code, 0, tier);
+    assertGuard(slicedRepo("T2-localized", undefined, { routed: false }).preflight("review"), "tier_routing", "implement");
     for (const tier of ["", "unspecified", "high", "t3"]) assertGuard(slicedRepo(tier).preflight("review"), "architect_routing", "architect");
     let repo = slicedRepo();
     repo.slice("s-1", "T3-cross-file", { branch: "feat/other" });
@@ -1971,18 +1990,25 @@ describe("helpers for hooks", () => {
       ["src/app.py", true, ["**", "*", "**/*", ".", "**/*.py", "../src", ""]],
       ["src/app.py", false, ["src/*.py"]],
       ["src/sub/app.py", true, ["src/*.py"]],
-      ["build.gradle.kts", false],
-      ["buildSrc/settings.gradle", false],
+      // Configuration that decides what is built, shipped or allowed is changed as code is.
+      ["build.gradle.kts", true],
+      ["buildSrc/settings.gradle", true],
+      [".github/workflows/ci.yml", true],
+      [".github/workflows/README.md", false],
+      ["src/main/resources/application-security.yml", true],
+      ["tests/fixtures/package.json", false],
+      ["package.json", true, ["package.json"]],
+      ["gradle.properties", false],
       ["vite.config.ts", false],
       ["eslint.config.mjs", false],
       [".eslintrc.cjs", false],
       [".gitignore", false],
-      ["Makefile", false],
+      ["Makefile", true],
       ["src/config.ts", true],
       ["package-lock.json", false],
       ["pnpm-lock.yaml", false],
       ["Cargo.lock", false],
-      ["pom.xml", false],
+      ["pom.xml", true],
       ["db/migrations/001.sql", true],
       ["proto/v1/api.proto", true],
       ["scripts/deploy.sh", true],
@@ -2078,19 +2104,18 @@ describe("helpers for hooks", () => {
     assert.deepEqual(pick(hook(true)), [false, false, 0, false, null], "the same code again is no other attempt");
     repo.edit({ "tests/app.test.py": "assert False\n" });
     assert.deepEqual(pick(hook(true)), [false, false, 0, false, null], "test-only edits do not count as fix attempts");
-    assert.deepEqual(pick(hook(true, "a")), [false, true, 1, false, null]);
-    const second = hook(true, "b");
-    assert.deepEqual(pick(second), [false, true, 2, true, "directive"]);
-    assert.equal(second.breaker.rule, "neon_test_stall");
-    assert.equal(second.breaker.required_action, "implement");
+    const first = hook(true, "a");
+    assert.deepEqual(pick(first), [false, true, 1, true, "directive"]);
+    assert.equal(first.breaker.rule, "neon_test_stall");
+    assert.equal(first.breaker.required_action, "implement");
     assert.equal(repo.preflight("review").code, 0);
-    assert.equal(repo.cb(["gate"]).status, 0);
+    assert.equal(repo.cb(["gate"]).status, 75, "what was directed has to be answered before anything ships");
 
     assert.deepEqual(pick(hook(false)), [false, false, 0, false, "directive"], "no error seen resets the counter, and closes nothing");
     assert.equal(repo.state().tests.last, null);
-    hook(true, "c");
-    for (const change of ["d", "e", "f"]) assert.equal(hook(true, change).tripped, false);
-    assert.deepEqual(pick(hook(true, "g")), [false, true, 4, true, "block"]);
+    assert.deepEqual(pick(hook(true, "c")), [true, false, 0, false, "directive"]);
+    assert.deepEqual(pick(hook(true, "d")), [false, true, 1, false, "directive"], "it is open already");
+    assert.deepEqual(pick(hook(true, "e")), [false, true, 2, true, "block"]);
     assert.equal(repo.preflight("review").code, 76);
     assert.equal(repo.cb(["gate"]).status, 75);
     assert.equal(repo.implement().code, 0, "what the breaker asks for may run");
@@ -2100,10 +2125,8 @@ describe("helpers for hooks", () => {
     // A new file that git does not track yet is changed code as well.
     hook(true);
     repo.edit({ "src/new.py": "1\n" });
-    assert.equal(hook(true).reds, 1);
-    repo.edit({ "src/new.py": "2\n" });
     const again = hook(true);
-    assert.deepEqual([again.reds, again.breaker.level], [2, "directive"]);
+    assert.deepEqual([again.reds, again.breaker.level], [1, "directive"]);
     assert.equal(again.breaker.required_action, "architect", "an implement run was the last fix already");
     assert.equal(repo.test(...PASS).status, 0);
     assert.equal(repo.state().breaker, null);
@@ -2289,6 +2312,9 @@ const approving = (repo, overrides = {}) => ({
   actual_models: ["claude-haiku-5-5", "claude-opus-5-6-20261101"],
   not_checked_count: 0,
   not_checked_material: 0,
+  reviewed_files_count: 1,
+  minor_undisposed: 0,
+  open_suspected: 0,
   ...overrides,
 });
 
@@ -2420,6 +2446,7 @@ describe("what a receipt is about", () => {
     const unknown = [
       "session_origin_role", "head_sha", "base_sha", "tree", "patch_id", "schema_sha256", "cli_exit_code", "open_minor",
       "not_checked_count", "not_checked_material", "verdict", "open_blocking",
+      "reviewed_files_count", "minor_undisposed", "open_suspected", "cli_version",
     ];
     for (const field of unknown) assert.equal(refused[field], null, field);
     assert.deepEqual([refused.receipt_version, refused.independence, refused.status], [2, "fresh", "breaker_refused"]);
@@ -2672,6 +2699,9 @@ describe("approval", () => {
       ["schema_mismatch", { schema_sha256: digest("sha256", "{}") }],
       ["material_unchecked", { not_checked_material: 1 }],
       ["material_unchecked", { not_checked_material: null }],
+      ["reviewed_files_missing", { reviewed_files_count: 0 }],
+      ["reviewed_files_missing", { reviewed_files_count: null }],
+      ["reviewed_files_missing", { reviewed_files_count: true }],
       ["unbound_receipt", { tree: zeros, patch_id: ones }],
       ["unbound_receipt", { tree: null, patch_id: "empty" }],
       ["partial_diff", { base_sha: null }],
@@ -3230,6 +3260,7 @@ describe("tiers that fail closed", () => {
     assert.equal(repo.preflight("review", { base: "develop" }).code, 76);
 
     assert.equal(repo.cb(["slice-init", "--id", "s-1", "--tier", "T2-localized", "--allowed", "src"]).status, 0);
+    repo.seedImplement("s-1");
     assert.equal(repo.preflight("review", { base: "develop" }).code, 0);
     assert.equal(repo.cb(["gate", "--base", "develop"]).status, 0);
   });
@@ -4118,11 +4149,12 @@ describe("Wave 1 Final Fresh-Review regressions (QF-01, QF-02, QF-03, QF-07)", (
     assert.ok(!readJson(breakerFile).slices["s-1"].contract_waived, "live s-1 must remain protected");
   });
 
-  test("QF-14: approving s-1 does not create or close an untouched planned T2 slice s-9 and respects elevated T3->T4 tiers", () => {
+  test("QF-14: approving s-1 does not create or close an untouched planned slice s-9 and respects elevated T3->T4 tiers", () => {
     const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
     assert.equal(repo.implement({ slice: "s-1" }).code, 0);
-    // Add an untouched planned T2 slice s-9 on the same branch before approving s-1
-    repo.slice("s-9", "T2-localized", { allowed_paths: ["src/**"] });
+    // Add an untouched planned slice s-9 on the same branch before approving s-1. It is T1: from T2 on, a planned slice
+    // waits for its own implement run, and the review with it.
+    repo.slice("s-9", "T1-trivial", { allowed_paths: ["src/**"] });
 
     const rev = repo.review([], { receipt: approving(repo) });
     assert.equal(rev.code, 0);
@@ -5101,5 +5133,368 @@ out(cb._new_severe(before, st))
       git(repo.work, "checkout", "-qb", "hotfix/b", "refs/remotes/origin/1.0.x");
       assert.equal(repo.cb(["gate"]).status, 0, "R3-F-26: sibling hotfix cut from 1.0.x must not inherit hotfix/a breaker");
     }
+  });
+});
+
+describe("Wave 3 R9 — sensitive configuration and evidence for a design", () => {
+  const SENSITIVE = {
+    ci: [
+      ".github/workflows/ci.yml", "./.github/workflows/CI.yml", ".github/actions/setup/action.yml", ".gitea/workflows/a.yaml",
+      ".forgejo/workflows/a.yaml", ".circleci/config.yml", ".gitlab-ci.yml", "azure-pipelines.yaml", "Jenkinsfile", "ops/Jenkinsfile",
+    ],
+    build: [
+      "package.json", "web/package.json", "pnpm-workspace.yaml", "pom.xml", "Cargo.toml", "pyproject.toml", "go.mod",
+      "gradle/libs.versions.toml", "Makefile", "GNUmakefile", "build.gradle", "app/build.gradle.kts", "settings.gradle",
+      "Dockerfile", "Dockerfile.prod", "app.dockerfile", "Containerfile", "compose.yaml", "docker-compose.prod.yml",
+    ],
+    infra: ["main.tf", "envs/prod.tfvars", "deploy/k8s/app.yaml", "helm/app/values.yaml"],
+    control: [
+      "hooks.json", "plugins/x/hooks.json", "schemas/event.json", "api/schemas/v1/order.avsc", ".claude-plugin/plugin.json",
+      "x/.codex-plugin/plugin.json", ".claude/settings.json", ".claude/settings.local.json", ".mcp.json",
+    ],
+    security: [
+      "CODEOWNERS", ".github/CODEOWNERS", "policy/authz.rego", "rules.cedar", "security.yml", "app-auth.json", "rbac.prod.toml",
+      "config/cors.json", "src/main/resources/application-security.yml", "oauth2.yaml",
+    ],
+    "": [
+      "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "poetry.lock", "gradlew", "src/schemas/user.ts",
+      "retry-policy.yaml", "author.json", "locales/en/auth.json", "src/i18n/security.json", ".github/workflows/README.md",
+      "k8s/diagram.png", "docs/.github/workflows/ci.yml", "sub/.gitlab-ci.yml", "src/app.py", "tsconfig.json",
+    ],
+  };
+
+  test("W3-R9-01: every rule of sensitive_kind, and what looks like one", () => {
+    const rows = Object.entries(SENSITIVE).flatMap(([kind, files]) => files.map((file) => [file, kind]));
+    for (const python of new Set(["python3", STOCK_PYTHON])) {
+      const body = "out([[cb.sensitive_kind(f), *cb.classify_path(f)] for f in json.loads(sys.argv[1])])";
+      const found = py(body, [JSON.stringify(rows.map(([file]) => file))], { python });
+      for (const [i, [file, kind]] of rows.entries()) {
+        assert.equal(found[i][0], kind, `${python}: ${file}`);
+        if (kind) assert.deepEqual(found[i].slice(1), [true, "sensitive_config"], `${python}: ${file}`);
+        else assert.notEqual(found[i][2], "sensitive_config", `${python}: ${file}`);
+      }
+    }
+  });
+
+  test("W3-R9-02: what lies among tests is a test, and test_paths hide no sensitive configuration", () => {
+    const rows = [
+      ["tests/fixtures/package.json", null, false, "test_directory"],
+      ["src/test/resources/auth.yml", null, false, "jvm_test_source_set"],
+      ["src/main/resources/auth.yml", null, true, "sensitive_config"],
+      ["package.json", ["package.json"], true, "sensitive_config"],
+      [".github/workflows/ci.yml", [".github"], true, "sensitive_config"],
+      ["src/app.py", ["src/app.py"], false, "test_paths"],
+      ["vite.config.ts", null, false, "build_config"],
+      ["src/data.json", null, false, "non_source"],
+    ];
+    const body = "out([list(cb.classify_path(f, test_paths=t)) for f, t, *_ in json.loads(sys.argv[1])])";
+    assert.deepEqual(py(body, [JSON.stringify(rows)]), rows.map(([, , ...expected]) => expected));
+  });
+
+  test("W3-R9-03: a T3 slice that may change an auth surface begins with the architect", () => {
+    const repo = new Repo();
+    repo.slice("s-1", "T3-cross-file", { allowed_paths: ["src/auth/**", "docs/auth/**", "tests/auth/**"] });
+    const early = repo.preflight("implement");
+    assertGuard(early, "architect_routing", "architect");
+    assert.match(early.cb.reason, /surface:auth:src\/auth/);
+    assert.deepEqual(early.cb.routing.arch_required, ["surface:auth:src/auth"], "documents and tests are no surface");
+    assert.equal(repo.run("architect").code, 0);
+    assert.equal(repo.preflight("implement").code, 0);
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.state().slices["s-1"].arch_routed, "architect");
+
+    // A design from before the first touch counts here as it does for T4. A narrower contract takes nothing back.
+    const before = new Repo();
+    before.slice("s-1", "T3-cross-file", { allowed_paths: ["src/auth/**"] });
+    write(path.join(before.git, "collab/telemetry/runs.jsonl"), `${JSON.stringify({ role: "architect", status: "ok", slice_id: "s-1", branch: "" })}\n`);
+    assert.equal(before.preflight("implement").code, 0);
+    const narrowed = new Repo();
+    narrowed.slice("s-1", "T3-cross-file", { allowed_paths: ["k8s/**"] });
+    assertGuard(narrowed.preflight("implement"), "architect_routing", "architect");
+    narrowed.slice("s-1", "T3-cross-file", { allowed_paths: ["src/**"] });
+    assertGuard(narrowed.preflight("implement"), "architect_routing", "architect");
+
+    // What has changed before the first implement run says as much as the contract does.
+    const changed = slicedRepo("T3-cross-file", { "src/session/AuthService.ts": "1\n", "src/app.py": "x = 1\n" });
+    const asked = changed.preflight("implement");
+    assertGuard(asked, "architect_routing", "architect");
+    assert.match(asked.cb.reason, /surface:auth:src\/session\/AuthService\.ts/);
+    assert.equal(asked.cb.routing.arch_required, undefined, "evidence of a change is never stored");
+  });
+
+  test("W3-R9-04: requires_architect asks for a design at every tier, and has to be a boolean", () => {
+    const repo = slicedRepo("T1-trivial", undefined, { requires_architect: true });
+    for (const role of ["implement", "review"]) assertGuard(repo.preflight(role), "architect_routing", "architect");
+    assert.equal(repo.cb(["gate"]).status, 75);
+    assert.equal(repo.run("architect").code, 0);
+    assert.equal(repo.preflight("review").code, 0);
+    assert.equal(repo.cb(["gate"]).status, 0);
+
+    for (const [value, code] of [[true, 0], [false, 0], ["yes", 64], [1, 64], [null, 64]]) {
+      const file = repo.slice("s-2", "T1-trivial", { requires_architect: value });
+      const r = spawnSync(STOCK_PYTHON, [...PY_FLAGS, SLICE_CHECK, "validate", file], { encoding: "utf8" });
+      assert.equal(r.status, code, `${JSON.stringify(value)}: ${r.stderr}`);
+      if (code) assert.match(r.stderr, /requires_architect must be a boolean/);
+    }
+  });
+
+  test("W3-R9-05: a plain T3 slice is implemented without a design, and slice-init says when its paths tell nothing", () => {
+    const init = (repo, ...args) => repo.cb(["slice-init", "--id", "s-1", "--tier", "T3-cross-file", "--gate", "unit=true", "--force", ...args]);
+    const repo = new Repo();
+    const wide = init(repo, "--allowed", "**");
+    assert.equal(wide.status, 0, wide.stderr);
+    assert.equal(
+      wide.stderr,
+      "WARNING: allowed_paths names no surface, so architect evidence cannot be read from it; pass --requires-architect or narrow the paths\n",
+    );
+    repo.commit({ "src/app.py": "x = 1\n" });
+    assert.equal(repo.preflight("implement").code, 0);
+
+    const file = path.join(repo.git, "collab/slices/s-1.json");
+    assert.equal(init(repo, "--allowed", "src/**").stderr, "");
+    assert.equal("requires_architect" in readJson(file), false);
+    assert.equal(init(repo, "--allowed", "**", "--requires-architect").stderr, "");
+    assert.equal(readJson(file).requires_architect, true);
+    assertGuard(repo.preflight("implement"), "architect_routing", "architect");
+  });
+
+  test("W3-R9-06: a change that outgrows its implement run needs another one", () => {
+    const repo = slicedRepo("T2-localized");
+    assert.equal(repo.implement().code, 0);
+    assert.deepEqual(repo.state().implemented, { head: git(repo.work, "rev-parse", "HEAD"), files: { "src/app.py": 2 } });
+    assert.equal(repo.test(...PASS).status, 0);
+    repo.edit({ "src/n1.py": "1\n", "src/n2.py": "2\n" });
+    assert.equal(repo.preflight("review").code, 0, "two new files are a detail");
+    assert.equal(repo.cb(["gate"]).status, 0);
+
+    repo.edit({ "src/n3.py": "3\n" });
+    const grown = repo.preflight("review");
+    assertGuard(grown, "tier_routing", "implement");
+    assert.match(grown.cb.reason, /outgrown its implement run, 3 new production files/);
+    const held = repo.cb(["gate"]);
+    assert.equal(held.status, 75);
+    assert.match(held.stdout, /^HOLD: T2\/T3\/T4 slice without an implement run$/m);
+
+    for (const n of [1, 2, 3]) fs.rmSync(path.join(repo.work, `src/n${n}.py`));
+    assert.equal(repo.preflight("review").code, 0);
+    repo.edit({ ".github/workflows/ci.yml": "on: push\n" });
+    const workflow = repo.preflight("review");
+    assertGuard(workflow, "tier_routing", "implement");
+    assert.match(workflow.cb.reason, /new sensitive_config file \.github\/workflows\/ci\.yml/);
+
+    // The user may let it go, and the next implement run answers for it as well.
+    const waived = slicedRepo("T2-localized");
+    assert.equal(waived.implement().code, 0);
+    assert.equal(waived.test(...PASS).status, 0);
+    waived.edit({ "src/app.py": `${"y = 1\n".repeat(250)}` });
+    assert.match(waived.preflight("review").cb.reason, /more changed lines/);
+    assert.equal(waived.override("read it myself", { slice: "s-1" }).status, 0);
+    assert.equal(waived.state().implemented, null);
+    assert.equal(waived.preflight("review").code, 0);
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.preflight("review").code, 0);
+  });
+});
+
+describe("Wave 3 R10 — a T2 slice is routed, and a change has a lowest tier of its own", () => {
+  test("W3-R10-01: production code of a T2 slice waits for its implement run", () => {
+    const repo = slicedRepo("T2-localized", undefined, { routed: false });
+    const refused = repo.preflight("review");
+    assertGuard(refused, "tier_routing", "implement");
+    assert.deepEqual(refused.cb.routing, { slice_id: "s-1", tier: "T2-localized", routed: null });
+    const held = repo.cb(["gate"]);
+    assert.equal(held.status, 75);
+    assert.equal(held.stdout.split("\n")[0], "HOLD: T2/T3/T4 slice without an implement run");
+    assert.equal(repo.implement().code, 0);
+    assert.equal(repo.preflight("review").code, 0);
+    assert.equal(repo.cb(["gate"]).status, 0);
+
+    assert.equal(slicedRepo("T2-localized", { "docs/a.md": "a\n" }, { routed: false }).preflight("review").code, 0);
+  });
+
+  test("W3-R10-03: a T1 slice does not cover a change that is none of T1, for as long as it is none", () => {
+    const repo = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n", "src/b.py": "b = 1\n" });
+    const refused = repo.preflight("review");
+    assertGuard(refused, "tier_routing", "implement");
+    assert.deepEqual(refused.cb.routing, { slice_id: "s-1", tier: "T1-trivial", routed: null, effective_tier: "T2-localized" });
+    assert.match(refused.stderr, /tier=T1-trivial effective_tier=T2-localized$/m);
+    assert.match(refused.cb.reason, /counts as T2-localized by 2 production files/);
+    assert.equal(repo.cb(["gate"]).status, 75);
+    assert.doesNotMatch(JSON.stringify(repo.state() ?? {}), /effective_tier|T2-localized/, "it is asked of the change each time");
+
+    git(repo.work, "rm", "-q", "src/b.py");
+    git(repo.work, "commit", "-qm", "take it back");
+    assert.equal(repo.preflight("review").code, 0);
+    assert.equal(repo.cb(["gate"]).status, 0);
+
+    // Only whoever names the slice waives what no contract asks for.
+    const waived = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n", "src/b.py": "b = 1\n" });
+    assert.equal(waived.override("two one-line files").status, 1);
+    assert.equal(waived.override("two one-line files", { slice: "s-1" }).status, 0);
+    assert.equal(waived.preflight("review").code, 0);
+
+    // Nobody ships a T1 change that cannot be told, but it may be reviewed.
+    const unknown = slicedRepo("T1-trivial");
+    git(unknown.work, "branch", "-m", "main", "develop");
+    assert.equal(unknown.preflight("review").code, 0);
+    const held = unknown.cb(["gate"]);
+    assert.equal(held.status, 75);
+    assert.match(held.stdout, /^HOLD: cannot determine the base of this change; pass -M <base>\n/);
+    assert.equal(unknown.cb(["gate", "--base", "develop"]).status, 0);
+  });
+
+  test("W3-R10-05: a T2 slice that was closed without an implement run stays closed until its contract changes", () => {
+    const repo = slicedRepo("T2-localized");
+    assert.equal(repo.review([], { receipt: approving(repo) }).code, 0);
+    const state = repo.state();
+    assert.equal(state.slices["s-1"].closed, true);
+    // As a version left it that asked no T2 slice for one.
+    state.slices["s-1"].routed = null;
+    delete state.continuation;
+    delete state.implemented;
+    write(repo.scopeFile(), JSON.stringify(state));
+    fs.rmSync(path.join(repo.git, "collab/telemetry/runs.jsonl"));
+    assert.equal(repo.preflight("review").code, 0);
+    assert.equal(repo.cb(["gate"]).status, 0);
+    assert.equal(repo.state().slices["s-1"].closed, true);
+
+    repo.slice("s-1", "T2-localized", { routed: false, allowed_paths: ["src/**"] });
+    assertGuard(repo.preflight("review"), "tier_routing", "implement");
+    assert.equal(repo.cb(["gate"]).status, 75);
+    assert.equal(repo.state().slices["s-1"].closed, false);
+  });
+});
+
+describe("Wave 3 R11, R12 and R14 — runs that were cut short, red tests, and what a reviewer has read", () => {
+  test("W3-R11-01: an implement run that was cut short is continued, and counts once it has finished", () => {
+    const repo = slicedRepo("T2-localized", undefined, { routed: false });
+    const one = repo.implement({ status: "timeout", cost: 0 });
+    assert.equal(one.code, 0, one.stderr);
+    const next = (n, status, sid) =>
+      `IMPLEMENT_CONTINUES ${n}/3 status=${status}: resume with claude-run.sh implement -r ${sid}, or start a fresh implement run\n`;
+    assert.equal(one.stderr, next(1, "timeout", one.sid));
+    const { ts, ...cut } = repo.state().continuation;
+    assert.match(ts, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    assert.deepEqual(cut, { count: 1, session_id: one.sid, status: "timeout" });
+    assert.deepEqual(repo.state().implement, { pending: null, fix_ok: false, stalls: 0 });
+
+    const again = repo.implement({ resume: one.sid, status: "error_max_budget_usd" });
+    assert.equal(again.code, 0, "nothing was built yet that somebody could verify");
+    assert.equal(again.stderr, next(2, "error_max_budget_usd", one.sid));
+    assert.equal(repo.state().slices["s-1"].routed, null);
+    assertGuard(repo.preflight("review"), "tier_routing", "implement");
+
+    const done = repo.implement({ resume: one.sid });
+    assert.equal(done.code, 0, done.stderr);
+    assert.equal(repo.state().slices["s-1"].routed, "implement");
+    assert.equal(repo.state().continuation, null);
+    assert.deepEqual(repo.state().implement, { pending: "build", fix_ok: false, stalls: 0 });
+  });
+
+  test("W3-R11-02: the third run in a row that was cut short goes to the architect", () => {
+    const repo = new Repo();
+    const cut = (status = "timeout") => repo.implement({ status });
+    assert.deepEqual([cut(), cut("error_max_budget_usd")].map((r) => r.code), [0, 0]);
+    const third = cut();
+    assert.deepEqual([third.code, third.cb.rule, third.cb.required_action, third.cb.tripped], [76, "implement_runaway", "architect", true]);
+    assert.match(third.cb.reason, /3 continuations in a row/);
+    assert.equal(repo.preflight("implement").code, 76);
+    assert.equal(repo.run("architect").code, 0);
+    assert.deepEqual([repo.state().breaker, repo.state().continuation], [null, null]);
+    assert.equal(cut().code, 0);
+
+    // One that finishes in between begins the count anew, and one that fails otherwise ends it as a stall.
+    const mended = new Repo();
+    for (let i = 0; i < 2; i++) assert.equal(mended.implement({ status: "timeout" }).code, 0);
+    assert.equal(mended.implement().code, 0);
+    assert.equal(mended.test(...PASS).status, 0);
+    assert.equal(mended.implement({ status: "timeout" }).code, 0);
+    assert.equal(mended.state().continuation.count, 1);
+    assert.equal(mended.implement({ status: "breaker_refused", cost: 0 }).code, 0);
+    assert.equal(mended.state().continuation.count, 1, "that one never got to work");
+    assert.equal(mended.implement({ status: "api_error" }).code, 0);
+    assert.deepEqual([mended.state().continuation, mended.state().implement.stalls], [null, 1]);
+
+    // To leave the slice is something else, however the run has ended.
+    const left = new Repo();
+    assert.equal(left.implement({ status: "timeout" }).code, 0);
+    assert.equal(left.implement({ status: "timeout", scopeViolated: true }).cb.rule, "scope_violation");
+    assert.equal(left.state().continuation, null);
+
+    for (const broken of [{ continuation: { count: "1" } }, { continuation: [] }, { implemented: { head: 1, files: {} } }, { implemented: { head: "", files: { a: "1" } } }]) {
+      write(left.scopeFile(), JSON.stringify({ ...left.state(), breaker: null, ...broken }));
+      assert.equal(left.preflight("review").cb.rule, "state_corrupt", JSON.stringify(broken));
+      write(left.scopeFile("branch:feat/sample"), JSON.stringify({ ...left.state(), continuation: null, implemented: null }));
+    }
+  });
+
+  test("W3-R12-03: `test --` counts a red as a hook does, unless an implement run waits for it", () => {
+    const repo = new Repo();
+    assert.equal(repo.test(...RED).status, 3);
+    assert.deepEqual([repo.state().tests.last, repo.state().tests.reds, repo.state().breaker], ["red", 0, null], "the first one is free");
+    assert.equal(repo.test(...RED).status, 3);
+    assert.equal(repo.state().breaker, null, "nothing has changed since");
+
+    repo.edit({ "src/app.py": "a\n" });
+    const directed = repo.test(...RED);
+    assert.equal(directed.status, 3);
+    assert.match(directed.stderr, /^CIRCUIT_BREAKER_DIRECTIVE .*rule=neon_test_stall required_action=implement /m);
+    assert.deepEqual([repo.state().tests.reds, repo.state().breaker.level], [1, "directive"]);
+    assert.match(repo.cb(["gate"]).stdout, /^HOLD: circuit breaker directive is unresolved\n/);
+
+    // Whatever was killed or never began says nothing about the code.
+    repo.edit({ "src/app.py": "b\n" });
+    for (const code of [124, 126, 127, 130, 137, 143]) assert.equal(repo.test("sh", "-c", `exit ${code}`).status, code);
+    assert.equal(repo.state().tests.reds, 1);
+    assert.equal(repo.test(...RED).status, 3);
+    assert.deepEqual([repo.state().tests.reds, repo.state().breaker.level], [2, "block"]);
+    assert.deepEqual(repo.events("trip").map((e) => [e.rule, e.actor]), [["neon_test_stall", "cli:test"], ["neon_test_stall", "cli:test"]]);
+
+    const built = new Repo();
+    assert.equal(built.implement().code, 0);
+    for (const change of ["a", "b", "c"]) {
+      built.edit({ "src/app.py": `${change}\n` });
+      assert.equal(built.test(...RED).status, 3);
+    }
+    assert.deepEqual([built.state().tests.reds, built.state().tests.fp, built.state().breaker], [0, null, null]);
+    assert.equal(built.implement().code, 0);
+    assert.equal(built.state().implement.stalls, 1, "three reds behind one run are one stall");
+  });
+
+  test("a review that does not name a changed file is counted all the same, with a warning", () => {
+    const raw = (reviewed_files) => JSON.stringify({ structured_output: { verdict: "approved", findings: [], reviewed_files } });
+    const files = { "src/app.py": "x = 1\n", "src/b.py": "1\n", "docs/a.md": "a\n" };
+    const repo = slicedRepo("T2-localized", files);
+    const partial = repo.review([], { raw: raw(["./src/b.py:3"]), receipt: approving(repo) });
+    assert.equal(partial.code, 0);
+    assert.match(partial.stderr, /^REVIEW_COVERAGE: 1 changed production file\(s\) not listed$/m);
+    assert.deepEqual(repo.state().review_log.at(-1).missing_reviewed_files, ["src/app.py"]);
+    assert.equal(repo.state().slices["s-1"].closed, true, "it holds nothing back");
+
+    for (const all of [[`${repo.work}/src/app.py`, "src/b.py"], undefined]) {
+      const run = repo.review([], { raw: raw(all), receipt: approving(repo) });
+      assert.doesNotMatch(run.stderr, /REVIEW_COVERAGE/);
+      assert.equal("missing_reviewed_files" in repo.state().review_log.at(-1), false);
+    }
+  });
+
+  test("open minor and suspected findings hold what was approved, behind open findings", () => {
+    const cases = [
+      [{ minor_undisposed: 1 }, "HOLD: minor_undisposed"],
+      [{ minor_undisposed: null }, "HOLD: minor_undisposed"],
+      [{ open_suspected: 2 }, "HOLD: suspected_open"],
+      [{ open_suspected: null }, "HOLD: suspected_open"],
+      [{ minor_undisposed: 1, open_suspected: 1 }, "HOLD: minor_undisposed"],
+    ];
+    for (const [change, word] of cases) {
+      const repo = slicedRepo("T2-localized");
+      const run = repo.review([], { receipt: approving(repo, change) });
+      assert.deepEqual(approve(repo, run.receipt), [75, word], JSON.stringify(change));
+    }
+    const repo = slicedRepo("T2-localized");
+    assert.equal(repo.review([finding("B1")], { receipt: approving(repo) }).code, 0);
+    repo.commit({ "src/app.py": "x = 2\n" });
+    const run = repo.review([], { receipt: approving(repo, { minor_undisposed: 1 }) });
+    assert.deepEqual(approve(repo, run.receipt), [75, "HOLD: open_findings"]);
   });
 });

@@ -51,6 +51,7 @@ const makeFinding = (overrides = {}) => ({
   counterexample: "Calling f(None) raises TypeError",
   fix_guidance: "Guard against None before dereferencing",
   disposition_rationale: "",
+  minor_disposition: "none",
   ...overrides,
 });
 
@@ -110,6 +111,7 @@ class Harness {
       ...BASE_ENV,
       PATH: `${CLAUDE_BIN}:${BASE_ENV.PATH}`,
       AHOO_SWARM_STATE_DIR: this.stateDir,
+      AHOO_SWARM_PASS_ENV: "STUB_CLAUDE_OUTPUT STUB_CLAUDE_SCRIPT", // what the stub of claude needs of this environment
       ...extra,
     };
   }
@@ -123,9 +125,15 @@ class Harness {
     return git(this.work, "branch", "--show-current");
   }
 
-  slice({ slice_id = "s-1", tier = "T2-localized", allowed_paths = ["**"], ...more } = {}) {
+  /** Writes a contract. That of a T2 slice counts as implemented already, unless `routed` is false. */
+  slice({ slice_id = "s-1", tier = "T2-localized", allowed_paths = ["**"], routed = true, ...more } = {}) {
     const file = path.join(this.slices, `${slice_id}.json`);
     write(file, JSON.stringify({ slice_id, tier, branch: this.branch(), allowed_paths, ...more }));
+    if (tier === "T2-localized" && routed) {
+      const ledger = path.join(this.collab, "telemetry/runs.jsonl");
+      fs.mkdirSync(path.dirname(ledger), { recursive: true });
+      fs.appendFileSync(ledger, `${JSON.stringify({ role: "implement", status: "ok", slice_id, branch: "" })}\n`);
+    }
     return file;
   }
 
@@ -177,7 +185,15 @@ class Harness {
     };
   }
 
-  review({ verdict = "approved", findings = [], not_checked = [], ...opts } = {}) {
+  /** What `approval` says of HEAD, which ship-gate.sh asks only behind everything else. */
+  approval(receiptPath) {
+    const bound = JSON.parse(this.cb("binding", "--base", "main").stdout);
+    const code = ["--tree", bound.tree, "--patch-id", bound.patch_id];
+    return this.cb("approval", ...code, "--base", "main", "--receipt", receiptPath);
+  }
+
+  /** With `reviewed_files: null` the reviewer does not say at all what it has read. */
+  review({ verdict = "approved", findings = [], not_checked = [], reviewed_files = ["src/app.py"], ...opts } = {}) {
     return this.runClaude("review", {
       ...opts,
       structuredOutput: {
@@ -185,12 +201,13 @@ class Harness {
         summary: verdict === "approved" ? "Looks good." : "Blocking issue found.",
         findings,
         checked_sound: ["src/app.py"],
+        ...(reviewed_files === null ? {} : { reviewed_files }),
         not_checked,
       },
     });
   }
 
-  rereview(sid, { verdict = "approved", findings = [], not_checked = [], args = [], ...opts } = {}) {
+  rereview(sid, { verdict = "approved", findings = [], not_checked = [], reviewed_files = ["src/app.py"], args = [], ...opts } = {}) {
     return this.runClaude("rereview", {
       ...opts,
       args: ["-r", sid, ...args],
@@ -199,6 +216,7 @@ class Harness {
         summary: verdict === "approved" ? "Resolved." : "Still open.",
         findings,
         checked_sound: ["src/app.py"],
+        reviewed_files,
         not_checked,
       },
     });
@@ -894,8 +912,8 @@ describe("Wave 1 R13 — isolated blind review tree across two rounds and ship f
     assert.equal(gate.status, 0, gate.stdout + gate.stderr);
     assert.match(gate.stdout, /SHIP_GATE_OK/);
 
-    // Verify telemetry runs live in the author repo
-    const runs = readLines(path.join(h.collab, "telemetry/runs.jsonl"));
+    // Verify telemetry runs live in the author repo, behind the implement run that slice() has put there
+    const runs = readLines(path.join(h.collab, "telemetry/runs.jsonl")).filter((x) => x.role !== "implement");
     assert.equal(runs.length, 3);
     assert.deepEqual(
       runs.map((x) => x.role),
@@ -1111,5 +1129,91 @@ describe("Wave 2 R4 — end-to-end dual-model critic & tiered fresh review throu
       assert.equal(ok.status, 0, ok.stdout + ok.stderr);
       assert.match(ok.stdout, /SHIP_GATE_OK/);
     }
+  });
+});
+
+describe("Wave 3 R10 & R14 — the lowest tier of a change, and what a review has to say before it ships", () => {
+  test("W3-R10-04: a T2 slice that changes a workflow is shipped as T3, with a critic and a gate", () => {
+    const h = new Harness("feat/w3-r10-04");
+    const file = h.slice();
+    write(path.join(h.work, ".github/workflows/ci.yml"), "on: push\n");
+    h.commit("add a workflow");
+    const rev = h.review({ reviewed_files: ["src/app.py", ".github/workflows/ci.yml"] });
+    assert.equal(rev.status, 0, rev.stderr);
+
+    const held = h.approval(rev.receiptPath);
+    assert.equal(held.status, 75, held.stdout + held.stderr);
+    assert.match(held.stdout, /^HOLD: critic_missing a T3 change /);
+
+    const evidence = h.cb("evidence", "--base", "main", "--slice-file", file);
+    assert.equal(evidence.status, 1, evidence.stdout + evidence.stderr);
+    assert.match(evidence.stdout, /^MISSING_GATE_EVIDENCE gate=- reason=missing_gates .*slice=s-1$/m);
+    const gate = h.shipGate(rev.receiptPath);
+    assert.equal(gate.status, 1, gate.stdout + gate.stderr);
+    assert.match(gate.stdout + gate.stderr, /missing_gates/);
+
+    // One gate is enough, of whichever slice.
+    h.slice({ acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    const other = h.slice({ slice_id: "s-2", tier: "T1-trivial" });
+    assert.equal(h.cb("test", "--gate", "unit", "--slice", "s-1").status, 0);
+    const proven = h.cb("evidence", "--base", "main", "--slice-file", file, "--slice-file", other);
+    assert.equal(proven.status, 0, proven.stdout + proven.stderr);
+  });
+
+  test("W3-R14-01: a reviewer who lists no file has approved nothing, unless there was none", () => {
+    const listed = (reviewed_files) => {
+      const h = new Harness("feat/w3-r14-01");
+      h.slice();
+      const rev = h.review({ reviewed_files });
+      return [h.approval(rev.receiptPath), h.shipGate(rev.receiptPath)];
+    };
+    for (const r of listed([])) assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(listed([])[0].stdout, /^REJECT: reviewed_files_missing /);
+    for (const r of listed(null)) assert.equal(r.status, 1, r.stdout + r.stderr);
+
+    const empty = new Harness("feat/w3-r14-01-empty");
+    git(empty.work, "reset", "-q", "--hard", "origin/main");
+    empty.slice();
+    const rev = empty.review({ reviewed_files: [] });
+    assert.equal(rev.receipt.patch_id, "empty");
+    const r = empty.approval(rev.receiptPath);
+    assert.doesNotMatch(r.stdout, /reviewed_files_missing/);
+  });
+
+  test("W3-R14-02: an open minor finding needs a decision and its reason", () => {
+    const minor = (overrides) => makeFinding({ id: "M1", severity: "minor", title: "Unclear name", ...overrides });
+    const ship = (branch, findings) => {
+      const h = new Harness(branch);
+      h.slice();
+      const rev = h.review({ findings });
+      assert.equal(rev.status, 0, rev.stderr);
+      return h.shipGate(rev.receiptPath);
+    };
+    for (const [n, open] of [minor(), minor({ minor_disposition: "accept", disposition_rationale: "fine" })].entries()) {
+      const held = ship(`feat/w3-r14-02-${n}`, [open]);
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, /minor_undisposed/);
+    }
+    const reason = "Only a local variable, and the next refactoring of this module renames it.";
+    const ok = ship("feat/w3-r14-02-ok", [minor({ minor_disposition: "accept", disposition_rationale: reason })]);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /SHIP_GATE_OK/);
+  });
+
+  test("W3-R14-03: what is only suspected is looked into before it ships", () => {
+    const h = new Harness("feat/w3-r14-03");
+    h.slice();
+    const suspected = makeFinding({
+      id: "M1",
+      severity: "minor",
+      evidence: "suspected",
+      minor_disposition: "accept",
+      disposition_rationale: "Could not be reproduced with the inputs that are known here.",
+    });
+    const rev = h.review({ findings: [suspected] });
+    assert.equal(rev.status, 0, rev.stderr);
+    const held = h.shipGate(rev.receiptPath);
+    assert.equal(held.status, 75, held.stdout + held.stderr);
+    assert.match(held.stdout, /suspected_open/);
   });
 });
