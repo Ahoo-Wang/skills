@@ -143,6 +143,9 @@ case $input in
       *[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]* | *[Pp][Uu][Ss][Hh]-[Gg][Aa][Tt][Ee]*) delegate ;;
       *[Cc][Ll][Aa][Uu][Dd][Ee]-[Ee][Xx][Ee][Cc]*) delegate ;;
       *[Cc][Oo][Nn][Ff][Ii][Gg]-[Ee][Nn][Vv]*) delegate ;;
+      # The scripts that read what the user has set in the environment: `env -i ship.sh` names no variable that it drops.
+      *[Ss][Hh][Ii][Pp].[Ss][Hh]* | *[Ss][Hh][Ii][Pp]-[Gg][Aa][Tt][Ee].[Ss][Hh]*) delegate ;;
+      *[Ll][Ee][Aa][Kk]-[Ss][Cc][Aa][Nn].[Ss][Hh]*) delegate ;;
       # The configuration of the user holds for every repository, and git takes `--glob` for `--global`.
       *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--glo* | *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--sy*) delegate ;;
     esac

@@ -2182,6 +2182,60 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     }
   });
 
+  test("NC-01: what the user has set in the environment is not taken away from the scripts that read it", () => {
+    const refused = (name) => new RegExp(`^${name} is a decision of the user[^]*\\nNext: ship\\.sh `);
+    const CHECKS = "AHOO_SWARM_REQUIRED_CHECKS";
+    const SHIP = "ship.sh --base main";
+    const CLEAN = "PATH=/usr/bin:/bin GH_TOKEN=x";
+    const denied = [
+      [`unset ${CHECKS}; ${SHIP}`, CHECKS],
+      [`unset -v ${CHECKS} && ${SHIP}`, CHECKS],
+      [`env -u ${CHECKS} ${SHIP}`, CHECKS],
+      [`env -u${CHECKS} ${SHIP}`, CHECKS],
+      [`env --unset=${CHECKS} ${SHIP}`, CHECKS],
+      [`env --unset ${CHECKS} ${SHIP}`, CHECKS],
+      [`bash -c 'unset ${CHECKS}; ${SHIP}'`, CHECKS],
+      [`env -i ${CLEAN} ${SHIP}`, CHECKS],
+      [`env - ${CLEAN} ${SHIP}`, CHECKS],
+      // The same in other words, and through what stands between.
+      [`unset -- FOO ${CHECKS}; ${SHIP}`, CHECKS],
+      [`unset '${CHECKS}[0]'; ${SHIP}`, CHECKS],
+      [`N=${CHECKS}; unset $N; ${SHIP}`, CHECKS],
+      [`env -u ${CHECKS} bash -c '${SHIP}'`, CHECKS],
+      [`env -S '-u ${CHECKS} ${SHIP}'`, CHECKS],
+      [`env -S "-u '${CHECKS}' ${SHIP}"`, CHECKS],
+      [`env --ignore-environment ${CLEAN} ${SHIP}`, CHECKS],
+      [`env --ignore-e ${CLEAN} ${SHIP}`, CHECKS],
+      [`env -- - ${CLEAN} ${SHIP}`, CHECKS],
+      [`env -S '-i ${CLEAN} ${SHIP}'`, CHECKS],
+      [`env -iS '${SHIP}'`, CHECKS],
+      [`env -i ${CLEAN} bash -c '${SHIP}'`, CHECKS],
+      [`env - ${CLEAN} bash -c 'cd . && eval "${SHIP}"'`, CHECKS],
+      [`env -i ${CLEAN} nohup bash ${PLUGIN}/skills/pr-delivery/scripts/${SHIP}`, CHECKS],
+      [`env -i ${CLEAN} git -c alias.x='!${SHIP}' x`, CHECKS],
+      ["env -i ship-gate.sh main r.json", "HOME"],
+      ["env - leak-scan.sh main", "HOME"],
+      [`env -i python3 ${CB} status`, "HOME"],
+      [`env -u HOME ${SHIP}`, "HOME"],
+      [`unset XDG_CONFIG_HOME; ${SHIP}`, "XDG_CONFIG_HOME"],
+      [`unset GH_REPO; bash -c '${SHIP}'`, "GH_REPO"],
+    ];
+    const allowed = [
+      "unset UNRELATED", "unset -v FOO", "unset HOME; echo ok", "(unset HOME; echo ok); circuit-breaker.py status", "env -i echo ok", "env - echo ok",
+      "env -i bash -c 'echo ok'", "env -u UNRELATED echo ok", "env -u HOME echo ok", "env -i echo ok; circuit-breaker.py status",
+      "env -u UNRELATED circuit-breaker.py status", "unset GIT_DIR; circuit-breaker.py status",
+      `grep -n ${CHECKS} ship.sh`, "env -i grep -n base ship.sh",
+    ];
+    // In a repository without a swarm, `env -i ship.sh` gets past breaker-hook.sh only by the name of the script.
+    for (const [what, repo] of Object.entries({ swarm: slicedRepo("T2-localized"), plain: new Repo() })) {
+      for (const [line, name] of denied) {
+        assertDenied(run(repo.work, line), refused(name), `${what}: ${line}`);
+        assertDenied(run(repo.work, line, {}, { direct: ["python3"] }), refused(name), `${what}, without breaker-hook.sh: ${line}`);
+      }
+      for (const line of allowed) assertAllowed(run(repo.work, line), `${what}: ${line}`);
+    }
+  });
+
   test("W3-R17-07: every denial goes on record with its rule and the name of the tool, and with nothing else of the call", () => {
     const repo = slicedRepo("T1-trivial");
     const push = "git push origin HEAD";

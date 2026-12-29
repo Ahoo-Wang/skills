@@ -466,12 +466,12 @@ class _Command:
 
     __slots__ = (
         "argv", "env", "variables", "cwd", "sure", "before", "after", "keyword", "nested", "redirects", "stdin_bodies",
-        "inside", "fed", "gated",
+        "inside", "fed", "gated", "dropped", "env_cleared",
     )
 
     def __init__(
         self, argv, env, variables, cwd, sure, before="", after="", keyword=False, nested=False, redirects=(),
-        stdin_bodies=(), inside=None, fed=False, gated=False,
+        stdin_bodies=(), inside=None, fed=False, gated=False, dropped=frozenset(), env_cleared=False,
     ) -> None:
         self.argv, self.env = argv, env  # `env` holds only what the command line itself sets
         self.variables = variables  # those of the shell, which only `eval` still sees
@@ -484,12 +484,15 @@ class _Command:
         # Whether more arguments come from elsewhere: behind these (True), or in place of a text among them (that text).
         self.fed = fed
         self.gated = gated  # `circuit-breaker.py test` runs it
+        # What it does not get of the environment outside of the line: the names that `unset` and `env -u` took away, and
+        # whether `env -i` took all of it. `env` cannot tell, because it never had these.
+        self.dropped, self.env_cleared = dropped, env_cleared
 
     def but(self, argv: list, env: dict | None = None, cwd: str | None = None) -> "_Command":
         env, cwd = self.env if env is None else env, self.cwd if cwd is None else cwd
         return _Command(
             argv, env, self.variables, cwd, self.sure, self.before, self.after, self.keyword, self.nested, self.redirects,
-            self.stdin_bodies, self.inside, self.fed, self.gated,
+            self.stdin_bodies, self.inside, self.fed, self.gated, self.dropped, self.env_cleared,
         )
 
     @property
@@ -499,14 +502,20 @@ class _Command:
 
 
 class _State:
-    """What `cd` and `export` change for the commands behind them."""
+    """What `cd`, `export` and `unset` change for the commands behind them."""
 
-    def __init__(self, cwd: str, sure: bool, env: dict, variables: dict, inside: dict | None = None) -> None:
+    def __init__(
+        self, cwd: str, sure: bool, env: dict, variables: dict, inside: dict | None = None,
+        dropped: frozenset = frozenset(), env_cleared: bool = False,
+    ) -> None:
         self.cwd, self.sure, self.env, self.variables = cwd, sure, env, variables
         self.inside = {} if inside is None else inside  # as in _Command, and never a copy
+        self.dropped, self.env_cleared = dropped, env_cleared  # as in _Command
 
     def copy(self) -> "_State":
-        return _State(self.cwd, self.sure, dict(self.env), dict(self.variables), self.inside)
+        return _State(
+            self.cwd, self.sure, dict(self.env), dict(self.variables), self.inside, self.dropped, self.env_cleared
+        )
 
     def expand(self, word: str) -> str:
         """Put in the variables that the command line itself has set. All others stay as they are written."""
@@ -547,19 +556,22 @@ class _State:
                 if argv[0] == "export" and name in self.variables:
                     self.env[name] = self.variables[name]
         elif argv[0] == "unset":
+            self.dropped = self.dropped | _unset_names(argv)
             for word in argv[1:]:
                 self.env.pop(word, None)
                 self.variables.pop(word, None)
 
 
 def _parse(
-    text: str, cwd: str, sure: bool = True, env: dict | None = None, variables: dict | None = None
+    text: str, cwd: str, sure: bool = True, env: dict | None = None, variables: dict | None = None,
+    dropped: frozenset = frozenset(), env_cleared: bool = False,
 ) -> list[_Command]:
     """The simple commands of a command line in order; raises ValueError when it cannot be parsed."""
     scripts: list[str] = []
     clean = _scan(_MARKS_RE.sub("", text), 0, False, scripts)[0]
     commands: list[_Command] = []
-    _collect(clean, scripts, _State(cwd, sure, dict(env or {}), dict(variables or {})), False, commands)
+    state = _State(cwd, sure, dict(env or {}), dict(variables or {}), None, dropped, env_cleared)
+    _collect(clean, scripts, state, False, commands)
     # `{ bash; } <<EOF`: what is fed to a group, any command in it may read.
     loose = [body for c in commands if not c.argv or c.argv[0] in _GROUP_ENDS for body in c.stdin_bodies]
     for c in commands if loose else ():
@@ -628,7 +640,7 @@ def _collect_one(
     commands.append(
         _Command(
             argv, env, variables, state.cwd, state.sure, before, after, keyword, nested, tuple(redirects), tuple(bodies),
-            state.inside,
+            state.inside, dropped=state.dropped, env_cleared=state.env_cleared,
         )
     )
     if before != "||":  # in `cd DIR || exit` the first one is assumed to have worked
@@ -667,6 +679,11 @@ def _options(args: list, short: str = "", long: tuple = ()) -> tuple[list, list]
         options, i = _option_at(args, i, short, long)
         found += options
     return found, args[i:]
+
+
+def _unset_names(argv: list) -> frozenset:
+    """The variables that `unset` takes away, also by their only element: `unset 'X[0]'`."""
+    return frozenset(word.partition("[")[0] for word in _options(argv[1:])[1])
 
 
 def _operands(args: list, short: str = "", long: tuple = ()) -> tuple[list, list]:
@@ -804,29 +821,50 @@ def _is_known(cmd: _Command, word: str) -> bool:
     return _is_literal(word) and not (isinstance(cmd.fed, str) and cmd.fed in word)
 
 
+def _env_options(args: list) -> tuple[list, list]:
+    """_options() for `env`, which reads the text behind `-S` as more of its own arguments, and a `-` alone as `-i`."""
+    import shlex
+
+    found, i = [], 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
+        options, i = ([("-i", "")], i + 1) if args[i] == "-" else _option_at(args, i, *_WRAPPERS["env"])
+        name, value = options[-1]
+        if name in ("-S", "--split-string"):
+            try:
+                words = shlex.split(value)
+            except ValueError:
+                words = value.split()
+            options, args, i = options[:-1], words + args[i:], 0
+        found += options
+    rest = args[i + 1 :] if args[i : i + 1] == ["--"] else args[i:]
+    return (found + [("-i", "")], rest[1:]) if rest[:1] == ["-"] else (found, rest)
+
+
 def _unwrap(cmd: _Command) -> _Command:
     """The command behind `env`, `sudo`, `timeout` and the like."""
     while cmd.argv:
         program, args = cmd.program, cmd.argv[1:]
         if program in ("env", "sudo"):
-            opts, rest = _options(args, *_WRAPPERS[program])
-            env, cwd = dict(cmd.env), cmd.cwd
+            opts, rest = _env_options(args) if program == "env" else _options(args, *_WRAPPERS[program])
+            env, cwd, dropped, env_cleared = dict(cmd.env), cmd.cwd, cmd.dropped, cmd.env_cleared
             for name, value in opts:
                 if name in ("-C", "-D", "--chdir") and _is_literal(value) and (program, name) != ("sudo", "-C"):
                     cwd = _join(cwd, value)
                 elif program == "sudo":
                     continue
                 elif name in ("-i", "--ignore-environment"):
-                    env = {}
+                    env, env_cleared = {}, True
                 elif name in ("-u", "--unset"):
                     env.pop(value, None)
-                elif name in ("-S", "--split-string"):
-                    rest = value.split() + rest
+                    dropped = dropped | {value}
+                elif name.startswith("--") and name not in _WRAPPERS["env"][1]:
+                    env_cleared = True  # it may be `--ignore-e`, which GNU takes for the whole word
             while rest and _ASSIGNMENT_RE.match(rest[0]):
                 name, _, value = rest[0].partition("=")
                 env[name] = value
                 rest = rest[1:]
             cmd = cmd.but(rest, env, cwd)
+            cmd.dropped, cmd.env_cleared = dropped, env_cleared
         elif program in ("flock", "script", "watch"):
             cmd = cmd.but(_started(program, args))
         elif program in _WRAPPERS:
@@ -946,7 +984,9 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
     cmd = _unwrap(cmd)
 
     def script(text: str, variables: dict | None = None, bodies: tuple = ()) -> list[_Command]:
-        inner = _parse(text, cmd.cwd, cmd.sure, cmd.env, variables) if depth < _MAX_DEPTH else []
+        inner = []
+        if depth < _MAX_DEPTH:
+            inner = _parse(text, cmd.cwd, cmd.sure, cmd.env, variables, cmd.dropped, cmd.env_cleared)
         for c in inner:
             if bodies and not c.stdin_bodies and c.before not in _PIPES:
                 c.stdin_bodies = bodies  # `bash -c bash <<EOF`
@@ -1637,7 +1677,7 @@ _USER_VARIABLES = (
     "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
 )
 # Whoever sets HOME for one of these has it read other lists and write its records elsewhere, and with the others git or gh
-# asks another configuration or repository.
+# asks another configuration or repository. To take them away does the same.
 _HOME_READERS = ("ship.sh", "ship-gate.sh", "leak-scan.sh", "circuit-breaker.py")
 _HOME_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "GH_REPO")
 # What these scripts may be given for git: it only leaves out a configuration.
@@ -2983,16 +3023,22 @@ def _judge_program(cb, cmd: _Command) -> dict:
 
 
 def _judge_environment(cmd: _Command) -> dict:
-    """The variables that loosen or skip a guard are for the user to set, outside of what a model runs."""
-    names = set(cmd.env)
+    """The variables that loosen or skip a guard are for the user to set, outside of what a model runs. To take away what the
+    user has set there is no different: without AHOO_SWARM_REQUIRED_CHECKS, ship.sh asks for no check by its name."""
+    names, dropped = set(cmd.env), cmd.dropped
     if cmd.argv[:1] and cmd.argv[0] in ("export", "declare", "typeset", "readonly", "local"):
         names.update(word.partition("=")[0].rstrip("+") for word in cmd.argv[1:])
-    name = next((name for name in _USER_VARIABLES if name in names), "")
+    elif cmd.argv[:1] == ["unset"]:
+        dropped = dropped | _unset_names(cmd.argv)
+    name = next((name for name in _USER_VARIABLES if name in names or name in dropped), "")
     if not name and cmd.program in _HOME_READERS:
         # HOME is exported already, so that `HOME=/x; ship.sh` changes it for the script as well. So may the others be.
-        name = next((name for name in _HOME_VARIABLES if name in names or name in cmd.variables), "")
-        given = (one for one in sorted(names) if one.startswith("GIT_"))
+        changed = names | dropped | set(cmd.variables)
+        name = next((name for name in _HOME_VARIABLES if name in changed), "")
+        given = (one for one in sorted(names) if one.startswith("GIT_"))  # to take one of these away leads nothing astray
         name = name or next((one for one in given if cmd.env.get(one, "") != _HARMLESS_GIT_VARIABLES.get(one)), "")
+        if not name and cmd.env_cleared:
+            name = "AHOO_SWARM_REQUIRED_CHECKS" if cmd.program == "ship.sh" else "HOME"
     return _refuse_variable(name) if name else {}
 
 
@@ -3002,7 +3048,8 @@ def _refuse_variable(name: str) -> dict:
         hint = "claude-run.sh passes on only the variables that claude needs, unless the user names more in AHOO_SWARM_PASS_ENV."
     return _decision(
         "deny",
-        "%s is a decision of the user, who sets it outside of this session. Run the command without it.\nNext: %s" % (name, hint),
+        "%s is a decision of the user, who sets it outside of this session. Run the command without touching it: neither set "
+        "nor unset it, nor clear the environment, as `env -i` does.\nNext: %s" % (name, hint),
     )
 
 
@@ -3908,7 +3955,8 @@ def _aliased(cmd: _Command, depth: int = 0) -> list[_Command]:
     try:
         if given[-1].startswith("!"):  # a command line of the shell, which gets the other arguments behind it
             line = " ".join([given[-1][1:]] + [shlex.quote(arg) for arg in rest[1:]])
-            runs = [run for c in _parse(line, root, cmd.sure, cmd.env) for run in _executed(c)]
+            parsed = _parse(line, root, cmd.sure, cmd.env, None, cmd.dropped, cmd.env_cleared)
+            runs = [run for c in parsed for run in _executed(c)]
         else:
             words = shlex.split(given[-1])
             runs = [cmd.but(cmd.argv[: len(cmd.argv) - len(rest)] + words + rest[1:])] if words else []
