@@ -1,0 +1,580 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, test } from "node:test";
+
+import {
+  SCRIPTS, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, Repo, docsRepo, section, NO_HOME,
+} from "./lib/claude-swarm-gates-helpers.mjs";
+
+describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () => {
+  test("an open scope breaker holds the push until it is resolved", () => {
+    const repo = new Repo();
+    repo.assertOk(repo.shipGate());
+    repo.arm();
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker", { detail: "manual" });
+    assert.match(r.stdout, /HOLD: circuit breaker is OPEN/);
+    assert.match(r.stdout, /scope=branch:feat\/x rule=manual required_action=implement/);
+    const event = repo.lastShipEvent();
+    assert.equal(event.branch, "feat/x");
+    assert.equal(event.tree, git(repo.work, "rev-parse", "HEAD^{tree}"));
+    assert.deepEqual(repo.lastShipEvent(repo.stateDir), event, "the global ledger gets the same event");
+
+    repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a breaker of another branch does not hold", () => {
+    const repo = new Repo();
+    repo.arm({ scope: "branch:feat/y" });
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a breaker of the slice holds when --slice names it", () => {
+    const repo = new Repo();
+    repo.approve();
+    const slice = path.join(repo.out, "s-1.json");
+    write(slice, JSON.stringify({ slice_id: "s-1", tier: "T2-localized", branch: "feat/x", allowed_paths: ["src/app.py"] }));
+    repo.arm({ scope: "slice:s-1", action: "architect" });
+    repo.assertOk(repo.shipGate());
+    const r = repo.shipGate(["--slice", slice]);
+    repo.assertHold(r, "circuit_breaker", { detail: "manual", slice_id: "s-1" });
+    assert.match(r.stdout, /scope=slice:s-1 .*required_action=architect/);
+  });
+
+  test("an open repository breaker holds every branch", () => {
+    const repo = new Repo();
+    repo.approve(); // the breaker refuses every review from then on
+    repo.tripRepo();
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker", { detail: "cli_integrity" });
+    assert.match(r.stdout, /scope=repo rule=cli_integrity required_action=doctor/);
+  });
+
+  test("corrupt state of this scope or of the repository holds, that of another scope only warns", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.arm();
+    const own = repo.scopeFile();
+    fs.writeFileSync(own, "{broken");
+    let r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker", { detail: "state_corrupt" });
+    assert.match(r.stdout, /rule=state_corrupt/);
+
+    fs.renameSync(own, path.join(repo.breakers, "_repo.json"));
+    r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker", { detail: "state_corrupt" });
+    assert.match(r.stdout, /scope=repo rule=state_corrupt/);
+
+    fs.renameSync(path.join(repo.breakers, "_repo.json"), path.join(repo.breakers, "feat-y-0123456789ab.json"));
+    // What was recorded is lost with the state, and nothing else knows the receipt.
+    repo.assertReject(repo.shipGate(), "invalid_or_unbound_receipt", { detail: "unrecorded_receipt" });
+    repo.approve();
+    r = repo.shipGate();
+    repo.assertOk(r);
+    assert.match(r.stderr, /WARNING: breaker state of another scope is corrupt/);
+  });
+
+  test("a breaker that only directs holds the push too, until it is resolved", () => {
+    const repo = new Repo();
+    repo.approve(); // a review that approves clears it
+    repo.arm({ level: "directive" });
+    for (const args of [[], ["--local-only"]]) {
+      const r = repo.shipGate(args);
+      repo.assertHold(r, "circuit_breaker", { detail: "manual" });
+      assert.match(r.stdout, /HOLD: circuit breaker directive is unresolved/);
+    }
+    repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("W3-R12-04: a directive holds with its rule, and a green gate clears it", () => {
+    const repo = new Repo();
+    repo.slice({ slice_id: "s-1", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    repo.mustCb("test", "--gate", "unit");
+    repo.approve({}, { defaultSlice: false });
+    repo.assertOk(repo.shipGate());
+
+    repo.arm({ level: "directive" });
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker", { detail: "manual", slice_id: "s-1" });
+    assert.match(r.stdout, /^HOLD: circuit breaker directive is unresolved\nCIRCUIT_BREAKER_DIRECTIVE scope=branch:feat\/x rule=manual /m);
+
+    repo.mustCb("test", "--gate", "unit");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a check that cannot run holds as well", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.arm({ level: "directive" });
+    const r = repo.shipGate([], { PATH: `${PYTHON_BROKEN}:${ENV.PATH}` });
+    repo.assertHold(r, "circuit_breaker", { detail: "invalid_slice" });
+    assert.match(r.stdout, /HOLD: cannot determine active slice contracts/);
+  });
+
+  test("a synthetic receipt is rejected, however well it is bound, and so is one that nobody recorded", () => {
+    const repo = new Repo();
+    for (const [circuit_breaker, detail] of [
+      [{ synthetic: true, state: "CLOSED" }, "synthetic_receipt"],
+      [{}, "synthetic_receipt"],
+      [null, "synthetic_receipt"],
+      [{ synthetic: false, state: "CLOSED" }, "unrecorded_receipt"],
+      [{ synthetic: false, phase: "record", state: "CLOSED" }, "unrecorded_receipt"],
+    ]) {
+      repo.approve({ circuit_breaker }, { record: false });
+      const r = repo.shipGate();
+      repo.assertReject(r, "invalid_or_unbound_receipt", { detail });
+      assert.match(r.stderr, /REJECT: .*non-synthetic/);
+    }
+    repo.approve();
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("--local-only and AHOO_SWARM_NO_TELEMETRY=1 do not get past an open breaker", () => {
+    const repo = new Repo();
+    const offline = { PATH: `${GH_BROKEN}:${ENV.PATH}` };
+    repo.assertOk(repo.shipGate(["--local-only"], offline));
+    repo.arm();
+    repo.assertHold(repo.shipGate(["--local-only"], offline), "circuit_breaker");
+    const r = repo.shipGate(["--local-only"], { ...offline, AHOO_SWARM_NO_TELEMETRY: "1" });
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+  });
+
+  test("works without HOME, and logs to the repository only", () => {
+    const repo = new Repo();
+    repo.assertOk(repo.shipGate([], NO_HOME));
+    repo.assertOk(repo.shipGate(["--local-only"], NO_HOME));
+    repo.arm();
+    fs.rmSync(repo.stateDir, { recursive: true });
+    repo.assertHold(repo.shipGate([], NO_HOME), "circuit_breaker");
+    assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+
+  test("production code of a T2/T3/T4 slice without its architect or implement run holds, wherever its review came from", () => {
+    /** Approved under a slice that waits for no run, which this one then replaces. */
+    const slicedRepo = (tier, runs = []) => {
+      const repo = new Repo();
+      repo.approve();
+      fs.rmSync(path.join(repo.slices, "s-default.json"));
+      const gates = tier.startsWith("T3") || tier.startsWith("T4") ? [{ id: "unit", argv: ["true"] }] : [];
+      repo.slice({ slice_id: "s-1", tier, routed: false, acceptance_gates: gates });
+      if (gates.length) repo.mustCb("test", "--gate", "unit");
+      const rows = runs.map((role) => ({ role, status: "ok", slice_id: "s-1", branch: "feat/x" }));
+      if (rows.length) writeLines(path.join(repo.telemetry, "runs.jsonl"), rows);
+      return repo;
+    };
+    const repo = slicedRepo("T3-cross-file");
+    for (const args of [[], ["--local-only"]]) {
+      const r = repo.shipGate(args);
+      repo.assertHold(r, "circuit_breaker", { detail: "tier_routing", slice_id: "s-1", tier: "T3-cross-file" });
+      assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1 tier=T3-cross-file/);
+      assert.match(r.stdout, /src\/app\.py/);
+    }
+    repo.mustCb("override", "--scope", "slice:s-1", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+
+    const lower = slicedRepo("T2-localized");
+    const unbuilt = lower.shipGate();
+    lower.assertHold(unbuilt, "circuit_breaker", { detail: "tier_routing", slice_id: "s-1", tier: "T2-localized" });
+    assert.match(unbuilt.stdout, /rule=tier_routing required_action=implement slice=s-1 tier=T2-localized/);
+    const built = slicedRepo("T2-localized", ["implement"]);
+    built.assertOk(built.shipGate());
+    const trivial = slicedRepo("T1-trivial");
+    trivial.assertOk(trivial.shipGate());
+
+    const undesigned = slicedRepo("T4-high-risk", ["implement"]);
+    const r = undesigned.shipGate();
+    undesigned.assertHold(r, "circuit_breaker", { detail: "architect_routing", slice_id: "s-1", tier: "T4-high-risk" });
+    assert.match(r.stdout, /rule=architect_routing required_action=architect slice=s-1 tier=T4-high-risk/);
+    const implemented = slicedRepo("T4-high-risk", ["architect", "implement"]);
+    implemented.assertOk(implemented.shipGate());
+  });
+
+  test("F-16: ship-gate.sh still holds production code after an approved test-only review of an unrouted T3 slice", () => {
+    const repo = new Repo();
+    git(repo.work, "reset", "--hard", "-q", "main");
+    repo.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    write(path.join(repo.work, "tests/test_a.py"), "assert True\n");
+    repo.commit();
+    repo.mustCb("test", "--gate", "unit");
+    repo.approve({}, { defaultSlice: false });
+    repo.assertOk(repo.shipGate());
+
+    write(path.join(repo.work, "src/a.py"), "x = 1\n");
+    repo.commit();
+    repo.approveElsewhere();
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker", { detail: "tier_routing" });
+    assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1/);
+    // Without moving feat/x's scope aside, preflight itself blocks the elsewhere review (QF-15).
+    const qf15 = new Repo();
+    git(qf15.work, "reset", "--hard", "-q", "main");
+    qf15.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    write(path.join(qf15.work, "tests/test_a.py"), "assert True\n");
+    qf15.commit();
+    qf15.mustCb("test", "--gate", "unit");
+    qf15.approve({}, { defaultSlice: false });
+    write(path.join(qf15.work, "src/a.py"), "x = 1\n");
+    qf15.commit();
+    git(qf15.work, "checkout", "-qB", "feat/other");
+    qf15.slice({ slice_id: "s-other", tier: "T1-trivial" });
+    const preRefused = qf15.cb(
+      "preflight", "--role", "review", "--branch", "feat/other", "--base", "origin/main",
+      "--session-id", "sid-evade", "--ticket", path.join(qf15.out, "t-evade.json"), "--receipt", path.join(qf15.out, "r-evade.json"),
+    );
+    assert.equal(preRefused.status, 76, preRefused.stdout + preRefused.stderr);
+    assert.match(preRefused.stderr, /rule=missing_contract/);
+  });
+
+  test("F-18: ship-gate.sh passes a docs-only T3 branch targeting a non-default base branch ahead of main", () => {
+    const repo = new Repo();
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "checkout", "-qb", "develop");
+    write(path.join(repo.work, "src/lib.py"), "lib = 1\n");
+    repo.commit();
+    git(repo.work, "push", "-qu", "origin", "develop");
+    git(repo.work, "checkout", "-qB", "feat/x", "develop");
+    write(path.join(repo.work, "docs/plan.md"), "# plan\n");
+    repo.commit();
+    repo.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    repo.base = "develop";
+    repo.mustCb("test", "--gate", "unit");
+    repo.approve({}, { defaultSlice: false });
+    repo.assertOk(repo.shipGate());
+
+    // Adding production code on feat/x still holds.
+    write(path.join(repo.work, "src/a.py"), "x = 1\n");
+    repo.commit();
+    repo.approveElsewhere();
+    repo.assertHold(repo.shipGate(), "circuit_breaker", { detail: "tier_routing" });
+  });
+
+  test("F-14: ship.sh works without HOME, and logs to the repository only", () => {
+    const repo = new Repo();
+    const PATH = `${GH_SHIPS}:${ENV.PATH}`;
+    const r = repo.ship([], { ...NO_HOME, PATH });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^SHIPPED pr=#7 /m);
+    assert.equal(repo.lastShipEvent().event, "SHIPPED");
+    assert.equal(fs.existsSync(repo.stateDir), false);
+
+    // With a directory for it, the global ledger gets the same event.
+    const other = new Repo();
+    assert.equal(other.ship([], { PATH }).status, 0);
+    assert.deepEqual(other.lastShipEvent(other.stateDir), other.lastShipEvent());
+  });
+
+  test("F-14: the other scripts that know HOME do without it, or say what they need", () => {
+    const repo = new Repo();
+    const run = (script, args) => repo.run(script, args, NO_HOME); // it refuses any `unbound variable`
+    const passes = (script, args) => {
+      const r = run(script, args);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      return r;
+    };
+    assert.match(passes(SCRIPTS.leakScan, ["main"]).stdout, /^LEAK_SCAN_OK$/m);
+    assert.match(passes(SCRIPTS.syncOutcomes, ["main"]).stdout, /^SYNCED 0 new PRs/m);
+    assert.match(passes(SCRIPTS.kpi, []).stdout, /^NO_RUNS_YET$/m);
+    const global = passes(SCRIPTS.kpi, ["--global"]);
+    assert.match(global.stdout, /^NO_RUNS_YET$/m);
+    assert.match(global.stderr, /no global telemetry/);
+    const replay = run(SCRIPTS.evalReplay, ["list"]);
+    assert.equal(replay.status, 1);
+    assert.match(replay.stderr, /^ERROR: golden cases need AHOO_SWARM_STATE_DIR or HOME$/m);
+    assert.equal(fs.existsSync(repo.stateDir), false);
+  });
+
+  test("the private denylist below AHOO_SWARM_TEST_HOME applies while HOME alone is ignored (F-21)", () => {
+    const repo = new Repo();
+    const home = path.join(repo.out, "home");
+    write(path.join(home, ".gemini/config/private-denylist.txt"), "src/app\n");
+    const ignored = repo.shipGate([], { HOME: home, AHOO_SWARM_TEST_HOME: undefined });
+    assert.equal(ignored.status, 0, "F-21: HOME must not redirect private-denylist.txt");
+    const r = repo.shipGate([], { AHOO_SWARM_TEST_HOME: home });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.equal(repo.lastShipEvent().reason, "leak_scan_failed");
+  });
+});
+
+describe("ship-gate.sh: AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 (case 22)", () => {
+  const FIX = { AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX: "1" };
+
+  test("lets the unblock PR past main-broken.json, but not past a scope breaker", () => {
+    const repo = new Repo();
+    repo.armMainBroken();
+    repo.assertHold(repo.shipGate(), "main_broken");
+    repo.assertOk(repo.shipGate([], FIX));
+
+    repo.arm();
+    // Step 3 (approval) now catches an open scope breaker before step 6 (main-broken.json), with or without FIX.
+    repo.assertHold(repo.shipGate(), "circuit_breaker");
+    repo.assertHold(repo.shipGate([], FIX), "circuit_breaker");
+    repo.assertHold(repo.shipGate(["--local-only"], FIX), "circuit_breaker");
+
+    repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertHold(repo.shipGate(), "main_broken");
+    repo.assertOk(repo.shipGate([], FIX));
+    repo.mustCb("main-broken", "clear", "--reason", "unblock PR merged");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("does not get past the repository breaker", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.armMainBroken();
+    repo.tripRepo();
+    repo.assertHold(repo.shipGate([], FIX), "circuit_breaker", { detail: "cli_integrity" });
+  });
+});
+
+describe("ship-gate.sh and ship.sh: the slice contract that a branch ships under", () => {
+  const AUTO = { slice_id: "s-auto", tier: "T2-localized" };
+  const UNIT = { id: "unit", argv: ["true"] };
+  const SHIPS = { PATH: `${GH_SHIPS}:${ENV.PATH}` };
+
+  test("R3-06: ship without --slice enforces discovered slice scope, gate evidence, and telemetry", () => {
+    const repo = new Repo();
+    repo.slice({ ...AUTO, allowed_paths: ["src/app.py"], acceptance_gates: [UNIT] });
+    write(path.join(repo.work, "extra/bad.txt"), "bad\n");
+    repo.commit();
+    repo.approve({}, { defaultSlice: false });
+    let r = repo.shipGate();
+    repo.assertReject(r, "slice_scope_violation", { detail: "slice_scope_violation", ...AUTO });
+    assert.match(r.stderr, /OUTSIDE_ALLOWED_PATHS: extra\/bad\.txt/);
+
+    git(repo.work, "reset", "--hard", "-q", "HEAD~1");
+    repo.approve({}, { defaultSlice: false });
+    r = repo.shipGate();
+    repo.assertReject(r, "missing_gate_evidence", { detail: "missing", ...AUTO });
+    assert.match(r.stderr, /^REJECT: missing_gate_evidence\nMISSING_GATE_EVIDENCE gate=unit reason=missing /m);
+
+    repo.mustCb("test", "--gate", "unit");
+    repo.assertOk(repo.shipGate(), AUTO);
+
+    r = repo.ship([], SHIPS);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    repo.assertEvent({ event: "SHIPPED", ...AUTO });
+    assert.deepEqual(repo.lastShipEvent(repo.stateDir), repo.lastShipEvent());
+  });
+
+  test("R3-06: --slice adds its contract to that of the branch, and goes first in the telemetry", () => {
+    const repo = new Repo();
+    const branchSlice = (more) => repo.slice({ ...AUTO, acceptance_gates: [UNIT], ...more });
+    const own = branchSlice();
+    repo.approve({}, { defaultSlice: false });
+    const NAMED = { slice_id: "s-named", tier: "T1-trivial" };
+    const file = path.join(repo.out, "s-named.json");
+    const gateNamed = (more) => {
+      write(file, JSON.stringify({ ...NAMED, branch: "feat/x", allowed_paths: ["**"], ...more }));
+      return repo.shipGate(["--slice", file]);
+    };
+
+    // The paths of both hold.
+    const outside = (r) => {
+      repo.assertReject(r, "slice_scope_violation", { detail: "slice_scope_violation", ...NAMED });
+      assert.match(r.stderr, /OUTSIDE_ALLOWED_PATHS: src\/app\.py/);
+    };
+    outside(gateNamed({ allowed_paths: ["docs/**"] }));
+    branchSlice({ allowed_paths: ["docs/**"] });
+    outside(gateNamed());
+    branchSlice();
+
+    // And so do the gates of both.
+    const unproven = (r, gate) => {
+      repo.assertReject(r, "missing_gate_evidence", { detail: "missing", ...NAMED });
+      assert.deepEqual(r.stderr.match(/gate=\S+ reason=\S+/g), [`gate=${gate} reason=missing`]);
+    };
+    unproven(gateNamed(), "unit");
+    repo.mustCb("test", "--gate", "unit");
+    unproven(gateNamed({ acceptance_gates: [{ id: "lint", argv: ["true"] }] }), "lint");
+    repo.assertOk(gateNamed(), NAMED);
+    const r = repo.ship(["--slice", file], SHIPS);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    repo.assertEvent({ event: "SHIPPED", ...NAMED });
+
+    repo.assertOk(repo.shipGate(["--slice", own]), AUTO);
+  });
+
+  test("a malformed contract is rejected, whether --slice names it or the branch ships under it", () => {
+    const repo = new Repo();
+    repo.approve();
+    const file = repo.slice({ slice_id: "s-default", acceptance_gates: "make test" });
+    for (const args of [[], ["--slice", file]]) {
+      const r = repo.shipGate(args);
+      repo.assertReject(r, "invalid_slice", { detail: "invalid_slice", slice_id: "s-default" });
+      assert.match(r.stderr, /REJECT: invalid slice file .*s-default\.json\n.*acceptance_gates must be an array/);
+    }
+  });
+
+  test("--slice of another branch is rejected", () => {
+    const repo = new Repo();
+    const SLICE = { slice_id: "s-1", tier: "T2-localized" };
+    repo.approve();
+    repo.seedImplement("s-1"); // its contract lies outside of .git/collab/slices
+    const file = path.join(repo.out, "s-1.json");
+    const gateOn = (branch) => {
+      write(file, JSON.stringify({ ...SLICE, branch, allowed_paths: ["**"] }));
+      return repo.shipGate(["--slice", file]);
+    };
+    for (const branch of ["feat/other", "refs/heads/feat/other"]) {
+      const r = gateOn(branch);
+      repo.assertReject(r, "slice_branch_mismatch", { detail: "slice_branch_mismatch", ...SLICE });
+      assert.match(r.stderr, /^REJECT: slice belongs to another branch$/m);
+    }
+    for (const branch of ["feat/x", "refs/heads/feat/x", undefined]) repo.assertOk(gateOn(branch), SLICE);
+  });
+
+  test("production code that no contract covers holds as slice_missing", () => {
+    const repo = new Repo();
+    repo.approve({}, { defaultSlice: false }); // the very first review: until it is recorded, no swarm works here
+    const r = repo.shipGate();
+    repo.assertHold(r, "slice_missing", { detail: "slice_missing", slice_id: "", tier: "unspecified" });
+    assert.match(r.stdout, /rule=slice_missing required_action=slice_init/);
+    repo.defaultSlice();
+    repo.assertOk(repo.shipGate(), { slice_id: "s-default", tier: "T2-localized" });
+  });
+});
+
+describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
+  test("`detail` says why a receipt approves nothing", () => {
+    const repo = new Repo();
+    const RECORDED = { synthetic: false, phase: "record", state: "CLOSED" };
+    const ZEROS = "0".repeat(40);
+    for (const [detail, more] of [
+      ["receipt_version", { receipt_version: 1 }],
+      ["synthetic_receipt", { circuit_breaker: { ...RECORDED, synthetic: true } }],
+      ["unrecorded_receipt", { circuit_breaker: { ...RECORDED, phase: "preflight" } }],
+      ["verdict", { verdict: "changes_requested" }],
+      ["material_unchecked", { not_checked_material: 1 }],
+      ["unbound_receipt", { tree: ZEROS, patch_id: ZEROS }],
+      ["unrecorded_receipt", {}], // it looks well, but no circuit breaker knows it
+    ]) {
+      repo.approve({ circuit_breaker: RECORDED, ...more }, { record: false });
+      const r = repo.shipGate();
+      repo.assertReject(r, "invalid_or_unbound_receipt", { detail, slice_id: "", tier: "unspecified" });
+      assert.ok(r.stderr.includes(`): ${detail} `), r.stderr);
+    }
+  });
+
+  test("a veto and open findings hold, each under its own name", () => {
+    const vetoed = new Repo();
+    vetoed.approve({ verdict: "changes_requested", session_id: "rev-a" });
+    vetoed.approve({ session_id: "rev-b" });
+    let r = vetoed.shipGate();
+    vetoed.assertHold(r, "review_disagreement", { detail: "review_disagreement" });
+    assert.match(r.stdout, /^HOLD: review_disagreement .*rev-a/m);
+
+    const unsettled = new Repo();
+    const finding = { id: "F-1", severity: "blocker", status: "open", file: "src/app.py" };
+    unsettled.approve({ verdict: "changes_requested", open_blocking: 1, session_id: "rev-a" }, { findings: [finding] });
+    write(path.join(unsettled.work, "src/app.py"), "x = 2\n");
+    unsettled.commit();
+    unsettled.approve({ session_id: "rev-b" }); // it does not say what became of F-1
+    r = unsettled.shipGate();
+    unsettled.assertHold(r, "open_findings", { detail: "open_findings" });
+    assert.match(r.stdout, /^HOLD: open_findings .*F-1/m);
+
+    for (const repo of [vetoed, unsettled]) {
+      repo.mustCb("override", "--scope", "branch:feat/x", "--review", "rev-a", "--reason", "accepted by the owner");
+      repo.assertOk(repo.shipGate());
+    }
+  });
+
+  test("slice_id and tier come from --slice, else the slice of the branch, else the receipt, each for itself", () => {
+    const REVIEWED = { slice_id: "s-r", tier: "T3-cross-file" };
+    const AUTO = { slice_id: "s-auto", tier: "T2-localized" };
+    const NAMED = { slice_id: "s-1", tier: "T1-trivial" };
+    const NONE = { slice_id: "", tier: "unspecified" };
+    const repo = docsRepo();
+    const named = (fields) => {
+      const file = path.join(repo.out, "s-1.json");
+      write(file, JSON.stringify({ allowed_paths: ["**"], ...fields }));
+      return ["--slice", file];
+    };
+    /** An event of the first step, which comes before the slice of the branch is looked up. */
+    const rejectDirty = (args, expected) => {
+      const dirt = path.join(repo.work, "dirt.txt");
+      write(dirt, "dirt\n");
+      repo.assertReject(repo.shipGate(args), "dirty_worktree", { detail: "dirty_worktree", ...expected });
+      fs.rmSync(dirt);
+    };
+
+    const r = repo.run(SCRIPTS.shipGate, [repo.base, path.join(repo.out, "none.json")]);
+    repo.assertReject(r, "missing_receipt", { detail: "missing_receipt", ...NONE });
+    repo.approve({}, { defaultSlice: false });
+    repo.assertOk(repo.shipGate(), NONE);
+    assert.deepEqual(Object.keys(repo.lastShipEvent()), [
+      "ts", "plugin_version", "repo", "branch", "event", "reason", "detail", "tree", "patch_id", "slice_id", "tier",
+    ]);
+
+    repo.approve(REVIEWED, { defaultSlice: false });
+    rejectDirty([], REVIEWED);
+    rejectDirty(named(NAMED), NAMED);
+    repo.assertOk(repo.shipGate(), REVIEWED);
+
+    repo.slice(AUTO);
+    repo.assertOk(repo.shipGate(), AUTO);
+    repo.assertOk(repo.shipGate(named(NAMED)), NAMED);
+    repo.assertOk(repo.shipGate(named({ tier: NAMED.tier })), { slice_id: AUTO.slice_id, tier: NAMED.tier });
+    const tierless = named({ slice_id: NAMED.slice_id, acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    repo.mustCb("test", "--gate", "unit", "--slice-file", tierless[1]);
+    repo.assertOk(repo.shipGate(tierless), { slice_id: NAMED.slice_id, tier: AUTO.tier });
+  });
+
+  test("a base that cannot be fetched is rejected, and only --local-only goes on with what is there", () => {
+    const repo = new Repo();
+    repo.approve();
+    git(repo.work, "remote", "set-url", "origin", path.join(repo.out, "none.git"));
+    repo.assertReject(repo.shipGate(), "missing_base_ref", { detail: "missing_base_ref" });
+    repo.assertOk(repo.shipGate(["--local-only"]));
+  });
+});
+
+describe("reconcile.sh: section 2C (case 23)", () => {
+  const reconcile = (repo, env) => {
+    const r = repo.run(SCRIPTS.reconcile, ["main"], env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const at = ["2. ACTIVE HOTSPOT CLAIMS", "2C. OPEN CIRCUIT BREAKERS", "3. RECENT REVIEW RECEIPTS", "4. OPEN PRS", "5. LIVE LOCAL"].map(
+      (title) => r.stdout.indexOf(`=== ${title}`),
+    );
+    assert.ok(at.every((pos, i) => pos > (at[i - 1] ?? -1)), r.stdout);
+    return section(r.stdout, "2C. OPEN CIRCUIT BREAKERS");
+  };
+
+  test("lists open and corrupt breakers with what resolves them", () => {
+    const repo = new Repo();
+    repo.arm();
+    write(path.join(repo.breakers, "feat-y-0123456789ab.json"), "{broken");
+    for (const env of [{}, NO_HOME]) {
+      const text = reconcile(repo, env);
+      assert.match(text, /^OPEN +branch:feat\/x rule=manual required_action=implement level=block/m);
+      // A path with a space in it is quoted.
+      assert.match(text, /resolve: .*claude-run\.sh'? implement -B feat\/x /);
+      assert.match(text, /resolve: .*circuit-breaker\.py'? override --scope branch:feat\/x /);
+      assert.match(text, /^CORRUPT file:feat-y-0123456789ab\.json rule=state_corrupt/m);
+      assert.match(text, /resolve: .*circuit-breaker\.py'? override --scope file:feat-y-0123456789ab\.json /);
+    }
+  });
+
+  test("says when nothing is open, and changes nothing", () => {
+    const repo = new Repo();
+    for (const env of [{}, NO_HOME]) assert.equal(reconcile(repo, env), "NO_OPEN_BREAKERS");
+    assert.equal(fs.existsSync(repo.breakers), false);
+  });
+
+  test("shows main-broken.json in 2B, before 2C", () => {
+    const repo = new Repo();
+    repo.armMainBroken();
+    const { stdout } = repo.run(SCRIPTS.reconcile, ["main"]);
+    assert.match(section(stdout, "2B. ACTIVE MAIN-BROKEN CIRCUIT BREAKER"), /"symptom": "build is red"/);
+    assert.ok(stdout.indexOf("=== 2B.") < stdout.indexOf("=== 2C."));
+  });
+
+  test("goes on when python3 fails", () => {
+    const repo = new Repo();
+    repo.arm();
+    assert.equal(reconcile(repo, { PATH: `${PYTHON_BROKEN}:${ENV.PATH}` }), "BREAKERS_UNAVAILABLE");
+  });
+});

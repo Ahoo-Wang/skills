@@ -1,6 +1,6 @@
 // claude-run.sh, review-tree.sh, doctor.sh and eval-replay.sh from end to end, with circuit-breaker.py and
 // claude-exec.py behind them and a stub in place of `claude`. The numbers in the names are the cases of the breaker
-// design; claude-swarm-breaker.test.mjs has them for the core.
+// design; claude-swarm-breaker-*.test.mjs have them for the core.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
