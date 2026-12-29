@@ -109,9 +109,9 @@ describe("ahoo-claude-swarm scripts", () => {
       { mode: 0o755 },
     );
     const outPyOk = path.join(TMP, "out-py-ok");
-    r = spawnSync(SCRIPTS.claudeRun, ["review", "-t", "10s", "-C", work, "-p", prompt, "-o", outPyOk], {
+    r = spawnSync(SCRIPTS.claudeRun, ["review", "-C", work, "-p", prompt, "-o", outPyOk], {
       cwd: TMP,
-      env: { ...process.env, PATH: binNoTimeout, AHOO_SWARM_NO_TELEMETRY: "1" },
+      env: { ...process.env, PATH: binNoTimeout, AHOO_SWARM_NO_TELEMETRY: "1", AHOO_SWARM_TEST_LIMIT: "10s" },
       encoding: "utf8",
     });
     assert.equal(r.status, 0, r.stderr);
@@ -119,9 +119,9 @@ describe("ahoo-claude-swarm scripts", () => {
 
     fs.writeFileSync(path.join(binNoTimeout, "claude"), "#!/usr/bin/env bash\nsleep 10\n", { mode: 0o755 });
     const outTo = path.join(TMP, "out-py-timeout");
-    r = spawnSync(SCRIPTS.claudeRun, ["review", "-t", "1s", "-C", work, "-p", prompt, "-o", outTo], {
+    r = spawnSync(SCRIPTS.claudeRun, ["review", "-C", work, "-p", prompt, "-o", outTo], {
       cwd: TMP,
-      env: { ...process.env, PATH: binNoTimeout, AHOO_SWARM_NO_TELEMETRY: "1" },
+      env: { ...process.env, PATH: binNoTimeout, AHOO_SWARM_NO_TELEMETRY: "1", AHOO_SWARM_TEST_LIMIT: "1s" },
       encoding: "utf8",
     });
     assert.notEqual(r.status, 0);
@@ -145,7 +145,8 @@ runner, work, prompt, out_dir, bin_dir, pid_file = sys.argv[1:7]
 env = os.environ.copy()
 env["PATH"] = bin_dir
 env["AHOO_SWARM_NO_TELEMETRY"] = "1"
-p = subprocess.Popen([runner, "review", "-t", "60s", "-C", work, "-p", prompt, "-o", out_dir], env=env, start_new_session=True)
+env["AHOO_SWARM_TEST_LIMIT"] = "60s"
+p = subprocess.Popen([runner, "review", "-C", work, "-p", prompt, "-o", out_dir], env=env, start_new_session=True)
 deadline = time.time() + 30
 while not os.path.exists(pid_file) and time.time() < deadline:
     time.sleep(0.05)
