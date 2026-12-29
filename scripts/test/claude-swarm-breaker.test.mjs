@@ -5498,3 +5498,195 @@ describe("Wave 3 R11, R12 and R14 — runs that were cut short, red tests, and w
     assert.deepEqual(approve(repo, run.receipt), [75, "HOLD: open_findings"]);
   });
 });
+
+describe("Wave 3 round 1: whose work a commit is, and when a design is asked for", () => {
+  const shas = (heads) => heads.map((head) => head.sha);
+  const switchTo = (repo, branch, ...more) => {
+    git(repo.work, "checkout", "-q", ...more, branch);
+    repo.branch = branch;
+  };
+
+  test("F1: neither the base of a contract nor a raw or made-up -M lets a new branch go", () => {
+    const evasions = {
+      "--base-sha of HEAD": (repo, head) => ({ init: ["--base-sha", head] }),
+      "-M <sha of HEAD>": (repo, head) => ({ base: head }),
+      "-M HEAD": () => ({ base: "HEAD" }),
+      "-M tmp": (repo) => (git(repo.work, "branch", "tmp"), { base: "tmp" }),
+      "-M tmp, beside an origin": (repo) => {
+        git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+        git(repo.work, "branch", "tmp");
+        return { base: "tmp" };
+      },
+      "-M release/tmp, which sounds like a base": (repo) => (git(repo.work, "branch", "release/tmp"), { base: "release/tmp" }),
+      "-M tmp, which follows this very branch": (repo) => {
+        git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+        git(repo.work, "update-ref", "refs/remotes/origin/feat/sample", "HEAD");
+        git(repo.work, "config", "remote.origin.url", "nowhere");
+        git(repo.work, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        git(repo.work, "branch", "tmp");
+        git(repo.work, "branch", "-q", "--set-upstream-to=origin/feat/sample", "tmp");
+        return { base: "tmp" };
+      },
+    };
+    for (const [name, evade] of Object.entries(evasions)) {
+      const repo = new Repo();
+      repo.commit({ "src/app.py": "x = 1\n" });
+      const head = git(repo.work, "rev-parse", "HEAD");
+      const { init = [], base } = evade(repo, head);
+      const made = repo.cb(["slice-init", "--id", "s-1", "--tier", "T4-high-risk", "--allowed", "src/**", "--gate", "unit=true", ...init]);
+      assert.equal(made.status, 0, `${name}: ${made.stderr}`);
+      assert.equal(repo.run("architect", { base }).code, 0, name);
+      assert.deepEqual([shas(repo.state().heads), repo.state().fork_heads], [[head], []], name);
+
+      switchTo(repo, "feat/evade", "-b");
+      const unbuilt = repo.cb(["gate"]);
+      assert.equal(unbuilt.status, 75, `${name}: ${unbuilt.stdout}${unbuilt.stderr}`);
+      assert.match(unbuilt.stdout, /rule=missing_contract .*slice=s-1 /, name);
+
+      switchTo(repo, "feat/sample");
+      assert.equal(repo.cb(["arm", "--scope", "branch:feat/sample", "--action", "architect", "--reason", "stop"]).status, 0);
+      switchTo(repo, "feat/evade");
+      const stopped = repo.cb(["gate"]);
+      assert.equal(stopped.status, 75, `${name}: ${stopped.stdout}${stopped.stderr}`);
+      assert.match(stopped.stdout, /^HOLD: circuit breaker is OPEN\nCIRCUIT_BREAKER_OPEN scope=branch:feat\/sample /, name);
+    }
+
+    // A base that is named only behind the first commit is not noted down, and one that is no object id is refused.
+    const repo = new Repo();
+    repo.commit({ "src/app.py": "x = 1\n" });
+    const init = (sha) => repo.cb(["slice-init", "--force", "--id", "s-1", "--tier", "T4-high-risk", "--allowed", "src/**", "--gate", "unit=true", ...sha]);
+    assert.equal(init([]).status, 0);
+    assert.equal(repo.run("architect").code, 0);
+    assert.equal(init(["--base-sha", git(repo.work, "rev-parse", "HEAD")]).status, 0);
+    assert.equal(repo.preflight("implement").code, 0);
+    assert.equal("base_sha" in repo.state().slices["s-1"], false);
+    for (const wrong of ["HEAD", "main", "abc123"]) {
+      const refused = init(["--base-sha", wrong]);
+      assert.deepEqual([refused.status, refused.stderr], [64, "ERROR: --base-sha must be a full object id\n"], wrong);
+    }
+  });
+
+  test("F1: a base that a remote-tracking branch confirms is still one that work was only cut from", () => {
+    for (const [base, remote, isFork] of [
+      ["origin/feat/sample", true, true],
+      ["feat/sample", true, true],
+      ["feat/sample", false, false],
+    ]) {
+      const repo = new Repo();
+      repo.commit({ "src/app.py": "x = 1\n" });
+      const head = git(repo.work, "rev-parse", "HEAD");
+      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+      if (remote) git(repo.work, "update-ref", "refs/remotes/origin/feat/sample", "HEAD");
+      switchTo(repo, "feat/child", "-b");
+      repo.slice("s-child", "T3-cross-file");
+      assert.equal(repo.implement({ base }).code, 0);
+      const { heads, fork_heads } = repo.state();
+      assert.deepEqual([shas(heads), shas(fork_heads)], isFork ? [[], [head]] : [[head], []], `${base}, remote: ${remote}`);
+    }
+  });
+
+  test("W3-N4: a commit without a time is older than one that has a time, and not its copy", () => {
+    const repo = new Repo("feat/old");
+    repo.slice("s-old", "T2-localized");
+    const start = git(repo.work, "rev-parse", "HEAD");
+    repo.commit({ "src/app.py": "x = 1\n" });
+    repo.tripRound3();
+    const old = repo.state();
+    const [head] = old.heads;
+    assert.equal(head.sha, git(repo.work, "rev-parse", "HEAD"));
+    // As an earlier version has noted it down, beside a commit that this branch was cut from.
+    const { first_seen_ns, ...untimed } = head;
+    write(repo.scopeFile(), JSON.stringify({ ...old, heads: [untimed], fork_heads: [{ sha: start, tree: "", patch_id: "" }] }));
+
+    switchTo(repo, "feat/new", "-b");
+    assert.equal(repo.test(...PASS).status, 0);
+    write(repo.scopeFile(), JSON.stringify({ ...repo.state(), heads: [{ ...untimed, first_seen_ns: 1 }], fork_heads: [] }));
+    const held = repo.cb(["gate"]);
+    assert.equal(held.status, 75, held.stdout + held.stderr);
+    assert.match(held.stdout, /^HOLD: circuit breaker is OPEN\nCIRCUIT_BREAKER_OPEN scope=branch:feat\/old /);
+  });
+
+  test("W3-N4: whoever sees a stacked branch first, the commit that it was cut from stays the work of its parent", () => {
+    const GUARD = { rule: "tier_routing", required_action: "implement" };
+    const observers = {
+      "an edit that a hook denies": (repo) => {
+        repo.slice("s-3", "T3-cross-file");
+        py("out(cb.record_guard_touch(sys.argv[1], sys.argv[2], {'slice_id': 's-3', 'tier': 'T3-cross-file'}))", [repo.git, repo.branch]);
+      },
+      "a test that a hook sees": (repo) => py("out(cb.record_hook_test_result(sys.argv[1], sys.argv[2], sys.argv[3], True))", [repo.git, repo.branch, repo.work]),
+      "a test of the breaker itself": (repo) => assert.equal(repo.test(...RED).status, 3),
+      "a shell that writes past the guard": (repo) =>
+        py("out(cb.record_shell_write_bypass(sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), None, None, ['src/app.py']))", [
+          repo.git, repo.branch, repo.work, JSON.stringify(GUARD),
+        ]),
+      "a critic that objects": (repo) => {
+        const r = recordCritic(repo, { verdict: "changes_requested", openBlocking: 1 });
+        assert.equal(r.status, 0, r.stderr);
+      },
+    };
+    const arm = (repo) => assert.equal(repo.cb(["arm", "--scope", `branch:${repo.branch}`, "--action", "architect", "--reason", "stop"]).status, 0);
+    for (const [name, see] of Object.entries(observers)) {
+      // The child has no commit of its own yet, and the parent has no state: only the reflogs know whose commit this is.
+      const stacked = new Repo("feat/parent");
+      stacked.commit({ "src/app.py": "x = 1\n" });
+      const head = git(stacked.work, "rev-parse", "HEAD");
+      switchTo(stacked, "feat/child", "-b");
+      see(stacked);
+      assert.deepEqual([shas(stacked.state().heads), shas(stacked.state().fork_heads)], [[], [head]], name);
+      arm(stacked);
+      assert.equal(stacked.cb(["gate"]).status, 75, `${name}: the child itself is held`);
+      switchTo(stacked, "feat/parent");
+      stacked.slice("s-parent", "T2-localized");
+      const free = stacked.cb(["gate"]);
+      assert.equal(free.status, 0, `${name}: ${free.stdout}${free.stderr}`);
+
+      // What the child has built since goes with it to any other name.
+      switchTo(stacked, "feat/child");
+      stacked.commit({ "src/child.py": "1\n" });
+      assert.equal(stacked.test(...PASS).status, 0);
+      switchTo(stacked, "feat/grandchild", "-b");
+      assert.match(stacked.cb(["gate"]).stdout, /^HOLD: circuit breaker is OPEN\nCIRCUIT_BREAKER_OPEN scope=branch:feat\/child /, name);
+
+      // The same commit on the branch that has made it, although another one was made of it in time.
+      const solo = new Repo("feat/solo");
+      solo.commit({ "src/app.py": "x = 1\n" });
+      git(solo.work, "branch", "feat/evade");
+      see(solo);
+      assert.deepEqual(
+        [shas(solo.state().heads), solo.state().fork_heads], [[git(solo.work, "rev-parse", "HEAD")], []], `${name}, on the branch that made it`,
+      );
+      arm(solo);
+      switchTo(solo, "feat/evade");
+      assert.equal(solo.cb(["gate"]).status, 75, `${name}: a branch that was made in time`);
+    }
+  });
+
+  test("F2: what a change says asks for a design before the implement run, and not behind it", () => {
+    const many = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`src/m${i}.py`, "1\n"]));
+    for (const [tier, more] of [["T3-cross-file", {}], ["T2-localized", many]]) {
+      const repo = new Repo();
+      repo.slice("s-1", tier, { allowed_paths: ["src/**"], routed: false });
+      const run = repo.preflight("implement");
+      assert.equal(run.code, 0, run.stderr);
+      repo.commit({ "src/auth/token.py": "1\n", "src/app.py": "x = 1\n", ...more });
+      assert.equal(repo.record(run).code, 0, run.stderr);
+      assert.equal(repo.state().slices["s-1"].routed, "implement");
+      assert.equal(repo.test(...PASS).status, 0);
+      const reviewed = repo.preflight("review");
+      assert.equal(reviewed.code, 0, `${tier}: ${reviewed.stderr}`);
+      const held = repo.cb(["gate"]);
+      assert.equal(held.status, 0, `${tier}: ${held.stdout}${held.stderr}`);
+
+      // Neither does a contract that names the surface by now, but one that asks for a design by itself does.
+      repo.slice("s-1", tier, { allowed_paths: ["src/**", "src/auth/**"], routed: false });
+      assert.equal(repo.preflight("review").code, 0, tier);
+      repo.slice("s-1", tier, { allowed_paths: ["src/**"], requires_architect: true, routed: false });
+      assertGuard(repo.preflight("review"), "architect_routing", "architect");
+      assert.equal(repo.cb(["gate"]).status, 75, tier);
+    }
+
+    // The same change in front of the implement run.
+    const early = slicedRepo("T3-cross-file", { "src/auth/token.py": "1\n", "src/app.py": "x = 1\n" }, { allowed_paths: ["src/**"] });
+    for (const role of ["implement", "review"]) assertGuard(early.preflight(role), "architect_routing", "architect");
+  });
+});

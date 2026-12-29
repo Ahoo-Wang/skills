@@ -2177,7 +2177,48 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     assert.deepEqual(fs.readdirSync(running.collab), ["runs"], "the output of a run alone is no swarm");
   });
 
-  const IN_PROCESS = /^A program text or a module of Python names circuit-breaker\.py or push-gate\.py here/;
+  test("F5: a one-line hotfix of a release branch is a T1 change, however far the release has gone beyond the trunk", () => {
+    const repo = new Repo("release/1.0");
+    git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+    for (let i = 0; i < 10; i++) write(path.join(repo.work, `src/release${i}.py`), "1\n");
+    repo.commit();
+    git(repo.work, "update-ref", "refs/remotes/origin/release/1.0", "HEAD");
+    git(repo.work, "checkout", "-qb", "hotfix/x");
+    repo.branch = "hotfix/x";
+    repo.slice("s-1", "T1-trivial");
+    assertAllowed(edit(repo.work, repo.app), "before the first commit");
+    repo.change();
+    assertAllowed(edit(repo.work, repo.app), "with an edit that is not committed");
+    repo.commit();
+    assertAllowed(edit(repo.work, repo.app), "with one commit");
+    assertDenied(edit(repo.work, path.join(repo.work, "src/other.py")), /tier=T1-trivial effective_tier=T2-localized/, "a second file");
+
+    // The same distance from the trunk is no T1 change when no base branch explains it.
+    git(repo.work, "update-ref", "-d", "refs/remotes/origin/release/1.0");
+    assertDenied(edit(repo.work, repo.app), /tier=T1-trivial effective_tier=T3-cross-file/, "without the release branch");
+  });
+
+  const IN_PROCESS = /^A program text or a module of Python names circuit-breaker\.py, push-gate\.py or claude-exec\.py here/;
+
+  test("W3-N9: claude-exec.py is not run from within Python either, and a refused variable names the script that is about it", () => {
+    for (const { work } of [slicedRepo("T1-trivial"), new Repo()]) {
+      for (const line of [
+        `python3 -c 'import runpy; runpy.run_path("${SCRIPTS}/claude-exec.py")'`,
+        `python3 -c 'import runpy; runpy.run_module("claude-exec")'`,
+        "python3 -m runpy claude-exec",
+        `python3 -m cProfile ${SCRIPTS}/claude-exec.py ${LAUNCH}`,
+        `python3 <<'EOF'\nexec(open("${SCRIPTS}/claude-exec.py").read())\nEOF`,
+      ]) {
+        assertDenied(run(work, line), IN_PROCESS, line);
+      }
+      for (const line of [`python3 -m py_compile ${SCRIPTS}/claude-exec.py`, `python3 -c 'print("claude-exec docs")'`]) assertAllowed(run(work, line), line);
+
+      const passed = run(work, "AHOO_SWARM_PASS_ENV=FOO claude-run.sh review -p p -o o");
+      assertDenied(passed, /^AHOO_SWARM_PASS_ENV is a decision of the user[^]*\nNext: claude-run\.sh /);
+      assert.doesNotMatch(passed.reason, /ship\.sh/);
+      assertDenied(run(work, "AHOO_SWARM_SKIP_PUSH_GATE=1 git push"), /^AHOO_SWARM_SKIP_PUSH_GATE is a decision of the user[^]*\nNext: ship\.sh /);
+    }
+  });
 
   test("W3-N9-01: the name of a guard script counts behind a module that runs others, and not behind any", () => {
     const { work } = slicedRepo("T1-trivial");

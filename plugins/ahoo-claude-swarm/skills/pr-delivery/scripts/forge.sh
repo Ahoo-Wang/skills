@@ -344,7 +344,7 @@ forge_required_check_names() {
       fi
       [ -z "$prot_err" ] || rm -f "$prot_err"
       if ruleset_raw=$(forge_gh api --paginate "repos/$repo_slug/rules/branches/$enc_base" \
-          --jq '[.[]? | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context | strings | select(. != "")]' \
+          --jq 'if type != "array" then error("expected array") else [.[]? | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context | strings | select(. != "")] end' \
           2>/dev/null); then
         # One array for each page.
         ruleset_names=$(printf '%s\n' "$ruleset_raw" | jq -sc '

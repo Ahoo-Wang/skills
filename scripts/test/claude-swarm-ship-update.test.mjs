@@ -239,7 +239,8 @@ class Repo {
  * or keeps an explicit `head_sha` when testing mismatches/races.
  * `requiredChecks` are the names of the required status checks: true for one, false for none. With `checksAnswer` the
  * forge says something else instead: "error" for an API error, or any text. `advanceBaseOnList` moves the base branch on
- * origin while ship-gate.sh runs, and with "fetched" the ref of this repository as well.
+ * origin while ship-gate.sh runs, and with "fetched" the ref of this repository as well. `retargetOnComment` is the base
+ * that somebody gives the PR once it was updated, just before auto-merge would go on again.
  */
 function makeForgeStub(repo, {
   forge,
@@ -264,6 +265,7 @@ function makeForgeStub(repo, {
   mutateHeadOnList = false,
   advanceRemoteOnList = false,
   advanceBaseOnList = false,
+  retargetOnComment = null,
 }) {
   const binDir = path.join(repo.out, `bin-${forge}-${++repo.sidCount}`);
   const stateFile = path.join(binDir, "state.json");
@@ -296,6 +298,7 @@ function makeForgeStub(repo, {
     mutateHeadOnList,
     advanceRemoteOnList,
     advanceBaseOnList,
+    retargetOnComment,
     origin: repo.origin,
     work: repo.work,
     prListCount: 0,
@@ -462,6 +465,9 @@ if cmd == "pr comment":
             body = f.read()
         with open(comment_file, "w", encoding="utf-8") as f:
             f.write(body)
+    if st.get("retargetOnComment"):
+        st["base"] = st["retargetOnComment"]
+        save()
     if st["commentFail"]:
         sys.stderr.write("comment API error\\n")
         sys.exit(1)
@@ -1135,6 +1141,38 @@ describe("W3-R15: required checks by name, and what moves between the gate and t
   *) echo "HTTP 502" >&2; exit 1 ;;`);
     assert.deepEqual(ask("github", half), [{ determined: false, names: ["ci"] }, "1 0"], "what is known in any case");
     assert.deepEqual(ask("github", half, "main", ""), UNKNOWN, "without the name of the repository");
+
+    // W3-N7: what is no list of rules says nothing, and above all not that there is none. gh runs --jq itself, as here.
+    const LINT = [{ type: "deletion" }, { type: "required_status_checks", parameters: { required_status_checks: [{ context: "lint" }, { context: "" }] } }];
+    const HALF = [{ determined: false, names: ["ci"] }, "1 0"];
+    for (const [n, [rules, answer]] of [
+      [{}, HALF],
+      [{ message: "Not Found" }, HALF],
+      [null, HALF],
+      ["text", HALF],
+      [[], [{ determined: true, names: ["ci"] }, "1 1"]],
+      [LINT, [{ determined: true, names: ["ci", "lint"] }, "1 1"]],
+    ].entries()) {
+      const bin = path.join(repo.out, `gh-rules-${n}`);
+      write(`${bin}.json`, `${JSON.stringify(rules)}\n`);
+      write(
+        bin,
+        `#!/bin/sh
+expression= last=
+for arg in "$@"; do
+  [ "$last" != --jq ] || expression=$arg
+  last=$arg
+done
+case "$*" in
+  *"/protection/"*) echo '["ci"]' ;;
+  *"/rules/branches/"*) exec jq -c "$expression" "${bin}.json" ;;
+  *) echo "unexpected gh: $*" >&2; exit 1 ;;
+esac
+`,
+        0o755,
+      );
+      assert.deepEqual(ask("github", { AHOO_SWARM_FORGE: "github", AHOO_SWARM_GH_BIN: bin }), answer, JSON.stringify(rules));
+    }
   });
 
   test("W3-R15-02: AHOO_SWARM_REQUIRED_CHECKS leaves the PR to be merged by hand while the base does not require all of them", () => {
@@ -1238,6 +1276,28 @@ describe("W3-R15: required checks by name, and what moves between the gate and t
       assert.equal(enabled(stub), false, label);
       const event = repo.lastShipEvent();
       assert.deepEqual([event.pr, event.merge_mode, "required_checks" in event], [prNumber, "auto_merge_failed", false], label);
+    }
+
+    // W3-N8: neither does an updated PR that somebody has given another base while it was updated.
+    for (const forge of ["github", "gitea"]) {
+      const updated = new Repo();
+      updated.seedRemote();
+      write(path.join(updated.work, "src/app.py"), "x = 2\n");
+      const newSha = updated.commit("update");
+      updated.approve();
+      const required = forge === "github" ? { requiredChecks: ["ci"] } : {
+        checksAnswer: JSON.stringify([{ rule: "main", status_check_required: true, status_checks: ["ci"] }]),
+      };
+      const stub = makeForgeStub(updated, { forge, prNumber: 230, autoMerge: true, retargetOnComment: "develop", ...required });
+      const r = updated.run(SCRIPTS.ship, ["--update", "230", "main", updated.receipt], stub.env);
+      assert.equal(r.status, 1, `${forge}: ${r.stdout}${r.stderr}`);
+      assert.equal(updated.remoteHead(), newSha, `${forge}: the push came first`);
+      const fault = "ERROR: PR #230 is not what was shipped: its base branch is 'develop', not 'main'; auto-merge stays off\n";
+      assert.ok(r.stderr.includes(fault), `${forge}: ${r.stderr}`);
+      assert.match(r.stderr, /^ERROR: PR #230 updated to .* re-enabling auto-merge failed; mode=auto_merge_failed$/m, forge);
+      assert.deepEqual([enabled(stub), stub.state().autoMerge], [false, false], forge);
+      const event = updated.lastShipEvent();
+      assert.deepEqual([event.action, event.merge_mode, "required_checks" in event], ["update", "auto_merge_failed", false], forge);
     }
 
     // Without auto-merge nobody has to look.

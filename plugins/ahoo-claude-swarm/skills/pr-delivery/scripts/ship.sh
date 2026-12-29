@@ -177,9 +177,11 @@ pr_field() {
   printf '%s\n' "$1" | jq -r --arg name "$2" '.[$name] | tostring'
 }
 
-# Prints in what way the PR is not the one that leads the pinned commit from this branch to BASE; nothing when it is.
+# pr_identity_fault [PREV_SHA]: prints in what way the PR is not the one that leads the pinned commit from this branch to
+# BASE; nothing when it is. PREV_SHA is the head that an update has just replaced. A forge may go on naming that one for a
+# moment, and forge_enable_auto_merge() holds the merge to the pinned commit anyway.
 pr_identity_fault() {
-  local view
+  local prev_sha=${1:-} view head_sha
   view=$(forge_pr_view "$FORGE" "$PR_NUM" 2>/dev/null) || view=''
   if [ -z "$view" ]; then
     echo "the forge does not say what it is"
@@ -191,8 +193,11 @@ pr_identity_fault() {
     echo "its head branch is '$(pr_field "$view" head)', not '$PIN_BRANCH'"
   elif [ "$(norm_branch "$(pr_field "$view" base)")" != "$(norm_branch "$BASE")" ]; then
     echo "its base branch is '$(pr_field "$view" base)', not '$BASE'"
-  elif [ "$(pr_field "$view" head_sha)" != "$PIN_SHA" ]; then
-    echo "its head is $(pr_field "$view" head_sha), not $PIN_SHA"
+  else
+    head_sha=$(pr_field "$view" head_sha)
+    if [ "$head_sha" != "$PIN_SHA" ] && { [ -z "$prev_sha" ] || [ "$head_sha" != "$prev_sha" ]; }; then
+      echo "its head is $head_sha, not $PIN_SHA"
+    fi
   fi
 }
 
@@ -203,10 +208,10 @@ missing_expected_checks() {
   '
 }
 
-# enable_auto_merge [--verify-pr]: enables auto-merge ONLY when we can positively verify that the base branch enforces
-# required status checks, and all those of AHOO_SWARM_REQUIRED_CHECKS among them. With --verify-pr it looks first whether
-# the PR is the one that was just opened; an update has done so already. Sets merge_mode, merge_failed when the forge
-# refuses or the PR is another one, and REQUIRED_CHECKS_JSON, the names that the merge now waits for.
+# enable_auto_merge [--verify-pr [PREV_SHA]]: enables auto-merge ONLY when we can positively verify that the base branch
+# enforces required status checks, and all those of AHOO_SWARM_REQUIRED_CHECKS among them. With --verify-pr it looks first
+# whether the PR is the one that was just opened or updated, as pr_identity_fault() does. Sets merge_mode, merge_failed when
+# the forge refuses or the PR is another one, and REQUIRED_CHECKS_JSON, the names that the merge now waits for.
 merge_mode="open_manual"
 merge_failed=0
 REQUIRED_CHECKS_JSON='[]'
@@ -231,7 +236,7 @@ enable_auto_merge() {
     return 0
   fi
   if [ "$has_required_checks" -eq 1 ]; then
-    [ "$verify_pr" -eq 0 ] || fault=$(pr_identity_fault)
+    [ "$verify_pr" -eq 0 ] || fault=$(pr_identity_fault "${2:-}")
     if [ -n "$fault" ]; then
       echo "ERROR: PR #$PR_NUM is not what was shipped: $fault; auto-merge stays off" >&2
       merge_mode="auto_merge_failed"
@@ -583,9 +588,10 @@ ship_update() {
     echo "WARN: failed to post update comment on PR #$PR_NUM; continuing" >&2
   fi
 
-  # 11. Auto-merge on again, for the new head, if it was on before.
+  # 11. Auto-merge on again, for the new head, if it was on before. Somebody may have given the PR another base since step 2,
+  # which would be merged into then without anybody having looked at that.
   if [ "$was_auto_merge_enabled" -eq 1 ] && [ "$NO_AUTO_MERGE" -eq 0 ]; then
-    enable_auto_merge
+    enable_auto_merge --verify-pr "$old_sha"
   elif [ "$was_auto_merge_enabled" -eq 1 ]; then
     echo "NOTE: --no-auto-merge set; left PR #$PR_NUM open without --auto." >&2
   fi

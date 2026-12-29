@@ -24,6 +24,12 @@
 # the repository and the worktree of the author. What somebody has copied elsewhere, as to /tmp, is not covered.
 set -euo pipefail
 
+# All that follows is one function, which is called in the last line. So bash has read this file to its end before anything
+# runs: it reads a script as it goes, and an upgrade that replaces this one in place, while claude is at work for an hour,
+# would have it go on in the middle of another text. Nothing in here is indented for that, and every variable is global,
+# also for the EXIT trap.
+main() {
+
 usage() {
   cat >&2 <<'EOF'
 Usage: claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
@@ -82,6 +88,11 @@ done
 
 [ -n "$PROMPT" ] && [ -f "$PROMPT" ] || { echo "ERROR: -p PROMPT file is required" >&2; exit 64; }
 [ -n "$OUT" ] || { echo "ERROR: -o OUTDIR is required" >&2; exit 64; }
+# Before the first script is asked: that there is no python3 says nothing against a slice.
+command -v python3 >/dev/null 2>&1 || {
+  echo "ERROR: python3 is required" >&2
+  exit 1
+}
 
 SLICE_ABS=''
 if [ -n "$SLICE_FILE" ]; then
@@ -145,10 +156,6 @@ if [[ "$CAP" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   case "$CAP" in *[1-9]*) cap_ok=1 ;; esac
 fi
 [ "$cap_ok" = 1 ] || { echo "ERROR: -b BUDGET must be a positive number of USD, not '$CAP'" >&2; exit 64; }
-command -v python3 >/dev/null 2>&1 || {
-  echo "ERROR: python3 is required" >&2
-  exit 1
-}
 python3 -B -I -S "$CLAUDE_EXEC" check --limit "$LIMIT" --pass-env "${AHOO_SWARM_PASS_ENV:-}" || exit $?
 
 mkdir -p "$OUT"
@@ -161,7 +168,6 @@ SCHEMA_SHA=''
 if [ -n "$SCHEMA" ]; then
   [ -f "$SCHEMA" ] || { echo "ERROR: schema file not found: $SCHEMA" >&2; exit 64; }
   SCHEMA_ABS=$(cd "$(dirname "$SCHEMA")" && pwd -P)/$(basename "$SCHEMA")
-  SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
 fi
 
 # Where claude keeps its settings and sessions. It starts in -C DIR, so that is where a relative path begins.
@@ -358,17 +364,22 @@ for name in push-gate.py change-evidence.py; do
   [ ! -e "$SCRIPT_DIR/$name" ] || snapshot_file "$SCRIPT_DIR/$name" "$RUNTIME_SCRIPTS/$name"
 done
 DEFAULT_SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
-if [ -e "$DEFAULT_SCHEMA" ]; then
-  snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"
-  # The same file, by whatever path -s has named it.
-  if [ -n "$SCHEMA_ABS" ] && [ "$SCHEMA_ABS" -ef "$DEFAULT_SCHEMA" ]; then
+[ ! -e "$DEFAULT_SCHEMA" ] || snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"
+# Whatever -s has named: claude is asked for the very text that the receipt has the digest of.
+if [ -n "$SCHEMA_ABS" ]; then
+  if [ "$SCHEMA_ABS" -ef "$DEFAULT_SCHEMA" ]; then # by whatever path
     SCHEMA_ABS="$RUNTIME_SCHEMAS/findings.json"
-    SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
+  else
+    snapshot_file "$SCHEMA_ABS" "$RUNTIME_SCHEMAS/custom.json"
+    SCHEMA_ABS="$RUNTIME_SCHEMAS/custom.json"
   fi
+  SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
 fi
 if [ -n "$PLUGIN_JSON" ] && [ -f "$PLUGIN_JSON" ]; then
   mkdir -p "$RUNTIME_DIR/.antigravity-plugin" || { echo "ERROR: cannot create $RUNTIME_DIR/.antigravity-plugin" >&2; exit 1; }
   snapshot_file "$PLUGIN_JSON" "$RUNTIME_DIR/.antigravity-plugin/plugin.json"
+  # It may have been replaced since it was read above, and the receipt names the version of the copies.
+  PLUGIN_VER=$(jq -r '.version // "unknown"' "$RUNTIME_DIR/.antigravity-plugin/plugin.json" 2>/dev/null || echo "unknown")
 fi
 # circuit-breaker.py prints commands for later, when these copies are gone. Each call of it, and nothing else, is told by
 # AHOO_SWARM_SCRIPTS_DIR where the installed scripts are.
@@ -1240,7 +1251,8 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
         [.structured_output.reviewed_files[] | select(type == "string") | trimmed | select(length > 0)] | unique | length
       else null end
     ),
-    # Open minor findings that nobody has accepted or put off with a reason of at least 20 characters.
+    # Open minor findings that nobody has accepted or put off with a reason of at least 20 characters. Blanks in a row
+    # count as one, as they do in circuit-breaker.py.
     minor_undisposed: (
       if .structured_output and (.structured_output.findings | type == "array") then
         [
@@ -1249,7 +1261,7 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
           | select((
               (.minor_disposition == "accept" or .minor_disposition == "follow_up")
               and (.disposition_rationale | type == "string")
-              and ((.disposition_rationale | trimmed | length) >= 20)
+              and ((.disposition_rationale | gsub("\\s+"; " ") | trimmed | length) >= 20)
             ) | not)
         ] | length
       else null end
@@ -1298,4 +1310,8 @@ fi
 
 printf '%s %s\n' "$status" "$OUT/receipt.json"
 [ "$cb_rc" -eq 0 ] || exit "$cb_rc"
-[ "$status" = "ok" ]
+[ "$status" = "ok" ] || exit 1
+
+}
+
+main "$@"; exit $?

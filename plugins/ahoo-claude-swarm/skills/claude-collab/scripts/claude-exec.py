@@ -6,7 +6,8 @@ environment variables that it needs.
       Say whether `run` would take these values.
   claude-exec.py run --limit L [--pass-env NAMES] [--kill-after L] [--forward-grace L] -- CMD...
       Run CMD. At the limit its group gets SIGINT, and SIGKILL when something of it is left after --kill-after (60s).
-      SIGINT, SIGTERM and SIGHUP are passed on to the group, which then has --forward-grace (10s) to end.
+      SIGINT, SIGTERM and SIGHUP are passed on to the group, which then has --forward-grace (10s) to end. So it is as well
+      when one of them comes behind the limit, while --kill-after is not over yet.
   claude-exec.py version [--cwd DIR]
       Print the version of claude, or `unknown`, within 5 seconds.
 
@@ -160,23 +161,33 @@ def signal_group(pgid: int, signum: int) -> bool:
     return True
 
 
-def wait_for_group(proc: subprocess.Popen, seconds: float) -> bool:
-    """Whether a child and everything else in its group has ended within this time."""
+def wait_for_group(proc: subprocess.Popen, seconds: float, forward_grace: float | None = None) -> bool:
+    """Whether a child and everything else in its group has ended within this time.
+
+    With `forward_grace`, a signal that this process gets meanwhile is passed on to the group, which has no more than that
+    time from then on: whoever sent it does not wait for the rest of the time.
+    """
     deadline = time.monotonic() + seconds
     while True:
         # The child first: as long as nobody has asked how it ended, it is still in the group.
         if proc.poll() is not None and not signal_group(proc.pid, 0):
             return True
+        if received_sig and forward_grace is not None:
+            signal_group(proc.pid, received_sig)
+            deadline, forward_grace = min(deadline, time.monotonic() + forward_grace), None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
         time.sleep(min(TICK, remaining))
 
 
-def stop_group(proc: subprocess.Popen, signum: int, grace: float) -> None:
-    """End a child and its whole group: with this signal, and with SIGKILL when that has not worked in time."""
+def stop_group(proc: subprocess.Popen, signum: int, grace: float, forward_grace: float | None = None) -> None:
+    """End a child and its whole group: with this signal, and with SIGKILL when that has not worked in time.
+
+    `forward_grace` is that of wait_for_group(), for when `signum` is not itself a signal that is passed on.
+    """
     signal_group(proc.pid, signum)
-    if wait_for_group(proc, grace):
+    if wait_for_group(proc, grace, forward_grace):
         return
     signal_group(proc.pid, signal.SIGKILL)
     proc.wait()
@@ -208,7 +219,7 @@ def run_command(command: list[str], env: dict[str, str], limit: float, kill_afte
             return 128 + received_sig
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            stop_group(proc, signal.SIGINT, kill_after)
+            stop_group(proc, signal.SIGINT, kill_after, forward_grace)
             return EX_LIMIT
         try:
             rc = proc.wait(timeout=min(TICK, remaining))

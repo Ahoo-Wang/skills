@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -2246,5 +2247,179 @@ except ProcessLookupError:
       assert.match(revRenamed.res.stderr, /rule=missing_contract/);
       assert.match(revRenamed.res.stderr, /slice=slice-x/);
     }
+
+    // W3-N2: anti-bypass — a sibling that was made of the commit before its contract was does not make that somebody else's work
+    {
+      const { work } = makeRepoWithOrigin("bug2-w3n2");
+      git(work, "checkout", "-qb", "feat/solo");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/solo.py"), "def solo_work():\n    return 9\n");
+      git(work, "add", "src/solo.py");
+      git(work, "commit", "-qm", "solo C1 before slice-init");
+      git(work, "branch", "feat/evade");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-x", "--tier", "T4-high-risk", "--branch", "feat/solo", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "architect", "feat/solo", "slice-x");
+
+      git(work, "checkout", "-q", "feat/evade");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-y", "--tier", "T1-trivial", "--branch", "feat/evade", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      const revSibling = preflightOnly(work, "review", "feat/evade", "slice-y");
+      assert.equal(revSibling.res.status, 76, `W3-N2: a sibling made in time must inherit slice-x: ${revSibling.res.stdout}\n${revSibling.res.stderr}`);
+      assert.match(revSibling.res.stderr, /rule=missing_contract/);
+      assert.match(revSibling.res.stderr, /slice=slice-x/);
+      const gate = runCb(work, ["gate", "--base", "origin/main"]);
+      assert.equal(gate.status, 75, `W3-N2: ${gate.stdout}\n${gate.stderr}`);
+      assert.match(gate.stdout, /rule=missing_contract .*slice=slice-x /);
+    }
+
+    // W3-N2: without reflogs nobody knows whose commit it is, so a stacked child claims it as its own, and the parent is held
+    {
+      const { work } = makeRepoWithOrigin("bug2-w3n2-no-reflogs");
+      git(work, "config", "core.logAllRefUpdates", "false");
+      git(work, "checkout", "-qb", "feat/parent");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/app.py"), "def parent_unrun():\n    return 2\n");
+      git(work, "add", "src/app.py");
+      git(work, "commit", "-qm", "parent C1");
+      git(work, "checkout", "-qb", "feat/child", "feat/parent");
+      assert.equal(fs.existsSync(path.join(work, ".git/logs/refs/heads/feat")), false, "there are no reflogs");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-b", "--tier", "T4-high-risk", "--branch", "feat/child", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "architect", "feat/child", "slice-b");
+      git(work, "checkout", "-q", "feat/parent");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-a", "--tier", "T1-trivial", "--branch", "feat/parent", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      const revParent = preflightOnly(work, "review", "feat/parent", "slice-a");
+      assert.equal(revParent.res.status, 76, `W3-N2: it has to fail closed: ${revParent.res.stdout}\n${revParent.res.stderr}`);
+      assert.match(revParent.res.stderr, /slice=slice-b/);
+    }
+  });
+});
+
+describe("Wave 3 round 1: what claude-run.sh and claude-exec.py do while something changes around them", () => {
+  /** A copy of the plugin that may change while a run is at work, and a directory that is no repository to run it in. */
+  function place(name) {
+    const home = path.join(TMP, name);
+    const at = (...parts) => path.join(home, ...parts);
+    const plugin = at("plugin");
+    fs.cpSync(path.join(PLUGIN, "skills/claude-collab"), path.join(plugin, "skills/claude-collab"), { recursive: true });
+    const put = (file, text, mode = 0o644) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text, { mode });
+      return file;
+    };
+    const manifest = put(path.join(plugin, ".antigravity-plugin/plugin.json"), JSON.stringify({ name: "sample", version: "1.0.0+before" }));
+    const schema = put(at("custom-schema.json"), '{"type":"object","title":"before"}\n');
+    const prompt = put(at("prompt.md"), "Do it.\n");
+    for (const dir of ["work", "home"]) fs.mkdirSync(at(dir));
+    /** A command in front of PATH that does something else first. */
+    const stub = (command, body) => put(at("bin", command), `#!/usr/bin/env bash\n${body}\n`, 0o755);
+    const found = (command) => execFileSync("/bin/bash", ["-c", `command -v ${command}`], { encoding: "utf8" }).trim();
+    const answer = {
+      subtype: "success", is_error: false, total_cost_usd: 0.1, modelUsage: { "claude-opus-5-6": {} },
+      structured_output: { verdict: "approved", findings: [], reviewed_files: [], checked_sound: [], not_checked: [] },
+    };
+    const claude = (body) => stub("claude", `if [ "$1" = --version ]; then echo 2.0.0; exit 0; fi\n${body}\necho '${JSON.stringify(answer)}'`);
+    const runner = path.join(plugin, "skills/claude-collab/scripts/claude-run.sh");
+    const run = (args = [], env = {}) => {
+      const out = at("out");
+      const merged = { ...process.env, HOME: at("home"), AHOO_SWARM_STATE_DIR: at("state"), PATH: `${at("bin")}:${process.env.PATH}`, ...env };
+      for (const key of ["AHOO_SWARM_NO_TELEMETRY", "AHOO_SWARM_PASS_ENV", "CLAUDE_CONFIG_DIR"]) delete merged[key];
+      const r = spawnSync("/bin/bash", [runner, "review", "-C", at("work"), "-p", prompt, "-o", out, ...args], { cwd: home, env: merged, encoding: "utf8" });
+      const receipt = path.join(out, "receipt.json");
+      return { ...r, receipt: fs.existsSync(receipt) ? JSON.parse(fs.readFileSync(receipt, "utf8")) : null };
+    };
+    return { at, put, stub, found, claude, run, runner, manifest, schema };
+  }
+
+  test("F9: a runner that is replaced in place goes on as it began", () => {
+    const { at, put, claude, run, runner } = place("w3r1-replaced");
+    const other = put(at("other.sh"), "echo HIJACKED; exit 99\n".repeat(10_000));
+    claude(`cat "${other}" >"${runner}"`);
+    const r = run();
+    assert.match(fs.readFileSync(runner, "utf8"), /^echo HIJACKED/, "it was replaced while claude was at work");
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^ok \S+receipt\.json\n$/);
+    assert.equal(r.receipt.status, "ok");
+  });
+
+  test("W3-N11: without python3 a run with -l says so, and does not blame the slice", () => {
+    const { at, put, found, run } = place("w3r1-no-python");
+    const slice = put(at("slice.json"), JSON.stringify({ slice_id: "s-1", tier: "T2-localized", allowed_paths: ["src/**"] }));
+    fs.mkdirSync(at("tools"));
+    for (const tool of ["dirname", "basename", "jq", "cat"]) fs.symlinkSync(found(tool), at("tools", tool));
+    const r = run(["-l", slice], { PATH: at("tools") });
+    assert.deepEqual([r.status, r.stdout], [1, ""], r.stderr);
+    assert.match(r.stderr, /^ERROR: python3 is required$/m);
+    assert.equal(fs.existsSync(at("out")), false);
+  });
+
+  test("W3-N11: a receipt names the version and the schema that the run has worked with", () => {
+    const { at, stub, found, claude, run, manifest, schema } = place("w3r1-snapshots");
+    const before = fs.readFileSync(schema, "utf8");
+    // The runner has read the version by the time that it makes its directories, and copied everything when it asks for an id.
+    stub("mktemp", `echo '{"name":"sample","version":"1.0.0+after"}' >"${manifest}"\nexec "${found("mktemp")}" "$@"`);
+    stub("uuidgen", `echo '{"type":"object","title":"after"}' >"${schema}"\nexec "${found("uuidgen")}"`);
+    claude(`while [ $# -gt 0 ]; do
+  [ "$1" != --json-schema ] || printf '%s' "$2" >"${at("given-schema.json")}"
+  shift
+done`);
+    const r = run(["-s", schema]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(fs.readFileSync(schema, "utf8"), /after/, "it was replaced before claude was started");
+    assert.equal(r.receipt.plugin_version, "1.0.0+after", "that of the scripts that were copied");
+    assert.equal(fs.readFileSync(at("given-schema.json"), "utf8"), before.trim());
+    assert.equal(r.receipt.schema_sha256, createHash("sha256").update(before).digest("hex"));
+  });
+
+  test("W3-N10: a reason that is mostly blanks is none", () => {
+    const { claude, run, schema } = place("w3r1-blanks");
+    const minor = (id, disposition_rationale) => ({ id, severity: "minor", status: "open", evidence: "traced", minor_disposition: "accept", disposition_rationale });
+    const findings = [
+      minor("M1", `ok${" ".repeat(20)}!`),
+      minor("M2", `ok${" \t\n".repeat(10)}then`),
+      minor("M3", "Only a name, and the next change replaces it."),
+    ];
+    const output = { verdict: "approved", findings, reviewed_files: [], checked_sound: [], not_checked: [] };
+    const answer = { subtype: "success", is_error: false, total_cost_usd: 0.1, modelUsage: { "claude-opus-5-6": {} }, structured_output: output };
+    claude(`echo '${JSON.stringify(answer)}'; exit 0`);
+    const r = run(["-s", schema]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual([r.receipt.open_minor, r.receipt.minor_undisposed], [3, 2]);
+  });
+
+  test("W3-N12: a signal that comes behind the limit leaves --forward-grace, and not the rest of --kill-after", async () => {
+    const exec = path.join(PLUGIN, "skills/claude-collab/scripts/claude-exec.py");
+    const flags = ["-B", "-I", "-S"];
+    const note = path.join(TMP, "w3n12");
+    // It takes note of every signal, and ends at none.
+    const stubborn = [
+      "import signal, sys, time",
+      "def note(name): open(sys.argv[1] + '.' + str(name), 'w').close()",
+      "for number in (signal.SIGINT, signal.SIGTERM): signal.signal(number, lambda got, _frame: note(int(got)))",
+      "note('ready')",
+      "while True: time.sleep(0.02)",
+    ].join("\n");
+    const limits = ["--limit", "1.5s", "--kill-after", "50s", "--forward-grace", "0.3s"];
+    const child = spawn("python3", [...flags, exec, "run", ...limits, "--", "python3", ...flags, "-c", stubborn, note], { stdio: "ignore" });
+    const ended = new Promise((resolve, reject) => child.on("error", reject).on("close", (code, signal) => resolve([code, signal])));
+    const appears = async (file) => {
+      for (const end = Date.now() + 30_000; !fs.existsSync(file); await sleep(20)) assert.ok(Date.now() < end, `${file} did not appear`);
+    };
+    await appears(`${note}.${os.constants.signals.SIGINT}`); // the limit is reached
+    const began = Date.now();
+    child.kill("SIGTERM");
+    assert.deepEqual(await ended, [124, null], "it is still the limit that has ended the run");
+    assert.ok(Date.now() - began < 20_000, `ended after ${Date.now() - began} ms`);
+    await appears(`${note}.${os.constants.signals.SIGTERM}`); // it was passed on
   });
 });

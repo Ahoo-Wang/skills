@@ -190,12 +190,31 @@ describe("what a change says about itself", () => {
       [{ allowed_paths: ["plugin/hooks.json", "config/cors.yml"] }, ["sensitive_config:control:plugin/hooks.json", "sensitive_config:security:config/cors.yml"]],
       [{ allowed_paths: [".github/workflows/**", "package.json"] }, []],
       [{ allowed_paths: ["api/*.proto"] }, ["surface:proto:api"]],
+      // F3: a file that is no production code is no surface, whatever it is called. A directory or a pattern may hold some.
+      ...["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "web/poetry.lock", "flake.lock", "SECURITY.md", "src/auth/README.md", "src/i18n/auth.json"]
+        .map((file) => [{ allowed_paths: [file] }, []]),
+      [{ allowed_paths: ["src/auth", "src/lock/", "src/auth.py", "api/user.proto"] }, ["surface:auth:src/auth", "surface:lock:src/lock", "surface:auth:src/auth.py", "surface:proto:api/user.proto"]],
+      [{ allowed_paths: ["src/auth/*.json"] }, ["surface:auth:src/auth"]],
     ];
-    const body = "rows = json.loads(sys.argv[1])\nout([[ev.declared_evidence(c, cb.sensitive_kind), ev.declared_evidence(c)] for c in rows])";
+    const body = [
+      "rows = json.loads(sys.argv[1])",
+      "ways = [(cb.sensitive_kind,), (), (cb.sensitive_kind, lambda path: cb.classify_path(path)[0])]",
+      "out([[ev.declared_evidence(c, *way) for way in ways] for c in rows])",
+    ].join("\n");
     const found = py(body, [JSON.stringify(cases.map(([contract]) => contract))]);
     for (const [i, [contract, reasons]] of cases.entries()) {
-      assert.deepEqual(found[i], [reasons, reasons], JSON.stringify(contract));
+      assert.deepEqual(found[i], [reasons, reasons, reasons], JSON.stringify(contract));
     }
+  });
+
+  test("F3: a T3 slice that names a lockfile or a document begins with the implement run", () => {
+    const stage = (allowed_paths) => {
+      const repo = new Repo();
+      repo.slice("T3-cross-file", { allowed_paths });
+      return py("out(cb.inspect_scope(sys.argv[1], cwd=sys.argv[2])['slice']['stage'])", [repo.git, repo.work]);
+    };
+    assert.equal(stage(["src/**", "package-lock.json", "yarn.lock", "SECURITY.md", "src/i18n/auth.json"]), "tier_routing");
+    assert.equal(stage(["src/**", "src/auth"]), "architect_routing");
   });
 
   test("a change outgrows an implement run by files, by lines, or by one sensitive file", () => {
@@ -207,7 +226,9 @@ describe("what a change says about itself", () => {
       [many(1, 250), implemented, ""],
       [many(1, 251), implemented, "201 more changed lines"],
       [{ "src/m0.py": prod(10), "src/new.py": prod(200) }, implemented, ""],
-      [{ "logo.bin": prod(201) }, implemented, "201 more changed lines"],
+      // F6: nobody could count these then, so nobody knows that they are more now.
+      [{ "logo.bin": prod(201) }, implemented, ""],
+      [{ "logo.bin": prod(9_000), "src/m0.py": prod(251) }, implemented, "201 more changed lines"],
       [{ "src/new.bin": prod(null) }, implemented, ""],
       [{ "package.json": sensitive("build") }, implemented, "new sensitive_config file package.json"],
       [many(9, 100), null, ""],
@@ -216,6 +237,20 @@ describe("what a change says about itself", () => {
     ];
     const found = py("out([ev.relock_reason(f, i) for f, i in json.loads(sys.argv[1])])", [JSON.stringify(cases.map(([f, i]) => [f, i]))]);
     assert.deepEqual(found, cases.map(([, , reason]) => reason));
+  });
+
+  test("F6: a large new file does not outgrow the implement run that wrote it by being committed", () => {
+    const repo = new Repo();
+    repo.edit({ "src/large.py": "x = 1\n".repeat(200_000) }); // more than what is counted of a file that is not tracked
+    const change = "cb._changed_production_files(sys.argv[1], sys.argv[2], 'main')[1]";
+    const before = py(`out({rel: info["lines"] for rel, info in ${change}.items()})`, [repo.work, repo.git]);
+    assert.deepEqual(before, { "src/large.py": null });
+    repo.commit({});
+    const [lines, reason] = py(
+      `files = ${change}\nout([files["src/large.py"]["lines"], ev.relock_reason(files, {"head": "", "files": json.loads(sys.argv[3])})])`,
+      [repo.work, repo.git, JSON.stringify(before)],
+    );
+    assert.deepEqual([lines, reason], [200_000, ""]);
   });
 
   test("the lines of a change are those of its commits and of the worktree together", () => {
@@ -292,6 +327,49 @@ describe("for hooks: the guard of a T1 slice, and what was denied", () => {
     // What was written meanwhile counts, committed or not.
     repo.edit({ "src/app.py": "y = 1\n".repeat(20) });
     assert.equal(guard(repo, "src/app.py")[0].effective_tier, "T2-localized");
+  });
+
+  test("F5: floor_guard measures a change from the nearest base branch of origin, whatever was merged since", () => {
+    const repo = new Repo();
+    const tracked = (name, commit = "HEAD") => git(repo.work, "update-ref", `refs/remotes/origin/${name}`, commit);
+    tracked("main", "main");
+    git(repo.work, "checkout", "-qb", "release/1.0", "main");
+    repo.commit(Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`src/r${i}.py`, "1\n"])));
+    tracked("release/1.0");
+    git(repo.work, "checkout", "-q", "-B", BRANCH);
+    repo.slice("T1-trivial");
+    for (const step of ["without a commit", "with one commit", "behind a release that has moved on"]) {
+      if (step === "with one commit") repo.commit({ "src/app.py": "x = 1\n" });
+      if (step.startsWith("behind")) {
+        tracked("release/1.0", git(repo.work, "commit-tree", "-p", "refs/remotes/origin/release/1.0", "-m", "next", "HEAD~1^{tree}"));
+      }
+      const [found, calls] = guard(repo, "src/app.py");
+      assert.equal(found, null, `${step}: ${JSON.stringify(found)}`);
+      assert.ok(calls <= 4, `${step}: git ran ${calls} times`);
+    }
+    // A second file makes it T2, and not what the release has beyond main.
+    assert.equal(guard(repo, "src/other.py")[0].effective_tier, "T2-localized");
+
+    // With a trunk that was merged since, the newest base that has all the others counts.
+    const merged = new Repo();
+    const at = (name, commit) => git(merged.work, "update-ref", `refs/remotes/origin/${name}`, commit);
+    at("develop", "main");
+    merged.slice("T1-trivial");
+    merged.commit({ "src/app.py": "x = 1\n" });
+    git(merged.work, "checkout", "-q", "main");
+    merged.commit(Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`src/t${i}.py`, "1\n"])));
+    at("main", "main");
+    git(merged.work, "checkout", "-q", BRANCH);
+    git(merged.work, "merge", "-q", "--no-edit", "main");
+    assert.equal(guard(merged, "src/app.py")[0], null);
+
+    // A branch that was pushed is no base, and neither is a request to merge: all ten files count.
+    const pushed = new Repo();
+    git(pushed.work, "update-ref", "refs/remotes/origin/main", "main");
+    pushed.commit(Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`src/p${i}.py`, "1\n"])));
+    for (const name of ["feat/other", "pr/12", BRANCH]) git(pushed.work, "update-ref", `refs/remotes/origin/${name}`, "HEAD");
+    pushed.slice("T1-trivial");
+    assert.equal(guard(pushed, "src/app.py")[0].effective_tier, "T3-cross-file");
   });
 
   test("floor_guard leaves alone what is guarded, routed or of a higher tier already", () => {

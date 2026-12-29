@@ -57,7 +57,7 @@
   },
   {
     "date": "2026-12-29",
-    "skill": "722fb4546c3b",
+    "skill": "6d573e808205",
     "change": "owner",
     "why": "Deliver Wave 3 named required-check verification, TOCTOU guards, directive/claim holds, and doc alignment in pr-delivery: add forge_required_check_names in forge.sh (GitHub branch protection plus paginated rulesets and Gitea status_checks, keeping forge_check_required_checks output format), enforce optional AHOO_SWARM_REQUIRED_CHECKS and stamp required_checks on SHIPPED events in ship.sh, close base-move and PR-identity TOCTOU windows (base_moved check in ship-gate.sh step 10, base_sha stored in push tokens and rechecked via git ls-remote before push in ship.sh, and forge_pr_view identity check before enabling auto-merge on newly created PRs), enforce local cross-branch hotspot claims via claim-check.py conflicts in ship-gate.sh step 9 (even under --local-only, holding with claim_conflict/claim_unreadable), hold on unresolved circuit-breaker directives and new approval holds (minor_undisposed, suspected_open) plus reviewed_files_missing rejection, and align pr-delivery SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/53"

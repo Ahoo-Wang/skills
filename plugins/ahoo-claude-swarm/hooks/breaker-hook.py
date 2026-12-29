@@ -2910,10 +2910,11 @@ def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, 
     return _stricter(_refuse_hidden_push(cb, detail), worst)
 
 
-# The scripts that decide over the guards, and what stands between the parts of a text that a program puts together.
-_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)\.py", re.IGNORECASE)
+# The scripts that decide over the guards or start claude, and what stands between the parts of a text that a program puts
+# together.
+_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate|claude-exec)\.py", re.IGNORECASE)
 # Without `.py` the name counts only as that of a module: other files, as k8s/circuit-breaker.yaml, are called so as well.
-_GUARD_MODULE_RE = re.compile(r"(?:circuit-breaker|push-gate)", re.IGNORECASE)
+_GUARD_MODULE_RE = re.compile(r"(?:circuit-breaker|push-gate|claude-exec)", re.IGNORECASE)
 # Modules of Python that run or load another one that their arguments name.
 _RUNNER_MODULES = frozenset((
     "runpy", "cProfile", "profile", "trace", "pdb", "bdb", "timeit", "pydoc", "doctest", "coverage",
@@ -2959,10 +2960,10 @@ def _judge_program(cb, cmd: _Command) -> dict:
     if _names_guard_script(cmd):
         return _decision(
             "deny",
-            "A program text or a module of Python names circuit-breaker.py or push-gate.py here, and nobody can tell what it "
-            "asks of them: some of that is for the scripts or the user alone.\n"
-            "Next: call %s with its subcommand as a command of its own, and read these files with cat or grep."
-            % _script("circuit-breaker.py"),
+            "A program text or a module of Python names circuit-breaker.py, push-gate.py or claude-exec.py here, and nobody can "
+            "tell what it asks of them: some of that is for the scripts or the user alone.\n"
+            "Next: call %s with its subcommand as a command of its own, start claude with claude-run.sh, and read these files "
+            "with cat or grep." % _script("circuit-breaker.py"),
         )
     code = _inline_code(cmd)
     if not code or not (_AWK_WRITE_RE if cmd.program in _AWKS else _SPAWN_RE).search(code):
@@ -2994,10 +2995,12 @@ def _judge_environment(cmd: _Command) -> dict:
 
 
 def _refuse_variable(name: str) -> dict:
+    hint = "ship.sh pushes what was reviewed."
+    if name == "AHOO_SWARM_PASS_ENV":
+        hint = "claude-run.sh passes on only the variables that claude needs, unless the user names more in AHOO_SWARM_PASS_ENV."
     return _decision(
         "deny",
-        "%s is a decision of the user, who sets it outside of this session. Run the command without it.\n"
-        "Next: ship.sh pushes what was reviewed." % name,
+        "%s is a decision of the user, who sets it outside of this session. Run the command without it.\nNext: %s" % (name, hint),
     )
 
 

@@ -25,6 +25,7 @@ sys.dont_write_bytecode = True  # never leave __pycache__ in the plugin
 import importlib.util
 import json
 import os
+import re
 import time
 
 USAGE = """Usage: claim-check.py <command> ...
@@ -158,18 +159,147 @@ def _contains(place: str, other: str) -> bool:
     return other == place or other.startswith(place + "/")
 
 
+# Pairs of places in two patterns that are looked at before they count as overlapping.
+MAX_STATES = 50_000
+
+
+def _alphabet(*patterns: str) -> frozenset:
+    """Characters that stand for all others: patterns that tell none of these apart tell no two characters apart.
+
+    Every class is made of ranges that begin at one of them, or right behind one. No path is taken to hold a `*` or a `?`,
+    or else `*.json` would share one with `*/src/**`, below a directory of that very name.
+    """
+    codes = {ord(ch) + step for text in patterns for ch in text + "/" for step in (-1, 0, 1)}
+    return frozenset(chr(code) for code in codes if 0 < code <= sys.maxunicode) - {"*", "?"}
+
+
+class _Automaton:
+    """All paths that a compiled pattern matches, as places with the characters that lead from one to the next.
+
+    It reads a pattern as glob_to_re() and CompiledPattern.matches() of slice-check.py do: `**` crosses a `/` and `*` does
+    not, a `[` that begins no class is an ordinary character, and the text of a pattern matches itself and what is below it.
+    """
+
+    def __init__(self, compiled, alphabet: frozenset) -> None:
+        self.steps: list = []  # for each place [(characters, next place)]
+        self.skips: list = []  # for each place the places that are reached without a character
+        self.any, self.name = alphabet, alphabet - {"/"}
+        start, self.end, below = self._place(), self._place(), self._place()
+        self.ends = {self.end, below}
+        self.steps[self.end].append((frozenset("/"), below))
+        self.steps[below].append((self.any, below))
+        text = self._place()
+        self.skips[start].append(text)
+        self.skips[self._text(text, compiled.pat)].append(self.end)
+        if compiled.has_glob:
+            glob = self._place()
+            self.skips[start].append(glob)
+            last = self._glob(glob, compiled.pat)
+            if compiled.descends:
+                self.skips[last].append(self.end)
+            else:
+                self.ends.add(last)
+
+    def _place(self) -> int:
+        self.steps.append([])
+        self.skips.append([])
+        return len(self.steps) - 1
+
+    def _then(self, at: int, characters: frozenset) -> int:
+        there = self._place()
+        self.steps[at].append((characters, there))
+        return there
+
+    def _text(self, at: int, text: str) -> int:
+        for ch in text:
+            at = self._then(at, frozenset(ch))
+        return at
+
+    def _many(self, at: int, characters: frozenset) -> int:
+        there = self._place()
+        self.skips[at].append(there)
+        self.steps[there].append((characters, there))
+        return there
+
+    def _glob(self, at: int, pat: str) -> int:
+        i = 0
+        while i < len(pat):
+            if pat.startswith("**/", i):
+                there = self._place()
+                self.skips[at].append(there)
+                self.steps[self._many(at, self.any)].append((frozenset("/"), there))
+                at, i = there, i + 3
+            elif pat.startswith("**", i):
+                at, i = self._many(at, self.any), i + 2
+            elif pat[i] == "*":
+                at, i = self._many(at, self.name), i + 1
+            elif pat[i] == "?":
+                at, i = self._then(at, self.name), i + 1
+            else:
+                stop, accepted = self._char_class(pat, i) if pat[i] == "[" else (0, None)
+                if accepted is None:
+                    at, i = self._then(at, frozenset(pat[i])), i + 1
+                    continue
+                there = self._then(at, accepted)
+                self.skips[self._text(at, pat[i:stop])].append(there)  # such a name may also be meant as it is written
+                at, i = there, stop
+        return at
+
+    def _char_class(self, pat: str, i: int) -> tuple:
+        """(the index behind the class that begins at `i`, the characters in it), or (0, None) when none begins there."""
+        j = i + 1
+        if pat[j : j + 1] in ("!", "^"):
+            j += 1
+        j = pat.find("]", j + 1 if pat[j : j + 1] == "]" else j)
+        body = slice_check.compile_char_class(pat[i + 1 : j]) if j >= 0 else None
+        if body is None:
+            return 0, None
+        try:
+            found = re.compile("[" + body + "]", re.DOTALL)
+        except re.error:
+            return 0, None
+        return j + 1, frozenset(ch for ch in self.any if found.match(ch))
+
+
+def _share_a_path(a, b) -> bool:
+    """Whether some path is matched by both of two compiled patterns, or nobody can tell with a reasonable effort."""
+    alphabet = _alphabet(a.pat, b.pat)
+    left, right = _Automaton(a, alphabet), _Automaton(b, alphabet)
+    # A place in each, and whether a segment begins here: no path has an empty one.
+    seen, waiting = {(0, 0, True)}, [(0, 0, True)]
+    while waiting:
+        if len(seen) > MAX_STATES:
+            return True
+        x, y, is_fresh = waiting.pop()
+        if x in left.ends and y in right.ends and not is_fresh:
+            return True
+        found = [(there, y, is_fresh) for there in left.skips[x]] + [(x, there, is_fresh) for there in right.skips[y]]
+        for ours, x_next in left.steps[x]:
+            for theirs, y_next in right.steps[y]:
+                both = ours & theirs
+                if both - {"/"}:
+                    found.append((x_next, y_next, False))
+                if "/" in both and not is_fresh:
+                    found.append((x_next, y_next, True))
+        new = [state for state in dict.fromkeys(found) if state not in seen]
+        seen.update(new)
+        waiting += new
+    return False
+
+
 def overlaps(a, b) -> bool:
     """Whether two compiled patterns may mean the same path. In doubt they do: whoever claims can name narrower ones."""
     if any(p.pat == "" or p.pat.startswith("**") for p in (a, b)):
         return True
-    if a.matches(b.pat) or b.matches(a.pat):
-        return True
     place_a, place_b = literal_prefix(a.pat), literal_prefix(b.pat)
+    # Who claims something in the very place of the other means the same place, although no path may be matched by both:
+    # `src/*` has no file of `src/api/**`, nor has `src-*` one of `src-a/**`.
     if place_a and place_b:
-        return _contains(place_a, place_b) or _contains(place_b, place_a)
-    if not place_a and not place_b:
-        return "**" in a.pat or "**" in b.pat
-    return a.matches(place_b) if place_b else b.matches(place_a)
+        if _contains(place_a, place_b) or _contains(place_b, place_a):
+            return True
+    elif (place_b and a.matches(place_b)) or (place_a and b.matches(place_a)):
+        return True
+    return _share_a_path(a, b)
 
 
 # --------------------------------------------------------------------------------------------------

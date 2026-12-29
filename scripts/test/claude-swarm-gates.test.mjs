@@ -20,6 +20,8 @@ const SCRIPTS = {
   kpi: path.join(PLUGIN, "skills/swarm-coordination/scripts/kpi.sh"),
   syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
   evalReplay: path.join(PLUGIN, "skills/claude-collab/scripts/eval-replay.sh"),
+  claim: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim.sh"),
+  claimCheck: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim-check.py"),
 };
 const SCHEMA_SHA256 = createHash("sha256")
   .update(fs.readFileSync(path.join(PLUGIN, "skills/claude-collab/schemas/findings.json")))
@@ -1309,9 +1311,12 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
         writeTorn(file("breaker_events"), [event("tier_routing", "refuse"), event("tier_routing", "trip")]);
 
         const r = retro(repo, [...args, "--compare-versions", "1.0.0", "1.1.0"]);
-        assert.equal(r.status, 0, r.stdout + r.stderr);
-        assert.deepEqual(warnings(r), [["outcomes", 9], ["runs", 13], ["synced_prs", 5], ["breaker_events", 9]]
-          .map(([name, skipped]) => `WARN: skipped ${skipped} malformed line(s) in ${file(name)}`));
+        const isStrict = args.includes("--strict"); // the report is the same, but then what was skipped fails it
+        assert.equal(r.status, isStrict ? 1 : 0, r.stdout + r.stderr);
+        const breaches = [["outcomes", 9], ["runs", 13]]
+          .map(([name, skipped]) => `STRICT_BREACH: ${name}.jsonl holds ${skipped} malformed line(s), and nobody can tell what they would say (${file(name)})`);
+        assert.deepEqual(warnings(r), [...[["outcomes", 9], ["runs", 13], ["synced_prs", 5], ["breaker_events", 9]]
+          .map(([name, skipped]) => `WARN: skipped ${skipped} malformed line(s) in ${file(name)}`), ...(isStrict ? breaches : [])]);
         assert.equal(alerts(r).last10_first_push_green_pct, 100); // what the forge says, and not the outcomes with their 50
         assert.equal(alerts(r).first_push_green_source, "synced_prs");
         assert.equal(alerts(r).wrong_model_alert, false);
@@ -1336,8 +1341,52 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
         writeTorn(path.join(repo.telemetry, `${name}.jsonl`), rows);
         const r = retro(repo, ["--strict"]);
         assert.equal(r.status, 1, r.stdout + r.stderr);
-        assert.match(r.stderr, /^STRICT_BREACH: /m);
+        assert.match(r.stderr, /^STRICT_BREACH: [01] unresolved escaped defect\(s\) in all outcomes, [01] wrong_model\/tree_modified run\(s\)/m);
       }
+    });
+
+    test("W3-N6: --strict fails on outcomes.jsonl and runs.jsonl when it cannot read all of them, and on no ledger that is not there", () => {
+      const clean = { outcomes: [outcome()], runs: [run()] };
+      const unreadable = [
+        ["a torn line behind good ones", (file, row) => write(file, `${JSON.stringify(row)}\n${TORN}`), /holds 1 malformed line\(s\)/],
+        ["nothing but junk", (file) => write(file, `${JUNK.join("\n")}\n`), /holds nothing that can be read/],
+        ["no file", (file) => fs.mkdirSync(file, { recursive: true }), /holds nothing that can be read/],
+      ];
+      if (process.getuid() !== 0) {
+        const locked = (file, row) => {
+          writeLines(file, [row]);
+          fs.chmodSync(file, 0o000);
+        };
+        unreadable.push(["a file that nobody may read", locked, /holds nothing that can be read/]);
+      }
+      for (const [dir, flags] of [["telemetry", []], ["stateDir", ["--global"]]]) {
+        for (const [name, other] of [["outcomes", "runs"], ["runs", "outcomes"]]) {
+          for (const [what, make, said] of unreadable) {
+            const label = `${name}, ${what} ${flags}`;
+            const repo = new Repo();
+            const file = path.join(repo[dir], `${name}.jsonl`);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            make(file, clean[name][0]);
+            writeLines(path.join(repo[dir], `${other}.jsonl`), clean[other]);
+            const r = retro(repo, ["--strict", ...flags]);
+            assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+            const breaches = warnings(r).filter((line) => line.startsWith("STRICT_BREACH: "));
+            assert.equal(breaches.length, 1, `${label}: ${r.stderr}`);
+            assert.ok(breaches[0].startsWith(`STRICT_BREACH: ${name}.jsonl `) && breaches[0].includes(file), `${label}: ${breaches[0]}`);
+            assert.match(breaches[0], said, label);
+            assert.match(r.stdout, /=== 4C\. /, `${label}: the report is complete`);
+            assert.equal(retro(repo, flags).status, 0, `${label}: only --strict fails`);
+          }
+          const alone = new Repo();
+          writeLines(path.join(alone[dir], `${name}.jsonl`), clean[name]);
+          const r = retro(alone, ["--strict", ...flags]);
+          assert.deepEqual([r.status, r.stderr], [0, ""], `${other}.jsonl is not there`);
+        }
+      }
+      // The others say nothing about the two targets.
+      const others = withLedgers(clean);
+      for (const name of ["synced_prs", "breaker_events"]) write(path.join(others.telemetry, `${name}.jsonl`), `${TORN}\n`);
+      assert.equal(retro(others, ["--strict"]).status, 0);
     });
 
     test("a ledger without any valid row, and one that is no file, count as empty", () => {
@@ -3018,6 +3067,92 @@ esac`,
       repo.assertOk(orphaned);
       assert.match(orphaned.stderr, /^NOTE: orphaned claim lock without claim\.json: core$/m);
     }
+  });
+
+  test("F4: two claims overlap when some path is matched by both, wherever their wildcards stand", () => {
+    const pairs = {
+      true: [
+        ["src/**", "*/foo.ts"], ["*/config.json", "app/*.json"], ["*/src/**", "app/**"], ["src-*/x", "src-a/**"], ["*/a*", "*/*b"],
+        ["*.ts", "index.*"], ["*.json", "package.*"], ["*/package.json", "packages/**"], ["a**/b", "ab"], ["[!a]x", "bx"],
+        ["app/[id]/page.ts", "app/i/*.ts"], ["app/[id]/page.ts", "*/[id]/page.ts"], ["[post-id].ts", "*.ts"], ["*/src/", "app/src/a/b.py"],
+        // No file is matched by both, but one is about the very directory of the other.
+        ["src/*", "src/api/**"], ["src-*", "src-a/**"],
+      ],
+      false: [
+        ["*.json", "src/api/**"], ["src/**", "docs/**"], ["*.ts", "*.py"], ["*.json", "*/src/**"], ["*/b", "a/b/c"], ["[!a]x", "ax"],
+        ["[post-id].ts", "p.ts"], ["[ab]/x", "c/*"], ["src-*/x", "docs-*/**"],
+      ],
+    };
+    // And for patterns that nobody has picked: what slice-check.py matches with both has to be found.
+    const code = `
+import importlib.util, itertools, json, random, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("claim_check", sys.argv[1])
+cc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cc)
+compiled = lambda text: cc.slice_check.CompiledPattern(text, is_forbidden=False)
+picked = {said: [[cc.overlaps(compiled(a), compiled(b)), cc.overlaps(compiled(b), compiled(a))] for a, b in pairs] for said, pairs in json.loads(sys.argv[2]).items()}
+
+chance = random.Random(7)
+names = ["".join(t) for n in (1, 2, 3) for t in itertools.product("ab", repeat=n)]
+paths = names + ["/".join(t) for t in itertools.product(names[:6], repeat=2)] + ["/".join(t) for t in itertools.product(["a", "b", "ab"], repeat=3)]
+missed, count = [], 0
+while count < 1500:
+    a, b = ("".join(chance.choice(["a", "b", "*", "?", "[ab]", "[!a]", "/", "**", "**/", "a/"]) for _ in range(chance.randint(1, 5))) for _ in range(2))
+    try:
+        x, y = compiled(a), compiled(b)
+    except ValueError:
+        continue
+    count += 1
+    if any(x.matches(p) and y.matches(p) for p in paths) and not cc.overlaps(x, y):
+        missed.append([a, b])
+# Two patterns that would take too long are taken for overlapping.
+endless = cc._share_a_path(compiled("*a" * 200), compiled("*b" * 200 + "/x"))
+print(json.dumps([picked, missed, endless]))
+`;
+    const r = spawnSync("python3", ["-B", "-I", "-S", "-c", code, SCRIPTS.claimCheck, JSON.stringify(pairs)], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const [picked, missed, endless] = JSON.parse(r.stdout);
+    for (const said of ["true", "false"]) {
+      for (const [i, pair] of pairs[said].entries()) assert.deepEqual(picked[said][i], [said === "true", said === "true"], pair.join(" and "));
+    }
+    assert.deepEqual([missed, endless], [[], true]);
+
+    const repo = new Repo();
+    passes(repo, SCRIPTS.claim, ["acquire", "core", "lane-1", "feat/a", "60", "src/**"]);
+    const refused = repo.run(SCRIPTS.claim, ["acquire", "foo", "lane-2", "feat/b", "60", "*/foo.ts"]);
+    assert.equal(refused.status, 75, refused.stdout + refused.stderr);
+    assert.match(refused.stderr, /^CLAIM_OVERLAP bucket=core owner=lane-1 branch=feat\/a existing=src\/\*\* requested=\*\/foo\.ts$/m);
+  });
+
+  test("F7: claim.sh renew leaves a claim expired whose paths somebody else has claimed meanwhile", () => {
+    const repo = new Repo();
+    const file = (bucket) => path.join(repo.git, "collab/claims", bucket, "claim.json");
+    const now = Math.floor(Date.now() / 1000);
+    const renew = () => repo.run(SCRIPTS.claim, ["renew", "core", "lane-1", "60"]);
+    passes(repo, SCRIPTS.claim, ["acquire", "core", "lane-1", "feat/a", "60", "src/**", "docs/a b.md"]);
+    assert.equal(renew().status, 0, "its own paths are in nobody's way");
+    write(file("core"), JSON.stringify({ ...readJson(file("core")), expires_at: 1 }));
+    const expired = fs.readFileSync(file("core"), "utf8");
+    passes(repo, SCRIPTS.claim, ["acquire", "api", "lane-2", "feat/b", "60", "src/api/x.py"]);
+
+    const held = renew();
+    assert.deepEqual([held.status, held.stdout], [75, ""], held.stderr);
+    assert.match(held.stderr, /^CONFLICT: paths of bucket 'core' overlap with a live claim; renewed nothing:$/m);
+    assert.match(held.stderr, /^CLAIM_OVERLAP bucket=api owner=lane-2 branch=feat\/b existing=src\/api\/x\.py requested=src\/\*\*$/m);
+    const claim = fs.readFileSync(file("api"), "utf8");
+    write(file("api"), "{torn");
+    assert.equal(renew().status, 1, "nobody can tell");
+    write(file("api"), claim);
+    assert.equal(fs.readFileSync(file("core"), "utf8"), expired);
+    assert.deepEqual(fs.readdirSync(path.dirname(file("core"))), ["claim.json"], "nothing else is left in the lock");
+
+    passes(repo, SCRIPTS.claim, ["release", "api", "lane-2"]);
+    assert.match(passes(repo, SCRIPTS.claim, ["renew", "core", "lane-1", "60"]).stdout, /^RENEWED core expires_at=\d+$/m);
+    assert.ok(readJson(file("core")).expires_at >= now + 3600);
+    // One that names no paths has nothing to compare.
+    passes(repo, SCRIPTS.claim, ["acquire", "pathless", "lane-3", "feat/c"]);
+    passes(repo, SCRIPTS.claim, ["renew", "pathless", "lane-3"]);
   });
 
   test("W3-R21-01: kpi.sh skips torn lines, synthetic rows and, with --global, the repositories that the user names", () => {

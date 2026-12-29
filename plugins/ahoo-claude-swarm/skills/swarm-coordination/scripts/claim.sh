@@ -2,7 +2,8 @@
 # claim.sh — Atomic mkdir hotspot-bucket locks in $(git rev-parse --git-common-dir)/collab/claims/
 # Works on macOS without flock; never committable to git.
 # A claim that names paths backs off (exit 75) when they overlap with those of a live claim of another branch, whatever its
-# bucket. claim-check.py decides that, and ship-gate.sh asks it again for what a branch has changed.
+# bucket. claim-check.py decides that, and ship-gate.sh asks it again for what a branch has changed. The same holds for one
+# that is renewed: when somebody else has claimed its paths since it expired, it stays expired.
 # While a claim is live, only its owner releases it. One that has expired, cannot be read or has no claim.json may go.
 set -euo pipefail
 
@@ -122,6 +123,28 @@ case "$CMD" in
     [ -f "$LOCK_DIR/claim.json" ] || { echo "ERROR: no claim for $BUCKET" >&2; exit 1; }
     CUR_OWNER=$(jq -r '.owner' "$LOCK_DIR/claim.json")
     [ "$CUR_OWNER" = "$OWNER" ] || { echo "ERROR: $BUCKET owned by $CUR_OWNER, not $OWNER" >&2; exit 1; }
+    # When it had expired already, somebody else may have claimed its paths since. Then it stays expired.
+    CUR_BRANCH=$(jq -r '.branch // ""' "$LOCK_DIR/claim.json")
+    PATHS_TEXT=$(jq -r '.paths // [] | .[]' "$LOCK_DIR/claim.json") \
+      || { echo "ERROR: cannot read the paths of bucket '$BUCKET'; renewed nothing" >&2; exit 1; }
+    PATHS=()
+    while IFS= read -r p; do
+      [ -z "$p" ] || PATHS+=("$p")
+    done <<<"$PATHS_TEXT"
+    if [ "${#PATHS[@]}" -gt 0 ]; then
+      overlap_rc=0
+      overlap_out=$(python3 -B -I -S "$SCRIPT_DIR/claim-check.py" overlap --claims-dir "$CLAIMS_DIR" \
+        --bucket "$BUCKET" --branch "$CUR_BRANCH" -- "${PATHS[@]}") || overlap_rc=$?
+      if [ "$overlap_rc" -ne 0 ]; then
+        if [ "$overlap_rc" -eq 75 ]; then
+          echo "CONFLICT: paths of bucket '$BUCKET' overlap with a live claim; renewed nothing:" >&2
+        else
+          echo "ERROR: cannot compare the paths of bucket '$BUCKET' with the other claims; renewed nothing" >&2
+        fi
+        [ -z "$overlap_out" ] || printf '%s\n' "$overlap_out" >&2
+        exit "$overlap_rc"
+      fi
+    fi
     EXP=$(( $(now_epoch) + TTL_MIN * 60 ))
     tmp="$LOCK_DIR/claim.json.tmp"
     jq --argjson exp "$EXP" '.expires_at = $exp' "$LOCK_DIR/claim.json" >"$tmp" && mv "$tmp" "$LOCK_DIR/claim.json"
