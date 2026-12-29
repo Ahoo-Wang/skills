@@ -64,9 +64,9 @@
   },
   {
     "date": "2026-12-29",
-    "skill": "c937cbb5dc9e",
+    "skill": "d4599562f0c0",
     "change": "owner",
-    "why": "Deliver Wave 4 PR 2 delivery plumbing cleanup in pr-delivery: unwrap inline Python scanner from leak-scan.sh into leak-scan.py behind the thin executable leak-scan.sh wrapper (failing closed if missing), extract shared git/forge env-hardening into executable env-hardening.sh sourced fail-closed by leak-scan.sh and ship.sh, refuse truncated helpers (leak-scan.sh requires the LEAK_SCAN_PY_OK completion marker of leak-scan.py besides exit 0, and leak-scan.sh and ship.sh require the AHOO_SWARM_ENV_HARDENED sentinel that the last line of env-hardening.sh sets), replace ship.sh 4-manifest lookup with direct .antigravity-plugin/plugin.json lookup, fix empty AHOO_SWARM_STATE_DIR handling in ship.sh, read telemetry-only slice_id and tier from TOKEN_JSON in ship.sh instead of re-running circuit-breaker.py active-slice while keeping sync_after_ship unchanged, and update pr-delivery SKILL.md.",
+    "why": "Deliver Wave 4 PR 2 delivery plumbing cleanup in pr-delivery: unwrap inline Python scanner from leak-scan.sh into leak-scan.py behind the thin executable leak-scan.sh wrapper (failing closed if missing), extract shared git/forge env-hardening into executable env-hardening.sh sourced fail-closed by leak-scan.sh and ship.sh, refuse truncated helpers (leak-scan.sh requires the LEAK_SCAN_PY_OK completion marker of leak-scan.py besides exit 0, and reports real findings without calling the scanner incomplete, and leak-scan.sh and ship.sh require the AHOO_SWARM_ENV_HARDENED sentinel that the last line of env-hardening.sh sets), replace ship.sh 4-manifest lookup with direct .antigravity-plugin/plugin.json lookup, fix empty AHOO_SWARM_STATE_DIR handling in ship.sh, read telemetry-only slice_id and tier from TOKEN_JSON in ship.sh instead of re-running circuit-breaker.py active-slice while keeping sync_after_ship unchanged, and update pr-delivery SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/55"
   }
 ]

@@ -6,6 +6,9 @@
   sandbox.py build-settings --out DIR --role ROLE --effort E --cwd DIR ...
       Write DIR/settings.json, readable for its owner only: the lists of the OS sandbox, and permissions.deny.
 
+The last thing that a command does before it exits 0 is to print SANDBOX_THINKING_OK or SANDBOX_SETTINGS_OK, and nothing
+else goes to stdout. claude-run.sh takes no exit code for an answer without that: a file that was cut short exits 0 too.
+
 Values are passed as --name=VALUE, because one of them may begin with a dash. GRADLE_USER_HOME, KUBECONFIG,
 AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE, DOCKER_CONFIG, GH_CONFIG_DIR and AHOO_SWARM_DENY_READ are read from the
 environment.
@@ -150,6 +153,7 @@ def cmd_check_thinking(args) -> int:
             if fault:
                 say("ERROR: Claude settings file %s sets %s; remove it before running claude-run.sh" % (path, fault))
                 return EX_USAGE
+    print("SANDBOX_THINKING_OK", flush=True)
     return 0
 
 
@@ -514,6 +518,7 @@ def cmd_build_settings(args) -> int:
         "permissions": {"deny": [rule for path in deny_read for rule in ("Read(/%s)" % path, "Read(/%s/**)" % path)]},
     }
     write_private(args.out + "/settings.json", json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+    print("SANDBOX_SETTINGS_OK", flush=True)
     return 0
 
 

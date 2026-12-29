@@ -120,9 +120,15 @@ git -c core.quotePath=false "${PIN[@]}" log --no-color --diff-filter=ACR --name-
 # The detectors. They print what they find on stderr. When they found nothing, the last thing they do is to print
 # LEAK_SCAN_PY_OK. An exit code of 0 alone proves no scan: a leak-scan.py that is empty or was cut short exits 0 too.
 rc=0
-scan_done=$(python3 -B -I -S "$LEAK_SCAN_PY" "$TMP_PATCH" "$TMP_COMMITS" "$TMP_PATHS" "$TMP_NAMES" "$TMP_META" \
+scan_out=$(python3 -B -I -S "$LEAK_SCAN_PY" "$TMP_PATCH" "$TMP_COMMITS" "$TMP_PATHS" "$TMP_NAMES" "$TMP_META" \
   "$TMP_ADDED" "$BRANCH" "$PR_TITLE" "$PR_BODY") || rc=$?
-if [ "$rc" -ne 0 ] || [ "$scan_done" != "LEAK_SCAN_PY_OK" ]; then
-  fail "leak-scan.py did not complete cleanly"
+if [ "$rc" -eq 0 ] && [ "$scan_out" = "LEAK_SCAN_PY_OK" ]; then
+  echo "LEAK_SCAN_OK"
+  exit 0
 fi
-echo "LEAK_SCAN_OK"
+# It has found something, or could not scan, and stderr has that already. One more line would make a finding look like a
+# scanner that is broken.
+if [ "$rc" -eq 1 ] && [ -z "$scan_out" ]; then
+  exit 1
+fi
+fail "leak-scan.py did not complete cleanly"

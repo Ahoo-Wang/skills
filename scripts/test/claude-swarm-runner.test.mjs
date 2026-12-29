@@ -2102,11 +2102,68 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
       fs.cpSync(path.join(PLUGIN, name), path.join(plugin, name), { recursive: true });
     }
     const scripts = path.join(plugin, "skills/claude-collab/scripts");
-    const start = async (out, env = {}) => {
-      const args = ["review", "-C", place.work, "-p", PROMPT, "-o", out, "-s", path.join(plugin, "skills/claude-collab/schemas/findings.json")];
+    const start = async (out, { env = {}, role = "review", flags = [] } = {}) => {
+      const args = [role, "-C", place.work, "-p", PROMPT, "-o", out, "-s", path.join(plugin, "skills/claude-collab/schemas/findings.json"), ...flags];
       return { file: path.join(out, "receipt.json"), ...(await exec(path.join(scripts, "claude-run.sh"), args, { cwd: TMP, env: { ...place.env, ...env } })) };
     };
     return { plugin, scripts, start };
+  }
+
+  /**
+   * A repository, a copy of the plugin and an output directory that an approved review has left. `broken` puts `text` in
+   * place of a module and starts a run, once in a new output directory and once in a copy of that one. It has to end with
+   * 1 and `message`, after `launches` launches, and to leave nothing that passes for its outcome.
+   */
+  async function approvedRepo() {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const approved = path.join(repo.home, "approved");
+    repo.enqueue(reviewed([]));
+    const first = await start(approved);
+    assert.deepEqual([first.code, first.stdout], [0, `ok ${first.file}\n`], first.stderr);
+    assertFields(readJson(first.file), { status: "ok", verdict: "approved" });
+
+    const broken = async (name, what, text, message, { launches = 0, ...o } = {}) => {
+      const module = path.join(scripts, name);
+      const whole = fs.readFileSync(module);
+      fs.writeFileSync(module, text);
+      for (const dir of ["fresh", "reused"]) {
+        const label = `${name}, ${what}, ${dir}`;
+        const out = path.join(repo.home, "broken", String(++count));
+        if (dir === "reused") fs.cpSync(approved, out, { recursive: true });
+        const before = [repo.launches().length, repo.ledgers(), repo.state()];
+        if (launches) repo.enqueue(reviewed([]));
+        const run = await start(out, o);
+        assert.deepEqual([run.code, run.stdout], [1, ""], `${label}: ${run.stderr}`);
+        assert.match(run.stderr, message, label);
+        assert.equal(repo.launches().length, before[0] + launches, `${label}: launches`);
+        assert.ok(!fs.existsSync(run.file), `${label}: a receipt is left`);
+        // An abort leaves neither receipt.json nor settings.json, also after a launch.
+        assert.ok(!fs.existsSync(path.join(out, "settings.json")), `${label}: settings.json`);
+        assert.deepEqual(repo.ledgers(), before[1], `${label}: logged`);
+        assert.deepEqual(repo.state()?.rounds, before[2]?.rounds, `${label}: recorded`);
+        if (dir === "fresh" && /^ERROR: cannot copy /.test(run.stderr)) assert.ok(!fs.existsSync(out), `${label}: made ${out}`);
+      }
+      fs.writeFileSync(module, whole);
+    };
+    return { repo, start, first, broken };
+  }
+
+  /** What is left of a module that was cut short before it calls main(). Most of it is Python that says nothing and exits 0. */
+  function cutShort(name) {
+    const whole = fs.readFileSync(path.join(SCRIPTS, name), "utf8");
+    const before = (text) => {
+      const end = whole.indexOf(`\n${text}`);
+      assert.ok(end > 0, `${name}: ${text}`);
+      return whole.slice(0, end + 1);
+    };
+    const silent = [["all before its imports", before("import argparse\n")], ["all but the call of main()", before('if __name__ == "__main__":\n')]];
+    for (const [what, text] of silent) {
+      assert.equal(execFileSync("python3", ["-B", "-I", "-S", "-c", text], { encoding: "utf8" }), "", `${name}, ${what}`);
+    }
+    const cuts = [["its first 20 lines", `${whole.split("\n").slice(0, 20).join("\n")}\n`], ...silent];
+    for (const [what, text] of cuts) assert.ok(text.trim() && !text.includes("__main__"), `${name}, ${what}`);
+    return cuts;
   }
 
   const modules = (dir) => fs.readdirSync(dir, { recursive: true }).filter((name) => name.endsWith(".py")).sort();
@@ -2126,7 +2183,7 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     const [started, go, tmp, out] = ["started", "go", "tmp", "out"].map((name) => path.join(repo.home, name));
     fs.mkdirSync(tmp);
     repo.enqueue({ ...reviewed([]), touch: started, waitFor: go });
-    const pending = start(out, { TMPDIR: tmp });
+    const pending = start(out, { env: { TMPDIR: tmp } });
     await appears(started);
     const [state, ...more] = fs.readdirSync(tmp).filter((name) => name.startsWith("claude-runner-state."));
     assert.deepEqual(more, []);
@@ -2170,7 +2227,7 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
       assert.deepEqual([run.code, run.stdout], [1, ""], `${name}: ${run.stderr}`);
       const [first] = run.stderr.split("\n");
       assert.ok(first.startsWith("ERROR: cannot copy ") && first.includes(name) && first.includes(`(${why})`), run.stderr);
-      assert.deepEqual(fs.readdirSync(out), [], name);
+      assert.ok(!fs.existsSync(out), name);
       assert.deepEqual(repo.launches(), [], name);
     };
     for (const name of ["lib/sandbox.py", "lib/receipt.py", "circuit-breaker.py", "slice-check.py"]) {
@@ -2181,8 +2238,16 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
       fs.mkdirSync(file);
       await refused(name, "it is missing");
       fs.rmdirSync(file);
+      fs.writeFileSync(file, "");
+      await refused(name, "it is empty");
       fs.writeFileSync(file, text);
     }
+    // An empty claude-exec.py has nothing against any limit or variable, and is found out at the same place.
+    const launcher = path.join(scripts, "claude-exec.py");
+    const text = fs.readFileSync(launcher);
+    fs.writeFileSync(launcher, "");
+    await refused("claude-exec.py", "it is empty");
+    fs.writeFileSync(launcher, text);
 
     // A link may not bring in what is no part of the plugin.
     write(path.join(repo.home, "foreign/evil.py"), "x = 1\n");
@@ -2201,6 +2266,72 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     repo.enqueue(reviewed([]));
     const run = await start(path.join(repo.home, "whole"));
     assert.deepEqual([run.code, run.stdout], [0, `ok ${run.file}\n`], run.stderr);
+  });
+
+  test("F1: without a whole lib/sandbox.py nothing is launched, and no settings of an earlier run are used", async () => {
+    const { broken } = await approvedRepo();
+    const name = "lib/sandbox.py";
+    await broken(name, "0 bytes", "", /^ERROR: cannot copy \S+\/lib\/sandbox\.py for this run \(it is empty\)/m);
+    for (const [what, text] of cutShort(name)) await broken(name, what, text, /^ERROR: lib\/sandbox\.py check-thinking did not complete/m);
+
+    /** A module that answers each command with these lines, writes nothing, and exits with `code`. */
+    const answers = (thinking, settings, code = 0) =>
+      `import sys\nprint({"check-thinking": ${JSON.stringify(thinking)}, "build-settings": ${JSON.stringify(settings)}}[sys.argv[1]])\nsys.exit(${code})\n`;
+    const [thinking, settings] = ["SANDBOX_THINKING_OK", "SANDBOX_SETTINGS_OK"];
+    for (const [what, text] of [
+      ["another marker", answers(`${thinking}, nearly`, settings)],
+      ["the marker, but an error", answers(thinking, settings, 3)],
+    ]) await broken(name, what, text, /^ERROR: lib\/sandbox\.py check-thinking did not complete/m);
+    for (const [what, text] of [
+      ["no settings and no marker", answers(thinking, "")],
+      ["the marker, but no settings", answers(thinking, settings)],
+      ["the marker, but a link", `import os, sys\nfor arg in sys.argv:\n    if arg.startswith("--out="):\n        os.symlink(__file__, arg[6:] + "/settings.json")\n${answers(thinking, settings)}`],
+    ]) await broken(name, what, text, /^ERROR: lib\/sandbox\.py build-settings did not write \S+\/settings\.json/m);
+  });
+
+  test("F1: without a whole lib/receipt.py a run has no receipt, neither its own nor one of an earlier run", async () => {
+    const { broken } = await approvedRepo();
+    const name = "lib/receipt.py";
+    await broken(name, "0 bytes", "", /^ERROR: cannot copy \S+\/lib\/receipt\.py for this run \(it is empty\)/m);
+    for (const [what, text] of cutShort(name)) {
+      await broken(name, what, text, /^ERROR: lib\/receipt\.py classify did not complete/m, { launches: 1 });
+    }
+
+    /** A module that answers each command with these lines, writes nothing, and exits with `code`. */
+    const answers = (facts, status, assembled, code = 0) =>
+      `import sys\nprint({"resume-facts": ${JSON.stringify(facts)}, "classify": ${JSON.stringify(status)}, "assemble": ${JSON.stringify(assembled)}}[sys.argv[1]])\nsys.exit(${code})\n`;
+    const [facts, status, assembled] = ["RESUME_FACTS_OK null 30", "CLASSIFY_OK ok", "RECEIPT_ASSEMBLE_OK"];
+    for (const [what, text] of [
+      ["a status without the marker", answers(facts, "ok", assembled)],
+      ["the marker without a status", answers(facts, "CLASSIFY_OK ", assembled)],
+      ["the marker, but an error", answers(facts, status, assembled, 3)],
+    ]) await broken(name, what, text, /^ERROR: lib\/receipt\.py classify did not complete/m, { launches: 1 });
+    for (const [what, text] of [
+      ["no receipt and no marker", answers(facts, status, "")],
+      ["the marker, but no receipt", answers(facts, status, assembled)],
+    ]) await broken(name, what, text, /^ERROR: lib\/receipt\.py assemble did not write \S+\/receipt\.json/m, { launches: 1 });
+  });
+
+  test("F1: a session is not resumed when lib/receipt.py cannot say what it has cost", async () => {
+    const { repo, start, first, broken } = await approvedRepo();
+    const name = "lib/receipt.py";
+    const { session_id: sid } = readJson(first.file);
+    const resumed = { role: "rereview", flags: ["-r", sid] };
+    const message = /^ERROR: lib\/receipt\.py resume-facts did not complete/m;
+    for (const [what, text] of [
+      ...cutShort(name),
+      ["the facts without the marker", 'print("null 25")\n'],
+      ["the marker without the facts", 'print("RESUME_FACTS_OK")\n'],
+      ["a budget that is no number", 'print("RESUME_FACTS_OK null all")\n'],
+      ["the marker, but an error", 'print("RESUME_FACTS_OK null 25")\nraise SystemExit(3)\n'],
+    ]) await broken(name, what, text, message, resumed);
+
+    // Whole again, it goes on, with its budget on top of what the session has cost.
+    repo.enqueue(reviewed([]));
+    const run = await start(path.join(repo.home, "resumed"), resumed);
+    assert.deepEqual([run.code, run.stdout], [0, `ok ${run.file}\n`], run.stderr);
+    const args = repo.launches().at(-1);
+    assert.equal(args[args.indexOf("--max-budget-usd") + 1], "26.5");
   });
 });
 

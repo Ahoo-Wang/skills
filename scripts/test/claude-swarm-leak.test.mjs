@@ -953,12 +953,31 @@ describe("the files that leak-scan.sh and ship.sh cannot do without (A4)", () =>
       ["cut before the marker", whole.slice(0, marker + 1)],
       ["another marker", 'print("LEAK_SCAN_PY_OK, nearly")\n'],
       ["the marker, but an error", 'print("LEAK_SCAN_PY_OK")\nraise SystemExit(3)\n'],
+      ["the marker, but the exit code of a finding", 'print("LEAK_SCAN_PY_OK")\nraise SystemExit(1)\n'],
+      ["an error that is no finding", "raise SystemExit(2)\n"],
     ]) {
       fs.writeFileSync(path.join(scripts, "leak-scan.py"), text);
       const r = runCopy(path.join(scripts, "leak-scan.sh"), ["main"], work);
       assert.deepEqual([r.status, r.stdout], [1, ""], `${what}: ${r.stderr}`);
       assert.equal(r.stderr, "LEAK_FAIL: leak-scan.py did not complete cleanly\n", what);
     }
+  });
+
+  test("F2: a finding is all that leak-scan.sh reports, and not that the scanner is broken", () => {
+    const work = makeRepo("one-finding");
+    writeAndCommit(work, { "store.jks": "x\n" });
+    const found = runScan(work);
+    assert.deepEqual([found.status, found.stdout], [1, ""], found.stderr);
+    assert.match(found.stderr, /^LEAK_FAIL: sensitive_filename [0-9a-f]{7} store\.jks:0 value=\S+ fingerprint=[0-9a-f]{16}\n$/);
+    assert.doesNotMatch(found.stderr, /did not complete cleanly/);
+
+    // The same goes for what leak-scan.py cannot use, once it has said so itself.
+    const clean = makeRepo("no-finding");
+    writeAndCommit(clean, { "ok.txt": "hello world\n" });
+    const invalid = runScan(clean, { home: makeHome("invalid-regex", { denylist: "(\n" }) });
+    assert.deepEqual([invalid.status, invalid.stdout], [1, ""], invalid.stderr);
+    assert.match(invalid.stderr, /^LEAK_FAIL: invalid regex in private-denylist entry #1$/m);
+    assert.doesNotMatch(invalid.stderr, /did not complete cleanly/);
   });
 
   test("leak-scan.sh and ship.sh stop when env-hardening.sh did not run to its end, whatever the caller says", () => {

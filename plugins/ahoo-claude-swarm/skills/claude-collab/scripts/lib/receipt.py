@@ -2,11 +2,16 @@
 """What a run of claude-run.sh leaves behind: its status and its receipt. claude-run.sh calls this file and nobody else does.
 
   receipt.py resume-facts --session SID --cap USD [LEDGER...]
-      Print how many seconds ago the last run of a session was, or `null`, and what the next one may spend in all.
+      Print `RESUME_FACTS_OK GAP CAP`: how many seconds ago the last run of a session was, or `null`, and what the next
+      one may spend in all.
   receipt.py classify --raw FILE --model M --cli-rc N --needs-output 0|1
-      Print the status of a run, by what claude has printed and how it has ended.
+      Print `CLASSIFY_OK STATUS`: the status of a run, by what claude has printed and how it has ended.
   receipt.py assemble --raw FILE --receipt FILE --status S ...
-      Write the receipt, readable for its owner only. A raw file that holds no JSON object is replaced by {}.
+      Write the receipt, readable for its owner only, and print RECEIPT_ASSEMBLE_OK. A raw file that holds no JSON object
+      is replaced by {}.
+
+Printing this is the last thing that a command does before it exits 0. claude-run.sh takes no exit code for an answer
+without it: a file that was cut short exits 0 too.
 
 Values are passed as --name=VALUE, because one of them may begin with a dash.
 
@@ -112,7 +117,7 @@ def cmd_resume_facts(args) -> int:
         gap = max(0, int((datetime.datetime.now(datetime.timezone.utc) - latest).total_seconds()))
     if spent > 0:
         cap = format((decimal.Decimal(cap) + spent).normalize(), "f")
-    print(gap, cap)
+    print("RESUME_FACTS_OK", gap, cap, flush=True)
     return 0
 
 
@@ -176,7 +181,8 @@ def cmd_classify(args) -> int:
         status = status if status == "wrong_model" else "timeout"
     elif args.cli_rc != 0 and status == "ok":
         status = "cli_error"
-    sys.stdout.buffer.write(status.encode("utf-8", "replace") + b"\n")
+    sys.stdout.buffer.write(b"CLASSIFY_OK " + status.encode("utf-8", "replace") + b"\n")
+    sys.stdout.buffer.flush()
     return 0
 
 
@@ -311,6 +317,7 @@ def cmd_assemble(args) -> int:
     if not args.in_git:  # inside of a repository, `record` adds this field
         receipt["circuit_breaker"] = no_breaker(args.synthetic)
     write_private(args.receipt, json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
+    print("RECEIPT_ASSEMBLE_OK", flush=True)
     return 0
 
 

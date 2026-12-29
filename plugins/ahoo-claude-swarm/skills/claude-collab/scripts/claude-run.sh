@@ -2,7 +2,8 @@
 # claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-b BUDGET] [-s SCHEMA] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
 # Unified OS-sandboxed runner for local Claude Code CLI (macOS bash 3.2 compatible) with auto-telemetry.
 #
-# stdout is one line, `<status> <receipt.json>`, or nothing when claude was not launched because of 1 or 64.
+# stdout is one line, `<status> <receipt.json>`, or nothing when this run has no receipt: claude was not launched because of
+# 1 or 64, or lib/receipt.py failed after it had ended (1). That leaves no receipt.json of an earlier run in OUTDIR either.
 # Exit codes:
 #   0  - status ok, and no circuit breaker is in the way
 #   1  - any other status, or an internal error
@@ -162,8 +163,24 @@ fi
 [ "$cap_ok" = 1 ] || { echo "ERROR: -b BUDGET must be a positive number of USD, not '$CAP'" >&2; exit 64; }
 python3 -B -I -S "$CLAUDE_EXEC" check --limit "$LIMIT" --pass-env "${AHOO_SWARM_PASS_ENV:-}" || exit $?
 
-mkdir -p "$OUT"
-OUT=$(cd "$OUT" && pwd -P)
+# The real path of a directory that may not exist yet.
+real_dir() {
+  local dir rest=''
+  dir=$(python3 -B -I -S -c 'import os, sys; sys.stdout.buffer.write(os.fsencode(os.path.realpath(sys.argv[1])) + b"\n")' "$1") || return 1
+  [ -n "$dir" ] || return 1
+  # The part that exists is named as pwd does it, like every path that this one is compared with.
+  while [ ! -d "$dir" ]; do
+    rest="/${dir##*/}$rest"
+    dir=${dir%/*}
+    dir=${dir:-/}
+  done
+  dir=$(cd "$dir" && pwd -P) || return 1
+  dir=${dir%/}$rest
+  printf '%s\n' "${dir:-/}"
+}
+
+# Made only further below, so that a run which is refused before that leaves no directory behind.
+OUT=$(real_dir "$OUT") || { echo "ERROR: cannot resolve -o OUTDIR" >&2; exit 1; }
 CWD_ORIG=$CWD
 CWD=$(cd "$CWD" && pwd -P)
 PROMPT_ABS=$(cd "$(dirname "$PROMPT")" && pwd -P)/$(basename "$PROMPT")
@@ -306,6 +323,14 @@ LEASE_FILE=''
 trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"; [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true' EXIT
 ! command -v chmod >/dev/null 2>&1 || chmod 700 "$RUNNER_STATE" # as mktemp has made it already
 
+# Ends the run with 1. What an earlier run has left in the same $OUT must not pass for the outcome of this one, least of
+# all a receipt that approves something.
+abort() {
+  [ -z "${1:-}" ] || echo "ERROR: $1" >&2
+  rm -f -- "$OUT/settings.json" "$OUT/receipt.json" || true
+  exit 1
+}
+
 # From here on this run calls copies of the scripts. An upgrade of the plugin replaces the installed ones in place, also
 # while claude is at work, and then `record` would be of another version than the `preflight` that wrote its ticket.
 # They lie as in the plugin, because circuit-breaker.py finds the other scripts, the schema and its own version by that.
@@ -317,16 +342,16 @@ RUNTIME_SCHEMAS="$RUNTIME_DIR/skills/claude-collab/schemas"
 # Copies the file $1 to $2, or ends the run before anything is paid for. Not every PATH has a cp.
 snapshot_file() {
   if [ ! -f "$1" ] || ! cat <"$1" >"$2"; then
-    echo "ERROR: cannot copy $1 for this run; is the plugin installed completely?" >&2
-    exit 1
+    abort "cannot copy $1 for this run; is the plugin installed completely?"
   fi
 }
 
-mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || { echo "ERROR: cannot create $RUNTIME_DIR" >&2; exit 1; }
+mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || abort "cannot create $RUNTIME_DIR"
 # Every module beside this script and in the directories below, because they load each other from there. A link may lead to
-# another place in the plugin, but not out of it.
+# another place in the plugin, but not out of it. None of the scripts that this run calls may be empty: python3 has nothing
+# to say against such a file and exits 0.
 python3 -B -I -S - "$SCRIPT_DIR" "$RUNTIME_SCRIPTS" "$PLUGIN_ROOT" \
-  circuit-breaker.py slice-check.py claude-exec.py lib/sandbox.py lib/receipt.py <<'PY' || exit 1
+  circuit-breaker.py slice-check.py claude-exec.py lib/sandbox.py lib/receipt.py <<'PY' || abort
 import os
 import stat
 import sys
@@ -375,6 +400,8 @@ except OSError as exc:
 for name in sys.argv[4:]:
     if not os.path.isfile(os.path.join(target, name)):
         fail(os.path.join(source, name), "it is missing")
+    if os.path.getsize(os.path.join(target, name)) == 0:
+        fail(os.path.join(source, name), "it is empty")
 PY
 DEFAULT_SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
 [ ! -e "$DEFAULT_SCHEMA" ] || snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"
@@ -389,7 +416,7 @@ if [ -n "$SCHEMA_ABS" ]; then
   SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
 fi
 if [ -n "$PLUGIN_JSON" ] && [ -f "$PLUGIN_JSON" ]; then
-  mkdir -p "$RUNTIME_DIR/.antigravity-plugin" || { echo "ERROR: cannot create $RUNTIME_DIR/.antigravity-plugin" >&2; exit 1; }
+  mkdir -p "$RUNTIME_DIR/.antigravity-plugin" || abort "cannot create $RUNTIME_DIR/.antigravity-plugin"
   snapshot_file "$PLUGIN_JSON" "$RUNTIME_DIR/.antigravity-plugin/plugin.json"
   # It may have been replaced since it was read above, and the receipt names the version of the copies.
   PLUGIN_VER=$(jq -r '.version // "unknown"' "$RUNTIME_DIR/.antigravity-plugin/plugin.json" 2>/dev/null || echo "unknown")
@@ -402,8 +429,18 @@ CLAUDE_EXEC="$RUNTIME_SCRIPTS/claude-exec.py"
 SANDBOX_PY="$RUNTIME_SCRIPTS/lib/sandbox.py"
 RECEIPT_PY="$RUNTIME_SCRIPTS/lib/receipt.py"
 
-python3 -B -I -S "$SANDBOX_PY" check-thinking \
-  --effort="$EFFORT" --cwd="$CWD" --claude-home="$claude_home" --repo-root="$REPO_ROOT" || exit $?
+# An exit code of 0 alone proves nothing: also a file that is not empty, but was cut short, exits 0. So the last thing that
+# each command of lib/sandbox.py and lib/receipt.py does is to print a marker, and without that the run ends.
+helper_rc=0
+helper_out=$(python3 -B -I -S "$SANDBOX_PY" check-thinking \
+  --effort="$EFFORT" --cwd="$CWD" --claude-home="$claude_home" --repo-root="$REPO_ROOT") || helper_rc=$?
+[ "$helper_rc" -ne 64 ] || exit 64
+if [ "$helper_rc" -ne 0 ] || [ "$helper_out" != SANDBOX_THINKING_OK ]; then
+  abort "lib/sandbox.py check-thinking did not complete (exit code $helper_rc); claude was not launched"
+fi
+
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd -P)
 
 # What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
 lock_file() {
@@ -509,7 +546,10 @@ for d in ${ADD[@]+"${ADD[@]}"}; do
   d_abs=$(cd "$d" && pwd -P)
   add_args+=(--add-dir="$d_abs")
 done
-python3 -B -I -S "$SANDBOX_PY" build-settings \
+# This run is let through, so what an earlier one has left in the same $OUT goes before claude starts.
+rm -f -- "$OUT/settings.json" "$OUT/receipt.json"
+helper_rc=0
+helper_out=$(python3 -B -I -S "$SANDBOX_PY" build-settings \
   --out="$OUT" \
   --role="$ROLE" \
   --read-only="$RO" \
@@ -529,17 +569,25 @@ python3 -B -I -S "$SANDBOX_PY" build-settings \
   --isolated="$ISOLATED" \
   --session-id="$SID" \
   --resume="$IS_RESUME" \
-  ${add_args[@]+"${add_args[@]}"} || exit 1
+  ${add_args[@]+"${add_args[@]}"}) || helper_rc=$?
+if [ "$helper_rc" -ne 0 ] || [ "$helper_out" != SANDBOX_SETTINGS_OK ] \
+  || [ ! -f "$OUT/settings.json" ] || [ -L "$OUT/settings.json" ]; then
+  abort "lib/sandbox.py build-settings did not write $OUT/settings.json (exit code $helper_rc); claude was not launched"
+fi
 
 # How long ago the last run of a resumed session was, and its budget, which comes on top of what the session has cost.
 RESUME_GAP=null
 EFFECTIVE_CAP=$CAP
 if [ "$IS_RESUME" = 1 ]; then
-  resume_facts=$(python3 -B -I -S "$RECEIPT_PY" resume-facts --session="$SID" --cap="$CAP" \
-    "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "${STATE_DIR:+$STATE_DIR/runs.jsonl}") || resume_facts=''
-  read -r RESUME_GAP EFFECTIVE_CAP <<<"$resume_facts" || true
-  case "$RESUME_GAP" in ''|*[!0-9]*) RESUME_GAP=null ;; esac
-  case "$EFFECTIVE_CAP" in ''|*[!0-9.]*) EFFECTIVE_CAP=$CAP ;; esac
+  helper_rc=0
+  helper_out=$(python3 -B -I -S "$RECEIPT_PY" resume-facts --session="$SID" --cap="$CAP" \
+    "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "${STATE_DIR:+$STATE_DIR/runs.jsonl}") || helper_rc=$?
+  read -r facts_marker RESUME_GAP EFFECTIVE_CAP <<<"$helper_out" || true
+  case "$RESUME_GAP" in null) ;; ''|*[!0-9]*) facts_marker='' ;; esac
+  case "$EFFECTIVE_CAP" in ''|*[!0-9.]*) facts_marker='' ;; esac
+  if [ "$helper_rc" -ne 0 ] || [ "$facts_marker" != RESUME_FACTS_OK ]; then
+    abort "lib/receipt.py resume-facts did not complete (exit code $helper_rc); claude was not launched"
+  fi
 fi
 
 args=(
@@ -634,9 +682,13 @@ rc=0
 
 needs_output=0
 [ -z "$SCHEMA_ABS" ] || needs_output=1
-status=$(python3 -B -I -S "$RECEIPT_PY" classify \
-  --raw="$OUT/raw.json" --model="$MODEL" --cli-rc="$rc" --needs-output="$needs_output") || status=''
-: "${status:=no_result}"
+helper_rc=0
+helper_out=$(python3 -B -I -S "$RECEIPT_PY" classify \
+  --raw="$OUT/raw.json" --model="$MODEL" --cli-rc="$rc" --needs-output="$needs_output") || helper_rc=$?
+status=${helper_out#CLASSIFY_OK }
+if [ "$helper_rc" -ne 0 ] || [ -z "$status" ] || [ "$helper_out" != "CLASSIFY_OK $status" ]; then
+  abort "lib/receipt.py classify did not complete (exit code $helper_rc); nothing was recorded, and what claude printed is in $OUT/raw.json"
+fi
 
 if [ "$RO" = 1 ]; then
   after_ok=1
@@ -698,7 +750,9 @@ TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 synthetic=0
 [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != 1 ] || synthetic=1
 # Outside of a repository there is no breaker, and the receipt says so; inside, `record` adds what that has to say.
-python3 -B -I -S "$RECEIPT_PY" assemble \
+rm -f -- "$OUT/receipt.json"
+helper_rc=0
+helper_out=$(python3 -B -I -S "$RECEIPT_PY" assemble \
   --raw="$OUT/raw.json" \
   --receipt="$OUT/receipt.json" \
   --ts="$TS" \
@@ -722,7 +776,11 @@ python3 -B -I -S "$RECEIPT_PY" assemble \
   --cli-version="$CLI_VERSION" \
   --resume-gap="$RESUME_GAP" \
   --in-git="$IN_GIT" \
-  --synthetic="$synthetic" || exit 1
+  --synthetic="$synthetic") || helper_rc=$?
+if [ "$helper_rc" -ne 0 ] || [ "$helper_out" != RECEIPT_ASSEMBLE_OK ] \
+  || [ ! -f "$OUT/receipt.json" ] || [ -L "$OUT/receipt.json" ]; then
+  abort "lib/receipt.py assemble did not write $OUT/receipt.json (exit code $helper_rc); nothing was recorded, and what claude printed is in $OUT/raw.json"
+fi
 
 # Feed the outcome back to the circuit breaker, which patches the receipt before that is mirrored.
 # A review begins on a clean tree. Should somebody have changed that just before claude started, the fingerprint keeps
