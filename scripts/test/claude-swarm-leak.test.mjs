@@ -824,4 +824,68 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
     assert.equal(rTestHome.status, 0, rTestHome.stderr);
     assert.match(rTestHome.stderr, /NOTE: allowlisted/);
   });
+
+  test("R8-10 (Wave 2 R3: R3-F-02 shallow boundary, FRESH-F-06 detector spellings, FRESH-F-07 placeholder boundary)", () => {
+    const ghTok = ["gh", "p_", "X9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"].join("");
+    const aws40 = ["wJalrXUtnFEMI/", "K7MDENG/bPxRfiCY", "9zQ8mN7pK3"].join("");
+    const pw = ["K9mQ", "7xP2vL8n"].join("");
+
+    // R3-F-02: GIT_SHALLOW_FILE in env is ignored AND a $GITDIR/shallow boundary inside the scanned range fails closed
+    {
+      const wShallow = makeRepo("shallow-boundary");
+      writeAndCommit(wShallow, { "side.txt": `TOKEN=${ghTok}\n` }, "secret commit");
+      writeAndCommit(wShallow, { "side.txt": "clean\n" }, "cleanup commit");
+      const headSha = git(wShallow, ["rev-parse", "HEAD"]);
+      const shallowTmp = path.join(TMP, "r3-f02-shallow.txt");
+      fs.writeFileSync(shallowTmp, `${headSha}\n`);
+      // Env GIT_SHALLOW_FILE must be unset by leak-scan.sh so the secret in HEAD~1 is still found
+      const rEnv = runScan(wShallow, { extraEnv: { GIT_SHALLOW_FILE: shallowTmp } });
+      assert.equal(rEnv.status, 1, "GIT_SHALLOW_FILE must not hide parent secret");
+      assert.match(rEnv.stderr, /LEAK_FAIL: github_token /);
+
+      // Actual $GITDIR/shallow inside scanned range fails closed with shallow_history_boundary
+      const gitDir = git(wShallow, ["rev-parse", "--absolute-git-dir"]);
+      fs.writeFileSync(path.join(gitDir, "shallow"), `${headSha}\n`);
+      const rBound = runScan(wShallow);
+      assert.equal(rBound.status, 1, "shallow boundary inside scanned range must fail closed");
+      assert.match(rBound.stderr, /LEAK_FAIL: shallow_history_boundary/);
+    }
+
+    // FRESH-F-06: url_credentials driver suffixes + mssql/sqlserver AND aws_secret_key variants
+    {
+      const wDet = makeRepo("fresh-f06-detectors");
+      writeAndCommit(wDet, {
+        "db.py": [
+          `DSN1 = "post${"gresql"}+asyncpg://app:${pw}@db.corp.net/x"`,
+          `DSN2 = "my${"sql"}+pymysql://app:${pw}@db.corp.net/x"`,
+          `DSN3 = "ms${"sql"}://sa:${pw}@db.corp.net/x"`,
+          `DSN4 = "sql${"server"}://sa:${pw}@db.corp.net/x"`,
+          `JSON = {"Secret${"AccessKey"}": "${aws40}"}`,
+          `YAML = "aws-secret-${"access-key"}: ${aws40}"`,
+          `PY1 = "secret_${"key"} = '${aws40}'"`,
+          `PY2 = "aws_secret_${"access_key"}: str = '${aws40}'"`,
+          "",
+        ].join("\n"),
+      });
+      const r = runScan(wDet);
+      assert.equal(r.status, 1, "FRESH-F-06 spellings must be detected");
+      const lines = r.stderr.split("\n").filter((l) => l.startsWith("LEAK_FAIL:"));
+      const urlHits = lines.filter((l) => l.includes("url_credentials"));
+      const awsHits = lines.filter((l) => l.includes("aws_secret_key"));
+      assert.equal(urlHits.length, 4, `expected 4 url_credentials hits, got:\n${r.stderr}`);
+      assert.equal(awsHits.length, 4, `expected 4 aws_secret_key hits, got:\n${r.stderr}`);
+    }
+
+    // FRESH-F-07: embedded substring placeholder word (mytest_...) must NOT suppress a real secret
+    {
+      const wPh = makeRepo("fresh-f07-placeholder");
+      const embedded = ["my", "test_", "hK8TqZ2vLm9w"].join("");
+      writeAndCommit(wPh, {
+        "dsn.txt": `URL=https` + `://u:${embedded}@h.corp.net/db\n`,
+      });
+      const r = runScan(wPh);
+      assert.equal(r.status, 1, "FRESH-F-07: mytest_... must NOT be treated as a placeholder");
+      assert.match(r.stderr, /LEAK_FAIL: url_credentials /);
+    }
+  });
 });

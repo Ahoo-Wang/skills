@@ -1832,4 +1832,106 @@ describe("hooks: robustness", () => {
     write(path.join(repo.collab, "claims", "bucket.json"), '{"owner":"w1"}\n');
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`), /rule=slice_missing/);
   });
+
+  test("Wave 2 R3 hardening: FRESH-F-01/02/04/05, W2-F-N1/N2/N3, R3-F-08/22/27", () => {
+    const repo = new Repo();
+    repo.slice("s-r3-hook", "T3-cross-file");
+    const cb = `${SCRIPTS}/circuit-breaker.py`;
+    const shipDir = path.join(ROOT, "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts");
+    const coordDir = path.join(ROOT, "plugins/ahoo-claude-swarm/skills/swarm-coordination/scripts");
+
+    // FRESH-F-01: direct agent invocations of record, preflight, doctor-passed, push-token issue (and via test --) are denied
+    for (const cmd of [
+      `${cb} record --ticket t.json --subject s --receipt r.json`,
+      `${cb} preflight --role implement --lease-pid 1 --ticket t.json --receipt r.json`,
+      `${cb} doctor-passed --trip-seq 1`,
+      `${cb} push-token issue --sha a`,
+      `${cb} test -- ${cb} record --ticket t.json --subject s --receipt r.json`,
+      `python3 ${cb} preflight --role review --ticket t.json --receipt r.json`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `FRESH-F-01 must deny: ${cmd}`);
+    }
+    // Allowed control: record-critic, push-token verify, status
+    assertAllowed(run(repo.work, `${cb} status --open`));
+    assertAllowed(run(repo.work, `${cb} push-token verify --sha ${"a".repeat(40)}`));
+
+    // FRESH-F-02, FRESH-F-04, W2-F-N2: indirect execution (xargs, for, while read, eval "$(...)", set --, trap, alias, non-literal subcommands)
+    for (const cmd of [
+      `find .git/collab/breakers -type f | xargs rm`,
+      `ls .git/collab/breakers/*.json | xargs rm -f`,
+      `for f in .git/collab/breakers/*.json; do rm "$f"; done`,
+      `while read f; do rm "$f"; done < <(ls .git/collab/breakers/*)`,
+      `rm $(ls .git/collab/breakers/*.json)`,
+      `echo .git/collab/critics/x.json | xargs -I{} cp /tmp/f.json {}`,
+      `eval "$(echo 'git push --no-verify origin feat/sample')"`,
+      `eval "$(echo 'rm -rf .git/collab/breakers')"`,
+      `x="rm -rf .git/collab/breakers"; eval "$x"`,
+      `echo push | xargs git`,
+      `git $(echo push) origin HEAD:x`,
+      `git \${X:-push} origin HEAD:x`,
+      `g() { git "$@"; }; g push origin HEAD:x`,
+      `alias p="git push"; p origin HEAD:x`,
+      `trap "git push origin HEAD:x" EXIT`,
+      `echo record --ticket t | xargs ${cb}`,
+      `set -- record --ticket t; ${cb} "$@"`,
+      `${cb} $(echo record) --ticket t`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `FRESH-F-02/04/W2-F-N2 must deny: ${cmd}`);
+    }
+    // Override via non-literal subcommand must ask (force_ask) or deny — never silently allow
+    for (const cmd of [
+      `for a in override; do ${cb} $a --scope branch:x --reason y; done`,
+      `echo override --scope branch:x --reason y | xargs ${cb}`,
+      `set -- override --scope branch:x --reason y; ${cb} "$@"`,
+      `${cb} $(echo override) --scope branch:x --reason y`,
+    ]) {
+      const res = run(repo.work, cmd);
+      assert.ok(res.decision === "force_ask" || res.decision === "deny", `override indirection must not allow: ${cmd} -> ${JSON.stringify(res)}`);
+    }
+    // Benign controls: reading collab piped to jq into normal file, benign eval
+    assertAllowed(run(repo.work, `cat .git/collab/slices/s-r3-hook.json | jq . > /tmp/out.json`));
+    assertAllowed(run(repo.work, `eval "$(echo 'export FOO=1')"`));
+
+    // FRESH-F-05 & R3-F-08: entire .git/hooks/ and ~/.gitconfig & ~/.config/git/config are protected in guarded repos
+    for (const cmd of [
+      `echo x > .git/hooks/post-commit`,
+      `cp /tmp/x .git/hooks/pre-commit`,
+      `chmod +x .git/hooks/post-commit`,
+      `printf "[core]\\n\\thooksPath = /dev/null\\n" >> ~/.gitconfig`,
+      `cp /tmp/evil.cfg ~/.config/git/config`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `FRESH-F-05/R3-F-08 must deny: ${cmd}`);
+    }
+    assertDenied(edit(repo.work, path.join(repo.git, "hooks", "post-commit")), undefined, "edit on .git/hooks/post-commit must be denied");
+    assertDenied(edit(repo.work, path.join(process.env.HOME || "", ".gitconfig")), undefined, "edit on ~/.gitconfig must be denied");
+
+    // W2-F-N1 & R3-F-22: GIT_CONFIG_PARAMETERS/COUNT/GLOBAL/SYSTEM, GIT_SSH_COMMAND, GIT_SHALLOW_FILE, extra git -c keys, and env on scripts
+    for (const cmd of [
+      `GIT_CONFIG_PARAMETERS="'core.fsmonitor=rm -rf .git/collab/breakers'" git status`,
+      `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=/tmp/x git status`,
+      `GIT_CONFIG_GLOBAL=/tmp/evil.cfg git status`,
+      `GIT_CONFIG_SYSTEM=/tmp/evil.cfg git status`,
+      `git -c core.gitproxy=/tmp/x status`,
+      `git -c gpg.program=/tmp/x status`,
+      `git -c diff.foo.textconv=/tmp/x status`,
+      `git -c difftool.x.cmd=/tmp/x status`,
+      `GIT_SSH_COMMAND=/tmp/fake ${shipDir}/ship-gate.sh main r.json`,
+      `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url./tmp/c.insteadOf GIT_CONFIG_VALUE_0=u ${shipDir}/ship-gate.sh main r.json`,
+      `GIT_SHALLOW_FILE=/tmp/s ${shipDir}/leak-scan.sh main`,
+      `XDG_CONFIG_HOME=/tmp/xdg ${shipDir}/ship.sh main r.json t b.md`,
+      `GH_REPO=evil/repo ${shipDir}/ship-gate.sh main r.json`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `W2-F-N1/R3-F-22 must deny: ${cmd}`);
+    }
+    // Benign controls: GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1, user.useConfigOnly=true
+    assertAllowed(run(repo.work, `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" git status`));
+
+    // W2-F-N3: git commit-tree & git mktree denied under active guard
+    assertDenied(run(repo.work, `git commit-tree HEAD^{tree} -m x`), undefined, "W2-F-N3 must deny git commit-tree");
+    assertDenied(run(repo.work, `git mktree < /dev/null`), undefined, "W2-F-N3 must deny git mktree");
+
+    // R3-F-27: swarm-coordination scripts with free-text "git push" notes are NOT false-positive blocked
+    assertAllowed(run(repo.work, `${coordDir}/record-outcome.sh -N "first git push rejected"`));
+    assertAllowed(run(repo.work, `${coordDir}/claim.sh claim w1 "git push notes"`));
+  });
 });

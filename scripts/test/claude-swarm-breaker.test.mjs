@@ -807,7 +807,9 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     assert.equal(refused({ branch: "feat/renamed", slice: "s-1" }), 76, "branch renamed, same slice");
     assert.equal(refused({ branch: "feat/renamed", resume: sid }), 76, "branch renamed, same session");
     assert.equal(refused({ branch: "feat/sample" }), 76, "-B with the old name");
-    assert.equal(refused({ branch: "feat/renamed", slice: "s-2" }), 0, "other work");
+    assert.equal(refused({ branch: "feat/renamed", slice: "s-2" }), 76, "FRESH-F-03: renamed 0-commit branch inherits breaker even with another slice");
+    git(repo.work, "checkout", "-qb", "feat/unrelated", "main");
+    assert.equal(refused({ branch: "feat/unrelated", slice: "s-2" }), 0, "other work on a clean branch");
   });
 
   test("F-06: -B takes no run out of the scope of the branch that is checked out", () => {
@@ -4987,6 +4989,117 @@ out(cb._new_severe(before, st))
       const ap = repo.cb(["approval", "--receipt", rFinal.receipt, "--base", "origin/main", "--tree", b.tree, "--patch-id", b.patch_id]);
       assert.equal(ap.status, 75, `W2-R2-N4: accumulated rounds & rework across partial resets must hold: ${ap.stdout} ${ap.stderr}`);
       assert.match(ap.stdout, /fresh_review_required/);
+    }
+  });
+
+  test("Wave 2 R3 (FRESH-F-01 nonce & lease-pid, FRESH-F-02 deleted adverse critic, FRESH-F-03 0-commit rename/switch-c, R3-F-26 maintenance bases)", () => {
+    // FRESH-F-01: forged ticket without nonce or replayed nonce is rejected by record; bogus --lease-pid is rejected by preflight
+    {
+      const repo = new Repo("feat/r3-f01");
+      const run = repo.preflight("review");
+      const ticketObj = readJson(run.ticket);
+      assert.match(ticketObj.nonce || "", /^[0-9a-f]{32}$/, "preflight must mint a 32-hex nonce");
+      assert.ok(fs.existsSync(path.join(repo.git, "collab", ".tickets", ticketObj.nonce)), "nonce marker must exist under .tickets/");
+
+      // Tampering with the ticket body invalidates the digest-bound nonce
+      const forgedTicket = path.join(run.out, "forged-ticket.json");
+      write(forgedTicket, JSON.stringify({ ...ticketObj, role: "implement" }));
+      repo.writeResult(run, { findings: [] });
+      const badTamper = repo.cb(["record", "--ticket", forgedTicket, "--subject", "tree-1", "--receipt", run.receipt, "--raw", run.raw]);
+      assert.notEqual(badTamper.status, 0, "tampered ticket must be rejected");
+
+      // Missing nonce ticket must be rejected
+      const noNonceTicket = path.join(run.out, "no-nonce-ticket.json");
+      const { nonce: _drop, ...withoutNonce } = ticketObj;
+      write(noNonceTicket, JSON.stringify(withoutNonce));
+      const badMissing = repo.cb(["record", "--ticket", noNonceTicket, "--subject", "tree-1", "--receipt", run.receipt, "--raw", run.raw]);
+      assert.notEqual(badMissing.status, 0, "forged ticket without nonce must be rejected");
+
+      // Original valid ticket succeeds once and consumes the nonce; replay fails
+      const okRec = repo.cb(run.recordArgs);
+      assert.equal(okRec.status, 0, okRec.stderr);
+      assert.ok(!fs.existsSync(path.join(repo.git, "collab", ".tickets", ticketObj.nonce)), "nonce marker must be unlinked after record");
+      const replay = repo.cb(run.recordArgs);
+      assert.notEqual(replay.status, 0, "replaying a consumed ticket nonce must fail closed");
+
+      // --lease-pid 1 (init/launchd) or current node process must be rejected by preflight
+      const badLease1 = repo.cb(["preflight", "--role", "implement", "--lease-pid", "1", "--ticket", path.join(run.out, "l1.json"), "--receipt", path.join(run.out, "l1-r.json")]);
+      assert.notEqual(badLease1.status, 0, "--lease-pid 1 must be rejected");
+      const badLeaseNode = repo.cb(["preflight", "--role", "implement", "--lease-pid", String(process.pid), "--ticket", path.join(run.out, "l2.json"), "--receipt", path.join(run.out, "l2-r.json")]);
+      assert.notEqual(badLeaseNode.status, 0, "--lease-pid <node pid> must be rejected");
+    }
+
+    // FRESH-F-02: deleting an adverse critic file from collab/critics/ fails closed with critic_disagreement (and can be waived by owner)
+    {
+      const repo = slicedRepo("T2-localized", { "src/app.py": "a = 1\n" });
+      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+      const rev = repo.review([], { receipt: approving(repo), base: "origin/main" });
+      assert.equal(rev.code, 0);
+      const cr = recordCritic(repo, { model: "gemini-4-neon-high", verdict: "changes_requested", openBlocking: 1, base: "origin/main" });
+      assert.equal(cr.status, 0);
+      const criticId = cr.stdout.match(/CRITIC_RECORDED\s+([^\s]+)/)?.[1] || "";
+      assert.ok(criticId, `expected record_id in ${cr.stdout}`);
+      // Delete the adverse critic record file
+      fs.rmSync(path.join(repo.git, "collab", "critics", `${criticId}.json`));
+      // Even after recording a fresh approving critic, deleting the prior adverse record holds critic_disagreement
+      assert.equal(recordCritic(repo, { model: "gemini-4-neon-high", verdict: "approved", openBlocking: 0, base: "origin/main" }).status, 0);
+      const b = bindingOf(repo.work, "--base", "origin/main");
+      const ap = repo.cb(["approval", "--receipt", rev.receipt, "--base", "origin/main", "--tree", b.tree, "--patch-id", b.patch_id]);
+      assert.equal(ap.status, 75, `deleted adverse critic must hold: ${ap.stdout} ${ap.stderr}`);
+      assert.match(ap.stdout, /critic_disagreement/);
+      // Owner override --critic <deleted id> can still waive it
+      assert.equal(repo.cb(["override", "--scope", "branch:feat/sample", "--critic", criticId, "--base", "origin/main", "--reason", "owner reviewed"]).status, 0);
+      const apWaived = repo.cb(["approval", "--receipt", rev.receipt, "--base", "origin/main", "--tree", b.tree, "--patch-id", b.patch_id]);
+      assert.equal(apWaived.status, 0, `waived deleted critic should approve: ${apWaived.stdout} ${apWaived.stderr}`);
+    }
+
+    // FRESH-F-03: dirty-tree 0-commit branch rename (`branch -m`) and re-branch (`switch -c`) inherit BOTH open breaker and T3/T4 contract
+    {
+      // Breaker inheritance across 0-commit dirty tree rename & switch -c
+      const repo = new Repo("feat/zero-a");
+      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+      write(path.join(repo.work, "src/app.py"), "dirty_zero = 1\n");
+      assert.equal(repo.cb(["arm", "--scope", "branch:feat/zero-a", "--action", "architect", "--reason", "zero-commit trip"]).status, 0);
+      git(repo.work, "branch", "-m", "feat/zero-b");
+      assert.equal(repo.cb(["gate"]).status, 75, "0-commit git branch -m must inherit open breaker");
+      git(repo.work, "switch", "-q", "-c", "feat/zero-c");
+      assert.equal(repo.cb(["gate"]).status, 75, "0-commit git switch -c with same dirty file must inherit open breaker");
+
+      // T3/T4 contract inheritance across 0-commit dirty tree rename (created via slice-init)
+      const cRepo = new Repo("feat/zero-t3-a");
+      git(cRepo.work, "update-ref", "refs/remotes/origin/main", "main");
+      const si1 = cRepo.cb(["slice-init", "--id", "s-zero-t3", "--tier", "T3-cross-file", "--allowed", "**", "--gate", "g1=true"]);
+      assert.equal(si1.status, 0, si1.stderr);
+      write(path.join(cRepo.work, "src/app.py"), "t3_dirty = 1\n");
+      git(cRepo.work, "branch", "-m", "feat/zero-t3-b");
+      const ins = py("out(cb.inspect_scope(sys.argv[1], 'feat/zero-t3-b', cwd=sys.argv[2]))", [cRepo.git, cRepo.work]);
+      assert.equal(ins.guard?.rule, "missing_contract", `0-commit rename must inherit T3 contract: ${JSON.stringify(ins)}`);
+      assert.match(ins.guard?.message || "", /s-zero-t3.*T3-cross-file|T3-cross-file.*s-zero-t3/);
+      // Re-initializing as T1-trivial under a new id on the renamed branch must NOT escape the inherited T3 contract
+      const si2 = cRepo.cb(["slice-init", "--id", "s-zero-t1", "--tier", "T1-trivial", "--allowed", "**", "--gate", "g1=true"]);
+      assert.equal(si2.status, 0, si2.stderr);
+      const insAfter = py("out(cb.inspect_scope(sys.argv[1], 'feat/zero-t3-b', cwd=sys.argv[2]))", [cRepo.git, cRepo.work]);
+      assert.equal(insAfter.guard?.rule, "missing_contract", `re-init as T1-trivial must not escape inherited T3 contract: ${JSON.stringify(insAfter)}`);
+    }
+
+    // R3-F-26 & Neon minor 1: maintenance base branches (1.0.x, v2.x, stable/*, support/*, maintenance/*, releases/*)
+    // do NOT bleed sibling breakers onto unrelated hotfixes cut from them
+    {
+      const repo = new Repo("hotfix/a");
+      for (const baseName of ["1.0.x", "v2.x", "stable/2026", "support/lts", "maintenance/3", "releases/1.0"]) {
+        git(repo.work, "update-ref", `refs/remotes/origin/${baseName}`, "main");
+      }
+      const res = py(
+        "out([cb._is_base_branch(n) for n in ['1.0.x', 'v2.x', 'stable/2026', 'support/lts', 'maintenance/3', 'releases/1.0', 'feat/x', 'pr/12']])",
+        [],
+      );
+      assert.deepEqual(res, [true, true, true, true, true, true, false, false]);
+      // Trip a breaker on a hotfix cut from origin/1.0.x, then cut a clean sibling hotfix/b from origin/1.0.x
+      git(repo.work, "checkout", "-qB", "hotfix/a", "refs/remotes/origin/1.0.x");
+      repo.commit({ "src/app.py": "fix_a = 1\n" });
+      assert.equal(repo.cb(["arm", "--scope", "branch:hotfix/a", "--action", "implement", "--reason", "hotfix a"]).status, 0);
+      git(repo.work, "checkout", "-qb", "hotfix/b", "refs/remotes/origin/1.0.x");
+      assert.equal(repo.cb(["gate"]).status, 0, "R3-F-26: sibling hotfix cut from 1.0.x must not inherit hotfix/a breaker");
     }
   });
 });

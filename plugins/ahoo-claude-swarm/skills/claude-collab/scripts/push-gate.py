@@ -224,6 +224,29 @@ def _check_token(
     return data, ""
 
 
+def _normal_url(url) -> str:
+    """The URL of a remote in one spelling, without user and password: ssh://host/path for `git@host:path.git`.
+
+    A path of this computer stays what it is, but for the end of its name.
+    """
+    text = url.strip() if isinstance(url, str) else ""
+    m = re.match(r"([A-Za-z][A-Za-z0-9+.-]*)://([^/]*)(.*)\Z", text, re.DOTALL)
+    if m:
+        scheme, authority, path = m.group(1).lower(), m.group(2).rpartition("@")[2].lower(), m.group(3)
+    else:
+        m = re.match(r"(?:[^@/:\s]+@)?(\[[^\]/]+\]|[^:/\s]+):(.*)\Z", text, re.DOTALL)
+        scheme, authority, path = ("ssh", m.group(1).lower(), "/" + m.group(2).lstrip("/")) if m else ("", "", text)
+    path = path.rstrip("/")
+    path = (path[: -len(".git")] if path.endswith(".git") else path).rstrip("/")
+    return "%s://%s%s" % (scheme, authority, path) if scheme else path
+
+
+def _push_url(cb, root: str) -> str:
+    """Where a push to origin goes, as _normal_url() has it; "" without such a remote."""
+    url = cb._git_line(root, "remote", "get-url", "--push", "origin") or cb._git_line(root, "remote", "get-url", "origin")
+    return _normal_url(url.partition("\n")[0])
+
+
 def _utc(seconds: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
 
@@ -294,6 +317,7 @@ def _cmd_issue(cb, args) -> int:
 
     import secrets
 
+    remote_url = _push_url(cb, root)
     with cb._Lock(gitdir, cb.CLI_LOCK_TIMEOUT):
         elsewhere = is_elsewhere()
         if elsewhere:
@@ -315,6 +339,7 @@ def _cmd_issue(cb, args) -> int:
             "action": args.action,
             "pr": pr,
             "signoff": dict(found["signoff"], gates_status=args.gates_status),
+            **({"remote_url": remote_url} if remote_url else {}),  # the only place that this commit may be pushed to
         }
         cb.atomic_write_json(_token_path(cb, gitdir, sha), token, mode=0o600)
     print(json.dumps(token))
@@ -560,8 +585,14 @@ def judge_push(
         """Why the token of a branch does not let it through, or ""."""
         path, sha, tree, branch, ref = need
         token, reason = _check_token(cb, path, sha, tree, branch, now)
+        if token is None:
+            return reason
         # norm_branch() takes origin/x for x, but they are two branches of a remote.
-        return reason or ("" if ref == "refs/heads/" + token["branch"] else "branch_mismatch")
+        if ref != "refs/heads/" + token["branch"]:
+            return "branch_mismatch"
+        # git tells its hook where the push really goes. A token that an earlier version has issued does not say where it may.
+        there_url, noted_url = _normal_url(url), _normal_url(token.get("remote_url"))
+        return "remote_mismatch" if there_url and noted_url and there_url != noted_url else ""
 
     for update in updates:
         ref, sha = str(update.get("remote_ref") or ""), str(update.get("local_sha") or "")

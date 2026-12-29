@@ -14,6 +14,8 @@ State lives in `$GITDIR/collab/` (shared by all linked worktrees, impossible to 
   critics/<id>.json              what a second model said about a tree, with its report in the .report beside it;
                                  written once and never replaced
   .prodfp/leases/<pid>.json      an implement run that is at work, for the hooks
+  .prodfp/contracts/<id>.json    the worktree in which a T3/T4 contract was written, for a branch that gets renamed
+  .tickets/<nonce>               a run that preflight has let start and that `record` has not counted yet
   telemetry/breaker_events.jsonl every transition
 
 An isolated review tree names the $GITDIR of its author in `collab-gitdir`; that one counts for it.
@@ -74,6 +76,8 @@ MAX_REVIEW_LOG = 500
 MAX_HEADS = 50
 MAX_PATCHES = 500  # commits of one change that are looked at for a patch that was rebased
 MAX_ADVERSE_CRITICS = 100
+MAX_NOTED_FILES = 200  # of a worktree whose production code is noted down with the state of its branch
+TICKET_MAX_AGE = 7 * 24 * 3600  # seconds after which nobody records a run any more
 SEVERE = ("critical", "high")
 MIN_RATIONALE = 20  # characters that a reviewer has to spend on why a finding is closed
 MAX_STALLS = 2
@@ -175,6 +179,7 @@ def _is_full_sha(value) -> bool:
 _GIT_ENV = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF",
     "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "GIT_SHALLOW_FILE",
 )
 
 
@@ -828,6 +833,7 @@ def _checked_state(data, template: dict) -> dict:
     _need(isinstance(critics, list) and all(texts(c, "id", "head_sha") for c in critics), "adverse_critics")
     _need(isinstance(st["waivers"], list) and all(isinstance(w, dict) for w in st["waivers"]), "waivers")
     _need(st["shell_writes"] is None or isinstance(st["shell_writes"], dict), "shell_writes")
+    _need(st.get("dirty") is None or isinstance(st["dirty"], dict), "dirty")
     if "lineage" not in data:
         st["lineage"] = _seeded_lineage(st)
     _need(isinstance(st["lineage"], dict), "lineage")
@@ -1173,19 +1179,48 @@ def _described(heads: list, sha: str, where: str = "", tree: str = "", patch_id:
 def _add_head(st: dict, sha, tree: str = "", patch_id: str = "", cwd: str = "", base: str = "") -> None:
     """Remember a commit that this work was seen on. `cwd` is where git knows it.
 
-    A commit that another branch of origin has already, or `base` when that is given, is only where this work begins.
-    But the ref of a pull request has it because of this work.
+    A commit that a base branch of origin has already, or `base` when that is given, is only where this work begins.
+    But any other ref there, like that of a pull request, may have it because of this work.
     """
     if not _is_full_sha(sha):
         return
     is_known = any(_head_sha(entry) == sha for entry in st["heads"])
     if cwd and not is_known:
-        if any(not _is_request_ref(name) for name in _origin_branches_with(cwd, sha) - _branches_of(st)):
+        default = {_origin_default_branch(cwd)} - {""}
+        if any(_is_base_branch(name, default) for name in _origin_branches_with(cwd, sha) - _branches_of(st)):
             return
         if base and _git(cwd, "merge-base", "--is-ancestor", sha, _remote_name(base)) is not None:
             return
     entry = _described(st["heads"], sha, cwd, tree, patch_id)
     st["heads"] = ([known for known in st["heads"] if _head_sha(known) != sha] + [entry])[-MAX_HEADS:]
+
+
+def _worktree_note(ctx: dict, gitdir: str, test_paths: list[str] | None = None) -> dict | None:
+    """{worktree, branch, head, files}: a checkout, and what its production code holds where that differs from HEAD.
+
+    None on a detached HEAD, in an isolated review tree, where nobody works, and when git cannot tell.
+    """
+    if not ctx["branch"] or ctx["git_common_dir"] != os.path.realpath(gitdir) or _author_dir(ctx["git_dir"]):
+        return None
+    found = production_fingerprint(ctx["worktree_root"], gitdir, test_paths)
+    if found is None:
+        return None
+    files = dict(sorted(found["files"].items())[:MAX_NOTED_FILES])
+    return {"worktree": ctx["worktree_root"], "branch": ctx["branch"], "head": found["head"], "files": files}
+
+
+def _note_worktree(st: dict, cwd: str, gitdir: str) -> None:
+    """Remember where this work is done, which finds it again without any commit: see _left_in_worktree().
+
+    Only where a branch of this scope is checked out. For whoever is about to save `st`: that alone is no reason to.
+    """
+    ctx = resolve_git_context(cwd) if cwd else None
+    if ctx is None or ctx["branch"] not in _branches_of(st):
+        return
+    tests = (st["slices"].get(st["current_slice"] or "") or {}).get("test_paths")
+    note = _worktree_note(ctx, gitdir, tests if isinstance(tests, list) else None)
+    if note is not None:
+        st["dirty"] = note
 
 
 def _mark_rework(st: dict, why: str) -> None:
@@ -1412,6 +1447,10 @@ def _is_request_ref(name: str) -> bool:
     return name.lower().startswith(("pr/", "pull/", "merge-requests/"))
 
 
+# What releases are made from: release/1.2, releases/x, stable/2026, 1.2.x, v3.x.
+_RELEASE_BRANCH_RE = re.compile(r"(?:releases?|stable|support|maintenance)/.+|v?\d+(?:\.\d+)*\.x")
+
+
 def _is_base_branch(name: str, extra: set[str] | frozenset[str] = frozenset()) -> bool:
     """Whether a branch of origin, by its short name, is one that changes are cut from. `extra` are more of them.
 
@@ -1419,7 +1458,7 @@ def _is_base_branch(name: str, extra: set[str] | frozenset[str] = frozenset()) -
     """
     if not name or name == "HEAD" or _is_request_ref(name):
         return False
-    return name in ("main", "master", "develop") or name.startswith("release/") or name in extra
+    return name in ("main", "master", "develop") or _RELEASE_BRANCH_RE.fullmatch(name) is not None or name in extra
 
 
 def _origin_default_branch(gitdir: str) -> str:
@@ -1537,11 +1576,157 @@ def _is_in_base(run: dict, sha: str) -> bool:
     return bool(base) and _tree_in_base(run, where, base, sha)
 
 
+def _blob_digests(where: str, commit: str, names: list[str]) -> dict[str, str]:
+    """{path: SHA-256 of what a commit has for it, or GONE}, by one question to git. What that cannot tell is left out."""
+    import hashlib
+
+    names = [name for name in names if "\n" not in name]
+    if not commit or not names:
+        return {}
+    asked = "".join("%s:%s\n" % (commit, name) for name in names).encode("utf-8", "surrogateescape")
+    out, found, at = _git(where, "cat-file", "--batch", data=asked), {}, 0
+    for name in names if out is not None else []:
+        end = out.find(b"\n", at)
+        if end < 0:
+            break
+        fields, at = out[at:end].rsplit(b" ", 2), end + 1
+        if len(fields) != 3 or not fields[2].isdigit():  # `<name> missing`
+            found[name] = GONE
+            continue
+        size = int(fields[2])
+        if fields[1] == b"blob":
+            found[name] = hashlib.sha256(out[at : at + size]).hexdigest()
+        at += size + 1
+    return found
+
+
+def _was_renamed(gitdir: str, old: str, new: str) -> bool:
+    """Whether the branch `old` is gone because it is called `new` by now.
+
+    One that was deleted says nothing about the next branch in its worktree. Without a reflog nobody can tell the two
+    apart, and then it counts as renamed.
+    """
+    if _resolve_ref(gitdir, "refs/heads/" + old):
+        return False
+    if _is_reftable(gitdir):
+        walk = ("log", "--walk-reflogs", "--no-show-signature", "-n", "200", "--format=%gs", "refs/heads/" + new, "--")
+        log = _git_line(gitdir, *walk)
+    else:
+        log = _read_text(os.path.join(gitdir, "logs", "refs", "heads", new))
+    return not log.strip() or "Branch: renamed refs/heads/%s to " % old in log
+
+
+def _has_noted_files(run: dict, ctx: dict, files) -> bool:
+    """Whether some production file still holds what was noted down of it, committed or not, unless the base has it so.
+
+    Asked once per run as well.
+    """
+    noted = {rel: d for rel, d in files.items() if isinstance(d, str) and d} if isinstance(files, dict) else {}
+    cache, key = run.setdefault("_merged_cache", {}), ("noted", tuple(sorted(noted.items())))
+    if key not in cache:
+        root = ctx["worktree_root"]
+        left = {rel for rel, digest in noted.items() if _content_digest(root, rel) == digest}
+        rest = [rel for rel in noted if rel not in left]
+        held = _blob_digests(root, "HEAD", rest)
+        left.update(rel for rel in rest if held.get(rel) == noted[rel])
+        if left:
+            where, tip = _carry_base(run)
+            if not tip and run["branch"] in ("main", "master"):
+                where, tip = root, "HEAD"  # as in _carried(): what a trunk without a remote one has is no change
+            held = _blob_digests(where, tip, sorted(left))
+            left = {rel for rel in left if held.get(rel) != noted[rel]}
+        if left:
+            # The base may have gone on since this branch was cut from it. What was there then, this one has not brought.
+            where, fork = _own_base(run)
+            held = _blob_digests(where, fork, sorted(left))
+            left = {rel for rel in left if held.get(rel) != noted[rel]}
+        cache[key] = bool(left)
+    return cache[key]
+
+
+def _is_left_here(run: dict, ctx: dict, note, scope_key: str) -> bool:
+    """Whether the work that a note of _worktree_note() is about goes on in this checkout, under another branch."""
+    if not isinstance(note, dict) or note.get("worktree") != ctx["worktree_root"]:
+        return False
+    kind, _, own = scope_key.partition(":")
+    names = (note.get("branch"), own if kind == "branch" else "")
+    old = [name for name in dict.fromkeys(names) if isinstance(name, str) and name and name != ctx["branch"]]
+    if not old:
+        return False
+    if ctx["branch"] and any(_was_renamed(run["gitdir"], name, ctx["branch"]) for name in old):
+        return True
+    return _has_noted_files(run, ctx, note.get("files"))
+
+
+def _contract_notes(gitdir: str) -> list[dict]:
+    """What slice-init has noted down of the worktrees in which T3/T4 contracts were written."""
+    directory, found = _collab(gitdir, ".prodfp", "contracts"), []
+    for name in _list_names(directory, ".json"):
+        try:
+            row = json.loads(_read_text(os.path.join(directory, name)))
+        except (ValueError, RecursionError):
+            continue
+        fields = ("slice_id", "tier", "branch")
+        is_note = isinstance(row, dict) and all(isinstance(row.get(field), str) and row[field] for field in fields)
+        if is_note and row["slice_id"] + ".json" == name and tier_rank(row["tier"]) >= 3:
+            found.append(row)
+    return found
+
+
+def _left_in_worktree(run: dict, scopes: list[dict], path: str, related) -> tuple[list[dict], list[dict]]:
+    """_inherited() for what no commit tells: what is open of the scopes that have worked in the worktree of this run.
+
+    A branch that is renamed before its first commit has none by which it could be found, and neither has one that takes
+    over what another one has written and not committed.
+    """
+    ctx = _checkout(run)
+    if ctx is None or _author_dir(ctx["git_dir"]):
+        return [], []
+    breakers, contracts = [], []
+
+    def add(scope: dict, sid: str, entry: dict) -> None:
+        contracts.append({
+            "slice_id": sid, "tier": entry.get("tier") or "", "stage": _stage(_entry_rank(entry), entry),
+            "scope_key": scope["scope_key"], "head_sha": "", "entry": entry, "scope": scope, "via": "worktree",
+        })
+
+    for scope in scopes:
+        st = scope["state"]
+        if st is None or scope["path"] == path:
+            continue
+        is_open = _is_blocking(st["breaker"]) and scope["path"] not in related
+        waiting = [
+            (sid, entry) for sid, entry in sorted(st["slices"].items())
+            if _entry_rank(entry) >= 3 and not entry.get("contract_waived") and not entry.get("closed")
+        ]
+        if not (is_open or waiting) or not _is_left_here(run, ctx, st.get("dirty"), scope["scope_key"]):
+            continue
+        if is_open:
+            breakers.append({"scope": scope, "head_sha": "", "via": "worktree"})
+        for sid, entry in waiting:
+            add(scope, sid, entry)
+    for note in _contract_notes(run["gitdir"]):
+        sid, key = note["slice_id"], "branch:" + note["branch"]
+        place = scope_path(run["gitdir"], key)
+        scope = _entry_at(scopes, place)
+        if place == path or (scope is not None and scope["state"] is not None and sid in scope["state"]["slices"]):
+            continue  # it is of this very branch, or was worked on: then the state of its scope has spoken above
+        if not _is_left_here(run, ctx, note, key):
+            continue
+        if scope is None or scope["state"] is None:
+            scope = {"path": place, "state": _new_scope_state(key), "corrupt": None, "scope_key": key}
+        tests = note.get("test_paths")
+        tests = tests if isinstance(tests, list) else []
+        add(scope, sid, {"tier": note["tier"], "routed": None, "closed": False, "test_paths": tests})
+    return breakers, contracts
+
+
 def _inherited(run: dict, scopes: list[dict], path: str, related=frozenset()) -> tuple[list[dict], list[dict]]:
-    """What other scopes have left open in commits that this change carries: (breakers, T3/T4 contracts).
+    """What other scopes have left open in what this change carries: (breakers, T3/T4 contracts).
 
     A breaker is {scope, head_sha}, a contract {slice_id, tier, stage, scope_key, head_sha, entry, scope}. `path` is
-    the file of the scope of this run, and the breakers of `related` files apply anyway.
+    the file of the scope of this run, and the breakers of `related` files apply anyway. Most are found by a commit. For
+    those that _left_in_worktree() adds there is none: `head_sha` is "" and `via` is "worktree".
 
     A new branch, or one on top of another, takes over what was stopped or promised in the commits that it is made of.
     So does one whose commit has the tree of such a commit, as after an amended message, or its patch, as after a rebase.
@@ -1581,10 +1766,11 @@ def _inherited(run: dict, scopes: list[dict], path: str, related=frozenset()) ->
         if critics:
             found.append((scope, "", critics + seen))
     found = [f for f in found if f[2]]
+    left = _left_in_worktree(run, scopes, path, related)
     if found and not _is_reftable(run["gitdir"]):
         trunks = {_resolve_ref(run["gitdir"], ref) for ref in _trunks(run["branch"])} - {""}
         if run["branch"] in ("main", "master") and not trunks and not run["base"]:
-            return [], []  # as _carried() would find out
+            return left  # as _carried() would find out, no commit there is a change
         found = [f for f in found if not set(map(_head_sha, f[2])) <= trunks]
     commits = _carried(run)[0] if found else frozenset()
     order = cache["carried_order"] if found else {}
@@ -1621,6 +1807,11 @@ def _inherited(run: dict, scopes: list[dict], path: str, related=frozenset()) ->
             "slice_id": sid, "tier": entry.get("tier") or "", "stage": _stage(_entry_rank(entry), entry),
             "scope_key": scope["scope_key"], "head_sha": sha, "entry": entry, "scope": scope,
         })
+    # A commit says more than a worktree: what one has found already is not added again.
+    stopped = {b["scope"]["path"] for b in breakers}
+    promised = {(c["scope"]["path"], c["slice_id"]) for c in contracts}
+    breakers += [b for b in left[0] if b["scope"]["path"] not in stopped]
+    contracts += [c for c in left[1] if (c["scope"]["path"], c["slice_id"]) not in promised]
     return breakers, contracts
 
 
@@ -2179,8 +2370,10 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
             infos.append(info)
         gone = not any(_resolve_ref(run["gitdir"], "refs/heads/" + name) for name in _branches_of(e["state"]))
         info.update(inherited=True, branch_gone=gone)
-        names = (sanitize_message_token(e["scope_key"]), b["head_sha"][:12])
-        warnings.append("WARNING: the breaker of %s applies here as well: this change carries its commit %s" % names)
+        why = "this change carries its commit %s" % b["head_sha"][:12]
+        if b.get("via") == "worktree":
+            why = "what it has stopped was done in this very worktree"
+        warnings.append("WARNING: the breaker of %s applies here as well: %s" % (sanitize_message_token(e["scope_key"]), why))
 
     entry = _entry_at(scopes, path)
     st = None
@@ -2202,8 +2395,8 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
         """Fill in what is missing: what this scope has worked on itself, then what its commits have brought along."""
         absent = _absent_contracts(st, contracts, present | {m["slice_id"] for m in own_missing})
         view["inherited_contracts"] = absent
-        fields = ("slice_id", "tier", "scope_key", "head_sha")
-        view["missing_contracts"] = own_missing + [{field: c[field] for field in fields} for c in absent]
+        fields = ("slice_id", "tier", "scope_key", "head_sha", "via")  # `via` is there only when no commit is
+        view["missing_contracts"] = own_missing + [{field: c[field] for field in fields if field in c} for c in absent]
 
     if st is None:
         miss([], set())
@@ -2396,6 +2589,9 @@ def _absent_reason(missing: dict) -> str:
     names = (missing["tier"] or "tierless", sanitize_message_token(missing["slice_id"]))
     if not missing.get("scope_key"):
         return "%s slice %s was worked on here, but no slice file has its contract for this branch any more" % names
+    if missing.get("via") == "worktree":
+        text = "%s slice %s of %s was begun in this very worktree, but no slice file has its contract for this branch"
+        return text % (names + (sanitize_message_token(missing["scope_key"]),))
     where = (sanitize_message_token(missing["scope_key"]), missing["head_sha"][:12])
     return "%s slice %s of %s is part of this change (commit %s), but no slice file has its contract for this branch" % (names + where)
 
@@ -2459,6 +2655,135 @@ def _refused_receipt(args, gitdir: str, run: dict, circuit: dict) -> dict:
     return row
 
 
+_LEASE_SHELLS = ("sh", "bash", "zsh", "dash", "env")
+
+
+def _is_runner(words: list[str]) -> bool:
+    """Whether a command line is that of claude-run.sh, or of claude itself, behind at most a shell and its options.
+
+    What only names one of them, like `sleep 9 claude-run.sh`, is none.
+    """
+    words = list(words)
+    while words and os.path.basename(words[0]) in _LEASE_SHELLS:
+        words.pop(0)
+        while words and words[0][:1] in ("-", "+"):
+            option = words.pop(0)
+            if option == "--":
+                break
+            if option.startswith("--"):
+                continue
+            if "c" in option:
+                return False  # the program is a text, and no file
+            if option[-1] in "oO":
+                words = words[1:]  # `-o pipefail`
+        while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+            words.pop(0)
+    return bool(words) and os.path.basename(words[0]) in ("claude-run.sh", "claude")
+
+
+def _check_lease_pid(pid: int) -> None:
+    """Refuse a lease to anything but a running claude-run.sh of this user.
+
+    While that process lives, the hooks let production code change. Who could name any other one would be rid of them.
+    """
+    import subprocess
+
+    if pid <= 0:
+        raise UsageError("--lease-pid takes the number of a process, not %d" % pid)
+    try:
+        os.kill(pid, 0)
+    except (OSError, OverflowError):
+        raise UsageError("--lease-pid %d is no running process of this user" % pid)
+    words: list[str] = []
+    is_foreign = False
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            words = [word.decode("utf-8", "surrogateescape") for word in f.read().split(b"\0") if word]
+        is_foreign = os.stat("/proc/%d" % pid).st_uid != os.getuid()
+    except OSError:
+        words = []  # a Mac has no /proc
+    if is_foreign:
+        raise UsageError("--lease-pid %d is a process of another user" % pid)
+    is_runner = _is_runner(words)
+    if not words:
+        command = ["/bin/ps", "-ww", "-p", str(pid), "-o", "command="]
+        try:
+            proc = subprocess.run(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+            )
+            text = proc.stdout.decode("utf-8", "surrogateescape").strip() if proc.returncode == 0 else ""
+        except (OSError, ValueError, subprocess.SubprocessError):
+            text = ""
+        if not text:
+            raise StateUnavailable("cannot tell what process %d is, because `%s` says nothing" % (pid, " ".join(command)))
+        # ps quotes nothing, so a path with a space in it counts only when there is such a file.
+        spaced = re.match(r"(?:\S*/)?(?:sh|bash|zsh|dash)(?:\s+-[abd-zA-Z]+)*\s+(/.*?/claude-run\.sh)(?:\s|\Z)", text)
+        is_runner = _is_runner(text.split()) or bool(spaced and os.path.isfile(spaced.group(1)))
+    if not is_runner:
+        raise UsageError("--lease-pid %d is no claude-run.sh, so it gets no lease to write production code" % pid)
+
+
+def _ticket_digest(ticket: dict) -> bytes:
+    """The SHA-256 of what a ticket says, without its nonce."""
+    import hashlib
+
+    body = json.dumps({k: v for k, v in ticket.items() if k != "nonce"}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("ascii")).hexdigest().encode("ascii")
+
+
+def _mint_ticket(gitdir: str, body: dict) -> str:
+    """The nonce of a ticket that says `body`: with it `record` counts this one run, once.
+
+    It names a file that holds the digest of the ticket. So nobody can make up a run, count one twice or move the nonce
+    onto a ticket that says something else. Raises StateUnavailable.
+    """
+    import secrets
+    import stat
+
+    directory, nonce = _collab(gitdir, ".tickets"), secrets.token_hex(16)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError("%s is no directory" % directory)
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.chmod(directory, 0o700)
+        for name in _list_names(directory):  # those of runs that never came back
+            path = os.path.join(directory, name)
+            try:
+                if time.time() - os.lstat(path).st_mtime > TICKET_MAX_AGE:
+                    os.unlink(path)
+            except OSError:
+                pass
+        _write_once(os.path.join(directory, nonce), _ticket_digest(body) + b"\n")
+    except OSError as exc:
+        raise StateUnavailable("cannot write the nonce of a ticket: %s" % exc)
+    return nonce
+
+
+def _checked_ticket(gitdir: str, ticket: dict) -> str:
+    """The file of the nonce, when preflight has issued this very ticket and nobody has used it; else StateUnavailable."""
+    import stat
+
+    nonce = ticket.get("nonce")
+    if not isinstance(nonce, str) or not re.match(r"\A[0-9a-f]{32}\Z", nonce):
+        raise StateUnavailable("this ticket has no nonce of preflight")
+    path = _collab(gitdir, ".tickets", nonce)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            noted = os.read(fd, 256) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        raise StateUnavailable("this ticket was used already, or preflight has never issued it")
+    except OSError as exc:
+        raise StateUnavailable("cannot read the nonce of this ticket: %s" % exc)
+    if noted.strip() != _ticket_digest(ticket):
+        raise StateUnavailable("this ticket does not say what preflight has issued")
+    return path
+
+
 def cmd_preflight(args) -> int:
     gitdir = _cli_gitdir(args)
     if not gitdir:
@@ -2467,6 +2792,9 @@ def cmd_preflight(args) -> int:
         atomic_write_json(args.ticket, row)
         return 0
     synthetic = _is_synthetic()
+    has_lease = args.role == "implement" and not synthetic and args.lease_pid != 0
+    if has_lease:
+        _check_lease_pid(args.lease_pid)
     run = _resolve_run(
         gitdir, args.branch, args.slice, args.slice_file, args.cwd or os.getcwd(),
         role=args.role, tier=args.tier, base=args.base, resume=args.resume, session_id=args.session_id,
@@ -2478,6 +2806,11 @@ def cmd_preflight(args) -> int:
     def changed(d: dict) -> bool:
         return not synthetic and json.dumps(d["view"]["state"]) != d["view"]["loaded"]
 
+    def give_up(exc: StateUnavailable) -> None:
+        """Refuse before paying: the outcome of this run could not be counted either."""
+        circuit = _circuit_field("preflight", synthetic, "UNAVAILABLE", decision["view"], None, str(exc))
+        atomic_write_json(args.receipt, _refused_receipt(args, gitdir, run, circuit), mode=0o600)
+
     try:
         if changed(decision):
             head = _work_commit(gitdir, run["cwd"])
@@ -2486,11 +2819,10 @@ def cmd_preflight(args) -> int:
                 if changed(decision):
                     view = decision["view"]
                     _add_head(view["state"], head, cwd=gitdir)  # that alone is no reason to write anything
+                    _note_worktree(view["state"], run["cwd"], gitdir)
                     _save_state(view["path"], view["state"], json.loads(view["loaded"])["seq"])
     except StateUnavailable as exc:
-        # Refuse before paying: the outcome of this run could not be counted either.
-        circuit = _circuit_field("preflight", synthetic, "UNAVAILABLE", decision["view"], None, str(exc))
-        atomic_write_json(args.receipt, _refused_receipt(args, gitdir, run, circuit), mode=0o600)
+        give_up(exc)
         raise
 
     view, info = decision["view"], decision["info"]
@@ -2507,52 +2839,55 @@ def cmd_preflight(args) -> int:
         return EX_REFUSED
 
     active = view["active"]
-    lease = ""
-    if run["role"] == "implement" and not synthetic and args.lease_pid > 0:
+    lease = _lease_path(gitdir, args.lease_pid) if has_lease else ""
+    ticket = {
+        "schema": SCHEMA,
+        "gitdir": gitdir,
+        "role": run["role"],
+        "resume": args.resume or None,
+        **({"lease_path": lease} if lease else {}),
+        "synthetic": synthetic,
+        "scope_key": view["scope_key"],
+        "breaker_file": view["path"],
+        "cycle_id": view["state"]["cycle_id"] if view["state"] else 1,
+        "reset_seq": view["state"]["reset_seq"] if view["state"] else 0,
+        "aliases": view["aliases"],
+        "session_id": run["resume"] or run["session_id"],
+        "cwd": os.path.realpath(run["cwd"]),
+        "base": run["base"],
+        "routing": _routing_field(active),
+        "contract_sha256": (active.get("contract_sha256") or "") if active else "",
+        # Every contract of this branch: a review looks at the whole change, and so settles all of them.
+        "in_force": [
+            {"slice_id": s["slice_id"], "tier": s.get("tier") or "", "contract_sha256": s.get("contract_sha256") or ""}
+            for s in view["in_force"]
+        ],
+        # Blocking breakers of the same branch, slice or session that are stored under another scope.
+        # They refused other roles, so the run that they asked for has to be able to resolve them.
+        "related": [
+            {"file": os.path.basename(i["breaker_file"]), "trip_seq": i["trip_seq"]}
+            for i in view["infos"]
+            if not i["corrupt"] and i["level"] == "block" and i["scope_key"] != "repo" and i["breaker_file"] != view["path"]
+            # A design can be made from any checkout, but a fix only where its branch is checked out. That branch may
+            # be gone, and then whoever carries its commits is the only one left to mend them.
+            and (
+                run["role"] == "architect"
+                or (i["branch_gone"] if i.get("inherited") else i["breaker_file"] not in view["claimed"])
+            )
+        ],
+        "issued_at": _now(),
+    }
+    if not synthetic:  # nobody counts a synthetic run, so nothing would use its nonce up
+        try:
+            ticket["nonce"] = _mint_ticket(gitdir, ticket)
+        except StateUnavailable as exc:
+            give_up(exc)
+            raise
+    if lease:
         # While this process lives, the hooks know that the production code which changes is that of an implement run.
-        lease = _lease_path(gitdir, args.lease_pid)
         row = {"pid": args.lease_pid, "ts": _now(), "ts_unix": int(time.time()), "branch": run["branch"]}
-        atomic_write_json(lease, dict(row, cwd=os.path.realpath(run["cwd"])), mode=0o600)
-    atomic_write_json(
-        args.ticket,
-        {
-            "schema": SCHEMA,
-            "gitdir": gitdir,
-            "role": run["role"],
-            "resume": args.resume or None,
-            **({"lease_path": lease} if lease else {}),
-            "synthetic": synthetic,
-            "scope_key": view["scope_key"],
-            "breaker_file": view["path"],
-            "cycle_id": view["state"]["cycle_id"] if view["state"] else 1,
-            "reset_seq": view["state"]["reset_seq"] if view["state"] else 0,
-            "aliases": view["aliases"],
-            "session_id": run["resume"] or run["session_id"],
-            "cwd": os.path.realpath(run["cwd"]),
-            "base": run["base"],
-            "routing": _routing_field(active),
-            "contract_sha256": (active.get("contract_sha256") or "") if active else "",
-            # Every contract of this branch: a review looks at the whole change, and so settles all of them.
-            "in_force": [
-                {"slice_id": s["slice_id"], "tier": s.get("tier") or "", "contract_sha256": s.get("contract_sha256") or ""}
-                for s in view["in_force"]
-            ],
-            # Blocking breakers of the same branch, slice or session that are stored under another scope.
-            # They refused other roles, so the run that they asked for has to be able to resolve them.
-            "related": [
-                {"file": os.path.basename(i["breaker_file"]), "trip_seq": i["trip_seq"]}
-                for i in view["infos"]
-                if not i["corrupt"] and i["level"] == "block" and i["scope_key"] != "repo" and i["breaker_file"] != view["path"]
-                # A design can be made from any checkout, but a fix only where its branch is checked out. That branch may
-                # be gone, and then whoever carries its commits is the only one left to mend them.
-                and (
-                    run["role"] == "architect"
-                    or (i["branch_gone"] if i.get("inherited") else i["breaker_file"] not in view["claimed"])
-                )
-            ],
-            "issued_at": _now(),
-        },
-    )
+        atomic_write_json(lease, dict(row, cwd=ticket["cwd"]), mode=0o600)
+    atomic_write_json(args.ticket, ticket)
     return 0
 
 
@@ -3176,6 +3511,7 @@ def _record_locked(
     elif role == "architect" and ok:
         _record_architect(st, active, _resolve_related(gitdir, ticket, role, events), log)
 
+    _note_worktree(st, ticket.get("cwd") or "", gitdir)
     _save_state(path, st, loaded_seq)
     for ev in events:
         if ev["scope_key"] == scope_key:
@@ -3249,8 +3585,16 @@ def cmd_record(args) -> int:
         except (OSError, ValueError) as exc:
             _warn("WARNING: findings not readable, counting them by the receipt: %s" % exc)
     try:
-        with _Lock(ticket["gitdir"], CLI_LOCK_TIMEOUT):
-            code, circuit, info = _record_locked(ticket["gitdir"], ticket, receipt, raw, args.subject, receipt_path)
+        gitdir = ticket.get("gitdir")
+        if not isinstance(gitdir, str) or not os.path.isdir(gitdir):
+            raise StateUnavailable("this ticket names no git directory")
+        with _Lock(gitdir, CLI_LOCK_TIMEOUT):
+            nonce_file = _checked_ticket(gitdir, ticket)
+            code, circuit, info = _record_locked(gitdir, ticket, receipt, raw, args.subject, receipt_path)
+            try:
+                os.unlink(nonce_file)  # not before: when the state could not be written, this ticket may try again
+            except OSError as exc:
+                raise StateUnavailable("cannot use up the nonce of this ticket: %s" % exc)
     except StateUnavailable as exc:
         store(_circuit_field("record", False, "UNAVAILABLE", view, None, str(exc)))
         raise
@@ -3462,7 +3806,7 @@ def inspect_scope(
     view = _view(gitdir, run, alias_fallback=True)
     st, info = view["state"], _strictest(view["infos"])
     if record_touch and routing_required(view["active"]):
-        record_guard_touch(gitdir, run["branch"], view["active"], lock_timeout)
+        record_guard_touch(gitdir, run["branch"], view["active"], lock_timeout, cwd or "")
     result = {
         "scope_key": view["scope_key"],
         "breaker_file": view["path"],
@@ -3507,8 +3851,10 @@ def _edit_guard(gitdir: str, run: dict, view: dict, result: dict) -> dict | None
     return None
 
 
-def record_guard_touch(gitdir: str, branch: str, slice_info: dict, lock_timeout: float = 1.0) -> dict | None:
-    """Snapshot a slice (the `slice` of inspect_scope) at its first touch by a hook that denies an edit.
+def record_guard_touch(
+    gitdir: str, branch: str, slice_info: dict, lock_timeout: float = 1.0, cwd: str = ""
+) -> dict | None:
+    """Snapshot a slice (the `slice` of inspect_scope) at its first touch by a hook that denies an edit in `cwd`.
 
     Returns its stored entry {tier, routed, closed, ...}, or None when there is nothing to store or no way to.
     """
@@ -3529,6 +3875,7 @@ def record_guard_touch(gitdir: str, branch: str, slice_info: dict, lock_timeout:
                 _touch_slice(st, live, gitdir, view["branches"], set_current=not _locked_slice(st))
             _add_head(st, _resolve_ref(run["gitdir"], "refs/heads/" + branch) if branch else "", cwd=run["gitdir"])
             if json.dumps(st) != view["loaded"]:
+                _note_worktree(st, cwd, run["gitdir"])
                 _save_state(view["path"], st, json.loads(view["loaded"])["seq"])
             return st["slices"][sid]
     except StateUnavailable:
@@ -3662,6 +4009,7 @@ def record_hook_test_result(
             is_news = json.dumps(st) != view["loaded"]
             _add_head(st, seen, cwd=gitdir)
             if json.dumps(st) != view["loaded"]:
+                _note_worktree(st, cwd, gitdir)
                 _save_state(view["path"], st, json.loads(view["loaded"])["seq"])
             if is_news:  # that the work was seen on another commit is none
                 events.insert(0, ("test", "red" if is_red else "no error seen", None))
@@ -3789,6 +4137,7 @@ def record_shell_write_bypass(
             st["shell_writes"] = {"paths": paths_map, "prev_breaker": prev_breaker, "parked": is_parked}
             _mark_rework(st, "shell_write")
             _add_head(st, head, cwd=gitdir)
+            _note_worktree(st, cwd, gitdir)
             _save_state(entry["path"], st, loaded_seq)
             _log_event(gitdir, _event("trip", st["scope_key"], "hook", breaker["reason"], breaker, st["seq"]))
             return st["breaker"]
@@ -4509,6 +4858,19 @@ def decide_approval(
             continue
         if raw is None or any(mark in raw or mark in os.fsencode(name) for mark in marks):
             objections.append("unreadable record %s" % sanitize_message_token(name, 120))
+    # To delete a record takes nothing back: the state of its branch says that there was one. No later approval lifts it,
+    # because nobody can read any more what has to be mended.
+    commits, trees = _carried(run)
+    present = {c["id"] for c in records} | {name[: -len(".json")] for name, _ in broken}
+    deleted: dict = {}
+    for is_ours_anyway, st in [(True, st) for st in lineage_states] + [(False, st) for st in states]:
+        for note in st.get("adverse_critics") or []:
+            if note["id"] in present or note["id"] in waived_records or note["id"] in deleted:
+                continue
+            is_carried = note["head_sha"] in commits or note.get("tree") in trees
+            if (is_ours_anyway or is_carried or _is_about(note, tree, patch_id)) and not in_base(note):
+                deleted[note["id"]] = "deleted record %s" % sanitize_message_token(note["id"], 120)
+    objections += deleted.values()
     if objections:
         text = "%d: %s; the same model has to approve a later commit, or the user waives it: override --critic RECORD"
         return hold("critic_disagreement", text % (len(objections), "; ".join(objections[:5])))
@@ -4695,7 +5057,9 @@ def _note_adverse_critic(gitdir: str, row: dict) -> None:
     loaded_seq = st["seq"]
     _add_head(st, row["head_sha"], cwd=gitdir)
     # `patch_id` is that of the whole change, and `commit_patch_id` that of the commit, by which a rebased one is found.
-    note = {field: row[field] for field in ("id", "head_sha", "tree", "patch_id", "branch")}
+    # What the critic has said is here as well, in case somebody deletes the record.
+    fields = ("id", "head_sha", "tree", "patch_id", "branch", "model", "verdict", "open_blocking", "ts_ns", "slice_id", "base_sha")
+    note = {field: row[field] for field in fields}
     note["commit_patch_id"] = _described(st["heads"], row["head_sha"], gitdir)["patch_id"]
     st["adverse_critics"] = ((st.get("adverse_critics") or []) + [note])[-MAX_ADVERSE_CRITICS:]
     try:
@@ -4829,9 +5193,31 @@ def cmd_slice_init(args) -> int:
                 entry.pop(field, None)
             _save_state(scope["path"], st, loaded_seq)
         _adopt_on_init(gitdir, row["slice_id"], norm_branch(row["branch"]), args.cwd or os.getcwd())
+        _note_contract(gitdir, row, ctx)
         atomic_write_json(path, row)
     print("SLICE_CREATED %s" % path)
     return 0
+
+
+def _note_contract(gitdir: str, row: dict, ctx: dict | None) -> None:
+    """Note down in which worktree a T3/T4 contract is written, so that a new name for its branch does not lose it.
+
+    That is not for the state of the branch: until somebody touches the slice, another contract may still lower its tier.
+    """
+    path, branch = _collab(gitdir, ".prodfp", "contracts", row["slice_id"] + ".json"), norm_branch(row["branch"])
+    here = ctx if ctx is not None and ctx["branch"] == branch else None
+    if tier_rank(row["tier"]) >= 3:
+        note = _worktree_note(here, gitdir, row["test_paths"]) if here is not None else None
+        if note is not None:
+            about = {"schema": SCHEMA, "slice_id": row["slice_id"], "tier": row["tier"], "test_paths": row["test_paths"]}
+            atomic_write_json(path, dict(about, **note), mode=0o600)
+        return
+    old = next((note for note in _contract_notes(gitdir) if note["slice_id"] == row["slice_id"]), None)
+    if old is not None and (old["branch"] == branch or (here is not None and old.get("worktree") == here["worktree_root"])):
+        try:
+            os.unlink(path)  # _adopt_on_init() has taken over by now what it was there for
+        except FileNotFoundError:
+            pass
 
 
 def _adopt_on_init(gitdir: str, slice_id: str, branch: str, cwd: str) -> None:
@@ -5577,6 +5963,7 @@ def cmd_arm(args) -> int:
         branch = st["scope_key"][len("branch:") :] if st["scope_key"].startswith("branch:") else ""
         tip = _resolve_ref(gitdir, "refs/heads/" + branch) if branch else ""
         breaker = trip(st, "manual", args.action, args.level, reason, head_sha=tip, where=gitdir)
+        _note_worktree(st, args.cwd or os.getcwd(), gitdir)
         _save_state(entry["path"], st, loaded_seq)
         _log_event(gitdir, _event("arm", st["scope_key"], "cli:arm", reason, breaker, st["seq"]))
     print("ARMED %s required_action=%s level=%s" % (st["scope_key"], breaker["required_action"], breaker["level"]))
@@ -5627,7 +6014,11 @@ def _waive_for_subject(gitdir: str, args, reason: str) -> int:
         record_id = None if named == "missing" else named
     if record_id is not None:
         is_name = re.match(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z", record_id)
-        if not is_name or not os.path.lexists(os.path.join(_critics_dir(gitdir), record_id + ".json")):
+        is_known = bool(is_name) and os.path.lexists(os.path.join(_critics_dir(gitdir), record_id + ".json"))
+        if is_name and not is_known:  # one that was deleted holds as well, by what the state of its branch says of it
+            states = [e["state"] for e in _load_scopes(gitdir) if e["state"]]
+            is_known = any(note["id"] == record_id for st in states for note in st.get("adverse_critics") or [])
+        if not is_known:
             _warn("ERROR: nothing to override: there is no critic record %s" % sanitize_message_token(record_id, 120))
             return EX_ERROR
     scope, _, value = args.scope.strip().partition(":")

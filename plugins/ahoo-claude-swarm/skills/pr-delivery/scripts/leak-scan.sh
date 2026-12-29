@@ -17,7 +17,16 @@ export GIT_NO_REPLACE_OBJECTS=1
 # Nor may the caller point git to another repository, index or history than that of the working directory.
 unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
   GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
-  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX
+  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX GIT_SHALLOW_FILE
+# Nor to another configuration, program or repository on the forge. gh keeps its login where XDG_CONFIG_HOME says.
+if [ -z "${GH_CONFIG_DIR-}" ] && [ -n "${XDG_CONFIG_HOME-}" ]; then
+  export GH_CONFIG_DIR="$XDG_CONFIG_HOME/gh"
+fi
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_SSH_COMMAND GIT_SSH GIT_PROXY_COMMAND GIT_EXEC_PATH \
+  XDG_CONFIG_HOME GH_REPO
+for _v in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$_v"; done
+[ "${GIT_CONFIG_GLOBAL-}" = "/dev/null" ] || unset GIT_CONFIG_GLOBAL
+[ "${GIT_CONFIG_SYSTEM-}" = "/dev/null" ] || unset GIT_CONFIG_SYSTEM
 
 fail() {
   echo "LEAK_FAIL: $1" >&2
@@ -72,6 +81,19 @@ TMP_PATHS="$TMP_DIR/paths"
 TMP_NAMES="$TMP_DIR/names"
 TMP_META="$TMP_DIR/meta"
 TMP_ADDED="$TMP_DIR/added"
+TMP_SHALLOW_CHECK="$TMP_DIR/revisions"
+
+# In a shallow clone the history ends early. When it ends within what is scanned, commits are missing that get pushed.
+if [ -n "$GITDIR" ] && [ -s "$GITDIR/shallow" ]; then
+  git rev-list "$RANGE" >"$TMP_SHALLOW_CHECK" || fail "git rev-list failed"
+  shallow_rc=0
+  grep -Fxq -f "$GITDIR/shallow" "$TMP_SHALLOW_CHECK" || shallow_rc=$?
+  case "$shallow_rc" in
+    0) fail "shallow_history_boundary" ;;
+    1) ;;
+    *) fail "grep failed (shallow history)" ;;
+  esac
+fi
 
 # User configuration that would hide a part of the history or change the format that is parsed below.
 PIN=(-c diff.relative=false -c diff.suppressBlankEmpty=false -c diff.submodule=short
@@ -342,7 +364,9 @@ RULES = tuple((rule, hints, re.compile(pattern, flags), group) for rule, hints, 
     ("aws_access_key_id", ("ak" "ia", "as" "ia"),
      r"(?<![A-Z0-9])(?:AK[I]A|AS[I]A)[A-Z2-7]{16}(?![A-Z0-9])", 0, 0),
     ("aws_secret_key", ("secret",),
-     r"(?i)aws_?secret_?(?:access_?)?key\W{1,8}([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])", 0, 1),
+     # Between the name and the value there may be a type, as in `NAME: Optional[str] = ...`.
+     r"(?i)(?:aws[-_.]?)?secret[-_.]?(?:access[-_.]?)?key(?:[\"']?\s{0,4}:\s{0,4}[\w.\[\]|?, ]{1,40}(?==))?"
+     r"\W{1,8}([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])", 0, 1),
     ("github_token", ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github" "_pat_"),
      r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,255}|github[_]pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59})", 0, 0),
     ("gitlab_token", ("glpat-", "gloas-", "gldt-"),
@@ -360,9 +384,10 @@ RULES = tuple((rule, hints, re.compile(pattern, flags), group) for rule, hints, 
      r"xox[baprs]-[A-Za-z0-9-]{10,}", 0, 0),
     ("jwt", ("eyj",),
      r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}", 0, 0),
-    # ASCII: a URL right behind a letter of another script starts at a word boundary too.
+    # ASCII: a URL right behind a letter of another script starts at a word boundary too. A driver may follow the name of
+    # the database, as in mysql+pymysql.
     ("url_credentials", ("://",),
-     r"""(?i)\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|ftp)://"""
+     r"""(?i)\b(?:https?|postgres(?:ql)?|mysql|mssql|sqlserver|mongodb|rediss?|amqps?|ftp)(?:\+[a-z0-9_]+)?://"""
      r"""[^\s/:@'"<>{}$]{0,128}:([^\s/@'"<>]{3,256})@([A-Za-z0-9.-]+)""", re.ASCII, 1),
     ("maven_password", ("<pass",),
      r"<(?:password|passphrase)>([^<]{4,})</", 0, 1),
@@ -381,17 +406,34 @@ PEM_PUBLIC = frozenset((
 GCP_TYPE = re.compile(r'"type"\s*:\s*"service_account"')
 GCP_KEY = re.compile(r'"private_key"\s*:\s*"(-----BEG[I]N[^"]*)')
 
-PLACEHOLDER_PARTS = (
-    "example", "your_", "your-", "redacted", "dummy", "changeme", "placeholder", "test_", "xxxx", "...", "00000000",
+# What a token begins with whoever it belongs to. The brackets keep this script from matching itself.
+TOKEN_PREFIX = re.compile(
+    r"gh[pousr]_|github[_]pat_|sk-ant-|sk-(?:proj-|svcacct-|admin-)?|[sr]k_live_|xox[baprs]-|(?:glpat|gloas|gldt)-"
+    r"|AK[I]A|AS[I]A"
 )
+# A real secret may hold any of these by chance or by the name of its owner. So they count only where a word begins.
+PLACEHOLDER_START = re.compile(
+    r"(?:\A|[^a-z0-9])(?:your[_-]|test_|redacted|dummy|changeme|placeholder|example|xxxx|00000000)"
+)
+PLACEHOLDER_END = re.compile(r"EXAMPLE(?:KEY)?\Z")
 PLACEHOLDER_WORDS = frozenset(("password", "pass", "secret", "user", "token"))
+
+
+def is_filler(body):
+    """Whether half of a value or more is made of the x or the 0 that somebody has put in its place."""
+    return any(run in body and 2 * body.count(run[0]) >= len(body) for run in ("xxxx", "00000000"))
 
 
 def is_placeholder(rule, value):
     """Looks at the matched value only: a comment next to a real secret excuses nothing."""
     for candidate in (value, value.strip("'\"")):
         low = candidate.lower()
-        if any(part in low for part in PLACEHOLDER_PARTS):
+        prefix = TOKEN_PREFIX.match(candidate)
+        body = low[prefix.end():] if prefix else low
+        if PLACEHOLDER_START.search(body) or PLACEHOLDER_END.search(candidate) or is_filler(body):
+            return True
+        # What is cut off, or cut short in the middle, with too little around it to be of any use.
+        if low.startswith("...") or low.endswith("...") or ("..." in low and len(low.replace(".", "")) <= 12):
             return True
         if candidate.startswith(("$", "{", "<", "%")) or len(set(candidate)) <= 4:
             return True

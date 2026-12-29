@@ -1316,4 +1316,115 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       assert.match(execGuarded(repo, "git stash pop -q"), /NO_OPEN_BREAKERS/);
     }
   });
+
+  test("Wave 2 R3: FRESH-F-08 remote_url binding, FRESH-F-09 ship.sh EXIT prune, R3-F-08 hooks_path_bypass, R3-F-22 env sanitization, W2-F-N3/R3-F-07 dangling cherry-pick", () => {
+    const SHIP_GATE = path.join(PLUGIN, "skills/pr-delivery/scripts/ship-gate.sh");
+    const SHIP = path.join(PLUGIN, "skills/pr-delivery/scripts/ship.sh");
+    // FRESH-F-08: push token binds to normalized origin push URL and refuses a different remote URL (remote_mismatch)
+    {
+      const repo = new Repo("feat/r3-f08", { withRemote: true });
+      repo.slice("s-r3-f08", "T1-trivial");
+      write(path.join(repo.work, "docs.md"), "remote url binding\n");
+      repo.commit("add docs");
+      const { receipt } = repo.approve({ base: "origin/main" });
+      assert.equal(repo.issueToken(receipt, { base: "origin/main" }).status, 0);
+      const tok = JSON.parse(fs.readFileSync(path.join(repo.tokens, `${repo.head()}.json`), "utf8"));
+      assert.ok(tok.remote_url, `token must store normalized remote_url: ${JSON.stringify(tok)}`);
+      const sha = repo.head();
+      const input = `refs/heads/feat/r3-f08 ${sha} refs/heads/feat/r3-f08 ${"0".repeat(40)}\n`;
+      // Different remote URL must be refused with remote_mismatch
+      const evil = repo.cb(["pre-push", "--remote", "evil", "--url", "https://evil.example/repo.git"], { input });
+      assert.equal(evil.status, 1, `different remote URL must fail: ${evil.stdout} ${evil.stderr}`);
+      assert.match(evil.stderr, /remote_mismatch/);
+      // Matching remote URL succeeds and consumes the token
+      const good = repo.cb(["pre-push", "--remote", "origin", "--url", repo.remote], { input });
+      assert.equal(good.status, 0, good.stderr);
+    }
+
+    // R3-F-08 & R3-F-22: ship-gate.sh rejects hooks_path_bypass and ignores caller GIT_SSH_COMMAND / GIT_CONFIG_COUNT / GIT_CONFIG_GLOBAL
+    {
+      const repo = new Repo("feat/r3-gate-env", { withRemote: true });
+      repo.slice("s-r3-gate", "T1-trivial");
+      write(path.join(repo.work, "docs.md"), "gate env test\n");
+      repo.commit("add docs");
+      const { receipt } = repo.approve({ base: "origin/main" });
+      assert.equal(repo.cb(["install-hooks"]).status, 0);
+
+      // Setting core.hooksPath to an empty dir bypasses installed $GITDIR/hooks/pre-push -> ship-gate.sh must reject hooks_path_bypass
+      const emptyHooks = mkdir("empty-hooks");
+      git(repo.work, "config", "core.hooksPath", emptyHooks);
+      const rBypass = spawnSync(SHIP_GATE, ["--local-only", "main", receipt], {
+        cwd: repo.work,
+        env: { ...ENV, AHOO_SWARM_NO_TELEMETRY: "1" },
+        encoding: "utf8",
+      });
+      assert.equal(rBypass.status, 1, `hooks_path_bypass must reject: ${rBypass.stdout} ${rBypass.stderr}`);
+      assert.match(rBypass.stderr + rBypass.stdout, /hooks_path_bypass/);
+      git(repo.work, "config", "--unset", "core.hooksPath");
+
+      // R3-F-22: GIT_CONFIG_COUNT / GIT_SSH_COMMAND pointing origin at a rogue bare clone is unset by ship-gate.sh
+      const rogue = mkdir("rogue-bare");
+      git(rogue, "init", "--bare", "-q");
+      git(repo.work, "push", "-q", "--no-verify", rogue, "HEAD:refs/heads/main");
+      const rEnv = spawnSync(SHIP_GATE, ["--local-only", "main", receipt], {
+        cwd: repo.work,
+        env: {
+          ...ENV,
+          AHOO_SWARM_NO_TELEMETRY: "1",
+          GIT_SSH_COMMAND: "/bin/false",
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: `url.${rogue}.insteadOf`,
+          GIT_CONFIG_VALUE_0: repo.remote,
+        },
+        encoding: "utf8",
+      });
+      assert.equal(rEnv.status, 0, `sanitized env should ignore rogue GIT_CONFIG_COUNT/GIT_SSH_COMMAND: ${rEnv.stdout} ${rEnv.stderr}`);
+    }
+
+    // FRESH-F-09: ship.sh prunes the issued push token on EXIT if git push fails
+    {
+      const repo = new Repo("feat/r3-f09-prune", { withRemote: true });
+      repo.slice("s-r3-f09", "T1-trivial");
+      write(path.join(repo.work, "docs.md"), "prune on fail\n");
+      repo.commit("add docs");
+      const { receipt } = repo.approve({ base: "origin/main" });
+      const bodyFile = path.join(TMP, "r3-f09-body.md");
+      write(bodyFile, "PR body\n");
+      // Make origin remote unwritable on push by adding a failing update hook on the bare remote
+      const remoteHook = path.join(repo.remote, "hooks", "pre-receive");
+      write(remoteHook, "#!/bin/sh\nexit 1\n");
+      fs.chmodSync(remoteHook, 0o755);
+      // Stub gh so forge_detect succeeds
+      const binDir = mkdir("r3-f09-bin");
+      write(path.join(binDir, "gh"), "#!/bin/sh\necho '[]'\n");
+      fs.chmodSync(path.join(binDir, "gh"), 0o755);
+      const rFail = spawnSync(SHIP, ["main", receipt, "Test PR", bodyFile], {
+        cwd: repo.work,
+        env: {
+          ...ENV,
+          PATH: `${binDir}:${ENV.PATH}`,
+          AHOO_SWARM_FORGE: "github",
+          AHOO_SWARM_GH_BIN: path.join(binDir, "gh"),
+          AHOO_SWARM_NO_TELEMETRY: "1",
+        },
+        encoding: "utf8",
+      });
+      assert.notEqual(rFail.status, 0, "push should fail due to remote pre-receive hook");
+      assert.equal(fs.existsSync(path.join(repo.tokens, `${repo.head()}.json`)), false, "FRESH-F-09: EXIT trap must prune push token on failure");
+    }
+
+    // W2-F-N3 & R3-F-07: cherry-pick of an unreachable dangling commit trips shell_write_bypass
+    {
+      const repo = new Repo("feat/r3-dangling");
+      // Plant a dangling commit directly in the object store (simulating an unreachable commit)
+      write(path.join(repo.work, "src/app.py"), "pwn = 1\n");
+      git(repo.work, "add", "src/app.py");
+      const treeSha = git(repo.work, "write-tree");
+      const danglingSha = git(repo.work, "commit-tree", treeSha, "-p", "HEAD", "-m", "dangling");
+      git(repo.work, "reset", "-q", "--hard", "HEAD");
+      repo.slice("s-r3-dangling", "T3-cross-file");
+      // Cherry-picking that unreachable commit under active guard MUST trip shell_write_bypass
+      assert.match(execGuarded(repo, `git cherry-pick ${danglingSha}`), /rule=shell_write_bypass/, "W2-F-N3/R3-F-07 must catch cherry-pick of unreachable commit");
+    }
+  });
 });

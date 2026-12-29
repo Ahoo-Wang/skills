@@ -466,11 +466,12 @@ class _Command:
 
     __slots__ = (
         "argv", "env", "variables", "cwd", "sure", "before", "after", "keyword", "nested", "redirects", "stdin_bodies",
+        "inside", "fed", "gated",
     )
 
     def __init__(
         self, argv, env, variables, cwd, sure, before="", after="", keyword=False, nested=False, redirects=(),
-        stdin_bodies=(),
+        stdin_bodies=(), inside=None, fed=False, gated=False,
     ) -> None:
         self.argv, self.env = argv, env  # `env` holds only what the command line itself sets
         self.variables = variables  # those of the shell, which only `eval` still sees
@@ -479,12 +480,16 @@ class _Command:
         self.keyword, self.nested = keyword, nested  # behind `if`, `!` and the like; in a substitution
         self.redirects = redirects  # (operator, the word behind it), without here-documents
         self.stdin_bodies = stdin_bodies  # the texts of its here-documents and here-strings
+        self.inside = {} if inside is None else inside  # {reference: the commands of that substitution}, one for all of a line
+        # Whether more arguments come from elsewhere: behind these (True), or in place of a text among them (that text).
+        self.fed = fed
+        self.gated = gated  # `circuit-breaker.py test` runs it
 
     def but(self, argv: list, env: dict | None = None, cwd: str | None = None) -> "_Command":
         env, cwd = self.env if env is None else env, self.cwd if cwd is None else cwd
         return _Command(
             argv, env, self.variables, cwd, self.sure, self.before, self.after, self.keyword, self.nested, self.redirects,
-            self.stdin_bodies,
+            self.stdin_bodies, self.inside, self.fed, self.gated,
         )
 
     @property
@@ -495,11 +500,12 @@ class _Command:
 class _State:
     """What `cd` and `export` change for the commands behind them."""
 
-    def __init__(self, cwd: str, sure: bool, env: dict, variables: dict) -> None:
+    def __init__(self, cwd: str, sure: bool, env: dict, variables: dict, inside: dict | None = None) -> None:
         self.cwd, self.sure, self.env, self.variables = cwd, sure, env, variables
+        self.inside = {} if inside is None else inside  # as in _Command, and never a copy
 
     def copy(self) -> "_State":
-        return _State(self.cwd, self.sure, dict(self.env), dict(self.variables))
+        return _State(self.cwd, self.sure, dict(self.env), dict(self.variables), self.inside)
 
     def expand(self, word: str) -> str:
         """Put in the variables that the command line itself has set. All others stay as they are written."""
@@ -590,7 +596,9 @@ def _collect_one(
 ) -> None:
     for word in words:
         for ref in _SUBST_RE.findall(word):
+            start = len(commands)
             _collect(scripts[int(ref)], scripts, state.copy(), True, commands)
+            state.inside[ref] = commands[start:]
     plain, redirects, bodies, op = [], [], [], ""
     for word in words:
         if word.startswith(_REDIRECT):
@@ -618,7 +626,8 @@ def _collect_one(
     env, variables = dict(state.env, **assigned), dict(state.variables)
     commands.append(
         _Command(
-            argv, env, variables, state.cwd, state.sure, before, after, keyword, nested, tuple(redirects), tuple(bodies)
+            argv, env, variables, state.cwd, state.sure, before, after, keyword, nested, tuple(redirects), tuple(bodies),
+            state.inside,
         )
     )
     if before != "||":  # in `cd DIR || exit` the first one is assumed to have worked
@@ -779,6 +788,21 @@ def _parallel_lines(args: list) -> list[str]:
     return lines
 
 
+def _replaced_text(own: list, opts: list) -> str:
+    """The text in a command that `xargs` puts its input in place of, as by `-I %`; "" when that comes behind it.
+
+    `own` are the arguments in front of that command: `-i.bak` behind it is an option of `sed`.
+    """
+    marks = [value or "{}" for name, value in opts if name in ("-I", "-J", "-i", "--replace")]
+    marks += [arg[2:] for arg in own if re.match(r"-i.", arg)]  # `-i%`, which looks like two options
+    return marks[-1] if marks else ""
+
+
+def _is_known(cmd: _Command, word: str) -> bool:
+    """Whether a word of a command is just what it says: neither the shell nor `xargs` puts anything in."""
+    return _is_literal(word) and not (isinstance(cmd.fed, str) and cmd.fed in word)
+
+
 def _unwrap(cmd: _Command) -> _Command:
     """The command behind `env`, `sudo`, `timeout` and the like."""
     while cmd.argv:
@@ -809,6 +833,8 @@ def _unwrap(cmd: _Command) -> _Command:
             if program == "command" and any(name in ("-v", "-V") for name, _ in opts):
                 rest = []  # only asks where it is
             cmd = cmd.but(rest)
+            if program == "xargs":
+                cmd.fed = _replaced_text(args[: len(args) - len(rest)], opts) or True
         elif program in ("timeout", "gtimeout"):
             cmd = cmd.but(_options(args, "ks", ("--kill-after", "--signal"))[1][1:])
         elif program == "arch":  # of macOS: runs a program as one of another processor
@@ -874,27 +900,76 @@ def _reads_program(cmd: _Command) -> bool:
     return bool(_FD_PATH_RE.match(rest[0]) or _SUBST_WORD_RE.match(rest[0]))
 
 
+def _eval_text(cmd: _Command) -> str:
+    """What `eval` reads as a command line."""
+    return " ".join(_options(cmd.argv[1:])[1])
+
+
+def _is_open_text(cmd: _Command, text: str) -> bool:
+    """Whether a text becomes a command only with what the line itself does not say: a substitution, `$1`, or a variable
+    that is not set here or that such a thing is in."""
+
+    def known(m) -> str:
+        name = m.group(1) or m.group(2)
+        value = cmd.variables.get(name, cmd.env.get(name, "$"))
+        return m.group() if "$" in value or "`" in value else ""
+
+    rest = _NAME_RE.sub(known, text)
+    return "$" in rest or "`" in rest
+
+
 def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
     """What a command runs in the end, also behind an interpreter: `bash -c '...'`, `python3 script.py`.
 
     A shell or an interpreter that reads its program from elsewhere stands for itself, unless that is a here-document. So
     does a shell whose line holds a substitution, next to the commands of that line: what comes out of it may be more.
+    `trap`, `alias` and `circuit-breaker.py test` stand next to what they run sooner or later.
     """
     cmd = _unwrap(cmd)
 
     def script(text: str, variables: dict | None = None, bodies: tuple = ()) -> list[_Command]:
         inner = _parse(text, cmd.cwd, cmd.sure, cmd.env, variables) if depth < _MAX_DEPTH else []
-        for c in inner if bodies else ():
-            if not c.stdin_bodies and c.before not in _PIPES:
+        for c in inner:
+            if bodies and not c.stdin_bodies and c.before not in _PIPES:
                 c.stdin_bodies = bodies  # `bash -c bash <<EOF`
+            if isinstance(cmd.fed, str):
+                c.fed = cmd.fed  # `xargs -I % sh -c 'rm %'`
         return [found for c in inner for found in _executed(c, depth + 1)]
 
+    def with_gate(run: _Command) -> list[_Command]:
+        """`circuit-breaker.py test -- CMD` runs CMD as well, whatever that is."""
+        args = run.argv[1:]
+        if run.program != "circuit-breaker.py" or args[:1] != ["test"] or "--" not in args:
+            return [run]
+        behind = args[args.index("--") + 1 :]
+        runs = _executed(run.but(behind), depth) if behind else []
+        for found in runs:
+            found.gated = True
+        return [run] + runs
+
     if cmd.program == "eval":
-        return script(" ".join(_options(cmd.argv[1:])[1]), cmd.variables, cmd.stdin_bodies)
+        text = _eval_text(cmd)
+        runs = script(text, cmd.variables, cmd.stdin_bodies)
+        return [cmd] + runs if _is_open_text(cmd, text) else runs
+    if cmd.program == "trap":
+        args = cmd.argv[2:] if cmd.argv[1:2] == ["--"] else cmd.argv[1:]
+        # With one argument, `-` or nothing for a command it only takes a trap back, and -l and -p print something.
+        is_set = len(args) > 1 and args[0] not in ("", "-") and not re.match(r"-[lp]+\Z", args[0])
+        return [cmd] + (script(args[0], cmd.variables) if is_set else [])
+    if cmd.program == "alias":
+        values = [word.partition("=")[2] for word in _options(cmd.argv[1:])[1] if "=" in word]
+        runs = [run for value in values for run in script(value, cmd.variables)]
+        for run in runs:
+            run.fed = run.fed or True  # whoever uses it says what follows
+        return [cmd] + runs
     if cmd.program in _SHELLS + ("source", ".", "parallel") and _reads_program(cmd):
         return [run for body in cmd.stdin_bodies for run in script(body, cmd.variables)] if cmd.stdin_bodies else [cmd]
     if cmd.program == "parallel":
-        return [run for line in _parallel_lines(cmd.argv[1:]) for run in script(line)] or [cmd]
+        runs = [run for line in _parallel_lines(cmd.argv[1:]) for run in script(line)]
+        if not {":::", ":::+"} & set(cmd.argv) or {"::::", "::::+"} & set(cmd.argv):
+            for run in runs:
+                run.fed = run.fed or "$_"  # what _parallel_lines() writes for an argument that it does not know
+        return runs or [cmd]
     if cmd.program in _SHELLS:
         opts, rest = _options(cmd.argv[1:], *_SHELL_OPTIONS)
         names = {name for name, _ in opts}
@@ -904,8 +979,8 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
         return [] if "-n" in names else [cmd.but(rest)]  # `-n` only checks the syntax
     if _is_python(cmd.program) and not _reads_program(cmd):
         opts, rest = _options(cmd.argv[1:], *_PYTHON_OPTIONS)
-        return [cmd] if any(name in ("-c", "-m") for name, _ in opts) else [cmd.but(rest)]
-    return [cmd]
+        return [cmd] if any(name in ("-c", "-m") for name, _ in opts) else with_gate(cmd.but(rest))
+    return with_gate(cmd)
 
 
 def _is_python(program: str) -> bool:
@@ -1037,15 +1112,17 @@ def _git_configs(opts: list) -> list[tuple[str, str]]:
 # What makes git run a program, read another configuration, or take something else for origin. In small letters.
 _DANGEROUS_KEYS = frozenset((
     "core.fsmonitor", "core.hookspath", "core.pager", "core.editor", "core.sshcommand", "core.askpass", "diff.external",
-    "sequence.editor", "credential.helper", "include.path",
+    "sequence.editor", "credential.helper", "include.path", "core.gitproxy", "gpg.program",
 ))
 _DANGEROUS_KEY_RE = re.compile(
     r"(?:alias|uploadpack|includeif)\..*|filter\..*\.(?:clean|smudge|process)|merge\..*\.driver"
-    r"|remote\..*\.(?:fetch|url|pushurl)|url\..*\.(?:insteadof|pushinsteadof)|credential\..*\.helper", re.DOTALL
+    r"|remote\..*\.(?:fetch|url|pushurl)|url\..*\.(?:insteadof|pushinsteadof)|credential\..*\.helper"
+    r"|gpg\..*\.program|diff\..*\.(?:textconv|command)|(?:difftool|mergetool|browser)\..*\.cmd", re.DOTALL
 )
 # Sections that hold such keys, as --rename-section and --remove-section name them.
 _DANGEROUS_SECTION_RE = re.compile(
-    r"remote\.origin|(?:include|includeif|core|url|filter|merge|credential|alias)(?:\..*)?", re.DOTALL
+    r"remote\.origin|(?:include|includeif|core|url|filter|merge|credential|alias|gpg|diff|difftool|mergetool|browser)"
+    r"(?:\..*)?", re.DOTALL
 )
 
 
@@ -1062,6 +1139,47 @@ def _is_rerouting_key(key: str) -> bool:
 
 def _has_dangerous_config(opts: list) -> bool:
     return any(_is_dangerous_git_config_key(key) for key, _ in _git_configs(opts))
+
+
+# The variables by which git runs another program, or reads another file. GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM do so as
+# well, but for /dev/null, which only leaves something out.
+_GIT_PROGRAM_VARIABLES = (
+    "GIT_CONFIG", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_PROXY_COMMAND", "GIT_EXEC_PATH", "GIT_SHALLOW_FILE",
+)
+
+
+def _parameter_keys(text: str) -> list[str]:
+    """The keys that GIT_CONFIG_PARAMETERS may set: "" stands for one that nobody can read.
+
+    The name of a section may hold a `=`, so each beginning of an entry that ends before one may be its key.
+    """
+    import shlex
+
+    if not _is_literal(text):
+        return [""] if text else []
+    try:
+        entries = shlex.split(text)
+    except ValueError:
+        return [""]
+    return [entry[: m.start()] for entry in entries for m in re.finditer("=", entry)] + [e for e in entries if "=" not in e]
+
+
+def _env_tamper(env: dict) -> tuple[str, bool]:
+    """(what the environment of a git command leads it astray by, whether that is refused in any repository); ("", False)
+    when it does not."""
+    found = []
+    for name, value in env.items():
+        keys = [value] if name.startswith("GIT_CONFIG_KEY_") else []
+        if name == "GIT_CONFIG_PARAMETERS":
+            keys = _parameter_keys(value)
+        elif name in _GIT_PROGRAM_VARIABLES or (name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") and value != "/dev/null"):
+            found.append((name, False))
+        for key in keys:
+            if not _is_literal(key):
+                found.append((name, False))
+            elif _is_dangerous_git_config_key(key):
+                found.append((key, _is_rerouting_key(key)))
+    return max(found, key=lambda what: what[1], default=("", False))
 
 
 _CONFIG_OPTIONS = ("f", ("--file", "--blob", "--type", "--default", "--comment", "--value", "--url"))
@@ -1299,7 +1417,7 @@ def _find_spares_state(args: list) -> bool:
     if len(patterns) != branches or any(arg in ("!", "-not") for arg in args) or not all(map(_is_literal, patterns)):
         return False
     names = _STATE_NAMES + _PRIVATE_LISTS + ("pre-push", "hooks", "collab", ".git", ".lock")
-    names += ("config", "config.worktree")
+    names += ("config", "config.worktree", ".gitconfig")
     names += ("s-1.json", "branch-x-0123456789ab.json", "0123456789ab-test-0123456789ab.log", "x.report", "x.jsonl")
     names += ("01234567-89ab-4def-8123-456789abcdef",)
     return not any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns for name in names)
@@ -1441,7 +1559,7 @@ def _is_read_only(cmd: _Command) -> bool:
 
 def _is_git_read(cmd: _Command) -> bool:
     opts, rest = _git_options(cmd)
-    if _has_dangerous_config(opts):
+    if _has_dangerous_config(opts) or _env_tamper(cmd.env)[0]:
         return False
     name, args = rest[0] if rest else "", rest[1:]
     if name == "config":
@@ -1458,7 +1576,7 @@ def _is_safe_git(cmd: _Command) -> bool:
     if cmd.program != "git" or os.path.dirname(cmd.argv[0]) not in _SYSTEM_DIRS:
         return False
     opts, rest = _git_options(cmd)
-    if not rest or rest[0] not in _GIT_SAFE or _has_dangerous_config(opts):
+    if not rest or rest[0] not in _GIT_SAFE or _has_dangerous_config(opts) or _env_tamper(cmd.env)[0]:
         return False
     if rest[0] == "rebase" and any(arg.startswith(("-x", "--ex")) for arg in rest[1:]):
         return False
@@ -1470,7 +1588,8 @@ def _is_safe_git(cmd: _Command) -> bool:
 # --------------------------------------------------------------------------------------------------
 
 _STATE_NAMES = (  # in $GITDIR/collab; everything else in there, like runs/, may be written
-    "breakers", "slices", "evidence", "sessions", "critics", "push-tokens", "telemetry", ".prodfp", "main-broken.json",
+    "breakers", "slices", "evidence", "sessions", "critics", "push-tokens", "telemetry", ".prodfp", ".tickets",
+    "main-broken.json",
 )
 _PRIVATE_LISTS = ("private-denylist.txt", "leak-allowlist.txt")  # in ~/.gemini/config
 _CODE_STATE_RE = {
@@ -1479,8 +1598,12 @@ _CODE_STATE_RE = {
 _USER_VARIABLES = (
     "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
 )
-# Whoever sets HOME for one of these has it read other lists and write its records elsewhere.
+# Whoever sets HOME for one of these has it read other lists and write its records elsewhere, and with the others git or gh
+# asks another configuration or repository.
 _HOME_READERS = ("ship.sh", "ship-gate.sh", "leak-scan.sh", "circuit-breaker.py")
+_HOME_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "GH_REPO")
+# What these scripts may be given for git: it only leaves out a configuration.
+_HARMLESS_GIT_VARIABLES = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 # What a line may not mention that nobody can judge: in any repository, and where a swarm works. In small letters.
 _GUARDED_WORDS_RE = re.compile(
@@ -1488,6 +1611,9 @@ _GUARDED_WORDS_RE = re.compile(
     % ("|".join(map(str.lower, _USER_VARIABLES)), "|".join(map(re.escape, _STATE_NAMES)))
 )
 _GUARDED_CALLS_RE = re.compile(r"push-token|install-hooks|\boverride\b")
+# What only the scripts of this plugin may ask of circuit-breaker.py. The words are common ones, so they count only next to
+# its name: `record` as in "the record of the slice" is none of _SWARM_WORDS_RE.
+_CB_PRIVATE_RE = re.compile(r"push-token\s+issue|\brecord\b(?!-)|preflight|doctor-passed")
 _SWARM_WORDS_RE = re.compile(
     r"\bpush\b|send-pack|collab|\breplace\b|symbolic-ref|update-ref|set-head|ahoo_swarm_|" + _GUARDED_CALLS_RE.pattern
 )
@@ -1562,6 +1688,18 @@ def _named_state(word: str, reach: int) -> str:
     return "hooks/pre-push" if parts[-2:] == ["hooks", "pre-push"] else ""
 
 
+# The configuration of the user, which holds in every repository: ~/.gitconfig and ~/.config/git/config. In small letters.
+_GLOBAL_CONFIG_RE = re.compile(r"(?:\A|/)(?:\.gitconfig|git/config)/*\Z")
+
+
+def _global_configs() -> list[str]:
+    """Where git looks for that configuration, whether it is there or not."""
+    places = [os.path.expanduser("~/.gitconfig"), os.path.expanduser("~/.config/git/config")]
+    if os.environ.get("XDG_CONFIG_HOME"):
+        places.append(os.path.join(os.environ["XDG_CONFIG_HOME"], "git", "config"))
+    return [os.path.normpath(place) for place in places if os.path.isabs(place)]
+
+
 class _Table:
     """The protected paths of some repositories and of the user, by their names and by what they are."""
 
@@ -1570,7 +1708,9 @@ class _Table:
         guarded = [path for kind, path in places if kind == "guarded"]  # those of _is_protected_repo()
         entries: dict = {}  # path: label
         for git_dir in guarded:
-            entries.update((os.path.join(git_dir, name), "git/" + name) for name in ("config", "config.worktree"))
+            entries.update((os.path.join(git_dir, name), "git/" + name) for name in ("config", "config.worktree", "hooks"))
+        # A label that begins with git/ holds no directory above it: else nobody could move anything in $HOME.
+        entries.update((place, "git/global-config") for place in (_global_configs() if guarded else ()))
         for git_dir in gits:
             entries.update((os.path.join(git_dir, "collab", name), "collab/" + name) for name in _STATE_NAMES)
             hook = os.path.join(git_dir, "hooks", "pre-push")
@@ -1736,6 +1876,8 @@ class _Protected:
                 if not label and name in ("config", "config.worktree") and "$" in os.path.basename(holder):
                     # "$(git rev-parse --git-common-dir)/config"
                     label = "git/" + name if re.search(r"--(?:absolute-)?git-(?:common-)?dir\b", line) else ""
+                if not label and self.is_guarded and _GLOBAL_CONFIG_RE.search(spelled.lower()):
+                    label = "git/global-config"  # "$HOME/.gitconfig"
             else:
                 full = os.path.join(directory, os.path.expanduser(spelled))
                 if os.path.isabs(full):
@@ -1762,6 +1904,10 @@ class _Protected:
         configs = re.findall(r"([^\s'\"`(=,]*)\.git\W{1,8}config\b", low)
         if configs and (self.is_guarded or set(configs) - {"", "./"}):
             return "git/config"
+        if self.is_guarded and re.search(r"\.git\W{1,8}hooks\b", low):
+            return "git/hooks"
+        if self.is_guarded and re.search(r"\.gitconfig\b|\.config\W{1,8}git\W{1,8}config\b", low):
+            return "git/global-config"
         if "core.hookspath" in low:
             return "core.hooksPath"
         if "collab" in low or os.path.basename(directory).lower() == "collab":
@@ -1888,6 +2034,9 @@ def _changed_repository(cb, line: str, cmd: _Command) -> str:
     for key, _ in _git_configs(opts):
         if _is_dangerous_git_config_key(key) and (is_protected or _is_rerouting_key(key)):
             return key
+    tampered, is_rerouted = _env_tamper(cmd.env)
+    if tampered and (is_protected or is_rerouted):
+        return tampered
     if kind == "config":
         return _changed_config(args, is_protected)
     ref = _moved_ref(line, cmd)
@@ -1986,11 +2135,32 @@ def _judge_writes(state: _Protected, line: str, cmd: _Command) -> dict:
     return {}
 
 
-# The scripts of this plugin, which write its state by right.
+# The scripts of this plugin, which write its state by right. Any project may have others by the names of the second ones.
+_GENERIC_SCRIPTS = ("claim.sh", "record-outcome.sh", "sync-outcomes.sh", "reconcile.sh", "retro.sh", "kpi.sh")
 _OWN_SCRIPTS = (
     "circuit-breaker.py", "claude-run.sh", "ship.sh", "ship-gate.sh", "leak-scan.sh", "slice-check.py", "push-gate.py",
     "doctor.sh", "eval-replay.sh", "review-tree.sh",
-)
+) + _GENERIC_SCRIPTS
+_SCRIPT_PLACE_RE = re.compile(r"/skills/[^/]+/scripts/[^/]+/*\Z")
+
+
+def _is_own_script(cmd: _Command) -> bool:
+    """Whether a command is a script of this plugin. A file by one of the generic names has to lie where a plugin has it."""
+    if cmd.program not in _GENERIC_SCRIPTS:
+        return cmd.program in _OWN_SCRIPTS
+    word = cmd.argv[0]
+    if not _is_literal(word):
+        return _SCRIPT_PLACE_RE.search(word) is not None
+    places = [os.path.join(cmd.cwd, os.path.expanduser(word))]
+    if "/" not in word:
+        import shutil
+
+        places.append(shutil.which(word) or "")
+    # What is nowhere cannot run either, so only a file that is there and lies elsewhere is another one.
+    return all(_SCRIPT_PLACE_RE.search(os.path.realpath(place)) for place in places if place and os.path.lexists(place))
+
+
+
 # Programs of which _program_targets() or _executed() tells what they write.
 _GNU_MODELED = frozenset(_FILE_PROGRAMS) | frozenset(_COPIERS) | frozenset(
     "sed dd find sort tar cpio patch".split()
@@ -2011,7 +2181,7 @@ def _unknown_targets(cmd: _Command, code: str) -> list[tuple[str, str, int]]:
     is_gnu_modeled = program[:1] == "g" and program[1:] in _GNU_MODELED  # gsed, grm, not gunzip
     alone = cmd.but(cmd.argv)
     alone.redirects = ()  # `cat FILE > COPY` only reads that file, and _judge_redirects() looks at the other
-    if program in _MODELED or is_gnu_modeled or program in _OWN_SCRIPTS or _is_read_only(alone):
+    if program in _MODELED or is_gnu_modeled or _is_own_script(cmd) or _is_read_only(alone):
         return []
     if program == "git":
         opts, rest = _git_options(cmd)
@@ -2106,7 +2276,9 @@ def _refuse_production(cb, ctx: dict, info: dict) -> dict:
     """The answer of the guard to whoever is about to write production code."""
     if info["routing_required"]:
         # From now on, lowering the tier in the slice file does not help any more.
-        cb.record_guard_touch(ctx["git_common_dir"], ctx["branch"], info["slice"], lock_timeout=LOCK_TIMEOUT)
+        cb.record_guard_touch(
+            ctx["git_common_dir"], ctx["branch"], info["slice"], lock_timeout=LOCK_TIMEOUT, cwd=ctx["worktree_root"]
+        )
     return _decision("deny", info["guard"]["message"])
 
 
@@ -2170,15 +2342,20 @@ def _judge_line(cb, line: str, cwd: str, commands: list) -> dict:
             for run in _attempt(_aliased, cmd) or [cmd]:
                 worst = _stricter(worst, _judge_run(cb, state, line, run))
         if worst.get("decision") == "deny":
-            break
+            return worst
+    if state is not None:  # last, because it takes all of the commands together
+        worst = _stricter(worst, _attempt(_judge_indirect, state, line, cwd, commands))
     return worst
 
 
 def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: int = 0) -> dict:
     """The strictest answer to one command, and to those that `find` runs for it."""
     worst = _attempt(_judge_environment, run) or {}
-    if run.program in _JUDGES:
+    if run.program == "circuit-breaker.py":
+        worst = _stricter(worst, _attempt(_judge_circuit_breaker, run, line))
+    elif run.program in _JUDGES:
         worst = _stricter(worst, _attempt(_JUDGES[run.program], run))
+    worst = _stricter(worst, _attempt(_judge_open_git, cb, line, run))
     worst = _stricter(worst, _attempt(_judge_program, cb, run))
     worst = _stricter(worst, _attempt(_judge_fed, cb, line, run))
     worst = _stricter(worst, _attempt(_judge_wrapped_push, cb, line, run))
@@ -2189,6 +2366,213 @@ def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: in
             for found in _attempt(_aliased, started) or [started]:
                 worst = _stricter(worst, _judge_run(cb, state, line, found, depth + 1))
     return worst
+
+
+# --------------------------------------------------------------------------------------------------
+# Files that a command writes and that are named elsewhere on the line: `for f in FILE; do rm "$f"; done`,
+# `rm $(echo FILE)`, `echo FILE | xargs rm`. Only the words count that can get there: to read protected state on the same
+# line, and to write something else, stays allowed.
+# --------------------------------------------------------------------------------------------------
+
+# A substitution, a variable, or an argument of a function or a script. `$_` stands for any longer `${...}`.
+_EXPANSION_RE = re.compile(r"\$(?:%s(\d+)%s|\{?([A-Za-z_]\w*)\}?|([0-9@*]))" % (_SUBST, _SUBST))
+MAX_FILLED = 1024  # ways to read one command that are looked at
+# They print what is in the files that they are given, and not what these are called.
+_CONTENT_PRINTERS = ("cat", "tac", "head", "tail", "sort", "uniq", "cut", "nl", "fold", "rev", "strings", "zcat", "gzcat")
+_FILTERS = ("jq", "yq", "sed", "gsed") + _AWKS  # so do these, but for the text of their program
+
+
+def _words_of(texts: list) -> list[str]:
+    """Each text as a whole and word by word, as `xargs` and `read` take it apart, without options."""
+    words = [word for text in texts for word in [text] + re.split(r"[\s'\"]+|\\[0nrt]", text)]
+    return [word for word in dict.fromkeys(words) if 0 < len(word) <= MAX_PATH and not word.startswith("-")]
+
+
+def _printed(cmd: _Command) -> list[str]:
+    """The words that a command may print because it was given them, and not because they are in some file."""
+    program, args = cmd.program, cmd.argv[1:]
+    if program in _CONTENT_PRINTERS:
+        args = []
+    elif program in _FILTERS:
+        is_given = any(arg.startswith(("--arg", "--assign", "-v")) for arg in args)
+        is_given = is_given or (program in ("jq", "yq") and any(re.match(r"-[A-Za-z]*n|--null", arg) for arg in args))
+        if not is_given:
+            args = [arg for arg in args if not arg.startswith("-")][:1]
+    return _words_of(args + list(cmd.stdin_bodies))
+
+
+class _Sources:
+    """Where the words come from that only the shell puts into a command, as far as the line itself has them."""
+
+    def __init__(self, commands: list) -> None:
+        self.outers = [outer for outer, _ in commands]
+        self.flat = [(n, run) for n, (outer, inner) in enumerate(commands) for run in inner or [outer]]
+        self.first: dict = {}  # of each outer command the first of those that it runs, by its place in `flat`
+        for i, (n, _) in enumerate(self.flat):
+            self.first.setdefault(n, i)
+        every = self.outers + [run for _, run in self.flat]
+        self.functions = {cmd.argv[0] for cmd in every if len(cmd.argv) == 1 and cmd.after == "("}  # `name() { ... }`
+        self.known: dict = {}
+
+    def feeding(self, at: int) -> list[_Command]:
+        """The commands that print what this one reads, by one pipe behind the other."""
+        found, i, is_nested = [], at, self.flat[at][1].nested
+        while True:
+            n, cmd = self.flat[i]
+            if cmd.before not in _PIPES:
+                i = self.first[n]  # what feeds a script feeds the commands in it
+                if self.outers[n].before not in _PIPES:
+                    return found
+            i -= 1
+            while i > 0 and self.flat[i][1].nested and not is_nested:
+                i -= 1  # that of a substitution, which stands in front of its command
+            if i < 0:
+                return found
+            found.append(self.flat[i][1])
+            if found[-1].argv and found[-1].argv[0] in _GROUP_ENDS:
+                return found + [run for _, run in self.flat[:i]]  # `{ ...; } |`: where the group begins is not known here
+
+    def _named(self, name: str) -> list[tuple]:
+        """[(text, whether it is all that the variable holds, the substitutions that it refers to)]; `_` is any of them."""
+        found, is_any = [], name == "_"
+        for i, (_, cmd) in enumerate(self.flat):
+            for known in (cmd.variables, cmd.env):
+                found += [(value, True, cmd.inside) for key, value in known.items() if is_any or key == name]
+            program, args = cmd.program, cmd.argv[1:]
+            if program in ("for", "select") and args and (is_any or args[0] == name):
+                found += [(word, True, cmd.inside) for word in (args[2:] if args[1:2] == ["in"] else ["$@"])]
+            elif program in ("read", "mapfile", "readarray") and (is_any or name in args or name in ("REPLY", "MAPFILE")):
+                found += [(word, False, source.inside) for source in self.feeding(i) for word in _printed(source)]
+                found += [(word, False, cmd.inside) for word in _words_of(list(cmd.stdin_bodies))]
+                ends = [cmd] + [outer for outer in self.outers if outer.argv and outer.argv[0] in _GROUP_ENDS]
+                # `done < <(...)`; what is in a file that is only named, nobody knows here.
+                opened = [(word, end) for end in ends for op, word in end.redirects if op == "<" and _SUBST_RE.search(word)]
+                found += [(word, False, end.inside) for word, end in opened]
+            elif is_any and i and cmd.before == "(" and not self.flat[i - 1][1].argv:  # `a=(FILE ...)`
+                found += [(word, True, cmd.inside) for word in cmd.argv]
+        return found
+
+    def _positional(self, at: int) -> list[tuple]:
+        """The same for `$1` and `$@`: of `set`, of a function, or of the script that the command is a part of."""
+        n, own = self.flat[at]
+        found = []
+        for _, cmd in self.flat:
+            args = cmd.argv[1:]
+            if cmd.program == "set":
+                words = args[args.index("--") + 1 :] if "--" in args else [arg for arg in args if arg[:1] not in ("-", "+")]
+                found += [(word, True, cmd.inside) for word in words]
+            elif cmd.argv and cmd.argv[0] in self.functions:
+                found += [(word, True, cmd.inside) for word in args]
+        script = _unwrap(self.outers[n])
+        if _shell_line(script) is not None or script.program in _SHELLS:
+            line = _shell_line(script)
+            found += [(word, True, script.inside) for word in script.argv[1:] if word != line and word[:1] != "-"]
+            if script.fed:
+                sources = self.feeding(self.first[n])
+                found += [(word, False, source.inside) for source in sources for word in _printed(source)]
+                found += [(word, False, script.inside) for word in _words_of(list(script.stdin_bodies))]
+        return found
+
+    def values(self, token: str, at: int, inside: dict) -> list[tuple[str, bool]]:
+        """[(what an expansion in a command may be, whether it is just that)]. Raises ValueError when there is too much."""
+        key = (token, at, id(inside))
+        if key not in self.known:
+            self.known[key] = []  # a variable that is made of itself ends there
+            ref, name, _ = _EXPANSION_RE.fullmatch(token).groups()
+            if ref:
+                raw = [(word, False, cmd.inside) for cmd in inside.get(ref, ()) for word in _printed(cmd)]
+            else:
+                raw = self._named(name) if name else self._positional(at)
+            found: dict = {}
+            for text, is_exact, where in raw:
+                for (one,), is_sure in self.filled([text], at, where):
+                    found[one] = found.get(one, False) or (is_exact and is_sure)
+                if len(found) > MAX_FILLED:
+                    raise _Malformed("too many words")
+            self.known[key] = list(found.items())
+        return self.known[key]
+
+    def filled(self, texts: list, at: int, inside: dict) -> list[tuple[list, bool]]:
+        """[(these texts with something in place of each expansion, whether they are just that)], in every combination."""
+        import itertools
+        import math
+
+        tokens = list(dict.fromkeys(m.group() for text in texts for m in _EXPANSION_RE.finditer(text)))
+        options = [self.values(token, at, inside) + [(token, True)] for token in tokens]
+        if math.prod(map(len, options)) > MAX_FILLED:
+            raise _Malformed("too many combinations")
+        ways = []
+        for chosen in itertools.product(*options):
+            put = {token: text for token, (text, _) in zip(tokens, chosen)}
+            words = [_EXPANSION_RE.sub(lambda m: put[m.group()], text) for text in texts]
+            ways.append((words, all(is_exact for _, is_exact in chosen)))
+        return ways
+
+    def ways(self, at: int, redirects: list, is_fed: bool) -> list[tuple[list, list, bool]]:
+        """[(the words of a command, those of its redirections, whether they are just that)]."""
+        cmd = self.flat[at][1]
+        ways = [(cmd.argv, redirects, True)]
+        if is_fed:
+            raw = [(word, source.inside) for source in self.feeding(at) for word in _printed(source)]
+            raw += [(word, cmd.inside) for word in _words_of(list(cmd.stdin_bodies))]
+            words = list(dict.fromkeys(one for word, where in raw for (one,), _ in self.filled([word], at, where)))
+            each = words + ["_"]  # some name in the directory that it works in
+            if isinstance(cmd.fed, str):
+                ways = [
+                    ([arg.replace(cmd.fed, word) for arg in cmd.argv], [r.replace(cmd.fed, word) for r in redirects], False)
+                    for word in each
+                ]
+            else:
+                ways = [(cmd.argv + [word for word in words if not re.search(r"\s", word)], redirects, False)]
+                ways += [(cmd.argv + [word], redirects, False) for word in each]
+        found = []
+        for argv, written, is_exact in ways:
+            for texts, is_sure in self.filled(argv + written, at, cmd.inside):
+                found.append((texts[: len(argv)], texts[len(argv) :], is_exact and is_sure))
+            if len(found) > MAX_FILLED:
+                raise _Malformed("too many words")
+        return found
+
+
+def _indirect_state(state: _Protected, line: str, commands: list) -> str:
+    """The protected state that some command writes by a word from elsewhere on the line, or ""."""
+    sources, seen = _Sources(commands), set()
+    for at, (n, cmd) in enumerate(sources.flat):
+        outer, here = sources.outers[n], cmd.cwd if cmd.sure else ""
+        redirects = _redirect_targets(cmd)
+        if sources.first[n] == at and outer.redirects is not cmd.redirects:
+            redirects = redirects + _redirect_targets(outer)  # `bash -c '...' >"$OUT"`
+        named = [word for _, word, _ in _program_targets(cmd) + _unknown_targets(cmd, _inline_code(cmd))]
+        is_fed = bool(cmd.fed) and not _is_read_only(cmd)
+        if not is_fed and all(_is_known(cmd, word) for word in named + redirects):
+            continue
+        for argv, written, is_exact in sources.ways(at, redirects, is_fed):
+            run = cmd.but(argv)
+            code = _inline_code(run)
+            targets = _program_targets(run) + _unknown_targets(run, code) + [(here, word, _ITSELF) for word in written]
+            for directory, word, reach in targets:
+                # What a command prints may as well be the place where it has looked, and `find . | xargs rm` does not
+                # remove all that is in there.
+                target = (directory, word, reach if is_exact else min(reach, _INTO))
+                if target in seen:
+                    continue
+                seen.add(target)
+                label = state.judge(*target, line)
+                if label:
+                    return label
+            if is_fed and code and _WRITE_CALL_RE.search(code):
+                label = state.named_in(code, here)
+                if label:
+                    return label
+    return ""
+
+
+def _judge_indirect(state: _Protected, line: str, cwd: str, commands: list) -> dict:
+    try:
+        label = _indirect_state(state, line, commands)
+    except (ValueError, RecursionError):  # too much to look at: then the words alone decide, as for what cannot be parsed
+        return _judge_unparsed(state.cb, line, cwd)
+    return _refuse_state(label) if label else {}
 
 
 # --------------------------------------------------------------------------------------------------
@@ -2214,17 +2598,23 @@ def _in_swarm(cb, line: str, directory: str) -> bool:
     return False
 
 
+def _mentions_guarded(text: str) -> bool:
+    """Whether a text of _plain() names what is guarded in any repository."""
+    if _GUARDED_WORDS_RE.search(text):
+        return True
+    return "circuit-breaker" in text and bool(_GUARDED_CALLS_RE.search(text) or _CB_PRIVATE_RE.search(text))
+
+
 def _judge_unparsed(cb, line: str, cwd: str) -> dict:
     """What the shell may understand and this hook does not. Refused only when it mentions what is guarded."""
     text = _plain(line)
-    if "circuit-breaker" in text and re.search(r"\boverride\b", text):
+    if "circuit-breaker" in text and re.search(r"\boverride\b", text) and not _CB_PRIVATE_RE.search(text):
         return _decision(
             "force_ask",
             "This command line could not be parsed, and it mentions circuit-breaker.py override, which only the user can "
             "decide on. Write it as a simpler command, or let the user give an explicit confirmation.",
         )
-    is_guarded = _GUARDED_WORDS_RE.search(text) or ("circuit-breaker" in text and _GUARDED_CALLS_RE.search(text))
-    if not is_guarded:
+    if not _mentions_guarded(text):
         is_push = re.search(r"\bgit\b", text) and re.search(r"\b(?:push|send-pack)\b", text)
         if not is_push or not _in_swarm(cb, line, cwd):
             return {}
@@ -2236,6 +2626,8 @@ def _judge_unparsed(cb, line: str, cwd: str) -> dict:
 
 def _is_fed(cmd: _Command) -> bool:
     """Whether a shell or an interpreter gets its program, or a part of it, out of another command or of an open file."""
+    if cmd.program == "eval":
+        return _is_open_text(cmd, _eval_text(cmd))
     codes = _inline_codes(cmd)
     if cmd.program in _AWKS:  # the values of its variables come first, and are no program
         opts = _options(cmd.argv[1:], *_AWK_OPTIONS)[0]
@@ -2253,8 +2645,7 @@ def _judge_fed(cb, line: str, cmd: _Command) -> dict:
     if not _is_fed(cmd):
         return {}
     text = _plain(line)
-    is_guarded = _GUARDED_WORDS_RE.search(text) or ("circuit-breaker" in text and _GUARDED_CALLS_RE.search(text))
-    if not is_guarded and not (_SWARM_WORDS_RE.search(text) and _in_swarm(cb, line, cmd.cwd)):
+    if not _mentions_guarded(text) and not (_SWARM_WORDS_RE.search(text) and _in_swarm(cb, line, cmd.cwd)):
         return {}
     return _decision(
         "deny",
@@ -2268,6 +2659,25 @@ def _refuse_hidden_push(cb, detail: str) -> dict:
     return _decision("deny", _push_gate().format_refusals(cb, refusals))
 
 
+_PUSH_KINDS = ("push", "send-pack", "http-push")
+_PUSH_TEXT_RE = re.compile(r"push(?!d\b)|send-pack|http-push")
+
+
+def _judge_open_git(cb, line: str, cmd: _Command) -> dict:
+    """A git command of which the line does not say what it does, as `git "$@"` and `echo push | xargs git`, or whose
+    push gets more arguments from elsewhere. Refused where a swarm works, when the line mentions a push."""
+    rest = _git_options(cmd)[1] if cmd.program == "git" else []
+    if cmd.program != "git" or not (rest or cmd.fed):
+        return {}
+    if rest and _is_known(cmd, rest[0]):
+        is_open = rest[0] in _PUSH_KINDS and (cmd.fed is True or not all(_is_known(cmd, arg) for arg in rest if cmd.fed))
+    else:
+        is_open = bool(rest) or cmd.fed is True
+    if not is_open or not _PUSH_TEXT_RE.search(_plain(line)) or not _in_swarm(cb, line, cmd.cwd):
+        return {}
+    return _refuse_hidden_push(cb, "only the shell knows what this git command does, and the line mentions a push")
+
+
 # The command lines of the forges. What stands behind their options is text, as in `gh pr create --title "git push ..."`.
 _FORGE_PROGRAMS = ("gh", "glab", "gt", "tea")
 
@@ -2276,12 +2686,14 @@ def _judge_wrapped_push(cb, line: str, cmd: _Command) -> dict:
     """A push that a program starts of which nobody here knows that it does: `unbuffer git push`, `tmux new "git push"`."""
     if cmd.program == "git" or cmd.program in _READERS or _is_read_only(cmd):
         return {}
+    if _is_own_script(cmd) or cmd.program in _FORGE_PROGRAMS:
+        return {}  # their words are text, quoted or not: `record-outcome.sh -N first git push rejected`
     args = cmd.argv[1:]
     behind = [_options(args[i + 1 :], *_GIT_OPTIONS)[1] for i, arg in enumerate(args) if os.path.basename(arg) == "git"]
-    is_push = any(rest[:1] in (["push"], ["send-pack"], ["http-push"]) for rest in behind)
+    is_push = any(rest[:1] and rest[0] in _PUSH_KINDS for rest in behind)
     if not is_push:
         # Elsewhere the words may be text: what is a program itself, others here judge, and a test only has it in its name.
-        is_text = cmd.program in _OWN_SCRIPTS + _FORGE_PROGRAMS or cmd.program in ("sed", "gsed") or _runs_tests(cmd.argv)
+        is_text = cmd.program in ("sed", "gsed") or _runs_tests(cmd.argv)
         if is_text or _inline_codes(cmd) or _shell_line(cmd) is not None:
             return {}
         is_push = any(_CODE_PUSH_RE.search(arg) for arg in args)
@@ -2313,9 +2725,11 @@ def _judge_environment(cmd: _Command) -> dict:
     if cmd.argv[:1] and cmd.argv[0] in ("export", "declare", "typeset", "readonly", "local"):
         names.update(word.partition("=")[0].rstrip("+") for word in cmd.argv[1:])
     name = next((name for name in _USER_VARIABLES if name in names), "")
-    # HOME is exported already, so that `HOME=/x; ship.sh` changes it for the script as well.
-    if not name and cmd.program in _HOME_READERS and ("HOME" in names or "HOME" in cmd.variables):
-        name = "HOME"
+    if not name and cmd.program in _HOME_READERS:
+        # HOME is exported already, so that `HOME=/x; ship.sh` changes it for the script as well. So may the others be.
+        name = next((name for name in _HOME_VARIABLES if name in names or name in cmd.variables), "")
+        given = (one for one in sorted(names) if one.startswith("GIT_"))
+        name = name or next((one for one in given if cmd.env.get(one, "") != _HARMLESS_GIT_VARIABLES.get(one)), "")
     return _refuse_variable(name) if name else {}
 
 
@@ -2389,11 +2803,16 @@ def _judge_production(cb, payload: dict, commands: list, guarded: list) -> dict:
     asks = [20]  # how often git may be asked whether a file is ignored: this has to be quick
     for outer, inner in commands:
         targets = []
-        for cmd in [outer] + [c for c in inner if c.redirects is not outer.redirects]:
+        for cmd in [outer] + [c for c in inner if c.redirects is not outer.redirects and not c.gated]:
             targets += [(cmd.cwd if cmd.sure else "", word, _ITSELF) for word in _redirect_targets(cmd)]
         for cmd in inner:
-            # A directory is no code, a patch is only read, and `find` does not say what it will find.
-            if cmd.program in ("claude-run.sh", "mkdir", "rmdir", "find") or _is_safe_git(cmd):
+            for run in _attempt(_aliased, cmd) or [cmd]:
+                refused = _judge_plumbing(cb, run, guarded)
+                if refused:
+                    return refused
+            # A directory is no code, a patch is only read, and `find` does not say what it will find. What a gate writes
+            # while it is tested, the comparison afterwards tells, as for any other test.
+            if cmd.gated or cmd.program in ("claude-run.sh", "mkdir", "rmdir", "find") or _is_safe_git(cmd):
                 continue
             if cmd.program == "git" and _git_options(cmd)[1][:1] == ["apply"]:
                 continue
@@ -2416,6 +2835,22 @@ def _judge_production(cb, payload: dict, commands: list, guarded: list) -> dict:
                 "changes from those of the other commands on the same line.\n"
                 "Next: run it on its own, and the other commands before or after it.",
             )
+    return {}
+
+
+def _judge_plumbing(cb, cmd: _Command, guarded: list) -> dict:
+    """Refuse to make a commit or a tree of objects where production code may not be written now.
+
+    No worktree changes by that, and the commit may be merged from anywhere: all worktrees of a repository have the same
+    objects.
+    """
+    opts, rest = _git_options(cmd) if cmd.program == "git" else ([], [])
+    if rest[:1] not in (["commit-tree"], ["mktree"]):
+        return {}
+    own = _git_context(cb, cmd, opts)
+    for ctx, info in guarded:
+        if own is not None and own["git_common_dir"] == ctx["git_common_dir"]:
+            return _refuse_production(cb, ctx, info)
     return {}
 
 
@@ -2458,7 +2893,9 @@ def _may_write(commands: list | None) -> bool:
         for cmd in _ran(outer, inner):
             if cmd.program == "claude-run.sh" or _is_read_only(cmd):
                 continue
-            if not _is_safe_git(cmd) or _is_stashing(cmd) or any(word != "/dev/null" for word in _redirect_targets(cmd)):
+            if not _is_safe_git(cmd) or _is_stashing(cmd) or _is_bringing(cmd):
+                return True
+            if any(word != "/dev/null" for word in _redirect_targets(cmd)):
                 return True
         if not _is_read_only(outer.but([])) and not any(cmd.program == "claude-run.sh" for cmd in inner):
             return True  # `bash -c '...' > FILE`
@@ -2469,6 +2906,28 @@ def _is_stashing(cmd: _Command) -> bool:
     """Whether a git command puts files away in a stash, or takes them out: neither of them is what HEAD has."""
     rest = _git_options(cmd)[1] if cmd.program == "git" else []
     return rest[:1] == ["stash"] and rest[1:2] not in (["list"], ["show"], ["drop"], ["clear"])
+
+
+_GIT_BRINGERS = ("merge", "cherry-pick", "reset", "checkout", "switch", "rebase", "revert", "pull", "restore")
+# These do so only when they are told where to start: their options that take a value.
+_GIT_STARTERS = {
+    "branch": ("u", ("--set-upstream-to", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort",
+                     "--format")),
+    "tag": ("mFu", ("--message", "--file", "--local-user", "--contains", "--no-contains", "--merged", "--no-merged",
+                    "--points-at", "--sort", "--format", "--cleanup", "--trailer")),
+    "worktree": ("bB", ("--reason",)),
+}
+
+
+def _is_bringing(cmd: _Command) -> bool:
+    """Whether a git command may bring a commit here that somebody has made up elsewhere, out of nothing but objects."""
+    rest = _git_options(cmd)[1] if cmd.program == "git" else []
+    if rest[:1] and rest[0] in _GIT_BRINGERS:
+        return True
+    if not rest or rest[0] not in _GIT_STARTERS or (rest[0] == "worktree" and rest[1:2] != ["add"]):
+        return False
+    args = rest[2:] if rest[0] == "worktree" else rest[1:]
+    return len(_operands(args, *_GIT_STARTERS[rest[0]])[1]) > 1
 
 
 def _baseline_path(payload: dict, ctx: dict, cwd: str, line: str) -> str:
@@ -2509,10 +2968,13 @@ def _stashes(cb, root: str) -> list[str]:
     return list(dict.fromkeys([newest] + older))
 
 
-def _stashed_production(cb, ctx: dict, old: dict, known: list, tests: list | None) -> list[tuple[str, str]]:
+def _stashed_production(
+    cb, ctx: dict, old: dict, known: list, tests: list | None, blobs: dict
+) -> list[tuple[str, str]]:
     """[(production file, digest)] of what a command has put into the stash, unless it was like that before it.
 
-    `known` are the entries that were there already: when a newer one is gone, they are no news.
+    `known` are the entries that were there already: when a newer one is gone, they are no news. `blobs` gets the ids that
+    git has for these: {(file, digest): id}.
     """
     gitdir, root, spots, indexes = ctx["git_common_dir"], ctx["worktree_root"], [], set()
     for stash in _stashes(cb, root):
@@ -2530,11 +2992,13 @@ def _stashed_production(cb, ctx: dict, old: dict, known: list, tests: list | Non
             names = [raw.decode("utf-8", "surrogateescape") for raw in (listing or b"").split(b"\0") if raw]
             spots += [(place, rel) for rel in names if cb.classify_path(rel, root, gitdir, None, tests)[0]]
     held, found = _digests(cb, root, spots), []
+    objects = _objects(cb, root, spots)
     for place, rel in spots:
         digest = held.get((place, rel), cb.GONE)
         # What was only in the index before, nobody has noted down. But a file that was clean was so there as well.
         if rel not in old or (place not in indexes and old[rel] != digest):
             found.append((rel, digest))
+            blobs[(rel, digest)] = objects.get((place, rel), "")
     return found
 
 
@@ -2622,18 +3086,18 @@ def _listed_commits(cb, root: str, commits: list) -> dict[str, tuple[str, list, 
     return rows
 
 
-def _digests(cb, root: str, spots: list) -> dict[tuple[str, str], str]:
-    """{(commit, path): SHA-256 of what a file or a link holds in that commit}, without those that are none there."""
-    import hashlib
+def _asked(cb, root: str, option: str, names: list) -> bytes:
+    """What `git cat-file` says of these objects."""
+    text = "".join(name + "\n" for name in names)
+    return (cb._git(root, "cat-file", option, data=text.encode("utf-8", "surrogateescape")) or b"") if names else b""
 
-    def asked(option: str, names: list) -> bytes:
-        text = "".join(name + "\n" for name in names)
-        return (cb._git(root, "cat-file", option, data=text.encode("utf-8", "surrogateescape")) or b"") if names else b""
 
+def _objects(cb, root: str, spots: list) -> dict[tuple[str, str], str]:
+    """{(commit, path): the id of the blob that is there}, without those that are no file and no link."""
     spots = [spot for spot in dict.fromkeys(spots) if spot[0]]
     plain = [spot for spot in spots if "\n" not in spot[1]]
     objects = {}
-    for spot, row in zip(plain, asked("--batch-check", ["%s:%s" % spot for spot in plain]).split(b"\n")):
+    for spot, row in zip(plain, _asked(cb, root, "--batch-check", ["%s:%s" % spot for spot in plain]).split(b"\n")):
         fields = row.split(b" ")
         if len(fields) == 3 and fields[1] == b"blob" and fields[2].isdigit():
             objects[spot] = fields[0].decode("ascii", "replace")
@@ -2642,10 +3106,17 @@ def _digests(cb, root: str, spots: list) -> dict[tuple[str, str], str]:
             fields = (cb._tracked_entry(root, *spot) or b"").split(b" ")
             if fields[1:2] == [b"blob"]:
                 objects[spot] = fields[2].decode("ascii", "replace")
+    return objects
 
+
+def _digests(cb, root: str, spots: list) -> dict[tuple[str, str], str]:
+    """{(commit, path): SHA-256 of what a file or a link holds in that commit}, without those that are none there."""
+    import hashlib
+
+    objects = _objects(cb, root, spots)
     # Most of the stashes have the same files.
     wanted, held, at = list(dict.fromkeys(objects.values())), {}, 0
-    out = asked("--batch", wanted)
+    out = _asked(cb, root, "--batch", wanted)
     for name in wanted:
         end = out.find(b"\n", at)
         if end < 0:
@@ -2658,11 +3129,11 @@ def _digests(cb, root: str, spots: list) -> dict[tuple[str, str], str]:
     return {spot: held[name] for spot, name in objects.items() if name in held}
 
 
-def _committed_production(cb, ctx: dict, base: dict, after: dict) -> list[tuple[str, object, bool]]:
+def _committed_production(cb, ctx: dict, base: dict, after: dict, blobs: dict) -> list[tuple[str, object, bool]]:
     """[(production file, digest, whether HEAD does not have that commit at its tip)] of what new commits hold.
 
     Not counted is what was there before the command: what HEAD or the worktree had, what a merge takes from its parents,
-    and a commit of this branch that is only replayed, as by `git rebase`.
+    and a commit that is only replayed, as by `git rebase` or `git cherry-pick`. `blobs` is as in _stashed_production().
     """
     root, gitdir, before = ctx["worktree_root"], ctx["git_common_dir"], base["fingerprint"]
     old, first, last, tests = before["files"], before["head"] or "", after["head"] or "", base.get("test_paths")
@@ -2695,8 +3166,12 @@ def _committed_production(cb, ctx: dict, base: dict, after: dict) -> list[tuple[
         if len(rows[sha][1]) > 1 and _is_plain_merge(cb, root, sha, rel):
             continue
         found.append((sha, rel, digest))
-    replayed = _replayed(cb, root, first, list(dict.fromkeys(sha for sha, _, _ in found if len(rows[sha][1]) < 2)))
-    return [(rel, digest, sha != last) for sha, rel, digest in found if sha not in replayed]
+    singles = list(dict.fromkeys(sha for sha, _, _ in found if len(rows[sha][1]) < 2))
+    replayed = _replayed(cb, root, first, base["tips"], singles)
+    found = [claim for claim in found if claim[0] not in replayed]
+    objects = _objects(cb, root, [(sha, rel) for sha, rel, _ in found])
+    blobs.update(((rel, digest), objects.get((sha, rel), "")) for sha, rel, digest in found)
+    return [(rel, digest, sha != last) for sha, rel, digest in found]
 
 
 def _is_plain_merge(cb, root: str, merge: str, rel: str) -> bool:
@@ -2708,12 +3183,56 @@ def _is_plain_merge(cb, root: str, merge: str, rel: str) -> bool:
     return cb._git(root, "--literal-pathspecs", *show) == b""
 
 
-def _replayed(cb, root: str, head: str, commits: list) -> set[str]:
-    """Those of these commits whose patch a commit has as well that `head` is made of."""
-    if not head or not commits:
-        return set()
-    earlier = set(cb._commit_patch_ids(root, head))
-    return {sha for patch_id, sha in cb._patch_ids_by_commit(root, "--no-walk", *commits) if patch_id in earlier}
+def _replayed(cb, root: str, head: str, tips: list, commits: list) -> set[str]:
+    """Those of these commits whose patch a commit has as well that `head` is made of, or any other of the `tips`."""
+    mine = cb._patch_ids_by_commit(root, "--no-walk", *commits) if commits else []
+    others = [sha for sha in tips if cb._is_full_sha(sha)][:1000]  # as many as a command line surely holds
+    found: set = set()
+    # Its own history by itself: among all others, git might not get to it before it has listed enough commits.
+    for revisions in ([head] if head else [], ["--ignore-missing"] + others if others else []):
+        if revisions and any(sha not in found for _, sha in mine):
+            earlier = set(cb._commit_patch_ids(root, *revisions))
+            found.update(sha for patch_id, sha in mine if patch_id in earlier)
+    return found
+
+
+def _worktree_blobs(cb, root: str, names: list) -> dict[str, str]:
+    """{file: the id that git would give to what it holds now}, without links and what is no file."""
+    plain = [rel for rel in names if "\n" not in rel and os.path.isfile(os.path.join(root, rel))]
+    plain = [rel for rel in plain if not os.path.islink(os.path.join(root, rel))]
+    if not plain:
+        return {}
+    data = "".join(rel + "\n" for rel in plain).encode("utf-8", "surrogateescape")
+    ids = (cb._git(root, "hash-object", "--stdin-paths", data=data) or b"").decode("ascii", "replace").split()
+    return dict(zip(plain, ids)) if len(ids) == len(plain) else {}
+
+
+def _known_blobs(cb, root: str, tips: list, names: list) -> set[tuple[str, str]]:
+    """{(file, blob id)} of all that the history of some commits has ever had for these files.
+
+    The same as `git log -1 --find-object=<id> <tips> -- <file>` for each, by one walk for many of them.
+    """
+    data = "".join(sha + "\n" for sha in tips if cb._is_full_sha(sha)).encode("ascii")
+    if not data:
+        return set()  # without any commit git would take HEAD, which has the new ones
+    log = ("--literal-pathspecs", "-c", "log.showRoot=true", "log", "--ignore-missing", "--stdin", "--no-show-signature")
+    log += ("--no-ext-diff", "--no-renames", "--no-abbrev", "--raw", "-z", "--format=", "--")
+    found: set = set()
+    for i in range(0, len(names), 200):
+        rows = iter((cb._git(root, *log, *names[i : i + 200], data=data) or b"").split(b"\0"))
+        for row in rows:  # `:<mode> <mode> <id> <id> <status>`, and behind it the file
+            fields = row.strip(b"\n").split(b" ")
+            if len(fields) == 5 and fields[0].startswith(b":"):
+                rel = next(rows, b"").decode("utf-8", "surrogateescape")
+                found.update((rel, blob.decode("ascii", "replace")) for blob in fields[2:4])
+    return found
+
+
+def _not_known(cb, root: str, tips: list, claims: list, blobs: dict) -> list:
+    """The claims but for those whose content git had for the same file before: nobody has written that now."""
+    names = list(dict.fromkeys(rel for rel, digest, _ in claims if blobs.get((rel, digest)) and "\n" not in rel))
+    known = _known_blobs(cb, root, tips, names) if names else set()
+    return [claim for claim in claims if (claim[0], blobs.get((claim[0], claim[1])) or "-") not in known]
 
 
 def _not_stashed(cb, root: str, stashes: list, claims: list) -> list:
@@ -2824,15 +3343,20 @@ def _written_production(cb, ctx: dict, base: dict, after: dict) -> list[tuple[st
     dirty = [(rel, digest) for rel, digest in after["files"].items() if old.get(rel) != digest]
     if first != (after["head"] or ""):  # `git reset --soft HEAD~1` leaves in the worktree what was committed
         had = _digests(cb, root, [(first, rel) for rel, _ in dirty])
-        dirty = [(rel, digest) for rel, digest in dirty if had.get((first, rel)) != digest]
+        dirty = [(rel, digest) for rel, digest in dirty if had.get((first, rel), cb.GONE) != digest]
     claims: list = [(rel, digest, False) for rel, digest in dirty]
+    held = _attempt(_worktree_blobs, cb, root, [rel for rel, _ in dirty]) or {}
+    blobs = {(rel, digest): held.get(rel, "") for rel, digest in dirty}  # {(file, digest): the id of that blob}
     if isinstance(base.get("tips"), list):
-        claims += _attempt(_committed_production, cb, ctx, base, after) or []
+        claims += _attempt(_committed_production, cb, ctx, base, after, blobs) or []
     stashes = base.get("stashes")
     if isinstance(stashes, list):
-        stashed = _attempt(_stashed_production, cb, ctx, old, stashes, base.get("test_paths")) or []
+        stashed = _attempt(_stashed_production, cb, ctx, old, stashes, base.get("test_paths"), blobs) or []
         claims += [(rel, digest, True) for rel, digest in stashed]
         rest = _attempt(_not_stashed, cb, root, stashes, claims)
+        claims = claims if rest is None else rest
+    if claims and isinstance(base.get("tips"), list):
+        rest = _attempt(_not_known, cb, root, base["tips"], claims, blobs)
         claims = claims if rest is None else rest
     if after["hidden"] and not before["hidden"]:
         claims += [(rel, "", False) for rel in _hidden_files(cb, root) or ["<hidden-index>"]]
@@ -2854,13 +3378,36 @@ def _hidden_files(cb, root: str) -> list[str]:
 # --------------------------------------------------------------------------------------------------
 
 
-def _judge_circuit_breaker(cmd: _Command) -> dict:
-    words = [arg for arg in cmd.argv[1:] if not arg.startswith("-")]
+def _judge_circuit_breaker(cmd: _Command, line: str = "") -> dict:
+    words = [arg for arg in cmd.argv[1:] if not arg.startswith("-")]  # also behind `--`
     if words[:2] == ["push-token", "issue"]:
         return _decision(
             "deny",
             "Only ship-gate.sh issues push tokens, after all of its checks have passed.\n"
             "Next: push the reviewed commit with ship.sh, which runs that gate.",
+        )
+    if words[:1] in (["preflight"], ["record"], ["doctor-passed"]):
+        return _decision(
+            "deny",
+            "circuit-breaker.py %s is for the scripts alone: claude-run.sh asks it before a run and tells it what came of "
+            "that, and doctor.sh closes the breaker of the repository once its checks have passed.\n"
+            "Next: start the run with claude-run.sh, or doctor.sh when the Claude CLI is in question." % words[0],
+        )
+    # As many words as it takes to know what this call does.
+    needed = 2 if words[:1] == ["push-token"] else 1
+    is_cut_off = cmd.fed is True and len(words) < needed
+    if is_cut_off or not all(_is_known(cmd, word) for word in words[:needed]):
+        text = _plain(line)
+        if re.search(r"\boverride\b", text) and not _CB_PRIVATE_RE.search(text):
+            return _decision(
+                "force_ask",
+                "Only the shell knows what circuit-breaker.py is asked for here, and the line mentions override, which only the "
+                "user can decide on. Write the subcommand out, or let the user give an explicit confirmation.",
+            )
+        return _decision(
+            "deny",
+            "Only the shell knows what circuit-breaker.py is asked for here, and some of its subcommands are for the scripts "
+            "or the user alone.\nNext: write the subcommand out.",
         )
     if words[:1] == ["install-hooks"] and any(arg in ("--force", "-f") for arg in cmd.argv[1:]):
         return _decision(
@@ -3412,6 +3959,7 @@ def _is_default_branch(cb, gitdir: str, branch: str) -> bool:
 _GIT_ENV = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF",
     "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "GIT_SHALLOW_FILE",
 )
 
 

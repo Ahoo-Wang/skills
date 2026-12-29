@@ -2,7 +2,8 @@
 # ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
 #   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref, and nothing that disguises a commit or
-#              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE
+#              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE; nor a core.hooksPath that
+#              leads git past the push gate that is installed here
 #   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
@@ -26,7 +27,16 @@ export GIT_NO_REPLACE_OBJECTS=1
 # Nor may the caller point git to another repository, index or history than that of the working directory.
 unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
   GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
-  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX
+  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX GIT_SHALLOW_FILE
+# Nor to another configuration, program or repository on the forge. gh keeps its login where XDG_CONFIG_HOME says.
+if [ -z "${GH_CONFIG_DIR-}" ] && [ -n "${XDG_CONFIG_HOME-}" ]; then
+  export GH_CONFIG_DIR="$XDG_CONFIG_HOME/gh"
+fi
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_SSH_COMMAND GIT_SSH GIT_PROXY_COMMAND GIT_EXEC_PATH \
+  XDG_CONFIG_HOME GH_REPO
+for _v in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$_v"; done
+[ "${GIT_CONFIG_GLOBAL-}" = "/dev/null" ] || unset GIT_CONFIG_GLOBAL
+[ "${GIT_CONFIG_SYSTEM-}" = "/dev/null" ] || unset GIT_CONFIG_SYSTEM
 
 usage() {
   echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
@@ -149,6 +159,19 @@ if [ -n "$(git for-each-ref --count=1 refs/replace 2>/dev/null || true)" ] || [ 
   log_event "REJECT" "replace_or_grafts"
   echo "REJECT: git replace refs or info/grafts present" >&2
   exit 1
+fi
+# Where the push gate is installed, it has to be the hook that git really runs.
+HOOK_MARKER='# ahoo-claude-swarm pre-push gate v1'
+is_gate_hook() {
+  [ -f "$1" ] && [ "$(sed -n '2{p;q;}' "$1" 2>/dev/null || true)" = "$HOOK_MARKER" ]
+}
+if is_gate_hook "$GITDIR/hooks/pre-push"; then
+  eff_hook=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null || echo "")
+  if ! is_gate_hook "$eff_hook" || [ ! -x "$eff_hook" ]; then
+    log_event "REJECT" "hooks_path_bypass"
+    echo "REJECT: hooks_path_bypass: git runs ${eff_hook:-no hook} before a push, and not the push gate in $GITDIR/hooks/pre-push; unset core.hooksPath, or run circuit-breaker.py install-hooks again" >&2
+    exit 1
+  fi
 fi
 DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||' || echo "")
 if [ "$BRANCH" = "$BASE" ] || { [ -n "$DEFAULT_BRANCH" ] && [ "$BRANCH" = "$DEFAULT_BRANCH" ]; }; then

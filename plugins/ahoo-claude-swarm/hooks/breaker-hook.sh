@@ -102,7 +102,8 @@ case $input in
   *[Pp][Rr][Ee]-[Pp][Uu][Ss][Hh]*) delegate ;;
   *[Cc][Oo][Ll][Ll][Aa][Bb]*) delegate ;;
   *.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss]*) delegate ;;
-  *.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
+  # That of a repository, .git/config, and those of the user, ~/.gitconfig and ~/.config/git/config.
+  *[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg]* | *.[Gg][Ii][Tt][Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
   *[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh]*) delegate ;;
   *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME*) delegate ;;
   # The refs that say what the trunk is, and those that make git show another commit than it stores.
@@ -125,6 +126,13 @@ case $input in
       *[Gg][Ii][Tt]_[Rr][Ee][Pp][Ll][Aa][Cc][Ee]_[Rr][Ee][Ff]_[Bb][Aa][Ss][Ee]*) delegate ;;
       *.[Gg][Ee][Mm][Ii][Nn][Ii]*) delegate ;;
       *[Hh][Oo][Mm][Ee]=*) delegate ;;
+      # The environment can give git another configuration or program, and gh another repository. GIT_SSH is a part of
+      # GIT_SSH_COMMAND, as GIT_CONFIG is of all others that begin like it.
+      *GIT_CONFIG* | *GIT_SSH* | *GIT_PROXY_COMMAND* | *GIT_EXEC_PATH* | *GIT_SHALLOW_FILE*) delegate ;;
+      *XDG_CONFIG_HOME* | *GH_REPO*) delegate ;;
+      # Commits that are made of nothing in the worktree, words that become a command only later, and whatever else is
+      # asked of the circuit breaker.
+      *commit-tree* | *mktree* | *eval* | *circuit-breaker*) delegate ;;
       *[Cc][Oo][Nn][Ff][Ii][Gg]-[Ee][Nn][Vv]*) delegate ;;
       # The configuration of the user holds for every repository, and git takes `--glob` for `--global`.
       *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--glo* | *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--sy*) delegate ;;

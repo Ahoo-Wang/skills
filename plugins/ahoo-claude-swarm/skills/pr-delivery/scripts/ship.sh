@@ -15,7 +15,16 @@ export GIT_NO_REPLACE_OBJECTS=1
 # Nor may the caller point git to another repository, index or history than that of the working directory.
 unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
   GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
-  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX
+  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX GIT_SHALLOW_FILE
+# Nor to another configuration, program or repository on the forge. gh keeps its login where XDG_CONFIG_HOME says.
+if [ -z "${GH_CONFIG_DIR-}" ] && [ -n "${XDG_CONFIG_HOME-}" ]; then
+  export GH_CONFIG_DIR="$XDG_CONFIG_HOME/gh"
+fi
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_SSH_COMMAND GIT_SSH GIT_PROXY_COMMAND GIT_EXEC_PATH \
+  XDG_CONFIG_HOME GH_REPO
+for _v in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$_v"; done
+[ "${GIT_CONFIG_GLOBAL-}" = "/dev/null" ] || unset GIT_CONFIG_GLOBAL
+[ "${GIT_CONFIG_SYSTEM-}" = "/dev/null" ] || unset GIT_CONFIG_SYSTEM
 
 usage() {
   echo "Usage: ship.sh [--slice SLICE_JSON] [--no-auto-merge] BASE RECEIPT TITLE BODY_FILE [LABELS_CSV]" >&2
@@ -110,6 +119,7 @@ norm_branch() {
 }
 
 # What is pushed later is the commit pinned here, to the branch pinned here.
+PIN_SHA=''
 pin_head() {
   PIN_SHA=$(git rev-parse HEAD)
   PIN_TREE=$(git rev-parse 'HEAD^{tree}')
@@ -134,11 +144,17 @@ recheck_pin() {
   }
 }
 
+# However this script ends, it leaves no push token behind that somebody else could use. Runs in a trap, so it changes
+# neither the exit code nor anything that is printed.
+prune_token() {
+  [ -z "$PIN_SHA" ] || python3 -B -I -S "$CB" push-token prune --gitdir "$GITDIR" --sha "$PIN_SHA" >/dev/null 2>&1 || true
+}
+
 # After the push: a token that no hook has used up goes, and the remote branch has to be at the pinned commit. Sets
 # REMOTE_SHA.
 REMOTE_SHA=''
 settle_push() {
-  python3 -B -I -S "$CB" push-token prune --gitdir "$GITDIR" --sha "$PIN_SHA" >/dev/null 2>&1 || true
+  prune_token
   REMOTE_SHA=$(git ls-remote origin "refs/heads/$PIN_BRANCH" | awk '{print $1}') || REMOTE_SHA=''
   if [ "$REMOTE_SHA" != "$PIN_SHA" ]; then
     echo "ERROR: remote SHA ($REMOTE_SHA) != local SHA ($PIN_SHA)" >&2
@@ -278,6 +294,7 @@ ship_create() {
   # breakers, evidence of the acceptance gates, overlap queue, push token).
   # Preserves exit 75 (HOLD) and exit 1 (REJECT) without pushing.
   pin_head
+  trap prune_token EXIT
   gate_args=()
   [ -z "$SLICE_FILE" ] || gate_args+=(--slice "$SLICE_FILE")
   gate_args+=("$BASE" "$RECEIPT" "$BODY_FILE" "$TITLE")
@@ -328,6 +345,7 @@ cleanup_update() {
   if [ -n "$COMMENT_TMP" ]; then
     rm -f "$COMMENT_TMP" || true
   fi
+  prune_token
   [ "$AUTO_MERGE_LEFT_OFF_NOTE" -eq 1 ] || return 0
   if [ "$PUSHED" -eq 0 ]; then
     echo "NOTE: PR #$PR_NUM auto-merge remains OFF after aborting update; re-enable only after fixing the issue and re-running ship.sh --update." >&2
