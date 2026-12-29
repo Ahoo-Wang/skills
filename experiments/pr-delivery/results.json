@@ -78,9 +78,9 @@
   },
   {
     "date": "2026-12-29",
-    "skill": "585bf58cd26d",
+    "skill": "c3ca24f09825",
     "change": "owner",
-    "why": "Make the git pre-push gate mandatory in pr-delivery (Wave 4 PR 4, owner decision 1A): without --local-only, ship-gate.sh holds with push_hook_missing (exit 75) unless git runs an executable pre-push gate, either the hook of circuit-breaker.py install-hooks or a core.hooksPath hook that runs circuit-breaker.py pre-push as a command whose exit code counts (which also satisfies hooks_path_bypass now; a comment, an echo, or a call behind || true does not, and behind the generated wrapper of Husky v9 the committed .husky/pre-push is read), and prints the install command, or for Husky the line and the file it belongs into, without ever installing the hook itself; take an empty AHOO_SWARM_STATE_DIR in ship-gate.sh for no global ledger (W4-4); and align SKILL.md, which also says that agent hooks deny every raw git push in a swarm-active repository with or without a token, and no longer names shell_write_bypass.",
+    "why": "Make the git pre-push gate mandatory in pr-delivery (Wave 4 PR 4, owner decision 1A): without --local-only, ship-gate.sh holds with push_hook_missing (exit 75) unless git runs an executable pre-push gate, either the hook of circuit-breaker.py install-hooks or a core.hooksPath hook that runs circuit-breaker.py pre-push as a command whose exit code counts (which also satisfies hooks_path_bypass now; a comment, an echo, a call in front of || true, or one behind a command that has used up the standard input, such as a filter that names no file, does not, and behind the generated wrapper of Husky v9 the committed .husky/pre-push is read), and prints the install command, or for Husky the line and the file it belongs into, without ever installing the hook itself; take an empty AHOO_SWARM_STATE_DIR in ship-gate.sh for no global ledger (W4-4); and align SKILL.md, which also says that agent hooks deny every raw git push in a swarm-active repository with or without a token, and no longer names shell_write_bypass.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/57"
   }
 ]

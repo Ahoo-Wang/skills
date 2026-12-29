@@ -574,6 +574,25 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
     ], true);
   });
 
+  test("FR4 R-02: a filter that names no file uses up what git writes to the hook", () => {
+    const repo = new Repo({ installHook: false });
+    const behind = (text) => `${text}\n${MANUAL} || exit $?`;
+    assertGates(repo, [
+      "grep -q refs/heads/main", "grep -qe x", "grep -m 1 x", "grep --max-count 1 x", "grep --regexp=x", "grep -qF -- -x", "grep -q x -", "if grep -q refs/heads/main; then echo main; fi",
+      "refs=$(awk '{print $3}')", "awk -F: '{print $1}'", "awk -v a=b '{print a}' x=1", "ref=$(cut -d' ' -f3)", 'ref="$(cut -d \' \' -f 3)"', "cut --delimiter ' ' --fields 3",
+      "sed -n '1p'", "sed -n -e 1p", "sed --expression 1p", "head -n 1", "head -n1", "tail -n 1", "wc -l", "wc --lines", "sort", "sort -k 1,1", "uniq -c", "uniq -f 1", "tr a b",
+      "jq .", "jq --arg a b .x", "jq --slurpfile a f .x", "jq -n '[inputs]'", "cat /dev/stdin", "command cat", "command -p cat", "command -- cat", "command grep -q x",
+    ].map(behind), false);
+    // The control: each of these leaves it alone, so all of them together do.
+    assertGates(repo, [[
+      "grep -q x README.md", "grep -qe x README.md", "grep -m 1 x README.md", "grep --max-count 1 x README.md", "grep --regexp x -- README.md", "grep -rq x", "grep --recursive x",
+      "echo x | grep -q x", "awk '{print $3}' README.md", "awk -F: -f prog.awk README.md", "awk 'BEGIN { print 1 }'", "ref=$(git rev-parse HEAD | cut -d' ' -f3)", "cut -d' ' -f3 README.md",
+      "sed -n '1p' README.md", "sed -ne 1p README.md", "sed -i '' s/a/b/ README.md", "head -n 1 README.md", "head -n1 README.md", "tail -n 1 README.md", "wc -l README.md", "wc --lines README.md",
+      "wc -l < README.md", "sort -k 1,1 README.md", "uniq -f 1 README.md", "echo a | tr a b", "tr a b </dev/null", "jq . package.json", "jq --arg a b .x package.json",
+      "jq -n '{a: 1}'", "jq -rn --arg a b '$a'", "command -v cat", "command -pv grep", "command cat README.md", "command cat </dev/null", "echo grep -q x",
+    ].join("\n")].map(behind), true);
+  });
+
   test("CR-01 & CR-02: the hold says where the line belongs, and its form for a hook with another reader is a gate", () => {
     const repo = new Repo({ installHook: false });
     const said = repo.shipGate();

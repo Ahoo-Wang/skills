@@ -191,7 +191,8 @@ is_gate_hook() {
 # `echo`, and a call in `( ... )`, in front of `|| true`, `|| echo ...`, `|| exit 0`, `| tee log` or `&`, or in front of
 # another command that runs all the same. Nor is one that is never reached (behind `exit 0`, in `if false`, in a function that
 # nobody calls), or that does not get what git writes to the hook: with an input of its own (`</dev/null`), or behind
-# `exec </dev/null`, `cat`, `read` or `git lfs pre-push`, unless a pipe feeds it. What cannot be read as a script has none.
+# `exec </dev/null`, `cat`, `read`, `git lfs pre-push` or a filter that names no file, as `grep -q x` and `ref=$(cut -f3)`,
+# unless a pipe feeds it. What cannot be read as a script has none.
 has_manual_gate_line() {
   python3 -B -I -S - "$1" "${2-}" 2>/dev/null <<'PY'
 import os
@@ -261,6 +262,59 @@ def uses_up(raw, options):
         known.update(kept)
 
 
+# What reads the standard input unless a file is named: the letters of its options that take a value, those among them that
+# give the pattern or program (None when it has none, else that is its first word), and those with which it reads no input.
+FILTERS = {
+    "cat": ("", None, ""), "head": ("cn", None, ""), "tail": ("bcns", None, ""), "wc": ("", None, ""), "cut": ("bcdf", None, ""),
+    "sort": ("koSTt", None, ""), "uniq": ("fsw", None, ""), "sed": ("ef", "ef", "iI"), "jq": ("L", "", "n"),
+    **dict.fromkeys(("grep", "egrep", "fgrep"), ("ABCDdefm", "ef", "rR")),
+    **dict.fromkeys(("awk", "gawk", "mawk"), ("Ffv", "f", "")),
+}
+# The same for whole words, which may have their value behind `=` as well.
+LONG_VALUES = {
+    **dict.fromkeys("--arg --argjson --slurpfile --rawfile".split(), 2),
+    **dict.fromkeys(
+        "--regexp --file --expression --max-count --after-context --before-context --context --include --exclude --exclude-from "
+        "--exclude-dir --label --binary-files --directories --devices --lines --bytes --characters --fields --delimiter "
+        "--output-delimiter --sleep-interval --pid --key --field-separator --output --buffer-size --temporary-directory "
+        "--parallel --batch-size --sort --skip-fields --skip-chars --check-chars --assign --line-length --indent --library-path".split(), 1
+    ),
+}
+LONG_GIVING = ("--regexp", "--file", "--expression")
+LONG_IDLE = ("--recursive", "--dereference-recursive", "--in-place", "--null-input", "--help", "--version")
+
+
+def reads_input(program, args):
+    """Whether one of FILTERS reads the standard input, because no file is named for it, or `-` is."""
+    valued, giving, idle = FILTERS[program]
+    left, words, needs_first, is_idle = list(args), [], giving is not None, False
+    while left:
+        word = left.pop(0)
+        if word == "--":
+            words += left
+            break
+        if word[:1] != "-" or word == "-":
+            words.append(word)
+        elif word[:2] == "--":
+            name, eq, _ = word.partition("=")
+            del left[: LONG_VALUES.get(name, 0) if valued and not eq else 0]  # to `wc`, --bytes is a mere switch
+            needs_first, is_idle = needs_first and name not in LONG_GIVING, is_idle or name in LONG_IDLE
+        else:  # `-qe x`, `-d:`: each letter is an option, up to the first with a value
+            at = next((i for i, letter in enumerate(word) if letter in valued), len(word))
+            del left[: 1 if at == len(word) - 1 else 0]
+            is_idle = is_idle or any(letter in idle for letter in word[1:at])
+            needs_first = needs_first and word[at : at + 1] not in tuple(giving)
+    first, files = words[:1] if needs_first else [], words[1:] if needs_first else words
+    if program == "jq":
+        files = [] if {"--args", "--jsonargs"} & set(args) else files
+        if is_idle:  # `jq -n` reads only what `input` and `inputs` ask for
+            is_idle = not any(re.search(r"\binputs?\b", word) for word in first)
+    elif program.endswith("awk"):
+        files = [word for word in files if not ASSIGNMENT.match(word)]
+        is_idle = is_idle or any(re.fullmatch(r"\s*BEGIN\s*\{[^{}]*\}\s*", word) for word in first)
+    return not is_idle and (not files or bool({"-", "/dev/stdin"} & set(files)))
+
+
 def drains(c, function, is_nested, raws):
     """Whether a command uses up the standard input of the hook, or puts another one in its place."""
     if c.argv == ["exec"]:
@@ -271,15 +325,26 @@ def drains(c, function, is_nested, raws):
         return True
     if c.is_redirected or not c.argv:
         return False
-    program, args = os.path.basename(c.argv[0]), c.argv[1:]
     if function:
         return function.spent
+    argv = list(c.argv)
+    while argv[:1] == ["command"]:
+        del argv[0]
+        while argv and re.match(r"-[A-Za-z-]", argv[0]):
+            option = argv.pop(0)
+            if re.search(r"[vV]", option):  # it only looks for one
+                return False
+            if option == "--":
+                break
+    if not argv:
+        return False
+    program, args = os.path.basename(argv[0]), argv[1:]
     if program in ("read", "mapfile", "readarray"):  # with -u from another place
         return not any(re.match(r"-[A-Za-z]*u", arg) for arg in args)
-    if program == "cat":
-        return "-" in args or all(arg.startswith("-") for arg in args)
+    if program in FILTERS:
+        return reads_input(program, args)
     is_lfs = program == "git-lfs" and args[:1] == ["pre-push"] or program == "git" and args[:2] == ["lfs", "pre-push"]
-    return is_lfs or program in ("tee", "xargs") or is_gate(c.words)
+    return is_lfs or program in ("tee", "xargs", "tr") or is_gate(c.words)
 
 
 def commands_of(text, options):

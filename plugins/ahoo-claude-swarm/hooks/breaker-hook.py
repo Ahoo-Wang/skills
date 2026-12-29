@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True  # before circuit-breaker.py is loaded: never lea
 
 import fnmatch
 import functools
+import itertools
 import json
 import os
 import re
@@ -233,24 +234,32 @@ def _swarm_at(path: str) -> tuple:
     return (_breaker(), _context(_breaker(), path)) if _is_active(path) else (None, None)
 
 
-@functools.lru_cache(maxsize=None)
-def _user_places() -> list[tuple[str, str]]:
-    """What the user alone changes, wherever a link leads: (path in small letters, label)."""
+def _user_paths() -> list[tuple[str, str]]:
+    """What the user alone changes: (path, label)."""
     config = os.path.join(os.environ.get("XDG_CONFIG_HOME") or "~/.config", "git", "config")
     found = [("~/.gemini/config", "gemini/config")] + [("~/.gemini/config/" + name, name) for name in _PRIVATE_LISTS]
     found += [(path, "git/global-config") for path in ("~/.gitconfig", "~/.config/git/config", config)]
-    paths = [(os.path.expanduser(path), label) for path, label in found]
-    return [(p.lower(), label) for path, label in paths for p in (path, os.path.realpath(path))]
+    return [(os.path.expanduser(path), label) for path, label in found]
+
+
+@functools.lru_cache(maxsize=None)
+def _user_places() -> list[tuple[str, str]]:
+    """The same wherever a link leads: (path in small letters, label)."""
+    return [(p.lower(), label) for path, label in _user_paths() for p in (path, os.path.realpath(path))]
+
+
+def _is_like(name: str, pattern: str) -> bool:
+    try:
+        return fnmatch.fnmatchcase(name, pattern)
+    except re.error:  # `[z-a]` finds nothing
+        return False
 
 
 def _matches(name: str, pattern: str) -> bool:
     """As in the shell, `*` finds no name that begins with a dot."""
     if name == pattern or not ("*" in pattern or "?" in pattern or "[" in pattern):
         return name == pattern
-    try:
-        return fnmatch.fnmatchcase(name, pattern) and (name[:1] != "." or pattern[:1] == ".")
-    except re.error:  # `[z-a]` finds nothing
-        return False
+    return _is_like(name, pattern) and (name[:1] != "." or pattern[:1] == ".")
 
 
 def _depth(place: str, parts: list[str]) -> int | None:
@@ -269,6 +278,50 @@ def _linked_state(git_dir: str) -> list[tuple[str, str]]:
     linked = [(collab, "collab")] if is_moved else []
     linked += [(path, label) for path, label in paths if is_moved or os.path.islink(path)]
     return [(os.path.realpath(path).lower(), label) for path, label in linked] if linked and _is_guarded(git_dir) else []
+
+
+_MAX_ENTRIES = 64  # of a directory of the state; more of them would only make this hook slow
+_SAMPLES = {"evidence": ("x.json", "x.log"), "critics": ("x.json", "x.report"), "telemetry": ("x.jsonl",)}  # others: x.json
+
+
+def _laid_out(path: str) -> list[tuple[str, str]]:
+    """A place as `find` comes to it, which follows no link, and what it leads to when it is one: (path, type as behind
+    `-type`). Empty when nothing is there."""
+    path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    places = dict.fromkeys((path, os.path.realpath(path)))
+    return [(p, "l" if os.path.islink(p) else "d" if os.path.isdir(p) else "f") for p in places if os.path.lexists(p)]
+
+
+def _entries(directory: str) -> list[tuple[str, str]]:
+    """The same for what lies in a directory at any depth. Of a full one, only as much as is read in no time."""
+    found, left = [], [directory]
+    while left and len(found) < _MAX_ENTRIES:
+        try:
+            with os.scandir(left.pop(0)) as entries:
+                for entry in itertools.islice(entries, _MAX_ENTRIES - len(found)):
+                    kind = "l" if entry.is_symlink() else "d" if entry.is_dir() else "f"
+                    found.append((entry.path, kind))
+                    left += [entry.path] if kind == "d" else []
+        except OSError:  # it is gone, or nobody may read it
+            continue
+    return found
+
+
+@functools.lru_cache(maxsize=None)
+def _state_files(git_dir: str) -> list[tuple[str, str]]:
+    """What is protected in a guarded git directory: (path, type), but for collab/runs and whatever else may be written. In a
+    directory with too many files for that, samples stand for the others. An isolated review tree has no state."""
+    if not _is_guarded(git_dir) or os.path.lexists(os.path.join(git_dir, "collab-gitdir")):
+        return []
+    found = _laid_out(os.path.join(git_dir, "collab"))
+    for name in [*(os.path.join("collab", name) for name in _STATE_NAMES), "hooks", "config", "config.worktree"]:
+        places = _laid_out(os.path.join(git_dir, name))
+        found += places
+        for directory in (path for path, kind in places if kind == "d"):
+            entries = _entries(directory)
+            samples = _SAMPLES.get(os.path.basename(name), ("x.json",)) if len(entries) == _MAX_ENTRIES else ()
+            found += entries + [(os.path.join(directory, sample), "f") for sample in samples]
+    return found
 
 
 def _common_dirs(places: list[str]) -> list[str]:
@@ -360,7 +413,7 @@ _QUOTED_RE = re.compile("(" + _DOUBLE + r")|'[^']*'|\$'((?:[^'\\]|\\.)*)'|\\.", 
 _INNERMOST_RE = re.compile(r"[$<>]\(([^()]*)\)|`([^`]*)`")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(-?)(?!<)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([\w.-]+))")
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
-_VARIABLE_RE = re.compile(r"\$(?:(\w+)|\{(\w+)\})")
+_VARIABLE_RE = re.compile(r"\$(?:(\w+|[@*])|\{(\w+|[@*])\})")
 _BRACES_RE = re.compile(r"(?<!\$)\{([^{},]*(?:,[^{},]*)+)\}")
 _MAX_SPELLINGS = 64
 _MAX_CALLS = 512  # with more commands than that, a loop of the line goes round no more
@@ -597,7 +650,11 @@ def _calls_of(scope: _Call, words: list, targets: list, depth: int) -> list[_Cal
         return [call] + _parse(" ".join(args), scope, depth + 1)
     elif program in _SHELLS:
         i, option = _behind_options(args, _SHELL_TEXT_RE, "oO")
-        return [call] + (_parse(args[i], call.but(), depth + 1) if "c" in option and i < len(args) else [])
+        inner, given = call.but(), args[i + 1 :]
+        if given:  # `sh -c 'rm "$1"' _ FILE`
+            every = " ".join(given[1:])
+            inner.own.update({"@": every, "*": every, **{str(n): word for n, word in enumerate(given)}})
+        return [call] + (_parse(args[i], inner, depth + 1) if "c" in option and i < len(args) else [])
     elif program == "circuit-breaker.py" and args[:1] == ["test"] and "--" in args and depth < 5:
         return [call] + _calls_of(call.but(), args[args.index("--") + 1 :], [], depth + 1)
     elif program in _FINDERS and depth < 5:
@@ -608,16 +665,52 @@ def _calls_of(scope: _Call, words: list, targets: list, depth: int) -> list[_Cal
 _FINDERS = ("find", "gfind")
 _FIND_RUNS = ("-exec", "-execdir", "-ok", "-okdir")
 _FIND_WRITES = ("-delete", "-fprint", "-fprint0", "-fprintf", "-fls")
+_FIND_SAME = {"-not": "!", "-or": "-o", "-and": "-a"}
+# These take a word, which is no test itself: `-name -delete`, `-regex '('`. `-fprintf` takes two.
+_FIND_VALUED_RE = re.compile(
+    r"-(?:i?(?:name|path|wholename|regex|lname)|x?type|(?:max|min)depth|[acmB](?:min|time|newer)|newer(?:[aBcm][aBcmt])?|size|"
+    r"perm|user|group|uid|gid|links|inum|samefile|fstype|flags|used|context|regextype|files0-from|xattrname|printf|fprint0?|"
+    r"fls)\Z"
+)
+
+
+def _find_starts(args: list) -> tuple[list[str], int]:
+    """The paths that find begins at, and where its expression does. Without any it begins at `.`, or not at all."""
+    starts, i = [], 0
+    while i < len(args) and re.match(r"-(?:[EHLPXdsx]+|O\d*|[Df]|-)\Z", args[i]):
+        starts += args[i + 1 : i + 2] if args[i] == "-f" else []
+        i += 2 if args[i] in ("-D", "-f") else 1
+    while i < len(args) and args[i][:1] != "-" and args[i] not in ("(", ")", "!", ","):
+        starts.append(args[i])
+        i += 1
+    return starts or ["."], i
+
+
+def _end_of_run(args: list, i: int) -> int:
+    """Where the command behind the `-exec` at this place ends: at `;`, or at a `+` behind `{}`."""
+    return next((j for j in range(i + 1, len(args)) if args[j] == ";" or args[j - 1 : j + 1] == ["{}", "+"]), len(args))
+
+
+def _find_steps(args: list) -> list[tuple[str, list[str]]]:
+    """The expression of find: each test, action and operator with the words that belong to it. What does nothing, as `-a`, is
+    left out, and `-d` in front of the paths is one of them."""
+    i = _find_starts(args)[1]
+    steps = [("-d", [])] if any(re.match(r"-[EHLPXsx]*d[EHLPXdsx]*\Z", arg) for arg in args[:i]) else []
+    while i < len(args):
+        name = _FIND_SAME.get(args[i], args[i])
+        is_level = name == "-depth" and re.match(r"[-+]?\d+\Z", "".join(args[i + 1 : i + 2]))  # of BSD
+        end = i + 1 + (2 if name == "-fprintf" else 1 if is_level or _FIND_VALUED_RE.match(name) else 0)
+        if name in _FIND_RUNS:
+            end = _end_of_run(args, i)
+        steps += [(name, args[i + 1 : end])] if name != "-a" else []
+        i = end + 1 if name in _FIND_RUNS else end
+    return steps
 
 
 def _started_by_find(call: _Call, depth: int = 1) -> list[_Call]:
-    """The commands that find runs on what it finds. Each goes up to `;`, or to a `+` behind `{}`."""
-    args, found = call.argv[1:], []
-    for i, arg in enumerate(args):
-        if arg in _FIND_RUNS:
-            ends = (j for j in range(i + 1, len(args)) if args[j] == ";" or args[j - 1 : j + 1] == ["{}", "+"])
-            found += _calls_of(call.but(), args[i + 1 : next(ends, len(args))], [], depth)
-    return found
+    """The commands that find runs on what it finds."""
+    runs = [words for name, words in _find_steps(call.argv[1:]) if name in _FIND_RUNS]
+    return [started for words in runs for started in _calls_of(call.but(), words, [], depth)]
 
 
 def _behind_options(args: list, ends, valued: str) -> tuple[int, str]:
@@ -842,8 +935,7 @@ def _judge_unparsed(line: str, cwd: str) -> dict:
 def _judge_call(call: _Call, places: list[str]) -> dict:
     """The answer to one command of a session that works in these places."""
     is_guarded, near = _is_guarded(call.cwd), _common_dirs([call.cwd, *places])
-    targets = [word for target in call.targets for word in _spellings(target)]
-    label = next(filter(None, (_label(call, word, is_guarded, near) for word in targets)), "")
+    label = _written_state(call.but(targets=call.targets), is_guarded, near)
     if not label and is_guarded and call.program != "git" and _moves_hooks(call):
         label = "core.hooksPath"
     if label:
@@ -854,16 +946,12 @@ def _judge_call(call: _Call, places: list[str]) -> dict:
         return _refuse_variable(name)
     judge = _JUDGES.get(call.program)
     found = judge(call) if judge else {}
-    stated = _awk_outputs(call.argv[1:]) if call.program == "awk" else None  # `{a, b}` is no brace expansion there
-    if not call.argv or found.get("decision") == "deny" or _is_own_script(call) or _is_reading(call) or stated == []:
+    if not call.argv or found.get("decision") == "deny" or _is_own_script(call) or _is_reading(call):
         return found
-    writer = call.but([word for arg in call.argv for word in _spellings(arg)], targets)
-    writer = _behind_git_options(writer) if call.program == "git" else writer
-    words = [*writer.targets, *(_written_paths(writer) if stated is None else stated)]
-    removed = set(_removed_paths(writer))
-    paths = (_label(writer, word, is_guarded, near, word in removed) for word in words)
-    label = _coded_state(call, is_guarded) or next(filter(None, paths), "")
-    if label and not (call.program == "mkdir" and label in ("collab", "gemini/config")):
+    label = _written_state(call, is_guarded, near)
+    if not label and call.program in _FINDERS:
+        label = _found_state(call, is_guarded, near)
+    if label:
         return _refuse_state(label)
     return max([found, *_judge_started(call)], key=lambda answer: DECISION_RANK.get(answer.get("decision"), 0))
 
@@ -909,10 +997,23 @@ _OWN_SCRIPTS = (
     "doctor.sh", "review-tree.sh", "claim-check.py", "change-evidence.py",
 )
 _GENERIC_SCRIPTS = ("claim.sh", "record-outcome.sh", "sync-outcomes.sh", "reconcile.sh", "retro.sh", "kpi.sh")
+_INTERPRETERS = ("node", "nodejs", "bun", "perl", "ruby")  # and Python
+# Their options behind which a program text stands, or in one word with it, and those by which what it prints replaces a file.
+_CODE_TEXT_RE = re.compile(
+    r"python[\d.]* -[BIESsuvOqbdPx]*c|(?:node|nodejs|bun) (?:-p?e|-p|--(?:eval|print)(?![\w-]))|perl -[0-7acflnpsStTuUwWX]*[eE]"
+    r"|ruby -[0-7alnpsSUvwW]*e"
+)
+_IN_PLACE_RE = re.compile(r"(?:perl|ruby) -[0-7acflnpsStTuUvwWX]*i")
+# How a program text in any of them writes or removes a file, or runs another program or text: by the mode of an `open`, which
+# is a word of its own or, in Perl, stands in front of the file, and by the names of calls.
 _WRITE_CALL_RE = re.compile(
-    r"""\bopen\b[^;\n]{0,300}?[,=]\s*['"][rbt]*[wax+]|(?<!stdout)(?<!stderr)\.write\s*\(|write_(?:text|bytes)|(?:write|append)File"""
-    r"""|unlink|os\.(?:remove|replace|rename|chmod|truncate|system|popen)|(?:rename|rm|rmdir|truncate|chmod|copyFile)Sync"""
-    r"""|\brm\s*\(|rmtree|shutil|subprocess|child_process|\bsystem\b"""
+    r"""\bopen\w*\b[^;\n]{0,300}?(?:[,=]\s*['"][rbt]*[wax+][bt+]*['":]|,\s*['"]\s*(?:\+?>|\+<|\|-|-\|))"""
+    r"""|\bopen\s*\(?\s*['"]\s*\||\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)"""
+    r"""|(?<!stdout)(?<!stderr)(?<!STDOUT)(?<!STDERR)(?<!stdout\.buffer)\.(?:bin)?write\b"""
+    r"""|(?:write|append|copy)File|write_(?:text|bytes)|createWriteStream|(?:rm|cp|link|utimes|exec|spawn)Sync|\b(?:rm|cp)\s*\("""
+    r"""|\b(?:unlink|renames?|truncate|rmdir|mkdir|chmod|chown|symlink|popen|system)(?:Sync)?\b|rmtree|remove_tree|link_to"""
+    r"""|\.touch\b|\bos\.(?:remove|replace|makedirs|link|utime|exec|spawn|posix_spawn)|shutil|subprocess|child_process|runpy"""
+    r"""|inplace|FileUtils|File\.delete|\bqx\b|%x\W|(?<![.\w])(?:exec|eval|spawn)\b\s*[('"]"""
 )
 
 _USER_VARIABLES = (
@@ -923,6 +1024,24 @@ _USER_VARIABLES = (
 # asks another configuration or repository. To take them away does the same.
 _HOME_READERS = ("ship.sh", "ship-gate.sh", "leak-scan.sh", "circuit-breaker.py")
 _HOME_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "GH_REPO")
+
+
+def _written_state(call: _Call, is_guarded: bool, near) -> str:
+    """The protected state that a command sends its output to, writes or takes away, as far as its words tell; else ""."""
+
+    def first(call: _Call, words: list, removed=()) -> str:
+        return next(filter(None, (_label(call, word, is_guarded, near, word in removed) for word in words)), "")
+
+    label = first(call, [word for target in call.targets for word in _spellings(target)])
+    if label or not call.argv or _is_own_script(call) or _is_reading(call):
+        return label
+    writer = call.but([word for arg in call.argv for word in _spellings(arg)])
+    writer = _behind_git_options(writer) if call.program == "git" else writer
+    stated = _awk_outputs(call.argv[1:]) if call.program == "awk" else None  # `{a, b}` is no brace expansion there
+    removed = _removed_paths(writer)
+    words = [*writer.targets, *(_written_paths(writer) if stated is None else stated), *removed]
+    label = _coded_state(call, is_guarded) or first(writer, words, removed)
+    return "" if call.program == "mkdir" and label in ("collab", "gemini/config") else label
 
 
 def _is_own_script(call: _Call) -> bool:
@@ -942,9 +1061,14 @@ def _is_reading(call: _Call) -> bool:
     if program in _FINDERS:  # it reads when all that it starts does, as in `find .git/collab -exec cat {} +`
         started = [c for c in _started_by_find(call) if c.argv or c.targets]
         is_quiet = all(set(c.targets) <= {"/dev/null"} and _is_reading(c) for c in started)
-        return is_quiet and not any(arg in _FIND_WRITES for arg in args)
+        return is_quiet and not any(name in _FIND_WRITES for name, _ in _find_steps(args))
+    if program == "awk":
+        return _awk_outputs(args) == []
     if program in _READERS_UNLESS:
         return not any(re.match(_READERS_UNLESS[program], arg) for arg in args)
+    if (program in _INTERPRETERS or _PYTHON_RE.match(program)) and _is_given_text(call):
+        writes = any(map(_WRITE_CALL_RE.search, _codes_of(call))) or any(_IN_PLACE_RE.match(program + " " + arg) for arg in args)
+        return not writes
     if _PYTHON_RE.match(program):
         i, option = _behind_options(args, _PYTHON_TEXT_RE, "WX")
         files = [arg for arg in args[i + 1 :] if not arg.startswith("-")]
@@ -967,7 +1091,11 @@ def _behind_git_options(call: _Call) -> _Call:
 
 # What follows these is left alone, or is the repository that a program works for.
 _LEFT_ALONE_RE = re.compile(r"(?:--(?:exclude|ignore|skip)(?:-(?:dirs?|patterns?))?|--git-dir|GIT_DIR)\Z")
-_FIND_TESTS = ("-path", "-ipath", "-wholename", "-name", "-iname")
+_FIND_TESTS = ("-path", "-ipath", "-wholename", "-iwholename", "-name", "-iname")
+_FIND_ALWAYS = frozenset(  # what is true for every file, among it all actions but the commands that find starts
+    "-true -print -print0 -printf -ls -prune -quit -d -depth -maxdepth -mindepth -xdev -mount -x -follow -noleaf -daystart -warn "
+    "-nowarn -ignore_readdir_race -noignore_readdir_race -regextype -delete -fprint -fprint0 -fprintf -fls".split()
+)
 
 
 def _touched(call: _Call) -> list[str]:
@@ -984,6 +1112,116 @@ def _touched(call: _Call) -> list[str]:
         return bool(_LEFT_ALONE_RE.match(option) or _LEFT_ALONE_RE.match(args[i].partition("=")[0]))
 
     return [arg for i, arg in enumerate(args) if not is_left_alone(i)]
+
+
+def _find_test(name: str, value: str, shown: str, kind: str, depth: int) -> int:
+    """What a test of find says of a file, which it prints as `shown`: 2 is yes, 0 is no, and 1 that nobody knows here."""
+    if name in _FIND_TESTS:
+        text = shown if name.endswith(("path", "wholename")) else os.path.basename(shown.rstrip("/"))
+        text, value = (text.lower(), value.lower()) if name[1] == "i" else (text, value)
+        if not _is_literal(value) or re.search(r"\\|\[[\^:]", value):  # what is in the variable, or Python reads otherwise
+            return 1
+        return 2 if _is_like(text, value) else 0
+    if name == "-type" or name == "-xtype" and kind != "l":
+        return 2 if kind in value.split(",") else 0
+    if name == "-depth" and value:
+        level = int(value.lstrip("+-"))
+        return 2 if (depth > level if value[0] == "+" else depth < level if value[0] == "-" else depth == level) else 0
+    return 2 if name in _FIND_ALWAYS else 0 if name == "-false" else 1
+
+
+def _find_effects(steps: list, shown: str, kind: str, depth: int) -> tuple[list, bool]:
+    """The `-delete` and `-exec` steps that find may come to for a file, and whether it surely goes no deeper there."""
+    effects, is_pruned, left = [], False, list(steps)
+
+    # Each of these takes how surely find comes there, and gives how surely it is true: both as _find_test() says it.
+    def one(reach: int) -> int:
+        nonlocal is_pruned
+        name, words = left.pop(0)
+        if name == "!":
+            return 2 - one(reach) if left else 0
+        if name == "(":
+            value = either(reach)
+            del left[:1]
+            return value
+        is_pruned = is_pruned or name == "-prune" and reach == 2
+        if reach and (name == "-delete" or name in _FIND_RUNS):
+            effects.append((name, words))
+        return _find_test(name, "".join(words[:1]), shown, kind, depth)
+
+    def both(reach: int) -> int:
+        value = 2
+        while left and left[0][0] not in ("-o", ",", ")"):
+            value = min(value, one(min(reach, value)))
+        return value
+
+    def either(reach: int) -> int:
+        value = both(reach)
+        while left and left[0][0] != ")":
+            is_list = left.pop(0)[0] == ","
+            value = both(reach) if is_list else max(value, both(min(reach, 2 - value)))
+        return value
+
+    either(2)
+    return effects, is_pruned
+
+
+def _places_below(call: _Call, start: str, is_guarded: bool, near) -> list[list[tuple[str, str, str]]]:
+    """For each protected place below a start path of find the way there, from that path on: (path, type, as find prints it)."""
+    word = _at_home(call.filled_in(start))
+    path = os.path.join(call.cwd if call.sure else call.pattern, word)
+    if not _is_literal(word) or not os.path.isabs(path):
+        return []
+    path, found = os.path.realpath(path), []
+    places = [row for git_dir in dict.fromkeys([*near, *_common_dirs([path])]) for row in _state_files(git_dir)]
+    places += [row for p, label in _user_paths() if is_guarded or label in _PRIVATE_LABELS for row in _laid_out(p)]
+    parts = path.lower().rstrip("/").split("/")
+    for place, kind in places:
+        depth = _depth(place.lower(), parts)
+        if depth is None or depth < 0:
+            continue
+        names = place.split("/")
+        top, below = "/".join(names[: len(names) - depth]) or "/", names[len(names) - depth :]
+        shown = top if re.search(r"[*?\[]", word) else word
+        way = [(os.path.join(top, *below[:i]), "d", os.path.join(shown, *below[:i])) for i in range(depth)]
+        found.append([*way, (place, kind, os.path.join(shown, *below))])
+    return found
+
+
+def _found_state(call: _Call, is_guarded: bool, near) -> str:
+    """The protected state below the start paths of find that it deletes, or hands to a command that writes it; else ""."""
+    args = call.argv[1:]
+    steps = _find_steps(args)
+    if not any(name == "-delete" or name in _FIND_RUNS and "{}" in " ".join(words) for name, words in steps):
+        return ""
+    # `-delete` implies `-depth`: what a directory holds comes before it, so there `-prune` keeps nothing.
+    is_deep = any(name in ("-delete", "-d") or name == "-depth" and not words for name, words in steps)
+    levels = {name: int(words[0]) for name, words in steps if name in ("-mindepth", "-maxdepth") and "".join(words).isdigit()}
+    judged = set()
+
+    def label_of(name: str, words: list, path: str, kind: str) -> str:
+        if name == "-delete":  # which takes a directory only when it is empty
+            return _protected(path, is_guarded, near) if kind != "d" else ""
+        key = (" ".join(words), os.path.dirname(path), kind)
+        if key in judged or "{}" not in key[0]:
+            return ""
+        judged.add(key)  # one file stands for all others in its directory
+        started = _calls_of(call.but(), [word.replace("{}", path) for word in words], [], 3)
+        return next(filter(None, (_written_state(c, is_guarded, near) for c in started)), "")
+
+    for start in (word for given in _find_starts(args)[0] for word in _spellings(given)):
+        is_left = {}  # by path: whether find goes no deeper there
+        for way in _places_below(call, start, is_guarded, near):
+            for depth, (path, kind, shown) in enumerate(way[: levels.get("-maxdepth", len(way)) + 1]):
+                if path not in is_left and depth >= levels.get("-mindepth", 0):
+                    effects, is_pruned = _find_effects(steps, shown, kind, depth)
+                    is_left[path] = is_pruned and not is_deep
+                    label = next(filter(None, (label_of(*effect, path, kind) for effect in effects)), "")
+                    if label:
+                        return label
+                if is_left.get(path):
+                    break
+    return ""
 
 
 def _options_of(args: list, valued: str, long_valued=()) -> tuple[list, list]:
@@ -1021,7 +1259,56 @@ def _stated_outputs(program: str, args: list) -> list[str] | None:
         return _options_of(args, "", ("-cols", "-groupsize", "-len", "-name", "-offset", "-seek"))[1][1:2]
     if program == "scp":
         return _options_of(args, "cDFiJloPSX")[1][-1:]
-    return {"tar": _tar_outputs, "zip": _zip_outputs}[program](args) if program in ("tar", "zip") else None
+    judge = {"tar": _tar_outputs, "zip": _zip_outputs, "rsync": _rsync_outputs}.get(program)
+    return judge(args) if judge else None
+
+
+_RSYNC_VALUED = (
+    "--exclude --include --filter --exclude-from --include-from --files-from --rsh --rsync-path --log-file --log-file-format "
+    "--out-format --backup-dir --partial-dir --temp-dir --compare-dest --copy-dest --link-dest --suffix --bwlimit --timeout "
+    "--port --password-file --max-size --min-size --max-delete --chmod --chown".split()
+)
+
+
+def _rsync_call(args: list) -> tuple[list, list]:
+    """The options and the paths of rsync. With --dry-run or --list-only it copies and removes nothing, so then there are no
+    paths."""
+    options, words = _options_of([arg for arg in args if arg not in ("--backup", "--partial")], "BefMT", _RSYNC_VALUED)
+    is_dry = any(name == "-n" or name.startswith(("--dry", "--list-o")) for name, _ in options)
+    return options, [] if is_dry else words
+
+
+def _rsync_outputs(args: list) -> list[str]:
+    """Where rsync puts its files, also the log and the backups. With one path alone it only lists what is there."""
+    options, words = _rsync_call(args)
+    return [value for name, value in options if name in ("--log-file", "--backup-dir")] + words[1:][-1:]
+
+
+def _rsync_removed(call: _Call) -> list[str]:
+    """What rsync takes away: with --delete whatever only the destination has, in the directories that it copies, and with
+    --remove-source-files the sources. A `.git` that lies right there and is excluded stays, but for --delete-excluded."""
+    options, words = _rsync_call(call.argv[1:])
+    names, found = [name for name, _ in options], []
+    if any(name.startswith("--del") and not name.startswith("--delay") for name in names):
+        for source in words[:-1]:
+            name = os.path.basename(source.rpartition(":")[2])  # `x/` fills the destination itself
+            is_itself = name in ("", ".", "..") or not _is_literal(name)
+            found.append(os.path.join(words[-1], "" if is_itself else name, ""))
+    if any(name.startswith("--remove-s") for name in names):
+        found += words[:-1]
+    if any(name.startswith("--delete-e") for name in names) or not _is_git_excluded(options):
+        return found
+    return [place for place in found if not os.path.lexists(os.path.join(call.cwd, _at_home(call.filled_in(place)), ".git"))]
+
+
+def _is_git_excluded(options: list) -> bool:
+    """Whether the first rule of rsync that fits `.git` excludes it."""
+    rules = [name[2:] + " " + value for name, value in options if name in ("--include", "--exclude", "-f", "--filter")]
+    for rule in rules:
+        m = re.match(r"(?:filter )? ?(-|\+|P|include|exclude|protect)[ _](.+)", rule)
+        if m and _is_like(".git", re.sub(r"\A(?:\*\*)?/|/\**\Z", "", m.group(2))):
+            return m.group(1) not in ("+", "include")
+    return False
 
 
 _TAR_VALUED = "bfgCIKNTVX"
@@ -1108,7 +1395,9 @@ def _copied_paths(call: _Call) -> list[str]:
 
 
 def _removed_paths(call: _Call) -> list[str]:
-    """What `rm` and `mv` take from its place, with all that lies in it. Where `mv` puts it is none of that."""
+    """What `rm`, `mv` and rsync take from its place, with all that lies in it. Where `mv` puts it is none of that."""
+    if call.program == "rsync":
+        return _rsync_removed(call)
     if call.program not in ("rm", "mv"):
         return []
     options, words = _options_of(call.argv[1:], "tS", ("--target-directory", "--suffix"))
@@ -1128,8 +1417,7 @@ def _written_paths(call: _Call) -> list[str]:
     kind = args.pop(0) if call.program == "git" and args else ""
     if kind in ("fetch", "pull", "push"):
         return []  # these name a repository, like ../other/.git, and no file
-    is_copy = call.program == "rsync" or kind == "clone"
-    if is_copy and not any(arg.startswith(("-t", "--target", "--remove")) for arg in args):
+    if kind == "clone":
         args = [arg for arg in args if not arg.startswith("-")][-1:]
     for arg in args:
         name, _, value = arg.partition("=")
@@ -1154,12 +1442,28 @@ def _label_of(call: _Call, word: str, is_guarded: bool, near, is_removed: bool) 
     return "" if re.search(r"\s", bare) else _named_state(bare, is_guarded)
 
 
+def _codes_of(call: _Call) -> list[str]:
+    """The program texts behind `python3 -c`, `node -e`, `perl -ne` and the like."""
+    found = []
+    for option, following in zip(call.argv[1:], [*call.argv[2:], ""]):
+        m = _CODE_TEXT_RE.match(call.program + " " + option)
+        if m:
+            found.append(m.string[m.end() :].lstrip("=") or following)
+    return found
+
+
+def _is_given_text(call: _Call) -> bool:
+    """Whether an interpreter runs a program text that can be read here. Behind a word that is no option it runs a script, and
+    only the shell knows a text in a variable or from `$(...)`. In Perl and Ruby, backquotes run a command."""
+    options = itertools.takewhile(lambda arg: arg[:1] == "-", call.argv[1:])
+    is_text = any(_CODE_TEXT_RE.match(call.program + " " + option) for option in options)
+    unread = r"\$(?:\w+|\{.*\}|\(.*\))\Z|`" if call.program not in ("perl", "ruby") else r"\$\w+\Z|.*`"
+    return is_text and not any(re.match(unread, code, re.DOTALL) for code in _codes_of(call))
+
+
 def _coded_state(call: _Call, is_guarded: bool) -> str:
-    """The protected state that the program text behind `python3 -c` or `node -e` names and writes, or ""."""
-    if not _PYTHON_RE.match(call.program) and call.program not in ("node", "nodejs", "bun", "perl", "ruby"):
-        return ""
-    codes = [code for option, code in zip(call.argv[1:], call.argv[2:]) if re.match(r"-[A-Za-z0-7]*[ceE]\Z|--eval\Z", option)]
-    return next(filter(None, (_named_state(code, is_guarded) for code in codes if _WRITE_CALL_RE.search(code))), "")
+    """The protected state that such a program text names and writes, or ""."""
+    return next(filter(None, (_named_state(code, is_guarded) for code in _codes_of(call) if _WRITE_CALL_RE.search(code))), "")
 
 
 def _refuse_state(label: str) -> dict:

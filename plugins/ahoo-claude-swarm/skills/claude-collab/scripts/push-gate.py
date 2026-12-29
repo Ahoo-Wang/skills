@@ -2,7 +2,6 @@
 """The push gate: one reviewed commit, one token, one push.
 
 circuit-breaker.py loads this file for `push-token`, `install-hooks` and `pre-push`, and passes itself as `cb`.
-breaker-hook.py loads it for judge_push(), format_refusals() and is_our_pre_push_hook().
 
 `push-token issue` asks decide_approval() once more and writes $GITDIR/collab/push-tokens/<sha>.json, which is good for
 two minutes. The pre-push hook that `install-hooks` writes lets a branch through only for such a token, and uses it up.
@@ -112,7 +111,7 @@ exit 0
 
 
 # --------------------------------------------------------------------------------------------------
-# For breaker-hook.py as well
+# The hook that is ours, and what a refused push says
 # --------------------------------------------------------------------------------------------------
 
 
