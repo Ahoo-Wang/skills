@@ -527,7 +527,7 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
     assert.equal(rHusky.status, 1);
     assert.ok(rHusky.stderr.startsWith(`HOOK_PATH_SHARED ${repo.work}/.husky/_/pre-push\n`), rHusky.stderr);
     assert.ok(rHusky.stderr.includes(`Add this line to ${repo.work}/.husky/pre-push, which Husky runs`), rHusky.stderr);
-    assert.match(rHusky.stderr, /circuit-breaker\.py'? pre-push --remote "\$1" --url "\$2"$/m);
+    assert.match(rHusky.stderr, /circuit-breaker\.py'? pre-push --remote "\$1" --url "\$2" \|\| exit \$\?$/m);
     assert.ok(!fs.existsSync(path.join(repo.work, ".husky/pre-push")));
 
     // Hook policy: install-hooks --force asks explicitly; plain install-hooks is allowed.
@@ -841,6 +841,33 @@ describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06
     ]) {
       assertDenied(run(repo.work, line), /^PROTECTED_STATE /, line);
     }
+  });
+
+  test("R6-09 (F-08): cp, mv and install are judged by the names that files get in a directory, and awk by the files that it names", () => {
+    const repo = new Repo("feat/copied");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/copied-plain");
+    const none = mkdir("no-repo-copied");
+    const LEDGER = ".git/collab/telemetry/runs.jsonl";
+    const PRIVATE = /^PROTECTED_STATE target=(?:gemini\/config|private-denylist\.txt|leak-allowlist\.txt)\n/;
+    for (const cwd of [repo.work, plain.work, none]) {
+      for (const line of [
+        "cp mcp.json ~/.gemini/config/", "mv mcp.json ~/.gemini/config/", "install -m 644 mcp.json ~/.gemini/config/", "cp -t ~/.gemini/config mcp.json",
+      ]) {
+        assertAllowed(run(cwd, line), `${cwd}: ${line}`);
+      }
+      for (const line of [
+        "cp x/private-denylist.txt ~/.gemini/config/", "mv leak-allowlist.txt ~/.gemini/config/", "cp -R x/. ~/.gemini/config/", 'cp "$f" ~/.gemini/config/',
+        "cp * ~/.gemini/config/", "mv ~/.gemini/config /tmp/c",
+      ]) {
+        assertDenied(run(cwd, line), PRIVATE, `${cwd}: ${line}`);
+      }
+    }
+    for (const line of [`awk '{print ($1 > 5)}' ${LEDGER}`, `awk '{print $1 > "/tmp/y"}' ${LEDGER}`]) assertAllowed(run(repo.work, line), line);
+    assertDenied(
+      run(repo.work, `awk '{print $1, $2 > ".git/collab/main-broken.json"}' a`),
+      /^PROTECTED_STATE target=collab\/main-broken\.json\n/,
+    );
   });
 
   test("R6-13: slice_missing always blocks in hook, preflight, and gate", () => {
@@ -1314,9 +1341,11 @@ describe("Wave 4 PR 4: the git directory itself (F-01), and state that lies behi
     const repo = new Repo("feat/w4-f01");
     repo.slice("s-w4-f01", "T2-localized");
     const plain = new Repo("feat/w4-f01-plain");
-    const written = ["rm -rf .git", "cp -R x/collab .git/", "tar -xf p.tar -C .git", "find .git -name '*.json' -delete"];
+    const written = ["rm -rf .git", "cp -R x/. .git/", "tar -xf p.tar -C .git", "find .git -name '*.json' -delete"];
+    // This one names the state itself: cp puts it at .git/collab.
+    const named = "cp -R x/collab .git/";
     const denied = [
-      ...written, "rm -rf ./.git/", "rsync -a x/ .git/", "unzip -o p.zip -d .git", "mv .git .git.bak", "cd .git && cp -R ../x/collab .", "echo x | xargs rm -rf .git",
+      ...written, named, "rm -rf ./.git/", "rsync -a x/ .git/", "unzip -o p.zip -d .git", "mv .git .git.bak", "cd .git && cp -R ../x/collab .", "echo x | xargs rm -rf .git",
       // The options of git are places, but a worktree is one that it writes files to.
       "git --work-tree=.git checkout -- collab", "git --git-dir .git --work-tree .git/collab clean -fdx", "git -c core.worktree=.git/collab clean -fdx",
       // It finds the state in order to remove it, and does not leave it out.
@@ -1339,7 +1368,9 @@ describe("Wave 4 PR 4: the git directory itself (F-01), and state that lies behi
       assertAllowed(run(repo.work, line), `swarm: ${line}`);
       assertAllowed(run(plain.work, line), `plain: ${line}`);
     }
-    // Where no swarm works, .git is nobody's business here; where only our push gate is installed, it is.
+    // .git/collab is protected in any repository. Where no swarm works, the rest of .git is nobody's business here; where
+    // only our push gate is installed, it is.
+    assertDenied(run(plain.work, named), /^PROTECTED_STATE target=collab\n/, `plain: ${named}`);
     for (const line of written) assertAllowed(run(plain.work, line), `plain: ${line}`);
     assertAllowed(run("/", `rm -rf ${plain.git}`), "plain, from /");
     assert.equal(plain.cb(["install-hooks"]).status, 0);

@@ -469,15 +469,16 @@ def _cmd_install_hooks(cb, args) -> int:
     import shlex
 
     if not args.force and not _is_private(os.path.dirname(hook_path), ctx, gitdir):
-        line = 'python3 -B -I -S %s pre-push --remote "$1" --url "$2"' % shlex.quote(cb.SCRIPT_PATH)
+        line = 'python3 -B -I -S %s pre-push --remote "$1" --url "$2" || exit $?' % shlex.quote(cb.SCRIPT_PATH)
         user_hook, where = _husky_user_hook(hook_path), "the pre-push hook there"
         if user_hook:
             where = "%s, which Husky runs by way of that generated wrapper (do not edit the wrapper)" % user_hook
         cb._warn(
             "HOOK_PATH_SHARED %s\n"
             "core.hooksPath leads out of the git directory, to hooks that are committed or that other repositories use as "
-            "well, so nothing was written. Add this line to %s. That hook has to pass on its standard input, and must not "
-            "swallow the exit code (`|| true`). Or let the user decide on install-hooks --force:\n  %s"
+            "well, so nothing was written. Add this line to %s. That hook has to pass on its standard input, and has to keep "
+            "`|| exit $?`, without which a command behind it swallows a refusal. Or let the user decide on install-hooks "
+            "--force:\n  %s"
             % (hook_path, where, line)
         )
         return cb.EX_ERROR

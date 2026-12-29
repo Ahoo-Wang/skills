@@ -773,11 +773,13 @@ def _judge_call(call: _Call, places: list[str]) -> dict:
         return _refuse_variable(name)
     judge = _JUDGES.get(call.program)
     found = judge(call) if judge else {}
-    if not call.argv or found.get("decision") == "deny" or _is_own_script(call) or _is_reading(call):
+    stated = _awk_outputs(call.argv[1:]) if call.program == "awk" else None  # `{a, b}` is no brace expansion there
+    if not call.argv or found.get("decision") == "deny" or _is_own_script(call) or _is_reading(call) or stated == []:
         return found
     writer = call.but([word for arg in call.argv for word in _spellings(arg)], targets)
     writer = _behind_git_options(writer) if call.program == "git" else writer
-    words, removed = [*writer.targets, *_written_paths(writer)], set(_removed_paths(writer))
+    words = [*writer.targets, *(_written_paths(writer) if stated is None else stated)]
+    removed = set(_removed_paths(writer))
     paths = (_label(writer, word, is_guarded, near, word in removed) for word in words)
     label = _coded_state(call, is_guarded) or next(filter(None, paths), "")
     if label and not (call.program == "mkdir" and label in ("collab", "gemini/config")):
@@ -816,8 +818,6 @@ _READERS = frozenset(
 _READERS_UNLESS = {  # they only read as long as no word matches
     "find": r"-(?:exec|ok|delete|fprint|fls)", "sed": r"-[nErsuz]*[iI]|--in-place", "yq": r"-[A-Za-z]*i|--in-?place",
     "tree": r"-o",
-    # `print > "file"` writes, but `$3 > 5` compares.
-    "awk": r"""(?s)(?:-i)?inplace\Z|.*\b(?:printf?\b(?:"(?:[^"\\]|\\.)*"|[^;}"])*[>|]|system\s*\()""",
 }
 _GIT_READS = frozenset(
     "status log diff show rev-parse rev-list branch for-each-ref show-ref merge-base merge-tree ls-remote ls-files ls-tree "
@@ -974,6 +974,55 @@ def _zip_outputs(args: list) -> list[str]:
     return (words if is_moving else words[:1]) + [value for name, value in options if name == "-O" or name.startswith("--ou")]
 
 
+_AWK_PART_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\|\||>=|>>?\s*"([^"\\]*)"[ \t]*(?=[;}\n#]|\Z)|.', re.DOTALL)
+
+
+def _awk_outputs(args: list) -> list[str] | None:
+    """The files that awk writes by `print > "FILE"`. None when only awk knows: `> FILENAME`, a pipe, system(), inplace."""
+    found = []
+    for arg in args:
+        if re.match(r"(?:-i)?inplace\Z", arg):
+            return None
+        for writer in re.finditer(r"\b(?:printf?\b|system\s*\()", arg):
+            if writer.group().startswith("system"):
+                return None
+            depth = 0
+            for m in _AWK_PART_RE.finditer(arg, writer.end()):
+                part = m.group()
+                if part in (";", "}"):
+                    break
+                depth += (part in ("(", "[")) - (part in (")", "]"))
+                if part == "|" or part[0] == ">" and part != ">=" and depth <= 0 and m.group(1) is None:
+                    return None
+                if part[0] == ">" and part != ">=" and depth <= 0:
+                    found.append(m.group(1))
+                    break
+    return found
+
+
+def _copied_paths(call: _Call) -> list[str]:
+    """Where cp, mv and install put their files, in a directory each under its own name, and what mv takes away. It is the
+    directory itself when only its content is named (`x/.`), or when nobody can tell the name."""
+    long_valued = ("--target-directory", "--suffix", "--mode", "--owner", "--group")
+    options, words = _options_of(call.argv[1:], "BfgmoSt" if call.program == "install" else "tS", long_valued)
+    names = [name for name, _ in options]
+    if call.program == "install" and ("-d" in names or "--directory" in names):
+        return words
+    into = [value for name, value in options if name == "-t" or name.startswith("--t")]
+    sources, target = (words, into[-1]) if into else (words[:-1], "".join(words[-1:]))
+    taken = sources if call.program == "mv" else []
+    is_whole = any(name == "-T" or name.startswith(("--no-t", "--pa")) for name in names)
+    path = os.path.join(call.cwd, _at_home(call.filled_in(target)))
+    if is_whole or not (into or target.endswith("/") or len(sources) > 1 or os.path.isdir(path)):
+        return [word for word in (*taken, target) if word]
+    found = []
+    for source in map(call.filled_in, sources):
+        name = os.path.basename(source if call.program == "cp" else source.rstrip("/"))  # `cp -R x/` may copy what is in x
+        is_known = _is_literal(name) and name not in (".", "..") and "{}" not in name
+        found.append(os.path.join(target, name) if is_known else target)
+    return [word for word in (*taken, *(found or [target])) if word]
+
+
 def _removed_paths(call: _Call) -> list[str]:
     """What `rm` and `mv` take from its place, with all that lies in it. Where `mv` puts it is none of that."""
     if call.program not in ("rm", "mv"):
@@ -989,11 +1038,13 @@ def _written_paths(call: _Call) -> list[str]:
     stated = _stated_outputs(call.program, call.argv[1:])
     if stated is not None:
         return [word for word in stated if word]
+    if call.program in ("cp", "mv", "install"):
+        return _copied_paths(call)
     args, found = _touched(call), []
     kind = args.pop(0) if call.program == "git" and args else ""
     if kind in ("fetch", "pull", "push"):
         return []  # these name a repository, like ../other/.git, and no file
-    is_copy = call.program in ("cp", "rsync") or kind == "clone"
+    is_copy = call.program == "rsync" or kind == "clone"
     if is_copy and not any(arg.startswith(("-t", "--target", "--remove")) for arg in args):
         args = [arg for arg in args if not arg.startswith("-")][-1:]
     for arg in args:

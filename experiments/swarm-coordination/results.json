@@ -85,7 +85,7 @@
   },
   {
     "date": "2026-12-29",
-    "skill": "8ce1639ff365",
+    "skill": "3605857dde3f",
     "change": "owner",
     "why": "Align the swarm-coordination docs with Wave 4 PR 4: SKILL.md calls the git pre-push gate mandatory once per repository for shipping without --local-only (ship-gate.sh holds with push_hook_missing until it is installed or wired into core.hooksPath) and describes the deterministic PreToolUse guard in place of the removed PostToolUse shell_write_bypass detection; kpis.md names ship-gate.sh among the scripts that take an empty AHOO_SWARM_STATE_DIR for no global ledger; recovery.md adds what to do about push_hook_missing (with Husky v9 in the committed .husky/pre-push), says that a shell_write_bypass breaker left over from an earlier version is no longer cleared by reverting the files, which gate answers collab_unreadable, and that the user restores its permissions outside the agent, because the hook denies that chmod; and self-iteration.md says that only tests run through circuit-breaker.py test count toward neon_test_stall.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/57"

@@ -429,6 +429,46 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
     }
   });
 
+  test("F-06: the line counts with other commands behind it when its failure ends the hook", () => {
+    const repo = new Repo({ installHook: false });
+    for (const text of [
+      `#!/bin/sh\nset -e\n${MANUAL}\necho x`,
+      `#!/bin/sh\nset -o errexit\n${MANUAL}\necho x`,
+      `#!/bin/sh -e\n${MANUAL}\necho x`,
+      `#!/bin/sh\n${MANUAL} || exit $?\ngit lfs pre-push "$@"`,
+      `#!/bin/sh\n${MANUAL} || { rc=$?; echo no; exit $rc; }\necho x`,
+      `#!/bin/sh\nif ! ${MANUAL}; then echo no; exit 1; fi\necho x`,
+      `#!/bin/sh\n${MANUAL}\nrc=$?\necho x\nexit $rc`,
+      `#!/bin/sh\n${MANUAL}\nif [ $? -ne 0 ]; then exit 1; fi\necho x`,
+    ]) {
+      shareHook(repo, `${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 0, `${text}\n${r.stdout}${r.stderr}`);
+    }
+  });
+
+  test("F-06: it is no gate when the hook goes on after a refusal, or ends well", () => {
+    const repo = new Repo({ installHook: false });
+    for (const text of [
+      `${MANUAL}\necho lint ok`,
+      `${MANUAL}; git lfs pre-push "$@"`,
+      `set -e\nset +e\n${MANUAL}\necho x`,
+      `set -e\n${MANUAL} && echo ok\necho x`,
+      `set -e\n{ ${MANUAL}; echo x; } || true`,
+      `${MANUAL} || { echo no; }\necho x`,
+      `${MANUAL} || { echo no; exit $?; }\necho x`, // the exit code of `echo`
+      `if ! ${MANUAL}; then exit $?; fi`, // 0, because of the `!`
+      `if ! ${MANUAL}; then echo no; fi`,
+      `${MANUAL}\nrc=$?\necho x`,
+      `(${MANUAL} || exit 1)\necho x`,
+    ]) {
+      shareHook(repo, `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, 75, `${text}\n${r.stdout}${r.stderr}`);
+      assertMissing(repo, r);
+    }
+  });
+
   /**
    * What `husky` (v9) leaves: git runs the wrapper that it has generated in .husky/_, and that runs .husky/pre-push of the
    * user with `sh`, executable or not.
@@ -452,7 +492,11 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
   test("F-02: behind the wrapper of Husky v9, the line in .husky/pre-push counts, and ship.sh pushes through it", () => {
     for (const installHook of [false, true]) {
       const repo = new Repo({ installHook });
-      for (const [mode, text] of [[0o644, `${MANUAL}\n`], [0o755, `#!/bin/sh\nnpm test --if-present\nCB='${CB}'\npython3 -B -I -S "$CB" pre-push --remote "$1" --url "$2"\n`]]) {
+      for (const [mode, text] of [
+        [0o644, `${MANUAL}\n`],
+        [0o644, `${MANUAL}\nnpm test\n`], // F-06: Husky runs it with `sh -e`
+        [0o755, `#!/bin/sh\nnpm test --if-present\nCB='${CB}'\npython3 -B -I -S "$CB" pre-push --remote "$1" --url "$2"\n`],
+      ]) {
         useHusky(repo, text, { mode });
         repo.assertOk(repo.shipGate());
       }
@@ -468,14 +512,13 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
     const durable = path.join(repo.work, ".husky/pre-push");
     for (const [text, options] of [
       [null], ["npm test\n"], [`${MANUAL} || true\n`], ['echo "run circuit-breaker.py pre-push"\n'],
-      [`${MANUAL}\n`, { wrapperMode: 0o644 }], // git does not run it
-      [`${MANUAL}\n`, { wrapper: "exit 0" }], // and this one does not run .husky/pre-push
+      [`${MANUAL}\n`, { wrapper: "exit 0" }], // git runs it, but it does not run .husky/pre-push
     ]) {
       useHusky(repo, text, options);
       const r = repo.shipGate();
       repo.assertHold(r, "push_hook_missing", { detail: "push_hook_missing" });
       assert.ok(r.stdout.startsWith(`HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${durable})\n`), r.stdout);
-      assert.ok(r.stdout.includes(`\n  python3 -B -I -S "${CB}" pre-push --remote "$1" --url "$2"\n`), r.stdout);
+      assert.ok(r.stdout.includes(`\n  python3 -B -I -S "${CB}" pre-push --remote "$1" --url "$2" || exit $?\n`), r.stdout);
       assert.ok(!r.stdout.includes(".husky/_"), r.stdout);
       repo.assertOk(repo.shipGate(["--local-only"]));
     }
@@ -487,6 +530,55 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
     const r = repo.shipGate();
     repo.assertReject(r, "hooks_path_bypass");
     assert.ok(r.stderr.includes(`git runs ${durable} before a push`), r.stderr);
+  });
+
+  test("F-09: with the line in .husky/pre-push, a wrapper that is missing or not executable is what has to be mended", () => {
+    const repo = new Repo({ installHook: false });
+    const durable = path.join(repo.work, ".husky/pre-push");
+    const wrapper = path.join(repo.work, ".husky/_/pre-push");
+    const removeWrappers = () => fs.rmSync(path.dirname(wrapper), { recursive: true });
+    const assertMissingWrapper = (said) => {
+      assert.ok(said.includes(`The gate line is already in ${durable}, but the Husky wrapper ${wrapper} is missing`), said);
+      assert.ok(said.includes(`\n  (cd "${repo.work}" && npm install)\n`), said);
+    };
+    const holds = () => {
+      const r = repo.shipGate();
+      repo.assertHold(r, "push_hook_missing", { detail: "push_hook_missing" });
+      assert.ok(r.stdout.startsWith(`HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${durable})\n`), r.stdout);
+      return r.stdout;
+    };
+
+    // A fresh worktree has what is committed, and `.husky/_` is not.
+    for (const text of [`${MANUAL}\n`, `${MANUAL} || exit $?\nnpm test\n`, `${MANUAL}\nnpm test\n`]) {
+      useHusky(repo, text);
+      removeWrappers();
+      const said = holds();
+      assertMissingWrapper(said);
+      assert.ok(!said.includes("Add this line"), said);
+    }
+    // Without the line, that is still what comes first.
+    useHusky(repo, "npm test\n");
+    removeWrappers();
+    const unwired = holds();
+    assert.ok(unwired.includes("Add this line to that file"), unwired);
+    assert.ok(!unwired.includes("is missing"), unwired);
+
+    useHusky(repo, `${MANUAL}\n`, { wrapperMode: 0o644 });
+    const said = holds();
+    assert.ok(said.includes(`the Husky wrapper ${wrapper} is not executable`), said);
+    assert.ok(said.includes(`\n  chmod +x "${wrapper}"\n`), said);
+    assert.ok(!said.includes("Add this line"), said);
+    fs.chmodSync(wrapper, 0o755);
+    repo.assertOk(repo.shipGate());
+
+    // The same behind the bypass of an installed hook.
+    git(repo.work, "config", "--unset", "core.hooksPath");
+    repo.mustCb("install-hooks");
+    useHusky(repo, `${MANUAL}\n`);
+    removeWrappers();
+    const r = repo.shipGate();
+    repo.assertReject(r, "hooks_path_bypass");
+    assertMissingWrapper(r.stderr);
   });
 
   test("W4-4: an empty AHOO_SWARM_STATE_DIR turns the global ledger off, and without one it is below HOME", () => {
