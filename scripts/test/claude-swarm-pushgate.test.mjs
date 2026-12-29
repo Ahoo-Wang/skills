@@ -256,6 +256,9 @@ class Repo {
 
 // ---------------------------------------------------------------------------------------------------
 
+/** The line for a shared hook, which names no path of this machine. */
+const DELEGATE = 'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?';
+
 describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
   test("R6-01: issue, verify twice, consume once, prune, and parallel consume race", async () => {
     const repo = new Repo("feat/tok");
@@ -506,32 +509,43 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
     const rCollision = repo.cb(["install-hooks", "--force"]);
     assert.equal(rCollision.status, 1);
 
-    // core.hooksPath inside the worktree or outside of the repository: that file is written with --force only. The hook of
-    // the repository is written either way, for the line that belongs into the shared one runs it.
-    const DELEGATE = 'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || "$h" "$@" || exit $?';
-    for (const hooksDir of [path.join(repo.work, ".githooks"), mkdir("outside-hooks")]) {
-      for (const file of [hookFile, chained]) fs.rmSync(file, { force: true });
+    // core.hooksPath inside the worktree or outside of the repository: that file is not written, also not with --force. The
+    // hook of the repository is, for the line that belongs into the shared one runs it.
+    const outside = mkdir("outside-hooks");
+    for (const hooksDir of [path.join(repo.work, ".githooks"), outside]) {
       git(repo.work, "config", "core.hooksPath", hooksDir);
-      const rNoForce = repo.cb(["install-hooks"]);
-      assert.equal(rNoForce.status, 1);
-      assert.ok(rNoForce.stderr.startsWith(`HOOK_PATH_SHARED ${hooksDir}/pre-push\n`), rNoForce.stderr);
-      assert.ok(rNoForce.stderr.includes(`\n  ${DELEGATE}\n`), rNoForce.stderr);
-      assert.ok(!fs.existsSync(path.join(hooksDir, "pre-push")));
-      assert.equal(fs.statSync(hookFile).mode & 0o777, 0o755);
-      assert.equal(fs.readFileSync(hookFile, "utf8").split("\n")[1], "# ahoo-claude-swarm pre-push gate v1");
-
-      const rYesForce = repo.cb(["install-hooks", "--force"]);
-      assert.equal(rYesForce.status, 0, rYesForce.stderr);
-      assert.ok(fs.existsSync(path.join(hooksDir, "pre-push")));
+      for (const force of [[], ["--force"]]) {
+        for (const file of [hookFile, chained]) fs.rmSync(file, { force: true });
+        const r = repo.cb(["install-hooks", ...force]);
+        assert.equal(r.status, 1);
+        assert.ok(r.stderr.startsWith(`HOOK_PATH_SHARED ${hooksDir}/pre-push\n`), r.stderr);
+        assert.ok(r.stderr.includes(`\n  ${DELEGATE}\n`), r.stderr);
+        assert.match(r.stderr, /--force does not write there either/);
+        assert.doesNotMatch(r.stderr, /Take out/);
+        assert.ok(!fs.existsSync(path.join(hooksDir, "pre-push")));
+        assert.equal(fs.statSync(hookFile).mode & 0o777, 0o755);
+        assert.equal(fs.readFileSync(hookFile, "utf8").split("\n")[1], marker);
+      }
     }
 
-    // A foreign hook of the repository itself is not replaced on the way.
+    // A foreign hook of the repository itself is not replaced on the way, and with --force it is kept beside ours.
     write(hookFile, "#!/bin/sh\nexit 0\n");
     const rBoth = repo.cb(["install-hooks"]);
     assert.equal(rBoth.status, 1);
-    assert.match(rBoth.stderr, /^HOOK_EXISTS [^]*^HOOK_PATH_SHARED /m);
+    assert.match(rBoth.stderr, /^HOOK_EXISTS /);
+    assert.doesNotMatch(rBoth.stderr, /HOOK_PATH_SHARED/, "one thing after the other: without our hook the line runs nothing");
     assert.equal(fs.readFileSync(hookFile, "utf8"), "#!/bin/sh\nexit 0\n");
-    fs.rmSync(hookFile);
+    const rBothForce = repo.cb(["install-hooks", "--force"]);
+    assert.equal(rBothForce.status, 1);
+    assert.match(rBothForce.stdout, /^HOOK_INSTALLED .*chained=/);
+    assert.match(rBothForce.stderr, /^HOOK_PATH_SHARED /);
+    assert.equal(fs.readFileSync(chained, "utf8"), "#!/bin/sh\nexit 0\n");
+    assert.deepEqual(fs.readdirSync(outside), []);
+
+    // What an earlier version has written there would use the token up a second time.
+    fs.copyFileSync(hookFile, path.join(outside, "pre-push"));
+    assert.match(repo.cb(["install-hooks"]).stderr, /^Take out what an earlier --force has written there/m);
+    for (const file of [hookFile, chained]) fs.rmSync(file);
 
     // Husky v9: core.hooksPath leads to a generated wrapper, and the line belongs into the hook that this one runs.
     write(path.join(repo.work, ".husky/_/h"), "#!/usr/bin/env sh\n");
@@ -552,6 +566,88 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
     // Hook policy: install-hooks --force asks explicitly; plain install-hooks is allowed.
     assertDecision(run(repo.work, `${CB} install-hooks --force`), "force_ask", /explicit confirmation/);
     assertAllowed(run(repo.work, `${CB} install-hooks`));
+  });
+
+  test("PG-01: install-hooks writes nothing through a link out of the git directory, and a linked hook never calls itself", () => {
+    const repo = new Repo("feat/linked", { withRemote: true });
+    const hooks = path.join(repo.git, "hooks");
+    const link = path.join(hooks, "pre-push");
+    const log = path.join(TMP, "linked-hook.log");
+    // One that calls itself stops at the fifth time.
+    const plain = `#!/bin/sh\necho ran >>"${log}"\n[ $(wc -l <"${log}") -lt 5 ] || exit 9\n`;
+    const delegating = `${plain}${DELEGATE}\n`;
+
+    const install = (args, start) => {
+      const r = repo.cb(["install-hooks", ...args]);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.ok(r.stderr.startsWith(start), r.stderr);
+      return r;
+    };
+    const assertRefused = (code, where) => {
+      for (const args of [[], ["--force"]]) {
+        const r = install(args, `${code} ${where}\nThis is a symbolic link out of the git directory, to `);
+        assert.equal(r.stdout, "", "nothing was written");
+        assert.ok(!r.stderr.includes("--git-common-dir"), "a hook that would run itself is not told to");
+      }
+    };
+    const assertRunsOnce = () => {
+      fs.rmSync(log, { force: true });
+      const pushed = gitRaw(repo.work, ["push", "--dry-run", "origin", "HEAD:refs/heads/feat/linked"]);
+      assert.equal(pushed.status, 0, pushed.stderr);
+      assert.equal(fs.readFileSync(log, "utf8"), "ran\n");
+    };
+    /** The link stays refused, and what it leads to stays as it is, whether core.hooksPath leads there as well or not. */
+    const assertKept = (code, where, file) => {
+      for (const hooksPath of ["", path.dirname(file)]) {
+        if (hooksPath) git(repo.work, "config", "core.hooksPath", hooksPath);
+        for (const text of [plain, delegating]) {
+          write(file, text);
+          fs.chmodSync(file, 0o755);
+          assertRefused(code, where);
+          assert.equal(fs.readFileSync(file, "utf8"), text);
+          assert.deepEqual(fs.readdirSync(path.dirname(file)), ["pre-push"]);
+          assertRunsOnce();
+        }
+      }
+      git(repo.work, "config", "--unset", "core.hooksPath");
+    };
+
+    // 1. .git/hooks is a link to a directory that is committed, first an empty one.
+    const committed = path.join(repo.work, "githooks");
+    fs.rmSync(hooks, { recursive: true, force: true });
+    fs.mkdirSync(committed);
+    fs.symlinkSync("../githooks", hooks);
+    assertRefused("HOOK_DIR_SHARED", hooks);
+    assert.deepEqual(fs.readdirSync(committed), []);
+    assertKept("HOOK_DIR_SHARED", hooks, path.join(committed, "pre-push"));
+
+    // 2. Only the hook in it is a link.
+    const script = path.join(repo.work, "scripts/pre-push");
+    fs.unlinkSync(hooks);
+    fs.mkdirSync(hooks);
+    fs.symlinkSync("../../scripts/pre-push", link);
+    assertKept("HOOK_EXISTS", link, script);
+    assert.ok(fs.lstatSync(link).isSymbolicLink());
+    assert.deepEqual(fs.readdirSync(hooks), ["pre-push"]);
+
+    // 3. A copy in the place of the link: with the line of a shared hook it would call ours without end, so it is not kept.
+    fs.unlinkSync(link);
+    write(link, delegating);
+    fs.chmodSync(link, 0o755);
+    for (const args of [[], ["--force"]]) {
+      assert.match(install(args, `HOOK_EXISTS ${link}\n`).stderr, /Take the line out first\.$/m);
+      assert.equal(fs.readFileSync(link, "utf8"), delegating);
+      assert.deepEqual(fs.readdirSync(hooks), ["pre-push"]);
+    }
+    assertRunsOnce();
+
+    // 4. Without the link, core.hooksPath leads git to the committed hook, and that one runs ours.
+    fs.unlinkSync(link);
+    git(repo.work, "config", "core.hooksPath", "scripts");
+    install(["--force"], `HOOK_PATH_SHARED ${script}\n`);
+    assert.equal(fs.readFileSync(script, "utf8"), delegating);
+    assert.equal(fs.readFileSync(link, "utf8").split("\n")[1], "# ahoo-claude-swarm pre-push gate v1");
+    assertRunsOnce();
   });
 });
 

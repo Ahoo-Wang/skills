@@ -947,8 +947,8 @@ def _judge_circuit_breaker(call: _Call) -> dict:
             "Next: start the run with claude-run.sh, or doctor.sh when the Claude CLI is in question." % words[0]
         )
     if words[:1] == ["install-hooks"] and any(arg == "-f" or arg.startswith("--f") for arg in call.argv[1:]):
-        reason = "circuit-breaker.py install-hooks --force moves another pre-push hook aside, or writes one where "
-        reason += "core.hooksPath leads out of this repository. That requires explicit confirmation by the user."
+        reason = "circuit-breaker.py install-hooks --force moves another pre-push hook of this repository aside, and has the "
+        reason += "push gate run it from there. That requires explicit confirmation by the user."
     elif words[:1] == ["override"]:
         reason = "circuit-breaker.py override waives a circuit breaker or the T2-T4 routing guard. "
         reason += "Only the user can decide that, so it requires explicit confirmation."

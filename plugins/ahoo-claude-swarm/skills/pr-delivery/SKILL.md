@@ -52,9 +52,9 @@ What `ship-gate.sh` enforces (in exact order):
     ```bash
     ../claude-collab/scripts/circuit-breaker.py install-hooks [--force]
     ```
-    (`--force` chains any pre-existing foreign `pre-push` hook as `pre-push.ahoo-chained` and requires `force_ask`). Where `core.hooksPath` leads to committed or shared hooks, it also prints `HOOK_PATH_SHARED` and exits `1`: add this line at the top of the hook there (with Husky, of `.husky/pre-push`); it names no path of this machine and does nothing in a clone without the gate:
+    (`--force` chains any pre-existing foreign `pre-push` hook of `$GITDIR/hooks` as `pre-push.ahoo-chained` and requires `force_ask`). It writes no shared hook, also not with `--force`, and refuses a `$GITDIR/hooks` or `pre-push` there that is a symbolic link out of the git directory. Where `core.hooksPath` leads to committed or shared hooks, it also prints `HOOK_PATH_SHARED` and exits `1`: add this line at the top of the hook there (with Husky, of `.husky/pre-push`); it names no path of this machine and does nothing in a clone without the gate:
     ```sh
-    h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || "$h" "$@" || exit $?
+    h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?
     ```
     The hook atomically consumes branch push tokens (all-or-nothing across multi-ref pushes), rejects `remote_mismatch` if pushed to a different remote URL, allows feature-branch deletion (denies deleting `main`/`master`/`develop`/remote default), allows tags only on ancestors of the remote default branch, denies tag deletion and non-branch refs, and allows pushes when no swarm state exists. Humans may set `AHOO_SWARM_SKIP_PUSH_GATE=1` in an emergency outside the agent (logs an audited `push_gate` override event; denied inside agent commands).
 

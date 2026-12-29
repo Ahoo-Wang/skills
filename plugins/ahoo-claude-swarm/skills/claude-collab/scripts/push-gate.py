@@ -36,9 +36,11 @@ MAX_TOKEN_BYTES = 1 << 20
 
 HOOK_MARKER = "# ahoo-claude-swarm pre-push gate v1"
 CHAINED_NAME = "pre-push.ahoo-chained"
-# What a shared hook runs, on any clone: the hook of the repository that is pushed from, where one is installed.
-# ship-gate.sh prints the same line.
-HOOK_DELEGATE = 'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || "$h" "$@" || exit $?'
+# What a shared hook runs, on any clone: the hook of the repository that is pushed from, where one is installed, but never
+# itself, when a link has made it that hook. ship-gate.sh prints the same line.
+HOOK_DELEGATE = (
+    'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?'
+)
 
 PROTECTED_BRANCHES = frozenset(("main", "master", "develop"))
 SKIP_VARIABLE = "AHOO_SWARM_SKIP_PUSH_GATE"
@@ -118,18 +120,22 @@ exit 0
 # --------------------------------------------------------------------------------------------------
 
 
-def is_our_pre_push_hook(path: str) -> bool:
-    """Whether `path` is a file that install-hooks has written: its second line says so."""
+def _read_hook(path: str) -> bytes:
+    """What the hook at `path` says, or b"" when it is no file that can be read."""
     import stat
 
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):  # asked first: to open a pipe would wait for its writer
-            return False
+            return b""
         with open(path, "rb") as f:
-            head = f.read(4096)
+            return f.read(1 << 20)
     except (OSError, ValueError):
-        return False
-    lines = head.split(b"\n", 2)
+        return b""
+
+
+def is_our_pre_push_hook(path: str) -> bool:
+    """Whether `path` is a file that install-hooks has written: its second line says so."""
+    lines = _read_hook(path).split(b"\n", 2)
     return len(lines) > 1 and lines[1].rstrip(b"\r\n") == HOOK_MARKER.encode("ascii")
 
 
@@ -462,15 +468,19 @@ def _install_hook(cb, hook_path: str, force: bool) -> int:
         print("HOOK_INSTALLED %s" % hook_path)
         return 0
     if is_our_pre_push_hook(hook_path):
-        with open(hook_path, "rb") as f:
-            is_current = f.read() == text
-        if is_current:
+        if _read_hook(hook_path) == text:
             os.chmod(hook_path, 0o755)
             print("HOOK_CURRENT %s" % hook_path)
         else:
             cb.atomic_write(hook_path, text, 0o755)
             print("HOOK_UPDATED %s" % hook_path)
         return 0
+    if HOOK_DELEGATE.partition(";")[0].encode("ascii") in _read_hook(hook_path):
+        cb._warn(
+            "HOOK_EXISTS %s\nThat hook has the line of a shared one, which runs $GITDIR/hooks/pre-push. Kept beside the new "
+            "hook, it would call that without end, so nothing was written. Take the line out first." % hook_path
+        )
+        return cb.EX_ERROR
     if not force:
         cb._warn(
             "HOOK_EXISTS %s\nThere is another pre-push hook. install-hooks --force keeps it as %s beside the new one, which "
@@ -492,8 +502,8 @@ def _install_hook(cb, hook_path: str, force: bool) -> int:
 
 
 def _cmd_install_hooks(cb, args) -> int:
-    """Write the hook of this repository. Shared hooks, to which core.hooksPath leads, are written only with --force: without
-    it they need a line that runs the one of the repository, and exit code 1 says that somebody has to add it."""
+    """Write the hook of this repository, and nothing outside of its git directory, also not with --force. Shared hooks, to
+    which core.hooksPath leads, need a line that runs it, and exit code 1 says that somebody has to add it."""
     gitdir = os.path.realpath(cb._need_gitdir(args))
     ctx = cb.resolve_git_context(args.cwd or os.getcwd())
     if ctx is None or ctx["git_common_dir"] != gitdir:
@@ -506,12 +516,30 @@ def _cmd_install_hooks(cb, args) -> int:
     if not os.path.isabs(hook_path):
         cb._warn("ERROR: git does not tell where its hooks are (it takes git 2.31 or later)")
         return cb.EX_ERROR
-    if _is_private(os.path.dirname(hook_path), ctx, gitdir):
-        return _install_hook(cb, hook_path, args.force)
+    is_shared = not _is_private(os.path.dirname(hook_path), ctx, gitdir)
+    own_hook = os.path.join(gitdir, "hooks", "pre-push")
+    # git may have followed links to its answer. So what is written is the path before them, once it is known to stay inside.
+    if not is_shared and os.path.realpath(hook_path) != os.path.realpath(own_hook):
+        own_hook = hook_path  # core.hooksPath leads to another place in the git directory
+    leads_to = os.path.realpath(own_hook)
+    if not _is_private(os.path.dirname(leads_to), ctx, gitdir):
+        found = ("HOOK_EXISTS", own_hook, leads_to)
+        if not _is_private(os.path.dirname(own_hook), ctx, gitdir):
+            found = ("HOOK_DIR_SHARED", os.path.dirname(own_hook), os.path.dirname(leads_to))
+        cb._warn(
+            "%s %s\nThis is a symbolic link out of the git directory, to %s, which can be committed or serve other "
+            "repositories as well. So nothing was written, and --force does not change that. Let the user put a copy in the "
+            "place of the link, or remove it and lead git to the shared hooks with core.hooksPath. Then run install-hooks "
+            "again." % found
+        )
+        return cb.EX_ERROR
+    code = _install_hook(cb, own_hook, args.force)
+    if code or not is_shared:
+        return code
 
-    _install_hook(cb, os.path.join(gitdir, "hooks", "pre-push"), args.force)
-    if args.force:
-        return _install_hook(cb, hook_path, True)
+    leftover = ""
+    if is_our_pre_push_hook(hook_path):
+        leftover = "\nTake out what an earlier --force has written there: it would ask for the used-up token once more."
     user_hook, where = _husky_user_hook(hook_path), "the pre-push hook there"
     if user_hook:
         where = "%s, which Husky runs by way of that generated wrapper (do not edit the wrapper)" % user_hook
@@ -527,8 +555,9 @@ def _cmd_install_hooks(cb, args) -> int:
         "  input=$(cat)\n"
         "  %s\n"
         "  printf '%%s\\n' \"$input\" | git lfs pre-push \"$@\" || exit $?\n"
-        "Or let the user decide on install-hooks --force, which writes there as well."
-        % (hook_path, where, HOOK_DELEGATE, fed_delegate)
+        "install-hooks --force does not write there either: it only keeps another hook that is at $GITDIR/hooks/pre-push, "
+        "as %s beside the new one, which runs it first.%s"
+        % (hook_path, where, HOOK_DELEGATE, fed_delegate, CHAINED_NAME, leftover)
     )
     return cb.EX_ERROR
 
@@ -790,7 +819,7 @@ def _parser(cb, command: str):
         finish(parser, _cmd_install_hooks)
         parser.add_argument(
             "--force", action="store_true",
-            help="keep another pre-push hook as %s and run it first, and write wherever core.hooksPath leads" % CHAINED_NAME,
+            help="keep another pre-push hook of this repository as %s and run it first" % CHAINED_NAME,
         )
         return parser
     if command == "pre-push":

@@ -227,7 +227,7 @@ if [ "$LOCAL_ONLY" = 0 ]; then
     push --dry-run origin "HEAD:$probe" 2>&1 </dev/null) || probe_rc=$?
   # The line that a shared hook needs, as `install-hooks` prints it too.
   # shellcheck disable=SC2016
-  delegate='h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || "$h" "$@" || exit $?'
+  delegate='h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?'
   if [ "$probe_rc" -eq 0 ]; then
     log_event "HOLD" "push_hook_missing"
     echo "HOLD: push_hook_missing: git runs no push gate here: a trial push (--dry-run) without a push token went through"
@@ -237,6 +237,8 @@ if [ "$LOCAL_ONLY" = 0 ]; then
     hooks_dir=$(cd "$hooks_dir" 2>/dev/null && pwd -P || printf '%s\n' "$hooks_dir")
     case "$hooks_dir/" in
       "$GITDIR"/*|"$(cd "$GITDIR" && pwd -P)"/*) ;;
+      # .git/hooks is a link to there, so that line would call itself. install-hooks says what to do.
+      "$(cd "$GITDIR/hooks" 2>/dev/null && pwd -P || printf '%s\n' "$GITDIR")"/) ;;
       *)
         hook_file="$hooks_dir/pre-push"
         # Husky writes all that is in `_` anew, and runs the hook beside that directory.

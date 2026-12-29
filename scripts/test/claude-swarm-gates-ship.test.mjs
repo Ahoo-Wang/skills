@@ -316,7 +316,7 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
 
 describe("ship-gate.sh: a trial push proves that git runs the push gate (1A), and the global ledger is not mandatory (W4-4)", () => {
   /** The line for a shared hook, which names no path of this machine. */
-  const DELEGATE = 'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || "$h" "$@" || exit $?';
+  const DELEGATE = 'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?';
   const SHIPS = { PATH: `${GH_SHIPS}:${ENV.PATH}` };
   const privateHook = (repo) => path.join(repo.git, "hooks/pre-push");
 
@@ -421,6 +421,16 @@ describe("ship-gate.sh: a trial push proves that git runs the push gate (1A), an
     assertMissing(repo, repo.shipGate([], { HUSKY: "0" }));
     fs.rmSync(path.join(repo.work, ".husky/_"), { recursive: true }); // as in a fresh worktree
     assertMissing(repo, repo.shipGate());
+
+    // PG-01: where .git/hooks itself is a link to shared hooks, the line would run the hook that it stands in.
+    const linked = new Repo({ installHook: false });
+    const hook = shareHook(linked, `#!/bin/sh\n${DELEGATE}\n`);
+    git(linked.work, "config", "--unset", "core.hooksPath");
+    fs.rmSync(path.dirname(privateHook(linked)), { recursive: true, force: true });
+    fs.symlinkSync(path.dirname(hook), path.dirname(privateHook(linked)));
+    const held = linked.shipGate();
+    assertMissing(linked, held);
+    assert.ok(!held.stdout.includes(DELEGATE), held.stdout);
   });
 
   test("a hook that fails before the gate, and a remote that takes no push, prove nothing", () => {
@@ -454,6 +464,40 @@ describe("ship-gate.sh: a trial push proves that git runs the push gate (1A), an
     assertMissing(repo, repo.shipGate());
     write(hook, text.replace("\n", `\n${DELEGATE}\n`), 0o755);
     repo.assertOk(repo.shipGate());
+  });
+
+  test("PG-02: install-hooks --force keeps a foreign hook of the repository, leaves the committed one alone, and ship.sh needs one token", () => {
+    const repo = new Repo({ installHook: false });
+    const committed = path.join(repo.work, ".githooks/pre-push");
+    const text = `#!/bin/sh\n${DELEGATE}\n`;
+    write(committed, text, 0o755);
+    repo.commit();
+    git(repo.work, "config", "core.hooksPath", ".githooks");
+    const foreignLog = path.join(repo.out, "foreign.log");
+    const foreign = `#!/bin/sh\ncat >/dev/null\necho "foreign $1" >>"${foreignLog}"\n`;
+    write(privateHook(repo), foreign, 0o755);
+
+    const r = repo.cb("install-hooks", "--force");
+    assert.equal(r.status, 1, "nobody has looked whether the committed hook has its line");
+    assert.ok(r.stderr.startsWith(`HOOK_PATH_SHARED ${committed}\n`), r.stderr);
+    assert.equal(fs.readFileSync(committed, "utf8"), text, "no path of this machine gets into it");
+    assert.deepEqual(fs.readdirSync(path.dirname(committed)), ["pre-push"]);
+    assert.equal(git(repo.work, "status", "--porcelain"), "");
+    assert.equal(fs.readFileSync(privateHook(repo), "utf8").split("\n")[1], "# ahoo-claude-swarm pre-push gate v1");
+    assert.equal(fs.readFileSync(`${privateHook(repo)}.ahoo-chained`, "utf8"), foreign);
+
+    const shipped = repo.ship([], SHIPS);
+    assert.equal(shipped.status, 0, shipped.stdout + shipped.stderr);
+    assert.match(shipped.stdout, /^SHIPPED pr=#7 /m);
+    assert.doesNotMatch(shipped.stderr, /reason=missing|push_gate_not_run/);
+    const events = readLines(path.join(repo.telemetry, "breaker_events.jsonl"));
+    assert.deepEqual(events.filter((row) => row.event === "push_gate_not_run"), []);
+    assert.equal(fs.readFileSync(foreignLog, "utf8"), "foreign origin\n", "once, for the real push");
+
+    const pushed = rawPush(repo);
+    assert.notEqual(pushed.status, 0);
+    assert.match(pushed.stderr, /PUSH_GATE ref=refs\/heads\/feat\/raw reason=missing/);
+    assert.equal(git(repo.work, "ls-remote", "origin", "refs/heads/feat/raw"), "");
   });
 
   test("P2-1: a push that used up no token is reported by ship.sh, and one through the hook is not", () => {

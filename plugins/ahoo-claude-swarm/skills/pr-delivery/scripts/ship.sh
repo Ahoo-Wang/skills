@@ -477,7 +477,7 @@ post_update_comment() {
 }
 
 ship_update() {
-  local pr_json pr_state pr_head pr_base old_sha pr_cross_repo pr_auto_merge seen_remote_sha
+  local pr_json pr_state pr_head pr_base old_sha pr_cross_repo pr_auto_merge seen_remote_sha before_push_sha
   local was_auto_merge_enabled=0 disable_out gate_args gate_rc=0
   trap cleanup_update EXIT
 
@@ -578,7 +578,9 @@ ship_update() {
   # 7. Still the same commit and the same base, and a token for it.
   recheck_pin
 
-  # 8. Compare-and-swap: the push is refused when the remote branch is not at the head that was looked at in step 2.
+  # 8. Compare-and-swap: the push is refused when the remote branch is not at the head that was looked at in step 2, unless
+  # it has the pinned commit already. The forge may lag behind and not know that, so settle_push hears it from origin.
+  before_push_sha=$(git ls-remote origin "refs/heads/$PIN_BRANCH" 2>/dev/null | awk 'NR == 1 {print $1}') || before_push_sha=''
   git push --force-with-lease="refs/heads/$PIN_BRANCH:$old_sha" origin "$PIN_SHA:refs/heads/$PIN_BRANCH" || {
     echo "ERROR: push to PR #$PR_NUM failed; its head was $old_sha when this update began" >&2
     exit 1
@@ -586,7 +588,7 @@ ship_update() {
   PUSHED=1
 
   # 9. The remote branch has the commit, but that says nothing when somebody has merged the PR meanwhile.
-  settle_push "$old_sha"
+  settle_push "$before_push_sha"
   pr_json=$(forge_pr_view "$FORGE" "$PR_NUM") || {
     echo "ERROR: pushed $REMOTE_SHA, but cannot read PR #$PR_NUM again; check by hand that it is still open" >&2
     exit 1
