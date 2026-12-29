@@ -157,7 +157,7 @@
     },
     {
       "name": "ahoo-fetcher-skills",
-      "description": "Skills for building with the Fetcher TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.0. Wow CQRS clients and OpenAPI client generation live in the Wow repository's skills.",
+      "description": "Skills for the Fetcher v8 TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.x. Wow CQRS clients, OpenAPI client generation, and CoSec authentication live in the Wow and CoSec repositories.",
       "author": {
         "name": "Ahoo Wang",
         "email": "ahoowang@gmail.com"
@@ -230,7 +230,7 @@
     },
     {
       "name": "ahoo-wow-skills",
-      "description": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
+      "description": "Agent Skills for downstream applications built on Wow V10, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, 9.x-to-V10 migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
       "author": {
         "name": "Ahoo Wang",
         "email": "ahoowang@gmail.com"
@@ -253,10 +253,13 @@
         "migration",
         "typescript",
         "openapi",
+        "manifest",
         "code-generation",
         "client",
+        "cosec",
         "data-query",
         "analytics",
+        "clickhouse",
         "view-definition",
         "view-engine",
         "view-host"

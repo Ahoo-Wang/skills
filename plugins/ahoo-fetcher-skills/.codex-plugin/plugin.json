@@ -1,7 +1,7 @@
 {
   "name": "ahoo-fetcher-skills",
-  "description": "Skills for building with the Fetcher TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.0. Wow CQRS clients and OpenAPI client generation live in the Wow repository's skills.",
-  "version": "1.0.0+3189189996fc",
+  "description": "Skills for the Fetcher v8 TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.x. Wow CQRS clients, OpenAPI client generation, and CoSec authentication live in the Wow and CoSec repositories.",
+  "version": "1.0.0+34777dc80c89",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"
@@ -26,14 +26,14 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Ahoo Fetcher Skills",
-    "shortDescription": "Skills for building with the Fetcher TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.0. Wow CQRS clients and OpenAPI client generation live in the Wow repository's skills.",
-    "longDescription": "Skills for building with the Fetcher TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.0. Wow CQRS clients and OpenAPI client generation live in the Wow repository's skills.",
+    "shortDescription": "Skills for the Fetcher v8 TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.x. Wow CQRS clients, OpenAPI client generation, and CoSec authentication live in the Wow and CoSec repositories.",
+    "longDescription": "Skills for the Fetcher v8 TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.x. Wow CQRS clients, OpenAPI client generation, and CoSec authentication live in the Wow and CoSec repositories.",
     "developerName": "Ahoo Wang",
     "category": "Development",
     "capabilities": [
       "Skills"
     ],
     "websiteURL": "https://github.com/Ahoo-Wang/skills",
-    "defaultPrompt": "Help me use Fetcher skills for TypeScript HTTP clients, decorator services, streaming, React hooks, storage, OpenAPI types, or upgrading from Fetcher 5.x to 6.0."
+    "defaultPrompt": "Help me use Fetcher skills for TypeScript HTTP clients, decorator services, streaming, React hooks, storage, OpenAPI types, or upgrading from Fetcher 5.x to 6.x."
   }
 }

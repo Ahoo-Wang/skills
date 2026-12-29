@@ -51,7 +51,7 @@
       "name": "CoCache",
       "url": "https://github.com/Ahoo-Wang/CoCache.git",
       "branch": "main",
-      "commit": "f28fc7c744de731a89ec5ef3985b78d113d53369",
+      "commit": "a35fe9247325a2861bd7d1967c3c6137f0bbbee6",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -95,15 +95,15 @@
         }
       ],
       "skills": {
-        "cocache-develop": "e2351272e8d61f4c481dce26c182871215efd516e3457dff10e93b98e7e17878",
-        "cocache-extend": "929f0d1c67618afa0e902201db3a19844179d9973414072c16f495b92fe43c90"
+        "cocache-develop": "5abaeedf7a0bc8f3f93fc6d696332688231bb31b29208174cb6480fe15a1df39",
+        "cocache-extend": "73e57da3643f27bd48586f616d6900242390583307d002e819395beabdee097f"
       }
     },
     {
       "name": "CoSec",
       "url": "https://github.com/Ahoo-Wang/CoSec.git",
       "branch": "main",
-      "commit": "e1ac899b8050d132602ef9244eeadaa1793cc0db",
+      "commit": "fdddff4d54f223fc8f94cad7e09ced7690a5e3d6",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -153,18 +153,18 @@
         }
       ],
       "skills": {
-        "cosec-client": "1da2f560e4dc4a67d94e5570a788246ad7389dbb634aadbbafea72bee2d64bde",
-        "cosec-extending": "381f979f167df7cfc13df0a4b7afb2e971ccb8620b24be7bfad200c1db0e9e6d",
-        "cosec-integration": "672cf067578440e52fd6a9570810650d5ff368b6195808e66e50a44000eea0ec",
-        "cosec-policy-author": "a010f269f850e89f179a4504dd39810e2b4c4ae13b1d69fdea9c11adbbb8ceab",
-        "cosec-troubleshoot": "d958c85dfaa87bdef9f300d66ecfe366cf5535c9d0b92919da5d3bf3b8a7aab1"
+        "cosec-client": "c94bb3fb0cc8b5d9593d39c283ef46a227d4c6be7b601feaabfc867dd0c5063e",
+        "cosec-extending": "8218893e64273136de5081d3837a05e7ce453b792fb0f6ef335a7d708b8acded",
+        "cosec-integration": "32038fb82ffe4f94a836babf0efd44e673d50eee2a98d860bc872bf9cd16db02",
+        "cosec-policy-author": "907c110b99341a1993f4bc82d82e166e53d2e5d136a027921f74e9dc92ec157b",
+        "cosec-troubleshoot": "d8a2e216c7e639490c9f1d57e716dc3ef6fb8f4a8c9ad61b74700813b9c26d29"
       }
     },
     {
       "name": "CoSky",
       "url": "https://github.com/Ahoo-Wang/CoSky.git",
       "branch": "main",
-      "commit": "a981d3ceac5fd4e5102e2ae17c75aa47bf7464b6",
+      "commit": "5bfe11c8754584da8d56ddfa2ddbd59747746ff4",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -206,15 +206,15 @@
         }
       ],
       "skills": {
-        "cosky-integration": "7a3a714d793f8d55a33edcb9382b35d6f422868e9ce6569792e37d878233756f",
-        "cosky-migration": "b606e8aeb1492ab4e195adc078e17908ba4f5677a24104de72e665f284beb1e6"
+        "cosky-integration": "02dfb3a1974663641ed38a3e5fd033797d1846cfacddab99fb2ced0a3c78a75c",
+        "cosky-migration": "f67363108540d7937b8ac94dc44cee1796e7a66f67a43e96550d445625ed9a45"
       }
     },
     {
       "name": "CosId",
       "url": "https://github.com/Ahoo-Wang/CosId.git",
       "branch": "main",
-      "commit": "8b5a762d19c15a4b1ed02e0d975132666e4ed768",
+      "commit": "4883e633b6eabb93005c3caa6bdbade85da91edd",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -257,10 +257,10 @@
         }
       ],
       "skills": {
-        "cosid-manual-integration": "8edfeeb5e3228ffaf8e1989bb1901670fc337124061278478d24048427e9e721",
-        "cosid-sharding": "49ef7f6b930e1fce96587f287f6b865b3dd8dbe9fb6e6a6a8b6a21c98198ba45",
-        "cosid-spring-boot": "d61cdc43ca5e48bb9a1a965367320d841030d05f101085264cd8380bf9c6f4d9",
-        "cosid-strategy-guide": "bf4db3492d5106c303845073491e462f5799f70198819d816fb2276ffcd502b8"
+        "cosid-manual-integration": "3121704b8f34a046b9c1775dc00ddf2fe81058947276e267d1e2bccd17f56ff2",
+        "cosid-sharding": "1cf788b0528a9b249849781a1aceda53caf8f0adab0d0ccf6e8a06cffd264524",
+        "cosid-spring-boot": "ee7786bc1f6ba439e721d060442c6cf73b17ff6a19469fd4f05ea0cbf28b09d0",
+        "cosid-strategy-guide": "8f902bd30f0b6ca48d609c5730e215a6ff1d59a0e30f8c31aa31cae743c342ec"
       }
     },
     {
@@ -362,14 +362,14 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "3c6a9216d443cca9c6357845413024d37564bfd9",
+      "commit": "7037861dff7e3b5dcb7a94b63db81a42630d8615",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
         {
           "name": "ahoo-wow-skills",
           "version": "1.0.0",
-          "description": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
+          "description": "Agent Skills for downstream applications built on Wow V10, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, 9.x-to-V10 migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
           "skills": {
             "include": [
               "wow-develop",
@@ -396,10 +396,13 @@
             "migration",
             "typescript",
             "openapi",
+            "manifest",
             "code-generation",
             "client",
+            "cosec",
             "data-query",
             "analytics",
+            "clickhouse",
             "view-definition",
             "view-engine",
             "view-host"
@@ -410,7 +413,7 @@
             "capabilities": [
               "Skills"
             ],
-            "defaultPrompt": "Help me build, review, debug, operate or migrate this downstream Wow application, or write its TypeScript clients, using verifiable evidence."
+            "defaultPrompt": "Help me build, review, debug, operate or migrate this downstream Wow V10 application, write its TypeScript clients, answer business data questions from its read-only queries, or define and host its views, using verifiable evidence."
           },
           "policy": {
             "installation": "AVAILABLE",
@@ -419,26 +422,26 @@
         }
       ],
       "skills": {
-        "wow-client": "341f00dbd230f03bb236534835ff8175c1a86b9f1c4fcfd5d4765e432c728ad6",
-        "wow-data-query": "61dfb84226e133515038af81b4d9dee22b5bdf376c2e173e6759b395125deef5",
-        "wow-develop": "c448968ec6ed7090b4cdc3715caf2039ba04c424f9f34232379c4c0c0eba9659",
-        "wow-migrate": "ebf7a6d6c29ff5bdf95fe0d5a9a7ea78680fa722c0d466b25ffe88a9e1be4428",
-        "wow-operate": "443aab8f8b065af2a38a2c1e98b4148cc85f8ac61ed8f12b29885a5b009fc76e",
-        "wow-view-definition": "078c41dfffb3e45c05eca57b4ce2aef38df87fb74039603b926c2072ccbb48f6",
-        "wow-view-host": "7d49bb71e07fccfb1a7173c3fa99a25d41377aafa49652d7c0942fc3feaf7f25"
+        "wow-client": "b55bd92c44a0eb384ef5297ea90d1330111b7381514fe2597ba5b70ee39fa2e8",
+        "wow-data-query": "818fee17d6aeb44aff06887e13c368e108b998363db71da226b8f0aaacd53e14",
+        "wow-develop": "0aa28a1f6bd80a6b8ed15cb71b9e8be8a8f4e87bc6ffd0429e7de35321e77280",
+        "wow-migrate": "296bc69035ca56e7f0690fce144686a14895e16af5febb20b95eefd4c1c5fd16",
+        "wow-operate": "1864139b8bf67b8e73544f19ca59c1622046be62ffeda21f46cdd065045f17d5",
+        "wow-view-definition": "871402515325835611a9a415d5de5a1d210d863ee120ac42651b5a9e68a8be90",
+        "wow-view-host": "0e8e386b613e29b276538da68d6197bee000c562068919da153b33044a1064cf"
       }
     },
     {
       "name": "fetcher",
       "url": "https://github.com/Ahoo-Wang/fetcher.git",
       "branch": "main",
-      "commit": "150248384e60555d3c0acfd501d3afb37e7199ee",
+      "commit": "2893c2172bdbc59e6c3e84e23f6e7c66caf1f1b2",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
         {
           "name": "ahoo-fetcher-skills",
-          "description": "Skills for building with the Fetcher TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.0. Wow CQRS clients and OpenAPI client generation live in the Wow repository's skills.",
+          "description": "Skills for the Fetcher v8 TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.x. Wow CQRS clients, OpenAPI client generation, and CoSec authentication live in the Wow and CoSec repositories.",
           "skills": {
             "include": [
               "*"
@@ -467,7 +470,7 @@
             "capabilities": [
               "Skills"
             ],
-            "defaultPrompt": "Help me use Fetcher skills for TypeScript HTTP clients, decorator services, streaming, React hooks, storage, OpenAPI types, or upgrading from Fetcher 5.x to 6.0."
+            "defaultPrompt": "Help me use Fetcher skills for TypeScript HTTP clients, decorator services, streaming, React hooks, storage, OpenAPI types, or upgrading from Fetcher 5.x to 6.x."
           },
           "policy": {
             "installation": "AVAILABLE",
@@ -477,13 +480,13 @@
       ],
       "skills": {
         "fetcher-decorator-service": "97ff3d479c730bc6b2044a51c7a5fcb4748c1a3239c4c2d7f9b5a75b3a10dbf2",
-        "fetcher-eventbus": "0df174c5b49e00a44a401c5a6f4a554b207d35d69f26a2c0b608f3b2240e2712",
-        "fetcher-integration": "bbaae431fd961ae5f10a889644f46e3b17aa365fdc15e365d0c6ff1c185c13be",
-        "fetcher-llm-streaming": "405e323f2a41938569669b4e5a61bc1d6e3af5a70cf54ca6cbbc547578989100",
-        "fetcher-openai-client": "e432ad388e668a48555ba9d3e74abbe09830293918f2c0092b969f49e38488cf",
-        "fetcher-openapi-types": "4e92d5b1a0cfdc306f572afe5c271222d232688df6d0ee5c20273e5eb10a5a47",
-        "fetcher-react-hooks": "bb710dee2c2b38f59d04e6b80dcba3016544763fdb93d61fd169dc51c914eee8",
-        "fetcher-storage": "6a50fc60436868a2bb6e1b303dc22fe82f2a264fe1f52c6eb5cd41486280e749",
+        "fetcher-eventbus": "8c761860515641aa9273702f75410061c8e057b681defe3839d370559f51c85b",
+        "fetcher-integration": "4ab0a6878822b34b947997e08e88b28855a511b1e6b92a34eed14b6b8ebe71bf",
+        "fetcher-llm-streaming": "cd815a466a59aa071fbcba65cd75e84e1e5411b6e99ec795db2cb64f3fd7e4f2",
+        "fetcher-openai-client": "892e91527ea5564b7d29e45d9dc1369de3d0574068ec37e25291c339442228bd",
+        "fetcher-openapi-types": "f08b97f9bae843d5d0133638f7ffe38101ac0d4bea4d3f426b983c4bbf7726f1",
+        "fetcher-react-hooks": "3db8928c8ab8a66f24bf3549d4b74112198da3d2e3f3244fd1be40b71a09768e",
+        "fetcher-storage": "4408141dbc61e36d9ed51f331b513e04cb1860146659d46bfaa0fbcf01b145d7",
         "fetcher-v6-migration": "a67ed31544a54e97263801248a6e23be9fa839e92dbffb5a1edbe744f5fa7352"
       }
     }

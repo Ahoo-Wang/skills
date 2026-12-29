@@ -11,10 +11,10 @@ The job: the applications that call a 9.x service keep working against its V10 s
 | 9.x | V10 |
 | --- | --- |
 | `@ahoo-wang/fetcher-wow`, or a 9.x `@ahoo-wang/wow-client` | `@ahoo-wang/wow-client` of the V10 version (peers `@ahoo-wang/fetcher`, `@ahoo-wang/fetcher-eventstream`; no `fetcher-decorator`) |
-| `@ahoo-wang/fetcher-generator`, a 9.x `@ahoo-wang/wow-generator` reading the service's OpenAPI (`/v3/api-docs`, the `x-wow-*` extensions) | `@ahoo-wang/wow-generator` of the V10 version reading the service's **Manifest** (`GET /wow/manifest` or its committed `manifest/baseline.json`). The OpenAPI-to-Wow path, the `fetcher-generator` alias and `fetcher-generator.config.json` are gone; plain OpenAPI-to-TS generation remains for non-Wow APIs |
+| `@ahoo-wang/fetcher-generator`, a 9.x `@ahoo-wang/wow-generator` reading the service's OpenAPI (`/v3/api-docs`, the `x-wow-*` extensions) | `@ahoo-wang/wow-generator` of the V10 version reading the service's **Manifest** (`GET /wow/manifest` or its committed `manifest/baseline.json`). The OpenAPI-to-Wow path, the `fetcher-generator` alias and `fetcher-generator.config.json` are gone; plain OpenAPI-to-TS generation remains for non-Wow APIs. `--emit-schemas` (`emitSchemas: true`) writes `<context>/schemas.ts` (`<Context>Schemas`, `<Context>EnumDefKeys`, `<Context>EnumDefKey`, `<Context>EnumValue<K>`) replacing the removed `<context>/enums.ts`; when a body's input schema differs from its output schema, the generator emits `<Body>Input` |
 | `@ahoo-wang/fetcher-react` Wow hooks, or a 9.x `@ahoo-wang/wow-react` | `@ahoo-wang/wow-react` of the V10 version: `use*Query({ query, execute })` over a generated client's method; no hook takes a route |
 | `@ahoo-wang/fetcher-viewer` | `@ahoo-wang/wow-view-engine` with a definition and a host, rebuilt, not renamed ($wow-view-definition, $wow-view-host) |
-| The 9.x view store (`/view-store/tenant/{tenantId}/owner/{ownerId}/…`) | `@ahoo-wang/wow-view-store`'s `WowViewStore` on the V10 view store service ($wow-view-host) |
+| The 9.x view store (`/view-store/tenant/{tenantId}/owner/{ownerId}/…`) | `@ahoo-wang/wow-view-store`'s `WowViewStore` (`WowViewStoreOptions` extends `WowClientOptions`: `fetcher`, `basePath`, `defaultWaitMs`; adds `Wow-Scope` automatically for reserved owners `(shared)` / `(system)`) on the V10 view store service ($wow-view-host) |
 | `@ahoo-wang/fetcher-cosec` (CoSec 6/7) | `@ahoo-wang/cosec-fetcher` (and `@ahoo-wang/cosec-react` for React, CoSec 8), installed with `@ahoo-wang/fetcher-eventbus` and `@ahoo-wang/fetcher-storage`; no `CoSec-App-Id` header (the app comes from the token's `aud` or gateway route) |
 
 Keep every Wow package on one V10 minor (`~` or exact).
@@ -30,23 +30,23 @@ Keep every Wow package on one V10 minor (`~` or exact).
 | The aggregate-management routes: delete, recover, snapshot regeneration | The system commands each aggregate lists in the Manifest, with their routes: `DELETE /{context}/{aggregate}/{id}`, `POST /{context}/{aggregate}/{id}/wow.lifecycle.<kebab>`, `POST /{context}/{aggregate}/wow.snapshot.rebuild-snapshot` (`{"ids": [...]}`), and a context's jobs `POST /{context}/schedule/{id}/wow.schedule.{enable-job\|reschedule-job\|disable-job}`; a client sends each by its Manifest route, never a path it derives |
 | A state by id | `GET /{context}/{aggregate}/{id}/state` (`?version=`, `?at=`, `?minVersion=`, `…/state/trace`) |
 | `/dataset/…` | `GET /wow/dataset`, `/wow/dataset/{context}/{dataset}/query` |
-| `Command-Wait-Stage`, `-Context`, `-Processor`, `-Function`, `Command-Wait-Tail-*`, `Command-Wait-Timeout` | `Wow-Wait` (a plan: `accepted`, `committed`, `snapshot`, `handled([ctx/]Processor.function)`, chained with `>`), `Wow-Wait-Timeout` |
+| `Command-Wait-Stage`, `-Context`, `-Processor`, `-Function`, `Command-Wait-Tail-*`, `Command-Wait-Timeout` | `Wow-Wait` (a plan: `accepted`, `committed`, `snapshot`, `queryable`, `handled([ctx/]Processor.function)`, chained with `>`), `Wow-Wait-Timeout` |
 | `Command-Request-Id` | `Wow-Request-Id` |
 | `Command-Aggregate-Version` | `If-Match` |
 | `Command-Tenant-Id`, `Command-Owner-Id`, `Command-Aggregate-Id` | From the caller and the route; an allowed caller acts elsewhere with `Wow-Scope`, `Wow-Space` |
 | `Command-Local-First`, `Command-Type`, `Command-Header-*` | Gone; request facts the service lists in `wow.http.request-facts` |
 
-Gateways, CoSec policies and API docs keyed on the 9.x paths move too: list every rule that names a 9.x path and its V10 replacement. Where CoSec decides the requests itself, the host gives it the Manifest's route map: a command route is the action `<context>:<command>` (`shop:AddItem`, `shop:wow.lifecycle.DeleteAggregate`) on `<aggregate>/<id>` (`<aggregate>` alone for a route without an id), a service route `<context>:<route>` on `route/<route>`, and query routes stay `http:<METHOD>` on their path; with `wow.cosec.authorizer.enabled`, CoSec authorizes each command of a request by the same action, whatever its entry. A CoSec gateway loads no route map, so policies there name `http:<METHOD>` on the V10 paths.
+Gateways, CoSec policies and API docs keyed on the 9.x paths move too: list every rule that names a 9.x path and its V10 replacement (command routes reject any query parameter as 400 `wow.request.malformed`; state/trace routes reject unknown or duplicate query parameters as 400 `wow.query.invalid`). Where CoSec decides the requests itself, the host gives it the Manifest's route map: a command route is `<context>:<command>` (`shop:AddItem`, `shop:wow.lifecycle.DeleteAggregate`) on `<aggregate>/<id>` (`<aggregate>` alone on a route without `{id}`, `snapshot/<aggregate>` for `wow.snapshot.rebuild-snapshot`, `schedule/<id>` for `wow.schedule.*`; body-`@AggregateId` and `@Unaddressed` commands evaluate on `<aggregate>` at HTTP route admission and `<aggregate>/<id>` in-process under `wow.cosec.authorizer.enabled: true`, so allow both), a service route `<context>:<route>` on `route/<route>`, and query, state/trace, and `/wow/ops/*` routes stay `http:<METHOD>` on their HTTP path; `wow.cosec.authorizer.enabled` authorizes commands and operational actions in-process (and refuses startup when `wow.cosec.mode` is `gateway` or `disabled`). A CoSec gateway loads no route map, so policies there name `http:<METHOD>` on the V10 paths.
 
 ## Client code
 
 | 9.x | V10 |
 | --- | --- |
-| `new CommandClient(…).send<C>({ … headers: commandHeaders({ … }), … })` with `waitStrategy({ stage: CommandStage.SNAPSHOT })` | The generated `<Aggregate>CommandClient.<command>(id, body, { wait: WaitPlan.SNAPSHOT })` (a creation without an id: `<command>(body, …)`), or `CommandClient.wait({ command: '<context>.<aggregate>.<Command>', body, aggregateId, wait })` |
+| `new CommandClient(…).send<C>({ … headers: commandHeaders({ … }), … })` with `waitStrategy({ stage: CommandStage.SNAPSHOT })` | The generated `<Aggregate>CommandClient.<command>(id, body, { wait: WaitPlan.SNAPSHOT })` (a creation: `<command>(body, { aggregateId?, wait })`; an `idSource: 'owner'` aggregate also emits `<command>Own(body, options)`), or `CommandClient.wait({ command: '<context>.<aggregate>.<Command>', body, aggregateId, wait })` |
 | `sendAndWaitStream` | The generated `…Stream` method, or `CommandClient.stream` |
 | `QueryClientFactory`, `cartQueryClientFactory` | The generated `<Aggregate>SnapshotQueryClient`, `<Aggregate>EventQueryClient`, `<Aggregate>StateClient` |
 | `pagedState`, `listState`, `singleState` (state alone) | `paged`, `list`, `single` answer whole records; read `record.state`, or project with a literal `include` |
-| `getStateById(id)` | `<Aggregate>StateClient.get(id)` (`read(id, { minVersion })` after a command) |
+| `getStateById(id)` | `<Aggregate>StateClient.get(id)` (`get(id, { minVersion })` or `find(id, { minVersion })` after a command; `read(id, { ifNoneMatch })` for conditional `ETag` `StateReadResult`; `*Own` methods when `idSource: 'owner'`) |
 | `EventStreamQueryClient`: records of `body[]` with `bodyType` (a class name) | `EventQueryClient`: records are commits with `events[]` of `{name, revision, body}`; `name` is `<context>.<aggregate>.<Event>` |
 | `@ahoo-wang/wow-client/legacy` `Condition` | Gone: `filter.*` from `@ahoo-wang/wow-client/dsl` |
 | `DatasetDirectoryClient`, `DatasetQueryClient` | `DatasetClient` (`list()`, `dataset(context, name)`) |
@@ -56,7 +56,7 @@ Gateways, CoSec policies and API docs keyed on the 9.x paths move too: list ever
 | `useListStreamQuery`, a stream executor over `stream` | `useStreamQuery` with `execute: (query, options) => client.streamRows(query, options)`; it also returns `position`, which `requestOptions: { resume: { lastEventId } }` resumes after |
 | A cursor page through `useSingleQuery` and `setQuery({ ...query, cursor })`; `client.aggregate` in an effect | `useCursorQuery` (`items`, `hasMore`, `fetchNext()`; its query has no `cursor`) and `useAggregateQuery` |
 | A hook's error type argument `E` (`useSingleQuery<R, F, MyError>`) | Gone: `error` is an `Error` (a `WowProblemError` when the service answered with a problem), and `problem` the RFC 9457 `Problem` body it answered |
-| A failed command resolving with an error code | Every command that did not succeed rejects: a rejected one with a `CommandRejectedError` (`code`, `error`, `violations`, `result`), anything else with a `WowProblemError` |
+| A failed command resolving with an error code | Every command that did not succeed rejects: a rejected one with `CommandRejectedError` (`code`, `error`, `violations`, `result`), a `failed` result with `retry: 'none'` as `CommandFailedError` when `throwOnFailed: true`, and anything else with `WowProblemError` |
 
 ## Behaviour that changes without a type error
 
@@ -67,7 +67,8 @@ Gateways, CoSec policies and API docs keyed on the 9.x paths move too: list ever
 - **Cursors:** never hand V10 a `nextCursor` that 9.x gave: a token is bound to the sort, which V10 completes with other fields, so it is refused as `invalid-cursor`. Start again from the first page.
 - **Snapshot fields:** 9.x `eventId` and `snapshotTime` are gone; `firstEventTime`, `lastEventTime`, `operator`, `firstOperator` remain, and `tags` is `access`, the aggregate's access attributes by name.
 - **React hooks:** a change of `requestOptions` (scope, space, headers) by content runs the query again; a header value rebuilt on every render reruns it on every render.
-- **Waits:** 9.x stages map by meaning: `SENT` → `accepted`, `PROCESSED` → `committed`, `SNAPSHOT` → `snapshot` (the V10 default), `PROJECTED`, `EVENT_HANDLED`, `SAGA_HANDLED` → `handled('Processor.function')` naming the subscription, which the generated `<Context>Contract.Wait` builders list.
+- **Read freshness:** query responses carry `Wow-Freshness` (`'current' | 'rebuilding' | 'behind' | 'unknown'`); read it via `QueryOptions.onFreshness` (`ReadFreshness`).
+- **Waits:** 9.x stages map by meaning: `SENT` → `accepted`, `PROCESSED` → `committed`, `SNAPSHOT` → `snapshot` (the V10 default, or `queryable` when waiting for a separate snapshot query copy such as Elasticsearch), `PROJECTED`, `EVENT_HANDLED`, `SAGA_HANDLED` → `handled('Processor.function')` naming the subscription, which the generated `<Context>Contract.Wait` builders list.
 
 ## Steps and gates
 

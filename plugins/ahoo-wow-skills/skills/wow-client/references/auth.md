@@ -24,11 +24,11 @@ export const orders = new OrderCommandClient({ fetcher });
 ```
 
 - Without a `tokenRefresher` the configurer sends no token, only the device and request headers. A 401 is refreshed and retried once only for CoSec's `token-expired` (or a 401 without CoSec's problem); `token-invalid` and `token-revoked` remove the stored pair; only a 401 from the refresh route ends the session. A 403 `scope-rejected` (a token for another app, a space without a role) goes to `onScopeRejected`, else `onForbidden`. Confirm the options in the installed `@ahoo-wang/cosec-fetcher`.
-- A 401 `wow.auth.unauthenticated` is a missing or expired token; 403 `wow.auth.forbidden` the caller may not do it (a role, a tenant, a `Wow-Scope` it may not use), `wow.aggregate.forbidden` a creation of another owner's aggregate (any other command on one is 404 `wow.aggregate.not-found`, as a missing aggregate is).
+- A 401 `wow.auth.unauthenticated` is a missing or expired token; 403 `wow.auth.forbidden` the caller may not do it (a role, a tenant, a `Wow-Scope` it may not use); 403 `wow.aggregate.forbidden` a creating command outside the caller's reach, or a command on an existing aggregate that the caller may read (under an access policy) but may not change (an aggregate the caller cannot read answers 404 `wow.aggregate.not-found`, indistinguishable from a missing one).
 
 ## Acting elsewhere: scope and space
 
-`RequestOptions.scope` sends `Wow-Scope` (a tenant, an owner; a command sets `targetScope: { tenantId?, ownerId?, spaceId? }` instead; a tenant alone keeps the caller's own owner and space, and `null` names none) and is honoured only for a caller the service lets act across scopes (an administrator, a service identity); `space` sends `WowClientOptions.spaceHeader` (`Wow-Space` by default), one of the caller's own spaces; for a CoSec service set `spaceHeader: 'CoSec-Space-Id'` (or let `CoSecConfigurer`'s `spaceIdProvider` send `CoSec-Space-Id`). Leave both out for an ordinary user.
+`RequestOptions.scope` sends `Wow-Scope` (a tenant, an owner; a command sets `targetScope: { tenantId?, ownerId?, spaceId? }` instead; a tenant alone keeps the caller's own owner and space, and `null` names none) and is honoured only for a caller the service lets act across scopes (an administrator, a service identity); `space` sends `WowClientOptions.spaceHeader` (`Wow-Space` by default), one of the caller's own spaces. On a `wow-cosec` host, `CoSec-Space-Id` is the host's space header (and what its OpenAPI document lists), and sending `Wow-Space` is refused with `400 wow.request.malformed` naming `CoSec-Space-Id`: set `spaceHeader: 'CoSec-Space-Id'` on the client or via `setWowClientOptions(fetcher, { spaceHeader: 'CoSec-Space-Id' })` (or let `CoSecConfigurer`'s `spaceIdProvider` send `CoSec-Space-Id`). Leave both out for an ordinary user.
 
 ## Request facts
 
@@ -36,4 +36,4 @@ The service records `app_id`, and on its public port the client's IP and user ag
 
 ## On a server
 
-A Server Component, route handler or BFF creates a Fetcher per request that carries the user's credentials, never the process-wide default Fetcher, so one user's token never reaches another's request.
+A Server Component, route handler or BFF creates a Fetcher per request that carries the user's credentials, never the process-wide default Fetcher, so one user's token never reaches another's request. `setWowClientOptions(fetcher, defaults)` stores defaults (`basePath`, `defaultWaitMs`, `spaceHeader`) in a `WeakMap` keyed by `Fetcher`, keeping per-request instances isolated.

@@ -3,7 +3,7 @@
   "name": "ahoo-cosky-skills",
   "displayName": "Ahoo CoSky Skills",
   "description": "CoSky skills for connecting Spring Boot applications to a CoSky 8 server for configuration and service discovery, and for moving applications and their Configs from CoSky 5.x/6.x to 8.0.",
-  "version": "1.0.0+795ceaaf4509",
+  "version": "1.0.0+664c59656b15",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Help me connect a Spring Boot service to CoSky 8, or move services and their Configs from CoSky 6.x to 8.0."

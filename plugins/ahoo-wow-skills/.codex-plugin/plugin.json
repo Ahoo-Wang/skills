@@ -1,7 +1,7 @@
 {
   "name": "ahoo-wow-skills",
-  "description": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
-  "version": "1.0.0+b119c40813cb",
+  "description": "Agent Skills for downstream applications built on Wow V10, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, 9.x-to-V10 migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
+  "version": "1.0.0+abcbffc6dfb5",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"
@@ -24,10 +24,13 @@
     "migration",
     "typescript",
     "openapi",
+    "manifest",
     "code-generation",
     "client",
+    "cosec",
     "data-query",
     "analytics",
+    "clickhouse",
     "view-definition",
     "view-engine",
     "view-host"
@@ -35,14 +38,14 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Ahoo Wow Skills",
-    "shortDescription": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
-    "longDescription": "Agent Skills for downstream applications built on Wow, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, breaking migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
+    "shortDescription": "Agent Skills for downstream applications built on Wow V10, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, 9.x-to-V10 migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
+    "longDescription": "Agent Skills for downstream applications built on Wow V10, the reactive DDD, Event Sourcing and CQRS framework: building, reviewing, debugging and operating Wow services, 9.x-to-V10 migrations, TypeScript clients generated from the Manifest or written by hand, answering business data questions from a running service's read-only queries, and writing and hosting Wow View Engine views.",
     "developerName": "Ahoo Wang",
     "category": "Development",
     "capabilities": [
       "Skills"
     ],
     "websiteURL": "https://github.com/Ahoo-Wang/skills",
-    "defaultPrompt": "Help me build, review, debug, operate or migrate this downstream Wow application, or write its TypeScript clients, using verifiable evidence."
+    "defaultPrompt": "Help me build, review, debug, operate or migrate this downstream Wow V10 application, write its TypeScript clients, answer business data questions from its read-only queries, or define and host its views, using verifiable evidence."
   }
 }

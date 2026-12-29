@@ -1,6 +1,6 @@
 # Ahoo Fetcher Skills
 
-Skills for building with the Fetcher TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.0. Wow CQRS clients and OpenAPI client generation live in the Wow repository's skills.
+Skills for the Fetcher v8 TypeScript ecosystem: the core HTTP client, decorator services, typed event buses, persisted storage, SSE/LLM streaming, OpenAI chat completions, OpenAPI types and React hooks, plus upgrading from Fetcher 5.x to 6.x. Wow CQRS clients, OpenAPI client generation, and CoSec authentication live in the Wow and CoSec repositories.
 
 ## Skills
 
@@ -16,7 +16,7 @@ Skills for building with the Fetcher TypeScript ecosystem: the core HTTP client,
 
 ## Suggested Prompts
 
-- Help me use Fetcher skills for TypeScript HTTP clients, decorator services, streaming, React hooks, storage, OpenAPI types, or upgrading from Fetcher 5.x to 6.0.
+- Help me use Fetcher skills for TypeScript HTTP clients, decorator services, streaming, React hooks, storage, OpenAPI types, or upgrading from Fetcher 5.x to 6.x.
 
 ## Source
 

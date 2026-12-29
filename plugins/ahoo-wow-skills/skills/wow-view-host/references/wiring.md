@@ -1,6 +1,13 @@
 # Wiring
 
-In depth: [Host the engine](https://wow.ahoo.me/typescript/view-engine/host) (engine, `ViewHost`, `bind`, the router port, navigation, embeds, messages, the testing entry); member signatures in the [wow-view-engine reference](https://wow.ahoo.me/reference/typescript/wow-view-engine/). Two complete hosts to read: the ops console over the V10 ops service (`platform/ops/console/src/views/engine.ts`, `bindings.ts`, `parkedActions.ts`, `parkedCommands.ts`, and `src/app/OpsHost.tsx`) and the Storybook walkthrough (`typescript/storybook/stories/view-engine/integration/`). Confirm signatures in the installed typings: a release candidate may change any of them; from 10.0.0 on a release may add some, and only a major one breaks the public surface (its notes list each break), the experimental entry `@ahoo-wang/wow-view-engine/spi` apart.
+In depth: [Host the engine](https://wow.ahoo.me/typescript/view-engine/host) (engine, `ViewHost`, `bind`, the router port, navigation, embeds, messages, the testing entry); member signatures in the [wow-view-engine reference](https://wow.ahoo.me/reference/typescript/wow-view-engine/). Two complete hosts to read: the ops console over the V10 ops service (`platform/ops/console/src/views/engine.ts`, `bindings.ts`, `parkedActions.ts`, `parkedCommands.ts`, and `src/app/OpsHost.tsx`) and the Storybook walkthrough (`typescript/storybook/stories/view-engine/integration/`). Confirm signatures in the installed typings: a release candidate may change any of them; from 10.0.0 on a release may add some, and only a major one breaks the frozen public surface (its notes list each break), while `@experimental` declarations (such as `@ahoo-wang/wow-view-engine/testing` and `@ahoo-wang/wow-view-engine/spi`) may change in a minor release.
+
+Choose the entry slice for the embedding level you need:
+
+- **L1 direct embed (`@ahoo-wang/wow-view-engine/ui/embed` + `@ahoo-wang/wow-view-engine/embed.css`):** `QuickTable`, `QuickAnalysis`, `EmbeddedView`, charts, tables, cards, and filters without `react-grid-layout` or `@dnd-kit` dependencies or a full host shell.
+- **L2 convenience app (`@ahoo-wang/wow-view-engine/ui/workbench`):** `createWowViewApp` wraps `ViewEngine` + `<ViewHost app={app} />` (also exports `DataWorkbench`, `DatasetWorkbench`, `DatasetPlaza`, `RecordKanban`, `ViewManager`, `bind`, `bindEntity`, and `datasetBindings`).
+- **L3 dashboards & full host (`@ahoo-wang/wow-view-engine/ui/dashboard` or `@ahoo-wang/wow-view-engine/ui` + `@ahoo-wang/wow-view-engine/styles.css`):** `DashboardWorkbench`, `EmbeddedDashboard`, `DashboardGrid`, content panels, and `DashboardEditExtensions`.
+- **Host extension bridge (`@ahoo-wang/wow-view-engine/react/surface-host`):** zero-engine React entry (`ViewSurfaceHostContext`, `SurfaceScope`, `useSurfaceHost`, `useRegisterMountedSurface`, `useRegisterMountedActionController`, and the `ViewSurfaceHost` port passed to `<ViewHost surfaceHost={...}>`) so host extensions such as `@ahoo-wang/wow-ai-tools`, command palettes, or KeepAlive/hidden-tab scopes observe mounted surfaces without bundling the engine.
 
 ## Sources: where each resource's rows come from
 
@@ -88,7 +95,7 @@ export const engine = new ViewEngine({
 });
 ```
 
-- **One engine for the application**, never one per page or per language: pages share its queries, preferences and descriptors, and a language change only redraws.
+- **One engine for the application**, never one per page or per language: pages share its queries, preferences and descriptors, and a language change only redraws. When the signed-in caller or space changes, call `engine.forgetCaller()` (and `datasets.forgetCaller()` when using `DatasetResources`) so cached view lists, preferences, and reference labels never carry across callers.
 - Two definitions over one model share a source key (`definition.source`) and one source.
 - Leave `limits` alone: the queue makes room for a board's panels by itself, and the descriptor supplies the server's budgets. Pass a limit only to go lower.
 - Without `onIssue`, a development build prints admission findings per resource with how to fix them; they belong in the definition's `admit` test, not in a handler that hides them.
@@ -207,6 +214,8 @@ export function Places() {
 ```
 
 Use the host's own link and sidebar components in place of `<a>`; the engine has no page shell. A page that already has a `<main>` passes `landmark="region"` to the workbench.
+
+A saved view opens with its condition editor folded, unless its author left a condition blank; a new one opens with it out; a drilled-into or handed-over view nobody saved opens folded. A host that wants another start for some views, or keeps the reader's choice, passes `DataWorkbench` a `defaultEditorOpen` function (`(view: EditorFoldTarget) => boolean | undefined`, asked while rendering; `undefined` keeps the default) and stores what `onEditorOpenChange(open, detail)` tells it: `detail` (`EditorOpenChangeDetail`) names the view (`instanceId`, `null` while never saved, and `kind`) and whether the title bar's `toggle` or a `way-out` button did it. Store the choice only when `detail.view.instanceId !== null`, and return `undefined` when `view.instanceId === null`: new, drilled-into and handed-over views all share that `null`, so any other answer overrides them all at once. `editorOpen` is only for a host that holds the fold itself.
 
 Give the workbench a definite height — `height`, not `min-height`. It fills its container and keeps its pager at the bottom; in a container that only grows with its content it falls back to a 36rem floor (`--fve-workbench-min-height`) and the document scrolls on top of the table. Make the shell the viewport's height, the top bar fixed, and the content area the rest:
 

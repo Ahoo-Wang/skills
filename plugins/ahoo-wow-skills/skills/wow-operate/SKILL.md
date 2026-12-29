@@ -49,7 +49,7 @@ Otherwise say this Skill does not apply and stop using it.
 | Ops Console, failure ledger, parked aggregate retry/skip, webhooks, subscription lag/pause/stall/rename/rewind, on-demand schedules, dropping unplanned query indexes | `references/ops-and-subscriptions.md` |
 | Rolling upgrades (`10.N` + `10.N+1`), snapshot `stateRevision` rebuilds, targeted rebuild requests, removed snapshot table `generation` renewal, access walks, projection replay, backups | `references/upgrades-and-rebuilds.md` |
 | Backend operations and store-specific troubleshooting: PostgreSQL, MongoDB (replica sets, sharding), Kafka (topics, partitions, command intake, offset gaps), ClickHouse, Elasticsearch | `references/backends-triage.md` |
-| Scaling, partition sizing, backpressure limits, Actuator health groups, fatal JVM errors, ended loops, Micrometer/OTel metrics, OTel Collector sizing, alerting | `references/scaling-and-observability.md` |
+| Scaling, partition sizing, backpressure limits, Actuator health groups, fatal JVM errors, ended loops, Micrometer/OTel metrics, OTel Collector sizing, alerting, `Wow-Freshness: behind` triage | `references/scaling-and-observability.md` |
 
 Load the one reference the job needs first, and a second only when the task spans both areas.
 
@@ -58,6 +58,14 @@ Load the one reference the job needs first, and a second only when the task span
 - Every recommendation must state: (1) read-only verification before acting, (2) exact authorized action and blast radius, (3) post-action confirmation signal (metric, log line, or health state), and (4) rollback or fallback path.
 - Never claim a command was executed or a cluster is healthy unless you observed its output.
 - Operations guide: https://wow.ahoo.me/operate/ and HTTP / Error Code references: https://wow.ahoo.me/reference/.
+
+## Related Skills
+
+- $wow-develop: writing or reviewing V10 domain code, handlers, tests, and Manifest changes.
+- $wow-migrate: migrating a 9.x service, client, or stored data to V10.
+- $wow-data-query: answering ad-hoc business questions from live service queries.
+- $wow-view-definition: defining views, system views, and boards for View Engine.
+- $wow-view-host: wiring View Engine, datasets, view stores, and declared actions into a host app.
 
 ## When this Skill is wrong
 
