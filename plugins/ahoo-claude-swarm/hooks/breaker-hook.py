@@ -494,7 +494,8 @@ class _Command:
 
     @property
     def program(self) -> str:
-        return os.path.basename(self.argv[0]) if self.argv else ""
+        """Its name in small letters: a Mac starts `Circuit-Breaker.py` and `GIT` as well."""
+        return os.path.basename(self.argv[0]).lower() if self.argv else ""
 
 
 class _State:
@@ -856,21 +857,25 @@ def _unwrap(cmd: _Command) -> _Command:
 
 _SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh", "fish")
 _SHELL_OPTIONS = ("oO", ("--rcfile", "--init-file"))
-_PYTHON_OPTIONS = ("WXcm", ())
+_PYTHON_OPTIONS = ("WXcm", ("--check-hash-based-pycs",))
 _STDIN_NAMES = ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
 _FD_PATH_RE = re.compile(r"\A(?:/dev|/proc/self)/fd/\d+\Z")  # what the shell has opened for it, as by `3<<EOF`
 
 
 def _shell_options(args: list) -> tuple[list, list]:
-    """_options() for a shell, which takes back by `+` what `-` sets: `bash +x +o posix -c '...'`. `+x` keeps its sign."""
+    """_options() for a shell, which takes back by `+` what `-` sets: `bash +x +o posix -c '...'`. `+x` keeps its sign,
+    but nothing takes `-c` back: `bash +c '...'` runs that line as well. A `+` alone is an option that sets nothing."""
     found, i = [], 0
-    while i < len(args) and args[i][:1] in ("-", "+") and args[i] not in ("-", "+"):
+    while i < len(args) and args[i][:1] in ("-", "+") and args[i] != "-":
+        if args[i] == "+":
+            i += 1
+            continue
         if args[i] == "--":
             i += 1
             break
         sign = args[i][0]
         options, i = _option_at(args, i, *_SHELL_OPTIONS)
-        found += options if sign == "-" else [(sign + name[1:], value) for name, value in options]
+        found += [(name if sign == "-" or name == "-c" else sign + name[1:], value) for name, value in options]
     return found, args[i:]
 
 
@@ -997,7 +1002,7 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
 
 
 def _is_python(program: str) -> bool:
-    return re.match(r"python(?:3(?:\.\d+)?)?\Z", program) is not None
+    return re.match(r"python(?:3(?:\.\d+)?)?\Z", program.lower()) is not None
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1154,12 +1159,19 @@ def _has_dangerous_config(opts: list) -> bool:
     return any(_is_dangerous_git_config_key(key) for key, _ in _git_configs(opts))
 
 
-# The variables by which git runs another program, or reads another file. GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM do so as
-# well, but for /dev/null, which only leaves something out.
+# The variables by which git runs another program, or reads another file.
 _GIT_PROGRAM_VARIABLES = (
     "GIT_CONFIG", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_PROXY_COMMAND", "GIT_EXEC_PATH", "GIT_SHALLOW_FILE",
-    "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS", "XDG_CONFIG_HOME", "HOME",
+    "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "SSH_ASKPASS", "XDG_CONFIG_HOME", "HOME",
 )
+# Those that do so as well, but for these values, which only leave something out.
+_GIT_BENIGN_VALUES = {
+    "GIT_CONFIG_GLOBAL": ("/dev/null",),
+    "GIT_CONFIG_SYSTEM": ("/dev/null",),
+    "GIT_PAGER": ("", "cat", "/bin/cat", "/usr/bin/cat"),
+    "GIT_EDITOR": ("true", ":", "/usr/bin/true", "/bin/true"),
+    "GIT_SEQUENCE_EDITOR": ("true", ":", "/usr/bin/true", "/bin/true"),
+}
 # Those of them that are exported already, so that `HOME=/x; git status` changes them for git as well.
 _EXPORTED_VARIABLES = ("HOME", "XDG_CONFIG_HOME")
 
@@ -1188,7 +1200,7 @@ def _env_tamper(env: dict) -> tuple[str, bool]:
         keys = [value] if name.startswith("GIT_CONFIG_KEY_") else []
         if name == "GIT_CONFIG_PARAMETERS":
             keys = _parameter_keys(value)
-        elif name in _GIT_PROGRAM_VARIABLES or (name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") and value != "/dev/null"):
+        elif name in _GIT_PROGRAM_VARIABLES or (name in _GIT_BENIGN_VALUES and value not in _GIT_BENIGN_VALUES[name]):
             found.append((name, False))
         for key in keys:
             if not _is_literal(key):
@@ -1693,6 +1705,14 @@ def _braces(word: str) -> list[str]:
 
 # Where a line asks for the git directory: `"$(git rev-parse --git-common-dir)"/config`, `"$GIT_DIR"/hooks`.
 _GIT_DIR_RE = re.compile(r"--(?:absolute-)?git-(?:common-)?dir\b|\bGIT_(?:COMMON_)?DIR\b")
+# A variable that is given just that directory, and not a path in it: `GD=$(git rev-parse --git-dir)`.
+_GIT_DIR_ASSIGN_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*=\s*['\"]?"
+    r"(?:\$\([^)\n]*--(?:absolute-)?git-(?:common-)?dir\b[^)\n]*\)"
+    r"|`[^`\n]*--(?:absolute-)?git-(?:common-)?dir\b[^`\n]*`"
+    r"|\$\{?GIT_(?:COMMON_)?DIR\}?)"
+    r"/*['\"]?(?=\s|[;&|)\n]|\Z)"
+)
 
 
 def _named_state(word: str, reach: int, line: str = "") -> str:
@@ -1703,13 +1723,21 @@ def _named_state(word: str, reach: int, line: str = "") -> str:
     """
     parts = [part for part in word.lower().split("/") if part not in ("", ".")]
     in_git_dir = _GIT_DIR_RE.search(line) is not None
+    git_dir_vars = {"git_dir", "git_common_dir"}  # in small letters, like the parts
+    if in_git_dir:
+        git_dir_vars.update(m.group(1).lower() for m in _GIT_DIR_ASSIGN_RE.finditer(line))
 
     def is_named(name: str, part: str) -> bool:
         return part == name or (_GLOB_RE.search(part) is not None and _globbed(name, part))
 
     for i, part in enumerate(parts):
         holder, is_last = parts[i - 1] if i else "", i + 1 == len(parts)
-        is_in_git = holder == ".git" or (in_git_dir and "$" in holder)
+        var_match = _NAME_RE.fullmatch(holder)
+        is_in_git = (
+            holder == ".git"
+            or (var_match is not None and (var_match.group(1) or var_match.group(2)) in git_dir_vars)
+            or (in_git_dir and _SUBST_WORD_RE.fullmatch(holder) is not None)
+        )
         says_enough = part == "collab" or is_in_git or len(re.match(r"[^*?\[\]]*", part).group()) >= 3
         if says_enough and is_named("collab", part):
             if is_last and reach != _ITSELF:
@@ -1976,7 +2004,9 @@ _INSTEAD = {
     "core.pager": "\nWithout a pager: git --no-pager ...",
     "GIT_PAGER": "\nWithout a pager: git --no-pager ...",
     "core.editor": "\nWithout an editor: GIT_EDITOR=true git ...",
+    "GIT_EDITOR": "\nWithout an editor: GIT_EDITOR=true git ...",
     "sequence.editor": "\nWithout an editor: GIT_SEQUENCE_EDITOR=true git ...",
+    "GIT_SEQUENCE_EDITOR": "\nWithout an editor: GIT_SEQUENCE_EDITOR=true git ...",
 }
 
 
@@ -2725,32 +2755,60 @@ def _judge_open_git(cb, line: str, cmd: _Command) -> dict:
 _FORGE_PROGRAMS = ("gh", "glab", "gt", "tea")
 
 
-# What is judged as well behind a program that nobody here knows, next to an interpreter and a shell with `-c`.
-_LAUNCHED = ("circuit-breaker.py", "push-gate.py", "git", "ship.sh", "ship-gate.sh", "leak-scan.sh", "claude-run.sh")
+# What is judged as well behind a program that nobody here knows, next to an interpreter, a shell that is given commands,
+# and what _unwrap() takes off.
+_LAUNCHED = (
+    "circuit-breaker.py", "push-gate.py", "git", "ship.sh", "ship-gate.sh", "leak-scan.sh", "claude-run.sh", "claude",
+)
+_LAUNCHABLE_WRAPPERS = frozenset(_WRAPPERS) | frozenset(("timeout", "gtimeout", "arch", "coproc"))
+# Modules of Python that start none of the programs that their arguments name.
+_PLAIN_MODULES = ("py_compile", "json.tool", "pytest", "unittest")
 MAX_LAUNCHED = 16  # how many commands among the arguments of one program are looked at
+
+
+def _may_launch(cmd: _Command) -> bool:
+    """Whether a program may start what its arguments name, and nothing else here looks at that. Python does so only by a
+    module: `python3 -m pipenv run git push`."""
+    program = cmd.program
+    if _is_python(program):
+        # The first of these two ends the options of Python itself: a `-c` behind `-m MODULE` is one of the module.
+        opts = _options(cmd.argv[1:], *_PYTHON_OPTIONS)[0]
+        name, module = next((opt for opt in opts if opt[0] in ("-c", "-m")), ("", ""))
+        return name == "-m" and module not in _PLAIN_MODULES
+    return program not in _MODELED and not (program[:1] == "g" and program[1:] in _GNU_MODELED)
+
+
+def _is_launchable(cmd: _Command, i: int) -> bool:
+    """Whether a command that is worth a look may begin at this word of another one."""
+    base = os.path.basename(cmd.argv[i]).lower()
+    if base in _SHELLS:
+        has_line = any(name == "-c" for name, _ in _shell_options(cmd.argv[i + 1 :])[0])
+        return has_line or bool(cmd.stdin_bodies) or cmd.before in _PIPES or _reads_program(cmd.but(cmd.argv[i:]))
+    return base in _LAUNCHED or base in _LAUNCHABLE_WRAPPERS or base in _SCRIPT_RUNNERS or _is_python(base)
 
 
 def _judge_launched(cb, state: _Protected | None, line: str, cmd: _Command, depth: int) -> dict:
     """The strictest answer to what a program may start of which nobody here knows that it does: `uv run git push`."""
-    program, args, worst = cmd.program, cmd.argv[1:], {}
-    if _is_python(program) or program in _MODELED or (program[:1] == "g" and program[1:] in _GNU_MODELED):
+    if not _may_launch(cmd):
         return {}
-    starts = []
-    for i, arg in enumerate(args):
-        base = os.path.basename(arg)
-        has_line = base in _SHELLS and any(name == "-c" for name, _ in _shell_options(args[i + 1 :])[0])
-        if base in _LAUNCHED or _is_python(base) or has_line:
-            starts.append(i)
+    worst, runs = {}, []
+    starts = [i for i in range(1, len(cmd.argv)) if _is_launchable(cmd, i)]
     if len(starts) > MAX_LAUNCHED:  # too much to look at: then the words alone decide, as for what cannot be parsed
         return _judge_unparsed(cb, line, cmd.cwd)
     for i in starts:
         try:
-            runs = _executed(cmd.but(args[i:]))
+            runs += _executed(cmd.but(cmd.argv[i:]))
         except (ValueError, RecursionError):
             worst = _stricter(worst, _judge_unparsed(cb, line, cmd.cwd))
+    for arg in cmd.argv[1:] if cmd.program == "tmux" else ():
+        if arg.startswith("-") or not re.search(r"\s", arg):
             continue
-        for found in [one for run in runs for one in _attempt(_aliased, run) or [run]]:
-            worst = _stricter(worst, _judge_run(cb, state, line, found, depth + 1))
+        try:
+            runs += _executed(cmd.but(["sh", "-c", arg]))  # it gives such a text to a shell
+        except (ValueError, RecursionError):
+            pass  # or it is the title of a session, which may be any text
+    for found in [one for run in runs for one in _attempt(_aliased, run) or [run]]:
+        worst = _stricter(worst, _judge_run(cb, state, line, found, depth + 1))
     return worst
 
 
@@ -2763,7 +2821,8 @@ def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, 
         return {}  # their words are text, quoted or not: `record-outcome.sh -N first git push rejected`
     worst = _judge_launched(cb, state, line, cmd, depth) if depth < _MAX_DEPTH else {}
     args = cmd.argv[1:]
-    behind = [_options(args[i + 1 :], *_GIT_OPTIONS)[1] for i, arg in enumerate(args) if os.path.basename(arg) == "git"]
+    gits = [i for i, arg in enumerate(args) if os.path.basename(arg).lower() == "git"]
+    behind = [_options(args[i + 1 :], *_GIT_OPTIONS)[1] for i in gits]
     is_push = any(rest[:1] and rest[0] in _PUSH_KINDS for rest in behind)
     if not is_push:
         # Elsewhere the words may be text: what is a program itself, others here judge, and a test only has it in its name.
@@ -2778,19 +2837,24 @@ def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, 
 
 
 # The scripts that decide over the guards, and what stands between the parts of a text that a program puts together.
-_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)\.py", re.IGNORECASE)
+_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)(?:\.py)?", re.IGNORECASE)
 _TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
 
 
 def _names_guard_script(cmd: _Command) -> bool:
     """Whether Python is given a program or a module, and with it one of these scripts, which it may run in itself: as in
-    `python3 -m runpy circuit-breaker.py override`. There no command shows what the script is asked for."""
+    `python3 -m runpy circuit-breaker.py override`. There no command shows what the script is asked for. `-m py_compile`
+    runs none of them."""
     if not _is_python(cmd.program):
         return False
     opts = _options(cmd.argv[1:], *_PYTHON_OPTIONS)[0]
     if not any(name in ("-c", "-m") for name, _ in opts) and not cmd.stdin_bodies and not _reads_program(cmd):
         return False
-    if any(name == "-m" and value.lower() in ("circuit-breaker", "push-gate") for name, value in opts):
+    modules = [value for name, value in opts if name == "-m"]
+    has_code = any(name == "-c" for name, _ in opts) or bool(cmd.stdin_bodies) or _reads_program(cmd)
+    if modules == ["py_compile"] and not has_code:
+        return False
+    if any(module.lower() in ("circuit-breaker", "push-gate") for module in modules):
         return True
     texts = [_inline_code(cmd)] + cmd.argv[1:]
     return any(_GUARD_SCRIPT_RE.search(text) or _GUARD_SCRIPT_RE.search(_TEXT_SEAM_RE.sub("", text)) for text in texts)
@@ -2813,7 +2877,7 @@ def _judge_program(cb, cmd: _Command) -> dict:
     if name:
         return _refuse_variable(name)
     words = " ".join(re.findall(r"[\w./:@=+-]+", code))
-    call = re.search(r"\S*circuit-breaker\.py\b.*", words)
+    call = re.search(r"\S*circuit-breaker\.py\b.*", words, re.IGNORECASE)
     worst = _judge_circuit_breaker(cmd.but(call.group().split())) if call else {}
     if _CODE_PUSH_RE.search(words) and _in_swarm(cb, code, cmd.cwd):
         detail = "a program text starts this push, so nobody can tell which commit it is about"
@@ -3948,7 +4012,7 @@ _NO_VERDICT = (0, 124, 126, 127, 130, 137, 143)
 
 def _runs_tests(argv: list) -> str:
     """`pytest` or `other` when this is a known test runner, else an empty string."""
-    program, args = os.path.basename(argv[0]) if argv else "", argv[1:]
+    program, args = os.path.basename(argv[0]).lower() if argv else "", argv[1:]
 
     def words(*with_value: str) -> list:
         """The arguments that are neither options nor, behind one of `with_value`, the value of one."""
@@ -3969,7 +4033,7 @@ def _runs_tests(argv: list) -> str:
     if program in ("pytest", "py.test"):
         return "pytest"
     if _is_python(program):
-        module = dict(_options(args, "WXcm")[0]).get("-m", "")
+        module = dict(_options(args, *_PYTHON_OPTIONS)[0]).get("-m", "")
         if module == "pytest":
             return "pytest"
         ok = module == "unittest"

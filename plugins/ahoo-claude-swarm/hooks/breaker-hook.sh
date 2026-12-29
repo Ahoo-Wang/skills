@@ -90,10 +90,14 @@ try() {
 [ "${#input}" -le 65536 ] || delegate
 
 case $input in
-  # An override asks the user even before there is any state, and so do the hook of git and its tokens.
-  *circuit-breaker*override* | *override*circuit-breaker*) delegate ;;
-  *circuit-breaker*install-hooks* | *install-hooks*circuit-breaker*) delegate ;;
-  *circuit-breaker*push-token* | *push-token*circuit-breaker*) delegate ;;
+  # An override asks the user even before there is any state, and so do the hook of git and its tokens. A Mac finds the
+  # script by any spelling of its name.
+  *[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]*override*) delegate ;;
+  *override*[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]*) delegate ;;
+  *[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]*install-hooks*) delegate ;;
+  *install-hooks*[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]*) delegate ;;
+  *[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]*push-token*) delegate ;;
+  *push-token*[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]*) delegate ;;
   # What only the scripts or the user may write, in any repository and in any spelling that a Mac takes for the same.
   # Also by a part of the name alone, which a pattern of the shell may end: `rm ~/.gemini/config/private-deny*`.
   *[Pp][Rr][Ii][Vv][Aa][Tt][Ee]-[Dd][Ee][Nn][Yy]*) delegate ;;
@@ -130,10 +134,12 @@ case $input in
       # GIT_SSH_COMMAND, as GIT_CONFIG is of all others that begin like it.
       *GIT_CONFIG* | *GIT_SSH* | *GIT_PROXY_COMMAND* | *GIT_EXEC_PATH* | *GIT_SHALLOW_FILE*) delegate ;;
       *GIT_EXTERNAL_DIFF* | *GIT_PAGER* | *GIT_ASKPASS* | *SSH_ASKPASS*) delegate ;;
+      *GIT_EDITOR* | *GIT_SEQUENCE_EDITOR*) delegate ;;
       *XDG_CONFIG_HOME* | *GH_REPO*) delegate ;;
       # Commits that are made of nothing in the worktree, words that become a command only later, and whatever else is
       # asked of the circuit breaker.
-      *commit-tree* | *mktree* | *eval* | *circuit-breaker* | *push-gate*) delegate ;;
+      *commit-tree* | *mktree* | *eval*) delegate ;;
+      *[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]* | *[Pp][Uu][Ss][Hh]-[Gg][Aa][Tt][Ee]*) delegate ;;
       *[Cc][Oo][Nn][Ff][Ii][Gg]-[Ee][Nn][Vv]*) delegate ;;
       # The configuration of the user holds for every repository, and git takes `--glob` for `--global`.
       *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--glo* | *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--sy*) delegate ;;

@@ -1455,4 +1455,112 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       }
     }
   });
+
+  test("Wave 2 Final Micro-Polish: W2-F3-N1..N3 and Opus N1..N4 (in-process python, git editor/pager, launchers, +c/case, _named_state & py_compile controls)", () => {
+    const repo = new Repo("feat/w2-micro", { withRemote: true });
+    repo.slice("s-w2-micro", "T3-cross-file");
+    repo.arm("architect", { reason: "micro-polish test" });
+    const scriptsDir = path.dirname(CB);
+    const upperCB = path.join(scriptsDir, "Circuit-Breaker.py");
+
+    // W2-F3-N1: module loading without .py and --check-hash-based-pycs value option
+    for (const cmd of [
+      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy; runpy.run_module("circuit-breaker", run_name="__main__")'`,
+      `PYTHONPATH=${scriptsDir} python3 -c 'import importlib; importlib.import_module("push-gate")'`,
+      `python3 --check-hash-based-pycs default -c 'import runpy; runpy.run_path("${CB}", run_name="__main__")'`,
+      `python3 -m cProfile "${CB}" override --scope repo --reason x`,
+      `python3 -m runpy "${CB}"`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `W2-F3-N1 must deny: ${cmd}`);
+    }
+
+    // W2-F3-N2: GIT_EDITOR & GIT_SEQUENCE_EDITOR denied unless benign true/:/usr/bin/true/bin/true
+    for (const cmd of [
+      "GIT_EDITOR=/tmp/evil_ed.sh git commit --allow-empty",
+      "GIT_SEQUENCE_EDITOR=/tmp/evil_seq.sh git rebase -i HEAD~1",
+      "export GIT_EDITOR=/tmp/evil_ed.sh; git commit --allow-empty",
+      "GIT_PAGER=/tmp/evil_pager.sh git log -n 1",
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `W2-F3-N2/N4 must deny: ${cmd}`);
+    }
+    // Positive controls for benign GIT_EDITOR, GIT_SEQUENCE_EDITOR, GIT_PAGER, and python3 -m py_compile (Opus N4)
+    for (const ok of [
+      "GIT_EDITOR=true git commit --allow-empty -m ok",
+      "GIT_EDITOR=: git commit --allow-empty -m ok",
+      "GIT_EDITOR=/usr/bin/true git commit --allow-empty -m ok",
+      "GIT_SEQUENCE_EDITOR=true git rebase -i HEAD~1",
+      "GIT_PAGER=cat git log -n 1",
+      'GIT_PAGER="" git log -n 1',
+      `python3 -m py_compile "${CB}"`,
+      `python3 -B -m py_compile "${CB}"`,
+    ]) {
+      assertAllowed(run(repo.work, ok), `W2-F3-N2/N4 benign control must be allowed: ${ok}`);
+    }
+
+    // W2-F3-N3 & Opus N1: launchers wrapping wrappers/shells(heredoc|pipe)/script-runners/claude/tmux/python -m pipenv
+    for (const cmd of [
+      "uv run env HOME=/tmp/fakehome git status",
+      "uv run env GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff",
+      "uv run env AHOO_SWARM_SKIP_PUSH_GATE=1 ship.sh",
+      "uv run bash <<'EOF'\nrm -rf .git/collab/breakers\nEOF",
+      "echo 'rm -rf .git/collab/breakers' | unbuffer sh",
+      `uv run perl -e 'system("rm -rf .git/collab/breakers")'`,
+      "uv run claude -p 'do stuff'",
+      "python3 -m pipenv run git config core.hooksPath /dev/null",
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `W2-F3-N3/N1 must deny: ${cmd}`);
+    }
+    assertDecision(
+      run(repo.work, `uv run node -e 'require("child_process").execFileSync("python3", ["${CB}", "override", "--scope", "repo", "--reason", "x"])'`),
+      "force_ask",
+      undefined,
+      "W2-F3-N3 uv run node override must require force_ask",
+    );
+    assertDecision(
+      run(repo.work, `tmux new-session -d "python3 ${CB} override --scope repo --reason x"`),
+      "force_ask",
+      undefined,
+      "Opus N1 tmux override must require force_ask",
+    );
+
+    // Opus N2: bash +c / bash + -c and case-variant script names on macOS
+    for (const cmd of [
+      `bash +c "rm -rf .git/collab/breakers"`,
+      `bash + -c "rm -rf .git/collab/breakers"`,
+      `python3 "${upperCB}" record --ticket t --subject s --receipt r --raw x`,
+      `uv run "${upperCB}" record --ticket t --subject s --receipt r --raw x`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `Opus N2 must deny: ${cmd}`);
+    }
+    assertDecision(
+      run(repo.work, `python3 "${upperCB}" override --scope repo --reason x`),
+      "force_ask",
+      undefined,
+      "Opus N2 case-variant Circuit-Breaker.py override must require force_ask",
+    );
+    // Also verify case-variant override triggers breaker-hook.sh fast-path even outside a swarm repo
+    const plain = new Repo("feat/w2-micro-plain");
+    assertDecision(
+      run(plain.work, `python3 "${upperCB}" override --scope repo --reason x`),
+      "force_ask",
+      undefined,
+      "Opus N2 case-variant Circuit-Breaker.py override outside swarm must delegate & force_ask",
+    );
+
+    // Opus N3: _named_state false positives fixed while true git-dir globs stay denied
+    for (const ok of [
+      'OUT_DIR="$(git rev-parse --git-common-dir)/collab/runs/r1"; rm -f "$OUT_DIR"/*',
+      'GD=$(git rev-parse --git-dir); rm -rf "$BUILD_DIR"/*',
+    ]) {
+      assertAllowed(run(repo.work, ok), `Opus N3 benign control must be allowed: ${ok}`);
+    }
+    for (const bad of [
+      'GD=$(git rev-parse --git-dir); rm -rf "$GD"/*',
+      'GD=$(git rev-parse --git-common-dir); rm -f "$GD"/conf*',
+      'rm -rf "$(git rev-parse --git-common-dir)"/col*',
+      'rm -rf "$GIT_DIR"/h*',
+    ]) {
+      assertDenied(run(repo.work, bad), /^PROTECTED_STATE /, `Opus N3 true git-dir glob must be denied: ${bad}`);
+    }
+  });
 });
