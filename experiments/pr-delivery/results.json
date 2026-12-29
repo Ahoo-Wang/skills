@@ -54,5 +54,12 @@
     "change": "owner",
     "why": "Deliver Wave 2 push tokens, atomic PR updates, single-mode quality-first gating, and hardened leak scanning in pr-delivery: wire --slice-file into approval, single-use 120s push token issuance/verification/pruning with remote_url binding and EXIT-trap pruning via circuit-breaker.py push-token, hooks_path_bypass rejection, and full git/forge environment sanitization into ship-gate.sh and ship.sh; add ship.sh --update PR [--force-with-lease] [--no-auto-merge] and forge_pr_view / forge_disable_auto_merge / forge_pr_comment helpers in forge.sh for GitHub and Gitea (disabling auto-merge first and keeping it off on failure, enforcing ship-gate.sh --update, compare-and-swap lease pushing, posting a clean public update comment, re-enabling auto-merge only when previously enabled with verified checks, and logging SHIPPED action=update with prev_sha); replace awk in leak-scan.sh with a hunk-counted Python parser across all commits, merges, commit metadata, changed paths, shallow-history boundary checks, secret-bearing filenames, and 16 built-in secret detectors (including URL driver suffixes, mssql/sqlserver, expanded AWS secret key spellings, and boundary-checked placeholders) with redacted fingerprints and human-managed leak-allowlist.txt; and update SKILL.md and references.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/52"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "722fb4546c3b",
+    "change": "owner",
+    "why": "Deliver Wave 3 named required-check verification, TOCTOU guards, directive/claim holds, and doc alignment in pr-delivery: add forge_required_check_names in forge.sh (GitHub branch protection plus paginated rulesets and Gitea status_checks, keeping forge_check_required_checks output format), enforce optional AHOO_SWARM_REQUIRED_CHECKS and stamp required_checks on SHIPPED events in ship.sh, close base-move and PR-identity TOCTOU windows (base_moved check in ship-gate.sh step 10, base_sha stored in push tokens and rechecked via git ls-remote before push in ship.sh, and forge_pr_view identity check before enabling auto-merge on newly created PRs), enforce local cross-branch hotspot claims via claim-check.py conflicts in ship-gate.sh step 9 (even under --local-only, holding with claim_conflict/claim_unreadable), hold on unresolved circuit-breaker directives and new approval holds (minor_undisposed, suspected_open) plus reviewed_files_missing rejection, and align pr-delivery SKILL.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/53"
   }
 ]

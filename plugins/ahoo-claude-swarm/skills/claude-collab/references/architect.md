@@ -1,6 +1,6 @@
 # Blank-Slate Architecture & Root-Cause Clustering (`architect`)
 
-Use `claude-run.sh architect` (strictly `claude-opus-5-6`, `--effort xhigh`, default cap `$40`; any other model or effort exits `64`) for cross-module changes, core state machines, concurrency/leases/locks, auth/security boundaries, serialization/protocol/schema contracts, storage/query semantics, all `T4-high-risk` slices, and full-backlog root-cause clustering.
+Use `claude-run.sh architect` (strictly `claude-opus-5-6`, `--effort xhigh`, default cap `$40`, default limit `60m`; any other model or effort exits `64`) for cross-module changes, core state machines, concurrency/leases/locks, auth/security boundaries, serialization/protocol/schema contracts, storage/query semantics, all `T4-high-risk` slices, evidence-triggered `T3` slices, and full-backlog root-cause clustering.
 
 ## Prompt Construction Rules (English Only)
 
@@ -17,14 +17,15 @@ Use `claude-run.sh architect` (strictly `claude-opus-5-6`, `--effort xhigh`, def
 
 For foundational architectural changes, run a fast `Gemini Neon (High)` heterogeneous critic against Opus's blueprint before writing code. Feed any concrete counterexample back into the **same** Opus session via `--resume` (`claude-run.sh architect -r <session_id> ...`) so Opus revises with full context at `--effort xhigh`. Never pass `-e max` (rejected with exit `64`), and never resume a non-`architect` session as `architect`.
 
-## Mandatory T4 Architecture Gate (`architect_routing`) & Circuit Breaker
+## Mandatory Architecture Gate (`architect_routing`) & Circuit Breaker
 
-`T4-high-risk` slices (and slices with missing or malformed tiers) **require** a real, non-synthetic `architect` run before any `implement` run, production-source edit, or production review (`architect_routing`, exit `76` / hook deny). Any successful, non-synthetic `architect` run on the slice sets `arch_routed` even when no breaker is open, unlocking the next stage (`tier_routing` → `implement`).
+`T4-high-risk` slices (and slices with missing or malformed tiers), slices declaring `requires_architect: true` (`slice-init --requires-architect`), and unrouted effective `T3` slices with architect evidence (`control`/`security`/`infra` sensitive config, high-risk surface tokens such as auth/crypto/lock/fsm/migration/protocol, or `>= 3` manifest modules / `>= 4` top-level directories) **require** a real, non-synthetic `architect` run before any `implement` run, production-grade edit, or production review (`architect_routing`, exit `76` / hook deny). T3 evidence applies only while the slice is unrouted (evidence appearing after `implement` raises the tier floor without demanding a retroactive design). Any successful, non-synthetic `architect` run on the slice sets `arch_routed` even when no breaker is open, unlocking the next stage (`tier_routing` → `implement`).
 
 `claude-run.sh` also exits `76` with `required_action=architect`, and refuses `implement`, `review`, and `rereview` until it ran, after:
 
 - a review with the verdict `escalate_architecture`, in any round;
-- `implement_stall`: two stalls of `implement`, such as a gate still red after two runs, two timeouts, or two fixes that each end in a blocked review;
+- `implement_stall`: two non-continuation stalls of `implement`, such as a gate still red after two runs, two paid failures, or two fixes that each end in a blocked review;
+- `implement_runaway`: three consecutive `implement` continuations (`timeout` or `error_max_budget_usd`; continuations 1–2 print `IMPLEMENT_CONTINUES n/3` and do not increment `stalls`);
 - a review loop that trips again (including `new_severe_blocker`) although an `implement` fix already ran;
 - a `scope_violation` that is the second stall, or that follows such a fix;
 - `shell_write_bypass` tripped while an `architect`-requiring guard was active (unless auto-cleared by reverting every modified production file).
@@ -33,8 +34,8 @@ Give the refuted patches and their counterexamples to the prompt as facts (rule 
 
 **What a successful `architect` run resolves:**
 
-- On a `T4-high-risk` slice (declared via `circuit-breaker.py slice-init` or inherited from a carried ancestor commit), it satisfies `architect_routing` (`arch_routed = "architect"`), whether or not a breaker was OPEN. If the slice had no prior `arch_routed` mark (for example, a T3 slice elevated to T4), that first T4 design also clears `routed = null` (and `implement.pending = null`), requiring a post-design `implement` run.
-- With a breaker OPEN on the scope (or an inherited blocking breaker from a carried ancestor commit), it clears the breaker, starts a new review cycle, marks lineage rework (`architect`, which triggers `fresh_review_required`; a first design of a T4 slice is not rework), and resets `routed = null` on the active T3/T4 slice so `implement` has to build the revised design before the next review. Only a **blocking** non-`manual` breaker settles `findings_ledger`; a non-blocking `directive` or `manual` breaker preserves open findings.
+- On a `T4-high-risk` slice or an evidence-triggered `T3` / `requires_architect` slice (declared via `circuit-breaker.py slice-init` or inherited from a carried ancestor commit), it satisfies `architect_routing` (`arch_routed = "architect"`), whether or not a breaker was OPEN, and clears `continuation`. On `T4-high-risk`, if the slice had no prior `arch_routed` mark (for example, a T3 slice elevated to T4), that first T4 design also clears `routed = null` (and `implement.pending = null`), requiring a post-design `implement` run.
+- With a breaker OPEN on the scope (or an inherited blocking breaker from a carried ancestor commit), it clears the breaker and `continuation`, starts a new review cycle, marks lineage rework (`architect`, which triggers `fresh_review_required`; a first design of a T4 slice is not rework), and resets `routed = null` on the active routed slice so `implement` has to build the revised design before the next review. Only a **blocking** non-`manual` breaker settles `findings_ledger`; a non-blocking `directive` or `manual` breaker preserves open findings.
 - With nothing OPEN (and after the first T4 design), it leaves the review cycle and `routed` as they are.
 - It does not resolve `required_action=doctor`; only a passing `doctor.sh` does.
 

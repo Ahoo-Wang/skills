@@ -1383,6 +1383,10 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.writeFileSync(
       path.join(binNoTimeout, "claude"),
       `#!/usr/bin/env bash
+      if [ "\${1:-}" = "--version" ]; then
+        echo "2.1.358 (Claude Code)"
+        exit 0
+      fi
       cat > "${stdinCapture}"
       echo '{"subtype":"success","is_error":false,"total_cost_usd":0.1,"modelUsage":{"claude-opus-5-6":{}},"structured_output":{"verdict":"approved","summary":"ok","findings":[],"checked_sound":[],"not_checked":[]}}'
       `,
