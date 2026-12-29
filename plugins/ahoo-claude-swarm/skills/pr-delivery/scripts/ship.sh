@@ -20,8 +20,13 @@ if ! { [ -f "$ENV_HARDENING" ] && [ -r "$ENV_HARDENING" ]; }; then
   echo "ERROR: env-hardening.sh not found: $ENV_HARDENING" >&2
   exit 1
 fi
+unset AHOO_SWARM_ENV_HARDENED # only the file itself may say that it ran to its end, not the caller
 # shellcheck source=env-hardening.sh
 . "$ENV_HARDENING"
+if [ "${AHOO_SWARM_ENV_HARDENED:-0}" != "1" ]; then
+  echo "ERROR: env-hardening.sh did not complete: $ENV_HARDENING" >&2
+  exit 1
+fi
 
 usage() {
   echo "Usage: ship.sh [--slice SLICE_JSON] [--no-auto-merge] BASE RECEIPT TITLE BODY_FILE [LABELS_CSV]" >&2
@@ -84,7 +89,8 @@ PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
 [ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
 PLUGIN_VER=$(jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-# An AHOO_SWARM_STATE_DIR that is set to nothing turns off the ledger of the whole computer.
+# When AHOO_SWARM_STATE_DIR is set to nothing, the SHIPPED rows that this script writes itself go only into the ledger of
+# the repository. It says nothing about what other scripts write, also those that are called from here.
 DEFAULT_STATE_DIR="${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}"
 STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # env-hardening.sh: what git and the forge may take from the environment of the caller. Sourced by leak-scan.sh and
-# ship.sh before their first call of git; they stop when it is missing. It changes the environment and prints nothing.
+# ship.sh before their first call of git; they stop when it is missing or did not run to its end. It changes the
+# environment and prints nothing.
 
 # git shows every commit as it is stored, which is what gets pushed, and not what refs/replace/* puts in its place.
 export GIT_NO_REPLACE_OBJECTS=1
@@ -18,3 +19,6 @@ for _v in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$_v"; done
 # /dev/null takes the configuration away and brings none.
 [ "${GIT_CONFIG_GLOBAL-}" = "/dev/null" ] || unset GIT_CONFIG_GLOBAL
 [ "${GIT_CONFIG_SYSTEM-}" = "/dev/null" ] || unset GIT_CONFIG_SYSTEM
+# This stays the last line: whoever sources the file goes on only when it is set, so a file that was cut short stops them.
+# shellcheck disable=SC2034
+AHOO_SWARM_ENV_HARDENED=1

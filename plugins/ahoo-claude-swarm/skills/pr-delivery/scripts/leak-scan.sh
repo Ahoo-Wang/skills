@@ -9,9 +9,9 @@
 # A finding that was reviewed is let through by its fingerprint in ~/.gemini/config/leak-allowlist.txt.
 # This script collects what git has; the detectors are in leak-scan.py beside it.
 # Prints LEAK_SCAN_OK and exits 0, or exits 1 with the findings on stderr. Fails closed on a missing
-# PR_BODY_FILE, python3, leak-scan.py, env-hardening.sh or temp directory, a git error, an unreadable
-# patch and an invalid regex. Never prints a secret, a denylist pattern or what one matched: only entry
-# numbers, masks and fingerprints.
+# PR_BODY_FILE, python3, leak-scan.py, env-hardening.sh or temp directory, on a leak-scan.py or
+# env-hardening.sh that did not run to its end, a git error, an unreadable patch and an invalid regex.
+# Never prints a secret, a denylist pattern or what one matched: only entry numbers, masks and fingerprints.
 set -euo pipefail
 export LC_ALL=C
 
@@ -29,8 +29,12 @@ SCRIPT_DIR=$(CDPATH='' cd -- "${SCRIPT_DIR:-/}" && pwd -P) || fail "cannot find 
 
 ENV_HARDENING="$SCRIPT_DIR/env-hardening.sh"
 [ -f "$ENV_HARDENING" ] && [ -r "$ENV_HARDENING" ] || fail "env-hardening.sh not found: $ENV_HARDENING"
+unset AHOO_SWARM_ENV_HARDENED # only the file itself may say that it ran to its end, not the caller
 # shellcheck source=env-hardening.sh
 . "$ENV_HARDENING"
+if [ "${AHOO_SWARM_ENV_HARDENED:-0}" != "1" ]; then
+  fail "env-hardening.sh did not complete: $ENV_HARDENING"
+fi
 
 BASE=${1:-main}
 PR_BODY=${2:-}
@@ -113,11 +117,12 @@ git -c core.quotePath=false "${PIN[@]}" log --no-color --diff-filter=ACR --name-
   --format='%x1e%H' "$RANGE" -- \
   >"$TMP_NAMES" || fail "git log failed (added files)"
 
-# The detectors. They print what they find, and any other end than 0 is a failure.
+# The detectors. They print what they find on stderr. When they found nothing, the last thing they do is to print
+# LEAK_SCAN_PY_OK. An exit code of 0 alone proves no scan: a leak-scan.py that is empty or was cut short exits 0 too.
 rc=0
-python3 -B -I -S "$LEAK_SCAN_PY" "$TMP_PATCH" "$TMP_COMMITS" "$TMP_PATHS" "$TMP_NAMES" "$TMP_META" "$TMP_ADDED" \
-  "$BRANCH" "$PR_TITLE" "$PR_BODY" || rc=$?
-if [ "$rc" -ne 0 ]; then
-  exit 1
+scan_done=$(python3 -B -I -S "$LEAK_SCAN_PY" "$TMP_PATCH" "$TMP_COMMITS" "$TMP_PATHS" "$TMP_NAMES" "$TMP_META" \
+  "$TMP_ADDED" "$BRANCH" "$PR_TITLE" "$PR_BODY") || rc=$?
+if [ "$rc" -ne 0 ] || [ "$scan_done" != "LEAK_SCAN_PY_OK" ]; then
+  fail "leak-scan.py did not complete cleanly"
 fi
 echo "LEAK_SCAN_OK"

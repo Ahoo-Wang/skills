@@ -14,8 +14,8 @@
 # spend: a resumed session gets that on top of what it has cost already. -T takes one of the four tiers, and without it
 # the receipt says `unspecified`, unless a slice knows better.
 #
-# AHOO_SWARM_STATE_DIR is where the global ledger is. When that is set to nothing, a run goes only into the ledger of its
-# repository.
+# AHOO_SWARM_STATE_DIR is where the global ledger is. When that is set to nothing, the rows that this script writes itself
+# (runs.jsonl) go only into the ledger of the repository. It says nothing about what other scripts write.
 #
 # claude gets only the environment variables that claude-exec.py knows. AHOO_SWARM_PASS_ENV names more, separated by
 # commas, but no tokens of a forge, no credentials of a cloud, and nothing that changes the thinking.
@@ -58,8 +58,8 @@ PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
 [ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
 [ -f "$PLUGIN_JSON" ] || PLUGIN_JSON=''
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-# Empty when AHOO_SWARM_STATE_DIR is set to nothing, or is not set and there is no HOME either: then there is no global
-# ledger, only the one of the repository.
+# Empty when AHOO_SWARM_STATE_DIR is set to nothing, or is not set and there is no HOME either: then the runs.jsonl rows of
+# this script go into no global ledger, only into the one of the repository.
 DEFAULT_STATE_DIR="${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}"
 STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 

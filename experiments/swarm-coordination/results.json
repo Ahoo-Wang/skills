@@ -68,5 +68,12 @@
     "change": "owner",
     "why": "Deliver Wave 3 claim enforcement, telemetry truth, informational efficiency metrics, and doc alignment in swarm-coordination: add claim-check.py (overlap and ship-time conflicts) and harden claim.sh with owner/branch validation, automatic cross-bucket overlap backoff (exit 75), and owner-checked release of live claims; harden record-outcome.sh with --first-push-green/-g and --escaped-defects/-e defaulting to null when omitted, strict input validation (exit 64), -R escape_resolution support, and removal of neon-only from usage; adjust sync-outcomes.sh default limit to 25 and omit commits on GitHub limits >40 with a NOTE; update retro.sh to source first-push green from synced_prs.jsonl when available (printing first_push_green_source and excluding null rows), track unwindowed unresolved_escapes for escaped_defects_alert and --strict, replace low_cache_hit_alert with informational low_cache_hit_info and remove recommended_cap_usd/P95*2, report hook denials in section 0B, and enforce >=10 distinct canary slices plus known baseline/canary FPG in --compare-versions; update kpi.sh to sanitize JSONL, drop synthetic rows, honor AHOO_SWARM_KPI_EXCLUDE_REPOS under --global, and move cache hit/rounds/cost-per-blocker into an informational object; and align SKILL.md and all coordination reference docs.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/53"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "0012e3f1f348",
+    "change": "owner",
+    "why": "Remove the references to the deleted eval-replay.sh and its golden-case replay from swarm-coordination SKILL.md and references/self-iteration.md: a proposed prompt, schema, or routing change is now verified with doctor.sh (runner invariants, not review quality), approved explicitly by the user before plugin files change, and judged on a 10-slice canary window via retro.sh --compare-versions, which also stands for confirmed-blocker recall (no escaped defect in the window) in the lexicographic quality-first objective.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/55"
   }
 ]

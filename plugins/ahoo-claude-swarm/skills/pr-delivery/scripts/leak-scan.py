@@ -3,8 +3,9 @@
 
 leak-scan.py PATCH COMMITS PATHS NAMES META ADDED BRANCH PR_TITLE PR_BODY_FILE
 
-The first four are files with the output of `git log`; META and ADDED are written here. Exits 0 without findings, else 1
-with them on stderr. Literals that a detector looks for are written in fragments, so that this file does not match itself.
+The first four are files with the output of `git log`; META and ADDED are written here. Without findings it
+prints LEAK_SCAN_PY_OK and exits 0, else it exits 1 with them on stderr and nothing on stdout. Literals that a detector
+looks for are written in fragments, so that this file does not match itself.
 """
 import sys
 
@@ -586,4 +587,7 @@ except Exception as error:
     # Neither the message nor a traceback: they may quote what was scanned.
     say("LEAK_FAIL: internal error (%s)" % type(error).__name__)
     status = 1
+if status == 0:
+    # Last of all: leak-scan.sh takes no exit code for a scan without this, for a file that was cut short exits 0 too.
+    print("LEAK_SCAN_PY_OK", flush=True)
 sys.exit(status)

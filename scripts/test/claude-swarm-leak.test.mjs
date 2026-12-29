@@ -903,9 +903,9 @@ describe("the files that leak-scan.sh and ship.sh cannot do without (A4)", () =>
   }
 
   /** One call of a copied script in a repository, with the environment of runScan(). */
-  function runCopy(script, args, work) {
+  function runCopy(script, args, work, extraEnv = {}) {
     const home = makeHome("copy", { denylist: "# empty\n" });
-    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", HOME: home, AHOO_SWARM_TEST_HOME: home };
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", HOME: home, AHOO_SWARM_TEST_HOME: home, ...extraEnv };
     return spawnSync(script, args, { cwd: work, env, encoding: "utf8" });
   }
 
@@ -936,6 +936,47 @@ describe("the files that leak-scan.sh and ship.sh cannot do without (A4)", () =>
       fs.writeFileSync(path.join(scripts, "leak-scan.py"), text);
       const r = runCopy(path.join(scripts, "leak-scan.sh"), ["main"], work);
       assert.deepEqual([r.status, r.stdout], [1, ""], text);
+    }
+  });
+
+  test("leak-scan.sh lets nothing through when leak-scan.py exits 0 without its completion marker, or the other way round", () => {
+    const work = makeRepo("cut-detectors");
+    writeAndCommit(work, { "ok.txt": "hello world\n" });
+    const whole = fs.readFileSync(path.join(DELIVERY, "leak-scan.py"), "utf8");
+    const call = whole.indexOf("\ntry:\n    status = main()");
+    const marker = whole.lastIndexOf("\nif status == 0:\n");
+    assert.ok(call > 0 && marker > call, "leak-scan.py ends with the call of main() and then the marker");
+    const scripts = scriptsWithout();
+    for (const [what, text] of [
+      ["0 bytes", ""],
+      ["cut before main() is called", whole.slice(0, call + 1)],
+      ["cut before the marker", whole.slice(0, marker + 1)],
+      ["another marker", 'print("LEAK_SCAN_PY_OK, nearly")\n'],
+      ["the marker, but an error", 'print("LEAK_SCAN_PY_OK")\nraise SystemExit(3)\n'],
+    ]) {
+      fs.writeFileSync(path.join(scripts, "leak-scan.py"), text);
+      const r = runCopy(path.join(scripts, "leak-scan.sh"), ["main"], work);
+      assert.deepEqual([r.status, r.stdout], [1, ""], `${what}: ${r.stderr}`);
+      assert.equal(r.stderr, "LEAK_FAIL: leak-scan.py did not complete cleanly\n", what);
+    }
+  });
+
+  test("leak-scan.sh and ship.sh stop when env-hardening.sh did not run to its end, whatever the caller says", () => {
+    const work = makeRepo("cut-hardening");
+    writeAndCommit(work, { "ok.txt": "hello world\n" });
+    const whole = fs.readFileSync(path.join(DELIVERY, "env-hardening.sh"), "utf8");
+    assert.match(whole, /\nAHOO_SWARM_ENV_HARDENED=1\n$/);
+    const scripts = scriptsWithout();
+    const hardening = path.join(scripts, "env-hardening.sh");
+    for (const text of ["", whole.slice(0, whole.lastIndexOf("AHOO_SWARM_ENV_HARDENED=1"))]) {
+      fs.writeFileSync(hardening, text);
+      for (const [name, args, label] of [["leak-scan.sh", ["main"], "LEAK_FAIL"], ["ship.sh", [], "ERROR"]]) {
+        for (const extraEnv of [{}, { AHOO_SWARM_ENV_HARDENED: "1" }]) {
+          const r = runCopy(path.join(scripts, name), args, work, extraEnv);
+          assert.deepEqual([r.status, r.stdout], [1, ""], `${name}, ${text.length} bytes: ${r.stderr}`);
+          assert.equal(r.stderr, `${label}: env-hardening.sh did not complete: ${fs.realpathSync(hardening)}\n`);
+        }
+      }
     }
   });
 
