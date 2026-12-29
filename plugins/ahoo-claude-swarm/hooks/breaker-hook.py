@@ -2848,7 +2848,10 @@ def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, 
 _GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)\.py", re.IGNORECASE)
 # Without `.py` the name counts only as that of a module: other files, as k8s/circuit-breaker.yaml, are called so as well.
 _GUARD_MODULE_RE = re.compile(r"(?:circuit-breaker|push-gate)", re.IGNORECASE)
-_MODULE_LOADER_RE = re.compile(r"\b(?:run_module|import_module|__import__|find_spec)\b")
+_MODULE_LOADER_RE = re.compile(
+    r"\b(?:runpy|importlib|pkgutil|pydoc|meta_path|__import__|import_module|find_spec|find_module|load_module|exec_module|get_loader|find_loader|safeimport|locate)\b|run_module",
+    re.IGNORECASE,
+)
 _TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
 
 
@@ -2867,6 +2870,9 @@ def _names_guard_script(cmd: _Command) -> bool:
         return False
     # Also behind another module, as in `python3 -m cProfile -o FILE -m circuit-breaker`, and in a package.
     modules = [value for name, value in opts + list(zip(args, args[1:])) if name == "-m"]
+    if first[0] == "-m":  # and as any argument of that module: `-m runpy circuit-breaker`, `-m trace --module=push-gate`
+        modules += args + [arg[2:] for arg in args if arg.startswith("-m") and len(arg) > 2]
+        modules += [arg.partition("=")[2] for arg in args if arg.startswith("--") and "=" in arg]
     if any(_GUARD_MODULE_RE.fullmatch(module.rpartition(".")[2]) for module in modules):
         return True
     texts = [_inline_code(cmd)] + args

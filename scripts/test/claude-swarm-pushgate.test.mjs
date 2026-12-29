@@ -1626,12 +1626,20 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       `PYTHONPATH=${scriptsDir} python3 -m circuit-breaker override --scope repo --reason x`,
       `PYTHONPATH=${scriptsDir} python3 -m push-gate`,
       `PYTHONPATH=${scriptsDir} python3 -m cProfile -m circuit-breaker`,
+      `PYTHONPATH=${scriptsDir} python3 -m cProfile -mcircuit-breaker`,
+      `PYTHONPATH=${scriptsDir} python3 -m runpy circuit-breaker`,
+      `PYTHONPATH=${scriptsDir} python3 -m runpy pkg.push-gate`,
+      `PYTHONPATH=${scriptsDir} python3 -m trace --count --module circuit-breaker`,
+      `PYTHONPATH=${scriptsDir} python3 -m trace --count --module=circuit-breaker`,
       `PYTHONPATH=${scriptsDir} python3 -c 'import importlib.util; importlib.util.find_spec("circuit-breaker")'`,
       `PYTHONPATH=${scriptsDir} python3 -c '__import__("push-gate")'`,
       `PYTHONPATH=${scriptsDir} python3 -c 'import runpy, sys; runpy.run_module(sys.argv[1])' circuit-breaker`,
       `PYTHONPATH=${scriptsDir} python3 -c 'import runpy; runpy.run_module("circuit-" + "breaker")'`,
+      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy; runpy._run_module_as_main("circuit-breaker")'`,
+      `PYTHONPATH=${scriptsDir} python3 -c 'import pydoc; pydoc.safeimport("circuit-breaker")'`,
+      `PYTHONPATH=${scriptsDir} python3 -c 'import importlib._bootstrap as b; b._gcd_import("circuit-breaker")'`,
     ]) {
-      assertDenied(run(repo.work, bad), undefined, `Opus N5 module-load must still be denied: ${bad}`);
+      assertDenied(run(repo.work, bad), undefined, `Opus N5/N7 module-load must still be denied: ${bad}`);
     }
   });
 });
