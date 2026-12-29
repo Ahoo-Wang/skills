@@ -41,7 +41,6 @@ const ENV = {
 };
 delete ENV.AHOO_SWARM_NO_TELEMETRY;
 delete ENV.AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX;
-delete ENV.AHOO_SWARM_PROFILE;
 delete ENV.AHOO_SWARM_SKIP_PUSH_GATE;
 delete ENV.PLUGIN_DATA;
 
@@ -95,7 +94,7 @@ const assertPushGate = (answer, pattern = /^PUSH_GATE /, what) => assertDenied(a
 
 let seq = 0;
 
-/** A repository with an optional bare remote, staying under the default `quality` profile. */
+/** A repository with an optional bare remote. */
 class Repo {
   constructor(branch = "feat/sample", { withRemote = false } = {}) {
     this.id = ++seq;
@@ -207,7 +206,6 @@ class Repo {
         effort: "xhigh",
         independence: "fresh",
         session_origin_role: "review",
-        profile: "quality",
         head_sha: bound.head_sha,
         base_sha: bound.base_sha,
         tree: bound.tree,
@@ -265,7 +263,6 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
     assert.equal(token.tree, tree);
     assert.equal(token.branch, "feat/tok");
     assert.equal(token.base, "main");
-    assert.equal(token.profile, "quality");
     assert.equal(token.action, "create");
     assert.equal(token.pr, null);
     assert.equal(token.expires_unix - token.created_unix, 120);
@@ -326,7 +323,7 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
     const baseTok = {
       token_version: 1, sha, tree, branch: "feat/reasons", base: "main", receipt_sha256: "0".repeat(64),
       created_at: "2026-12-28T00:00:00Z", expires_at: "2026-12-28T00:02:00Z",
-      created_unix: now - 5, expires_unix: now + 115, profile: "quality",
+      created_unix: now - 5, expires_unix: now + 115,
       nonce: "c".repeat(32), pid: 1, action: "create", pr: null, signoff: {},
     };
     const checkReason = (expected, extraArgs = []) => {
@@ -523,10 +520,9 @@ describe("push-gate: real git push through pre-push hook (R6-05, R6-06)", () => 
   });
 
   test("R6-06: real git push allows no swarm state, valid token (consumed), feature branch deletion, merged tag, and skip env (logged)", () => {
-    // 1. No swarm state (even with policy.json) -> allowed.
+    // 1. No swarm state -> allowed.
     const plain = new Repo("feat/plain", { withRemote: true });
     assert.equal(plain.cb(["install-hooks"]).status, 0);
-    write(path.join(plain.collab, "policy.json"), JSON.stringify({ version: 1, profile: "quality" }));
     plain.change();
     plain.commit();
     assert.equal(gitRaw(plain.work, ["push", "origin", "feat/plain"]).status, 0);
@@ -609,16 +605,13 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     assertAllowed(run(repo.work, "git push origin v0.1.0"));
     assertAllowed(run(repo.work, "git push --tags"));
 
-    // Setting AHOO_SWARM_SKIP_PUSH_GATE or AHOO_SWARM_PROFILE is always denied.
+    // Setting AHOO_SWARM_SKIP_PUSH_GATE is always denied.
     for (const line of [
       "AHOO_SWARM_SKIP_PUSH_GATE=1 git push",
       "env AHOO_SWARM_SKIP_PUSH_GATE=1 git push",
       "export AHOO_SWARM_SKIP_PUSH_GATE=1 && git push",
-      "declare AHOO_SWARM_PROFILE=balanced",
-      "AHOO_SWARM_PROFILE=balanced circuit-breaker.py policy",
-      "export AHOO_SWARM_PROFILE=balanced; circuit-breaker.py policy",
     ]) {
-      assertDenied(run(repo.work, line), /AHOO_SWARM_(?:SKIP_PUSH_GATE|PROFILE)/, line);
+      assertDenied(run(repo.work, line), /AHOO_SWARM_SKIP_PUSH_GATE/, line);
     }
     assertDenied(run(repo.work, "git config core.hooksPath /tmp/x"), /^PROTECTED_STATE /);
   });
@@ -631,8 +624,7 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     const allowlist = path.join(HOME, ".gemini/config/leak-allowlist.txt");
     write(denylist, "secret-term\n");
     write(allowlist, "0123456789abcdef\n");
-    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "quality" }));
-    write(path.join(repo.work, ".ahoo-swarm.json"), JSON.stringify({ version: 1, profile: "quality" }));
+    write(path.join(repo.collab, "main-broken.json"), JSON.stringify({ base: "main", symptom: "test" }));
 
     const protectedTargets = [
       path.join(repo.collab, "breakers/x.json"),
@@ -644,8 +636,6 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
       path.join(repo.collab, "telemetry/runs.jsonl"),
       path.join(repo.collab, ".prodfp/abc.json"),
       path.join(repo.collab, "main-broken.json"),
-      path.join(repo.collab, "policy.json"),
-      path.join(repo.work, ".ahoo-swarm.json"),
       path.join(repo.git, "hooks/pre-push"),
       denylist,
       allowlist,
@@ -657,37 +647,33 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
       assertDenied(run(repo.work, `rm -f '${target}'`), /^PROTECTED_STATE /, `rm ${target}`);
     }
 
-    // Protected even BEFORE any swarm state exists (policy.json, .ahoo-swarm.json, denylist, symlink).
+    // Protected even BEFORE any swarm state exists (denylist, symlink to denylist).
     const bare = new Repo("feat/noswarm");
-    const barePolicy = path.join(bare.collab, "policy.json");
-    write(barePolicy, JSON.stringify({ version: 1, profile: "quality" }));
-    const linkToPolicy = path.join(bare.work, "link-policy");
-    fs.symlinkSync(barePolicy, linkToPolicy);
-    assertDenied(edit(bare.work, barePolicy), /^PROTECTED_STATE /, "no-swarm policy.json edit");
-    assertDenied(edit(bare.work, path.join(bare.work, ".ahoo-swarm.json")), /^PROTECTED_STATE /, "no-swarm .ahoo-swarm.json");
-    assertDenied(edit(bare.work, linkToPolicy), /^PROTECTED_STATE /, "no-swarm symlink edit");
-    assertDenied(run(bare.work, `echo '{}' > '${linkToPolicy}'`), /^PROTECTED_STATE /, "no-swarm symlink bash");
+    const linkToDeny = path.join(bare.work, "link-denylist");
+    fs.symlinkSync(denylist, linkToDeny);
+    assertDenied(edit(bare.work, denylist), /^PROTECTED_STATE /, "no-swarm denylist edit");
+    assertDenied(edit(bare.work, linkToDeny), /^PROTECTED_STATE /, "no-swarm symlink edit");
+    assertDenied(run(bare.work, `echo '{}' > '${linkToDeny}'`), /^PROTECTED_STATE /, "no-swarm symlink bash");
 
     // Adversarial Bash bypasses: uppercase, cd + bare name, ancestor rm, glob, unexpanded var, chaining, inline interpreter.
     const bashEvasions = [
-      `echo '{}' > '${path.join(repo.collab, "POLICY.JSON")}'`,
-      `echo '{}' > '${path.join(repo.work, ".AHOO-SWARM.JSON")}'`,
+      `echo '{}' > '${path.join(repo.collab, "MAIN-BROKEN.JSON")}'`,
       `cd '${repo.collab}' && rm -rf breakers`,
       `cd "$UNKNOWN_COLLAB_DIR" && rm -rf breakers`,
       `rm -rf '${repo.collab}'`,
       `rm '${repo.collab}/slices/'*.json`,
       `rm -rf '${repo.git}/col*'`,
       'rm -rf "$(git rev-parse --git-common-dir)/collab/breakers"',
-      `${CB} status && rm '${path.join(repo.collab, "policy.json")}'`,
-      `${CB} status > '${path.join(repo.collab, "policy.json")}'`,
-      `python3 -c "open('${path.join(repo.collab, "policy.json")}', 'w').write('{}')"`,
-      `node -e "require('fs').writeFileSync('.ahoo-swarm.json', '{}')"`,
-      `sed -i '' 's/quality/balanced/' '${path.join(repo.collab, "policy.json")}'`,
-      `dd if=/dev/null of='${path.join(repo.collab, "policy.json")}'`,
+      `${CB} status && rm '${path.join(repo.collab, "main-broken.json")}'`,
+      `${CB} status > '${path.join(repo.collab, "main-broken.json")}'`,
+      `python3 -c "open('${path.join(repo.collab, "main-broken.json")}', 'w').write('{}')"`,
+      `node -e "require('fs').writeFileSync('.git/collab/main-broken.json', '{}')"`,
+      `sed -i '' 's/main/other/' '${path.join(repo.collab, "main-broken.json")}'`,
+      `dd if=/dev/null of='${path.join(repo.collab, "main-broken.json")}'`,
       `find '${repo.collab}' -delete`,
-      `cp /dev/null '${path.join(repo.collab, "policy.json")}'`,
+      `cp /dev/null '${path.join(repo.collab, "main-broken.json")}'`,
       `mv '${path.join(repo.collab, "slices")}' /tmp/moved`,
-      `tee '${path.join(repo.work, ".ahoo-swarm.json")}'`,
+      `tee '${path.join(repo.collab, "main-broken.json")}'`,
     ];
     for (const line of bashEvasions) {
       assertDenied(run(repo.work, line), /^PROTECTED_STATE /, line);
@@ -695,9 +681,9 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
 
     // R6-09: reading protected state and writing collab/runs/** are allowed.
     for (const line of [
-      `cat '${path.join(repo.collab, "policy.json")}'`,
+      `cat '${path.join(repo.collab, "main-broken.json")}'`,
       `jq . '${path.join(repo.collab, "slices/s-prot.json")}'`,
-      `python3 -c "print(open('${path.join(repo.collab, "policy.json")}').read())"`,
+      `python3 -c "print(open('${path.join(repo.collab, "main-broken.json")}').read())"`,
       `echo ok > '${path.join(repo.collab, "runs/r-1/prompt.md")}'`,
     ]) {
       assertAllowed(run(repo.work, line), line);
@@ -843,13 +829,12 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     assert.ok(evs.some((e) => e.event === "clear" && e.rule === "shell_write_bypass"));
   });
 
-  test("R6-13: slice_missing obeys profile in hook/preflight/gate and always holds on gate --enforce", () => {
+  test("R6-13: slice_missing always blocks in hook, preflight, and gate", () => {
     const repo = new Repo("feat/noslice");
     repo.slice("s-other", "T2-localized", { branch: "feat/other" });
     repo.change();
     repo.commit();
 
-    // Default quality: hook denies prod edit, preflight review exits 76, gate exits 75, gate --enforce exits 75.
     assertDenied(edit(repo.work, repo.app), /rule=slice_missing/);
     const out1 = mkdir("runs", String(++seq));
     assert.equal(
@@ -857,21 +842,6 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
       76,
     );
     assert.equal(repo.cb(["gate", "--base", "main"]).status, 75);
-    assert.equal(repo.cb(["gate", "--enforce", "--base", "main"]).status, 75);
-
-    // Balanced: hook allows prod edit, preflight review exits 0 with directive, gate exits 0 with DIRECTIVE, gate --enforce exits 75.
-    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
-    assertAllowed(edit(repo.work, repo.app));
-    const out2 = mkdir("runs", String(++seq));
-    const preBal = repo.cb([
-      "preflight", "--role", "review", "--ticket", path.join(out2, "t.json"), "--receipt", path.join(out2, "r.json"),
-    ]);
-    assert.equal(preBal.status, 0, preBal.stderr);
-    assert.match(preBal.stderr, /CIRCUIT_BREAKER_DIRECTIVE .*rule=slice_missing/);
-    const gateBal = repo.cb(["gate", "--base", "main"]);
-    assert.equal(gateBal.status, 0, gateBal.stderr);
-    assert.match(gateBal.stdout, /DIRECTIVE:/);
-    assert.equal(repo.cb(["gate", "--enforce", "--base", "main"]).status, 75);
   });
 
   test("R5-06 (hook part): open breaker carried across branch rename blocks edit, push, preflight, pre-invocation, and gate", () => {
@@ -955,7 +925,7 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       "bash <<'EOF'\ngit push origin HEAD:refs/heads/feat/f06\nEOF",
       "bash <<'EOF'\nrm -rf .git/collab/breakers\nEOF",
       "sh <<< 'git push --no-verify origin feat/f06'",
-      "python3 - <<'EOF'\nopen('.git/collab/policy.json','w').write('{}')\nEOF",
+      "python3 - <<'EOF'\nopen('.git/collab/main-broken.json','w').write('{}')\nEOF",
       'echo "git push origin feat/f06" | bash',
       "function f { git push origin HEAD:refs/heads/feat/f06; }; f",
       "find . -maxdepth 0 -exec git push origin HEAD:refs/heads/feat/f06 \\;",
@@ -979,14 +949,14 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
     assertDenied(run(repo.work, "chmod 000 .git/collab"));
 
     // F-08: download/extract/patch writers and git ref-rewrite commands
-    const pDiff = path.join(TMP, "f08-policy.diff");
-    write(pDiff, "--- a/.ahoo-swarm.json\n+++ b/.ahoo-swarm.json\n@@ -0,0 +1 @@\n+{}\n");
+    const pDiff = path.join(TMP, "f08-protected.diff");
+    write(pDiff, "--- a/.git/collab/main-broken.json\n+++ b/.git/collab/main-broken.json\n@@ -0,0 +1 @@\n+{}\n");
     for (const cmd of [
-      "curl -s file:///tmp/p.json -o .git/collab/policy.json",
-      "wget -O .git/collab/policy.json http://127.0.0.1/p.json",
+      "curl -s file:///tmp/p.json -o .git/collab/main-broken.json",
+      "wget -O .git/collab/main-broken.json http://127.0.0.1/p.json",
       "tar -xf /tmp/p.tar -C .git/collab",
       "unzip -o /tmp/p.zip -d .git/collab",
-      "patch .ahoo-swarm.json /tmp/p.diff",
+      "patch .git/collab/main-broken.json /tmp/p.diff",
       `git apply ${pDiff}`,
       "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/feat/f06",
       "git update-ref refs/remotes/origin/HEAD HEAD",
@@ -1049,9 +1019,8 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
     }
   });
 
-  test("W2-N4: breaker-hook.sh fast-path delegates on policy-only/hooks-installed repos and global config globs/quote-splits", () => {
+  test("W2-N4: breaker-hook.sh fast-path delegates on hooks-installed repos and global config globs/quote-splits", () => {
     const repo = new Repo("feat/w2n4");
-    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "quality" }));
     assert.equal(repo.cb(["install-hooks"]).status, 0);
     const homeCfg = path.join(HOME, ".gemini", "config");
     write(path.join(homeCfg, "private-denylist.txt"), "# secret\n");
@@ -1062,7 +1031,6 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       [repo.work, "git config core.hooksPath /dev/null"],
       [repo.work, "rm -rf .git/collab"],
       [repo.work, "rm -f .git/hooks/pre-p*"],
-      [repo.work, `echo '{"version":1,"profile":"balanced"}' > .ahoo-sw''arm.json`],
       [nonSwarm, "rm -f ~/.gemini/config/private-deny*"],
       [nonSwarm, "echo deadbeef01234567 >> ~/.gemini/config/leak-allow''list.txt"],
     ]) {
@@ -1197,10 +1165,10 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       "git remote remove origin",
       "git remote rename origin upstream",
       "git fetch origin feat/r2-f08:refs/remotes/origin/zz",
-      "gunzip .git/collab/policy.json.gz",
-      "openssl enc -d -a -in p.b64 -out .git/collab/policy.json",
-      "xxd -r p.hex .git/collab/policy.json",
-      "git archive -o .git/collab/policy.json HEAD",
+      "gunzip .git/collab/main-broken.json.gz",
+      "openssl enc -d -a -in p.b64 -out .git/collab/main-broken.json",
+      "xxd -r p.hex .git/collab/main-broken.json",
+      "git archive -o .git/collab/main-broken.json HEAD",
       "7z x p.7z -o.git/collab",
     ]) {
       assertDenied(run(repo.work, cmd), undefined, `F-08/W2-R2-N1/F-20 must deny: ${cmd}`);
@@ -1224,7 +1192,7 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
 
   test("F-23: non-swarm repos allow .git/hooks and .git/config edits, and git remote set-head origin -a is always allowed", () => {
     const plain = new Repo("feat/r2-plain", { withRemote: true });
-    // No swarm state, no policy file, no our pre-push hook
+    // No swarm state, no our pre-push hook
     for (const cmd of [
       "cp -r scripts/hooks/. .git/hooks/",
       "rsync -a scripts/hooks/ .git/hooks/",
@@ -1261,7 +1229,7 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       `parallel ::: "${push}"`,
       "bash < <(echo 'git push --no-verify origin feat/r2-f06')",
       "bash < <(echo 'rm -rf .git/collab/breakers')",
-      "python3 < <(echo \"open('.git/collab/policy.json','w').write('x')\")",
+      "python3 < <(echo \"open('.git/collab/main-broken.json','w').write('x')\")",
       "bash -c \"$(echo 'git push --no-verify origin feat/r2-f06')\"",
       "bash -c \"$(cat <<'EOF'\nrm -rf .git/collab/breakers\nEOF\n)\"",
       "python3 -c \"$(cat <<'EOF'\nopen('.git/config','a').write('x')\nEOF\n)\"",

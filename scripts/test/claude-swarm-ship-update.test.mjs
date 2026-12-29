@@ -565,64 +565,23 @@ describe("forge.sh: normalized PR view, disable auto-merge, and comment helpers 
   });
 });
 
-describe("P-05 & P-06 (S3): CLI policy guards, ship-gate --enforce/--slice-file/tokens, and profile stamping", () => {
-  test("P-05: rejects --profile, --force-with-lease without --update, --update with --local-only, and invalid policy.json (exit 64)", () => {
+describe("P-05 (S3): CLI guards, ship-gate --slice-file/slice_missing/tokens", () => {
+  test("P-05: rejects --profile, --force-with-lease without --update, --update with --local-only, and bad --update values (exit 64)", () => {
     const repo = new Repo();
     repo.approve();
     const stub = makeForgeStub(repo, { forge: "github" });
 
-    assert.equal(repo.run(SCRIPTS.ship, ["--profile", "balanced", "main", repo.receipt, "t", repo.body], stub.env).status, 64);
-    assert.equal(repo.run(SCRIPTS.shipGate, ["--profile", "balanced", "main", repo.receipt], stub.env).status, 64);
+    assert.equal(repo.run(SCRIPTS.ship, ["--profile", "strict", "main", repo.receipt, "t", repo.body], stub.env).status, 64);
+    assert.equal(repo.run(SCRIPTS.shipGate, ["--profile", "strict", "main", repo.receipt], stub.env).status, 64);
     assert.equal(repo.run(SCRIPTS.ship, ["--force-with-lease", "main", repo.receipt, "t", repo.body], stub.env).status, 64);
     assert.equal(repo.run(SCRIPTS.shipGate, ["--update", "12", "--local-only", "main", repo.receipt], stub.env).status, 64);
     assert.equal(repo.run(SCRIPTS.ship, ["--update", "0", "main", repo.receipt], stub.env).status, 64);
     assert.equal(repo.run(SCRIPTS.ship, ["--update", "abc", "main", repo.receipt], stub.env).status, 64);
-
-    // Invalid policy.json -> exit 64 from both ship-gate.sh and ship.sh before touching forge
-    write(path.join(repo.collab, "policy.json"), "{broken");
-    assert.equal(repo.run(SCRIPTS.shipGate, ["main", repo.receipt], stub.env).status, 64);
-    assert.equal(repo.run(SCRIPTS.ship, ["main", repo.receipt, "t", repo.body], stub.env).status, 64);
-    assert.equal(repo.run(SCRIPTS.ship, ["--update", "42", "main", repo.receipt], stub.env).status, 64);
-    assert.deepEqual(stub.calls(), [], "invalid policy exits 64 before calling the forge");
+    assert.deepEqual(stub.calls(), [], "usage errors exit 64 before calling the forge");
   });
 
-  test("P-06: ship_events.jsonl and outcomes.jsonl stamp profile as last key; broken policy still records outcome as quality", () => {
-    const repo = new Repo();
-    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
-    repo.approve({}, { critic: false }); // balanced allows T2 without critic
-    const stub = makeForgeStub(repo, { forge: "github", prNumber: 77, requiredChecks: false });
-
-    const rShip = repo.run(SCRIPTS.ship, ["main", repo.receipt, "feat: change", repo.body], stub.env);
-    assert.equal(rShip.status, 0, rShip.stdout + rShip.stderr);
-    const events = readLines(path.join(repo.telemetry, "ship_events.jsonl"));
-    assert.equal(events.length, 2);
-    assert.equal(events[0].event, "GATE_OK");
-    assert.equal(Object.keys(events[0]).at(-1), "profile");
-    assert.equal(events[0].profile, "balanced");
-    assert.equal(events[1].event, "SHIPPED");
-    assert.equal(events[1].profile, "balanced");
-    assert.equal(events[1].action, "create");
-
-    // record-outcome.sh stamps balanced as last key
-    let rOut = repo.run(SCRIPTS.recordOutcome, ["-s", "s-default", "-c", "neon-only", "-r", "opus-xhigh"]);
-    assert.equal(rOut.status, 0, rOut.stdout + rOut.stderr);
-    assert.equal(rOut.stderr, "");
-    let row = readLines(path.join(repo.telemetry, "outcomes.jsonl")).at(-1);
-    assert.equal(Object.keys(row).at(-1), "profile");
-    assert.equal(row.profile, "balanced");
-
-    // Broken policy.json -> record-outcome.sh still records with profile: "quality" and empty stderr
-    write(path.join(repo.collab, "policy.json"), "{bad");
-    rOut = repo.run(SCRIPTS.recordOutcome, ["-s", "s-default", "-c", "neon-only", "-r", "opus-xhigh"]);
-    assert.equal(rOut.status, 0, rOut.stdout + rOut.stderr);
-    assert.equal(rOut.stderr, "");
-    row = readLines(path.join(repo.telemetry, "outcomes.jsonl")).at(-1);
-    assert.equal(Object.keys(row).at(-1), "profile");
-    assert.equal(row.profile, "quality");
-  });
-
-  test("ship-gate.sh passes --slice-file to approval, --enforce to gate under balanced, and issues push tokens (not under --local-only)", () => {
-    // 1. --slice-file passed to approval: branch has T1 slice, external --slice is T2 -> critic_missing under quality
+  test("ship-gate.sh passes --slice-file to approval, holds slice_missing, and issues push tokens (not under --local-only)", () => {
+    // 1. --slice-file passed to approval: branch has T1 slice, external --slice is T2 -> critic_missing
     const r1 = new Repo({ sliceId: "s-t1", tier: "T1-trivial" });
     r1.approve({}, { critic: false });
     const stub1 = makeForgeStub(r1, { forge: "github" });
@@ -633,9 +592,8 @@ describe("P-05 & P-06 (S3): CLI policy guards, ship-gate --enforce/--slice-file/
     assert.equal(holdCritic.status, 75, holdCritic.stdout + holdCritic.stderr);
     assert.match(holdCritic.stdout, /HOLD: critic_missing/);
 
-    // 2. --enforce holds slice_missing even under balanced profile
+    // 2. ship-gate.sh always holds slice_missing
     const r2 = new Repo();
-    write(path.join(r2.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
     r2.approve({}, { defaultSlice: false, critic: false });
     const stub2 = makeForgeStub(r2, { forge: "github" });
     const holdSlice = r2.run(SCRIPTS.shipGate, ["--local-only", "main", r2.receipt], stub2.env);
@@ -655,7 +613,6 @@ describe("P-05 & P-06 (S3): CLI policy guards, ship-gate --enforce/--slice-file/
     const tok = readJson(tokFile);
     assert.equal(tok.action, "update");
     assert.equal(tok.pr, 88);
-    assert.equal(tok.profile, "quality");
     assert.equal(tok.signoff.critic_status, "approved");
 
     // Install real pre-push hook and verify ship.sh create succeeds end-to-end and consumes the token
@@ -716,7 +673,6 @@ describe("R7-01..R7-06: ship.sh --update on GitHub and Gitea", () => {
         comment,
         [
           `Updated to ${newSha} (tree ${newTree}).`,
-          "- Policy profile: quality",
           "- Independent review: approved (fresh)",
           "- Second-model sign-off: recorded",
           "- Acceptance gates: none declared",
@@ -734,7 +690,6 @@ describe("R7-01..R7-06: ship.sh --update on GitHub and Gitea", () => {
       assert.equal(ev.prev_sha, oldSha);
       assert.equal(ev.sha, newSha);
       assert.equal(ev.pr, 55);
-      assert.equal(ev.profile, "quality");
       assert.deepEqual(repo.lastShipEvent(repo.stateDir), ev);
     }
   });
@@ -979,27 +934,27 @@ describe("R7-07: sync-outcomes.sh ignores update SHIPPED events for first_push_g
         ts: "2026-12-28T10:00:00Z", plugin_version: "1.0.0", repo: "work", forge: "github",
         branch: "feat/update-only", event: "SHIPPED", pr: 101, sha: shaUpdate, tree: "t101",
         merge_mode: "auto_merge_pinned", slice_id: "s-101", tier: "T2-localized",
-        profile: "quality", action: "update", prev_sha: "0000000000000000000000000000000000000000",
+        action: "update", prev_sha: "0000000000000000000000000000000000000000",
       },
       // PR #102: created via ship.sh, later updated, merged at updated SHA -> first-push green MUST be false
       {
         ts: "2026-12-28T10:05:00Z", plugin_version: "1.0.0", repo: "work", forge: "github",
         branch: "feat/create-then-update", event: "SHIPPED", pr: 102, sha: shaCreate, tree: "t102a",
         merge_mode: "auto_merge_pinned", slice_id: "s-102", tier: "T2-localized",
-        profile: "quality", action: "create",
+        action: "create",
       },
       {
         ts: "2026-12-28T10:15:00Z", plugin_version: "1.0.0", repo: "work", forge: "github",
         branch: "feat/create-then-update", event: "SHIPPED", pr: 102, sha: shaReworked, tree: "t102b",
         merge_mode: "auto_merge_pinned", slice_id: "s-102", tier: "T2-localized",
-        profile: "quality", action: "update", prev_sha: shaCreate,
+        action: "update", prev_sha: shaCreate,
       },
       // PR #103: created via ship.sh, merged at first SHA with green checks -> first-push green MUST be true
       {
         ts: "2026-12-28T10:20:00Z", plugin_version: "1.0.0", repo: "work", forge: "github",
         branch: "feat/create-green", event: "SHIPPED", pr: 103, sha: shaCreate, tree: "t103",
         merge_mode: "auto_merge_pinned", slice_id: "s-103", tier: "T2-localized",
-        profile: "quality", action: "create",
+        action: "create",
       },
     ]);
 

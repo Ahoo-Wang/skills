@@ -222,9 +222,9 @@ class Repo {
       token_version: 1, sha, tree, branch, base: "main", receipt_sha256: "0".repeat(64),
       created_at: new Date(now * 1000).toISOString().replace(/\.\d+Z$/, "Z"),
       expires_at: new Date((now + 120) * 1000).toISOString().replace(/\.\d+Z$/, "Z"),
-      created_unix: now, expires_unix: now + 120, profile: "quality",
+      created_unix: now, expires_unix: now + 120,
       nonce: "a".repeat(32), pid: process.pid, action: "create", pr: null,
-      signoff: { tier_rank: 1, fresh: true, critic_status: "not_required", critics: [], profile: "quality", verdict: "approved" },
+      signoff: { tier_rank: 1, fresh: true, critic_status: "not_required", critics: [], verdict: "approved" },
     };
     const file = path.join(this.collab, "push-tokens", `${sha}.json`);
     write(file, JSON.stringify(token));
@@ -1379,10 +1379,8 @@ describe("hooks: T3/T4 routing", () => {
     repo.arm();
     assertDenied(edit(repo.work, path.join(tree, "tests/test_app.py")), /scope=branch:feat\/sample/);
     const mainEdit = edit(repo.work, repo.app);
-    assertDenied(mainEdit, /rule=slice_missing/, "main has no slice while a swarm works under quality");
+    assertDenied(mainEdit, /rule=slice_missing/, "main has no slice while a swarm works");
     assert.ok(!mainEdit.reason.includes("CIRCUIT_BREAKER_OPEN"), mainEdit.reason);
-    write(path.join(repo.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
-    assertAllowed(edit(repo.work, repo.app), "main is allowed under balanced");
   });
 
   test("F-16 & F-21: approved test-only review and lower-tier slice files do not unlock production edits", () => {

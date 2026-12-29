@@ -999,8 +999,8 @@ describe("Wave 1 R1 — end-to-end regressions (F-04/N1 branch rename + edit, F-
 });
 
 describe("Wave 2 R4 — end-to-end dual-model critic & tiered fresh review through ship-gate.sh", () => {
-  test("R4-01 & R4-02: T1 needs no critic; T2 needs critic in quality (not balanced); T3 needs critic in balanced", () => {
-    // T1 under quality: fresh R1 approval with NO critic ships with 1 Opus review
+  test("R4-01 & R4-02: T1 needs no critic; T2 and T3 require critic", () => {
+    // T1: fresh R1 approval with NO critic ships with 1 Opus review
     {
       const h = new Harness("feat/w2-r4-01-t1");
       h.slice({ slice_id: "s-t1", tier: "T1-trivial" });
@@ -1011,7 +1011,7 @@ describe("Wave 2 R4 — end-to-end dual-model critic & tiered fresh review throu
       assert.match(gate.stdout, /SHIP_GATE_OK/);
     }
 
-    // T2 under quality without critic -> HOLD critic_missing; under balanced -> APPROVED
+    // T2 without critic -> HOLD critic_missing; with critic -> APPROVED
     {
       const h = new Harness("feat/w2-r4-02-t2");
       h.slice({ slice_id: "s-t2", tier: "T2-localized" });
@@ -1022,16 +1022,14 @@ describe("Wave 2 R4 — end-to-end dual-model critic & tiered fresh review throu
       assert.equal(held.status, 75, held.stdout + held.stderr);
       assert.match(held.stdout, /critic_missing/);
 
-      write(path.join(h.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
-      const ok = h.shipGate(rev.receiptPath, [], { critic: false });
+      const ok = h.shipGate(rev.receiptPath, [], { critic: true });
       assert.equal(ok.status, 0, ok.stdout + ok.stderr);
       assert.match(ok.stdout, /SHIP_GATE_OK/);
     }
 
-    // T3 under balanced without critic -> HOLD critic_missing; with critic -> APPROVED (1 fresh Opus review)
+    // T3 without critic -> HOLD critic_missing; with critic -> APPROVED (1 fresh Opus review)
     {
       const h = new Harness("feat/w2-r4-02-t3");
-      write(path.join(h.collab, "policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
       const sf = h.slice({
         slice_id: "s-t3",
         tier: "T3-cross-file",

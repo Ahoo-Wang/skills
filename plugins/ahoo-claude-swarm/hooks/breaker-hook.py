@@ -1298,7 +1298,7 @@ def _find_spares_state(args: list) -> bool:
     branches = 1 + sum(arg in ("-o", "-or", ",") for arg in args)
     if len(patterns) != branches or any(arg in ("!", "-not") for arg in args) or not all(map(_is_literal, patterns)):
         return False
-    names = _STATE_NAMES + _PRIVATE_LISTS + (_POLICY_NAME, "pre-push", "hooks", "collab", ".git", ".lock")
+    names = _STATE_NAMES + _PRIVATE_LISTS + ("pre-push", "hooks", "collab", ".git", ".lock")
     names += ("config", "config.worktree")
     names += ("s-1.json", "branch-x-0123456789ab.json", "0123456789ab-test-0123456789ab.log", "x.report", "x.jsonl")
     names += ("01234567-89ab-4def-8123-456789abcdef",)
@@ -1471,32 +1471,30 @@ def _is_safe_git(cmd: _Command) -> bool:
 
 _STATE_NAMES = (  # in $GITDIR/collab; everything else in there, like runs/, may be written
     "breakers", "slices", "evidence", "sessions", "critics", "push-tokens", "telemetry", ".prodfp", "main-broken.json",
-    "policy.json",
 )
-_POLICY_NAME = ".ahoo-swarm.json"  # at the root of a worktree
 _PRIVATE_LISTS = ("private-denylist.txt", "leak-allowlist.txt")  # in ~/.gemini/config
 _CODE_STATE_RE = {
     name: re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])") for name in _STATE_NAMES
 }
 _USER_VARIABLES = (
-    "AHOO_SWARM_PROFILE", "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+    "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
 )
 # Whoever sets HOME for one of these has it read other lists and write its records elsewhere.
 _HOME_READERS = ("ship.sh", "ship-gate.sh", "leak-scan.sh", "circuit-breaker.py")
 
 # What a line may not mention that nobody can judge: in any repository, and where a swarm works. In small letters.
 _GUARDED_WORDS_RE = re.compile(
-    r"\.ahoo-swarm|private-deny|leak-allow|hookspath|pre-push|\.git/(?:config|hooks)|%s|collab\W{1,8}(?:%s)"
+    r"private-deny|leak-allow|hookspath|pre-push|\.git/(?:config|hooks)|%s|collab\W{1,8}(?:%s)"
     % ("|".join(map(str.lower, _USER_VARIABLES)), "|".join(map(re.escape, _STATE_NAMES)))
 )
 _GUARDED_CALLS_RE = re.compile(r"push-token|install-hooks|\boverride\b")
 _SWARM_WORDS_RE = re.compile(
-    r"\bpush\b|send-pack|collab|policy|\breplace\b|symbolic-ref|update-ref|set-head|ahoo_swarm_|" + _GUARDED_CALLS_RE.pattern
+    r"\bpush\b|send-pack|collab|\breplace\b|symbolic-ref|update-ref|set-head|ahoo_swarm_|" + _GUARDED_CALLS_RE.pattern
 )
 # The names in a patch that are worth a closer look.
 _PATCH_PATH_RE = re.compile(r"^(?:\+\+\+|---|\*\*\*|Index:|rename to|copy to|diff --git) +(.+)$", re.MULTILINE)
 _PATCH_WORDS_RE = re.compile(
-    r"\.ahoo-swarm|\.git/|collab|pre-push|private-deny|leak-allow|config|" + "|".join(map(re.escape, _STATE_NAMES))
+    r"\.git/|collab|pre-push|private-deny|leak-allow|config|" + "|".join(map(re.escape, _STATE_NAMES))
 )
 MAX_PATCH_BYTES = 4 * 1024 * 1024
 
@@ -1517,15 +1515,10 @@ def _is_our_hook(path: str) -> bool:
         return False
 
 
-def _is_protected_repo(cb, git_dir: str, root: str = "") -> bool:
-    """Whether a repository takes part in a swarm, has a policy or our push gate. In any other, the configuration, the
-    hooks and the refs of git are nobody's business here."""
-    return (
-        cb.has_swarm_state(git_dir)
-        or os.path.isfile(os.path.join(git_dir, "collab", "policy.json"))
-        or bool(root and os.path.isfile(os.path.join(root, _POLICY_NAME)))
-        or _is_our_hook(os.path.join(git_dir, "hooks", "pre-push"))
-    )
+def _is_protected_repo(cb, git_dir: str) -> bool:
+    """Whether a repository takes part in a swarm or has our push gate. In any other, the configuration, the hooks and
+    the refs of git are nobody's business here."""
+    return cb.has_swarm_state(git_dir) or _is_our_hook(os.path.join(git_dir, "hooks", "pre-push"))
 
 
 def _globbed(name: str, pattern: str) -> bool:
@@ -1561,7 +1554,7 @@ def _named_state(word: str, reach: int) -> str:
         for name in _STATE_NAMES:
             if _globbed(name, parts[i + 1]):
                 return "collab/" + name
-    for name in (_POLICY_NAME,) + _PRIVATE_LISTS:
+    for name in _PRIVATE_LISTS:
         if parts[-1:] == [name]:
             return name
     if parts[-2:] in ([".git", "config"], [".git", "config.worktree"]):
@@ -1575,7 +1568,7 @@ class _Table:
     def __init__(self, places: frozenset) -> None:
         gits = [path for kind, path in places if kind == "git"]
         guarded = [path for kind, path in places if kind == "guarded"]  # those of _is_protected_repo()
-        entries = {os.path.join(path, _POLICY_NAME): _POLICY_NAME for kind, path in places if kind == "root"}
+        entries: dict = {}  # path: label
         for git_dir in guarded:
             entries.update((os.path.join(git_dir, name), "git/" + name) for name in ("config", "config.worktree"))
         for git_dir in gits:
@@ -1677,7 +1670,7 @@ class _Protected:
         git_dir = os.path.realpath(git_dir)
         shared = self.cb._read_text(os.path.join(git_dir, "commondir")).strip()
         gits = {git_dir, self.cb._common_dir(git_dir), os.path.realpath(os.path.join(git_dir, shared))}
-        is_guarded = any(_is_protected_repo(self.cb, path, root) for path in gits)
+        is_guarded = any(_is_protected_repo(self.cb, path) for path in gits)
         kinds = ("git", "guarded") if is_guarded else ("git",)
         return frozenset([(kind, path) for kind in kinds for path in gits] + ([("root", os.path.realpath(root))] if root else []))
 
@@ -1702,7 +1695,7 @@ class _Protected:
         return self.tables[places]
 
     def find(self, path: str, reach: int = _ITSELF) -> str:
-        """What a path, as it is written, touches: a label like collab/policy.json, or ""."""
+        """What a path, as it is written, touches: a label like collab/breakers, or ""."""
         if not os.path.isabs(path):
             return ""
         path = "/" + path.strip("/")
@@ -1760,7 +1753,7 @@ class _Protected:
     def named_in(self, code: str, directory: str) -> str:
         """The protected state that the text of a program names, or that it runs in."""
         low = code.lower()
-        for name in (_POLICY_NAME,) + _PRIVATE_LISTS:
+        for name in _PRIVATE_LISTS:
             if name in low:
                 return name
         if re.search(r"hooks\W{1,8}pre-push", low):
@@ -1783,7 +1776,7 @@ def _refuse_state(label: str) -> dict:
         "deny",
         "PROTECTED_STATE target=%s\n"
         "Reason: this is protected state of the swarm. Its scripts alone write what is in collab/ of the git directory, "
-        "and only the user decides on the policy, on the private lists, on the configuration, the remote and the hooks of "
+        "and only the user decides on the private lists, on the configuration, the remote and the hooks of "
         "git, and on refs that say what the trunk is or that replace a commit.\n"
         "Next: use the subcommand of %s that is there for it (slice-init, record-critic, main-broken, install-hooks, "
         "status), and write files of your own to collab/runs. If the state itself is wrong, report it to the user.%s"
@@ -1891,7 +1884,7 @@ def _changed_repository(cb, line: str, cmd: _Command) -> str:
     opts, rest = _git_options(cmd)
     kind, args = rest[0] if rest else "", rest[1:]
     ctx = _git_context(cb, cmd, opts)
-    is_protected = ctx is not None and _is_protected_repo(cb, ctx["git_common_dir"], ctx["worktree_root"])
+    is_protected = ctx is not None and _is_protected_repo(cb, ctx["git_common_dir"])
     for key, _ in _git_configs(opts):
         if _is_dangerous_git_config_key(key) and (is_protected or _is_rerouting_key(key)):
             return key
@@ -2330,7 +2323,7 @@ def _refuse_variable(name: str) -> dict:
     return _decision(
         "deny",
         "%s is a decision of the user, who sets it outside of this session. Run the command without it.\n"
-        "Next: `circuit-breaker.py policy` tells the profile that applies, and ship.sh pushes what was reviewed." % name,
+        "Next: ship.sh pushes what was reviewed." % name,
     )
 
 

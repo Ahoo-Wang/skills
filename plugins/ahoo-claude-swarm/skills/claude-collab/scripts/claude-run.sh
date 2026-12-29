@@ -338,8 +338,6 @@ fi
 
 # Circuit breaker and T3/T4 routing guard: ask before paying, and fail closed when nobody can answer.
 CB_TICKET="$RUNNER_STATE/breaker-ticket.json"
-# The policy that this run is judged by. Outside of a repository nobody can have loosened it.
-PROFILE=quality
 if [ "$IN_GIT" = 1 ]; then
   command -v python3 >/dev/null 2>&1 || {
     echo "ERROR: python3 is required for circuit-breaker inside a git repository" >&2
@@ -376,7 +374,6 @@ if [ "$IN_GIT" = 1 ]; then
     [ "$cb_rc" -ne 76 ] || printf 'breaker_refused %s\n' "$OUT/receipt.json"
     exit "$cb_rc"
   fi
-  PROFILE=$(jq -r '.profile // "quality"' "$CB_TICKET" 2>/dev/null || echo "quality")
 
   # The slice that preflight matched knows its tier better than the -T label of this call.
   SLICE_TIER=$(jq -r 'if (.routing.tier | type) == "string" then .routing.tier else "" end' "$CB_TICKET" 2>/dev/null || echo "")
@@ -1141,7 +1138,7 @@ TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 private_file "$OUT/receipt.json"
 jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "$BRANCH_NAME" \
    --arg tier "$TIER" --arg slice "$SLICE_ID" --arg role "$ROLE" --arg status "$status" \
-   --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --arg profile "$PROFILE" --argjson bind "$BIND" \
+   --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --argjson bind "$BIND" \
    --arg independence "$INDEPENDENCE" --arg origin "$ORIGIN" --arg schema_sha "$SCHEMA_SHA" --argjson cli_rc "$rc" \
    --argjson resume_gap "$RESUME_GAP" --argjson scope_violated "$SCOPE_VIOLATED" --argjson scope_check "$SCOPE_CHECK" \
    --argjson circuit "$CIRCUIT" '
@@ -1162,7 +1159,6 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
     session_id: $sid,
     model: $model,
     effort: $effort,
-    profile: $profile,
     independence: $independence,
     session_origin_role: $origin,
     head_sha: ($bind.head_sha // null),

@@ -8,7 +8,7 @@
 # --force-with-lease lets --update replace commits, but only those that were fetched from the remote branch before.
 # --no-auto-merge leaves the PR to be merged by hand.
 # Supports GitHub (`gh`) and Gitea (`gt`, https://about.gitea.com/products/gitea-cli/).
-# Exit 0 = shipped, updated or nothing to update; 1 = refused or failed; 64 = wrong call or invalid policy; 75 = HOLD.
+# Exit 0 = shipped, updated or nothing to update; 1 = refused or failed; 64 = wrong call; 75 = HOLD.
 set -euo pipefail
 # git shows every commit as it is stored, and not what refs/replace/* puts in its place.
 export GIT_NO_REPLACE_OBJECTS=1
@@ -93,18 +93,6 @@ GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 REPO=$(git rev-parse --show-toplevel)
 CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
-
-# The policy that this code is judged by. A faulty configuration ends the script before anything is touched. When the
-# policy cannot be asked at all, the strictest one is noted, and ship-gate.sh holds, because it cannot ask either.
-POLICY_PROFILE="quality"
-pol_rc=0
-pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO" --base "refs/remotes/origin/$BASE") || pol_rc=$?
-[ "$pol_rc" -ne 64 ] || exit 64
-if [ "$pol_rc" -eq 0 ]; then
-  case "$pol_out" in
-    quality|balanced) POLICY_PROFILE=$pol_out ;;
-  esac
-fi
 
 # --------------------------------------------------------------------------------------------------
 # What both modes do
@@ -213,8 +201,8 @@ log_shipped_event() {
   : "${slice_tier:=unspecified}"
   line=$(jq -nc --arg ts "$ts" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg forge "$FORGE" \
     --arg br "$PIN_BRANCH" --arg sha "$REMOTE_SHA" --arg tree "$PIN_TREE" --arg mode "$merge_mode" --argjson pr "$PR_NUM" \
-    --arg sid "$slice_id" --arg tier "$slice_tier" --arg prof "$POLICY_PROFILE" --arg act "$action" --arg prev "$prev_sha" \
-    '{ts:$ts, plugin_version:$ver, repo:$repo, forge:$forge, branch:$br, event:"SHIPPED", pr:$pr, sha:$sha, tree:$tree, merge_mode:$mode, slice_id:$sid, tier:$tier, profile:$prof, action:$act}
+    --arg sid "$slice_id" --arg tier "$slice_tier" --arg act "$action" --arg prev "$prev_sha" \
+    '{ts:$ts, plugin_version:$ver, repo:$repo, forge:$forge, branch:$br, event:"SHIPPED", pr:$pr, sha:$sha, tree:$tree, merge_mode:$mode, slice_id:$sid, tier:$tier, action:$act}
      + (if $act == "update" then {prev_sha:$prev} else {} end)')
   mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
   printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/ship_events.jsonl" 2>/dev/null || true
@@ -359,8 +347,7 @@ pr_field() {
 # Tells the reviewers on the forge what stands behind the new head. The comment is public, so it names no model, slice or
 # path. Every failure is returned, because errexit is off where this is called.
 post_update_comment() {
-  local tok_profile tok_verdict tok_fresh tok_critic tok_gates
-  tok_profile=$(printf '%s\n' "$TOKEN_JSON" | jq -r '.profile // "quality"') || return 1
+  local tok_verdict tok_fresh tok_critic tok_gates
   tok_verdict=$(printf '%s\n' "$TOKEN_JSON" | jq -r '.signoff.verdict // "approved"') || return 1
   tok_fresh=$(printf '%s\n' "$TOKEN_JSON" | jq -r 'if .signoff.fresh == true then "fresh" else "resumed" end') || return 1
   tok_critic=$(printf '%s\n' "$TOKEN_JSON" | jq -r '
@@ -375,7 +362,6 @@ post_update_comment() {
   COMMENT_TMP=$(mktemp "${TMPDIR:-/tmp}/ship-comment.XXXXXX") || { COMMENT_TMP=''; return 1; }
   {
     printf 'Updated to %s (tree %s).\n' "$REMOTE_SHA" "$PIN_TREE"
-    printf -- '- Policy profile: %s\n' "$tok_profile"
     printf -- '- Independent review: %s (%s)\n' "$tok_verdict" "$tok_fresh"
     printf -- '- Second-model sign-off: %s\n' "$tok_critic"
     printf -- '- Acceptance gates: %s\n' "$tok_gates"

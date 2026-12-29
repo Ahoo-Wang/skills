@@ -50,11 +50,9 @@ probe() {
       if [ -e "$collab" ] && { [ ! -r "$collab" ] || [ ! -x "$collab" ]; }; then
         delegate
       fi
-      # A policy or a push gate alone is no activity, but a tool may be about to touch it.
-      if [ "$event" = pre-tool-use ]; then
-        if [ -f "$collab/policy.json" ] || [ -f "$p/.ahoo-swarm.json" ] || [ -f "$p/.git/hooks/pre-push" ]; then
-          delegate
-        fi
+      # A push gate alone is no activity, but a tool may be about to touch it.
+      if [ "$event" = pre-tool-use ] && [ -f "$p/.git/hooks/pre-push" ]; then
+        delegate
       fi
       return 0
     fi
@@ -98,8 +96,6 @@ case $input in
   *circuit-breaker*push-token* | *push-token*circuit-breaker*) delegate ;;
   # What only the scripts or the user may write, in any repository and in any spelling that a Mac takes for the same.
   # Also by a part of the name alone, which a pattern of the shell may end: `rm ~/.gemini/config/private-deny*`.
-  *[Pp][Oo][Ll][Ii][Cc][Yy].[Jj][Ss][Oo][Nn]*) delegate ;;
-  *.[Aa][Hh][Oo][Oo]-*) delegate ;;
   *[Pp][Rr][Ii][Vv][Aa][Tt][Ee]-[Dd][Ee][Nn][Yy]*) delegate ;;
   *[Ll][Ee][Aa][Kk]-[Aa][Ll][Ll][Oo][Ww]*) delegate ;;
   *.[Gg][Ee][Mm][Ii][Nn][Ii]/[Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
@@ -108,7 +104,7 @@ case $input in
   *.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss]*) delegate ;;
   *.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
   *[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh]*) delegate ;;
-  *AHOO_SWARM_PROFILE* | *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME*) delegate ;;
+  *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME*) delegate ;;
   # The refs that say what the trunk is, and those that make git show another commit than it stores.
   *[Ss][Yy][Mm][Bb][Oo][Ll][Ii][Cc]-[Rr][Ee][Ff]* | *[Uu][Pp][Dd][Aa][Tt][Ee]-[Rr][Ee][Ff]*) delegate ;;
   *[Ss][Ee][Tt]-[Hh][Ee][Aa][Dd]* | *refs/replace*) delegate ;;

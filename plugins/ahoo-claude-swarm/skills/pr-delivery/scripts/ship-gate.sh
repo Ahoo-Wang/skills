@@ -15,7 +15,7 @@
 #   9. HOLD    file overlap with an open PR; REJECT when the forge cannot tell
 #  10. REJECT  HEAD or its branch is not what it was in step 2
 #  11. REJECT  no push token can be issued for this commit (not asked for under --local-only, which pushes nothing)
-# Exit 64 before all of these = wrong call, or a policy configuration that is not valid.
+# Exit 64 before all of these = wrong call.
 # --update PR says that the push updates this open PR; it goes into the push token, and waives no check.
 # Every slice of the branch is enforced without --slice too, but for a closed one that BASE has already. --slice adds a
 # contract, and replaces none.
@@ -94,23 +94,6 @@ REPO=$(git rev-parse --show-toplevel)
 CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
 BRANCH=$(git branch --show-current 2>/dev/null || echo "")
 
-# The policy that this code is judged by. A faulty configuration ends the gate here. When the policy cannot be asked at
-# all, the strictest one goes into the events, and the checks below hold, because they cannot run either.
-# read_policy [--base REF]: sets POLICY_PROFILE. With the base, that has to grant `balanced` as well.
-POLICY_PROFILE="quality"
-read_policy() {
-  local pol_rc=0 pol_out
-  POLICY_PROFILE="quality"
-  pol_out=$(python3 -B -I -S "$CB" policy --gitdir "$GITDIR" --cwd "$REPO" ${1+"$@"}) || pol_rc=$?
-  [ "$pol_rc" -ne 64 ] || exit 64
-  if [ "$pol_rc" -eq 0 ]; then
-    case "$pol_out" in
-      quality|balanced) POLICY_PROFILE=$pol_out ;;
-    esac
-  fi
-}
-read_policy
-
 # Prints slice_id or tier of a slice.json or receipt.json, else what the circuit breaker routed; nothing when neither is set.
 slice_field() {
   local field=$1 file=$2
@@ -143,8 +126,8 @@ log_event() {
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   line=$(jq -nc --arg ts "$ts" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" \
     --arg br "${BRANCH:-detached}" --arg ev "$ev" --arg r "$reason" --arg d "$why" --arg t "$t_sha" --arg p "$p_id" \
-    --arg sid "$TELEM_SLICE_ID" --arg tier "$TELEM_TIER" --arg prof "$POLICY_PROFILE" \
-    '{ts:$ts, plugin_version:$ver, repo:$repo, branch:$br, event:$ev, reason:$r, detail:$d, tree:$t, patch_id:$p, slice_id:$sid, tier:$tier, profile:$prof}')
+    --arg sid "$TELEM_SLICE_ID" --arg tier "$TELEM_TIER" \
+    '{ts:$ts, plugin_version:$ver, repo:$repo, branch:$br, event:$ev, reason:$r, detail:$d, tree:$t, patch_id:$p, slice_id:$sid, tier:$tier}')
   mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
   printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/ship_events.jsonl" 2>/dev/null || true
   if [ -n "$STATE_DIR" ]; then
@@ -214,8 +197,6 @@ else
     exit 1
   fi
 fi
-# Now that the base is what the remote has: only it, and no local note of what the trunk is, can loosen the policy.
-read_policy --base "$up"
 
 # 2. What is shipped, and the slices in force: all of this branch, and that of --slice.
 HEAD_SHA=$(git rev-parse HEAD)
@@ -306,8 +287,8 @@ fi
 
 # 3. The receipt has to be that of a recorded review of this exact tree or verbatim patch-id, and nobody may hold
 # anything against this code. The circuit breaker did not count a synthetic run (AHOO_SWARM_NO_TELEMETRY=1), so its
-# receipt approves nothing. By the tier of the slices, the policy may ask for a second model or a fresh review as well.
-# A check that cannot run holds.
+# receipt approves nothing. From T2 on a second model has to approve as well, and for T3/T4 or after rework a fresh
+# review. A check that cannot run holds.
 ap_args=(--gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID"
   --tree "$tree" --patch-id "$pid" --base "$up" --receipt "$RECEIPT")
 [ -z "$SLICE_FILE" ] || ap_args+=(--slice-file "$SLICE_FILE")
@@ -402,12 +383,12 @@ fi
 
 # 7. Respect open circuit breakers of this branch, slice or repository, under --local-only as well, and hold
 # production code that no slice contract covers, or whose T3/T4 slice still lacks its architect or implement run,
-# wherever its review came from and whatever the policy profile is (--enforce). AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not
-# waive them. A breaker of level "directive" does not hold; a state that cannot be evaluated does.
+# wherever its review came from. AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not waive them. A breaker of level "directive"
+# does not hold; a state that cannot be evaluated does.
 if [ -d "$GITDIR/collab" ] || [ -n "$SLICE_FILE" ]; then
   cb_rc=0
   cb_out=$(python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" \
-    --slice-file "$SLICE_FILE" --base "$up" --enforce) || cb_rc=$?
+    --slice-file "$SLICE_FILE" --base "$up") || cb_rc=$?
   [ -z "$cb_out" ] || printf '%s\n' "$cb_out"
   if [ "$cb_rc" -ne 0 ]; then
     cb_rule=$(printf '%s\n' "$cb_out" | sed -n 's/.*rule=\([^ ]*\).*/\1/p' | head -n 1 || true)

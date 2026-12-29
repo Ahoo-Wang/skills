@@ -834,7 +834,7 @@ describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
     repo.approve({}, { defaultSlice: false });
     repo.assertOk(repo.shipGate(), NONE);
     assert.deepEqual(Object.keys(repo.lastShipEvent()), [
-      "ts", "plugin_version", "repo", "branch", "event", "reason", "detail", "tree", "patch_id", "slice_id", "tier", "profile",
+      "ts", "plugin_version", "repo", "branch", "event", "reason", "detail", "tree", "patch_id", "slice_id", "tier",
     ]);
 
     repo.approve(REVIEWED, { defaultSlice: false });
@@ -1477,7 +1477,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
       assert.deepEqual(event, {
         repo: "work", forge: "github", branch: "feat/x", event: "SHIPPED", pr: 7, sha: git(repo.work, "rev-parse", "HEAD"),
         tree: git(repo.work, "rev-parse", "HEAD^{tree}"), merge_mode: "open_manual", ...expected,
-        profile: "quality", action: "create",
+        action: "create",
       }, name);
       assert.deepEqual(repo.lastShipEvent(repo.stateDir), repo.lastShipEvent(), name);
     }

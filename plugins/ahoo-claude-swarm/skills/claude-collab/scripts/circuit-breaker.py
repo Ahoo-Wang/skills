@@ -13,19 +13,15 @@ State lives in `$GITDIR/collab/` (shared by all linked worktrees, impossible to 
                                  what an acceptance gate said about a tree, with its output in the .log beside it
   critics/<id>.json              what a second model said about a tree, with its report in the .report beside it;
                                  written once and never replaced
-  policy.json                    the policy profile of this repository on this computer; configuration, no activity
   .prodfp/leases/<pid>.json      an implement run that is at work, for the hooks
   telemetry/breaker_events.jsonl every transition
 
 An isolated review tree names the $GITDIR of its author in `collab-gitdir`; that one counts for it.
 Writers take breakers/.lock; every JSON file is replaced atomically, so readers take no lock.
 
-The policy profile is `quality` unless policy.json, or .ahoo-swarm.json in the worktree and in the trunk as well, says
-`balanced`. AHOO_SWARM_PROFILE can only tighten it.
-
 Exit codes:
   0  - allowed / recorded / clear / approved
-  64 - invalid usage, invalid policy configuration or ambiguous scope
+  64 - invalid usage or ambiguous scope
   75 - HOLD (`gate` and `approval`), or the contract of a T3/T4 slice is gone (`active-slice`)
   76 - refused or tripped: do what `required_action` says
   1  - internal error (state not readable, not lockable or not writable); nothing to override; the receipt is
@@ -88,34 +84,7 @@ CLI_LOCK_TIMEOUT = 5.0
 # The breaker of production code that a shell command has written where the guard would have refused the edit.
 SHELL_WRITE_RULE = "shell_write_bypass"
 
-POLICY_VERSION = 1
-# Model and effort are no keys of a policy: every role runs one model with one effort, whatever the profile is.
-POLICY_PROFILES = {
-    "quality": {
-        "t2_requires_opus_impl": True,
-        "dual_critic_min_tier": 2,
-        "fresh_final_review": "after_rework_or_t3",
-        "slice_missing_action": "block",
-        "red_test_warn_threshold": 1,
-        "red_test_block_threshold": 2,
-        "t3_requires_architect_evidence": True,
-    },
-    "balanced": {
-        "t2_requires_opus_impl": False,
-        "dual_critic_min_tier": 3,
-        "fresh_final_review": "t4_or_r3",
-        "slice_missing_action": "directive",
-        "red_test_warn_threshold": 2,
-        "red_test_block_threshold": 4,
-        "t3_requires_architect_evidence": False,
-    },
-}
-# The keys that something acts on already. The others only say what is planned.
-POLICY_WIRED = ("dual_critic_min_tier", "fresh_final_review", "slice_missing_action")
-DEFAULT_PROFILE = "quality"
-POLICY_FILE = "policy.json"  # in $GITDIR/collab
-REPO_POLICY_FILE = ".ahoo-swarm.json"  # at the root of the worktree
-
+DUAL_CRITIC_MIN_TIER = 2  # from this tier on, a second model has to approve as well
 CRITIC_RECORD_VERSION = 1
 CRITIC_VERDICTS = ("approved", "changes_requested", "escalate_architecture")
 CRITIC_MODEL_RE = re.compile(r"\A[a-z0-9][a-z0-9._:/@+-]{1,79}\Z")
@@ -347,7 +316,7 @@ def _list_names(directory: str, suffix: str = "") -> list[str]:
 
 
 def _activity_names(git_common_dir: str) -> list[str]:
-    """What lies in `collab/`, without the policy: to configure a swarm is no work of one yet.
+    """What lies in `collab/`.
 
     A directory that is there and that nobody can read is no empty one: it stands for activity itself.
     """
@@ -357,7 +326,7 @@ def _activity_names(git_common_dir: str) -> list[str]:
         return []
     except OSError:
         return ["<unreadable>"]
-    return sorted(name for name in names if not name.startswith(".") and name != POLICY_FILE)
+    return sorted(name for name in names if not name.startswith("."))
 
 
 def has_swarm_state(git_common_dir: str) -> bool:
@@ -519,158 +488,6 @@ def _work_commit(git_common_dir: str, cwd: str) -> str:
         return _checkout_head(ctx)
     tree = _git_line(ctx["worktree_root"], "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
     return _commit_of_tree(ctx["git_common_dir"], ctx["branch"], tree)
-
-
-# --------------------------------------------------------------------------------------------------
-# Policy: how strict the guards are. What nobody can read never makes them less strict.
-# --------------------------------------------------------------------------------------------------
-
-
-def _parse_policy(raw: bytes) -> str:
-    """The profile that a policy file names; raises ValueError on anything else than what such a file may hold."""
-
-    def unique(pairs: list) -> dict:
-        found = dict(pairs)
-        if len(found) != len(pairs):
-            raise ValueError("a key appears twice")
-        return found
-
-    try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-    except RecursionError:
-        raise ValueError("nested too deeply")
-    if not isinstance(data, dict):
-        raise ValueError("root must be a JSON object")
-    unknown = sorted(set(data) - {"$schema", "version", "profile"})
-    if unknown:
-        raise ValueError("unknown key %s" % ", ".join(map(sanitize_message_token, unknown[:5])))
-    version = data.get("version", POLICY_VERSION)
-    if not _is_int(version) or version != POLICY_VERSION:
-        raise ValueError("version must be %d" % POLICY_VERSION)
-    profile = data.get("profile")
-    if not isinstance(profile, str) or profile not in POLICY_PROFILES:
-        raise ValueError("profile must be one of %s" % ", ".join(POLICY_PROFILES))
-    return profile
-
-
-def _owned_policy(path: str) -> str:
-    """The profile of $GITDIR/collab/policy.json, which has to be a plain file of the current user; raises UsageError."""
-    import stat
-
-    def check(info) -> None:
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("it is no regular file")
-        if info.st_uid != os.geteuid():
-            raise ValueError("it belongs to another user")
-
-    try:
-        check(os.lstat(path))
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-            check(os.fstat(f.fileno()))  # what was opened, whatever has replaced the file since
-            return _parse_policy(f.read())
-    except (OSError, ValueError) as exc:
-        raise UsageError("invalid policy file %s: %s" % (path, exc))
-
-
-def _policy_commits(ctx: dict, base: str) -> list[str]:
-    """The tips of all trunks whose word on the policy counts for work in `ctx` that goes to `base`, if that is known.
-
-    origin/HEAD is a local note that anybody can change. It adds a trunk to be asked, but replaces none, and neither the
-    branch that is judged nor its remote one is ever a trunk of itself. Local trunks count only where there is no remote.
-    """
-    gitdir, remote = ctx["git_common_dir"], "refs/remotes/origin/"
-    own = {ctx["branch"], norm_branch(ctx["branch"])} - {""}
-    short = norm_branch(base)
-    names = ["main", "master"] + ([short] if short and short not in own else [])
-    found = [sha for sha in (_resolve_ref(gitdir, remote + name) for name in names) if sha]
-    given = _resolve_ref(gitdir, remote + short) if short else ""
-
-    head = _symbolic_target(gitdir, remote + "HEAD")
-    if head.startswith(remote) and head[len(remote) :] not in own:
-        sha = _resolve_ref(gitdir, head)
-        if sha and (not given or _git(gitdir, "merge-base", "--is-ancestor", sha, given) is not None):
-            found.append(sha)
-    if not found:
-        has_remote = _git_line(gitdir, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin")
-        if has_remote or _git_line(gitdir, "config", "--get", "remote.origin.url"):
-            names = [name for name in ("main", "master") if name in own]
-        found = [sha for sha in (_resolve_ref(gitdir, "refs/heads/" + name) for name in names) if sha]
-    if found and base.startswith("refs/"):  # whatever ref it is, it can only tighten what the trunks say
-        found += [sha for sha in [_resolve_ref(gitdir, base)] if sha]
-    return list(dict.fromkeys(found))
-
-
-def _trunk_grants_balanced(ctx: dict | None, base: str = "") -> bool:
-    """Whether every trunk has a committed .ahoo-swarm.json that says `balanced` as well."""
-    commits = _policy_commits(ctx, base) if ctx is not None else []
-    for commit in commits:
-        # Not `git show`, which would pass it through a textconv filter.
-        raw = _git(_history_dir(ctx), "cat-file", "blob", "%s:%s" % (commit, REPO_POLICY_FILE))
-        try:
-            if raw is None or _parse_policy(raw) != "balanced":
-                return False
-        except ValueError:
-            return False
-    return bool(commits)
-
-
-def resolve_profile(gitdir: str, cwd: str | None, base: str = "") -> dict:
-    """{profile, source, warnings}: the policy that applies to work in `cwd`. Raises UsageError on a faulty configuration.
-
-    A branch cannot loosen the policy that it is judged by: .ahoo-swarm.json grants `balanced` only when the trunk says
-    so, too, and `base`, when that is where the work goes to. The environment can only tighten it.
-    """
-    env = os.environ.get("AHOO_SWARM_PROFILE") or ""
-    if env and env not in POLICY_PROFILES:
-        names = (sanitize_message_token(env), ", ".join(POLICY_PROFILES))
-        raise UsageError("AHOO_SWARM_PROFILE=%s is no policy profile; it must be one of %s" % names)
-
-    profile, source, warnings = DEFAULT_PROFILE, "default", []
-    own = _collab(gitdir, POLICY_FILE) if gitdir else ""
-    if own and os.path.lexists(own):
-        profile, source = _owned_policy(own), POLICY_FILE
-    elif cwd:
-        ctx = resolve_git_context(cwd)
-        # A checkout of another repository says nothing about this one, and neither does a directory outside of any.
-        foreign = bool(gitdir) and (ctx is None or ctx["git_common_dir"] != os.path.realpath(gitdir))
-        path = os.path.join(ctx["worktree_root"] if ctx else cwd, REPO_POLICY_FILE)
-        if not foreign and os.path.lexists(path):
-            try:
-                if not os.path.isfile(path):
-                    raise ValueError("it is no regular file")
-                with open(path, "rb") as f:
-                    named = _parse_policy(f.read())
-            except (OSError, ValueError) as exc:
-                raise UsageError("invalid policy file %s: %s" % (path, exc))
-            if named != "balanced" or _trunk_grants_balanced(ctx, base):
-                profile, source = named, REPO_POLICY_FILE
-            else:
-                text = "WARNING: %s says balanced, but the committed one of the trunk does not: using %s"
-                warnings.append(text % (REPO_POLICY_FILE, DEFAULT_PROFILE))
-    if env == "quality":
-        profile, source = env, "env"
-    elif env and env != profile:
-        warnings.append("WARNING: AHOO_SWARM_PROFILE=%s is ignored: it can only tighten the policy (%s)" % (env, profile))
-    return {"profile": profile, "source": source, "warnings": warnings}
-
-
-def effective_profile(gitdir: str, cwd: str | None, base: str = "") -> str:
-    """The profile of resolve_profile(), or the strictest one when that fails. Never raises.
-
-    For whoever cannot refuse any more, or would lose what was paid for already.
-    """
-    try:
-        return resolve_profile(gitdir, cwd, base)["profile"]
-    except Exception:  # whatever it is, a faulty configuration makes nothing less strict
-        return DEFAULT_PROFILE
-
-
-def _strict_profile(gitdir: str, cwd: str, base: str = "") -> str:
-    """The profile of resolve_profile(), with its warnings on stderr. A faulty configuration raises UsageError."""
-    found = resolve_profile(gitdir, cwd, base)
-    for text in found["warnings"]:
-        _warn(text)
-    return found["profile"]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1166,9 +983,7 @@ def _append_line(path: str, line: str) -> None:
         os.close(fd)
 
 
-def _event(
-    event: str, scope_key: str, actor: str, reason: str = "", info: dict | None = None, seq: int = 0, profile: str = ""
-) -> dict:
+def _event(event: str, scope_key: str, actor: str, reason: str = "", info: dict | None = None, seq: int = 0) -> dict:
     info = info or {}
     return {
         "event": event,
@@ -1179,7 +994,6 @@ def _event(
         "seq": seq,
         "actor": actor,
         "reason": reason,
-        "profile": profile,
     }
 
 
@@ -1200,7 +1014,6 @@ def _log_event(gitdir: str, ev: dict, must: bool = False) -> None:
         "seq": ev["seq"],
         "actor": ev["actor"],
         "reason": ev["reason"],
-        "profile": ev.get("profile") or effective_profile(gitdir, None),
     }
     try:
         _append_line(_collab(gitdir, "telemetry", "breaker_events.jsonl"), json.dumps(row))
@@ -1409,9 +1222,6 @@ def _add_aliases(st: dict, aliases: list[str]) -> None:
 # --------------------------------------------------------------------------------------------------
 
 
-_warned_slices: set[str] = set()
-
-
 def _slice_info(path: str) -> dict:
     """What the guard needs of a slice file; raises OSError or ValueError."""
     import hashlib
@@ -1422,10 +1232,6 @@ def _slice_info(path: str) -> dict:
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("root must be a JSON object")
-    if "profile" in data and path not in _warned_slices:
-        _warned_slices.add(path)  # the same file is read more than once
-        name = sanitize_message_token(os.path.basename(path))
-        _warn("WARNING: slice file %s: profile is ignored, no slice chooses the policy that it is judged by" % name)
     sid = data.get("slice_id")
     tests = data.get("test_paths")
     base_sha = data.get("base_sha")
@@ -2267,7 +2073,7 @@ def _strictest(infos: list[dict]) -> dict | None:
 def _run(
     branch: str = "", slice_id: str = "", slice_file: dict | None = None, resume: str = "", session_id: str = "",
     role: str = "", tier: str = "", cwd: str = "", base: str = "", synthetic: bool = False, claimed_branch: str = "",
-    own_run: str = "", profile: str = "",
+    own_run: str = "",
 ) -> dict:
     """The identity of a run (or of a question about one), with the branch and slice already resolved.
 
@@ -2276,7 +2082,7 @@ def _run(
     return {
         "role": role, "branch": norm_branch(branch), "claimed_branch": claimed_branch, "slice_id": slice_id,
         "slice_file": slice_file, "resume": resume, "session_id": session_id, "tier": tier, "cwd": cwd, "base": base,
-        "synthetic": synthetic, "own_run": own_run, "profile": profile, "gitdir": "",
+        "synthetic": synthetic, "own_run": own_run, "gitdir": "",
     }
 
 
@@ -2582,12 +2388,7 @@ def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
             refused["info"].update(inherited_from=contract["scope_key"], branch=run["branch"])
             return refused
     why = _missing_slice(gitdir, run, view, evidence)
-    if not why:
-        return decision
-    if POLICY_PROFILES[run["profile"] or DEFAULT_PROFILE]["slice_missing_action"] == "block":
-        return guard("slice_missing", "slice_init", why)
-    view["warnings"].append(_slice_missing_message(dict(scope_key=view["scope_key"], reason=why), "DIRECTIVE"))
-    return decision
+    return guard("slice_missing", "slice_init", why) if why else decision
 
 
 def _absent_reason(missing: dict) -> str:
@@ -2645,7 +2446,6 @@ def _refused_receipt(args, gitdir: str, run: dict, circuit: dict) -> dict:
         "slice_id": run["slice_id"], "tier": run["tier"] or "unspecified", "role": run["role"],
         "status": "breaker_refused", "scope_violated": None, "scope_check": None, "verdict": None,
         "session_id": run["resume"] or run["session_id"], "model": args.model, "effort": args.effort,
-        "profile": run["profile"] or DEFAULT_PROFILE,
         "independence": "resumed" if run["resume"] else "fresh", "session_origin_role": None,
         "head_sha": None, "base_sha": None, "tree": None, "patch_id": None,
         "schema_sha256": None, "cli_exit_code": None,
@@ -2661,17 +2461,16 @@ def _refused_receipt(args, gitdir: str, run: dict, circuit: dict) -> dict:
 
 def cmd_preflight(args) -> int:
     gitdir = _cli_gitdir(args)
-    profile = _strict_profile(gitdir, args.cwd or os.getcwd())
     if not gitdir:
         # Nothing to guard and nowhere to store it: the run goes on, and its receipt says so.
-        row = {"schema": SCHEMA, "unavailable": "not a git repository", "role": args.role, "profile": profile}
+        row = {"schema": SCHEMA, "unavailable": "not a git repository", "role": args.role}
         atomic_write_json(args.ticket, row)
         return 0
     synthetic = _is_synthetic()
     run = _resolve_run(
         gitdir, args.branch, args.slice, args.slice_file, args.cwd or os.getcwd(),
         role=args.role, tier=args.tier, base=args.base, resume=args.resume, session_id=args.session_id,
-        synthetic=synthetic, own_run=os.path.dirname(os.path.abspath(args.receipt)), profile=profile,
+        synthetic=synthetic, own_run=os.path.dirname(os.path.abspath(args.receipt)),
     )
     evidence: dict = {}
     decision = _evaluate(gitdir, run, evidence)
@@ -2703,7 +2502,7 @@ def cmd_preflight(args) -> int:
         if not synthetic:
             seq = view["state"]["seq"] if view["state"] else 0
             for event in (["trip"] if decision["tripped"] else []) + ["refuse"]:
-                _log_event(gitdir, _event(event, info["scope_key"], "runner:" + run["role"], info["reason"], info, seq, profile))
+                _log_event(gitdir, _event(event, info["scope_key"], "runner:" + run["role"], info["reason"], info, seq))
         _warn(_refusal_message(decision["state"], info))
         return EX_REFUSED
 
@@ -2720,7 +2519,6 @@ def cmd_preflight(args) -> int:
             "schema": SCHEMA,
             "gitdir": gitdir,
             "role": run["role"],
-            "profile": profile,
             "resume": args.resume or None,
             **({"lease_path": lease} if lease else {}),
             "synthetic": synthetic,
@@ -2967,7 +2765,7 @@ def _log_review(
         "receipt": receipt_path, "receipt_sha256": receipt_digest(receipt), "waived": False, "ts": _now(),
         "ts_ns": time.time_ns(),  # tells apart what one reviewer said twice within a second
         "role": role, "independence": "resumed" if resumed else "fresh", "head_sha": head_sha or None,
-        "sound": _intrinsic_rejection(receipt) is None, "profile": ticket.get("profile") or receipt.get("profile"),
+        "sound": _intrinsic_rejection(receipt) is None,
     }
     st["review_log"] = (st["review_log"] + [row])[-MAX_REVIEW_LOG:]
     return row
@@ -3258,13 +3056,6 @@ def _has_seen_whole_change(gitdir: str, ticket: dict, receipt: dict) -> bool:
     return bool(base) and any(_is_whole_change(place, base, receipt["base_sha"]) for place in places)
 
 
-def _ticket_profile(gitdir: str, ticket: dict) -> str:
-    """The policy that preflight has judged a run by. What it was paid for under does not change until it is recorded."""
-    profile = ticket.get("profile")
-    known = isinstance(profile, str) and profile in POLICY_PROFILES
-    return profile if known else effective_profile(gitdir, ticket.get("cwd"))
-
-
 def _record_locked(
     gitdir: str, ticket: dict, receipt: dict, raw, subject: str, receipt_path: str
 ) -> tuple[int, dict, dict | None]:
@@ -3280,11 +3071,10 @@ def _record_locked(
     entry = _load_entry(path, _new_scope_state(scope_key))
     view = {"scope_key": scope_key, "path": path, "state": entry["state"], "active": None}
     events: list = []
-    profile = _ticket_profile(gitdir, ticket)
 
     def finish(code: int, tripped: bool, info: dict | None, reason: str = "") -> tuple[int, dict, dict | None]:
         for ev in events:
-            _log_event(gitdir, dict(ev, profile=profile))
+            _log_event(gitdir, ev)
         reason = reason or (info["reason"] if info else "")
         return code, _circuit_field("record", False, "OPEN" if info else "CLOSED", view, info, reason, tripped), info
 
@@ -3340,7 +3130,7 @@ def _record_locked(
         # Also when it is stale for the rounds: what it says about this very code stays said.
         review = _read_review(raw, receipt, ticket.get("cwd") or "", receipt_path)
         previous = st["review_log"][-1] if st["review_log"] else None
-        row = _log_review(st, sid, receipt, review, receipt_path, dict(ticket, profile=profile), head_sha)
+        row = _log_review(st, sid, receipt, review, receipt_path, ticket, head_sha)
         if _is_adverse(row):
             _mark_rework(st, "blocked_review")
     if role in REVIEW_ROLES and not ok:
@@ -3579,13 +3369,13 @@ def format_routing_directive(info: dict) -> str:
     return "\n".join(lines)
 
 
-def _slice_missing_message(info: dict, kind: str = "GUARD") -> str:
-    """The instruction for production code without a contract. As a DIRECTIVE it refuses nothing."""
+def _slice_missing_message(info: dict) -> str:
+    """The instruction for production code without a contract."""
     create = "%s slice-init --id <id> --tier <tier> --allowed <glob> --gate <id>=<command>" % _script("circuit-breaker.py")
     return "\n".join(
         [
-            "CIRCUIT_BREAKER_%s scope=%s rule=slice_missing required_action=slice_init"
-            % (kind, sanitize_message_token(info["scope_key"])),
+            "CIRCUIT_BREAKER_GUARD scope=%s rule=slice_missing required_action=slice_init"
+            % sanitize_message_token(info["scope_key"]),
             "Reason: " + _sanitize_text(info["reason"]),
             "Next: write the contract of this branch before it is reviewed or shipped: " + create,
         ]
@@ -3662,7 +3452,7 @@ def inspect_scope(
     Keys: scope_key, breaker_file, state (CLOSED, OPEN), blocking, corrupt, breaker (the strictest one, or
     None), rule, required_action, level, round, open_blocking, reason, cycle_id, implement, tests, slice
     ({slice_id, tier, routed, arch_routed, stage, closed, live_tier, test_paths, file} or None), routing_required,
-    warnings, profile, inherited, guard. The `stage` of a slice is what it waits for: architect_routing, tier_routing
+    warnings, inherited, guard. The `stage` of a slice is what it waits for: architect_routing, tier_routing
     or "". `inherited` are the files of the breakers that apply because of a commit that HEAD carries.
     `guard` is why production code may not be written here now, as {rule, required_action, message}, or None. State that
     cannot be read and the breaker of the repository are none: they refuse runs, and no edit.
@@ -3687,7 +3477,6 @@ def inspect_scope(
         "slice": view["active"],
         "routing_required": routing_required(view["active"]),
         "warnings": view["warnings"],
-        "profile": effective_profile(gitdir, cwd),
         "inherited": view["inherited"],
     }
     for field in ("rule", "required_action", "level", "open_blocking", "reason"):
@@ -3712,8 +3501,7 @@ def _edit_guard(gitdir: str, run: dict, view: dict, result: dict) -> dict | None
     waiting = next((c for c in view["inherited_contracts"] if c["stage"]), None)
     if waiting is not None:
         return because("missing_contract", "restore_slice", _missing_contract_message(view, run, waiting))
-    blocks = POLICY_PROFILES[result["profile"]]["slice_missing_action"] == "block"
-    if blocks and run["branch"] and not view["has_slice"] and has_slices_or_claims(gitdir):
+    if run["branch"] and not view["has_slice"] and has_slices_or_claims(gitdir):
         info = {"scope_key": view["scope_key"], "reason": "no slice contract names this branch"}
         return because("slice_missing", "slice_init", _slice_missing_message(info))
     return None
@@ -3877,9 +3665,8 @@ def record_hook_test_result(
                 _save_state(view["path"], st, json.loads(view["loaded"])["seq"])
             if is_news:  # that the work was seen on another commit is none
                 events.insert(0, ("test", "red" if is_red else "no error seen", None))
-            profile = effective_profile(gitdir, cwd) if events else ""
             for event, reason, breaker in events:
-                _log_event(gitdir, _event(event, view["scope_key"], "hook", reason, breaker, st["seq"], profile))
+                _log_event(gitdir, _event(event, view["scope_key"], "hook", reason, breaker, st["seq"]))
     except StateUnavailable:
         return None
     result.update(
@@ -4003,8 +3790,7 @@ def record_shell_write_bypass(
             _mark_rework(st, "shell_write")
             _add_head(st, head, cwd=gitdir)
             _save_state(entry["path"], st, loaded_seq)
-            profile = effective_profile(gitdir, cwd)
-            _log_event(gitdir, _event("trip", st["scope_key"], "hook", breaker["reason"], breaker, st["seq"], profile))
+            _log_event(gitdir, _event("trip", st["scope_key"], "hook", breaker["reason"], breaker, st["seq"]))
             return st["breaker"]
     except StateUnavailable:
         return None
@@ -4086,8 +3872,8 @@ def settle_shell_writes(gitdir: str, branch: str, cwd: str, lock_timeout: float 
             _close_breaker(st)
             st["breaker"] = hidden
             _save_state(entry["path"], st, loaded_seq)
-            reason, profile = "every file is back to what it was", effective_profile(gitdir, cwd)
-            _log_event(gitdir, _event("clear", st["scope_key"], "hook", reason, breaker, st["seq"], profile))
+            reason = "every file is back to what it was"
+            _log_event(gitdir, _event("clear", st["scope_key"], "hook", reason, breaker, st["seq"]))
             return True
     except StateUnavailable:
         return False
@@ -4113,7 +3899,7 @@ def check_preflight_decision(
         synthetic = _is_synthetic()
         run = _resolve_run(
             gitdir, branch, slice_id, slice_path, cwd or "", role=role, base=base_ref, resume=resume, synthetic=synthetic,
-            own_run=os.path.abspath(own_run) if own_run else "", profile=effective_profile(gitdir, cwd),
+            own_run=os.path.abspath(own_run) if own_run else "",
         )
         decision = _evaluate(gitdir, run, {})
     except UsageError as exc:
@@ -4165,10 +3951,9 @@ def _need_text(value: str, flag: str) -> str:
 
 def cmd_gate(args) -> int:
     gitdir, cwd = _cli_gitdir(args), args.cwd or os.getcwd()
-    profile = _strict_profile(gitdir, cwd, args.base)
     if not gitdir:
         return 0
-    run = _resolve_run(gitdir, args.branch, args.slice, args.slice_file, cwd, base=args.base, profile=profile)
+    run = _resolve_run(gitdir, args.branch, args.slice, args.slice_file, cwd, base=args.base)
     view = _view(gitdir, run, alias_fallback=True)
     worst = _strictest(view["infos"])
     is_open = worst is not None and worst["level"] == "block"
@@ -4200,13 +3985,9 @@ def cmd_gate(args) -> int:
         return EX_HOLD
     why = _missing_slice(gitdir, run, view, evidence, shipping=True)
     if why:
-        info = dict(about, reason=why)
-        if args.enforce or POLICY_PROFILES[profile]["slice_missing_action"] == "block":
-            print("HOLD: slice_missing production code without a slice contract")
-            print(_slice_missing_message(info))
-            return EX_HOLD
-        print("DIRECTIVE: slice_missing production code without a slice contract")
-        print(_slice_missing_message(info, "DIRECTIVE"))
+        print("HOLD: slice_missing production code without a slice contract")
+        print(_slice_missing_message(dict(about, reason=why)))
+        return EX_HOLD
     return 0
 
 
@@ -4528,11 +4309,9 @@ def _effective_tier(view: dict, run: dict) -> tuple[int, str, str]:
     return max(found, key=lambda f: f[0], default=(0, "", ""))
 
 
-def _fresh_needed(mode: str, rank: int, lineages: list[dict]) -> bool:
-    """Whether a policy wants the last word from a reviewer who has never seen this code before."""
-    if mode == "after_rework_or_t3":
-        return rank >= 3 or any(lineage.get("rework") for lineage in lineages)
-    return rank >= 4 or any((lineage.get("rounds") or 0) >= 3 for lineage in lineages)  # t4_or_r3
+def _fresh_needed(rank: int, lineages: list[dict]) -> bool:
+    """Whether the last word has to be that of a reviewer who has never seen this code before."""
+    return rank >= 3 or any(lineage.get("rework") for lineage in lineages)
 
 
 def decide_approval(
@@ -4543,12 +4322,9 @@ def decide_approval(
 
     `code` is 0, 1 (rejected: this receipt approves nothing here) or 75 (something else stands against this code), `word`
     says why in one word, and `text` in plain words, which may be several lines. `signoff` is None unless it is approved.
-    Without `tree` and `patch_id` it is about what binding() says that HEAD is. Raises UsageError on a wrong call and on
-    a policy that is not valid.
+    Without `tree` and `patch_id` it is about what binding() says that HEAD is. Raises UsageError on a wrong call.
     """
     cwd = cwd or os.getcwd()
-    profile = _strict_profile(gitdir, cwd, base)
-    policy = POLICY_PROFILES[profile]
 
     def answer(code: int, word: str, text: str = "", signoff: dict | None = None) -> dict:
         return {"code": code, "word": word, "text": text, "signoff": signoff}
@@ -4570,7 +4346,7 @@ def decide_approval(
     if tree is None and patch_id is None:
         bound = binding(cwd, base, branch)
         tree, patch_id = bound["tree"], bound["patch_id"]
-    run = _resolve_run(gitdir, branch, slice_id, slice_file or "", cwd, base=base, profile=profile)
+    run = _resolve_run(gitdir, branch, slice_id, slice_file or "", cwd, base=base)
     view = _view(gitdir, run, alias_fallback=True)
     for warning in view["warnings"]:
         _warn(warning)
@@ -4739,11 +4515,11 @@ def decide_approval(
 
     # 9: from some tier on, a second model has to approve this code as well.
     rank = _effective_tier(view, run)[0]
-    is_due = rank >= policy["dual_critic_min_tier"]
+    is_due = rank >= DUAL_CRITIC_MIN_TIER
     if is_due and not signed and "critic_missing" not in waived:
-        text = "a T%d change needs the approval of a second model for this very code (profile %s): circuit-breaker.py "
+        text = "a T%d change needs the approval of a second model for this very code: circuit-breaker.py "
         text += "record-critic --model M --verdict V --open-blocking N --report FILE"
-        return hold("critic_missing", text % (rank, profile))
+        return hold("critic_missing", text % rank)
 
     # 10: after rework, or for a high tier, the last word is that of a reviewer who has never seen the code before.
     is_fresh = any(
@@ -4758,16 +4534,16 @@ def decide_approval(
     lineages = [_lineage_for(st["lineage"], is_whole) for st in lineage_states]
     if any(not is_yes(c) and not _is_about(c, tree, patch_id) and is_ours(c) for c in records):
         lineages.append({"rounds": 0, "rework": "critic_objection"})  # also when that critic is content by now
-    if not is_fresh and "fresh" not in waived and _fresh_needed(policy["fresh_final_review"], rank, lineages):
+    if not is_fresh and "fresh" not in waived and _fresh_needed(rank, lineages):
         reworked = next((lineage["rework"] for lineage in lineages if lineage.get("rework")), None)
         subject = "a T%d change" % rank if rank > 0 else "this change"
-        text = "%s (rework: %s, profile %s) needs an approving fresh review of this very code: claude-run.sh review"
-        return hold("fresh_review_required", text % (subject, reworked or "none", profile))
+        text = "%s (rework: %s) needs an approving fresh review of this very code: claude-run.sh review"
+        return hold("fresh_review_required", text % (subject, reworked or "none"))
 
     critic_status = "approved" if signed else "waived" if is_due else "not_required"
     signoff = {
         "tier_rank": rank, "fresh": is_fresh, "critic_status": critic_status, "critics": sorted(c["id"] for c in signed),
-        "profile": profile, "verdict": "approved",
+        "verdict": "approved",
     }
     return answer(0, "approved", "", signoff)
 
@@ -4830,9 +4606,9 @@ def _write_once(path: str, data: bytes) -> None:
         raise
 
 
-def _critic_contract(gitdir: str, args, cwd: str, profile: str) -> tuple[str, str]:
+def _critic_contract(gitdir: str, args, cwd: str) -> tuple[str, str]:
     """(slice id, tier) that a critic record names. Also when the breaker state cannot be read: then the files tell."""
-    run = _resolve_run(gitdir, args.branch, args.slice, "", cwd, base=args.base, profile=profile)
+    run = _resolve_run(gitdir, args.branch, args.slice, "", cwd, base=args.base)
     view = _view(gitdir, run, alias_fallback=True)
     _, tier, slice_id = _effective_tier(view, run)
     if view["state"] is None:
@@ -4849,7 +4625,6 @@ def cmd_record_critic(args) -> int:
     import hashlib
 
     gitdir, cwd = _need_gitdir(args), args.cwd or os.getcwd()
-    profile = _strict_profile(gitdir, cwd)
     given = args.model.strip()
     model = given.lower()
     fault = _critic_model_fault(model) if given.isascii() else "it must be plain ASCII"
@@ -4884,7 +4659,7 @@ def cmd_record_critic(args) -> int:
     if _head(ctx["worktree_root"]) != bound["head_sha"]:
         _warn("ERROR: HEAD moved meanwhile, nothing was recorded")
         return EX_ERROR
-    slice_id, tier = _critic_contract(gitdir, args, cwd, profile)
+    slice_id, tier = _critic_contract(gitdir, args, cwd)
     slug = re.sub(r"[^a-z0-9._-]+", "-", model).strip("-.")[:32] or "model"
     with _Lock(gitdir, CLI_LOCK_TIMEOUT):
         refuse_reuse()  # again, now that nobody else writes
@@ -4895,7 +4670,7 @@ def cmd_record_critic(args) -> int:
             "record_version": CRITIC_RECORD_VERSION, "id": record_id, "ts": _now(), "ts_ns": ts_ns, "model": model,
             "verdict": args.verdict, "open_blocking": open_blocking, "head_sha": bound["head_sha"], "tree": tree,
             "patch_id": patch_id, "base_sha": bound["base_sha"], "branch": norm_branch(args.branch) or ctx["branch"],
-            "slice_id": slice_id, "tier": tier, "profile": profile, "report_path": path + ".report",
+            "slice_id": slice_id, "tier": tier, "report_path": path + ".report",
             "report_sha256": digest, "report_bytes": len(report),
         }
         os.makedirs(_critics_dir(gitdir), exist_ok=True)
@@ -4927,21 +4702,6 @@ def _note_adverse_critic(gitdir: str, row: dict) -> None:
         _save_state(entry["path"], st, loaded_seq)
     except StateUnavailable as exc:
         _warn("WARNING: the record is stored, but the state of its branch does not name it: %s" % exc)
-
-
-def cmd_policy(args) -> int:
-    found = resolve_profile(_cli_gitdir(args), args.cwd or os.getcwd(), args.base)
-    if not args.json:
-        for text in found["warnings"]:
-            _warn(text)
-        print(found["profile"])
-        return 0
-    row = {
-        "policy_version": POLICY_VERSION, "profile": found["profile"], "source": found["source"],
-        "policy": POLICY_PROFILES[found["profile"]], "wired": list(POLICY_WIRED), "warnings": found["warnings"],
-    }
-    print(json.dumps(row))
-    return 0
 
 
 # --------------------------------------------------------------------------------------------------
@@ -5283,8 +5043,7 @@ def cmd_doctor_passed(args) -> int:
         loaded_seq = st["seq"]
         _close_breaker(st)
         _save_state(entry["path"], st, loaded_seq)
-        profile = effective_profile(gitdir, args.cwd or os.getcwd())
-        _log_event(gitdir, _event("clear", "repo", "doctor", "doctor passed", info, st["seq"], profile))
+        _log_event(gitdir, _event("clear", "repo", "doctor", "doctor passed", info, st["seq"]))
     print("CLEARED repo")
     return 0
 
@@ -5689,9 +5448,8 @@ def _count_test(args, gitdir: str, cwd: str, code: int, tree: str) -> int:
                 st["tests"].update(last="red", tree=None)
             _add_head(st, _work_commit(gitdir, cwd), cwd=gitdir)
             _save_state(view["path"], st, st["seq"])
-            profile = effective_profile(gitdir, cwd)
             for event, reason, breaker in events:
-                _log_event(gitdir, _event(event, view["scope_key"], "cli:test", reason, breaker, st["seq"], profile))
+                _log_event(gitdir, _event(event, view["scope_key"], "cli:test", reason, breaker, st["seq"]))
     except (StateUnavailable, UsageError) as exc:
         _warn("WARNING: test result not recorded: %s" % exc)
     return code
@@ -5820,8 +5578,7 @@ def cmd_arm(args) -> int:
         tip = _resolve_ref(gitdir, "refs/heads/" + branch) if branch else ""
         breaker = trip(st, "manual", args.action, args.level, reason, head_sha=tip, where=gitdir)
         _save_state(entry["path"], st, loaded_seq)
-        profile = effective_profile(gitdir, args.cwd or os.getcwd())
-        _log_event(gitdir, _event("arm", st["scope_key"], "cli:arm", reason, breaker, st["seq"], profile))
+        _log_event(gitdir, _event("arm", st["scope_key"], "cli:arm", reason, breaker, st["seq"]))
     print("ARMED %s required_action=%s level=%s" % (st["scope_key"], breaker["required_action"], breaker["level"]))
     return 0
 
@@ -5845,8 +5602,7 @@ def _waive_review(gitdir: str, args, reason: str) -> int:
             return EX_ERROR
         info = {"rule": "review_veto", "required_action": None, "round": 0}
         seq = next((st["seq"] for _, st, _, _ in hits if st["scope_key"] == key), hits[0][1]["seq"]) + 1
-        profile = effective_profile(gitdir, args.cwd or os.getcwd())
-        _log_event(gitdir, _event("override", key, "cli:override", reason, info, seq, profile), must=True)
+        _log_event(gitdir, _event("override", key, "cli:override", reason, info, seq), must=True)
         for path, st, rows, findings in hits:
             for row in rows:
                 row["waived"] = True
@@ -5889,8 +5645,7 @@ def _waive_for_subject(gitdir: str, args, reason: str) -> int:
         st = entry["state"] or _new_scope_state(key)
         loaded_seq = st["seq"]
         info = {"rule": rule, "required_action": None, "round": len(st["rounds"])}
-        profile = effective_profile(gitdir, cwd)
-        _log_event(gitdir, _event("override", key, "cli:override", reason, info, loaded_seq + 1, profile), must=True)
+        _log_event(gitdir, _event("override", key, "cli:override", reason, info, loaded_seq + 1), must=True)
         st["waivers"].append({
             "kind": kind, "record_id": record_id, "tree": bound["tree"], "patch_id": bound["patch_id"],
             "base_sha": bound["base_sha"], "reason": reason[:500], "ts": _now(), "by": "cli:override",
@@ -5939,10 +5694,9 @@ def cmd_override(args) -> int:
     kind, _, value = args.scope.strip().partition(":")
     slice_id = args.slice or (value.strip() if kind == "slice" else "")
     scope_branch, cwd = norm_branch(value) if kind == "branch" else "", args.cwd or os.getcwd()
-    profile = effective_profile(gitdir, cwd)
 
     def record(scope_key: str, info: dict, seq: int) -> None:
-        _log_event(gitdir, _event("override", scope_key, "cli:override", reason, info, seq, profile), must=True)
+        _log_event(gitdir, _event("override", scope_key, "cli:override", reason, info, seq), must=True)
 
     with _Lock(gitdir, CLI_LOCK_TIMEOUT):
         entry = _scope_entry(gitdir, args.scope)
@@ -6034,7 +5788,7 @@ def cmd_main_broken(args) -> int:
     except ValueError:
         old = None
     old = old if isinstance(old, dict) else {}
-    info, profile = {"rule": "main_broken"}, effective_profile(gitdir, args.cwd or os.getcwd())
+    info = {"rule": "main_broken"}
     if args.main_broken_command == "arm":
         row = {
             "base": norm_branch(_need_text(args.base, "--base")),
@@ -6048,7 +5802,7 @@ def cmd_main_broken(args) -> int:
                 atomic_write_json(path, row)
             except OSError as exc:
                 raise StateUnavailable("cannot write %s: %s" % (path, exc))
-            _log_event(gitdir, _event("arm", "base:" + row["base"], "cli:main-broken", row["symptom"], info, 0, profile))
+            _log_event(gitdir, _event("arm", "base:" + row["base"], "cli:main-broken", row["symptom"], info))
         print("ARMED main-broken base=%s sha=%s owner=%s" % (row["base"], row["sha"], row["owner"]))
         if old:
             print("REPLACED sha=%s owner=%s" % (sanitize_message_token(old.get("sha")), sanitize_message_token(old.get("owner"))))
@@ -6062,7 +5816,7 @@ def cmd_main_broken(args) -> int:
         except OSError as exc:
             raise StateUnavailable("cannot remove %s: %s" % (path, exc))
         base = "base:" + norm_branch(old.get("base"))
-        _log_event(gitdir, _event("clear", base, "cli:main-broken", args.reason, info, 0, profile))
+        _log_event(gitdir, _event("clear", base, "cli:main-broken", args.reason, info))
     print("CLEARED main-broken")
     return 0
 
@@ -6086,7 +5840,7 @@ def _parser():
     parser = Parser(
         prog="circuit-breaker.py",
         description="Circuit breaker and T3/T4 routing guard of claude-run.sh.",
-        epilog="Exit codes: 0 allowed, 64 usage, invalid policy or ambiguous scope, 75 HOLD (gate, approval, active-slice), "
+        epilog="Exit codes: 0 allowed, 64 usage or ambiguous scope, 75 HOLD (gate, approval, active-slice), "
         "76 refused or tripped, 1 internal error, rejected receipt, missing evidence or nothing to do.",
     )
     commands = parser.add_subparsers(dest="command_name", metavar="COMMAND", required=True)
@@ -6127,11 +5881,6 @@ def _parser():
     p = add("gate", cmd_gate, "Exit 75 while a blocking breaker or the T3/T4 guard applies to the branch.", scope=True)
     p.add_argument("--base", default="", help="base to diff against")
     p.add_argument("--slice-file", default="", help="slice.json that the branch ships under")
-    p.add_argument("--enforce", action="store_true", help="hold production code without a contract in every profile")
-
-    p = add("policy", cmd_policy, "Print the policy profile that applies here: quality or balanced.")
-    p.add_argument("--json", action="store_true", help="print its rules as well, and where it comes from")
-    p.add_argument("--base", default="", help="base branch that the work goes to, which has to grant balanced as well")
 
     p = add("binding", cmd_binding, "Print what HEAD is as JSON: head_sha, tree, base_sha and patch_id.")
     p.add_argument("--base", default="", help="base to diff against (default: collab-base, else a trunk)")

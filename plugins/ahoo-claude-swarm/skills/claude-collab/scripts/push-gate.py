@@ -10,7 +10,7 @@ In a repository without swarm state the gate has nothing to say.
 
 Exit codes:
   0  - issued, valid, pruned, installed, or the push may go on
-  64 - invalid usage or invalid policy configuration
+  64 - invalid usage
   75 - HOLD (`push-token issue`): something else stands against this code
   1  - refused, no valid token, a hook that is not ours, or an internal error: what cannot be judged is not pushed
 
@@ -102,7 +102,6 @@ if [ -e "$gitdir/collab" ] && { [ ! -r "$gitdir/collab" ] || [ ! -x "$gitdir/col
 fi
 for entry in "$gitdir"/collab/*; do
   [ -e "$entry" ] || [ -L "$entry" ] || continue
-  [ "${entry##*/}" != policy.json ] || continue
   echo "PUSH_GATE ref=- reason=gate_unavailable" >&2
   echo "Next: python3 or $gate is missing, so nobody can check the push token. Run install-hooks of the" >&2
   echo "circuit-breaker.py that is installed now, and push with ship.sh." >&2
@@ -251,7 +250,6 @@ def _cmd_issue(cb, args) -> int:
     ctx = cb.resolve_git_context(cwd)
     if ctx is None or ctx["git_common_dir"] != os.path.realpath(gitdir):
         raise cb.UsageError("--cwd is no checkout of this repository: %s" % cwd)
-    profile = cb._strict_profile(gitdir, cwd, base=base)
     root = ctx["worktree_root"]
 
     def refuse(text: str) -> int:
@@ -312,7 +310,6 @@ def _cmd_issue(cb, args) -> int:
             "expires_at": _utc(created + PUSH_TOKEN_TTL),
             "created_unix": created,
             "expires_unix": created + PUSH_TOKEN_TTL,
-            "profile": profile,
             "nonce": secrets.token_hex(16),
             "pid": os.getpid(),
             "action": args.action,
@@ -659,7 +656,7 @@ def _cmd_pre_push(cb, args) -> int:
             if args.check_only:
                 return 0
             info = {"rule": "push_gate", "required_action": None, "round": 0}
-            event = cb._event("override", "repo", "env", SKIP_VARIABLE + "=1", info, 0, cb.effective_profile(gitdir, cwd))
+            event = cb._event("override", "repo", "env", SKIP_VARIABLE + "=1", info)
             cb._log_event(gitdir, event)
             cb._warn("WARNING: %s=1 lets this push through without a token" % SKIP_VARIABLE)
             return 0

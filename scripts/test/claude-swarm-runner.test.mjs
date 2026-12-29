@@ -2580,61 +2580,17 @@ describe("Wave 1 Final Fresh-Review regressions (QF-02, QF-05, QF-06)", parallel
   });
 });
 
-describe("Wave 2 S1 — policy profiles, telemetry stamping, and implement lease", () => {
-  test("P-05: both quality and balanced profiles reject non-Opus models and non-xhigh effort with exit 64", async () => {
-    for (const profile of ["quality", "balanced"]) {
-      const repo = slicedRepo("T2-localized");
-      if (profile === "balanced") {
-        write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
-      }
-      const badEffort = await repo.run("review", { flags: ["-e", "max"], reply: null });
-      assert.equal(badEffort.code, 64, `${profile} -e max: ${badEffort.stderr}`);
-      assert.match(badEffort.stderr, /effort 'max' is not allowed/);
-
-      const badModel = await repo.run("review", { flags: ["-m", "claude-sonnet-5-6"], reply: null });
-      assert.equal(badModel.code, 64, `${profile} -m sonnet: ${badModel.stderr}`);
-      assert.match(badModel.stderr, /model 'claude-sonnet-5-6' is not allowed/);
-      assert.equal(repo.launches().length, 0);
-    }
-  });
-
-  test("P-06: receipts and runs.jsonl stamp profile right after effort (quality, balanced, refused, outside-git) and invalid policy exits 64", async () => {
-    // 1. Default quality profile stamps profile right after effort in receipt & both ledgers
+describe("Wave 2 S1 — model/effort lock and implement lease", () => {
+  test("P-05: rejects non-Opus models and non-xhigh effort with exit 64", async () => {
     const repo = slicedRepo("T2-localized");
-    const rev = await repo.review([]);
-    assertClear(rev);
-    assert.equal(rev.receipt.profile, "quality");
-    const keys = Object.keys(rev.receipt);
-    assert.equal(keys[keys.indexOf("effort") + 1], "profile");
-    for (const ledger of repo.ledgers()) {
-      assert.equal(ledger.at(-1).profile, "quality");
-      const lkeys = Object.keys(ledger.at(-1));
-      assert.equal(lkeys[lkeys.indexOf("effort") + 1], "profile");
-    }
+    const badEffort = await repo.run("review", { flags: ["-e", "max"], reply: null });
+    assert.equal(badEffort.code, 64, `-e max: ${badEffort.stderr}`);
+    assert.match(badEffort.stderr, /effort 'max' is not allowed/);
 
-    // 2. Balanced profile via policy.json stamps "balanced" on normal & refused receipts
-    write(path.join(repo.git, "collab/policy.json"), JSON.stringify({ version: 1, profile: "balanced" }));
-    repo.commit();
-    const balRev = await repo.review([]);
-    assertClear(balRev);
-    assert.equal(balRev.receipt.profile, "balanced");
-
-    assert.equal((await repo.cb(["arm", "--scope", "branch:feat/x", "--action", "architect", "--reason", "test refusal"])).code, 0);
-    const refused = await repo.refused("review", "manual");
-    assert.equal(refused.receipt.profile, "balanced");
-    const rkeys = Object.keys(refused.receipt);
-    assert.equal(rkeys[rkeys.indexOf("effort") + 1], "profile");
-
-    // 3. Invalid policy.json stops claude-run.sh before launching Claude (exit 64)
-    write(path.join(repo.git, "collab/policy.json"), "{");
-    const broken = await repo.run("review", { reply: null });
-    assert.equal(broken.code, 64, broken.stderr);
-
-    // 4. Outside a git repository: profile defaults to "quality"
-    const plain = new Place();
-    const plainRun = await plain.run("audit", { env: SYNTHETIC });
-    assert.equal(plainRun.code, 0, plainRun.stderr);
-    assert.equal(plainRun.receipt.profile, "quality");
+    const badModel = await repo.run("review", { flags: ["-m", "claude-sonnet-5-6"], reply: null });
+    assert.equal(badModel.code, 64, `-m sonnet: ${badModel.stderr}`);
+    assert.match(badModel.stderr, /model 'claude-sonnet-5-6' is not allowed/);
+    assert.equal(repo.launches().length, 0);
   });
 
   test("implement run creates .prodfp/leases/<pid>.json while running and removes it on exit (normal and failed)", async () => {

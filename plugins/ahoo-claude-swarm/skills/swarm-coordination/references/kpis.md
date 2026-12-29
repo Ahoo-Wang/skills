@@ -16,7 +16,7 @@ Track outcomes that map directly to engineering quality and delivery throughputâ
 | **Override rate** (`overrides` against `trips` + `refusals`) | Trend | `breaker_events.jsonl` | Breakers, push-gate (`push_gate`), fresh-review (`fresh_review_required`), or critic rules (`critic_missing`/`critic_disagreement`) are waived instead of resolved, or a rule trips on sound work and needs a fix. |
 | **Repo breaker trips** (`cli_integrity`: `wrong_model` / `tree_modified`) | `0` | `breaker_events.jsonl` | The Claude CLI ran another model or changed a read-only tree; no receipt of that run can be trusted. |
 
-Every telemetry ledger (`runs.jsonl`, `breaker_events.jsonl`, `ship_events.jsonl`, and `outcomes.jsonl`) stamps `"profile"` (`"quality"` or `"balanced"`) on each row for stratified comparisons. `ship_events.jsonl` `SHIPPED` rows also stamp `"action"` (`"create"` or `"update"`, plus `"prev_sha"` on update); `sync-outcomes.sh` only counts non-`"update"` `SHIPPED` events toward `first_ship_sha_matched`.
+`ship_events.jsonl` `SHIPPED` rows stamp `"action"` (`"create"` or `"update"`, plus `"prev_sha"` on update); `sync-outcomes.sh` only counts non-`"update"` `SHIPPED` events toward `first_ship_sha_matched`.
 
 Section 0 of `retro.sh` evaluates these alerts on recent windows, so an older breach no longer triggers them or counts in `anomalies_detected`:
 
