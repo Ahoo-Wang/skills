@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# sync-outcomes.sh [--refresh] [base-branch] [limit=50]
+# sync-outcomes.sh [--refresh] [base-branch] [limit=25]
 # Pulls objective merged PR ground truth from GitHub (`gh`) or Gitea (`gt`) and joins it with local
 # auto-logged runs.jsonl and ship_events.jsonl using --slurpfile (immune to ARG_MAX), timestamp-bounded
 # tree/branch/slice matching, and atomic mkdir locking (with owner token & safe stale takeover) for concurrent safety.
+# Above a limit of 40, GitHub is not asked for the commits of the PRs, because the query would hold too many nodes: then
+# commits_count is null (unknown), and a NOTE says so.
 # A ship event that names a PR belongs to that PR only.
 # A sync gives a run to at most one PR: the one that shipped its tree, else one of its branch, else one of its slice when no
 # PR has its branch. It never belongs to a PR that shipped another slice or merged before the run.
@@ -27,16 +29,16 @@ POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --refresh) REFRESH=1; shift ;;
-    -*) echo "Usage: sync-outcomes.sh [--refresh] [base-branch] [limit=50]" >&2; exit 64 ;;
+    -*) echo "Usage: sync-outcomes.sh [--refresh] [base-branch] [limit=25]" >&2; exit 64 ;;
     *) POSITIONAL+=("$1"); shift ;;
   esac
 done
 
-[ ${#POSITIONAL[@]} -le 2 ] || { echo "Usage: sync-outcomes.sh [--refresh] [base-branch] [limit=50]" >&2; exit 64; }
+[ ${#POSITIONAL[@]} -le 2 ] || { echo "Usage: sync-outcomes.sh [--refresh] [base-branch] [limit=25]" >&2; exit 64; }
 BASE=${POSITIONAL[0]:-main}
-LIMIT=${POSITIONAL[1]:-50}
+LIMIT=${POSITIONAL[1]:-25}
 case "$LIMIT" in
-  ''|0|0*|*[!0-9]*) echo "Usage: sync-outcomes.sh [--refresh] [base-branch] [limit=50]" >&2; exit 64 ;;
+  ''|0|0*|*[!0-9]*) echo "Usage: sync-outcomes.sh [--refresh] [base-branch] [limit=25]" >&2; exit 64 ;;
 esac
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)

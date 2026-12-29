@@ -6,9 +6,14 @@
 # Exit codes:
 #   0  - status ok, and no circuit breaker is in the way
 #   1  - any other status, or an internal error
-#   64 - invalid usage, a tree that is not fit for a review, a session that another role began, or a scope that
-#        circuit-breaker.py cannot tell (pass -B)
+#   64 - invalid usage, a tree that is not fit for a review, a session that another role began, a scope that
+#        circuit-breaker.py cannot tell (pass -B), or a name in AHOO_SWARM_PASS_ENV that claude-exec.py refuses
 #   76 - circuit breaker: `breaker_refused` when claude was not launched, else the status of the finished run
+#
+# -b is what this very run may spend: a resumed session gets that on top of what it has cost already.
+#
+# claude gets only the environment variables that claude-exec.py knows. AHOO_SWARM_PASS_ENV names more, separated by
+# commas, but no tokens of a forge, no credentials of a cloud, and nothing that changes the thinking.
 #
 # claude may read neither the state of this runner nor the credential stores: those under $HOME, those that a
 # variable like KUBECONFIG has moved elsewhere, and what the symbolic links in them lead to. AHOO_SWARM_DENY_READ
@@ -18,6 +23,12 @@
 # else ~/.claude): projects, history.jsonl, file-history, plans, todos and tasks; nor, in a tree that review-tree.sh made,
 # the repository and the worktree of the author. What somebody has copied elsewhere, as to /tmp, is not covered.
 set -euo pipefail
+
+# All that follows is one function, which is called in the last line. So bash has read this file to its end before anything
+# runs: it reads a script as it goes, and an upgrade that replaces this one in place, while claude is at work for an hour,
+# would have it go on in the middle of another text. Nothing in here is indented for that, and every variable is global,
+# also for the EXIT trap.
+main() {
 
 usage() {
   cat >&2 <<'EOF'
@@ -34,6 +45,7 @@ ROLE=$1; shift
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 SLICE_CHECK="$SCRIPT_DIR/slice-check.py"
 CB="$SCRIPT_DIR/circuit-breaker.py"
+CLAUDE_EXEC="$SCRIPT_DIR/claude-exec.py"
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 PLUGIN_JSON=''
 for candidate in \
@@ -76,6 +88,11 @@ done
 
 [ -n "$PROMPT" ] && [ -f "$PROMPT" ] || { echo "ERROR: -p PROMPT file is required" >&2; exit 64; }
 [ -n "$OUT" ] || { echo "ERROR: -o OUTDIR is required" >&2; exit 64; }
+# Before the first script is asked: that there is no python3 says nothing against a slice.
+command -v python3 >/dev/null 2>&1 || {
+  echo "ERROR: python3 is required" >&2
+  exit 1
+}
 
 SLICE_ABS=''
 if [ -n "$SLICE_FILE" ]; then
@@ -91,22 +108,28 @@ fi
 MODEL=claude-opus-5-6
 TOOLS=Read,Bash
 MODE=dontAsk
-CAP=25
-LIMIT=45m
 RO=1
 
 case "$ROLE" in
-  architect) CAP=40 ;;
+  architect)
+    CAP=40
+    LIMIT=60m
+    ;;
   review|audit)
     [ -z "$SID" ] || { echo "ERROR: $ROLE always starts a fresh session; -r is not allowed" >&2; exit 64; }
+    CAP=30
+    LIMIT=45m
     ;;
   rereview)
     [ -n "$SID" ] || { echo "ERROR: rereview requires -r SESSION" >&2; exit 64; }
+    CAP=25
+    LIMIT=45m
     ;;
   implement)
     TOOLS=Read,Edit,Write,Bash
     MODE=acceptEdits
-    CAP=25
+    CAP=40
+    LIMIT=60m
     RO=0
     ;;
   *) usage ;;
@@ -127,6 +150,14 @@ if [ "$EFFORT" != xhigh ]; then
   exit 64
 fi
 
+# Whatever cannot be used is refused before anything is written or paid for.
+cap_ok=0
+if [[ "$CAP" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  case "$CAP" in *[1-9]*) cap_ok=1 ;; esac
+fi
+[ "$cap_ok" = 1 ] || { echo "ERROR: -b BUDGET must be a positive number of USD, not '$CAP'" >&2; exit 64; }
+python3 -B -I -S "$CLAUDE_EXEC" check --limit "$LIMIT" --pass-env "${AHOO_SWARM_PASS_ENV:-}" || exit $?
+
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd -P)
 CWD_ORIG=$CWD
@@ -137,7 +168,6 @@ SCHEMA_SHA=''
 if [ -n "$SCHEMA" ]; then
   [ -f "$SCHEMA" ] || { echo "ERROR: schema file not found: $SCHEMA" >&2; exit 64; }
   SCHEMA_ABS=$(cd "$(dirname "$SCHEMA")" && pwd -P)/$(basename "$SCHEMA")
-  SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
 fi
 
 # Where claude keeps its settings and sessions. It starts in -C DIR, so that is where a relative path begins.
@@ -308,6 +338,54 @@ RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
 # An implement run says there that it is at work, for the hooks. `record` removes it, and this does when nothing is recorded.
 LEASE_FILE=''
 trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"; [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true' EXIT
+! command -v chmod >/dev/null 2>&1 || chmod 700 "$RUNNER_STATE" # as mktemp has made it already
+
+# From here on this run calls copies of the scripts. An upgrade of the plugin replaces the installed ones in place, also
+# while claude is at work, and then `record` would be of another version than the `preflight` that wrote its ticket.
+# They lie as in the plugin, because circuit-breaker.py finds the other scripts, the schema and its own version by that.
+ORIG_SCRIPT_DIR=$SCRIPT_DIR
+RUNTIME_DIR="$RUNNER_STATE/runtime"
+RUNTIME_SCRIPTS="$RUNTIME_DIR/skills/claude-collab/scripts"
+RUNTIME_SCHEMAS="$RUNTIME_DIR/skills/claude-collab/schemas"
+
+# Copies the file $1 to $2, or ends the run before anything is paid for. Not every PATH has a cp.
+snapshot_file() {
+  if [ ! -f "$1" ] || ! cat <"$1" >"$2"; then
+    echo "ERROR: cannot copy $1 for this run; is the plugin installed completely?" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || { echo "ERROR: cannot create $RUNTIME_DIR" >&2; exit 1; }
+for name in circuit-breaker.py slice-check.py claude-exec.py; do
+  snapshot_file "$SCRIPT_DIR/$name" "$RUNTIME_SCRIPTS/$name"
+done
+for name in push-gate.py change-evidence.py; do
+  [ ! -e "$SCRIPT_DIR/$name" ] || snapshot_file "$SCRIPT_DIR/$name" "$RUNTIME_SCRIPTS/$name"
+done
+DEFAULT_SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
+[ ! -e "$DEFAULT_SCHEMA" ] || snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"
+# Whatever -s has named: claude is asked for the very text that the receipt has the digest of.
+if [ -n "$SCHEMA_ABS" ]; then
+  if [ "$SCHEMA_ABS" -ef "$DEFAULT_SCHEMA" ]; then # by whatever path
+    SCHEMA_ABS="$RUNTIME_SCHEMAS/findings.json"
+  else
+    snapshot_file "$SCHEMA_ABS" "$RUNTIME_SCHEMAS/custom.json"
+    SCHEMA_ABS="$RUNTIME_SCHEMAS/custom.json"
+  fi
+  SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
+fi
+if [ -n "$PLUGIN_JSON" ] && [ -f "$PLUGIN_JSON" ]; then
+  mkdir -p "$RUNTIME_DIR/.antigravity-plugin" || { echo "ERROR: cannot create $RUNTIME_DIR/.antigravity-plugin" >&2; exit 1; }
+  snapshot_file "$PLUGIN_JSON" "$RUNTIME_DIR/.antigravity-plugin/plugin.json"
+  # It may have been replaced since it was read above, and the receipt names the version of the copies.
+  PLUGIN_VER=$(jq -r '.version // "unknown"' "$RUNTIME_DIR/.antigravity-plugin/plugin.json" 2>/dev/null || echo "unknown")
+fi
+# circuit-breaker.py prints commands for later, when these copies are gone. Each call of it, and nothing else, is told by
+# AHOO_SWARM_SCRIPTS_DIR where the installed scripts are.
+CB="$RUNTIME_SCRIPTS/circuit-breaker.py"
+SLICE_CHECK="$RUNTIME_SCRIPTS/slice-check.py"
+CLAUDE_EXEC="$RUNTIME_SCRIPTS/claude-exec.py"
 
 # What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
 lock_file() {
@@ -339,17 +417,13 @@ fi
 # Circuit breaker and T3/T4 routing guard: ask before paying, and fail closed when nobody can answer.
 CB_TICKET="$RUNNER_STATE/breaker-ticket.json"
 if [ "$IN_GIT" = 1 ]; then
-  command -v python3 >/dev/null 2>&1 || {
-    echo "ERROR: python3 is required for circuit-breaker inside a git repository" >&2
-    exit 1
-  }
   lease_args=()
   if [ "$ROLE" = implement ] && [ -n "$GITDIR" ]; then
     LEASE_FILE="$GITDIR/collab/.prodfp/leases/$$.json"
     lease_args=(--lease-pid "$$")
   fi
   cb_rc=0
-  python3 -B -I -S "$CB" preflight \
+  AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" preflight \
     --gitdir "$GITDIR" \
     --cwd "$CWD" \
     --role "$ROLE" \
@@ -389,8 +463,8 @@ ORIGIN=$ROLE
 if [ "$IS_RESUME" = 1 ]; then
   ORIGIN=unknown
   if command -v python3 >/dev/null 2>&1; then
-    ORIGIN=$(python3 -B -I -S "$CB" session-origin --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" \
-      --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}")
+    ORIGIN=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" session-origin \
+      --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}")
   fi
   case "$ROLE:$ORIGIN" in
     rereview:review|architect:architect|implement:implement) ;;
@@ -852,6 +926,57 @@ printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" --arg effort "
     }
   }' --args "${deny_read[@]}" >"$OUT/settings.json"
 
+# What the ledgers know of a session that is resumed: how long ago its last run was (to tell a prompt cache that has
+# expired after an hour from one that was invalidated), and what it has cost. session_cost_usd is the sum of a session
+# since it began, so its highest value counts, and the budget of this run comes on top of that.
+RESUME_GAP=null
+EFFECTIVE_CAP=$CAP
+if [ "$IS_RESUME" = 1 ]; then
+  resume_facts=$(python3 -B -I -S - "$SID" "$CAP" "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "${STATE_DIR:+$STATE_DIR/runs.jsonl}" <<'PY'
+import datetime, decimal, json, os, sys
+
+sid, cap = sys.argv[1:3]
+latest = None
+spent = decimal.Decimal(0)
+for path in sys.argv[3:]:
+    if not path or not os.path.isfile(path):
+        continue
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    row = json.loads(line, parse_float=decimal.Decimal)
+                except Exception:
+                    continue
+                if not isinstance(row, dict) or row.get("session_id") != sid:
+                    continue
+                cost = row.get("session_cost_usd")
+                if isinstance(cost, (int, decimal.Decimal)) and not isinstance(cost, bool):
+                    spent = max(spent, decimal.Decimal(cost))
+                try:
+                    ts = datetime.datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=datetime.timezone.utc)
+                    if latest is None or ts > latest:
+                        latest = ts
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+gap = "null"
+if latest is not None:
+    gap = max(0, int((datetime.datetime.now(datetime.timezone.utc) - latest).total_seconds()))
+if spent > 0:
+    cap = format((decimal.Decimal(cap) + spent).normalize(), "f")
+print(gap, cap)
+PY
+  ) || resume_facts=''
+  read -r RESUME_GAP EFFECTIVE_CAP <<<"$resume_facts" || true
+  case "$RESUME_GAP" in ''|*[!0-9]*) RESUME_GAP=null ;; esac
+  case "$EFFECTIVE_CAP" in ''|*[!0-9.]*) EFFECTIVE_CAP=$CAP ;; esac
+fi
+
 args=(
   -p
   --model "$MODEL"
@@ -862,7 +987,7 @@ args=(
   --permission-prompts none
   --settings "$OUT/settings.json"
   --strict-mcp-config
-  --max-budget-usd "$CAP"
+  --max-budget-usd "$EFFECTIVE_CAP"
 )
 
 # Read-only roles run in --safe-mode so auto-memory, CLAUDE.md, skills, hooks, and MCP cannot bias the run.
@@ -880,59 +1005,10 @@ for d in ${ADD[@]+"${ADD[@]}"}; do
   args+=(--add-dir "$(cd "$d" && pwd -P)")
 done
 
-# Compute resume_gap_sec when resuming a session (for distinguishing >1h TTL expiry from cache invalidation).
-RESUME_GAP=null
-if [ "$IS_RESUME" = 1 ] && command -v python3 >/dev/null 2>&1; then
-  RESUME_GAP=$(python3 -B -I -S - "$SID" "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "${STATE_DIR:+$STATE_DIR/runs.jsonl}" <<'PY'
-import datetime, json, os, sys
-
-sid = sys.argv[1]
-latest = None
-for path in sys.argv[2:]:
-    if not path or not os.path.isfile(path):
-        continue
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                if row.get("session_id") == sid and isinstance(row.get("ts"), str):
-                    ts_str = row["ts"].replace("Z", "+00:00")
-                    try:
-                        dt = datetime.datetime.fromisoformat(ts_str)
-                        if latest is None or dt > latest:
-                            latest = dt
-                    except Exception:
-                        pass
-    except Exception:
-        pass
-
-if latest is None:
-    print("null")
-else:
-    now = datetime.datetime.now(datetime.timezone.utc)
-    gap = int((now - latest).total_seconds())
-    print(max(0, gap))
-PY
-  )
-  case "$RESUME_GAP" in
-    null|[0-9]*) ;;
-    *) RESUME_GAP=null ;;
-  esac
-fi
-
+# What the worktree holds, with the content of its untracked files. Fails when git cannot tell.
 fp() {
   if [ "$IN_GIT" = 1 ]; then
-    {
-      git -C "$CWD" rev-parse HEAD 2>/dev/null || echo "NO_HEAD"
-      git -C "$CWD" status --porcelain=v2 -uall --ignore-submodules=none
-      git -C "$CWD" diff --no-relative --ignore-submodules=none HEAD 2>/dev/null || true
-    } | shasum -a 256 | awk '{print $1}'
+    python3 -B -I -S "$SLICE_CHECK" fingerprint "$CWD"
   else
     echo "non-git"
   fi
@@ -949,7 +1025,7 @@ if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   python3 -B -I -S "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
 fi
 
-before=$(fp)
+before=$(fp) || exit 1
 # Looked at again, because it may have changed since: the receipt names a commit, and claude reads the files.
 case "$ROLE:$IN_GIT" in
   review:1|rereview:1)
@@ -959,13 +1035,6 @@ case "$ROLE:$IN_GIT" in
 esac
 private_file "$OUT/session_id"
 printf '%s\n' "$SID" >"$OUT/session_id"
-
-# Enforce timeout cleanly: prefer timeout/gtimeout, fall back to python3 process-group watchdog; never drop silently.
-TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo '')
-if [ -z "$TIMEOUT_BIN" ] && ! command -v python3 >/dev/null 2>&1; then
-  echo "ERROR: timeout, gtimeout, or python3 is required to enforce -t $LIMIT" >&2
-  exit 1
-fi
 
 private_file "$OUT/raw.json"
 private_file "$OUT/stderr.log"
@@ -992,59 +1061,10 @@ rc=0
   export CLAUDE_CODE_EFFORT_LEVEL="$EFFORT"
   export GIT_OPTIONAL_LOCKS=0
   export TMPDIR="$SCRATCH"
-  if [ -n "$TIMEOUT_BIN" ]; then
-    exec "$TIMEOUT_BIN" -s INT -k 60 "$LIMIT" claude "${args[@]}"
-  else
-    exec python3 -B -I -S -c '
-import os, re, signal, subprocess, sys
-
-m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", sys.argv[1])
-if not m:
-    sys.stderr.write(f"ERROR: invalid timeout duration {sys.argv[1]!r}\n")
-    sys.exit(64)
-mult = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
-limit_sec = float(m.group(1)) * mult
-cmd = sys.argv[2:]
-
-proc = None
-terminated_sig = None
-
-def kill_group(sig, grace=5):
-    if proc is None or proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, sig)
-    except ProcessLookupError:
-        return
-    try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-
-def handle_signal(signum, _frame):
-    global terminated_sig
-    terminated_sig = signum
-    kill_group(signum, grace=5)
-    sys.exit(128 + signum)
-
-for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(s, handle_signal)
-
-proc = subprocess.Popen(cmd, start_new_session=True)
-try:
-    sys.exit(proc.wait(timeout=limit_sec))
-except subprocess.TimeoutExpired:
-    kill_group(signal.SIGINT, grace=60)
-    sys.exit(124)
-finally:
-    if proc is not None and proc.poll() is None:
-        kill_group(signal.SIGTERM, grace=5)
-' "$LIMIT" claude "${args[@]}"
-  fi
+  exec python3 -B -I -S "$CLAUDE_EXEC" run \
+    --limit "$LIMIT" \
+    --pass-env "${AHOO_SWARM_PASS_ENV:-}" \
+    -- claude "${args[@]}"
 ) <"$PROMPT_ABS" >"$OUT/raw.json" 2>"$OUT/stderr.log" || rc=$?
 
 status=$(jq -r --arg m "$MODEL" --arg schema "$SCHEMA_ABS" '
@@ -1066,9 +1086,13 @@ case "$rc" in
   *) [ "$status" != ok ] || status=cli_error ;;
 esac
 
-after=$(fp)
-if [ "$RO" = 1 ] && [ "$before" != "$after" ]; then
-  status=tree_modified
+if [ "$RO" = 1 ]; then
+  after_ok=1
+  after=$(fp) || after_ok=0
+  # A tree that nobody can look at any more is not the one that was there before.
+  if [ "$after_ok" = 0 ] || [ "$before" != "$after" ]; then
+    status=tree_modified
+  fi
 fi
 case "$ROLE:$IN_GIT" in
   review:1|rereview:1)
@@ -1101,13 +1125,19 @@ if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   fi
 fi
 
+# Only now, and in the scratch directory: this starts once more whatever stands in PATH as claude. What that does is not
+# held against the run, and it finds neither the worktree nor the temporary files of anybody else.
+CLI_VERSION=$(TMPDIR="$SCRATCH" python3 -B -I -S "$CLAUDE_EXEC" version --cwd "$SCRATCH" 2>/dev/null || echo "unknown")
+[ -n "$CLI_VERSION" ] || CLI_VERSION="unknown"
+
 jq -e . "$OUT/raw.json" >/dev/null 2>&1 || printf '{}\n' >"$OUT/raw.json"
 
 # What HEAD was, and which change that is: computed in one place, so that ship-gate.sh finds the same patch id. A run
 # that was paid for keeps its receipt also when nobody can tell, but that is bound to nothing then.
 BIND=null
 if [ "$IN_GIT" = 1 ]; then
-  BIND=$(python3 -B -I -S "$CB" binding --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") \
+  BIND=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" binding \
+    --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") \
     || BIND='{"head_sha":null,"tree":"no-head","base_sha":null,"patch_id":"unbound"}'
 fi
 TREE=$(printf '%s' "$BIND" | jq -r '.tree // "non-git"')
@@ -1141,7 +1171,8 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
    --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --argjson bind "$BIND" \
    --arg independence "$INDEPENDENCE" --arg origin "$ORIGIN" --arg schema_sha "$SCHEMA_SHA" --argjson cli_rc "$rc" \
    --argjson resume_gap "$RESUME_GAP" --argjson scope_violated "$SCOPE_VIOLATED" --argjson scope_check "$SCOPE_CHECK" \
-   --argjson circuit "$CIRCUIT" '
+   --argjson circuit "$CIRCUIT" --arg cli_version "$CLI_VERSION" '
+  def trimmed: gsub("^\\s+|\\s+$"; "");
   ((.usage.input_tokens // 0) + (.usage.cache_read_input_tokens // 0) + (.usage.cache_creation_input_tokens // 0)) as $tot_in |
   {
     receipt_version: 2,
@@ -1167,6 +1198,7 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
     patch_id: ($bind.patch_id // "non-git"),
     schema_sha256: (if $schema_sha == "" then null else $schema_sha end),
     cli_exit_code: $cli_rc,
+    cli_version: $cli_version,
     resume_gap_sec: $resume_gap,
     duration_ms: (.duration_ms // 0),
     session_cost_usd: (.total_cost_usd // 0),
@@ -1212,6 +1244,32 @@ jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "
       if .structured_output and (.structured_output.not_checked | type == "array") then
         [.structured_output.not_checked[] | select((type == "object" and .material == false) | not)] | length
       else null end
+    ),
+    # Only how many: receipts go into the ledgers, and the names of the files stay in raw.json.
+    reviewed_files_count: (
+      if .structured_output and (.structured_output.reviewed_files | type == "array") then
+        [.structured_output.reviewed_files[] | select(type == "string") | trimmed | select(length > 0)] | unique | length
+      else null end
+    ),
+    # Open minor findings that nobody has accepted or put off with a reason of at least 20 characters. Blanks in a row
+    # count as one, as they do in circuit-breaker.py.
+    minor_undisposed: (
+      if .structured_output and (.structured_output.findings | type == "array") then
+        [
+          .structured_output.findings[]
+          | select(type == "object" and .status == "open" and .severity == "minor")
+          | select((
+              (.minor_disposition == "accept" or .minor_disposition == "follow_up")
+              and (.disposition_rationale | type == "string")
+              and ((.disposition_rationale | gsub("\\s+"; " ") | trimmed | length) >= 20)
+            ) | not)
+        ] | length
+      else null end
+    ),
+    open_suspected: (
+      if .structured_output and (.structured_output.findings | type == "array") then
+        [.structured_output.findings[] | select(type == "object" and .status == "open" and .evidence == "suspected")] | length
+      else null end
     )
   } + (if $circuit == null then {} else { circuit_breaker: $circuit } end)
 ' "$OUT/raw.json" >"$OUT/receipt.json"
@@ -1225,7 +1283,7 @@ if [ "$IN_GIT" = 1 ]; then
   if [ -n "$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none 2>/dev/null || true)" ]; then
     SUBJECT="$TREE+$before"
   fi
-  python3 -B -I -S "$CB" record \
+  AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" record \
     --ticket "$CB_TICKET" \
     --subject "$SUBJECT" \
     --receipt "$OUT/receipt.json" \
@@ -1252,4 +1310,8 @@ fi
 
 printf '%s %s\n' "$status" "$OUT/receipt.json"
 [ "$cb_rc" -eq 0 ] || exit "$cb_rc"
-[ "$status" = "ok" ]
+[ "$status" = "ok" ] || exit 1
+
+}
+
+main "$@"; exit $?

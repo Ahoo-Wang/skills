@@ -11,10 +11,12 @@
 #   5. REJECT  malformed slice contract, or a change that a slice of the branch forbids, that none of them allows, or
 #              that is outside of the paths of --slice
 #   6. HOLD    main-broken.json names this base
-#   7. HOLD    open circuit breaker, production code without a slice contract, or a T3/T4 slice without its runs
+#   7. HOLD    open circuit breaker or unresolved directive, production code without a slice contract, or a T2/T3/T4 slice
+#              without its runs
 #   8. REJECT  an acceptance gate of a slice has not passed on this code
-#   9. HOLD    file overlap with an open PR; REJECT when the forge cannot tell
-#  10. REJECT  HEAD or its branch is not what it was in step 2
+#   9. HOLD    a file that another branch has claimed, also under --local-only, or that an open PR changes as well;
+#              REJECT when the forge cannot tell
+#  10. REJECT  HEAD or its branch is not what it was in step 2, or the base not what it was in step 1
 #  11. REJECT  no push token can be issued for this commit (not asked for under --local-only, which pushes nothing)
 # Exit 64 before all of these = wrong call.
 # --update PR says that the push updates this open PR; it goes into the push token, and waives no check.
@@ -85,6 +87,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 SLICE_CHECK="$PLUGIN_ROOT/skills/claude-collab/scripts/slice-check.py"
+CLAIM_CHECK="$PLUGIN_ROOT/skills/swarm-coordination/scripts/claim-check.py"
 PLUGIN_JSON=''
 for candidate in \
   "$PLUGIN_ROOT/plugin.json" \
@@ -220,6 +223,9 @@ else
     exit 1
   fi
 fi
+# The commit that every check below is about. Another process can move the ref meanwhile, so step 10 looks again, and
+# ship.sh compares it with the remote before it pushes.
+BASE_SHA=$(git rev-parse --verify "$up^{commit}")
 
 # 2. What is shipped, and the slices in force: all of this branch, and that of --slice.
 HEAD_SHA=$(git rev-parse HEAD)
@@ -405,9 +411,10 @@ if [ -f "$GITDIR/collab/main-broken.json" ] && [ "${AHOO_SWARM_ALLOW_MAIN_BROKEN
 fi
 
 # 7. Respect open circuit breakers of this branch, slice or repository, under --local-only as well, and hold
-# production code that no slice contract covers, or whose T3/T4 slice still lacks its architect or implement run,
+# production code that no slice contract covers, or whose T2/T3/T4 slice still lacks its architect or implement run,
 # wherever its review came from. AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX does not waive them. A breaker of level "directive"
-# does not hold; a state that cannot be evaluated does.
+# lets the work go on, but it holds here as well until it is resolved: `cb gate` then exits 75 with `HOLD: circuit breaker
+# directive is unresolved` and its rule=<rule>, which goes into `detail`. So does a state that cannot be evaluated.
 if [ -d "$GITDIR/collab" ] || [ -n "$SLICE_FILE" ]; then
   cb_rc=0
   cb_out=$(python3 -B -I -S "$CB" gate --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" \
@@ -451,7 +458,22 @@ if [ ${#SLICES[@]} -gt 0 ]; then
   esac
 fi
 
-# 9. Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
+# 9. What another branch has claimed (claim.sh) and has not shipped yet is in no PR, so nobody but the claim can tell. This
+# needs no forge, and holds under --local-only as well. Without any claim there is no such directory.
+if [ -d "$GITDIR/collab/claims" ]; then
+  claim_rc=0
+  claim_out=$(git -C "$REPO" -c core.quotePath=false diff --no-relative --no-renames --ignore-submodules=none --name-only -z "$mb" HEAD \
+    | python3 -B -I -S "$CLAIM_CHECK" conflicts --claims-dir "$GITDIR/collab/claims" --branch "$BRANCH") || claim_rc=$?
+  if [ "$claim_rc" -ne 0 ]; then
+    claim_why=claim_unreadable
+    [ "$claim_rc" -ne 75 ] || claim_why=claim_conflict
+    log_event "HOLD" "$claim_why" "$tree" "$pid" "$claim_why"
+    echo "HOLD: $claim_why"
+    [ -z "$claim_out" ] || printf '%s\n' "$claim_out"
+    exit 75
+  fi
+fi
+# Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
 # Explicitly fail closed if forge detection or PR listing fails (never rely on errexit inside $(...)).
 if [ "$LOCAL_ONLY" = 0 ]; then
   if ! FORGE=$(forge_detect); then
@@ -472,7 +494,8 @@ if [ "$LOCAL_ONLY" = 0 ]; then
   fi
 fi
 
-# 10. Some checks above name the commit and the branch of step 2, and others read HEAD: they have to be about the same.
+# 10. Some checks above name the commit and the branch of step 2, and others read HEAD: they have to be about the same. And
+# all of them read the base by its ref, which a fetch in another worktree moves.
 CUR_HEAD=$(git rev-parse HEAD)
 CUR_TREE=$(git rev-parse 'HEAD^{tree}')
 CUR_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
@@ -481,12 +504,18 @@ if [ "$CUR_HEAD" != "$HEAD_SHA" ] || [ "$CUR_TREE" != "$tree" ] || [ "$CUR_BRANC
   echo "REJECT: HEAD moved during ship-gate.sh ($HEAD_SHA on '$BRANCH' -> $CUR_HEAD on '$CUR_BRANCH')" >&2
   exit 1
 fi
+CUR_BASE_SHA=$(git rev-parse --verify --quiet "$up^{commit}" 2>/dev/null || echo "")
+if [ "$CUR_BASE_SHA" != "$BASE_SHA" ]; then
+  log_event "REJECT" "base_moved" "$CUR_TREE" "$pid" "base_moved"
+  echo "REJECT: base ref $up moved during ship-gate.sh ($BASE_SHA -> ${CUR_BASE_SHA:-missing})" >&2
+  exit 1
+fi
 
 # 11. The pre-push hook lets this commit through only for a token, which is good for one push within two minutes. It is
 # not printed here: ship.sh asks for it by itself.
 if [ "$LOCAL_ONLY" = 0 ]; then
   token_args=(--gitdir "$GITDIR" --cwd "$REPO" --sha "$HEAD_SHA" --tree "$tree" --branch "$BRANCH" --base "$up"
-    --receipt "$RECEIPT" --gates-status "$GATES_STATUS")
+    --base-sha "$BASE_SHA" --receipt "$RECEIPT" --gates-status "$GATES_STATUS")
   [ -z "$SLICE_ID" ] || token_args+=(--slice "$SLICE_ID")
   [ -z "$SLICE_FILE" ] || token_args+=(--slice-file "$SLICE_FILE")
   if [ -n "$UPDATE_PR" ]; then

@@ -109,7 +109,7 @@ case $input in
   # That of a repository, .git/config, and those of the user, ~/.gitconfig and ~/.config/git/config.
   *[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg]* | *.[Gg][Ii][Tt][Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
   *[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh]*) delegate ;;
-  *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME*) delegate ;;
+  *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME* | *AHOO_SWARM_PASS_ENV* | *AHOO_SWARM_REQUIRED_CHECKS*) delegate ;;
   # The refs that say what the trunk is, and those that make git show another commit than it stores.
   *[Ss][Yy][Mm][Bb][Oo][Ll][Ii][Cc]-[Rr][Ee][Ff]* | *[Uu][Pp][Dd][Aa][Tt][Ee]-[Rr][Ee][Ff]*) delegate ;;
   *[Ss][Ee][Tt]-[Hh][Ee][Aa][Dd]* | *refs/replace*) delegate ;;
@@ -138,10 +138,14 @@ case $input in
       *EDITOR* | *VISUAL* | *PAGER*) delegate ;;
       *XDG_CONFIG_HOME* | *GH_REPO*) delegate ;;
       # Commits that are made of nothing in the worktree, words that become a command only later, and whatever else is
-      # asked of the circuit breaker.
+      # asked of the circuit breaker, or of the launcher that only claude-run.sh starts.
       *commit-tree* | *mktree* | *eval*) delegate ;;
       *[Cc][Ii][Rr][Cc][Uu][Ii][Tt]-[Bb][Rr][Ee][Aa][Kk][Ee][Rr]* | *[Pp][Uu][Ss][Hh]-[Gg][Aa][Tt][Ee]*) delegate ;;
+      *[Cc][Ll][Aa][Uu][Dd][Ee]-[Ee][Xx][Ee][Cc]*) delegate ;;
       *[Cc][Oo][Nn][Ff][Ii][Gg]-[Ee][Nn][Vv]*) delegate ;;
+      # The scripts that read what the user has set in the environment: `env -i ship.sh` names no variable that it drops.
+      *[Ss][Hh][Ii][Pp].[Ss][Hh]* | *[Ss][Hh][Ii][Pp]-[Gg][Aa][Tt][Ee].[Ss][Hh]*) delegate ;;
+      *[Ll][Ee][Aa][Kk]-[Ss][Cc][Aa][Nn].[Ss][Hh]*) delegate ;;
       # The configuration of the user holds for every repository, and git takes `--glob` for `--global`.
       *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--glo* | *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--sy*) delegate ;;
     esac

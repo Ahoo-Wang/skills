@@ -264,6 +264,7 @@ def _cmd_issue(cb, args) -> int:
     receipt = cb._need_text(args.receipt, "--receipt")
     if not branch or branch.startswith("-") or base.startswith("-"):
         raise cb.UsageError("--branch and --base must name branches")
+    base_sha = _need_sha(cb, args.base_sha, "--base-sha") if args.base_sha else ""
     pr = None
     if args.pr is not None:
         if not re.match(r"\A[1-9][0-9]{0,17}\Z", args.pr):
@@ -329,6 +330,7 @@ def _cmd_issue(cb, args) -> int:
             "tree": tree,
             "branch": branch,
             "base": cb.norm_branch(base),
+            **({"base_sha": base_sha} if base_sha else {}),  # what the base was when the gate looked at it
             "receipt_sha256": digest,
             "created_at": _utc(created),
             "expires_at": _utc(created + PUSH_TOKEN_TTL),
@@ -759,6 +761,7 @@ def _parser(cb, command: str):
     p.add_argument("--tree", required=True, help="its tree")
     p.add_argument("--branch", required=True, help="branch that it is pushed to; it has to be checked out")
     p.add_argument("--base", required=True, help="base branch that it is to be merged into")
+    p.add_argument("--base-sha", default="", metavar="SHA", help="commit of the base branch at gate time")
     p.add_argument("--receipt", required=True, metavar="FILE", help="receipt.json of the review")
     p.add_argument("--slice", default="", metavar="ID", help="slice id")
     p.add_argument("--slice-file", default="", metavar="FILE", help="slice.json that the branch ships under")

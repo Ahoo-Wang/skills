@@ -1,40 +1,40 @@
 # Collaboration KPIs
 
-Track outcomes that map directly to engineering quality and delivery throughput—never vanity counts like total board messages.
+Track outcomes that map directly to engineering quality and delivery throughput—never vanity counts like total board messages. Order of judgment: **zero unresolved escapes > first-push green > efficiency** (cache hit, review rounds, and cost per blocker are strictly informational).
 
 | KPI | Target | Source | What Breach Signals |
 | :--- | :---: | :--- | :--- |
-| **First-push green rate** | `>= 95%` | `outcomes.jsonl` | Local verification or `ship-gate.sh` missed a check (`gate_escape`). |
-| **High-severity defects escaping review** | `0` | `outcomes.jsonl` | Review prompt missed an attack surface or skipped dual review on a high-risk slice. |
+| **First-push green rate** | `>= 95%` | `synced_prs.jsonl` (fallback `outcomes.jsonl`, excluding `null`) | Local verification or `ship-gate.sh` missed a check (`gate_escape`). `retro.sh` prints `first_push_green_source`. |
+| **High-severity defects escaping review** | `0` (all unresolved) | `outcomes.jsonl` | Review prompt missed an attack surface or skipped dual review on a high-risk slice. Stays unresolved until a later `record-outcome.sh -R <text>` row for the same `(repo, slice_id)`. |
 | **Confirmed finding rate (`executed` + `traced`)** | `>= 70%` | `receipt.json` | Reviewer is speculating without running probes or tracing call graphs. |
 | **Open PRs turning `DIRTY` / conflicted** | `< 5%` | `outcomes.jsonl` | Hotspot buckets are missing a newly contested file or `ship-gate.sh` was bypassed. |
 | **Slice wall-clock spent waiting for review** | `< 15%` | `outcomes.jsonl` | Reviewer lane saturation—add or rebalance a second reviewer lane. |
-| **Round 2+ input cache hit ratio** | `>= 80%` | `receipt.json` | Fixes returned after the 1-hour cache TTL, or `--resume` flags drifted. |
-| **Claude cost per confirmed blocker & P95 run cost** | Trend / `P95 * 2` | `receipt.json` | Calibrates budget caps and detects over-scoped prompts. |
-| **Circuit breaker trips by rule** | Trend | `breaker_events.jsonl` | `round2_*` / `new_severe_blocker` / `round3_non_convergence`: slices too large or contracts too vague; `neon_test_stall`: tier assigned too low; `implement_stall`: the design is wrong, not the patch; `shell_write_bypass`: shell command mutated production code under a guard. |
-| **Refused runs by rule** | Trend | `breaker_events.jsonl` | Lanes ignore `required_action`, skip the gates between `implement` runs (`implement_unverified`), or start `T3`/`T4` slices without `implement` (`tier_routing`) / `architect` (`architect_routing`). |
+| **Round 2+ input cache hit ratio** | Informational (`kpi.sh` `informational`) | `receipt.json` | Informational efficiency trend (`retro.sh` prints `low_cache_hit_info`, never counted in `anomalies_detected`). |
+| **Claude cost per confirmed blocker & P95 run cost** | Informational (`kpi.sh` `informational`) | `receipt.json` | Informational cost trend (never a hard cap-calibration formula or anomaly trigger). |
+| **Circuit breaker trips by rule** | Trend | `breaker_events.jsonl` | `round2_*` / `new_severe_blocker` / `round3_non_convergence`: slices too large or contracts too vague; `neon_test_stall` (1 red → `directive`, 2 → `block`): tier assigned too low; `implement_stall` / `implement_runaway` (3 continuations): the design or slice size is wrong; `shell_write_bypass`: shell command mutated production code under a guard. |
+| **Refused runs & hook denials by rule** | Trend | `breaker_events.jsonl` | Lanes ignore `required_action`, skip gates between `implement` runs (`implement_unverified`), trigger hook denials (`event == "deny"`, `actor == "hook"`, tool name only), or start `T2`–`T4` slices without `implement` (`tier_routing`) / `architect` (`architect_routing`). |
 | **Override rate** (`overrides` against `trips` + `refusals`) | Trend | `breaker_events.jsonl` | Breakers, push-gate (`push_gate`), fresh-review (`fresh_review_required`), or critic rules (`critic_missing`/`critic_disagreement`) are waived instead of resolved, or a rule trips on sound work and needs a fix. |
 | **Repo breaker trips** (`cli_integrity`: `wrong_model` / `tree_modified`) | `0` | `breaker_events.jsonl` | The Claude CLI ran another model or changed a read-only tree; no receipt of that run can be trusted. |
 
-`ship_events.jsonl` `SHIPPED` rows stamp `"action"` (`"create"` or `"update"`, plus `"prev_sha"` on update); `sync-outcomes.sh` only counts non-`"update"` `SHIPPED` events toward `first_ship_sha_matched`.
+`ship_events.jsonl` `SHIPPED` rows stamp `"action"` (`"create"` or `"update"`, plus `"prev_sha"` on update) and `"required_checks"` when auto-merge was enabled; `sync-outcomes.sh` only counts non-`"update"` `SHIPPED` events toward `first_ship_sha_matched`. `kpi.sh` sanitizes JSONL ledgers, drops synthetic rows, moves `rereview_cache_hit_pct`, `avg_review_rounds`, and `cost_per_confirmed_blocker_usd` into an `informational` object, and with `--global` honors comma-separated `AHOO_SWARM_KPI_EXCLUDE_REPOS` (with a NOTE).
 
-Section 0 of `retro.sh` evaluates these alerts on recent windows, so an older breach no longer triggers them or counts in `anomalies_detected`:
+Section 0 of `retro.sh` evaluates these alerts (unwindowed for unresolved escapes, recent windows for the rest):
 
 | Alert | Window | Triggered by |
 | :--- | :--- | :--- |
-| `escaped_defects_alert` | Last 20 outcomes | `escaped_defects_recent_count > 0`. `escaped_defects_count` beside it counts all recorded outcomes. |
+| `escaped_defects_alert` | All outcomes (unwindowed) | `unresolved_escapes > 0` (any `(repo, slice_id)` with `escaped_defect == true` and no later non-empty `escape_resolution` via `record-outcome.sh -R`). `escaped_defects_recent_count` and `escaped_defects_count` are reported beside it. |
 | `recurring_gate_escapes` | Last 20 outcomes | The same `ci_failure_class` at least twice with `first_push_green == false`; `none`, `flake`, and `main_regression` do not count. |
-| `low_first_push_green_alert` | Last 10 outcomes | Rate below 90%, once at least 5 outcomes are recorded. |
+| `low_first_push_green_alert` | Last 10 known rows | Rate below 90%, once at least 5 known rows are recorded (from `synced_prs.jsonl` when available, else `outcomes.jsonl`, leaving `null` rows out). |
 | `wrong_model_alert`, `tree_modified_alert` | Last 50 runs | Any run with that `status`. |
 | `scope_violation_alert` | Last 50 runs | Any run with `status == "scope_violation"` or `scope_violated == true`. |
 
-`low_cache_hit_alert` is computed over all recorded `rereview` runs within the cache TTL.
+`low_cache_hit_info` is computed over recorded `rereview` runs within the cache TTL as informational telemetry only and is **never** counted in `anomalies_detected`.
 
-`retro.sh` prints the breaker counts by rule in section 0B (`--global` across repositories). Events with `event == "test"`, which record gate runs, are left out; if there are no others, the section prints `[]`.
+`retro.sh` prints the breaker counts by rule in section 0B (`--global` across repositories), including hook `denials` (`event == "deny"`). Events with `event == "test"`, which record gate runs, are left out; if there are no others, the section prints `[]`.
 
 Section 0C checks the latest non-synthetic `review` or `rereview` run with `status == "ok"` of each slice. It lists the slice only when that review has `verdict == "approved"` and no open blockers (`open_blocking` is null or `0`), and the slice has no row in `outcomes.jsonl`; so an approval that a later review took back does not count. It shows the 10 most recent slices, newest first, with the `tier` and `branch` to pass to `record-outcome.sh`. The slice of a run is its `slice_id`, else `circuit_breaker.routing.slice_id`. Slices are matched by `slice_id`, and with `--global` by `repo` and `slice_id`; then `record-outcome.sh` must be run inside the `repo` directory of the slice. The section is printed only when there is such a slice.
 
-`retro.sh --strict` enforces the two zero-tolerance targets on the same windows: it exits `1` if any of the last 20 outcomes in `outcomes.jsonl` has `escaped_defect == true`, or any of the last 50 runs in `runs.jsonl` is `wrong_model` / `tree_modified`.
+`retro.sh --strict` enforces the two zero-tolerance targets: it exits `1` if `unresolved_escapes > 0` across all of `outcomes.jsonl` (unwindowed, until resolved with `-R`), or any of the last 50 runs in `runs.jsonl` is `wrong_model` / `tree_modified`. It also exits `1` when either ledger exists but is unreadable or holds malformed lines (a missing ledger passes), because nobody can tell what those rows would say.
 
 While `synced_prs.jsonl` is missing or has no rows, section 4C of `retro.sh` prints `NO_SYNCED_PRS_RECORDED` and one hint line: run `retro.sh --sync` (or `sync-outcomes.sh`) to populate forge PR truth. With `--sync` the hint is left out, because a sync was just tried. Once it has rows, the section prints only the summary.
 

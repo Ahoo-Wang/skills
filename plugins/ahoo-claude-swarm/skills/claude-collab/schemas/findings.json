@@ -2,7 +2,7 @@
   "title": "BlindReviewFindings",
   "type": "object",
   "additionalProperties": false,
-  "required": ["verdict", "summary", "findings", "checked_sound", "not_checked"],
+  "required": ["verdict", "summary", "reviewed_files", "findings", "checked_sound", "not_checked"],
   "properties": {
     "verdict": {
       "type": "string",
@@ -11,12 +11,17 @@
     "summary": {
       "type": "string"
     },
+    "reviewed_files": {
+      "type": "array",
+      "description": "Every file whose content you inspected for this verdict, relative to the repository root.",
+      "items": { "type": "string" }
+    },
     "findings": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "severity", "status", "evidence", "file", "line", "title", "counterexample", "fix_guidance", "disposition_rationale"],
+        "required": ["id", "severity", "status", "evidence", "file", "line", "title", "counterexample", "fix_guidance", "disposition_rationale", "minor_disposition"],
         "properties": {
           "id": { "type": "string" },
           "severity": { "type": "string", "enum": ["critical", "high", "medium", "minor"] },
@@ -30,6 +35,11 @@
           "disposition_rationale": {
             "type": "string",
             "description": "Empty for a new or unchanged finding. When an earlier finding becomes fixed, withdrawn or less severe: why, in at least one concrete sentence."
+          },
+          "minor_disposition": {
+            "type": "string",
+            "enum": ["not_minor", "accept", "follow_up", "fix_before_ship"],
+            "description": "not_minor unless severity is minor. An open minor needs accept or follow_up, with the reason in disposition_rationale."
           }
         }
       }

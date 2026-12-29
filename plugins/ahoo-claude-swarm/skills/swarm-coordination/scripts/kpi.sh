@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # kpi.sh [--global] [--sync] — Summarize live collaboration KPIs from auto-logged runs.jsonl & outcomes.jsonl.
+# Malformed lines are skipped with a warning, and synthetic rows count nowhere. What stands under `informational` is there
+# to be looked at, and no target: a run is not worse for having cost more.
+# With --global, AHOO_SWARM_KPI_EXCLUDE_REPOS=<repo,repo> leaves out the rows of these repositories, by their `repo` field.
 set -euo pipefail
 
 GLOBAL=0
@@ -42,6 +45,49 @@ else
   SCOPE="REPO ($(basename "$(dirname "$GITDIR")"))"
 fi
 
+# Nobody but the user knows which repositories are no real work, so nothing is left out by what its name looks like.
+EXCLUDED='[]'
+if [ "$GLOBAL" = 1 ] && [ -n "${AHOO_SWARM_KPI_EXCLUDE_REPOS:-}" ]; then
+  EXCLUDED=$(jq -nc --arg names "$AHOO_SWARM_KPI_EXCLUDE_REPOS" '
+    [$names | split(",")[] | sub("^\\s+"; "") | sub("\\s+$"; "") | select(. != "")]
+  ')
+  if [ "$EXCLUDED" != '[]' ]; then
+    echo "NOTE: excluding repos from global KPIs via AHOO_SWARM_KPI_EXCLUDE_REPOS: $(printf '%s\n' "$EXCLUDED" | jq -r 'join(", ")')" >&2
+  fi
+fi
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/kpi.XXXXXX")
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Copies the lines of a ledger that are a JSON object, so that a torn line costs neither a section nor the report, and
+# then drops what does not count. Sets SANITIZED to the copy (empty without a readable ledger).
+sanitize_jsonl() {
+  local src=$1 dst=$2 lines valid skipped
+  SANITIZED=''
+  [ -n "$src" ] && [ -e "$src" ] || return 0
+  if [ ! -f "$src" ] || [ ! -r "$src" ]; then
+    echo "WARN: cannot read $src" >&2
+    return 0
+  fi
+  # Counted before the copy: a row that is appended meanwhile must not look like a malformed one.
+  lines=$(LC_ALL=C grep -c '[^[:space:]]' "$src" || true)
+  jq -Rnc 'inputs | fromjson? | objects' "$src" >"$dst.all" 2>/dev/null || true
+  valid=$(wc -l <"$dst.all" | tr -d ' ')
+  skipped=$((lines - valid))
+  if [ "$skipped" -gt 0 ]; then
+    echo "WARN: skipped $skipped malformed line(s) in $src" >&2
+  fi
+  jq -c --argjson excluded "$EXCLUDED" '
+    select((.synthetic == true or ((.circuit_breaker | type) == "object" and .circuit_breaker.synthetic == true)) | not)
+    | select(.repo as $repo | any($excluded[]; . == $repo) | not)
+  ' "$dst.all" >"$dst"
+  SANITIZED=$dst
+}
+
+sanitize_jsonl "$RUNS_FILE" "$TMP_DIR/runs.jsonl"; RUNS_FILE=$SANITIZED
+sanitize_jsonl "$OUT_FILE" "$TMP_DIR/outcomes.jsonl"; OUT_FILE=$SANITIZED
+sanitize_jsonl "$SYNCED_FILE" "$TMP_DIR/synced_prs.jsonl"; SYNCED_FILE=$SANITIZED
+
 echo "=== CLAUDE RECEIPT METRICS [$SCOPE] ==="
 if [ -s "$RUNS_FILE" ]; then
   jq -s '
@@ -64,19 +110,21 @@ if [ -s "$RUNS_FILE" ]; then
       refused_runs: ([.[] | select(.status == "refused")] | length),
       wrong_model_runs: ([.[] | select(.status == "wrong_model")] | length),
       tree_modified_runs: ([.[] | select(.status == "tree_modified")] | length),
-      rereview_cache_hit_pct: (
-        [.[] | select(.role == "rereview" and ((.cache_read_tokens + .cache_creation_tokens + .input_tokens) > 0))] as $rr |
-        if ($rr | length) == 0 then null
-        else (($rr | map(.cache_read_tokens) | add) * 1000 / ($rr | map(.cache_read_tokens + .cache_creation_tokens + .input_tokens) | add) | round / 10)
-        end
-      ),
       confirmed_finding_pct: (
         [.[] | select(.findings_total != null and .findings_total > 0)] as $rf |
         if ($rf | length) == 0 then null
         else (($rf | map(.findings_confirmed // 0) | add) * 1000 / ($rf | map(.findings_total) | add) | round / 10)
         end
       ),
-      total_cost_usd: (dedup_cost * 100 | round / 100)
+      total_cost_usd: (dedup_cost * 100 | round / 100),
+      informational: {
+        rereview_cache_hit_pct: (
+          [.[] | select(.role == "rereview" and ((.cache_read_tokens + .cache_creation_tokens + .input_tokens) > 0))] as $rr |
+          if ($rr | length) == 0 then null
+          else (($rr | map(.cache_read_tokens) | add) * 1000 / ($rr | map(.cache_read_tokens + .cache_creation_tokens + .input_tokens) | add) | round / 10)
+          end
+        )
+      }
     }
   ' "$RUNS_FILE"
 else
@@ -87,20 +135,27 @@ echo ""
 echo "=== SLICE DELIVERY OUTCOMES [$SCOPE] ==="
 if [ -s "$OUT_FILE" ]; then
   jq -s '
+    ([.[] | .first_push_green | select(. != null)]) as $known |
     {
       total_slices: length,
-      first_push_green_pct: (([.[] | select(.first_push_green == true)] | length) * 1000 / length | round / 10),
+      first_push_green_pct: (
+        if ($known | length) == 0 then null
+        else (([$known[] | select(. == true)] | length) * 1000 / ($known | length) | round / 10)
+        end
+      ),
       escaped_defects: ([.[] | select(.escaped_defect == true)] | length),
       dirty_conflict_pct: (([.[] | select(.dirty_conflict == true)] | length) * 1000 / length | round / 10),
-      avg_review_rounds: ((map(.review_rounds) | add) * 100 / length | round / 100),
       review_wait_pct: (
         (map(.wall_clock_min) | add) as $w |
         if $w == 0 then null else ((map(.review_wait_min) | add) * 1000 / $w | round / 10) end
       ),
-      cost_per_confirmed_blocker_usd: (
-        (map(.blockers_confirmed) | add) as $bc |
-        if $bc == 0 then null else ((map(.total_claude_usd) | add) * 100 / $bc | round / 100) end
-      )
+      informational: {
+        avg_review_rounds: ((map(.review_rounds) | add) * 100 / length | round / 100),
+        cost_per_confirmed_blocker_usd: (
+          (map(.blockers_confirmed) | add) as $bc |
+          if $bc == 0 then null else ((map(.total_claude_usd) | add) * 100 / $bc | round / 100) end
+        )
+      }
     }
   ' "$OUT_FILE"
 else

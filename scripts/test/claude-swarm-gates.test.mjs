@@ -20,6 +20,8 @@ const SCRIPTS = {
   kpi: path.join(PLUGIN, "skills/swarm-coordination/scripts/kpi.sh"),
   syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
   evalReplay: path.join(PLUGIN, "skills/claude-collab/scripts/eval-replay.sh"),
+  claim: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim.sh"),
+  claimCheck: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim-check.py"),
 };
 const SCHEMA_SHA256 = createHash("sha256")
   .update(fs.readFileSync(path.join(PLUGIN, "skills/claude-collab/schemas/findings.json")))
@@ -117,11 +119,25 @@ class Repo {
     return git(this.work, "branch", "--show-current");
   }
 
-  /** Writes a slice contract of the branch that is checked out, and returns its file. */
-  slice({ slice_id, ...more }) {
+  /**
+   * Writes a slice contract of the branch that is checked out, and returns its file. A T2 slice counts as implemented
+   * already, unless `routed` is false.
+   */
+  slice({ slice_id, routed = true, ...more }) {
     const file = path.join(this.slices, `${slice_id}.json`);
-    write(file, JSON.stringify({ slice_id, tier: "T2-localized", branch: this.branch(), allowed_paths: ["**"], ...more }));
+    const contract = { slice_id, tier: "T2-localized", branch: this.branch(), allowed_paths: ["**"], ...more };
+    write(file, JSON.stringify(contract));
+    if (contract.tier === "T2-localized" && routed) this.seedImplement(slice_id);
     return file;
+  }
+
+  /** What the run ledger has of a slice that an implement run has built, whatever its branch was called then. */
+  seedImplement(slice_id) {
+    fs.mkdirSync(this.telemetry, { recursive: true });
+    fs.appendFileSync(
+      path.join(this.telemetry, "runs.jsonl"),
+      `${JSON.stringify({ role: "implement", status: "ok", slice_id, branch: "" })}\n`,
+    );
   }
 
   /** A contract that asks for nothing, unless there is one already: a swarm reviews no production code without one. */
@@ -185,6 +201,9 @@ class Repo {
       open_minor: 0,
       not_checked_count: 0,
       not_checked_material: 0,
+      reviewed_files_count: 1,
+      minor_undisposed: 0,
+      open_suspected: 0,
       independence: "fresh",
       model: "claude-opus-5-6",
       actual_models: ["claude-opus-5-6"],
@@ -434,10 +453,32 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     assert.match(r.stderr, /WARNING: breaker state of another scope is corrupt/);
   });
 
-  test("a breaker that only directs does not hold", () => {
+  test("a breaker that only directs holds the push too, until it is resolved", () => {
     const repo = new Repo();
     repo.approve(); // a review that approves clears it
     repo.arm({ level: "directive" });
+    for (const args of [[], ["--local-only"]]) {
+      const r = repo.shipGate(args);
+      repo.assertHold(r, "circuit_breaker", { detail: "manual" });
+      assert.match(r.stdout, /HOLD: circuit breaker directive is unresolved/);
+    }
+    repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("W3-R12-04: a directive holds with its rule, and a green gate clears it", () => {
+    const repo = new Repo();
+    repo.slice({ slice_id: "s-1", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    repo.mustCb("test", "--gate", "unit");
+    repo.approve({}, { defaultSlice: false });
+    repo.assertOk(repo.shipGate());
+
+    repo.arm({ level: "directive" });
+    const r = repo.shipGate();
+    repo.assertHold(r, "circuit_breaker", { detail: "manual", slice_id: "s-1" });
+    assert.match(r.stdout, /^HOLD: circuit breaker directive is unresolved\nCIRCUIT_BREAKER_DIRECTIVE scope=branch:feat\/x rule=manual /m);
+
+    repo.mustCb("test", "--gate", "unit");
     repo.assertOk(repo.shipGate());
   });
 
@@ -488,14 +529,14 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 
-  test("production code of a T3/T4 slice without its architect or implement run holds, wherever its review came from", () => {
+  test("production code of a T2/T3/T4 slice without its architect or implement run holds, wherever its review came from", () => {
     /** Approved under a slice that waits for no run, which this one then replaces. */
     const slicedRepo = (tier, runs = []) => {
       const repo = new Repo();
       repo.approve();
       fs.rmSync(path.join(repo.slices, "s-default.json"));
       const gates = tier.startsWith("T3") || tier.startsWith("T4") ? [{ id: "unit", argv: ["true"] }] : [];
-      repo.slice({ slice_id: "s-1", tier, acceptance_gates: gates });
+      repo.slice({ slice_id: "s-1", tier, routed: false, acceptance_gates: gates });
       if (gates.length) repo.mustCb("test", "--gate", "unit");
       const rows = runs.map((role) => ({ role, status: "ok", slice_id: "s-1", branch: "feat/x" }));
       if (rows.length) writeLines(path.join(repo.telemetry, "runs.jsonl"), rows);
@@ -512,7 +553,13 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     repo.assertOk(repo.shipGate());
 
     const lower = slicedRepo("T2-localized");
-    lower.assertOk(lower.shipGate());
+    const unbuilt = lower.shipGate();
+    lower.assertHold(unbuilt, "circuit_breaker", { detail: "tier_routing", slice_id: "s-1", tier: "T2-localized" });
+    assert.match(unbuilt.stdout, /rule=tier_routing required_action=implement slice=s-1 tier=T2-localized/);
+    const built = slicedRepo("T2-localized", ["implement"]);
+    built.assertOk(built.shipGate());
+    const trivial = slicedRepo("T1-trivial");
+    trivial.assertOk(trivial.shipGate());
 
     const undesigned = slicedRepo("T4-high-risk", ["implement"]);
     const r = undesigned.shipGate();
@@ -741,6 +788,8 @@ describe("ship-gate.sh and ship.sh: the slice contract that a branch ships under
   test("--slice of another branch is rejected", () => {
     const repo = new Repo();
     const SLICE = { slice_id: "s-1", tier: "T2-localized" };
+    repo.approve();
+    repo.seedImplement("s-1"); // its contract lies outside of .git/collab/slices
     const file = path.join(repo.out, "s-1.json");
     const gateOn = (branch) => {
       write(file, JSON.stringify({ ...SLICE, branch, allowed_paths: ["**"] }));
@@ -939,7 +988,7 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
   /** Both JSON blocks of section 0 in one object. */
   const alerts = (r) => Object.assign({}, ...section(r.stdout, "0. ANOMALY").match(/^\{\n[^]*?^\}$/gm).map((text) => JSON.parse(text)));
   const byRule = (r) => JSON.parse(section(r.stdout, "0B. CIRCUIT BREAKER EVENTS (BY RULE)"));
-  const counts = (rule, more) => ({ rule, trips: 0, refusals: 0, overrides: 0, clears: 0, arms: 0, stale: 0, ...more });
+  const counts = (rule, more) => ({ rule, trips: 0, refusals: 0, denials: 0, overrides: 0, clears: 0, arms: 0, stale: 0, ...more });
 
   test("reports anomalies and breaker events by rule, and exits 0", () => {
     const repo = withLedgers({
@@ -949,7 +998,7 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
         event("cli_integrity", "trip"), event("cli_integrity", "refuse"), event("cli_integrity", "override"),
         event("round3_non_convergence", "trip"), event("round3_non_convergence", "refuse"),
         event("round3_non_convergence", "refuse"), event("round3_non_convergence", "clear"),
-        event(null, "test"), event(null, "stale"),
+        event(null, "test"), event(null, "stale"), event("tier_routing", "deny"), event("tier_routing", "deny"),
       ],
     });
     const r = retro(repo);
@@ -961,17 +1010,42 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
     assert.deepEqual(byRule(r), [
       counts("round3_non_convergence", { trips: 1, refusals: 2, clears: 1, total: 4 }),
       counts("cli_integrity", { trips: 1, refusals: 1, overrides: 1, total: 3 }),
+      counts("tier_routing", { denials: 2, total: 2 }),
       counts("unspecified", { stale: 1, total: 1 }),
     ]);
   });
 
-  test("section 0 looks for escaped defects in the last 20 outcomes, and counts all of them as well", () => {
+  test("section 0 looks for unresolved escaped defects in all outcomes, and counts those of the last 20 as well", () => {
     for (const [name, later, recent] of [["21st from the end", 20, 0], ["20th from the end", 19, 1], ["the last one", 0, 1]]) {
       const r = retro(withLedgers({ outcomes: [ESCAPED, ...times(later, outcome())] }));
       assert.equal(r.status, 0, r.stderr);
-      const { escaped_defects_alert: alert, escaped_defects_recent_count: last20, escaped_defects_count: all } = alerts(r);
-      assert.deepEqual({ alert, last20, all }, { alert: recent > 0, last20: recent, all: 1 }, name);
-      assert.equal(anomalies(r), recent, name);
+      const {
+        escaped_defects_alert: alert, unresolved_escapes: unresolved, escaped_defects_recent_count: last20, escaped_defects_count: all,
+      } = alerts(r);
+      assert.deepEqual({ alert, unresolved, last20, all }, { alert: true, unresolved: 1, last20: recent, all: 1 }, name);
+      assert.equal(anomalies(r), 1, name);
+    }
+  });
+
+  test("an escaped defect is resolved by a later outcome of the same slice and repository, and by no other", () => {
+    const FIXED = outcome({ escape_resolution: "fixed in PR #99" });
+    for (const [name, outcomes, unresolved] of [
+      ["resolved later", [ESCAPED, outcome(), FIXED], 0],
+      ["twice, and then resolved", [ESCAPED, ESCAPED, FIXED], 0],
+      ["resolved before", [FIXED, ESCAPED], 1],
+      ["escaped again after that", [ESCAPED, FIXED, ESCAPED], 1],
+      ["by itself", [{ ...ESCAPED, ...FIXED, escaped_defect: true }], 1],
+      ["another slice", [ESCAPED, { ...FIXED, slice_id: "s-2" }], 1],
+      ["another repository", [ESCAPED, { ...FIXED, repo: "other" }], 1],
+      ["a blank resolution", [ESCAPED, { ...FIXED, escape_resolution: " \t" }], 1],
+      ["counted by number alone", [outcome({ escaped_defect: null, escaped_defects: 2 })], 1],
+    ]) {
+      const repo = withLedgers({ outcomes });
+      const r = retro(repo);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(alerts(r).unresolved_escapes, unresolved, name);
+      assert.equal(alerts(r).escaped_defects_alert, unresolved > 0, name);
+      assert.equal(retro(repo, ["--strict"]).status, unresolved > 0 ? 1 : 0, name);
     }
   });
 
@@ -1161,8 +1235,10 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
     const rereview = run({ role: "rereview", cache_hit_pct: 10, resume_gap_sec: 60 });
     let r = retro(withLedgers({ outcomes: [ESCAPED, ...times(4, red)], runs: [rereview, run({ status: "scope_violation" })] }));
     assert.equal(r.status, 0, r.stderr);
-    // Escaped defect, low first-push rate, recurring gate escape; scope violation, low cache hit rate.
-    assert.equal(anomalies(r), 5);
+    // Escaped defect, low first-push rate, recurring gate escape; scope violation. A low cache hit rate is only said.
+    assert.equal(anomalies(r), 4);
+    assert.equal(alerts(r).low_cache_hit_info, true);
+    assert.equal("low_cache_hit_alert" in alerts(r), false);
 
     r = retro(withLedgers({ outcomes: [outcome()], runs: [run()] }));
     assert.equal(anomalies(r), 0);
@@ -1235,10 +1311,14 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
         writeTorn(file("breaker_events"), [event("tier_routing", "refuse"), event("tier_routing", "trip")]);
 
         const r = retro(repo, [...args, "--compare-versions", "1.0.0", "1.1.0"]);
-        assert.equal(r.status, 0, r.stdout + r.stderr);
-        assert.deepEqual(warnings(r), [["outcomes", 9], ["runs", 13], ["synced_prs", 5], ["breaker_events", 9]]
-          .map(([name, skipped]) => `WARN: skipped ${skipped} malformed line(s) in ${file(name)}`));
-        assert.equal(alerts(r).last10_first_push_green_pct, 50);
+        const isStrict = args.includes("--strict"); // the report is the same, but then what was skipped fails it
+        assert.equal(r.status, isStrict ? 1 : 0, r.stdout + r.stderr);
+        const breaches = [["outcomes", 9], ["runs", 13]]
+          .map(([name, skipped]) => `STRICT_BREACH: ${name}.jsonl holds ${skipped} malformed line(s), and nobody can tell what they would say (${file(name)})`);
+        assert.deepEqual(warnings(r), [...[["outcomes", 9], ["runs", 13], ["synced_prs", 5], ["breaker_events", 9]]
+          .map(([name, skipped]) => `WARN: skipped ${skipped} malformed line(s) in ${file(name)}`), ...(isStrict ? breaches : [])]);
+        assert.equal(alerts(r).last10_first_push_green_pct, 100); // what the forge says, and not the outcomes with their 50
+        assert.equal(alerts(r).first_push_green_source, "synced_prs");
         assert.equal(alerts(r).wrong_model_alert, false);
         assert.equal(anomalies(r), 0);
         assert.deepEqual(byRule(r), [counts("tier_routing", { trips: 1, refusals: 1, total: 2 })]);
@@ -1261,8 +1341,52 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
         writeTorn(path.join(repo.telemetry, `${name}.jsonl`), rows);
         const r = retro(repo, ["--strict"]);
         assert.equal(r.status, 1, r.stdout + r.stderr);
-        assert.match(r.stderr, /^STRICT_BREACH: /m);
+        assert.match(r.stderr, /^STRICT_BREACH: [01] unresolved escaped defect\(s\) in all outcomes, [01] wrong_model\/tree_modified run\(s\)/m);
       }
+    });
+
+    test("W3-N6: --strict fails on outcomes.jsonl and runs.jsonl when it cannot read all of them, and on no ledger that is not there", () => {
+      const clean = { outcomes: [outcome()], runs: [run()] };
+      const unreadable = [
+        ["a torn line behind good ones", (file, row) => write(file, `${JSON.stringify(row)}\n${TORN}`), /holds 1 malformed line\(s\)/],
+        ["nothing but junk", (file) => write(file, `${JUNK.join("\n")}\n`), /holds nothing that can be read/],
+        ["no file", (file) => fs.mkdirSync(file, { recursive: true }), /holds nothing that can be read/],
+      ];
+      if (process.getuid() !== 0) {
+        const locked = (file, row) => {
+          writeLines(file, [row]);
+          fs.chmodSync(file, 0o000);
+        };
+        unreadable.push(["a file that nobody may read", locked, /holds nothing that can be read/]);
+      }
+      for (const [dir, flags] of [["telemetry", []], ["stateDir", ["--global"]]]) {
+        for (const [name, other] of [["outcomes", "runs"], ["runs", "outcomes"]]) {
+          for (const [what, make, said] of unreadable) {
+            const label = `${name}, ${what} ${flags}`;
+            const repo = new Repo();
+            const file = path.join(repo[dir], `${name}.jsonl`);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            make(file, clean[name][0]);
+            writeLines(path.join(repo[dir], `${other}.jsonl`), clean[other]);
+            const r = retro(repo, ["--strict", ...flags]);
+            assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+            const breaches = warnings(r).filter((line) => line.startsWith("STRICT_BREACH: "));
+            assert.equal(breaches.length, 1, `${label}: ${r.stderr}`);
+            assert.ok(breaches[0].startsWith(`STRICT_BREACH: ${name}.jsonl `) && breaches[0].includes(file), `${label}: ${breaches[0]}`);
+            assert.match(breaches[0], said, label);
+            assert.match(r.stdout, /=== 4C\. /, `${label}: the report is complete`);
+            assert.equal(retro(repo, flags).status, 0, `${label}: only --strict fails`);
+          }
+          const alone = new Repo();
+          writeLines(path.join(alone[dir], `${name}.jsonl`), clean[name]);
+          const r = retro(alone, ["--strict", ...flags]);
+          assert.deepEqual([r.status, r.stderr], [0, ""], `${other}.jsonl is not there`);
+        }
+      }
+      // The others say nothing about the two targets.
+      const others = withLedgers(clean);
+      for (const name of ["synced_prs", "breaker_events"]) write(path.join(others.telemetry, `${name}.jsonl`), `${TORN}\n`);
+      assert.equal(retro(others, ["--strict"]).status, 0);
     });
 
     test("a ledger without any valid row, and one that is no file, count as empty", () => {
@@ -1299,13 +1423,14 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
     });
   });
 
-  test("--strict fails on breaches in the last 20 outcomes and the last 50 runs only", () => {
+  test("--strict fails on every unresolved escaped defect, and on breaches in the last 50 runs only", () => {
     const WRONG = run({ status: "wrong_model" });
     const MODIFIED = run({ status: "tree_modified" });
     const cases = [
       ["recent escaped defect", 1, { outcomes: [outcome(), ESCAPED] }],
       ["escaped defect, 20th from the end", 1, { outcomes: [ESCAPED, ...times(19, outcome())] }],
-      ["escaped defect, 21st from the end", 0, { outcomes: [ESCAPED, ...times(20, outcome())] }],
+      ["escaped defect, 21st from the end", 1, { outcomes: [ESCAPED, ...times(20, outcome())] }],
+      ["escaped defect that was resolved", 0, { outcomes: [ESCAPED, outcome({ escape_resolution: "fixed in PR #99" })] }],
       ["recent wrong_model", 1, { runs: [run(), WRONG] }],
       ["wrong_model, 50th from the end", 1, { runs: [WRONG, ...times(49, run())] }],
       ["wrong_model, 51st from the end", 0, { runs: [WRONG, ...times(50, run())] }],
@@ -1443,6 +1568,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
   const tryShip = (repo, { bin = GH_NONE_MERGED, slice, env = {} } = {}) => {
     const file = path.join(repo.out, "slice.json");
     if (slice) write(file, JSON.stringify({ branch: "feat/x", allowed_paths: ["src/app.py"], ...slice }));
+    if (slice?.tier === "T2-localized") repo.seedImplement(slice.slice_id);
     return repo.ship(slice ? ["--slice", file] : [], { PATH: `${bin}:${ENV.PATH}`, MERGED_CALLS: mergedCalls(repo), ...env });
   };
   /** Ships feat/x of this repository; the last line of stdout is the same whatever the sync does. */
@@ -2396,6 +2522,7 @@ describe("record-outcome.sh: omitted metrics come from runs.jsonl", () => {
     normed.approve();
     const normSlice = path.join(normed.out, "norm.json");
     write(normSlice, JSON.stringify({ slice_id: "s-norm", tier: "T2-localized", branch: "origin/feat/x", allowed_paths: ["**"] }));
+    normed.seedImplement("s-norm");
     normed.assertOk(normed.shipGate(["--slice", normSlice]));
 
     // F-12: HEAD moving during ship-gate.sh (simulated via stub forge committing during step 9) rejects and aborts push in ship.sh
@@ -2445,7 +2572,8 @@ exec "${GH_SHIPS}/gh" "$@"
     });
     union.mustCb("test", "--gate", "ga", "--slice", "s-a");
     union.mustCb("test", "--gate", "gb", "--slice", "s-b");
-    union.assertOk(union.shipGate(), { slice_id: "s-b", tier: "T2-localized" });
+    // Nobody has touched either slice yet, so the ledger is asked for the newest one first, and the last one asked is current.
+    union.assertOk(union.shipGate(), { slice_id: "s-a", tier: "T2-localized" });
 
     // Explicit --slice s-a.json acts as an additional strict restriction (rejects src/b/two.py and names slice)
     const strict = union.shipGate(["--slice", s1]);
@@ -2690,6 +2818,397 @@ exec "${GH_SHIPS}/gh" "$@"
       assert.equal(git(repo.work, "rev-parse", "refs/remotes/origin/main"), realMain);
       repo.assertReject(r, "leak_scan_failed");
     }
+  });
+});
+
+describe("Wave 3 S4: outcomes, retrospective, KPIs and claims", () => {
+  // `repo` is what record-outcome.sh calls the repositories of these tests.
+  const outcome = (more = {}) => ({
+    ts: "2026-12-27T00:00:00Z", plugin_version: "1.0.0", repo: "work", slice_id: "s-1", tier: "T2-localized", pr: 0,
+    impl_combo: "neon+opus-xhigh", reviewer_combo: "opus-xhigh", review_rounds: 1, blockers_found: 0, blockers_confirmed: 0,
+    first_push_green: true, ci_failure_class: "none", escaped_defect: false, escaped_defects: 0, dirty_conflict: false,
+    review_wait_min: 0, wall_clock_min: 1, total_claude_usd: 1, conflict_files: [], note: "", ...more,
+  });
+  const run = (more = {}) => ({
+    ts: "2026-12-27T00:00:00Z", plugin_version: "1.0.0", repo: "work", branch: "feat/x", tier: "T2-localized", role: "review",
+    model: "claude-opus-5-6", status: "ok", session_id: "", session_cost_usd: 1, duration_ms: 1000, ...more,
+  });
+  const synced = (more = {}) => ({
+    ts: "2026-12-27T00:00:00Z", repo: "work", forge: "github", pr: 1, branch: "feat/x", tier: "T2-localized", commits_count: 1,
+    ship_holds: 0, review_rounds: 1, total_claude_usd: 1, first_push_green_inferred: true, ...more,
+  });
+  const list = (n, make) => Array.from({ length: n }, (_, i) => make(i));
+  const withLedgers = (ledgers, dir = "telemetry") => {
+    const repo = new Repo();
+    for (const [name, rows] of Object.entries(ledgers)) writeLines(path.join(repo[dir], `${name}.jsonl`), rows);
+    return repo;
+  };
+  const passes = (repo, script, args = [], env) => {
+    const r = repo.run(script, args, env);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return r;
+  };
+  /** Both JSON blocks of section 0 of a report in one object. */
+  const alerts = (r) => Object.assign({}, ...section(r.stdout, "0. ANOMALY").match(/^\{\n[^]*?^\}$/gm).map((text) => JSON.parse(text)));
+
+  test("W3-R17-01: record-outcome.sh leaves unknown what nobody has said, knows two long flags, and writes nothing on a bad value", () => {
+    const FLAGS = ["-s", "s-1", "-c", "neon+opus-xhigh", "-r", "opus-xhigh"];
+    const repo = new Repo();
+    for (const [more, first_push_green, escaped_defect, escaped_defects] of [
+      [[], null, null, null],
+      [["-g", "true", "-e", "false"], true, false, 0],
+      [["-g", "false", "-e", "true"], false, true, 1],
+      [["-e", "0"], null, false, 0],
+      [["-e", "3"], null, true, 3],
+      [["--first-push-green", "true", "--escaped-defects", "2"], true, true, 2],
+      [["--first-push-green=false", "--escaped-defects=0"], false, false, 0],
+      [["--escaped-defects", "false", "-N", "--not-a-flag"], null, false, 0], // what a flag is given is no flag
+    ]) {
+      passes(repo, SCRIPTS.recordOutcome, [...FLAGS, ...more]);
+      const row = readLines(path.join(repo.telemetry, "outcomes.jsonl")).at(-1);
+      assert.deepEqual(
+        [row.first_push_green, row.escaped_defect, row.escaped_defects, "escape_resolution" in row],
+        [first_push_green, escaped_defect, escaped_defects, false],
+        `${more}`,
+      );
+      assert.deepEqual(readLines(path.join(repo.stateDir, "outcomes.jsonl")).at(-1), row);
+    }
+    passes(repo, SCRIPTS.recordOutcome, [...FLAGS, "-R", "fixed in PR #99"]);
+    assert.equal(readLines(path.join(repo.telemetry, "outcomes.jsonl")).at(-1).escape_resolution, "fixed in PR #99");
+
+    const untouched = new Repo();
+    for (const more of [
+      ["-g", "yes"], ["-g", ""], ["-g"], ["-e", "-1"], ["-e", "1.5"], ["-e", "01"], ["-e", "yes"], ["-n", "1.5"], ["-p", "#7"],
+      ["-f", "-2"], ["-k", ""], ["-d", "maybe"], ["-w", "-1"], ["-m", "1e3"], ["-u", ".5"], ["-u", "5."],
+      ["--foo"], ["--foo", "bar"], ["--first-push-green"], ["--first-push-green=yes"], ["--escaped-defects=-1"], ["stray"], ["--"],
+    ]) {
+      const r = untouched.run(SCRIPTS.recordOutcome, [...FLAGS, ...more]);
+      assert.equal(r.status, 64, `${more}: ${r.stdout}${r.stderr}`);
+      assert.equal(r.stdout, "", `${more}`);
+      assert.match(r.stderr, /^Usage: record-outcome\.sh /m, `${more}`);
+    }
+    assert.equal(fs.existsSync(untouched.telemetry), false);
+    assert.equal(fs.existsSync(untouched.stateDir), false);
+  });
+
+  test("W3-R17-02: retro.sh takes first-push greens from the forge, and from the outcomes only while the forge is silent", () => {
+    const fpg = (ledgers) => {
+      const { first_push_green_source, last10_first_push_green_pct, low_first_push_green_alert } = alerts(passes(withLedgers(ledgers), SCRIPTS.retro));
+      return [first_push_green_source, last10_first_push_green_pct, low_first_push_green_alert];
+    };
+    const outcomes = list(10, () => outcome());
+    const half = list(10, (i) => synced({ pr: i, first_push_green_inferred: i % 2 === 0 }));
+    const silent = list(3, (i) => synced({ pr: 100 + i, first_push_green_inferred: null }));
+    assert.deepEqual(fpg({ outcomes, synced_prs: [...half, ...silent] }), ["synced_prs", 50, true]);
+    assert.deepEqual(fpg({ synced_prs: half }), ["synced_prs", 50, true], "without any outcome");
+    assert.deepEqual(fpg({ outcomes, synced_prs: half.slice(0, 4) }), ["synced_prs", 50, false], "too few to be alarmed");
+    assert.deepEqual(fpg({ outcomes, synced_prs: silent }), ["outcomes", 100, false]);
+    assert.deepEqual(fpg({ outcomes }), ["outcomes", 100, false]);
+
+    // What nobody knows counts neither way, there as here.
+    const unknown = list(6, () => outcome({ first_push_green: null }));
+    assert.deepEqual(fpg({ outcomes: unknown }), ["outcomes", null, false]);
+    assert.deepEqual(fpg({ outcomes: [outcome(), outcome({ first_push_green: false }), ...unknown] }), ["outcomes", 50, false]);
+    const r = passes(withLedgers({ outcomes: [outcome(), ...unknown, outcome({ impl_combo: "opus-arch+opus-xhigh", first_push_green: null })] }), SCRIPTS.retro);
+    assert.deepEqual(
+      JSON.parse(section(r.stdout, "1. ")).map((row) => [row.combo, row.slices, row.first_push_green_pct]),
+      [["neon+opus-xhigh", 7, 100], ["opus-arch+opus-xhigh", 1, null]],
+    );
+    assert.deepEqual(JSON.parse(section(r.stdout, "2. ")).map((row) => row.first_push_green_pct), [100]);
+
+    // One sync appends its PRs as the forge lists them, the newest one first. The last ten are those that merged last.
+    const newestFirst = list(15, (i) => synced({
+      pr: 50 - i, ts: `2026-12-27T${String(20 - i).padStart(2, "0")}:00:00Z`, first_push_green_inferred: i < 10,
+    }));
+    assert.deepEqual(fpg({ synced_prs: newestFirst }), ["synced_prs", 100, false]);
+  });
+
+  test("W3-R17-03: an escaped defect does not grow old, and counts until record-outcome.sh -R settles it", () => {
+    const old = outcome({ slice_id: "s-escaped", escaped_defect: true, escaped_defects: 1 });
+    const repo = withLedgers({ outcomes: [old, ...list(20, (i) => outcome({ slice_id: `s-${i}` }))] });
+    const state = () => {
+      const { unresolved_escapes, escaped_defects_alert, escaped_defects_count, escaped_defects_recent_count } = alerts(passes(repo, SCRIPTS.retro));
+      return [unresolved_escapes, escaped_defects_alert, escaped_defects_count, escaped_defects_recent_count];
+    };
+    assert.deepEqual(state(), [1, true, 1, 0]);
+    let r = repo.run(SCRIPTS.retro, ["--strict"]);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /^STRICT_BREACH: 1 unresolved escaped defect\(s\)/m);
+
+    passes(repo, SCRIPTS.recordOutcome, ["-s", "s-escaped", "-c", "neon+opus-xhigh", "-r", "opus-xhigh", "-R", "fixed in PR #99"]);
+    assert.deepEqual(state(), [0, false, 1, 0]);
+    r = repo.run(SCRIPTS.retro, ["--strict"]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  });
+
+  test("W3-R17-04: retro.sh --compare-versions wants ten canary slices and known first pushes, but no number of slices to roll back an escape", () => {
+    const verdict = (outcomes) => {
+      const r = passes(withLedgers({ outcomes }), SCRIPTS.retro, ["--compare-versions", "1.0.0", "1.1.0"]);
+      const compared = JSON.parse(section(r.stdout, "5. CANARY VERSION COMPARISON"));
+      return [compared.canary.slices, compared.verdict];
+    };
+    const baseline = (more = {}) => list(10, (i) => outcome({ slice_id: `b-${i}`, ...more }));
+    const canary = (n, more = () => ({})) => list(n, (i) => outcome({ slice_id: `c-${i}`, plugin_version: "1.1.0", ...more(i) }));
+    const TOO_FEW = "INSUFFICIENT_DATA (need >=10 canary slices)";
+    const UNKNOWN = "INSUFFICIENT_DATA (need known first_push_green for baseline and canary)";
+    const PROMOTE = "PROMOTE_ELIGIBLE (passes lexicographic quality-first checks)";
+
+    assert.deepEqual(verdict([...baseline(), ...canary(9)]), [9, TOO_FEW]);
+    assert.deepEqual(verdict([...baseline(), ...canary(9), ...canary(3)]), [9, TOO_FEW], "a slice counts once");
+    assert.deepEqual(verdict([...baseline(), ...canary(10)]), [10, PROMOTE]);
+    assert.deepEqual(verdict([...baseline(), ...canary(9), outcome({ slice_id: "", plugin_version: "1.1.0" })]), [10, PROMOTE]);
+    assert.deepEqual(verdict(canary(10)), [10, UNKNOWN], "no baseline");
+    assert.deepEqual(verdict([...baseline({ first_push_green: null }), ...canary(10)]), [10, UNKNOWN]);
+    assert.deepEqual(verdict([...baseline(), ...canary(10, () => ({ first_push_green: null }))]), [10, UNKNOWN]);
+    const [slices, regressed] = verdict([...baseline(), ...canary(10, (i) => ({ first_push_green: i > 0 }))]);
+    assert.equal(slices, 10);
+    assert.match(regressed, /^ROLLBACK_RECOMMENDED \(Tier 1 regression/);
+    for (const n of [1, 10]) {
+      const [, escaped] = verdict([...baseline(), ...canary(n, (i) => (i ? {} : { escaped_defect: true, escaped_defects: 1 }))]);
+      assert.match(escaped, /^ROLLBACK_RECOMMENDED \(Tier 0 safety floor breached/, `${n} canary slice(s)`);
+    }
+  });
+
+  test("W3-R17-05: sync-outcomes.sh asks for 25 PRs, and leaves the commits out above 40 on GitHub", () => {
+    const { commits, ...bare } = MERGED_PR;
+    const bin = stubBin(
+      "bin-gh-limit",
+      "gh",
+      `case "$1 $2" in
+  "pr list")
+    echo "$*" >"$GH_ARGS"
+    case "$*" in
+      *commits*) echo '${JSON.stringify([{ ...bare, commits }])}' ;;
+      *) echo '${JSON.stringify([bare])}' ;;
+    esac ;;
+  "repo view") echo "org/repo" ;;
+  *) exit 1 ;;
+esac`,
+    );
+    for (const [args, limit, commitsCount] of [[["main"], 25, 1], [["main", "40"], 40, 1], [["main", "60"], 60, null]]) {
+      const repo = withLedgers({ ship_events: [shippedEvent()] });
+      const file = path.join(repo.out, "gh-args");
+      const r = passes(repo, SCRIPTS.syncOutcomes, args, { PATH: `${bin}:${ENV.PATH}`, GH_ARGS: file });
+      const asked = fs.readFileSync(file, "utf8");
+      assert.match(asked, new RegExp(`--limit ${limit} `));
+      assert.match(asked, /--json number,headRefName,headRefOid,mergedAt,/);
+      assert.equal(asked.includes("commits"), commitsCount !== null, asked);
+      if (commitsCount === null) assert.match(r.stderr, /^NOTE: .*commits.*limit 60 > 40/m);
+      else assert.doesNotMatch(r.stderr, /NOTE/);
+      const [row] = readLines(path.join(repo.telemetry, "synced_prs.jsonl"));
+      assert.deepEqual([row.pr, row.commits_count, row.first_push_green_inferred], [5, commitsCount, true]);
+    }
+  });
+
+  test("W3-R18-01: cost and cache are told, but alarm nobody and set no cap", () => {
+    const repo = withLedgers({
+      runs: list(60, (i) => run({
+        role: "rereview", session_id: `sid-${i}`, session_cost_usd: 90, cache_hit_pct: 10, resume_gap_sec: 60,
+        cache_read_tokens: 10, cache_creation_tokens: 80, input_tokens: 10,
+      })),
+      outcomes: [outcome({ review_rounds: 9, blockers_confirmed: 1, total_claude_usd: 900 })],
+    });
+    const report = passes(repo, SCRIPTS.retro);
+    assert.match(report.stdout, /^anomalies_detected=0$/m);
+    assert.equal(alerts(report).low_cache_hit_info, true);
+    assert.doesNotMatch(report.stdout, /recommended_cap_usd|RECOMMENDED CAP|low_cache_hit_alert/);
+    assert.deepEqual(JSON.parse(section(report.stdout, "4. PER-ROLE COST")).map((row) => [row.role, row.sessions, row.session_p95_usd]), [["rereview", 60, 90]]);
+
+    const { stdout } = passes(repo, SCRIPTS.kpi);
+    const runs = JSON.parse(section(stdout, "CLAUDE RECEIPT METRICS"));
+    assert.deepEqual(runs.informational, { rereview_cache_hit_pct: 10 });
+    const delivery = JSON.parse(section(stdout, "SLICE DELIVERY OUTCOMES"));
+    assert.deepEqual(delivery.informational, { avg_review_rounds: 9, cost_per_confirmed_blocker_usd: 900 });
+    for (const key of ["rereview_cache_hit_pct", "avg_review_rounds", "cost_per_confirmed_blocker_usd"]) {
+      assert.equal(key in runs || key in delivery, false, key);
+    }
+  });
+
+  test("W3-R20-01: ship-gate.sh holds what another branch has claimed, also under --local-only", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.assertOk(repo.shipGate());
+    const claims = path.join(repo.git, "collab/claims");
+    assert.equal(fs.existsSync(claims), false, "the gate makes no directory");
+
+    const now = Math.floor(Date.now() / 1000);
+    const claim = (more = {}) => write(path.join(claims, "core/claim.json"), typeof more === "string" ? more : JSON.stringify({
+      bucket: "core", owner: "lane-2", branch: "feat/y", acquired_at: now - 60, expires_at: now + 3600, paths: ["src/**"], ...more,
+    }));
+    const LOCAL = [["--local-only"], { PATH: `${GH_BROKEN}:${ENV.PATH}` }];
+    for (const gate of [[], LOCAL]) {
+      for (const paths of [["src/**"], ["docs/**", "src/app.py"], ["src"], ["**"]]) {
+        claim({ paths });
+        const r = repo.shipGate(...gate);
+        repo.assertHold(r, "claim_conflict", { detail: "claim_conflict", slice_id: "s-default" });
+        assert.match(r.stdout, /^HOLD: claim_conflict\nCLAIM_CONFLICT bucket=core owner=lane-2 branch=feat\/y path=src\/app\.py$/m);
+      }
+      for (const [name, more] of [
+        ["expired", { expires_at: now - 1 }],
+        ["of this branch", { branch: "feat/x" }],
+        ["of this branch by its full name", { branch: "refs/heads/feat/x" }],
+        ["other paths", { paths: ["docs/**", "src/*/app.py"] }],
+        ["no paths", { paths: [] }],
+      ]) {
+        claim(more);
+        const r = repo.shipGate(...gate);
+        assert.equal(r.status, 0, `${name}: ${r.stdout}${r.stderr}`);
+        repo.assertOk(r);
+      }
+      for (const [name, text] of [["torn", '{"bucket":"co'], ["no object", "[]"], ["paths", { paths: "src/**" }], ["pattern", { paths: ["../src"] }]]) {
+        claim(text);
+        const r = repo.shipGate(...gate);
+        repo.assertHold(r, "claim_unreadable", { detail: "claim_unreadable" });
+        assert.match(r.stderr, /^ERROR: unreadable claim file: .*\/core\/claim\.json$/m, name);
+      }
+      // A lock that nobody has filled in yet names no path.
+      fs.rmSync(path.join(claims, "core/claim.json"));
+      const orphaned = repo.shipGate(...gate);
+      repo.assertOk(orphaned);
+      assert.match(orphaned.stderr, /^NOTE: orphaned claim lock without claim\.json: core$/m);
+    }
+  });
+
+  test("F4: two claims overlap when some path is matched by both, wherever their wildcards stand", () => {
+    const pairs = {
+      true: [
+        ["src/**", "*/foo.ts"], ["*/config.json", "app/*.json"], ["*/src/**", "app/**"], ["src-*/x", "src-a/**"], ["*/a*", "*/*b"],
+        ["*.ts", "index.*"], ["*.json", "package.*"], ["*/package.json", "packages/**"], ["a**/b", "ab"], ["[!a]x", "bx"],
+        ["app/[id]/page.ts", "app/i/*.ts"], ["app/[id]/page.ts", "*/[id]/page.ts"], ["[post-id].ts", "*.ts"], ["*/src/", "app/src/a/b.py"],
+        // No file is matched by both, but one is about the very directory of the other.
+        ["src/*", "src/api/**"], ["src-*", "src-a/**"],
+      ],
+      false: [
+        ["*.json", "src/api/**"], ["src/**", "docs/**"], ["*.ts", "*.py"], ["*.json", "*/src/**"], ["*/b", "a/b/c"], ["[!a]x", "ax"],
+        ["[post-id].ts", "p.ts"], ["[ab]/x", "c/*"], ["src-*/x", "docs-*/**"],
+      ],
+    };
+    // And for patterns that nobody has picked: what slice-check.py matches with both has to be found.
+    const code = `
+import importlib.util, itertools, json, random, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("claim_check", sys.argv[1])
+cc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cc)
+compiled = lambda text: cc.slice_check.CompiledPattern(text, is_forbidden=False)
+picked = {said: [[cc.overlaps(compiled(a), compiled(b)), cc.overlaps(compiled(b), compiled(a))] for a, b in pairs] for said, pairs in json.loads(sys.argv[2]).items()}
+
+chance = random.Random(7)
+names = ["".join(t) for n in (1, 2, 3) for t in itertools.product("ab", repeat=n)]
+paths = names + ["/".join(t) for t in itertools.product(names[:6], repeat=2)] + ["/".join(t) for t in itertools.product(["a", "b", "ab"], repeat=3)]
+missed, count = [], 0
+while count < 1500:
+    a, b = ("".join(chance.choice(["a", "b", "*", "?", "[ab]", "[!a]", "/", "**", "**/", "a/"]) for _ in range(chance.randint(1, 5))) for _ in range(2))
+    try:
+        x, y = compiled(a), compiled(b)
+    except ValueError:
+        continue
+    count += 1
+    if any(x.matches(p) and y.matches(p) for p in paths) and not cc.overlaps(x, y):
+        missed.append([a, b])
+# Two patterns that would take too long are taken for overlapping.
+endless = cc._share_a_path(compiled("*a" * 200), compiled("*b" * 200 + "/x"))
+print(json.dumps([picked, missed, endless]))
+`;
+    const r = spawnSync("python3", ["-B", "-I", "-S", "-c", code, SCRIPTS.claimCheck, JSON.stringify(pairs)], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const [picked, missed, endless] = JSON.parse(r.stdout);
+    for (const said of ["true", "false"]) {
+      for (const [i, pair] of pairs[said].entries()) assert.deepEqual(picked[said][i], [said === "true", said === "true"], pair.join(" and "));
+    }
+    assert.deepEqual([missed, endless], [[], true]);
+
+    const repo = new Repo();
+    passes(repo, SCRIPTS.claim, ["acquire", "core", "lane-1", "feat/a", "60", "src/**"]);
+    const refused = repo.run(SCRIPTS.claim, ["acquire", "foo", "lane-2", "feat/b", "60", "*/foo.ts"]);
+    assert.equal(refused.status, 75, refused.stdout + refused.stderr);
+    assert.match(refused.stderr, /^CLAIM_OVERLAP bucket=core owner=lane-1 branch=feat\/a existing=src\/\*\* requested=\*\/foo\.ts$/m);
+  });
+
+  test("F7: claim.sh renew leaves a claim expired whose paths somebody else has claimed meanwhile", () => {
+    const repo = new Repo();
+    const file = (bucket) => path.join(repo.git, "collab/claims", bucket, "claim.json");
+    const now = Math.floor(Date.now() / 1000);
+    const renew = (env) => repo.run(SCRIPTS.claim, ["renew", "core", "lane-1", "60"], env);
+    const left = () => fs.readdirSync(path.dirname(file("core")));
+    passes(repo, SCRIPTS.claim, ["acquire", "core", "lane-1", "feat/a", "60", "src/**", "docs/a b.md"]);
+    assert.equal(renew().status, 0, "its own paths are in nobody's way");
+    assert.deepEqual(left(), ["claim.json"]);
+    write(file("core"), JSON.stringify({ ...readJson(file("core")), expires_at: 1 }));
+    const expired = fs.readFileSync(file("core"), "utf8");
+    passes(repo, SCRIPTS.claim, ["acquire", "api", "lane-2", "feat/b", "60", "src/api/x.py"]);
+
+    const held = renew();
+    assert.deepEqual([held.status, held.stdout], [75, ""], held.stderr);
+    assert.match(held.stderr, /^CONFLICT: paths of bucket 'core' overlap with a live claim; renewed nothing:$/m);
+    assert.match(held.stderr, /^CLAIM_OVERLAP bucket=api owner=lane-2 branch=feat\/b existing=src\/api\/x\.py requested=src\/\*\*$/m);
+    const claim = fs.readFileSync(file("api"), "utf8");
+    write(file("api"), "{torn");
+    assert.equal(renew().status, 1, "nobody can tell");
+    write(file("api"), claim);
+    assert.equal(fs.readFileSync(file("core"), "utf8"), expired);
+    assert.deepEqual(left(), ["claim.json"], "nothing else is left in the lock");
+
+    // While it is compared it is live already, so whoever claims the same paths at that moment sees it. Then it is as before.
+    const [bin, seen] = [path.join(repo.out, "watching"), path.join(repo.out, "seen.json")];
+    write(path.join(bin, "python3"), `#!/bin/sh\ncp '${file("core")}' '${seen}'\nPATH='${ENV.PATH}'\nexport PATH\nexec python3 "$@"\n`);
+    fs.chmodSync(path.join(bin, "python3"), 0o755);
+    for (const [others, status] of [[claim, 75], ["{torn", 1]]) {
+      write(file("api"), others);
+      fs.rmSync(seen, { force: true });
+      assert.equal(renew({ PATH: `${bin}:${ENV.PATH}` }).status, status);
+      assert.ok(readJson(seen).expires_at >= now + 3600, `${status}: it is written before it is compared`);
+      assert.equal(fs.readFileSync(file("core"), "utf8"), expired, `${status}: byte for byte`);
+      assert.deepEqual(left(), ["claim.json"], `${status}: no copy is left`);
+    }
+    write(file("api"), claim);
+
+    passes(repo, SCRIPTS.claim, ["release", "api", "lane-2"]);
+    assert.match(passes(repo, SCRIPTS.claim, ["renew", "core", "lane-1", "60"]).stdout, /^RENEWED core expires_at=\d+$/m);
+    assert.ok(readJson(file("core")).expires_at >= now + 3600);
+    assert.deepEqual(left(), ["claim.json"]);
+    // One that names no paths has nothing to compare.
+    passes(repo, SCRIPTS.claim, ["acquire", "pathless", "lane-3", "feat/c"]);
+    passes(repo, SCRIPTS.claim, ["renew", "pathless", "lane-3"]);
+  });
+
+  test("W3-R21-01: kpi.sh skips torn lines, synthetic rows and, with --global, the repositories that the user names", () => {
+    const TORN = '{"ts":"2026-12-27T02:0';
+    const torn = (file, rows) => write(file, [TORN, ...rows.map((row) => JSON.stringify(row)), "42", TORN].join("\n"));
+    const totals = (r) => ["CLAUDE RECEIPT METRICS", "SLICE DELIVERY OUTCOMES", "FORGE SYNCED PR TRUTH"]
+      .map((title) => section(r.stdout, title))
+      .map((text) => (text.startsWith("{") ? JSON.parse(text) : text))
+      .map((found) => found.total_runs ?? found.total_slices ?? found.synced_prs ?? found);
+    const FAKE = [{ synthetic: true }, { circuit_breaker: { synthetic: true } }];
+
+    const repo = new Repo();
+    const file = (name, dir = repo.telemetry) => path.join(dir, `${name}.jsonl`);
+    const NAMES = ["runs", "outcomes", "synced_prs"];
+    torn(file("runs"), [run({ session_cost_usd: 1 }), run({ session_cost_usd: 2, circuit_breaker: { synthetic: false } }), ...FAKE.map((more) => run({ session_cost_usd: 50, ...more }))]);
+    torn(file("outcomes"), [outcome(), outcome({ first_push_green: null }), ...FAKE.map((more) => outcome({ first_push_green: false, ...more }))]);
+    torn(file("synced_prs"), [synced(), ...FAKE.map((more) => synced({ first_push_green_inferred: false, ...more }))]);
+    let r = passes(repo, SCRIPTS.kpi, [], { AHOO_SWARM_KPI_EXCLUDE_REPOS: "work" }); // which is about --global alone
+    assert.deepEqual(totals(r), [2, 2, 1]);
+    assert.equal(JSON.parse(section(r.stdout, "CLAUDE RECEIPT METRICS")).total_cost_usd, 3);
+    assert.equal(JSON.parse(section(r.stdout, "SLICE DELIVERY OUTCOMES")).first_push_green_pct, 100);
+    assert.equal(JSON.parse(section(r.stdout, "FORGE SYNCED PR TRUTH")).first_push_green_inferred_pct, 100);
+    assert.deepEqual(r.stderr.split("\n").filter(Boolean), NAMES.map((name) => `WARN: skipped 3 malformed line(s) in ${file(name)}`));
+
+    // Nothing but synthetic rows and junk is nothing.
+    torn(file("runs"), FAKE.map(run));
+    torn(file("outcomes"), FAKE.map(outcome));
+    torn(file("synced_prs"), []);
+    assert.deepEqual(totals(passes(repo, SCRIPTS.kpi)), ["NO_RUNS_YET", "NO_OUTCOMES_YET", "NO_SYNCED_PRS_YET"]);
+
+    const REPOS = ["work", "toy", "demo", "toy-shop"].map((name) => ({ repo: name }));
+    writeLines(file("runs", repo.stateDir), REPOS.map(run));
+    writeLines(file("outcomes", repo.stateDir), REPOS.map(outcome));
+    writeLines(file("synced_prs", repo.stateDir), REPOS.map(synced));
+    r = passes(repo, SCRIPTS.kpi, ["--global"]);
+    assert.deepEqual([totals(r), r.stderr], [[4, 4, 4], ""], "nobody guesses by the name");
+    r = passes(repo, SCRIPTS.kpi, ["--global"], { AHOO_SWARM_KPI_EXCLUDE_REPOS: " toy, ,demo" });
+    assert.deepEqual(totals(r), [2, 2, 2]);
+    assert.equal(r.stderr, "NOTE: excluding repos from global KPIs via AHOO_SWARM_KPI_EXCLUDE_REPOS: toy, demo\n");
   });
 });
 

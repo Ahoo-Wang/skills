@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle hooks of the circuit breaker and the T3/T4 routing guard.
+"""Antigravity lifecycle hooks of the circuit breaker and the T2-T4 routing guard.
 
 breaker-hook.sh starts this with the event as its argument and the payload on stdin:
   pre-tool-use     refuse edits and commands that an open breaker, the guard of a slice or the push gate forbids, and
@@ -466,12 +466,12 @@ class _Command:
 
     __slots__ = (
         "argv", "env", "variables", "cwd", "sure", "before", "after", "keyword", "nested", "redirects", "stdin_bodies",
-        "inside", "fed", "gated",
+        "inside", "fed", "gated", "dropped", "env_cleared",
     )
 
     def __init__(
         self, argv, env, variables, cwd, sure, before="", after="", keyword=False, nested=False, redirects=(),
-        stdin_bodies=(), inside=None, fed=False, gated=False,
+        stdin_bodies=(), inside=None, fed=False, gated=False, dropped=frozenset(), env_cleared=False,
     ) -> None:
         self.argv, self.env = argv, env  # `env` holds only what the command line itself sets
         self.variables = variables  # those of the shell, which only `eval` still sees
@@ -484,12 +484,15 @@ class _Command:
         # Whether more arguments come from elsewhere: behind these (True), or in place of a text among them (that text).
         self.fed = fed
         self.gated = gated  # `circuit-breaker.py test` runs it
+        # What it does not get of the environment outside of the line: the names that `unset` and `env -u` took away, and
+        # whether `env -i` took all of it. `env` cannot tell, because it never had these.
+        self.dropped, self.env_cleared = dropped, env_cleared
 
     def but(self, argv: list, env: dict | None = None, cwd: str | None = None) -> "_Command":
         env, cwd = self.env if env is None else env, self.cwd if cwd is None else cwd
         return _Command(
             argv, env, self.variables, cwd, self.sure, self.before, self.after, self.keyword, self.nested, self.redirects,
-            self.stdin_bodies, self.inside, self.fed, self.gated,
+            self.stdin_bodies, self.inside, self.fed, self.gated, self.dropped, self.env_cleared,
         )
 
     @property
@@ -498,22 +501,70 @@ class _Command:
         return os.path.basename(self.argv[0]).lower() if self.argv else ""
 
 
-class _State:
-    """What `cd` and `export` change for the commands behind them."""
+_UNKNOWN = "$"  # what a variable holds of which only the shell knows the value
+_PLAIN_NAME_RE = re.compile(r"[A-Za-z_]\w*\Z")
+_DECLARERS = ("export", "declare", "typeset", "readonly", "local")
+# Builtins that put what they read into the variables that they name: their options with a value.
+_FILLERS = {"read": ("adinNptu", ()), "mapfile": ("dnOsuCc", ()), "readarray": ("dnOsuCc", ())}
 
-    def __init__(self, cwd: str, sure: bool, env: dict, variables: dict, inside: dict | None = None) -> None:
+
+def _behind_builtin(argv: list) -> list:
+    """The command behind `builtin` and `command`, by which the shell runs a builtin of its own all the same."""
+    while argv and argv[0] in ("builtin", "command"):
+        opts, rest = _options(argv[1:])
+        if not rest or any(name in ("-v", "-V") for name, _ in opts):
+            break  # it does nothing, or only asks where a command is
+        argv = rest
+    return argv
+
+
+def _filled_names(argv: list) -> list[str]:
+    """The variables that a builtin gives a value that only the shell knows: `read X`, `printf -v X`, `for X in ...`."""
+    name, args, found = argv[0] if argv else "", argv[1:], []
+    if name in ("for", "select"):  # `for ((` names none, and some shells take several
+        found = [word for word in args[: args.index("in") if "in" in args else 1] if _PLAIN_NAME_RE.match(word)]
+    elif name == "getopts":
+        found = _options(args)[1][1:2]
+    elif name == "printf":
+        found = [value for option, value in _options(args, "v")[0] if option == "-v"]
+    elif name in _FILLERS:
+        opts, words = _options(args, *_FILLERS[name])
+        found = [value for option, value in opts if option == "-a"] + words
+    return [word.partition("[")[0] for word in found]
+
+
+def _declared_name(word: str) -> str:
+    """The variable that a word of `export` and the like is about: `X`, `X=1`, `X+=1`, `X[0]=1`."""
+    return word.partition("=")[0].rstrip("+").partition("[")[0]
+
+
+def _is_open_name(name: str) -> bool:
+    """Whether only the shell knows which variables this names: `$(echo X)`, `${Y:-X}`, `{X,Y}`. An option names none."""
+    return not _PLAIN_NAME_RE.match(name) and not name.startswith(("-", "+"))
+
+
+class _State:
+    """What `cd`, `export`, `unset` and the builtins that fill a variable change for the commands behind them."""
+
+    def __init__(
+        self, cwd: str, sure: bool, env: dict, variables: dict, inside: dict | None = None,
+        dropped: frozenset = frozenset(), env_cleared: bool = False,
+    ) -> None:
         self.cwd, self.sure, self.env, self.variables = cwd, sure, env, variables
         self.inside = {} if inside is None else inside  # as in _Command, and never a copy
+        self.dropped, self.env_cleared = dropped, env_cleared  # as in _Command
 
     def copy(self) -> "_State":
-        return _State(self.cwd, self.sure, dict(self.env), dict(self.variables), self.inside)
+        return _State(
+            self.cwd, self.sure, dict(self.env), dict(self.variables), self.inside, self.dropped, self.env_cleared
+        )
 
     def expand(self, word: str) -> str:
         """Put in the variables that the command line itself has set. All others stay as they are written."""
 
         def value(m) -> str:
             name = m.group(2) or m.group(3)
-            known = self.variables.get(name, self.env.get(name, "$"))
+            known = self.variables.get(name, self.env.get(name, _UNKNOWN))
             return m.group()[1:] if "$" in known or "`" in known else known
 
         return _MARKED_VAR_RE.sub(value, word)
@@ -528,7 +579,13 @@ class _State:
         if not argv:
             self.variables.update(assigned)
             self.env.update((k, v) for k, v in assigned.items() if k in self.env)
-        elif argv[0] in ("cd", "pushd"):
+            return
+        argv = _behind_builtin(argv)
+        for name in _filled_names(argv):
+            self.variables[name] = _UNKNOWN
+            if name in self.env:
+                self.env[name] = _UNKNOWN
+        if argv[0] in ("cd", "pushd"):
             targets = [a for a in argv[1:] if a not in ("-L", "-P", "-e", "-@", "--")]
             target = targets[0] if targets else "~"
             if target == "-" or not _is_literal(target):
@@ -538,28 +595,33 @@ class _State:
                 self.sure = self.sure or os.path.isabs(os.path.expanduser(target))
         elif argv[0] == "popd":
             self.sure = False
-        elif argv[0] in ("export", "declare", "typeset", "readonly", "local"):
+        elif argv[0] in _DECLARERS:
             for word in argv[1:]:
                 m = _ASSIGNMENT_RE.match(word)
+                name = _declared_name(word)
                 if m:
-                    self.variables[m.group(1)] = m.group(2)
-                name = m.group(1) if m else word
+                    self.variables[name] = m.group(2)
+                elif _is_open_name(name):
+                    self.variables[name] = _UNKNOWN  # for _judge_environment(), which asks of a later command as well
                 if argv[0] == "export" and name in self.variables:
                     self.env[name] = self.variables[name]
         elif argv[0] == "unset":
+            self.dropped = self.dropped | _unset_names(argv)
             for word in argv[1:]:
                 self.env.pop(word, None)
                 self.variables.pop(word, None)
 
 
 def _parse(
-    text: str, cwd: str, sure: bool = True, env: dict | None = None, variables: dict | None = None
+    text: str, cwd: str, sure: bool = True, env: dict | None = None, variables: dict | None = None,
+    dropped: frozenset = frozenset(), env_cleared: bool = False,
 ) -> list[_Command]:
     """The simple commands of a command line in order; raises ValueError when it cannot be parsed."""
     scripts: list[str] = []
     clean = _scan(_MARKS_RE.sub("", text), 0, False, scripts)[0]
     commands: list[_Command] = []
-    _collect(clean, scripts, _State(cwd, sure, dict(env or {}), dict(variables or {})), False, commands)
+    state = _State(cwd, sure, dict(env or {}), dict(variables or {}), None, dropped, env_cleared)
+    _collect(clean, scripts, state, False, commands)
     # `{ bash; } <<EOF`: what is fed to a group, any command in it may read.
     loose = [body for c in commands if not c.argv or c.argv[0] in _GROUP_ENDS for body in c.stdin_bodies]
     for c in commands if loose else ():
@@ -628,7 +690,7 @@ def _collect_one(
     commands.append(
         _Command(
             argv, env, variables, state.cwd, state.sure, before, after, keyword, nested, tuple(redirects), tuple(bodies),
-            state.inside,
+            state.inside, dropped=state.dropped, env_cleared=state.env_cleared,
         )
     )
     if before != "||":  # in `cd DIR || exit` the first one is assumed to have worked
@@ -667,6 +729,11 @@ def _options(args: list, short: str = "", long: tuple = ()) -> tuple[list, list]
         options, i = _option_at(args, i, short, long)
         found += options
     return found, args[i:]
+
+
+def _unset_names(argv: list) -> frozenset:
+    """The variables that `unset` takes away, also by their only element: `unset 'X[0]'`."""
+    return frozenset(word.partition("[")[0] for word in _options(argv[1:])[1])
 
 
 def _operands(args: list, short: str = "", long: tuple = ()) -> tuple[list, list]:
@@ -804,36 +871,69 @@ def _is_known(cmd: _Command, word: str) -> bool:
     return _is_literal(word) and not (isinstance(cmd.fed, str) and cmd.fed in word)
 
 
+def _env_long(word: str) -> str:
+    """A long option of `env` that takes a value, by its full name: for GNU its beginning will do, as in `--sp=...`."""
+    name, eq, value = word.partition("=")
+    return next((known for known in _WRAPPERS["env"][1] if len(name) > 2 and known.startswith(name)), name) + eq + value
+
+
+def _env_options(args: list) -> tuple[list, list]:
+    """_options() for `env`, which reads the text behind `-S` as more of its own arguments, and a `-` alone as `-i`."""
+    import shlex
+
+    found, i = [], 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
+        if args[i] == "-":
+            options, i = [("-i", "")], i + 1
+        else:
+            word = _env_long(args[i]) if args[i].startswith("--") else args[i]
+            options, i = _option_at(args[:i] + [word] + args[i + 1 :], i, *_WRAPPERS["env"])
+        name, value = options[-1]
+        if name in ("-S", "--split-string"):
+            try:
+                words = shlex.split(value)
+            except ValueError:
+                words = value.split()
+            options, args, i = options[:-1], words + args[i:], 0
+        found += options
+    rest = args[i + 1 :] if args[i : i + 1] == ["--"] else args[i:]
+    return (found + [("-i", "")], rest[1:]) if rest[:1] == ["-"] else (found, rest)
+
+
 def _unwrap(cmd: _Command) -> _Command:
     """The command behind `env`, `sudo`, `timeout` and the like."""
     while cmd.argv:
         program, args = cmd.program, cmd.argv[1:]
         if program in ("env", "sudo"):
-            opts, rest = _options(args, *_WRAPPERS[program])
-            env, cwd = dict(cmd.env), cmd.cwd
+            opts, rest = _env_options(args) if program == "env" else _options(args, *_WRAPPERS[program])
+            env, cwd, dropped, env_cleared = dict(cmd.env), cmd.cwd, cmd.dropped, cmd.env_cleared
             for name, value in opts:
                 if name in ("-C", "-D", "--chdir") and _is_literal(value) and (program, name) != ("sudo", "-C"):
                     cwd = _join(cwd, value)
                 elif program == "sudo":
                     continue
                 elif name in ("-i", "--ignore-environment"):
-                    env = {}
+                    env, env_cleared = {}, True
                 elif name in ("-u", "--unset"):
                     env.pop(value, None)
-                elif name in ("-S", "--split-string"):
-                    rest = value.split() + rest
-            while rest and _ASSIGNMENT_RE.match(rest[0]):
+                    dropped = dropped | {value}
+                elif name.startswith("--") and name not in _WRAPPERS["env"][1]:
+                    env_cleared = True  # it may be `--ignore-e`, which GNU takes for the whole word
+            while rest and "=" in rest[0]:  # also of a name that only the shell knows: `env $(echo X)=1`
                 name, _, value = rest[0].partition("=")
                 env[name] = value
                 rest = rest[1:]
             cmd = cmd.but(rest, env, cwd)
+            cmd.dropped, cmd.env_cleared = dropped, env_cleared
         elif program in ("flock", "script", "watch"):
             cmd = cmd.but(_started(program, args))
         elif program in _WRAPPERS:
             opts, rest = _options(args, *_WRAPPERS[program])
             if program == "command" and any(name in ("-v", "-V") for name, _ in opts):
                 rest = []  # only asks where it is
-            cmd = cmd.but(rest)
+            is_cleared = program == "exec" and any(name == "-c" for name, _ in opts)  # it does what `env -i` does
+            cmd = cmd.but(rest, {} if is_cleared else None)
+            cmd.env_cleared = cmd.env_cleared or is_cleared
             if program == "xargs":
                 cmd.fed = _replaced_text(args[: len(args) - len(rest)], opts) or True
         elif program in ("timeout", "gtimeout"):
@@ -941,12 +1041,15 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
 
     A shell or an interpreter that reads its program from elsewhere stands for itself, unless that is a here-document. So
     does a shell whose line holds a substitution, next to the commands of that line: what comes out of it may be more.
-    `trap`, `alias` and `circuit-breaker.py test` stand next to what they run sooner or later.
+    `trap`, `alias` and `circuit-breaker.py test` stand next to what they run sooner or later, and `source` next to its
+    file, which may be called like a program that only reads.
     """
     cmd = _unwrap(cmd)
 
     def script(text: str, variables: dict | None = None, bodies: tuple = ()) -> list[_Command]:
-        inner = _parse(text, cmd.cwd, cmd.sure, cmd.env, variables) if depth < _MAX_DEPTH else []
+        inner = []
+        if depth < _MAX_DEPTH:
+            inner = _parse(text, cmd.cwd, cmd.sure, cmd.env, variables, cmd.dropped, cmd.env_cleared)
         for c in inner:
             if bodies and not c.stdin_bodies and c.before not in _PIPES:
                 c.stdin_bodies = bodies  # `bash -c bash <<EOF`
@@ -982,6 +1085,9 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
         return [cmd] + runs
     if cmd.program in _SHELLS + ("source", ".", "parallel") and _reads_program(cmd):
         return [run for body in cmd.stdin_bodies for run in script(body, cmd.variables)] if cmd.stdin_bodies else [cmd]
+    if cmd.program in ("source", "."):
+        rest = _options(cmd.argv[1:])[1]
+        return [cmd] + (with_gate(cmd.but(rest)) if rest else [])
     if cmd.program == "parallel":
         runs = [run for line in _parallel_lines(cmd.argv[1:]) for run in script(line)]
         if not {":::", ":::+"} & set(cmd.argv) or {"::::", "::::+"} & set(cmd.argv):
@@ -1633,10 +1739,11 @@ _CODE_STATE_RE = {
     name: re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])") for name in _STATE_NAMES
 }
 _USER_VARIABLES = (
-    "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+    "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "AHOO_SWARM_PASS_ENV", "AHOO_SWARM_REQUIRED_CHECKS",
+    "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
 )
 # Whoever sets HOME for one of these has it read other lists and write its records elsewhere, and with the others git or gh
-# asks another configuration or repository.
+# asks another configuration or repository. To take them away does the same.
 _HOME_READERS = ("ship.sh", "ship-gate.sh", "leak-scan.sh", "circuit-breaker.py")
 _HOME_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "GH_REPO")
 # What these scripts may be given for git: it only leaves out a configuration.
@@ -2304,19 +2411,76 @@ def _decision(kind: str, reason: str) -> dict:
     return {"decision": kind, "reason": reason}
 
 
+_EDIT_TOOLS = ("edit_file", "write_file")
+
+
 def pre_tool_use(payload: dict) -> dict:
     name, args = _tool_call(payload)
-    if name in ("edit_file", "write_file"):
-        return _pre_edit(payload, args)
-    if name == "swarm":
-        return _pre_swarm(payload, args)
-    if name == "run_command":
-        return _pre_command(payload, args)
-    return {}
+    result: dict = {}
+    if name in _EDIT_TOOLS:
+        result = _pre_edit(payload, args)
+    elif name == "swarm":
+        result = _pre_swarm(payload, args)
+    elif name == "run_command":
+        result = _pre_command(payload, args)
+    if result.get("decision") == "deny":
+        _record_denial(payload, name, args, result.get("reason") or "")
+    return result
+
+
+def _edit_target(args: dict) -> str:
+    return _text(args, "Path", "path", "TargetFile", "target_file", "file_path")
+
+
+def _command_line(args: dict) -> str:
+    return _text(args, "CommandLine", "commandLine", "command")
+
+
+# The rule that a denial goes on record under, by how its reason begins, when that names none itself.
+_DENIAL_RULES = (("PROTECTED_STATE", "protected_state"), ("PUSH_GATE", "push_gate"), ("MAIN_BROKEN", "main_broken"))
+
+
+def _denial_meta(reason: str) -> tuple[str, str | None, str]:
+    """(rule, required action, scope) of a denial, by the first line of its reason. The scope is "" when it names none."""
+    first = reason.partition("\n")[0]
+    if first.startswith(("CIRCUIT_BREAKER_GUARD ", "CIRCUIT_BREAKER_OPEN ")):
+
+        def field(name: str) -> str | None:
+            m = re.search(r" %s=(\S+)" % name, first)
+            return m.group(1) if m else None
+
+        return field("rule") or "hook_guard", field("required_action"), field("scope") or ""
+    return next((rule for head, rule in _DENIAL_RULES if first.startswith(head)), "hook_guard"), None, ""
+
+
+def _record_denial(payload: dict, tool: str, args: dict, reason: str) -> None:
+    """Put a denial on record where a swarm works: the name of the tool, and nothing of what it was to do.
+
+    Whatever goes wrong here changes nothing about the answer.
+    """
+    try:
+        if os.environ.get("AHOO_SWARM_NO_TELEMETRY") == "1":
+            return
+        cb, cwd, ctx = _breaker(), _cwd(payload, args), None
+        target = _edit_target(args) if tool in _EDIT_TOOLS else ""
+        if target:
+            ctx = _context(cb, _join(cwd, target))
+        if ctx is None:
+            ctx = _session_context(cb, payload, cwd)
+        line = _command_line(args) if tool == "run_command" else ""
+        if ctx is None and line:
+            ctx = next(iter(_worktrees(cb, payload, cwd, _attempt(_commands, line, cwd))), None)
+        if ctx is None:
+            return
+        rule, required_action, scope_key = _denial_meta(reason)
+        scope_key = scope_key or ("branch:" + ctx["branch"] if ctx.get("branch") else "repo")
+        cb.record_hook_denial(ctx["git_common_dir"], scope_key, rule, required_action, tool)
+    except Exception:
+        pass
 
 
 def _pre_edit(payload: dict, args: dict) -> dict:
-    target = _text(args, "Path", "path", "TargetFile", "target_file", "file_path")
+    target = _edit_target(args)
     if not target:
         return {}
     directory = _cwd(payload, args)
@@ -2343,11 +2507,20 @@ def _pre_edit(payload: dict, args: dict) -> dict:
     breaker = _blocking_breaker(cb, gitdir, info, with_repo=False)
     if breaker is not None:
         return _decision("deny", cb.format_breaker_directive(breaker))
-    if info.get("guard"):
-        tests = (info["slice"] or {}).get("test_paths")
-        if cb.classify_path(target, root, gitdir, artifacts, tests)[0]:
-            return _refuse_production(cb, ctx, info)
-    return {}
+    active = info["slice"] or info.get("settled") or {}
+    is_guarded = bool(info.get("guard"))
+    # A T1 slice asks for no run, but its change may be none of T1 any more, also when a review has closed the slice
+    # meanwhile. No command is asked that: it takes git.
+    may_outgrow = bool(active) and not active.get("routed") and cb.tier_rank(active.get("tier") or "") < cb.ROUTED_MIN_TIER
+    if not is_guarded and not may_outgrow:
+        return {}
+    if not cb.classify_path(target, root, gitdir, artifacts, active.get("test_paths"))[0]:
+        return {}
+    if is_guarded:
+        return _refuse_production(cb, ctx, info)
+    # Nothing is stored about it: whoever takes back what was too much may go on.
+    guard = cb.floor_guard(gitdir, ctx, info, target)
+    return _decision("deny", guard["message"]) if guard is not None else {}
 
 
 def _refuse_production(cb, ctx: dict, info: dict) -> dict:
@@ -2373,7 +2546,7 @@ def _pre_swarm(payload: dict, args: dict) -> dict:
 
 
 def _pre_command(payload: dict, args: dict) -> dict:
-    line = _text(args, "CommandLine", "commandLine", "command")
+    line = _command_line(args)
     if not line:
         return {}
     cwd = _cwd(payload, args)
@@ -2428,7 +2601,7 @@ def _judge_line(cb, line: str, cwd: str, commands: list) -> dict:
 
 def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: int = 0) -> dict:
     """The strictest answer to one command, and to those that `find` or an unknown program runs for it."""
-    worst = _attempt(_judge_environment, run) or {}
+    worst = _attempt(_judge_environment, run, line) or {}
     if run.program == "circuit-breaker.py":
         worst = _stricter(worst, _attempt(_judge_circuit_breaker, run, line))
     elif run.program in _JUDGES:
@@ -2515,7 +2688,8 @@ class _Sources:
         found, is_any = [], name == "_"
         for i, (_, cmd) in enumerate(self.flat):
             for known in (cmd.variables, cmd.env):
-                found += [(value, True, cmd.inside) for key, value in known.items() if is_any or key == name]
+                given = [value for key, value in known.items() if (is_any or key == name) and value != _UNKNOWN]
+                found += [(value, True, cmd.inside) for value in given]
             program, args = cmd.program, cmd.argv[1:]
             if program in ("for", "select") and args and (is_any or args[0] == name):
                 found += [(word, True, cmd.inside) for word in (args[2:] if args[1:2] == ["in"] else ["$@"])]
@@ -2764,7 +2938,8 @@ _FORGE_PROGRAMS = ("gh", "glab", "gt", "tea")
 # What is judged as well behind a program that nobody here knows, next to an interpreter, a shell that is given commands,
 # and what _unwrap() takes off.
 _LAUNCHED = (
-    "circuit-breaker.py", "push-gate.py", "git", "ship.sh", "ship-gate.sh", "leak-scan.sh", "claude-run.sh", "claude",
+    "circuit-breaker.py", "push-gate.py", "git", "ship.sh", "ship-gate.sh", "leak-scan.sh", "claude-run.sh", "claude-exec.py",
+    "claude",
 )
 _LAUNCHABLE_WRAPPERS = frozenset(_WRAPPERS) | frozenset(("timeout", "gtimeout", "arch", "coproc"))
 # Modules of Python that start none of the programs that their arguments name.
@@ -2844,12 +3019,18 @@ def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, 
     return _stricter(_refuse_hidden_push(cb, detail), worst)
 
 
-# The scripts that decide over the guards, and what stands between the parts of a text that a program puts together.
-_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)\.py", re.IGNORECASE)
+# The scripts that decide over the guards or start claude, and what stands between the parts of a text that a program puts
+# together.
+_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate|claude-exec)\.py", re.IGNORECASE)
 # Without `.py` the name counts only as that of a module: other files, as k8s/circuit-breaker.yaml, are called so as well.
-_GUARD_MODULE_RE = re.compile(r"(?:circuit-breaker|push-gate)", re.IGNORECASE)
+_GUARD_MODULE_RE = re.compile(r"(?:circuit-breaker|push-gate|claude-exec)", re.IGNORECASE)
+# Modules of Python that run or load another one that their arguments name.
+_RUNNER_MODULES = frozenset((
+    "runpy", "cProfile", "profile", "trace", "pdb", "bdb", "timeit", "pydoc", "doctest", "coverage",
+))
+# `importlib` counts within a word as well: Python has the same machinery as _frozen_importlib.
 _MODULE_LOADER_RE = re.compile(
-    r"\b(?:runpy|importlib|pkgutil|pydoc|meta_path|__import__|import_module|find_spec|find_module|load_module|exec_module|get_loader|find_loader|safeimport|locate)\b|run_module",
+    r"\b(?:runpy|pkgutil|pydoc|meta_path|__import__|import_module|find_spec|find_module|load_module|exec_module|get_loader|find_loader|safeimport)\b|run_module|importlib",
     re.IGNORECASE,
 )
 _TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
@@ -2858,7 +3039,7 @@ _TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
 def _names_guard_script(cmd: _Command) -> bool:
     """Whether Python is given a program or a module, and with it one of these scripts, which it may run in itself: as in
     `python3 -m runpy circuit-breaker.py override`. There no command shows what the script is asked for. The
-    _PLAIN_MODULES run none of them."""
+    _PLAIN_MODULES run none of them, and a name without `.py` counts as any argument only behind the _RUNNER_MODULES."""
     if not _is_python(cmd.program):
         return False
     args = cmd.argv[1:]
@@ -2870,7 +3051,8 @@ def _names_guard_script(cmd: _Command) -> bool:
         return False
     # Also behind another module, as in `python3 -m cProfile -o FILE -m circuit-breaker`, and in a package.
     modules = [value for name, value in opts + list(zip(args, args[1:])) if name == "-m"]
-    if first[0] == "-m":  # and as any argument of that module: `-m runpy circuit-breaker`, `-m trace --module=push-gate`
+    # And as any argument of a module that runs others: `-m runpy circuit-breaker`, `-m trace --module=push-gate`.
+    if first[0] == "-m" and first[1].partition(".")[0] in _RUNNER_MODULES:
         modules += args + [arg[2:] for arg in args if arg.startswith("-m") and len(arg) > 2]
         modules += [arg.partition("=")[2] for arg in args if arg.startswith("--") and "=" in arg]
     if any(_GUARD_MODULE_RE.fullmatch(module.rpartition(".")[2]) for module in modules):
@@ -2887,10 +3069,10 @@ def _judge_program(cb, cmd: _Command) -> dict:
     if _names_guard_script(cmd):
         return _decision(
             "deny",
-            "A program text or a module of Python names circuit-breaker.py or push-gate.py here, and nobody can tell what it "
-            "asks of them: some of that is for the scripts or the user alone.\n"
-            "Next: call %s with its subcommand as a command of its own, and read these files with cat or grep."
-            % _script("circuit-breaker.py"),
+            "A program text or a module of Python names circuit-breaker.py, push-gate.py or claude-exec.py here, and nobody can "
+            "tell what it asks of them: some of that is for the scripts or the user alone.\n"
+            "Next: call %s with its subcommand as a command of its own, start claude with claude-run.sh, and read these files "
+            "with cat or grep." % _script("circuit-breaker.py"),
         )
     code = _inline_code(cmd)
     if not code or not (_AWK_WRITE_RE if cmd.program in _AWKS else _SPAWN_RE).search(code):
@@ -2907,25 +3089,55 @@ def _judge_program(cb, cmd: _Command) -> dict:
     return worst
 
 
-def _judge_environment(cmd: _Command) -> dict:
-    """The variables that loosen or skip a guard are for the user to set, outside of what a model runs."""
-    names = set(cmd.env)
-    if cmd.argv[:1] and cmd.argv[0] in ("export", "declare", "typeset", "readonly", "local"):
-        names.update(word.partition("=")[0].rstrip("+") for word in cmd.argv[1:])
-    name = next((name for name in _USER_VARIABLES if name in names), "")
+def _mentioned(line: str, names: tuple, whole: bool = False) -> str:
+    """The first of these variables that a line mentions, if only by its beginning, as in `${!AHOO_SWARM_@}`; else "".
+
+    With `whole` it has to be a word of its own, because HOME is a part of many others.
+    """
+    text = re.sub(r"\\\n|[\\'\"]", "", line)
+    starts = tuple(re.findall(r"\$\{!(\w+)[@*]\}", text))
+    for name in names:
+        is_named = re.search(r"(?<!\w)%s(?!\w)" % name, text) if whole else name.lower() in text.lower()
+        if is_named or name.startswith(starts):
+            return name
+    return ""
+
+
+def _judge_environment(cmd: _Command, line: str) -> dict:
+    """The variables that loosen or skip a guard are for the user to set, outside of what a model runs. To take away what the
+    user has set there is no different: without AHOO_SWARM_REQUIRED_CHECKS, ship.sh asks for no check by its name.
+
+    A name that only the shell knows, as in `unset $(echo NAME)`, may be any that the line mentions.
+    """
+    names, dropped = set(cmd.env) | set(_filled_names(cmd.argv)), cmd.dropped
+    if cmd.argv[:1] and cmd.argv[0] in _DECLARERS:
+        names.update(map(_declared_name, cmd.argv[1:]))
+    elif cmd.argv[:1] == ["unset"]:
+        dropped = dropped | _unset_names(cmd.argv)
+    name = next((name for name in _USER_VARIABLES if name in names or name in dropped), "")
+    if not name and any(map(_is_open_name, names | dropped)):
+        name = _mentioned(line, _USER_VARIABLES)
     if not name and cmd.program in _HOME_READERS:
         # HOME is exported already, so that `HOME=/x; ship.sh` changes it for the script as well. So may the others be.
-        name = next((name for name in _HOME_VARIABLES if name in names or name in cmd.variables), "")
-        given = (one for one in sorted(names) if one.startswith("GIT_"))
+        changed = names | dropped | set(cmd.variables)
+        name = next((name for name in _HOME_VARIABLES if name in changed), "")
+        given = (one for one in sorted(names) if one.startswith("GIT_"))  # to take one of these away leads nothing astray
         name = name or next((one for one in given if cmd.env.get(one, "") != _HARMLESS_GIT_VARIABLES.get(one)), "")
+        if not name and any(map(_is_open_name, changed)):
+            name = _mentioned(line, _HOME_VARIABLES, whole=True) or next(iter(re.findall(r"\bGIT_\w+", line)), "")
+        if not name and cmd.env_cleared:
+            name = "AHOO_SWARM_REQUIRED_CHECKS" if cmd.program == "ship.sh" else "HOME"
     return _refuse_variable(name) if name else {}
 
 
 def _refuse_variable(name: str) -> dict:
+    hint = "ship.sh pushes what was reviewed."
+    if name == "AHOO_SWARM_PASS_ENV":
+        hint = "claude-run.sh passes on only the variables that claude needs, unless the user names more in AHOO_SWARM_PASS_ENV."
     return _decision(
         "deny",
-        "%s is a decision of the user, who sets it outside of this session. Run the command without it.\n"
-        "Next: ship.sh pushes what was reviewed." % name,
+        "%s is a decision of the user, who sets it outside of this session. Run the command without touching it: neither set "
+        "nor unset it, nor clear the environment, as `env -i` does.\nNext: %s" % (name, hint),
     )
 
 
@@ -3607,7 +3819,7 @@ def _judge_circuit_breaker(cmd: _Command, line: str = "") -> dict:
         return {}
     return _decision(
         "force_ask",
-        "circuit-breaker.py override waives a circuit breaker or the T3/T4 routing guard. "
+        "circuit-breaker.py override waives a circuit breaker or the T2-T4 routing guard. "
         "Only the user can decide that, so it requires explicit confirmation.",
     )
 
@@ -3618,6 +3830,16 @@ def _judge_push_gate_cli(cmd: _Command) -> dict:
         "deny",
         "push-gate.py is no command: circuit-breaker.py loads it, and ship-gate.sh alone issues push tokens.\n"
         "Next: push the reviewed commit with ship.sh, or ask %s push-token verify." % _script("circuit-breaker.py"),
+    )
+
+
+def _judge_claude_exec_cli(cmd: _Command) -> dict:
+    """claude-exec.py is a part of claude-run.sh, which starts it: nobody else has to call it, in no repository."""
+    return _decision(
+        "deny",
+        "claude-exec.py is no command: it is the internal launcher of claude-run.sh, and to call it directly bypasses the "
+        "sandbox, the receipt and the circuit breaker of a run.\n"
+        "Next: %s <role> -C <worktree> -p <prompt.md> -o <outdir>" % _script("claude-run.sh"),
     )
 
 
@@ -3821,7 +4043,8 @@ def _aliased(cmd: _Command, depth: int = 0) -> list[_Command]:
     try:
         if given[-1].startswith("!"):  # a command line of the shell, which gets the other arguments behind it
             line = " ".join([given[-1][1:]] + [shlex.quote(arg) for arg in rest[1:]])
-            runs = [run for c in _parse(line, root, cmd.sure, cmd.env) for run in _executed(c)]
+            parsed = _parse(line, root, cmd.sure, cmd.env, None, cmd.dropped, cmd.env_cleared)
+            runs = [run for c in parsed for run in _executed(c)]
         else:
             words = shlex.split(given[-1])
             runs = [cmd.but(cmd.argv[: len(cmd.argv) - len(rest)] + words + rest[1:])] if words else []
@@ -4014,6 +4237,7 @@ def _judge_claude(cmd: _Command) -> dict:
 _JUDGES = {
     "circuit-breaker.py": _judge_circuit_breaker,
     "push-gate.py": _judge_push_gate_cli,
+    "claude-exec.py": _judge_claude_exec_cli,
     "claude-run.sh": _judge_claude_run,
     "ship.sh": _judge_ship,
     "ship-gate.sh": _judge_ship,
@@ -4102,7 +4326,7 @@ def _runs_tests(argv: list) -> str:
 def post_tool_use(payload: dict) -> dict:
     """Always answers {}: the command has run already, and what it has done is told by pre_invocation()."""
     name, args = _tool_call(payload)
-    line = _text(args, "CommandLine", "commandLine", "command")
+    line = _command_line(args)
     if name != "run_command" or not line:
         return {}
     cwd = _cwd(payload, args)
@@ -4117,29 +4341,59 @@ def post_tool_use(payload: dict) -> dict:
     return {}
 
 
+def _tested(commands: list[_Command]) -> tuple[list[str], str]:
+    """(the kinds of test runners that a line is about, the directory that the last of them works in); ([], "") for none.
+
+    The error is that of the whole line: it tells about the tests only when nothing else could have failed. So behind the
+    _PRELUDE there may be nothing but test runners, each behind the `&&` of the one before. Or there is one whose output
+    goes to `tee` or `cat`, when `set -o pipefail` stands in front of it: without that its verdict is lost.
+    """
+    start = next((i for i, c in enumerate(commands) if c.argv and c.argv[0] not in _PRELUDE), len(commands))
+    prelude, rest = commands[:start], commands[start:]
+    if not rest or any(c.keyword or c.before in _PIPES + ("||",) or c.after in _PIPES + ("||", "&") for c in prelude):
+        return [], ""
+    if any(c.keyword or not c.sure for c in rest):
+        return [], ""
+    if rest[0].before in _PIPES + ("||",) or rest[-1].after in _PIPES + ("&",):
+        return [], ""
+
+    pipefail = False
+    for c in prelude:
+        for option in _shell_options(c.argv[1:])[0] if c.argv[:1] == ["set"] else ():
+            if option in (("-o", "pipefail"), ("+o", "pipefail")):
+                pipefail = option[0] == "-o"
+        if c.after == ")":
+            pipefail = False  # what is set in a subshell ends with it
+
+    runs = [_unwrap(c) for c in rest]
+    kinds = [_runs_tests(run.argv) for run in runs]
+    if not kinds[0] or not os.path.isdir(runs[0].cwd):  # without the directory it was the `cd` that failed
+        return [], ""
+    if len(rest) == 2 and rest[0].after in _PIPES and rest[1].before in _PIPES:
+        behind = runs[1]
+        files = [arg for arg in behind.argv[1:] if arg != "-" and not arg.startswith("-")]
+        passes_on = behind.program == "tee" or (behind.program == "cat" and not files)
+        return (kinds[:1], runs[0].cwd) if pipefail and passes_on else ([], "")
+    if any(one.after != "&&" or other.before != "&&" for one, other in zip(rest, rest[1:])):
+        return [], ""
+    is_known = all(kinds) and all(os.path.isdir(run.cwd) for run in runs)
+    return (kinds, runs[-1].cwd) if is_known else ([], "")
+
+
 def _count_tests(payload: dict, commands: list[_Command]) -> None:
     """Count a failing test run, or a passing one, for the branch that it was about."""
-    if not commands:
-        return
-    # The error is that of the whole line: it tells about the tests only when nothing else could have failed.
-    last = commands.pop()
-    if last.keyword or not last.sure or last.before in ("|", "|&", "||") or last.after in ("|", "|&", "&"):
-        return
-    if any(c.keyword or (c.argv and c.argv[0] not in _PRELUDE) for c in commands):
-        return
-    last = _unwrap(last)
-    runner = _runs_tests(last.argv)
-    if not runner or not os.path.isdir(last.cwd):  # without the directory it was the `cd` that failed
+    runners, target_cwd = _tested(commands)
+    if not runners:
         return
     error = payload.get("error")
     if error:
         m = re.search(r"exit (?:status|code) (\d+)", error) if isinstance(error, str) else None
         code = int(m.group(1)) if m else 0
         # pytest exits with 2 to 5 when it was interrupted, was called wrongly or found no tests.
-        if code in _NO_VERDICT or (runner == "pytest" and code != 1):
+        if code in _NO_VERDICT or ("pytest" in runners and code != 1):
             return
     cb = _breaker()
-    ctx = _context(cb, last.cwd)
+    ctx = _context(cb, target_cwd)
     # Only a branch with a slice takes part. Anywhere else a hook leaves no trace.
     if ctx is None or not ctx["branch"] or _inspect(cb, ctx)["slice"] is None:
         return
@@ -4286,18 +4540,22 @@ def _main_broken_lines(gitdir: str) -> list[str]:
 
 
 def _routing_lines(branch: str, active: dict) -> list[str]:
-    """What the slice of this branch waits for: a design (T4), then an implement run (T3 and T4)."""
+    """What the slice of this branch waits for: a design (T4, or a lower tier that asks for one), then an implement run
+    (T2 to T4)."""
     if active.get("stage") == "architect_routing":
         names = (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"]))
+        now = "this slice requires an architect design first"
+        if str(active.get("tier") or "").startswith("T4"):
+            now = "this T4 slice has no design yet"
         return [
             "CIRCUIT_BREAKER_GUARD scope=%s rule=architect_routing required_action=architect slice=%s tier=%s" % names,
-            "Now: this T4 slice has no design yet. Neither edit its production code nor start an implement run.",
+            "Now: %s. Neither edit its production code nor start an implement run." % now,
             "Next: " + _run_command("architect", ("-B", branch), ("-S", active["slice_id"])),
         ]
     return [
         "CIRCUIT_BREAKER_GUARD scope=%s rule=tier_routing required_action=implement slice=%s tier=%s"
         % (_scope_label("branch:" + branch), _token(active["slice_id"]), _token(active["tier"])),
-        "Now: do not edit the production code of this T3/T4 slice yourself. It comes from one implement run. Write the "
+        "Now: do not edit the production code of this T2-T4 slice yourself. It comes from one implement run. Write the "
         "prompt for that, and add tests or docs if they help.",
         "Next: " + _run_command("implement", ("-B", branch), ("-S", active["slice_id"])),
     ]
@@ -4413,11 +4671,11 @@ def _debounced(payload: dict, now: dict, text: str, may_clear: bool, summary_onl
 def _cleared_text(prev: dict) -> str:
     label = _scope_label(prev.get("scope_label"))
     if prev.get("had_breaker") and prev.get("had_routing"):
-        text = "CIRCUIT BREAKER CLEARED, T3/T4 ROUTING SATISFIED scope=%s: breaker cleared and routing satisfied."
+        text = "CIRCUIT BREAKER CLEARED, T2-T4 ROUTING SATISFIED scope=%s: breaker cleared and routing satisfied."
     elif prev.get("had_breaker"):
         text = "CIRCUIT BREAKER CLEARED scope=%s: what was reported open here is cleared."
     else:
-        text = "T3/T4 ROUTING SATISFIED scope=%s: routing satisfied, production code may be edited again."
+        text = "T2-T4 ROUTING SATISFIED scope=%s: routing satisfied, production code may be edited again."
     return text % label
 
 

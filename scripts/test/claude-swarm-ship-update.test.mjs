@@ -119,9 +119,17 @@ class Repo {
     return this.head();
   }
 
-  slice({ slice_id = this.defaultSliceId, tier = this.defaultTier, ...more } = {}) {
+  /** Writes a contract. That of a T2 slice counts as implemented already, unless `routed` is false. */
+  slice({ slice_id = this.defaultSliceId, tier = this.defaultTier, routed = true, ...more } = {}) {
     const file = path.join(this.slices, `${slice_id}.json`);
     write(file, JSON.stringify({ slice_id, tier, branch: this.branch(), allowed_paths: ["**"], ...more }));
+    if (tier === "T2-localized" && routed) {
+      fs.mkdirSync(this.telemetry, { recursive: true });
+      fs.appendFileSync(
+        path.join(this.telemetry, "runs.jsonl"),
+        `${JSON.stringify({ role: "implement", status: "ok", slice_id, branch: "" })}\n`,
+      );
+    }
     return file;
   }
 
@@ -185,6 +193,9 @@ class Repo {
       open_minor: 0,
       not_checked_count: 0,
       not_checked_material: 0,
+      reviewed_files_count: 1,
+      minor_undisposed: 0,
+      open_suspected: 0,
       independence: "fresh",
       model: "claude-opus-5-6",
       actual_models: ["claude-opus-5-6"],
@@ -226,6 +237,10 @@ class Repo {
  * recording every forge call in `logFile` and capturing posted comments in `commentFile`.
  * Also updates the PR's `head_sha` dynamically from the bare origin ref when `trackOrigin` is set,
  * or keeps an explicit `head_sha` when testing mismatches/races.
+ * `requiredChecks` are the names of the required status checks: true for one, false for none. With `checksAnswer` the
+ * forge says something else instead: "error" for an API error, or any text. `advanceBaseOnList` moves the base branch on
+ * origin while ship-gate.sh runs, and with "fetched" the ref of this repository as well. `retargetOnComment` is the base
+ * that somebody gives the PR once it was updated, just before auto-merge would go on again.
  */
 function makeForgeStub(repo, {
   forge,
@@ -240,6 +255,7 @@ function makeForgeStub(repo, {
   repoSlug = "org/repo",
   autoMerge = true,
   requiredChecks = true,
+  checksAnswer = null,
   disableFail = false,
   commentFail = false,
   enableFail = false,
@@ -248,6 +264,8 @@ function makeForgeStub(repo, {
   mergeAfterPush = false,
   mutateHeadOnList = false,
   advanceRemoteOnList = false,
+  advanceBaseOnList = false,
+  retargetOnComment = null,
 }) {
   const binDir = path.join(repo.out, `bin-${forge}-${++repo.sidCount}`);
   const stateFile = path.join(binDir, "state.json");
@@ -269,7 +287,8 @@ function makeForgeStub(repo, {
     repoSlug,
     autoMerge,
     timeline: autoMerge ? [{ type: "pull_scheduled_merge" }] : [],
-    requiredChecks,
+    requiredChecks: Array.isArray(requiredChecks) ? requiredChecks : requiredChecks ? ["ci"] : [],
+    checksAnswer,
     disableFail,
     commentFail,
     enableFail,
@@ -278,6 +297,8 @@ function makeForgeStub(repo, {
     mergeAfterPush,
     mutateHeadOnList,
     advanceRemoteOnList,
+    advanceBaseOnList,
+    retargetOnComment,
     origin: repo.origin,
     work: repo.work,
     prListCount: 0,
@@ -339,6 +360,17 @@ if cmd == "pr list":
         subprocess.run(["git", "-C", other, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], check=True)
         subprocess.run(["git", "-C", other, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "remote race"], check=True)
         subprocess.run(["git", "-C", other, "push", "-q", "origin", st["head"]], check=True)
+    if st.get("advanceBaseOnList") and st["prListCount"] == 1:
+        # Simulate somebody merging into the base branch during ship-gate.sh, maybe with a fetch in another worktree
+        other = os.path.join(os.path.dirname(state_file), "base-clone")
+        subprocess.run(["git", "clone", "-q", "-b", st["base"], st["origin"], other], check=True)
+        with open(os.path.join(other, "merged.txt"), "w", encoding="utf-8") as f:
+            f.write("merged meanwhile\\n")
+        subprocess.run(["git", "-C", other, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], check=True)
+        subprocess.run(["git", "-C", other, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "merged meanwhile"], check=True)
+        subprocess.run(["git", "-C", other, "push", "-q", "origin", st["base"]], check=True)
+        if st["advanceBaseOnList"] == "fetched":
+            subprocess.run(["git", "-C", st["work"], "fetch", "-q", "origin"], check=True)
     save()
     print("[]")
     sys.exit(0)
@@ -433,25 +465,41 @@ if cmd == "pr comment":
             body = f.read()
         with open(comment_file, "w", encoding="utf-8") as f:
             f.write(body)
+    if st.get("retargetOnComment"):
+        st["base"] = st["retargetOnComment"]
+        save()
     if st["commentFail"]:
         sys.stderr.write("comment API error\\n")
         sys.exit(1)
     sys.exit(0)
 
-if args and args[0] == "api":
-    endpoint = args[1] if len(args) > 1 else ""
-    if "required_status_checks" in endpoint:
-        print("1" if st["requiredChecks"] else "0")
+def answer_instead():
+    if st["checksAnswer"] == "error":
+        sys.stderr.write("HTTP 403: Resource not accessible\\n")
+        sys.exit(1)
+    if st["checksAnswer"] is not None:
+        print(st["checksAnswer"])
         sys.exit(0)
-    if "rules/branches" in endpoint:
-        print("0")
+
+if args and args[0] == "api":
+    endpoint = next((a for a in args[1:] if not a.startswith("-")), "")
+    if endpoint.endswith("/protection/required_status_checks"):
+        answer_instead()
+        print(json.dumps(st["requiredChecks"]))
+        sys.exit(0)
+    if "/rules/branches/" in endpoint:
+        if "--paginate" not in args:
+            sys.stderr.write("rulesets come in pages\\n")
+            sys.exit(1)
+        print("[]")
         sys.exit(0)
     print("[]")
     sys.exit(0)
 
 if args[:3] == ["branch", "protection", "list"]:
+    answer_instead()
     if st["requiredChecks"]:
-        print(json.dumps([{"rule": st["base"], "status_check_required": True, "status_checks": ["ci"]}]))
+        print(json.dumps([{"rule": st["base"], "status_check_required": True, "status_checks": st["requiredChecks"]}]))
     else:
         print(json.dumps([]))
     sys.exit(0)
@@ -690,6 +738,7 @@ describe("R7-01..R7-06: ship.sh --update on GitHub and Gitea", () => {
       assert.equal(ev.prev_sha, oldSha);
       assert.equal(ev.sha, newSha);
       assert.equal(ev.pr, 55);
+      assert.deepEqual(ev.required_checks, ["ci"], `${forge}: what the merge waits for`);
       assert.deepEqual(repo.lastShipEvent(repo.stateDir), ev);
     }
   });
@@ -1009,6 +1058,288 @@ esac
     assert.equal(byPr[103].slice_id, "s-103");
     assert.equal(byPr[103].first_ship_sha_matched, true);
     assert.equal(byPr[103].first_push_green_inferred, true, "created and merged at first SHA is first-push green");
+  });
+});
+
+describe("W3-R15: required checks by name, and what moves between the gate and the merge", () => {
+  const ship = (repo, stub, env = {}) => repo.run(SCRIPTS.ship, ["main", repo.receipt, "feat: change", repo.body], { ...stub.env, ...env });
+  const enabled = (stub) => stub.calls().some((call) => call.startsWith("enable_auto_merge:"));
+  const MODES = { github: "auto_merge_pinned", gitea: "auto_merge_scheduled" };
+
+  test("W3-R15-01: forge_required_check_names tells names, none and unknown apart, and ship.sh enables auto-merge for names only", () => {
+    const repo = new Repo();
+    repo.approve();
+    /** What both helpers say of a branch. */
+    const ask = (forge, env, base = "main", slug = "org/repo") => {
+      const call = `set -euo pipefail; . "${SCRIPTS.forge}"; for f in forge_required_check_names forge_check_required_checks; do "$f" ${forge} "${base}" "${slug}"; done`;
+      const r = repo.run("-c", [call], env);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      const [names, flags, ...rest] = r.stdout.split("\n");
+      assert.deepEqual(rest, [""], r.stdout);
+      return [JSON.parse(names), flags];
+    };
+    const NONE = [{ determined: true, names: [] }, "0 1"];
+    const UNKNOWN = [{ determined: false, names: [] }, "0 0"];
+
+    let prNumber = 100;
+    for (const forge of ["github", "gitea"]) {
+      for (const [name, opts, answer, note] of [
+        ["names", { requiredChecks: ["lint", "ci"] }, [{ determined: true, names: ["ci", "lint"] }, "1 1"], null],
+        ["none", { requiredChecks: false }, NONE, /NOTE: base branch 'main' has no required status checks/],
+        ["an API error", { checksAnswer: "error" }, UNKNOWN, /NOTE: could not verify required status checks on 'main'/],
+        ["no JSON", { checksAnswer: "NOT_JSON{{{" }, UNKNOWN, /NOTE: could not verify required status checks on 'main'/],
+      ]) {
+        const label = `${forge}: ${name}`;
+        const stub = makeForgeStub(repo, { forge, prNumber: ++prNumber, autoMerge: false, ...opts });
+        assert.deepEqual(ask(forge, stub.env), answer, label);
+        const r = ship(repo, stub);
+        assert.equal(r.status, 0, `${label}: ${r.stdout}${r.stderr}`);
+        assert.match(r.stdout, new RegExp(`^SHIPPED pr=#${prNumber} .* mode=${note ? "open_manual" : MODES[forge]} `, "m"), label);
+        assert.equal(enabled(stub), !note, label);
+        if (note) assert.match(r.stderr, note, label);
+        const event = repo.lastShipEvent();
+        assert.equal(event.pr, prNumber, label);
+        assert.deepEqual(event.required_checks, note ? undefined : ["ci", "lint"], label);
+      }
+    }
+
+    // The shapes in which Gitea can answer. The first rule that matches decides.
+    const rule = (more) => ({ rule: "main", status_check_required: true, status_checks: ["ci"], ...more });
+    for (const [rules, answer] of [
+      [null, NONE],
+      [{ message: "oops" }, UNKNOWN],
+      [[7], UNKNOWN],
+      [[rule({ rule: 7 })], UNKNOWN],
+      [[rule({ rule: "" })], NONE],
+      [[rule({ rule: "{main,dev}" }), rule()], UNKNOWN],
+      [[rule({ rule: "rel/*" })], NONE],
+      [[rule({ rule: "m*n" })], [{ determined: true, names: ["ci"] }, "1 1"]],
+      [[rule({ status_checks: ["b", "a", "", "b"] })], [{ determined: true, names: ["a", "b"] }, "1 1"]],
+      [[rule({ status_checks: null })], NONE],
+      [[rule({ status_checks: "ci" })], UNKNOWN],
+      [[rule({ status_checks: ["ci", 7] })], UNKNOWN],
+      [[rule({ status_check_required: false }), rule({ rule: "**" })], NONE],
+    ]) {
+      const text = JSON.stringify(rules);
+      assert.deepEqual(ask("gitea", makeForgeStub(repo, { forge: "gitea", checksAnswer: text }).env), answer, text);
+    }
+
+    // On GitHub it has to be one array of names; branch protection and rulesets, page by page, are taken together.
+    for (const text of ["[1]", '"ci"', "3", '["ci"]\n["lint"]', "", '{"message":"oops"}']) {
+      assert.deepEqual(ask("github", makeForgeStub(repo, { forge: "github", checksAnswer: text }).env), UNKNOWN, text);
+    }
+    const gh = (name, body) => {
+      const bin = path.join(repo.out, name);
+      write(bin, `#!/bin/sh\ncase "$*" in\n${body}\nesac\n`, 0o755);
+      return { AHOO_SWARM_FORGE: "github", AHOO_SWARM_GH_BIN: bin };
+    };
+    const rulesets = gh("gh-rulesets", `  *"/branches/release%2F1.x/protection/"*) echo "gh: Branch not protected (HTTP 404)" >&2; exit 1 ;;
+  "api --paginate repos/org/repo/rules/branches/release%2F1.x "*) echo '["lint","ci"]'; echo '["ci"]' ;;
+  *) echo "unexpected gh: $*" >&2; exit 1 ;;`);
+    assert.deepEqual(ask("github", rulesets, "release/1.x"), [{ determined: true, names: ["ci", "lint"] }, "1 1"]);
+    const half = gh("gh-half", `  *"/protection/"*) echo '["ci"]' ;;
+  *) echo "HTTP 502" >&2; exit 1 ;;`);
+    assert.deepEqual(ask("github", half), [{ determined: false, names: ["ci"] }, "1 0"], "what is known in any case");
+    assert.deepEqual(ask("github", half, "main", ""), UNKNOWN, "without the name of the repository");
+
+    // W3-N7: what is no list of rules says nothing, and above all not that there is none. gh runs --jq itself, as here.
+    const LINT = [{ type: "deletion" }, { type: "required_status_checks", parameters: { required_status_checks: [{ context: "lint" }, { context: "" }] } }];
+    const HALF = [{ determined: false, names: ["ci"] }, "1 0"];
+    for (const [n, [rules, answer]] of [
+      [{}, HALF],
+      [{ message: "Not Found" }, HALF],
+      [null, HALF],
+      ["text", HALF],
+      [[], [{ determined: true, names: ["ci"] }, "1 1"]],
+      [LINT, [{ determined: true, names: ["ci", "lint"] }, "1 1"]],
+    ].entries()) {
+      const bin = path.join(repo.out, `gh-rules-${n}`);
+      write(`${bin}.json`, `${JSON.stringify(rules)}\n`);
+      write(
+        bin,
+        `#!/bin/sh
+expression= last=
+for arg in "$@"; do
+  [ "$last" != --jq ] || expression=$arg
+  last=$arg
+done
+case "$*" in
+  *"/protection/"*) echo '["ci"]' ;;
+  *"/rules/branches/"*) exec jq -c "$expression" "${bin}.json" ;;
+  *) echo "unexpected gh: $*" >&2; exit 1 ;;
+esac
+`,
+        0o755,
+      );
+      assert.deepEqual(ask("github", { AHOO_SWARM_FORGE: "github", AHOO_SWARM_GH_BIN: bin }), answer, JSON.stringify(rules));
+    }
+  });
+
+  test("W3-R15-02: AHOO_SWARM_REQUIRED_CHECKS leaves the PR to be merged by hand while the base does not require all of them", () => {
+    const repo = new Repo();
+    repo.approve();
+    for (const forge of ["github", "gitea"]) {
+      for (const [opts, missing] of [
+        [{ requiredChecks: ["ci"] }, "lint"],
+        [{ requiredChecks: false }, "ci, lint"],
+        [{ checksAnswer: "error" }, "ci, lint"],
+      ]) {
+        const stub = makeForgeStub(repo, { forge, prNumber: 91, autoMerge: false, ...opts });
+        const r = ship(repo, stub, { AHOO_SWARM_REQUIRED_CHECKS: " ci, lint ,," });
+        assert.equal(r.status, 0, r.stdout + r.stderr);
+        assert.match(r.stdout, /^SHIPPED pr=#91 .* mode=open_manual /m);
+        const note = `NOTE: base branch 'main' is missing required check(s) from AHOO_SWARM_REQUIRED_CHECKS: ${missing}; left PR #91 open without --auto.`;
+        assert.ok(r.stderr.split("\n").includes(note), r.stderr);
+        assert.equal(enabled(stub), false);
+        const event = repo.lastShipEvent();
+        assert.deepEqual([event.merge_mode, "required_checks" in event], ["open_manual", false]);
+      }
+      for (const [expected, required] of [["ci,lint", ["lint", "ci", "docs"]], [" , ", ["docs"]]]) {
+        const stub = makeForgeStub(repo, { forge, prNumber: 92, autoMerge: false, requiredChecks: required });
+        const r = ship(repo, stub, { AHOO_SWARM_REQUIRED_CHECKS: expected });
+        assert.equal(r.status, 0, r.stdout + r.stderr);
+        assert.match(r.stdout, new RegExp(`^SHIPPED pr=#92 .* mode=${MODES[forge]} `, "m"));
+        assert.equal(enabled(stub), true);
+        assert.deepEqual(repo.lastShipEvent().required_checks, [...required].sort());
+        assert.deepEqual(repo.lastShipEvent(repo.stateDir), repo.lastShipEvent());
+      }
+    }
+  });
+
+  test("REQUIRED-CHECKS-COMMA: a check whose name has a comma in it is named in a JSON array, or on a line of its own", () => {
+    const repo = new Repo();
+    repo.approve();
+    const MATRIX = "test (18, ubuntu-latest)";
+    const run = (expected, requiredChecks) => {
+      const stub = makeForgeStub(repo, { forge: "github", prNumber: 94, autoMerge: false, requiredChecks });
+      const r = ship(repo, stub, { AHOO_SWARM_REQUIRED_CHECKS: expected });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      return { ...r, isOn: enabled(stub) };
+    };
+    const missing = (names) => `is missing required check(s) from AHOO_SWARM_REQUIRED_CHECKS: ${names}; left PR #94 open without --auto.`;
+
+    for (const expected of [`["${MATRIX}", "lint"]`, `${MATRIX}\nlint`]) {
+      for (const [required, name] of [[["lint"], MATRIX], [[MATRIX], "lint"]]) {
+        const some = run(expected, required);
+        assert.equal(some.isOn, false, `${JSON.stringify(expected)} without ${name}`);
+        assert.ok(some.stderr.includes(missing(name)), some.stderr);
+      }
+      const all = run(expected, ["lint", MATRIX, "docs"]);
+      assert.equal(all.isOn, true, `${JSON.stringify(expected)}: ${all.stderr}`);
+    }
+    // Space around a name and empty names say nothing, and names in one line are parted by commas as ever.
+    for (const expected of [`\n [ " ${MATRIX} ",\n "", "lint" ]\n`, `\n  ${MATRIX}\r\n\n lint \n`, "lint,ci\n"]) {
+      const all = run(expected, ["ci", "lint", MATRIX]);
+      assert.equal(all.isOn, true, `${JSON.stringify(expected)}: ${all.stderr}`);
+    }
+
+    // What looks like an array and is none of names does not say what the user wants, so nothing is merged by itself.
+    for (const expected of ['["unterminated', '["lint", 7]', '["lint"] lint']) {
+      const broken = run(expected, ["lint", "unterminated", MATRIX]);
+      assert.equal(broken.isOn, false, expected);
+      assert.ok(broken.stderr.includes(missing(expected)), broken.stderr);
+    }
+  });
+
+  test("W3-R15-03: nothing is pushed when the base branch moves during ship-gate.sh or behind it", () => {
+    for (const [advanceBaseOnList, pattern] of [
+      [true, /^ERROR: base_moved: origin\/main is at [0-9a-f]{40}, expected [0-9a-f]{40}; aborting push$/m],
+      ["fetched", /^REJECT: base ref refs\/remotes\/origin\/main moved during ship-gate\.sh \([0-9a-f]{40} -> [0-9a-f]{40}\)$/m],
+    ]) {
+      const repo = new Repo();
+      repo.approve();
+      const stub = makeForgeStub(repo, { forge: "github", prNumber: 93, autoMerge: false, advanceBaseOnList });
+      const r = ship(repo, stub);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stderr, pattern);
+      assert.equal(repo.remoteHead(), "", "the branch was not pushed");
+      assert.deepEqual(stub.calls(), ["pr_list"], "and no PR was opened");
+      assert.equal(fs.existsSync(path.join(repo.tokens, `${repo.head()}.json`)), false, "no token is left behind");
+      const { event, reason, detail } = repo.lastShipEvent();
+      if (advanceBaseOnList === "fetched") assert.deepEqual([event, reason, detail], ["REJECT", "base_moved", "base_moved"]);
+      else assert.equal(event, "GATE_OK");
+    }
+
+    // An update stops there as well, and says that auto-merge stays off.
+    const updated = new Repo();
+    const oldSha = updated.seedRemote();
+    write(path.join(updated.work, "src/app.py"), "x = 2\n");
+    updated.commit("update");
+    updated.approve();
+    const stub = makeForgeStub(updated, { forge: "github", prNumber: 94, autoMerge: true, advanceBaseOnList: true });
+    const r = updated.run(SCRIPTS.ship, ["--update", "94", "main", updated.receipt], stub.env);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /base_moved/);
+    assert.match(r.stderr, /auto-merge remains OFF/);
+    assert.equal(updated.remoteHead(), oldSha);
+
+    // The token names the base that the gate has looked at.
+    const gated = new Repo();
+    gated.approve();
+    const quiet = makeForgeStub(gated, { forge: "github", prNumber: 95 });
+    assert.equal(gated.run(SCRIPTS.shipGate, ["main", gated.receipt], quiet.env).status, 0);
+    assert.equal(readJson(path.join(gated.tokens, `${gated.head()}.json`)).base_sha, gated.remoteHead("main"));
+  });
+
+  test("W3-R15-04: a new PR that turns out to be another one gets no auto-merge", () => {
+    const repo = new Repo();
+    repo.approve();
+    const sha = repo.head();
+    let prNumber = 200;
+    for (const [opts, fault] of [
+      [{ forge: "github", headSha: "1".repeat(40) }, `its head is ${"1".repeat(40)}, not ${sha}`],
+      [{ forge: "gitea", headSha: "1".repeat(40) }, `its head is ${"1".repeat(40)}, not ${sha}`],
+      [{ forge: "github", state: "CLOSED" }, "its state is CLOSED"],
+      [{ forge: "gitea", state: "MERGED" }, "its state is MERGED"],
+      [{ forge: "github", base: "develop" }, "its base branch is 'develop', not 'main'"],
+      [{ forge: "github", head: "feat/other", headSha: sha }, "its head branch is 'feat/other', not 'feat/x'"],
+      [{ forge: "github", crossRepo: true }, "its head is in another repository"],
+      [{ forge: "gitea", headRepo: "fork/repo" }, "its head is in another repository"],
+      [{ forge: "github", viewFail: true }, "the forge does not say what it is"],
+      [{ forge: "gitea", viewMalformed: true }, "the forge does not say what it is"],
+    ]) {
+      // The stub guards the branch of its own PR, so what the base requires is said here for main.
+      const required = opts.forge === "github" ? { requiredChecks: ["ci"] } : {
+        checksAnswer: JSON.stringify([{ rule: "main", status_check_required: true, status_checks: ["ci"] }]),
+      };
+      const stub = makeForgeStub(repo, { prNumber: ++prNumber, autoMerge: false, ...required, ...opts });
+      const label = `${opts.forge}: ${fault}`;
+      const r = ship(repo, stub);
+      assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+      assert.ok(r.stderr.includes(`ERROR: PR #${prNumber} is not what was shipped: ${fault}; auto-merge stays off\n`), `${label}: ${r.stderr}`);
+      assert.match(r.stderr, new RegExp(`^ERROR: PR #${prNumber} opened .*mode=auto_merge_failed$`, "m"), label);
+      assert.equal(enabled(stub), false, label);
+      const event = repo.lastShipEvent();
+      assert.deepEqual([event.pr, event.merge_mode, "required_checks" in event], [prNumber, "auto_merge_failed", false], label);
+    }
+
+    // W3-N8: neither does an updated PR that somebody has given another base while it was updated.
+    for (const forge of ["github", "gitea"]) {
+      const updated = new Repo();
+      updated.seedRemote();
+      write(path.join(updated.work, "src/app.py"), "x = 2\n");
+      const newSha = updated.commit("update");
+      updated.approve();
+      const required = forge === "github" ? { requiredChecks: ["ci"] } : {
+        checksAnswer: JSON.stringify([{ rule: "main", status_check_required: true, status_checks: ["ci"] }]),
+      };
+      const stub = makeForgeStub(updated, { forge, prNumber: 230, autoMerge: true, retargetOnComment: "develop", ...required });
+      const r = updated.run(SCRIPTS.ship, ["--update", "230", "main", updated.receipt], stub.env);
+      assert.equal(r.status, 1, `${forge}: ${r.stdout}${r.stderr}`);
+      assert.equal(updated.remoteHead(), newSha, `${forge}: the push came first`);
+      const fault = "ERROR: PR #230 is not what was shipped: its base branch is 'develop', not 'main'; auto-merge stays off\n";
+      assert.ok(r.stderr.includes(fault), `${forge}: ${r.stderr}`);
+      assert.match(r.stderr, /^ERROR: PR #230 updated to .* re-enabling auto-merge failed; mode=auto_merge_failed$/m, forge);
+      assert.deepEqual([enabled(stub), stub.state().autoMerge], [false, false], forge);
+      const event = updated.lastShipEvent();
+      assert.deepEqual([event.action, event.merge_mode, "required_checks" in event], ["update", "auto_merge_failed", false], forge);
+    }
+
+    // Without auto-merge nobody has to look.
+    const manual = makeForgeStub(repo, { forge: "github", prNumber: 220, autoMerge: false, requiredChecks: false, viewFail: true });
+    const r = ship(repo, manual);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(manual.calls().includes("pr_view"), false);
   });
 });
 

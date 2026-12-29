@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # retro.sh [--global] [--sync] [--strict] [--compare-versions OLD NEW]
-# Stratified empirical A/B retrospective, anomaly trigger detector, circuit breaker summary, P95*2 cap
-# calibrator, and lexicographic quality-first canary/rollback comparator.
-# The defect, gate escape, wrong_model, tree_modified and scope alerts look at the last 20 outcomes and the last 50 runs.
-# Anomalies are only reported. With --strict they also exit 1, after the full report, when the last 20 outcomes
-# hold an escaped defect or the last 50 runs a wrong_model or tree_modified.
+# Stratified empirical A/B retrospective, anomaly trigger detector, circuit breaker summary, and lexicographic
+# quality-first canary/rollback comparator.
+# The gate escape alert looks at the last 20 outcomes, and the wrong_model, tree_modified and scope alerts at the last 50
+# runs. An escaped defect does not grow old: it counts until a later outcome of its slice says what has settled it
+# (record-outcome.sh -R).
+# Whether first pushes were green is taken from what the forge says (synced_prs.jsonl), and from the recorded outcomes only
+# as long as the forge has said nothing. What nobody knows (null) counts neither way.
+# Anomalies are only reported. With --strict they also exit 1, after the full report, when an escaped defect is unresolved
+# or the last 50 runs hold a wrong_model or tree_modified, and when outcomes.jsonl or runs.jsonl is there but holds lines
+# that nobody can read: what these would say is not known. A ledger that is not there at all is none.
 set -euo pipefail
 
 usage() {
@@ -70,10 +75,11 @@ TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/retro.XXXXXX")
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Copies the lines of a ledger that are a JSON object, so that a torn line costs neither a section nor the report.
-# Sets SANITIZED to the copy (empty without a readable ledger), and LEDGER_BROKEN=1 when nothing in the ledger can be used.
+# Sets SANITIZED to the copy (empty without a readable ledger), LEDGER_BROKEN=1 when nothing in the ledger can be used, and
+# LEDGER_SKIPPED to the number of lines that were left out.
 sanitize_jsonl() {
   local src=$1 dst=$2 lines valid skipped
-  SANITIZED='' LEDGER_BROKEN=0
+  SANITIZED='' LEDGER_BROKEN=0 LEDGER_SKIPPED=0
   [ -n "$src" ] && [ -e "$src" ] || return 0
   if [ ! -f "$src" ] || [ ! -r "$src" ]; then
     echo "WARN: cannot read $src" >&2
@@ -87,14 +93,15 @@ sanitize_jsonl() {
   skipped=$((lines - valid))
   if [ "$skipped" -gt 0 ]; then
     echo "WARN: skipped $skipped malformed line(s) in $src" >&2
+    LEDGER_SKIPPED=$skipped
     [ "$valid" -gt 0 ] || LEDGER_BROKEN=1
   fi
   SANITIZED=$dst
 }
 
-ORIG_BREAKER_FILE=$BREAKER_FILE
-sanitize_jsonl "$OUT_FILE" "$TMP_DIR/outcomes.jsonl"; OUT_FILE=$SANITIZED
-sanitize_jsonl "$RUNS_FILE" "$TMP_DIR/runs.jsonl"; RUNS_FILE=$SANITIZED
+ORIG_OUT_FILE=$OUT_FILE ORIG_RUNS_FILE=$RUNS_FILE ORIG_BREAKER_FILE=$BREAKER_FILE
+sanitize_jsonl "$OUT_FILE" "$TMP_DIR/outcomes.jsonl"; OUT_FILE=$SANITIZED OUT_BROKEN=$LEDGER_BROKEN OUT_SKIPPED=$LEDGER_SKIPPED
+sanitize_jsonl "$RUNS_FILE" "$TMP_DIR/runs.jsonl"; RUNS_FILE=$SANITIZED RUNS_BROKEN=$LEDGER_BROKEN RUNS_SKIPPED=$LEDGER_SKIPPED
 sanitize_jsonl "$SYNCED_FILE" "$TMP_DIR/synced_prs.jsonl"; SYNCED_FILE=$SANITIZED
 sanitize_jsonl "$BREAKER_FILE" "$TMP_DIR/breaker_events.jsonl"; BREAKER_FILE=$SANITIZED BREAKER_BROKEN=$LEDGER_BROKEN
 
@@ -102,26 +109,52 @@ echo "============================================================"
 echo "  EMPIRICAL SELF-ITERATION RETROSPECTIVE [$SCOPE]"
 echo "============================================================"
 
+# What several sections ask of outcomes.
+OUTCOME_DEFS='
+  # The share of true among known values, in percent; null without any.
+  def pct_true: map(select(. != null)) | if length == 0 then null else ((map(select(. == true)) | length) * 1000 / length | round / 10) end;
+  def is_escape: .escaped_defect == true or ((.escaped_defects | type) == "number" and .escaped_defects > 0);
+  # How many escapes in all rows have no later row of the same slice that says what has settled them. A row settles what
+  # came before it, and not what it reports itself.
+  def unresolved_escapes:
+    def key: [(.repo // ""), (.slice_id // "")] | tojson;
+    def settles: (.escape_resolution | type) == "string" and (.escape_resolution | test("\\S"));
+    to_entries as $rows
+    | (reduce ($rows[] | select(.value | settles)) as $row ({}; .[$row.value | key] = $row.key)) as $settled_at
+    | [$rows[] | select(.value | is_escape) | select(.key >= ($settled_at[.value | key] // -1))]
+    | length;
+'
+
 echo ""
 echo "=== 0. ANOMALY & IMMEDIATE SELF-CORRECTION TRIGGERS ==="
 anomalies=0 # triggered alerts of both blocks below
-if has_rows "$OUT_FILE"; then
-  alerts=$(jq -s '
-    (.[-10:] | if length > 0 then (([.[] | select(.first_push_green == true)] | length) * 1000 / length | round / 10) else 100 end) as $last10_fpg |
-    (.[-20:]) as $last20 |
-    ([.[] | select(.escaped_defect == true)] | length) as $esc |
-    ([$last20[] | select(.escaped_defect == true)] | length) as $esc_recent |
+synced_known=0
+if has_rows "$SYNCED_FILE"; then
+  synced_known=$(jq -s 'map(select(.first_push_green_inferred != null)) | length' "$SYNCED_FILE")
+fi
+if has_rows "$OUT_FILE" || [ "$synced_known" -gt 0 ]; then
+  alerts=$(jq -n --slurpfile outcomes "${OUT_FILE:-/dev/null}" --slurpfile synced "${SYNCED_FILE:-/dev/null}" "$OUTCOME_DEFS"'
+    # By the time of the merge: a sync appends the PRs as the forge lists them, which is the newest one first.
+    ([$synced[] | select(.first_push_green_inferred != null)]
+      | sort_by(.ts | if type == "string" then . else "" end) | map(.first_push_green_inferred)) as $inferred |
+    (if ($inferred | length) > 0 then "synced_prs" else "outcomes" end) as $source |
+    (if $source == "synced_prs" then $inferred else [$outcomes[] | .first_push_green | select(. != null)] end) as $known |
+    ($known[-10:] | pct_true) as $last10_fpg |
+    ($outcomes[-20:]) as $last20 |
+    ($outcomes | unresolved_escapes) as $unresolved |
     ([$last20[] | select(.first_push_green == false and .ci_failure_class != "none" and .ci_failure_class != "flake" and .ci_failure_class != "main_regression") | .ci_failure_class]
       | group_by(.) | map(select(length >= 2) | {class: .[0], count: length})) as $rec_esc |
     {
-      escaped_defects_alert: ($esc_recent > 0),
-      escaped_defects_count: $esc,
-      escaped_defects_recent_count: $esc_recent,
+      escaped_defects_alert: ($unresolved > 0),
+      unresolved_escapes: $unresolved,
+      escaped_defects_count: ([$outcomes[] | select(is_escape)] | length),
+      escaped_defects_recent_count: ([$last20[] | select(is_escape)] | length),
+      first_push_green_source: $source,
       last10_first_push_green_pct: $last10_fpg,
-      low_first_push_green_alert: (length >= 5 and $last10_fpg < 90),
+      low_first_push_green_alert: (($known | length) >= 5 and $last10_fpg < 90),
       recurring_gate_escapes: $rec_esc
     }
-  ' "$OUT_FILE")
+  ')
   printf '%s\n' "$alerts"
   triggered=$(printf '%s\n' "$alerts" | jq '
     [.escaped_defects_alert, .low_first_push_green_alert, (.recurring_gate_escapes | length > 0)]
@@ -147,12 +180,13 @@ if has_rows "$RUNS_FILE"; then
       scope_violation_alert: ($sv > 0),
       rereview_avg_cache_hit_pct: $ch,
       rereview_expired_ttl_runs: $exp_ttl,
-      low_cache_hit_alert: ($ch != null and $ch < 65)
+      low_cache_hit_info: ($ch != null and $ch < 65)
     }
   ' "$RUNS_FILE")
   printf '%s\n' "$alerts"
+  # low_cache_hit_info is about cost alone, so it is no anomaly.
   triggered=$(printf '%s\n' "$alerts" | jq '
-    [.wrong_model_alert, .tree_modified_alert, .scope_violation_alert, .low_cache_hit_alert]
+    [.wrong_model_alert, .tree_modified_alert, .scope_violation_alert]
     | map(select(.)) | length
   ')
   anomalies=$((anomalies + triggered))
@@ -172,6 +206,7 @@ elif has_rows "$BREAKER_FILE"; then
         rule: (.[0].rule // "unspecified"),
         trips: count("trip"),
         refusals: count("refuse"),
+        denials: count("deny"),
         overrides: count("override"),
         clears: count("clear"),
         arms: count("arm"),
@@ -247,14 +282,14 @@ fi
 echo ""
 echo "=== 1. STRATIFIED IMPLEMENTATION A/B (tier x impl_combo) ==="
 if has_rows "$OUT_FILE"; then
-  jq -s '
+  jq -s "$OUTCOME_DEFS"'
     group_by([(.tier // "unspecified"), .impl_combo]) | map({
       tier: (.[0].tier // "unspecified"),
       combo: .[0].impl_combo,
       slices: length,
-      first_push_green_pct: (([.[] | select(.first_push_green == true)] | length) * 1000 / length | round / 10),
+      first_push_green_pct: (map(.first_push_green) | pct_true),
       avg_review_rounds: ((map(.review_rounds) | add) * 100 / length | round / 100),
-      escaped_defects: ([.[] | select(.escaped_defect == true)] | length),
+      escaped_defects: ([.[] | select(is_escape)] | length),
       avg_wall_min: ((map(.wall_clock_min) | add) * 10 / length | round / 10),
       avg_claude_usd: ((map(.total_claude_usd) | add) * 100 / length | round / 100)
     })
@@ -266,15 +301,15 @@ fi
 echo ""
 echo "=== 2. STRATIFIED REVIEWER A/B (tier x reviewer_combo) ==="
 if has_rows "$OUT_FILE"; then
-  jq -s '
+  jq -s "$OUTCOME_DEFS"'
     group_by([(.tier // "unspecified"), .reviewer_combo]) | map({
       tier: (.[0].tier // "unspecified"),
       reviewer: .[0].reviewer_combo,
       slices: length,
       blockers_confirmed: (map(.blockers_confirmed) | add),
       blockers_found: (map(.blockers_found) | add),
-      escaped_defects: ([.[] | select(.escaped_defect == true)] | length),
-      first_push_green_pct: (([.[] | select(.first_push_green == true)] | length) * 1000 / length | round / 10)
+      escaped_defects: ([.[] | select(is_escape)] | length),
+      first_push_green_pct: (map(.first_push_green) | pct_true)
     })
   ' "$OUT_FILE"
 else
@@ -295,7 +330,7 @@ else
 fi
 
 echo ""
-echo "=== 4. PER-ROLE COST P50 / P95 (DELTA & SESSION) & RECOMMENDED CAP (P95 * 2) ==="
+echo "=== 4. PER-ROLE COST P50 / P95 (DELTA & SESSION) ==="
 if has_rows "$RUNS_FILE"; then
   jq -s '
     def with_deltas:
@@ -336,8 +371,7 @@ if has_rows "$RUNS_FILE"; then
         sessions: $sn,
         delta_p50_usd: ($dp50 * 100 | round / 100),
         delta_p95_usd: ($dp95 * 100 | round / 100),
-        session_p95_usd: ($sp95 * 100 | round / 100),
-        recommended_cap_usd: (if $sn >= 50 then (($sp95 * 2) | ceil) else "need >=50 sessions" end)
+        session_p95_usd: ($sp95 * 100 | round / 100)
       }
     )
   ' "$RUNS_FILE"
@@ -419,13 +453,19 @@ if [ -n "$CMP_OLD" ] && [ -n "$CMP_NEW" ]; then
   echo ""
   echo "=== 5. CANARY VERSION COMPARISON ($CMP_OLD vs $CMP_NEW) ==="
   if has_rows "$OUT_FILE"; then
-    jq -s --arg old "$CMP_OLD" --arg new "$CMP_NEW" '
+    jq -s --arg old "$CMP_OLD" --arg new "$CMP_NEW" "$OUTCOME_DEFS"'
+      # Several outcomes of one slice are one slice. The name of a slice is unique within its repository only, and a row
+      # without one stands for itself.
+      def distinct_slices:
+        to_entries
+        | map(if (.value.slice_id // "") != "" then [(.value.repo // ""), .value.slice_id] else [.key] end)
+        | unique | length;
       def summarize:
         if length == 0 then {slices:0, escaped_defects:0, first_push_green_pct:null, avg_review_rounds:null, avg_claude_usd:null}
         else {
-          slices: length,
-          escaped_defects: ([.[] | select(.escaped_defect == true)] | length),
-          first_push_green_pct: (([.[] | select(.first_push_green == true)] | length) * 1000 / length | round / 10),
+          slices: distinct_slices,
+          escaped_defects: ([.[] | select(is_escape)] | length),
+          first_push_green_pct: (map(.first_push_green) | pct_true),
           avg_review_rounds: ((map(.review_rounds) | add) * 100 / length | round / 100),
           avg_claude_usd: ((map(.total_claude_usd) | add) * 100 / length | round / 100)
         } end;
@@ -438,8 +478,9 @@ if [ -n "$CMP_OLD" ] && [ -n "$CMP_NEW" ]; then
         canary: $n,
         verdict: (
           if $n.escaped_defects > 0 then "ROLLBACK_RECOMMENDED (Tier 0 safety floor breached: escaped_defects > 0)"
-          elif $n.slices < 5 then "INSUFFICIENT_DATA (need >=5 canary slices)"
-          elif ($o.first_push_green_pct != null) and (($o.first_push_green_pct - $n.first_push_green_pct) > 5) then "ROLLBACK_RECOMMENDED (Tier 1 regression: first_push_green_pct dropped >5 pp)"
+          elif $n.slices < 10 then "INSUFFICIENT_DATA (need >=10 canary slices)"
+          elif $o.first_push_green_pct == null or $n.first_push_green_pct == null then "INSUFFICIENT_DATA (need known first_push_green for baseline and canary)"
+          elif ($o.first_push_green_pct - $n.first_push_green_pct) > 5 then "ROLLBACK_RECOMMENDED (Tier 1 regression: first_push_green_pct dropped >5 pp)"
           else "PROMOTE_ELIGIBLE (passes lexicographic quality-first checks)"
           end
         )
@@ -450,16 +491,32 @@ if [ -n "$CMP_OLD" ] && [ -n "$CMP_NEW" ]; then
   fi
 fi
 
+# strict_ledger_fault NAME BROKEN SKIPPED FILE: says that nobody knows what the rows of a ledger were that were left out.
+strict_ledger_fault() {
+  if [ "$2" = 1 ]; then
+    echo "STRICT_BREACH: $1 holds nothing that can be read, so nobody can tell what it would say ($4)" >&2
+  elif [ "$3" -gt 0 ]; then
+    echo "STRICT_BREACH: $1 holds $3 malformed line(s), and nobody can tell what they would say ($4)" >&2
+  else
+    return 1
+  fi
+}
+
 if [ "$STRICT" = 1 ]; then
+  # Both ledgers are looked at, and what the other rows say as well, before this fails.
+  breached=0
+  if strict_ledger_fault outcomes.jsonl "$OUT_BROKEN" "$OUT_SKIPPED" "$ORIG_OUT_FILE"; then breached=1; fi
+  if strict_ledger_fault runs.jsonl "$RUNS_BROKEN" "$RUNS_SKIPPED" "$ORIG_RUNS_FILE"; then breached=1; fi
   escaped=0 untrusted=0
   if has_rows "$OUT_FILE"; then
-    escaped=$(jq -s '[(.[-20:] // [])[] | select(.escaped_defect == true)] | length' "$OUT_FILE")
+    escaped=$(jq -s "$OUTCOME_DEFS"'unresolved_escapes' "$OUT_FILE")
   fi
   if has_rows "$RUNS_FILE"; then
     untrusted=$(jq -s '[(.[-50:] // [])[] | select(.status == "wrong_model" or .status == "tree_modified")] | length' "$RUNS_FILE")
   fi
   if [ "$escaped" -gt 0 ] || [ "$untrusted" -gt 0 ]; then
-    echo "STRICT_BREACH: $escaped escaped defect(s) in the last 20 outcomes, $untrusted wrong_model/tree_modified run(s) in the last 50 runs" >&2
-    exit 1
+    echo "STRICT_BREACH: $escaped unresolved escaped defect(s) in all outcomes, $untrusted wrong_model/tree_modified run(s) in the last 50 runs" >&2
+    breached=1
   fi
+  [ "$breached" = 0 ] || exit 1
 fi

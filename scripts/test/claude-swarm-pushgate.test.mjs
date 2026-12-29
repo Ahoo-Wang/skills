@@ -166,9 +166,15 @@ class Repo {
     });
   }
 
-  slice(id = "s-1", tier = "T2-localized", more = {}) {
+  /** Writes a contract. That of a T2 slice counts as implemented already, unless `routed` is false. */
+  slice(id = "s-1", tier = "T2-localized", { routed, ...more } = {}) {
     const file = path.join(this.collab, "slices", `${id}.json`);
     write(file, JSON.stringify({ slice_id: id, tier, branch: this.branch, allowed_paths: ["**"], ...more }));
+    if (tier.startsWith("T2") && routed !== false) {
+      const ledger = path.join(this.collab, "telemetry", "runs.jsonl");
+      fs.mkdirSync(path.dirname(ledger), { recursive: true });
+      fs.appendFileSync(ledger, JSON.stringify({ role: "implement", status: "ok", slice_id: id, branch: "" }) + "\n");
+    }
     return file;
   }
 
@@ -189,9 +195,10 @@ class Repo {
       openBlocking > 0
         ? Array.from({ length: openBlocking }, (_, i) => ({
             id: `F-0${i + 1}`, severity: "high", file: "src/app.py", line: 1, title: "issue", evidence: "bad",
+            minor_disposition: "not_minor",
           }))
         : [];
-    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict, findings } }));
+    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict, findings, reviewed_files: ["src/app.py"] } }));
     write(
       receipt,
       JSON.stringify({
@@ -213,6 +220,9 @@ class Repo {
         actual_models: ["claude-opus-5-6"],
         schema_sha256: SCHEMA_SHA,
         not_checked_material: 0,
+        reviewed_files_count: 1,
+        minor_undisposed: 0,
+        open_suspected: 0,
       }),
     );
     const rec = this.cb(["record", "--ticket", ticket, "--subject", bound.tree, "--receipt", receipt, "--raw", raw]);
@@ -799,13 +809,13 @@ describe("hooks: raw push, protected state, and shell-write bypass (R6-07..R6-14
     fs.rmSync(leaseFile);
     git(repo.work, "checkout", "--", "src/app.py");
 
-    // No guard (T2 slice) -> no baseline, no breaker.
-    const t2 = new Repo("feat/t2-noguard");
-    t2.slice("s-t2", "T2-localized");
-    assertAllowed(run(t2.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
-    write(t2.app, "x = 88\n");
-    assertAllowed(ran(t2.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
-    assert.equal(t2.state()?.breaker ?? null, null);
+    // No guard (T1 slice) -> no baseline, no breaker.
+    const t1 = new Repo("feat/t1-noguard");
+    t1.slice("s-t1", "T1-trivial");
+    assertAllowed(run(t1.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
+    write(t1.app, "x = 88\n");
+    assertAllowed(ran(t1.work, `python3 -c "open('src/app.py','w').write('x = 88\\n')"`));
+    assert.equal(t1.state()?.breaker ?? null, null);
 
     // R6-12: Reverting files clears shell_write_bypass AND restores prior breaker.
     const rev = new Repo("feat/revert");

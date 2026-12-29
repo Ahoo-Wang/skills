@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 
 USAGE = """Usage: slice-check.py <command> ...
@@ -29,7 +30,11 @@ USAGE = """Usage: slice-check.py <command> ...
   check-union SLICE [SLICE ...]                  the same against all slices of a branch: forbidden by none, allowed by one of them
   snapshot CWD SLICE OUT                         write the state of the working tree to OUT
   check-run CWD BEFORE BEFORE_HEAD SLICE         check what changed since that snapshot
+  fingerprint CWD                                print one SHA-256 of HEAD and of all that is not committed on top of it
 """
+
+# An untracked file that is larger stands in a fingerprint with its size and time alone.
+MAX_HASHED_BYTES = 64 * 1024 * 1024
 
 
 def norm_git_path(p: str) -> str:
@@ -151,8 +156,8 @@ class CompiledPattern:
         self.has_glob = any(ch in self.pat for ch in ("*", "?", "["))
         # Forbidden globs and explicit directory globs (trailing '/') always match descendants;
         # allowed globs without a trailing '/' match the exact path (so 'src/*' does not widen to '**').
-        match_desc = is_forbidden or had_trailing
-        self.regex = glob_to_re(self.pat, match_desc) if (self.pat and self.has_glob) else None
+        self.descends = is_forbidden or had_trailing  # claim-check.py asks for this as well
+        self.regex = glob_to_re(self.pat, self.descends) if (self.pat and self.has_glob) else None
 
     def matches(self, path: str) -> bool:
         if self.pat == "":
@@ -278,6 +283,8 @@ def check_contract(data: dict, strict: bool = False) -> list[str]:
             raise ValueError("test_paths must be an array of non-empty strings")
         for raw in test_paths:
             norm_pattern(raw)
+    if "requires_architect" in data and not isinstance(data["requires_architect"], bool):
+        raise ValueError("requires_architect must be a boolean")
     return warnings
 
 
@@ -435,6 +442,69 @@ def snapshot_repo(cwd: str, forbidden: list[CompiledPattern]) -> dict[str, str]:
     return res
 
 
+def head_commit(repo_root: str) -> str:
+    """The commit that is checked out, "" before the first one; raises RuntimeError when git cannot tell."""
+
+    def ask(*args: str) -> tuple[int, str]:
+        proc = subprocess.run(["git", "-C", repo_root, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return proc.returncode, proc.stdout.decode("utf-8", "surrogateescape").strip()
+
+    code, sha = ask("rev-parse", "--verify", "--quiet", "HEAD")
+    if code == 0 and sha:
+        return sha
+    ref = ask("symbolic-ref", "-q", "HEAD")[1]
+    if not ref or ask("show-ref", "--verify", "--quiet", ref)[0] == 0:
+        raise RuntimeError("HEAD cannot be resolved, and is no branch without a commit either")
+    return ""
+
+
+def untracked_paths(status: bytes) -> list[bytes]:
+    """The untracked files in the output of `git status --porcelain=v2 -z`, sorted."""
+    found: list[bytes] = []
+    entries = iter(status.split(b"\0"))
+    for entry in entries:
+        if entry.startswith(b"2 "):
+            next(entries, None)  # the old name of a file that was renamed, which may look like anything
+        elif entry.startswith(b"? "):
+            found.append(entry[2:])
+    return sorted(found)
+
+
+def hash_untracked(repo_root: str, rel: str) -> str:
+    """hash_path(), but a very large file is not read."""
+    try:
+        info = os.lstat(os.path.join(repo_root, rel))
+        if stat.S_ISREG(info.st_mode) and info.st_size > MAX_HASHED_BYTES:
+            return f"large:{info.st_size}:{info.st_mtime_ns}"
+    except FileNotFoundError:
+        pass  # it is gone meanwhile, and hash_path() has a word for that
+    return hash_path(repo_root, rel, "?")
+
+
+def fingerprint(cwd: str) -> str:
+    """The SHA-256 of what a worktree holds: its commit, what git says has changed since, and every untracked file."""
+    repo_root = git_toplevel(cwd)
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+
+    def git(*args: str) -> bytes:
+        command = ["git", "-C", repo_root, "-c", "core.quotePath=false", *args]
+        return subprocess.check_output(command, stderr=subprocess.PIPE, env=env)
+
+    head = head_commit(repo_root)
+    status = git("status", "--porcelain=v2", "-z", "-uall", "--ignore-submodules=none")
+    # Before the first commit, everything is compared with the empty tree, which git knows without storing it.
+    against = "HEAD" if head else git("hash-object", "-t", "tree", os.devnull).decode("ascii").strip()
+    flags = ("--no-ext-diff", "--no-textconv", "--no-relative", "--no-renames", "--ignore-submodules=none")
+    parts = [head.encode("ascii"), status, git("diff", *flags, against, "--")]
+    for raw in untracked_paths(status):
+        parts += [raw, hash_untracked(repo_root, raw.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")]
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(b"%d:" % len(part))  # so that no part can pass for the end of the one before
+        digest.update(part)
+    return digest.hexdigest()
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         sys.stderr.write(USAGE)
@@ -548,6 +618,17 @@ def main() -> int:
         if violations:
             sys.stderr.write("SCOPE_VIOLATION:\n" + "\n".join(violations) + "\n")
             return 2
+        return 0
+
+    if cmd == "fingerprint":
+        if len(sys.argv) != 3:
+            sys.stderr.write(USAGE)
+            return 64
+        try:
+            print(fingerprint(sys.argv[2]))
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: failed to fingerprint the worktree: {exc}\n")
+            return 1
         return 0
 
     sys.stderr.write(f"ERROR: unknown subcommand '{cmd}'\n")
