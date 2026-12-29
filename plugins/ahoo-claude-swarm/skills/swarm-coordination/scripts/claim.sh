@@ -131,11 +131,33 @@ case "$CMD" in
     while IFS= read -r p; do
       [ -z "$p" ] || PATHS+=("$p")
     done <<<"$PATHS_TEXT"
+    # As in `acquire`, this claim is live again before it is compared with the others: of two that begin at the same time,
+    # at least one sees the other. The old one waits beside it, byte for byte, and comes back unless all went well.
+    tmp="$LOCK_DIR/.claim.json.tmp.$$"
+    bak="$LOCK_DIR/.claim.json.bak.$$"
+    if ! cp "$LOCK_DIR/claim.json" "$bak"; then
+      rm -f "$bak"
+      echo "ERROR: cannot keep the claim of bucket '$BUCKET' while it changes; renewed nothing" >&2
+      exit 1
+    fi
+    undo_renewal() {
+      rm -f "$tmp"
+      [ ! -f "$bak" ] || mv -f "$bak" "$LOCK_DIR/claim.json" \
+        || echo "ERROR: cannot restore the claim of bucket '$BUCKET' from $bak" >&2
+    }
+    trap undo_renewal EXIT  # also when somebody stops this script; once `bak` is gone it does nothing
+    EXP=$(( $(now_epoch) + TTL_MIN * 60 ))
+    if ! jq --argjson exp "$EXP" '.expires_at = $exp' "$bak" >"$tmp" || ! mv "$tmp" "$LOCK_DIR/claim.json"; then
+      undo_renewal
+      echo "ERROR: cannot write the claim of bucket '$BUCKET'; renewed nothing" >&2
+      exit 1
+    fi
     if [ "${#PATHS[@]}" -gt 0 ]; then
       overlap_rc=0
       overlap_out=$(python3 -B -I -S "$SCRIPT_DIR/claim-check.py" overlap --claims-dir "$CLAIMS_DIR" \
         --bucket "$BUCKET" --branch "$CUR_BRANCH" -- "${PATHS[@]}") || overlap_rc=$?
       if [ "$overlap_rc" -ne 0 ]; then
+        undo_renewal
         if [ "$overlap_rc" -eq 75 ]; then
           echo "CONFLICT: paths of bucket '$BUCKET' overlap with a live claim; renewed nothing:" >&2
         else
@@ -145,9 +167,7 @@ case "$CMD" in
         exit "$overlap_rc"
       fi
     fi
-    EXP=$(( $(now_epoch) + TTL_MIN * 60 ))
-    tmp="$LOCK_DIR/claim.json.tmp"
-    jq --argjson exp "$EXP" '.expires_at = $exp' "$LOCK_DIR/claim.json" >"$tmp" && mv "$tmp" "$LOCK_DIR/claim.json"
+    rm -f "$bak"
     echo "RENEWED $BUCKET expires_at=$EXP"
     ;;
   release)

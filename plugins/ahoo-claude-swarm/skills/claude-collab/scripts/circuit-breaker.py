@@ -1648,7 +1648,8 @@ def _stage(rank: int, entry: dict, diff_reasons=()) -> str:
     contract ask for one only until the implement run: whatever is designed after it does not guide it any more. A contract
     that says so by itself is held to that at any time. A slice that a review has closed is not opened again for what its
     contract has said all along, and neither is a T2 slice that went without an implement run when none was asked of it.
-    Whoever changes the contract opens both.
+    Whoever changes the contract opens both. That is about a slice which is T2 by itself: a closed T1 slice whose change has
+    grown to T2 since was never let go without one.
     """
     reasons = [*([] if entry.get("closed") else entry.get("arch_required") or []), *diff_reasons]
     is_late = rank < 4 and "explicit" not in reasons and bool(entry.get("routed"))
@@ -1656,7 +1657,7 @@ def _stage(rank: int, entry: dict, diff_reasons=()) -> str:
         return "architect_routing"
     if rank < ROUTED_MIN_TIER or entry.get("routed"):
         return ""
-    if rank == 2 and entry.get("closed"):
+    if rank == 2 and _entry_rank(entry) == 2 and entry.get("closed"):
         return ""
     return "tier_routing"
 
@@ -2407,6 +2408,21 @@ def select_active_slice(
     return min(matching, key=lambda s: (-_rank_of(st, s), -s["mtime_ns"], s["slice_id"]))
 
 
+def _settled_slice(st: dict, live: list[dict], branches: set) -> dict | None:
+    """The closed slice that still stands for a branch on which select_active_slice() finds none, or None.
+
+    A review has approved what there was. Until that is merged the change may go on growing, and what it is by then is held
+    against this slice as against an open one. `live` has to be without the slices that are merged. The current one comes
+    first, then the highest tier.
+    """
+    closed = [s for s in live if _in_force(st, s, branches) and _is_closed(st, s)]
+
+    def order(s: dict) -> tuple:
+        return s["slice_id"] != st["current_slice"], -_rank_of(st, s), -s["mtime_ns"], s["slice_id"]
+
+    return min(closed, key=order, default=None)
+
+
 def _pick_slice(
     st: dict, live: list[dict], gitdir: str, branches: set, slice_file: dict | None = None, slice_id: str = ""
 ) -> tuple[dict | None, str]:
@@ -2809,7 +2825,8 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
 
     Keys: scope_key ("" when unknown), path, state (a private copy, or None when that file is corrupt),
     loaded (its JSON before this run touched it), infos (open breakers that apply), claimed (the files of
-    those that apply only because of the branch that -B claims), active, holder ({slice_id, tier, stage} of the slice
+    those that apply only because of the branch that -B claims), active, settled (_settled_slice() as _touch_slice()
+    describes it, or None: there is one only without an open slice), holder ({slice_id, tier, stage} of the slice
     that holds the scope, whatever the run claims, or None), in_force (the slice files of this branch, without those
     that are merged already), retired (the ids of these), missing_contracts (_missing_contracts() of this branch, and
     after them inherited_contracts, which say the scope and the commit that they come from), inherited_contracts (those
@@ -2886,7 +2903,7 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
     inherited_from = {e["path"]: e["state"] for e in [found["scope"] for found in breakers + contracts] + critic_scopes}
     view = {
         "scope_key": scope_key, "path": path, "state": st, "loaded": json.dumps(st),
-        "infos": infos, "claimed": claimed, "active": None, "branches": set(), "warnings": warnings,
+        "infos": infos, "claimed": claimed, "active": None, "settled": None, "branches": set(), "warnings": warnings,
         "ambiguous": not own and not resumed and any(i and i["level"] == "block" for i in everything),
         "aliases": aliases, "holder": None, "has_slice": True, "in_force": [], "invalid_files": invalid_files,
         "missing_contracts": [], "inherited_contracts": [], "retired": set(),
@@ -2938,6 +2955,14 @@ def _view(gitdir: str, run: dict, alias_fallback: bool = False) -> dict:
     if locked:
         entry = st["slices"][locked]
         view["holder"] = {"slice_id": locked, "tier": entry.get("tier") or "", "stage": _stage(_entry_rank(entry), entry)}
+    settled = _settled_slice(st, live, branches) if info is None else None
+    if settled is not None:
+        # On a copy: to look at what is closed is no work on it. A review leaves it closed as well, whatever it says of the
+        # change. But a run that the change needs by now, and that claims no slice, has to count for this one: there is no
+        # other, and the change would wait for that run forever.
+        view["settled"] = _touch_slice(_clone(st), settled, gitdir, branches)
+        if run["role"] in ("architect", "implement") and not claim:
+            view["active"] = view["settled"]
     # Claiming another slice does not release the scope from the one that holds it. But an architect or implement
     # run works on what it claims: that slice gets the credit, and no other one does when it is not known here.
     superseded = bool(locked and claim and claim != locked)
@@ -3132,9 +3157,11 @@ def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
 
     if role not in REVIEW_ROLES:
         return decision
-    stage, why = _live_routing(gitdir, run, st, active, evidence)
+    held = active if active is not None else view["settled"]
+    stage, why = _live_routing(gitdir, run, st, held, evidence)
     if stage:
-        return guard(stage, STAGE_ACTION[stage], why)
+        view["active"] = held  # for the receipt, which says what the refusal is about
+        return guard(stage, STAGE_ACTION[stage], why, held)
     # Without a checkout of this repository, nobody knows here what has changed.
     for contract in view["inherited_contracts"] if _checkout(run) is not None else []:
         reason = _absent_reason(contract)
@@ -4460,9 +4487,9 @@ def inspect_scope(
     Keys: scope_key, breaker_file, state (CLOSED, OPEN), blocking, corrupt, breaker (the strictest one, or
     None), rule, required_action, level, round, open_blocking, reason, cycle_id, implement, tests, slice
     ({slice_id, tier, routed, arch_routed, stage, closed, live_tier, test_paths, file}, and arch_required when something
-    asks for a design; or None), routing_required,
-    warnings, inherited, guard. The `stage` of a slice is what it waits for: architect_routing, tier_routing
-    or "". `inherited` are the files of the breakers that apply because of a commit that HEAD carries.
+    asks for a design; or None), settled (the same of a closed slice that is not merged yet, when no other is open; or
+    None), routing_required, warnings, inherited, guard. The `stage` of a slice is what it waits for: architect_routing,
+    tier_routing or "". `inherited` are the files of the breakers that apply because of a commit that HEAD carries.
     `guard` is why production code may not be written here now, as {rule, required_action, message}, or None. State that
     cannot be read and the breaker of the repository are none: they refuse runs, and no edit.
     With `record_touch` a slice that needs routing is snapshotted, so that its tier cannot be lowered any more.
@@ -4484,6 +4511,7 @@ def inspect_scope(
         "implement": st["implement"] if st else _fresh_implement(),
         "tests": st["tests"] if st else _fresh_tests(),
         "slice": view["active"],
+        "settled": view["settled"],
         "routing_required": routing_required(view["active"]),
         "warnings": view["warnings"],
         "inherited": view["inherited"],
@@ -4543,12 +4571,13 @@ def _nearest_base(ctx: dict) -> str:
 def floor_guard(gitdir: str, ctx: dict, info: dict, target: str) -> dict | None:
     """Why `target` may not be edited although its T1 slice asks for no run: with it, the change is none of T1 any more.
 
+    That a review has closed the slice changes nothing about it, as long as the slice is not merged.
     `ctx` is that of resolve_git_context(), and `info` that of inspect_scope(). For a hook that has found no other guard:
     the refs are read from their files, and git runs at most four times, or six when a base was merged into the branch.
     Without a base branch only what is not committed counts. Returns {rule, required_action, message} and what
     format_routing_directive() takes, or None.
     """
-    found = info.get("slice")
+    found = info.get("slice") or info.get("settled")
     if not isinstance(found, dict) or info.get("guard") or found.get("routed"):
         return None
     if tier_rank(found.get("tier") or "") >= ROUTED_MIN_TIER:
@@ -5084,8 +5113,8 @@ def cmd_gate(args) -> int:
     # However the review came about: production code of a T2 to T4 slice does not ship without the runs that it needs,
     # nor without the contract that it was built under, and none ships without any contract. An unrouted slice
     # counts as one, so the first and the last of these never apply together. What names a contract that is gone comes
-    # before the last, which would ask for a new one.
-    active, evidence = view["active"], {}
+    # before the last, which would ask for a new one. A closed slice stands for its branch until it is merged.
+    active, evidence = view["active"] if view["active"] is not None else view["settled"], {}
     about = {"scope_key": view["scope_key"], "breaker_file": view["path"], "round": 0}
     stage, why = _live_routing(gitdir, run, view["state"], active, evidence, shipping=True)
     if stage:

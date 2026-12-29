@@ -3129,9 +3129,11 @@ print(json.dumps([picked, missed, endless]))
     const repo = new Repo();
     const file = (bucket) => path.join(repo.git, "collab/claims", bucket, "claim.json");
     const now = Math.floor(Date.now() / 1000);
-    const renew = () => repo.run(SCRIPTS.claim, ["renew", "core", "lane-1", "60"]);
+    const renew = (env) => repo.run(SCRIPTS.claim, ["renew", "core", "lane-1", "60"], env);
+    const left = () => fs.readdirSync(path.dirname(file("core")));
     passes(repo, SCRIPTS.claim, ["acquire", "core", "lane-1", "feat/a", "60", "src/**", "docs/a b.md"]);
     assert.equal(renew().status, 0, "its own paths are in nobody's way");
+    assert.deepEqual(left(), ["claim.json"]);
     write(file("core"), JSON.stringify({ ...readJson(file("core")), expires_at: 1 }));
     const expired = fs.readFileSync(file("core"), "utf8");
     passes(repo, SCRIPTS.claim, ["acquire", "api", "lane-2", "feat/b", "60", "src/api/x.py"]);
@@ -3145,11 +3147,26 @@ print(json.dumps([picked, missed, endless]))
     assert.equal(renew().status, 1, "nobody can tell");
     write(file("api"), claim);
     assert.equal(fs.readFileSync(file("core"), "utf8"), expired);
-    assert.deepEqual(fs.readdirSync(path.dirname(file("core"))), ["claim.json"], "nothing else is left in the lock");
+    assert.deepEqual(left(), ["claim.json"], "nothing else is left in the lock");
+
+    // While it is compared it is live already, so whoever claims the same paths at that moment sees it. Then it is as before.
+    const [bin, seen] = [path.join(repo.out, "watching"), path.join(repo.out, "seen.json")];
+    write(path.join(bin, "python3"), `#!/bin/sh\ncp '${file("core")}' '${seen}'\nPATH='${ENV.PATH}'\nexport PATH\nexec python3 "$@"\n`);
+    fs.chmodSync(path.join(bin, "python3"), 0o755);
+    for (const [others, status] of [[claim, 75], ["{torn", 1]]) {
+      write(file("api"), others);
+      fs.rmSync(seen, { force: true });
+      assert.equal(renew({ PATH: `${bin}:${ENV.PATH}` }).status, status);
+      assert.ok(readJson(seen).expires_at >= now + 3600, `${status}: it is written before it is compared`);
+      assert.equal(fs.readFileSync(file("core"), "utf8"), expired, `${status}: byte for byte`);
+      assert.deepEqual(left(), ["claim.json"], `${status}: no copy is left`);
+    }
+    write(file("api"), claim);
 
     passes(repo, SCRIPTS.claim, ["release", "api", "lane-2"]);
     assert.match(passes(repo, SCRIPTS.claim, ["renew", "core", "lane-1", "60"]).stdout, /^RENEWED core expires_at=\d+$/m);
     assert.ok(readJson(file("core")).expires_at >= now + 3600);
+    assert.deepEqual(left(), ["claim.json"]);
     // One that names no paths has nothing to compare.
     passes(repo, SCRIPTS.claim, ["acquire", "pathless", "lane-3", "feat/c"]);
     passes(repo, SCRIPTS.claim, ["renew", "pathless", "lane-3"]);

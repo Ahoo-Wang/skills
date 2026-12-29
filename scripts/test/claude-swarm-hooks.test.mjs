@@ -2068,6 +2068,34 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     assertDenied(edit(repo.work, workflow), /^CIRCUIT_BREAKER_GUARD .*rule=tier_routing .*tier=T1-trivial effective_tier=T3-cross-file\n/);
   });
 
+  test("W3-R10-07: a T1 slice that a review has closed covers no more edits than before, and none once it is merged", () => {
+    const repo = slicedRepo("T1-trivial");
+    repo.change();
+    repo.commit();
+    const out = mkdir("runs", String(++count));
+    const [ticket, receipt, raw] = ["ticket.json", "receipt.json", "raw.json"].map((n) => path.join(out, n));
+    assert.equal(repo.cb("preflight", "--role", "review", "--ticket", ticket, "--receipt", receipt).status, 0);
+    const bound = JSON.parse(repo.cb("binding", "--base", "main").stdout);
+    write(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: "approved", findings: [] } }));
+    write(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, session_id: "sid-t1", ...bound }));
+    assert.equal(repo.cb("record", "--ticket", ticket, "--subject", bound.tree, "--receipt", receipt, "--raw", raw).status, 0);
+    assert.equal(repo.state().slices["s-1"].closed, true);
+
+    const touch = (file) => edit(repo.work, path.join(repo.work, file));
+    const guard = (rule, action, tier) =>
+      new RegExp(`^CIRCUIT_BREAKER_GUARD scope=branch:feat/sample rule=${rule} required_action=${action} slice=s-1 tier=T1-trivial effective_tier=${tier}\n`);
+    for (const file of ["src/app.py", "tests/test_app.py", "docs/guide.md"]) assertAllowed(touch(file), file);
+    assertDenied(touch("src/other.py"), guard("tier_routing", "implement", "T2-localized"), "a second production file");
+    assertDenied(touch(".github/workflows/ci.yml"), guard("tier_routing", "implement", "T3-cross-file"), "a workflow");
+    assertDenied(touch("k8s/deploy.yaml"), guard("architect_routing", "architect", "T3-cross-file"), "infrastructure");
+    assert.equal(repo.state().slices["s-1"].closed, true, "to ask about it opens nothing");
+
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "merge", "-q", "--ff-only", "feat/sample");
+    git(repo.work, "checkout", "-q", "feat/sample");
+    assertDenied(touch("src/app.py"), /rule=slice_missing/, "merged");
+  });
+
   test("W3-R12-01: the first red is free, the next one directs, and the one behind it blocks", () => {
     const repo = slicedRepo("T2-localized");
     const seen = [];

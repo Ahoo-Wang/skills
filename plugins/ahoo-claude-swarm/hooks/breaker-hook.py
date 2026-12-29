@@ -2400,9 +2400,10 @@ def _pre_edit(payload: dict, args: dict) -> dict:
     breaker = _blocking_breaker(cb, gitdir, info, with_repo=False)
     if breaker is not None:
         return _decision("deny", cb.format_breaker_directive(breaker))
-    active = info["slice"] or {}
+    active = info["slice"] or info.get("settled") or {}
     is_guarded = bool(info.get("guard"))
-    # A T1 slice asks for no run, but its change may be none of T1 any more. No command is asked that: it takes git.
+    # A T1 slice asks for no run, but its change may be none of T1 any more, also when a review has closed the slice
+    # meanwhile. No command is asked that: it takes git.
     may_outgrow = bool(active) and not active.get("routed") and cb.tier_rank(active.get("tier") or "") < cb.ROUTED_MIN_TIER
     if not is_guarded and not may_outgrow:
         return {}

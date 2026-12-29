@@ -5363,6 +5363,95 @@ describe("Wave 3 R10 — a T2 slice is routed, and a change has a lowest tier of
     assert.equal(repo.cb(["gate"]).status, 75);
     assert.equal(repo.state().slices["s-1"].closed, false);
   });
+
+  /** An approved review of all that the branch has so far closes s-1. Nothing of it is merged. */
+  const close = (repo) => {
+    assert.equal(repo.review([], { receipt: approving(repo) }).code, 0);
+    assert.equal(repo.state().slices["s-1"].closed, true);
+    return repo;
+  };
+  const assertFree = (repo, what) => {
+    const allowed = repo.preflight("review");
+    assert.equal(allowed.code, 0, `${what}: ${allowed.stderr}`);
+    const { status, stdout } = repo.cb(["gate"]);
+    assert.equal(status, 0, `${what}: ${stdout}`);
+  };
+  /** Neither a review nor the gate lets the branch go, whether they are told of the slice or not. */
+  const assertHeld = (repo, rule, action, reason) => {
+    for (const opts of [{}, { slice: "s-1" }]) {
+      const refused = repo.preflight("review", opts);
+      assertGuard(refused, rule, action);
+      assert.equal(refused.cb.routing.slice_id, "s-1");
+      assert.match(refused.cb.reason, reason);
+    }
+    for (const args of [[], ["--slice", "s-1"]]) {
+      const held = repo.cb(["gate", ...args]);
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, new RegExp(`rule=${rule} required_action=${action} slice=s-1 `));
+    }
+    assert.equal(repo.state().slices["s-1"].closed, true, "to ask about it opens nothing");
+  };
+
+  test("W3-R10-07: a T1 slice that a review has closed does not cover what the change grows to after it", () => {
+    const rows = [
+      [{ "src/b.py": "b = 1\n" }, "tier_routing", "implement", "T2-localized", /counts as T2-localized by 2 production files/],
+      [{ "src/app.py": "y = 1\n".repeat(20) }, "tier_routing", "implement", "T2-localized", /counts as T2-localized by 21 changed lines/],
+      [{ ".github/workflows/ci.yml": "on: push\n" }, "tier_routing", "implement", "T3-cross-file", /by sensitive_config:ci:\.github\/workflows\/ci\.yml/],
+      [{ "k8s/deploy.yaml": "kind: Deployment\n" }, "architect_routing", "architect", "T3-cross-file", /by sensitive_config:infra:k8s\/deploy\.yaml/],
+    ];
+    for (const [files, rule, action, effective_tier, reason] of rows) {
+      const what = Object.keys(files)[0];
+      const repo = close(slicedRepo("T1-trivial"));
+      repo.commit({ "src/app.py": "x = 2\n" });
+      assertFree(repo, `${what}: still T1`);
+      repo.commit(files);
+      assertHeld(repo, rule, action, reason);
+      assert.deepEqual(repo.preflight("review").cb.routing, { slice_id: "s-1", tier: "T1-trivial", routed: null, effective_tier });
+
+      // The runs that the message asks for name no slice, and count for this one all the same.
+      if (action === "architect") {
+        assert.equal(repo.run("architect").code, 0);
+        assertHeld(repo, "tier_routing", "implement", reason);
+      }
+      assert.equal(repo.implement().code, 0);
+      assert.equal(repo.state().slices["s-1"].routed, "implement", what);
+      assertFree(repo, `${what}: implemented`);
+    }
+
+    // An open slice of the branch comes before the closed one.
+    const next = close(slicedRepo("T1-trivial"));
+    next.commit({ "src/b.py": "b = 1\n" });
+    next.slice("s-2", "T2-localized");
+    assertFree(next, "s-2 has had its implement run");
+    assert.equal(next.state().current_slice, "s-2");
+  });
+
+  test("W3-R10-08: a change that outgrows its implement run after the review needs another one as well", () => {
+    const THREE = { "src/n1.py": "1\n", "src/n2.py": "2\n", "src/n3.py": "3\n" };
+    const rows = [
+      ["T2-localized", THREE, /outgrown its implement run, 3 new production files/],
+      ["T2-localized", { "src/app.py": "y = 1\n".repeat(250) }, /outgrown its implement run, 249 more changed lines/],
+      ["T3-cross-file", THREE, /outgrown its implement run, 3 new production files/],
+      [
+        "T3-cross-file", { ".github/workflows/ci.yml": "on: push\n" },
+        /outgrown its implement run, new sensitive_config file \.github\/workflows\/ci\.yml/,
+      ],
+    ];
+    for (const [tier, files, reason] of rows) {
+      const what = `${tier}: ${Object.keys(files)[0]}`;
+      const repo = slicedRepo(tier, undefined, { routed: false });
+      assert.equal(repo.implement().code, 0);
+      close(repo);
+      repo.edit({ "src/small.py": "1\n" });
+      assertFree(repo, `${what}: one new file is a detail`);
+      fs.rmSync(path.join(repo.work, "src/small.py"));
+      repo.commit(files);
+      assertHeld(repo, "tier_routing", "implement", reason);
+
+      assert.equal(repo.implement().code, 0);
+      assertFree(repo, `${what}: implemented again`);
+    }
+  });
 });
 
 describe("Wave 3 R11, R12 and R14 — runs that were cut short, red tests, and what a reviewer has read", () => {
