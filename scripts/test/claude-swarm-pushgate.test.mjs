@@ -649,6 +649,8 @@ describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06
       "git subtree push --prefix=src origin feat/evade",
       'git push origin "$BRANCH"',
       "echo $(git push)",
+      "function f { git push; }; f",
+      "function f() { git push; }; f",
     ]) {
       assertPushGate(run(repo.work, line), /^PUSH_GATE ref=- reason=raw_push_forbidden\n[^]*ship\.sh/, line);
     }
@@ -892,6 +894,7 @@ describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06
       ['D=.git/collab\nfor f in "$D"/slices/*\ndo\n  if [ -f "$f" ]; then\n    echo {} >"$f"\n  fi\ndone', "collab/slices"],
       ['select f in a .git/collab/slices/s-1.json; do rm "$f"; break; done', "collab/slices"],
       [`for f in ${many}; do rm "$f"; done`, "collab/slices"],
+      ['function f { for d in runs/r-1 slices; do rm -rf ".git/collab/$d"; done; }; f', "collab/slices"],
     ]) {
       assertDenied(run(repo.work, line), denied(label), line);
     }
@@ -946,6 +949,43 @@ describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06
       'M="git push"; git commit -m "$M"', "A=push; echo git $A", "A=push; git log --grep '$A'",
     ]) {
       assertAllowed(run(repo.work, line), line);
+    }
+  });
+
+  test("CR-07: a pattern like ../*/ may lead into this repository as well", () => {
+    const repo = new Repo("feat/patterns");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/patterns-plain");
+    const each = (body) => `for d in ../*/; do ${body}; done`;
+    const RAW = /^PUSH_GATE ref=- reason=raw_push_forbidden\n/;
+    const HOOKS_PATH = /^PROTECTED_STATE target=core\.hooksPath\n/;
+    const STATE = /^PROTECTED_STATE target=collab\n/;
+    for (const [body, pattern] of [
+      ['git -C "$d" push', RAW],
+      ['(cd "$d" && git push)', RAW],
+      ['(cd "$d" && cd src && git push)', RAW],
+      ['git --git-dir="$d.git" push', RAW],
+      ['git -C "$d" config core.hooksPath /x', HOOKS_PATH],
+      ['(cd "$d" && git config core.hooksPath /x)', HOOKS_PATH],
+      ['git -C "$d" replace a b', /^PROTECTED_STATE target=refs\/replace\n/],
+      ['git -C "$d" remote set-head origin dev', /^PROTECTED_STATE target=refs\/remotes\/origin\/HEAD\n/],
+      ['(cd "$d" && claude -p hi)', /claude-run\.sh/],
+      // What is written or removed there is judged by wherever the pattern may lead.
+      ['rm -rf "$d.git/coll*"', STATE],
+      ['(cd "$d" && rm -rf .git/coll*)', STATE],
+      ['(cd "$d" && rm -rf .git)', STATE],
+      ['(cd "$d.git" && rm -rf collab)', STATE],
+    ]) {
+      assertDenied(run(repo.work, each(body)), pattern, body);
+    }
+    assertDenied(run(repo.work, "cd .git/coll* && rm -rf slices"), /^PROTECTED_STATE target=collab\/slices\n/);
+    assertDenied(run(repo.work, `cd ../*/ && cd ../${path.basename(repo.work)} && git push`), RAW);
+    for (const body of ['git -C "$d" status', '(cd "$d" && npm test)', '(cd "$d" && git status)', '(cd "$d" && rm -rf build)', 'git -C "$d" pull']) {
+      assertAllowed(run(repo.work, each(body)), body);
+    }
+    // Where no swarm works, that is nobody's business.
+    for (const body of ['git -C "$d" push', '(cd "$d" && git push)', 'git -C "$d" config core.hooksPath /x']) {
+      assertAllowed(run(plain.work, each(body)), `plain: ${body}`);
     }
   });
 

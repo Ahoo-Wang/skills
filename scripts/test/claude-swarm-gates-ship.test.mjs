@@ -517,6 +517,22 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
     ], true);
   });
 
+  test("CR-09: helper functions that call each other many times are read quickly", () => {
+    const repo = new Repo({ installHook: false });
+    /** Six levels of functions, each of which calls the next one six times. */
+    const nested = (last) => [
+      ...Array.from({ length: 6 }, (_, i) => `step${i}() { ${`step${i + 1}; `.repeat(6)}}`), `step6() { ${last}; }`, "step0 || exit $?",
+    ].join("\n");
+    const start = Date.now();
+    assertGates(repo, [nested("npm test"), nested("step0")], false); // the second one goes round in a circle
+    const took = Date.now() - start;
+    assert.ok(took < 10_000, `${took} ms`);
+    assertGates(repo, [
+      nested(`${MANUAL} || exit $?`),
+      `a() { [ -n "$AGAIN" ] && b; ${MANUAL} || exit $?; }\nb() { a; }\nb`,
+    ], true);
+  });
+
   test("CR-05: what is made of its exit code has to end the hook after a refusal, and not after a success", () => {
     const repo = new Repo({ installHook: false });
     assertGates(repo, [

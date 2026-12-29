@@ -539,29 +539,55 @@ def aborts(run, at, mode):
     return False
 
 
-def guards(run, mode, has_input=True, place=None, around=()):
+asked = {}  # the answers of `has_gate` so far
+
+
+def has_gate(name, mode, has_input, place):
+    """What `guards` says of the body of a function; of two by the same name, either may be the one that is called. Each way
+    to call it is looked into once, or nested helpers would take forever. Until the answer is known it is a no: no function
+    has a gate because it calls itself."""
+    key = (name, mode, has_input, place)
+    if key not in asked:
+        asked[key] = False
+        bodies = [[c for c in commands if c.function is d] for d in defs if d.name == name and d.number <= place]
+        asked[key] = all(guards(body, mode, has_input, place) for body in bodies)
+    return asked[key]
+
+
+def guards(run, mode, has_input=True, place=None):
     """Whether these commands, the script itself or the body of a function, come to a gate that gets what git has written to
     the hook, and end with a failure when that refuses. The functions that are defined up to `place` can be called."""
     for at, c in enumerate(run):
         limit = c.number if place is None else place
-        called = [d for d in defs if c.argv[:1] == [d.name] and d.number <= limit and d not in around]
-        if not c.flow or not called and not is_gate(c.words):
+        is_call = any(c.argv[:1] == [d.name] and d.number <= limit for d in defs)
+        if not c.flow or not is_call and not is_gate(c.words):
             continue
         is_left = has_input and c.flow == FRESH and not any(g.is_redirected for g in c.groups)
         is_fed = not c.is_redirected and (c.from_pipe or is_left)
-        if not called:
+        if not is_call:
             if is_fed and aborts(run, at, mode):
                 return True
             continue
-
-        def ends(how):  # of two functions by the same name, either may be the one that is called
-            bodies = [[b for b in commands if b.function is d] for d in called]
-            return all(guards(body, how, is_fed, limit, (*around, *called)) for body in bodies)
-
+        # By the last function that can be called, so that all calls behind it share their answers.
+        name, last = c.argv[0], max(d.number for d in defs if d.number <= limit)
         is_own = not in_subshell(c) and not c.from_pipe and c.op not in ("|", "&")
-        if is_own and ends("exit") or ends("return") and aborts(run, at, mode):
+        if is_own and has_gate(name, "exit", is_fed, last) or has_gate(name, "return", is_fed, last) and aborts(run, at, mode):
             return True
     return False
+
+
+def script_guards():
+    """What `guards` says of the script itself. Where functions call each other, a no may rest on one whose answer was not
+    known yet, so every no is asked again as long as that brings a new yes."""
+    run = [c for c in commands if c.function is None]
+    while True:
+        before = sum(asked.values())
+        if guards(run, "hook"):
+            return True
+        if sum(asked.values()) == before:
+            return False
+        for key in [key for key, answer in asked.items() if not answer]:
+            del asked[key]
 
 
 with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
@@ -573,7 +599,7 @@ text = re.sub(r"(?m)(^|;)([ \t]*)function[ \t]+([\w.:-]+)[ \t]*(?:\([ \t]*\))?",
 # The text of a here-document is no command.
 heredoc = r"(?<!<)(<<-?[ \t]*(['\"]?)([\w.-]+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n)"
 commands = commands_of(re.sub(heredoc, r"\1", text, flags=re.DOTALL), options)[0]
-sys.exit(0 if guards([c for c in commands if c.function is None], "hook") else 1)
+sys.exit(0 if script_guards() else 1)
 PY
 }
 # Husky v9 has core.hooksPath lead to .husky/_, whose files it generates anew whenever it is installed. Each of them runs

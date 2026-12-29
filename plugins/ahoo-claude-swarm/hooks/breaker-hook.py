@@ -196,6 +196,12 @@ def _find_git_dirs(start_path: str) -> tuple[str, str, str] | None:
     return _dirs_around(os.path.realpath(start_path)) if os.path.isabs(start_path) else None
 
 
+def _leads_anywhere(path: str) -> bool:
+    """Whether a path is a pattern of the shell with no repository around it, like `../*/`: it may lead into any that lies
+    there, also into the one that it is written in."""
+    return re.search(r"[*?\[]", path) is not None and _find_git_dirs(path) is None
+
+
 def _has_collab_activity(git_common_dir: str, git_dir: str) -> bool:
     """Whether a swarm works in a repository, or it is an isolated tree in which the work of one is reviewed."""
     collab = os.path.join(git_common_dir, "collab")
@@ -408,13 +414,14 @@ class _Call:
     """A command: its words, the files that its output goes to, its directory, and what the line has done to its environment.
     Without words, it is what the next commands of a line begin with."""
 
-    def __init__(self, cwd, sure=True, env=(), own=(), cleared=False, argv=(), targets=()) -> None:
+    def __init__(self, cwd, sure=True, env=(), own=(), cleared=False, argv=(), targets=(), pattern="") -> None:
         self.cwd, self.sure = cwd, sure  # not sure: only the shell knows where `cd "$DIR"` went
+        self.pattern = pattern  # where `cd ../*/` went, as it is written; `cwd` is still the directory before that
         self.env, self.own, self.cleared = dict(env), dict(own), cleared  # None: taken away; own: not exported
         self.argv, self.targets = list(argv), list(targets)
 
     def but(self, argv=(), targets=()) -> _Call:
-        return _Call(self.cwd, self.sure, self.env, self.own, self.cleared, argv, targets)
+        return _Call(self.cwd, self.sure, self.env, self.own, self.cleared, argv, targets, self.pattern)
 
     @property
     def program(self) -> str:
@@ -452,9 +459,15 @@ class _Call:
 
     def go(self, word: str) -> None:
         word = _at_home(self.filled_in(word))
-        is_known = word != "-" and _is_literal(word)
-        self.sure = is_known and (self.sure or os.path.isabs(word))
-        self.cwd = _join(self.cwd, word) if is_known else self.cwd
+        if word == "-" or not _is_literal(word):
+            self.sure, self.pattern = False, ""
+            return
+        place = _join(self.pattern or self.cwd, word)
+        is_sure = self.sure or bool(self.pattern) or os.path.isabs(word)
+        if _leads_anywhere(place):
+            self.sure, self.pattern = False, place if is_sure else ""
+        else:
+            self.cwd, self.sure, self.pattern = place, is_sure, ""
 
 
 def _without_bodies(line: str) -> str:
@@ -490,10 +503,18 @@ def _substituted(text: str) -> list[str]:
     return found
 
 
+def _behind_keywords(words: list) -> int:
+    """Where a command itself begins, behind keywords and the `function NAME` in front of a body."""
+    i = 0
+    while i < len(words) and (words[i] in _KEYWORDS or words[i] == "function"):
+        i += 2 if words[i] == "function" else 1
+    return min(i, len(words))
+
+
 def _loop_of(scope: _Call, words: list) -> tuple[str, list[str]] | None:
     """The variable of the loop that a command begins, and the values that it gets one after another, or None. Too many of
     them become patterns: one for each directory that they lie in, or a single one."""
-    i = next((i for i, word in enumerate(words) if word not in _KEYWORDS), len(words))
+    i = _behind_keywords(words)
     if words[i : i + 1] not in (["for"], ["select"]):
         return ("", []) if "while" in words[:i] or "until" in words[:i] else None
     if words[i + 2 : i + 3] != ["in"]:
@@ -553,8 +574,7 @@ def _parse(line: str, scope: _Call, depth: int = 0) -> list[_Call]:
 def _calls_of(scope: _Call, words: list, targets: list, depth: int) -> list[_Call]:
     """A command without what stands before it, and what it runs in turn. `cd`, `export` and the like change the scope."""
     call, given = scope.but(words, targets), {}
-    while call.argv and call.argv[0] in _KEYWORDS:
-        del call.argv[0]
+    del call.argv[: _behind_keywords(call.argv)]
     while call.argv and _ASSIGNMENT_RE.match(call.argv[0]):
         name, _, value = call.argv.pop(0).partition("=")
         call.env[name] = given[name] = call.filled_in(value)
@@ -1125,7 +1145,7 @@ def _label(call: _Call, word: str, is_guarded: bool, near=(), is_removed: bool =
 
 
 def _label_of(call: _Call, word: str, is_guarded: bool, near, is_removed: bool) -> str:
-    path = os.path.join(call.cwd if call.sure else "", _at_home(word))
+    path = os.path.join(call.cwd if call.sure else call.pattern, _at_home(word))
     if _is_literal(_at_home(word)) and os.path.isabs(path):
         return _protected(path, is_guarded, near, is_removed)
     if re.search(r"(?:\.git|git-(?:common-)?dir\)|git_?dir\}?)/+collab/*\Z", word, re.IGNORECASE):
@@ -1344,13 +1364,15 @@ def _git_call(args: list) -> tuple[list, list]:
 
 
 def _git_places(call: _Call, opts: list) -> tuple[str, str, str]:
-    """The git directory, if one is named, the directory and the worktree that a git command works in."""
-    named, target = dict(opts), call.cwd
+    """The git directory, if one is named, the directory and the worktree that a git command works in. One that may be
+    anywhere, as in `git -C ../*/`, counts as the directory that the command is called in."""
+    named, moved = dict(opts), call.but()
     for value in (value for name, value in opts if name == "-C" and _is_literal(value)):
-        target = _join(target, value)
+        moved.go(value)
     # git takes both as relative to the directory that -C leads to.
-    git_dir = named.get("--git-dir") or call.env.get("GIT_DIR") or ""
-    return _join(target, git_dir) if _is_literal(git_dir) else "", target, _join(target, named.get("--work-tree", ""))
+    target, git_dir = moved.cwd, named.get("--git-dir") or call.env.get("GIT_DIR") or ""
+    git_dir = _join(target, git_dir) if _is_literal(git_dir) else ""
+    return "" if _leads_anywhere(git_dir) else git_dir, target, _join(target, named.get("--work-tree", ""))
 
 
 def _git_context(cb, places: tuple) -> dict | None:
