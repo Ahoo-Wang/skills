@@ -7,6 +7,9 @@
 # SHA check -> comment -> auto-merge on again, only if it was on before. A PR that has this commit already is left alone.
 # --force-with-lease lets --update replace commits, but only those that were fetched from the remote branch before.
 # --no-auto-merge leaves the PR to be merged by hand.
+# AHOO_SWARM_REQUIRED_CHECKS=<name,name> names the status checks that the base branch has to require. When it does not
+# require one of them, the PR is left to be merged by hand.
+# The base may move while the gate runs: then nothing is pushed (base_moved), because what was checked is out of date.
 # Supports GitHub (`gh`) and Gitea (`gt`, https://about.gitea.com/products/gitea-cli/).
 # Exit 0 = shipped, updated or nothing to update; 1 = refused or failed; 64 = wrong call; 75 = HOLD.
 set -euo pipefail
@@ -126,11 +129,12 @@ pin_head() {
   PIN_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
 }
 
-# After the gate: HEAD still has to be what was pinned, and the gate has to have left a push token for it. The token is
-# only read here, because the pre-push hook uses it up. Sets TOKEN_JSON.
+# After the gate: HEAD still has to be what was pinned, the gate has to have left a push token for it, and the base has to
+# be on the remote what it was for the gate. The token is only read here, because the pre-push hook uses it up. Sets
+# TOKEN_JSON.
 TOKEN_JSON=''
 recheck_pin() {
-  local now_sha now_tree now_branch
+  local now_sha now_tree now_branch token_base_sha live_base_sha
   now_sha=$(git rev-parse HEAD)
   now_tree=$(git rev-parse 'HEAD^{tree}')
   now_branch=$(git branch --show-current 2>/dev/null || echo "")
@@ -142,6 +146,12 @@ recheck_pin() {
     echo "ERROR: no valid push token for $PIN_SHA on '$PIN_BRANCH'; aborting push" >&2
     exit 1
   }
+  token_base_sha=$(printf '%s\n' "$TOKEN_JSON" | jq -r '.base_sha // ""' 2>/dev/null || echo "")
+  live_base_sha=$(git ls-remote origin "refs/heads/$BASE" 2>/dev/null | awk 'NR == 1 {print $1}') || live_base_sha=''
+  if [ -z "$token_base_sha" ] || [ -z "$live_base_sha" ] || [ "$live_base_sha" != "$token_base_sha" ]; then
+    echo "ERROR: base_moved: origin/$BASE is at ${live_base_sha:-unreadable}, expected ${token_base_sha:-unknown}; aborting push" >&2
+    exit 1
+  fi
 }
 
 # However this script ends, it leaves no push token behind that somebody else could use. Runs in a trap, so it changes
@@ -162,17 +172,72 @@ settle_push() {
   fi
 }
 
-# Enables auto-merge ONLY when we can positively verify that the base branch enforces required status checks. Sets
-# merge_mode, and merge_failed when the forge refuses.
+# pr_field JSON NAME: a field of what forge_pr_view prints.
+pr_field() {
+  printf '%s\n' "$1" | jq -r --arg name "$2" '.[$name] | tostring'
+}
+
+# Prints in what way the PR is not the one that leads the pinned commit from this branch to BASE; nothing when it is.
+pr_identity_fault() {
+  local view
+  view=$(forge_pr_view "$FORGE" "$PR_NUM" 2>/dev/null) || view=''
+  if [ -z "$view" ]; then
+    echo "the forge does not say what it is"
+  elif [ "$(pr_field "$view" state)" != "OPEN" ]; then
+    echo "its state is $(pr_field "$view" state)"
+  elif [ "$(pr_field "$view" cross_repo)" != "false" ]; then
+    echo "its head is in another repository"
+  elif [ "$(norm_branch "$(pr_field "$view" head)")" != "$PIN_BRANCH" ]; then
+    echo "its head branch is '$(pr_field "$view" head)', not '$PIN_BRANCH'"
+  elif [ "$(norm_branch "$(pr_field "$view" base)")" != "$(norm_branch "$BASE")" ]; then
+    echo "its base branch is '$(pr_field "$view" base)', not '$BASE'"
+  elif [ "$(pr_field "$view" head_sha)" != "$PIN_SHA" ]; then
+    echo "its head is $(pr_field "$view" head_sha), not $PIN_SHA"
+  fi
+}
+
+# Prints the names in AHOO_SWARM_REQUIRED_CHECKS that are not in the JSON array $1, as a list; nothing when all are.
+missing_expected_checks() {
+  jq -rn --arg expected "${AHOO_SWARM_REQUIRED_CHECKS:-}" --argjson names "$1" '
+    [$expected | split(",")[] | sub("^\\s+"; "") | sub("\\s+$"; "") | select(. != "")] - $names | join(", ")
+  '
+}
+
+# enable_auto_merge [--verify-pr]: enables auto-merge ONLY when we can positively verify that the base branch enforces
+# required status checks, and all those of AHOO_SWARM_REQUIRED_CHECKS among them. With --verify-pr it looks first whether
+# the PR is the one that was just opened; an update has done so already. Sets merge_mode, merge_failed when the forge
+# refuses or the PR is another one, and REQUIRED_CHECKS_JSON, the names that the merge now waits for.
 merge_mode="open_manual"
 merge_failed=0
+REQUIRED_CHECKS_JSON='[]'
 enable_auto_merge() {
-  local repo_slug has_required_checks=0 checks_determined=0
+  local verify_pr=0 repo_slug req_json required_checks_json has_required_checks=0 checks_determined=0 missing fault=''
+  [ "${1:-}" != "--verify-pr" ] || verify_pr=1
+  REQUIRED_CHECKS_JSON='[]'
   repo_slug=$(forge_repo_slug "$FORGE")
-  read -r has_required_checks checks_determined <<<"$(forge_check_required_checks "$FORGE" "$BASE" "$repo_slug")"
+  req_json=$(forge_required_check_names "$FORGE" "$BASE" "$repo_slug" 2>/dev/null) || req_json=''
+  # An answer that cannot be read requires nothing, and is not determined either.
+  required_checks_json=$(printf '%s\n' "$req_json" | jq -c '
+    .names | if type == "array" and all(.[]; type == "string") then . else error("expected names") end
+  ' 2>/dev/null) || required_checks_json=''
+  : "${required_checks_json:=[]}"
+  [ "$required_checks_json" = '[]' ] || has_required_checks=1
+  checks_determined=$(printf '%s\n' "$req_json" | jq -r 'if .determined == true then 1 else 0 end' 2>/dev/null) || checks_determined=0
+  [ "$checks_determined" = 1 ] || checks_determined=0
+
+  missing=$(missing_expected_checks "$required_checks_json" 2>/dev/null) || missing=${AHOO_SWARM_REQUIRED_CHECKS:-}
+  if [ -n "$missing" ]; then
+    echo "NOTE: base branch '$BASE' is missing required check(s) from AHOO_SWARM_REQUIRED_CHECKS: $missing; left PR #$PR_NUM open without --auto." >&2
+    return 0
+  fi
   if [ "$has_required_checks" -eq 1 ]; then
-    if merge_mode=$(forge_enable_auto_merge "$FORGE" "$PR_NUM" "$REMOTE_SHA"); then
-      :
+    [ "$verify_pr" -eq 0 ] || fault=$(pr_identity_fault)
+    if [ -n "$fault" ]; then
+      echo "ERROR: PR #$PR_NUM is not what was shipped: $fault; auto-merge stays off" >&2
+      merge_mode="auto_merge_failed"
+      merge_failed=1
+    elif merge_mode=$(forge_enable_auto_merge "$FORGE" "$PR_NUM" "$REMOTE_SHA"); then
+      REQUIRED_CHECKS_JSON=$required_checks_json
     else
       merge_mode="auto_merge_failed"
       merge_failed=1
@@ -194,12 +259,16 @@ slice_field() {
   ' "$file" 2>/dev/null || true
 }
 
-# log_shipped_event create|update [PREV_SHA]: PREV_SHA is the head that an update has replaced.
+# log_shipped_event create|update [PREV_SHA]: PREV_SHA is the head that an update has replaced. `required_checks` is there
+# only when auto-merge is on, and says what it waits for.
 log_shipped_event() {
   [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ] || return 0
   local action=$1 prev_sha=${2:-}
-  local ts active_base active found_slice_id found_tier slice_id slice_tier line
+  local ts active_base active found_slice_id found_tier slice_id slice_tier line auto_merge_on=0
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  if [ "$merge_failed" -eq 0 ] && { [ "$merge_mode" = "auto_merge_pinned" ] || [ "$merge_mode" = "auto_merge_scheduled" ]; }; then
+    auto_merge_on=1
+  fi
   # Each field for itself: --slice, else the slice that this branch ships under, else the receipt (as in ship-gate.sh).
   active_base=$BASE
   if git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null; then
@@ -218,8 +287,10 @@ log_shipped_event() {
   line=$(jq -nc --arg ts "$ts" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg forge "$FORGE" \
     --arg br "$PIN_BRANCH" --arg sha "$REMOTE_SHA" --arg tree "$PIN_TREE" --arg mode "$merge_mode" --argjson pr "$PR_NUM" \
     --arg sid "$slice_id" --arg tier "$slice_tier" --arg act "$action" --arg prev "$prev_sha" \
+    --argjson auto_on "$auto_merge_on" --argjson req_checks "$REQUIRED_CHECKS_JSON" \
     '{ts:$ts, plugin_version:$ver, repo:$repo, forge:$forge, branch:$br, event:"SHIPPED", pr:$pr, sha:$sha, tree:$tree, merge_mode:$mode, slice_id:$sid, tier:$tier, action:$act}
-     + (if $act == "update" then {prev_sha:$prev} else {} end)')
+     + (if $act == "update" then {prev_sha:$prev} else {} end)
+     + (if $auto_on == 1 then {required_checks:$req_checks} else {} end)')
   mkdir -p "$GITDIR/collab/telemetry" 2>/dev/null || true
   printf '%s\n' "$line" >>"$GITDIR/collab/telemetry/ship_events.jsonl" 2>/dev/null || true
   if [ -n "$STATE_DIR" ]; then
@@ -323,7 +394,7 @@ ship_create() {
   if [ "$NO_AUTO_MERGE" -eq 1 ]; then
     echo "NOTE: --no-auto-merge set; left PR #$PR_NUM open without --auto." >&2
   else
-    enable_auto_merge
+    enable_auto_merge --verify-pr
   fi
 
   log_shipped_event create
@@ -355,11 +426,6 @@ cleanup_update() {
   local command="gh pr merge $PR_NUM --auto --squash --match-head-commit $PIN_SHA"
   [ "$FORGE" != "gitea" ] || command="gt pr merge $PR_NUM --auto --squash"
   echo "NOTE: PR #$PR_NUM auto-merge remains OFF after pushing $PIN_SHA; verify the PR state and re-enable manually: $command" >&2
-}
-
-# pr_field JSON NAME: a field of what forge_pr_view prints.
-pr_field() {
-  printf '%s\n' "$1" | jq -r --arg name "$2" '.[$name] | tostring'
 }
 
 # Tells the reviewers on the forge what stands behind the new head. The comment is public, so it names no model, slice or
@@ -486,7 +552,7 @@ ship_update() {
     exit "$gate_rc"
   fi
 
-  # 7. Still the same commit, and a token for it.
+  # 7. Still the same commit and the same base, and a token for it.
   recheck_pin
 
   # 8. Compare-and-swap: the push is refused when the remote branch is not at the head that was looked at in step 2.

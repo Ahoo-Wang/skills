@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # record-outcome.sh — Append a difficulty-stratified slice outcome to repo-local & global telemetry ledgers.
 # Omitted -u, -m, -n and -f are filled from the runs of the slice in the repo-local runs.jsonl; a passed flag always wins.
+# Omitted -g and -e are recorded as null: nobody has said, and retro.sh and kpi.sh count what is unknown neither way.
+# A value of the wrong kind exits 64 before anything is written.
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: record-outcome.sh -s SLICE -c COMBO -r REVIEWER [-T TIER] [-V VERSION] [-p PR] [-n ROUNDS] [-f BLOCKERS_FOUND] [-k BLOCKERS_CONFIRMED] [-g FIRST_PUSH_GREEN] [-x CI_CLASS] [-e ESCAPED] [-d DIRTY] [-w WAIT_MIN] [-m WALL_MIN] [-u USD] [-H HOTSPOTS_CSV] [-N NOTE] [-B BRANCH]
+Usage: record-outcome.sh -s SLICE -c COMBO -r REVIEWER [-T TIER] [-V VERSION] [-p PR] [-n ROUNDS] [-f BLOCKERS_FOUND] [-k BLOCKERS_CONFIRMED] [-g FIRST_PUSH_GREEN] [-x CI_CLASS] [-e ESCAPED] [-R ESCAPE_RESOLUTION] [-d DIRTY] [-w WAIT_MIN] [-m WALL_MIN] [-u USD] [-H HOTSPOTS_CSV] [-N NOTE] [-B BRANCH]
   -T TIER: T1-trivial | T2-localized | T3-cross-file | T4-high-risk (default T2-localized)
-  -c COMBO: neon-only | neon+opus-xhigh | opus-arch+opus-xhigh | opus-arch+neon
+  -c COMBO: neon-direct (T1 only) | neon+opus-xhigh | opus-arch+opus-xhigh
   -r REVIEWER: opus-xhigh | dual(opus-xhigh+neon-high) | neon-fallback | none
-  -g FIRST_PUSH_GREEN: true | false (default true)
+  -g, --first-push-green FIRST_PUSH_GREEN: true | false (default: unknown)
   -x CI_CLASS: none | flake | main_regression | <exact-gate-escape> (default none)
-  -e ESCAPED: true | false (default false)
+  -e, --escaped-defects ESCAPED: true | false | <number of escaped defects> (default: unknown)
+  -R ESCAPE_RESOLUTION: what has settled the escaped defects recorded for SLICE before, such as "fixed in PR #99";
+     until then retro.sh --strict fails
   -d DIRTY: true | false (default false)
   -w WAIT_MIN: minutes spent waiting for review (default 0); with any other value pass -m WALL_MIN too, because an
      omitted -m is the run time of Claude only, without the wait
@@ -39,10 +43,28 @@ PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSO
 STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 
 SLICE='' COMBO='' REVIEWER='' TIER='T2-localized' VER_OVR='' PR=0 ROUNDS=1 B_FOUND=0 B_CONF=0
-FPG=true CI_CLASS=none ESCAPED=false DIRTY=false WAIT_MIN=0 WALL_MIN=0 USD=0 HOTSPOTS='' NOTE='' BRANCH=''
-HAS_USD=0 HAS_WALL=0 HAS_ROUNDS=0 HAS_BFOUND=0 # 1 once the flag was passed, whatever its value
+FPG=null CI_CLASS=none ESCAPED=null ESCAPED_COUNT=null RESOLUTION='' DIRTY=false WAIT_MIN=0 WALL_MIN=0 USD=0
+HOTSPOTS='' NOTE='' BRANCH=''
+HAS_USD=0 HAS_WALL=0 HAS_ROUNDS=0 HAS_BFOUND=0 HAS_FPG=0 HAS_ESCAPED=0 # 1 once the flag was passed, whatever its value
 
-while getopts 's:c:r:T:V:p:n:f:k:g:x:e:d:w:m:u:H:N:B:' opt; do
+# getopts knows no long flags, so the two there are become short ones. Every flag takes a value, which may look like
+# another flag, and nothing but flags and their values is expected.
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --first-push-green) [ $# -ge 2 ] || usage; ARGS+=(-g "$2"); shift 2 ;;
+    --first-push-green=*) ARGS+=(-g "${1#*=}"); shift ;;
+    --escaped-defects) [ $# -ge 2 ] || usage; ARGS+=(-e "$2"); shift 2 ;;
+    --escaped-defects=*) ARGS+=(-e "${1#*=}"); shift ;;
+    --*) usage ;;
+    -?) [ $# -ge 2 ] || usage; ARGS+=("$1" "$2"); shift 2 ;;
+    -?*) ARGS+=("$1"); shift ;;
+    *) usage ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+
+while getopts 's:c:r:T:V:p:n:f:k:g:x:e:R:d:w:m:u:H:N:B:' opt; do
   case "$opt" in
     s) SLICE=$OPTARG ;;
     c) COMBO=$OPTARG ;;
@@ -53,9 +75,10 @@ while getopts 's:c:r:T:V:p:n:f:k:g:x:e:d:w:m:u:H:N:B:' opt; do
     n) ROUNDS=$OPTARG; HAS_ROUNDS=1 ;;
     f) B_FOUND=$OPTARG; HAS_BFOUND=1 ;;
     k) B_CONF=$OPTARG ;;
-    g) FPG=$OPTARG ;;
+    g) FPG=$OPTARG; HAS_FPG=1 ;;
     x) CI_CLASS=$OPTARG ;;
-    e) ESCAPED=$OPTARG ;;
+    e) ESCAPED=$OPTARG; HAS_ESCAPED=1 ;;
+    R) RESOLUTION=$OPTARG ;;
     d) DIRTY=$OPTARG ;;
     w) WAIT_MIN=$OPTARG ;;
     m) WALL_MIN=$OPTARG; HAS_WALL=1 ;;
@@ -69,6 +92,37 @@ done
 
 [ -n "$SLICE" ] && [ -n "$COMBO" ] && [ -n "$REVIEWER" ] || usage
 [ -z "$VER_OVR" ] || PLUGIN_VER=$VER_OVR
+
+# need FLAG VALUE REGEX WHAT: a value of another kind ends this script before it has written anything.
+need() {
+  local flag=$1 value=$2 regex=$3 what=$4
+  if ! [[ $value =~ $regex ]]; then
+    echo "ERROR: $flag takes $what, not '$value'" >&2
+    usage
+  fi
+}
+BOOL_RE='^(true|false)$'
+COUNT_RE='^(0|[1-9][0-9]*)$'
+AMOUNT_RE='^(0|[1-9][0-9]*)(\.[0-9]+)?$'
+need -p "$PR" "$COUNT_RE" "a non-negative integer"
+need -n "$ROUNDS" "$COUNT_RE" "a non-negative integer"
+need -f "$B_FOUND" "$COUNT_RE" "a non-negative integer"
+need -k "$B_CONF" "$COUNT_RE" "a non-negative integer"
+need -d "$DIRTY" "$BOOL_RE" "true or false"
+need -w "$WAIT_MIN" "$AMOUNT_RE" "a non-negative number"
+need -m "$WALL_MIN" "$AMOUNT_RE" "a non-negative number"
+need -u "$USD" "$AMOUNT_RE" "a non-negative number"
+[ "$HAS_FPG" = 0 ] || need -g "$FPG" "$BOOL_RE" "true or false"
+if [ "$HAS_ESCAPED" = 1 ]; then
+  case "$ESCAPED" in
+    true) ESCAPED_COUNT=1 ;;
+    false) ESCAPED_COUNT=0 ;;
+    *)
+      need -e "$ESCAPED" "$COUNT_RE" "true, false or a non-negative integer"
+      ESCAPED_COUNT=$ESCAPED ESCAPED=true
+      [ "$ESCAPED_COUNT" != 0 ] || ESCAPED=false ;;
+  esac
+fi
 
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
@@ -158,6 +212,8 @@ line=$(jq -nc \
   --argjson fpg "$FPG" \
   --arg ci "$CI_CLASS" \
   --argjson esc "$ESCAPED" \
+  --argjson escn "$ESCAPED_COUNT" \
+  --arg resolution "$RESOLUTION" \
   --argjson dirty "$DIRTY" \
   --argjson wmin "$WAIT_MIN" \
   --argjson wall "$WALL_MIN" \
@@ -169,10 +225,11 @@ line=$(jq -nc \
     ts: $ts, plugin_version: $ver, repo: $repo, slice_id: $slice, tier: $tier,
     pr: $pr, impl_combo: $combo, reviewer_combo: $reviewer,
     review_rounds: ($auto.rounds // $rounds), blockers_found: ($auto.found // $bf), blockers_confirmed: $bc,
-    first_push_green: $fpg, ci_failure_class: $ci, escaped_defect: $esc,
+    first_push_green: $fpg, ci_failure_class: $ci, escaped_defect: $esc, escaped_defects: $escn,
     dirty_conflict: $dirty, review_wait_min: $wmin, wall_clock_min: ($auto.wall // $wall),
     total_claude_usd: ($auto.usd // $usd), conflict_files: $hs, note: $note
-  }')
+  }
+  + (if $resolution != "" then {escape_resolution: $resolution} else {} end)')
 
 printf '%s\n' "$line" >>"$OUT_FILE"
 [ -z "$STATE_DIR" ] || printf '%s\n' "$line" >>"$STATE_DIR/outcomes.jsonl"

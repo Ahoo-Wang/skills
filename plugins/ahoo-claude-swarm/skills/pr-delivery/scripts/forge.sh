@@ -317,60 +317,69 @@ forge_create_pr() {
   printf '%s\t%s\n' "$pr_num" "$pr_url"
 }
 
-# Prints "<has_required_checks> <checks_determined>" (each 0 or 1).
-forge_check_required_checks() {
+# Prints the required status checks of a branch as one line of JSON: {"determined": bool, "names": [...]}. It is determined
+# only when every place that can require a check has answered in the expected form. The names are what is known in any case,
+# so an undetermined answer may hold some, and an empty list says that none is required only when it is determined.
+forge_required_check_names() {
   local forge=$1 base=$2 repo_slug=$3
-  local has_req=0 det=0
+  local found=''
 
   if [ "$forge" = "github" ]; then
+    # Classic branch protection, and rulesets: both apply.
+    local enc_base='' prot_ok=0 ruleset_ok=0 prot_names='[]' ruleset_names='[]' determined=false prot_err prot_raw ruleset_raw
     if [ -n "$repo_slug" ]; then
-      local prot_ok=0 ruleset_ok=0 prot_count=0 ruleset_count=0 prot_err prot_raw ruleset_raw
+      enc_base=$(jq -rn --arg s "$base" '$s | @uri') || enc_base=''
+    fi
+    if [ -n "$enc_base" ]; then
       prot_err=$(mktemp "${TMPDIR:-/tmp}/ship-prot.XXXXXX") || prot_err=''
-      if prot_raw=$(forge_gh api "repos/$repo_slug/branches/$base/protection/required_status_checks" \
-          --jq '((.checks // []) | length) + ((.contexts // []) | length)' 2>"${prot_err:-/dev/null}"); then
-        case "$prot_raw" in
-          ''|*[!0-9]*) ;;
-          *) prot_count=$prot_raw; prot_ok=1 ;;
-        esac
+      if prot_raw=$(forge_gh api "repos/$repo_slug/branches/$enc_base/protection/required_status_checks" \
+          --jq '[(.checks // [])[]?.context, (.contexts // [])[]?] | map(strings | select(. != "")) | unique' \
+          2>"${prot_err:-/dev/null}"); then
+        prot_names=$(printf '%s\n' "$prot_raw" | jq -sc '
+          if length == 1 and (.[0] | type) == "array" and all(.[0][]; type == "string") then .[0] else error("expected names") end
+        ' 2>/dev/null) || prot_names=''
+        [ -z "$prot_names" ] || prot_ok=1
       elif [ -n "$prot_err" ] && grep -qi 'Branch not protected' "$prot_err" 2>/dev/null; then
-        prot_count=0
         prot_ok=1
       fi
       [ -z "$prot_err" ] || rm -f "$prot_err"
-      if ruleset_raw=$(forge_gh api "repos/$repo_slug/rules/branches/$base" \
-          --jq '[.[]? | select(.type == "required_status_checks")] | length' 2>/dev/null); then
-        case "$ruleset_raw" in
-          ''|*[!0-9]*) ;;
-          *) ruleset_count=$ruleset_raw; ruleset_ok=1 ;;
-        esac
-      fi
-      if [ "$prot_ok" -eq 1 ] && [ "$ruleset_ok" -eq 1 ]; then
-        det=1
-      fi
-      if [ "$prot_count" -gt 0 ] || [ "$ruleset_count" -gt 0 ]; then
-        has_req=1
+      if ruleset_raw=$(forge_gh api --paginate "repos/$repo_slug/rules/branches/$enc_base" \
+          --jq '[.[]? | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context | strings | select(. != "")]' \
+          2>/dev/null); then
+        # One array for each page.
+        ruleset_names=$(printf '%s\n' "$ruleset_raw" | jq -sc '
+          if length >= 1 and all(.[]; type == "array") then (add | map(strings | select(. != "")) | unique) else error("not array") end
+        ' 2>/dev/null) || ruleset_names=''
+        [ -z "$ruleset_names" ] || ruleset_ok=1
       fi
     fi
+    if [ "$prot_ok" -eq 1 ] && [ "$ruleset_ok" -eq 1 ]; then
+      determined=true
+    fi
+    found=$(jq -nc --argjson determined "$determined" --argjson a "${prot_names:-[]}" --argjson b "${ruleset_names:-[]}" \
+      '{determined: $determined, names: ($a + $b | map(select(. != "")) | unique)}') || found=''
   else
     # Gitea (`gt`): rules apply in listed order; match `*` without crossing `/` (gobwas/glob semantics).
-    # Any rule with unsupported pattern syntax (e.g. `{...}` or `[...]`) returns undetermined (`0 0`).
-    local rules_json py_res
+    # Any rule with unsupported pattern syntax (e.g. `{...}` or `[...]`), or of another shape, makes it undetermined.
+    local rules_json
     if rules_json=$(forge_gt branch protection list --json rule,status_check_required,status_checks 2>/dev/null) && [ -n "$rules_json" ]; then
-      py_res=$(printf '%s\n' "$rules_json" | python3 -c '
+      found=$(printf '%s\n' "$rules_json" | python3 -B -I -S -c '
 import json, re, sys
 
 base = sys.argv[1]
+
+def answer(determined, names=()):
+    print(json.dumps({"determined": determined, "names": list(names)}, separators=(",", ":")))
+    sys.exit(0)
+
 try:
     rules = json.load(sys.stdin)
-    if rules is None:
-        print("0 1")
-        sys.exit(0)
-    if not isinstance(rules, list):
-        print("0 0")
-        sys.exit(0)
 except Exception:
-    print("0 0")
-    sys.exit(0)
+    answer(False)
+if rules is None:
+    answer(True)
+if not isinstance(rules, list):
+    answer(False)
 
 def compile_glob(pat):
     if any(ch in pat for ch in ("{", "}", "[", "]")):
@@ -396,26 +405,42 @@ def compile_glob(pat):
 
 for r in rules:
     if not isinstance(r, dict):
-        continue
-    pat = r.get("rule") or ""
+        answer(False)
+    pat = r.get("rule")
+    if not isinstance(pat, str):
+        answer(False)
     if not pat:
         continue
     rx = compile_glob(pat)
     if rx is None:
-        print("0 0")
-        sys.exit(0)
+        answer(False)
     if rx.match(base):
-        req = bool(r.get("status_check_required")) and len(r.get("status_checks") or []) > 0
-        print(("1 1") if req else ("0 1"))
-        sys.exit(0)
+        checks = r.get("status_checks") if r.get("status_check_required") else None
+        if checks is None:
+            answer(True)
+        if not isinstance(checks, list) or not all(isinstance(x, str) for x in checks):
+            answer(False)
+        answer(True, sorted({x for x in checks if x}))
 
-print("0 1")
-' "$base" 2>/dev/null) || py_res="0 0"
-      read -r has_req det <<<"$py_res"
+answer(True)
+' "$base" 2>/dev/null) || found=''
     fi
   fi
 
-  printf '%s %s\n' "${has_req:-0}" "${det:-0}"
+  if [ -z "$found" ]; then
+    found='{"determined":false,"names":[]}'
+  fi
+  printf '%s\n' "$found"
+}
+
+# Prints "<has_required_checks> <checks_determined>" (each 0 or 1), from forge_required_check_names.
+forge_check_required_checks() {
+  local found flags
+  found=$(forge_required_check_names "$1" "$2" "$3") || found=''
+  flags=$(printf '%s\n' "$found" | jq -r '
+    [(if (.names | length) > 0 then "1" else "0" end), (if .determined == true then "1" else "0" end)] | join(" ")
+  ' 2>/dev/null) || flags=''
+  printf '%s\n' "${flags:-0 0}"
 }
 
 # Enables squash auto-merge when required checks are confirmed; prints merge_mode or returns non-zero on refusal.
@@ -555,11 +580,17 @@ forge_list_open_prs_summary() {
 
 # Outputs normalized JSON array matching sync-outcomes.sh expectations.
 # For Gitea, commits/files/statusCheckRollup are null (unknown) rather than fabricated empty arrays.
+# GitHub counts up to 100 commits, with their authors, for each PR that could be listed, and refuses a query that could
+# hold too many nodes. So a long list comes without `commits`, which then are unknown as well.
 forge_list_merged_prs_json() {
   local forge=$1 base=$2 limit=$3
   if [ "$forge" = "github" ]; then
-    forge_gh pr list --state merged --base "$base" --limit "$limit" \
-      --json number,headRefName,headRefOid,mergedAt,commits,statusCheckRollup,files
+    local fields=number,headRefName,headRefOid,mergedAt,commits,statusCheckRollup,files
+    if [ "$limit" -gt 40 ]; then
+      fields=number,headRefName,headRefOid,mergedAt,statusCheckRollup,files
+      echo "NOTE: left out the commits of the merged PRs (limit $limit > 40) to stay below the GraphQL node limit of GitHub; commits_count is unknown for them" >&2
+    fi
+    forge_gh pr list --state merged --base "$base" --limit "$limit" --json "$fields"
   else
     forge_gt pr list --state merged --base "$base" --limit "$limit" \
       --json number,head,head_sha,merged_at \

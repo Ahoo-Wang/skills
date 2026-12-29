@@ -90,7 +90,15 @@ function recordCritic(work, baseRef, reportDir = TMP, { model = "gemini-4-neon-h
   return r;
 }
 
-function approve(work, file, more = {}, base = null, { record = true, defaultSlice = true, critic = true } = {}) {
+/** What the run ledger has of a slice that an implement run has built, whatever its branch was called then. */
+function seedImplement(work, sliceId) {
+  const ledger = path.join(work, ".git/collab/telemetry/runs.jsonl");
+  fs.mkdirSync(path.dirname(ledger), { recursive: true });
+  fs.appendFileSync(ledger, `${JSON.stringify({ role: "implement", status: "ok", slice_id: sliceId, branch: "" })}\n`);
+}
+
+/** The default slice counts as implemented already, unless `routed` is false. */
+function approve(work, file, more = {}, base = null, { record = true, defaultSlice = true, critic = true, routed = true } = {}) {
   const branch = git(work, "branch", "--show-current");
   const baseRef = base ?? (git(work, "for-each-ref", "refs/remotes/origin/main") ? "origin/main" : "main");
   const cbEnv = { ...process.env, AHOO_SWARM_STATE_DIR: path.join(TMP, "cb-global-state") };
@@ -108,6 +116,7 @@ function approve(work, file, more = {}, base = null, { record = true, defaultSli
         path.join(slicesDir, "s-default.json"),
         JSON.stringify({ slice_id: "s-default", tier: "T2-localized", branch, allowed_paths: ["**"] }),
       );
+      if (routed) seedImplement(work, "s-default");
     }
   }
   const bind = JSON.parse(runCb("binding", "--base", baseRef, "--branch", branch).stdout);
@@ -123,6 +132,9 @@ function approve(work, file, more = {}, base = null, { record = true, defaultSli
     open_minor: 0,
     not_checked_count: 0,
     not_checked_material: 0,
+    reviewed_files_count: 1,
+    minor_undisposed: 0,
+    open_suspected: 0,
     independence: more.role === "rereview" ? "resumed" : "fresh",
     model: "claude-opus-5-6",
     actual_models: ["claude-opus-5-6"],
@@ -349,6 +361,89 @@ describe("ahoo-claude-swarm scripts", () => {
     const listed = spawnSync(SCRIPTS.claim, ["list"], { cwd: work, encoding: "utf8" });
     assert.equal(listed.status, 0);
     assert.match(listed.stdout, /ORPHANED_NO_CLAIM_JSON/);
+  });
+
+  test("W3-R20-02: claim.sh backs off from paths that another branch has claimed, and releases a live claim to its owner only", () => {
+    const { work } = makeRepoWithOrigin("claim-overlap");
+    const claims = path.join(work, ".git/collab/claims");
+    const claim = (...args) => spawnSync(SCRIPTS.claim, args, { cwd: work, encoding: "utf8" });
+    const claimFile = (bucket) => path.join(claims, bucket, "claim.json");
+    const must = (...args) => {
+      const r = claim(...args);
+      assert.equal(r.status, 0, `${args}: ${r.stdout}${r.stderr}`);
+      return r;
+    };
+    /** Gives a claim another end, as if that much time had gone by. */
+    const expire = (bucket) => {
+      const data = JSON.parse(fs.readFileSync(claimFile(bucket), "utf8"));
+      fs.writeFileSync(claimFile(bucket), JSON.stringify({ ...data, expires_at: 1 }));
+    };
+
+    // 1. Overlapping paths in another bucket.
+    must("acquire", "api", "lane-1", "feat/a", "60", "src/api/**", "docs/api.md");
+    assert.deepEqual(JSON.parse(fs.readFileSync(claimFile("api"), "utf8")).paths, ["src/api/**", "docs/api.md"]);
+    assert.deepEqual(fs.readdirSync(path.join(claims, "api")), ["claim.json"], "nothing else is left in the lock");
+    for (const pattern of ["src/api/routes.py", "src/api", "src/**", "src/*", "**", "docs", "docs/*.md", "*/api.md"]) {
+      const r = claim("acquire", "other", "lane-2", "feat/b", "60", "lib/x.py", pattern);
+      assert.equal(r.status, 75, `${pattern}: ${r.stdout}${r.stderr}`);
+      assert.equal(r.stdout, "", pattern);
+      assert.match(r.stderr, /^CLAIM_OVERLAP bucket=api owner=lane-1 branch=feat\/a existing=\S+ requested=/m, pattern);
+      assert.equal(fs.existsSync(path.join(claims, "other")), false, `${pattern}: it takes its own claim back`);
+      assert.equal(fs.existsSync(claimFile("api")), true, pattern);
+    }
+    for (const pattern of ["src/apix/a.py", "src/web/**", "docs/api.md.bak", "*.json", "README.md"]) {
+      must("acquire", "other", "lane-2", "feat/b", "60", pattern);
+      must("release", "other", "lane-2");
+    }
+    // One of the same branch, by whatever name, is no conflict; neither is one that names no paths, or has expired.
+    must("acquire", "same", "lane-3", "refs/heads/feat/a", "60", "src/api/routes.py");
+    must("release", "same", "lane-3");
+    must("acquire", "pathless", "lane-2", "feat/b");
+    expire("api");
+    must("acquire", "late", "lane-2", "feat/b", "60", "src/api/routes.py");
+    must("release", "late", "lane-2");
+
+    // What cannot be compared claims nothing.
+    let r = claim("acquire", "bad", "lane-2", "feat/b", "60", "../etc");
+    assert.equal(r.status, 64, r.stdout + r.stderr);
+    fs.writeFileSync(claimFile("api"), "{torn");
+    r = claim("acquire", "bad", "lane-2", "feat/b", "60", "lib/x.py");
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /unreadable claim file: .*api\/claim\.json/);
+    assert.equal(fs.existsSync(path.join(claims, "bad")), false);
+
+    // 2. A live claim belongs to its owner.
+    must("acquire", "mine", "lane-1", "feat/a", "60");
+    for (const owner of [[], [""], ["lane-2"]]) {
+      r = claim("release", "mine", ...owner);
+      assert.equal(r.status, 1, `${owner}: ${r.stdout}${r.stderr}`);
+      assert.equal(fs.existsSync(claimFile("mine")), true);
+    }
+    must("release", "mine", "lane-1");
+    assert.equal(fs.existsSync(path.join(claims, "mine")), false);
+
+    // 3. One that has expired, has no claim.json or cannot be read goes without its owner.
+    must("acquire", "old", "lane-1", "feat/a", "60");
+    expire("old");
+    must("release", "old");
+    must("acquire", "old", "lane-1", "feat/a", "60");
+    expire("old");
+    must("release", "old", "lane-2");
+    fs.mkdirSync(path.join(claims, "orphan"));
+    must("release", "orphan");
+    must("release", "api"); // torn above
+    for (const bucket of ["old", "orphan", "api"]) assert.equal(fs.existsSync(path.join(claims, bucket)), false, bucket);
+
+    // 4. Owners and branches are plain names.
+    for (const bad of ["", "-lane", "lane 1", "lane\n1", "lane;rm", "$(id)", "a".repeat(129)]) {
+      const label = JSON.stringify(bad);
+      assert.equal(claim("acquire", "b-1", bad, "feat/a").status, 64, `owner ${label}`);
+      assert.equal(claim("acquire", "b-1", "lane-1", bad).status, 64, `branch ${label}`);
+      assert.equal(claim("renew", "b-1", bad).status, 64, `renewed by ${label}`);
+      if (bad) assert.equal(claim("release", "b-1", bad).status, 64, `released by ${label}`);
+    }
+    assert.equal(fs.existsSync(path.join(claims, "b-1")), false);
+    must("acquire", "b-1", "agent@host:1/x+y", "a".repeat(128));
   });
 
   test("reconcile.sh survives spaces in path, missing worktrees, empty runs/, offline gh, and sorts 11 receipts newest-first (F7, F23)", () => {
@@ -761,6 +856,7 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.match(r.stdout, /"total_cost_usd": 7\.37/);
     assert.match(r.stdout, /"synced_prs": 2/);
     assert.match(r.stdout, /"total_claude_usd": 6\.62/);
+    assert.match(r.stdout, /"informational": \{\s*"rereview_cache_hit_pct": 95\.5\s*\}/);
 
     // retro.sh reports running-max delta_p50_usd=1.07, delta_p95_usd=1.5 (NOT 4.3!), session_p95_usd=5.37
     r = spawnSync(SCRIPTS.retro, ["--sync"], { cwd: work, env, encoding: "utf8" });
@@ -768,6 +864,8 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.match(r.stdout, /"delta_p50_usd": 1\.07/);
     assert.match(r.stdout, /"delta_p95_usd": 1\.5/);
     assert.match(r.stdout, /"session_p95_usd": 5\.37/);
+    assert.doesNotMatch(r.stdout, /recommended_cap_usd|RECOMMENDED CAP/);
+    assert.match(r.stdout, /"low_cache_hit_info": false/);
     assert.match(r.stdout, /PER-MODEL x ROLE BREAKDOWN/);
   });
 
@@ -782,6 +880,16 @@ describe("ahoo-claude-swarm scripts", () => {
     const body = path.join(TMP, "ship-v13-body.md");
     fs.writeFileSync(body, "Clean PR summary.\n");
 
+    // What the forges say of the PR that was just opened, which has to be this one before auto-merge goes on.
+    const ghView = (number) => JSON.stringify({
+      number, state: "OPEN", headRefName: "feat/ship-test", baseRefName: "main", headRefOid: headSha,
+      isCrossRepository: false, autoMergeRequest: null, url: `https://github.com/org/repo/pull/${number}`,
+    });
+    const gtView = (number) => JSON.stringify({
+      number, state: "open", merged: false, head: "feat/ship-test", base: "main", head_sha: headSha, head_repo: "org/repo",
+      url: `https://gitea.example.com/org/repo/pulls/${number}`,
+    });
+
     // 1. Unbound receipt -> ship.sh rejects (exit 1) and does NOT push branch to origin
     fs.writeFileSync(receipt, JSON.stringify({ role: "review", status: "ok", verdict: "approved", open_blocking: 0, tree: "wrong", patch_id: "wrong" }));
     const binGhProt = makeStubBin(
@@ -789,9 +897,10 @@ describe("ahoo-claude-swarm scripts", () => {
       `case "$1 $2" in
         "pr list") echo '[]' ;;
         "pr create") echo 'https://github.com/org/repo/pull/101' ;;
+        "pr view") echo '${ghView(101)}' ;;
         "repo view") echo 'org/repo' ;;
-        "api repos/org/repo/branches/main/protection/required_status_checks") echo '1' ;;
-        "api repos/org/repo/rules/branches/main") echo '0' ;;
+        "api repos/org/repo/branches/main/protection/required_status_checks") echo '["ci"]' ;;
+        "api --paginate") [ "$3" = "repos/org/repo/rules/branches/main" ] && echo '[]' ;;
         "pr merge")
           echo "$*" > "${TMP}/gh-merge-args.txt"
           echo "merged" ;;
@@ -856,7 +965,7 @@ describe("ahoo-claude-swarm scripts", () => {
         "pr create") echo 'https://github.com/org/repo/pull/102' ;;
         "repo view") echo 'org/repo' ;;
         "api repos/org/repo/branches/main/protection/required_status_checks") echo 'Branch not protected' >&2; exit 1 ;;
-        "api repos/org/repo/rules/branches/main") echo '0' ;;
+        "api --paginate") [ "$3" = "repos/org/repo/rules/branches/main" ] && echo '[]' ;;
         *) echo "unexpected gh: $*" >&2; exit 1 ;;
       esac`,
     );
@@ -867,6 +976,7 @@ describe("ahoo-claude-swarm scripts", () => {
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /SHIPPED pr=#102 .* mode=open_manual forge=github/);
+    assert.match(r.stderr, /NOTE: base branch 'main' has no required status checks/);
 
     // 5. Gitea (`gt`) protected branch -> verifies --no-input, head_sha, then schedules --auto --yes (no --match-head-commit)
     const binGt = path.join(TMP, "bin-ship-gt");
@@ -881,7 +991,8 @@ describe("ahoo-claude-swarm scripts", () => {
         "pr create") echo '{"number":13,"url":"https://gitea.example.com/org/repo/pulls/13"}' ;;
         "repo view") echo 'org/repo' ;;
         "branch protection") echo '[{"rule":"main","status_check_required":true,"status_checks":["ci"]}]' ;;
-        "pr view") echo '${headSha}' ;;
+        "pr view") case "$*" in *--jq*) echo '${headSha}' ;; *) echo '${gtView(13)}' ;; esac ;;
+        "pr timeline") echo 'null' ;;
         "pr merge")
           echo "$*" > "${TMP}/gt-merge-args.txt"
           echo "scheduled" ;;
@@ -907,9 +1018,10 @@ describe("ahoo-claude-swarm scripts", () => {
       `case "$1 $2" in
         "pr list") echo '[]' ;;
         "pr create") echo 'https://github.com/org/repo/pull/103' ;;
+        "pr view") echo '${ghView(103)}' ;;
         "repo view") echo 'org/repo' ;;
-        "api repos/org/repo/branches/main/protection/required_status_checks") echo '1' ;;
-        "api repos/org/repo/rules/branches/main") echo '0' ;;
+        "api repos/org/repo/branches/main/protection/required_status_checks") echo '[]' ;;
+        "api --paginate") [ "$3" = "repos/org/repo/rules/branches/main" ] && printf '["ci"]\\n["lint"]\\n' ;;
         "pr merge") echo "auto-merge disabled" >&2; exit 1 ;;
       esac`,
     );
@@ -933,7 +1045,8 @@ describe("ahoo-claude-swarm scripts", () => {
         "pr create") echo '{"number":14,"url":"https://gitea.example.com/org/repo/pulls/14"}' ;;
         "repo view") echo 'org/repo' ;;
         "branch protection") echo '[{"rule":"main","status_check_required":true,"status_checks":["ci"]}]' ;;
-        "pr view") echo '${headSha}' ;;
+        "pr view") case "$*" in *--jq*) echo '${headSha}' ;; *) echo '${gtView(14)}' ;; esac ;;
+        "pr timeline") echo 'null' ;;
         "pr merge") echo "forbidden" >&2; exit 1 ;;
       esac
       `,
@@ -963,6 +1076,9 @@ describe("ahoo-claude-swarm scripts", () => {
     git(work, "commit", "-qm", "edit multiple paths");
     const receipt = path.join(TMP, "slice-receipt.json");
     approve(work, receipt);
+    // A slice file without an id goes by its name. These two are to pass the gate, and lie outside of .git/collab/slices.
+    seedImplement(work, "slice-ok");
+    seedImplement(work, "slice-hyphen-bracket");
 
     const sliceOk = path.join(TMP, "slice-ok.json");
     fs.writeFileSync(sliceOk, JSON.stringify({ tier: "T2-localized", allowed_paths: [".gitignore", "src/core", "app/[slug]", "svc/secrets"], forbidden_paths: ["src/core/secret.kt"] }));
@@ -1195,9 +1311,10 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.mkdirSync(binClaude, { recursive: true });
     fs.writeFileSync(
       path.join(binClaude, "claude"),
-      '#!/usr/bin/env bash\necho \'{"subtype":"success","is_error":false,"total_cost_usd":1.0,"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":0},"modelUsage":{"claude-opus-5-6":{}},"structured_output":{"verdict":"approved","summary":"ok","findings":[],"checked_sound":[],"not_checked":[]}}\'\n',
+      '#!/usr/bin/env bash\necho \'{"subtype":"success","is_error":false,"total_cost_usd":1.0,"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":0},"modelUsage":{"claude-opus-5-6":{}},"structured_output":{"verdict":"approved","summary":"ok","findings":[],"checked_sound":[],"reviewed_files":["app.py","extra.txt"],"not_checked":[]}}\'\n',
       { mode: 0o755 },
     );
+    seedImplement(work, "s-multi");
     fs.mkdirSync(path.join(work, ".git/collab/slices"), { recursive: true });
     fs.writeFileSync(
       path.join(work, ".git/collab/slices/s-multi.json"),
@@ -1231,7 +1348,7 @@ describe("ahoo-claude-swarm scripts", () => {
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
 
-    // Resume records integer resume_gap_sec; retro.sh separates expired (>3600s) TTL from low_cache_hit_alert
+    // Resume records integer resume_gap_sec; retro.sh separates expired (>3600s) TTL from low_cache_hit_info
     const outR2 = path.join(TMP, "out-multi-r2");
     r = spawnSync(SCRIPTS.claudeRun, ["rereview", "-r", sid, "-M", "origin/main", "-s", FINDINGS_SCHEMA, "-C", work, "-p", prompt, "-o", outR2], {
       cwd: TMP,
@@ -1243,7 +1360,7 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(typeof r2Rec.resume_gap_sec, "number");
     assert.ok(r2Rec.resume_gap_sec >= 0 && r2Rec.resume_gap_sec < 60);
 
-    // Append an expired-TTL (>3600s) low-cache rereview row -> must NOT flip low_cache_hit_alert to true
+    // Append an expired-TTL (>3600s) low-cache rereview row -> must NOT flip low_cache_hit_info to true
     fs.appendFileSync(
       path.join(stateDir, "runs.jsonl"),
       `${JSON.stringify({ ts: "2026-12-26T06:00:00Z", role: "rereview", status: "ok", session_id: sid, resume_gap_sec: 4000, cache_hit_pct: 10.0, session_cost_usd: 2.0 })}\n`,
@@ -1251,7 +1368,8 @@ describe("ahoo-claude-swarm scripts", () => {
     r = spawnSync(SCRIPTS.retro, ["--global"], { cwd: work, env: { ...process.env, AHOO_SWARM_STATE_DIR: stateDir }, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /"rereview_expired_ttl_runs": 1/);
-    assert.match(r.stdout, /"low_cache_hit_alert": false/);
+    assert.match(r.stdout, /"low_cache_hit_info": false/);
+    assert.doesNotMatch(r.stdout, /low_cache_hit_alert/);
 
     // Python3 timeout fallback when neither timeout nor gtimeout is on PATH:
     // (a) stdin prompt is forwarded verbatim to claude on success, and (b) slow claude exits status=timeout

@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # claim.sh — Atomic mkdir hotspot-bucket locks in $(git rev-parse --git-common-dir)/collab/claims/
 # Works on macOS without flock; never committable to git.
+# A claim that names paths backs off (exit 75) when they overlap with those of a live claim of another branch, whatever its
+# bucket. claim-check.py decides that, and ship-gate.sh asks it again for what a branch has changed.
+# While a claim is live, only its owner releases it. One that has expired, cannot be read or has no claim.json may go.
 set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
   claim.sh acquire <bucket> <owner> <branch> [ttl-minutes=120] [path ...]
   claim.sh renew   <bucket> <owner> [ttl-minutes=120]
-  claim.sh release <bucket> [owner]
+  claim.sh release <bucket> [owner]      (a live claim needs its owner)
   claim.sh list
   claim.sh prune-expired
 EOF
@@ -23,6 +28,16 @@ validate_bucket() {
       exit 64
       ;;
   esac
+}
+
+# validate_ident WHAT VALUE: owners and branches end up in the messages and claims that other agents read.
+validate_ident() {
+  local what=$1 value=$2 LC_ALL=C
+  local ident_re='^[A-Za-z0-9][A-Za-z0-9._@:/+-]{0,127}$'
+  if ! [[ $value =~ $ident_re ]]; then
+    echo "ERROR: invalid $what '$value' (must match $ident_re)" >&2
+    exit 64
+  fi
 }
 
 validate_ttl() {
@@ -49,6 +64,8 @@ case "$CMD" in
     [ $# -ge 3 ] || usage
     BUCKET=$1 OWNER=$2 BRANCH=$3
     validate_bucket "$BUCKET"
+    validate_ident owner "$OWNER"
+    validate_ident branch "$BRANCH"
     TTL_MIN=${4:-120}
     validate_ttl "$TTL_MIN"
     shift 3
@@ -69,12 +86,29 @@ case "$CMD" in
       fi
       exit 75
     fi
+    # Moved into its place, so that nobody who compares claims meanwhile reads half of it.
     if ! jq -n --arg b "$BUCKET" --arg o "$OWNER" --arg br "$BRANCH" \
          --argjson now "$NOW" --argjson exp "$EXP" --argjson paths "$PATHS_JSON" \
          '{bucket:$b, owner:$o, branch:$br, acquired_at:$now, expires_at:$exp, paths:$paths}' \
-         >"$LOCK_DIR/claim.json"; then
+         >"$LOCK_DIR/claim.json.tmp" || ! mv "$LOCK_DIR/claim.json.tmp" "$LOCK_DIR/claim.json"; then
       rm -rf "$LOCK_DIR"
       exit 1
+    fi
+    # Only now that others can see this claim: of two that begin at the same time, at least one sees the other.
+    if [ $# -gt 0 ]; then
+      overlap_rc=0
+      overlap_out=$(python3 -B -I -S "$SCRIPT_DIR/claim-check.py" overlap --claims-dir "$CLAIMS_DIR" \
+        --bucket "$BUCKET" --branch "$BRANCH" -- "$@") || overlap_rc=$?
+      if [ "$overlap_rc" -ne 0 ]; then
+        rm -rf "$LOCK_DIR"
+        if [ "$overlap_rc" -eq 75 ]; then
+          echo "CONFLICT: paths of bucket '$BUCKET' overlap with a live claim:" >&2
+        else
+          echo "ERROR: cannot compare the paths of bucket '$BUCKET' with the other claims; claimed nothing" >&2
+        fi
+        [ -z "$overlap_out" ] || printf '%s\n' "$overlap_out" >&2
+        exit "$overlap_rc"
+      fi
     fi
     echo "CLAIMED $BUCKET owner=$OWNER branch=$BRANCH"
     ;;
@@ -82,6 +116,7 @@ case "$CMD" in
     [ $# -ge 2 ] || usage
     BUCKET=$1 OWNER=$2 TTL_MIN=${3:-120}
     validate_bucket "$BUCKET"
+    validate_ident owner "$OWNER"
     validate_ttl "$TTL_MIN"
     LOCK_DIR="$CLAIMS_DIR/$BUCKET"
     [ -f "$LOCK_DIR/claim.json" ] || { echo "ERROR: no claim for $BUCKET" >&2; exit 1; }
@@ -96,11 +131,18 @@ case "$CMD" in
     [ $# -ge 1 ] || usage
     BUCKET=$1 OWNER=${2:-}
     validate_bucket "$BUCKET"
+    [ -z "$OWNER" ] || validate_ident owner "$OWNER"
     LOCK_DIR="$CLAIMS_DIR/$BUCKET"
     [ -d "$LOCK_DIR" ] || { echo "NOT_CLAIMED $BUCKET"; exit 0; }
-    if [ -n "$OWNER" ] && [ -f "$LOCK_DIR/claim.json" ]; then
-      CUR_OWNER=$(jq -r '.owner' "$LOCK_DIR/claim.json")
-      [ "$CUR_OWNER" = "$OWNER" ] || { echo "ERROR: $BUCKET owned by $CUR_OWNER, not $OWNER" >&2; exit 1; }
+    if [ -f "$LOCK_DIR/claim.json" ]; then
+      # A claim whose end cannot be read protects nobody, so it goes like one that has expired.
+      EXP=$(jq -r '.expires_at // 0 | floor' "$LOCK_DIR/claim.json" 2>/dev/null || echo 0)
+      case "$EXP" in ''|*[!0-9]*) EXP=0 ;; esac
+      if [ "$EXP" -ge "$(now_epoch)" ]; then
+        [ -n "$OWNER" ] || { echo "ERROR: releasing live claim '$BUCKET' requires its owner" >&2; exit 1; }
+        CUR_OWNER=$(jq -r '.owner // ""' "$LOCK_DIR/claim.json")
+        [ "$CUR_OWNER" = "$OWNER" ] || { echo "ERROR: $BUCKET owned by $CUR_OWNER, not $OWNER" >&2; exit 1; }
+      fi
     fi
     rm -rf "$LOCK_DIR"
     echo "RELEASED $BUCKET"
