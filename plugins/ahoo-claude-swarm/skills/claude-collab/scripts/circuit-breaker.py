@@ -544,6 +544,13 @@ SECURITY_CONFIG_RE = re.compile(
     r"\A(?:[\w.-]*[._-])?(?:security|auth|authn|authz|oauth2?|oidc|saml|rbac|acl|iam|permissions?|cors|csp)"
     r"(?:[._-][\w.-]*)?\.(?:json|jsonc|json5|ya?ml|toml|xml|properties|conf|ini|cfg)\Z"
 )
+# Of these, what a forge or a tool reads at this very place of the repository, whatever the file is called. deploy.test.yml
+# is a workflow like any other, and no test.
+ALWAYS_LIVE_RE = re.compile(
+    r"\A\.github/(?:workflows|actions)/.+|\A\.(?:gitea|forgejo)/workflows/.+|\A\.circleci/.+"
+    r"|\A\.gitlab-ci\.ya?ml\Z|\Aazure-pipelines\.ya?ml\Z|\A(?:\.github/)?codeowners\Z|\A\.claude/settings[\w.-]*\.json\Z",
+    re.DOTALL,
+)
 TRANSLATION_DIRS = frozenset("locales locale i18n l10n lang langs translations".split())
 DOCUMENT_EXTENSIONS = frozenset("md mdx markdown rst adoc txt png jpg jpeg gif svg webp".split())
 
@@ -553,11 +560,17 @@ def _lower_extension(lower: str) -> str:
     return lower.rpartition(".")[2] if "." in lower.lstrip(".") else ""
 
 
-def sensitive_kind(rel: str) -> str:
-    """What kind of sensitive configuration a path of the worktree is: ci, build, infra, control, security, or ""."""
+def _rule_path(rel: str) -> str:
+    """A path of the worktree as the rules of sensitive configuration look at it: in small letters, without a leading ./"""
     path = rel.lower()
     while path.startswith("./"):
         path = path[2:]
+    return path
+
+
+def sensitive_kind(rel: str) -> str:
+    """What kind of sensitive configuration a path of the worktree is: ci, build, infra, control, security, or ""."""
+    path = _rule_path(rel)
     *directories, base = path.split("/")
     if _lower_extension(base) in DOCUMENT_EXTENSIONS:
         return ""
@@ -735,11 +748,12 @@ def classify_path(
     base = os.path.basename(rel)
     lower = base.lower()
 
-    # 2. Sensitive configuration, unless it lies among tests or is named like one. What a slice declares to be tests
-    # does not count here: a contract could take its own workflow out of sight with it.
+    # 2. Sensitive configuration, unless it lies among tests or is named like one, and is not live where it is all the same.
+    # What a slice declares to be tests does not count here: a contract could take its own workflow out of sight with it.
     layout = _by_layout(rel)
     if sensitive_kind(rel):
-        return (True, "sensitive_config") if layout in ("", "jvm_source_set") else (False, layout)
+        is_live = layout in ("", "jvm_source_set") or bool(ALWAYS_LIVE_RE.search(_rule_path(rel)))
+        return (True, "sensitive_config") if is_live else (False, layout)
 
     # 3. Documents, data, configuration, and build scripts.
     if _lower_extension(lower) in NON_SOURCE_EXTENSIONS or lower in NON_SOURCE_NAMES or NON_SOURCE_NAME_RE.search(base):
@@ -1362,9 +1376,24 @@ def _branch_log(gitdir: str, branch: str) -> list[tuple[str, int, str]]:
     return [(sha, int(seconds), message) for sha, seconds, message in rows]
 
 
-# What the reflog of a branch says of a commit that was made there. That a branch was moved to one, as by `git reset`,
-# `git branch -f` or a fast-forward, does not tell who has made it.
-_AUTHORED_RE = re.compile(r"(?:commit|cherry-pick|revert|rebase|am|merge|pull)\b(?!.*: Fast-forward\Z)")
+def _logged_branches(gitdir: str) -> set[str]:
+    """The names of the local branches that have a reflog, found without git. Not for a reftable, which has no such files."""
+    top = os.path.join(gitdir, "logs", "refs", "heads")
+    return {os.path.join(place, name)[len(top) + 1 :] for place, _, names in os.walk(top) for name in names}
+
+
+# What the reflog of a branch may say of a commit that was made there, for _is_making() alone. A cherry-pick copies one that
+# is there already, also when `git commit` has to finish it.
+_AUTHORED_RE = re.compile(r"(?:commit(?! \(cherry-pick\))|revert|rebase|am|merge|pull)\b")
+
+
+def _is_making(message: str, sha: str) -> bool:
+    """Whether a line of a reflog, which has brought a branch to `sha`, says that this commit was made there.
+
+    That a branch was moved to one, as by `git reset`, `git branch -f`, a fast-forward or a rebase onto this very commit,
+    does not tell who has made it.
+    """
+    return bool(_AUTHORED_RE.match(message)) and not message.lower().endswith((": fast-forward", " onto " + sha))
 
 
 def _was_cut_here(gitdir: str, sha: str, own_branches: set[str]) -> bool:
@@ -1388,7 +1417,7 @@ def _was_cut_here(gitdir: str, sha: str, own_branches: set[str]) -> bool:
             if at != sha or message in from_here:
                 continue
             # Within one second nobody can tell which of two branches was created first.
-            if seconds < created or (seconds == created and _AUTHORED_RE.match(message)):
+            if seconds < created or (seconds == created and _is_making(message, sha)):
                 return True
     return False
 
@@ -1398,11 +1427,15 @@ _MOVED_RE = re.compile(r"Branch: (?:renamed|copied) refs/heads/(\S+) to ")
 
 
 def _was_made_here(
-    gitdir: str, sha: str, own_branches: set[str], their_branches: set[str], logs: dict | None = None
+    gitdir: str, sha: str, own_branches: set[str], their_branches: set[str], logs: dict | None = None, alone: bool = True
 ) -> bool:
     """Whether the reflogs prove that a commit was made on one of `own_branches`, and that the others only came to it.
 
-    Who records a commit first need not have made it. What the reflogs do not tell is a no. `logs` keeps what was read.
+    Who records a commit first need not have made it. A branch has made it only when that is how it came to it at first:
+    one that was cut or reset there may land there once more, by a rebase that drops what was built since. No line before
+    that one may be newer, and the branch has to be there before the others came to it, because GIT_COMMITTER_DATE dates a
+    line as one likes. With `alone`, no third branch that is still there may say that it was made there either. What the
+    reflogs do not tell is a no. `logs` keeps what was read.
     """
     logs = {} if logs is None else logs
 
@@ -1411,22 +1444,46 @@ def _was_made_here(
             logs[name] = _branch_log(gitdir, name)
         return logs[name]
 
-    def is_making(message: str) -> bool:
-        # `git cherry-pick --ff`, and a rebase onto this very commit, only move the branch there.
-        return bool(_AUTHORED_RE.match(message)) and not message.lower().endswith((": fast-forward", " onto " + sha))
-
-    own = [row for name in sorted(own_branches) for row in log_of(name)]
-    made = [seconds for at, seconds, message in own if at == sha and is_making(message)]
+    own = [log_of(name) for name in sorted(own_branches)]
+    created, made = [], []
+    for log in own:
+        first = next((n for n, (at, _, _) in enumerate(log) if at == sha), None)
+        if first is None:
+            continue
+        times = [seconds for _, seconds, _ in log[: first + 1]]
+        if not _is_making(log[first][2], sha) or times != sorted(times):
+            return False
+        created.append(times[0])
+        made.append(times[-1])
     if not made:
         return False
     theirs = [log_of(name) for name in sorted(their_branches)]
     if not theirs or not all(theirs):
         return False
-    moved = (_MOVED_RE.match(message) for _, _, message in own)
+    moved = (_MOVED_RE.match(message) for log in own for _, _, message in log)
     if any(m is not None and m.group(1) in their_branches for m in moved):
         return False
     came = [(seconds, message) for log in theirs for at, seconds, message in log if at == sha]
-    return bool(came) and all(seconds >= min(made) and not _AUTHORED_RE.match(message) for seconds, message in came)
+    if not came or any(seconds < min(made) or _is_making(message, sha) for seconds, message in came):
+        return False
+    if max(created) > min(seconds for seconds, _ in came):
+        return False
+    if not alone:
+        return True
+    # Hooks ask this on every call, so git runs only where nobody else can read the reflogs.
+    is_reftable = _is_reftable(gitdir)
+    key = ("contains", sha) if is_reftable else ("logged",)
+    if key not in logs:
+        if is_reftable:
+            listing = _git_line(gitdir, "for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads")
+            logs[key] = {norm_branch(line) for line in listing.splitlines()}
+        else:
+            logs[key] = _logged_branches(gitdir)
+    for name in sorted(logs[key] - own_branches - {""}):
+        if any(at == sha and _is_making(message, sha) for at, _, message in log_of(name)):
+            if is_reftable or _resolve_ref(gitdir, "refs/heads/" + name):  # a branch that is gone may leave its reflog behind
+                return False
+    return True
 
 
 def _is_work_of_another(scopes: list[dict], own_path: str, entry: dict, where: str, own_branches: set[str]) -> bool:
@@ -2194,8 +2251,9 @@ def _inherited(run: dict, scopes: list[dict], path: str, related=frozenset()) ->
                 mine = own_patches[patch_id] if patch_id in own_patches else own_shas[sha]
                 # Without a time it is from an earlier version, and so before any that has one.
                 if (mine or 0) < (_first_seen(head) or 0) or (fork_shas and mine is None):
-                    # Seen here first, but made there: then it is this branch that was cut from the other one.
-                    return not _was_made_here(gitdir, sha, their_branches, own_branches, logs)
+                    # Seen here first, but made there: then it is this branch that was cut from the other one. Whether a
+                    # third branch claims it as well does not matter: `git branch -c` makes one, and it is not ours for that.
+                    return not _was_made_here(gitdir, sha, their_branches, own_branches, logs, alone=False)
             return is_made_here(head)
 
         def is_foreign(head) -> bool:
@@ -2549,8 +2607,8 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
     """Snapshot the slice in `st` (which the caller may or may not save), and describe it.
 
     From the first touch on, the tier can only be raised, and `test_paths` and `base_sha` stay what they were. A base that
-    is named only when this work was seen on some commit already is not noted down any more. A slice that waits for a run
-    is open, whatever has closed it before.
+    is named only when this work was seen on some commit already is not noted down any more, and counts for nothing: it
+    could hide what was committed before it. A slice that waits for a run is open, whatever has closed it before.
     Without `set_current`, the slice that holds the scope goes on holding it.
     """
     sid = info["slice_id"]
@@ -2603,7 +2661,7 @@ def _touch_slice(st: dict, info: dict, gitdir: str, branches: set, set_current: 
         "closed": bool(entry.get("closed")),
         "live_tier": info["tier"],
         "test_paths": entry["test_paths"],
-        "base_sha": info.get("base_sha") or "",
+        "base_sha": entry.get("base_sha") or "",  # never that of the file, which may be a later one by now
         "file": info.get("file"),
         "contract_sha256": info.get("contract_sha256") or "",
     }
@@ -3214,7 +3272,11 @@ def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
             reason += _asked_by(waiting.get("arch_required"))
         return guard("architect_routing", "architect", reason, waiting)
     held = active if active is not None else view["settled"]
-    if role == "implement" and held is not None and not held["routed"] and tier_rank(held["tier"]) < 4 and _checkout(run) is not None:
+    # Whoever goes on with the run that was only cut short finds in the worktree what that one has built, and was let go for.
+    cut = st.get("continuation")
+    goes_on = bool(run.get("resume")) and isinstance(cut, dict) and run["resume"] == cut.get("session_id")
+    is_unbuilt = held is not None and not held["routed"] and tier_rank(held["tier"]) < 4
+    if role == "implement" and is_unbuilt and not goes_on and _checkout(run) is not None:
         # What was changed before the first implement run may ask for a design as well, whatever tier the contract names. On
         # a copy: a run that is let go keeps the tier of its slice. Whatever git cannot tell asks for nothing.
         about = dict(held)

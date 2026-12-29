@@ -1633,7 +1633,8 @@ _CODE_STATE_RE = {
     name: re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])") for name in _STATE_NAMES
 }
 _USER_VARIABLES = (
-    "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "AHOO_SWARM_PASS_ENV", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+    "AHOO_SWARM_SKIP_PUSH_GATE", "AHOO_SWARM_TEST_HOME", "AHOO_SWARM_PASS_ENV", "AHOO_SWARM_REQUIRED_CHECKS",
+    "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
 )
 # Whoever sets HOME for one of these has it read other lists and write its records elsewhere, and with the others git or gh
 # asks another configuration or repository.

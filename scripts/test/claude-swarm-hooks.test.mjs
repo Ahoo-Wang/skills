@@ -2164,6 +2164,24 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     }
   });
 
+  test("F-05: which checks a base branch has to require is for the user to say", () => {
+    const VARIABLE = /^AHOO_SWARM_REQUIRED_CHECKS is a decision of the user[^]*\nNext: ship\.sh /;
+    const lines = [
+      "AHOO_SWARM_REQUIRED_CHECKS= ship.sh --base main",
+      "AHOO_SWARM_REQUIRED_CHECKS=ci ship.sh --base main",
+      "export AHOO_SWARM_REQUIRED_CHECKS=; ship.sh --base main",
+      `env AHOO_SWARM_REQUIRED_CHECKS= ${PLUGIN}/skills/pr-delivery/scripts/ship.sh --base main`,
+    ];
+    // In a repository without a swarm, breaker-hook.sh asks breaker-hook.py for nothing but the name of the variable.
+    for (const [what, repo] of Object.entries({ swarm: slicedRepo("T2-localized"), plain: new Repo() })) {
+      for (const line of lines) {
+        assertDenied(run(repo.work, line), VARIABLE, `${what}: ${line}`);
+        assertDenied(run(repo.work, line, {}, { direct: ["python3"] }), VARIABLE, `${what}, without breaker-hook.sh: ${line}`);
+      }
+      assertAllowed(run(repo.work, "grep -n AHOO_SWARM_REQUIRED_CHECKS ship.sh"), `${what}: it may be looked up`);
+    }
+  });
+
   test("W3-R17-07: every denial goes on record with its rule and the name of the tool, and with nothing else of the call", () => {
     const repo = slicedRepo("T1-trivial");
     const push = "git push origin HEAD";

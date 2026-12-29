@@ -109,7 +109,7 @@ case $input in
   # That of a repository, .git/config, and those of the user, ~/.gitconfig and ~/.config/git/config.
   *[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg]* | *.[Gg][Ii][Tt][Cc][Oo][Nn][Ff][Ii][Gg]*) delegate ;;
   *[Hh][Oo][Oo][Kk][Ss][Pp][Aa][Tt][Hh]*) delegate ;;
-  *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME* | *AHOO_SWARM_PASS_ENV*) delegate ;;
+  *AHOO_SWARM_SKIP_PUSH_GATE* | *AHOO_SWARM_TEST_HOME* | *AHOO_SWARM_PASS_ENV* | *AHOO_SWARM_REQUIRED_CHECKS*) delegate ;;
   # The refs that say what the trunk is, and those that make git show another commit than it stores.
   *[Ss][Yy][Mm][Bb][Oo][Ll][Ii][Cc]-[Rr][Ee][Ff]* | *[Uu][Pp][Dd][Aa][Tt][Ee]-[Rr][Ee][Ff]*) delegate ;;
   *[Ss][Ee][Tt]-[Hh][Ee][Aa][Dd]* | *refs/replace*) delegate ;;

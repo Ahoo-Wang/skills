@@ -1349,10 +1349,17 @@ describe("T3/T4 routing guard", () => {
     write(path.join(docs.git, "collab-base"), `${first}\n`);
     assert.equal(docs.preflight("review").code, 0);
     fs.rmSync(path.join(docs.git, "collab-base"));
-    docs.slice("s-1", "T3-cross-file", { base_sha: first });
-    assert.equal(docs.preflight("review").code, 0);
-    docs.slice("s-1", "T3-cross-file", { base_sha: head });
-    assert.match(refused(docs), UNKNOWN);
+    for (const base_sha of [first, head]) {
+      docs.slice("s-1", "T3-cross-file", { base_sha });
+      assert.match(refused(docs), UNKNOWN, "a slice that names its base only behind the first commit does not tell");
+    }
+    for (const [ref, isBase] of [["main", true], ["HEAD", false]]) {
+      const noted = slicedRepo("T3-cross-file", { "docs/a.md": "a\n" });
+      noted.slice("s-1", "T3-cross-file", { base_sha: git(noted.work, "rev-parse", ref) });
+      git(noted.work, "branch", "-m", "main", "develop");
+      if (isBase) assert.equal(noted.preflight("review").code, 0, "named before this work was seen on any commit");
+      else assert.match(refused(noted), UNKNOWN);
+    }
 
     // What is merged is no part of the change, however old the local main is.
     const stale = new Repo();
@@ -5191,6 +5198,39 @@ describe("Wave 3 R9 — sensitive configuration and evidence for a design", () =
     assert.deepEqual(py(body, [JSON.stringify(rows)]), rows.map(([, , ...expected]) => expected));
   });
 
+  test("F-02: what is live at the root of a repository is no test, whatever it is called", () => {
+    const live = [
+      ".github/workflows/deploy.test.yml", "./.github/workflows/deploy.test.yml", ".GitHub/Workflows/Deploy.test.yml",
+      ".github/workflows/e2e/smoke.spec.yml", ".github/actions/test/action.yml", ".github/actions/test/index.js",
+      ".gitea/workflows/test.yml", ".gitea/workflows/deploy.test.yml", ".forgejo/workflows/tests/a.yaml", ".circleci/test/config.yml",
+      ".gitlab-ci.yml", "azure-pipelines.yaml", "CODEOWNERS", ".github/CODEOWNERS", ".claude/settings.test.json",
+      ".claude/settings.json",
+    ];
+    const rest = [
+      ["tests/fixtures/package.json", "test_directory"],
+      ["tests/fixtures/.claude/settings.json", "test_directory"],
+      ["tests/fixtures/.claude/settings.test.json", "test_directory"],
+      ["web/.claude/settings.test.json", "test_name"],
+      ["src/test/resources/auth.yml", "jvm_test_source_set"],
+      ["tests/fixtures/.github/workflows/deploy.yml", "non_source"],
+      [".github/workflows/README.md", "non_source"],
+      [".github/workflows/tests/README.md", "non_source"],
+    ];
+    const rows = [...live.map((file) => [file, true, "sensitive_config"]), ...rest.map(([file, why]) => [file, false, why])];
+    const body = "out([[f, *cb.classify_path(f, test_paths=['.github', '.claude/settings.test.json'])] for f in json.loads(sys.argv[1])])";
+    for (const python of new Set(["python3", STOCK_PYTHON])) {
+      assert.deepEqual(py(body, [JSON.stringify(rows.map(([file]) => file))], { python }), rows, python);
+    }
+
+    // So a T1 slice does not cover a workflow that is named like a test.
+    const repo = slicedRepo("T1-trivial", { ".github/workflows/deploy.test.yml": "on: push\n" });
+    const refused = repo.preflight("review");
+    assertGuard(refused, "tier_routing", "implement");
+    assert.match(refused.cb.reason, /by sensitive_config:ci:\.github\/workflows\/deploy\.test\.yml/);
+    assert.equal(repo.cb(["gate"]).status, 75);
+    assert.equal(slicedRepo("T1-trivial", { "tests/fixtures/package.json": "{}\n" }).preflight("review").code, 0);
+  });
+
   test("W3-R9-03: a T3 slice that may change an auth surface begins with the architect", () => {
     const repo = new Repo();
     repo.slice("s-1", "T3-cross-file", { allowed_paths: ["src/auth/**", "docs/auth/**", "tests/auth/**"] });
@@ -6070,6 +6110,266 @@ describe("Wave 3 round 1: whose work a commit is, and when a design is asked for
         assertMisses(repo, "s-solo", what);
         assert.deepEqual(seenOn(repo), [[], [c]], `${what}: it stays the work of feat/solo`);
       }
+    }
+  });
+
+  const now = () => Math.floor(Date.now() / 1000);
+  /** git with a clock of its own, which it writes into commits and reflogs. What happens in one second does so in every run. */
+  const gitAt = (repo, seconds, args, env = {}) =>
+    execFileSync("git", ["-C", repo.work, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      encoding: "utf8",
+      env: { ...process.env, GIT_COMMITTER_DATE: `@${seconds} +0000`, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  /** A rebase onto main that picks nothing but `c`, which is on top of main already: so it only lands there. */
+  const rebaseTo = (repo, seconds, c) =>
+    gitAt(repo, seconds, ["rebase", "-q", "-i", "main"], { GIT_SEQUENCE_EDITOR: `f() { echo "pick ${c}" >"$1"; }; f` });
+  /** What the reflog of a branch says of its last change. */
+  const lastChange = (repo, branch) => git(repo.work, "reflog", "show", "-n", "1", "--format=%gs", `refs/heads/${branch}`, "--");
+  /** feat/solo, created in one second with its commit, which was made on a detached HEAD: no branch has a reflog of that. */
+  const foundling = () => {
+    const [repo, second] = [new Repo("main"), now()];
+    git(repo.work, "checkout", "-q", "--detach");
+    repo.edit({ "src/app.py": "x = 1\n" });
+    gitAt(repo, second, ["commit", "-qam", "change"]);
+    gitAt(repo, second, ["checkout", "-qb", "feat/solo"]);
+    repo.branch = "feat/solo";
+    return [repo, second, headOf(repo)];
+  };
+
+  test("F-NEON-1: what a line of a reflog says of who has made a commit", () => {
+    const [sha, other] = ["a".repeat(40), "b".repeat(40)];
+    const rows = [
+      ["commit: change", true],
+      ["commit (initial): change", true],
+      ["commit (amend): change", true],
+      ["commit (merge): change", true],
+      ['revert: Revert "change"', true],
+      ["am: change", true],
+      ["merge feat/x: Merge made by the 'ort' strategy.", true],
+      [`rebase (finish): refs/heads/feat/x onto ${other}`, true],
+      ["cherry-pick: change", false],
+      ["cherry-pick: fast-forward", false],
+      ["commit (cherry-pick): change", false],
+      ["merge feat/x: Fast-forward", false],
+      ["pull: Fast-forward", false],
+      [`rebase (finish): refs/heads/feat/x onto ${sha}`, false],
+      [`pull --rebase (finish): refs/heads/feat/x onto ${sha}`, false],
+      ["branch: Created from HEAD", false],
+      ["branch: Reset to feat/x", false],
+      ["reset: moving to feat/x", false],
+      ["", false],
+    ];
+    const body = "out([[m, cb._is_making(m, sys.argv[2])] for m in json.loads(sys.argv[1])])";
+    assert.deepEqual(py(body, [JSON.stringify(rows.map(([message]) => message)), sha]), rows);
+  });
+
+  test("F-NEON-1: neither a cherry-pick in the same second nor a rebase that lands there again makes a commit the work of another branch", () => {
+    const evasions = {
+      "a cherry-pick in the same second": [/^cherry-pick: change$/, (repo, second) => {
+        gitAt(repo, second, ["checkout", "-qb", "feat/evade", "main"]);
+        gitAt(repo, second, ["cherry-pick", "feat/solo"]);
+      }],
+      "a rebase that drops what was built on top of it": [/^rebase \(finish\): refs\/heads\/feat\/evade onto /, (repo, second, c) => {
+        gitAt(repo, second, ["checkout", "-qb", "feat/evade", "feat/solo"]);
+        repo.edit({ "docs/dummy.md": "dummy\n" });
+        gitAt(repo, second, ["add", "-A"]);
+        gitAt(repo, second, ["commit", "-qm", "dummy"]);
+        rebaseTo(repo, second, c);
+      }],
+    };
+    for (const [what, [change, evade]] of Object.entries(evasions)) {
+      const [repo, second, c] = foundling();
+      repo.slice("s-solo", "T3-cross-file");
+      assert.equal(repo.run("architect").code, 0, what);
+      assert.deepEqual(seenOn(repo), [[c], []], what);
+
+      evade(repo, second, c);
+      repo.branch = "feat/evade";
+      assert.equal(headOf(repo), c, what);
+      assert.match(lastChange(repo, "feat/evade"), change, what);
+      repo.slice("s-evade", "T1-trivial");
+      assertMisses(repo, "s-solo", what);
+      assert.deepEqual(seenOn(repo), [[], [c]], `${what}: it stays the work of feat/solo`);
+
+      assertPasses(repo, ["arm", "--scope", "branch:feat/solo", "--action", "architect", "--reason", "stop"], what);
+      const held = repo.cb(["gate"]);
+      assert.equal(held.status, 75, `${what}: ${held.stdout}${held.stderr}`);
+      assert.match(held.stdout, /^HOLD: circuit breaker is OPEN\nCIRCUIT_BREAKER_OPEN scope=branch:feat\/solo /, what);
+    }
+  });
+
+  test("F-NEON-1: no date that somebody sets makes a branch the one that has made a commit", () => {
+    const copy = (repo, second, c) => gitAt(repo, second, ["cherry-pick", c]);
+    /** The very commit once more: what it changes, its author and its message, in the second of the first one. */
+    const again = (repo, second, c) => {
+      gitAt(repo, second, ["checkout", "-q", c, "--", "."]);
+      gitAt(repo, second, ["commit", "-q", "-C", c]);
+    };
+    const rows = [
+      // [how feat/c comes to the commit of feat/a, how many seconds behind it feat/c is created, whether feat/a may be gone]
+      ["a cherry-pick", copy, 50, true],
+      ["a commit", again, 50, true],
+      ["a rebase", rebaseTo, 50, true],
+      ["a cherry-pick on a branch that is backdated as well", copy, 0, true],
+      ["a commit on a branch that is backdated as well", again, 0, false],
+      ["a rebase on a branch that is backdated as well", rebaseTo, 0, false],
+    ];
+    for (const [name, land, later, mayBeGone] of rows) {
+      for (const isGone of mayBeGone ? [false, true] : [false]) {
+        const what = `${name}, feat/a is gone: ${isGone}`;
+        const [repo, second] = [new Repo("main"), now()];
+        gitAt(repo, second, ["checkout", "-qb", "feat/a"]);
+        repo.edit({ "src/app.py": "x = 1\n" });
+        gitAt(repo, second, ["commit", "-qam", "change"]);
+        const c = headOf(repo);
+        gitAt(repo, second + 10, ["checkout", "-qb", "feat/b"]);
+        repo.branch = "feat/b";
+        repo.slice("s-b", "T3-cross-file");
+        assert.equal(repo.implement().code, 0, what);
+        assert.deepEqual(seenOn(repo), [[c], []], what);
+        if (isGone) git(repo.work, "branch", "-q", "-D", "feat/a");
+
+        gitAt(repo, second + later, ["checkout", "-qb", "feat/c", "main"]);
+        repo.branch = "feat/c";
+        land(repo, second, c);
+        assert.equal(headOf(repo), c, what);
+        repo.slice("s-c", "T1-trivial");
+        const held = repo.cb(["gate"]);
+        assert.equal(held.status, 75, `${what}: ${held.stdout}${held.stderr}`);
+        assert.match(held.stdout, /rule=missing_contract .*slice=s-b /, what);
+
+        assertPasses(repo, ["arm", "--scope", "branch:feat/b", "--action", "architect", "--reason", "stop"], what);
+        assertStoppedByB(repo, what);
+        assert.equal(repo.preflight("review").code, 76, what);
+      }
+    }
+  });
+
+  test("F-NEON-1: a copy of its parent does not let a child go that has recorded their commit first", () => {
+    const repo = new Repo("feat/b");
+    repo.commit({ "src/app.py": "x = 1\n" });
+    const c = headOf(repo);
+    switchTo(repo, "feat/c", "-b");
+    repo.slice("s-c", "T2-localized");
+    assert.equal(repo.implement().code, 0);
+    switchTo(repo, "feat/b");
+    repo.slice("s-b", "T3-cross-file");
+    assert.equal(repo.run("architect").code, 0);
+    assert.deepEqual(seenOn(repo), [[c], []]);
+
+    switchTo(repo, "feat/c");
+    assertMisses(repo, "s-b", "cut from feat/b");
+    git(repo.work, "branch", "-c", "feat/b", "feat/copy");
+    assertMisses(repo, "s-b", "beside a copy of feat/b, which claims the commit as well");
+  });
+
+  test("F-01: a branch that was only moved to a commit has not made it, not even in the same second", () => {
+    const moves = { "a cherry-pick that only moves the branch": ["cherry-pick", "--ff"], "a rebase onto it": ["rebase", "-q"] };
+    for (const [what, move] of Object.entries(moves)) {
+      // _was_cut_here(): feat/solo was not cut from the branch that came to its commit in the second in which it was created.
+      const [repo, second, c] = foundling();
+      gitAt(repo, second, ["checkout", "-qb", "feat/evade", "main"]);
+      gitAt(repo, second, [...move, "feat/solo"]);
+      assert.equal(headOf(repo), c, what);
+      switchTo(repo, "feat/solo");
+      repo.slice("s-solo", "T3-cross-file");
+      assert.equal(repo.run("architect").code, 0, what);
+      assert.deepEqual(seenOn(repo), [[c], []], `${what}: it is the work of feat/solo`);
+      switchTo(repo, "feat/evade");
+      repo.slice("s-evade", "T1-trivial");
+      assertMisses(repo, "s-solo", what);
+
+      // _was_made_here(): and whoever has made a commit is not held by a branch that was moved there, and recorded it first.
+      const made = new Repo("feat/a");
+      made.slice("s-a", "T2-localized");
+      made.commit({ "src/app.py": "x = 1\n" });
+      const theirs = headOf(made);
+      switchTo(made, "main");
+      switchTo(made, "feat/b", "-b");
+      git(made.work, ...move, "feat/a");
+      assert.equal(headOf(made), theirs, what);
+      made.slice("s-b", "T3-cross-file");
+      assert.equal(made.implement().code, 0, what);
+      assert.deepEqual(seenOn(made), [[theirs], []], what);
+      switchTo(made, "feat/a");
+      assertPasses(made, ["gate"], `${what}, before feat/a has recorded anything`);
+      assertReviewed(made, `${what}, before feat/a has recorded anything`);
+      assertPasses(made, ["test", "--", ...PASS], what);
+      assert.deepEqual(seenOn(made), [[theirs], []], `${what}: it is the work of feat/a`);
+      assertPasses(made, ["gate"], what);
+    }
+  });
+
+  test("F-03: a contract that is written anew does not move the base that its slice was begun from", () => {
+    const init = (repo, ...more) => {
+      const args = ["slice-init", "--force", "--id", "s-1", "--tier", "T3-cross-file", "--allowed", "src/**", "--gate", "unit=true"];
+      const made = repo.cb([...args, ...more]);
+      assert.equal(made.status, 0, made.stderr);
+    };
+    for (const isNamed of [true, false]) {
+      // Without a trunk by one of the usual names, only the slice says where this change begins.
+      const repo = new Repo();
+      git(repo.work, "branch", "-m", "main", "trunk");
+      const initial = git(repo.work, "rev-parse", "trunk");
+      init(repo, ...(isNamed ? ["--base-sha", initial] : []));
+      repo.commit({ "src/app.py": "x = 1\n" });
+      const assertHeld = (when) => {
+        const what = `${when}, a base was named at first: ${isNamed}`;
+        const refused = repo.preflight("review");
+        assertGuard(refused, "tier_routing", "implement");
+        assert.match(refused.cb.reason, isNamed ? /src\/app\.py/ : /^cannot determine the base of this change; pass -M <base>$/, what);
+        const held = repo.cb(["gate"]);
+        assert.equal(held.status, 75, `${what}: ${held.stdout}${held.stderr}`);
+        assert.match(held.stdout, /rule=tier_routing /, what);
+        assert.equal(repo.state().slices["s-1"].base_sha, isNamed ? initial : undefined, what);
+      };
+      assertHeld("as it was begun");
+
+      repo.commit({ "docs/a.md": "a\n" });
+      init(repo, "--base-sha", git(repo.work, "rev-parse", "HEAD^"));
+      assertHeld("with a later base");
+
+      // Whoever names the branch itself gets all of the change.
+      const named = repo.preflight("review", { base: "trunk" });
+      assertGuard(named, "tier_routing", "implement");
+      assert.match(named.cb.reason, /src\/app\.py/);
+    }
+  });
+
+  test("F7: an implement run that was cut short goes on with what it has built, although that asks for a design by now", () => {
+    const rows = [
+      ["T3-cross-file", "timeout", { "src/auth/token.py": "1\n", "src/app.py": "x = 1\n" }],
+      ["T2-localized", "error_max_budget_usd", { "k8s/deploy.yaml": "kind: Deployment\n", "src/app.py": "x = 1\n" }],
+    ];
+    for (const [tier, status, files] of rows) {
+      const cutShort = () => {
+        const repo = new Repo();
+        repo.slice("s-1", tier, { routed: false });
+        const run = repo.preflight("implement");
+        assert.equal(run.code, 0, `${tier}: ${run.stderr}`);
+        repo.edit(files);
+        assert.equal(repo.record(run, { status }).code, 0, `${tier}: ${run.stderr}`);
+        assert.equal(repo.state().continuation.session_id, run.sid, tier);
+        return [repo, run.sid];
+      };
+      const [repo, sid] = cutShort();
+      const goesOn = repo.preflight("implement", { resume: sid });
+      assert.equal(goesOn.code, 0, `${tier}: ${goesOn.stderr}`);
+      for (const opts of [{}, { resume: "sid-of-another-run" }]) {
+        assertGuard(repo.preflight("implement", opts), "architect_routing", "architect");
+      }
+
+      const done = repo.implement({ resume: sid });
+      assert.equal(done.code, 0, `${tier}: ${done.stderr}`);
+      assert.deepEqual([repo.state().slices["s-1"].routed, repo.state().continuation], ["implement", null], tier);
+      assert.equal(repo.test(...PASS).status, 0);
+      assertReviewed(repo, tier);
+
+      // What the contract itself asks for holds whoever goes on as well.
+      const [asked, first] = cutShort();
+      asked.slice("s-1", tier, { requires_architect: true, routed: false });
+      assertGuard(asked.preflight("implement", { resume: first }), "architect_routing", "architect");
     }
   });
 });
