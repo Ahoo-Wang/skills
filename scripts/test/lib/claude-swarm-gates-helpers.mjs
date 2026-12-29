@@ -22,7 +22,6 @@ export const SCRIPTS = {
   leakScan: path.join(PLUGIN, "skills/pr-delivery/scripts/leak-scan.sh"),
   kpi: path.join(PLUGIN, "skills/swarm-coordination/scripts/kpi.sh"),
   syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
-  claim: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim.sh"),
   claimCheck: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim-check.py"),
 };
 const SCHEMA_SHA256 = createHash("sha256")

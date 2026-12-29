@@ -69,7 +69,7 @@ Every run, finished or refused, prints one line, `<status> <receipt.json>`, and 
    ./scripts/circuit-breaker.py record-critic --model gemini-4-neon-high --verdict approved --open-blocking 0 --report "$CRITIC_MD" --base origin/main
    ```
    For effective tier `>= T3` or after any rework, run one final **fresh** blind `review` on the exact shipped tree (an R1 fresh approval with zero blockers satisfies this on every tier). Details: [references/review.md](./references/review.md).
-5. **Cross-Repo Read-Only Audit (`audit`):** pass `-a <external_repo>` and [schemas/audit.json](./schemas/audit.json). See [references/cross-repo.md](./references/cross-repo.md).
+5. **Cross-Repo Read-Only Audit (`audit`):** pass `-a <external_repo>`.
 6. **Label every run:** pass `-T <tier>`, `-S <slice-id>`, and `-B <branch>` to `claude-run.sh` whenever available (without `-S`, uses `slice_id` from `-l`; matching branch slice overrides tier with a warning on mismatch). `-T` takes only `T1-trivial`, `T2-localized`, `T3-cross-file`, or `T4-high-risk`; anything else, also `T1` or an empty value, exits `64` before launch. Without `-T` the receipt says `unspecified`, unless a slice sets the tier.
 
 ## 4. Circuit Breaker & Complexity Routing Guard

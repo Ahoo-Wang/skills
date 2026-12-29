@@ -21,7 +21,6 @@ export const SCRIPTS = {
   leakScan: path.join(PLUGIN, "skills/pr-delivery/scripts/leak-scan.sh"),
   shipGate: path.join(PLUGIN, "skills/pr-delivery/scripts/ship-gate.sh"),
   ship: path.join(PLUGIN, "skills/pr-delivery/scripts/ship.sh"),
-  claim: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim.sh"),
   reconcile: path.join(PLUGIN, "skills/swarm-coordination/scripts/reconcile.sh"),
   syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
   kpi: path.join(PLUGIN, "skills/swarm-coordination/scripts/kpi.sh"),

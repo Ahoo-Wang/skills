@@ -377,5 +377,3 @@ export const evidenceFile = (repo, tree, id, suffix = "json", argv = null) => {
   return hit ? path.join(dir, hit) : path.join(dir, `${tree}-${id}.${suffix}`);
 };
 export const headTree = (repo) => git(repo.work, "rev-parse", "HEAD^{tree}");
-export const seenByHook = (repo, red) =>
-  py("out(cb.record_hook_test_result(sys.argv[1], 'feat/sample', sys.argv[2], sys.argv[3] == 'red'))", [repo.git, repo.work, red ? "red" : "ok"]);

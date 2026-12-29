@@ -201,15 +201,8 @@ def split_command(text: str) -> list[str] | None:
     return argv if argv and argv[0].strip() else None
 
 
-def legacy_gate(text: str) -> dict:
-    """A gate that is written as a plain string. Its `argv` is None when only a shell could run it."""
-    text = text.strip()
-    digest = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
-    return {"id": "legacy-" + digest[:12], "argv": split_command(text), "legacy": True}
-
-
 def parse_gates(data: dict) -> list[dict]:
-    """The acceptance gates of a slice as [{id, argv, legacy}]; raises ValueError on a malformed one."""
+    """The acceptance gates of a slice as [{id, argv}]; raises ValueError on a malformed one."""
     raw = data.get("acceptance_gates")
     if raw is None:
         return []
@@ -218,25 +211,17 @@ def parse_gates(data: dict) -> list[dict]:
     gates = []
     for n, item in enumerate(raw):
         where = "acceptance_gates[%d]" % n
-        if isinstance(item, str):
-            if not item.strip():
-                raise ValueError(where + " must not be blank")
-            gate = legacy_gate(item)
-        else:
-            if not isinstance(item, dict) or set(item) != {"id", "argv"}:
-                raise ValueError(where + " must be an object with exactly the keys id and argv")
-            gid, argv = item["id"], item["argv"]
-            if not isinstance(gid, str) or not GATE_ID_RE.match(gid):
-                raise ValueError(where + ".id must match [a-z0-9][a-z0-9._-]{0,63}")
-            if gid.startswith("legacy-"):
-                raise ValueError(where + ".id must not start with legacy-, which names plain strings")
-            if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv) or not argv[0].strip():
-                raise ValueError(where + ".argv must be a non-empty array of non-empty strings")
-            gate = {"id": gid, "argv": list(argv), "legacy": False}
-        if any("\0" in word for word in gate["argv"] or []):
+        if not isinstance(item, dict) or set(item) != {"id", "argv"}:
+            raise ValueError(where + " must be an object with exactly the keys id and argv")
+        gid, argv = item["id"], item["argv"]
+        if not isinstance(gid, str) or not GATE_ID_RE.match(gid):
+            raise ValueError(where + ".id must match [a-z0-9][a-z0-9._-]{0,63}")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv) or not argv[0].strip():
+            raise ValueError(where + ".argv must be a non-empty array of non-empty strings")
+        if any("\0" in word for word in argv):
             raise ValueError(where + " must not hold a NUL character")
-        gate_digest(gate["argv"] or [])  # raises on text that cannot be encoded, before anything relies on it
-        gates.append(gate)
+        gate_digest(argv)  # raises on text that cannot be encoded, before anything relies on it
+        gates.append({"id": gid, "argv": list(argv)})
     ids = [g["id"] for g in gates]
     twice = sorted({i for i in ids if ids.count(i) > 1})
     if twice:
@@ -274,9 +259,6 @@ def check_contract(data: dict, strict: bool = False) -> list[str]:
         if strict:
             raise ValueError("acceptance_gates must be non-empty for %s" % data.get("tier", "T4-high-risk"))
         warnings.append("acceptance_gates is empty; T3/T4 slices require at least one acceptance gate to ship")
-    legacy = [g["id"] for g in gates if g["legacy"]]
-    if legacy:
-        warnings.append("acceptance_gates holds plain strings; write them as {id, argv} (now %s)" % ", ".join(legacy))
     test_paths = data.get("test_paths")
     if test_paths is not None:
         if not isinstance(test_paths, list):

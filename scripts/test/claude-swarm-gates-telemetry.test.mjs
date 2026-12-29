@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -12,6 +12,40 @@ import {
 const TELEMETRY = path.join(PLUGIN, "skills/swarm-coordination/scripts/telemetry.py");
 /** A HOME that is not there, and in no directory for temporary files: whoever tried to write there would fail. */
 const NOBODY = "/nonexistent-claude-swarm-home";
+
+const lockOf = (dir) => path.join(dir, ".synced_prs.lock");
+const python = (code, ...args) => ["-B", "-I", "-S", "-c", code, ...args];
+/** Whether nobody holds this lock. */
+const canLock = (lock) => {
+  const code = `
+import fcntl, os, sys
+try:
+    fcntl.flock(os.open(sys.argv[1], os.O_RDWR | os.O_CREAT), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("held")
+else:
+    print("free")
+`;
+  const r = spawnSync("python3", python(code, lock), { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout === "free\n";
+};
+/** Has another process hold the sync lock of this repository until the test ends, or until that process does. */
+const holdLock = async (t, repo) => {
+  const lock = lockOf(repo.telemetry);
+  fs.mkdirSync(repo.telemetry, { recursive: true });
+  const code = `
+import fcntl, os, sys
+fcntl.flock(os.open(sys.argv[1], os.O_RDWR | os.O_CREAT), fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.read()
+`;
+  const child = spawn("python3", python(code, lock), { stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => child.kill("SIGKILL"));
+  const { value } = await child.stdout[Symbol.asyncIterator]().next();
+  assert.equal(String(value), "held\n");
+  return { lock, child };
+};
 
 describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
   const outcome = (more = {}) => ({
@@ -42,7 +76,7 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
   };
   const retro = (repo, args = [], env) => repo.run(SCRIPTS.retro, args, env);
   const anomalies = (r) => Number(r.stdout.match(/^anomalies_detected=(\d+)$/m)[1]);
-  /** Both JSON blocks of section 0 in one object. */
+  /** All JSON blocks of section 0 in one object. */
   const alerts = (r) => Object.assign({}, ...section(r.stdout, "0. ANOMALY").match(/^\{\n[^]*?^\}$/gm).map((text) => JSON.parse(text)));
   const byRule = (r) => JSON.parse(section(r.stdout, "0B. CIRCUIT BREAKER EVENTS (BY RULE)"));
   const counts = (rule, more) => ({ rule, trips: 0, refusals: 0, denials: 0, overrides: 0, clears: 0, arms: 0, stale: 0, ...more });
@@ -167,6 +201,89 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
         assert.equal(r.stderr, alert && strict ? breach : "", label);
       }
     }
+  });
+
+  describe("rework churn", () => {
+    const ago = (hours) => new Date(Date.now() - hours * 3600_000).toISOString().replace(/\.\d+Z$/, "Z");
+    const NONE = { rework_churn_alert: false, high_review_rounds_count: 0, high_review_rounds: [], implement_stall_trips: 0 };
+    const high = (review_rounds, more = {}) => ({ repo: "sample", slice_id: "s-1", pr: 0, review_rounds, ...more });
+    const STALL = { ...event("implement_stall", "trip"), ts: ago(48) };
+    const REFUSED = { ...event("implement_stall", "refuse"), ts: ago(48) };
+    const synced = (more = {}) => ({
+      ts: "2026-12-27T00:00:00Z", repo: "sample", forge: "github", pr: 7, branch: "feat/x", slice_id: "s-1", tier: "T2-localized",
+      commits_count: 2, review_rounds: 5, total_claude_usd: 1.5, first_push_green_inferred: true, ...more,
+    });
+    /** Section 0 says this of the rework, and --strict fails on it when it is an alert. Nothing else is wrong here. */
+    const assertRework = (ledgers, expected, name) => {
+      const repo = withLedgers(ledgers);
+      if (ledgers.synced) writeLines(path.join(repo.telemetry, "synced_prs.jsonl"), ledgers.synced);
+      const wanted = { ...NONE, ...expected };
+      const { high_review_rounds_count: slices, implement_stall_trips: trips } = wanted;
+      const isAlert = slices + trips > 0;
+      const breach = `STRICT_BREACH: rework churn: ${slices} slice(s) with >= 3 review rounds in the last 20 outcomes, `
+        + `${trips} implement_stall trip(s) in the last 50 breaker events or 24h\n`;
+      for (const [args, status, said] of [[[], 0, ""], [["--strict"], isAlert ? 1 : 0, isAlert ? breach : ""]]) {
+        const r = retro(repo, args);
+        assert.deepEqual([r.status, r.stderr], [status, said], `${name} ${args}`);
+        const found = alerts(r);
+        assert.deepEqual(Object.fromEntries(Object.keys(NONE).map((key) => [key, found[key]])), { ...wanted, rework_churn_alert: isAlert }, `${name} ${args}`);
+        assert.equal(anomalies(r), isAlert ? 1 : 0, `${name} ${args}`);
+      }
+    };
+
+    test("a slice was reworked too often from three review rounds on", () => {
+      for (const rounds of [1, 2, null, "3", undefined]) assertRework({ outcomes: [outcome({ review_rounds: rounds })] }, {}, `${rounds} rounds`);
+      for (const rounds of [3, 4]) {
+        assertRework({ outcomes: [outcome({ review_rounds: rounds }), outcome()] }, {
+          high_review_rounds_count: 1, high_review_rounds: [high(rounds)],
+        }, `${rounds} rounds`);
+      }
+    });
+
+    test("only the 20 latest outcomes count, by their time and not by their place", () => {
+      const HIGH = outcome({ review_rounds: 3 });
+      const one = { high_review_rounds_count: 1, high_review_rounds: [high(3)] };
+      assertRework({ outcomes: [HIGH, ...times(19, outcome())] }, one, "20th from the end");
+      assertRework({ outcomes: [HIGH, ...times(20, outcome())] }, {}, "21st from the end");
+      assertRework({ outcomes: [...times(20, outcome()), { ...HIGH, ts: "2026-12-26T00:00:00Z" }] }, {}, "the last one, and the oldest");
+      assertRework({ outcomes: [{ ...HIGH, ts: "2026-12-28T00:00:00Z" }, ...times(20, outcome())] }, one, "the first one, and the newest");
+    });
+
+    test("all of them are counted, and the last ten are listed", () => {
+      const outcomes = Array.from({ length: 12 }, (_, i) => outcome({ slice_id: `s-${i}`, pr: i + 1, review_rounds: 3 }));
+      assertRework({ outcomes }, {
+        high_review_rounds_count: 12,
+        high_review_rounds: outcomes.slice(2).map(({ slice_id, pr }) => high(3, { slice_id, pr })),
+      }, "twelve slices");
+    });
+
+    test("a merged PR counts with what the forge knows, unless an outcome of its slice or its number is recorded", () => {
+      const fromForge = { high_review_rounds_count: 1, high_review_rounds: [high(5, { pr: 7 })] };
+      assertRework({ synced: [synced()] }, fromForge, "nothing is recorded");
+      assertRework({ outcomes: [outcome({ slice_id: "s-2", pr: 8 })], synced: [synced()] }, fromForge, "another slice is recorded");
+      assertRework({ outcomes: [outcome({ review_rounds: 2 })], synced: [synced()] }, {}, "the slice is recorded");
+      assertRework({ outcomes: [outcome({ slice_id: "s-2", pr: 7 })], synced: [synced({ slice_id: "" })] }, {}, "the PR is recorded");
+      assertRework({ outcomes: [outcome({ review_rounds: 4 })], synced: [synced()] }, {
+        high_review_rounds_count: 1, high_review_rounds: [high(4)],
+      }, "recorded and synced: it counts once");
+    });
+
+    test("an implement_stall trip counts within the last 50 breaker events, and within 24 h however many came after it", () => {
+      const one = { implement_stall_trips: 1 };
+      assertRework({ events: [STALL] }, one, "the last one");
+      assertRework({ events: [STALL, ...times(49, REFUSED)] }, one, "50th from the end");
+      assertRework({ events: [STALL, ...times(50, REFUSED)] }, {}, "51st from the end");
+      assertRework({ events: [{ ...STALL, ts: ago(23) }, ...times(50, REFUSED)] }, one, "51st from the end, 23 h ago");
+      assertRework({ events: [{ ...STALL, ts: ago(25) }, ...times(50, REFUSED)] }, {}, "51st from the end, 25 h ago");
+      assertRework({ events: [STALL, ...times(60, event(null, "test"))] }, one, "gate runs push none out");
+      assertRework({ events: [REFUSED, event("round3_non_convergence", "trip"), { ...STALL, synthetic: true }] }, {}, "none of them is a stall");
+    });
+
+    test("--strict names both kinds in one breach", () => {
+      assertRework({ outcomes: [outcome({ review_rounds: 3 }), outcome({ slice_id: "s-2", review_rounds: 6 })], events: [STALL, STALL, STALL] }, {
+        high_review_rounds_count: 2, high_review_rounds: [high(3), high(6, { slice_id: "s-2" })], implement_stall_trips: 3,
+      }, "both");
+    });
   });
 
   test("section 0B leaves gate runs out", () => {
@@ -341,7 +458,7 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
     assert.equal(section(retro(repo).stdout, "0B."), "NO_BREAKER_EVENTS_RECORDED");
     const r = retro(repo, ["--global"]);
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(anomalies(r), 1);
+    assert.equal(anomalies(r), 2); // the escaped defect, and the stalled implementation
     // As many events each: then by name.
     assert.deepEqual(byRule(r), [
       counts("implement_stall", { trips: 1, total: 1 }),
@@ -738,7 +855,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
     assert.ok(gone(), "the forge command is stopped as well");
     assert.equal(repo.lastShipEvent().event, "SHIPPED");
     assert.deepEqual(synced(repo.telemetry), []);
-    assert.equal(fs.existsSync(path.join(repo.telemetry, ".synced_prs.lock")), false);
+    assert.ok(canLock(lockOf(repo.telemetry)), "the lock is free");
     return took;
   };
 
@@ -783,15 +900,13 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
     }
   });
 
-  test("does not wait for a sync that holds the lock, and leaves its lock alone", () => {
+  test("does not wait for a sync that holds the lock, and leaves its lock alone", async (t) => {
     const repo = new Repo();
     repo.approve(); // before the clock starts
-    const lock = path.join(repo.telemetry, ".synced_prs.lock");
-    const held = { owner: "another-sync\n", pid: `${process.pid}\n`, ts: `${Math.floor(Date.now() / 1000)}\n` };
-    for (const [name, text] of Object.entries(held)) write(path.join(lock, name), text);
+    const { lock } = await holdLock(t, repo);
     const took = seconds(() => assert.deepEqual(ship(repo, { bin: GH_ONE_MERGED }), { asked: true }));
     assert.ok(took < 10, `${took} s`);
-    assert.deepEqual(Object.fromEntries(fs.readdirSync(lock).map((name) => [name, fs.readFileSync(path.join(lock, name), "utf8")])), held);
+    assert.equal(canLock(lock), false, "the other sync has it still");
     assert.deepEqual(synced(repo.telemetry), []);
   });
 
@@ -881,8 +996,8 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
   const ago = (hours) => new Date(Date.now() - hours * 3600_000).toISOString();
   let stubs = 0;
   /** Runs the script while the forge lists these merged PRs. */
-  const runSync = (repo, prs, args = ["main"]) =>
-    repo.run(SCRIPTS.syncOutcomes, args, { PATH: `${ghWithMerged(`bin-gh-prs-${++stubs}`, prs)}:${ENV.PATH}` });
+  const runSync = (repo, prs, args = ["main"], env = {}) =>
+    repo.run(SCRIPTS.syncOutcomes, args, { PATH: `${ghWithMerged(`bin-gh-prs-${++stubs}`, prs)}:${ENV.PATH}`, ...env });
   /** Syncs these merged PRs, and gives the rows of the ledger by the number of the PR, which has one row at most. */
   const sync = (repo, prs, args) => {
     const r = runSync(repo, prs, args);
@@ -1144,7 +1259,7 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
     const ledger = (repo, name) => path.join(repo.telemetry, `${name}.jsonl`);
     const ledgers = (repo) => [ledger(repo, "synced_prs"), path.join(repo.stateDir, "synced_prs.jsonl")];
     const assertUnlocked = (repo) => {
-      for (const dir of [repo.telemetry, repo.stateDir]) assert.equal(fs.existsSync(path.join(dir, ".synced_prs.lock")), false);
+      for (const dir of [repo.telemetry, repo.stateDir]) assert.ok(canLock(lockOf(dir)), dir);
     };
 
     test("a torn last line costs nothing but itself", () => {
@@ -1261,18 +1376,9 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
     assert.match(waiting.said, /\(1 skipped pending checks\)$/);
   });
 
-  /** Has another sync, which is still running, hold the lock of this repository; gives the lock. */
-  const holdLock = (repo) => {
-    const lock = path.join(repo.telemetry, ".synced_prs.lock");
-    write(path.join(lock, "owner"), "another-sync\n");
-    write(path.join(lock, "pid"), `${process.pid}\n`);
-    write(path.join(lock, "ts"), `${Math.floor(Date.now() / 1000)}\n`);
-    return lock;
-  };
-
-  test("AHOO_SWARM_SYNC_LOCK_TRIES limits the attempts to 5 unless told otherwise, and does not wait after the last one", () => {
+  test("AHOO_SWARM_SYNC_LOCK_TRIES limits the attempts to 5 unless told otherwise, and does not wait after the last one", async (t) => {
     const repo = withTelemetry([shippedEvent()]);
-    const lock = holdLock(repo);
+    const { lock } = await holdLock(t, repo);
     // What it waits is counted, and not waited for.
     const code = `
 import importlib.util, json, sys
@@ -1283,7 +1389,7 @@ spec.loader.exec_module(telemetry)
 naps = []
 telemetry.time.sleep = naps.append
 try:
-    telemetry.Locks().acquire(sys.argv[2])
+    telemetry.take_lock(sys.argv[2])
 except telemetry.Failure as failure:
     print(json.dumps([failure.code, failure.text, naps]))
 `;
@@ -1297,7 +1403,50 @@ except telemetry.Failure as failure:
     const r = repo.run(SCRIPTS.syncOutcomes, ["main"], { AHOO_SWARM_SYNC_LOCK_TRIES: "1" });
     assert.deepEqual([r.status, r.stdout], [1, ""], r.stderr);
     assert.ok(r.stderr.endsWith(`ERROR: timed out waiting for lock: ${lock}\n`), r.stderr);
-    assert.equal(fs.readFileSync(path.join(lock, "owner"), "utf8"), "another-sync\n");
+    assert.equal(canLock(lock), false, "the other sync has it still");
+  });
+
+  test("a sync that is killed gives its lock back by itself, and the lock file stays the same one", async (t) => {
+    const repo = withTelemetry([shippedEvent()]);
+    const { lock, child } = await holdLock(t, repo);
+    const { ino } = fs.statSync(lock);
+    const once = { AHOO_SWARM_SYNC_LOCK_TRIES: "1" };
+    const held = runSync(repo, [merged(5, "feat/old")], ["main"], once);
+    assert.deepEqual([held.status, held.stdout, held.stderr], [1, "", `ERROR: timed out waiting for lock: ${lock}\n`]);
+
+    const ended = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGKILL");
+    await ended;
+    for (const said of [/^SYNCED 1 merged PR\(s\) -> /, /^SYNCED 0 new PRs \(up to date\)$/m]) {
+      const r = runSync(repo, [merged(5, "feat/old")], ["main"], once);
+      assert.deepEqual([r.status, r.stderr], [0, ""], r.stdout);
+      assert.match(r.stdout, said);
+      assert.equal(fs.statSync(lock).ino, ino, "whoever removed it could leave two syncs with a lock each");
+      assert.ok(canLock(lock));
+    }
+  });
+
+  test("a directory, which was the lock of an older version, holds while it is fresh, and gives way once it is stale", () => {
+    const repo = withTelemetry([shippedEvent()]);
+    const lock = lockOf(repo.telemetry);
+    const owner = path.join(lock, "owner");
+    write(owner, "an-older-sync\n");
+    const syncAt = (age) => {
+      const then = Date.now() / 1000 - age;
+      fs.utimesSync(lock, then, then);
+      return runSync(repo, [merged(5, "feat/old")], ["main"], { AHOO_SWARM_SYNC_LOCK_TRIES: "1" });
+    };
+    for (const age of [0, 60]) {
+      const r = syncAt(age);
+      assert.deepEqual([r.status, r.stdout, r.stderr], [1, "", `ERROR: timed out waiting for lock: ${lock}\n`], `${age} s`);
+      assert.equal(fs.readFileSync(owner, "utf8"), "an-older-sync\n", `${age} s`);
+      assert.deepEqual(readLines(path.join(repo.telemetry, "synced_prs.jsonl")), [], `${age} s`);
+    }
+    const r = syncAt(180);
+    assert.deepEqual([r.status, r.stderr], [0, ""], r.stdout);
+    assert.deepEqual(readLines(path.join(repo.telemetry, "synced_prs.jsonl")).map((row) => row.pr), [5]);
+    assert.ok(fs.statSync(lock).isFile());
+    assert.ok(canLock(lock));
   });
 
   test("W4-5: PRs that share a resumed session cost each what its own runs have added", () => {
@@ -1436,7 +1585,7 @@ except telemetry.Failure as failure:
     }
   });
 
-  test("W4-5: reconcile.sh brings the merged PRs up to date, and neither waits for them nor fails with them", () => {
+  test("W4-5: reconcile.sh brings the merged PRs up to date, and neither waits for them nor fails with them", async (t) => {
     const one = ghWithMerged("bin-gh-reconcile", [merged(5, "feat/old")]);
     const noProcesses = stubBin("bin-no-processes", "ps", "exit 0"); // whatever runs beside this test
     const reconcile = (repo, bin = one, env = {}) => {
@@ -1456,7 +1605,7 @@ except telemetry.Failure as failure:
     const offline = withTelemetry([shippedEvent()]);
     assert.deepEqual(reconcile(offline, ghWithMerged("bin-gh-reconcile-fails", 'echo "forge is offline" >&2; exit 1')), { asked: true, synced: [] });
     const locked = withTelemetry([shippedEvent()]);
-    holdLock(locked);
+    await holdLock(t, locked);
     assert.deepEqual(reconcile(locked), { asked: true, synced: [] });
 
     // Where no swarm is at work it leaves nothing that looks like one.

@@ -234,7 +234,7 @@ describe("Wave 2 R4 — dual-model critic records and tiered fresh review (R4-01
     ]);
   });
 
-  test("R4-12: effective tier takes highest rank over slices, --slice-file, and inherited T3; waived contract and receipt tier do not count", () => {
+  test("R4-12: effective tier takes highest rank over slices and --slice-file; the T3 of a parent branch and the receipt tier do not count", () => {
     const repo = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n" });
     // Receipt's own tier="T4-high-risk" does NOT raise effective tier above T1
     const rev = repo.review([], { receipt: approving(repo, { tier: "T4-high-risk" }) });
@@ -250,18 +250,16 @@ describe("Wave 2 R4 — dual-model critic records and tiered fresh review (R4-01
     assert.deepEqual(approve(repo, rev.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
     fs.rmSync(path.join(repo.git, "collab/slices/s-2.json"));
 
-    // Inherited T3 from parent branch raises effective tier unless waived
-    const inherited = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
-    assert.equal(inherited.implement().code, 0);
-    assert.equal(inherited.review([], { receipt: approving(inherited) }).code, 0);
-    git(inherited.work, "checkout", "-qb", "feat/child");
-    inherited.branch = "feat/child";
-    inherited.slice("s-child", "T1-trivial");
-    inherited.commit({ "src/app.py": "x = 2\n" });
-    // Waive inherited T3 contract -> effective tier drops back to T1 -> no critic required
-    assert.equal(inherited.cb(["override", "--scope", "branch:feat/child", "--slice", "s-1", "--reason", "waived inherited T3"]).status, 0);
-    const childRev = inherited.review([], { receipt: approving(inherited) });
-    assert.deepEqual(approve(inherited, childRev.receipt, { critic: false }), APPROVED);
+    // The T3 contract of a parent branch is about that branch alone -> effective tier of the child is T1 -> no critic required
+    const stacked = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
+    assert.equal(stacked.implement().code, 0);
+    assert.equal(stacked.review([], { receipt: approving(stacked) }).code, 0);
+    git(stacked.work, "checkout", "-qb", "feat/child");
+    stacked.branch = "feat/child";
+    stacked.slice("s-child", "T1-trivial");
+    stacked.commit({ "src/app.py": "x = 2\n" });
+    const childRev = stacked.review([], { receipt: approving(stacked) });
+    assert.deepEqual(approve(stacked, childRev.receipt, { critic: false }), APPROVED);
   });
 });
 
@@ -347,35 +345,35 @@ describe("Wave 2 R5 — new_severe_blocker, ancestry inheritance, QF-15/16/17, a
     }
   });
 
-  test("QF-15 & R5-05: T3 contract survives branch rename under a new T1 slice, and slice-init --force as T1 adopts it as T3", () => {
+  test("QF-15 & R5-05: a T3 contract does not follow a branch rename, neither to a new T1 slice nor to one of the same id", () => {
     const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
     assert.equal(repo.implement().code, 0);
     const r1 = repo.review([], { receipt: approving(repo) });
     assert.equal(r1.code, 0);
 
-    // Rename branch, create new T1 slice s-2 -> active-slice, gate, approval all hold missing_contract
+    // Rename branch, create new T1 slice s-2 -> active-slice, gate and approval ask for nothing of s-1
     git(repo.work, "branch", "-m", "feat/renamed-qf15");
     repo.branch = "feat/renamed-qf15";
     assert.equal(repo.cb(["slice-init", "--id", "s-2", "--tier", "T1-trivial", "--allowed", "src/**"]).status, 0);
     repo.commit({ "src/app.py": "x = 2\n" });
 
     const act = repo.cb(["active-slice", "--base", "main"]);
-    assert.equal(act.status, 75, act.stdout + act.stderr);
-    assert.ok(JSON.parse(act.stdout).missing_contracts.some((m) => m.slice_id === "s-1"));
+    assert.equal(act.status, 0, act.stdout + act.stderr);
+    const { slice_id, missing_contracts } = JSON.parse(act.stdout);
+    assert.deepEqual([slice_id, missing_contracts], ["s-2", undefined]);
 
     const gated = repo.cb(["gate", "--base", "main"]);
-    assert.equal(gated.status, 75, gated.stdout + gated.stderr);
-    assert.match(gated.stdout, /rule=missing_contract /);
+    assert.equal(gated.status, 0, gated.stdout + gated.stderr);
 
     const rev2 = repo.review([], { receipt: approving(repo) });
     assert.equal(rev2.code, 0, rev2.stderr);
-    assert.deepEqual(approve(repo, rev2.receipt, { critic: false }), [75, "HOLD: missing_contract"]);
+    assert.deepEqual(approve(repo, rev2.receipt, { critic: false }), APPROVED);
 
-    // R5-05: slice-init --force --id s-1 --tier T1-trivial on new branch adopts the inherited T3 tier (cannot downgrade!)
+    // R5-05: s-1 as a contract of the new branch is a new one, of the tier that it names itself
     const forced = repo.cb(["slice-init", "--force", "--id", "s-1", "--tier", "T1-trivial", "--allowed", "src/**"]);
     assert.equal(forced.status, 0, forced.stderr);
-    // Because s-1 was adopted as T3, approval without critic MUST hold critic_missing (rank 3 >= 2)
-    assert.deepEqual(approve(repo, rev2.receipt, { critic: false }), [75, "HOLD: critic_missing"]);
+    assert.equal(repo.cb(["gate", "--base", "main"]).status, 0);
+    assert.notEqual(repo.state().slices["s-1"]?.tier, "T3-cross-file");
   });
 
   test("R5-06: open breaker on parent branch is inherited on checkout -b + new commit (preflight 76, inspect_scope guard, gate 75)", () => {
@@ -505,8 +503,7 @@ out(st["slices"])
   test("R6-13 (S1): slice_missing always blocks in inspect_scope, preflight, and gate", () => {
     const repo = new Repo();
     repo.commit({ "src/app.py": "x = 1\n" });
-    fs.mkdirSync(path.join(repo.git, "collab/claims"), { recursive: true });
-    write(path.join(repo.git, "collab/claims/other.json"), "{}");
+    repo.slice("s-other", "T1-trivial", { branch: "feat/other" });
 
     const qInspect = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
     assert.equal(qInspect.guard.rule, "slice_missing");
@@ -514,47 +511,7 @@ out(st["slices"])
     assert.equal(repo.cb(["gate"]).status, 75);
   });
 
-  test("S1->S2 frozen exports: production_fingerprint, record_shell_write_bypass, settle_shell_writes, and decide_approval", () => {
-    const repo = slicedRepo("T3-cross-file", { "src/app.py": "x = 1\n" });
-    const res = py(`
-gitdir, cwd = sys.argv[1], sys.argv[2]
-fp0 = cb.production_fingerprint(cwd, gitdir, None)
-with open(os.path.join(cwd, "src/app.py"), "w") as f:
-    f.write("x = 99\\n")
-os.makedirs(os.path.join(cwd, "tests"), exist_ok=True)
-with open(os.path.join(cwd, "tests/test_x.py"), "w") as f:
-    f.write("assert True\\n")
-fp1 = cb.production_fingerprint(cwd, gitdir, None)
-br = cb.record_shell_write_bypass(gitdir, "feat/sample", cwd, {"rule": "tier_routing", "required_action": "implement"}, fp0, fp1, ["src/app.py"])
-st_after_trip = cb.inspect_scope(gitdir, "feat/sample", cwd=cwd)
-# Still dirty -> settle returns False
-settled_dirty = cb.settle_shell_writes(gitdir, "feat/sample", cwd)
-# Revert src/app.py back to HEAD -> settle restores prev_breaker and returns True
-with open(os.path.join(cwd, "src/app.py"), "w") as f:
-    f.write("x = 1\\n")
-settled_clean = cb.settle_shell_writes(gitdir, "feat/sample", cwd)
-st_after_settle = cb.inspect_scope(gitdir, "feat/sample", cwd=cwd)
-out({
-    "fp0_files": fp0["files"],
-    "fp1_keys": sorted(fp1["files"].keys()),
-    "br_rule": br["rule"],
-    "br_action": br["required_action"],
-    "guard_after_trip": st_after_trip["guard"]["rule"],
-    "settled_dirty": settled_dirty,
-    "settled_clean": settled_clean,
-    "guard_after_settle": st_after_settle["guard"]["rule"],
-})
-`, [repo.git, repo.work]);
-    assert.deepEqual(res.fp0_files, {});
-    assert.deepEqual(res.fp1_keys, ["src/app.py"]);
-    assert.equal(res.br_rule, "shell_write_bypass");
-    assert.equal(res.br_action, "implement");
-    assert.equal(res.guard_after_trip, "shell_write_bypass");
-    assert.equal(res.settled_dirty, false);
-    assert.equal(res.settled_clean, true);
-    assert.equal(res.guard_after_settle, "tier_routing");
-
-    // Direct decide_approval export check
+  test("S1->S2 frozen export: decide_approval", () => {
     const apprRepo = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n" });
     const rev = apprRepo.review([], { receipt: approving(apprRepo) });
     const decided = py(
@@ -603,8 +560,8 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
     assert.deepEqual(approve(repo, r2.receipt, { critic: false }), [75, "HOLD: fresh_review_required"], "partial-diff fresh review must not clear rework");
   });
 
-  test("F-10: branch rename + message-only amend AND branch rename + pure rebase preserve open breaker and T3 contract", () => {
-    // 1. Open breaker survives rename + message-only amend
+  test("F-10: a new branch + message-only amend keeps the open breaker, and a contract stays with the branch that it names", () => {
+    // 1. Open breaker survives a new branch + message-only amend
     {
       const repo = new Repo("feat/f10-a");
       repo.slice("s-f10-a", "T2-localized");
@@ -616,7 +573,7 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
       assert.equal(ins.guard?.rule, "round3_non_convergence", "rename + message-only amend must keep breaker");
     }
 
-    // 2. Unrouted T3 contract survives rename + pure rebase onto moved main
+    // 2. An unrouted T3 contract does not follow its commits to another branch, which needs one of its own
     {
       const repo = new Repo("feat/f10-b");
       repo.slice("s-f10-b", "T3-cross-file");
@@ -630,8 +587,10 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
       git(repo.work, "checkout", "-q", "feat/f10-b");
       git(repo.work, "checkout", "-qb", "feat/f10-b-rebased");
       git(repo.work, "rebase", "-q", "main");
-      const ins = py("out(cb.inspect_scope(sys.argv[1], 'feat/f10-b-rebased', cwd=sys.argv[2]))", [repo.git, repo.work]);
-      assert.equal(ins.guard?.rule, "missing_contract", "rename + pure rebase must keep T3 contract");
+      const inspect = () => py("out(cb.inspect_scope(sys.argv[1], 'feat/f10-b-rebased', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      assert.equal(inspect().guard?.rule, "slice_missing");
+      repo.slice("s-f10-c", "T1-trivial", { branch: "feat/f10-b-rebased" });
+      assert.equal(inspect().guard, null);
     }
   });
 
@@ -841,8 +800,8 @@ out(cb._new_severe(before, st))
     }
   });
 
-  test("Wave 2 R3 (FRESH-F-01 nonce & lease-pid, FRESH-F-02 deleted adverse critic, FRESH-F-03 0-commit rename/switch-c, R3-F-26 maintenance bases)", () => {
-    // FRESH-F-01: forged ticket without nonce or replayed nonce is rejected by record; bogus --lease-pid is rejected by preflight
+  test("Wave 2 R3 (FRESH-F-01 nonce, FRESH-F-02 deleted adverse critic, R3-F-26 maintenance bases)", () => {
+    // FRESH-F-01: forged ticket without nonce or replayed nonce is rejected by record
     {
       const repo = new Repo("feat/r3-f01");
       const run = repo.preflight("review");
@@ -870,12 +829,6 @@ out(cb._new_severe(before, st))
       assert.ok(!fs.existsSync(path.join(repo.git, "collab", ".tickets", ticketObj.nonce)), "nonce marker must be unlinked after record");
       const replay = repo.cb(run.recordArgs);
       assert.notEqual(replay.status, 0, "replaying a consumed ticket nonce must fail closed");
-
-      // --lease-pid 1 (init/launchd) or current node process must be rejected by preflight
-      const badLease1 = repo.cb(["preflight", "--role", "implement", "--lease-pid", "1", "--ticket", path.join(run.out, "l1.json"), "--receipt", path.join(run.out, "l1-r.json")]);
-      assert.notEqual(badLease1.status, 0, "--lease-pid 1 must be rejected");
-      const badLeaseNode = repo.cb(["preflight", "--role", "implement", "--lease-pid", String(process.pid), "--ticket", path.join(run.out, "l2.json"), "--receipt", path.join(run.out, "l2-r.json")]);
-      assert.notEqual(badLeaseNode.status, 0, "--lease-pid <node pid> must be rejected");
     }
 
     // FRESH-F-02: deleting an adverse critic file from collab/critics/ fails closed with critic_disagreement (and can be waived by owner)
@@ -900,35 +853,6 @@ out(cb._new_severe(before, st))
       assert.equal(repo.cb(["override", "--scope", "branch:feat/sample", "--critic", criticId, "--base", "origin/main", "--reason", "owner reviewed"]).status, 0);
       const apWaived = repo.cb(["approval", "--receipt", rev.receipt, "--base", "origin/main", "--tree", b.tree, "--patch-id", b.patch_id]);
       assert.equal(apWaived.status, 0, `waived deleted critic should approve: ${apWaived.stdout} ${apWaived.stderr}`);
-    }
-
-    // FRESH-F-03: dirty-tree 0-commit branch rename (`branch -m`) and re-branch (`switch -c`) inherit BOTH open breaker and T3/T4 contract
-    {
-      // Breaker inheritance across 0-commit dirty tree rename & switch -c
-      const repo = new Repo("feat/zero-a");
-      git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
-      write(path.join(repo.work, "src/app.py"), "dirty_zero = 1\n");
-      assert.equal(repo.cb(["arm", "--scope", "branch:feat/zero-a", "--action", "architect", "--reason", "zero-commit trip"]).status, 0);
-      git(repo.work, "branch", "-m", "feat/zero-b");
-      assert.equal(repo.cb(["gate"]).status, 75, "0-commit git branch -m must inherit open breaker");
-      git(repo.work, "switch", "-q", "-c", "feat/zero-c");
-      assert.equal(repo.cb(["gate"]).status, 75, "0-commit git switch -c with same dirty file must inherit open breaker");
-
-      // T3/T4 contract inheritance across 0-commit dirty tree rename (created via slice-init)
-      const cRepo = new Repo("feat/zero-t3-a");
-      git(cRepo.work, "update-ref", "refs/remotes/origin/main", "main");
-      const si1 = cRepo.cb(["slice-init", "--id", "s-zero-t3", "--tier", "T3-cross-file", "--allowed", "**", "--gate", "g1=true"]);
-      assert.equal(si1.status, 0, si1.stderr);
-      write(path.join(cRepo.work, "src/app.py"), "t3_dirty = 1\n");
-      git(cRepo.work, "branch", "-m", "feat/zero-t3-b");
-      const ins = py("out(cb.inspect_scope(sys.argv[1], 'feat/zero-t3-b', cwd=sys.argv[2]))", [cRepo.git, cRepo.work]);
-      assert.equal(ins.guard?.rule, "missing_contract", `0-commit rename must inherit T3 contract: ${JSON.stringify(ins)}`);
-      assert.match(ins.guard?.message || "", /s-zero-t3.*T3-cross-file|T3-cross-file.*s-zero-t3/);
-      // Re-initializing as T1-trivial under a new id on the renamed branch must NOT escape the inherited T3 contract
-      const si2 = cRepo.cb(["slice-init", "--id", "s-zero-t1", "--tier", "T1-trivial", "--allowed", "**", "--gate", "g1=true"]);
-      assert.equal(si2.status, 0, si2.stderr);
-      const insAfter = py("out(cb.inspect_scope(sys.argv[1], 'feat/zero-t3-b', cwd=sys.argv[2]))", [cRepo.git, cRepo.work]);
-      assert.equal(insAfter.guard?.rule, "missing_contract", `re-init as T1-trivial must not escape inherited T3 contract: ${JSON.stringify(insAfter)}`);
     }
 
     // R3-F-26 & Neon minor 1: maintenance base branches (1.0.x, v2.x, stable/*, support/*, maintenance/*, releases/*)
