@@ -79,6 +79,8 @@ OUT_FILE="$TEL_DIR/outcomes.jsonl"
 RUNS_FILE="$TEL_DIR/runs.jsonl"
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
+CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
+
 HOTSPOTS_JSON='[]'
 if [ -n "$HOTSPOTS" ]; then
   HOTSPOTS_JSON=$(printf '%s' "$HOTSPOTS" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -s .)
@@ -184,7 +186,6 @@ fi
 
 # A broken base holds the pushes of every lane, so arming it stays a decision of the coordinator: only say how.
 if [ "$CI_CLASS" = "main_regression" ] && [ ! -f "$GITDIR/collab/main-broken.json" ]; then
-  CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
   BASE_GUESS=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
   : "${BASE_GUESS:=main}"
   SHA_GUESS=$(git rev-parse --short "origin/$BASE_GUESS" 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "<sha>")

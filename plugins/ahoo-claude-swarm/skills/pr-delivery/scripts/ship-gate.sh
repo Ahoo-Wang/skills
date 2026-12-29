@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
+# ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
-#   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref
+#   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref, and nothing that disguises a commit or
+#              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE; nor a core.hooksPath that
+#              leads git past the push gate that is installed here
 #   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
@@ -12,19 +14,38 @@
 #   7. HOLD    open circuit breaker, production code without a slice contract, or a T3/T4 slice without its runs
 #   8. REJECT  an acceptance gate of a slice has not passed on this code
 #   9. HOLD    file overlap with an open PR; REJECT when the forge cannot tell
-#  10. REJECT  HEAD is not what it was in step 2
+#  10. REJECT  HEAD or its branch is not what it was in step 2
+#  11. REJECT  no push token can be issued for this commit (not asked for under --local-only, which pushes nothing)
+# Exit 64 before all of these = wrong call.
+# --update PR says that the push updates this open PR; it goes into the push token, and waives no check.
 # Every slice of the branch is enforced without --slice too, but for a closed one that BASE has already. --slice adds a
 # contract, and replaces none.
 # Auto-logs gate verdicts to repo-local & global ship_events.jsonl, with the precise cause in `detail`.
 set -euo pipefail
+# git shows every commit as it is stored, and not what refs/replace/* puts in its place.
+export GIT_NO_REPLACE_OBJECTS=1
+# Nor may the caller point git to another repository, index or history than that of the working directory.
+unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX GIT_SHALLOW_FILE
+# Nor to another configuration, program or repository on the forge. gh keeps its login where XDG_CONFIG_HOME says.
+if [ -z "${GH_CONFIG_DIR-}" ] && [ -n "${XDG_CONFIG_HOME-}" ]; then
+  export GH_CONFIG_DIR="$XDG_CONFIG_HOME/gh"
+fi
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_SSH_COMMAND GIT_SSH GIT_PROXY_COMMAND GIT_EXEC_PATH \
+  XDG_CONFIG_HOME GH_REPO
+for _v in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$_v"; done
+[ "${GIT_CONFIG_GLOBAL-}" = "/dev/null" ] || unset GIT_CONFIG_GLOBAL
+[ "${GIT_CONFIG_SYSTEM-}" = "/dev/null" ] || unset GIT_CONFIG_SYSTEM
 
 usage() {
-  echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
+  echo "Usage: ship-gate.sh [--slice SLICE_JSON] [--local-only] [--update PR] BASE RECEIPT [PR_BODY_FILE] [PR_TITLE]" >&2
   exit 64
 }
 
 SLICE_FILE=''
 LOCAL_ONLY=0
+UPDATE_PR=''
 POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -33,6 +54,11 @@ while [ $# -gt 0 ]; do
       SLICE_FILE=$2; shift 2 ;;
     --local-only)
       LOCAL_ONLY=1; shift ;;
+    --update)
+      [ $# -ge 2 ] || usage
+      UPDATE_PR=$2
+      case "$UPDATE_PR" in ''|0|0*|*[!0-9]*) usage ;; esac
+      shift 2 ;;
     -*)
       usage ;;
     *)
@@ -40,8 +66,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -z "$UPDATE_PR" ] || [ "$LOCAL_ONLY" = 0 ] || usage
 [ ${#POSITIONAL[@]} -ge 2 ] && [ ${#POSITIONAL[@]} -le 4 ] || usage
 BASE=${POSITIONAL[0]}
+# The short name of the base branch, as the forge knows it. At most one prefix goes.
+case "$BASE" in
+  refs/heads/*) BASE=${BASE#refs/heads/} ;;
+  refs/remotes/origin/*) BASE=${BASE#refs/remotes/origin/} ;;
+  origin/*) BASE=${BASE#origin/} ;;
+esac
 RECEIPT=${POSITIONAL[1]}
 PR_BODY=${POSITIONAL[2]:-}
 PR_TITLE=${POSITIONAL[3]:-}
@@ -67,6 +100,8 @@ PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSO
 STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
+REPO=$(git rev-parse --show-toplevel)
+CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
 BRANCH=$(git branch --show-current 2>/dev/null || echo "")
 
 # Prints slice_id or tier of a slice.json or receipt.json, else what the circuit breaker routed; nothing when neither is set.
@@ -113,7 +148,32 @@ log_event() {
 
 # 1. Preconditions.
 [ -n "$BRANCH" ] || { log_event "REJECT" "detached_head"; echo "REJECT: detached HEAD; checkout a feature branch first" >&2; exit 1; }
-DEFAULT_BRANCH=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "")
+# Whatever is asked by the short name `origin/BASE`, here or by the user, git takes such a local ref for it first.
+if git show-ref --verify --quiet "refs/heads/origin/$BASE" || git show-ref --verify --quiet "refs/tags/origin/$BASE"; then
+  log_event "REJECT" "shadowed_base_ref"
+  echo "REJECT: local branch or tag 'origin/$BASE' shadows refs/remotes/origin/$BASE; delete it first" >&2
+  exit 1
+fi
+# The checks do not read by way of these, but the reviewer and the user may have.
+if [ -n "$(git for-each-ref --count=1 refs/replace 2>/dev/null || true)" ] || [ -s "$GITDIR/info/grafts" ]; then
+  log_event "REJECT" "replace_or_grafts"
+  echo "REJECT: git replace refs or info/grafts present" >&2
+  exit 1
+fi
+# Where the push gate is installed, it has to be the hook that git really runs.
+HOOK_MARKER='# ahoo-claude-swarm pre-push gate v1'
+is_gate_hook() {
+  [ -f "$1" ] && [ "$(sed -n '2{p;q;}' "$1" 2>/dev/null || true)" = "$HOOK_MARKER" ]
+}
+if is_gate_hook "$GITDIR/hooks/pre-push"; then
+  eff_hook=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null || echo "")
+  if ! is_gate_hook "$eff_hook" || [ ! -x "$eff_hook" ]; then
+    log_event "REJECT" "hooks_path_bypass"
+    echo "REJECT: hooks_path_bypass: git runs ${eff_hook:-no hook} before a push, and not the push gate in $GITDIR/hooks/pre-push; unset core.hooksPath, or run circuit-breaker.py install-hooks again" >&2
+    exit 1
+  fi
+fi
+DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||' || echo "")
 if [ "$BRANCH" = "$BASE" ] || { [ -n "$DEFAULT_BRANCH" ] && [ "$BRANCH" = "$DEFAULT_BRANCH" ]; }; then
   log_event "REJECT" "push_to_base_branch"
   echo "REJECT: refusing to ship directly from base/default branch '$BRANCH'" >&2
@@ -129,11 +189,16 @@ if [ -n "$SLICE_FILE" ] && [ ! -f "$SLICE_FILE" ]; then
   exit 1
 fi
 
-up="origin/$BASE"
+# By its full name, which nothing else can be taken for, and fetched by an explicit refspec: by the short name alone,
+# remote.origin.fetch decides which ref is brought up to date, if any.
+up="refs/remotes/origin/$BASE"
+base_refspec="+refs/heads/$BASE:$up"
 if [ "$LOCAL_ONLY" = 1 ]; then
-  git fetch -q origin "$BASE" 2>/dev/null || echo "NOTE: --local-only skipped offline/missing-origin fetch for $BASE" >&2
-  if ! git rev-parse --verify --quiet "$up" >/dev/null; then
-    if git rev-parse --verify --quiet "$BASE" >/dev/null; then
+  git fetch -q origin "$base_refspec" 2>/dev/null || echo "NOTE: --local-only skipped offline/missing-origin fetch for $BASE" >&2
+  if ! git rev-parse --verify --quiet "$up^{commit}" >/dev/null; then
+    if git rev-parse --verify --quiet "refs/heads/$BASE^{commit}" >/dev/null; then
+      up="refs/heads/$BASE"
+    elif git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
       up="$BASE"
     else
       log_event "REJECT" "missing_base_ref"
@@ -141,18 +206,25 @@ if [ "$LOCAL_ONLY" = 1 ]; then
       exit 1
     fi
   fi
-elif ! git fetch -q origin "$BASE" || ! git rev-parse --verify --quiet "$up" >/dev/null; then
+elif ! git fetch -q origin "$base_refspec" || ! git rev-parse --verify --quiet "$up^{commit}" >/dev/null; then
   log_event "REJECT" "missing_base_ref"
   echo "REJECT: cannot fetch $up" >&2
   exit 1
+else
+  # What the remote has just said is in FETCH_HEAD. A ref that says anything else is not the base.
+  fetched_sha=$(git rev-parse --verify --quiet "FETCH_HEAD^{commit}" 2>/dev/null || echo "")
+  up_sha=$(git rev-parse --verify --quiet "$up^{commit}" 2>/dev/null || echo "")
+  if [ -z "$fetched_sha" ] || [ "$fetched_sha" != "$up_sha" ]; then
+    log_event "REJECT" "missing_base_ref" "" "" "fetch_head_mismatch"
+    echo "REJECT: $up is at ${up_sha:-nothing}, but origin has just sent ${fetched_sha:-nothing}" >&2
+    exit 1
+  fi
 fi
 
 # 2. What is shipped, and the slices in force: all of this branch, and that of --slice.
 HEAD_SHA=$(git rev-parse HEAD)
 mb=$(git merge-base "$up" HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
-CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
-REPO=$(git rev-parse --show-toplevel)
 pid=$(python3 -B -I -S "$CB" binding --cwd "$REPO" --base "$up" --branch "$BRANCH" 2>/dev/null \
   | jq -r '.patch_id // ""' 2>/dev/null || echo "")
 # A contract that cannot be read may be one of this branch, so nobody can say what is in force.
@@ -238,10 +310,13 @@ fi
 
 # 3. The receipt has to be that of a recorded review of this exact tree or verbatim patch-id, and nobody may hold
 # anything against this code. The circuit breaker did not count a synthetic run (AHOO_SWARM_NO_TELEMETRY=1), so its
-# receipt approves nothing. A check that cannot run holds.
+# receipt approves nothing. From T2 on a second model has to approve as well, and for T3/T4 or after rework a fresh
+# review. A check that cannot run holds.
+ap_args=(--gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID"
+  --tree "$tree" --patch-id "$pid" --base "$up" --receipt "$RECEIPT")
+[ -z "$SLICE_FILE" ] || ap_args+=(--slice-file "$SLICE_FILE")
 ap_rc=0
-ap_out=$(python3 -B -I -S "$CB" approval --gitdir "$GITDIR" --cwd "$REPO" --branch "$BRANCH" --slice "$SLICE_ID" \
-  --tree "$tree" --patch-id "$pid" --base "$up" --receipt "$RECEIPT") || ap_rc=$?
+ap_out=$(python3 -B -I -S "$CB" approval "${ap_args[@]}") || ap_rc=$?
 ap_first=${ap_out%%$'\n'*} # not `| head -n 1`, which can end this script by SIGPIPE under pipefail
 case "$ap_rc:$ap_first" in
   0:APPROVED*) ;;
@@ -277,7 +352,7 @@ if ! git merge-tree --write-tree "$up" HEAD >/dev/null 2>&1; then
   echo "REJECT: merge conflicts against $up" >&2
   exit 1
 fi
-if ! "$SCRIPT_DIR/leak-scan.sh" "$BASE" "$PR_BODY" "$PR_TITLE" >/dev/null; then
+if ! "$SCRIPT_DIR/leak-scan.sh" "$up" "$PR_BODY" "$PR_TITLE" >/dev/null; then
   log_event "REJECT" "leak_scan_failed" "$tree" "$pid"
   exit 1
 fi
@@ -353,14 +428,15 @@ if [ -d "$GITDIR/collab" ] || [ -n "$SLICE_FILE" ]; then
 fi
 
 # 8. Every acceptance gate of every slice in force has to have passed on this tree, or on what its merge gives
-# (`circuit-breaker.py test --gate ID` leaves that evidence).
+# (`circuit-breaker.py test --gate ID` leaves that evidence). What was proven, and on which of them, goes into the token.
+GATES_STATUS="none_declared"
 if [ ${#SLICES[@]} -gt 0 ]; then
   ev_args=()
   for one in "${SLICES[@]}"; do
     ev_args+=(--slice-file "$one")
   done
   ev_rc=0
-  ev_out=$(python3 -B -I -S "$CB" evidence --gitdir "$GITDIR" --cwd "$REPO" --base "$up" "${ev_args[@]}") || ev_rc=$?
+  ev_out=$(python3 -B -I -S "$CB" evidence --gitdir "$GITDIR" --cwd "$REPO" --base "$up" --report-status "${ev_args[@]}") || ev_rc=$?
   if [ "$ev_rc" -ne 0 ]; then
     ev_detail=$(printf '%s\n' "$ev_out" | sed -n 's/^MISSING_GATE_EVIDENCE .*reason=\([^ ]*\).*/\1/p' | head -n 1 || true)
     : "${ev_detail:=missing_gate_evidence}"
@@ -368,6 +444,11 @@ if [ ${#SLICES[@]} -gt 0 ]; then
     printf 'REJECT: missing_gate_evidence\n%s\n' "$ev_out" >&2
     exit 1
   fi
+  GATES_STATUS=$(printf '%s\n' "$ev_out" | sed -n 's/^GATES_STATUS //p')
+  case "$GATES_STATUS" in
+    none_declared|passed_head|passed_merged) ;;
+    *) GATES_STATUS="passed_head" ;;
+  esac
 fi
 
 # 9. Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
@@ -391,13 +472,36 @@ if [ "$LOCAL_ONLY" = 0 ]; then
   fi
 fi
 
-# 10. Some checks above name the commit of step 2, and others read HEAD: they have to be about the same one.
+# 10. Some checks above name the commit and the branch of step 2, and others read HEAD: they have to be about the same.
 CUR_HEAD=$(git rev-parse HEAD)
 CUR_TREE=$(git rev-parse 'HEAD^{tree}')
-if [ "$CUR_HEAD" != "$HEAD_SHA" ] || [ "$CUR_TREE" != "$tree" ]; then
+CUR_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
+if [ "$CUR_HEAD" != "$HEAD_SHA" ] || [ "$CUR_TREE" != "$tree" ] || [ "$CUR_BRANCH" != "$BRANCH" ]; then
   log_event "REJECT" "head_moved" "$CUR_TREE" "$pid" "head_moved"
-  echo "REJECT: HEAD moved during ship-gate.sh ($HEAD_SHA -> $CUR_HEAD)" >&2
+  echo "REJECT: HEAD moved during ship-gate.sh ($HEAD_SHA on '$BRANCH' -> $CUR_HEAD on '$CUR_BRANCH')" >&2
   exit 1
+fi
+
+# 11. The pre-push hook lets this commit through only for a token, which is good for one push within two minutes. It is
+# not printed here: ship.sh asks for it by itself.
+if [ "$LOCAL_ONLY" = 0 ]; then
+  token_args=(--gitdir "$GITDIR" --cwd "$REPO" --sha "$HEAD_SHA" --tree "$tree" --branch "$BRANCH" --base "$up"
+    --receipt "$RECEIPT" --gates-status "$GATES_STATUS")
+  [ -z "$SLICE_ID" ] || token_args+=(--slice "$SLICE_ID")
+  [ -z "$SLICE_FILE" ] || token_args+=(--slice-file "$SLICE_FILE")
+  if [ -n "$UPDATE_PR" ]; then
+    token_args+=(--action update --pr "$UPDATE_PR")
+  else
+    token_args+=(--action create)
+  fi
+  token_rc=0
+  token_out=$(python3 -B -I -S "$CB" push-token issue "${token_args[@]}" 2>&1) || token_rc=$?
+  if [ "$token_rc" -ne 0 ]; then
+    log_event "REJECT" "push_token_unavailable" "$tree" "$pid" "push_token_unavailable"
+    echo "REJECT: push_token_unavailable" >&2
+    [ -z "$token_out" ] || printf '%s\n' "$token_out" >&2
+    exit 1
+  fi
 fi
 
 log_event "GATE_OK" "clear" "$tree" "$pid" "clear"

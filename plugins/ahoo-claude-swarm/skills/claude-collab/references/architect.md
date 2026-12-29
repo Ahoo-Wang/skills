@@ -25,15 +25,16 @@ For foundational architectural changes, run a fast `Gemini Neon (High)` heteroge
 
 - a review with the verdict `escalate_architecture`, in any round;
 - `implement_stall`: two stalls of `implement`, such as a gate still red after two runs, two timeouts, or two fixes that each end in a blocked review;
-- a review loop that trips again although an `implement` fix already ran;
-- a `scope_violation` that is the second stall, or that follows such a fix.
+- a review loop that trips again (including `new_severe_blocker`) although an `implement` fix already ran;
+- a `scope_violation` that is the second stall, or that follows such a fix;
+- `shell_write_bypass` tripped while an `architect`-requiring guard was active (unless auto-cleared by reverting every modified production file).
 
 Give the refuted patches and their counterexamples to the prompt as facts (rule 2 above): the open findings are in the `raw.json` next to the receipt that tripped.
 
 **What a successful `architect` run resolves:**
 
-- On a `T4-high-risk` slice, it satisfies `architect_routing` (`arch_routed = "architect"`), whether or not a breaker was OPEN. If the slice had no prior `arch_routed` mark (for example, a T3 slice elevated to T4), that first T4 design also clears `routed = null` (and `implement.pending = null`), requiring a post-design `implement` run.
-- With a breaker OPEN on the scope, it clears the breaker, starts a new review cycle, and resets `routed = null` on the active T3/T4 slice so `implement` has to build the revised design before the next review. Only a **blocking** non-`manual` breaker settles `findings_ledger`; a non-blocking `directive` or `manual` breaker preserves open findings.
+- On a `T4-high-risk` slice (declared via `circuit-breaker.py slice-init` or inherited from a carried ancestor commit), it satisfies `architect_routing` (`arch_routed = "architect"`), whether or not a breaker was OPEN. If the slice had no prior `arch_routed` mark (for example, a T3 slice elevated to T4), that first T4 design also clears `routed = null` (and `implement.pending = null`), requiring a post-design `implement` run.
+- With a breaker OPEN on the scope (or an inherited blocking breaker from a carried ancestor commit), it clears the breaker, starts a new review cycle, marks lineage rework (`architect`, which triggers `fresh_review_required`; a first design of a T4 slice is not rework), and resets `routed = null` on the active T3/T4 slice so `implement` has to build the revised design before the next review. Only a **blocking** non-`manual` breaker settles `findings_ledger`; a non-blocking `directive` or `manual` breaker preserves open findings.
 - With nothing OPEN (and after the first T4 design), it leaves the review cycle and `routed` as they are.
 - It does not resolve `required_action=doctor`; only a passing `doctor.sh` does.
 

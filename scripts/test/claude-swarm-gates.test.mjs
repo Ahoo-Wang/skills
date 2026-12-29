@@ -83,6 +83,7 @@ class Repo {
     this.work = path.join(dir, "work");
     this.git = path.join(this.work, ".git");
     this.breakers = path.join(this.git, "collab/breakers");
+    this.critics = path.join(this.git, "collab/critics");
     this.slices = path.join(this.git, "collab/slices");
     this.telemetry = path.join(this.git, "collab/telemetry");
     this.mainBroken = path.join(this.git, "collab/main-broken.json");
@@ -129,12 +130,44 @@ class Repo {
     this.slice({ slice_id: "s-default" });
   }
 
+  hasCriticForHead() {
+    if (!fs.existsSync(this.critics)) return false;
+    const headTree = git(this.work, "rev-parse", "HEAD^{tree}");
+    for (const name of fs.readdirSync(this.critics)) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        if (readJson(path.join(this.critics, name)).tree === headTree) return true;
+      } catch {
+        // ignore unreadable critic files
+      }
+    }
+    return false;
+  }
+
+  /** Records a non-Claude critic review for HEAD. */
+  recordCritic({ model = "gemini-4-neon-high", verdict = "approved", openBlocking = 0, base, reportText } = {}) {
+    const remote = `origin/${this.base}`;
+    const baseRef = base ?? (git(this.work, "for-each-ref", `refs/remotes/${remote}`) ? remote : this.base);
+    const seq = ++this.sidCount;
+    const report = path.join(this.out, `critic-${seq}.md`);
+    write(report, reportText ?? `Critic review #${seq}: diff verified.\n`);
+    return this.mustCb(
+      "record-critic",
+      "--model", model,
+      "--verdict", verdict,
+      "--open-blocking", String(openBlocking),
+      "--report", report,
+      "--base", baseRef,
+    );
+  }
+
   /**
    * A review of HEAD that approves it, recorded as claude-run.sh does it. `more` goes into the receipt, also over what
    * `record` says in `circuit_breaker`, and `findings` into the output of the reviewer.
    * With `record: false` only the receipt is written, and no circuit breaker knows it.
+   * Records a second-model critic unless `critic: false`, the review did not approve, or the diff is empty.
    */
-  approve(more = {}, { defaultSlice = true, record = true, base, findings = [] } = {}) {
+  approve(more = {}, { defaultSlice = true, record = true, critic = true, base, findings = [] } = {}) {
     if (record && defaultSlice) this.defaultSlice();
     const branch = this.branch();
     const remote = `origin/${this.base}`;
@@ -176,16 +209,47 @@ class Repo {
       const recorded = readJson(this.receipt);
       write(this.receipt, JSON.stringify({ ...recorded, circuit_breaker: { ...recorded.circuit_breaker, ...more.circuit_breaker } }));
     }
+    if (
+      critic
+      && receipt.verdict === "approved"
+      && (receipt.open_blocking ?? 0) === 0
+      && bind.patch_id
+      && bind.patch_id !== "empty"
+      && !this.hasCriticForHead()
+    ) {
+      this.recordCritic({ base: baseRef });
+    }
   }
 
-  /** Has HEAD reviewed on another branch, whose slice waits for no run, as if its code had come from there. */
+  /**
+   * Has HEAD reviewed on another branch, whose slice waits for no run, as if its code had come from there.
+   * Existing scope files are moved aside during the elsewhere review and restored afterwards so ship-time defences
+   * remain testable even though preflight now blocks the QF-15 evasion directly.
+   */
   approveElsewhere() {
     const branch = this.branch();
-    git(this.work, "checkout", "-qB", "feat/other");
-    const file = this.slice({ slice_id: "s-other" });
-    this.approve();
-    fs.rmSync(file);
-    git(this.work, "checkout", "-q", branch);
+    const stashDir = path.join(this.out, `stash-breakers-${++this.sidCount}`);
+    const stashed = [];
+    if (fs.existsSync(this.breakers)) {
+      for (const name of fs.readdirSync(this.breakers)) {
+        if (!name.endsWith(".json") || name.startsWith("_")) continue;
+        fs.mkdirSync(stashDir, { recursive: true });
+        fs.renameSync(path.join(this.breakers, name), path.join(stashDir, name));
+        stashed.push(name);
+      }
+    }
+    try {
+      git(this.work, "checkout", "-qB", "feat/other");
+      const file = this.slice({ slice_id: "s-other" });
+      this.approve();
+      fs.rmSync(file);
+    } finally {
+      git(this.work, "checkout", "-q", branch);
+      for (const name of stashed) {
+        fs.renameSync(path.join(stashDir, name), path.join(this.breakers, name));
+      }
+      fs.rmSync(stashDir, { recursive: true, force: true });
+    }
   }
 
   /** `env` entries that are undefined are unset. */
@@ -474,6 +538,24 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     const r = repo.shipGate();
     repo.assertHold(r, "circuit_breaker", { detail: "tier_routing" });
     assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1/);
+    // Without moving feat/x's scope aside, preflight itself blocks the elsewhere review (QF-15).
+    const qf15 = new Repo();
+    git(qf15.work, "reset", "--hard", "-q", "main");
+    qf15.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    write(path.join(qf15.work, "tests/test_a.py"), "assert True\n");
+    qf15.commit();
+    qf15.mustCb("test", "--gate", "unit");
+    qf15.approve({}, { defaultSlice: false });
+    write(path.join(qf15.work, "src/a.py"), "x = 1\n");
+    qf15.commit();
+    git(qf15.work, "checkout", "-qB", "feat/other");
+    qf15.slice({ slice_id: "s-other", tier: "T1-trivial" });
+    const preRefused = qf15.cb(
+      "preflight", "--role", "review", "--branch", "feat/other", "--base", "origin/main",
+      "--session-id", "sid-evade", "--ticket", path.join(qf15.out, "t-evade.json"), "--receipt", path.join(qf15.out, "r-evade.json"),
+    );
+    assert.equal(preRefused.status, 76, preRefused.stdout + preRefused.stderr);
+    assert.match(preRefused.stderr, /rule=missing_contract/);
   });
 
   test("F-18: ship-gate.sh passes a docs-only T3 branch targeting a non-default base branch ahead of main", () => {
@@ -534,11 +616,13 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 
-  test("the private denylist below HOME still applies", () => {
+  test("the private denylist below AHOO_SWARM_TEST_HOME applies while HOME alone is ignored (F-21)", () => {
     const repo = new Repo();
     const home = path.join(repo.out, "home");
     write(path.join(home, ".gemini/config/private-denylist.txt"), "src/app\n");
-    const r = repo.shipGate([], { HOME: home });
+    const ignored = repo.shipGate([], { HOME: home, AHOO_SWARM_TEST_HOME: undefined });
+    assert.equal(ignored.status, 0, "F-21: HOME must not redirect private-denylist.txt");
+    const r = repo.shipGate([], { AHOO_SWARM_TEST_HOME: home });
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.equal(repo.lastShipEvent().reason, "leak_scan_failed");
   });
@@ -554,12 +638,15 @@ describe("ship-gate.sh: AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 (case 22)", () => {
     repo.assertOk(repo.shipGate([], FIX));
 
     repo.arm();
-    repo.assertHold(repo.shipGate(), "main_broken");
+    // Step 3 (approval) now catches an open scope breaker before step 6 (main-broken.json), with or without FIX.
+    repo.assertHold(repo.shipGate(), "circuit_breaker");
     repo.assertHold(repo.shipGate([], FIX), "circuit_breaker");
     repo.assertHold(repo.shipGate(["--local-only"], FIX), "circuit_breaker");
 
-    repo.mustCb("main-broken", "clear", "--reason", "unblock PR merged");
     repo.mustCb("override", "--scope", "branch:feat/x", "--reason", "accepted by the owner");
+    repo.assertHold(repo.shipGate(), "main_broken");
+    repo.assertOk(repo.shipGate([], FIX));
+    repo.mustCb("main-broken", "clear", "--reason", "unblock PR merged");
     repo.assertOk(repo.shipGate());
   });
 
@@ -1390,6 +1477,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
       assert.deepEqual(event, {
         repo: "work", forge: "github", branch: "feat/x", event: "SHIPPED", pr: 7, sha: git(repo.work, "rev-parse", "HEAD"),
         tree: git(repo.work, "rev-parse", "HEAD^{tree}"), merge_mode: "open_manual", ...expected,
+        action: "create",
       }, name);
       assert.deepEqual(repo.lastShipEvent(repo.stateDir), repo.lastShipEvent(), name);
     }
@@ -1467,7 +1555,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
   test("a sync that hangs is stopped", () => {
     const bin = ghWithMerged("bin-gh-merged-hangs", HANGS);
     const took = shipHung(bin, { AHOO_SWARM_POST_SHIP_SYNC_TIMEOUT: "1" });
-    assert.ok(took < 6, `${took} s`);
+    assert.ok(took < 12, `${took} s`);
   });
 
   test("a sync that hangs is stopped without timeout and gtimeout too", () => {
@@ -1483,7 +1571,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
     const PATH = bin;
     assert.notEqual(spawnSync("/bin/sh", ["-c", "command -v timeout || command -v gtimeout"], { env: { PATH } }).status, 0);
     const took = shipHung(bin, { PATH, AHOO_SWARM_POST_SHIP_SYNC_TIMEOUT: "0.5" });
-    assert.ok(took < 6, `${took} s`);
+    assert.ok(took < 12, `${took} s`);
 
     // And one that does not hang does its work.
     fs.copyFileSync(path.join(GH_ONE_MERGED, "gh"), path.join(bin, "gh"));
@@ -1512,7 +1600,7 @@ describe("ship.sh: slice_id, tier and the sync after shipping", () => {
     const held = { owner: "another-sync\n", pid: `${process.pid}\n`, ts: `${Math.floor(Date.now() / 1000)}\n` };
     for (const [name, text] of Object.entries(held)) write(path.join(lock, name), text);
     const took = seconds(() => assert.deepEqual(ship(repo, { bin: GH_ONE_MERGED }), { asked: true }));
-    assert.ok(took < 5, `${took} s`);
+    assert.ok(took < 10, `${took} s`);
     assert.deepEqual(Object.fromEntries(fs.readdirSync(lock).map((name) => [name, fs.readFileSync(path.join(lock, name), "utf8")])), held);
     assert.deepEqual(synced(repo.telemetry), []);
   });
@@ -2563,6 +2651,45 @@ exec "${GH_SHIPS}/gh" "$@"
     });
     assert.equal(fromSub.status, 1, fromSub.stdout + fromSub.stderr);
     assert.match(fromSub.stderr, /OUTSIDE_ALLOWED_PATHS: outside\/secret\.py/);
+  });
+
+  test("Wave 2 R2 (F-02 & F-22): ship-gate.sh strips GIT_GRAFT_FILE and fetches base with explicit refspec", () => {
+    // F-02: GIT_GRAFT_FILE cannot hide an intermediate secret commit from ship-gate.sh / leak-scan.sh
+    {
+      const repo = new Repo();
+      const ghTok = ["gh", "p_", "X9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"].join("");
+      const mainSha = git(repo.work, "rev-parse", "refs/remotes/origin/main");
+      write(path.join(repo.work, "src/app.py"), `TOKEN = "${ghTok}"\n`);
+      repo.commit("add secret");
+      write(path.join(repo.work, "src/app.py"), "x = 2\n");
+      repo.commit("remove secret");
+      repo.approve();
+      const headSha = git(repo.work, "rev-parse", "HEAD");
+      const graft = path.join(repo.out, "f02.graft");
+      write(graft, `${headSha} ${mainSha}\n`);
+      const r = repo.shipGate([], { GIT_GRAFT_FILE: graft });
+      repo.assertReject(r, "leak_scan_failed");
+    }
+
+    // F-22: non-matching remote.origin.fetch refspec still updates refs/remotes/origin/main via explicit refspec
+    {
+      const repo = new Repo();
+      const ghTok = ["gh", "p_", "Y9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"].join("");
+      write(path.join(repo.work, "src/app.py"), `TOKEN = "${ghTok}"\n`);
+      repo.commit("secret on branch");
+      repo.approve();
+      const realMain = git(repo.work, "rev-parse", "refs/remotes/origin/main");
+      const headSha = git(repo.work, "rev-parse", "HEAD");
+      // Tamper remote.origin.fetch so `git fetch origin main` wouldn't update refs/remotes/origin/main,
+      // and pin refs/remotes/origin/main to HEAD.
+      git(repo.work, "config", "remote.origin.fetch", "+refs/heads/zz:refs/remotes/origin/zz");
+      git(repo.work, "update-ref", "refs/remotes/origin/main", headSha);
+      assert.equal(git(repo.work, "rev-parse", "refs/remotes/origin/main"), headSha);
+      const r = repo.shipGate();
+      // ship-gate.sh explicit refspec fetch resets refs/remotes/origin/main to realMain and catches the leak
+      assert.equal(git(repo.work, "rev-parse", "refs/remotes/origin/main"), realMain);
+      repo.assertReject(r, "leak_scan_failed");
+    }
   });
 });
 

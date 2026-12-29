@@ -204,7 +204,56 @@ class Harness {
     });
   }
 
-  shipGate(receiptPath, extraArgs = []) {
+  recordCritic({
+    model = "gemini-4-neon-high",
+    verdict = "approved",
+    openBlocking = 0,
+    reportText,
+    base = "main",
+    extraArgs = [],
+  } = {}) {
+    const seq = ++runSeq;
+    const reportPath = path.join(this.dir, `critic-report-${seq}.md`);
+    write(reportPath, reportText ?? `Critic review #${seq}: verified diff cleanly.\n`);
+    return this.cb(
+      "record-critic",
+      "--model",
+      model,
+      "--verdict",
+      verdict,
+      "--open-blocking",
+      String(openBlocking),
+      "--report",
+      reportPath,
+      "--base",
+      base,
+      ...extraArgs,
+    );
+  }
+
+  hasCriticForHead() {
+    const criticsDir = path.join(this.collab, "critics");
+    if (!fs.existsSync(criticsDir)) return false;
+    const headTree = git(this.work, "rev-parse", "HEAD^{tree}");
+    for (const name of fs.readdirSync(criticsDir)) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const rec = readJson(path.join(criticsDir, name));
+        if (rec.tree === headTree) return true;
+      } catch {
+        // ignore unreadable files
+      }
+    }
+    return false;
+  }
+
+  shipGate(receiptPath, extraArgs = [], { critic = true } = {}) {
+    if (critic && !this.hasCriticForHead()) {
+      const dirty = git(this.work, "status", "--porcelain", "-uall");
+      if (!dirty) {
+        this.recordCritic();
+      }
+    }
     return spawnSync("/bin/bash", [SCRIPTS.shipGate, "--local-only", ...extraArgs, "main", receiptPath], {
       cwd: this.work,
       env: this.env(),
@@ -481,7 +530,14 @@ describe("Wave 1 R1 — receipt authenticity, base ancestry, verdict shopping, a
         ],
       });
       assert.equal(r2.status, 0, r2.stderr);
-      const gate = h.shipGate(r2.receiptPath);
+      // Wave 2 R4: resumed approval after a block holds until a fresh review approves the same tree
+      const held = h.shipGate(r2.receiptPath);
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, /fresh_review_required/);
+
+      const r3 = h.review({ verdict: "approved", findings: [] });
+      assert.equal(r3.status, 0, r3.stderr);
+      const gate = h.shipGate(r3.receiptPath);
       assert.equal(gate.status, 0, gate.stdout + gate.stderr);
       assert.match(gate.stdout, /SHIP_GATE_OK/);
     }
@@ -505,7 +561,14 @@ describe("Wave 1 R1 — receipt authenticity, base ancestry, verdict shopping, a
         ],
       });
       assert.equal(r2.status, 0, r2.stderr);
-      const gate = h.shipGate(r2.receiptPath);
+      // Wave 2 R4: resumed approval after a block holds until a fresh review approves the same tree
+      const held = h.shipGate(r2.receiptPath);
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, /fresh_review_required/);
+
+      const r3 = h.review({ verdict: "approved", findings: [] });
+      assert.equal(r3.status, 0, r3.stderr);
+      const gate = h.shipGate(r3.receiptPath);
       assert.equal(gate.status, 0, gate.stdout + gate.stderr);
       assert.match(gate.stdout, /SHIP_GATE_OK/);
     }
@@ -812,17 +875,31 @@ describe("Wave 1 R13 — isolated blind review tree across two rounds and ship f
     assert.equal(r2.receipt.independence, "resumed");
     assert.equal(r2.receipt.session_origin_role, "review");
 
-    // Ship from the author worktree using Round 2's receipt
-    const gate = h.shipGate(r2.receiptPath);
+    // Wave 2 R4: resumed approval after a block holds until a fresh review approves the same tree
+    const held = h.shipGate(r2.receiptPath);
+    assert.equal(held.status, 75, held.stdout + held.stderr);
+    assert.match(held.stdout, /fresh_review_required/);
+
+    const r3 = h.review({
+      cwd: reviewWt,
+      verdict: "approved",
+      findings: [],
+      outDir: path.join(h.collab, "runs/iso-r3"),
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    assert.equal(r3.receipt.independence, "fresh");
+
+    // Ship from the author worktree using the fresh review receipt
+    const gate = h.shipGate(r3.receiptPath);
     assert.equal(gate.status, 0, gate.stdout + gate.stderr);
     assert.match(gate.stdout, /SHIP_GATE_OK/);
 
     // Verify telemetry runs live in the author repo
     const runs = readLines(path.join(h.collab, "telemetry/runs.jsonl"));
-    assert.equal(runs.length, 2);
+    assert.equal(runs.length, 3);
     assert.deepEqual(
       runs.map((x) => x.role),
-      ["review", "rereview"],
+      ["review", "rereview", "review"],
     );
   });
 });
@@ -918,5 +995,121 @@ describe("Wave 1 R1 — end-to-end regressions (F-04/N1 branch rename + edit, F-
     assert.equal(gate.status, 1, gate.stdout + gate.stderr);
     assert.match(gate.stderr, /MISSING_GATE_EVIDENCE gate=compat reason=failed/);
     assert.equal(h.lastShipEvent().detail, "failed");
+  });
+});
+
+describe("Wave 2 R4 — end-to-end dual-model critic & tiered fresh review through ship-gate.sh", () => {
+  test("R4-01 & R4-02: T1 needs no critic; T2 and T3 require critic", () => {
+    // T1: fresh R1 approval with NO critic ships with 1 Opus review
+    {
+      const h = new Harness("feat/w2-r4-01-t1");
+      h.slice({ slice_id: "s-t1", tier: "T1-trivial" });
+      const rev = h.review();
+      assert.equal(rev.status, 0, rev.stderr);
+      const gate = h.shipGate(rev.receiptPath, [], { critic: false });
+      assert.equal(gate.status, 0, gate.stdout + gate.stderr);
+      assert.match(gate.stdout, /SHIP_GATE_OK/);
+    }
+
+    // T2 without critic -> HOLD critic_missing; with critic -> APPROVED
+    {
+      const h = new Harness("feat/w2-r4-02-t2");
+      h.slice({ slice_id: "s-t2", tier: "T2-localized" });
+      const rev = h.review();
+      assert.equal(rev.status, 0, rev.stderr);
+
+      const held = h.shipGate(rev.receiptPath, [], { critic: false });
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, /critic_missing/);
+
+      const ok = h.shipGate(rev.receiptPath, [], { critic: true });
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      assert.match(ok.stdout, /SHIP_GATE_OK/);
+    }
+
+    // T3 without critic -> HOLD critic_missing; with critic -> APPROVED (1 fresh Opus review)
+    {
+      const h = new Harness("feat/w2-r4-02-t3");
+      const sf = h.slice({
+        slice_id: "s-t3",
+        tier: "T3-cross-file",
+        acceptance_gates: [{ id: "unit", argv: ["true"] }],
+      });
+      assert.equal(h.runClaude("implement", { args: ["-l", sf] }).status, 0);
+      assert.equal(h.cb("test", "--gate", "unit").status, 0);
+      const rev = h.review();
+      assert.equal(rev.status, 0, rev.stderr);
+
+      const held = h.shipGate(rev.receiptPath, [], { critic: false });
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, /critic_missing/);
+
+      const ok = h.shipGate(rev.receiptPath, [], { critic: true });
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      assert.match(ok.stdout, /SHIP_GATE_OK/);
+    }
+  });
+
+  test("R4-07, R4-08, R4-09: trivial commit after rework still requires fresh review, and fresh review never hides open_findings", () => {
+    // R4-09: fresh review omitting an open finding -> HOLD open_findings
+    {
+      const h = new Harness("feat/w2-r4-09");
+      h.slice({ slice_id: "s-1", tier: "T2-localized" });
+      const r1 = h.review({ verdict: "changes_requested", findings: [makeFinding({ id: "B1" })] });
+      assert.equal(r1.status, 0, r1.stderr);
+      write(path.join(h.work, "src/app.py"), "line1 = 1\nline8 = 88\n");
+      h.commit("fix B1");
+
+      const sneakyFresh = h.review({ verdict: "approved", findings: [] });
+      assert.equal(sneakyFresh.status, 0, sneakyFresh.stderr);
+      const heldOpen = h.shipGate(sneakyFresh.receiptPath);
+      assert.equal(heldOpen.status, 75, heldOpen.stdout + heldOpen.stderr);
+      assert.match(heldOpen.stdout, /open_findings/);
+    }
+
+    // R4-07 & R4-08: blocked -> fixed -> resumed approval -> fresh_review_required; trivial commit + resumed -> still held; fresh -> OK
+    {
+      const h = new Harness("feat/w2-r4-07");
+      h.slice({ slice_id: "s-1", tier: "T2-localized" });
+
+      const r1 = h.review({ verdict: "changes_requested", findings: [makeFinding({ id: "B1" })] });
+      assert.equal(r1.status, 0, r1.stderr);
+
+      write(path.join(h.work, "src/app.py"), "line1 = 1\nline8 = 88\n");
+      h.commit("fix B1");
+
+      // Original reviewer settles B1 via rereview -> HOLD fresh_review_required
+      const r2 = h.rereview(r1.sid, {
+        verdict: "approved",
+        findings: [
+          makeFinding({
+            id: "B1",
+            status: "fixed",
+            evidence: "executed",
+            disposition_rationale: "Verified guard handles None and executed unit probe cleanly.",
+          }),
+        ],
+      });
+      assert.equal(r2.status, 0, r2.stderr);
+      const heldFresh1 = h.shipGate(r2.receiptPath);
+      assert.equal(heldFresh1.status, 75, heldFresh1.stdout + heldFresh1.stderr);
+      assert.match(heldFresh1.stdout, /fresh_review_required/);
+
+      // R4-08: trivial commit + another resumed approval -> STILL fresh_review_required
+      write(path.join(h.work, "src/app.py"), "line1 = 1\n# trivial\nline8 = 88\n");
+      h.commit("trivial tweak");
+      const r3 = h.rereview(r1.sid, { verdict: "approved", findings: [] });
+      assert.equal(r3.status, 0, r3.stderr);
+      const heldFresh2 = h.shipGate(r3.receiptPath);
+      assert.equal(heldFresh2.status, 75, heldFresh2.stdout + heldFresh2.stderr);
+      assert.match(heldFresh2.stdout, /fresh_review_required/);
+
+      // Fresh review on same tree -> APPROVED
+      const r4 = h.review({ verdict: "approved", findings: [] });
+      assert.equal(r4.status, 0, r4.stderr);
+      const ok = h.shipGate(r4.receiptPath);
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      assert.match(ok.stdout, /SHIP_GATE_OK/);
+    }
   });
 });

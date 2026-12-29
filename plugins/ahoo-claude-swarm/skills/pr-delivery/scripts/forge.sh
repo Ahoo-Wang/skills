@@ -437,6 +437,111 @@ forge_enable_auto_merge() {
   fi
 }
 
+# Prints one PR as a single line of JSON, the same for both forges:
+#   {"number","state":"OPEN"|"CLOSED"|"MERGED","head","base","head_sha","cross_repo","auto_merge","url"}
+# Returns 64 on a wrong call, and 1 when the forge does not answer or answers something else than a PR.
+forge_pr_view() {
+  local forge=${1:-} pr_num=${2:-}
+  local pr_json timeline_json auto_merge repo_slug view
+
+  case "$forge" in
+    github|gitea) ;;
+    *) echo "ERROR: unsupported forge '$forge' (expected github or gitea)" >&2; return 64 ;;
+  esac
+  [ -n "$pr_num" ] || { echo "ERROR: forge_pr_view needs a PR number" >&2; return 64; }
+
+  if [ "$forge" = "github" ]; then
+    pr_json=$(forge_gh pr view "$pr_num" --json number,state,headRefName,baseRefName,headRefOid,isCrossRepository,autoMergeRequest,url) || return 1
+    [ -n "$pr_json" ] || { echo "ERROR: github returned nothing for PR #$pr_num" >&2; return 1; }
+    view=$(
+      printf '%s\n' "$pr_json" \
+      | jq -sc '
+          def text($name): if type == "string" and . != "" then . else error("missing " + $name) end;
+          if length != 1 or (.[0] | type) != "object" then error("expected one object") else .[0] end
+          | (.state | if type == "string" then ascii_upcase else "" end) as $state
+          | {
+              number: (.number | if type == "number" and . == floor then . else error("missing number") end),
+              state: (if $state == "OPEN" or $state == "CLOSED" or $state == "MERGED" then $state else error("unknown state") end),
+              head: (.headRefName | text("headRefName")),
+              base: (.baseRefName | text("baseRefName")),
+              head_sha: (.headRefOid | text("headRefOid")),
+              cross_repo: (.isCrossRepository | if . == null or type == "boolean" then . == true else error("unexpected isCrossRepository") end),
+              auto_merge: (.autoMergeRequest != null),
+              url: ((.url // "") | if type == "string" then . else "" end)
+            }
+        '
+    ) || return 1
+  else
+    pr_json=$(forge_gt pr view "$pr_num" --json number,state,merged,head,base,head_sha,head_repo,url) || return 1
+    [ -n "$pr_json" ] || { echo "ERROR: gitea returned nothing for PR #$pr_num" >&2; return 1; }
+    # Gitea shows a scheduled merge only in the timeline: the last of these two events tells whether one is pending.
+    timeline_json=$(forge_gt pr timeline "$pr_num" --limit 1000 --json type) || return 1
+    [ -n "$timeline_json" ] || { echo "ERROR: gitea returned no timeline for PR #$pr_num" >&2; return 1; }
+    auto_merge=$(
+      printf '%s\n' "$timeline_json" \
+      | jq -sr '
+          if length != 1 then error("expected one array or null") else .[0] end
+          | if type == "null" then false
+            elif type != "array" then error("expected array or null")
+            else
+              ([.[] | objects | .type | select(. == "pull_scheduled_merge" or . == "pull_cancel_scheduled_merge")] | last)
+                == "pull_scheduled_merge"
+            end
+        '
+    ) || return 1
+    case "$auto_merge" in true|false) ;; *) return 1 ;; esac
+    repo_slug=$(forge_repo_slug gitea) || return 1
+    # A head repository that cannot be compared with this one, because the name of this one is unknown, is another one.
+    view=$(
+      printf '%s\n' "$pr_json" \
+      | jq -sc --argjson auto "$auto_merge" --arg slug "$repo_slug" '
+          def text($name): if type == "string" and . != "" then . else error("missing " + $name) end;
+          if length != 1 or (.[0] | type) != "object" then error("expected one object") else .[0] end
+          | (if .merged == true then "MERGED" else (.state | if type == "string" then ascii_upcase else "" end) end) as $state
+          | (.head_repo
+              | if type == "string" then . elif type == "object" then (.full_name // "") else "" end
+              | if type == "string" then . else error("unexpected head_repo") end) as $head_repo
+          | {
+              number: (.number | if type == "number" and . == floor then . else error("missing number") end),
+              state: (if $state == "OPEN" or $state == "CLOSED" or $state == "MERGED" then $state else error("unknown state") end),
+              head: (.head | text("head")),
+              base: (.base | text("base")),
+              head_sha: (.head_sha | text("head_sha")),
+              cross_repo: ($head_repo != "" and ($slug == "" or ($head_repo | ascii_downcase) != ($slug | ascii_downcase))),
+              auto_merge: $auto,
+              url: ((.url // "") | if type == "string" then . else "" end)
+            }
+        '
+    ) || return 1
+  fi
+
+  [ -n "$view" ] || return 1
+  printf '%s\n' "$view"
+}
+
+# Takes back a pending auto-merge. Gitea refuses when none is scheduled, which only the caller can tell from a failure.
+forge_disable_auto_merge() {
+  local forge=${1:-} pr_num=${2:-}
+  [ -n "$pr_num" ] || { echo "ERROR: forge_disable_auto_merge needs a PR number" >&2; return 64; }
+  case "$forge" in
+    github) forge_gh pr merge "$pr_num" --disable-auto >/dev/null || return 1 ;;
+    gitea) forge_gt pr merge "$pr_num" --disable-auto --yes >/dev/null || return 1 ;;
+    *) echo "ERROR: unsupported forge '$forge' (expected github or gitea)" >&2; return 64 ;;
+  esac
+}
+
+# Posts the content of a file as a comment on a PR.
+forge_pr_comment() {
+  local forge=${1:-} pr_num=${2:-} body_file=${3:-}
+  [ -n "$pr_num" ] || { echo "ERROR: forge_pr_comment needs a PR number" >&2; return 64; }
+  [ -f "$body_file" ] || return 1
+  case "$forge" in
+    github) forge_gh pr comment "$pr_num" --body-file "$body_file" >/dev/null || return 1 ;;
+    gitea) forge_gt pr comment "$pr_num" --body-file "$body_file" >/dev/null || return 1 ;;
+    *) echo "ERROR: unsupported forge '$forge' (expected github or gitea)" >&2; return 64 ;;
+  esac
+}
+
 forge_list_open_prs_summary() {
   local forge=$1 base=$2
   if [ "$forge" = "github" ]; then

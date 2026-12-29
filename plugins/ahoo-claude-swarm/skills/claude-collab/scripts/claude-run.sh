@@ -305,7 +305,9 @@ SCRATCH=$(cd "$SCRATCH_RAW" && pwd -P)
 RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { rm -rf "$SCRATCH"; echo "ERROR: mktemp -d failed" >&2; exit 1; }
 [ -n "$RUNNER_STATE_RAW" ] && [ -d "$RUNNER_STATE_RAW" ] || { rm -rf "$SCRATCH"; echo "ERROR: invalid runner state dir" >&2; exit 1; }
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
-trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"' EXIT
+# An implement run says there that it is at work, for the hooks. `record` removes it, and this does when nothing is recorded.
+LEASE_FILE=''
+trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"; [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true' EXIT
 
 # What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
 lock_file() {
@@ -341,6 +343,11 @@ if [ "$IN_GIT" = 1 ]; then
     echo "ERROR: python3 is required for circuit-breaker inside a git repository" >&2
     exit 1
   }
+  lease_args=()
+  if [ "$ROLE" = implement ] && [ -n "$GITDIR" ]; then
+    LEASE_FILE="$GITDIR/collab/.prodfp/leases/$$.json"
+    lease_args=(--lease-pid "$$")
+  fi
   cb_rc=0
   python3 -B -I -S "$CB" preflight \
     --gitdir "$GITDIR" \
@@ -355,6 +362,7 @@ if [ "$IN_GIT" = 1 ]; then
     --session-id "$SID" \
     --model "$MODEL" \
     --effort "$EFFORT" \
+    ${lease_args[@]+"${lease_args[@]}"} \
     --ticket "$CB_TICKET" \
     --receipt "$OUT/receipt.json" || cb_rc=$?
   if [ "$cb_rc" -ne 0 ]; then

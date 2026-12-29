@@ -290,7 +290,8 @@ jq -nc \
     (.mergedAt | parse_ts) as $merged_ts |
     if $unconcluded and ($merged_ts == null or $now - $merged_ts < 86400) then {skipped_pending: true}
     else
-      ([$s_ship[] | select(.event == "SHIPPED") | .sha | select(. != null and . != "")]) as $shipped_shas |
+      # An update is no first push: a PR that is known only from updates leaves open whether its first push was green.
+      ([$s_ship[] | select(.event == "SHIPPED" and (.action // "create") != "update") | .sha | select(. != null and . != "")]) as $shipped_shas |
       ($shipped_shas[0] // null) as $first_ship_sha |
       (if (.statusCheckRollup | type) == "array" and ($unconcluded | not) then
         ([.statusCheckRollup[] | select(.conclusion == "FAILURE" or .conclusion == "TIMED_OUT")] | length)

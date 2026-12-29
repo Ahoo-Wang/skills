@@ -502,17 +502,22 @@ describe("claude-run.sh: a review loop that does not converge", parallel, () => 
     assertTripped(await repo.rereview(r1.sid, [...first.slice(0, 6), finding("N1", "src/mB1.py")]), "round2_same_file", "implement");
   });
 
-  test("1: halving the blockers is progress, even with a new one in the same file", async () => {
+  test("1: halving the blockers is progress, even with a new medium one in the same file; a new high trips new_severe_blocker", async () => {
     await Promise.all(
       [[3, 1], [4, 2], [5, 2]].map(async ([before, now]) => {
         const repo = new Repo();
         const first = blockers(before);
         const r1 = await repo.review(first);
         repo.commit();
-        assertClear(await repo.rereview(r1.sid, [...first.slice(0, now - 1), finding("N1", "src/mB1.py")]));
+        assertClear(await repo.rereview(r1.sid, [...first.slice(0, now - 1), finding("N1", "src/mB1.py", { severity: "medium" })]));
         assert.equal(repo.state().rounds.length, 2);
       }),
     );
+    const severe = new Repo();
+    const first = blockers(5);
+    const r1 = await severe.review(first);
+    severe.commit();
+    assertTripped(await severe.rereview(r1.sid, [...first.slice(0, 1), finding("N1", "src/mB1.py", { severity: "high" })]), "new_severe_blocker", "implement");
   });
 
   test("2: as many blockers as before is no progress, whatever files they are in", async () => {
@@ -2572,6 +2577,43 @@ describe("Wave 1 Final Fresh-Review regressions (QF-02, QF-05, QF-06)", parallel
     for (const store of CLAUDE_SESSION_STORES) {
       assert.ok(!implDenied.includes(path.join(cfgDir, store)), `implement should not deny blind-only ${store}`);
     }
+  });
+});
+
+describe("Wave 2 S1 — model/effort lock and implement lease", () => {
+  test("P-05: rejects non-Opus models and non-xhigh effort with exit 64", async () => {
+    const repo = slicedRepo("T2-localized");
+    const badEffort = await repo.run("review", { flags: ["-e", "max"], reply: null });
+    assert.equal(badEffort.code, 64, `-e max: ${badEffort.stderr}`);
+    assert.match(badEffort.stderr, /effort 'max' is not allowed/);
+
+    const badModel = await repo.run("review", { flags: ["-m", "claude-sonnet-5-6"], reply: null });
+    assert.equal(badModel.code, 64, `-m sonnet: ${badModel.stderr}`);
+    assert.match(badModel.stderr, /model 'claude-sonnet-5-6' is not allowed/);
+    assert.equal(repo.launches().length, 0);
+  });
+
+  test("implement run creates .prodfp/leases/<pid>.json while running and removes it on exit (normal and failed)", async () => {
+    const repo = slicedRepo("T3-cross-file");
+    const leaseDir = path.join(repo.git, "collab/.prodfp/leases");
+    const started = path.join(repo.home, "started");
+    const go = path.join(repo.home, "go");
+    const pending = repo.implement({
+      reply: { ...DONE, touch: started, waitFor: go, edit: { "src/app.py": "x = 10\n" } },
+    });
+    await appears(started);
+    const during = fs.existsSync(leaseDir) ? fs.readdirSync(leaseDir) : [];
+    assert.ok(during.some((n) => /^\d+\.json$/.test(n)), `expected lease file during implement, saw: ${JSON.stringify(during)}`);
+    write(go, "");
+    const okRun = await pending;
+    assertClear(okRun);
+    assert.deepEqual(fs.existsSync(leaseDir) ? fs.readdirSync(leaseDir) : [], [], "lease must be removed after record/exit");
+
+    // Failed implement run (non-zero exit before normal completion) also removes lease via EXIT trap/record
+    assert.equal((await repo.cb(["test", "--", "true"])).code, 0);
+    const failedRun = await repo.implement({ reply: { exitCode: 1, raw: {} } });
+    assert.equal(failedRun.code, 1);
+    assert.deepEqual(fs.existsSync(leaseDir) ? fs.readdirSync(leaseDir) : [], [], "lease must be cleaned on failed exit");
   });
 });
 

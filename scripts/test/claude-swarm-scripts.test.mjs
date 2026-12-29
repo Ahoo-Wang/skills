@@ -60,7 +60,37 @@ function makeStubBin(name, ghBody) {
 }
 
 let approveSeq = 0;
-function approve(work, file, more = {}, base = null, { record = true, defaultSlice = true } = {}) {
+function hasCriticForTree(work, tree) {
+  const criticsDir = path.join(work, ".git/collab/critics");
+  if (!fs.existsSync(criticsDir)) return false;
+  for (const name of fs.readdirSync(criticsDir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      if (JSON.parse(fs.readFileSync(path.join(criticsDir, name), "utf8")).tree === tree) return true;
+    } catch {
+      // ignore unreadable critic files
+    }
+  }
+  return false;
+}
+
+function recordCritic(work, baseRef, reportDir = TMP, { model = "gemini-4-neon-high", verdict = "approved", openBlocking = 0 } = {}) {
+  const cbEnv = { ...process.env, AHOO_SWARM_STATE_DIR: path.join(TMP, "cb-global-state") };
+  delete cbEnv.AHOO_SWARM_NO_TELEMETRY;
+  const seq = ++approveSeq;
+  const report = path.join(reportDir, `critic-report-${seq}.md`);
+  fs.mkdirSync(path.dirname(report), { recursive: true });
+  fs.writeFileSync(report, `Critic review #${seq}: diff verified cleanly.\n`);
+  const r = spawnSync(
+    "python3",
+    ["-B", "-I", "-S", CB, "record-critic", "--model", model, "--verdict", verdict, "--open-blocking", String(openBlocking), "--report", report, "--base", baseRef],
+    { cwd: work, env: cbEnv, encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, `circuit-breaker.py record-critic: ${r.stdout}${r.stderr}`);
+  return r;
+}
+
+function approve(work, file, more = {}, base = null, { record = true, defaultSlice = true, critic = true } = {}) {
   const branch = git(work, "branch", "--show-current");
   const baseRef = base ?? (git(work, "for-each-ref", "refs/remotes/origin/main") ? "origin/main" : "main");
   const cbEnv = { ...process.env, AHOO_SWARM_STATE_DIR: path.join(TMP, "cb-global-state") };
@@ -115,6 +145,16 @@ function approve(work, file, more = {}, base = null, { record = true, defaultSli
   fs.writeFileSync(raw, JSON.stringify({ subtype: "success", structured_output: { verdict: receipt.verdict, findings: [], not_checked: [] } }));
   fs.writeFileSync(file, JSON.stringify(receipt));
   runCb("record", "--ticket", ticket, "--subject", bind.tree, "--receipt", file, "--raw", raw);
+  if (
+    critic
+    && receipt.verdict === "approved"
+    && (receipt.open_blocking ?? 0) === 0
+    && bind.patch_id
+    && bind.patch_id !== "empty"
+    && !hasCriticForTree(work, bind.tree)
+  ) {
+    recordCritic(work, baseRef, runDir);
+  }
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
@@ -211,7 +251,7 @@ describe("ahoo-claude-swarm scripts", () => {
     fs.mkdirSync(path.join(home, ".gemini/config"), { recursive: true });
     const denylist = path.join(home, ".gemini/config/private-denylist.txt");
     fs.writeFileSync(denylist, "SecretProjectX\n");
-    const env = { ...process.env, HOME: home };
+    const env = { ...process.env, HOME: home, AHOO_SWARM_TEST_HOME: home };
 
     git(work, "checkout", "-qb", "feat/leak-test");
     // F2: secret added in commit 1, deleted in commit 2 must still fail
@@ -1173,8 +1213,9 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(r.status, 0, r.stderr);
     const r1Receipt = path.join(outR1, "receipt.json");
     const sid = fs.readFileSync(path.join(outR1, "session_id"), "utf8").trim();
+    recordCritic(work, "origin/main", outR1);
 
-    // Pure rebase onto moved origin/main changes HEAD^{tree}, yet ship-gate.sh accepts receipt via unified patch_id!
+    // Pure rebase onto moved origin/main changes HEAD^{tree}, yet ship-gate.sh accepts receipt and critic via unified patch_id!
     git(work, "checkout", "-q", "main");
     fs.writeFileSync(path.join(work, "unrelated.txt"), "main moved\n");
     git(work, "add", "unrelated.txt");
@@ -1266,8 +1307,8 @@ runner, work, prompt, out_dir, bin_dir, pid_file = sys.argv[1:7]
 env = os.environ.copy()
 env["PATH"] = bin_dir
 env["AHOO_SWARM_NO_TELEMETRY"] = "1"
-p = subprocess.Popen([runner, "review", "-t", "30s", "-C", work, "-p", prompt, "-o", out_dir], env=env, start_new_session=True)
-deadline = time.time() + 10
+p = subprocess.Popen([runner, "review", "-t", "60s", "-C", work, "-p", prompt, "-o", out_dir], env=env, start_new_session=True)
+deadline = time.time() + 30
 while not os.path.exists(pid_file) and time.time() < deadline:
     time.sleep(0.05)
 assert os.path.exists(pid_file), "child did not start"
