@@ -7,8 +7,9 @@
 #      HOLD    push_hook_missing: git runs no push gate before a push, neither the pre-push hook of `circuit-breaker.py
 #              install-hooks` nor a shared one of core.hooksPath, or the .husky/pre-push behind the wrapper of Husky v9,
 #              with a command `circuit-breaker.py pre-push` whose failure ends the hook, as with `|| exit $?` behind it, so
-#              not one in `echo`, in front of `|| true`, or in front of other commands that run all the same (not asked for
-#              under --local-only). Nothing is installed by itself
+#              not one in `echo`, in front of `|| true`, or in front of other commands that run all the same; nor one that is
+#              never reached, or whose standard input another command has used up (not asked for under --local-only).
+#              Nothing is installed by itself
 #   2. HOLD   a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
@@ -185,10 +186,12 @@ is_gate_hook() {
   [ -f "$1" ] && [ "$(sed -n '2{p;q;}' "$1" 2>/dev/null || true)" = "$HOOK_MARKER" ]
 }
 # Whether the script $1 runs `circuit-breaker.py pre-push` as a command, and ends with a failure when that refuses the push:
-# by `|| exit $?`, `|| { echo ...; exit 1; }`, `if ! ...; then exit 1; fi`, a later `exit $rc` or test of `rc=$?`, `set -e`, or
-# because no other command follows. $2 is `errexit` when `sh -e` runs the script. No gate are a comment, a hint in `echo`, and
-# a call in `( ... )`, in front of `|| true`, `|| echo ...`, `|| exit 0`, `| tee log` or `&`, or in front of another command
-# that runs all the same. What cannot be read as a script has none.
+# by `|| exit $?`, `|| { echo ...; exit 1; }`, `if ! ...; then exit 1; fi`, a later `exit $rc` or `[ $rc -ne 0 ] && exit 1`,
+# `set -e`, or because no other command follows. $2 is `errexit` when `sh -e` runs the script. No gate are a comment, a hint in
+# `echo`, and a call in `( ... )`, in front of `|| true`, `|| echo ...`, `|| exit 0`, `| tee log` or `&`, or in front of
+# another command that runs all the same. Nor is one that is never reached (behind `exit 0`, in `if false`, in a function that
+# nobody calls), or that does not get what git writes to the hook: with an input of its own (`</dev/null`), or behind
+# `exec </dev/null`, `cat`, `read` or `git lfs pre-push`, unless a pipe feeds it. What cannot be read as a script has none.
 has_manual_gate_line() {
   python3 -B -I -S - "$1" "${2-}" 2>/dev/null <<'PY'
 import os
@@ -203,9 +206,14 @@ TOKEN = re.compile(
     re.DOTALL,
 )
 PART = re.compile(r"""'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)|([^'"\\]+)""", re.DOTALL)
+INNER = re.compile(  # what a word starts by `$(...)` or backquotes: within "...", or outside of any quotes
+    r"""'[^']*'|\\.|"((?:[^"\\]|\\.)*)"|\$\(((?:[^()'"]|'[^']*'|"(?:[^"\\]|\\.)*")*)\)|`([^`]*)`""", re.DOTALL
+)
 ENDS = {"{": "}", "if": "fi", "while": "done", "until": "done", "for": "done", "select": "done", "case": "esac"}
 LEADS = ("{", "!", "if", "then", "elif", "else", "while", "until", "do")
+DEAD, FRESH, SPENT = range(3)  # a command is never reached, or finds what git writes to the hook, or finds that used up
 known = {}  # the variables that the script has set so far; `$?` becomes `$?N`, the exit code of command N
+defs = []  # the functions of the script, each as the group that is its body
 
 
 class Node:
@@ -238,34 +246,122 @@ def with_set(options, args):
     return options
 
 
-def commands_of(text, options):
-    """The commands of a script: `words`, the operator `op` behind, the keywords `lead` in front, the `groups` around
-    (`base` of them open before those keywords), and the shell `options` that hold there."""
-    commands, words, lead, stack, base, at, is_target, is_def = [], [], [], [], 0, 0, False, False
+def uses_up(raw, options):
+    """Whether what a word starts reads the standard input, as in `input=$(cat)`."""
+    texts = []
+    for double, bare, quoted in INNER.findall(raw):
+        texts += [bare, quoted, *(a or b for a, b in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", double))]
+    kept = dict(known)
+    try:
+        return any([commands_of(text + "\n", options)[1] for text in texts if text])
+    except ValueError:
+        return False
+    finally:
+        known.clear()
+        known.update(kept)
 
-    def begin(word):
-        is_piped = bool(commands) and commands[-1].op == "|"
-        tests = word in ("if", "while", "until")
-        stack.append(Node(end=ENDS[word], is_sub=is_piped, is_def=is_def and word == "{", tests=tests, after=""))
+
+def drains(c, function, is_nested, raws):
+    """Whether a command uses up the standard input of the hook, or puts another one in its place."""
+    if c.argv == ["exec"]:
+        return c.is_redirected and not is_nested
+    if c.from_pipe:
+        return False
+    if any(uses_up(raw, c.options) for raw in raws):
+        return True
+    if c.is_redirected or not c.argv:
+        return False
+    program, args = os.path.basename(c.argv[0]), c.argv[1:]
+    if function:
+        return function.spent
+    if program in ("read", "mapfile", "readarray"):  # with -u from another place
+        return not any(re.match(r"-[A-Za-z]*u", arg) for arg in args)
+    if program == "cat":
+        return "-" in args or all(arg.startswith("-") for arg in args)
+    is_lfs = program == "git-lfs" and args[:1] == ["pre-push"] or program == "git" and args[:2] == ["lfs", "pre-push"]
+    return is_lfs or program in ("tee", "xargs") or is_gate(c.words)
+
+
+def commands_of(text, options):
+    """The commands of a script, and whether they use up its standard input. Each has its `words` (`argv`: without the
+    assignments in front), the operator `op` behind it, the keywords `lead` in front, the `groups` around it, up to the
+    `function` that it belongs to (`base` of them open before those keywords, and the branch of each in `arms`), the shell
+    `options` that hold there, and `flow`: whether it is reached, and what it then finds on the standard input."""
+    commands, stack, top, lead, name = [], [], Node(spent=False), [], ""
+    words, raws, base, at, is_target, is_redirected, truth, flow = [], [], 0, 0, False, False, None, FRESH
+
+    def link():
+        """The operator in front of what comes next, unless a keyword stands between them."""
+        return commands[-1].op if commands and not set(lead) - {"!"} else ";"
+
+    def is_skipped(by):  # `true || x` and `false && x` never run x; `truth` is what the last command surely says
+        return by in ("&&", "||") and truth is (by == "||")
+
+    def begin(word, end, is_sub):
+        nonlocal flow, name
+        by, is_piped = link(), bool(commands) and commands[-1].op == "|"
+        group = Node(word=word, end=end, name=name, number=len(commands), after="", arm=0, ends=[], entry=flow)
+        group.is_sub, group.is_piped, group.hangs = is_sub or is_piped, is_piped, by in ("&&", "||")
+        group.tests, group.status = word in ("if", "while", "until"), known.get("?", "0")
+        group.is_redirected = group.has_else = group.spent = group.returns = group.stops = False
+        if name:  # what is in a function runs when it is called
+            defs.append(group)
+            flow, known["?"] = FRESH, ""
+        elif is_skipped(by):
+            flow = DEAD
+        group.rest, name = flow, ""  # rest: how the branch is reached that no test has let run so far
+        stack.append(group)
+
+    def turn(word):
+        """Go on to `then`, `do`, `elif` or `else` of the innermost group."""
+        nonlocal flow
+        group = stack[-1]
+        group.tests = word == "elif"
+        if word in ("elif", "else"):
+            group.ends.append(flow)
+            group.arm, group.has_else, flow = group.arm + 1, word == "else", group.rest
+        elif group.word in ("if", "while", "until"):
+            group.rest = DEAD if truth is True else flow
+            if truth is (group.word == "until"):
+                flow = DEAD
+
+    def close(op, is_redirected):
+        nonlocal flow, truth
+        group, truth = stack.pop(), None
+        group.after, group.is_redirected = op, is_redirected
+        has_own_input = is_redirected or group.is_piped or bool(group.name)
+        if group.end in ("fi", "esac"):
+            flow = max([*group.ends, flow, DEAD if group.has_else else group.rest])
+        if group.name:
+            group.stops, known["?"] = flow == DEAD and not group.returns, group.status
+        if has_own_input:
+            flow = min(flow, group.entry)
+        elif group.spent:
+            (stack[-1] if stack else top).spent = True
+        if group.name or group.end in (")", "done") or group.is_sub or op in ("|", "&"):  # to leave it leaves not the hook
+            flow = SPENT if group.entry and group.spent and not has_own_input else group.entry
+        elif group.hangs:
+            flow = max(flow, group.entry)
 
     while at < len(text):
         m = TOKEN.match(text, at)
         if m is None:
-            sys.exit(1)
+            raise ValueError("this is no word of a shell")
         at, kind, op = m.end(), m.lastgroup, m.group()
         if kind == "sent":
-            is_target = True
+            is_target, is_redirected = True, is_redirected or re.match(r"0?<", op) is not None
         elif kind == "word":
             words += [] if is_target else [PART.sub(plain, op)]
+            raws.append(op)
             is_target = False
         elif kind == "op":
             parens = re.compile(r"[ \t]*\)").match(text, at)
             if op == "(" and parens and words and re.fullmatch(r"[\w.:-]+", words[-1]):
-                at, words, is_def = parens.end(), [], True  # `name()`: its body follows
+                at, name = parens.end(), words.pop()  # `name()`: its body follows
                 continue
             if words and words[0] in ENDS.values():
                 if stack and stack[-1].end == words[0]:
-                    stack.pop().after = op
+                    close(op, is_redirected)
                 words = []
             if not words:
                 if op != "(" and commands and commands[-1].op in (")", ";", "\n"):
@@ -273,34 +369,57 @@ def commands_of(text, options):
             else:
                 base = base if lead else len(stack)
                 while words and words[0] in LEADS:
+                    if words[0] in ENDS:
+                        begin(words[0], ENDS[words[0]], False)
+                    elif stack and words[0] != "!":
+                        turn(words[0])
                     lead.append(words.pop(0))
-                    if lead[-1] in ENDS:
-                        begin(lead[-1])
-                    elif stack and lead[-1] != "!":
-                        stack[-1].tests = lead[-1] == "elif"
                 if words:
                     if words[0] in ENDS:
-                        begin(words[0])
+                        begin(words[0], ENDS[words[0]], False)
                     if words in (["exit"], ["return"]):
                         words.append(known.get("?", "0"))
-                    is_test = any(g.tests for g in stack)
-                    commands.append(
-                        Node(words=words, op=op, lead=lead, base=base, groups=tuple(stack), options=options, is_test=is_test)
-                    )
-                    known["?"] = "$?%d" % (len(commands) - 1)
-                    if words[0] == "set":  # within a group it may not run, so there it only takes away
+                    by, before = link(), truth
+                    argv = words[next((i for i, word in enumerate(words) if not ASSIGNMENT.match(word)), len(words)) :]
+                    if op == ")" and stack and stack[-1].end == "esac":  # the pattern of a branch
+                        group, argv = stack[-1], []
+                        group.ends += [flow] if group.arm else []
+                        group.arm, group.has_else, flow = group.arm + 1, group.has_else or words[-1] == "*", group.rest
+                    depth = max((i + 1 for i, group in enumerate(stack) if group.name), default=0)
+                    c = Node(words=words, argv=argv, op=op, lead=lead, base=max(base - depth, 0), options=options)
+                    c.function, c.groups = stack[depth - 1] if depth else None, tuple(stack[depth:])
+                    c.arms, c.is_test = tuple((g.arm, g.tests) for g in c.groups), any(g.tests for g in c.groups)
+                    c.number, c.flow = len(commands), DEAD if is_skipped(by) else flow
+                    c.from_pipe, c.is_redirected = bool(commands) and commands[-1].op == "|", is_redirected
+                    called = next((d for d in reversed(defs) if argv[:1] == [d.name]), None)
+                    if c.flow and drains(c, called, any(g.is_sub for g in stack), raws):
+                        flow = (stack[-1] if stack else top).spent = SPENT
+                    if c.flow and depth and argv[:1] == ["return"]:
+                        c.function.returns = True
+                    is_end = argv[:1] in (["exit"], ["return"]) or argv[:1] == ["exec"] and len(argv) > 1
+                    is_sure = by not in ("&&", "||") or before is not None
+                    if c.flow and (is_end or called and called.stops) and is_sure and "|" not in (by, op) and op != "&":
+                        flow = DEAD
+                    truth = {":": True, "true": True, "false": False}.get("".join(argv[:1]))
+                    truth = not truth if truth is not None and lead[-1:] == ["!"] else truth
+                    if by in ("&&", "||") and before is not (by == "&&") and truth is not (by == "||"):
+                        truth = before
+                    commands.append(c)
+                    known["?"] = "$?%d" % c.number
+                    if words[0] == "set":  # where it may not run, it only takes away
                         changed = with_set(options, words[1:])
-                        options = options & changed if stack else changed
+                        options = options & changed if stack or by in ("&&", "||") else changed
                     given = words[1:] if words[0] in ("export", "readonly", "local", "declare") else words
                     if all(map(ASSIGNMENT.match, given)):
                         known.update(word.split("=", 1) for word in given)
-                    lead, is_def = [], False
+                    lead, name = [], ""
             if op == "(":
-                stack.append(Node(end=")", is_sub=not words, is_def=False, tests=False, after=""))
+                name = ""
+                begin("(", ")", not words)
             elif op == ")" and stack and stack[-1].end == ")":
-                stack.pop()
-            words, is_target = [], False
-    return commands
+                close(op, False)
+            words, raws, is_target, is_redirected = [], [], False, False
+    return commands, top.spent
 
 
 def is_gate(words):
@@ -328,75 +447,120 @@ def reads(words, chain):
     return any(int(n) in chain for word in words for n in re.findall(r"\$\?(\d+)", word))
 
 
-def is_stop(c, chain):
-    """`exit` or `return` with a nonzero number, or with the exit code of one of the commands in `chain`."""
-    if c.words[0] not in ("exit", "return") or c.op in ("|", "&") or in_subshell(c):
+def says_refused(c, chain):
+    """What `[ $? -ne 0 ]` tells of a command in `chain`: True when it holds for a failure, False when it holds for a
+    success, as `[ $? -eq 0 ]` does, and None for any other command or comparison."""
+    m = re.fullmatch(r"(?:\[\[?|test) \$\?(\d+) (-ne|!=|-eq|==?) 0(?: \]\]?)?", " ".join(c.words))
+    if m is None or int(m.group(1)) not in chain:
+        return None
+    return (m.group(2) in ("-ne", "!=")) != (c.lead[-1:] == ["!"])
+
+
+# How commands end when the gate among them fails (`mode`): "hook" are those of the script itself, which has to end with a
+# failure; a function either ends the whole hook ("exit"), or at least fails, which its caller has to heed ("return").
+
+
+def is_stop(c, chain, mode):
+    """`exit`, or `return` in a function, with a nonzero number or with the exit code of one of the commands in `chain`.
+    Outside of a function, bash only complains about `return`, and goes on."""
+    stops = ("exit", "return") if mode == "return" else ("exit",)
+    if c.words[0] not in stops or c.op in ("|", "&") or in_subshell(c):
         return False
     return reads(c.words[1:2], chain) or c.words[1].isdigit() and int(c.words[1]) % 256 > 0
 
 
-def branch_stops(commands, at, groups, chain):
-    """Whether the `then` branch or `{ ...; }` that begins here surely ends the hook with a failure."""
+def branch_stops(run, at, groups, chain, mode):
+    """Whether the `then` branch or `{ ...; }` that begins here surely ends them with a failure."""
     body = []
-    for c in commands[at:]:
+    for c in run[at:]:
         is_other = c.base == len(groups) and c.lead[:1] in (["else"], ["elif"])
         if c.groups[: len(groups)] != groups or body and is_other:
             break
         body.append(c)
-    exits = [i for i, c in enumerate(body) if c.words[0] in ("exit", "return")]
-    return all(is_stop(body[i], chain) for i in exits) and any(
+    exits = [i for i, c in enumerate(body) if c.flow and (c.words[0] in ("exit", "return") or c.argv[:1] == ["exec"] != c.argv)]
+    return all(is_stop(body[i], chain, mode) for i in exits) and any(
         body[i].groups == groups and (i == 0 or body[i - 1].op in (";", "\n")) for i in exits
     )
 
 
-def reacts(commands, at, chain):
-    """Whether what stands behind `||` ends the hook with a failure."""
-    if at >= len(commands):
+def reacts(run, at, chain, mode):
+    """Whether what stands behind `||` ends them with a failure."""
+    if at >= len(run):
         return False
-    c = commands[at]
+    c = run[at]
     if c.lead[:1] == ["{"]:
-        return branch_stops(commands, at, c.groups[: c.base + 1], chain)
-    return not c.lead and is_stop(c, chain)
+        return branch_stops(run, at, c.groups[: c.base + 1], chain, mode)
+    return not c.lead and is_stop(c, chain, mode)
 
 
-def aborts(commands, at):
-    """Whether the hook ends with a failure when the gate at this place does."""
-    gate, head, end = commands[at], at, at
-    while head and commands[head - 1].op == "|":
+def aborts(run, at, mode):
+    """Whether they end with a failure when the gate at this place does."""
+    gate, head, end = run[at], at, at
+    while head and run[head - 1].op == "|":
         head -= 1
-    lead = commands[head].lead
+    lead = run[head].lead
     if in_subshell(gate) or gate.op == "|" and "pipefail" not in gate.options:
         return False
     if gate.is_test:  # `$?` is 0 behind `if ! gate; then`, so only a number counts there
-        return lead[-2:] == ["if", "!"] and gate.op in (";", "\n") and branch_stops(commands, at + 1, gate.groups, ())
+        return lead[-2:] == ["if", "!"] and gate.op in (";", "\n") and branch_stops(run, at + 1, gate.groups, (), mode)
     if "!" in lead:
         return False
-    if next((w for w in gate.words if not ASSIGNMENT.match(w)), "") == "exec" and head == at and gate.op not in ("|", "&"):
+    if gate.argv[:1] == ["exec"] and head == at and gate.op not in ("|", "&"):
         return True
-    while commands[end].op in ("|", "&&"):
+    while run[end].op in ("|", "&&"):
         end += 1
-        if end == len(commands) or commands[end].groups != gate.groups:
+        if end == len(run) or run[end].groups != gate.groups:
             return False
-    last, behind, chain = commands[end], end + 1, range(at, end + 1)
+    last, behind, chain = run[end], end + 1, {c.number for c in run[at : end + 1]}
     if last.op == "&":
         return False
-    is_alone = all(c.op == "|" for c in commands[at:end])  # errexit ignores a failure in front of `&&`
+    is_alone = all(c.op == "|" for c in run[at:end])  # errexit ignores a failure in front of `&&`
+    is_strict = mode == "hook" and "errexit" in gate.options and not any(g.after in ("||", "&&") for g in gate.groups)
     if last.op == "||":
-        if reacts(commands, behind, chain):
+        if reacts(run, behind, chain, mode):
             return True
-    elif is_alone and "errexit" in gate.options and not any(g.is_def or g.after in ("||", "&&") for g in gate.groups):
+    elif is_alone and is_strict:
         return True
-    elif behind == len(commands):
-        return not any(g.is_def or g.end == "done" for g in gate.groups)
-    for i in range(behind, len(commands)):  # `rc=$?`, and what is made of it
-        c = commands[i]
-        if not reads(c.words, chain) or not set(c.groups[: c.base]) <= set(gate.groups):
+    elif behind == len(run):
+        return mode != "exit" and not any(g.end == "done" for g in gate.groups)
+    for i in range(behind, len(run)):  # `rc=$?`, and what is made of it, on the way that leads on from the gate
+        c = run[i]
+        is_ahead = (c.groups[: c.base], c.arms[: c.base]) == (gate.groups[: c.base], gate.arms[: c.base])
+        if not c.flow or not is_ahead or run[i - 1].op in ("|", "&&") or run[i - 1].op == "||" and i > behind:
             continue
-        if is_stop(c, chain) and commands[i - 1].op in (";", "\n"):
+        if reads(c.words, chain) and is_stop(c, chain, mode) and run[i - 1].op != "||":
             return True
-        if c.words[0] in ("[", "[[", "test"):
-            if branch_stops(commands, i + 1, c.groups, chain) if c.lead[:1] == ["if"] else reacts(commands, i + 1, chain):
+        is_refused = says_refused(c, chain)
+        if c.lead[:1] == ["if"]:
+            if is_refused and c.op in (";", "\n") and branch_stops(run, i + 1, c.groups, chain, mode):
                 return True
+        elif (is_refused and c.op == "&&" or is_refused is False and c.op == "||") and reacts(run, i + 1, chain, mode):
+            return True
+    return False
+
+
+def guards(run, mode, has_input=True, place=None, around=()):
+    """Whether these commands, the script itself or the body of a function, come to a gate that gets what git has written to
+    the hook, and end with a failure when that refuses. The functions that are defined up to `place` can be called."""
+    for at, c in enumerate(run):
+        limit = c.number if place is None else place
+        called = [d for d in defs if c.argv[:1] == [d.name] and d.number <= limit and d not in around]
+        if not c.flow or not called and not is_gate(c.words):
+            continue
+        is_left = has_input and c.flow == FRESH and not any(g.is_redirected for g in c.groups)
+        is_fed = not c.is_redirected and (c.from_pipe or is_left)
+        if not called:
+            if is_fed and aborts(run, at, mode):
+                return True
+            continue
+
+        def ends(how):  # of two functions by the same name, either may be the one that is called
+            bodies = [[b for b in commands if b.function is d] for d in called]
+            return all(guards(body, how, is_fed, limit, (*around, *called)) for body in bodies)
+
+        is_own = not in_subshell(c) and not c.from_pipe and c.op not in ("|", "&")
+        if is_own and ends("exit") or ends("return") and aborts(run, at, mode):
+            return True
     return False
 
 
@@ -405,11 +569,11 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
 options = frozenset(sys.argv[2:])
 flags = re.match(r"#![^\n]*?\s(-(?!S\b)[A-Za-z][^\n]*)", text)  # `#!/bin/sh -e`, `#!/usr/bin/env -S bash -eu`
 options = with_set(options, flags.group(1).split()) if flags else options
-text = re.sub(r"(?m)^([ \t]*)function[ \t]+([\w.:-]+)[ \t]*(?:\([ \t]*\))?", r"\1\2()", text)
+text = re.sub(r"(?m)(^|;)([ \t]*)function[ \t]+([\w.:-]+)[ \t]*(?:\([ \t]*\))?", r"\1\2\3() ", text)
 # The text of a here-document is no command.
 heredoc = r"(?<!<)(<<-?[ \t]*(['\"]?)([\w.-]+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n)"
-commands = commands_of(re.sub(heredoc, r"\1", text, flags=re.DOTALL), options)
-sys.exit(0 if any(is_gate(c.words) and aborts(commands, at) for at, c in enumerate(commands)) else 1)
+commands = commands_of(re.sub(heredoc, r"\1", text, flags=re.DOTALL), options)[0]
+sys.exit(0 if guards([c for c in commands if c.function is None], "hook") else 1)
 PY
 }
 # Husky v9 has core.hooksPath lead to .husky/_, whose files it generates anew whenever it is installed. Each of them runs
@@ -454,6 +618,16 @@ husky_wrapper_hint() {
     return 1
   fi
 }
+# The line that a hook of the user needs, where it belongs, and what to write when another command wants the same input.
+gate_line_hint() {
+  local line="python3 -B -I -S \"$CB\" pre-push --remote \"\$1\" --url \"\$2\" || exit \$?"
+  printf '%s\n' "  $line" \
+    "It belongs at the top of the hook, before any exit, exec, or command that reads standard input (e.g. git lfs pre-push)." \
+    "When such a command runs in the hook as well, read the input once, and pass it on to both:" \
+    "  input=\$(cat)" \
+    "  printf '%s\\n' \"\$input\" | $line" \
+    "  printf '%s\\n' \"\$input\" | git lfs pre-push \"\$@\" || exit \$?"
+}
 eff_hook=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null || echo "")
 user_hook=$(husky_user_hook "$eff_hook")
 if is_gate_hook "$GITDIR/hooks/pre-push"; then
@@ -470,10 +644,12 @@ elif [ "$LOCAL_ONLY" = 0 ] && ! is_effective_gate_hook "$eff_hook"; then
     :
   elif [ -n "$user_hook" ]; then
     echo "Husky runs $user_hook before a push. Add this line to that file, and not to the wrapper that Husky generates:"
-    echo "  python3 -B -I -S \"$CB\" pre-push --remote \"\$1\" --url \"\$2\" || exit \$?"
+    gate_line_hint
   else
     echo "Install it once in this repository (or add the pre-push line to your shared core.hooksPath hook):"
     echo "  python3 -B -I -S \"$CB\" install-hooks --cwd \"$REPO\""
+    echo "The pre-push line for a shared hook is:"
+    gate_line_hint
   fi
   exit 75
 fi

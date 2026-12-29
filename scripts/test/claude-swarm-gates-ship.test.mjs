@@ -469,6 +469,105 @@ describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger i
     }
   });
 
+  /** Whether the shared hooks with these texts count as the gate, or hold what is shipped. */
+  const assertGates = (repo, texts, isGate) => {
+    for (const text of texts) {
+      shareHook(repo, text.startsWith("#!") ? text : `#!/bin/sh\n${text}\n`);
+      const r = repo.shipGate();
+      assert.equal(r.status, isGate ? 0 : 75, `${text}\n${r.stdout}${r.stderr}`);
+      if (!isGate) assertMissing(repo, r);
+    }
+  };
+
+  /** The shape of the pre-push.sample of git: a loop that reads what is pushed, and `exit 0` at the end. */
+  const SAMPLE = [
+    "#!/bin/sh", 'remote="$1"', 'url="$2"', "", "zero=$(git hash-object --stdin </dev/null | tr '[0-9a-f]' '0')", "",
+    "while read local_ref local_oid remote_ref remote_oid", "do", '\tif test "$local_oid" = "$zero"', "\tthen", "\t\t# Handle delete", "\t\t:", "\telse",
+    '\t\tif test "$remote_oid" = "$zero"', "\t\tthen", '\t\t\trange="$local_oid"', "\t\telse", '\t\t\trange="$remote_oid..$local_oid"', "\t\tfi", "",
+    "\t\tcommit=$(git rev-list -n 1 --grep '^WIP' \"$range\")", '\t\tif test -n "$commit"', "\t\tthen",
+    '\t\t\techo >&2 "Found WIP commit in $local_ref, not pushing"', "\t\t\texit 1", "\t\tfi", "\tfi", "done", "", "exit 0", "",
+  ].join("\n");
+
+  test("CR-01: a line that the hook never reaches is no gate", () => {
+    const repo = new Repo({ installHook: false });
+    const shipped = path.join(repo.git, "hooks/pre-push.sample"); // only where git has its templates
+    const samples = [SAMPLE, ...(fs.existsSync(shipped) ? [fs.readFileSync(shipped, "utf8")] : [])];
+    assertGates(repo, [
+      ...samples.map((text) => `${text}${MANUAL} || exit $?\n`),
+      `exit 0\n${MANUAL} || exit $?`,
+      `return 0\n${MANUAL} || exit $?`,
+      `exec git-lfs pre-push "$@"\n${MANUAL} || exit $?`,
+      `if command -v a >/dev/null; then exec a; else exit 1; fi\n${MANUAL} || exit $?`,
+      `if false; then ${MANUAL} || exit $?; fi`,
+      `if :; then npm test; else ${MANUAL} || exit $?; fi`,
+      `false && ${MANUAL}`,
+      `pre() { ${MANUAL} || exit $?; }\nnpm test`,
+      `function pre { ${MANUAL} || exit $?; }\nnpm test`,
+      `pre() { ${MANUAL} || exit $?; }\nexit 0\npre || exit $?`,
+      `pre() { ${MANUAL} || exit $?; }\nif false; then pre || exit $?; fi`,
+    ], false);
+    // The control: it is reached, or at least nothing says that it is not.
+    assertGates(repo, [
+      `pre() { ${MANUAL} || exit $?; }\npre || exit $?`,
+      `function pre { ${MANUAL} || exit $?; }\npre\nnpm test`,
+      `pre() { ${MANUAL} || return 1; }\npre || exit $?\nnpm test`,
+      `exec 2>&1\n${MANUAL} || exit $?`,
+      `if [ -t 1 ]; then echo hi; else exit 1; fi\n${MANUAL} || exit $?`,
+      `[ -n "$NOTHING" ] && exit 0\n${MANUAL} || exit $?`,
+    ], true);
+  });
+
+  test("CR-05: what is made of its exit code has to end the hook after a refusal, and not after a success", () => {
+    const repo = new Repo({ installHook: false });
+    assertGates(repo, [
+      `${MANUAL}; rc=$?; [ $rc -ne 0 ] || exit $rc; npm test`,
+      `${MANUAL}; rc=$?; [ $rc -eq 0 ] && exit $rc; npm test`,
+      `${MANUAL}; if [ $? -gt 1 ]; then exit 1; fi; npm test`,
+      `${MANUAL}; if [ $? -ne 0 ] && [ -t 0 ]; then exit 1; fi; npm test`,
+      `${MANUAL}; if [ $? = 0 ]; then exit 1; fi; npm test`,
+      `${MANUAL}; if [ $? -ne 0 ]; then exit 0; fi; npm test`,
+      `${MANUAL} || return 1; npm test`,
+    ], false);
+    assertGates(repo, [
+      `${MANUAL}; rc=$?; [ $rc -eq 0 ] || exit $rc; npm test`,
+      `${MANUAL}; rc=$?; [ "$rc" != "0" ] && exit $rc; npm test`,
+      `${MANUAL}; if [ $? -ne 0 ]; then exit 1; fi; npm test`,
+    ], true);
+  });
+
+  test("CR-02: it is no gate without what git writes to the hook", () => {
+    const repo = new Repo({ installHook: false });
+    assertGates(repo, [
+      `git lfs pre-push "$@"\n${MANUAL} || exit $?`,
+      `while read -r a b c d; do echo "$a"; done\n${MANUAL} || exit $?`,
+      `cat >/dev/null\n${MANUAL} || exit $?`,
+      `input=$(cat)\n${MANUAL} || exit $?`,
+      `exec </dev/null\n${MANUAL} || exit $?`,
+      `exec 0</dev/null\n${MANUAL} || exit $?`,
+      `${MANUAL} < /dev/null || exit $?`,
+      `${MANUAL} <<< "" || exit $?`,
+      `${MANUAL} <<EOF || exit $?\nEOF`,
+      `input=$(cat)\nprintf '%s\\n' "$input" | ${MANUAL} </dev/null || exit $?`,
+    ], false);
+    assertGates(repo, [
+      `input=$(cat)\nprintf '%s\\n' "$input" | ${MANUAL} || exit $?\nprintf '%s\\n' "$input" | git lfs pre-push "$@"`,
+      `cat README.md\n${MANUAL} || exit $?`,
+      `cat </dev/null\n${MANUAL} || exit $?`,
+      `while read -r a; do echo "$a"; done </dev/null\n${MANUAL} || exit $?`,
+      `exec 3</dev/null\n${MANUAL} || exit $?`,
+    ], true);
+  });
+
+  test("CR-01 & CR-02: the hold says where the line belongs, and its form for a hook with another reader is a gate", () => {
+    const repo = new Repo({ installHook: false });
+    const said = repo.shipGate();
+    assertMissing(repo, said);
+    assert.match(said.stdout, /at the top of the hook, before any exit, exec, or command that reads standard input \(e\.g\. git lfs pre-push\)/);
+    const [, form] = /\n( {2}input=\$\(cat\)\n(?: {2}printf .*\n)+)/.exec(said.stdout) ?? [];
+    assert.ok(form, said.stdout);
+    assertGates(repo, [form.trimEnd()], true);
+  });
+
   /**
    * What `husky` (v9) leaves: git runs the wrapper that it has generated in .husky/_, and that runs .husky/pre-push of the
    * user with `sh`, executable or not.

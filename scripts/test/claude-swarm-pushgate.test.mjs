@@ -528,6 +528,9 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
     assert.ok(rHusky.stderr.startsWith(`HOOK_PATH_SHARED ${repo.work}/.husky/_/pre-push\n`), rHusky.stderr);
     assert.ok(rHusky.stderr.includes(`Add this line to ${repo.work}/.husky/pre-push, which Husky runs`), rHusky.stderr);
     assert.match(rHusky.stderr, /circuit-breaker\.py'? pre-push --remote "\$1" --url "\$2" \|\| exit \$\?$/m);
+    // CR-01 & CR-02: where in that hook, and what to write next to a command that reads the same input.
+    assert.match(rHusky.stderr, /at the top of the hook, before any `exit`, `exec`, or command that reads standard input \(e\.g\. `git lfs pre-push`\)/);
+    assert.match(rHusky.stderr, /\n {2}input=\$\(cat\)\n {2}printf '%s\\n' "\$input" \| python3 .* pre-push --remote "\$1" --url "\$2" \|\| exit \$\?\n/);
     assert.ok(!fs.existsSync(path.join(repo.work, ".husky/pre-push")));
 
     // Hook policy: install-hooks --force asks explicitly; plain install-hooks is allowed.
@@ -868,6 +871,82 @@ describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06
       run(repo.work, `awk '{print $1, $2 > ".git/collab/main-broken.json"}' a`),
       /^PROTECTED_STATE target=collab\/main-broken\.json\n/,
     );
+  });
+
+  test("CR-03: the variable of a loop counts by each of its values", () => {
+    const repo = new Repo("feat/loops");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-1", "T2-localized");
+    const many = Array.from({ length: 70 }, (_, i) => `.git/collab/slices/x${i}`).join(" ");
+    const denied = (label) => new RegExp(`^PROTECTED_STATE target=${label}\\n`);
+    for (const [line, label] of [
+      ['for f in .git/collab/breakers/*.json; do rm -f "$f"; done', "collab/breakers"],
+      [`for f in .git/collab/slices/*.json; do sed -i '' s/T3/T1/ "$f"; done`, "collab/slices"],
+      ['for d in breakers slices; do rm -rf ".git/collab/$d"; done', "collab/breakers"],
+      ['for f in .git/hooks/*; do chmod -x "$f"; done', "git/hooks"],
+      ['for f in ~/.gemini/config/private-denylist.txt; do : > "$f"; done', "private-denylist.txt"],
+      // Not the first value, and not the first loop.
+      ['for d in runs/r-1 slices; do rm -rf ".git/collab/${d}"; done', "collab/slices"],
+      ['for d in {runs,slices}; do rm -rf .git/collab/$d; done', "collab/slices"],
+      ['for a in x .git; do for b in runs/r-1 collab/slices; do rm -rf "$a/$b"; done; done', "collab/slices"],
+      ['D=.git/collab\nfor f in "$D"/slices/*\ndo\n  if [ -f "$f" ]; then\n    echo {} >"$f"\n  fi\ndone', "collab/slices"],
+      ['select f in a .git/collab/slices/s-1.json; do rm "$f"; break; done', "collab/slices"],
+      [`for f in ${many}; do rm "$f"; done`, "collab/slices"],
+    ]) {
+      assertDenied(run(repo.work, line), denied(label), line);
+    }
+    assertPushGate(run(repo.work, "for r in origin backup; do git push $r HEAD; done"));
+    for (const line of [
+      'for f in .git/collab/slices/*.json; do jq .tier "$f"; done', 'for f in src/*.py; do sed -i "" s/a/b/ "$f"; done', 'for d in r-1 r-2; do rm -rf ".git/collab/runs/$d"; done',
+      'for f in "$@"; do rm -f "$f"; done', 'while read -r f; do rm -f "$f"; done <list.txt', "for ((i=0; i<3; i++)); do echo $i; done", "echo for f in .git/collab/slices; echo done",
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+  });
+
+  test("CR-04: find only reads when all that it starts does", () => {
+    const repo = new Repo("feat/find");
+    assert.equal(repo.cb(["install-hooks"]).status, 0);
+    repo.slice("s-1", "T2-localized");
+    for (const line of [
+      'find .git/collab -name "*.json" -exec cat {} +', "find .git/collab -type f -exec ls -la {} +", 'find .git/collab/telemetry -name "*.jsonl" -exec wc -l {} +',
+      "find .git/hooks -type f -exec cat {} \\;", 'find .git -name "*.lock" -exec ls -l {} \\;', 'find .git/collab -name "*.json" -exec grep -l foo {} +',
+      'find .git/collab -name "*.json" -exec jq . {} +', "gfind .git/collab -type f -execdir cat {} ';'", "find .git/collab -type f -exec grep -q x {} \\; -exec cat {} +",
+      `find .git/collab -name '*.json' -exec sh -c 'cat "$1" 2>/dev/null' _ {} \\;`,
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
+    for (const line of [
+      "find .git/collab -exec rm -f {} +", "find .git/collab -exec sed -i '' 's/a/b/' {} +", "find .git -name '*.json' -delete", "find . -path ./.git/collab -prune -exec rm -rf {} +",
+      "gfind .git/collab -delete", "find .git/collab -ok rm {} \\;", "find .git/collab -execdir rm {} \\;", "find .git/collab -type f -exec cat {} \\; -exec rm {} \\;",
+      `find .git/collab -name '*.json' -exec sh -c 'echo {} >"$1"' _ {} \\;`, "find src -fprint .git/collab/main-broken.json", "find src -fls .git/collab/main-broken.json",
+      "find src -exec cp a.json .git/collab/slices/ \\;",
+    ]) {
+      assertDenied(run(repo.work, line), /^PROTECTED_STATE target=collab/, line);
+    }
+    // What it starts is judged like any other command.
+    assertPushGate(run(repo.work, "find . -maxdepth 0 -exec git push origin HEAD \\;"));
+    assertDecision(run(repo.work, `find .git/collab -exec ${CB} override --scope repo --reason x \\;`), "deny", /^PROTECTED_STATE /);
+    assertDecision(run(repo.work, `find src -exec ${CB} override --scope repo --reason x \\;`), "force_ask", /explicit confirmation/);
+  });
+
+  test("CR-06: a variable that the line sets counts in every word of a command", () => {
+    const repo = new Repo("feat/words", { withRemote: true });
+    repo.slice("s-1", "T2-localized");
+    const none = mkdir("no-repo-words");
+    assertPushGate(run(none, `GIT="git -C ${repo.work}"; $GIT push origin HEAD`));
+    assertPushGate(run(repo.work, "A=push; git $A origin HEAD"));
+    assertDenied(run(repo.work, "K=core.hooksPath; git config $K /tmp/x"), /^PROTECTED_STATE target=core\.hooksPath\n/);
+    assertDecision(run(repo.work, "SUB=override; python3 /p/circuit-breaker.py $SUB --scope x"), "force_ask", /explicit confirmation/);
+    assertDecision(run(repo.work, "F=--force; python3 /p/circuit-breaker.py install-hooks $F"), "force_ask", /explicit confirmation/);
+    assertPushGate(run(repo.work, 'CMD="git push origin HEAD"; eval "$CMD"'));
+
+    for (const line of [
+      "G=echo; $G git push", "G=git; unset G; $G push", "$GIT push", "A=status; git $A", "K=user.name; git config $K x", "F=; python3 /p/circuit-breaker.py install-hooks $F",
+      'M="git push"; git commit -m "$M"', "A=push; echo git $A", "A=push; git log --grep '$A'",
+    ]) {
+      assertAllowed(run(repo.work, line), line);
+    }
   });
 
   test("R6-13: slice_missing always blocks in hook, preflight, and gate", () => {

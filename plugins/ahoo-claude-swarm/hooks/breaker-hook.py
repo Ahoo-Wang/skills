@@ -357,6 +357,7 @@ _ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
 _VARIABLE_RE = re.compile(r"\$(?:(\w+)|\{(\w+)\})")
 _BRACES_RE = re.compile(r"(?<!\$)\{([^{},]*(?:,[^{},]*)+)\}")
 _MAX_SPELLINGS = 64
+_MAX_CALLS = 512  # with more commands than that, a loop of the line goes round no more
 _MAX_PATH = 4096  # what is longer names no file
 
 _KEYWORDS = ("{", "!", "if", "then", "elif", "else", "while", "until", "do")
@@ -421,8 +422,7 @@ class _Call:
 
     def name_of(self, word: str) -> str:
         """The name of a program in small letters, also of `CB=.../circuit-breaker.py; python3 "$CB" status`."""
-        name = word.strip("${}") if re.fullmatch(r"\$(?:\w+|\{\w+\})", word) else ""
-        return os.path.basename(self.env.get(name) or self.own.get(name) or word).lower()
+        return os.path.basename(self.filled_in(word)).lower()
 
     def filled_in(self, word: str) -> str:
         """A word with the values that the line itself gives to `$NAME` and `${NAME}`. What only the shell knows stays."""
@@ -434,6 +434,21 @@ class _Call:
 
         text = _VARIABLE_RE.sub(value_of, word) if "$" in word else word
         return text if len(text) <= _MAX_PATH else word
+
+    def words_of(self, text: str) -> list[str]:
+        """What the shell makes of a word as it is written. A known variable that stands there alone and without quotes becomes
+        each word of its value, or none: `GIT="git -C /w"; $GIT push`."""
+        value = self.filled_in(text) if _VARIABLE_RE.fullmatch(text) else text
+        return [_unquote(text)] if value == text or "$" in value or "`" in value else value.split()
+
+    def literal(self, word: str) -> str:
+        """A word with its variables filled in, when the line gives a value to each. A text with blanks, like the program behind
+        `bash -c`, stays for whoever reads it."""
+        text = word if re.search(r"\s", word) else self.filled_in(word)
+        return text if _is_literal(text) else word
+
+    def bind(self, name: str, value: str) -> None:
+        (self.env if name in self.env else self.own)[name] = value
 
     def go(self, word: str) -> None:
         word = _at_home(self.filled_in(word))
@@ -475,9 +490,24 @@ def _substituted(text: str) -> list[str]:
     return found
 
 
+def _loop_of(scope: _Call, words: list) -> tuple[str, list[str]] | None:
+    """The variable of the loop that a command begins, and the values that it gets one after another, or None. Too many of
+    them become patterns: one for each directory that they lie in, or a single one."""
+    i = next((i for i, word in enumerate(words) if word not in _KEYWORDS), len(words))
+    if words[i : i + 1] not in (["for"], ["select"]):
+        return ("", []) if "while" in words[:i] or "until" in words[:i] else None
+    if words[i + 2 : i + 3] != ["in"]:
+        return "", []
+    values = list(dict.fromkeys(value for word in words[i + 3 :] for value in _spellings(scope.filled_in(word))))
+    if len(values) > _MAX_SPELLINGS:
+        values = list(dict.fromkeys(os.path.join(os.path.dirname(value), "*") for value in values))
+    return words[i + 1], values if len(values) <= _MAX_SPELLINGS else [os.path.commonprefix(values) + "*"]
+
+
 def _parse(line: str, scope: _Call, depth: int = 0) -> list[_Call]:
-    """The commands of a line. Raises ValueError when a quote is left open."""
+    """The commands of a line, those in a `for` loop once for each value. Raises ValueError when a quote is left open."""
     calls: list[_Call] = []
+    loops: list[tuple] = []  # of each that is open: its variable, the values still to come, and where its body begins
     scopes, words, targets, sent, at = [], [], [], "", 0  # sent: an operator like `>` that waits for its file
     while depth < 5 and at <= len(line):
         m = _TOKEN_RE.match(line, at) if at < len(line) else None
@@ -491,14 +521,27 @@ def _parse(line: str, scope: _Call, depth: int = 0) -> list[_Call]:
             for inner in _substituted(text):
                 calls += _parse(inner, scope.but(), depth + 1)
             if not sent:
-                words.append(_unquote(text))
+                words += scope.words_of(text)
             elif ">" in sent:
                 targets.append(_unquote(text))
             sent = ""
         elif kind == "op":
             if words or targets:
                 calls += _calls_of(scope, words, targets, depth)
+            loop, is_done = _loop_of(scope, words), words[:1] == ["done"]
             words, targets, sent = [], [], ""
+            if loop:
+                name, values = loop
+                loops.append((name, values, at))
+                if values:
+                    scope.bind(name, values.pop(0))
+            elif is_done and loops:
+                name, values, start = loops[-1]
+                if values and len(calls) < _MAX_CALLS:
+                    scope.bind(name, values.pop(0))
+                    at = start
+                    continue
+                loops.pop()
             if text == "(":
                 scopes.append(scope)
                 scope = scope.but()
@@ -519,6 +562,7 @@ def _calls_of(scope: _Call, words: list, targets: list, depth: int) -> list[_Cal
         scope.own.update(given)  # one that is exported already stays so
         scope.env.update((name, value) for name, value in given.items() if name in scope.env or name in _HOME_VARIABLES)
         return [call]
+    call.argv = [scope.literal(word) for word in call.argv]  # not by what this command itself sets: `A=1 echo "$A"`
     _unwrap(call)
     program, args = call.program, call.argv[1:]
     names = [arg for arg in args if not arg.startswith("-")]
@@ -536,7 +580,24 @@ def _calls_of(scope: _Call, words: list, targets: list, depth: int) -> list[_Cal
         return [call] + (_parse(args[i], call.but(), depth + 1) if "c" in option and i < len(args) else [])
     elif program == "circuit-breaker.py" and args[:1] == ["test"] and "--" in args and depth < 5:
         return [call] + _calls_of(call.but(), args[args.index("--") + 1 :], [], depth + 1)
+    elif program in _FINDERS and depth < 5:
+        return [call] + _started_by_find(call, depth + 1)
     return [call]
+
+
+_FINDERS = ("find", "gfind")
+_FIND_RUNS = ("-exec", "-execdir", "-ok", "-okdir")
+_FIND_WRITES = ("-delete", "-fprint", "-fprint0", "-fprintf", "-fls")
+
+
+def _started_by_find(call: _Call, depth: int = 1) -> list[_Call]:
+    """The commands that find runs on what it finds. Each goes up to `;`, or to a `+` behind `{}`."""
+    args, found = call.argv[1:], []
+    for i, arg in enumerate(args):
+        if arg in _FIND_RUNS:
+            ends = (j for j in range(i + 1, len(args)) if args[j] == ";" or args[j - 1 : j + 1] == ["{}", "+"])
+            found += _calls_of(call.but(), args[i + 1 : next(ends, len(args))], [], depth)
+    return found
 
 
 def _behind_options(args: list, ends, valued: str) -> tuple[int, str]:
@@ -816,8 +877,7 @@ _READERS = frozenset(
     "hexdump bat shellcheck".split()
 )
 _READERS_UNLESS = {  # they only read as long as no word matches
-    "find": r"-(?:exec|ok|delete|fprint|fls)", "sed": r"-[nErsuz]*[iI]|--in-place", "yq": r"-[A-Za-z]*i|--in-?place",
-    "tree": r"-o",
+    "sed": r"-[nErsuz]*[iI]|--in-place", "yq": r"-[A-Za-z]*i|--in-?place", "tree": r"-o",
 }
 _GIT_READS = frozenset(
     "status log diff show rev-parse rev-list branch for-each-ref show-ref merge-base merge-tree ls-remote ls-files ls-tree "
@@ -859,6 +919,10 @@ def _is_reading(call: _Call) -> bool:
         if rest[:1] == ["config"]:
             return not _writes_config(rest[1:])
         return not rest or rest[0] in _GIT_READS and not any(arg.startswith("--output") for arg in rest)
+    if program in _FINDERS:  # it reads when all that it starts does, as in `find .git/collab -exec cat {} +`
+        started = [c for c in _started_by_find(call) if c.argv or c.targets]
+        is_quiet = all(set(c.targets) <= {"/dev/null"} and _is_reading(c) for c in started)
+        return is_quiet and not any(arg in _FIND_WRITES for arg in args)
     if program in _READERS_UNLESS:
         return not any(re.match(_READERS_UNLESS[program], arg) for arg in args)
     if _PYTHON_RE.match(program):
@@ -888,7 +952,7 @@ _FIND_TESTS = ("-path", "-ipath", "-wholename", "-name", "-iname")
 
 def _touched(call: _Call) -> list[str]:
     """The arguments of a command but for what it leaves alone: `tar --exclude=.git`, `find . -path ./.git -prune -o ...`."""
-    args, pruned, is_find = call.argv[1:], 0, call.program == "find"
+    args, pruned, is_find = call.argv[1:], 0, call.program in _FINDERS
     for i, arg in enumerate(args if is_find else ()):
         if arg == "-prune" and next((word for word in args[i + 1 :] if word != ")"), "") in ("-o", "-or"):
             pruned = i  # any test before that names what is left out

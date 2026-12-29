@@ -476,10 +476,14 @@ def _cmd_install_hooks(cb, args) -> int:
         cb._warn(
             "HOOK_PATH_SHARED %s\n"
             "core.hooksPath leads out of the git directory, to hooks that are committed or that other repositories use as "
-            "well, so nothing was written. Add this line to %s. That hook has to pass on its standard input, and has to keep "
-            "`|| exit $?`, without which a command behind it swallows a refusal. Or let the user decide on install-hooks "
-            "--force:\n  %s"
-            % (hook_path, where, line)
+            "well, so nothing was written. Add this line to %s, at the top of the hook, before any `exit`, `exec`, or command "
+            "that reads standard input (e.g. `git lfs pre-push`), and keep its `|| exit $?`, without which a command behind it "
+            "swallows a refusal:\n  %s\n"
+            "When such a command runs in the hook as well, read the input once, and pass it on to both:\n"
+            "  input=$(cat)\n"
+            "  printf '%%s\\n' \"$input\" | %s\n"
+            "  printf '%%s\\n' \"$input\" | git lfs pre-push \"$@\" || exit $?\n"
+            "Or let the user decide on install-hooks --force." % (hook_path, where, line, line)
         )
         return cb.EX_ERROR
 
