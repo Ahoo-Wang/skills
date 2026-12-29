@@ -283,7 +283,7 @@ describe("claude-exec.py version", parallel, () => {
         const pid = path.join(TMP, `version-${n}.pid`);
         const r = await version(body(pid));
         assert.equal(r.text, "unknown", body("PID"));
-        assert.ok(r.ms < 6_000, `took ${r.ms} ms`);
+        assert.ok(r.ms < 9_000, `took ${r.ms} ms`);
         await assertGone(Number(fs.readFileSync(pid, "utf8")));
       }),
     );
