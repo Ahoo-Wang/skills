@@ -27,8 +27,7 @@ For foundational architectural changes, run a fast `Gemini Neon (High)` heteroge
 - `implement_stall`: two non-continuation stalls of `implement`, such as a gate still red after two runs, two paid failures, or two fixes that each end in a blocked review;
 - `implement_runaway`: three consecutive `implement` continuations (`timeout` or `error_max_budget_usd`; continuations 1–2 print `IMPLEMENT_CONTINUES n/3` and do not increment `stalls`);
 - a review loop that trips again (including `new_severe_blocker`) although an `implement` fix already ran;
-- a `scope_violation` that is the second stall, or that follows such a fix;
-- `shell_write_bypass` tripped while an `architect`-requiring guard was active (unless auto-cleared by reverting every modified production file).
+- a `scope_violation` that is the second stall, or that follows such a fix.
 
 Give the refuted patches and their counterexamples to the prompt as facts (rule 2 above): the open findings are in the `raw.json` next to the receipt that tripped.
 

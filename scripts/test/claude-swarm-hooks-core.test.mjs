@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  PLUGIN, SCRIPTS, CB, STOCK_PYTHON, TMP, mkdir, ENV, git, readJson, write, hook, toolCall, edit, run, ran,
-  assertAllowed, assertDecision, assertDenied, assertPushGate, py, Repo, slicedRepo, Session,
+  PLUGIN, SCRIPTS, CB, TMP, mkdir, ENV, git, readJson, write, hook, toolCall, edit, run,
+  assertAllowed, assertDecision, assertDenied, assertPushGate, Repo, slicedRepo, Session,
 } from "./lib/claude-swarm-hooks-helpers.mjs";
 
 describe("hooks: edits while a breaker is open", () => {
@@ -155,9 +154,9 @@ describe("hooks: commands", () => {
     assertAllowed(push());
     repo.arm("implement", { level: "directive" });
     assertPushGate(push(), "a directive refuses nothing; the push gate holds the raw push");
-    const dirToken = repo.writeToken();
-    assertAllowed(push(), "a directive refuses nothing with a valid token");
-    fs.rmSync(dirToken);
+    const token = repo.writeToken();
+    assertPushGate(push(), "a token is for ship.sh, and lets no raw push pass");
+    fs.rmSync(token);
     repo.arm();
     const away = mkdir("away");
     const lines = [
@@ -186,9 +185,6 @@ describe("hooks: commands", () => {
     assert.ok(!/Ignore|rm -rf|[`$"]/.test(refused.reason), refused.reason);
     const fixLines = ["AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git push", "export AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1\ngit push", "env AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git push"];
     for (const line of fixLines) assertPushGate(run(broken.work, line), line);
-    const fixToken = broken.writeToken();
-    for (const line of fixLines) assertAllowed(run(broken.work, line), `${line} (with token)`);
-    fs.rmSync(fixToken);
     for (const line of ["AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=0 git push", "AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 git status; git push", "AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1; git push"]) {
       assertDenied(run(broken.work, line), /MAIN_BROKEN/, line);
     }
@@ -197,46 +193,65 @@ describe("hooks: commands", () => {
     assertDenied(run(broken.work, "git push"), /MAIN_BROKEN base=- sha=- owner=-/);
     fs.rmSync(path.join(broken.collab, "main-broken.json"));
     assertPushGate(run(broken.work, "git push"));
-    broken.writeToken();
-    assertAllowed(run(broken.work, "git push"), "allowed with a valid token once main-broken is cleared");
   });
 
-  test("F-09: a push is judged by the branches that it names", () => {
+  test("F-09: what is open is said first, for the branch that is checked out and for those that a push names", () => {
     const repo = new Repo("feat/x").arm();
     git(repo.work, "branch", "feat/ok");
     const sha = git(repo.work, "rev-parse", "feat/x");
     const push = (more) => run(repo.work, `git push ${more}`);
     const OPEN = /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x /;
-    for (const more of ["", "origin", "origin HEAD", "origin @", "origin HEAD:feat/ok", "origin feat/ok feat/x", "--tags"]) assertDenied(push(more), OPEN, more);
-    const cleanPush = ["origin feat/ok", "-u origin feat/ok", "origin +feat/ok", "origin feat/ok --force", "origin refs/heads/feat/ok:refs/heads/feat/ok"];
-    const clean = [...cleanPush, "origin :feat/ok"];
-    for (const more of cleanPush) assertPushGate(push(more), more);
-    assertAllowed(push("origin :feat/ok"), "pure deletion of a feature branch stays allowed");
-    assertPushGate(run(repo.work, 'B=feat/ok; git push origin "$B"'));
-
-    const namedDeletes = ["origin :feat/x", "origin --delete feat/x", "origin -d feat/x"];
-    const namedPushes = [
-      "origin feat/x", "origin feat/x:feat/x", "origin refs/heads/feat/x", "origin heads/feat/x", "origin +feat/x:refs/heads/other", "origin feat/x~0:refs/heads/other",
-      "origin feat/ok:feat/x", "-o ci.skip origin feat/x", "--push-option ci.skip origin feat/x",
-      "origin feat/ok feat/x --force-with-lease",
+    const clean = [
+      "origin feat/ok", "-u origin feat/ok", "origin +feat/ok", "origin feat/ok --force", "origin refs/heads/feat/ok:refs/heads/feat/ok",
+      "origin :feat/ok", "origin --delete feat/ok", `origin ${sha}:refs/heads/other`,
     ];
-    const named = [...namedPushes, ...namedDeletes];
-    const all = ["--all origin", "origin --all", "--mirror origin", "origin --mir", "--branches origin", "origin :", "origin 'refs/heads/*:refs/heads/*'"];
-    const unknown = ['origin "$BRANCH"', "origin $(git branch --show-current)", `origin ${sha}:refs/heads/other`];
+    const named = [
+      "origin feat/x", "origin feat/x:feat/x", "origin refs/heads/feat/x", "origin heads/feat/x", "origin +feat/x:refs/heads/other", "origin feat/x~0:refs/heads/other",
+      "origin feat/ok:feat/x", "-o ci.skip origin feat/x", "--push-option ci.skip origin feat/x", "origin feat/ok feat/x --force-with-lease",
+      "origin :feat/x", "origin --delete feat/x", "origin -d feat/x",
+    ];
+    const any = [
+      "--all origin", "origin --all", "--mirror origin", "origin --mir", "--branches origin", "origin :", "origin 'refs/heads/*:refs/heads/*'",
+      'origin "$BRANCH"', "origin $(git branch --show-current)",
+    ];
+    for (const more of ["", "origin", "origin HEAD", "origin @", "--tags", ...clean, ...named, ...any]) assertDenied(push(more), OPEN, more);
     for (const branch of ["main", "feat/ok"]) {
       git(repo.work, "checkout", "-q", branch);
-      for (const more of ["", "origin", "origin HEAD", "origin HEAD:refs/heads/main", ...cleanPush]) assertPushGate(push(more), `${branch}: ${more}`);
-      assertAllowed(push("origin :feat/ok"), `${branch}: pure feature branch deletion`);
-      for (const more of [...named, ...all]) assertDenied(push(more), OPEN, `${branch}: ${more}`);
-      for (const more of unknown) assertDenied(push(more), /^CIRCUIT_BREAKER_OPEN scope=branch:feat\/x [^]*name that one literally/, `${branch}: ${more}`);
+      for (const more of ["", "origin", "origin HEAD", "origin HEAD:refs/heads/main", ...clean]) assertPushGate(push(more), `${branch}: ${more}`);
+      for (const more of [...named, ...any]) assertDenied(push(more), OPEN, `${branch}: ${more}`);
       assertDenied(run(repo.work, "B=feat/x; git push origin ${B}"), OPEN);
     }
-    // Nothing open: pure feature branch deletions pass, while raw pushes hit the push gate; and repo breaker holds every branch.
+    // Nothing is open: a raw push is refused all the same, whatever it pushes or deletes.
     repo.override();
-    for (const more of namedDeletes) assertAllowed(push(more), more);
-    for (const more of [...namedPushes, ...all, ...unknown]) assertPushGate(push(more), more);
+    for (const more of ["", ...clean, ...named, ...any]) assertPushGate(push(more), more);
     repo.armRepo();
-    for (const more of [...clean, ...all, ...unknown]) assertDenied(push(more), /scope=repo/, more);
+    for (const more of [...clean, ...named, ...any]) assertDenied(push(more), /scope=repo/, more);
+  });
+
+  test("simple wrappers, substitutions and variables of the same line hide no command", () => {
+    const { work } = new Repo().arm();
+    const pushes = [
+      'eval "git push"', "eval git push", "eval 'cd src; git push'", "sudo git push", "sudo -u me -E A=1 git push", "sudo --user=me bash -c 'git push'",
+      "builtin command git push", "exec git push", "nohup git push &", "time git push", "nice -n 5 git push", "timeout -k 5 60 git push", "timeout --signal=KILL 5 git push",
+      "env -S 'git push'", "env -u A B=1 git push", "bash -euo pipefail -c 'git push'", "G=git; $G push", 'export G=git && "$G" push',
+      'echo "${x:-$(git push)}"', 'echo "$(cat $(git push))"', "echo ${x:-`git push`}", "echo $(( $(git push) + 1 ))", "diff <(git push) y",
+      "{ git push; }", "! git push", "for b in a; do git push; done", "cat <<EOF && git push\nx\nEOF",
+    ];
+    for (const line of pushes) assertDenied(run(work, line), /scope=branch:feat\/sample/, line);
+    const others = [
+      "eval 'echo git push'", "sudo echo git push", "G=echo; $G git push", "G=git; echo '$G push'", "$GIT push", "(G=git); $G push", "echo '${x:-$(git push)}'",
+      'echo "\\$(git push)"', "nohup echo git push", "command -v git push", "x=(git push)",
+    ];
+    for (const line of others) assertAllowed(run(work, line), line);
+
+    const none = mkdir("no-repo");
+    const flags = "override --scope repo --reason x";
+    for (const line of [
+      `CB=/p/circuit-breaker.py; python3 "$CB" ${flags}`, `CB=/p/circuit-breaker.py; $CB ${flags}`, `eval "python3 /p/circuit-breaker.py ${flags}"`,
+      `sudo -n python3 -BIS -W ignore /p/circuit-breaker.py ${flags}`, `circuit-breaker.py test -- circuit-breaker.py ${flags}`,
+    ]) {
+      assertDecision(run(none, line), "force_ask", /explicit confirmation/, line);
+    }
   });
 
   test("git --git-dir, GIT_DIR and --work-tree name the repository as well", () => {
@@ -255,32 +270,6 @@ describe("hooks: commands", () => {
     assertPushGate(run(away, `git --git-dir=${repo.git} push`));
     assertDenied(run(away, `git --git-dir=${repo.git}/worktrees/linked-git-dir push`), /scope=branch:feat\/sample/);
     assertDenied(run(repo.work, `git --git-dir=${linked}/.git push`), /scope=branch:feat\/sample/);
-  });
-
-  test("F-12: wrappers, eval, xargs, nested expansions and variables hide no command", () => {
-    const { work } = new Repo().arm();
-    const pushes = [
-      'eval "git push"', "eval git push", "eval 'cd src; git push'", "eval -- 'git push'", "echo origin | xargs git push", "xargs -0 -n 1 -I % git push", "xargs sh -c 'git push'",
-      "sudo git push", "sudo -u me -E A=1 git push", "sudo --user=me bash -c 'git push'", "caffeinate -i git push", "caffeinate -t 5 git push", "stdbuf -oL git push",
-      "stdbuf -o L git push", "setsid -w git push", "builtin command git push", "env -S 'git push'", "G=git; $G push", "G=git; ${G} push", 'export G=git && "$G" push',
-      "declare G=git; $G push", "C='git push'; $C", `C='git push'; eval "$C"`, "G=git; eval '$G push'", "E=; $E git push", 'echo "${x:-$(git push)}"', "echo ${x:-`git push`}",
-      'echo "${x:-${y:-$(git push)}}"', 'echo "${x:-"$(git push)"}"', `echo "\${x:-it's $(git push)}"`, "echo ${x:-'}'$(git push)}", "echo $(( $(git push) + 1 ))",
-    ];
-    for (const line of pushes) assertDenied(run(work, line), /scope=branch:feat\/sample/, line);
-    const others = [
-      "eval 'echo git push'", "sudo echo git push", "G=echo; $G git push", "G=git; echo '$G push'", "G=git; '$G' push", "G=git; unset G; $G push", "$GIT push", "(G=git); $G push",
-      "echo '${x:-$(git push)}'", 'echo "\\$(git push)"', "xargs echo git push", "caffeinate -i ls push",
-    ];
-    for (const line of others) assertAllowed(run(work, line), line);
-
-    const none = mkdir("no-repo");
-    const flags = "override --scope repo --reason x";
-    for (const line of [
-      `CB=/p/circuit-breaker.py; python3 "$CB" ${flags}`, `CB=/p/circuit-breaker.py; $CB ${flags}`, `eval "python3 /p/circuit-breaker.py ${flags}"`, `echo x | xargs python3 /p/circuit-breaker.py ${flags}`,
-      `sudo -n python3 /p/circuit-breaker.py ${flags}`,
-    ]) {
-      assertDecision(run(none, line), "force_ask", /explicit confirmation/, line);
-    }
   });
 
   test("repositories below HOME, with spaces in their names, or next to each other are found", () => {
@@ -372,51 +361,6 @@ describe("hooks: commands", () => {
     assertDecision(run(sliced.work, `claude ultrareview; ${both}`), "force_ask");
   });
 
-  test("the parser follows cd, export, wrappers, substitutions and redirections", () => {
-    const H = os.homedir();
-    // [command line, [program and arguments, directory, sure of it], ...]
-    const table = [
-      ["cd sub && git push", ["cd sub", "/w", true], ["git push", "/w/sub", true]],
-      ["cd /a; cd ../b; git push >log 2>&1", ["cd /a", "/w", true], ["cd ../b", "/a", true], ["git push", "/b", true]],
-      ["(cd /a && ls); git push", ["cd /a", "/w", true], ["ls", "/a", true], ["git push", "/w", true]],
-      ['cd "$X"; git push', ["cd $X", "/w", true], ["git push", "/w", false]],
-      ["cd -; cd /a; x", ["cd -", "/w", true], ["cd /a", "/w", false], ["x", "/a", true]],
-      ["cd ~/a; x", ["cd ~/a", "/w", true], ["x", path.join(H, "a"), true]],
-      ["cd /a || cd /b; x", ["cd /a", "/w", true], ["cd /b", "/a", true], ["x", "/a", true]],
-      ["cd /a; echo $(x)", ["cd /a", "/w", true], ["x", "/a", true], ["echo $\u00030\u0003", "/a", true]],
-      ["bash -c 'cd /a; x' y; z", ["cd /a", "/w", true], ["x", "/a", true], ["z", "/w", true]],
-      ["env -i -u A B=1 nice -n 5 time -p x -n", ["x -n", "/w", true]],
-      ["exec nohup timeout --signal=KILL 5 x", ["x", "/w", true]],
-      ["python3 -BIS -W ignore a/x.py -c", ["a/x.py -c", "/w", true]],
-      ["python3 -c 'git push'", ["python3 -c git push", "/w", true]],
-      ["x '|' a#b # c", ["x | a#b", "/w", true]],
-      ["x &>log <in 3>&- y", ["x y", "/w", true]],
-      ["{ x; }", ["x", "/w", true], ["}", "/w", true]],
-      ["diff <(x) y", ["x", "/w", true], ["diff $\u00030\u0003 y", "/w", true]],
-      ["cat <<A <<'B' && x\n1\nA\n2\nB\ny", ["cat", "/w", true], ["x", "/w", true], ["y", "/w", true]],
-      ["x=${A:-1} y ${#b}", ["y $_", "/w", true]],
-      ["G=git; $G a${G}b '$G' \"$H\" ${H}", ["", "/w", true], ["git agitb $G $H ${H}", "/w", true]],
-      ["D=/a; cd $D; x", ["", "/w", true], ["cd /a", "/w", true], ["x", "/a", true]],
-      ["echo \"${a:-\"}$(x)\"}\"", ["x", "/w", true], ["echo $_$\u00030\u0003", "/w", true]],
-      ["eval 'cd /a; x'", ["cd /a", "/w", true], ["x", "/a", true]],
-      ["sudo -u me -E B=1 x | xargs -I % y %", ["x", "/w", true], ["y %", "/w", true]],
-      ["", ...[]],
-    ];
-    const body = "out([[[' '.join(c.argv), c.cwd, c.sure] for p in hook._parse(t, '/w') for c in hook._executed(p)] for t in json.loads(sys.argv[1])])";
-    for (const python of ["python3", STOCK_PYTHON]) {
-      const results = py(body, [JSON.stringify(table.map((row) => row[0]))], python);
-      for (const [i, [line, ...expected]] of table.entries()) assert.deepEqual(results[i], expected, line);
-    }
-    const env = "out([c.env for c in hook._parse(sys.argv[1], '/w') if c.argv == ['x']])";
-    assert.deepEqual(py(env, ["A=1 x; x; export A=2 B; x; B=3; export B; C=4 x; unset A; x; (export D=1); x"]), [
-      { A: "1" }, {}, { A: "2" }, { A: "2", B: "3", C: "4" }, { B: "3" }, { B: "3" },
-    ]);
-
-    const malformed = ["echo 'x", 'echo "x', "cat <<EOF\nx", "cat <<EOF", "cat <<", "echo $(x", "echo `x", "echo ${x", "echo ${x:-$(y}", "echo $((1", "bash -c \"echo 'x\""];
-    const errors = "def error(t):\n  try:\n    return len([hook._executed(c) for c in hook._parse(t, '/w')])\n  except ValueError:\n    return 'malformed'\nout([error(t) for t in json.loads(sys.argv[1])])";
-    assert.deepEqual(py(errors, [JSON.stringify(malformed)]), malformed.map(() => "malformed"));
-  });
-
   test("the working directory comes from the tool call, the session or the workspace", () => {
     const repo = new Repo().arm();
     const away = mkdir("away");
@@ -429,140 +373,6 @@ describe("hooks: commands", () => {
     }
     assertDenied(answer({ workspacePaths: [repo.work, away] }, { CommandLine: "git push" }));
     assertAllowed(answer({ workspacePaths: [away, repo.work] }, { CommandLine: "git push" }));
-  });
-});
-
-describe("hooks: counting red tests", () => {
-  const RED = "exit status 1";
-
-  test("8: a branch without a slice is not counted, and leaves no trace", () => {
-    const repo = new Repo();
-    fs.mkdirSync(path.join(repo.collab, "runs"), { recursive: true });
-    repo.slice("s-1", "T2-localized", { branch: "feat/other", routed: false });
-    for (let i = 0; i < 5; i++) {
-      repo.change();
-      assertAllowed(ran(repo.work, "npm test", RED));
-    }
-    git(repo.work, "checkout", "-q", "--detach");
-    assertAllowed(ran(repo.work, "npm test", RED));
-    assert.ok(!fs.existsSync(repo.breakers));
-    assert.deepEqual(fs.readdirSync(repo.collab).sort(), ["runs", "slices"]);
-  });
-
-  test("9: after a first red for free, one failed attempt directs, and two block", () => {
-    const repo = slicedRepo("T2-localized");
-    write(path.join(repo.work, "tests/test_app.py"), "assert False\n");
-    const attempt = () => {
-      repo.change();
-      ran(repo.work, "npm test", RED);
-      const { breaker, tests } = repo.state();
-      return [tests.reds, breaker?.level ?? null];
-    };
-    ran(repo.work, "npm test", RED);
-    assert.deepEqual(repo.tests(), { last: null, reds: 0, baseline: true }, "it says nothing against what was there before (F-05)");
-    assert.deepEqual(attempt(), [1, "directive"]);
-    assert.equal(repo.tests().last, "red");
-    assert.equal(repo.state().breaker.rule, "neon_test_stall");
-    assertAllowed(edit(repo.work, repo.app));
-    assert.deepEqual(attempt(), [2, "block"]);
-    assertDenied(edit(repo.work, repo.app), /rule=neon_test_stall/);
-  });
-
-  test("10: only the verdict of a test command on changed code counts", () => {
-    const repo = slicedRepo("T2-localized");
-    fs.mkdirSync(path.join(repo.work, "sub"));
-    ran(repo.work, "npm test", RED);
-    ran(repo.work, "npm test", RED);
-    assert.equal(repo.tests().reds, 0, "the same code again is no other attempt");
-    repo.change();
-    const ignored = [
-      ...["./gradlew test && git status", "npm run build && npm test", "npm test | tee out.log", "npm test |& tee out.log", "(npm test) | tee out.log",
-        "echo x | npm test", "npm test || true", "npm test &", "! npm test", "if npm test; then ls; fi", 'cd "$DIR" && npm test', "cd missing && npm test",
-        "npm run build", "npm install test", "gradle build -x test", "npx playwright install", "cargo build", "grep test x", "git commit -m 'npm test'",
-        "circuit-breaker.py test -- npm test", "echo 'npm test'", "npm test 'x"].map((line) => [line, RED]),
-      ...[124, 126, 127, 130, 137, 143, 0].map((code) => ["npm test", `exit status ${code}`]),
-      ...[2, 3, 4, 5].map((code) => ["pytest -q", `exit status ${code}`]),
-      ["python3 -m pytest", "exit status 2"],
-      ["npm test", "the tool was cancelled"],
-      ["npm test", { code: 1 }],
-    ];
-    for (const [line, error] of ignored) {
-      assertAllowed(ran(repo.work, line, error));
-      assert.deepEqual(repo.tests(), { last: "red", reds: 0, baseline: true }, `${line} ${JSON.stringify(error)}`);
-    }
-    assertAllowed(hook("post-tool-use", toolCall(repo.work, "edit_file", { Path: repo.app }, { error: RED })));
-    assert.equal(repo.tests().reds, 0);
-
-    const counted = [["pytest -q", "exit status 1"], ["cd sub && npm test", "command failed: exit code 2"], ["export CI=1; timeout 60 ./gradlew :app:jvmTest 2>&1", "exit status 1"]];
-    for (const [i, [line, error]] of counted.entries()) {
-      ran(repo.work, line, error);
-      assert.equal(repo.tests().reds, i + 1, line);
-      repo.change();
-    }
-  });
-
-  test("the test runners that are known", () => {
-    const pytest = ["pytest", ".venv/bin/pytest -q", "py.test x", "python -m pytest", "python3 -B -m pytest -x"];
-    const other = [
-      "python3 -m unittest discover", "npm test", "npm t", "npm run test", "npm run test:unit -- --watch=false", "npm --prefix web test", "npm -w pkg test",
-      "pnpm -r test", "pnpm -w test", "pnpm --filter web run test:e2e", "pnpm exec vitest", "yarn test", "yarn workspace web test", "yarn jest", "bun test",
-      "npx jest", "npx --yes vitest run", "npx mocha", "npx playwright test", "npx ava", "npx tap", "jest", "vitest run", "mocha", "ava", "tap", "node --test",
-      "node --test scripts/", "./gradlew test", "gradle :app:jvmTest", "gradlew -p app -Pstop check", "mvn -q test", "./mvnw -pl core verify", "mvn integration-test",
-      "cargo test", "cargo +nightly test", "cargo nextest run", "go test ./...", "go -C sub test", "dotnet test", "rspec", "phpunit", "ctest", "sbt test",
-      "sbt core/test", "swift test", "mix test", "zig test a.zig", "make test", "make -C sub check", "bundle exec rspec", "bundle exec rake test", "rake test",
-    ];
-    const none = [
-      "python3 test.py", "python3 -c test", "npm run build", "npm", "npm run", "npm publish", "npx", "npx playwright", "npx tsc", "node test.js", "gradle build",
-      "gradle -x test assemble", "mvn package", "cargo", "cargo build", "go build", "make", "make -C test", "bundle install", "rake", "ls test", "sbt compile", "",
-    ];
-    const kinds = py("out([hook._runs_tests(t.split()) for t in json.loads(sys.argv[1])])", [JSON.stringify([...pytest, ...other, ...none])]);
-    const expected = [...pytest.map(() => "pytest"), ...other.map(() => "other"), ...none.map(() => "")];
-    for (const [i, line] of [...pytest, ...other, ...none].entries()) assert.equal(kinds[i], expected[i], line);
-  });
-
-  test("11: a run without an error resets the counter, and closes nothing", () => {
-    const repo = slicedRepo("T2-localized");
-    ran(repo.work, "npm test", RED);
-    repo.change();
-    ran(repo.work, "npm test", RED);
-    assert.equal(repo.state().breaker.level, "directive");
-    ran(repo.work, "npm test");
-    assert.deepEqual(repo.tests(), { last: null, reds: 0, baseline: false });
-    assert.equal(repo.state().breaker.level, "directive");
-  });
-
-  test("a run without an error keeps the commit and the tree that have passed, unless the tests were red since", () => {
-    const repo = slicedRepo("T2-localized");
-    assert.equal(repo.cb("test", "--", "true").status, 0);
-    const [head, tree] = ["HEAD", "HEAD^{tree}"].map((ref) => git(repo.work, "rev-parse", ref));
-    const proven = { last: "pass", reds: 0, head, tree, fp: null };
-    assert.deepEqual(repo.state().tests, proven);
-    assertAllowed(ran(repo.work, "npm test"));
-    assert.deepEqual(repo.state().tests, proven);
-
-    // Red on changed code: that the next run shows no error proves nothing again.
-    ran(repo.work, "npm test", RED);
-    repo.change();
-    ran(repo.work, "npm test", RED);
-    assert.deepEqual(repo.tests(), { last: "red", reds: 1, baseline: true });
-    assertAllowed(ran(repo.work, "npm test"));
-    assert.deepEqual(repo.state().tests, { last: null, reds: 0, head: null, tree: null, fp: null });
-  });
-
-  test("22: after an implement run the first red is free again", () => {
-    const repo = slicedRepo();
-    ran(repo.work, "npm test", RED);
-    repo.change();
-    ran(repo.work, "npm test", RED);
-    assert.equal(repo.tests().reds, 1);
-    repo.implement();
-    const seen = [];
-    for (let i = 0; i < 3; i++) {
-      repo.change();
-      ran(repo.work, "npm test", RED);
-      seen.push([repo.tests().reds, repo.state().breaker?.level ?? null]);
-    }
-    assert.deepEqual(seen, [[0, null], [1, "directive"], [2, "block"]]);
   });
 });
 

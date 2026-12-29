@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  PLUGIN, SCRIPTS, TMP, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo, section, NO_HOME,
+  CB, PLUGIN, SCRIPTS, TMP, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo, section, NO_HOME,
 } from "./lib/claude-swarm-gates-helpers.mjs";
 
 describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () => {
@@ -310,6 +310,87 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     const r = repo.shipGate([], { AHOO_SWARM_TEST_HOME: home });
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.equal(repo.lastShipEvent().reason, "leak_scan_failed");
+  });
+});
+
+describe("ship-gate.sh: the pre-push hook is mandatory (1A), the global ledger is not (W4-4)", () => {
+  const MANUAL = `python3 -B -I -S '${CB}' pre-push --remote "$1" --url "$2"`;
+  /** Has git run this pre-push hook, which belongs to a manager that several repositories share. */
+  const shareHook = (repo, text, mode = 0o755) => {
+    const hook = path.join(repo.out, "shared-hooks/pre-push");
+    write(hook, text);
+    fs.chmodSync(hook, mode);
+    git(repo.work, "config", "core.hooksPath", path.dirname(hook));
+  };
+  const assertMissing = (repo, r) => {
+    repo.assertHold(r, "push_hook_missing", { detail: "push_hook_missing" });
+    assert.match(r.stdout, /^HOLD: push_hook_missing: mandatory pre-push gate hook is not installed \(/m);
+    assert.ok(r.stdout.includes(`python3 -B -I -S "${CB}" install-hooks --cwd "${repo.work}"`), r.stdout);
+  };
+
+  test("without the hook nothing ships, and nobody installs it silently; --local-only needs none", () => {
+    const repo = new Repo({ installHook: false });
+    const hook = path.join(repo.git, "hooks/pre-push");
+    assertMissing(repo, repo.shipGate());
+    const shipped = repo.ship([], { PATH: `${GH_SHIPS}:${ENV.PATH}` });
+    assert.equal(shipped.status, 75, shipped.stdout + shipped.stderr);
+    assert.equal(git(repo.work, "ls-remote", "origin", "refs/heads/feat/x"), "");
+    assert.equal(fs.existsSync(hook), false);
+
+    repo.assertOk(repo.shipGate(["--local-only"]));
+    assert.equal(fs.existsSync(hook), false);
+
+    repo.mustCb("install-hooks");
+    repo.assertOk(repo.shipGate());
+  });
+
+  test("a hook of somebody else is no gate, and neither is one that git does not run", () => {
+    const repo = new Repo({ installHook: false });
+    const hook = path.join(repo.git, "hooks/pre-push");
+    write(hook, "#!/bin/sh\nexit 0\n", 0o755);
+    assertMissing(repo, repo.shipGate());
+    assert.equal(fs.readFileSync(hook, "utf8"), "#!/bin/sh\nexit 0\n");
+    fs.rmSync(hook);
+
+    for (const [text, mode] of [
+      [`#!/bin/sh\n${MANUAL}\n`, 0o644],
+      [`#!/bin/sh\n# ${MANUAL}\nexit 0\n`],
+      [`#!/bin/sh\nexit 0 # ${MANUAL}\n`],
+      [`#!/bin/sh\n${MANUAL.replace("circuit-breaker.py", "circuit-breaker.py.old")}\n`],
+      ["#!/bin/sh\npython3 circuit-breaker.py status\n"],
+    ]) {
+      shareHook(repo, text, mode);
+      assertMissing(repo, repo.shipGate());
+      repo.assertOk(repo.shipGate(["--local-only"]));
+    }
+  });
+
+  test("the line in a shared hook of core.hooksPath counts, with and without the hook of install-hooks", () => {
+    for (const installHook of [false, true]) {
+      const repo = new Repo({ installHook });
+      shareHook(repo, `#!/bin/sh\nset -e\n${MANUAL}\n`);
+      repo.assertOk(repo.shipGate());
+      assert.equal(fs.existsSync(path.join(repo.git, "hooks/pre-push")), installHook);
+    }
+  });
+
+  test("W4-4: an empty AHOO_SWARM_STATE_DIR turns the global ledger off, and without one it is below HOME", () => {
+    const repo = new Repo();
+    const HOME = path.join(repo.out, "home");
+    const ledger = path.join(HOME, ".gemini/config/state/ahoo-claude-swarm");
+    fs.mkdirSync(HOME);
+    repo.approve();
+
+    let r = repo.shipGate([], { HOME, AHOO_SWARM_STATE_DIR: "" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const event = repo.lastShipEvent();
+    assert.equal(event.event, "GATE_OK");
+    assert.equal(fs.existsSync(path.join(ledger, "ship_events.jsonl")), false);
+    assert.equal(fs.existsSync(path.join(repo.stateDir, "ship_events.jsonl")), false);
+
+    r = repo.shipGate([], { HOME, AHOO_SWARM_STATE_DIR: undefined });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(repo.lastShipEvent(ledger), repo.lastShipEvent());
   });
 });
 

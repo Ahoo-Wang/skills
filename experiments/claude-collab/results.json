@@ -82,5 +82,12 @@
     "change": "owner",
     "why": "Deliver Wave 4 PR 3 W4-4 breaker telemetry hygiene in claude-collab: ask _is_synthetic() centrally in _log_event() of circuit-breaker.py, so that a synthetic run leaves no breaker event, except for overrides (must=True), which stay on record in the ledger of the repository and are never mirrored to the global breaker_events.jsonl; honor an explicitly empty AHOO_SWARM_STATE_DIR as no global mirror; and skip the default mirror in HOME for repositories inside system temporary directories, unless HOME is inside one too.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/56"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "b6003646c447",
+    "change": "owner",
+    "why": "Align the claude-collab docs with Wave 4 PR 4, which collapses the agent hooks to one deterministic PreToolUse guard that judges what a call literally says and makes the git pre-push gate mandatory: SKILL.md, policy-and-security.md, implement.md, architect.md, and review.md no longer promise a PostToolUse fingerprint, a shell_write_bypass trip, or red tests counted by a hook (only circuit-breaker.py test counts them); they say instead that production code written by a shell command is not seen by the hook, must not be used to get around a guard, and is judged with the whole diff by review preflight and ship-gate.sh; list what the hook really denies (every raw git push in a swarm-active repository with or without a token, protected state, variables that the user decides on including AHOO_SWARM_TEST_LIMIT, internal commands, core.hooksPath, and refs that the gates rest on) and what it no longer refuses but an agent still leaves alone; describe HOLD push_hook_missing and the two gates that satisfy it (install-hooks, or an executable core.hooksPath hook that invokes circuit-breaker.py pre-push); name ship-gate.sh among the scripts that honor an empty AHOO_SWARM_STATE_DIR; and shorten SKILL.md where the reference holds the details.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/57"
   }
 ]

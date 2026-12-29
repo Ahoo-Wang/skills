@@ -87,8 +87,8 @@ export const toolCall = (cwd, name, args, more) => payload(cwd, { toolCall: { na
 
 export const edit = (cwd, file, more, options) => hook("pre-tool-use", toolCall(cwd, "edit_file", { Path: file }, more), options);
 export const run = (cwd, line, more, options) => hook("pre-tool-use", toolCall(cwd, "run_command", { CommandLine: line }, more), options);
-export const ran = (cwd, line, error, options) =>
-  hook("post-tool-use", toolCall(cwd, "run_command", { CommandLine: line }, error ? { error } : {}), options);
+/** For one call of the hook, the best of three. The suites run in parallel, and an O(N^2) regression takes tens of seconds. */
+export const LATENCY_BUDGET_MS = process.env.CI ? 2000 : 1500;
 
 export const assertAllowed = (answer, what) => assert.deepEqual(answer, {}, what);
 export const assertDecision = (answer, decision, pattern, what = "") => {
@@ -100,22 +100,6 @@ export const assertPushGate = (answer, what) => assertDenied(answer, /^PUSH_GATE
 
 /** The text that an answer to PreInvocation injects, or null. */
 const injected = (answer) => answer.injectSteps?.[0].systemMessage.systemMessage ?? null;
-
-/** Runs Python with breaker-hook.py loaded as `hook` and returns what `out(...)` printed. */
-export function py(body, args = [], python = STOCK_PYTHON) {
-  const code = [
-    "import importlib.util, json, sys",
-    `spec = importlib.util.spec_from_file_location("breaker_hook", ${JSON.stringify(HOOK_PY)})`,
-    "hook = importlib.util.module_from_spec(spec)",
-    "sys.dont_write_bytecode = True",
-    "spec.loader.exec_module(hook)",
-    "out = lambda value: print(json.dumps(value))",
-    body,
-  ].join("\n");
-  const r = spawnSync(python, [...PY_FLAGS, "-c", code, ...args], { cwd: TMP, env: ENV, encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-  return JSON.parse(r.stdout);
-}
 
 // ---------------------------------------------------------------------------------------------------
 // Repositories
@@ -260,11 +244,6 @@ export class Repo {
 
   state(key = `branch:${this.branch}`) {
     return this.scopeFiles().map(readJson).find((s) => s.scope_key === key);
-  }
-
-  tests() {
-    const { last, reds, fp } = this.state().tests;
-    return { last, reds, baseline: fp !== null };
   }
 }
 

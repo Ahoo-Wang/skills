@@ -54,6 +54,12 @@ export function makeRepoWithOrigin(name) {
   return { origin, work };
 }
 
+/** ship-gate.sh holds without it, but for --local-only. From then on a raw `git push` needs a token where a swarm works. */
+export function installPushHook(work) {
+  const r = spawnSync("python3", ["-B", "-I", "-S", CB, "install-hooks", "--cwd", work], { cwd: work, encoding: "utf8" });
+  assert.equal(r.status, 0, `circuit-breaker.py install-hooks: ${r.stdout}${r.stderr}`);
+}
+
 export function makeStubBin(name, ghBody) {
   const bin = path.join(TMP, `bin-${name}`);
   fs.mkdirSync(bin, { recursive: true });

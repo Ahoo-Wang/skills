@@ -3,8 +3,11 @@
 # Exit 0 = safe to push; Exit 1 = REJECT; Exit 75 = HOLD. The first check that fails decides, in this order:
 #   1. REJECT  preconditions: branch, receipt, clean tree, slice file, base ref, and nothing that disguises a commit or
 #              the base: refs/replace/*, info/grafts, a local branch or tag called origin/BASE; nor a core.hooksPath that
-#              leads git past the push gate that is installed here
-#   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
+#              leads git past the push gate that is installed here.
+#      HOLD    push_hook_missing: git runs no push gate before a push, neither the pre-push hook of `circuit-breaker.py
+#              install-hooks` nor a shared one of core.hooksPath that calls `circuit-breaker.py pre-push` (not asked for
+#              under --local-only). Nothing is installed by itself
+#   2. HOLD   a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
 #   4. REJECT  merge conflict, leak, or a leak-scan.sh that did not say LEAK_SCAN_OK
@@ -100,7 +103,8 @@ for candidate in \
   fi
 done
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
+# Empty means: no copy of the events outside of this repository.
+STATE_DIR="${AHOO_SWARM_STATE_DIR-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
 REPO=$(git rev-parse --show-toplevel)
@@ -172,18 +176,31 @@ if [ -n "$(git for-each-ref --count=1 refs/replace 2>/dev/null || true)" ] || [ 
   echo "REJECT: git replace refs or info/grafts present" >&2
   exit 1
 fi
-# Where the push gate is installed, it has to be the hook that git really runs.
+# Whatever is pushed passes the push gate once more, so git really has to run it: as the hook that `install-hooks` writes,
+# or by the line that a shared hook of core.hooksPath has for it. This script installs neither, which is up to the user.
 HOOK_MARKER='# ahoo-claude-swarm pre-push gate v1'
 is_gate_hook() {
   [ -f "$1" ] && [ "$(sed -n '2{p;q;}' "$1" 2>/dev/null || true)" = "$HOOK_MARKER" ]
 }
+has_manual_gate_line() {
+  grep -Eq '^[[:space:]]*[^#]*circuit-breaker\.py([^[:alnum:]_.-]|$)[^#]*pre-push' "$1" 2>/dev/null
+}
+is_effective_gate_hook() {
+  [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ] && { is_gate_hook "$1" || has_manual_gate_line "$1"; }
+}
+eff_hook=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null || echo "")
 if is_gate_hook "$GITDIR/hooks/pre-push"; then
-  eff_hook=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null || echo "")
-  if ! is_gate_hook "$eff_hook" || [ ! -x "$eff_hook" ]; then
+  if ! is_effective_gate_hook "$eff_hook"; then
     log_event "REJECT" "hooks_path_bypass"
     echo "REJECT: hooks_path_bypass: git runs ${eff_hook:-no hook} before a push, and not the push gate in $GITDIR/hooks/pre-push; unset core.hooksPath, or run circuit-breaker.py install-hooks again" >&2
     exit 1
   fi
+elif [ "$LOCAL_ONLY" = 0 ] && ! is_effective_gate_hook "$eff_hook"; then
+  log_event "HOLD" "push_hook_missing"
+  echo "HOLD: push_hook_missing: mandatory pre-push gate hook is not installed (${eff_hook:-no effective hook})"
+  echo "Install it once in this repository (or add the pre-push line to your shared core.hooksPath hook):"
+  echo "  python3 -B -I -S \"$CB\" install-hooks --cwd \"$REPO\""
+  exit 75
 fi
 DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||' || echo "")
 if [ "$BRANCH" = "$BASE" ] || { [ -n "$DEFAULT_BRANCH" ] && [ "$BRANCH" = "$DEFAULT_BRANCH" ]; }; then
