@@ -135,6 +135,7 @@ case $input in
       *GIT_CONFIG* | *GIT_SSH* | *GIT_PROXY_COMMAND* | *GIT_EXEC_PATH* | *GIT_SHALLOW_FILE*) delegate ;;
       *GIT_EXTERNAL_DIFF* | *GIT_PAGER* | *GIT_ASKPASS* | *SSH_ASKPASS*) delegate ;;
       *GIT_EDITOR* | *GIT_SEQUENCE_EDITOR*) delegate ;;
+      *EDITOR* | *VISUAL* | *PAGER*) delegate ;;
       *XDG_CONFIG_HOME* | *GH_REPO*) delegate ;;
       # Commits that are made of nothing in the worktree, words that become a command only later, and whatever else is
       # asked of the circuit breaker.

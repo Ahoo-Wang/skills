@@ -1562,5 +1562,76 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
     ]) {
       assertDenied(run(repo.work, bad), /^PROTECTED_STATE /, `Opus N3 true git-dir glob must be denied: ${bad}`);
     }
+
+    // W2-F4-N1: EDITOR, VISUAL, and PAGER command-line assignments (and non-exported assignments) guarded with benign allowlist
+    for (const bad of [
+      'EDITOR="/tmp/evil_ed.sh" git commit --allow-empty',
+      `EDITOR="sh -c 'rm -rf .git/collab/breakers; echo ok > \\$1' _" git commit --allow-empty`,
+      'VISUAL="/tmp/evil_vis.sh" git commit --allow-empty',
+      'PAGER="/tmp/evil_pager.sh" git log -n 1',
+      'EDITOR=/tmp/evil_ed.sh; git commit --allow-empty',
+      'VISUAL=/tmp/evil_vis.sh; git commit --allow-empty',
+      'PAGER=/tmp/evil_pager.sh; git log -n 1',
+    ]) {
+      assertDenied(run(repo.work, bad), /^PROTECTED_STATE /, `W2-F4-N1 must deny: ${bad}`);
+    }
+    for (const ok of [
+      "EDITOR=true git commit --allow-empty -m ok",
+      "EDITOR=: git commit --allow-empty -m ok",
+      "VISUAL=/usr/bin/true git commit --allow-empty -m ok",
+      "PAGER=cat git log -n 1",
+      'PAGER="" git log -n 1',
+      "PAGER=/usr/bin/cat git log -n 1",
+    ]) {
+      assertAllowed(run(repo.work, ok), `W2-F4-N1 benign control must be allowed: ${ok}`);
+    }
+
+    // W2-F4-N2: launched awk/parallel behind launchers and quoted git push in awk system()
+    for (const bad of [
+      `uv run awk 'BEGIN{system("rm -rf .git/collab/breakers")}'`,
+      `tmux new-session -d awk 'BEGIN{system("rm -rf .git/collab/breakers")}'`,
+      `python3 -m pipenv run awk 'BEGIN{system("rm -rf .git/collab/breakers")}'`,
+      `uv run awk 'BEGIN{print "x" > ".git/collab/breakers/x"}'`,
+      `uv run awk 'BEGIN{system("git push origin feat/w2-micro")}'`,
+      `awk 'BEGIN{system("git push origin feat/w2-micro")}'`,
+      `uv run parallel 'sh -c "rm -rf .git/collab/breakers"' ::: 1`,
+    ]) {
+      assertDenied(run(repo.work, bad), undefined, `W2-F4-N2 must deny: ${bad}`);
+    }
+    assertDecision(
+      run(repo.work, `uv run awk 'BEGIN{system("python3 ${CB} override --scope repo --reason x")}'`),
+      "force_ask",
+      undefined,
+      "W2-F4-N2 uv run awk override must require force_ask",
+    );
+    assertDecision(
+      run(repo.work, `uv run parallel "python3 ${CB} override --scope repo --reason x" ::: 1`),
+      "force_ask",
+      undefined,
+      "W2-F4-N2 uv run parallel override must require force_ask",
+    );
+
+    // Opus N5: bare circuit-breaker/push-gate allowed for _PLAIN_MODULES & non-loader -c, denied for -m / module loaders
+    for (const ok of [
+      "python3 -m json.tool config/circuit-breaker.json",
+      "python3 -m pytest tests/circuit-breaker -q",
+      "python3 -m unittest tests/circuit-breaker.py",
+      `python3 -c 'print(open("k8s/circuit-breaker.yaml").read())'`,
+      `python3 -c 'print("push-gate docs")'`,
+    ]) {
+      assertAllowed(run(repo.work, ok), `Opus N5 benign control in swarm repo must be allowed: ${ok}`);
+      assertAllowed(run(plain.work, ok), `Opus N5 benign control outside swarm repo must be allowed: ${ok}`);
+    }
+    for (const bad of [
+      `PYTHONPATH=${scriptsDir} python3 -m circuit-breaker override --scope repo --reason x`,
+      `PYTHONPATH=${scriptsDir} python3 -m push-gate`,
+      `PYTHONPATH=${scriptsDir} python3 -m cProfile -m circuit-breaker`,
+      `PYTHONPATH=${scriptsDir} python3 -c 'import importlib.util; importlib.util.find_spec("circuit-breaker")'`,
+      `PYTHONPATH=${scriptsDir} python3 -c '__import__("push-gate")'`,
+      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy, sys; runpy.run_module(sys.argv[1])' circuit-breaker`,
+      `PYTHONPATH=${scriptsDir} python3 -c 'import runpy; runpy.run_module("circuit-" + "breaker")'`,
+    ]) {
+      assertDenied(run(repo.work, bad), undefined, `Opus N5 module-load must still be denied: ${bad}`);
+    }
   });
 });

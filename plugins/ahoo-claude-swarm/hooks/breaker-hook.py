@@ -1171,9 +1171,12 @@ _GIT_BENIGN_VALUES = {
     "GIT_PAGER": ("", "cat", "/bin/cat", "/usr/bin/cat"),
     "GIT_EDITOR": ("true", ":", "/usr/bin/true", "/bin/true"),
     "GIT_SEQUENCE_EDITOR": ("true", ":", "/usr/bin/true", "/bin/true"),
+    "PAGER": ("", "cat", "/bin/cat", "/usr/bin/cat"),
+    "EDITOR": ("true", ":", "/usr/bin/true", "/bin/true"),
+    "VISUAL": ("true", ":", "/usr/bin/true", "/bin/true"),
 }
 # Those of them that are exported already, so that `HOME=/x; git status` changes them for git as well.
-_EXPORTED_VARIABLES = ("HOME", "XDG_CONFIG_HOME")
+_EXPORTED_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "EDITOR", "VISUAL", "PAGER")
 
 
 def _parameter_keys(text: str) -> list[str]:
@@ -1531,7 +1534,7 @@ _AWK_WRITE_RE = re.compile(r">|\||\bsystem\s*\(")
 _SPAWN_RE = re.compile(
     r"\b(?:subprocess|system|popen\w*|spawn\w*|exec\w*|check_call|check_output|child_process|qx)\b|`|%x", re.IGNORECASE
 )
-_CODE_PUSH_RE = re.compile(r"(?:\A|[ /])git (?:[^ ]+ ){0,8}?(?:push|send-pack|http-push)(?: |\Z)")
+_CODE_PUSH_RE = re.compile(r"""(?:\A|[ /'"])git (?:[^ ]+ ){0,8}?(?:push|send-pack|http-push)(?:[ '"]|\Z)""")
 
 # Programs that leave every file alone. What is missing here costs a look at the worktree before and after, and may not be
 # given protected files, not even to read them.
@@ -2007,6 +2010,9 @@ _INSTEAD = {
     "GIT_EDITOR": "\nWithout an editor: GIT_EDITOR=true git ...",
     "sequence.editor": "\nWithout an editor: GIT_SEQUENCE_EDITOR=true git ...",
     "GIT_SEQUENCE_EDITOR": "\nWithout an editor: GIT_SEQUENCE_EDITOR=true git ...",
+    "PAGER": "\nWithout a pager: git --no-pager ...",
+    "EDITOR": "\nWithout an editor: GIT_EDITOR=true git ...",
+    "VISUAL": "\nWithout an editor: GIT_EDITOR=true git ...",
 }
 
 
@@ -2784,6 +2790,8 @@ def _is_launchable(cmd: _Command, i: int) -> bool:
     if base in _SHELLS:
         has_line = any(name == "-c" for name, _ in _shell_options(cmd.argv[i + 1 :])[0])
         return has_line or bool(cmd.stdin_bodies) or cmd.before in _PIPES or _reads_program(cmd.but(cmd.argv[i:]))
+    if base in _AWKS or base == "parallel":
+        return True
     return base in _LAUNCHED or base in _LAUNCHABLE_WRAPPERS or base in _SCRIPT_RUNNERS or _is_python(base)
 
 
@@ -2837,27 +2845,35 @@ def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, 
 
 
 # The scripts that decide over the guards, and what stands between the parts of a text that a program puts together.
-_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)(?:\.py)?", re.IGNORECASE)
+_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)\.py", re.IGNORECASE)
+# Without `.py` the name counts only as that of a module: other files, as k8s/circuit-breaker.yaml, are called so as well.
+_GUARD_MODULE_RE = re.compile(r"(?:circuit-breaker|push-gate)", re.IGNORECASE)
+_MODULE_LOADER_RE = re.compile(r"\b(?:run_module|import_module|__import__|find_spec)\b")
 _TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
 
 
 def _names_guard_script(cmd: _Command) -> bool:
     """Whether Python is given a program or a module, and with it one of these scripts, which it may run in itself: as in
-    `python3 -m runpy circuit-breaker.py override`. There no command shows what the script is asked for. `-m py_compile`
-    runs none of them."""
+    `python3 -m runpy circuit-breaker.py override`. There no command shows what the script is asked for. The
+    _PLAIN_MODULES run none of them."""
     if not _is_python(cmd.program):
         return False
-    opts = _options(cmd.argv[1:], *_PYTHON_OPTIONS)[0]
-    if not any(name in ("-c", "-m") for name, _ in opts) and not cmd.stdin_bodies and not _reads_program(cmd):
+    args = cmd.argv[1:]
+    opts = _options(args, *_PYTHON_OPTIONS)[0]
+    first = next((opt for opt in opts if opt[0] in ("-c", "-m")), ("", ""))
+    if not first[0] and not cmd.stdin_bodies and not _reads_program(cmd):
         return False
-    modules = [value for name, value in opts if name == "-m"]
-    has_code = any(name == "-c" for name, _ in opts) or bool(cmd.stdin_bodies) or _reads_program(cmd)
-    if modules == ["py_compile"] and not has_code:
+    if first[0] == "-m" and first[1] in _PLAIN_MODULES:
         return False
-    if any(module.lower() in ("circuit-breaker", "push-gate") for module in modules):
+    # Also behind another module, as in `python3 -m cProfile -o FILE -m circuit-breaker`, and in a package.
+    modules = [value for name, value in opts + list(zip(args, args[1:])) if name == "-m"]
+    if any(_GUARD_MODULE_RE.fullmatch(module.rpartition(".")[2]) for module in modules):
         return True
-    texts = [_inline_code(cmd)] + cmd.argv[1:]
-    return any(_GUARD_SCRIPT_RE.search(text) or _GUARD_SCRIPT_RE.search(_TEXT_SEAM_RE.sub("", text)) for text in texts)
+    texts = [_inline_code(cmd)] + args
+    texts += [_TEXT_SEAM_RE.sub("", text) for text in texts]
+    if any(_MODULE_LOADER_RE.search(text) for text in texts) and any(_GUARD_MODULE_RE.search(text) for text in texts):
+        return True
+    return any(_GUARD_SCRIPT_RE.search(text) for text in texts)
 
 
 def _judge_program(cb, cmd: _Command) -> dict:
@@ -3829,9 +3845,9 @@ def _push_refusals(cb, cmd: _Command, opts: list, kind: str, args: list, ctx: di
     if "-h" in names or "--help" in names:
         return refusals
     is_unhooked = any(key == "core.hookspath" for key, _ in _git_configs(opts))
+    homes = {"HOME", "XDG_CONFIG_HOME"}  # an editor or a pager turns no hook off
     is_unhooked = is_unhooked or any(
-        name.startswith("GIT_CONFIG") or name in _EXPORTED_VARIABLES
-        for name in set(cmd.env) | (set(cmd.variables) & set(_EXPORTED_VARIABLES))
+        name.startswith("GIT_CONFIG") or name in homes for name in set(cmd.env) | (set(cmd.variables) & homes)
     )
     if is_unhooked or any(name.startswith("--no-v") and "--no-verify".startswith(name) for name in names):
         return refuse("-", "hooks_bypassed", "a push has to pass the pre-push hook, so nothing may turn it off or away")
