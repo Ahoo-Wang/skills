@@ -7,15 +7,15 @@
 #   2. HOLD    a slice file in $GITDIR/collab/slices cannot be read, or that of a T3/T4 slice of the branch is gone;
 #              REJECT when --slice names another branch
 #   3. REJECT  the receipt does not approve this code; HOLD on a veto, open findings or a corrupt breaker state
-#   4. REJECT  merge conflict or leak
+#   4. REJECT  merge conflict, leak, or a leak-scan.sh that did not say LEAK_SCAN_OK
 #   5. REJECT  malformed slice contract, or a change that a slice of the branch forbids, that none of them allows, or
-#              that is outside of the paths of --slice
+#              that is outside of the paths of --slice; also when slice-check.py, which has to tell, was cut short
 #   6. HOLD    main-broken.json names this base
 #   7. HOLD    open circuit breaker or unresolved directive, production code without a slice contract, or a T2/T3/T4 slice
 #              without its runs
 #   8. REJECT  an acceptance gate of a slice has not passed on this code
-#   9. HOLD    a file that another branch has claimed, also under --local-only, or that an open PR changes as well;
-#              REJECT when the forge cannot tell
+#   9. HOLD    a file that another branch has claimed, also under --local-only, or that an open PR changes as well; also
+#              when a claim cannot be read or claim-check.py was cut short. REJECT when the forge cannot tell
 #  10. REJECT  HEAD or its branch is not what it was in step 2, or the base not what it was in step 1
 #  11. REJECT  no push token can be issued for this commit (not asked for under --local-only, which pushes nothing)
 # Exit 64 before all of these = wrong call.
@@ -147,6 +147,15 @@ log_event() {
     mkdir -p "$STATE_DIR" 2>/dev/null || true
     printf '%s\n' "$line" >>"$STATE_DIR/ship_events.jsonl" 2>/dev/null || true
   fi
+}
+
+# Whether the Python script $1 is there and ends with the call of its main(). One that was cut short says nothing and exits
+# 0, as if all were well, so this is asked before each script whose silence lets something through.
+is_whole() {
+  case "$(sed -n '$p' "$1" 2>/dev/null || true)" in
+    '    sys.exit(main('*'))') return 0 ;;
+  esac
+  return 1
 }
 
 # 1. Preconditions.
@@ -358,13 +367,22 @@ if ! git merge-tree --write-tree "$up" HEAD >/dev/null 2>&1; then
   echo "REJECT: merge conflicts against $up" >&2
   exit 1
 fi
-if ! "$SCRIPT_DIR/leak-scan.sh" "$up" "$PR_BODY" "$PR_TITLE" >/dev/null; then
+# An exit code of 0 alone proves no scan: a leak-scan.sh that is empty or was cut short exits 0 too.
+scan_rc=0
+scan_out=$("$SCRIPT_DIR/leak-scan.sh" "$up" "$PR_BODY" "$PR_TITLE") || scan_rc=$?
+if [ "$scan_rc" -ne 0 ] || [ "$scan_out" != LEAK_SCAN_OK ]; then
+  [ "$scan_rc" -ne 0 ] || echo "REJECT: leak-scan.sh did not complete" >&2
   log_event "REJECT" "leak_scan_failed" "$tree" "$pid"
   exit 1
 fi
 
 # 5. Every slice in force has to be well-formed (shared slice-check.py). The slices of the branch share its change: each
 # file has to be allowed by one of them, and forbidden by none. An explicit --slice has to cover all of it by itself.
+if [ ${#SLICES[@]} -gt 0 ] && ! is_whole "$SLICE_CHECK"; then
+  log_event "REJECT" "invalid_slice" "$tree" "$pid" "slice_check_incomplete"
+  echo "REJECT: $SLICE_CHECK is missing or was cut short; is the plugin installed completely?" >&2
+  exit 1
+fi
 for one in ${SLICES[@]+"${SLICES[@]}"}; do
   val_rc=0
   val_out=$(python3 -B -I -S "$SLICE_CHECK" validate "$one" 2>&1) || val_rc=$?
@@ -462,8 +480,14 @@ fi
 # needs no forge, and holds under --local-only as well. Without any claim there is no such directory.
 if [ -d "$GITDIR/collab/claims" ]; then
   claim_rc=0
-  claim_out=$(git -C "$REPO" -c core.quotePath=false diff --no-relative --no-renames --ignore-submodules=none --name-only -z "$mb" HEAD \
-    | python3 -B -I -S "$CLAIM_CHECK" conflicts --claims-dir "$GITDIR/collab/claims" --branch "$BRANCH") || claim_rc=$?
+  claim_out=''
+  if is_whole "$CLAIM_CHECK"; then
+    claim_out=$(git -C "$REPO" -c core.quotePath=false diff --no-relative --no-renames --ignore-submodules=none --name-only -z "$mb" HEAD \
+      | python3 -B -I -S "$CLAIM_CHECK" conflicts --claims-dir "$GITDIR/collab/claims" --branch "$BRANCH") || claim_rc=$?
+  else
+    claim_rc=1
+    echo "ERROR: $CLAIM_CHECK is missing or was cut short; is the plugin installed completely?" >&2
+  fi
   if [ "$claim_rc" -ne 0 ]; then
     claim_why=claim_unreadable
     [ "$claim_rc" -ne 75 ] || claim_why=claim_conflict

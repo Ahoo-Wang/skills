@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  SCRIPTS, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, Repo, docsRepo, section, NO_HOME,
+  PLUGIN, SCRIPTS, TMP, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo, section, NO_HOME,
 } from "./lib/claude-swarm-gates-helpers.mjs";
 
 describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () => {
@@ -565,6 +565,83 @@ describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
     git(repo.work, "remote", "set-url", "origin", path.join(repo.out, "none.git"));
     repo.assertReject(repo.shipGate(), "missing_base_ref", { detail: "missing_base_ref" });
     repo.assertOk(repo.shipGate(["--local-only"]));
+  });
+});
+
+describe("ship-gate.sh: a script that exits with 0 and says nothing has checked nothing", () => {
+  const LEAK_SCAN = "skills/pr-delivery/scripts/leak-scan.sh";
+  const SLICE_CHECK = "skills/claude-collab/scripts/slice-check.py";
+  const CIRCUIT_BREAKER = "skills/claude-collab/scripts/circuit-breaker.py";
+  const CLAIM_CHECK = "skills/swarm-coordination/scripts/claim-check.py";
+  const original = (name) => fs.readFileSync(path.join(PLUGIN, name), "utf8");
+
+  /** The ship-gate.sh of a copy of the whole plugin, in which one script holds `text` instead. */
+  function gateWith(name, text) {
+    const plugin = path.join(TMP, `plugin-${nextRepoCount()}`);
+    fs.cpSync(PLUGIN, plugin, { recursive: true });
+    if (name) fs.writeFileSync(path.join(plugin, name), text);
+    return (repo) => repo.run(path.join(plugin, "skills/pr-delivery/scripts/ship-gate.sh"), [repo.base, repo.receipt]);
+  }
+
+  /** What is left of a Python script that was cut short right before it calls main(). */
+  function withoutCall(name) {
+    const text = original(name);
+    const guard = text.search(/^if __name__ == "__main__":$/m);
+    assert.ok(guard > 0, name);
+    return text.slice(0, guard);
+  }
+
+  test("F-02: without the line LEAK_SCAN_OK of leak-scan.sh nothing ships", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.assertOk(gateWith()(repo));
+
+    const whole = original(LEAK_SCAN);
+    const detectors = whole.indexOf("\nrc=0\nscan_out=");
+    assert.ok(detectors > 0, "leak-scan.sh calls its detectors last");
+    for (const [what, text, says] of [
+      ["0 bytes", "", true],
+      ["cut before the detectors", whole.slice(0, detectors + 1), true],
+      ["another line", '#!/bin/sh\necho "LEAK_SCAN_OK, nearly"\n', true],
+      ["the line, but an error", "#!/bin/sh\necho LEAK_SCAN_OK\nexit 3\n", false],
+    ]) {
+      const r = gateWith(LEAK_SCAN, text)(repo);
+      repo.assertReject(r, "leak_scan_failed", { detail: "leak_scan_failed" });
+      assert.equal(/^REJECT: leak-scan\.sh did not complete$/m.test(r.stderr), says, `${what}: ${r.stderr}`);
+    }
+  });
+
+  test("F-01: a slice-check.py that was cut short does not let a change out of its slice", () => {
+    const repo = new Repo();
+    repo.slice({ slice_id: "s-1", allowed_paths: ["src/app.py"] });
+    write(path.join(repo.work, "extra/bad.txt"), "bad\n");
+    repo.commit();
+    repo.approve({}, { defaultSlice: false });
+    repo.assertReject(gateWith()(repo), "slice_scope_violation", { slice_id: "s-1" });
+
+    const r = gateWith(SLICE_CHECK, withoutCall(SLICE_CHECK))(repo);
+    repo.assertReject(r, "invalid_slice", { detail: "slice_check_incomplete", slice_id: "s-1" });
+    assert.match(r.stderr, /^REJECT: \S+\/slice-check\.py is missing or was cut short/m);
+  });
+
+  test("F-01: a claim-check.py that was cut short holds what may be claimed", () => {
+    const repo = new Repo();
+    repo.approve();
+    const now = Math.floor(Date.now() / 1000);
+    write(path.join(repo.git, "collab/claims/core/claim.json"), JSON.stringify({
+      bucket: "core", owner: "lane-2", branch: "feat/y", acquired_at: now - 60, expires_at: now + 3600, paths: ["src/**"],
+    }));
+    repo.assertHold(gateWith()(repo), "claim_conflict", { detail: "claim_conflict" });
+
+    const r = gateWith(CLAIM_CHECK, withoutCall(CLAIM_CHECK))(repo);
+    repo.assertHold(r, "claim_unreadable", { detail: "claim_unreadable" });
+    assert.match(r.stderr, /^ERROR: \S+\/claim-check\.py is missing or was cut short/m);
+  });
+
+  test("F-01: a circuit-breaker.py that was cut short holds every push", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.assertHold(gateWith(CIRCUIT_BREAKER, withoutCall(CIRCUIT_BREAKER))(repo), "circuit_breaker");
   });
 });
 

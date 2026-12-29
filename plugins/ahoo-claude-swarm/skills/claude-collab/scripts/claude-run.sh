@@ -3,10 +3,14 @@
 # Unified OS-sandboxed runner for local Claude Code CLI (macOS bash 3.2 compatible) with auto-telemetry.
 #
 # stdout is one line, `<status> <receipt.json>`, or nothing when this run has no receipt: claude was not launched because of
-# 1 or 64, or lib/receipt.py failed after it had ended (1). That leaves no receipt.json of an earlier run in OUTDIR either.
+# 1 or 64, or lib/receipt.py failed after it had ended (1). That leaves no receipt.json or settings.json in OUTDIR, not even
+# those of an earlier run. Only a call that is refused before any script of this plugin is asked, as for a wrong option, a
+# missing python3 or an unfit tree, leaves OUTDIR alone. One that is refused with 76 has a receipt.json of its own, and what
+# else was there stays.
 # Exit codes:
 #   0  - status ok, and no circuit breaker is in the way
-#   1  - any other status, or an internal error
+#   1  - any other status, or an internal error, such as a script of this plugin that is missing, was cut short or gave no
+#        answer: that it exits with 0 is none
 #   64 - invalid usage, a tree that is not fit for a review, a session that another role began, a scope that
 #        circuit-breaker.py cannot tell (pass -B), or a name in AHOO_SWARM_PASS_ENV that claude-exec.py refuses
 #   76 - circuit breaker: `breaker_refused` when claude was not launched, else the status of the finished run
@@ -93,6 +97,9 @@ while getopts 'p:o:C:r:b:s:T:S:B:M:l:a:' f; do
     *) usage ;;
   esac
 done
+# getopts stops at the first word that is no option, and would leave out what follows it, such as -l, -B or -b.
+shift $((OPTIND - 1))
+[ $# -eq 0 ] || usage
 
 [ -n "$PROMPT" ] && [ -f "$PROMPT" ] || { echo "ERROR: -p PROMPT file is required" >&2; exit 64; }
 [ -n "$OUT" ] || { echo "ERROR: -o OUTDIR is required" >&2; exit 64; }
@@ -106,8 +113,7 @@ SLICE_ABS=''
 if [ -n "$SLICE_FILE" ]; then
   [ -f "$SLICE_FILE" ] || { echo "ERROR: slice file not found: $SLICE_FILE" >&2; exit 64; }
   SLICE_ABS=$(cd "$(dirname "$SLICE_FILE")" && pwd -P)/$(basename "$SLICE_FILE")
-  # Validate slice.json BEFORE launching any paid Claude invocation (fail closed with exit 64).
-  python3 -B -I -S "$SLICE_CHECK" validate "$SLICE_ABS" || exit 64
+  # Whether it is valid is asked further below, of the copy of slice-check.py that this run makes.
   if [ -z "$SLICE_ID" ]; then
     SLICE_ID=$(jq -r 'if (.slice_id | type) == "string" and (.slice_id | length) > 0 then .slice_id else "" end' "$SLICE_ABS" 2>/dev/null || echo "")
   fi
@@ -161,7 +167,6 @@ if [[ "$CAP" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   case "$CAP" in *[1-9]*) cap_ok=1 ;; esac
 fi
 [ "$cap_ok" = 1 ] || { echo "ERROR: -b BUDGET must be a positive number of USD, not '$CAP'" >&2; exit 64; }
-python3 -B -I -S "$CLAUDE_EXEC" check --limit "$LIMIT" --pass-env "${AHOO_SWARM_PASS_ENV:-}" || exit $?
 
 # The real path of a directory that may not exist yet.
 real_dir() {
@@ -320,15 +325,29 @@ RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { 
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
 # An implement run says there that it is at work, for the hooks. `record` removes it, and this does when nothing is recorded.
 LEASE_FILE=''
-trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"; [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true' EXIT
+# However this run ends before it has a receipt of its own, what an earlier run has left in the same $OUT must not pass for
+# its outcome, least of all a receipt that approves something.
+OUT_STALE=1
+cleanup() {
+  [ "$OUT_STALE" = 0 ] || [ -z "$OUT" ] || rm -f -- "$OUT/settings.json" "$OUT/receipt.json" || true
+  rm -rf "$SCRATCH" "$RUNNER_STATE"
+  [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true
+}
+trap cleanup EXIT
 ! command -v chmod >/dev/null 2>&1 || chmod 700 "$RUNNER_STATE" # as mktemp has made it already
 
-# Ends the run with 1. What an earlier run has left in the same $OUT must not pass for the outcome of this one, least of
-# all a receipt that approves something.
+# Ends the run with 1.
 abort() {
   [ -z "${1:-}" ] || echo "ERROR: $1" >&2
-  rm -f -- "$OUT/settings.json" "$OUT/receipt.json" || true
   exit 1
+}
+
+# Calls a script that says nothing when all is well: 64 stays 64, and any other failure is an internal error.
+ask() {
+  local rc=0
+  python3 -B -I -S "$@" || rc=$?
+  [ "$rc" -ne 64 ] || exit 64
+  [ "$rc" -eq 0 ] || abort "${1##*/} $2 did not complete (exit code $rc); claude was not launched"
 }
 
 # From here on this run calls copies of the scripts. An upgrade of the plugin replaces the installed ones in place, also
@@ -348,8 +367,8 @@ snapshot_file() {
 
 mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || abort "cannot create $RUNTIME_DIR"
 # Every module beside this script and in the directories below, because they load each other from there. A link may lead to
-# another place in the plugin, but not out of it. None of the scripts that this run calls may be empty: python3 has nothing
-# to say against such a file and exits 0.
+# another place in the plugin, but not out of it. None of the scripts that this run calls may be empty or cut short: python3
+# has nothing to say against such a file and exits 0.
 python3 -B -I -S - "$SCRIPT_DIR" "$RUNTIME_SCRIPTS" "$PLUGIN_ROOT" \
   circuit-breaker.py slice-check.py claude-exec.py lib/sandbox.py lib/receipt.py <<'PY' || abort
 import os
@@ -397,11 +416,18 @@ try:
     copy_modules(source, target, [])
 except OSError as exc:
     fail(exc.filename or source, exc.strerror or type(exc).__name__)
+# lib/*.py print a marker, which is looked for below. The others print none, so they have to end whole.
+ENDS = tuple(b'\nif __name__ == "__main__":\n    sys.exit(main(%s))\n' % a for a in (b"", b"sys.argv[1:]"))
 for name in sys.argv[4:]:
-    if not os.path.isfile(os.path.join(target, name)):
+    copy = os.path.join(target, name)
+    if not os.path.isfile(copy):
         fail(os.path.join(source, name), "it is missing")
-    if os.path.getsize(os.path.join(target, name)) == 0:
+    with open(copy, "rb") as f:
+        text = f.read()
+    if not text:
         fail(os.path.join(source, name), "it is empty")
+    if not name.startswith("lib/") and not text.endswith(ENDS):
+        fail(os.path.join(source, name), "it was cut short")
 PY
 DEFAULT_SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
 [ ! -e "$DEFAULT_SCHEMA" ] || snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"
@@ -428,6 +454,10 @@ SLICE_CHECK="$RUNTIME_SCRIPTS/slice-check.py"
 CLAUDE_EXEC="$RUNTIME_SCRIPTS/claude-exec.py"
 SANDBOX_PY="$RUNTIME_SCRIPTS/lib/sandbox.py"
 RECEIPT_PY="$RUNTIME_SCRIPTS/lib/receipt.py"
+
+# What only these scripts can judge of the arguments. Nothing is written to $OUT or paid for yet.
+ask "$CLAUDE_EXEC" check --limit "$LIMIT" --pass-env "${AHOO_SWARM_PASS_ENV:-}"
+[ -z "$SLICE_ABS" ] || ask "$SLICE_CHECK" validate "$SLICE_ABS"
 
 # An exit code of 0 alone proves nothing: also a file that is not empty, but was cut short, exits 0. So the last thing that
 # each command of lib/sandbox.py and lib/receipt.py does is to print a marker, and without that the run ends.
@@ -494,15 +524,20 @@ if [ "$IN_GIT" = 1 ]; then
     ${lease_args[@]+"${lease_args[@]}"} \
     --ticket "$CB_TICKET" \
     --receipt "$OUT/receipt.json" || cb_rc=$?
-  if [ "$cb_rc" -ne 0 ]; then
+  if [ "$cb_rc" -eq 76 ]; then
+    OUT_STALE=0 # the receipt is that of this refusal
     lock_file "$OUT/receipt.json"
     # An earlier run may have left these, but never as a link. Whoever cannot lock them still has to learn of the refusal.
     for name in settings.json raw.json stderr.log session_id; do
       [ -L "$OUT/$name" ] || lock_file "$OUT/$name" || true
     done
-    [ "$cb_rc" -ne 76 ] || printf 'breaker_refused %s\n' "$OUT/receipt.json"
-    exit "$cb_rc"
+    printf 'breaker_refused %s\n' "$OUT/receipt.json"
+    exit 76
   fi
+  [ "$cb_rc" -ne 64 ] || exit 64
+  # Whoever is let through has a ticket. Without one, nobody has asked, and nobody could count this run.
+  [ "$cb_rc" -eq 0 ] && [ "$(jq -r type "$CB_TICKET" 2>/dev/null || true)" = object ] \
+    || abort "circuit-breaker.py preflight did not complete (exit code $cb_rc); claude was not launched"
 
   # The slice that preflight matched knows its tier better than the -T label of this call.
   SLICE_TIER=$(jq -r 'if (.routing.tier | type) == "string" then .routing.tier else "" end' "$CB_TICKET" 2>/dev/null || echo "")
@@ -518,8 +553,12 @@ ORIGIN=$ROLE
 if [ "$IS_RESUME" = 1 ]; then
   ORIGIN=unknown
   if command -v python3 >/dev/null 2>&1; then
+    helper_rc=0
     ORIGIN=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" session-origin \
-      --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}")
+      --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}") || helper_rc=$?
+    [ "$helper_rc" -ne 64 ] || exit 64
+    [ "$helper_rc" -eq 0 ] && [ -n "$ORIGIN" ] \
+      || abort "circuit-breaker.py session-origin did not complete (exit code $helper_rc); claude was not launched"
   fi
   case "$ROLE:$ORIGIN" in
     rereview:review|architect:architect|implement:implement) ;;
@@ -627,6 +666,17 @@ fp() {
   fi
 }
 
+# Whether $1 is what fp() says: in a repository a SHA-256. The digits are spelled out, because a range such as a-f holds
+# capitals too in some locales.
+is_fp() {
+  if [ "$IN_GIT" != 1 ]; then
+    [ "$1" = non-git ]
+    return
+  fi
+  [ "${#1}" -eq 64 ] || return 1
+  case "$1" in *[!0123456789abcdef]*) return 1 ;; esac
+}
+
 # For implement with -l SLICE_JSON, freeze a validated copy of slice.json and snapshot repo state
 # inside $RUNNER_STATE (write-denied to the agent sandbox) before running claude.
 BEFORE_HEAD=''
@@ -635,10 +685,14 @@ FROZEN_SLICE="$RUNNER_STATE/slice.json"
 if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   cp "$SLICE_ABS" "$FROZEN_SLICE"
   BEFORE_HEAD=$(git -C "$CWD" rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
-  python3 -B -I -S "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
+  ask "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
+  [ -s "$BEFORE_SNAP" ] || abort "slice-check.py snapshot wrote nothing; claude was not launched"
 fi
 
-before=$(fp) || exit 1
+helper_rc=0
+before=$(fp) || helper_rc=$?
+[ "$helper_rc" -eq 0 ] && is_fp "$before" \
+  || abort "slice-check.py fingerprint did not complete (exit code $helper_rc); claude was not launched"
 # Looked at again, because it may have changed since: the receipt names a commit, and claude reads the files.
 case "$ROLE:$IN_GIT" in
   review:1|rereview:1)
@@ -694,7 +748,7 @@ if [ "$RO" = 1 ]; then
   after_ok=1
   after=$(fp) || after_ok=0
   # A tree that nobody can look at any more is not the one that was there before.
-  if [ "$after_ok" = 0 ] || [ "$before" != "$after" ]; then
+  if [ "$after_ok" = 0 ] || ! is_fp "$after" || [ "$before" != "$after" ]; then
     status=tree_modified
   fi
 fi
@@ -739,7 +793,8 @@ CLI_VERSION=$(TMPDIR="$SCRATCH" python3 -B -I -S "$CLAUDE_EXEC" version --cwd "$
 BIND=null
 if [ "$IN_GIT" = 1 ]; then
   BIND=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" binding \
-    --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") \
+    --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") || BIND=''
+  [ "$(printf '%s' "$BIND" | jq -r type 2>/dev/null || true)" = object ] \
     || BIND='{"head_sha":null,"tree":"no-head","base_sha":null,"patch_id":"unbound"}'
 fi
 TREE=$(printf '%s' "$BIND" | jq -r '.tree // "non-git"')
@@ -781,6 +836,7 @@ if [ "$helper_rc" -ne 0 ] || [ "$helper_out" != RECEIPT_ASSEMBLE_OK ] \
   || [ ! -f "$OUT/receipt.json" ] || [ -L "$OUT/receipt.json" ]; then
   abort "lib/receipt.py assemble did not write $OUT/receipt.json (exit code $helper_rc); nothing was recorded, and what claude printed is in $OUT/raw.json"
 fi
+OUT_STALE=0 # the receipt is that of this run
 
 # Feed the outcome back to the circuit breaker, which patches the receipt before that is mirrored.
 # A review begins on a clean tree. Should somebody have changed that just before claude started, the fingerprint keeps
@@ -796,6 +852,10 @@ if [ "$IN_GIT" = 1 ]; then
     --subject "$SUBJECT" \
     --receipt "$OUT/receipt.json" \
     --raw "$OUT/raw.json" || cb_rc=$?
+  # What `record` has to say goes into the receipt. When that has nothing of it, nothing was recorded.
+  if [ "$cb_rc" -eq 0 ] && [ "$(jq -r '.circuit_breaker.phase' "$OUT/receipt.json" 2>/dev/null || true)" != record ]; then
+    cb_rc=1
+  fi
   # `record` replaces the receipt by a new file, which it makes private itself. This is in case it does not.
   lock_file "$OUT/receipt.json"
   if [ "$cb_rc" -ne 0 ] && [ "$cb_rc" -ne 76 ]; then

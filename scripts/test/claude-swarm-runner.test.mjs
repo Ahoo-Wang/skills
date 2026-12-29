@@ -1688,6 +1688,17 @@ describe("claude-run.sh: receipts and sessions", parallel, () => {
     assertClear(unnamed);
     assert.equal(unnamed.receipt.tier, "unspecified");
   });
+
+  test("F-05: a word that is no option is refused, and so is what stands behind it", async () => {
+    const repo = new Repo();
+    const bad = path.join(repo.home, "bad.json");
+    write(bad, "{bad");
+    for (const flags of [["stray"], ["stray", "-l", bad], ["--", "stray"], [""]]) {
+      const run = await repo.invalid("review", /^Usage: claude-run\.sh ROLE /m, { flags });
+      assert.ok(!fs.existsSync(run.out), JSON.stringify(flags));
+    }
+    assertClear(await repo.review([], { flags: ["--"] }));
+  });
 });
 
 describe("review-tree.sh, and claude-run.sh in what it makes", parallel, () => {
@@ -2146,24 +2157,34 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
       }
       fs.writeFileSync(module, whole);
     };
-    return { repo, start, first, broken };
+    return { repo, scripts, start, first, approved, broken };
   }
 
   /** What is left of a module that was cut short before it calls main(). Most of it is Python that says nothing and exits 0. */
   function cutShort(name) {
     const whole = fs.readFileSync(path.join(SCRIPTS, name), "utf8");
-    const before = (text) => {
-      const end = whole.indexOf(`\n${text}`);
-      assert.ok(end > 0, `${name}: ${text}`);
-      return whole.slice(0, end + 1);
+    const before = (line) => {
+      const end = whole.search(line);
+      assert.ok(end > 0, `${name}: ${line}`);
+      return whole.slice(0, end);
     };
-    const silent = [["all before its imports", before("import argparse\n")], ["all but the call of main()", before('if __name__ == "__main__":\n')]];
-    for (const [what, text] of silent) {
-      assert.equal(execFileSync("python3", ["-B", "-I", "-S", "-c", text], { encoding: "utf8" }), "", `${name}, ${what}`);
+    const silent = [["all before its imports", before(/^import /m)], ["all but the call of main()", before(/^if __name__ == "__main__":$/m)]];
+    for (const [what, input] of silent) {
+      // By way of stdin: circuit-breaker.py is longer than one argument may be on Linux.
+      assert.equal(execFileSync("python3", ["-B", "-I", "-S", "-"], { input, encoding: "utf8" }), "", `${name}, ${what}`);
     }
     const cuts = [["its first 20 lines", `${whole.split("\n").slice(0, 20).join("\n")}\n`], ...silent];
     for (const [what, text] of cuts) assert.ok(text.trim() && !text.includes("__main__"), `${name}, ${what}`);
     return cuts;
+  }
+
+  /** The whole module, but for one command its main() is this Python statement. */
+  function answering(name, command, statement) {
+    const whole = fs.readFileSync(path.join(SCRIPTS, name), "utf8");
+    const guard = whole.search(/^if __name__ == "__main__":$/m);
+    assert.ok(guard > 0, name);
+    const main = `_main = main\n\n\ndef main(*argv):\n    if sys.argv[1] == ${JSON.stringify(command)}:\n        ${statement}\n    return _main(*argv)\n\n\n`;
+    return whole.slice(0, guard) + main + whole.slice(guard);
   }
 
   const modules = (dir) => fs.readdirSync(dir, { recursive: true }).filter((name) => name.endsWith(".py")).sort();
@@ -2221,33 +2242,32 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
   test("P2: a run that cannot copy every script ends before anything is paid for", async () => {
     const repo = slicedRepo("T2-localized");
     const { plugin, scripts, start } = pluginCopy(repo);
-    const refused = async (name, why) => {
+    const refused = async (name, why, o) => {
       const out = path.join(repo.home, "refused", String(++count));
-      const run = await start(out);
+      const run = await start(out, o);
       assert.deepEqual([run.code, run.stdout], [1, ""], `${name}: ${run.stderr}`);
       const [first] = run.stderr.split("\n");
       assert.ok(first.startsWith("ERROR: cannot copy ") && first.includes(name) && first.includes(`(${why})`), run.stderr);
       assert.ok(!fs.existsSync(out), name);
       assert.deepEqual(repo.launches(), [], name);
     };
-    for (const name of ["lib/sandbox.py", "lib/receipt.py", "circuit-breaker.py", "slice-check.py"]) {
+    // F-04: also when there is a slice or a variable to be judged, no script is asked before all of them were looked at.
+    const slice = path.join(repo.git, "collab/slices/s-t3.json");
+    for (const [name, o] of [
+      ["lib/sandbox.py"], ["lib/receipt.py"], ["circuit-breaker.py"], ["slice-check.py"], ["slice-check.py", { flags: ["-l", slice] }],
+      ["claude-exec.py"], ["claude-exec.py", { env: { AHOO_SWARM_PASS_ENV: "GH_TOKEN" } }],
+    ]) {
       const file = path.join(scripts, name);
       const text = fs.readFileSync(file);
       fs.rmSync(file);
-      await refused(name, "it is missing");
+      await refused(name, "it is missing", o);
       fs.mkdirSync(file);
-      await refused(name, "it is missing");
+      await refused(name, "it is missing", o);
       fs.rmdirSync(file);
       fs.writeFileSync(file, "");
-      await refused(name, "it is empty");
+      await refused(name, "it is empty", o);
       fs.writeFileSync(file, text);
     }
-    // An empty claude-exec.py has nothing against any limit or variable, and is found out at the same place.
-    const launcher = path.join(scripts, "claude-exec.py");
-    const text = fs.readFileSync(launcher);
-    fs.writeFileSync(launcher, "");
-    await refused("claude-exec.py", "it is empty");
-    fs.writeFileSync(launcher, text);
 
     // A link may not bring in what is no part of the plugin.
     write(path.join(repo.home, "foreign/evil.py"), "x = 1\n");
@@ -2332,6 +2352,122 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     assert.deepEqual([run.code, run.stdout], [0, `ok ${run.file}\n`], run.stderr);
     const args = repo.launches().at(-1);
     assert.equal(args[args.indexOf("--max-budget-usd") + 1], "26.5");
+  });
+
+  test("F-01: a script that was cut short before it calls main() is not copied", async () => {
+    const { broken } = await approvedRepo();
+    for (const name of ["circuit-breaker.py", "slice-check.py", "claude-exec.py"]) {
+      const message = new RegExp(`^ERROR: cannot copy \\S+/${name} for this run \\(it was cut short\\)`, "m");
+      for (const [what, text] of cutShort(name)) await broken(name, what, text, message);
+    }
+  });
+
+  test("F-01: a script that exits with 0 and gives no answer has not let the run through", async () => {
+    const { first, broken } = await approvedRepo();
+    const [breaker, checker] = ["circuit-breaker.py", "slice-check.py"];
+    const idle = 'import sys\n\n\ndef main(argv):\n    return 0\n\n\nif __name__ == "__main__":\n    sys.exit(main(sys.argv[1:]))\n';
+    const noTicket = /^ERROR: circuit-breaker\.py preflight did not complete \(exit code 0\)/m;
+    await broken(breaker, "a main() that does nothing", idle, noTicket);
+    const ticket = 'return open(sys.argv[sys.argv.index("--ticket") + 1], "w").write("[]") and 0';
+    await broken(breaker, "a ticket that is no object", answering(breaker, "preflight", ticket), noTicket);
+
+    const resumed = { role: "rereview", flags: ["-r", readJson(first.file).session_id] };
+    const noOrigin = /^ERROR: circuit-breaker\.py session-origin did not complete \(exit code 0\)/m;
+    await broken(breaker, "no origin", answering(breaker, "session-origin", "return 0"), noOrigin, resumed);
+
+    const noDigest = /^ERROR: slice-check\.py fingerprint did not complete \(exit code 0\)/m;
+    for (const [what, text] of [["nothing", '""'], ["a word", '"unknown"'], ["capitals", '"A" * 64'], ["63 digits", '"a" * 63'], ["65 digits", '"a" * 65']]) {
+      await broken(checker, `${what} for a fingerprint`, answering(checker, "fingerprint", `return print(${text}) or 0`), noDigest);
+    }
+  });
+
+  test("F-01: implement is not launched without the snapshot that its changes are compared with", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const out = path.join(repo.home, "implement");
+    write(path.join(scripts, "slice-check.py"), answering("slice-check.py", "snapshot", "return 0"));
+    const run = await start(out, { role: "implement", flags: ["-l", path.join(repo.git, "collab/slices/s-t3.json")] });
+    assert.deepEqual([run.code, run.stdout], [1, ""], run.stderr);
+    assert.match(run.stderr, /^ERROR: slice-check\.py snapshot wrote nothing; claude was not launched$/m);
+    assert.deepEqual(repo.launches(), []);
+    assert.deepEqual(fs.readdirSync(out), []);
+  });
+
+  test("F-01: a tree whose fingerprint is missing after a review counts as modified", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const reached = path.join(repo.home, "reached");
+    const statement = `return 0 if os.path.exists(${JSON.stringify(reached)}) else _main(*argv)`;
+    write(path.join(scripts, "slice-check.py"), answering("slice-check.py", "fingerprint", statement));
+    repo.enqueue({ ...reviewed([]), touch: reached });
+    const run = await start(path.join(repo.home, "review"));
+    assert.deepEqual([run.code, run.stdout], [76, `tree_modified ${run.file}\n`], run.stderr);
+    assert.equal(readJson(run.file).status, "tree_modified");
+  });
+
+  test("F-01: a run that was paid for keeps its receipt when circuit-breaker.py says nothing afterwards", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const silent = async (command, role) => {
+      write(path.join(scripts, "circuit-breaker.py"), answering("circuit-breaker.py", command, "return 0"));
+      repo.enqueue(reviewed([]));
+      const run = await start(path.join(repo.home, command), { role });
+      assert.equal(run.stdout, `ok ${run.file}\n`, run.stderr);
+      const receipt = readJson(run.file);
+      for (const ledger of repo.ledgers()) assert.deepEqual(ledger.at(-1), receipt, command);
+      return { ...run, receipt };
+    };
+
+    // Nobody can tell what was looked at, so the receipt stands for no code at all.
+    const unbound = await silent("binding", "audit");
+    assert.equal(unbound.code, 0, unbound.stderr);
+    assertFields(unbound.receipt, { head_sha: null, base_sha: null, tree: "no-head", patch_id: "unbound" });
+
+    const unrecorded = await silent("record", "review");
+    assert.equal(unrecorded.code, 1, unrecorded.stderr);
+    assert.match(unrecorded.stderr, new RegExp(`^CIRCUIT_BREAKER_RECORD_FAILED rc=1 receipt=${unrecorded.file}$`, "m"));
+    assertFields(unrecorded.receipt, { status: "ok", verdict: "approved", circuit_breaker: undefined });
+  });
+
+  test("F-03: however a run ends without a receipt of its own, that of an earlier run does not stay", async () => {
+    const { repo, start, first, approved } = await approvedRepo();
+    const ended = async (what, code, message, o) => {
+      const out = path.join(repo.home, "ended", String(++count));
+      fs.cpSync(approved, out, { recursive: true });
+      const run = await start(out, o);
+      assert.deepEqual([run.code, run.stdout], [code, ""], `${what}: ${run.stderr}`);
+      assert.match(run.stderr, message, what);
+      for (const name of ["receipt.json", "settings.json"]) assert.ok(!fs.existsSync(path.join(out, name)), `${what}: ${name} is left`);
+      assert.ok(fs.existsSync(path.join(out, "raw.json")), `${what}: what is no outcome stays`);
+      assert.equal(repo.launches().length, 1, `${what}: launched`);
+    };
+    const { session_id: sid } = readJson(first.file);
+    const bad = path.join(repo.home, "bad.json");
+    write(bad, "{bad");
+    await ended("a slice that is no JSON", 64, /^ERROR: invalid slice file /m, { flags: ["-l", bad] });
+    await ended("a variable that is not passed on", 64, /^ERROR: --pass-env cannot name GH_TOKEN/m, { env: { AHOO_SWARM_PASS_ENV: "GH_TOKEN" } });
+    await ended("a session of another role", 64, / began as review and cannot go on as architect$/m, { role: "architect", flags: ["-r", sid] });
+    await ended("a directory that is not there", 1, /nowhere/, { flags: ["-a", path.join(repo.home, "nowhere")] });
+
+    // preflight writes a receipt itself when it cannot write down its ticket, but no run has that receipt.
+    const tickets = path.join(repo.git, "collab/.tickets");
+    fs.rmSync(tickets, { recursive: true, force: true });
+    fs.writeFileSync(tickets, "in the way");
+    await ended("a breaker that cannot write", 1, /^ERROR: circuit-breaker\.py preflight did not complete \(exit code 1\)/m);
+    fs.rmSync(tickets);
+
+    const armed = await repo.cb(["arm", "--scope", "branch:feat/x", "--action", "implement", "--level", "block", "--reason", "rounds do not converge"]);
+    assert.equal(armed.code, 0, armed.stderr);
+    const detached = path.join(repo.home, "detached");
+    git(repo.work, "worktree", "add", "-q", "--detach", detached);
+    await ended("a scope that nobody can tell", 64, /^ERROR: ambiguous scope; pass -B <branch>/m, { flags: ["-C", detached] });
+
+    // What is refused before any script is asked has not touched the directory at all.
+    const kept = path.join(repo.home, "kept");
+    fs.cpSync(approved, kept, { recursive: true });
+    const stray = await start(kept, { flags: ["stray"] });
+    assert.deepEqual([stray.code, stray.stdout], [64, ""], stray.stderr);
+    for (const name of fs.readdirSync(approved)) assert.deepEqual(fs.readFileSync(path.join(kept, name)), fs.readFileSync(path.join(approved, name)), name);
   });
 });
 
