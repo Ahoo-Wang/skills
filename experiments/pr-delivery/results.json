@@ -68,5 +68,12 @@
     "change": "owner",
     "why": "Deliver Wave 4 PR 2 delivery plumbing cleanup in pr-delivery: unwrap inline Python scanner from leak-scan.sh into leak-scan.py behind the thin executable leak-scan.sh wrapper (failing closed if missing), extract shared git/forge env-hardening into executable env-hardening.sh sourced fail-closed by leak-scan.sh and ship.sh, refuse truncated helpers (leak-scan.sh requires the LEAK_SCAN_PY_OK completion marker of leak-scan.py besides exit 0, and reports real findings without calling the scanner incomplete, and leak-scan.sh and ship.sh require the AHOO_SWARM_ENV_HARDENED sentinel that the last line of env-hardening.sh sets), have ship-gate.sh accept a scan only with the LEAK_SCAN_OK line of leak-scan.sh besides exit 0 and refuse a slice-check.py (REJECT invalid_slice, detail slice_check_incomplete) or claim-check.py (HOLD claim_unreadable) that was cut short before its main() call, replace ship.sh 4-manifest lookup with direct .antigravity-plugin/plugin.json lookup, fix empty AHOO_SWARM_STATE_DIR handling in ship.sh, read telemetry-only slice_id and tier from TOKEN_JSON in ship.sh instead of re-running circuit-breaker.py active-slice while keeping sync_after_ship unchanged, and update pr-delivery SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/55"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "e73f9d76f928",
+    "change": "owner",
+    "why": "Deliver Wave 4 PR 3 A1 forge CLI bridge in pr-delivery: add a direct-execution entry point (detect, repo-slug, list-merged-prs; anything else exits 64 with the usage) to forge.sh for telemetry.py of swarm-coordination, while sourcing it from ship-gate.sh, ship.sh, and reconcile.sh behaves as before and keeps the arguments and shell options of the caller.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/56"
   }
 ]

@@ -17,6 +17,8 @@ It inspects these ground-truth sources:
 4. Open PRs on GitHub (`gh pr list --state open --limit 500`) or Gitea (`gt pr list --state open --limit 500`) and remote branch tips (`git ls-remote`).
 5. Live local `claude` and build processes (`ps -ef`).
 
+After the report it refreshes `synced_prs.jsonl` with `sync-outcomes.sh --timeout 15 --if-stale <base-branch>`, so that `kpi.sh` and `retro.sh` know the PRs that merged meanwhile. This is best effort: it prints nothing, asks the forge only when the last sync is more than 5 minutes ago, and a failure changes neither the report nor the exit code. It is left out with `AHOO_SWARM_NO_TELEMETRY=1`, and while the repository has no `collab/telemetry/`.
+
 ## 2. Recovery Actions by Failure Mode
 
 - **Stale UI error on an idle/queued worker:** ping the worker **once** on the board asking for a 1-line status check against its worktree `HEAD`. If it replies with its clean commit SHA, clear the alarm and keep it queued.

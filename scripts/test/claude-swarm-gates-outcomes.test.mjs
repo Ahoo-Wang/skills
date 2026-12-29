@@ -82,8 +82,8 @@ describe("record-outcome.sh: omitted metrics come from runs.jsonl", () => {
     run({ role: "rereview", session_id: "rev-a", session_cost_usd: 1.9, duration_ms: 60000, open_blocking: 2 }),
     run({ role: "rereview", session_id: "rev-a", session_cost_usd: 2.5, duration_ms: 30000, open_blocking: 0 }),
     run({ session_id: "rev-b", session_cost_usd: 0.25, duration_ms: 15000, open_blocking: 1 }),
-    without(run({ cost_usd: 0.333, duration_ms: 9000, open_blocking: 2 }), "session_id", "session_cost_usd"),
-    run({ role: "architect", session_cost_usd: null, cost_usd: 0.1, duration_ms: "unknown" }),
+    without(run({ session_cost_usd: 0.333, duration_ms: 9000, open_blocking: 2 }), "session_id"),
+    run({ role: "architect", session_cost_usd: 0.1, duration_ms: "unknown" }),
   ];
   // 4.111 + 2.5 + 0.25 + 0.333 + 0.1 = 7.294; 834 s = 13.9 min; 5 review runs; 3 + 1 + 2 blockers.
   const FILLED = { total_claude_usd: 7.29, wall_clock_min: 13.9, review_rounds: 5, blockers_found: 6, blockers_confirmed: 0 };
@@ -124,10 +124,13 @@ describe("record-outcome.sh: omitted metrics come from runs.jsonl", () => {
   });
 
   test("the cost is what kpi.sh reports for the same runs", () => {
-    const rows = SLICE.filter((row) => typeof row.session_cost_usd === "number"); // kpi.sh does not know cost_usd
-    const repo = withRuns(rows);
-    const { stdout } = repo.run(SCRIPTS.kpi);
-    assert.equal(metrics(repo).total_claude_usd, JSON.parse(section(stdout, "CLAUDE RECEIPT METRICS")).total_cost_usd);
+    // `cost_usd` is no field of a run: neither of the two takes it for the cost of a session.
+    for (const rows of [SLICE, [...SLICE, without(run({ cost_usd: 40 }), "session_cost_usd"), run({ session_cost_usd: null, cost_usd: 40 })]]) {
+      const repo = withRuns(rows);
+      const { stdout } = repo.run(SCRIPTS.kpi);
+      assert.equal(JSON.parse(section(stdout, "CLAUDE RECEIPT METRICS")).total_cost_usd, FILLED.total_claude_usd);
+      assert.equal(metrics(repo).total_claude_usd, FILLED.total_claude_usd);
+    }
   });
 
   test("a passed flag always wins, also with 0, and the others are still filled", () => {
@@ -981,7 +984,7 @@ print(json.dumps([picked, missed, endless]))
     torn(file("outcomes"), [outcome(), outcome({ first_push_green: null }), ...FAKE.map((more) => outcome({ first_push_green: false, ...more }))]);
     torn(file("synced_prs"), [synced(), ...FAKE.map((more) => synced({ first_push_green_inferred: false, ...more }))]);
     let r = passes(repo, SCRIPTS.kpi, [], { AHOO_SWARM_KPI_EXCLUDE_REPOS: "work" }); // which is about --global alone
-    assert.deepEqual(totals(r), [2, 2, 1]);
+    assert.deepEqual(totals(r), [2, 3, 1], "a synced PR without an outcome is one more slice");
     assert.equal(JSON.parse(section(r.stdout, "CLAUDE RECEIPT METRICS")).total_cost_usd, 3);
     assert.equal(JSON.parse(section(r.stdout, "SLICE DELIVERY OUTCOMES")).first_push_green_pct, 100);
     assert.equal(JSON.parse(section(r.stdout, "FORGE SYNCED PR TRUTH")).first_push_green_inferred_pct, 100);
@@ -998,10 +1001,255 @@ print(json.dumps([picked, missed, endless]))
     writeLines(file("outcomes", repo.stateDir), REPOS.map(outcome));
     writeLines(file("synced_prs", repo.stateDir), REPOS.map(synced));
     r = passes(repo, SCRIPTS.kpi, ["--global"]);
-    assert.deepEqual([totals(r), r.stderr], [[4, 4, 4], ""], "nobody guesses by the name");
+    assert.deepEqual([totals(r), r.stderr], [[4, 8, 4], ""], "nobody guesses by the name");
     r = passes(repo, SCRIPTS.kpi, ["--global"], { AHOO_SWARM_KPI_EXCLUDE_REPOS: " toy, ,demo" });
-    assert.deepEqual(totals(r), [2, 2, 2]);
+    assert.deepEqual(totals(r), [2, 4, 2]);
     assert.equal(r.stderr, "NOTE: excluding repos from global KPIs via AHOO_SWARM_KPI_EXCLUDE_REPOS: toy, demo\n");
+  });
+
+  const RECORD = ["-s", "s-1", "-c", "neon+opus-xhigh", "-r", "opus-xhigh"];
+
+  test("W4-4: an empty AHOO_SWARM_STATE_DIR means no ledger for all repositories, and HOME does not step in", () => {
+    const repo = new Repo();
+    const HOME = path.join(repo.out, "home");
+    const inHome = (name) => path.join(HOME, ".gemini/config/state/ahoo-claude-swarm", `${name}.jsonl`);
+    const OFF = { AHOO_SWARM_STATE_DIR: "", HOME };
+    passes(repo, SCRIPTS.recordOutcome, RECORD, OFF);
+    assert.equal(readLines(path.join(repo.telemetry, "outcomes.jsonl")).length, 1);
+    assert.equal(fs.existsSync(HOME), false);
+
+    // What is there already is not read either.
+    for (const [name, row] of Object.entries({ runs: run(), outcomes: outcome(), synced_prs: synced() })) writeLines(inHome(name), [row]);
+    const EMPTY = /^WARN: AHOO_SWARM_STATE_DIR is empty, so there is no global telemetry to read$/m;
+    let r = passes(repo, SCRIPTS.kpi, ["--global"], OFF);
+    assert.match(r.stdout, /NO_RUNS_YET[^]*NO_OUTCOMES_YET[^]*NO_SYNCED_PRS_YET/);
+    assert.match(r.stderr, EMPTY);
+    r = passes(repo, SCRIPTS.retro, ["--global"], OFF);
+    assert.match(r.stdout, /NO_OUTCOMES_RECORDED[^]*NO_RUNS_RECORDED[^]*NO_SYNCED_PRS_RECORDED/);
+    assert.match(r.stderr, EMPTY);
+
+    // Without the variable it is HOME, which is in a directory for temporary files here, as the repository is.
+    const UNSET = { ...OFF, AHOO_SWARM_STATE_DIR: undefined };
+    r = passes(repo, SCRIPTS.kpi, ["--global"], UNSET);
+    assert.equal(JSON.parse(section(r.stdout, "CLAUDE RECEIPT METRICS")).total_runs, 1);
+    passes(repo, SCRIPTS.recordOutcome, RECORD, UNSET);
+    assert.equal(readLines(inHome("outcomes")).length, 2);
+  });
+
+  test("W4-4: a repository among temporary files leaves nothing in the HOME of a user, but goes where it is told", () => {
+    const HOME = "/nonexistent-claude-swarm-home"; // nobody may make it: whoever tried to write there would fail
+    const repo = new Repo();
+    const r = passes(repo, SCRIPTS.recordOutcome, RECORD, { HOME, AHOO_SWARM_STATE_DIR: undefined });
+    assert.equal(r.stderr, "");
+    assert.equal(fs.existsSync(HOME), false);
+    assert.equal(readLines(path.join(repo.telemetry, "outcomes.jsonl")).length, 1);
+    passes(repo, SCRIPTS.recordOutcome, RECORD, { HOME });
+    assert.equal(readLines(path.join(repo.stateDir, "outcomes.jsonl")).length, 1);
+  });
+
+  test("W4-5: a merged PR counts as a slice until an outcome of its slice or of its number is recorded", () => {
+    const T3 = { tier: "T3-cross-file" };
+    const repo = withLedgers({
+      runs: [run({ slice_id: "s-1", verdict: "approved" })],
+      synced_prs: [
+        synced({ ...T3, pr: 1, slice_id: "s-1", review_rounds: 3, total_claude_usd: 4 }),
+        synced({ ...T3, pr: 2, slice_id: "s-2", review_rounds: 1, total_claude_usd: 2, first_push_green_inferred: false }),
+        synced({ ...T3, pr: 3, slice_id: "", review_rounds: 2, total_claude_usd: null, first_push_green_inferred: null }),
+      ],
+    });
+    const ledger = path.join(repo.telemetry, "outcomes.jsonl");
+    const report = () => passes(repo, SCRIPTS.retro).stdout;
+    /** How many slices each implementer has in section 1. */
+    const slices = () => JSON.parse(section(report(), "1. ")).map((row) => [row.combo, row.slices]);
+
+    // What nobody knows is null, and no zero in an average.
+    assert.deepEqual(JSON.parse(section(passes(repo, SCRIPTS.kpi).stdout, "SLICE DELIVERY OUTCOMES")), {
+      total_slices: 3, first_push_green_pct: 50, escaped_defects: 0, dirty_conflict_pct: null, review_wait_pct: null,
+      informational: { avg_review_rounds: 2, cost_per_confirmed_blocker_usd: null },
+    });
+    assert.deepEqual(JSON.parse(section(report(), "1. ")), [{
+      ...T3, combo: "forge-synced", slices: 3, first_push_green_pct: 50, avg_review_rounds: 2, escaped_defects: 0, avg_wall_min: null, avg_claude_usd: 3,
+    }]);
+    assert.deepEqual(JSON.parse(section(report(), "2. ")), [{
+      ...T3, reviewer: "forge-synced", slices: 3, blockers_confirmed: null, blockers_found: null, escaped_defects: 0, first_push_green_pct: 50,
+    }]);
+    assert.match(section(report(), "0C. "), /"slice_id": "s-1"/, "somebody still has to say how it went");
+    assert.equal(fs.existsSync(ledger), false, "a baseline is never written down");
+
+    passes(repo, SCRIPTS.recordOutcome, [...RECORD, "-T", T3.tier]);
+    assert.deepEqual(slices(), [["forge-synced", 2], ["neon+opus-xhigh", 1]], "by the slice");
+    assert.doesNotMatch(report(), /=== 0C\. /);
+    passes(repo, SCRIPTS.recordOutcome, [...RECORD, "-T", T3.tier, "-s", "s-renamed", "-p", "2"]);
+    assert.deepEqual(slices(), [["forge-synced", 1], ["neon+opus-xhigh", 2]], "by the number of the PR");
+    writeLines(ledger, [...readLines(ledger), outcome({ ...T3, repo: "other", slice_id: "", pr: 3 })]);
+    assert.deepEqual(slices(), [["forge-synced", 1], ["neon+opus-xhigh", 3]], "not by a PR of another repository, nor by no name at all");
+  });
+
+  test("F3: the cost of a confirmed blocker is that of the slices that know both, and no baseline does", () => {
+    const cost = (ledgers) => {
+      const { stdout } = passes(withLedgers(ledgers), SCRIPTS.kpi);
+      return JSON.parse(section(stdout, "SLICE DELIVERY OUTCOMES")).informational.cost_per_confirmed_blocker_usd;
+    };
+    const recorded = outcome({ blockers_confirmed: 2, total_claude_usd: 10 });
+    const baseline = synced({ pr: 2, slice_id: "s-2", total_claude_usd: 90 });
+    assert.equal(cost({ outcomes: [recorded], synced_prs: [baseline] }), 5, "and not 50");
+    assert.equal(cost({ synced_prs: [baseline] }), null, "nobody knows");
+    assert.equal(cost({ outcomes: [outcome({ blockers_confirmed: 0, total_claude_usd: 4 })], synced_prs: [baseline] }), null, "none was confirmed");
+    for (const [name, more, expected] of [
+      ["one without a cost", { blockers_confirmed: 3, total_claude_usd: null }, 5],
+      ["one that does not say how many", { blockers_confirmed: null, total_claude_usd: 90 }, 5],
+      ["one that says that there were none", { blockers_confirmed: 0, total_claude_usd: 4 }, 7],
+    ]) {
+      assert.equal(cost({ outcomes: [recorded, outcome({ slice_id: "s-3", ...more })], synced_prs: [baseline] }), expected, name);
+    }
+
+    const { stdout } = passes(withLedgers({ outcomes: [recorded], synced_prs: [baseline] }), SCRIPTS.retro);
+    const reviewers = JSON.parse(section(stdout, "2. ")).map((row) => [row.reviewer, row.blockers_confirmed]);
+    assert.deepEqual(reviewers, [["forge-synced", null], ["opus-xhigh", 2]]);
+  });
+
+  test("kpi.sh and retro.sh count the same outcomes as escaped defects, also one that only has their number", () => {
+    const repo = withLedgers({
+      outcomes: [
+        outcome({ escaped_defect: true, escaped_defects: 1 }), outcome({ escaped_defect: null, escaped_defects: 2 }),
+        outcome({ escaped_defect: true, escaped_defects: null }), outcome(), outcome({ escaped_defect: null, escaped_defects: null }),
+      ],
+    });
+    assert.equal(JSON.parse(section(passes(repo, SCRIPTS.kpi).stdout, "SLICE DELIVERY OUTCOMES")).escaped_defects, 3);
+    assert.equal(alerts(passes(repo, SCRIPTS.retro)).escaped_defects_count, 3);
+  });
+
+  test("W4-5: a baseline settles no escaped defect, pushes none out of the last 20 outcomes, and lets no version stay", () => {
+    const escaped = outcome({ escaped_defect: true, escaped_defects: 1 });
+    const prs = list(25, (i) => synced({ ts: "2026-12-28T00:00:00Z", pr: i + 1, slice_id: i ? `p-${i}` : "s-1" }));
+    // One that somebody has put into the ledger is no better.
+    const written = outcome({ source: "forge", impl_combo: "forge-synced", reviewer_combo: "forge-synced", escape_resolution: "merged" });
+    for (const outcomes of [[escaped], [escaped, written]]) {
+      const repo = withLedgers({ outcomes, synced_prs: prs });
+      const found = alerts(passes(repo, SCRIPTS.retro));
+      assert.deepEqual(
+        [found.unresolved_escapes, found.escaped_defects_alert, found.escaped_defects_count, found.escaped_defects_recent_count],
+        [1, true, 1, 1],
+      );
+      const r = repo.run(SCRIPTS.retro, ["--strict"]);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stderr, /^STRICT_BREACH: 1 unresolved escaped defect\(s\)/m);
+    }
+
+    const versions = ["1.0.0", "1.1.0"].flatMap((plugin_version, v) => list(10, (i) => synced({ plugin_version, pr: v * 10 + i + 1 })));
+    const { stdout } = passes(withLedgers({ synced_prs: versions }), SCRIPTS.retro, ["--compare-versions", "1.0.0", "1.1.0"]);
+    assert.equal(section(stdout, "5. CANARY VERSION COMPARISON"), "NO_OUTCOMES_RECORDED");
+  });
+
+  test("W4-5: kpi.sh and retro.sh say how many PRs were shipped that nobody has synced", () => {
+    const repo = withLedgers({
+      ship_events: [
+        shippedEvent({ pr: 1 }), shippedEvent({ pr: 2 }), shippedEvent({ pr: 2, action: "update" }), shippedEvent({ pr: 3, forge: "gitea" }),
+        shippedEvent({ pr: null }), shippedEvent({ pr: 4, event: "HOLD" }), shippedEvent({ pr: 6, synthetic: true }),
+      ],
+    });
+    const truth = (where, args) => section(passes(where, SCRIPTS.kpi, args).stdout, "FORGE SYNCED PR TRUTH");
+    const last = (where, args) => section(passes(where, SCRIPTS.retro, args).stdout, "0. ANOMALY").split("\n").slice(-2);
+    assert.equal(truth(repo), "NO_SYNCED_PRS_YET\nunsynced_shipped_prs=3");
+    assert.deepEqual(last(repo), ["anomalies_detected=0", "unsynced_shipped_prs=3"]);
+
+    // PR 3 of GitHub is another one than that of Gitea.
+    writeLines(path.join(repo.telemetry, "synced_prs.jsonl"), [synced({ pr: 1 }), synced({ pr: 3 })]);
+    assert.equal(JSON.parse(truth(repo)).unsynced_shipped_prs, 2);
+    assert.deepEqual(last(repo), ["anomalies_detected=0", "unsynced_shipped_prs=2"]);
+    assert.equal(alerts(passes(repo, SCRIPTS.retro)).unsynced_shipped_prs, 2);
+
+    // The same number in two repositories is two PRs.
+    const shared = withLedgers({ ship_events: ["work", "other"].map((name) => shippedEvent({ pr: 1, repo: name })), synced_prs: [synced({ pr: 1 })] }, "stateDir");
+    assert.equal(JSON.parse(truth(shared, ["--global"])).unsynced_shipped_prs, 1);
+    assert.deepEqual(last(shared, ["--global"]), ["anomalies_detected=0", "unsynced_shipped_prs=1"]);
+
+    const none = new Repo();
+    assert.equal(truth(none), "NO_SYNCED_PRS_YET");
+    assert.deepEqual(last(none), ["anomalies_detected=0", "unsynced_shipped_prs=0"]);
+  });
+
+  test("W4-6: record-outcome.sh takes the five tiers as they are written, and the reports know older names of them", () => {
+    const repo = new Repo();
+    for (const tier of ["T5", "foo", "", "T2", "t2-localized", "T2-localized "]) {
+      const r = repo.run(SCRIPTS.recordOutcome, [...RECORD, "-T", tier]);
+      assert.deepEqual([r.status, r.stdout], [64, ""], `'${tier}': ${r.stderr}`);
+      const said = `ERROR: -T takes T1-trivial, T2-localized, T3-cross-file, T4-high-risk or unspecified, not '${tier}'\nUsage: record-outcome.sh `;
+      assert.ok(r.stderr.startsWith(said), r.stderr);
+    }
+    for (const dir of [repo.telemetry, repo.stateDir]) assert.equal(fs.existsSync(dir), false, "nothing is written");
+    const TIERS = ["T1-trivial", "T2-localized", "T3-cross-file", "T4-high-risk", "unspecified"];
+    for (const tier of TIERS) passes(repo, SCRIPTS.recordOutcome, [...RECORD, "-T", tier]);
+    for (const dir of [repo.telemetry, repo.stateDir]) assert.deepEqual(readLines(path.join(dir, "outcomes.jsonl")).map((row) => row.tier), TIERS);
+
+    const old = withLedgers({
+      outcomes: [outcome({ tier: "T2" }), outcome(), outcome({ tier: "T9" }), outcome({ tier: 7 })],
+      synced_prs: [synced({ tier: "T2", slice_id: "s-1" }), synced({ pr: 2, slice_id: "s-1" })],
+    });
+    const { stdout } = passes(old, SCRIPTS.retro);
+    for (const title of ["1. ", "2. "]) {
+      assert.deepEqual(JSON.parse(section(stdout, title)).map((row) => [row.tier, row.slices]), [["T2-localized", 2], ["unspecified", 2]]);
+    }
+    assert.deepEqual(JSON.parse(section(stdout, "4C. ")).map((row) => [row.tier, row.merged_prs]), [["T2-localized", 2]]);
+  });
+
+  test("W4-6: retro.sh leaves out synthetic rows and, with --global, the repositories that the user names, in every section", () => {
+    const event = (more = {}) => ({ ts: "2026-12-27T00:00:00Z", repo: "work", scope_key: "branch:feat/x", event: "refuse", rule: "tier_routing", ...more });
+    /** A row of this repository, a bad one of another, and that one as two kinds of synthetic rows. */
+    const rows = (make, bad) => [make(), ...[{ repo: "toy" }, { synthetic: true }, { circuit_breaker: { synthetic: true } }].map((more) => make({ ...bad, ...more }))];
+    const ledgers = {
+      outcomes: rows(outcome, { slice_id: "s-9", tier: "T4-high-risk", escaped_defect: true, escaped_defects: 1, dirty_conflict: true, conflict_files: ["a.txt"] }),
+      runs: [...rows(run, { role: "architect", status: "wrong_model" }), run({ repo: "toy", slice_id: "s-8", verdict: "approved" })],
+      synced_prs: rows((more) => synced({ slice_id: "s-1", ...more }), { pr: 9, slice_id: "s-9", tier: "T4-high-risk" }),
+      breaker_events: rows(event, { event: "trip", rule: "cli_integrity" }),
+      ship_events: rows(shippedEvent, { pr: 8 }),
+    };
+    const repo = new Repo();
+    for (const dir of [repo.telemetry, repo.stateDir]) {
+      for (const [name, found] of Object.entries(ledgers)) writeLines(path.join(dir, `${name}.jsonl`), found);
+    }
+    const seen = (args, names) => {
+      const r = passes(repo, SCRIPTS.retro, [...args, "--compare-versions", "1.0.0", "1.1.0"], { AHOO_SWARM_KPI_EXCLUDE_REPOS: names });
+      const of = (title, key) => JSON.parse(section(r.stdout, title)).map((row) => row[key]);
+      const { baseline } = JSON.parse(section(r.stdout, "5. CANARY VERSION COMPARISON"));
+      return {
+        said: r.stderr, counts: section(r.stdout, "0. ANOMALY").split("\n").slice(-2), rules: of("0B. ", "rule"), waiting: r.stdout.includes("=== 0C. "),
+        implementers: of("1. ", "tier"), reviewers: of("2. ", "tier"), conflicts: of("3. ", "file"), roles: of("4. ", "role"),
+        models: of("4B. ", "role"), synced: of("4C. ", "tier"), versions: [baseline.slices, baseline.escaped_defects],
+      };
+    };
+    const both = ["T2-localized", "T4-high-risk"];
+    const all = {
+      said: "", counts: ["anomalies_detected=2", "unsynced_shipped_prs=2"], rules: ["cli_integrity", "tier_routing"], waiting: true,
+      implementers: both, reviewers: both, conflicts: ["a.txt"], roles: ["architect", "review"], models: ["architect", "review"], synced: both, versions: [2, 1],
+    };
+    assert.deepEqual(seen(["--global"]), all);
+    assert.deepEqual(seen([], "work,toy"), all, "which is about --global alone");
+    assert.deepEqual(seen(["--global"], " toy, ,demo"), {
+      said: "NOTE: excluding repos from global KPIs via AHOO_SWARM_KPI_EXCLUDE_REPOS: toy, demo\n",
+      counts: ["anomalies_detected=0", "unsynced_shipped_prs=1"], rules: ["tier_routing"], waiting: false,
+      implementers: ["T2-localized"], reviewers: ["T2-localized"], conflicts: [], roles: ["review"], models: ["review"], synced: ["T2-localized"], versions: [1, 0],
+    });
+  });
+
+  test("W4-6: kpi.sh counts what the circuit breaker has done, also before the first run", () => {
+    const event = (name, more = {}) => ({ ts: "2026-12-27T00:00:00Z", repo: "work", scope_key: "branch:feat/x", event: name, rule: "manual", ...more });
+    const names = ["refuse", "refuse", "trip", "deny", "deny", "deny", "override", "arm", "clear", "test", "stale"];
+    const breaker_events = [...names.map((name) => event(name)), event("trip", { synthetic: true })];
+    const COUNTS = { breaker_refusals: 2, breaker_trips: 1, hook_denials: 3, overrides: 1 };
+    const receipts = (r) => section(r.stdout, "CLAUDE RECEIPT METRICS");
+
+    let r = passes(withLedgers({ breaker_events, runs: [run()] }), SCRIPTS.kpi);
+    assert.deepEqual(JSON.parse(receipts(r)).guardrails, COUNTS);
+    assert.doesNotMatch(r.stdout, /GUARDRAIL METRICS/);
+    r = passes(withLedgers({ breaker_events }), SCRIPTS.kpi);
+    assert.equal(receipts(r), "NO_RUNS_YET");
+    assert.deepEqual(JSON.parse(section(r.stdout, "GUARDRAIL METRICS [REPO (work)] ===")), COUNTS);
+
+    r = passes(withLedgers({ runs: [run()] }), SCRIPTS.kpi);
+    assert.deepEqual(JSON.parse(receipts(r)).guardrails, { breaker_refusals: 0, breaker_trips: 0, hook_denials: 0, overrides: 0 });
+    r = passes(withLedgers({ breaker_events: [event("arm")] }), SCRIPTS.kpi);
+    assert.doesNotMatch(r.stdout, /GUARDRAIL METRICS/, "there is nothing to say");
   });
 });
 

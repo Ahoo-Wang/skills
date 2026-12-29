@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # forge.sh — Sourceable Forge adapter supporting GitHub (`gh`) and Gitea (`gt`, https://about.gitea.com/products/gitea-cli/).
+# Executed, it answers what telemetry.py has to ask: detect, repo-slug and list-merged-prs (at the end of this file).
 # Override auto-detection with AHOO_SWARM_FORGE=github|gitea.
 # Override CLI paths with AHOO_SWARM_GH_BIN / AHOO_SWARM_GT_BIN (auto-falls back to common install locations when PATH is minimal).
 # NOTE: Every function explicitly propagates failures via `|| return 1` because bash clears `set -e` inside `$(...)`.
@@ -597,3 +598,16 @@ forge_list_merged_prs_json() {
       | jq 'if type == "null" then [] elif type != "array" then error("expected array or null") else [.[] | {number, headRefName: .head, headRefOid: .head_sha, mergedAt: .merged_at, commits: null, statusCheckRollup: null, files: null}] end'
   fi
 }
+
+# Only when executed: who sources this file keeps the shell options that it has.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  set -euo pipefail
+  case "$#:${1:-}" in
+    1:detect) forge_detect ;;
+    2:repo-slug) forge_repo_slug "$2" ;;
+    4:list-merged-prs) forge_list_merged_prs_json "$2" "$3" "$4" ;;
+    *)
+      echo "Usage: forge.sh detect | repo-slug <forge> | list-merged-prs <forge> <base> <limit>" >&2
+      exit 64 ;;
+  esac
+fi

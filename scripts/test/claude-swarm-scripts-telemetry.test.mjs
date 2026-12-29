@@ -287,6 +287,68 @@ except ProcessLookupError:
     assert.match(r.stderr, /AHOO_SWARM_FORGE/);
   });
 
+  test("W4: forge.sh answers detect, repo-slug and list-merged-prs when it is executed, and says nothing when it is sourced", () => {
+    const { work } = makeRepoWithOrigin("forge-cli");
+    const forge = path.join(PLUGIN, "skills/pr-delivery/scripts/forge.sh");
+    const bin = path.join(TMP, "bin-forge-cli");
+    const asked = path.join(TMP, "forge-cli-asked");
+    const PRS = [{ number: 5, headRefName: "feat/a", headRefOid: "abc", mergedAt: "2026-12-26T05:00:00Z" }];
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(
+      path.join(bin, "gh"),
+      `#!/usr/bin/env bash
+      case "$1 $2" in
+        "repo view") echo org/repo ;;
+        "pr list") echo "$*" > "${asked}"; echo '${JSON.stringify(PRS)}' ;;
+        *) exit 1 ;;
+      esac
+      `,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(bin, "gt"),
+      `#!/usr/bin/env bash
+      shift # --no-input
+      case "$1 $2" in
+        "repo view") echo org/gitea-repo ;;
+        "pr list") echo '[{"number":9,"head":"feat/b","head_sha":"def","merged_at":"2026-12-26T06:00:00Z"}]' ;;
+        *) exit 1 ;;
+      esac
+      `,
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+    for (const key of ["AHOO_SWARM_FORGE", "AHOO_SWARM_GH_BIN", "AHOO_SWARM_GT_BIN"]) delete env[key];
+    const run = (args, more = {}) => spawnSync(forge, args, { cwd: work, env: { ...env, ...more }, encoding: "utf8" });
+    const says = (args, more) => {
+      const r = run(args, more);
+      assert.equal(r.status, 0, `${args}: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+
+    assert.equal(says(["detect"]), "github", "the origin is a directory");
+    assert.equal(says(["detect"], { AHOO_SWARM_FORGE: "gitea" }), "gitea");
+    assert.equal(run(["detect"], { AHOO_SWARM_FORGE: "other" }).status, 64);
+    assert.equal(says(["repo-slug", "github"]), "org/repo");
+    assert.equal(says(["repo-slug", "gitea"]), "org/gitea-repo");
+    assert.deepEqual(JSON.parse(says(["list-merged-prs", "github", "main", "7"])), PRS);
+    assert.match(fs.readFileSync(asked, "utf8"), /^pr list --state merged --base main --limit 7 --json /);
+    assert.deepEqual(JSON.parse(says(["list-merged-prs", "gitea", "main", "7"])), [{
+      number: 9, headRefName: "feat/b", headRefOid: "def", mergedAt: "2026-12-26T06:00:00Z", commits: null, statusCheckRollup: null, files: null,
+    }]);
+
+    for (const args of [[], ["bogus"], ["forge_detect"], ["detect", "more"], ["repo-slug"], ["list-merged-prs", "github", "main"]]) {
+      const r = run(args);
+      assert.deepEqual([r.status, r.stdout], [64, ""], `${args}`);
+      assert.match(r.stderr, /^Usage: forge\.sh detect \| repo-slug <forge> \| list-merged-prs <forge> <base> <limit>$/m, `${args}`);
+    }
+
+    // Whoever sources it keeps its own arguments and shell options.
+    const script = `before=$(set +o); . "${forge}"; [ "$before" = "$(set +o)" ] || echo changed; echo "$1 $(forge_detect)"`;
+    const sourced = spawnSync("/bin/bash", ["-c", script, "bash", "bogus"], { cwd: work, env, encoding: "utf8" });
+    assert.deepEqual([sourced.status, sourced.stdout, sourced.stderr], [0, "bogus github\n", ""]);
+  });
+
   test("v1.3.1: forge.sh resolves GT_BIN outside PATH and handles Gitea null API lists; claude-run.sh checks slice on failed runs; slice-check.py catches unborn-repo commits and avoids [[...]] FutureWarning", () => {
     const { work } = makeRepoWithOrigin("v131");
     git(work, "checkout", "-qb", "feat/v131");

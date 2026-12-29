@@ -2,6 +2,7 @@
 # reconcile.sh [base-branch] — Rebuild ground-truth swarm state from git, claims, circuit breakers, receipts, PRs,
 # and live processes.
 # Designed to stay resilient in crash, missing-worktree, and offline states.
+# At last it refreshes synced_prs.jsonl, unless that was done a moment ago. AHOO_SWARM_NO_TELEMETRY=1 leaves this out.
 set -euo pipefail
 
 BASE=${1:-main}
@@ -76,3 +77,9 @@ fi
 echo ""
 echo "=== 5. LIVE LOCAL CLAUDE / BUILD PROCESSES ==="
 (ps -ef 2>/dev/null | grep -E '[c]laude -p|[g]radle|[p]npm' | head -n 20) || echo "NONE"
+
+# Best effort, and behind the whole report. Without telemetry there is nothing to join, and the directory for it must not
+# appear here: the hooks and gates take a repository that has one for a member of a swarm.
+if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ] && [ -d "$COLLAB/telemetry" ]; then
+  "$SCRIPT_DIR/sync-outcomes.sh" --timeout 15 --if-stale "$BASE" >/dev/null 2>&1 || true
+fi
