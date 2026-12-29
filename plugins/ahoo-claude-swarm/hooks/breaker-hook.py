@@ -329,6 +329,20 @@ def _common_dirs(places: list[str]) -> list[str]:
     return list(dict.fromkeys(found[1] for found in map(_find_git_dirs, places) if found))
 
 
+def _state_in(parts: list[str], is_guarded: bool) -> str:
+    """The protected state that a path is or lies in, by its parts behind a git directory, which may be patterns of the
+    shell; else "". Where nothing is guarded, only collab is protected."""
+    first, *rest = parts
+    if _matches("collab", first) and (first == "collab" or is_guarded):
+        named = [name for name in _STATE_NAMES if rest and _matches(name, rest[0])]
+        if named or not rest:
+            return "/".join(["collab"] + named[:1])
+    if is_guarded and _matches("hooks", first):
+        return "hooks/pre-push" if rest[:1] == ["pre-push"] else "git/hooks"
+    names = ("config", "config.worktree") if is_guarded and not rest else ()
+    return next(("git/" + name for name in names if _matches(name, first)), "")
+
+
 def _protected(path: str, is_guarded: bool, near=(), is_removed: bool = False) -> str:
     """The protected state that an absolute path is or lies in, by a label like collab/breakers; else "".
 
@@ -361,16 +375,9 @@ def _protected(path: str, is_guarded: bool, near=(), is_removed: bool = False) -
                 if is_hit(depth) and not is_borrowed and _is_guarded(git_dir):
                     return "collab"
                 continue
-            first, *rest = parts[depth:]
-            if _matches("collab", first) and (first == "collab" or _is_guarded(git_dir)):
-                named = [name for name in _STATE_NAMES if rest and _matches(name, rest[0])]
-                if named or not rest:
-                    return "/".join(["collab"] + named[:1])
-            if _matches("hooks", first) and _is_guarded(git_dir):
-                return "hooks/pre-push" if rest[:1] == ["pre-push"] else "git/hooks"
-            for name in ("config", "config.worktree"):
-                if not rest and _matches(name, first) and _is_guarded(git_dir):
-                    return "git/" + name
+            label = _state_in(parts[depth:], _is_guarded(git_dir))
+            if label:
+                return label
         for place, label in (row for git_dir in git_dirs for row in _linked_state(git_dir)):
             depth = _depth(place, parts)
             if is_hit(depth) or depth is not None and depth < 0 and label != "collab":
@@ -414,6 +421,7 @@ _INNERMOST_RE = re.compile(r"[$<>]\(([^()]*)\)|`([^`]*)`")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(-?)(?!<)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([\w.-]+))")
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
 _VARIABLE_RE = re.compile(r"\$(?:(\w+|[@*])|\{(\w+|[@*])\})")
+_PWD_RE = re.compile(r"\$\(\s*pwd(?:\s+-[LP])?\s*\)|`\s*pwd(?:\s+-[LP])?\s*`")
 _BRACES_RE = re.compile(r"(?<!\$)\{([^{},]*(?:,[^{},]*)+)\}")
 _MAX_SPELLINGS = 64
 _MAX_CALLS = 512  # with more commands than that, a loop of the line goes round no more
@@ -469,7 +477,7 @@ class _Call:
 
     def __init__(self, cwd, sure=True, env=(), own=(), cleared=False, argv=(), targets=(), pattern="") -> None:
         self.cwd, self.sure = cwd, sure  # not sure: only the shell knows where `cd "$DIR"` went
-        self.pattern = pattern  # where `cd ../*/` went, as it is written; `cwd` is still the directory before that
+        self.pattern = pattern  # where `cd ../*/` or `cd "$DIR/x"` went, as it is written; `cwd` is still the one before
         self.env, self.own, self.cleared = dict(env), dict(own), cleared  # None: taken away; own: not exported
         self.argv, self.targets = list(argv), list(targets)
 
@@ -485,14 +493,17 @@ class _Call:
         return os.path.basename(self.filled_in(word)).lower()
 
     def filled_in(self, word: str) -> str:
-        """A word with the values that the line itself gives to `$NAME` and `${NAME}`. What only the shell knows stays."""
+        """A word with the values that the line itself gives to `$NAME` and `${NAME}`, and with the directory for `$PWD` and
+        `$(pwd)` as long as it is known. What only the shell knows stays."""
+        here = self.cwd if self.sure and os.path.isabs(self.cwd) else None
 
         def value_of(m) -> str:
             name = m.group(1) or m.group(2)
-            value = self.env.get(name, self.own.get(name))
+            value = self.env.get(name, self.own.get(name, here if name == "PWD" else None))
             return m.group() if value is None else value
 
-        text = _VARIABLE_RE.sub(value_of, word) if "$" in word else word
+        text = word if here is None else _PWD_RE.sub(lambda m: here, word)
+        text = _VARIABLE_RE.sub(value_of, text) if "$" in text else text
         return text if len(text) <= _MAX_PATH else word
 
     def words_of(self, text: str) -> list[str]:
@@ -510,10 +521,18 @@ class _Call:
     def bind(self, name: str, value: str) -> None:
         (self.env if name in self.env else self.own)[name] = value
 
+    def path_of(self, word: str) -> str:
+        """Where a word leads from the directory of the command. When only the shell knows where that path begins, it is a mere
+        text, which still says what it names: `$(git rev-parse --git-dir)/collab/slices`."""
+        word = _at_home(word)
+        base = self.pattern if not self.sure else self.cwd if _is_literal(word) else ""
+        return word if word[:1] in ("$", "`", "~") else os.path.join(base, word)
+
     def go(self, word: str) -> None:
         word = _at_home(self.filled_in(word))
-        if word == "-" or not _is_literal(word):
-            self.sure, self.pattern = False, ""
+        text = self.path_of(word)
+        if word == "-" or not _is_literal(text):
+            self.sure, self.pattern = False, "" if word == "-" else text
             return
         place = _join(self.pattern or self.cwd, word)
         is_sure = self.sure or bool(self.pattern) or os.path.isabs(word)
@@ -1084,7 +1103,7 @@ def _behind_git_options(call: _Call) -> _Call:
     trees = [value for name, value in opts if name == "--work-tree"]
     trees += [value for name, _, value in settings if name.lower() == "core.worktree"]
     moved = call.but([call.argv[0], *rest], trees)
-    for value in (value for name, value in opts if name == "-C" and _is_literal(value)):
+    for value in (value for name, value in opts if name == "-C" and value):
         moved.go(value)
     return moved
 
@@ -1169,8 +1188,8 @@ def _find_effects(steps: list, shown: str, kind: str, depth: int) -> tuple[list,
 def _places_below(call: _Call, start: str, is_guarded: bool, near) -> list[list[tuple[str, str, str]]]:
     """For each protected place below a start path of find the way there, from that path on: (path, type, as find prints it)."""
     word = _at_home(call.filled_in(start))
-    path = os.path.join(call.cwd if call.sure else call.pattern, word)
-    if not _is_literal(word) or not os.path.isabs(path):
+    path = call.path_of(word)
+    if not _is_literal(path) or not os.path.isabs(path):
         return []
     path, found = os.path.realpath(path), []
     places = [row for git_dir in dict.fromkeys([*near, *_common_dirs([path])]) for row in _state_files(git_dir)]
@@ -1425,21 +1444,52 @@ def _written_paths(call: _Call) -> list[str]:
     return [word for word in dict.fromkeys(found) if word]
 
 
+# What a `$(...)` runs that gives the git directory, or makes an absolute path of it. Those in it are `$GITDIR` or `$` by then.
+_GIT_DIR_ASKED_RE = re.compile(
+    r"[^|;&]*rev-parse\b[^|;&]*--(?:absolute-)?git-(?:common-)?dir(?![\w=-])(?:[^|;&]|\|\||\|\s*(?:head|tail)\b)*"
+    r"|\s*cd\s[^|;&]*\$GITDIR\s*&&\s*pwd\b[^|;&]*"
+)
+_GIT_DIR_TEXT_RE = re.compile(r"(?:(?:\A|/)\.git|\$\{?(?:\w*_)?git_?(?:common_?)?dir\}?)(?=/|\Z)", re.IGNORECASE)
+_NEW_PLACE_RE = re.compile(r"(?:\$\(|`)\s*mktemp\b")
+
+
 def _label(call: _Call, word: str, is_guarded: bool, near=(), is_removed: bool = False) -> str:
     """The protected state that a word of a command names, or "". A variable that the line sets counts by its value, and by
-    its name when only that tells something: `GITDIR=$(...)`."""
-    forms = dict.fromkeys((call.filled_in(word), word))
+    its name when only that tells something: `GITDIR=$(...)`. What mktemp has just made holds no state."""
+    filled = call.filled_in(word)
+    if _NEW_PLACE_RE.match(call.path_of(filled)):
+        return ""
+    forms = (filled,) if _is_literal(filled) else dict.fromkeys((filled, word))
     return next(filter(None, (_label_of(call, form, is_guarded, near, is_removed) for form in forms)), "")
 
 
 def _label_of(call: _Call, word: str, is_guarded: bool, near, is_removed: bool) -> str:
-    path = os.path.join(call.cwd if call.sure else call.pattern, _at_home(word))
-    if _is_literal(_at_home(word)) and os.path.isabs(path):
+    path = call.path_of(word)
+    if _is_literal(path) and os.path.isabs(path):
         return _protected(path, is_guarded, near, is_removed)
-    if re.search(r"(?:\.git|git-(?:common-)?dir\)|git_?dir\}?)/+collab/*\Z", word, re.IGNORECASE):
+    return next(filter(None, (_told_state(text, is_guarded) for text in dict.fromkeys((path, word)))), "")
+
+
+def _told_state(text: str, is_guarded: bool) -> str:
+    """The protected state that a path names when only the shell knows where it begins; else ""."""
+    if re.search(r"(?:\.git|git-(?:common-)?dir\)|git_?dir\}?)/+collab/*\Z", text, re.IGNORECASE):
         return "collab"
-    bare = re.sub(r"\$\([^()]*\)|`[^`]*`", "$", word)  # what is in there is judged by itself
-    return "" if re.search(r"\s", bare) else _named_state(bare, is_guarded)
+
+    def given(m) -> str:  # what is in there is judged by itself
+        return "$GITDIR" if _GIT_DIR_ASKED_RE.fullmatch(m.group(1) or m.group(2) or "") else "$"
+
+    bare, count = text, 1
+    while count:
+        bare, count = re.subn(r"\$\(([^()]*)\)|`([^`]*)`", given, bare)
+    if re.search(r"\s", bare):
+        return ""
+    bare = os.path.normpath(bare)
+    for m in _GIT_DIR_TEXT_RE.finditer(bare):
+        inside = bare[m.end() + 1 :].lower()
+        label = _state_in(inside.split("/"), is_guarded) if inside else "collab" if is_guarded else ""
+        if label:
+            return label
+    return _named_state(bare, is_guarded)
 
 
 def _codes_of(call: _Call) -> list[str]:

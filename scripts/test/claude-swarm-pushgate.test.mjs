@@ -1142,6 +1142,82 @@ describe("hooks: raw push and protected state (R6-07..R6-09, R6-13, R6-14, R5-06
     }
   });
 
+  const GIT_DIR = "$(git rev-parse --git-common-dir)";
+  const COLLAB = `COLLAB="${GIT_DIR}/collab"; `;
+  const GITDIR = `GITDIR=${GIT_DIR}; `;
+
+  test("FR5 R5-01: a cd to a directory that only the shell knows hides no state that its text names", () => {
+    const repo = new Repo("feat/cd-text");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/cd-text-plain");
+    for (const [line, label] of [
+      [`${COLLAB}cd "$COLLAB" && rm main-broken.json`, "collab/main-broken.json"],
+      [`${COLLAB}(cd "$COLLAB/slices" && sed -i s/T3/T1/ s-1.json)`, "collab/slices"],
+      [`${COLLAB}cd "$COLLAB/breakers" && rm *.json`, "collab/breakers"],
+      [`${COLLAB}env -C "$COLLAB" rm -r breakers`, "collab/breakers"],
+      [`${COLLAB}pushd "$COLLAB" >/dev/null && rm -r breakers`, "collab/breakers"],
+      [`${COLLAB}uv --directory "$COLLAB" run rm -r breakers`, "collab/breakers"],
+      [`${COLLAB}git -C "$COLLAB" archive -o main-broken.json HEAD`, "collab/main-broken.json"],
+      [`${COLLAB}cd "$COLLAB" && echo x > main-broken.json`, "collab/main-broken.json"],
+      [`cd "${GIT_DIR}/collab" && rm -r slices`, "collab/slices"],
+      [`${GITDIR}cd "$GITDIR/collab" && rm main-broken.json`, "collab/main-broken.json"],
+      ['cd "$COLLAB" && rm -r slices', "collab/slices"],
+      // One step after another, up again, all of it, and an absolute path made of what git says.
+      [`cd "${GIT_DIR}" && cd collab && rm -r slices`, "collab/slices"],
+      [`cd "${GIT_DIR}/collab/runs" && rm -r ../slices`, "collab/slices"],
+      [`cd "${GIT_DIR}/collab" && rm -r .`, "collab"],
+      [`cd "${GIT_DIR}/collab" && rm -r *`, "collab/breakers"],
+      [`COLLAB="$(cd "${GIT_DIR}" && pwd)/collab"; cd "$COLLAB" && rm main-broken.json`, "collab/main-broken.json"],
+    ]) {
+      const pattern = new RegExp(`^PROTECTED_STATE target=${label.replaceAll(".", "\\.")}\\n`);
+      assertDenied(run(repo.work, line), pattern, line);
+      assertDenied(run(plain.work, line), pattern, `plain: ${line}`);
+    }
+    // $PWD is the directory of the command, as long as that is known.
+    const checkout = ['cd "$PWD/.git/collab" && rm -r slices', 'rm -r "$PWD/.git"', 'rm -r "$(pwd)/.git"', 'rm -r "`pwd`/.git"', 'D=$PWD; cd src && rm -r "$D/.git"', 'find "$PWD" -name "*.json" -delete'];
+    for (const line of checkout) assertDenied(run(repo.work, line), STATE_BELOW, line);
+    for (const line of checkout.slice(1)) assertAllowed(run(plain.work, line), `plain: ${line}`);
+
+    for (const line of [
+      `${COLLAB}cd "$COLLAB/runs" && rm -r r-1`, `${COLLAB}cd "$COLLAB" && rm -r runs/r-1`, `${COLLAB}cd "$COLLAB" && cat main-broken.json`, `cd "${GIT_DIR}/collab/runs" && rm -r r-1`,
+      `cd "${GIT_DIR}/collab/runs" && rm -r *`, `cd "${GIT_DIR}/.." && rm -r hooks`, 'cd "$DIR" && rm -r build', 'rm -r "$PWD/build"', 'find "$PWD" -name "*.pyc" -delete',
+      'PWD=/tmp/x; rm -r "$PWD/.git"', 'cd "$(mktemp -d)" && git init -q && rm -r .git', 'T=$(mktemp -d); git clone -q "$URL" "$T/x" && rm -r "$T/x/.git"',
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+  });
+
+  test("FR5 R5-02: a substituted git directory counts for its configuration, its hooks and itself", () => {
+    const repo = new Repo("feat/gitdir-text");
+    repo.slice("s-1", "T2-localized");
+    const plain = new Repo("feat/gitdir-text-plain");
+    const lines = [
+      [`echo x > "${GIT_DIR}/config"`, "git/config"],
+      [`${GITDIR}echo x > "$GITDIR/config"`, "git/config"],
+      ['echo x > "$(git rev-parse --git-dir)/config.worktree"', "git/config\\.worktree"],
+      [`echo x > "${GIT_DIR}/hooks/post-commit"`, "git/hooks"],
+      ['rm -r "`git rev-parse --git-common-dir`/hooks"', "git/hooks"],
+      [`rm -r "${GIT_DIR}/hooks"`, "git/hooks"],
+      ['rm -r "${GIT_DIR}/hooks"', "git/hooks"],
+      [`cd "${GIT_DIR}" && echo x > config`, "git/config"],
+      [`rm -r "${GIT_DIR}"`, "collab"],
+      ['rm -r "$GITDIR"', "collab"],
+      ['cd "$(git rev-parse --show-toplevel)" && rm -r .git', "collab"],
+    ];
+    for (const [line, label] of lines) {
+      assertDenied(run(repo.work, line), new RegExp(`^PROTECTED_STATE target=${label}\\n`), line);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+    for (const line of [
+      'git --git-dir="$GITDIR" status', `git --git-dir="${GIT_DIR}" commit -m x`, `cat "${GIT_DIR}/config"`, `ls "${GIT_DIR}/hooks"`, `cp -R "${GIT_DIR}" /tmp/copy`, `rm -f "${GIT_DIR}/index.lock"`,
+      'git commit -m "explain \\$GITDIR"', 'git clone "$BASE/x.git"', 'GITDIR=/tmp/x; echo x > "$GITDIR/config"; rm -r "$GITDIR"',
+    ]) {
+      assertAllowed(run(repo.work, line), `swarm: ${line}`);
+      assertAllowed(run(plain.work, line), `plain: ${line}`);
+    }
+  });
+
   test("R6-13: slice_missing always blocks in hook, preflight, and gate", () => {
     const repo = new Repo("feat/noslice");
     repo.slice("s-other", "T2-localized", { branch: "feat/other" });
