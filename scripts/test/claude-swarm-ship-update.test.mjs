@@ -1206,6 +1206,41 @@ esac
     }
   });
 
+  test("REQUIRED-CHECKS-COMMA: a check whose name has a comma in it is named in a JSON array, or on a line of its own", () => {
+    const repo = new Repo();
+    repo.approve();
+    const MATRIX = "test (18, ubuntu-latest)";
+    const run = (expected, requiredChecks) => {
+      const stub = makeForgeStub(repo, { forge: "github", prNumber: 94, autoMerge: false, requiredChecks });
+      const r = ship(repo, stub, { AHOO_SWARM_REQUIRED_CHECKS: expected });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      return { ...r, isOn: enabled(stub) };
+    };
+    const missing = (names) => `is missing required check(s) from AHOO_SWARM_REQUIRED_CHECKS: ${names}; left PR #94 open without --auto.`;
+
+    for (const expected of [`["${MATRIX}", "lint"]`, `${MATRIX}\nlint`]) {
+      for (const [required, name] of [[["lint"], MATRIX], [[MATRIX], "lint"]]) {
+        const some = run(expected, required);
+        assert.equal(some.isOn, false, `${JSON.stringify(expected)} without ${name}`);
+        assert.ok(some.stderr.includes(missing(name)), some.stderr);
+      }
+      const all = run(expected, ["lint", MATRIX, "docs"]);
+      assert.equal(all.isOn, true, `${JSON.stringify(expected)}: ${all.stderr}`);
+    }
+    // Space around a name and empty names say nothing, and names in one line are parted by commas as ever.
+    for (const expected of [`\n [ " ${MATRIX} ",\n "", "lint" ]\n`, `\n  ${MATRIX}\r\n\n lint \n`, "lint,ci\n"]) {
+      const all = run(expected, ["ci", "lint", MATRIX]);
+      assert.equal(all.isOn, true, `${JSON.stringify(expected)}: ${all.stderr}`);
+    }
+
+    // What looks like an array and is none of names does not say what the user wants, so nothing is merged by itself.
+    for (const expected of ['["unterminated', '["lint", 7]', '["lint"] lint']) {
+      const broken = run(expected, ["lint", "unterminated", MATRIX]);
+      assert.equal(broken.isOn, false, expected);
+      assert.ok(broken.stderr.includes(missing(expected)), broken.stderr);
+    }
+  });
+
   test("W3-R15-03: nothing is pushed when the base branch moves during ship-gate.sh or behind it", () => {
     for (const [advanceBaseOnList, pattern] of [
       [true, /^ERROR: base_moved: origin\/main is at [0-9a-f]{40}, expected [0-9a-f]{40}; aborting push$/m],

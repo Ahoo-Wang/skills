@@ -17,6 +17,7 @@ Usage:
   claim.sh release <bucket> [owner]      (a live claim needs its owner)
   claim.sh list
   claim.sh prune-expired
+A path or pattern is relative to the root of the repository, as in src/api/**: neither absolute nor with a `..` in it.
 EOF
   exit 64
 }
@@ -51,6 +52,20 @@ validate_ttl() {
   esac
 }
 
+# validate_path PATH: git names what a branch changes from the root of the repository, so any other claim protects nothing.
+validate_path() {
+  case "$1" in
+    /*|[A-Za-z]:[\\/]*)
+      echo "ERROR: claim path must be repository-relative (got absolute path '$1')" >&2
+      exit 64
+      ;;
+    ..|../*|*/..|*/../*)
+      echo "ERROR: claim path must be repository-relative, without '..' (got '$1')" >&2
+      exit 64
+      ;;
+  esac
+}
+
 [ $# -ge 1 ] || usage
 CMD=$1; shift
 
@@ -75,6 +90,7 @@ case "$CMD" in
     EXP=$((NOW + TTL_MIN * 60))
     PATHS_JSON='[]'
     if [ $# -gt 0 ]; then
+      for p in "$@"; do validate_path "$p"; done
       PATHS_JSON=$(printf '%s\n' "$@" | jq -R . | jq -s .)
     fi
     LOCK_DIR="$CLAIMS_DIR/$BUCKET"

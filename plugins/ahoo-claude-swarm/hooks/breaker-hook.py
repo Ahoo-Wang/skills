@@ -501,8 +501,50 @@ class _Command:
         return os.path.basename(self.argv[0]).lower() if self.argv else ""
 
 
+_UNKNOWN = "$"  # what a variable holds of which only the shell knows the value
+_PLAIN_NAME_RE = re.compile(r"[A-Za-z_]\w*\Z")
+_DECLARERS = ("export", "declare", "typeset", "readonly", "local")
+# Builtins that put what they read into the variables that they name: their options with a value.
+_FILLERS = {"read": ("adinNptu", ()), "mapfile": ("dnOsuCc", ()), "readarray": ("dnOsuCc", ())}
+
+
+def _behind_builtin(argv: list) -> list:
+    """The command behind `builtin` and `command`, by which the shell runs a builtin of its own all the same."""
+    while argv and argv[0] in ("builtin", "command"):
+        opts, rest = _options(argv[1:])
+        if not rest or any(name in ("-v", "-V") for name, _ in opts):
+            break  # it does nothing, or only asks where a command is
+        argv = rest
+    return argv
+
+
+def _filled_names(argv: list) -> list[str]:
+    """The variables that a builtin gives a value that only the shell knows: `read X`, `printf -v X`, `for X in ...`."""
+    name, args, found = argv[0] if argv else "", argv[1:], []
+    if name in ("for", "select"):  # `for ((` names none, and some shells take several
+        found = [word for word in args[: args.index("in") if "in" in args else 1] if _PLAIN_NAME_RE.match(word)]
+    elif name == "getopts":
+        found = _options(args)[1][1:2]
+    elif name == "printf":
+        found = [value for option, value in _options(args, "v")[0] if option == "-v"]
+    elif name in _FILLERS:
+        opts, words = _options(args, *_FILLERS[name])
+        found = [value for option, value in opts if option == "-a"] + words
+    return [word.partition("[")[0] for word in found]
+
+
+def _declared_name(word: str) -> str:
+    """The variable that a word of `export` and the like is about: `X`, `X=1`, `X+=1`, `X[0]=1`."""
+    return word.partition("=")[0].rstrip("+").partition("[")[0]
+
+
+def _is_open_name(name: str) -> bool:
+    """Whether only the shell knows which variables this names: `$(echo X)`, `${Y:-X}`, `{X,Y}`. An option names none."""
+    return not _PLAIN_NAME_RE.match(name) and not name.startswith(("-", "+"))
+
+
 class _State:
-    """What `cd`, `export` and `unset` change for the commands behind them."""
+    """What `cd`, `export`, `unset` and the builtins that fill a variable change for the commands behind them."""
 
     def __init__(
         self, cwd: str, sure: bool, env: dict, variables: dict, inside: dict | None = None,
@@ -522,7 +564,7 @@ class _State:
 
         def value(m) -> str:
             name = m.group(2) or m.group(3)
-            known = self.variables.get(name, self.env.get(name, "$"))
+            known = self.variables.get(name, self.env.get(name, _UNKNOWN))
             return m.group()[1:] if "$" in known or "`" in known else known
 
         return _MARKED_VAR_RE.sub(value, word)
@@ -537,7 +579,13 @@ class _State:
         if not argv:
             self.variables.update(assigned)
             self.env.update((k, v) for k, v in assigned.items() if k in self.env)
-        elif argv[0] in ("cd", "pushd"):
+            return
+        argv = _behind_builtin(argv)
+        for name in _filled_names(argv):
+            self.variables[name] = _UNKNOWN
+            if name in self.env:
+                self.env[name] = _UNKNOWN
+        if argv[0] in ("cd", "pushd"):
             targets = [a for a in argv[1:] if a not in ("-L", "-P", "-e", "-@", "--")]
             target = targets[0] if targets else "~"
             if target == "-" or not _is_literal(target):
@@ -547,12 +595,14 @@ class _State:
                 self.sure = self.sure or os.path.isabs(os.path.expanduser(target))
         elif argv[0] == "popd":
             self.sure = False
-        elif argv[0] in ("export", "declare", "typeset", "readonly", "local"):
+        elif argv[0] in _DECLARERS:
             for word in argv[1:]:
                 m = _ASSIGNMENT_RE.match(word)
+                name = _declared_name(word)
                 if m:
-                    self.variables[m.group(1)] = m.group(2)
-                name = m.group(1) if m else word
+                    self.variables[name] = m.group(2)
+                elif _is_open_name(name):
+                    self.variables[name] = _UNKNOWN  # for _judge_environment(), which asks of a later command as well
                 if argv[0] == "export" and name in self.variables:
                     self.env[name] = self.variables[name]
         elif argv[0] == "unset":
@@ -821,13 +871,23 @@ def _is_known(cmd: _Command, word: str) -> bool:
     return _is_literal(word) and not (isinstance(cmd.fed, str) and cmd.fed in word)
 
 
+def _env_long(word: str) -> str:
+    """A long option of `env` that takes a value, by its full name: for GNU its beginning will do, as in `--sp=...`."""
+    name, eq, value = word.partition("=")
+    return next((known for known in _WRAPPERS["env"][1] if len(name) > 2 and known.startswith(name)), name) + eq + value
+
+
 def _env_options(args: list) -> tuple[list, list]:
     """_options() for `env`, which reads the text behind `-S` as more of its own arguments, and a `-` alone as `-i`."""
     import shlex
 
     found, i = [], 0
     while i < len(args) and args[i].startswith("-") and args[i] != "--":
-        options, i = ([("-i", "")], i + 1) if args[i] == "-" else _option_at(args, i, *_WRAPPERS["env"])
+        if args[i] == "-":
+            options, i = [("-i", "")], i + 1
+        else:
+            word = _env_long(args[i]) if args[i].startswith("--") else args[i]
+            options, i = _option_at(args[:i] + [word] + args[i + 1 :], i, *_WRAPPERS["env"])
         name, value = options[-1]
         if name in ("-S", "--split-string"):
             try:
@@ -859,7 +919,7 @@ def _unwrap(cmd: _Command) -> _Command:
                     dropped = dropped | {value}
                 elif name.startswith("--") and name not in _WRAPPERS["env"][1]:
                     env_cleared = True  # it may be `--ignore-e`, which GNU takes for the whole word
-            while rest and _ASSIGNMENT_RE.match(rest[0]):
+            while rest and "=" in rest[0]:  # also of a name that only the shell knows: `env $(echo X)=1`
                 name, _, value = rest[0].partition("=")
                 env[name] = value
                 rest = rest[1:]
@@ -871,7 +931,9 @@ def _unwrap(cmd: _Command) -> _Command:
             opts, rest = _options(args, *_WRAPPERS[program])
             if program == "command" and any(name in ("-v", "-V") for name, _ in opts):
                 rest = []  # only asks where it is
-            cmd = cmd.but(rest)
+            is_cleared = program == "exec" and any(name == "-c" for name, _ in opts)  # it does what `env -i` does
+            cmd = cmd.but(rest, {} if is_cleared else None)
+            cmd.env_cleared = cmd.env_cleared or is_cleared
             if program == "xargs":
                 cmd.fed = _replaced_text(args[: len(args) - len(rest)], opts) or True
         elif program in ("timeout", "gtimeout"):
@@ -979,7 +1041,8 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
 
     A shell or an interpreter that reads its program from elsewhere stands for itself, unless that is a here-document. So
     does a shell whose line holds a substitution, next to the commands of that line: what comes out of it may be more.
-    `trap`, `alias` and `circuit-breaker.py test` stand next to what they run sooner or later.
+    `trap`, `alias` and `circuit-breaker.py test` stand next to what they run sooner or later, and `source` next to its
+    file, which may be called like a program that only reads.
     """
     cmd = _unwrap(cmd)
 
@@ -1022,6 +1085,9 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
         return [cmd] + runs
     if cmd.program in _SHELLS + ("source", ".", "parallel") and _reads_program(cmd):
         return [run for body in cmd.stdin_bodies for run in script(body, cmd.variables)] if cmd.stdin_bodies else [cmd]
+    if cmd.program in ("source", "."):
+        rest = _options(cmd.argv[1:])[1]
+        return [cmd] + (with_gate(cmd.but(rest)) if rest else [])
     if cmd.program == "parallel":
         runs = [run for line in _parallel_lines(cmd.argv[1:]) for run in script(line)]
         if not {":::", ":::+"} & set(cmd.argv) or {"::::", "::::+"} & set(cmd.argv):
@@ -2535,7 +2601,7 @@ def _judge_line(cb, line: str, cwd: str, commands: list) -> dict:
 
 def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: int = 0) -> dict:
     """The strictest answer to one command, and to those that `find` or an unknown program runs for it."""
-    worst = _attempt(_judge_environment, run) or {}
+    worst = _attempt(_judge_environment, run, line) or {}
     if run.program == "circuit-breaker.py":
         worst = _stricter(worst, _attempt(_judge_circuit_breaker, run, line))
     elif run.program in _JUDGES:
@@ -2622,7 +2688,8 @@ class _Sources:
         found, is_any = [], name == "_"
         for i, (_, cmd) in enumerate(self.flat):
             for known in (cmd.variables, cmd.env):
-                found += [(value, True, cmd.inside) for key, value in known.items() if is_any or key == name]
+                given = [value for key, value in known.items() if (is_any or key == name) and value != _UNKNOWN]
+                found += [(value, True, cmd.inside) for value in given]
             program, args = cmd.program, cmd.argv[1:]
             if program in ("for", "select") and args and (is_any or args[0] == name):
                 found += [(word, True, cmd.inside) for word in (args[2:] if args[1:2] == ["in"] else ["$@"])]
@@ -3022,21 +3089,42 @@ def _judge_program(cb, cmd: _Command) -> dict:
     return worst
 
 
-def _judge_environment(cmd: _Command) -> dict:
+def _mentioned(line: str, names: tuple, whole: bool = False) -> str:
+    """The first of these variables that a line mentions, if only by its beginning, as in `${!AHOO_SWARM_@}`; else "".
+
+    With `whole` it has to be a word of its own, because HOME is a part of many others.
+    """
+    text = re.sub(r"\\\n|[\\'\"]", "", line)
+    starts = tuple(re.findall(r"\$\{!(\w+)[@*]\}", text))
+    for name in names:
+        is_named = re.search(r"(?<!\w)%s(?!\w)" % name, text) if whole else name.lower() in text.lower()
+        if is_named or name.startswith(starts):
+            return name
+    return ""
+
+
+def _judge_environment(cmd: _Command, line: str) -> dict:
     """The variables that loosen or skip a guard are for the user to set, outside of what a model runs. To take away what the
-    user has set there is no different: without AHOO_SWARM_REQUIRED_CHECKS, ship.sh asks for no check by its name."""
-    names, dropped = set(cmd.env), cmd.dropped
-    if cmd.argv[:1] and cmd.argv[0] in ("export", "declare", "typeset", "readonly", "local"):
-        names.update(word.partition("=")[0].rstrip("+") for word in cmd.argv[1:])
+    user has set there is no different: without AHOO_SWARM_REQUIRED_CHECKS, ship.sh asks for no check by its name.
+
+    A name that only the shell knows, as in `unset $(echo NAME)`, may be any that the line mentions.
+    """
+    names, dropped = set(cmd.env) | set(_filled_names(cmd.argv)), cmd.dropped
+    if cmd.argv[:1] and cmd.argv[0] in _DECLARERS:
+        names.update(map(_declared_name, cmd.argv[1:]))
     elif cmd.argv[:1] == ["unset"]:
         dropped = dropped | _unset_names(cmd.argv)
     name = next((name for name in _USER_VARIABLES if name in names or name in dropped), "")
+    if not name and any(map(_is_open_name, names | dropped)):
+        name = _mentioned(line, _USER_VARIABLES)
     if not name and cmd.program in _HOME_READERS:
         # HOME is exported already, so that `HOME=/x; ship.sh` changes it for the script as well. So may the others be.
         changed = names | dropped | set(cmd.variables)
         name = next((name for name in _HOME_VARIABLES if name in changed), "")
         given = (one for one in sorted(names) if one.startswith("GIT_"))  # to take one of these away leads nothing astray
         name = name or next((one for one in given if cmd.env.get(one, "") != _HARMLESS_GIT_VARIABLES.get(one)), "")
+        if not name and any(map(_is_open_name, changed)):
+            name = _mentioned(line, _HOME_VARIABLES, whole=True) or next(iter(re.findall(r"\bGIT_\w+", line)), "")
         if not name and cmd.env_cleared:
             name = "AHOO_SWARM_REQUIRED_CHECKS" if cmd.program == "ship.sh" else "HOME"
     return _refuse_variable(name) if name else {}

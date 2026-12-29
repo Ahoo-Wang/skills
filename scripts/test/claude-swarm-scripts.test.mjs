@@ -447,6 +447,34 @@ describe("ahoo-claude-swarm scripts", () => {
     must("acquire", "b-1", "agent@host:1/x+y", "a".repeat(128));
   });
 
+  test("CLAIM-ABSOLUTE-PATH: claim.sh takes only paths that are relative to the repository", () => {
+    const { work } = makeRepoWithOrigin("claim-absolute");
+    const lock = path.join(work, ".git/collab/claims/core");
+    const acquire = (...paths) => spawnSync(SCRIPTS.claim, ["acquire", "core", "alice", "feat/a", "60", ...paths], { cwd: work, encoding: "utf8" });
+    for (const bad of [path.join(work, "src/app.py"), `${work}/src/**`, "/etc/hosts", "/", "C:\\src\\app.py", "C:/src/app.py"]) {
+      for (const paths of [[bad], ["src/app.py", bad]]) {
+        const r = acquire(...paths);
+        assert.equal(r.status, 64, `${paths}: ${r.stdout}${r.stderr}`);
+        assert.equal(r.stdout, "", bad);
+        assert.equal(r.stderr, `ERROR: claim path must be repository-relative (got absolute path '${bad}')\n`);
+        assert.equal(fs.existsSync(lock), false, `${bad}: nothing is claimed`);
+      }
+    }
+    for (const bad of ["..", "../other/app.py", "src/../../other", "src/.."]) {
+      const r = acquire(bad);
+      assert.equal(r.status, 64, `${bad}: ${r.stdout}${r.stderr}`);
+      assert.equal(r.stderr, `ERROR: claim path must be repository-relative, without '..' (got '${bad}')\n`);
+      assert.equal(fs.existsSync(lock), false, `${bad}: nothing is claimed`);
+    }
+    const usage = spawnSync(SCRIPTS.claim, [], { cwd: work, encoding: "utf8" });
+    assert.equal(usage.status, 64);
+    assert.match(usage.stderr, /relative to the root of the repository/);
+
+    const r = acquire("src/app.py", "docs/a..b.md");
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(lock, "claim.json"), "utf8")).paths, ["src/app.py", "docs/a..b.md"]);
+  });
+
   test("reconcile.sh survives spaces in path, missing worktrees, empty runs/, offline gh, and sorts 11 receipts newest-first (F7, F23)", () => {
     const { work } = makeRepoWithOrigin("rec");
     const wtWithSpace = path.join(TMP, "wt with space");

@@ -2236,6 +2236,85 @@ describe("Wave 3 S2 — the lowest tier of a change, red tests, launchers and de
     }
   });
 
+  test("NC-03 to NC-06: neither `source`, a short option, a hidden name nor another builtin gets past that", () => {
+    const refused = (name) => new RegExp(`^${name} is a decision of the user[^]*\\nNext: ship\\.sh `);
+    const CHECKS = "AHOO_SWARM_REQUIRED_CHECKS";
+    const SHIP = "ship.sh --base main";
+    const SCRIPT_DIR = `${PLUGIN}/skills/pr-delivery/scripts`;
+    const CLEAN = "PATH=/usr/bin:/bin";
+    const denied = [
+      // NC-03: a script that a shell reads as its own commands.
+      [`env -i ${CLEAN} bash -c 'source ${SCRIPT_DIR}/${SHIP}'`, CHECKS],
+      [`env -i ${CLEAN} sh -c '. ${SCRIPT_DIR}/${SHIP}'`, CHECKS],
+      [`env -i ${CLEAN} bash -c 'source ${SCRIPT_DIR}/ship-gate.sh main r.json'`, "HOME"],
+      [`HOME=/tmp source ${SCRIPT_DIR}/${SHIP}`, "HOME"],
+      [`HOME=/tmp . ${SCRIPT_DIR}/${SHIP}`, "HOME"],
+      [`unset HOME; builtin source -- ${SCRIPT_DIR}/${SHIP}`, "HOME"],
+      // NC-04: GNU takes the beginning of a long option for all of it.
+      [`env --sp='-i ${SHIP}'`, CHECKS],
+      [`env --sp '-i ${SHIP}'`, CHECKS],
+      [`env --s=-i ${SHIP}`, CHECKS],
+      [`env --split='-u ${CHECKS} ${SHIP}'`, CHECKS],
+      [`env --split '-u ${CHECKS} ${SHIP}'`, CHECKS],
+      [`env --un=${CHECKS} ${SHIP}`, CHECKS],
+      [`env --un ${CHECKS} ${SHIP}`, CHECKS],
+      [`env --u HOME ${SHIP}`, "HOME"],
+      [`env --ch /tmp -i ${SHIP}`, CHECKS],
+      // NC-05: a name that only the shell puts together.
+      [`unset $(echo ${CHECKS})`, CHECKS],
+      [`unset $(echo ${CHECKS}); ${SHIP}`, CHECKS],
+      [`unset \${NONE:-${CHECKS}}; ${SHIP}`, CHECKS],
+      [`unset {${CHECKS},FOO}; ${SHIP}`, CHECKS],
+      [`unset \${!AHOO_SWARM_@}; ${SHIP}`, "AHOO_SWARM_SKIP_PUSH_GATE"],
+      [`env -u $(echo ${CHECKS}) ${SHIP}`, CHECKS],
+      [`env -u \${NONE:-${CHECKS}} ${SHIP}`, CHECKS],
+      [`env $(echo ${CHECKS})= ${SHIP}`, CHECKS],
+      [`export $(echo ${CHECKS})=; ${SHIP}`, CHECKS],
+      [`declare -x $(echo ${CHECKS})=; ${SHIP}`, CHECKS],
+      [`unset $(echo HOME); ${SHIP}`, "HOME"],
+      [`env -u $(echo GH_REPO) ${SHIP}`, "GH_REPO"],
+      [`export $(echo HOME)=/tmp; ${SHIP}`, "HOME"],
+      // The builtins that give a variable what they read or count.
+      [`read ${CHECKS} </dev/null; ${SHIP}`, CHECKS],
+      [`read -r -p 'which? ' FOO ${CHECKS} </dev/null`, CHECKS],
+      [`read -ra ${CHECKS} </dev/null`, CHECKS],
+      [`read HOME <<< /x; ${SHIP}`, "HOME"],
+      [`mapfile ${CHECKS} </dev/null; ${SHIP}`, CHECKS],
+      [`readarray -t -n 1 ${CHECKS} </dev/null; ${SHIP}`, CHECKS],
+      [`printf -v ${CHECKS} ''; ${SHIP}`, CHECKS],
+      [`printf -v${CHECKS} ''`, CHECKS],
+      [`for ${CHECKS} in ''; do ${SHIP}; done`, CHECKS],
+      [`for HOME in /x; do ${SHIP}; done`, "HOME"],
+      [`select ${CHECKS} in ''; do ${SHIP}; done`, CHECKS],
+      [`getopts x ${CHECKS}; ${SHIP}`, CHECKS],
+      // NC-06: and what runs a builtin or a program in other words.
+      [`exec -c ${SHIP}`, CHECKS],
+      [`exec -a name -cl ${SHIP}`, CHECKS],
+      [`builtin unset HOME; ${SHIP}`, "HOME"],
+      [`command export HOME=/tmp; ${SHIP}`, "HOME"],
+      [`command builtin read HOME <<< /x; ${SHIP}`, "HOME"],
+    ];
+    const allowed = [
+      "source ./venv/bin/activate; echo ok", ". ./env.sh && circuit-breaker.py status", "env --un=UNRELATED circuit-breaker.py status",
+      "env --chd=. circuit-breaker.py status", "env --sp='-u UNRELATED echo ok'", "unset $(echo FOO)", "unset $(echo FOO); circuit-breaker.py status",
+      "export $(echo FOO)=1; circuit-breaker.py status", `unset FOO; grep -n ${CHECKS} ship.sh`, `export -p | grep ${CHECKS}`,
+      "read FOO </dev/null; echo ok", "read FOO </dev/null; circuit-breaker.py status", "printf -v FOO '%s' ok", `printf '%s' ${CHECKS}`,
+      'for x in a b; do echo "$x"; done', "for x in HOME; do circuit-breaker.py status; done", "mapfile -t lines </dev/null; echo ok",
+      "exec -c echo ok", "command -v unset", "builtin unset FOO; circuit-breaker.py status",
+      `for ((i = 0; i < 2; i++)); do grep -n ${CHECKS} ship.sh; done`,
+    ];
+    const swarm = slicedRepo("T2-localized");
+    const plain = new Repo();
+    for (const [line, name] of denied) {
+      assertDenied(run(swarm.work, line), refused(name), line);
+      assertDenied(run(swarm.work, line, {}, { direct: ["python3"] }), refused(name), `without breaker-hook.sh: ${line}`);
+      assertDenied(run(plain.work, line), refused(name), `without a swarm: ${line}`);
+    }
+    for (const { work } of [swarm, plain]) {
+      for (const line of allowed) assertAllowed(run(work, line), line);
+    }
+  });
+
   test("W3-R17-07: every denial goes on record with its rule and the name of the tool, and with nothing else of the call", () => {
     const repo = slicedRepo("T1-trivial");
     const push = "git push origin HEAD";

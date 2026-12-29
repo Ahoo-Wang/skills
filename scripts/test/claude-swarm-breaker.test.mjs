@@ -5334,6 +5334,41 @@ describe("Wave 3 R9 — sensitive configuration and evidence for a design", () =
     assert.equal(repo.implement().code, 0);
     assert.equal(repo.preflight("review").code, 0);
   });
+
+  test("RELOCK-BASELINE-DOUBLE-COUNT: lines that an implement run writes anew count once in what it stands for", () => {
+    const repo = new Repo();
+    repo.slice("s-1", "T2-localized", { routed: false });
+    /** An implement run that leaves src/new.py like this. It is still uncommitted when the run is recorded. */
+    const built = (text) => {
+      const run = repo.preflight("implement");
+      assert.equal(run.code, 0, run.stderr);
+      repo.edit({ "src/new.py": text });
+      assert.equal(repo.record(run).code, 0, run.stderr);
+      assert.deepEqual(repo.state().implemented.files, { "src/new.py": 300 });
+      repo.commit({});
+      assert.equal(repo.test(...PASS).status, 0);
+    };
+    built("a = 1\n".repeat(300));
+    built("b = 1\n".repeat(300));
+
+    repo.edit({ "src/new.py": "b = 1\n".repeat(300) + "c = 1\n".repeat(200) });
+    const small = repo.preflight("review");
+    assert.equal(small.code, 0, small.stderr);
+    const shipped = repo.cb(["gate"]);
+    assert.equal(shipped.status, 0, shipped.stdout + shipped.stderr);
+
+    // One more is too much, committed or not.
+    repo.edit({ "src/new.py": "b = 1\n".repeat(300) + "c = 1\n".repeat(201) });
+    for (const isCommitted of [false, true]) {
+      if (isCommitted) repo.commit({});
+      const grown = repo.preflight("review");
+      assertGuard(grown, "tier_routing", "implement");
+      assert.match(grown.cb.reason, /outgrown its implement run, 201 more changed lines/);
+      const held = repo.cb(["gate"]);
+      assert.equal(held.status, 75, held.stdout + held.stderr);
+      assert.match(held.stdout, /rule=tier_routing required_action=implement slice=s-1 /);
+    }
+  });
 });
 
 describe("Wave 3 R10 — a T2 slice is routed, and a change has a lowest tier of its own", () => {
@@ -6335,6 +6370,77 @@ describe("Wave 3 round 1: whose work a commit is, and when a design is asked for
       assertGuard(named, "tier_routing", "implement");
       assert.match(named.cb.reason, /src\/app\.py/);
     }
+  });
+
+  test("RELOCK-BASELINE-LOST-ON-ADOPT: a slice that goes on under another branch is held to what its implement run has built", () => {
+    const moves = {
+      "git branch -m": (repo) => {
+        git(repo.work, "branch", "-m", "feat/y");
+        repo.branch = "feat/y";
+      },
+      "git checkout -b": (repo) => switchTo(repo, "feat/y", "-b"),
+    };
+    const lines = (n) => ({ "src/new.py": "x = 1\n".repeat(n) });
+    const rows = [
+      [lines(20 + 201), /outgrown its implement run, 201 more changed lines/],
+      [{ ".github/workflows/ci.yml": "on: push\n" }, /outgrown its implement run, new sensitive_config file \.github\/workflows\/ci\.yml/],
+      [{ "src/n1.py": "1\n", "src/n2.py": "2\n", "src/n3.py": "3\n" }, /outgrown its implement run, 3 new production files/],
+    ];
+    for (const tier of ["T3-cross-file", "T4-high-risk"]) {
+      for (const [how, move] of Object.entries(moves)) {
+        const what = `${tier}, ${how}`;
+        const repo = new Repo();
+        const init = ["slice-init", "--force", "--id", "s-1", "--tier", tier, "--allowed", "src/**", "--gate", "unit=true"];
+        assertPasses(repo, init, what);
+        if (tier === "T4-high-risk") assert.equal(repo.run("architect").code, 0, what);
+        const run = repo.preflight("implement");
+        assert.equal(run.code, 0, `${what}: ${run.stderr}`);
+        repo.edit(lines(20));
+        assert.equal(repo.record(run).code, 0, `${what}: ${run.stderr}`);
+        repo.commit({});
+        assertPasses(repo, ["test", "--", ...PASS], what);
+        const { implemented } = repo.state();
+        assert.deepEqual(implemented.files, { "src/new.py": 20 }, what);
+
+        move(repo);
+        assertPasses(repo, init, what);
+        assert.equal(repo.state().slices["s-1"].routed, "implement", what);
+        assert.deepEqual(repo.state().implemented, implemented, what);
+        repo.edit(lines(30));
+        assertReviewed(repo, `${what}: ten more lines are a detail`);
+        assertPasses(repo, ["gate"], `${what}: ten more lines are a detail`);
+        for (const [files, reason] of rows) {
+          repo.edit(files);
+          const grown = repo.preflight("review");
+          assertGuard(grown, "tier_routing", "implement");
+          assert.match(grown.cb.reason, reason, what);
+          const held = repo.cb(["gate"]);
+          assert.equal(held.status, 75, `${what}: ${held.stdout}${held.stderr}`);
+          assert.match(held.stdout, /rule=tier_routing required_action=implement slice=s-1 /, what);
+          for (const name of Object.keys(files)) fs.rmSync(path.join(repo.work, name));
+          repo.edit(lines(30));
+        }
+        assertReviewed(repo, `${what}: all of it is taken back`);
+      }
+    }
+
+    // So is a slice of a lower tier that adopts the runs of a higher one later. A baseline of its own stays what it is.
+    const [routed, adopted, own] = py(`
+source = cb._new_scope_state("branch:feat/x")
+source["implemented"] = {"head": "", "files": {"src/a.py": 20}}
+entry = {"tier": "T3-cross-file", "routed": "implement", "closed": False}
+contract = {"slice_id": "s-1", "entry": entry, "scope": {"state": source}}
+found = []
+for mine in (None, {"head": "", "files": {"src/b.py": 5}}):
+    st = cb._new_scope_state("branch:feat/y")
+    st["implemented"] = mine
+    st["slices"]["s-1"] = {"tier": "T2-localized", "routed": None, "closed": False}
+    cb._adopt(st, contract)
+    found.append(st)
+source["implemented"]["files"]["src/a.py"] = 900
+out([found[0]["slices"]["s-1"]["routed"]] + [st["implemented"]["files"] for st in found])
+`);
+    assert.deepEqual([routed, adopted, own], ["implement", { "src/a.py": 20 }, { "src/b.py": 5 }]);
   });
 
   test("F7: an implement run that was cut short goes on with what it has built, although that asks for a design by now", () => {

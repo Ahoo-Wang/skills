@@ -2355,9 +2355,16 @@ def _adopt(st: dict, contract: dict) -> None:
     """Hold a slice of this branch to what was promised under its name in the commits that the branch carries.
 
     To write the contract anew never lowers its tier, and the runs that the higher tier had count for it here as well.
+    An implement run comes with the change that it has left: whatever was written since is held against that here, too.
     """
     sid, theirs = contract["slice_id"], contract["entry"]
     entry = st["slices"].get(sid)
+
+    def adopt_baseline() -> None:
+        built = ((contract.get("scope") or {}).get("state") or {}).get("implemented")
+        if st.get("implemented") is None and isinstance(built, dict):
+            st["implemented"] = _clone(built)
+
     if entry is None:
         entry = {"tier": theirs.get("tier"), "routed": theirs.get("routed"), "closed": False}
         if theirs.get("arch_routed"):
@@ -2366,6 +2373,8 @@ def _adopt(st: dict, contract: dict) -> None:
             if isinstance(theirs.get(field), list):
                 entry[field] = list(theirs[field])
         st["slices"][sid] = entry
+        if theirs.get("routed"):
+            adopt_baseline()
         return
     known = entry.get("arch_required") or []
     asked = [reason for reason in theirs.get("arch_required") or [] if reason not in known]
@@ -2383,6 +2392,8 @@ def _adopt(st: dict, contract: dict) -> None:
     for field in ("routed", "arch_routed"):
         if theirs.get(field) and not entry.get(field):
             entry[field] = theirs[field]
+            if field == "routed":
+                adopt_baseline()
     if _stage(new_rank, entry):
         entry["closed"] = False
         _forget_closing(entry)
@@ -2814,15 +2825,21 @@ def _untracked_lines(path: str) -> int | None:
 def _count_change(
     root: str, history_dir: str, base: str, head: str, status: bytes, timeout: int = 60
 ) -> dict[str, int | None] | None:
-    """{path: changed lines} from `base` to `head`, and from there to what lies in the worktree.
+    """{path: changed lines} between `base` and what lies in the worktree, committed or not.
 
-    What is committed and what is not count one after the other, so a line that was changed twice counts twice. Without
-    a `base` it is only what is not committed. None when git cannot tell.
+    That is one comparison: a line that a commit has written and the worktree writes anew counts once, and as much as it
+    does behind the next commit. A file that the worktree has taken back is there with no lines. An isolated review tree
+    does not have every `base`: there `history_dir` tells what is committed up to `head`, and what is not counts on top
+    of it. Without a `base` it is only what is not committed. None when git cannot tell.
     """
     parts = []
-    if base:
-        parts.append(_git(history_dir, "diff", *COUNT_FLAGS, base, head, "--", timeout=timeout))
-    parts.append(_git(root, "diff", *COUNT_FLAGS, "HEAD", "--", timeout=timeout))
+    if base and os.path.realpath(history_dir) == os.path.realpath(root):
+        parts.append(_git(root, "diff", *COUNT_FLAGS, base, "--", timeout=timeout))
+    else:
+        if base:
+            parts.append(_git(history_dir, "diff", *COUNT_FLAGS, base, head, "--", timeout=timeout))
+        if status or not base:
+            parts.append(_git(root, "diff", *COUNT_FLAGS, "HEAD", "--", timeout=timeout))
     if None in parts:
         return None
     lines: dict[str, int | None] = {}
@@ -2837,7 +2854,7 @@ def _count_change(
         if item[:2] == b"??":
             lines[rel] = _untracked_lines(os.path.join(root, rel))
         else:
-            lines.setdefault(rel, 0)  # staged, and taken back in the worktree
+            lines.setdefault(rel, 0)  # it differs from HEAD, and is what `base` has
     return lines
 
 

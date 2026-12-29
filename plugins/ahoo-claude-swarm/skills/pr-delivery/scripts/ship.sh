@@ -8,7 +8,8 @@
 # --force-with-lease lets --update replace commits, but only those that were fetched from the remote branch before.
 # --no-auto-merge leaves the PR to be merged by hand.
 # AHOO_SWARM_REQUIRED_CHECKS=<name,name> names the status checks that the base branch has to require. When it does not
-# require one of them, the PR is left to be merged by hand.
+# require one of them, the PR is left to be merged by hand. Names that have a comma in them, like `test (18, linux)`, go
+# into a JSON array of texts, or each on a line of its own.
 # The base may move while the gate runs: then nothing is pushed (base_moved), because what was checked is out of date.
 # Supports GitHub (`gh`) and Gitea (`gt`, https://about.gitea.com/products/gitea-cli/).
 # Exit 0 = shipped, updated or nothing to update; 1 = refused or failed; 64 = wrong call; 75 = HOLD.
@@ -202,9 +203,16 @@ pr_identity_fault() {
 }
 
 # Prints the names in AHOO_SWARM_REQUIRED_CHECKS that are not in the JSON array $1, as a list; nothing when all are.
+# A list that begins like a JSON array and is none of texts is an error: then nobody knows what the user has asked for.
 missing_expected_checks() {
   jq -rn --arg expected "${AHOO_SWARM_REQUIRED_CHECKS:-}" --argjson names "$1" '
-    [$expected | split(",")[] | sub("^\\s+"; "") | sub("\\s+$"; "") | select(. != "")] - $names | join(", ")
+    def trimmed: sub("^\\s+"; "") | sub("\\s+$"; "");
+    def listed:
+      if startswith("[") then
+        fromjson | if all(.[]; type == "string") then .[] else error("expected an array of names") end
+      elif contains("\n") then split("\n")[]
+      else split(",")[] end;
+    [$expected | trimmed | listed | trimmed | select(. != "")] - $names | join(", ")
   '
 }
 

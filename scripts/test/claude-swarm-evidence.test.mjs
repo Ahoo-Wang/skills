@@ -266,8 +266,9 @@ describe("what a change says about itself", () => {
     assert.deepEqual(change("main", null), [
       repo.work,
       {
-        ".github/workflows/ci.yml": sensitive("ci", 1), "src/app.py": prod(4), "src/blob.dat": prod(null),
-        "src/gone.py": prod(2), "src/large.py": prod(null), "src/new.py": prod(3),
+        // What was committed and written anew counts once, and what was committed and taken back has no lines left.
+        ".github/workflows/ci.yml": sensitive("ci", 1), "src/app.py": prod(2), "src/blob.dat": prod(null),
+        "src/gone.py": prod(0), "src/large.py": prod(null), "src/new.py": prod(3),
       },
     ]);
     assert.deepEqual(Object.keys(change("main", ["src"])[1]), [".github/workflows/ci.yml"], "test_paths hide no workflow");
