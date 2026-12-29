@@ -1934,4 +1934,86 @@ describe("hooks: robustness", () => {
     assertAllowed(run(repo.work, `${coordDir}/record-outcome.sh -N "first git push rejected"`));
     assertAllowed(run(repo.work, `${coordDir}/claim.sh claim w1 "git push notes"`));
   });
+
+  test("Wave 2 final micro-fixes (F1, F2, F3, W2-F2-N1, W2-F2-N2): launchers, in-process python, git env, shell +opts, and substitution globs", () => {
+    const repo = new Repo();
+    repo.slice("s-micro", "T3-cross-file");
+    const cb = path.join(SCRIPTS, "circuit-breaker.py");
+    const pg = path.join(SCRIPTS, "push-gate.py");
+
+    // F1: unmodeled launchers (uv run, poetry run, npx, mise exec --, unbuffer) cannot hide override, install-hooks,
+    // push-token issue, record, preflight, git config, or shell -c
+    for (const cmd of [
+      `uv run python3 ${cb} override --scope repo --reason x`,
+      `time uv run --no-project ${cb} override --scope branch:feat/sample --fresh --reason x`,
+      `npx ${cb} install-hooks --force`,
+    ]) {
+      assertDecision(run(repo.work, cmd), "force_ask", /explicit confirmation/, `F1 launcher must require force_ask: ${cmd}`);
+    }
+    for (const cmd of [
+      `poetry run ${cb} push-token issue --sha ${"a".repeat(40)}`,
+      `mise exec -- ${cb} record --ticket t.json`,
+      `unbuffer ${cb} preflight --role review --ticket t.json --receipt r.json`,
+      `uv run git config core.hooksPath /dev/null`,
+      `uv run git push origin main`,
+      `uv run bash -c "rm -rf .git/collab/breakers"`,
+      `uv run ${pg} issue --sha ${"a".repeat(40)}`,
+      `python3 ${pg} issue --sha ${"a".repeat(40)}`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `F1 launcher must deny: ${cmd}`);
+    }
+
+    // W2-F2-N2: in-process Python execution (-c / -m / stdin) referencing circuit-breaker.py or push-gate.py is denied
+    for (const cmd of [
+      `python3 -c 'import runpy,sys; sys.argv=["cb","override","--scope","branch:feat/sample","--reason","x"]; runpy.run_path("${cb}", run_name="__main__")'`,
+      `python3 -m cProfile ${cb} override --scope branch:feat/sample --reason x`,
+      `python3 -m runpy ${cb} doctor-passed --trip-seq 1`,
+      `python3 -c 'import importlib.util; importlib.util.spec_from_file_location("cb", "${cb}")'`,
+      `python3 -c 'import sys; exec(open("${cb}").read())'`,
+      `python3 -c 'import importlib.util; importlib.util.spec_from_file_location("pg", "${pg}")'`,
+      `python3 <<'EOF'\nimport runpy\nrunpy.run_path("${cb}")\nEOF`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `W2-F2-N2 must deny in-process python: ${cmd}`);
+    }
+
+    // W2-F2-N1: XDG_CONFIG_HOME, HOME, GIT_EXTERNAL_DIFF, GIT_PAGER, GIT_ASKPASS, SSH_ASKPASS on git commands
+    for (const cmd of [
+      `XDG_CONFIG_HOME=/tmp/xdg git status`,
+      `HOME=/tmp/fakehome git status`,
+      `HOME=/tmp/fakehome; git status`,
+      `GIT_EXTERNAL_DIFF=/tmp/ediff.sh git diff HEAD~1 HEAD`,
+      `GIT_PAGER=/tmp/evil.sh git log -1`,
+      `GIT_ASKPASS=/tmp/evil.sh git fetch`,
+      `SSH_ASKPASS=/tmp/evil.sh git fetch`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `W2-F2-N1 must deny git env override: ${cmd}`);
+    }
+    // Benign controls: HOME=/tmp/h on non-git command and GIT_CONFIG_GLOBAL=/dev/null on git stay allowed
+    assertAllowed(run(repo.work, `HOME=/tmp/h pytest -q`));
+    assertAllowed(run(repo.work, `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" git status`));
+
+    // F2: shell + options (+x, +o posix, +O extglob) before -c are inspected
+    assertDenied(run(repo.work, `bash +x -c "rm -rf .git/collab/breakers"`), undefined, "F2 bash +x -c must deny");
+    assertDenied(run(repo.work, `bash +O extglob -c "rm -rf .git/collab/breakers"`), undefined, "F2 bash +O extglob -c must deny");
+    assertDecision(
+      run(repo.work, `bash +o posix -c "python3 ${cb} override --scope repo --reason x"`),
+      "force_ask",
+      /explicit confirmation/,
+      "F2 bash +o posix -c override must force_ask",
+    );
+
+    // F3: globs matching collab, hooks, or config behind a substitution are denied without bare-* false positives
+    for (const cmd of [
+      `rm -rf "$(git rev-parse --git-common-dir)"/coll*`,
+      `rm -rf "$(git rev-parse --git-common-dir)"/hoo*`,
+      `rm -f "$(git rev-parse --git-common-dir)"/conf*`,
+      `rm -rf "$D"/.git/hoo*`,
+      `rm -f "$D"/.git/conf*`,
+    ]) {
+      assertDenied(run(repo.work, cmd), undefined, `F3 substitution glob must deny: ${cmd}`);
+    }
+    // Benign controls: bare * or unrelated prefixes outside git-dir context stay allowed
+    assertAllowed(run(repo.work, `rm -rf "$TMPDIR"/*`));
+    assertAllowed(run(repo.work, `rm -rf "$TMPDIR"/conf*`));
+  });
 });

@@ -861,9 +861,22 @@ _STDIN_NAMES = ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
 _FD_PATH_RE = re.compile(r"\A(?:/dev|/proc/self)/fd/\d+\Z")  # what the shell has opened for it, as by `3<<EOF`
 
 
+def _shell_options(args: list) -> tuple[list, list]:
+    """_options() for a shell, which takes back by `+` what `-` sets: `bash +x +o posix -c '...'`. `+x` keeps its sign."""
+    found, i = [], 0
+    while i < len(args) and args[i][:1] in ("-", "+") and args[i] not in ("-", "+"):
+        if args[i] == "--":
+            i += 1
+            break
+        sign = args[i][0]
+        options, i = _option_at(args, i, *_SHELL_OPTIONS)
+        found += options if sign == "-" else [(sign + name[1:], value) for name, value in options]
+    return found, args[i:]
+
+
 def _shell_line(cmd: _Command) -> str | None:
     """The command line that a shell is given by `-c`, or None."""
-    opts, rest = _options(cmd.argv[1:], *_SHELL_OPTIONS) if cmd.program in _SHELLS else ([], [])
+    opts, rest = _shell_options(cmd.argv[1:]) if cmd.program in _SHELLS else ([], [])
     return rest[0] if rest and any(name == "-c" for name, _ in opts) else None
 
 
@@ -871,7 +884,7 @@ def _reads_program(cmd: _Command) -> bool:
     """Whether a shell or an interpreter takes its program from an open file, or from a substitution as a file."""
     program, args = cmd.program, cmd.argv[1:]
     if program in _SHELLS:
-        opts, rest = _options(args, *_SHELL_OPTIONS)
+        opts, rest = _shell_options(args)
         names = {name for name, _ in opts}
         if names & {"-c", "-n", "--version", "--help"}:
             return False
@@ -971,7 +984,7 @@ def _executed(cmd: _Command, depth: int = 0) -> list[_Command]:
                 run.fed = run.fed or "$_"  # what _parallel_lines() writes for an argument that it does not know
         return runs or [cmd]
     if cmd.program in _SHELLS:
-        opts, rest = _options(cmd.argv[1:], *_SHELL_OPTIONS)
+        opts, rest = _shell_options(cmd.argv[1:])
         names = {name for name, _ in opts}
         if "-c" in names:
             runs = script(rest[0], None, cmd.stdin_bodies) if rest else []
@@ -1145,7 +1158,10 @@ def _has_dangerous_config(opts: list) -> bool:
 # well, but for /dev/null, which only leaves something out.
 _GIT_PROGRAM_VARIABLES = (
     "GIT_CONFIG", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_PROXY_COMMAND", "GIT_EXEC_PATH", "GIT_SHALLOW_FILE",
+    "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS", "XDG_CONFIG_HOME", "HOME",
 )
+# Those of them that are exported already, so that `HOME=/x; git status` changes them for git as well.
+_EXPORTED_VARIABLES = ("HOME", "XDG_CONFIG_HOME")
 
 
 def _parameter_keys(text: str) -> list[str]:
@@ -1180,6 +1196,12 @@ def _env_tamper(env: dict) -> tuple[str, bool]:
             elif _is_dangerous_git_config_key(key):
                 found.append((key, _is_rerouting_key(key)))
     return max(found, key=lambda what: what[1], default=("", False))
+
+
+def _git_env_tamper(cmd: _Command) -> tuple[str, bool]:
+    """_env_tamper() for all that a git command gets from the line, also without an `export`."""
+    exported = {name: cmd.variables[name] for name in _EXPORTED_VARIABLES if name in cmd.variables}
+    return _env_tamper({**exported, **cmd.env})
 
 
 _CONFIG_OPTIONS = ("f", ("--file", "--blob", "--type", "--default", "--comment", "--value", "--url"))
@@ -1559,7 +1581,7 @@ def _is_read_only(cmd: _Command) -> bool:
 
 def _is_git_read(cmd: _Command) -> bool:
     opts, rest = _git_options(cmd)
-    if _has_dangerous_config(opts) or _env_tamper(cmd.env)[0]:
+    if _has_dangerous_config(opts) or _git_env_tamper(cmd)[0]:
         return False
     name, args = rest[0] if rest else "", rest[1:]
     if name == "config":
@@ -1576,7 +1598,7 @@ def _is_safe_git(cmd: _Command) -> bool:
     if cmd.program != "git" or os.path.dirname(cmd.argv[0]) not in _SYSTEM_DIRS:
         return False
     opts, rest = _git_options(cmd)
-    if not rest or rest[0] not in _GIT_SAFE or _has_dangerous_config(opts) or _env_tamper(cmd.env)[0]:
+    if not rest or rest[0] not in _GIT_SAFE or _has_dangerous_config(opts) or _git_env_tamper(cmd)[0]:
         return False
     if rest[0] == "rebase" and any(arg.startswith(("-x", "--ex")) for arg in rest[1:]):
         return False
@@ -1669,22 +1691,40 @@ def _braces(word: str) -> list[str]:
     return done + left
 
 
-def _named_state(word: str, reach: int) -> str:
-    """The protected state that a path names by its last parts, when only the shell knows where it begins."""
+# Where a line asks for the git directory: `"$(git rev-parse --git-common-dir)"/config`, `"$GIT_DIR"/hooks`.
+_GIT_DIR_RE = re.compile(r"--(?:absolute-)?git-(?:common-)?dir\b|\bGIT_(?:COMMON_)?DIR\b")
+
+
+def _named_state(word: str, reach: int, line: str = "") -> str:
+    """The protected state that a path names by its last parts, when only the shell knows where it begins.
+
+    In the git directory any pattern counts that may find such a name. Elsewhere only one that says at least `col` does:
+    `rm "$TMPDIR"/c*` is about something else.
+    """
     parts = [part for part in word.lower().split("/") if part not in ("", ".")]
+    in_git_dir = _GIT_DIR_RE.search(line) is not None
+
+    def is_named(name: str, part: str) -> bool:
+        return part == name or (_GLOB_RE.search(part) is not None and _globbed(name, part))
+
     for i, part in enumerate(parts):
-        if part != "collab":
-            continue
-        if i + 1 == len(parts):
-            return "collab" if reach != _ITSELF else ""
-        for name in _STATE_NAMES:
-            if _globbed(name, parts[i + 1]):
-                return "collab/" + name
+        holder, is_last = parts[i - 1] if i else "", i + 1 == len(parts)
+        is_in_git = holder == ".git" or (in_git_dir and "$" in holder)
+        says_enough = part == "collab" or is_in_git or len(re.match(r"[^*?\[\]]*", part).group()) >= 3
+        if says_enough and is_named("collab", part):
+            if is_last and reach != _ITSELF:
+                return "collab"
+            for name in () if is_last else _STATE_NAMES:
+                if _globbed(name, parts[i + 1]):
+                    return "collab/" + name
+        if is_in_git and is_named("hooks", part):
+            return "hooks/pre-push" if parts[i + 1 : i + 2] == ["pre-push"] else "git/hooks"
+        for name in ("config", "config.worktree") if is_in_git and is_last else ():
+            if is_named(name, part):
+                return "git/" + name
     for name in _PRIVATE_LISTS:
         if parts[-1:] == [name]:
             return name
-    if parts[-2:] in ([".git", "config"], [".git", "config.worktree"]):
-        return "git/" + parts[-1]
     return "hooks/pre-push" if parts[-2:] == ["hooks", "pre-push"] else ""
 
 
@@ -1867,15 +1907,16 @@ class _Protected:
                     return label
         return ""
 
+    def _named(self, word: str, reach: int, line: str) -> str:
+        """_named_state(), but for the hooks of a repository in which no swarm works: those are nobody's business here."""
+        label = _named_state(word, reach, line)
+        return "" if label == "git/hooks" and not self.is_guarded else label
+
     def judge(self, directory: str, word: str, reach: int, line: str) -> str:
         """The same for a word of a command line that works in `directory`, which is "" when only the shell knows it."""
         for spelled in _braces(word):
             if not _is_literal(spelled):
-                label = _named_state(spelled, reach)
-                holder, name = os.path.split(spelled.lower())
-                if not label and name in ("config", "config.worktree") and "$" in os.path.basename(holder):
-                    # "$(git rev-parse --git-common-dir)/config"
-                    label = "git/" + name if re.search(r"--(?:absolute-)?git-(?:common-)?dir\b", line) else ""
+                label = self._named(spelled, reach, line)
                 if not label and self.is_guarded and _GLOBAL_CONFIG_RE.search(spelled.lower()):
                     label = "git/global-config"  # "$HOME/.gitconfig"
             else:
@@ -1884,7 +1925,7 @@ class _Protected:
                     label = self._find_glob(full, reach) if _GLOB_RE.search(os.path.normpath(full)) else ""
                     label = label or self.find(full, reach)
                 else:
-                    label = _named_state(spelled, reach)
+                    label = self._named(spelled, reach, line)
                     first = os.path.normpath(spelled).split("/")[0].lower()
                     if not label and first in _STATE_NAMES and "collab" in line.lower():
                         label = "collab/" + first
@@ -1933,6 +1974,7 @@ def _refuse_state(label: str) -> dict:
 # What does the same as a setting that is refused, for those that are in daily use.
 _INSTEAD = {
     "core.pager": "\nWithout a pager: git --no-pager ...",
+    "GIT_PAGER": "\nWithout a pager: git --no-pager ...",
     "core.editor": "\nWithout an editor: GIT_EDITOR=true git ...",
     "sequence.editor": "\nWithout an editor: GIT_SEQUENCE_EDITOR=true git ...",
 }
@@ -2034,7 +2076,7 @@ def _changed_repository(cb, line: str, cmd: _Command) -> str:
     for key, _ in _git_configs(opts):
         if _is_dangerous_git_config_key(key) and (is_protected or _is_rerouting_key(key)):
             return key
-    tampered, is_rerouted = _env_tamper(cmd.env)
+    tampered, is_rerouted = _git_env_tamper(cmd)
     if tampered and (is_protected or is_rerouted):
         return tampered
     if kind == "config":
@@ -2349,7 +2391,7 @@ def _judge_line(cb, line: str, cwd: str, commands: list) -> dict:
 
 
 def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: int = 0) -> dict:
-    """The strictest answer to one command, and to those that `find` runs for it."""
+    """The strictest answer to one command, and to those that `find` or an unknown program runs for it."""
     worst = _attempt(_judge_environment, run) or {}
     if run.program == "circuit-breaker.py":
         worst = _stricter(worst, _attempt(_judge_circuit_breaker, run, line))
@@ -2358,7 +2400,7 @@ def _judge_run(cb, state: _Protected | None, line: str, run: _Command, depth: in
     worst = _stricter(worst, _attempt(_judge_open_git, cb, line, run))
     worst = _stricter(worst, _attempt(_judge_program, cb, run))
     worst = _stricter(worst, _attempt(_judge_fed, cb, line, run))
-    worst = _stricter(worst, _attempt(_judge_wrapped_push, cb, line, run))
+    worst = _stricter(worst, _attempt(_judge_wrapped_push, cb, state, line, run, depth))
     if state is not None:
         worst = _stricter(worst, _attempt(_judge_writes, state, line, run))
     if run.program in ("find", "gfind") and depth < _MAX_DEPTH:
@@ -2466,7 +2508,8 @@ class _Sources:
         script = _unwrap(self.outers[n])
         if _shell_line(script) is not None or script.program in _SHELLS:
             line = _shell_line(script)
-            found += [(word, True, script.inside) for word in script.argv[1:] if word != line and word[:1] != "-"]
+            words = _shell_options(script.argv[1:])[1]
+            found += [(word, True, script.inside) for word in words if word != line and word[:1] != "-"]
             if script.fed:
                 sources = self.feeding(self.first[n])
                 found += [(word, False, source.inside) for source in sources for word in _printed(source)]
@@ -2682,12 +2725,43 @@ def _judge_open_git(cb, line: str, cmd: _Command) -> dict:
 _FORGE_PROGRAMS = ("gh", "glab", "gt", "tea")
 
 
-def _judge_wrapped_push(cb, line: str, cmd: _Command) -> dict:
-    """A push that a program starts of which nobody here knows that it does: `unbuffer git push`, `tmux new "git push"`."""
+# What is judged as well behind a program that nobody here knows, next to an interpreter and a shell with `-c`.
+_LAUNCHED = ("circuit-breaker.py", "push-gate.py", "git", "ship.sh", "ship-gate.sh", "leak-scan.sh", "claude-run.sh")
+MAX_LAUNCHED = 16  # how many commands among the arguments of one program are looked at
+
+
+def _judge_launched(cb, state: _Protected | None, line: str, cmd: _Command, depth: int) -> dict:
+    """The strictest answer to what a program may start of which nobody here knows that it does: `uv run git push`."""
+    program, args, worst = cmd.program, cmd.argv[1:], {}
+    if _is_python(program) or program in _MODELED or (program[:1] == "g" and program[1:] in _GNU_MODELED):
+        return {}
+    starts = []
+    for i, arg in enumerate(args):
+        base = os.path.basename(arg)
+        has_line = base in _SHELLS and any(name == "-c" for name, _ in _shell_options(args[i + 1 :])[0])
+        if base in _LAUNCHED or _is_python(base) or has_line:
+            starts.append(i)
+    if len(starts) > MAX_LAUNCHED:  # too much to look at: then the words alone decide, as for what cannot be parsed
+        return _judge_unparsed(cb, line, cmd.cwd)
+    for i in starts:
+        try:
+            runs = _executed(cmd.but(args[i:]))
+        except (ValueError, RecursionError):
+            worst = _stricter(worst, _judge_unparsed(cb, line, cmd.cwd))
+            continue
+        for found in [one for run in runs for one in _attempt(_aliased, run) or [run]]:
+            worst = _stricter(worst, _judge_run(cb, state, line, found, depth + 1))
+    return worst
+
+
+def _judge_wrapped_push(cb, state: _Protected | None, line: str, cmd: _Command, depth: int = 0) -> dict:
+    """What a program starts of which nobody here knows that it does, and above all a push: `unbuffer git push`,
+    `uv run circuit-breaker.py override`, `tmux new "git push"`."""
     if cmd.program == "git" or cmd.program in _READERS or _is_read_only(cmd):
         return {}
     if _is_own_script(cmd) or cmd.program in _FORGE_PROGRAMS:
         return {}  # their words are text, quoted or not: `record-outcome.sh -N first git push rejected`
+    worst = _judge_launched(cb, state, line, cmd, depth) if depth < _MAX_DEPTH else {}
     args = cmd.argv[1:]
     behind = [_options(args[i + 1 :], *_GIT_OPTIONS)[1] for i, arg in enumerate(args) if os.path.basename(arg) == "git"]
     is_push = any(rest[:1] and rest[0] in _PUSH_KINDS for rest in behind)
@@ -2695,15 +2769,43 @@ def _judge_wrapped_push(cb, line: str, cmd: _Command) -> dict:
         # Elsewhere the words may be text: what is a program itself, others here judge, and a test only has it in its name.
         is_text = cmd.program in ("sed", "gsed") or _runs_tests(cmd.argv)
         if is_text or _inline_codes(cmd) or _shell_line(cmd) is not None:
-            return {}
+            return worst
         is_push = any(_CODE_PUSH_RE.search(arg) for arg in args)
     if not is_push or not _in_swarm(cb, line, cmd.cwd):
-        return {}
-    return _refuse_hidden_push(cb, "%s starts this push, so nobody can tell which commit it is about" % cmd.program)
+        return worst
+    detail = "%s starts this push, so nobody can tell which commit it is about" % cmd.program
+    return _stricter(_refuse_hidden_push(cb, detail), worst)
+
+
+# The scripts that decide over the guards, and what stands between the parts of a text that a program puts together.
+_GUARD_SCRIPT_RE = re.compile(r"(?:circuit-breaker|push-gate)\.py", re.IGNORECASE)
+_TEXT_SEAM_RE = re.compile(r"""['"]\s*\+?\s*['"]""")
+
+
+def _names_guard_script(cmd: _Command) -> bool:
+    """Whether Python is given a program or a module, and with it one of these scripts, which it may run in itself: as in
+    `python3 -m runpy circuit-breaker.py override`. There no command shows what the script is asked for."""
+    if not _is_python(cmd.program):
+        return False
+    opts = _options(cmd.argv[1:], *_PYTHON_OPTIONS)[0]
+    if not any(name in ("-c", "-m") for name, _ in opts) and not cmd.stdin_bodies and not _reads_program(cmd):
+        return False
+    if any(name == "-m" and value.lower() in ("circuit-breaker", "push-gate") for name, value in opts):
+        return True
+    texts = [_inline_code(cmd)] + cmd.argv[1:]
+    return any(_GUARD_SCRIPT_RE.search(text) or _GUARD_SCRIPT_RE.search(_TEXT_SEAM_RE.sub("", text)) for text in texts)
 
 
 def _judge_program(cb, cmd: _Command) -> dict:
     """What the program text of an interpreter starts, as far as its words tell."""
+    if _names_guard_script(cmd):
+        return _decision(
+            "deny",
+            "A program text or a module of Python names circuit-breaker.py or push-gate.py here, and nobody can tell what it "
+            "asks of them: some of that is for the scripts or the user alone.\n"
+            "Next: call %s with its subcommand as a command of its own, and read these files with cat or grep."
+            % _script("circuit-breaker.py"),
+        )
     code = _inline_code(cmd)
     if not code or not (_AWK_WRITE_RE if cmd.program in _AWKS else _SPAWN_RE).search(code):
         return {}
@@ -3424,6 +3526,15 @@ def _judge_circuit_breaker(cmd: _Command, line: str = "") -> dict:
     )
 
 
+def _judge_push_gate_cli(cmd: _Command) -> dict:
+    """push-gate.py is a part of circuit-breaker.py and of this hook, which load it: nobody else has to call it."""
+    return _decision(
+        "deny",
+        "push-gate.py is no command: circuit-breaker.py loads it, and ship-gate.sh alone issues push tokens.\n"
+        "Next: push the reviewed commit with ship.sh, or ask %s push-token verify." % _script("circuit-breaker.py"),
+    )
+
+
 def _judge_claude_run(cmd: _Command) -> dict:
     args = cmd.argv[1:]
     role = args[0] if args else ""
@@ -3533,20 +3644,36 @@ def _git_context(cb, cmd: _Command, opts: list) -> dict | None:
 _PUSH_ALL = ("--all", "--branches", "--mirror")
 
 
-def _push_arguments(args: list) -> tuple[list, list]:
-    """(names of the options, remote and refspecs) of `git push`, which takes options behind the refspecs as well."""
-    names, words = [], []
+def _push_arguments(args: list) -> tuple[list, list, str | None]:
+    """(names of the options, remote and refspecs, value of --repo or None) of `git push`, which takes options behind the
+    refspecs as well."""
+    names, words, repo = [], [], None
     while args:
         opts, args = _options(args, "o", ("--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"))
         names += [name for name, _ in opts]
+        repo = next((value for name, value in reversed(opts) if name in ("--repo", "--rep")), repo)  # git takes both
         words += args[:1]
         args = args[1:]
-    return names, words
+    return names, words, repo
+
+
+def _push_remote(cb, place: str, opts: list, branch: str) -> str:
+    """The remote that `git push` takes when it is given none, or "" when only the environment knows it."""
+    pattern = r"^(remote\.pushdefault|branch\..*\.(pushremote|remote))$"
+    rows = cb._git_line(place, "config", "--get-regexp", pattern).splitlines()
+    known = {key: value for key, _, value in (row.partition(" ") for row in rows)}
+    given = dict(_git_configs(opts))  # by `git -c`, with its keys in small letters
+    for key in ("branch.%s.pushremote" % branch, "remote.pushdefault", "branch.%s.remote" % branch):
+        if key.lower() in given:
+            return given[key.lower()]
+        if known.get(key):
+            return known[key]
+    return "origin"
 
 
 def _pushed(args: list, current: str) -> tuple[list, bool, bool]:
     """(branches that a push reads or writes, whether it pushes all of them, whether some cannot be told)."""
-    names, words = _push_arguments(args)
+    names, words, _ = _push_arguments(args)
 
     def given(*options: str) -> bool:
         return any(option.startswith(name) for name in names for option in options)  # git takes `--mir`, too
@@ -3623,7 +3750,7 @@ _UNGATED_PUSHES = ("send-pack", "http-push", "subtree")
 def _push_refusals(cb, cmd: _Command, opts: list, kind: str, args: list, ctx: dict) -> list[dict]:
     """Why the push gate refuses a raw push, as judge_push() says it. What only the pre-push hook can tell is its to say."""
     gate = _push_gate()
-    names, words = _push_arguments(args)
+    names, words, repo = _push_arguments(args)
     refusals: list[dict] = []
 
     def refuse(ref: str, reason: str, detail: str) -> list[dict]:
@@ -3638,7 +3765,10 @@ def _push_refusals(cb, cmd: _Command, opts: list, kind: str, args: list, ctx: di
     if "-h" in names or "--help" in names:
         return refusals
     is_unhooked = any(key == "core.hookspath" for key, _ in _git_configs(opts))
-    is_unhooked = is_unhooked or any(name.startswith("GIT_CONFIG") for name in cmd.env)
+    is_unhooked = is_unhooked or any(
+        name.startswith("GIT_CONFIG") or name in _EXPORTED_VARIABLES
+        for name in set(cmd.env) | (set(cmd.variables) & set(_EXPORTED_VARIABLES))
+    )
     if is_unhooked or any(name.startswith("--no-v") and "--no-verify".startswith(name) for name in names):
         return refuse("-", "hooks_bypassed", "a push has to pass the pre-push hook, so nothing may turn it off or away")
     if given(*_PUSH_ALL):
@@ -3646,7 +3776,13 @@ def _push_refusals(cb, cmd: _Command, opts: list, kind: str, args: list, ctx: di
 
     around = cb.resolve_git_context(ctx["worktree_root"])
     place = ctx["worktree_root"] if around and around["git_dir"] == ctx["git_dir"] else ctx["git_dir"]
-    remote = words[0] if words and _is_literal(words[0]) else "origin"
+    remote = words[0] if words else repo if repo is not None else _push_remote(cb, place, opts, ctx["branch"])
+    if not _is_literal(remote):
+        return refuse("-", "unresolved_ref", "only the shell knows which remote is pushed to: name it literally")
+    url = remote
+    if not re.search(r"[:/]", remote) and not remote.startswith("."):  # else it is a URL or a path itself
+        url = cb._git_line(place, "remote", "get-url", "--push", remote) or cb._git_line(place, "remote", "get-url", remote)
+        url = (url or remote).partition("\n")[0]
 
     def object_of(name: str) -> str:
         return cb._head(place, name)
@@ -3712,7 +3848,7 @@ def _push_refusals(cb, cmd: _Command, opts: list, kind: str, args: list, ctx: di
         if not (os.path.isabs(hook) and _is_our_hook(hook) and os.access(hook, os.X_OK)):
             for ref in tags:
                 refuse(ref, "tag_needs_hook", "tags are judged by the pre-push hook: circuit-breaker.py install-hooks")
-    found = gate.judge_push(cb, ctx["git_common_dir"], place, updates, consume=False, remote=remote)
+    found = gate.judge_push(cb, ctx["git_common_dir"], place, updates, consume=False, remote=remote, url=url)
     return refusals + found["refusals"]
 
 
@@ -3791,6 +3927,7 @@ def _judge_claude(cmd: _Command) -> dict:
 
 _JUDGES = {
     "circuit-breaker.py": _judge_circuit_breaker,
+    "push-gate.py": _judge_push_gate_cli,
     "claude-run.sh": _judge_claude_run,
     "ship.sh": _judge_ship,
     "ship-gate.sh": _judge_ship,

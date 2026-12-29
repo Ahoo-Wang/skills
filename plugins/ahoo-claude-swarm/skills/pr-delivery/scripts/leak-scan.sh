@@ -387,7 +387,7 @@ RULES = tuple((rule, hints, re.compile(pattern, flags), group) for rule, hints, 
     # ASCII: a URL right behind a letter of another script starts at a word boundary too. A driver may follow the name of
     # the database, as in mysql+pymysql.
     ("url_credentials", ("://",),
-     r"""(?i)\b(?:https?|postgres(?:ql)?|mysql|mssql|sqlserver|mongodb|rediss?|amqps?|ftp)(?:\+[a-z0-9_]+)?://"""
+     r"""(?i)\b(?:https?|postgres(?:ql)?|mysql|mssql|sqlserver|mongodb|rediss?|amqps?|ftp)(?:\+[a-z0-9_-]+)?://"""
      r"""[^\s/:@'"<>{}$]{0,128}:([^\s/@'"<>]{3,256})@([A-Za-z0-9.-]+)""", re.ASCII, 1),
     ("maven_password", ("<pass",),
      r"<(?:password|passphrase)>([^<]{4,})</", 0, 1),

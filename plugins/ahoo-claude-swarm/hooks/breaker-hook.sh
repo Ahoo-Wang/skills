@@ -129,10 +129,11 @@ case $input in
       # The environment can give git another configuration or program, and gh another repository. GIT_SSH is a part of
       # GIT_SSH_COMMAND, as GIT_CONFIG is of all others that begin like it.
       *GIT_CONFIG* | *GIT_SSH* | *GIT_PROXY_COMMAND* | *GIT_EXEC_PATH* | *GIT_SHALLOW_FILE*) delegate ;;
+      *GIT_EXTERNAL_DIFF* | *GIT_PAGER* | *GIT_ASKPASS* | *SSH_ASKPASS*) delegate ;;
       *XDG_CONFIG_HOME* | *GH_REPO*) delegate ;;
       # Commits that are made of nothing in the worktree, words that become a command only later, and whatever else is
       # asked of the circuit breaker.
-      *commit-tree* | *mktree* | *eval* | *circuit-breaker*) delegate ;;
+      *commit-tree* | *mktree* | *eval* | *circuit-breaker* | *push-gate*) delegate ;;
       *[Cc][Oo][Nn][Ff][Ii][Gg]-[Ee][Nn][Vv]*) delegate ;;
       # The configuration of the user holds for every repository, and git takes `--glob` for `--global`.
       *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--glo* | *[Gg][Ii][Tt]*[Cc][Oo][Nn][Ff][Ii][Gg]*--sy*) delegate ;;

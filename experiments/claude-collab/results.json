@@ -57,7 +57,7 @@
   },
   {
     "date": "2026-12-28",
-    "skill": "c1e33d87a00f",
+    "skill": "501c712ffcf7",
     "change": "owner",
     "why": "Deliver Wave 2 single-mode quality-first dual-model critic sign-off, tiered fresh review, severe-blocker and ancestry triggers, and push-gate infrastructure in claude-collab: add immutable non-Claude record-critic sign-off (critic_missing on T2+, critic_disagreement across all tiers including T1 with same-model lifting on carried commits and deleted adverse-record detection), tiered fresh_review_required (required for T3+ or after any rework, while R1 fresh approval passes on every tier) with scope lineage tracking and SIGNOFF output, and subject-bound override --fresh / --critic; enforce fail-closed slice_missing on all prod edits/preflight/gate; add new_severe_blocker in Round 2+ and ancestry- and worktree-based breaker and T3/T4 contract inheritance across branch renames (including 0-commit dirty-tree renames and expanded maintenance base-branch patterns); add single-use digest-bound preflight ticket nonces (.tickets/) and live claude-run.sh/claude PID verification for implement leases; add push-gate.py (dispatched by circuit-breaker.py for push-token issue/verify/prune with normalized origin remote_url binding, install-hooks pre-push gate, and pre-push enforcement) plus hook protection for full $GITDIR/hooks/, global git configs, GIT_* env vars, indirect shell execution, and unreachable plumbing commits; and update SKILL.md and references.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/52"

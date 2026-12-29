@@ -860,6 +860,7 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
           `DSN2 = "my${"sql"}+pymysql://app:${pw}@db.corp.net/x"`,
           `DSN3 = "ms${"sql"}://sa:${pw}@db.corp.net/x"`,
           `DSN4 = "sql${"server"}://sa:${pw}@db.corp.net/x"`,
+          `DSN5 = "post${"gresql"}+psycopg-binary://app:${pw}@db.corp.net/x"`,
           `JSON = {"Secret${"AccessKey"}": "${aws40}"}`,
           `YAML = "aws-secret-${"access-key"}: ${aws40}"`,
           `PY1 = "secret_${"key"} = '${aws40}'"`,
@@ -872,7 +873,7 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
       const lines = r.stderr.split("\n").filter((l) => l.startsWith("LEAK_FAIL:"));
       const urlHits = lines.filter((l) => l.includes("url_credentials"));
       const awsHits = lines.filter((l) => l.includes("aws_secret_key"));
-      assert.equal(urlHits.length, 4, `expected 4 url_credentials hits, got:\n${r.stderr}`);
+      assert.equal(urlHits.length, 5, `expected 5 url_credentials hits, got:\n${r.stderr}`);
       assert.equal(awsHits.length, 4, `expected 4 aws_secret_key hits, got:\n${r.stderr}`);
     }
 

@@ -1090,7 +1090,7 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       const marker = path.join(TMP, "f17-chained-ran");
       write(
         path.join(repo.git, "hooks/pre-push"),
-        `#!/bin/sh\necho ran >> "${marker}"\nsleep 2\nexit 0\n`,
+        `#!/bin/sh\necho ran >> "${marker}"\nsleep 3\nexit 0\n`,
       );
       fs.chmodSync(path.join(repo.git, "hooks/pre-push"), 0o755);
       assert.equal(repo.cb(["install-hooks", "--force"]).status, 0);
@@ -1100,7 +1100,7 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       assert.notEqual(failPush.status, 0);
       assert.equal(fs.existsSync(marker), false, "chained hook must not run when token is missing");
 
-      // Issue token and shrink expires_unix to now+1s so sleep 2 in chained hook finishes AFTER expires_unix
+      // Issue token and shrink expires_unix to now+2s so sleep 3 in chained hook finishes AFTER expires_unix
       const tree = git(repo.work, "rev-parse", "HEAD^{tree}");
       const iss = repo.cb([
         "push-token", "issue", "--sha", sha, "--tree", tree,
@@ -1109,7 +1109,7 @@ describe("Wave 2 R1 adversarial hook & push-gate regressions (F-01, F-02, F-05..
       assert.equal(iss.status, 0, iss.stderr);
       const tokFile = path.join(repo.tokens, `${sha}.json`);
       const tok = readJson(tokFile);
-      tok.expires_unix = Math.floor(Date.now() / 1000) + 1;
+      tok.expires_unix = Math.floor(Date.now() / 1000) + 2;
       write(tokFile, JSON.stringify(tok, null, 2));
 
       const okPush = gitRaw(repo.work, ["push", "origin", `${sha}:refs/heads/feat/pg-f17`]);
@@ -1425,6 +1425,34 @@ describe("Wave 2 R2 adversarial hook & provenance regressions (F-02, F-06..F-08,
       repo.slice("s-r3-dangling", "T3-cross-file");
       // Cherry-picking that unreachable commit under active guard MUST trip shell_write_bypass
       assert.match(execGuarded(repo, `git cherry-pick ${danglingSha}`), /rule=shell_write_bypass/, "W2-F-N3/R3-F-07 must catch cherry-pick of unreachable commit");
+    }
+
+    // F4 & W2-F2-N3 (+ W2-F2-N1 push env): agent hook enforces remote_url binding on raw git push even without pre-push hook
+    {
+      const repo = new Repo("feat/f4-remote-url", { withRemote: true });
+      const evilRemote = mkdir("f4-evil-remote");
+      git(evilRemote, "init", "--bare", "-q");
+      git(repo.work, "remote", "add", "upstream", evilRemote);
+      repo.slice("s-f4-remote", "T1-trivial");
+      write(path.join(repo.work, "docs.md"), "remote url binding test\n");
+      repo.commit("add docs");
+      const { receipt } = repo.approve({ base: "origin/main" });
+      assert.equal(repo.issueToken(receipt, { base: "origin/main" }).status, 0);
+
+      // Matching origin remote passes the hook
+      assertAllowed(run(repo.work, "git push origin feat/f4-remote-url"), "valid origin token should pass hook");
+      // Foreign named remote, raw URL, local bare path, --repo, and non-literal remote are all denied by the hook
+      for (const cmd of [
+        "git push upstream feat/f4-remote-url",
+        "git push https://other.example/x.git feat/f4-remote-url",
+        `git push ${evilRemote} feat/f4-remote-url`,
+        `git push --repo=${evilRemote} feat/f4-remote-url`,
+        `git push "$REMOTE" feat/f4-remote-url`,
+        "XDG_CONFIG_HOME=/tmp/xdg git push origin feat/f4-remote-url",
+        "HOME=/tmp/fakehome git push origin feat/f4-remote-url",
+      ]) {
+        assertDenied(run(repo.work, cmd), undefined, `F4/W2-F2-N3/N1 must deny push: ${cmd}`);
+      }
     }
   });
 });
