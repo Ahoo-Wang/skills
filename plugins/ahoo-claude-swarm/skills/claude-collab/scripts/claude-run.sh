@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
-# claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
+# claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-b BUDGET] [-s SCHEMA] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
 # Unified OS-sandboxed runner for local Claude Code CLI (macOS bash 3.2 compatible) with auto-telemetry.
 #
-# stdout is one line, `<status> <receipt.json>`, or nothing when claude was not launched because of 1 or 64.
+# stdout is one line, `<status> <receipt.json>`, or nothing when this run has no receipt: claude was not launched because of
+# 1 or 64, or lib/receipt.py failed after it had ended (1). That leaves no receipt.json or settings.json in OUTDIR, not even
+# those of an earlier run. Only a call that is refused before any script of this plugin is asked, as for a wrong option, a
+# missing python3 or an unfit tree, leaves OUTDIR alone. One that is refused with 76 has a receipt.json of its own, and what
+# else was there stays.
 # Exit codes:
 #   0  - status ok, and no circuit breaker is in the way
-#   1  - any other status, or an internal error
+#   1  - any other status, or an internal error, such as a script of this plugin that is missing, was cut short or gave no
+#        answer: that it exits with 0 is none
 #   64 - invalid usage, a tree that is not fit for a review, a session that another role began, a scope that
 #        circuit-breaker.py cannot tell (pass -B), or a name in AHOO_SWARM_PASS_ENV that claude-exec.py refuses
 #   76 - circuit breaker: `breaker_refused` when claude was not launched, else the status of the finished run
 #
-# -b is what this very run may spend: a resumed session gets that on top of what it has cost already.
+# The model, the effort and the time limit are those of the role, and no option changes them. -b is what this very run may
+# spend: a resumed session gets that on top of what it has cost already. -T takes one of the four tiers, and without it
+# the receipt says `unspecified`, unless a slice knows better.
+#
+# AHOO_SWARM_STATE_DIR is where the global ledger is. When that is set to nothing, the rows that this script writes itself
+# (runs.jsonl) go only into the ledger of the repository. It says nothing about what other scripts write.
 #
 # claude gets only the environment variables that claude-exec.py knows. AHOO_SWARM_PASS_ENV names more, separated by
 # commas, but no tokens of a forge, no credentials of a cloud, and nothing that changes the thinking.
@@ -19,9 +29,10 @@
 # variable like KUBECONFIG has moved elsewhere, and what the symbolic links in them lead to. AHOO_SWARM_DENY_READ
 # adds paths to these, separated by colons: absolute, starting with ~/, or relative to -C DIR.
 # review, rereview and audit are blind as well: they may not read $GITDIR/collab, where other runs left their word, nor
-# the global ledgers, their own OUTDIR and what other sessions of claude have left in its directory ($CLAUDE_CONFIG_DIR,
-# else ~/.claude): projects, history.jsonl, file-history, plans, todos and tasks; nor, in a tree that review-tree.sh made,
-# the repository and the worktree of the author. What somebody has copied elsewhere, as to /tmp, is not covered.
+# the global ledgers (that below $HOME too, whatever AHOO_SWARM_STATE_DIR says), their own OUTDIR and what other sessions of
+# claude have left in its directory ($CLAUDE_CONFIG_DIR, else ~/.claude): projects, history.jsonl, file-history, plans,
+# todos and tasks; nor, in a tree that review-tree.sh made, the repository and the worktree of the author. What somebody has
+# copied elsewhere, as to /tmp, is not covered. lib/sandbox.py has the lists.
 set -euo pipefail
 
 # All that follows is one function, which is called in the last line. So bash has read this file to its end before anything
@@ -32,9 +43,10 @@ main() {
 
 usage() {
   cat >&2 <<'EOF'
-Usage: claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-m MODEL] [-e EFFORT] [-b BUDGET] [-s SCHEMA] [-t LIMIT] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
+Usage: claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-b BUDGET] [-s SCHEMA] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
 Roles: architect | review | rereview | implement | audit
-Tiers: T1-trivial | T2-localized | T3-cross-file | T4-high-risk | unspecified
+Tiers: T1-trivial | T2-localized | T3-cross-file | T4-high-risk
+Every role runs claude-opus-5-6 with --effort xhigh, up to a time limit of its own.
 EOF
   exit 64
 }
@@ -47,36 +59,36 @@ SLICE_CHECK="$SCRIPT_DIR/slice-check.py"
 CB="$SCRIPT_DIR/circuit-breaker.py"
 CLAUDE_EXEC="$SCRIPT_DIR/claude-exec.py"
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
-PLUGIN_JSON=''
-for candidate in \
-  "$PLUGIN_ROOT/plugin.json" \
-  "$PLUGIN_ROOT/.antigravity-plugin/plugin.json" \
-  "$PLUGIN_ROOT/.claude-plugin/plugin.json" \
-  "$PLUGIN_ROOT/.codex-plugin/plugin.json"; do
-  if [ -f "$candidate" ]; then
-    PLUGIN_JSON=$candidate
-    break
-  fi
-done
+PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
+[ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
+[ -f "$PLUGIN_JSON" ] || PLUGIN_JSON=''
 PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-# Empty when neither variable is set: then there is no global ledger, only the one of the repository.
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
+# Empty when AHOO_SWARM_STATE_DIR is set to nothing, or is not set and there is no HOME either: then the runs.jsonl rows of
+# this script go into no global ledger, only into the one of the repository.
+DEFAULT_STATE_DIR="${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 
-PROMPT='' OUT='' CWD=$PWD SID='' MODEL_OVR='' EFFORT_OVR='' CAP_OVR='' SCHEMA='' LIMIT_OVR=''
+PROMPT='' OUT='' CWD=$PWD SID='' CAP_OVR='' SCHEMA=''
 TIER='unspecified' SLICE_ID='' BRANCH_OVR='' BASE_OVR='' SLICE_FILE=''
 ADD=()
-while getopts 'p:o:C:r:m:e:b:s:t:T:S:B:M:l:a:' f; do
+while getopts 'p:o:C:r:b:s:T:S:B:M:l:a:' f; do
   case "$f" in
     p) PROMPT=$OPTARG ;;
     o) OUT=$OPTARG ;;
     C) CWD=$OPTARG ;;
     r) SID=$OPTARG ;;
-    m) MODEL_OVR=$OPTARG ;;
-    e) EFFORT_OVR=$OPTARG ;;
     b) CAP_OVR=$OPTARG ;;
     s) SCHEMA=$OPTARG ;;
-    t) LIMIT_OVR=$OPTARG ;;
-    T) TIER=$OPTARG ;;
+    T)
+      # The receipt would carry any other label into the ledgers, where no report knows it.
+      case "$OPTARG" in
+        T1-trivial|T2-localized|T3-cross-file|T4-high-risk) TIER=$OPTARG ;;
+        *)
+          echo "ERROR: -T TIER must be T1-trivial, T2-localized, T3-cross-file or T4-high-risk, not '$OPTARG'" >&2
+          exit 64
+          ;;
+      esac
+      ;;
     S) SLICE_ID=$OPTARG ;;
     B) BRANCH_OVR=$OPTARG ;;
     M) BASE_OVR=$OPTARG ;;
@@ -85,6 +97,9 @@ while getopts 'p:o:C:r:m:e:b:s:t:T:S:B:M:l:a:' f; do
     *) usage ;;
   esac
 done
+# getopts stops at the first word that is no option, and would leave out what follows it, such as -l, -B or -b.
+shift $((OPTIND - 1))
+[ $# -eq 0 ] || usage
 
 [ -n "$PROMPT" ] && [ -f "$PROMPT" ] || { echo "ERROR: -p PROMPT file is required" >&2; exit 64; }
 [ -n "$OUT" ] || { echo "ERROR: -o OUTDIR is required" >&2; exit 64; }
@@ -98,14 +113,15 @@ SLICE_ABS=''
 if [ -n "$SLICE_FILE" ]; then
   [ -f "$SLICE_FILE" ] || { echo "ERROR: slice file not found: $SLICE_FILE" >&2; exit 64; }
   SLICE_ABS=$(cd "$(dirname "$SLICE_FILE")" && pwd -P)/$(basename "$SLICE_FILE")
-  # Validate slice.json BEFORE launching any paid Claude invocation (fail closed with exit 64).
-  python3 -B -I -S "$SLICE_CHECK" validate "$SLICE_ABS" || exit 64
+  # Whether it is valid is asked further below, of the copy of slice-check.py that this run makes.
   if [ -z "$SLICE_ID" ]; then
     SLICE_ID=$(jq -r 'if (.slice_id | type) == "string" and (.slice_id | length) > 0 then .slice_id else "" end' "$SLICE_ABS" 2>/dev/null || echo "")
   fi
 fi
 
+# One model and one effort for every role: a receipt of anything else could approve nothing.
 MODEL=claude-opus-5-6
+EFFORT=xhigh
 TOOLS=Read,Bash
 MODE=dontAsk
 RO=1
@@ -135,19 +151,14 @@ case "$ROLE" in
   *) usage ;;
 esac
 
-[ -z "$MODEL_OVR" ] || MODEL=$MODEL_OVR
-EFFORT=${EFFORT_OVR:-xhigh}
 [ -z "$CAP_OVR" ] || CAP=$CAP_OVR
-[ -z "$LIMIT_OVR" ] || LIMIT=$LIMIT_OVR
-
-# One model and one effort for every role: a receipt of anything else could approve nothing.
-if [ "$MODEL" != claude-opus-5-6 ]; then
-  echo "ERROR: model '$MODEL' is not allowed; every role runs claude-opus-5-6 with --effort xhigh" >&2
-  exit 64
-fi
-if [ "$EFFORT" != xhigh ]; then
-  echo "ERROR: effort '$EFFORT' is not allowed; every role runs claude-opus-5-6 with --effort xhigh" >&2
-  exit 64
+# For doctor.sh and the tests only: a run that counts has the limit of its role.
+if [ -n "${AHOO_SWARM_TEST_LIMIT:-}" ]; then
+  if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != 1 ]; then
+    echo "ERROR: AHOO_SWARM_TEST_LIMIT requires AHOO_SWARM_NO_TELEMETRY=1" >&2
+    exit 64
+  fi
+  LIMIT=$AHOO_SWARM_TEST_LIMIT
 fi
 
 # Whatever cannot be used is refused before anything is written or paid for.
@@ -156,10 +167,25 @@ if [[ "$CAP" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   case "$CAP" in *[1-9]*) cap_ok=1 ;; esac
 fi
 [ "$cap_ok" = 1 ] || { echo "ERROR: -b BUDGET must be a positive number of USD, not '$CAP'" >&2; exit 64; }
-python3 -B -I -S "$CLAUDE_EXEC" check --limit "$LIMIT" --pass-env "${AHOO_SWARM_PASS_ENV:-}" || exit $?
 
-mkdir -p "$OUT"
-OUT=$(cd "$OUT" && pwd -P)
+# The real path of a directory that may not exist yet.
+real_dir() {
+  local dir rest=''
+  dir=$(python3 -B -I -S -c 'import os, sys; sys.stdout.buffer.write(os.fsencode(os.path.realpath(sys.argv[1])) + b"\n")' "$1") || return 1
+  [ -n "$dir" ] || return 1
+  # The part that exists is named as pwd does it, like every path that this one is compared with.
+  while [ ! -d "$dir" ]; do
+    rest="/${dir##*/}$rest"
+    dir=${dir%/*}
+    dir=${dir:-/}
+  done
+  dir=$(cd "$dir" && pwd -P) || return 1
+  dir=${dir%/}$rest
+  printf '%s\n' "${dir:-/}"
+}
+
+# Made only further below, so that a run which is refused before that leaves no directory behind.
+OUT=$(real_dir "$OUT") || { echo "ERROR: cannot resolve -o OUTDIR" >&2; exit 1; }
 CWD_ORIG=$CWD
 CWD=$(cd "$CWD" && pwd -P)
 PROMPT_ABS=$(cd "$(dirname "$PROMPT")" && pwd -P)/$(basename "$PROMPT")
@@ -186,44 +212,6 @@ esac
 REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null || echo "")
 [ -z "$REPO_ROOT" ] || REPO_ROOT=$(cd "$REPO_ROOT" 2>/dev/null && pwd -P) || REPO_ROOT=''
 [ "$REPO_ROOT" != "$CWD" ] || REPO_ROOT=''
-
-# claude sets the `env` of its settings files after it has started, so what is unset below would come back from there and
-# cap the thinking or turn it off, as alwaysThinkingEnabled does, while the receipt still says what --effort was. A file
-# that is no JSON is not applied.
-for sf in \
-  "${claude_home:+$claude_home/settings.json}" \
-  "${claude_home:+$claude_home/settings.local.json}" \
-  "$CWD/.claude/settings.json" \
-  "$CWD/.claude/settings.local.json" \
-  "${REPO_ROOT:+$REPO_ROOT/.claude/settings.json}" \
-  "${REPO_ROOT:+$REPO_ROOT/.claude/settings.local.json}"; do
-  [ -n "$sf" ] && [ -f "$sf" ] && [ -r "$sf" ] || continue
-  thinking=$(jq -r '
-    def is_truthy:
-      if type == "boolean" then .
-      elif type == "number" then . != 0
-      elif type == "string" then (ascii_downcase | . == "1" or . == "true" or . == "yes" or . == "on")
-      else false end;
-    objects |
-    (if (.env | type) == "object" then .env else {} end) as $vars |
-    if .alwaysThinkingEnabled == false then "always_thinking_off"
-    elif ($vars.MAX_THINKING_TOKENS | . != null and (tostring | length) > 0) then "max_thinking_tokens"
-    elif ($vars.CLAUDE_CODE_DISABLE_THINKING | is_truthy) then "disable_thinking"
-    elif ($vars.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING | is_truthy) then "disable_adaptive_thinking"
-    else empty end
-  ' "$sf" 2>/dev/null) || continue
-  case "$thinking" in
-    always_thinking_off) thinking="alwaysThinkingEnabled=false, which disables thinking under --effort $EFFORT" ;;
-    max_thinking_tokens) thinking="env.MAX_THINKING_TOKENS, which overrides --effort $EFFORT" ;;
-    disable_thinking) thinking="env.CLAUDE_CODE_DISABLE_THINKING, which disables thinking under --effort $EFFORT" ;;
-    disable_adaptive_thinking)
-      thinking="env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING, which disables adaptive thinking under --effort $EFFORT"
-      ;;
-    *) continue ;;
-  esac
-  echo "ERROR: Claude settings file $sf sets $thinking; remove it before running claude-run.sh" >&2
-  exit 64
-done
 
 IN_GIT=0
 ISOLATED=0
@@ -337,8 +325,30 @@ RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { 
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
 # An implement run says there that it is at work, for the hooks. `record` removes it, and this does when nothing is recorded.
 LEASE_FILE=''
-trap 'rm -rf "$SCRATCH" "$RUNNER_STATE"; [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true' EXIT
+# However this run ends before it has a receipt of its own, what an earlier run has left in the same $OUT must not pass for
+# its outcome, least of all a receipt that approves something.
+OUT_STALE=1
+cleanup() {
+  [ "$OUT_STALE" = 0 ] || [ -z "$OUT" ] || rm -f -- "$OUT/settings.json" "$OUT/receipt.json" || true
+  rm -rf "$SCRATCH" "$RUNNER_STATE"
+  [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true
+}
+trap cleanup EXIT
 ! command -v chmod >/dev/null 2>&1 || chmod 700 "$RUNNER_STATE" # as mktemp has made it already
+
+# Ends the run with 1.
+abort() {
+  [ -z "${1:-}" ] || echo "ERROR: $1" >&2
+  exit 1
+}
+
+# Calls a script that says nothing when all is well: 64 stays 64, and any other failure is an internal error.
+ask() {
+  local rc=0
+  python3 -B -I -S "$@" || rc=$?
+  [ "$rc" -ne 64 ] || exit 64
+  [ "$rc" -eq 0 ] || abort "${1##*/} $2 did not complete (exit code $rc); claude was not launched"
+}
 
 # From here on this run calls copies of the scripts. An upgrade of the plugin replaces the installed ones in place, also
 # while claude is at work, and then `record` would be of another version than the `preflight` that wrote its ticket.
@@ -351,18 +361,74 @@ RUNTIME_SCHEMAS="$RUNTIME_DIR/skills/claude-collab/schemas"
 # Copies the file $1 to $2, or ends the run before anything is paid for. Not every PATH has a cp.
 snapshot_file() {
   if [ ! -f "$1" ] || ! cat <"$1" >"$2"; then
-    echo "ERROR: cannot copy $1 for this run; is the plugin installed completely?" >&2
-    exit 1
+    abort "cannot copy $1 for this run; is the plugin installed completely?"
   fi
 }
 
-mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || { echo "ERROR: cannot create $RUNTIME_DIR" >&2; exit 1; }
-for name in circuit-breaker.py slice-check.py claude-exec.py; do
-  snapshot_file "$SCRIPT_DIR/$name" "$RUNTIME_SCRIPTS/$name"
-done
-for name in push-gate.py change-evidence.py; do
-  [ ! -e "$SCRIPT_DIR/$name" ] || snapshot_file "$SCRIPT_DIR/$name" "$RUNTIME_SCRIPTS/$name"
-done
+mkdir -p "$RUNTIME_SCRIPTS" "$RUNTIME_SCHEMAS" || abort "cannot create $RUNTIME_DIR"
+# Every module beside this script and in the directories below, because they load each other from there. A link may lead to
+# another place in the plugin, but not out of it. None of the scripts that this run calls may be empty or cut short: python3
+# has nothing to say against such a file and exits 0.
+python3 -B -I -S - "$SCRIPT_DIR" "$RUNTIME_SCRIPTS" "$PLUGIN_ROOT" \
+  circuit-breaker.py slice-check.py claude-exec.py lib/sandbox.py lib/receipt.py <<'PY' || abort
+import os
+import stat
+import sys
+
+source, target, plugin = sys.argv[1:4]
+
+
+def fail(path, why):
+    sys.stderr.write("ERROR: cannot copy %s for this run (%s); is the plugin installed completely?\n" % (path, why))
+    sys.exit(1)
+
+
+def inside(path):
+    """The real path of something that has to lie in the plugin."""
+    real = os.path.realpath(path)
+    if not real.startswith(os.path.realpath(plugin).rstrip("/") + "/"):
+        fail(path, "it leads out of the plugin")
+    return real
+
+
+def copy_modules(directory, copy, above):
+    real = inside(directory)
+    if real in above:
+        fail(directory, "it leads back to where it lies")
+    os.makedirs(copy, exist_ok=True)
+    for name in sorted(os.listdir(real)):
+        path = os.path.join(directory, name)
+        if name.startswith(".") or name == "__pycache__":
+            continue
+        if os.path.isdir(path):
+            copy_modules(path, os.path.join(copy, name), above + [real])
+        elif name.endswith(".py"):
+            module = inside(path)
+            if not stat.S_ISREG(os.stat(module).st_mode):
+                fail(path, "it is no file")
+            with open(module, "rb") as f:
+                text = f.read()
+            with open(os.path.join(copy, name), "xb") as f:
+                f.write(text)
+
+
+try:
+    copy_modules(source, target, [])
+except OSError as exc:
+    fail(exc.filename or source, exc.strerror or type(exc).__name__)
+# lib/*.py print a marker, which is looked for below. The others print none, so they have to end whole.
+ENDS = tuple(b'\nif __name__ == "__main__":\n    sys.exit(main(%s))\n' % a for a in (b"", b"sys.argv[1:]"))
+for name in sys.argv[4:]:
+    copy = os.path.join(target, name)
+    if not os.path.isfile(copy):
+        fail(os.path.join(source, name), "it is missing")
+    with open(copy, "rb") as f:
+        text = f.read()
+    if not text:
+        fail(os.path.join(source, name), "it is empty")
+    if not name.startswith("lib/") and not text.endswith(ENDS):
+        fail(os.path.join(source, name), "it was cut short")
+PY
 DEFAULT_SCHEMA="$SCRIPT_DIR/../schemas/findings.json"
 [ ! -e "$DEFAULT_SCHEMA" ] || snapshot_file "$DEFAULT_SCHEMA" "$RUNTIME_SCHEMAS/findings.json"
 # Whatever -s has named: claude is asked for the very text that the receipt has the digest of.
@@ -376,7 +442,7 @@ if [ -n "$SCHEMA_ABS" ]; then
   SCHEMA_SHA=$(shasum -a 256 <"$SCHEMA_ABS" | awk '{print $1}')
 fi
 if [ -n "$PLUGIN_JSON" ] && [ -f "$PLUGIN_JSON" ]; then
-  mkdir -p "$RUNTIME_DIR/.antigravity-plugin" || { echo "ERROR: cannot create $RUNTIME_DIR/.antigravity-plugin" >&2; exit 1; }
+  mkdir -p "$RUNTIME_DIR/.antigravity-plugin" || abort "cannot create $RUNTIME_DIR/.antigravity-plugin"
   snapshot_file "$PLUGIN_JSON" "$RUNTIME_DIR/.antigravity-plugin/plugin.json"
   # It may have been replaced since it was read above, and the receipt names the version of the copies.
   PLUGIN_VER=$(jq -r '.version // "unknown"' "$RUNTIME_DIR/.antigravity-plugin/plugin.json" 2>/dev/null || echo "unknown")
@@ -386,6 +452,25 @@ fi
 CB="$RUNTIME_SCRIPTS/circuit-breaker.py"
 SLICE_CHECK="$RUNTIME_SCRIPTS/slice-check.py"
 CLAUDE_EXEC="$RUNTIME_SCRIPTS/claude-exec.py"
+SANDBOX_PY="$RUNTIME_SCRIPTS/lib/sandbox.py"
+RECEIPT_PY="$RUNTIME_SCRIPTS/lib/receipt.py"
+
+# What only these scripts can judge of the arguments. Nothing is written to $OUT or paid for yet.
+ask "$CLAUDE_EXEC" check --limit "$LIMIT" --pass-env "${AHOO_SWARM_PASS_ENV:-}"
+[ -z "$SLICE_ABS" ] || ask "$SLICE_CHECK" validate "$SLICE_ABS"
+
+# An exit code of 0 alone proves nothing: also a file that is not empty, but was cut short, exits 0. So the last thing that
+# each command of lib/sandbox.py and lib/receipt.py does is to print a marker, and without that the run ends.
+helper_rc=0
+helper_out=$(python3 -B -I -S "$SANDBOX_PY" check-thinking \
+  --effort="$EFFORT" --cwd="$CWD" --claude-home="$claude_home" --repo-root="$REPO_ROOT") || helper_rc=$?
+[ "$helper_rc" -ne 64 ] || exit 64
+if [ "$helper_rc" -ne 0 ] || [ "$helper_out" != SANDBOX_THINKING_OK ]; then
+  abort "lib/sandbox.py check-thinking did not complete (exit code $helper_rc); claude was not launched"
+fi
+
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd -P)
 
 # What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
 lock_file() {
@@ -439,15 +524,20 @@ if [ "$IN_GIT" = 1 ]; then
     ${lease_args[@]+"${lease_args[@]}"} \
     --ticket "$CB_TICKET" \
     --receipt "$OUT/receipt.json" || cb_rc=$?
-  if [ "$cb_rc" -ne 0 ]; then
+  if [ "$cb_rc" -eq 76 ]; then
+    OUT_STALE=0 # the receipt is that of this refusal
     lock_file "$OUT/receipt.json"
     # An earlier run may have left these, but never as a link. Whoever cannot lock them still has to learn of the refusal.
     for name in settings.json raw.json stderr.log session_id; do
       [ -L "$OUT/$name" ] || lock_file "$OUT/$name" || true
     done
-    [ "$cb_rc" -ne 76 ] || printf 'breaker_refused %s\n' "$OUT/receipt.json"
-    exit "$cb_rc"
+    printf 'breaker_refused %s\n' "$OUT/receipt.json"
+    exit 76
   fi
+  [ "$cb_rc" -ne 64 ] || exit 64
+  # Whoever is let through has a ticket. Without one, nobody has asked, and nobody could count this run.
+  [ "$cb_rc" -eq 0 ] && [ "$(jq -r type "$CB_TICKET" 2>/dev/null || true)" = object ] \
+    || abort "circuit-breaker.py preflight did not complete (exit code $cb_rc); claude was not launched"
 
   # The slice that preflight matched knows its tier better than the -T label of this call.
   SLICE_TIER=$(jq -r 'if (.routing.tier | type) == "string" then .routing.tier else "" end' "$CB_TICKET" 2>/dev/null || echo "")
@@ -463,8 +553,12 @@ ORIGIN=$ROLE
 if [ "$IS_RESUME" = 1 ]; then
   ORIGIN=unknown
   if command -v python3 >/dev/null 2>&1; then
+    helper_rc=0
     ORIGIN=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" session-origin \
-      --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}")
+      --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}") || helper_rc=$?
+    [ "$helper_rc" -ne 64 ] || exit 64
+    [ "$helper_rc" -eq 0 ] && [ -n "$ORIGIN" ] \
+      || abort "circuit-breaker.py session-origin did not complete (exit code $helper_rc); claude was not launched"
   fi
   case "$ROLE:$ORIGIN" in
     rereview:review|architect:architect|implement:implement) ;;
@@ -485,496 +579,54 @@ if [ "$IS_RESUME" = 1 ]; then
   esac
 fi
 
-# Build OS sandbox denyWrite list: sandbox is the real read-only boundary, not --permission-mode plan.
-deny=("$RUNNER_STATE")
-[ -z "$GITDIR" ] || deny+=("$GITDIR")
-[ "$ISOLATED" = 0 ] || deny+=("$WT_GITDIR") # not below $GITDIR, as that of a linked worktree is
+# What the OS sandbox and the built-in tools are denied goes into $OUT/settings.json: sandbox.py knows what, and for whom.
+add_args=()
 for d in ${ADD[@]+"${ADD[@]}"}; do
   d_abs=$(cd "$d" && pwd -P)
-  deny+=("$d_abs")
+  add_args+=(--add-dir="$d_abs")
 done
-[ "$RO" = 0 ] || deny+=("$CWD")
-
-# Prints the absolute path $1 without empty, `.` and `..` segments.
-lexical_path() {
-  local rest="$1/" seg out=''
-  while [ -n "$rest" ]; do
-    seg=${rest%%/*}
-    rest=${rest#*/}
-    case "$seg" in
-      ''|.) ;;
-      ..) out=${out%/*} ;;
-      *) out=$out/$seg ;;
-    esac
-  done
-  printf '%s\n' "${out:-/}"
-}
-
-# Prints what the symbolic link $1 holds. Not every PATH has a readlink.
-read_symlink() {
-  if command -v readlink >/dev/null 2>&1; then
-    readlink "$1" 2>/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -B -I -S -c 'import os, sys; print(os.readlink(sys.argv[1]))' "$1" 2>/dev/null
-  else
-    return 1
-  fi
-}
-
-# Prints the absolute path $1 with its symbolic links followed, as far as it exists.
-physical_path() {
-  local p="$1" rest='' dir link hops=0
-  while [ "$p" != "/" ]; do
-    case "$p" in */) p=${p%/}; continue ;; esac
-    if dir=$(cd -P -- "$p" 2>/dev/null && pwd -P); then
-      p=$dir
-      break
-    fi
-    if [ -L "$p" ] && [ "$hops" -lt 40 ] && link=$(read_symlink "$p") && [ -n "$link" ]; then
-      hops=$((hops + 1))
-      case "$link" in
-        /*) p=$link ;;
-        *) p=${p%/*}/$link ;;
-      esac
-      continue
-    fi
-    rest=/${p##*/}$rest
-    p=${p%/*}
-    p=${p:-/}
-  done
-  lexical_path "$p$rest"
-}
-
-# Device nodes under /dev (e.g. KUBECONFIG=/dev/null) must never be denied: tools like git open /dev/null at startup.
-is_dev_path() {
-  case "$1" in
-    /dev|/dev/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-# Adds the absolute path $1 to the denyRead list, and where it leads to, because the OS sandbox sees only that. The
-# built-in tools of claude see only the name: on a Mac, /tmp/x and /var/x are names of what is in /private as well.
-# Whatever leads to / is skipped (it would deny the whole filesystem), and /dev/* is skipped too.
-deny_read=()
-add_deny_read() {
-  local logical physical alias_path
-  logical=$(lexical_path "$1")
-  physical=$(physical_path "$1")
-  if [ "$logical" = "/" ] || [ "$physical" = "/" ]; then
-    printf 'WARNING: skipping denyRead path resolving to /: %s\n' "$1" >&2
-    return 0
-  fi
-  if is_dev_path "$logical" || is_dev_path "$physical"; then
-    return 0
-  fi
-  deny_read+=("$logical")
-  [ "$physical" = "$logical" ] || deny_read+=("$physical")
-  case "$physical" in
-    /private/tmp/*|/private/var/*)
-      alias_path=${physical#/private}
-      if [ "$alias_path" != "$logical" ] && [ "$(physical_path "$alias_path")" = "$physical" ]; then
-        deny_read+=("$alias_path")
-      fi
-      ;;
-  esac
-}
-
-# The same for a path as a user writes it: `~` is $HOME, and leads nowhere without one, and a relative path starts at
-# -C DIR. `~name` is a file of that name.
-add_user_path() {
-  local entry="$1"
-  case "$entry" in
-    '') return 0 ;;
-    /*) ;;
-    '~'|'~/'*)
-      [ -n "$HOME_DIR" ] || return 0
-      entry=$HOME_DIR${entry#'~'}
-      ;;
-    *) entry=$CWD/$entry ;;
-  esac
-  add_deny_read "$entry"
-}
-
-# The same for each path of a list that is separated by colons.
-add_user_paths() {
-  local rest="$1:" entry
-  while [ -n "$rest" ]; do
-    entry=${rest%%:*}
-    rest=${rest#*:}
-    add_user_path "$entry"
-  done
-}
-
-# The first one is the real path. TMPDIR may name it by another one, like /var/folders/... on a Mac.
-add_deny_read "$RUNNER_STATE"
-case "$RUNNER_STATE_RAW" in
-  /*) ;;
-  *) RUNNER_STATE_RAW=$PWD/$RUNNER_STATE_RAW ;;
-esac
-add_deny_read "$RUNNER_STATE_RAW"
-
-if [ -z "$HOME_DIR" ]; then
-  echo "WARNING: HOME is unset; default home credential stores are not denied" >&2
-else
-  for store in \
-    .gradle/gradle.properties \
-    .m2/settings.xml \
-    .m2/settings-security.xml \
-    .ssh \
-    .aws \
-    .gnupg \
-    .netrc \
-    .npmrc \
-    .pypirc \
-    .docker/config.json \
-    .kube \
-    .config/gh \
-    .config/gitea \
-    .git-credentials \
-    .config/git/credentials \
-    .azure \
-    .config/gcloud \
-    .vault-token; do
-    add_deny_read "$HOME_DIR/$store"
-  done
+# This run is let through, so what an earlier one has left in the same $OUT goes before claude starts.
+rm -f -- "$OUT/settings.json" "$OUT/receipt.json"
+helper_rc=0
+helper_out=$(python3 -B -I -S "$SANDBOX_PY" build-settings \
+  --out="$OUT" \
+  --role="$ROLE" \
+  --read-only="$RO" \
+  --effort="$EFFORT" \
+  --pwd="$PWD" \
+  --cwd="$CWD" \
+  --cwd-as-given="$CWD_ORIG" \
+  --scratch="$SCRATCH" \
+  --scratch-as-given="$SCRATCH_RAW" \
+  --runner-state="$RUNNER_STATE" \
+  --runner-state-as-given="$RUNNER_STATE_RAW" \
+  --home="$HOME_DIR" \
+  --claude-home="$claude_home" \
+  --state-dir="$STATE_DIR" \
+  --gitdir="$GITDIR" \
+  --wt-gitdir="$WT_GITDIR" \
+  --isolated="$ISOLATED" \
+  --session-id="$SID" \
+  --resume="$IS_RESUME" \
+  ${add_args[@]+"${add_args[@]}"}) || helper_rc=$?
+if [ "$helper_rc" -ne 0 ] || [ "$helper_out" != SANDBOX_SETTINGS_OK ] \
+  || [ ! -f "$OUT/settings.json" ] || [ -L "$OUT/settings.json" ]; then
+  abort "lib/sandbox.py build-settings did not write $OUT/settings.json (exit code $helper_rc); claude was not launched"
 fi
 
-# The same stores where a variable of their tool has moved them.
-[ -z "${GRADLE_USER_HOME:-}" ] || add_user_path "$GRADLE_USER_HOME/gradle.properties"
-add_user_paths "${KUBECONFIG:-}"
-add_user_path "${AWS_SHARED_CREDENTIALS_FILE:-}"
-add_user_path "${AWS_CONFIG_FILE:-}"
-[ -z "${DOCKER_CONFIG:-}" ] || add_user_path "$DOCKER_CONFIG/config.json"
-add_user_path "${GH_CONFIG_DIR:-}"
-
-add_user_paths "${AHOO_SWARM_DENY_READ:-}"
-
-case "$CWD_ORIG" in
-  /*) CWD_LOGICAL=$(lexical_path "$CWD_ORIG") ;;
-  *) CWD_LOGICAL=$(lexical_path "$PWD/$CWD_ORIG") ;;
-esac
-
-# Denies the absolute path $1. Below -C DIR it has another name as well when a symbolic link led there.
-add_deny_read_here() {
-  add_deny_read "$1"
-  case "$1" in
-    "$CWD/"*) [ "$CWD_LOGICAL" = "$CWD" ] || add_deny_read "$CWD_LOGICAL/${1#"$CWD"/}" ;;
-  esac
-}
-
-# A review is worth something only when it is blind: to what other reviewers found, and to what the author asked for and
-# answered. This comes before the search below, which then finds the runs, slices and breakers that are links as well.
-if [ "$IN_GIT" = 1 ]; then
-  case "$ROLE" in
-    review|rereview|audit) add_deny_read_here "$GITDIR/collab" ;;
-  esac
-fi
-
-# A symbolic link in a denied directory may lead out of it, to a file that no rule covers yet. This looks at the
-# entries of each directory (runs, slices and breakers first and bulk last, else by name, for deterministic coverage),
-# the upper levels first, and follows no link to look further. The breadth-first search has two queues
-# (collections.deque): subdirectories that usually hold bulk, such as caches, logs, evidence and sessions, wait with
-# everything below them until all others were read. They are not left out, because credentials lie there as well
-# (~/.aws/sso/cache). Both queues share one budget of 1000 entries, and a warning says when it ran out with something
-# still unread. Virtual environments of Python (gcloud keeps one next to its
-# credentials) are left out: their links lead to the python3 of this machine, which claude has to be able to run.
-# Targets under /dev or covering $CWD or $SCRATCH (including their ancestors) are skipped so a symlink cannot break
-# the worktree or scratch directory.
-case "$SCRATCH_RAW" in
-  /*) SCRATCH_LOGICAL=$(lexical_path "$SCRATCH_RAW") ;;
-  *) SCRATCH_LOGICAL=$(lexical_path "$PWD/$SCRATCH_RAW") ;;
-esac
-if command -v python3 >/dev/null 2>&1; then
-  LINK_TARGETS="$RUNNER_STATE/link-targets"
-  python3 -B -I -S - "$CWD" "$SCRATCH" "$SCRATCH_LOGICAL" "${deny_read[@]}" >"$LINK_TARGETS" <<'PY' || { echo "ERROR: cannot look for symbolic links in the denied directories" >&2; exit 1; }
-import collections
-import os
-import sys
-
-MAX_DEPTH = 3
-MAX_ENTRIES = 1000
-PRIORITY_DIRS = frozenset({"runs", "slices", "breakers"})
-DEFERRED_DIRS = frozenset({"cache", "http-cache", "logs", "__pycache__", "node_modules", "evidence", "sessions"})
-
-
-def is_dev(path):
-    return path == "/dev" or path.startswith("/dev/")
-
-
-def covers(ancestor, path):
-    ancestor = ancestor.rstrip("/") or "/"
-    path = path.rstrip("/") or "/"
-    return ancestor == "/" or path == ancestor or path.startswith(ancestor + "/")
-
-
-protected = set()
-for p in sys.argv[1:4]:
-    if p:
-        protected.add(os.path.normpath(p))
-        protected.add(os.path.realpath(p))
-
-
-def covers_protected(candidate):
-    return any(covers(candidate, p) for p in protected)
-
-
-def outside_targets(link, names):
-    """Where the link leads, at once and in the end, as far as that is not below one of `names`."""
-    real = os.path.realpath(link)
-    direct = os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(link)))
-    if real == "/" or direct == "/":
-        sys.stderr.write("WARNING: skipping denyRead path resolving to /: %s\n" % link)
-        return
-    if is_dev(real) or is_dev(direct):
-        return
-    if covers_protected(real) or covers_protected(direct):
-        sys.stderr.write(
-            "WARNING: skipping denyRead symlink target covering worktree or scratch: %s -> %s\n"
-            % (link, real)
-        )
-        return
-    for target in dict.fromkeys((direct, real)):
-        if not any(target == name or target.startswith(name.rstrip("/") + "/") for name in names):
-            yield target
-
-
-def scan_order(entry):
-    return 0 if entry.name in PRIORITY_DIRS else 1, entry.name
-
-
-roots = {}  # the real path of each directory, and the names under which it is denied
-for given in sys.argv[4:]:
-    root = os.path.realpath(given)
-    if os.path.isdir(root):
-        roots.setdefault(root, {root}).add(given)
-
-for root, names in roots.items():
-    left = MAX_ENTRIES
-    truncated = False
-    primary = collections.deque([(root, 1)])
-    deferred = collections.deque()
-    while primary or deferred:
-        in_deferred = not primary
-        directory, depth = (deferred if in_deferred else primary).popleft()
-        try:
-            if os.path.lexists(os.path.join(directory, "pyvenv.cfg")):
-                continue
-            with os.scandir(directory) as found:
-                all_entries = sorted(found, key=scan_order)
-        except OSError:
-            continue
-        if len(all_entries) > left:
-            truncated = True
-            entries = all_entries[:left]
-        else:
-            entries = all_entries
-        left -= len(entries)
-        for entry in entries:
-            try:
-                if entry.is_symlink():
-                    for target in outside_targets(entry.path, names):
-                        sys.stdout.buffer.write(os.fsencode(target) + b"\0")
-                elif depth < MAX_DEPTH and entry.is_dir(follow_symlinks=False):
-                    later = in_deferred or entry.name in DEFERRED_DIRS
-                    (deferred if later else primary).append((entry.path, depth + 1))
-            except OSError:
-                continue
-        if left == 0 and truncated:  # not at 0 alone: what is still queued may all be empty
-            break
-    if truncated:
-        sys.stderr.write("WARNING: denyRead symlink scan truncated at %d entries in %s\n" % (MAX_ENTRIES, root))
-PY
-  while IFS= read -r -d '' target; do
-    add_deny_read "$target"
-  done <"$LINK_TARGETS"
-fi
-
-# Whether the directory $1 is one of the paths behind it, or holds one.
-path_covers() {
-  local top=${1%/} one
-  shift
-  for one in "$@"; do
-    case "$one/" in "$top/"*) return 0 ;; esac
-  done
-  return 1
-}
-
-# Denies the absolute path $1, unless that, by the name given or by the real one, would take away the worktree or the
-# scratch directory.
-add_deny_read_beside() {
-  if path_covers "$(lexical_path "$1")" "$CWD" "$CWD_LOGICAL" "$SCRATCH" "$SCRATCH_LOGICAL" \
-    || path_covers "$(physical_path "$1")" "$CWD" "$CWD_LOGICAL" "$SCRATCH" "$SCRATCH_LOGICAL"; then
-    printf 'WARNING: skipping denyRead path covering worktree or scratch: %s\n' "$1" >&2
-    return 0
-  fi
-  add_deny_read "$1"
-}
-
-# Blind as well: in an isolated review tree to the history and the worktree of the author, and everywhere to the global
-# ledgers, to what other sessions of claude have written down, and to the receipt that an earlier run left in $OUT. No
-# links are looked for in these, which may be large.
-case "$ROLE" in
-  review|rereview|audit)
-    if [ "$ISOLATED" = 1 ]; then
-      add_deny_read "$GITDIR"
-      for name in collab-gitdir collab-worktree collab-branch collab-base; do
-        add_deny_read_here "$WT_GITDIR/$name"
-      done
-      if [ -f "$WT_GITDIR/collab-worktree" ]; then
-        wt_author=$(tr -d '\r\n' <"$WT_GITDIR/collab-worktree")
-        [ -z "$wt_author" ] || add_deny_read "$wt_author"
-      fi
-    fi
-
-    case "$STATE_DIR" in
-      '') ;;
-      /*) add_deny_read_beside "$STATE_DIR" ;;
-      *) add_deny_read_beside "$PWD/$STATE_DIR" ;; # where this script writes it
-    esac
-
-    # claude keeps a directory for each working directory, named after its path, with the sessions that ran there. A
-    # review needs only its own session: whoever else worked here may be the author, or another reviewer.
-    #
-    # The name has a dash for every UTF-16 unit that is no ASCII letter or digit. Prints one line per spelling of the
-    # paths; without python3 there is a dash per byte.
-    project_slugs() {
-      python3 -B -I -S -c 'import os, re, sys, unicodedata
-for a in sys.argv[1:]:
-    s = os.fsencode(a).decode("utf-8", "replace")
-    for t in (unicodedata.normalize("NFC", s), s):
-        print(re.sub("[^A-Za-z0-9]", "-", re.sub("[\U00010000-\U0010ffff]", "--", t)))' "$@" 2>/dev/null ||
-        for a in "$@"; do printf '%s' "$a" | LC_ALL=C tr -c 'A-Za-z0-9' '-'; echo; done
-    }
-    # Whether claude keeps the sessions of this working directory in $1: the resumed one lies there, or the name says
-    # so, of which a long one is cut after 200 characters and ends with a hash.
-    is_own_project() {
-      local dir=$1 name=${1##*/} slug
-      [ -d "$dir" ] || return 1
-      if [ "$IS_RESUME" = 1 ] && [ -n "$SID" ]; then
-        case "$SID" in
-          */*) ;;
-          *) [ -f "$dir/$SID.jsonl" ] && return 0 ;;
-        esac
-      fi
-      while IFS= read -r slug; do
-        [ -n "$slug" ] || continue
-        if [ "${#slug}" -le 200 ]; then
-          [ "$name" = "$slug" ] && return 0
-        else
-          case "$name" in
-            "${slug:0:200}"-*) return 0 ;;
-          esac
-        fi
-      done <<<"$own_slugs"
-      return 1
-    }
-    claude_projects=${claude_home:+$claude_home/projects}
-    if [ -n "$claude_projects" ] && [ -d "$claude_projects" ]; then
-      if [ "$ROLE" = audit ]; then
-        add_deny_read_beside "$claude_projects" # it runs with --no-session-persistence
-      else
-        own_slugs=$(project_slugs "$CWD" "$CWD_LOGICAL")
-        for project in "$claude_projects"/*; do
-          [ -e "$project" ] || [ -L "$project" ] || continue
-          if is_own_project "$project"; then
-            for entry in "$project"/* "$project"/.[!.]* "$project"/..?*; do
-              [ -e "$entry" ] || [ -L "$entry" ] || continue
-              case "${entry##*/}" in
-                "$SID"|"$SID.jsonl") ;; # what `rereview -r` goes on with
-                *) add_deny_read_beside "$entry" ;;
-              esac
-            done
-          else
-            add_deny_read_beside "$project"
-          fi
-        done
-      fi
-    fi
-    # What all sessions share: the prompts, the files as they were before each edit, the plans and the task lists.
-    if [ -n "$claude_home" ]; then
-      for store in history.jsonl file-history plans todos tasks; do
-        add_deny_read_beside "$claude_home/$store"
-      done
-    fi
-
-    # Its prompt comes by stdin, and claude itself reads the settings there, which no rule for its tools prevents.
-    add_deny_read_beside "$OUT"
-    ;;
-esac
-
-# denyRead holds for Bash and its child processes, permissions.deny for the built-in tools of claude.
-# There, /path is relative to the project and //path is absolute. The effort is pinned here as well as in the
-# environment of claude below.
-private_file "$OUT/settings.json"
-printf '%s\n' "${deny[@]}" | jq -R . | jq -s --arg tmp "$SCRATCH" --arg effort "$EFFORT" '
-  (reduce $ARGS.positional[] as $p ([]; if any(.[]; . == $p) then . else . + [$p] end)) as $deny_read |
-  {
-    env: { CLAUDE_CODE_EFFORT_LEVEL: $effort },
-    sandbox: {
-      enabled: true,
-      failIfUnavailable: true,
-      autoAllowBashIfSandboxed: true,
-      allowUnsandboxedCommands: false,
-      filesystem: { allowWrite: [$tmp], denyWrite: ., denyRead: $deny_read }
-    },
-    permissions: {
-      deny: [
-        $deny_read[] as $p | ("Read", "Grep", "Glob") as $tool |
-        "\($tool)(/\($p))", "\($tool)(/\($p)/**)"
-      ]
-    }
-  }' --args "${deny_read[@]}" >"$OUT/settings.json"
-
-# What the ledgers know of a session that is resumed: how long ago its last run was (to tell a prompt cache that has
-# expired after an hour from one that was invalidated), and what it has cost. session_cost_usd is the sum of a session
-# since it began, so its highest value counts, and the budget of this run comes on top of that.
+# How long ago the last run of a resumed session was, and its budget, which comes on top of what the session has cost.
 RESUME_GAP=null
 EFFECTIVE_CAP=$CAP
 if [ "$IS_RESUME" = 1 ]; then
-  resume_facts=$(python3 -B -I -S - "$SID" "$CAP" "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "${STATE_DIR:+$STATE_DIR/runs.jsonl}" <<'PY'
-import datetime, decimal, json, os, sys
-
-sid, cap = sys.argv[1:3]
-latest = None
-spent = decimal.Decimal(0)
-for path in sys.argv[3:]:
-    if not path or not os.path.isfile(path):
-        continue
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    row = json.loads(line, parse_float=decimal.Decimal)
-                except Exception:
-                    continue
-                if not isinstance(row, dict) or row.get("session_id") != sid:
-                    continue
-                cost = row.get("session_cost_usd")
-                if isinstance(cost, (int, decimal.Decimal)) and not isinstance(cost, bool):
-                    spent = max(spent, decimal.Decimal(cost))
-                try:
-                    ts = datetime.datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))
-                    if ts.tzinfo is None:
-                        ts = ts.replace(tzinfo=datetime.timezone.utc)
-                    if latest is None or ts > latest:
-                        latest = ts
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-gap = "null"
-if latest is not None:
-    gap = max(0, int((datetime.datetime.now(datetime.timezone.utc) - latest).total_seconds()))
-if spent > 0:
-    cap = format((decimal.Decimal(cap) + spent).normalize(), "f")
-print(gap, cap)
-PY
-  ) || resume_facts=''
-  read -r RESUME_GAP EFFECTIVE_CAP <<<"$resume_facts" || true
-  case "$RESUME_GAP" in ''|*[!0-9]*) RESUME_GAP=null ;; esac
-  case "$EFFECTIVE_CAP" in ''|*[!0-9.]*) EFFECTIVE_CAP=$CAP ;; esac
+  helper_rc=0
+  helper_out=$(python3 -B -I -S "$RECEIPT_PY" resume-facts --session="$SID" --cap="$CAP" \
+    "${GITDIR:+$GITDIR/collab/telemetry/runs.jsonl}" "${STATE_DIR:+$STATE_DIR/runs.jsonl}") || helper_rc=$?
+  read -r facts_marker RESUME_GAP EFFECTIVE_CAP <<<"$helper_out" || true
+  case "$RESUME_GAP" in null) ;; ''|*[!0-9]*) facts_marker='' ;; esac
+  case "$EFFECTIVE_CAP" in ''|*[!0-9.]*) facts_marker='' ;; esac
+  if [ "$helper_rc" -ne 0 ] || [ "$facts_marker" != RESUME_FACTS_OK ]; then
+    abort "lib/receipt.py resume-facts did not complete (exit code $helper_rc); claude was not launched"
+  fi
 fi
 
 args=(
@@ -1014,6 +666,17 @@ fp() {
   fi
 }
 
+# Whether $1 is what fp() says: in a repository a SHA-256. The digits are spelled out, because a range such as a-f holds
+# capitals too in some locales.
+is_fp() {
+  if [ "$IN_GIT" != 1 ]; then
+    [ "$1" = non-git ]
+    return
+  fi
+  [ "${#1}" -eq 64 ] || return 1
+  case "$1" in *[!0123456789abcdef]*) return 1 ;; esac
+}
+
 # For implement with -l SLICE_JSON, freeze a validated copy of slice.json and snapshot repo state
 # inside $RUNNER_STATE (write-denied to the agent sandbox) before running claude.
 BEFORE_HEAD=''
@@ -1022,10 +685,14 @@ FROZEN_SLICE="$RUNNER_STATE/slice.json"
 if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   cp "$SLICE_ABS" "$FROZEN_SLICE"
   BEFORE_HEAD=$(git -C "$CWD" rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
-  python3 -B -I -S "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
+  ask "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
+  [ -s "$BEFORE_SNAP" ] || abort "slice-check.py snapshot wrote nothing; claude was not launched"
 fi
 
-before=$(fp) || exit 1
+helper_rc=0
+before=$(fp) || helper_rc=$?
+[ "$helper_rc" -eq 0 ] && is_fp "$before" \
+  || abort "slice-check.py fingerprint did not complete (exit code $helper_rc); claude was not launched"
 # Looked at again, because it may have changed since: the receipt names a commit, and claude reads the files.
 case "$ROLE:$IN_GIT" in
   review:1|rereview:1)
@@ -1067,30 +734,21 @@ rc=0
     -- claude "${args[@]}"
 ) <"$PROMPT_ABS" >"$OUT/raw.json" 2>"$OUT/stderr.log" || rc=$?
 
-status=$(jq -r --arg m "$MODEL" --arg schema "$SCHEMA_ABS" '
-  [(.modelUsage // {}) | keys[] | select(test("opus|sonnet|fable"))] as $k |
-  if .stop_reason == "refusal" then "refused"
-  elif .subtype != "success" then (.subtype // "no_result")
-  elif .is_error == true then "api_error"
-  # A date may follow the name of the model, but no digit: that is another model.
-  elif ($k | length) == 0 or any($k[]; (startswith($m) and (ltrimstr($m) | test("^[0-9]") | not)) | not) then "wrong_model"
-  elif $schema != "" and .structured_output == null then "no_structured_output"
-  else "ok" end
-' "$OUT/raw.json" 2>/dev/null) || status=''
-: "${status:=no_result}"
-
-# A CLI that failed has not finished, whatever it printed before. That it ran another model weighs more than that.
-case "$rc" in
-  0) ;;
-  124|137) [ "$status" = wrong_model ] || status=timeout ;;
-  *) [ "$status" != ok ] || status=cli_error ;;
-esac
+needs_output=0
+[ -z "$SCHEMA_ABS" ] || needs_output=1
+helper_rc=0
+helper_out=$(python3 -B -I -S "$RECEIPT_PY" classify \
+  --raw="$OUT/raw.json" --model="$MODEL" --cli-rc="$rc" --needs-output="$needs_output") || helper_rc=$?
+status=${helper_out#CLASSIFY_OK }
+if [ "$helper_rc" -ne 0 ] || [ -z "$status" ] || [ "$helper_out" != "CLASSIFY_OK $status" ]; then
+  abort "lib/receipt.py classify did not complete (exit code $helper_rc); nothing was recorded, and what claude printed is in $OUT/raw.json"
+fi
 
 if [ "$RO" = 1 ]; then
   after_ok=1
   after=$(fp) || after_ok=0
   # A tree that nobody can look at any more is not the one that was there before.
-  if [ "$after_ok" = 0 ] || [ "$before" != "$after" ]; then
+  if [ "$after_ok" = 0 ] || ! is_fp "$after" || [ "$before" != "$after" ]; then
     status=tree_modified
   fi
 fi
@@ -1104,21 +762,21 @@ esac
 # (even when Claude exited via timeout, api_error, or budget cap, so dirty out-of-scope edits are never silently missed).
 # Exit 2 = scope_violation; any other non-zero = scope_check_error (never misclassified as scope_violation).
 SCOPE_VIOLATED=null
-SCOPE_CHECK=null
+SCOPE_CHECK=''
 if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   sc_rc=0
   python3 -B -I -S "$SLICE_CHECK" check-run "$CWD" "$BEFORE_SNAP" "$BEFORE_HEAD" "$FROZEN_SLICE" || sc_rc=$?
   if [ "$sc_rc" -eq 0 ]; then
     SCOPE_VIOLATED=false
-    SCOPE_CHECK='"ok"'
+    SCOPE_CHECK=ok
   elif [ "$sc_rc" -eq 2 ]; then
     SCOPE_VIOLATED=true
-    SCOPE_CHECK='"violation"'
+    SCOPE_CHECK=violation
     if [ "$status" = "ok" ]; then
       status=scope_violation
     fi
   else
-    SCOPE_CHECK='"error"'
+    SCOPE_CHECK=error
     if [ "$status" = "ok" ]; then
       status=scope_check_error
     fi
@@ -1130,149 +788,55 @@ fi
 CLI_VERSION=$(TMPDIR="$SCRATCH" python3 -B -I -S "$CLAUDE_EXEC" version --cwd "$SCRATCH" 2>/dev/null || echo "unknown")
 [ -n "$CLI_VERSION" ] || CLI_VERSION="unknown"
 
-jq -e . "$OUT/raw.json" >/dev/null 2>&1 || printf '{}\n' >"$OUT/raw.json"
-
 # What HEAD was, and which change that is: computed in one place, so that ship-gate.sh finds the same patch id. A run
 # that was paid for keeps its receipt also when nobody can tell, but that is bound to nothing then.
 BIND=null
 if [ "$IN_GIT" = 1 ]; then
   BIND=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" binding \
-    --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") \
+    --cwd "$CWD" --base "$BASE_REF" --branch "$BRANCH_NAME") || BIND=''
+  [ "$(printf '%s' "$BIND" | jq -r type 2>/dev/null || true)" = object ] \
     || BIND='{"head_sha":null,"tree":"no-head","base_sha":null,"patch_id":"unbound"}'
 fi
 TREE=$(printf '%s' "$BIND" | jq -r '.tree // "non-git"')
 INDEPENDENCE=fresh
 [ "$IS_RESUME" = 0 ] || INDEPENDENCE=resumed
 
-# Outside of a repository there is no breaker, and the receipt says so; inside, `record` adds the field below.
-CIRCUIT=null
-if [ "$IN_GIT" = 0 ]; then
-  CIRCUIT=$(jq -nc --arg no_telemetry "${AHOO_SWARM_NO_TELEMETRY:-0}" '{
-    phase: "record",
-    synthetic: ($no_telemetry == "1"),
-    state: "UNAVAILABLE",
-    tripped: false,
-    rule: null,
-    required_action: null,
-    round: 0,
-    cycle_id: 1,
-    reason: "not a git repository",
-    scope_key: null,
-    breaker_file: null,
-    routing: null,
-    ledger_open: 0
-  }')
-fi
-
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-private_file "$OUT/receipt.json"
-jq --arg ts "$TS" --arg ver "$PLUGIN_VER" --arg repo "$REPO_NAME" --arg branch "$BRANCH_NAME" \
-   --arg tier "$TIER" --arg slice "$SLICE_ID" --arg role "$ROLE" --arg status "$status" \
-   --arg sid "$SID" --arg model "$MODEL" --arg effort "$EFFORT" --argjson bind "$BIND" \
-   --arg independence "$INDEPENDENCE" --arg origin "$ORIGIN" --arg schema_sha "$SCHEMA_SHA" --argjson cli_rc "$rc" \
-   --argjson resume_gap "$RESUME_GAP" --argjson scope_violated "$SCOPE_VIOLATED" --argjson scope_check "$SCOPE_CHECK" \
-   --argjson circuit "$CIRCUIT" --arg cli_version "$CLI_VERSION" '
-  def trimmed: gsub("^\\s+|\\s+$"; "");
-  ((.usage.input_tokens // 0) + (.usage.cache_read_input_tokens // 0) + (.usage.cache_creation_input_tokens // 0)) as $tot_in |
-  {
-    receipt_version: 2,
-    ts: $ts,
-    plugin_version: $ver,
-    repo: $repo,
-    branch: $branch,
-    slice_id: $slice,
-    tier: $tier,
-    role: $role,
-    status: $status,
-    scope_violated: $scope_violated,
-    scope_check: $scope_check,
-    verdict: (.structured_output.verdict // null),
-    session_id: $sid,
-    model: $model,
-    effort: $effort,
-    independence: $independence,
-    session_origin_role: $origin,
-    head_sha: ($bind.head_sha // null),
-    base_sha: ($bind.base_sha // null),
-    tree: ($bind.tree // "non-git"),
-    patch_id: ($bind.patch_id // "non-git"),
-    schema_sha256: (if $schema_sha == "" then null else $schema_sha end),
-    cli_exit_code: $cli_rc,
-    cli_version: $cli_version,
-    resume_gap_sec: $resume_gap,
-    duration_ms: (.duration_ms // 0),
-    session_cost_usd: (.total_cost_usd // 0),
-    input_tokens: (.usage.input_tokens // 0),
-    cache_read_tokens: (.usage.cache_read_input_tokens // 0),
-    cache_creation_tokens: (.usage.cache_creation_input_tokens // 0),
-    cache_hit_pct: (if $tot_in > 0 then ((.usage.cache_read_input_tokens // 0) * 1000 / $tot_in | round / 10) else null end),
-    output_tokens: (.usage.output_tokens // 0),
-    thinking_tokens: (.usage.output_tokens_details.thinking_tokens // 0),
-    actual_models: [(.modelUsage // {}) | keys[]],
-    open_blocking: (
-      if .structured_output and (.structured_output.findings | type == "array") then
-        [.structured_output.findings[] | select(.status == "open" and .severity != "minor")] | length
-      else null end
-    ),
-    open_minor: (
-      if .structured_output and (.structured_output.findings | type == "array") then
-        [.structured_output.findings[] | select(.status == "open" and .severity == "minor")] | length
-      else null end
-    ),
-    findings_total: (
-      if .structured_output and (.structured_output.findings | type == "array") then
-        (.structured_output.findings | length)
-      else null end
-    ),
-    findings_confirmed: (
-      if .structured_output and (.structured_output.findings | type == "array") then
-        [.structured_output.findings[] | select(.evidence == "executed" or .evidence == "traced")] | length
-      else null end
-    ),
-    findings_suspected: (
-      if .structured_output and (.structured_output.findings | type == "array") then
-        [.structured_output.findings[] | select(.evidence == "suspected")] | length
-      else null end
-    ),
-    not_checked_count: (
-      if .structured_output and (.structured_output.not_checked | type == "array") then
-        (.structured_output.not_checked | length)
-      else null end
-    ),
-    # Whatever does not say that it is immaterial counts as material.
-    not_checked_material: (
-      if .structured_output and (.structured_output.not_checked | type == "array") then
-        [.structured_output.not_checked[] | select((type == "object" and .material == false) | not)] | length
-      else null end
-    ),
-    # Only how many: receipts go into the ledgers, and the names of the files stay in raw.json.
-    reviewed_files_count: (
-      if .structured_output and (.structured_output.reviewed_files | type == "array") then
-        [.structured_output.reviewed_files[] | select(type == "string") | trimmed | select(length > 0)] | unique | length
-      else null end
-    ),
-    # Open minor findings that nobody has accepted or put off with a reason of at least 20 characters. Blanks in a row
-    # count as one, as they do in circuit-breaker.py.
-    minor_undisposed: (
-      if .structured_output and (.structured_output.findings | type == "array") then
-        [
-          .structured_output.findings[]
-          | select(type == "object" and .status == "open" and .severity == "minor")
-          | select((
-              (.minor_disposition == "accept" or .minor_disposition == "follow_up")
-              and (.disposition_rationale | type == "string")
-              and ((.disposition_rationale | gsub("\\s+"; " ") | trimmed | length) >= 20)
-            ) | not)
-        ] | length
-      else null end
-    ),
-    open_suspected: (
-      if .structured_output and (.structured_output.findings | type == "array") then
-        [.structured_output.findings[] | select(type == "object" and .status == "open" and .evidence == "suspected")] | length
-      else null end
-    )
-  } + (if $circuit == null then {} else { circuit_breaker: $circuit } end)
-' "$OUT/raw.json" >"$OUT/receipt.json"
+synthetic=0
+[ "${AHOO_SWARM_NO_TELEMETRY:-0}" != 1 ] || synthetic=1
+# Outside of a repository there is no breaker, and the receipt says so; inside, `record` adds what that has to say.
+rm -f -- "$OUT/receipt.json"
+helper_rc=0
+helper_out=$(python3 -B -I -S "$RECEIPT_PY" assemble \
+  --raw="$OUT/raw.json" \
+  --receipt="$OUT/receipt.json" \
+  --ts="$TS" \
+  --plugin-version="$PLUGIN_VER" \
+  --repo="$REPO_NAME" \
+  --branch="$BRANCH_NAME" \
+  --slice-id="$SLICE_ID" \
+  --tier="$TIER" \
+  --role="$ROLE" \
+  --status="$status" \
+  --scope-violated="$SCOPE_VIOLATED" \
+  --scope-check="$SCOPE_CHECK" \
+  --session-id="$SID" \
+  --session-origin="$ORIGIN" \
+  --independence="$INDEPENDENCE" \
+  --model="$MODEL" \
+  --effort="$EFFORT" \
+  --bind="$BIND" \
+  --schema-sha256="$SCHEMA_SHA" \
+  --cli-rc="$rc" \
+  --cli-version="$CLI_VERSION" \
+  --resume-gap="$RESUME_GAP" \
+  --in-git="$IN_GIT" \
+  --synthetic="$synthetic") || helper_rc=$?
+if [ "$helper_rc" -ne 0 ] || [ "$helper_out" != RECEIPT_ASSEMBLE_OK ] \
+  || [ ! -f "$OUT/receipt.json" ] || [ -L "$OUT/receipt.json" ]; then
+  abort "lib/receipt.py assemble did not write $OUT/receipt.json (exit code $helper_rc); nothing was recorded, and what claude printed is in $OUT/raw.json"
+fi
+OUT_STALE=0 # the receipt is that of this run
 
 # Feed the outcome back to the circuit breaker, which patches the receipt before that is mirrored.
 # A review begins on a clean tree. Should somebody have changed that just before claude started, the fingerprint keeps
@@ -1288,6 +852,10 @@ if [ "$IN_GIT" = 1 ]; then
     --subject "$SUBJECT" \
     --receipt "$OUT/receipt.json" \
     --raw "$OUT/raw.json" || cb_rc=$?
+  # What `record` has to say goes into the receipt. When that has nothing of it, nothing was recorded.
+  if [ "$cb_rc" -eq 0 ] && [ "$(jq -r '.circuit_breaker.phase' "$OUT/receipt.json" 2>/dev/null || true)" != record ]; then
+    cb_rc=1
+  fi
   # `record` replaces the receipt by a new file, which it makes private itself. This is in case it does not.
   lock_file "$OUT/receipt.json"
   if [ "$cb_rc" -ne 0 ] && [ "$cb_rc" -ne 76 ]; then

@@ -257,6 +257,20 @@ def _need_sha(cb, value, flag: str) -> str:
     return value
 
 
+def _slice_labels(cb, gitdir: str, cwd: str, branch: str, base: str, slice_id: str) -> dict:
+    """`slice_id` and `tier` of what the branch ships under, as far as each is known.
+
+    ship.sh notes them down when the push is out. They decide nothing: no check of a token looks at them, and that they
+    cannot be found out refuses none.
+    """
+    try:
+        primary = cb.ship_slices(gitdir, cb._resolve_run(gitdir, branch, slice_id, "", cwd, base=base))[0]
+    except (cb.UsageError, cb.StateUnavailable, OSError, ValueError, RecursionError):
+        primary = None
+    labels = {"slice_id": slice_id} if primary is None else {k: primary.get(k) for k in ("slice_id", "tier")}
+    return {k: v for k, v in labels.items() if isinstance(v, str) and v and (k, v) != ("tier", "unspecified")}
+
+
 def _cmd_issue(cb, args) -> int:
     sha, tree = _need_sha(cb, args.sha, "--sha"), _need_sha(cb, args.tree, "--tree")
     branch = cb.norm_branch(cb._need_text(args.branch, "--branch"))
@@ -319,6 +333,7 @@ def _cmd_issue(cb, args) -> int:
     import secrets
 
     remote_url = _push_url(cb, root)
+    labels = _slice_labels(cb, gitdir, cwd, branch, base, args.slice)
     with cb._Lock(gitdir, cb.CLI_LOCK_TIMEOUT):
         elsewhere = is_elsewhere()
         if elsewhere:
@@ -342,6 +357,7 @@ def _cmd_issue(cb, args) -> int:
             "pr": pr,
             "signoff": dict(found["signoff"], gates_status=args.gates_status),
             **({"remote_url": remote_url} if remote_url else {}),  # the only place that this commit may be pushed to
+            **labels,
         }
         cb.atomic_write_json(_token_path(cb, gitdir, sha), token, mode=0o600)
     print(json.dumps(token))

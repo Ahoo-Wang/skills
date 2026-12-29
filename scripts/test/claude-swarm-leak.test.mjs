@@ -8,7 +8,8 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const LEAK_SCAN = path.join(ROOT, "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/leak-scan.sh");
+const DELIVERY = path.join(ROOT, "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts");
+const LEAK_SCAN = path.join(DELIVERY, "leak-scan.sh");
 const SELF_TEST = fileURLToPath(import.meta.url);
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "claude-swarm-leak-"));
@@ -716,11 +717,12 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
     assert.match(r.stderr, /LEAK_FAIL: stripe_key /);
   });
 
-  test("R8-07 (F16): leak-scan.sh and claude-swarm-leak.test.mjs pass when scanned as added files", () => {
+  test("R8-07 (F16): the files of the scanner and claude-swarm-leak.test.mjs pass when scanned as added files", () => {
     const wSelf = makeRepo("f16-self-scan");
-    fs.copyFileSync(LEAK_SCAN, path.join(wSelf, "leak-scan.sh"));
+    const scanner = ["leak-scan.sh", "leak-scan.py", "env-hardening.sh"];
+    for (const name of scanner) fs.copyFileSync(path.join(DELIVERY, name), path.join(wSelf, name));
     fs.copyFileSync(SELF_TEST, path.join(wSelf, "claude-swarm-leak.test.mjs"));
-    git(wSelf, ["add", "leak-scan.sh", "claude-swarm-leak.test.mjs"]);
+    git(wSelf, ["add", ...scanner, "claude-swarm-leak.test.mjs"]);
     git(wSelf, ["commit", "-qm", "add scanner and leak tests"]);
 
     const r = runScan(wSelf);
@@ -888,5 +890,134 @@ describe("leak-scan.sh Wave 2 S4 contract tests (R8-01..R8-07)", () => {
       assert.equal(r.status, 1, "FRESH-F-07: mytest_... must NOT be treated as a placeholder");
       assert.match(r.stderr, /LEAK_FAIL: url_credentials /);
     }
+  });
+});
+
+describe("the files that leak-scan.sh and ship.sh cannot do without (A4)", () => {
+  /** A copy of the scripts of pr-delivery without `missing`. What only it holds must not be found elsewhere either. */
+  function scriptsWithout(...missing) {
+    const scripts = path.join(TMP, `delivery-${++repoSeq}`);
+    fs.cpSync(DELIVERY, scripts, { recursive: true });
+    for (const name of missing) fs.rmSync(path.join(scripts, name));
+    return scripts;
+  }
+
+  /** One call of a copied script in a repository, with the environment of runScan(). */
+  function runCopy(script, args, work, extraEnv = {}) {
+    const home = makeHome("copy", { denylist: "# empty\n" });
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", HOME: home, AHOO_SWARM_TEST_HOME: home, ...extraEnv };
+    return spawnSync(script, args, { cwd: work, env, encoding: "utf8" });
+  }
+
+  test("leak-scan.sh lets nothing through without leak-scan.py or env-hardening.sh", () => {
+    const work = makeRepo("missing-parts");
+    writeAndCommit(work, { "ok.txt": "hello world\n" });
+    const whole = runCopy(path.join(scriptsWithout(), "leak-scan.sh"), ["main"], work);
+    assert.deepEqual([whole.status, whole.stdout], [0, "LEAK_SCAN_OK\n"], whole.stderr);
+
+    for (const name of ["leak-scan.py", "env-hardening.sh"]) {
+      const scripts = scriptsWithout(name);
+      const refused = () => {
+        const r = runCopy(path.join(scripts, "leak-scan.sh"), ["main"], work);
+        assert.deepEqual([r.status, r.stdout], [1, ""], `${name}: ${r.stderr}`);
+        assert.equal(r.stderr, `LEAK_FAIL: ${name} not found: ${fs.realpathSync(scripts)}/${name}\n`);
+      };
+      refused();
+      fs.mkdirSync(path.join(scripts, name)); // nor does a directory of that name do
+      refused();
+    }
+  });
+
+  test("leak-scan.sh fails when leak-scan.py ends with any error", () => {
+    const work = makeRepo("broken-detectors");
+    writeAndCommit(work, { "ok.txt": "hello world\n" });
+    const scripts = scriptsWithout();
+    for (const text of ["raise SystemExit(3)\n", "this is no Python\n"]) {
+      fs.writeFileSync(path.join(scripts, "leak-scan.py"), text);
+      const r = runCopy(path.join(scripts, "leak-scan.sh"), ["main"], work);
+      assert.deepEqual([r.status, r.stdout], [1, ""], text);
+    }
+  });
+
+  test("leak-scan.sh lets nothing through when leak-scan.py exits 0 without its completion marker, or the other way round", () => {
+    const work = makeRepo("cut-detectors");
+    writeAndCommit(work, { "ok.txt": "hello world\n" });
+    const whole = fs.readFileSync(path.join(DELIVERY, "leak-scan.py"), "utf8");
+    const call = whole.indexOf("\ntry:\n    status = main()");
+    const marker = whole.lastIndexOf("\nif status == 0:\n");
+    assert.ok(call > 0 && marker > call, "leak-scan.py ends with the call of main() and then the marker");
+    const scripts = scriptsWithout();
+    for (const [what, text] of [
+      ["0 bytes", ""],
+      ["cut before main() is called", whole.slice(0, call + 1)],
+      ["cut before the marker", whole.slice(0, marker + 1)],
+      ["another marker", 'print("LEAK_SCAN_PY_OK, nearly")\n'],
+      ["the marker, but an error", 'print("LEAK_SCAN_PY_OK")\nraise SystemExit(3)\n'],
+      ["the marker, but the exit code of a finding", 'print("LEAK_SCAN_PY_OK")\nraise SystemExit(1)\n'],
+      ["an error that is no finding", "raise SystemExit(2)\n"],
+    ]) {
+      fs.writeFileSync(path.join(scripts, "leak-scan.py"), text);
+      const r = runCopy(path.join(scripts, "leak-scan.sh"), ["main"], work);
+      assert.deepEqual([r.status, r.stdout], [1, ""], `${what}: ${r.stderr}`);
+      assert.equal(r.stderr, "LEAK_FAIL: leak-scan.py did not complete cleanly\n", what);
+    }
+  });
+
+  test("F2: a finding is all that leak-scan.sh reports, and not that the scanner is broken", () => {
+    const work = makeRepo("one-finding");
+    writeAndCommit(work, { "store.jks": "x\n" });
+    const found = runScan(work);
+    assert.deepEqual([found.status, found.stdout], [1, ""], found.stderr);
+    assert.match(found.stderr, /^LEAK_FAIL: sensitive_filename [0-9a-f]{7} store\.jks:0 value=\S+ fingerprint=[0-9a-f]{16}\n$/);
+    assert.doesNotMatch(found.stderr, /did not complete cleanly/);
+
+    // The same goes for what leak-scan.py cannot use, once it has said so itself.
+    const clean = makeRepo("no-finding");
+    writeAndCommit(clean, { "ok.txt": "hello world\n" });
+    const invalid = runScan(clean, { home: makeHome("invalid-regex", { denylist: "(\n" }) });
+    assert.deepEqual([invalid.status, invalid.stdout], [1, ""], invalid.stderr);
+    assert.match(invalid.stderr, /^LEAK_FAIL: invalid regex in private-denylist entry #1$/m);
+    assert.doesNotMatch(invalid.stderr, /did not complete cleanly/);
+  });
+
+  test("leak-scan.sh and ship.sh stop when env-hardening.sh did not run to its end, whatever the caller says", () => {
+    const work = makeRepo("cut-hardening");
+    writeAndCommit(work, { "ok.txt": "hello world\n" });
+    const whole = fs.readFileSync(path.join(DELIVERY, "env-hardening.sh"), "utf8");
+    assert.match(whole, /\nAHOO_SWARM_ENV_HARDENED=1\n$/);
+    const scripts = scriptsWithout();
+    const hardening = path.join(scripts, "env-hardening.sh");
+    for (const text of ["", whole.slice(0, whole.lastIndexOf("AHOO_SWARM_ENV_HARDENED=1"))]) {
+      fs.writeFileSync(hardening, text);
+      for (const [name, args, label] of [["leak-scan.sh", ["main"], "LEAK_FAIL"], ["ship.sh", [], "ERROR"]]) {
+        for (const extraEnv of [{}, { AHOO_SWARM_ENV_HARDENED: "1" }]) {
+          const r = runCopy(path.join(scripts, name), args, work, extraEnv);
+          assert.deepEqual([r.status, r.stdout], [1, ""], `${name}, ${text.length} bytes: ${r.stderr}`);
+          assert.equal(r.stderr, `${label}: env-hardening.sh did not complete: ${fs.realpathSync(hardening)}\n`);
+        }
+      }
+    }
+  });
+
+  test("ship.sh stops without env-hardening.sh, before it looks at the call", () => {
+    const work = makeRepo("missing-hardening");
+    const usage = runCopy(path.join(scriptsWithout(), "ship.sh"), [], work);
+    assert.equal(usage.status, 64, usage.stderr);
+    const scripts = scriptsWithout("env-hardening.sh");
+    const r = runCopy(path.join(scripts, "ship.sh"), [], work);
+    assert.deepEqual([r.status, r.stdout], [1, ""], r.stderr);
+    assert.equal(r.stderr, `ERROR: env-hardening.sh not found: ${fs.realpathSync(scripts)}/env-hardening.sh\n`);
+  });
+
+  test("the scripts are executable, and leave no bytecode", () => {
+    for (const name of ["leak-scan.sh", "ship.sh", "env-hardening.sh"]) {
+      const file = path.join(DELIVERY, name);
+      assert.notEqual(fs.statSync(file).mode & 0o111, 0, name);
+      assert.match(fs.readFileSync(file, "utf8"), /^#!\/usr\/bin\/env bash\n/, name);
+    }
+    const work = makeRepo("no-bytecode");
+    writeAndCommit(work, { "ok.txt": "hello world\n" });
+    assert.equal(runScan(work).status, 0);
+    assert.deepEqual(fs.readdirSync(DELIVERY, { recursive: true }).filter((name) => /__pycache__|\.pyc$/.test(name)), []);
   });
 });

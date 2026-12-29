@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  SCRIPTS, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, Repo, docsRepo, section, NO_HOME,
+  PLUGIN, SCRIPTS, TMP, write, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo, section, NO_HOME,
 } from "./lib/claude-swarm-gates-helpers.mjs";
 
 describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () => {
@@ -266,6 +266,24 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     assert.deepEqual(other.lastShipEvent(other.stateDir), other.lastShipEvent());
   });
 
+  test("W4-4: ship.sh logs to the repository only when AHOO_SWARM_STATE_DIR is set to nothing, also with a HOME", () => {
+    const PATH = `${GH_SHIPS}:${ENV.PATH}`;
+    /** The shipped events in the ledger below HOME, where other scripts may log as well. */
+    const shippedBelow = (home) => {
+      const file = path.join(home, ".gemini/config/state/ahoo-claude-swarm/ship_events.jsonl");
+      return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter((line) => line.includes('"SHIPPED"')) : [];
+    };
+    for (const [AHOO_SWARM_STATE_DIR, count] of [["", 0], [undefined, 1]]) {
+      const repo = new Repo();
+      const HOME = path.join(repo.out, "home");
+      fs.mkdirSync(HOME);
+      const r = repo.ship([], { HOME, AHOO_SWARM_STATE_DIR, PATH });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.equal(repo.lastShipEvent().event, "SHIPPED");
+      assert.equal(shippedBelow(HOME).length, count);
+    }
+  });
+
   test("F-14: the other scripts that know HOME do without it, or say what they need", () => {
     const repo = new Repo();
     const run = (script, args) => repo.run(script, args, NO_HOME); // it refuses any `unbound variable`
@@ -280,9 +298,6 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     const global = passes(SCRIPTS.kpi, ["--global"]);
     assert.match(global.stdout, /^NO_RUNS_YET$/m);
     assert.match(global.stderr, /no global telemetry/);
-    const replay = run(SCRIPTS.evalReplay, ["list"]);
-    assert.equal(replay.status, 1);
-    assert.match(replay.stderr, /^ERROR: golden cases need AHOO_SWARM_STATE_DIR or HOME$/m);
     assert.equal(fs.existsSync(repo.stateDir), false);
   });
 
@@ -523,12 +538,110 @@ describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
     repo.assertOk(repo.shipGate(tierless), { slice_id: NAMED.slice_id, tier: AUTO.tier });
   });
 
+  test("A4: a shipped event has them from --slice, else from the push token, else from the receipt, each for itself", () => {
+    const REVIEWED = { slice_id: "s-r", tier: "T3-cross-file" };
+    const AUTO = { slice_id: "s-auto", tier: "T2-localized" };
+    const NAMED = { slice_id: "s-1", tier: "T1-trivial" };
+    const shipped = (expected, { slice, named, receipt = REVIEWED } = {}) => {
+      const repo = docsRepo();
+      repo.approve(receipt, { defaultSlice: false });
+      if (slice) repo.slice(slice);
+      const file = path.join(repo.out, "s-1.json");
+      if (named) write(file, JSON.stringify({ allowed_paths: ["**"], ...named }));
+      const r = repo.ship(named ? ["--slice", file] : [], { PATH: `${GH_SHIPS}:${ENV.PATH}` });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      repo.assertEvent({ event: "SHIPPED", ...expected });
+    };
+    shipped({ slice_id: "", tier: "unspecified" }, { receipt: {} });
+    shipped(REVIEWED);
+    shipped(AUTO, { slice: AUTO });
+    shipped(NAMED, { slice: AUTO, named: NAMED });
+    shipped({ slice_id: AUTO.slice_id, tier: NAMED.tier }, { slice: AUTO, named: { tier: NAMED.tier } });
+  });
+
   test("a base that cannot be fetched is rejected, and only --local-only goes on with what is there", () => {
     const repo = new Repo();
     repo.approve();
     git(repo.work, "remote", "set-url", "origin", path.join(repo.out, "none.git"));
     repo.assertReject(repo.shipGate(), "missing_base_ref", { detail: "missing_base_ref" });
     repo.assertOk(repo.shipGate(["--local-only"]));
+  });
+});
+
+describe("ship-gate.sh: a script that exits with 0 and says nothing has checked nothing", () => {
+  const LEAK_SCAN = "skills/pr-delivery/scripts/leak-scan.sh";
+  const SLICE_CHECK = "skills/claude-collab/scripts/slice-check.py";
+  const CIRCUIT_BREAKER = "skills/claude-collab/scripts/circuit-breaker.py";
+  const CLAIM_CHECK = "skills/swarm-coordination/scripts/claim-check.py";
+  const original = (name) => fs.readFileSync(path.join(PLUGIN, name), "utf8");
+
+  /** The ship-gate.sh of a copy of the whole plugin, in which one script holds `text` instead. */
+  function gateWith(name, text) {
+    const plugin = path.join(TMP, `plugin-${nextRepoCount()}`);
+    fs.cpSync(PLUGIN, plugin, { recursive: true });
+    if (name) fs.writeFileSync(path.join(plugin, name), text);
+    return (repo) => repo.run(path.join(plugin, "skills/pr-delivery/scripts/ship-gate.sh"), [repo.base, repo.receipt]);
+  }
+
+  /** What is left of a Python script that was cut short right before it calls main(). */
+  function withoutCall(name) {
+    const text = original(name);
+    const guard = text.search(/^if __name__ == "__main__":$/m);
+    assert.ok(guard > 0, name);
+    return text.slice(0, guard);
+  }
+
+  test("F-02: without the line LEAK_SCAN_OK of leak-scan.sh nothing ships", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.assertOk(gateWith()(repo));
+
+    const whole = original(LEAK_SCAN);
+    const detectors = whole.indexOf("\nrc=0\nscan_out=");
+    assert.ok(detectors > 0, "leak-scan.sh calls its detectors last");
+    for (const [what, text, says] of [
+      ["0 bytes", "", true],
+      ["cut before the detectors", whole.slice(0, detectors + 1), true],
+      ["another line", '#!/bin/sh\necho "LEAK_SCAN_OK, nearly"\n', true],
+      ["the line, but an error", "#!/bin/sh\necho LEAK_SCAN_OK\nexit 3\n", false],
+    ]) {
+      const r = gateWith(LEAK_SCAN, text)(repo);
+      repo.assertReject(r, "leak_scan_failed", { detail: "leak_scan_failed" });
+      assert.equal(/^REJECT: leak-scan\.sh did not complete$/m.test(r.stderr), says, `${what}: ${r.stderr}`);
+    }
+  });
+
+  test("F-01: a slice-check.py that was cut short does not let a change out of its slice", () => {
+    const repo = new Repo();
+    repo.slice({ slice_id: "s-1", allowed_paths: ["src/app.py"] });
+    write(path.join(repo.work, "extra/bad.txt"), "bad\n");
+    repo.commit();
+    repo.approve({}, { defaultSlice: false });
+    repo.assertReject(gateWith()(repo), "slice_scope_violation", { slice_id: "s-1" });
+
+    const r = gateWith(SLICE_CHECK, withoutCall(SLICE_CHECK))(repo);
+    repo.assertReject(r, "invalid_slice", { detail: "slice_check_incomplete", slice_id: "s-1" });
+    assert.match(r.stderr, /^REJECT: \S+\/slice-check\.py is missing or was cut short/m);
+  });
+
+  test("F-01: a claim-check.py that was cut short holds what may be claimed", () => {
+    const repo = new Repo();
+    repo.approve();
+    const now = Math.floor(Date.now() / 1000);
+    write(path.join(repo.git, "collab/claims/core/claim.json"), JSON.stringify({
+      bucket: "core", owner: "lane-2", branch: "feat/y", acquired_at: now - 60, expires_at: now + 3600, paths: ["src/**"],
+    }));
+    repo.assertHold(gateWith()(repo), "claim_conflict", { detail: "claim_conflict" });
+
+    const r = gateWith(CLAIM_CHECK, withoutCall(CLAIM_CHECK))(repo);
+    repo.assertHold(r, "claim_unreadable", { detail: "claim_unreadable" });
+    assert.match(r.stderr, /^ERROR: \S+\/claim-check\.py is missing or was cut short/m);
+  });
+
+  test("F-01: a circuit-breaker.py that was cut short holds every push", () => {
+    const repo = new Repo();
+    repo.approve();
+    repo.assertHold(gateWith(CIRCUIT_BREAKER, withoutCall(CIRCUIT_BREAKER))(repo), "circuit_breaker");
   });
 });
 

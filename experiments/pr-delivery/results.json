@@ -61,5 +61,12 @@
     "change": "owner",
     "why": "Deliver Wave 3 named required-check verification, TOCTOU guards, directive/claim holds, and doc alignment in pr-delivery: add forge_required_check_names in forge.sh (GitHub branch protection plus paginated rulesets and Gitea status_checks, keeping forge_check_required_checks output format), enforce optional AHOO_SWARM_REQUIRED_CHECKS and stamp required_checks on SHIPPED events in ship.sh, close base-move and PR-identity TOCTOU windows (base_moved check in ship-gate.sh step 10, base_sha stored in push tokens and rechecked via git ls-remote before push in ship.sh, and forge_pr_view identity check before enabling auto-merge on newly created PRs), enforce local cross-branch hotspot claims via claim-check.py conflicts in ship-gate.sh step 9 (even under --local-only, holding with claim_conflict/claim_unreadable), hold on unresolved circuit-breaker directives and new approval holds (minor_undisposed, suspected_open) plus reviewed_files_missing rejection, and align pr-delivery SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/53"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "f48db31a8820",
+    "change": "owner",
+    "why": "Deliver Wave 4 PR 2 delivery plumbing cleanup in pr-delivery: unwrap inline Python scanner from leak-scan.sh into leak-scan.py behind the thin executable leak-scan.sh wrapper (failing closed if missing), extract shared git/forge env-hardening into executable env-hardening.sh sourced fail-closed by leak-scan.sh and ship.sh, refuse truncated helpers (leak-scan.sh requires the LEAK_SCAN_PY_OK completion marker of leak-scan.py besides exit 0, and reports real findings without calling the scanner incomplete, and leak-scan.sh and ship.sh require the AHOO_SWARM_ENV_HARDENED sentinel that the last line of env-hardening.sh sets), have ship-gate.sh accept a scan only with the LEAK_SCAN_OK line of leak-scan.sh besides exit 0 and refuse a slice-check.py (REJECT invalid_slice, detail slice_check_incomplete) or claim-check.py (HOLD claim_unreadable) that was cut short before its main() call, replace ship.sh 4-manifest lookup with direct .antigravity-plugin/plugin.json lookup, fix empty AHOO_SWARM_STATE_DIR handling in ship.sh, read telemetry-only slice_id and tier from TOKEN_JSON in ship.sh instead of re-running circuit-breaker.py active-slice while keeping sync_after_ship unchanged, and update pr-delivery SKILL.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/55"
   }
 ]

@@ -2324,7 +2324,7 @@ def _judge_writes(state: _Protected, line: str, cmd: _Command) -> dict:
 _GENERIC_SCRIPTS = ("claim.sh", "record-outcome.sh", "sync-outcomes.sh", "reconcile.sh", "retro.sh", "kpi.sh")
 _OWN_SCRIPTS = (
     "circuit-breaker.py", "claude-run.sh", "ship.sh", "ship-gate.sh", "leak-scan.sh", "slice-check.py", "push-gate.py",
-    "doctor.sh", "eval-replay.sh", "review-tree.sh",
+    "doctor.sh", "review-tree.sh",
 ) + _GENERIC_SCRIPTS
 _SCRIPT_PLACE_RE = re.compile(r"/skills/[^/]+/scripts/[^/]+/*\Z")
 

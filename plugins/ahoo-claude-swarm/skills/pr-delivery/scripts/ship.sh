@@ -14,21 +14,19 @@
 # Supports GitHub (`gh`) and Gitea (`gt`, https://about.gitea.com/products/gitea-cli/).
 # Exit 0 = shipped, updated or nothing to update; 1 = refused or failed; 64 = wrong call; 75 = HOLD.
 set -euo pipefail
-# git shows every commit as it is stored, and not what refs/replace/* puts in its place.
-export GIT_NO_REPLACE_OBJECTS=1
-# Nor may the caller point git to another repository, index or history than that of the working directory.
-unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
-  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
-  GIT_DIFF_OPTS GIT_EXTERNAL_DIFF GIT_PREFIX GIT_SHALLOW_FILE
-# Nor to another configuration, program or repository on the forge. gh keeps its login where XDG_CONFIG_HOME says.
-if [ -z "${GH_CONFIG_DIR-}" ] && [ -n "${XDG_CONFIG_HOME-}" ]; then
-  export GH_CONFIG_DIR="$XDG_CONFIG_HOME/gh"
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+ENV_HARDENING="$SCRIPT_DIR/env-hardening.sh"
+if ! { [ -f "$ENV_HARDENING" ] && [ -r "$ENV_HARDENING" ]; }; then
+  echo "ERROR: env-hardening.sh not found: $ENV_HARDENING" >&2
+  exit 1
 fi
-unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_SSH_COMMAND GIT_SSH GIT_PROXY_COMMAND GIT_EXEC_PATH \
-  XDG_CONFIG_HOME GH_REPO
-for _v in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$_v"; done
-[ "${GIT_CONFIG_GLOBAL-}" = "/dev/null" ] || unset GIT_CONFIG_GLOBAL
-[ "${GIT_CONFIG_SYSTEM-}" = "/dev/null" ] || unset GIT_CONFIG_SYSTEM
+unset AHOO_SWARM_ENV_HARDENED # only the file itself may say that it ran to its end, not the caller
+# shellcheck source=env-hardening.sh
+. "$ENV_HARDENING"
+if [ "${AHOO_SWARM_ENV_HARDENED:-0}" != "1" ]; then
+  echo "ERROR: env-hardening.sh did not complete: $ENV_HARDENING" >&2
+  exit 1
+fi
 
 usage() {
   echo "Usage: ship.sh [--slice SLICE_JSON] [--no-auto-merge] BASE RECEIPT TITLE BODY_FILE [LABELS_CSV]" >&2
@@ -84,27 +82,20 @@ case "$BASE" in
 esac
 RECEIPT=${POSITIONAL[1]}
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 # shellcheck source=forge.sh
 . "$SCRIPT_DIR/forge.sh"
 
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
-PLUGIN_JSON=''
-for candidate in \
-  "$PLUGIN_ROOT/plugin.json" \
-  "$PLUGIN_ROOT/.antigravity-plugin/plugin.json" \
-  "$PLUGIN_ROOT/.claude-plugin/plugin.json" \
-  "$PLUGIN_ROOT/.codex-plugin/plugin.json"; do
-  if [ -f "$candidate" ]; then
-    PLUGIN_JSON=$candidate
-    break
-  fi
-done
-PLUGIN_VER=$([ -n "$PLUGIN_JSON" ] && jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
-STATE_DIR="${AHOO_SWARM_STATE_DIR:-${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}}"
+PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
+[ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
+PLUGIN_VER=$(jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
+# When AHOO_SWARM_STATE_DIR is set to nothing, the SHIPPED rows that this script writes itself go only into the ledger of
+# the repository. It says nothing about what other scripts write, also those that are called from here.
+DEFAULT_STATE_DIR="${HOME:+$HOME/.gemini/config/state/ahoo-claude-swarm}"
+STATE_DIR="${AHOO_SWARM_STATE_DIR-$DEFAULT_STATE_DIR}"
 GITDIR=$(git rev-parse --path-format=absolute --git-common-dir)
 REPO_NAME=$(basename "$(dirname "$GITDIR")")
-REPO=$(git rev-parse --show-toplevel)
+git rev-parse --show-toplevel >/dev/null # ends here outside of a worktree
 CB="$PLUGIN_ROOT/skills/claude-collab/scripts/circuit-breaker.py"
 
 # --------------------------------------------------------------------------------------------------
@@ -277,19 +268,15 @@ slice_field() {
 log_shipped_event() {
   [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ] || return 0
   local action=$1 prev_sha=${2:-}
-  local ts active_base active found_slice_id found_tier slice_id slice_tier line auto_merge_on=0
+  local ts found_slice_id found_tier slice_id slice_tier line auto_merge_on=0
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   if [ "$merge_failed" -eq 0 ] && { [ "$merge_mode" = "auto_merge_pinned" ] || [ "$merge_mode" = "auto_merge_scheduled" ]; }; then
     auto_merge_on=1
   fi
-  # Each field for itself: --slice, else the slice that this branch ships under, else the receipt (as in ship-gate.sh).
-  active_base=$BASE
-  if git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null; then
-    active_base="refs/remotes/origin/$BASE"
-  fi
-  active=$(python3 -B -I -S "$CB" active-slice --gitdir "$GITDIR" --cwd "$REPO" --branch "$PIN_BRANCH" --base "$active_base" 2>/dev/null || echo "")
-  found_slice_id=$(printf '%s' "$active" | jq -r '(.slice_id // "") | if type == "string" and . != "" then . else "" end' 2>/dev/null || echo "")
-  found_tier=$(printf '%s' "$active" | jq -r '(.tier // "") | if type == "string" and . != "" and . != "unspecified" then . else "" end' 2>/dev/null || echo "")
+  # Each field for itself: --slice, else the slice that this branch shipped under, else the receipt (as in ship-gate.sh).
+  # The push token names that slice. After the push it may be closed or merged, and a look at the state could find another.
+  found_slice_id=$(printf '%s\n' "$TOKEN_JSON" | jq -r '.slice_id | strings' 2>/dev/null || echo "")
+  found_tier=$(printf '%s\n' "$TOKEN_JSON" | jq -r '.tier | strings | select(. != "unspecified")' 2>/dev/null || echo "")
   slice_id=$(slice_field slice_id "$SLICE_FILE")
   [ -n "$slice_id" ] || slice_id=$found_slice_id
   [ -n "$slice_id" ] || slice_id=$(slice_field slice_id "$RECEIPT")

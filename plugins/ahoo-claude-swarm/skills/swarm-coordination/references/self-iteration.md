@@ -1,7 +1,7 @@
 # Closed-Loop Self-Correction & Empirical Self-Iteration Protocol (v1.2.0)
 
 ```text
-Observe (auto-telemetry + GitHub truth) -> Diagnose (stratified retro.sh) -> Replay (eval-replay.sh) -> Approve (user gate) -> Canary (10 slices) -> Promote / Rollback
+Observe (auto-telemetry + GitHub truth) -> Diagnose (stratified retro.sh) -> Verify (doctor.sh) -> Approve (user gate) -> Canary (10 slices, retro.sh --compare-versions) -> Promote / Rollback
 ```
 
 ## 1. Three In-Flight Self-Correction Loops (Immediate)
@@ -41,17 +41,17 @@ To eliminate manual logging drift and A/B selection bias:
 
 Never trade escaped bugs for lower dollar cost. Evaluate every candidate change strictly in lexicographic order:
 1. **Tier 0 — Hard Safety Floor (zero tolerance):** `unresolved_escapes == 0`, `wrong_model == 0`, `tree_modified == 0`, `leak_hits == 0`. Any breach immediately rejects or triggers `ROLLBACK_RECOMMENDED`.
-2. **Tier 1 — Primary Quality:** `first_push_green_pct >= 95%` (from `synced_prs.jsonl` when known rows exist, else `outcomes.jsonl` excluding `null`) and high confirmed-blocker recall (`eval-replay.sh` 100% pass on golden bugs).
+2. **Tier 1 — Primary Quality:** `first_push_green_pct >= 95%` (from `synced_prs.jsonl` when known rows exist, else `outcomes.jsonl` excluding `null`) and high confirmed-blocker recall (no escaped defect in the 10-slice canary window of `retro.sh --compare-versions`).
 3. **Tier 2 — Efficiency (informational only, evaluated only once Tier 0 & 1 hold):** track `wall_clock_min` and informational cache/round/cost trends without hard cap-calibration formulas or anomaly triggers.
 
-## 4. Dual Triggers, Golden Replay & Canary Rollback
+## 4. Dual Triggers, `doctor.sh` Verification & Canary Rollback
 
 - **Periodic trigger:** every 20 merged PRs, 50 Claude sessions, or campaign milestone.
 - **Immediate anomaly trigger:** any unresolved escape (`unresolved_escapes > 0`, unwindowed until resolved via `record-outcome.sh -R <text>`), the same `gate_escape >= 2` in the last 20 outcomes, last-10 known `first_push_green_pct < 90%`, or any `wrong_model` / `tree_modified` / scope violation in the last 50 runs. Section 0 of `retro.sh` evaluates these alerts and prints how many are triggered (`anomalies_detected=<N>`); `low_cache_hit_info` is informational only and never counted in `anomalies_detected`.
 - **Machine-checked floor (`retro.sh --strict`):** prints the full report, then exits `1` if **any unresolved escape** exists in `outcomes.jsonl` (`unresolved_escapes > 0`, unwindowed) or any of the **last 50 runs** is `wrong_model` / `tree_modified`, or `outcomes.jsonl` / `runs.jsonl` exists but is unreadable or holds malformed lines. Without `--strict` anomalies never change the exit code.
-- **Golden-Case Regression Replay:** before proposing a prompt, schema, or routing change, run `claude-collab/scripts/eval-replay.sh run --all` across registered real historical bug commits (metadata only in `~/.gemini/config/state/ahoo-claude-swarm/golden-cases/`, zero private code copied; `eval-replay.sh run` fails closed with `NO_GOLDEN_CASES_TO_RUN` and exit `1` when fewer than `--min-cases N` — default `1` — cases match) plus `doctor.sh`.
+- **`doctor.sh` verification:** before proposing a prompt, schema, or routing change, run `claude-collab/scripts/doctor.sh`; it has to pass. It checks the invariants of the runner (watchdog, read-only sandbox, read denial, schema output and model), not how good reviews are: the user gate and the 10-slice canary below decide on that.
 - **Scope separation:** universal routing/prompt/runner improvements propose an update to global `ahoo-claude-swarm`; repo-specific checks (e.g., coverage gates, doc byte ceilings, repo hotspot files) propose an update to the **target repository's** own `AGENTS.md` / scripts.
-- **Human gate & 10-slice canary:** propose at most 1–3 orthogonal diffs with `retro.sh` + `eval-replay.sh` evidence to the user (in the user's language). After explicit approval, regenerate the derived `plugin.json` `version` via `npm run build`, tag the next 10 slices automatically, and run:
+- **Human gate & 10-slice canary:** propose at most 1–3 orthogonal diffs with `retro.sh` + `doctor.sh` evidence to the user (in the user's language). After explicit approval, regenerate the derived `plugin.json` `version` via `npm run build`, tag the next 10 slices automatically, and run:
   ```bash
   ./scripts/retro.sh --global --compare-versions <old_ver> <new_ver>
   ```

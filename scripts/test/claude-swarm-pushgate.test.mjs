@@ -321,6 +321,52 @@ describe("push-gate: tokens and install-hooks (R6-01..R6-04)", () => {
     assert.ok(!fs.existsSync(tokFile), "named token should be pruned");
   });
 
+  test("A4: a token names the slice that the branch ships under, and nothing when there is none", () => {
+    const labels = (r) => {
+      assert.equal(r.status, 0, r.stderr);
+      const token = JSON.parse(r.stdout);
+      return Object.fromEntries(["slice_id", "tier"].filter((key) => key in token).map((key) => [key, token[key]]));
+    };
+    const sliced = new Repo("feat/labels");
+    sliced.slice("s-lab", "T2-localized");
+    sliced.change();
+    sliced.commit();
+    const built = sliced.approve();
+    const expected = { slice_id: "s-lab", tier: "T2-localized" };
+    assert.deepEqual(labels(sliced.issueToken(built.receipt)), expected);
+    // The slice of the branch counts for more than the name of one that nobody knows.
+    assert.deepEqual(labels(sliced.issueToken(built.receipt, { extra: ["--slice", "s-other"] })), expected);
+    assert.deepEqual(labels(sliced.cb(["push-token", "verify", "--sha", sliced.head()])), expected);
+
+    const bare = new Repo("feat/no-slice");
+    write(path.join(bare.work, "docs/note.md"), "# note\n");
+    bare.commit();
+    const { receipt } = bare.approve();
+    assert.deepEqual(labels(bare.issueToken(receipt)), {});
+    assert.deepEqual(labels(bare.issueToken(receipt, { extra: ["--slice", "s-named"] })), { slice_id: "s-named" });
+  });
+
+  test("A4: no check of a token looks at slice_id or tier, so one without them is as good", () => {
+    const repo = new Repo("feat/unlabelled");
+    repo.slice("s-old", "T2-localized");
+    repo.change();
+    const sha = repo.commit();
+    const { receipt } = repo.approve();
+    assert.equal(repo.issueToken(receipt).status, 0);
+    const file = path.join(repo.tokens, `${sha}.json`);
+    const { slice_id, tier, ...unlabelled } = readJson(file);
+    assert.deepEqual([slice_id, tier], ["s-old", "T2-localized"]);
+    const verify = (...more) => repo.cb(["push-token", "verify", "--sha", sha, "--tree", repo.tree(), "--branch", "feat/unlabelled", ...more]);
+    for (const token of [{ ...unlabelled, slice_id: 7, tier: null }, { ...unlabelled, slice_id: "s-other", tier: "T4-high-risk" }, unlabelled]) {
+      write(file, JSON.stringify(token));
+      const r = verify();
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(JSON.parse(r.stdout), token);
+    }
+    assert.equal(verify("--consume").status, 0);
+    assert.ok(!fs.existsSync(file));
+  });
+
   test("R6-02: invalid tokens fail with exact reason codes", () => {
     const repo = new Repo("feat/reasons");
     repo.slice("s-r", "T1-trivial");

@@ -1,6 +1,6 @@
-// claude-run.sh, review-tree.sh, doctor.sh and eval-replay.sh from end to end, with circuit-breaker.py and
-// claude-exec.py behind them and a stub in place of `claude`. The numbers in the names are the cases of the breaker
-// design; claude-swarm-breaker-*.test.mjs have them for the core.
+// claude-run.sh, review-tree.sh and doctor.sh from end to end, with circuit-breaker.py, claude-exec.py and lib/*.py
+// behind them and a stub in place of `claude`. The numbers in the names are the cases of the breaker design;
+// claude-swarm-breaker-*.test.mjs have them for the core.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -17,7 +17,6 @@ const SCRIPTS = path.join(PLUGIN, "skills/claude-collab/scripts");
 const RUNNER = path.join(SCRIPTS, "claude-run.sh");
 const DOCTOR = path.join(SCRIPTS, "doctor.sh");
 const REVIEW_TREE = path.join(SCRIPTS, "review-tree.sh");
-const EVAL_REPLAY = path.join(SCRIPTS, "eval-replay.sh");
 const CB = path.join(SCRIPTS, "circuit-breaker.py");
 const SCHEMA = path.join(PLUGIN, "skills/claude-collab/schemas/findings.json");
 
@@ -158,6 +157,8 @@ const DONE = { raw: raw() };
 const WRONG_MODEL = { raw: raw({ modelUsage: { "claude-opus-4-8": {} } }) };
 const API_ERROR = { raw: raw({ is_error: true, total_cost_usd: 0 }) };
 const HANGS = { sleepMs: 60_000, raw: raw() };
+/** What claude-exec.py says when the time was up, without waiting for that: only a synthetic run has a shorter limit. */
+const TIMED_OUT = { exitCode: 124, raw: {} };
 const HEALTHY = { doctor: true, ...reviewed([finding("D1", "math.ts")]) };
 
 // --------------------------------------------------------------------------------------------------
@@ -410,13 +411,15 @@ const CREDENTIAL_STORES = [
 /** What blind roles may not read below $CLAUDE_CONFIG_DIR (else $HOME/.claude). */
 const CLAUDE_SESSION_STORES = ["history.jsonl", "file-history", "plans", "todos", "tasks"];
 const claudeStores = (base) => CLAUDE_SESSION_STORES.map((store) => path.join(base, store));
+/** The global ledgers below a home. Blind roles may not read them either, also when AHOO_SWARM_STATE_DIR names others. */
+const defaultLedgers = (home) => path.join(home, ".gemini/config/state/ahoo-claude-swarm");
 
 /** What the runner says on stderr about paths that it cannot deny. */
 const NO_HOME = "WARNING: HOME is unset; default home credential stores are not denied\n";
 const skipped = (...paths) => paths.map((p) => `WARNING: skipping denyRead path resolving to /: ${p}\n`).join("");
 
-/** The rules that keep the built-in tools of claude away from an absolute path: `Read(//path)` and so on. */
-const denyRules = (file) => ["Read", "Grep", "Glob"].flatMap((tool) => [`${tool}(/${file})`, `${tool}(/${file}/**)`]);
+/** The rules that keep the built-in tools of claude away from an absolute path: `Read(//path)` and `Read(//path/**)`. */
+const denyRules = (file) => ["Read"].flatMap((tool) => [`${tool}(/${file})`, `${tool}(/${file}/**)`]);
 
 const HAS_PRIVATE_ALIAS = os.platform() === "darwin" && fs.realpathSync("/var") === "/private/var" && fs.realpathSync("/tmp") === "/private/tmp";
 const expandMac = (paths) => {
@@ -451,6 +454,7 @@ function deniedReads(run) {
   assert.match(state, /^\/.*\/claude-runner-state\.[^/]+$/);
   assert.equal(state, denyWrite[0]);
   assert.deepEqual(permissions, { deny: denyRead.flatMap(denyRules) });
+  assert.deepEqual(permissions.deny.filter((rule) => /^(Grep|Glob)\(/.test(rule)), [], "claude has no such tools");
   let idx = 1;
   while (idx < denyRead.length && path.basename(denyRead[idx]) === path.basename(state)) {
     assert.equal(fs.realpathSync(path.dirname(denyRead[idx])), path.dirname(state));
@@ -633,7 +637,7 @@ describe("claude-run.sh: implement and architect", parallel, () => {
 
   test("8: three implement runs in a row that time out go to the architect", async () => {
     const repo = new Repo();
-    const slow = () => repo.implement({ reply: HANGS, flags: ["-t", "2s"] });
+    const slow = () => repo.implement({ reply: TIMED_OUT });
     for (const n of [1, 2]) {
       const run = await slow();
       assertClear(run, 1, "timeout");
@@ -1133,7 +1137,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     // What other runs left is denied to a reviewer only (R13-04).
     const collab = path.join(repo.git, "collab");
 
-    const blindExtra = claudeStores(path.join(HOME, ".claude"));
+    const blindExtra = [defaultLedgers(HOME), ...claudeStores(path.join(HOME, ".claude"))];
     for (const [role, readOnly] of [["review", true], ["implement", false]]) {
       const run = await repo.run(role, { env });
       assertClear(run);
@@ -1174,8 +1178,9 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, skipped(at("root"), "/.."));
     const denied = CREDENTIAL_STORES.flatMap((store) => [at("home", store), store === ".npmrc" ? at("dotfiles/npmrc") : at("real-home", store)]);
+    const ledgers = [place.global, defaultLedgers(at("home")), defaultLedgers(at("real-home"))];
     const claudeDenied = CLAUDE_SESSION_STORES.flatMap((store) => [at("home/.claude", store), at("real-home/.claude", store)]);
-    assert.deepEqual(deniedReads(run), expandMac([...denied, at("home/not/yet.env"), at("real-home/not/yet.env"), at("dotfiles"), at("loop"), place.global, ...claudeDenied, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...denied, at("home/not/yet.env"), at("real-home/not/yet.env"), at("dotfiles"), at("loop"), ...ledgers, ...claudeDenied, run.out]));
   });
 
   /** A place with a home, and a way to put symbolic links there; `fs.symlinkSync` wants the directory to exist. */
@@ -1187,7 +1192,7 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
       fs.symlinkSync(target, at(name));
     };
     const stores = CREDENTIAL_STORES.map((store) => at("home", store));
-    const blindClaude = claudeStores(at("home/.claude"));
+    const blindClaude = [defaultLedgers(at("home")), ...claudeStores(at("home/.claude"))];
     return { place, at, link, stores, blindClaude, env: { HOME: at("home") } };
   }
 
@@ -1226,8 +1231,9 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, "");
     const stores = CREDENTIAL_STORES.flatMap((store) => [at("home", store), at("disk/home", store)]);
+    const ledgers = [place.global, defaultLedgers(at("home")), defaultLedgers(at("disk/home"))];
     const claudeDenied = CLAUDE_SESSION_STORES.flatMap((store) => [at("home/.claude", store), at("disk/home/.claude", store)]);
-    assert.deepEqual(deniedReads(run), expandMac([...stores, at("disk/secrets/aws"), place.global, ...claudeDenied, run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...stores, at("disk/secrets/aws"), ...ledgers, ...claudeDenied, run.out]));
   });
 
   test("the search for links has bounds, and gets by what it cannot read", async () => {
@@ -1427,6 +1433,37 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     assert.deepEqual(deniedReads(empty), expandMac([...stores, place.global, ...blindClaude, empty.out]));
   });
 
+  test("W4-4: AHOO_SWARM_STATE_DIR set to nothing turns the global ledger off, and that below HOME stays out of reach", async () => {
+    const repo = slicedRepo("T2-localized");
+    const HOME = path.join(repo.home, "home");
+    const ledger = path.join(defaultLedgers(HOME), "runs.jsonl");
+    const env = { HOME, AHOO_SWARM_STATE_DIR: "" };
+    const stores = CREDENTIAL_STORES.map((store) => path.join(HOME, store));
+    const blind = [path.join(repo.git, "collab"), defaultLedgers(HOME), ...claudeStores(path.join(HOME, ".claude"))];
+
+    const review = await repo.review([], { env });
+    const runs = [review, await repo.rereview(review.sid, [], { env }), await repo.run("audit", { env })];
+    for (const run of runs) {
+      assertClear(run);
+      assert.equal(run.stderr, "");
+      assert.deepEqual(deniedReads(run), expandMac([...stores, ...blind, run.out]), run.receipt.role);
+    }
+    const builder = await repo.run("architect", { env });
+    assertClear(builder);
+    assert.deepEqual(deniedReads(builder), expandMac(stores));
+
+    const written = [...runs, builder].map((run) => run.sid);
+    const [local, global] = repo.ledgers();
+    assert.deepEqual(local.map((row) => row.session_id).filter(Boolean), written);
+    assert.deepEqual(global, []);
+    assert.ok(!fs.existsSync(ledger));
+
+    // Only when nobody has said anything is it the one below HOME.
+    const usual = await repo.run("audit", { env: { HOME, AHOO_SWARM_STATE_DIR: undefined } });
+    assertClear(usual);
+    assert.deepEqual(readLines(ledger), [usual.receipt]);
+  });
+
   test("only the owner may read what a run leaves, and claude writes the repository as ever", async () => {
     const repo = new Repo();
     const logs = ["settings.json", "raw.json", "stderr.log", "receipt.json", "session_id"];
@@ -1599,25 +1636,75 @@ describe("claude-run.sh: receipts and sessions", parallel, () => {
     await plain.invalid("rereview", /^ERROR: nothing shows that session sid-nobody began as a review$/m, { flags: ["-r", "sid-nobody"] });
   });
 
-  test("R1-12: every role runs one model with one effort", async () => {
+  test("R1-12, W4-1: every role runs one model with one effort up to its own limit, and no option names another", async () => {
     const repo = new Repo();
     for (const role of ["architect", "review", "rereview", "implement", "audit"]) {
       const session = role === "rereview" ? ["-r", "sid-of-another-run"] : [];
-      for (const effort of ["max", "high"]) {
-        await repo.invalid(role, new RegExp(`^ERROR: effort '${effort}' is not allowed`, "m"), { flags: [...session, "-e", effort] });
-      }
-      for (const model of ["claude-opus-5-6-20260101", "claude-sonnet-4-6"]) {
-        await repo.invalid(role, new RegExp(`^ERROR: model '${model}' is not allowed`, "m"), { flags: [...session, "-m", model] });
+      // What the role has anyway is no better: there is no such option.
+      for (const option of [["-m", "claude-opus-5-6"], ["-m", "claude-sonnet-4-6"], ["-e", "xhigh"], ["-e", "max"], ["-t", "45m"], ["-t", "2s"]]) {
+        for (const env of [{}, SYNTHETIC]) {
+          const run = await repo.invalid(role, /^Usage: claude-run\.sh ROLE /m, { flags: [...session, ...option], env });
+          assert.ok(!fs.existsSync(run.out), `${role} ${option.join(" ")}`);
+        }
       }
     }
-    assertClear(await repo.review([], { flags: ["-m", "claude-opus-5-6", "-e", "xhigh"] }));
+    assert.deepEqual(repo.launches(), []);
+
+    const run = await repo.review([]);
+    assertClear(run);
+    const [args] = repo.launches();
+    assert.deepEqual(["--model", "--effort"].map((name) => args[args.indexOf(name) + 1]), ["claude-opus-5-6", "xhigh"]);
+    assertFields(run.receipt, { model: "claude-opus-5-6", effort: "xhigh" });
+  });
+
+  test("W4-1: the limit of a role gives way to that of a test, and only in a synthetic run", async () => {
+    const repo = new Repo();
+    const refused = async (message, env) => {
+      const run = await repo.invalid("review", message, { env });
+      assert.ok(!fs.existsSync(run.out));
+    };
+    for (const env of [{}, { AHOO_SWARM_NO_TELEMETRY: "0" }, { AHOO_SWARM_NO_TELEMETRY: "" }]) {
+      await refused(/^ERROR: AHOO_SWARM_TEST_LIMIT requires AHOO_SWARM_NO_TELEMETRY=1$/m, { ...env, AHOO_SWARM_TEST_LIMIT: "5m" });
+    }
+    for (const limit of ["5x", "0s"]) {
+      await refused(/^ERROR: --limit wants a positive duration/m, { ...SYNTHETIC, AHOO_SWARM_TEST_LIMIT: limit });
+    }
+    assertClear(await repo.review([], { env: { ...SYNTHETIC, AHOO_SWARM_TEST_LIMIT: "5m" } }));
+  });
+
+  test("A2: -T takes the four tiers and nothing else, and without it nobody has named one", async () => {
+    const repo = new Repo();
+    for (const tier of ["T1", "bogus", "unspecified", "", "t1-trivial", "T1-trivial ", "T1-trivial|T2-localized"]) {
+      const run = await repo.invalid("audit", /^ERROR: -T TIER must be T1-trivial, T2-localized, T3-cross-file or T4-high-risk, not '/m, { flags: ["-T", tier] });
+      assert.ok(!fs.existsSync(run.out), tier);
+    }
+    assert.deepEqual(repo.launches(), []);
+    for (const tier of ["T1-trivial", "T2-localized", "T3-cross-file", "T4-high-risk"]) {
+      const run = await repo.run("audit", { flags: ["-T", tier] });
+      assertClear(run);
+      assert.equal(run.receipt.tier, tier);
+    }
+    const unnamed = await repo.run("audit");
+    assertClear(unnamed);
+    assert.equal(unnamed.receipt.tier, "unspecified");
+  });
+
+  test("F-05: a word that is no option is refused, and so is what stands behind it", async () => {
+    const repo = new Repo();
+    const bad = path.join(repo.home, "bad.json");
+    write(bad, "{bad");
+    for (const flags of [["stray"], ["stray", "-l", bad], ["--", "stray"], [""]]) {
+      const run = await repo.invalid("review", /^Usage: claude-run\.sh ROLE /m, { flags });
+      assert.ok(!fs.existsSync(run.out), JSON.stringify(flags));
+    }
+    assertClear(await repo.review([], { flags: ["--"] }));
   });
 });
 
 describe("review-tree.sh, and claude-run.sh in what it makes", parallel, () => {
   const NOTES = ["collab-gitdir", "collab-worktree", "collab-branch", "collab-base"];
   const stores = CREDENTIAL_STORES.map((store) => path.join(ENV.HOME, store));
-  const blindClaude = claudeStores(path.join(ENV.HOME, ".claude"));
+  const blindClaude = [defaultLedgers(ENV.HOME), ...claudeStores(path.join(ENV.HOME, ".claude"))];
   const denyWrite = (run) => readJson(path.join(run.out, "settings.json")).sandbox.filesystem.denyWrite.slice(1);
 
   /** A repository whose production code has changed, and a function that names what is beside it. */
@@ -1898,15 +1985,27 @@ describe("claude-run.sh: environment", parallel, () => {
     const r2 = await repo.rereview(r1.sid, blockers(2), { fullEnv });
     assertTripped(r2, "round2_no_progress", "implement");
     assert.equal(typeof r2.receipt.resume_gap_sec, "number", "read from the ledger of the repository");
-    // There is no timeout in this PATH, and nobody misses it.
     // A run that failed by itself exits with 1, also while the breaker that it was to resolve stays open.
-    const slow = await repo.implement({ fullEnv, reply: HANGS, flags: ["-t", "2s"] });
+    const slow = await repo.implement({ fullEnv, reply: TIMED_OUT });
     assert.deepEqual([slow.code, slow.stdout], [1, `timeout ${slow.file}\n`], slow.stderr);
     assert.deepEqual([slow.cb.state, slow.cb.tripped, slow.cb.rule], ["OPEN", false, "round2_no_progress"]);
+    assert.deepEqual([slow.cb.synthetic, slow.receipt.cli_exit_code], [false, 124]);
 
     const [local, global] = repo.ledgers();
-    assert.equal(local.length, 4);
+    assert.deepEqual(local.map((row) => row.status), ["ok", "ok", "ok", "timeout"]);
+    assert.deepEqual(local[3], slow.receipt);
     assert.deepEqual(global, []);
+
+    // There is no timeout in this PATH, and nobody misses it: the watchdog ends what really takes too long.
+    const watched = new Repo();
+    const limited = { ...bare(watched, PATH), ...SYNTHETIC, AHOO_SWARM_TEST_LIMIT: "2s" };
+    const began = Date.now();
+    const hung = await watched.run("architect", { fullEnv: limited, reply: HANGS });
+    assertClear(hung, 1, "timeout");
+    assert.ok(Date.now() - began < 50_000, "the stub would have gone on for a minute");
+    assert.equal(watched.launches().length, 1);
+    assert.deepEqual([hung.cb.synthetic, hung.receipt.cli_exit_code], [true, 124]);
+    assert.deepEqual(watched.ledgers(), [[], []]);
 
     const plain = new Place();
     const outside = await plain.review([], { fullEnv: bare(plain, PATH) });
@@ -1928,7 +2027,7 @@ describe("claude-run.sh: environment", parallel, () => {
     assert.equal(run.code, 0, run.stderr);
     assert.equal(run.stderr, "");
     const denied = CREDENTIAL_STORES.flatMap((store) => [at("home", store), ...(store === ".npmrc" ? [at("dotfiles/npmrc")] : [])]);
-    assert.deepEqual(deniedReads(run), expandMac([...denied, at("home", ".gemini/config/state/ahoo-claude-swarm"), ...claudeStores(at("home/.claude")), run.out]));
+    assert.deepEqual(deniedReads(run), expandMac([...denied, defaultLedgers(at("home")), ...claudeStores(at("home/.claude")), run.out]));
   });
 
   test("without HOME there is no ~ to deny, and the rest of AHOO_SWARM_DENY_READ still is", async () => {
@@ -2003,6 +2102,372 @@ describe("claude-run.sh: environment", parallel, () => {
     assert.match(r.stderr, new RegExp(`^CIRCUIT_BREAKER_RECORD_FAILED rc=1 receipt=${r.file}$`, "m"));
     assert.deepEqual([r.receipt.status, r.receipt.verdict, r.cb.state], ["ok", "approved", "UNAVAILABLE"]);
     for (const ledger of repo.ledgers()) assert.equal(ledger.length, 1);
+  });
+});
+
+describe("claude-run.sh: the scripts that a run calls are its own copies", parallel, () => {
+  /** A copy of what a run needs of the plugin, which a test may change, and a way to start its runner. */
+  function pluginCopy(place) {
+    const plugin = path.join(place.home, "plugin");
+    for (const name of [".antigravity-plugin/plugin.json", "skills/claude-collab"]) {
+      fs.cpSync(path.join(PLUGIN, name), path.join(plugin, name), { recursive: true });
+    }
+    const scripts = path.join(plugin, "skills/claude-collab/scripts");
+    const start = async (out, { env = {}, role = "review", flags = [] } = {}) => {
+      const args = [role, "-C", place.work, "-p", PROMPT, "-o", out, "-s", path.join(plugin, "skills/claude-collab/schemas/findings.json"), ...flags];
+      return { file: path.join(out, "receipt.json"), ...(await exec(path.join(scripts, "claude-run.sh"), args, { cwd: TMP, env: { ...place.env, ...env } })) };
+    };
+    return { plugin, scripts, start };
+  }
+
+  /**
+   * A repository, a copy of the plugin and an output directory that an approved review has left. `broken` puts `text` in
+   * place of a module and starts a run, once in a new output directory and once in a copy of that one. It has to end with
+   * 1 and `message`, after `launches` launches, and to leave nothing that passes for its outcome.
+   */
+  async function approvedRepo() {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const approved = path.join(repo.home, "approved");
+    repo.enqueue(reviewed([]));
+    const first = await start(approved);
+    assert.deepEqual([first.code, first.stdout], [0, `ok ${first.file}\n`], first.stderr);
+    assertFields(readJson(first.file), { status: "ok", verdict: "approved" });
+
+    const broken = async (name, what, text, message, { launches = 0, ...o } = {}) => {
+      const module = path.join(scripts, name);
+      const whole = fs.readFileSync(module);
+      fs.writeFileSync(module, text);
+      for (const dir of ["fresh", "reused"]) {
+        const label = `${name}, ${what}, ${dir}`;
+        const out = path.join(repo.home, "broken", String(++count));
+        if (dir === "reused") fs.cpSync(approved, out, { recursive: true });
+        const before = [repo.launches().length, repo.ledgers(), repo.state()];
+        if (launches) repo.enqueue(reviewed([]));
+        const run = await start(out, o);
+        assert.deepEqual([run.code, run.stdout], [1, ""], `${label}: ${run.stderr}`);
+        assert.match(run.stderr, message, label);
+        assert.equal(repo.launches().length, before[0] + launches, `${label}: launches`);
+        assert.ok(!fs.existsSync(run.file), `${label}: a receipt is left`);
+        // An abort leaves neither receipt.json nor settings.json, also after a launch.
+        assert.ok(!fs.existsSync(path.join(out, "settings.json")), `${label}: settings.json`);
+        assert.deepEqual(repo.ledgers(), before[1], `${label}: logged`);
+        assert.deepEqual(repo.state()?.rounds, before[2]?.rounds, `${label}: recorded`);
+        if (dir === "fresh" && /^ERROR: cannot copy /.test(run.stderr)) assert.ok(!fs.existsSync(out), `${label}: made ${out}`);
+      }
+      fs.writeFileSync(module, whole);
+    };
+    return { repo, scripts, start, first, approved, broken };
+  }
+
+  /** What is left of a module that was cut short before it calls main(). Most of it is Python that says nothing and exits 0. */
+  function cutShort(name) {
+    const whole = fs.readFileSync(path.join(SCRIPTS, name), "utf8");
+    const before = (line) => {
+      const end = whole.search(line);
+      assert.ok(end > 0, `${name}: ${line}`);
+      return whole.slice(0, end);
+    };
+    const silent = [["all before its imports", before(/^import /m)], ["all but the call of main()", before(/^if __name__ == "__main__":$/m)]];
+    for (const [what, input] of silent) {
+      // By way of stdin: circuit-breaker.py is longer than one argument may be on Linux.
+      assert.equal(execFileSync("python3", ["-B", "-I", "-S", "-"], { input, encoding: "utf8" }), "", `${name}, ${what}`);
+    }
+    const cuts = [["its first 20 lines", `${whole.split("\n").slice(0, 20).join("\n")}\n`], ...silent];
+    for (const [what, text] of cuts) assert.ok(text.trim() && !text.includes("__main__"), `${name}, ${what}`);
+    return cuts;
+  }
+
+  /** The whole module, but for one command its main() is this Python statement. */
+  function answering(name, command, statement) {
+    const whole = fs.readFileSync(path.join(SCRIPTS, name), "utf8");
+    const guard = whole.search(/^if __name__ == "__main__":$/m);
+    assert.ok(guard > 0, name);
+    const main = `_main = main\n\n\ndef main(*argv):\n    if sys.argv[1] == ${JSON.stringify(command)}:\n        ${statement}\n    return _main(*argv)\n\n\n`;
+    return whole.slice(0, guard) + main + whole.slice(guard);
+  }
+
+  const modules = (dir) => fs.readdirSync(dir, { recursive: true }).filter((name) => name.endsWith(".py")).sort();
+
+  test("P2: what replaces or removes a script while claude is at work does not reach the run", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    // Modules may lie in any directory, and be links within the plugin. Bytecode is nobody's module.
+    write(path.join(scripts, "cb/core.py"), "x = 1\n");
+    write(path.join(scripts, "cb/deep/er.py"), "x = 1\n");
+    write(path.join(scripts, "cb/notes.txt"), "");
+    fs.symlinkSync("../lib/receipt.py", path.join(scripts, "cb/linked.py"));
+    const expected = modules(scripts);
+    write(path.join(scripts, "cb/__pycache__/core.cpython-39.pyc"), "");
+    write(path.join(scripts, "cb/__pycache__/stray.py"), "");
+
+    const [started, go, tmp, out] = ["started", "go", "tmp", "out"].map((name) => path.join(repo.home, name));
+    fs.mkdirSync(tmp);
+    repo.enqueue({ ...reviewed([]), touch: started, waitFor: go });
+    const pending = start(out, { env: { TMPDIR: tmp } });
+    await appears(started);
+    const [state, ...more] = fs.readdirSync(tmp).filter((name) => name.startsWith("claude-runner-state."));
+    assert.deepEqual(more, []);
+    const copies = path.join(tmp, state, "runtime/skills/claude-collab/scripts");
+    assert.deepEqual(modules(copies), expected);
+    for (const name of ["circuit-breaker.py", "lib/sandbox.py", "lib/receipt.py", "cb/linked.py"]) {
+      assert.ok(expected.includes(name), name);
+      assert.ok(fs.lstatSync(path.join(copies, name)).isFile(), name);
+      assert.equal(fs.readFileSync(path.join(copies, name), "utf8"), fs.readFileSync(path.join(scripts, name), "utf8"));
+    }
+    assert.deepEqual(fs.readdirSync(path.join(copies, "cb")).sort(), ["core.py", "deep", "linked.py"]);
+
+    // An upgrade replaces the files in place, and one that is broken off leaves some of them out.
+    write(path.join(scripts, "circuit-breaker.py"), "raise SystemExit('another version')\n");
+    fs.rmSync(path.join(scripts, "lib/receipt.py"));
+    write(path.join(scripts, "lib/sandbox.py"), "raise SystemExit('another version')\n");
+    fs.rmSync(path.join(scripts, "slice-check.py"));
+    write(go, "");
+    const run = await pending;
+    assert.deepEqual([run.code, run.stdout], [0, `ok ${run.file}\n`], run.stderr);
+    assert.equal(run.stderr, "");
+    const receipt = readJson(run.file);
+    assertFields(receipt, { status: "ok", verdict: "approved", open_blocking: 0, cli_exit_code: 0 });
+    assert.deepEqual([receipt.circuit_breaker.phase, receipt.circuit_breaker.state], ["record", "CLOSED"]);
+    for (const ledger of repo.ledgers()) assert.deepEqual(ledger.at(-1), receipt);
+    assert.equal(repo.state().rounds.length, 1, "the breaker has counted it");
+    assert.deepEqual(fs.readdirSync(tmp).filter((name) => name.startsWith("claude-")), [], "left behind");
+
+    // The next run needs what is gone now.
+    const next = await start(path.join(repo.home, "next"));
+    assert.deepEqual([next.code, next.stdout], [1, ""]);
+    assert.equal(repo.launches().length, 1);
+  });
+
+  test("P2: a run that cannot copy every script ends before anything is paid for", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { plugin, scripts, start } = pluginCopy(repo);
+    const refused = async (name, why, o) => {
+      const out = path.join(repo.home, "refused", String(++count));
+      const run = await start(out, o);
+      assert.deepEqual([run.code, run.stdout], [1, ""], `${name}: ${run.stderr}`);
+      const [first] = run.stderr.split("\n");
+      assert.ok(first.startsWith("ERROR: cannot copy ") && first.includes(name) && first.includes(`(${why})`), run.stderr);
+      assert.ok(!fs.existsSync(out), name);
+      assert.deepEqual(repo.launches(), [], name);
+    };
+    // F-04: also when there is a slice or a variable to be judged, no script is asked before all of them were looked at.
+    const slice = path.join(repo.git, "collab/slices/s-t3.json");
+    for (const [name, o] of [
+      ["lib/sandbox.py"], ["lib/receipt.py"], ["circuit-breaker.py"], ["slice-check.py"], ["slice-check.py", { flags: ["-l", slice] }],
+      ["claude-exec.py"], ["claude-exec.py", { env: { AHOO_SWARM_PASS_ENV: "GH_TOKEN" } }],
+    ]) {
+      const file = path.join(scripts, name);
+      const text = fs.readFileSync(file);
+      fs.rmSync(file);
+      await refused(name, "it is missing", o);
+      fs.mkdirSync(file);
+      await refused(name, "it is missing", o);
+      fs.rmdirSync(file);
+      fs.writeFileSync(file, "");
+      await refused(name, "it is empty", o);
+      fs.writeFileSync(file, text);
+    }
+
+    // A link may not bring in what is no part of the plugin.
+    write(path.join(repo.home, "foreign/evil.py"), "x = 1\n");
+    write(path.join(plugin, "shared/fine.py"), "x = 1\n");
+    for (const [link, target] of [["lib/evil.py", "foreign/evil.py"], ["foreign", "foreign"]]) {
+      fs.symlinkSync(path.join(repo.home, target), path.join(scripts, link));
+      await refused(link, "it leads out of the plugin");
+      fs.unlinkSync(path.join(scripts, link));
+    }
+    fs.symlinkSync(scripts, path.join(scripts, "lib/again"));
+    await refused("lib/again", "it leads back to where it lies");
+    fs.unlinkSync(path.join(scripts, "lib/again"));
+
+    // Whole again, it runs.
+    fs.symlinkSync(path.join(plugin, "shared"), path.join(scripts, "shared"));
+    repo.enqueue(reviewed([]));
+    const run = await start(path.join(repo.home, "whole"));
+    assert.deepEqual([run.code, run.stdout], [0, `ok ${run.file}\n`], run.stderr);
+  });
+
+  test("F1: without a whole lib/sandbox.py nothing is launched, and no settings of an earlier run are used", async () => {
+    const { broken } = await approvedRepo();
+    const name = "lib/sandbox.py";
+    await broken(name, "0 bytes", "", /^ERROR: cannot copy \S+\/lib\/sandbox\.py for this run \(it is empty\)/m);
+    for (const [what, text] of cutShort(name)) await broken(name, what, text, /^ERROR: lib\/sandbox\.py check-thinking did not complete/m);
+
+    /** A module that answers each command with these lines, writes nothing, and exits with `code`. */
+    const answers = (thinking, settings, code = 0) =>
+      `import sys\nprint({"check-thinking": ${JSON.stringify(thinking)}, "build-settings": ${JSON.stringify(settings)}}[sys.argv[1]])\nsys.exit(${code})\n`;
+    const [thinking, settings] = ["SANDBOX_THINKING_OK", "SANDBOX_SETTINGS_OK"];
+    for (const [what, text] of [
+      ["another marker", answers(`${thinking}, nearly`, settings)],
+      ["the marker, but an error", answers(thinking, settings, 3)],
+    ]) await broken(name, what, text, /^ERROR: lib\/sandbox\.py check-thinking did not complete/m);
+    for (const [what, text] of [
+      ["no settings and no marker", answers(thinking, "")],
+      ["the marker, but no settings", answers(thinking, settings)],
+      ["the marker, but a link", `import os, sys\nfor arg in sys.argv:\n    if arg.startswith("--out="):\n        os.symlink(__file__, arg[6:] + "/settings.json")\n${answers(thinking, settings)}`],
+    ]) await broken(name, what, text, /^ERROR: lib\/sandbox\.py build-settings did not write \S+\/settings\.json/m);
+  });
+
+  test("F1: without a whole lib/receipt.py a run has no receipt, neither its own nor one of an earlier run", async () => {
+    const { broken } = await approvedRepo();
+    const name = "lib/receipt.py";
+    await broken(name, "0 bytes", "", /^ERROR: cannot copy \S+\/lib\/receipt\.py for this run \(it is empty\)/m);
+    for (const [what, text] of cutShort(name)) {
+      await broken(name, what, text, /^ERROR: lib\/receipt\.py classify did not complete/m, { launches: 1 });
+    }
+
+    /** A module that answers each command with these lines, writes nothing, and exits with `code`. */
+    const answers = (facts, status, assembled, code = 0) =>
+      `import sys\nprint({"resume-facts": ${JSON.stringify(facts)}, "classify": ${JSON.stringify(status)}, "assemble": ${JSON.stringify(assembled)}}[sys.argv[1]])\nsys.exit(${code})\n`;
+    const [facts, status, assembled] = ["RESUME_FACTS_OK null 30", "CLASSIFY_OK ok", "RECEIPT_ASSEMBLE_OK"];
+    for (const [what, text] of [
+      ["a status without the marker", answers(facts, "ok", assembled)],
+      ["the marker without a status", answers(facts, "CLASSIFY_OK ", assembled)],
+      ["the marker, but an error", answers(facts, status, assembled, 3)],
+    ]) await broken(name, what, text, /^ERROR: lib\/receipt\.py classify did not complete/m, { launches: 1 });
+    for (const [what, text] of [
+      ["no receipt and no marker", answers(facts, status, "")],
+      ["the marker, but no receipt", answers(facts, status, assembled)],
+    ]) await broken(name, what, text, /^ERROR: lib\/receipt\.py assemble did not write \S+\/receipt\.json/m, { launches: 1 });
+  });
+
+  test("F1: a session is not resumed when lib/receipt.py cannot say what it has cost", async () => {
+    const { repo, start, first, broken } = await approvedRepo();
+    const name = "lib/receipt.py";
+    const { session_id: sid } = readJson(first.file);
+    const resumed = { role: "rereview", flags: ["-r", sid] };
+    const message = /^ERROR: lib\/receipt\.py resume-facts did not complete/m;
+    for (const [what, text] of [
+      ...cutShort(name),
+      ["the facts without the marker", 'print("null 25")\n'],
+      ["the marker without the facts", 'print("RESUME_FACTS_OK")\n'],
+      ["a budget that is no number", 'print("RESUME_FACTS_OK null all")\n'],
+      ["the marker, but an error", 'print("RESUME_FACTS_OK null 25")\nraise SystemExit(3)\n'],
+    ]) await broken(name, what, text, message, resumed);
+
+    // Whole again, it goes on, with its budget on top of what the session has cost.
+    repo.enqueue(reviewed([]));
+    const run = await start(path.join(repo.home, "resumed"), resumed);
+    assert.deepEqual([run.code, run.stdout], [0, `ok ${run.file}\n`], run.stderr);
+    const args = repo.launches().at(-1);
+    assert.equal(args[args.indexOf("--max-budget-usd") + 1], "26.5");
+  });
+
+  test("F-01: a script that was cut short before it calls main() is not copied", async () => {
+    const { broken } = await approvedRepo();
+    for (const name of ["circuit-breaker.py", "slice-check.py", "claude-exec.py"]) {
+      const message = new RegExp(`^ERROR: cannot copy \\S+/${name} for this run \\(it was cut short\\)`, "m");
+      for (const [what, text] of cutShort(name)) await broken(name, what, text, message);
+    }
+  });
+
+  test("F-01: a script that exits with 0 and gives no answer has not let the run through", async () => {
+    const { first, broken } = await approvedRepo();
+    const [breaker, checker] = ["circuit-breaker.py", "slice-check.py"];
+    const idle = 'import sys\n\n\ndef main(argv):\n    return 0\n\n\nif __name__ == "__main__":\n    sys.exit(main(sys.argv[1:]))\n';
+    const noTicket = /^ERROR: circuit-breaker\.py preflight did not complete \(exit code 0\)/m;
+    await broken(breaker, "a main() that does nothing", idle, noTicket);
+    const ticket = 'return open(sys.argv[sys.argv.index("--ticket") + 1], "w").write("[]") and 0';
+    await broken(breaker, "a ticket that is no object", answering(breaker, "preflight", ticket), noTicket);
+
+    const resumed = { role: "rereview", flags: ["-r", readJson(first.file).session_id] };
+    const noOrigin = /^ERROR: circuit-breaker\.py session-origin did not complete \(exit code 0\)/m;
+    await broken(breaker, "no origin", answering(breaker, "session-origin", "return 0"), noOrigin, resumed);
+
+    const noDigest = /^ERROR: slice-check\.py fingerprint did not complete \(exit code 0\)/m;
+    for (const [what, text] of [["nothing", '""'], ["a word", '"unknown"'], ["capitals", '"A" * 64'], ["63 digits", '"a" * 63'], ["65 digits", '"a" * 65']]) {
+      await broken(checker, `${what} for a fingerprint`, answering(checker, "fingerprint", `return print(${text}) or 0`), noDigest);
+    }
+  });
+
+  test("F-01: implement is not launched without the snapshot that its changes are compared with", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const out = path.join(repo.home, "implement");
+    write(path.join(scripts, "slice-check.py"), answering("slice-check.py", "snapshot", "return 0"));
+    const run = await start(out, { role: "implement", flags: ["-l", path.join(repo.git, "collab/slices/s-t3.json")] });
+    assert.deepEqual([run.code, run.stdout], [1, ""], run.stderr);
+    assert.match(run.stderr, /^ERROR: slice-check\.py snapshot wrote nothing; claude was not launched$/m);
+    assert.deepEqual(repo.launches(), []);
+    assert.deepEqual(fs.readdirSync(out), []);
+  });
+
+  test("F-01: a tree whose fingerprint is missing after a review counts as modified", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const reached = path.join(repo.home, "reached");
+    const statement = `return 0 if os.path.exists(${JSON.stringify(reached)}) else _main(*argv)`;
+    write(path.join(scripts, "slice-check.py"), answering("slice-check.py", "fingerprint", statement));
+    repo.enqueue({ ...reviewed([]), touch: reached });
+    const run = await start(path.join(repo.home, "review"));
+    assert.deepEqual([run.code, run.stdout], [76, `tree_modified ${run.file}\n`], run.stderr);
+    assert.equal(readJson(run.file).status, "tree_modified");
+  });
+
+  test("F-01: a run that was paid for keeps its receipt when circuit-breaker.py says nothing afterwards", async () => {
+    const repo = slicedRepo("T2-localized");
+    const { scripts, start } = pluginCopy(repo);
+    const silent = async (command, role) => {
+      write(path.join(scripts, "circuit-breaker.py"), answering("circuit-breaker.py", command, "return 0"));
+      repo.enqueue(reviewed([]));
+      const run = await start(path.join(repo.home, command), { role });
+      assert.equal(run.stdout, `ok ${run.file}\n`, run.stderr);
+      const receipt = readJson(run.file);
+      for (const ledger of repo.ledgers()) assert.deepEqual(ledger.at(-1), receipt, command);
+      return { ...run, receipt };
+    };
+
+    // Nobody can tell what was looked at, so the receipt stands for no code at all.
+    const unbound = await silent("binding", "audit");
+    assert.equal(unbound.code, 0, unbound.stderr);
+    assertFields(unbound.receipt, { head_sha: null, base_sha: null, tree: "no-head", patch_id: "unbound" });
+
+    const unrecorded = await silent("record", "review");
+    assert.equal(unrecorded.code, 1, unrecorded.stderr);
+    assert.match(unrecorded.stderr, new RegExp(`^CIRCUIT_BREAKER_RECORD_FAILED rc=1 receipt=${unrecorded.file}$`, "m"));
+    assertFields(unrecorded.receipt, { status: "ok", verdict: "approved", circuit_breaker: undefined });
+  });
+
+  test("F-03: however a run ends without a receipt of its own, that of an earlier run does not stay", async () => {
+    const { repo, start, first, approved } = await approvedRepo();
+    const ended = async (what, code, message, o) => {
+      const out = path.join(repo.home, "ended", String(++count));
+      fs.cpSync(approved, out, { recursive: true });
+      const run = await start(out, o);
+      assert.deepEqual([run.code, run.stdout], [code, ""], `${what}: ${run.stderr}`);
+      assert.match(run.stderr, message, what);
+      for (const name of ["receipt.json", "settings.json"]) assert.ok(!fs.existsSync(path.join(out, name)), `${what}: ${name} is left`);
+      assert.ok(fs.existsSync(path.join(out, "raw.json")), `${what}: what is no outcome stays`);
+      assert.equal(repo.launches().length, 1, `${what}: launched`);
+    };
+    const { session_id: sid } = readJson(first.file);
+    const bad = path.join(repo.home, "bad.json");
+    write(bad, "{bad");
+    await ended("a slice that is no JSON", 64, /^ERROR: invalid slice file /m, { flags: ["-l", bad] });
+    await ended("a variable that is not passed on", 64, /^ERROR: --pass-env cannot name GH_TOKEN/m, { env: { AHOO_SWARM_PASS_ENV: "GH_TOKEN" } });
+    await ended("a session of another role", 64, / began as review and cannot go on as architect$/m, { role: "architect", flags: ["-r", sid] });
+    await ended("a directory that is not there", 1, /nowhere/, { flags: ["-a", path.join(repo.home, "nowhere")] });
+
+    // preflight writes a receipt itself when it cannot write down its ticket, but no run has that receipt.
+    const tickets = path.join(repo.git, "collab/.tickets");
+    fs.rmSync(tickets, { recursive: true, force: true });
+    fs.writeFileSync(tickets, "in the way");
+    await ended("a breaker that cannot write", 1, /^ERROR: circuit-breaker\.py preflight did not complete \(exit code 1\)/m);
+    fs.rmSync(tickets);
+
+    const armed = await repo.cb(["arm", "--scope", "branch:feat/x", "--action", "implement", "--level", "block", "--reason", "rounds do not converge"]);
+    assert.equal(armed.code, 0, armed.stderr);
+    const detached = path.join(repo.home, "detached");
+    git(repo.work, "worktree", "add", "-q", "--detach", detached);
+    await ended("a scope that nobody can tell", 64, /^ERROR: ambiguous scope; pass -B <branch>/m, { flags: ["-C", detached] });
+
+    // What is refused before any script is asked has not touched the directory at all.
+    const kept = path.join(repo.home, "kept");
+    fs.cpSync(approved, kept, { recursive: true });
+    const stray = await start(kept, { flags: ["stray"] });
+    assert.deepEqual([stray.code, stray.stdout], [64, ""], stray.stderr);
+    for (const name of fs.readdirSync(approved)) assert.deepEqual(fs.readFileSync(path.join(kept, name)), fs.readFileSync(path.join(approved, name)), name);
   });
 });
 
@@ -2562,13 +3027,10 @@ describe("Wave 1 Final Fresh-Review regressions (QF-02, QF-05, QF-06)", parallel
 describe("Wave 2 S1 — model/effort lock and implement lease", () => {
   test("P-05: rejects non-Opus models and non-xhigh effort with exit 64", async () => {
     const repo = slicedRepo("T2-localized");
-    const badEffort = await repo.run("review", { flags: ["-e", "max"], reply: null });
-    assert.equal(badEffort.code, 64, `-e max: ${badEffort.stderr}`);
-    assert.match(badEffort.stderr, /effort 'max' is not allowed/);
-
-    const badModel = await repo.run("review", { flags: ["-m", "claude-sonnet-5-6"], reply: null });
-    assert.equal(badModel.code, 64, `-m sonnet: ${badModel.stderr}`);
-    assert.match(badModel.stderr, /model 'claude-sonnet-5-6' is not allowed/);
+    for (const flags of [["-e", "max"], ["-m", "claude-sonnet-5-6"]]) {
+      const run = await repo.invalid("review", /^Usage: claude-run\.sh ROLE /m, { flags });
+      assert.ok(!fs.existsSync(run.out), flags.join(" "));
+    }
     assert.equal(repo.launches().length, 0);
   });
 
@@ -2596,7 +3058,7 @@ describe("Wave 2 S1 — model/effort lock and implement lease", () => {
   });
 });
 
-describe("Wave 3 R11, R14, R17 and R19 — budgets, what a receipt says of a review, golden cases, and a touched tree", parallel, () => {
+describe("Wave 3 R11, R14 and R19 — budgets, what a receipt says of a review, and a touched tree", parallel, () => {
   /** What the last launch was allowed to spend. */
   const budget = (place) => {
     const args = place.launches().at(-1);
@@ -2631,13 +3093,12 @@ describe("Wave 3 R11, R14, R17 and R19 — budgets, what a receipt says of a rev
     spends(await repo.run("rereview", { flags: ["-r", "sid-nobody"], env: SYNTHETIC }), "25", "nothing is known of that session");
   });
 
-  test("W3-R11-03: a budget, a limit or a variable that cannot be used is refused before anything is written", async () => {
+  test("W3-R11-03: a budget or a variable that cannot be used is refused before anything is written", async () => {
     const repo = new Repo();
     const refused = async (message, o) => {
       const run = await repo.invalid("review", message, o);
       assert.ok(!fs.existsSync(run.out));
     };
-    for (const limit of ["5x", "0s"]) await refused(/^ERROR: --limit wants a positive duration/m, { flags: ["-t", limit] });
     for (const cap of ["0", "0.00", "-1", "abc", "1e3", ".5"]) await refused(/^ERROR: -b BUDGET must be a positive number of USD/m, { flags: ["-b", cap] });
     await refused(/^ERROR: --pass-env cannot name GH_TOKEN/m, { env: { AHOO_SWARM_PASS_ENV: "STUB_QUEUE_DIR,GH_TOKEN" } });
   });
@@ -2679,35 +3140,6 @@ describe("Wave 3 R11, R14, R17 and R19 — budgets, what a receipt says of a rev
       assertClear(loose);
       assertFields(loose.receipt, unknown);
     }
-  });
-
-  test("W3-R17-06: a replay without enough golden cases fails, and one that has them runs with the budget of a review", async () => {
-    const repo = new Repo();
-    repo.commit({ "src/app.py": "x = 1\n" });
-    const replay = (...args) => exec(EVAL_REPLAY, args, { cwd: repo.home, env: repo.env });
-    const missing = async (...args) => {
-      const r = await replay("run", ...args);
-      assert.deepEqual([r.code, r.stdout, r.stderr], [1, "", "NO_GOLDEN_CASES_TO_RUN\n"], args.join(" "));
-    };
-    await missing("--all");
-
-    const golden = ["--id", "c1", "--repo", repo.work, "--base", "main", "--head", "feat/x", "--expected", "x stays 0", "--file", "src/app.py"];
-    const added = await replay("add", ...golden);
-    assert.equal(added.code, 0, added.stderr);
-    await missing("--all", "--min-cases", "2");
-    await missing("--case", "c1", "--min-cases", "2");
-    for (const wrong of [[], ["0"], ["-1"], ["two"], [""]]) {
-      const r = await replay("run", "--all", "--min-cases", ...wrong);
-      assert.equal(r.code, 64, wrong.join(" "));
-      assert.match(r.stderr, /^Usage:\n[^]*--min-cases <n>/);
-    }
-    assert.equal(repo.launches().length, 0);
-
-    repo.enqueue(reviewed([finding("B1", "src/app.py")]));
-    const found = await replay("run", "--all", "--min-cases", "1");
-    assert.equal(found.code, 0, found.stdout + found.stderr);
-    assert.match(found.stdout, /^PASS \[c1\]: matched expected defect /m);
-    assert.equal(budget(repo), "30");
   });
 
   test("W3-R19-01: an untracked file that is written anew with as many bytes is noticed", async () => {
