@@ -834,7 +834,8 @@ def _new_scope_state(scope_key: str) -> dict:
         "session_roles": {},  # the role that each session began with
         # The newest commits that this work was seen on, the last one last: {sha, tree, patch_id, first_seen_ns} or its sha.
         "heads": [],
-        "fork_heads": [],  # {sha, tree, patch_id} of those that it was only cut from: they are the work of another branch
+        # {sha, tree, patch_id, first_seen_ns} of those that it was only cut from: they are the work of another branch.
+        "fork_heads": [],
         "lineage": _fresh_lineage(),
         "waivers": [],  # what the user has decided about one tree or patch: override --fresh and --critic
         # {paths: {file: what it was before}, prev_breaker, parked: whether git has more of it} while shell_write_bypass is open
@@ -901,6 +902,8 @@ def _checked_state(data, template: dict) -> dict:
         _need(isinstance(br, dict), "breaker")
         _need(br.get("level") in LEVEL_RANK and br.get("required_action") in ACTION_RANK, "breaker level or action")
         _need(_is_int(br.get("trip_seq")), "breaker trip_seq")
+        said = br.get("reviewed")
+        _need(said is None or (isinstance(said, dict) and isinstance(said.get("sha"), str)), "breaker reviewed")
     if "rounds" not in template:
         return st
     _need(_is_int(st["cycle_id"]) and _is_int(st["reset_seq"]), "cycle_id or reset_seq")
@@ -1203,16 +1206,17 @@ def route(st: dict, rule: str) -> str:
 
 def trip(
     st: dict, rule: str, action: str, level: str, reason: str = "", receipt: str | None = None,
-    head_sha: str | None = None, where: str = "",
+    head_sha: str | None = None, where: str = "", reviewed: bool = False,
 ) -> dict:
     """Open the breaker, or tighten an open one. Neither its level nor its action is ever lowered.
 
     `head_sha` is the commit that it is about: whatever carries that one is held as well, on any other branch, also when
     it was amended or rebased meanwhile. For that its tree and its patch are noted down, which git tells in `where`.
+    `reviewed` says that a review of that very commit has tripped it, and not a run that failed.
     """
     st["seq"] += 1
     rounds = st.get("rounds") or []
-    about = _described(st.get("heads") or [], head_sha, where) if _is_full_sha(head_sha) else {}
+    about = _described([*(st.get("heads") or []), *(st.get("fork_heads") or [])], head_sha, where) if _is_full_sha(head_sha) else {}
     new = {
         "rule": rule,
         "required_action": action,
@@ -1227,8 +1231,12 @@ def trip(
         "head_tree": about.get("tree") or None,
         "head_patch_id": about.get("patch_id") or None,
     }
+    if reviewed and about and about["sha"] in _fork_head_keys(st)[0]:
+        new["reviewed"] = about  # said of a commit that this work was only cut from, and it stays said of that one
     old = st["breaker"]
     if old is not None:
+        if old.get("reviewed") and not new.get("reviewed"):
+            new["reviewed"] = old["reviewed"]
         plain = dict(new)
         new["opened_at"] = old.get("opened_at") or new["opened_at"]
         if not new["head_sha"]:
@@ -1318,18 +1326,14 @@ def _owned_heads(st: dict) -> list:
 
 
 def _record_fork_head(st: dict, entry: dict) -> None:
-    """Remember a commit that this work was only cut from."""
+    """Remember a commit that this work was only cut from, and since when."""
+    known = next((head for head in st.get("fork_heads") or [] if _head_sha(head) == entry["sha"]), None)
     noted = {field: entry.get(field) or "" for field in ("sha", "tree", "patch_id")}
+    first_seen = time.time_ns() if known is None else _first_seen(known)
+    if first_seen is not None:
+        noted["first_seen_ns"] = first_seen
     others = [head for head in st.get("fork_heads") or [] if _head_sha(head) != noted["sha"]]
     st["fork_heads"] = (others + [noted])[-MAX_HEADS:]
-
-
-def _other_scope_heads(scopes: list[dict], own_path: str) -> tuple[set[str], set[str]]:
-    """(the commits, their patches) that are the work of another scope than the one whose file is `own_path`."""
-    others = [scope["state"] for scope in scopes if scope["path"] != own_path and scope["state"] is not None]
-    owned = [head for st in others for head in _owned_heads(st)]
-    shas, patch_ids = map(_head_sha, owned), map(_head_patch_id, owned)
-    return {sha for sha in shas if _is_full_sha(sha)}, {patch_id for patch_id in patch_ids if _is_real(patch_id)}
 
 
 def _is_ancestor_of(where: str, sha: str, ref: str) -> bool:
@@ -1385,6 +1389,58 @@ def _was_cut_here(gitdir: str, sha: str, own_branches: set[str]) -> bool:
                 continue
             # Within one second nobody can tell which of two branches was created first.
             if seconds < created or (seconds == created and _AUTHORED_RE.match(message)):
+                return True
+    return False
+
+
+# A branch that was renamed or copied has the reflog of the other one, and so what was made there.
+_MOVED_RE = re.compile(r"Branch: (?:renamed|copied) refs/heads/(\S+) to ")
+
+
+def _was_made_here(
+    gitdir: str, sha: str, own_branches: set[str], their_branches: set[str], logs: dict | None = None
+) -> bool:
+    """Whether the reflogs prove that a commit was made on one of `own_branches`, and that the others only came to it.
+
+    Who records a commit first need not have made it. What the reflogs do not tell is a no. `logs` keeps what was read.
+    """
+    logs = {} if logs is None else logs
+
+    def log_of(name: str) -> list[tuple[str, int, str]]:
+        if name not in logs:
+            logs[name] = _branch_log(gitdir, name)
+        return logs[name]
+
+    def is_making(message: str) -> bool:
+        # `git cherry-pick --ff`, and a rebase onto this very commit, only move the branch there.
+        return bool(_AUTHORED_RE.match(message)) and not message.lower().endswith((": fast-forward", " onto " + sha))
+
+    own = [row for name in sorted(own_branches) for row in log_of(name)]
+    made = [seconds for at, seconds, message in own if at == sha and is_making(message)]
+    if not made:
+        return False
+    theirs = [log_of(name) for name in sorted(their_branches)]
+    if not theirs or not all(theirs):
+        return False
+    moved = (_MOVED_RE.match(message) for _, _, message in own)
+    if any(m is not None and m.group(1) in their_branches for m in moved):
+        return False
+    came = [(seconds, message) for log in theirs for at, seconds, message in log if at == sha]
+    return bool(came) and all(seconds >= min(made) and not _AUTHORED_RE.match(message) for seconds, message in came)
+
+
+def _is_work_of_another(scopes: list[dict], own_path: str, entry: dict, where: str, own_branches: set[str]) -> bool:
+    """Whether another scope has a commit, or its patch, among its work, and has not only recorded it first."""
+    sha, patch_id, logs = entry["sha"], entry["patch_id"], {}
+    for scope in scopes:
+        st = scope["state"]
+        if st is None or scope["path"] == own_path:
+            continue
+        for head in _owned_heads(st):
+            if _head_sha(head) != sha and not (_is_real(patch_id) and _head_patch_id(head) == patch_id):
+                continue
+            # Asked of the commit that they name: what was cherry-picked from there has its patch only.
+            if not where or not _was_made_here(where, _head_sha(head), own_branches, _branches_of(st), logs):
                 return True
     return False
 
@@ -1451,10 +1507,9 @@ def _is_fork_point(
     fork_shas, _, fork_patches = _fork_head_keys(st)
     if sha in fork_shas or patch_id in fork_patches:
         return True
-    other_shas, other_patches = _other_scope_heads(other_scopes, own_path)
     # A patch that is the work of this scope stays that after a rebase, whoever else has it by now.
     is_ours = _is_real(patch_id) and any(_head_patch_id(head) == patch_id for head in _owned_heads(st))
-    if not is_ours and (sha in other_shas or patch_id in other_patches):
+    if not is_ours and _is_work_of_another(other_scopes, own_path, entry, where, own_branches):
         return True
     if not where:
         return False
@@ -2108,6 +2163,8 @@ def _inherited(run: dict, scopes: list[dict], path: str, related=frozenset()) ->
             own_patches.setdefault(_head_patch_id(head), _first_seen(head))
     cut_from_here: dict[str, int] = {}  # the files of the scopes that were cut from these: when the first of them was seen
     found = []  # (scope, slice id, None for its breaker or "" for what a critic has found, the commits that it is about)
+    own_branches = ({run["branch"]} | (_branches_of(current) if current else set())) - {""}
+    gitdir, logs = run["gitdir"], cache.setdefault("branch_logs", {})
     for scope in scopes:
         st = scope["state"]
         if st is None:
@@ -2117,23 +2174,40 @@ def _inherited(run: dict, scopes: list[dict], path: str, related=frozenset()) ->
         cache["scoped"] |= _branches_of(st)
         if scope["path"] == path:
             continue
+        is_open = _is_blocking(st["breaker"]) and scope["path"] not in related
+        promised = [
+            (sid, entry) for sid, entry in sorted(st["slices"].items())
+            if _entry_rank(entry) >= 3 and not entry.get("contract_waived")
+        ]
+        if not (is_open or promised or st.get("adverse_critics")):
+            continue  # hooks ask this on every call, and what follows may read reflogs
         fork_shas, fork_trees, fork_patches = _fork_head_keys(st)
-        shared = [h for h in own_heads if _head_sha(h) in fork_shas or _head_patch_id(h) in fork_patches]
-        if shared:
-            cut_from_here[scope["path"]] = min(_first_seen(h) or 0 for h in shared)
+        their_branches = _branches_of(st)
+
+        def is_made_here(head) -> bool:
+            return _was_made_here(gitdir, _head_sha(head), own_branches, their_branches, logs)
+
+        def is_ours(head) -> bool:
+            """Whether a commit that this scope was seen on was the work of the asking one before."""
+            sha, patch_id = _head_sha(head), _head_patch_id(head)
+            if sha in own_shas or patch_id in own_patches:
+                mine = own_patches[patch_id] if patch_id in own_patches else own_shas[sha]
+                # Without a time it is from an earlier version, and so before any that has one.
+                if (mine or 0) < (_first_seen(head) or 0) or (fork_shas and mine is None):
+                    # Seen here first, but made there: then it is this branch that was cut from the other one.
+                    return not _was_made_here(gitdir, sha, their_branches, own_branches, logs)
+            return is_made_here(head)
 
         def is_foreign(head) -> bool:
             """Whether a commit that this scope was seen on is none of its work, or was that of the asking one before."""
-            sha, tree, patch_id = _head_sha(head), _head_tree(head), _head_patch_id(head)
-            if sha in fork_shas or tree in fork_trees or patch_id in fork_patches:
+            if _head_sha(head) in fork_shas or _head_tree(head) in fork_trees or _head_patch_id(head) in fork_patches:
                 return True
-            if sha in own_shas or patch_id in own_patches:
-                mine = own_patches[patch_id] if patch_id in own_patches else own_shas[sha]
-                theirs = _first_seen(head)
-                # Without a time it is from an earlier version, and so before any that has one.
-                if (mine or 0) < (theirs or 0) or (fork_shas and mine is None):
-                    return True
-            return False
+            return is_ours(head)
+
+        shared = [h for h in own_heads if _head_sha(h) in fork_shas or _head_patch_id(h) in fork_patches]
+        shared += [h for h in st["heads"] if is_made_here(h)]
+        if shared:
+            cut_from_here[scope["path"]] = min(_first_seen(h) or 0 for h in shared)
 
         seen = [entry for entry in st["heads"] if _is_full_sha(_head_sha(entry)) and not is_foreign(entry)]
 
@@ -2147,15 +2221,20 @@ def _inherited(run: dict, scopes: list[dict], path: str, related=frozenset()) ->
                 heads = [dict(named, first_seen_ns=_first_seen(known) if known is not None else 0)]
             return [h for h in heads if not is_foreign(h)]
 
-        if _is_blocking(st["breaker"]) and scope["path"] not in related:
+        if is_open:
+            breaker = st["breaker"]
             # Whoever was stopped before the first commit of its own is stopped with all that came since.
-            is_early = st["breaker"].get("head_sha") in fork_shas
-            stopped = seen if is_early else about(st["breaker"], "head_sha", "head_tree", "head_patch_id")
+            is_early = breaker.get("head_sha") in fork_shas
+            stopped = seen if is_early else about(breaker, "head_sha", "head_tree", "head_patch_id")
+            verdict = breaker.get("reviewed")
+            if verdict:  # what a review has said of a commit goes with it, but not back to whoever has made it
+                known = next((h for h in st.get("fork_heads") or [] if _head_sha(h) == verdict["sha"]), None)
+                verdict = dict(verdict, first_seen_ns=_first_seen(known) if known is not None else 0)
+                stopped = stopped + ([] if is_ours(verdict) else [verdict])
             found.append((scope, None, stopped))
-        for sid, entry in sorted(st["slices"].items()):
-            if _entry_rank(entry) >= 3 and not entry.get("contract_waived"):
-                closed = entry if entry.get("closed") else {}
-                found.append((scope, sid, about(closed, "closed_head", "closed_tree", "closed_patch_id")))
+        for sid, entry in promised:
+            closed = entry if entry.get("closed") else {}
+            found.append((scope, sid, about(closed, "closed_head", "closed_tree", "closed_patch_id")))
         critics = [head for c in st.get("adverse_critics") or [] for head in about(c, "head_sha", "tree", "commit_patch_id")]
         if critics:
             found.append((scope, "", critics + seen))
@@ -3134,13 +3213,15 @@ def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
         if tier_rank(waiting["tier"] or "") < 4:
             reason += _asked_by(waiting.get("arch_required"))
         return guard("architect_routing", "architect", reason, waiting)
-    if role == "implement" and active is not None and not active["routed"] and tier_rank(active["tier"] or "") == 3:
-        # What was changed before the first implement run may ask for a design as well. Whatever git cannot tell does not.
-        files = _graded_change(gitdir, run, active, evidence) if _checkout(run) is not None else None
-        asked = _change_evidence().architect_evidence(files, evidence["changed"][0]) if files else []
-        if _stage(3, active, asked) == "architect_routing":
-            reason = "%s slice has no architect run yet%s" % (active["tier"], _asked_by(asked))
-            return guard("architect_routing", "architect", reason)
+    held = active if active is not None else view["settled"]
+    if role == "implement" and held is not None and not held["routed"] and tier_rank(held["tier"]) < 4 and _checkout(run) is not None:
+        # What was changed before the first implement run may ask for a design as well, whatever tier the contract names. On
+        # a copy: a run that is let go keeps the tier of its slice. Whatever git cannot tell asks for nothing.
+        about = dict(held)
+        stage, why = _live_routing(gitdir, run, st, about, evidence)
+        if stage == "architect_routing":
+            view["active"] = about  # for the receipt, which says what the refusal is about
+            return guard(stage, STAGE_ACTION[stage], why, about)
     if role == "implement" and st["implement"]["pending"] is not None:
         last = st["tests"]["last"]
         if last == "red":
@@ -3157,7 +3238,6 @@ def _evaluate(gitdir: str, run: dict, evidence: dict) -> dict:
 
     if role not in REVIEW_ROLES:
         return decision
-    held = active if active is not None else view["settled"]
     stage, why = _live_routing(gitdir, run, st, held, evidence)
     if stage:
         view["active"] = held  # for the receipt, which says what the refusal is about
@@ -3884,7 +3964,7 @@ def _judge_round(
     reason = "open blockers per round: " + " -> ".join(str(len(open_blockers(r))) for r in rounds)
     if rule == "new_severe_blocker":
         reason += ", new critical or high: " + ", ".join(list(severe_new)[:5])
-    log("trip", "", trip(st, rule, route(st, rule), "block", reason, review["receipt"], head_sha, where))
+    log("trip", "", trip(st, rule, route(st, rule), "block", reason, review["receipt"], head_sha, where, reviewed=True))
     return True
 
 

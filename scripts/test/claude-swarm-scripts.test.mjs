@@ -2011,7 +2011,7 @@ except ProcessLookupError:
     assert.ok((schemaSkewRec.circuit_breaker?.reason || "").includes(expectedPluginVer));
   });
 
-  test("Bug 2 regression: stacked child architect before first commit does not block parent (2a, 2a-bis) while preserving anti-bypass invariants (2b, 2c, 2d)", () => {
+  test("Bug 2 regression: stacked child architect before first commit does not block parent (2a, 2a-bis, 2e) while preserving anti-bypass invariants (2b, 2c, 2d)", () => {
     const stateDir = path.join(TMP, "bug2-state");
     const baseEnv = { ...process.env, AHOO_SWARM_STATE_DIR: stateDir };
     delete baseEnv.AHOO_SWARM_NO_TELEMETRY;
@@ -2246,6 +2246,50 @@ except ProcessLookupError:
       assert.equal(revRenamed.res.status, 76, `2d: renaming solo C9 must still inherit slice-x: ${revRenamed.res.stdout}\n${revRenamed.res.stderr}`);
       assert.match(revRenamed.res.stderr, /rule=missing_contract/);
       assert.match(revRenamed.res.stderr, /slice=slice-x/);
+    }
+
+    // Test 2e: as 2a-bis, but the child has a T3 slice and runs implement first, which records C1 as the work of the child
+    {
+      const { work } = makeRepoWithOrigin("bug2-2e");
+      const scopeKeys = () => {
+        const dir = path.join(work, ".git/collab/breakers");
+        const names = fs.readdirSync(dir).filter((name) => name.endsWith(".json") && !name.startsWith("_"));
+        return names.map((name) => JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")).scope_key);
+      };
+      const initParent = (tier, ...more) => {
+        const args = ["slice-init", "--id", "slice-a", "--tier", tier, "--branch", "feat/parent", "--allowed", "src/**", "--gate", "ok=true"];
+        const res = runCb(work, [...args, ...more]);
+        assert.equal(res.status, 0, `2e: slice-init ${tier}: ${res.stdout}\n${res.stderr}`);
+      };
+      git(work, "checkout", "-qb", "feat/parent");
+      fs.mkdirSync(path.join(work, "src"), { recursive: true });
+      fs.writeFileSync(path.join(work, "src/app.py"), "def parent_unrun():\n    return 2\n");
+      git(work, "add", "src/app.py");
+      git(work, "commit", "-qm", "parent C1 without prior breaker run");
+
+      git(work, "checkout", "-qb", "feat/child", "feat/parent");
+      assert.equal(
+        runCb(work, ["slice-init", "--id", "slice-b", "--tier", "T3-cross-file", "--branch", "feat/child", "--allowed", "src/**", "--gate", "ok=true"]).status,
+        0,
+      );
+      runRole(work, "implement", "feat/child", "slice-b");
+
+      // Nothing ships without a contract, so the parent has a T1 one. But no run of it has left any state yet.
+      git(work, "checkout", "-q", "feat/parent");
+      initParent("T1-trivial");
+      assert.deepEqual(scopeKeys(), ["branch:feat/child"], "2e: the parent has no scope file yet");
+      const gate = runCb(work, ["gate", "--base", "origin/main"]);
+      assert.equal(gate.status, 0, `2e: the parent must not be held by its stacked child: ${gate.stdout}\n${gate.stderr}`);
+      assert.deepEqual(scopeKeys(), ["branch:feat/child"], "2e: the gate only looks");
+
+      initParent("T3-cross-file", "--force");
+      runRole(work, "implement", "feat/parent", "slice-a");
+      const revParent = preflightOnly(work, "review", "feat/parent", "slice-a");
+      assert.equal(
+        revParent.res.status,
+        0,
+        `2e: parent review must not be blocked by a child that recorded C1 first: ${revParent.res.stdout}\n${revParent.res.stderr}`,
+      );
     }
 
     // W3-N2: anti-bypass — a sibling that was made of the commit before its contract was does not make that somebody else's work
