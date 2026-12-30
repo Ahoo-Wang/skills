@@ -31,6 +31,7 @@ sys.dont_write_bytecode = True  # never leave __pycache__ in the plugin
 import calendar
 import contextlib
 import datetime
+import fcntl
 import json
 import math
 import os
@@ -58,6 +59,8 @@ ALERT_RUNS = 50  # the alerts about runs look at that many of the last ones, and
 ALERT_SEC = 24 * 3600
 RECENT_OUTCOMES = 20
 RECENT_PUSHES = 10
+CHURN_ROUNDS = 3  # from so many review rounds on, a slice was reworked too often
+CHURN_OUTCOMES = 20
 CACHE_TTL_SEC = 3600
 CANARY_SLICES = 10
 LISTED_SLICES = 10  # that section 0C shows
@@ -65,7 +68,7 @@ PENDING_SEC = 24 * 3600  # after the merge, checks that have not concluded are u
 
 LOCK_TRIES = 5
 LOCK_PAUSE = 0.2
-LOCK_STALE_SEC = 120
+LOCK_STALE_SEC = 120  # after which nobody holds the directory any more that an older version has made as its lock
 SYNC_STALE_SEC = 300.0
 MAX_TIMEOUT = 24 * 3600.0
 STOP_PATIENCE = 1.0  # seconds that a command of the forge gets to end; ship.sh kills a sync 2 s after it has stopped it
@@ -703,7 +706,8 @@ def cmd_retro(args: list) -> int:
     runs, synced = run_ledger.rows, synced_ledger.rows
     recorded = recorded_outcomes(outcome_ledger.rows)  # in the order in which they were recorded
     delivered = recorded + derived_outcomes(synced, recorded)
-    watched = in_alert_window(runs, time.time())
+    now = time.time()
+    watched, rework = in_alert_window(runs, now), rework_alerts(delivered, breaker_ledger.rows, now)
 
     line = "=" * 60
     print("%s\n  EMPIRICAL SELF-ITERATION RETROSPECTIVE [%s]\n%s" % (line, "GLOBAL" if is_global else "REPO (%s)" % reports.repo, line))
@@ -722,6 +726,9 @@ def cmd_retro(args: list) -> int:
         show(alerts)
         # low_cache_hit_info is about cost alone, so it is no anomaly.
         anomalies += alerts["wrong_model_alert"] + alerts["tree_modified_alert"] + alerts["scope_violation_alert"]
+    if delivered or breaker_ledger.rows:
+        show(rework)
+        anomalies += rework["rework_churn_alert"]
     print("anomalies_detected=%d" % anomalies)
     print("unsynced_shipped_prs=%d" % unsynced)
 
@@ -775,6 +782,12 @@ def cmd_retro(args: list) -> int:
             "%d unresolved escaped defect(s) in all outcomes, %d wrong_model/tree_modified run(s) in the last %d runs or 24h"
             % (escaped, untrusted, ALERT_RUNS)
         )
+    if rework["rework_churn_alert"]:
+        breaches.append(
+            "rework churn: %d slice(s) with >= %d review rounds in the last %d outcomes, "
+            "%d implement_stall trip(s) in the last %d breaker events or 24h"
+            % (rework["high_review_rounds_count"], CHURN_ROUNDS, CHURN_OUTCOMES, rework["implement_stall_trips"], ALERT_RUNS)
+        )
     for breach in breaches:
         complain("STRICT_BREACH: " + breach)
     return EX_ERROR if breaches else 0
@@ -789,15 +802,35 @@ def strict_faults(name: str, ledger: Ledger) -> list:
     return []
 
 
-def in_alert_window(runs: list, now: float) -> list:
-    """The last runs, and all of the last day: a busy day pushes no bad run out of sight."""
+def in_alert_window(rows: list, now: float) -> list:
+    """The last runs or events, and all of the last day: a busy day pushes no bad one out of sight."""
 
     def is_recent(row: dict) -> bool:
         when = parse_ts(row.get("ts"))
         return when is not None and now - when <= ALERT_SEC
 
-    first = max(0, len(runs) - ALERT_RUNS)
-    return [row for idx, row in enumerate(runs) if idx >= first or is_recent(row)]
+    first = max(0, len(rows) - ALERT_RUNS)
+    return [row for idx, row in enumerate(rows) if idx >= first or is_recent(row)]
+
+
+def rework_alerts(delivered: list, events: list, now: float) -> dict:
+    """Whether the work goes round in circles: slices that took many reviews, or implement runs that got nowhere."""
+    latest = sorted(delivered, key=lambda row: text(row.get("ts")))[-CHURN_OUTCOMES:]
+    high_rounds = [row for row in latest if (number(row.get("review_rounds")) or 0) >= CHURN_ROUNDS]
+    watched = in_alert_window([event for event in events if event.get("event") != "test"], now)
+    stall_trips = sum(event.get("event") == "trip" and event.get("rule") == "implement_stall" for event in watched)
+    return {
+        "rework_churn_alert": bool(high_rounds or stall_trips),
+        "high_review_rounds_count": len(high_rounds),
+        "high_review_rounds": [
+            {
+                "repo": text(row.get("repo")), "slice_id": text(row.get("slice_id")), "pr": row.get("pr"),
+                "review_rounds": row.get("review_rounds"),
+            }
+            for row in high_rounds[-10:]
+        ],
+        "implement_stall_trips": stall_trips,
+    }
 
 
 def unresolved_escapes(recorded: list) -> int:
@@ -1043,7 +1076,7 @@ def _on_signal(signum: int, _frame) -> None:
 
 
 def catch_signals() -> None:
-    """Have a signal end the script by an exception, so that it stops what it has started and gives its locks back."""
+    """Have a signal end the script by an exception, so that it stops what it has started."""
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         if signal.getsignal(signum) != signal.SIG_IGN:  # as under nohup
             signal.signal(signum, _on_signal)
@@ -1125,82 +1158,37 @@ class Forge:
         return prs
 
 
-def _read_word(path: str) -> str:
+def take_lock(path: str) -> int:
+    """Lock this file, and return its descriptor: to close it, or to end in whatever way, gives the lock back.
+
+    The file stays: whoever removed it could leave two processes with a lock each, one on the old file and one on a new one.
+    """
+    given = os.environ.get("AHOO_SWARM_SYNC_LOCK_TRIES", "")
+    for attempt in range(int(given) if COUNT.match(given) and given != "0" else LOCK_TRIES):
+        if attempt:
+            time.sleep(LOCK_PAUSE)
+        try:
+            fd = _open_lock(path)
+        except IsADirectoryError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            os.close(fd)
+    raise Failure("ERROR: timed out waiting for lock: %s" % path)
+
+
+def _open_lock(path: str) -> int:
+    """Open a lock file. An older version has made a directory as its lock: a stale one gives way to the file."""
     try:
-        with open(path, "rb") as f:
-            return f.read(200).decode("utf-8", "replace").strip()
-    except OSError:
-        return ""
-
-
-def _is_running(pid: str) -> bool:
-    if not COUNT.match(pid):
-        return False
-    try:
-        os.kill(int(pid), 0)
-    except PermissionError:
-        return True
-    except (OSError, OverflowError):
-        return False
-    return True
-
-
-class Locks:
-    """Directories that one process at a time can make. Each says who holds it, so that nobody takes back that of another."""
-
-    def __init__(self) -> None:
-        self.owner = "%d.%s" % (os.getpid(), os.urandom(8).hex())
-        self.held = []
-        tries = os.environ.get("AHOO_SWARM_SYNC_LOCK_TRIES", "")
-        self.tries = int(tries) if COUNT.match(tries) and tries != "0" else LOCK_TRIES
-
-    def acquire(self, lock: str) -> None:
-        for attempt in range(self.tries):
-            if attempt:
-                time.sleep(LOCK_PAUSE)
-            with uninterrupted():
-                try:
-                    os.mkdir(lock)
-                except FileExistsError:
-                    pass
-                else:
-                    for name, word in (("owner", self.owner), ("ts", str(int(time.time()))), ("pid", str(os.getpid()))):
-                        with contextlib.suppress(OSError), open(os.path.join(lock, name), "w", encoding="utf-8") as f:
-                            f.write(word + "\n")
-                    self.held.append(lock)
-                    return
-            self._break_stale(lock, attempt)
-        raise Failure("ERROR: timed out waiting for lock: %s" % lock)
-
-    def _break_stale(self, lock: str, attempt: int) -> None:
-        owner, since, pid = (_read_word(os.path.join(lock, name)) for name in ("owner", "ts", "pid"))
-        if COUNT.match(since):
-            created = int(since)
-        else:
-            try:
-                created = int(os.path.getmtime(lock))
-            except OSError:
-                return
-        age = time.time() - created
-        if created <= 0 or age < LOCK_STALE_SEC:
-            return
-        # That of a process that still runs is broken only much later: its number may be that of another one by now.
-        if age < LOCK_STALE_SEC * 3 and _is_running(pid):
-            return
-        aside = "%s.stale.%d.%d" % (lock, os.getpid(), attempt)
-        with uninterrupted(), contextlib.suppress(OSError):
-            os.rename(lock, aside)
-            if _read_word(os.path.join(aside, "owner")) == owner:
-                shutil.rmtree(aside, ignore_errors=True)
-            else:  # somebody has got a fresh one in between, and gets it back while its place is free
-                os.rename(aside, lock)
-
-    def release(self) -> None:
-        with uninterrupted():
-            for lock in self.held:
-                if _read_word(os.path.join(lock, "owner")) == self.owner:
-                    shutil.rmtree(lock, ignore_errors=True)
-            self.held = []
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    except IsADirectoryError:
+        with contextlib.suppress(FileNotFoundError):  # somebody else has removed it just now
+            if time.time() - os.path.getmtime(path) < LOCK_STALE_SEC:
+                raise
+        shutil.rmtree(path, ignore_errors=True)
+    return os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1425,11 +1413,11 @@ def cmd_sync(args: list) -> int:
     slug = forge.ask("repo-slug", forge_name)
     prs = forge.merged_prs(forge_name, base, limit)
 
-    locks = Locks()
+    locks = []
     try:
         # Always in this order, so that two syncs do not wait for each other.
         for name in places:
-            locks.acquire(os.path.join(name, ".synced_prs.lock"))
+            locks.append(take_lock(os.path.join(name, ".synced_prs.lock")))
         runs, ships, synced = (need_rows(os.path.join(place, name + ".jsonl")) for name in ("runs", "ship_events", "synced_prs"))
         seen = set() if is_refresh else {pr_number(row.get("pr")) for row in synced if forge_of(row) == forge_name}
         join = Join(forge_name, prs, ships, synced, is_refresh)
@@ -1444,7 +1432,8 @@ def cmd_sync(args: list) -> int:
                 with contextlib.suppress(OSError):
                     os.utime(synced_file)
     finally:
-        locks.release()
+        for fd in locks:
+            os.close(fd)
 
     note = "%d skipped pending checks" % waiting if waiting else ""
     if rows:

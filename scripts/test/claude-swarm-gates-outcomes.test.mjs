@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  PLUGIN, CB, SCRIPTS, TMP, write, readJson, readLines, writeLines, stubBin, GH_BROKEN, GH_SHIPS, ENV, git,
+  PLUGIN, CB, SCRIPTS, TMP, write, readLines, writeLines, stubBin, GH_SHIPS, ENV, git,
   nextRepoCount, Repo, section, NO_HOME, MERGED_PR, shippedEvent,
 } from "./lib/claude-swarm-gates-helpers.mjs";
 
@@ -617,7 +617,7 @@ exec "${GH_SHIPS}/gh" "$@"
   });
 });
 
-describe("Wave 3 S4: outcomes, retrospective, KPIs and claims", () => {
+describe("Wave 3 S4: outcomes, retrospective and KPIs", () => {
   // `repo` is what record-outcome.sh calls the repositories of these tests.
   const outcome = (more = {}) => ({
     ts: "2026-12-27T00:00:00Z", plugin_version: "1.0.0", repo: "work", slice_id: "s-1", tier: "T2-localized", pr: 0,
@@ -644,7 +644,7 @@ describe("Wave 3 S4: outcomes, retrospective, KPIs and claims", () => {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     return r;
   };
-  /** Both JSON blocks of section 0 of a report in one object. */
+  /** All JSON blocks of section 0 of a report in one object. */
   const alerts = (r) => Object.assign({}, ...section(r.stdout, "0. ANOMALY").match(/^\{\n[^]*?^\}$/gm).map((text) => JSON.parse(text)));
 
   test("W3-R17-01: record-outcome.sh leaves unknown what nobody has said, knows two long flags, and writes nothing on a bad value", () => {
@@ -802,7 +802,7 @@ esac`,
         role: "rereview", session_id: `sid-${i}`, session_cost_usd: 90, cache_hit_pct: 10, resume_gap_sec: 60,
         cache_read_tokens: 10, cache_creation_tokens: 80, input_tokens: 10,
       })),
-      outcomes: [outcome({ review_rounds: 9, blockers_confirmed: 1, total_claude_usd: 900 })],
+      outcomes: [outcome({ review_rounds: 2, blockers_confirmed: 1, total_claude_usd: 900 })],
     });
     const report = passes(repo, SCRIPTS.retro);
     assert.match(report.stdout, /^anomalies_detected=0$/m);
@@ -814,158 +814,10 @@ esac`,
     const runs = JSON.parse(section(stdout, "CLAUDE RECEIPT METRICS"));
     assert.deepEqual(runs.informational, { rereview_cache_hit_pct: 10 });
     const delivery = JSON.parse(section(stdout, "SLICE DELIVERY OUTCOMES"));
-    assert.deepEqual(delivery.informational, { avg_review_rounds: 9, cost_per_confirmed_blocker_usd: 900 });
+    assert.deepEqual(delivery.informational, { avg_review_rounds: 2, cost_per_confirmed_blocker_usd: 900 });
     for (const key of ["rereview_cache_hit_pct", "avg_review_rounds", "cost_per_confirmed_blocker_usd"]) {
       assert.equal(key in runs || key in delivery, false, key);
     }
-  });
-
-  test("W3-R20-01: ship-gate.sh holds what another branch has claimed, also under --local-only", () => {
-    const repo = new Repo();
-    repo.approve();
-    repo.assertOk(repo.shipGate());
-    const claims = path.join(repo.git, "collab/claims");
-    assert.equal(fs.existsSync(claims), false, "the gate makes no directory");
-
-    const now = Math.floor(Date.now() / 1000);
-    const claim = (more = {}) => write(path.join(claims, "core/claim.json"), typeof more === "string" ? more : JSON.stringify({
-      bucket: "core", owner: "lane-2", branch: "feat/y", acquired_at: now - 60, expires_at: now + 3600, paths: ["src/**"], ...more,
-    }));
-    const LOCAL = [["--local-only"], { PATH: `${GH_BROKEN}:${ENV.PATH}` }];
-    for (const gate of [[], LOCAL]) {
-      for (const paths of [["src/**"], ["docs/**", "src/app.py"], ["src"], ["**"]]) {
-        claim({ paths });
-        const r = repo.shipGate(...gate);
-        repo.assertHold(r, "claim_conflict", { detail: "claim_conflict", slice_id: "s-default" });
-        assert.match(r.stdout, /^HOLD: claim_conflict\nCLAIM_CONFLICT bucket=core owner=lane-2 branch=feat\/y path=src\/app\.py$/m);
-      }
-      for (const [name, more] of [
-        ["expired", { expires_at: now - 1 }],
-        ["of this branch", { branch: "feat/x" }],
-        ["of this branch by its full name", { branch: "refs/heads/feat/x" }],
-        ["other paths", { paths: ["docs/**", "src/*/app.py"] }],
-        ["no paths", { paths: [] }],
-      ]) {
-        claim(more);
-        const r = repo.shipGate(...gate);
-        assert.equal(r.status, 0, `${name}: ${r.stdout}${r.stderr}`);
-        repo.assertOk(r);
-      }
-      for (const [name, text] of [["torn", '{"bucket":"co'], ["no object", "[]"], ["paths", { paths: "src/**" }], ["pattern", { paths: ["../src"] }]]) {
-        claim(text);
-        const r = repo.shipGate(...gate);
-        repo.assertHold(r, "claim_unreadable", { detail: "claim_unreadable" });
-        assert.match(r.stderr, /^ERROR: unreadable claim file: .*\/core\/claim\.json$/m, name);
-      }
-      // A lock that nobody has filled in yet names no path.
-      fs.rmSync(path.join(claims, "core/claim.json"));
-      const orphaned = repo.shipGate(...gate);
-      repo.assertOk(orphaned);
-      assert.match(orphaned.stderr, /^NOTE: orphaned claim lock without claim\.json: core$/m);
-    }
-  });
-
-  test("F4: two claims overlap when some path is matched by both, wherever their wildcards stand", () => {
-    const pairs = {
-      true: [
-        ["src/**", "*/foo.ts"], ["*/config.json", "app/*.json"], ["*/src/**", "app/**"], ["src-*/x", "src-a/**"], ["*/a*", "*/*b"],
-        ["*.ts", "index.*"], ["*.json", "package.*"], ["*/package.json", "packages/**"], ["a**/b", "ab"], ["[!a]x", "bx"],
-        ["app/[id]/page.ts", "app/i/*.ts"], ["app/[id]/page.ts", "*/[id]/page.ts"], ["[post-id].ts", "*.ts"], ["*/src/", "app/src/a/b.py"],
-        // No file is matched by both, but one is about the very directory of the other.
-        ["src/*", "src/api/**"], ["src-*", "src-a/**"],
-      ],
-      false: [
-        ["*.json", "src/api/**"], ["src/**", "docs/**"], ["*.ts", "*.py"], ["*.json", "*/src/**"], ["*/b", "a/b/c"], ["[!a]x", "ax"],
-        ["[post-id].ts", "p.ts"], ["[ab]/x", "c/*"], ["src-*/x", "docs-*/**"],
-      ],
-    };
-    // And for patterns that nobody has picked: what slice-check.py matches with both has to be found.
-    const code = `
-import importlib.util, itertools, json, random, sys
-sys.dont_write_bytecode = True
-spec = importlib.util.spec_from_file_location("claim_check", sys.argv[1])
-cc = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cc)
-compiled = lambda text: cc.slice_check.CompiledPattern(text, is_forbidden=False)
-picked = {said: [[cc.overlaps(compiled(a), compiled(b)), cc.overlaps(compiled(b), compiled(a))] for a, b in pairs] for said, pairs in json.loads(sys.argv[2]).items()}
-
-chance = random.Random(7)
-names = ["".join(t) for n in (1, 2, 3) for t in itertools.product("ab", repeat=n)]
-paths = names + ["/".join(t) for t in itertools.product(names[:6], repeat=2)] + ["/".join(t) for t in itertools.product(["a", "b", "ab"], repeat=3)]
-missed, count = [], 0
-while count < 1500:
-    a, b = ("".join(chance.choice(["a", "b", "*", "?", "[ab]", "[!a]", "/", "**", "**/", "a/"]) for _ in range(chance.randint(1, 5))) for _ in range(2))
-    try:
-        x, y = compiled(a), compiled(b)
-    except ValueError:
-        continue
-    count += 1
-    if any(x.matches(p) and y.matches(p) for p in paths) and not cc.overlaps(x, y):
-        missed.append([a, b])
-# Two patterns that would take too long are taken for overlapping.
-endless = cc._share_a_path(compiled("*a" * 200), compiled("*b" * 200 + "/x"))
-print(json.dumps([picked, missed, endless]))
-`;
-    const r = spawnSync("python3", ["-B", "-I", "-S", "-c", code, SCRIPTS.claimCheck, JSON.stringify(pairs)], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr);
-    const [picked, missed, endless] = JSON.parse(r.stdout);
-    for (const said of ["true", "false"]) {
-      for (const [i, pair] of pairs[said].entries()) assert.deepEqual(picked[said][i], [said === "true", said === "true"], pair.join(" and "));
-    }
-    assert.deepEqual([missed, endless], [[], true]);
-
-    const repo = new Repo();
-    passes(repo, SCRIPTS.claim, ["acquire", "core", "lane-1", "feat/a", "60", "src/**"]);
-    const refused = repo.run(SCRIPTS.claim, ["acquire", "foo", "lane-2", "feat/b", "60", "*/foo.ts"]);
-    assert.equal(refused.status, 75, refused.stdout + refused.stderr);
-    assert.match(refused.stderr, /^CLAIM_OVERLAP bucket=core owner=lane-1 branch=feat\/a existing=src\/\*\* requested=\*\/foo\.ts$/m);
-  });
-
-  test("F7: claim.sh renew leaves a claim expired whose paths somebody else has claimed meanwhile", () => {
-    const repo = new Repo();
-    const file = (bucket) => path.join(repo.git, "collab/claims", bucket, "claim.json");
-    const now = Math.floor(Date.now() / 1000);
-    const renew = (env) => repo.run(SCRIPTS.claim, ["renew", "core", "lane-1", "60"], env);
-    const left = () => fs.readdirSync(path.dirname(file("core")));
-    passes(repo, SCRIPTS.claim, ["acquire", "core", "lane-1", "feat/a", "60", "src/**", "docs/a b.md"]);
-    assert.equal(renew().status, 0, "its own paths are in nobody's way");
-    assert.deepEqual(left(), ["claim.json"]);
-    write(file("core"), JSON.stringify({ ...readJson(file("core")), expires_at: 1 }));
-    const expired = fs.readFileSync(file("core"), "utf8");
-    passes(repo, SCRIPTS.claim, ["acquire", "api", "lane-2", "feat/b", "60", "src/api/x.py"]);
-
-    const held = renew();
-    assert.deepEqual([held.status, held.stdout], [75, ""], held.stderr);
-    assert.match(held.stderr, /^CONFLICT: paths of bucket 'core' overlap with a live claim; renewed nothing:$/m);
-    assert.match(held.stderr, /^CLAIM_OVERLAP bucket=api owner=lane-2 branch=feat\/b existing=src\/api\/x\.py requested=src\/\*\*$/m);
-    const claim = fs.readFileSync(file("api"), "utf8");
-    write(file("api"), "{torn");
-    assert.equal(renew().status, 1, "nobody can tell");
-    write(file("api"), claim);
-    assert.equal(fs.readFileSync(file("core"), "utf8"), expired);
-    assert.deepEqual(left(), ["claim.json"], "nothing else is left in the lock");
-
-    // While it is compared it is live already, so whoever claims the same paths at that moment sees it. Then it is as before.
-    const [bin, seen] = [path.join(repo.out, "watching"), path.join(repo.out, "seen.json")];
-    write(path.join(bin, "python3"), `#!/bin/sh\ncp '${file("core")}' '${seen}'\nPATH='${ENV.PATH}'\nexport PATH\nexec python3 "$@"\n`);
-    fs.chmodSync(path.join(bin, "python3"), 0o755);
-    for (const [others, status] of [[claim, 75], ["{torn", 1]]) {
-      write(file("api"), others);
-      fs.rmSync(seen, { force: true });
-      assert.equal(renew({ PATH: `${bin}:${ENV.PATH}` }).status, status);
-      assert.ok(readJson(seen).expires_at >= now + 3600, `${status}: it is written before it is compared`);
-      assert.equal(fs.readFileSync(file("core"), "utf8"), expired, `${status}: byte for byte`);
-      assert.deepEqual(left(), ["claim.json"], `${status}: no copy is left`);
-    }
-    write(file("api"), claim);
-
-    passes(repo, SCRIPTS.claim, ["release", "api", "lane-2"]);
-    assert.match(passes(repo, SCRIPTS.claim, ["renew", "core", "lane-1", "60"]).stdout, /^RENEWED core expires_at=\d+$/m);
-    assert.ok(readJson(file("core")).expires_at >= now + 3600);
-    assert.deepEqual(left(), ["claim.json"]);
-    // One that names no paths has nothing to compare.
-    passes(repo, SCRIPTS.claim, ["acquire", "pathless", "lane-3", "feat/c"]);
-    passes(repo, SCRIPTS.claim, ["renew", "pathless", "lane-3"]);
   });
 
   test("W3-R21-01: kpi.sh skips torn lines, synthetic rows and, with --global, the repositories that the user names", () => {

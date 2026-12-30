@@ -35,7 +35,7 @@ import unicodedata
 EX_ERROR = 1
 EX_USAGE = 64
 
-BLIND_ROLES = frozenset(("review", "rereview", "audit"))
+BLIND_ROLES = frozenset(("review", "rereview"))
 
 # Below $HOME.
 CREDENTIAL_STORES = (
@@ -388,11 +388,7 @@ def deny_sessions(denials: ReadDenials, args) -> None:
     claude keeps a directory for each working directory, named after its path. A review needs only its own session.
     """
     projects = args.claude_home + "/projects"
-    if not os.path.isdir(projects):
-        pass
-    elif args.role == "audit":
-        denials.add_beside(projects)  # it runs with --no-session-persistence, so nothing in there is its own
-    else:
+    if os.path.isdir(projects):
         slugs = project_slugs(denials.cwd, denials.cwd_logical)
         for project in entries_of(projects):
             if not is_own_project(project, slugs, args.session_id if args.resume else ""):

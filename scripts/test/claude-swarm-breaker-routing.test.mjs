@@ -220,10 +220,9 @@ describe("T3/T4 routing guard", () => {
     assert.deepEqual(repo.scopes(), {});
   });
 
-  test("32: architect and audit runs are not guarded", () => {
+  test("32: architect runs are not guarded", () => {
     const repo = slicedRepo();
     assert.equal(repo.run("architect").code, 0);
-    assert.equal(repo.run("audit").code, 0);
     assertGuard(repo.preflight("review"), "tier_routing", "implement");
   });
 
@@ -812,51 +811,43 @@ describe("helpers for hooks", () => {
     assert.deepEqual(py("out([cb.is_production_source('src/app.py'), cb.is_production_source('tests/app.py')])"), [true, false]);
   });
 
-  test("44: hooks count red test runs on changed code, after a first one for free", () => {
+  test("44: red test runs on changed code are counted, after a first one for free", () => {
     const repo = new Repo();
     repo.slice("s-1", "T2-localized");
-    const hook = (red, change) => {
+    const red = (change, env = {}) => {
       if (change) repo.edit({ "src/app.py": `${change}\n` });
-      const body = "out(cb.record_hook_test_result(sys.argv[1], 'feat/sample', sys.argv[2], sys.argv[3] == 'red'))";
-      return py(body, [repo.git, repo.work, red ? "red" : "ok"], { python: STOCK_PYTHON });
+      assert.equal(repo.cb(["test", "--", ...RED], { python: STOCK_PYTHON, env }).status, 3);
+      const { tests, breaker } = repo.state();
+      return [tests.reds, breaker?.level ?? null];
     };
-    const pick = (r) => [r.baseline, r.counted, r.reds, r.tripped, r.breaker?.level ?? null];
-    assert.deepEqual(pick(hook(true)), [true, false, 0, false, null]);
-    assert.deepEqual(pick(hook(true)), [false, false, 0, false, null], "the same code again is no other attempt");
+    assert.deepEqual(red(), [0, null]);
+    assert.deepEqual(red(), [0, null], "the same code again is no other attempt");
     repo.edit({ "tests/app.test.py": "assert False\n" });
-    assert.deepEqual(pick(hook(true)), [false, false, 0, false, null], "test-only edits do not count as fix attempts");
-    const first = hook(true, "a");
-    assert.deepEqual(pick(first), [false, true, 1, true, "directive"]);
-    assert.equal(first.breaker.rule, "neon_test_stall");
-    assert.equal(first.breaker.required_action, "implement");
+    assert.deepEqual(red(), [0, null], "test-only edits do not count as fix attempts");
+    assert.deepEqual(red("a"), [1, "directive"]);
+    assert.deepEqual([repo.state().breaker.rule, repo.state().breaker.required_action], ["neon_test_stall", "implement"]);
     assert.equal(repo.preflight("review").code, 0);
     assert.equal(repo.cb(["gate"]).status, 75, "what was directed has to be answered before anything ships");
 
-    assert.deepEqual(pick(hook(false)), [false, false, 0, false, "directive"], "no error seen resets the counter, and closes nothing");
-    assert.equal(repo.state().tests.last, null);
-    assert.deepEqual(pick(hook(true, "c")), [true, false, 0, false, "directive"]);
-    assert.deepEqual(pick(hook(true, "d")), [false, true, 1, false, "directive"], "it is open already");
-    assert.deepEqual(pick(hook(true, "e")), [false, true, 2, true, "block"]);
+    assert.deepEqual(red("b"), [2, "block"]);
     assert.equal(repo.preflight("review").code, 76);
     assert.equal(repo.cb(["gate"]).status, 75);
     assert.equal(repo.implement().code, 0, "what the breaker asks for may run");
     assert.equal(repo.state().breaker, null);
     assert.equal(repo.state().tests.reds, 0);
 
-    // A new file that git does not track yet is changed code as well.
-    hook(true);
+    // A new file that git does not track yet is changed code as well. The first red after a pass is free again.
+    assert.equal(repo.test(...PASS).status, 0);
+    assert.deepEqual(red(), [0, null]);
     repo.edit({ "src/new.py": "1\n" });
-    const again = hook(true);
-    assert.deepEqual([again.reds, again.breaker.level], [1, "directive"]);
-    assert.equal(again.breaker.required_action, "architect", "an implement run was the last fix already");
+    assert.deepEqual(red(), [1, "directive"]);
+    assert.equal(repo.state().breaker.required_action, "architect", "an implement run was the last fix already");
     assert.equal(repo.test(...PASS).status, 0);
     assert.equal(repo.state().breaker, null);
 
-    // Nothing is stored for a synthetic run, without a branch, or when there is nothing to reset.
-    const seq = repo.state().seq;
-    const calls = "g, w = sys.argv[1:]\nout([cb.record_hook_test_result(g, '', w, True), cb.record_hook_test_result(g, 'feat/sample', w, False)['reds']])";
-    assert.deepEqual(py(calls, [repo.git, repo.work]), [null, 0]);
-    assert.equal(py("g, w = sys.argv[1:]\nout(cb.record_hook_test_result(g, 'feat/sample', w, True))", [repo.git, repo.work], { env: SYNTHETIC }), null);
+    // Nothing is stored for a synthetic run.
+    const { seq } = repo.state();
+    assert.deepEqual(red("c", SYNTHETIC), [0, null]);
     assert.equal(repo.state().seq, seq);
   });
 
@@ -885,13 +876,12 @@ describe("helpers for hooks", () => {
       assert.equal(context(reftable, "").branch, "feat/table");
     }
 
-    const has = () => py("out([cb.has_swarm_state(sys.argv[1]), cb.has_slices_or_claims(sys.argv[1])])", [repo.git]);
+    const has = () => py("out([cb.has_swarm_state(sys.argv[1]), cb.has_slices(sys.argv[1])])", [repo.git]);
     assert.deepEqual(has(), [false, false]);
     repo.review([]);
     assert.deepEqual(has(), [true, false]);
     fs.mkdirSync(path.join(repo.git, "collab/claims/core"), { recursive: true });
-    assert.deepEqual(has(), [true, true]);
-    fs.rmdirSync(path.join(repo.git, "collab/claims/core"));
+    assert.deepEqual(has(), [true, false], "a claim of an earlier version is no contract");
     repo.slice("s-1", "T1-trivial");
     assert.deepEqual(has(), [true, true]);
   });
@@ -1103,7 +1093,7 @@ describe("what a receipt is about", () => {
     const review = repo.review([]);
     assert.equal(repo.run("rereview", { resume: review.sid, findings: [], subject: "tree-2" }).code, 0);
     const built = repo.implement();
-    const failed = repo.run("audit", { status: "timeout" });
+    const failed = repo.run("architect", { status: "timeout" });
     assert.deepEqual([review, built, failed].map((r) => origin(r.sid)), ["review", "implement", "unknown"]);
     assert.deepEqual(repo.state().session_roles, { [review.sid]: "review", [built.sid]: "implement" });
 
@@ -1268,13 +1258,15 @@ describe("findings ledger", () => {
     const broken = [
       { findings_ledger: [] }, { findings_ledger: { a: { status: "open" } } }, { findings_ledger: { a: null } },
       { review_log: {} }, { review_log: [{ session_id: "s" }] }, { session_roles: [] }, { session_roles: { s: 1 } },
+      { findings_ledger: undefined }, { lineage: undefined }, // without them nobody knows what is still open
+      { rounds: [{ subject: "t", reviews: { s: { verdict: "approved", blockers: [], not_checked_material: "1" } } }] },
     ];
     for (const change of broken) {
       write(file, JSON.stringify({ ...state, ...change }));
-      assert.equal(repo.preflight("review").cb.rule, "state_corrupt", JSON.stringify(change));
+      assert.equal(repo.preflight("review").cb?.rule, "state_corrupt", JSON.stringify(Object.keys(change)) + JSON.stringify(change));
     }
-    // One of an older version has none, and that is fine.
-    for (const field of ["findings_ledger", "review_log", "session_roles"]) delete state[field];
+    // One of an older version has neither of these, and that is fine.
+    for (const field of ["review_log", "session_roles"]) delete state[field];
     delete state.tests.tree;
     write(file, JSON.stringify(state));
     assert.equal(repo.review([]).code, 0);
@@ -1322,7 +1314,7 @@ describe("approval", () => {
       ["synthetic_receipt", { circuit_breaker: { ...cb, synthetic: true } }],
       ["unrecorded_receipt", { circuit_breaker: { ...cb, phase: "preflight" } }],
       ["unrecorded_receipt", { circuit_breaker: { ...cb, state: "UNAVAILABLE" } }],
-      ["role", { role: "audit" }],
+      ["role", { role: "architect" }],
       ["role", { session_origin_role: "implement" }],
       ["role", { session_origin_role: null }],
       ["status", { status: "timeout" }],

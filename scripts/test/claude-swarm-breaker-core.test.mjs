@@ -6,7 +6,7 @@ import { describe, test } from "node:test";
 
 import {
   PLUGIN, CB, STOCK_PYTHON, PY_FLAGS, TMP, STATE_DIR, ENV, SYNTHETIC, git, mode, readJson, readLines, write, cb, py,
-  finding, blockers, minor, Repo, PASS, RED, assertGuard, slicedRepo,
+  finding, blockers, minor, fixed, Repo, PASS, RED, assertGuard, slicedRepo,
 } from "./lib/claude-swarm-breaker-helpers.mjs";
 
 describe("circuit breaker: incident traces", () => {
@@ -103,7 +103,6 @@ describe("circuit breaker: review rounds", () => {
     assert.equal(r1.cb.required_action, "architect");
     assert.equal(repo.preflight("implement").code, 76);
     assert.equal(repo.preflight("review").code, 76);
-    assert.equal(repo.preflight("audit").code, 0);
     assert.equal(repo.run("architect").code, 0);
     assert.equal(repo.state().breaker, null);
     assert.deepEqual(repo.state().implement, { pending: null, fix_ok: false, stalls: 0 });
@@ -228,6 +227,142 @@ describe("circuit breaker: review rounds", () => {
     const r2 = repo.review(nowhere("medium", "D", "E"));
     assert.equal(r2.code, 0, r2.stderr);
     assert.equal(repo.state().rounds.length, 2);
+  });
+});
+
+describe("circuit breaker: approved reviews that left something material unchecked", () => {
+  const UNSOUND = /^REVIEW_UNSOUND: approved review left material surfaces unchecked; nothing settled$/m;
+  const incomplete = (repo, o = {}) => {
+    const r = repo.review([], { ...o, receipt: { not_checked_material: 1 } });
+    assert.match(r.stderr, UNSOUND);
+    return r;
+  };
+
+  test("such a review settles nothing, and the same reviewer settles it by checking the rest", () => {
+    const repo = slicedRepo("T3-cross-file");
+    const isClosed = () => repo.state().slices["s-1"].closed;
+    const arm = () => repo.cb(["arm", "--scope", "branch:feat/sample", "--action", "implement", "--level", "directive", "--reason", "by hand"]);
+    assert.equal(repo.implement().code, 0);
+    assert.equal(arm().status, 0);
+    const first = incomplete(repo);
+    assert.equal(first.code, 0, first.stderr);
+    assert.deepEqual([isClosed(), repo.state().breaker?.level], [false, "directive"]);
+    assert.deepEqual(repo.state().implement, { pending: "build", fix_ok: false, stalls: 0 });
+    assert.equal(repo.state().rounds[0].reviews[first.sid].not_checked_material, 1);
+
+    const again = repo.run("rereview", { resume: first.sid, findings: [], receipt: { not_checked_material: 0 } });
+    assert.equal(again.code, 0, again.stderr);
+    assert.doesNotMatch(again.stderr, UNSOUND);
+    assert.deepEqual([repo.state().rounds.length, isClosed(), repo.state().breaker], [1, true, null]);
+    assert.equal(repo.state().implement.pending, null);
+
+    // What is closed stays closed, until somebody has something to say against the code.
+    assert.equal(incomplete(repo).code, 0);
+    assert.deepEqual([repo.state().cycle_id, repo.state().rounds.length, isClosed()], [first.cb.cycle_id + 1, 1, true]);
+    assert.equal(repo.review(blockers(1)).code, 0);
+    assert.equal(isClosed(), false);
+  });
+
+  test("it is no word against a fix either", () => {
+    const repo = new Repo();
+    repo.tripRound3();
+    assert.equal(repo.implement().code, 0);
+    const open = repo.openFindings();
+    assert.equal(incomplete(repo).code, 0);
+    assert.deepEqual(repo.state().implement, { pending: "fix", fix_ok: true, stalls: 0 });
+    assert.deepEqual(repo.state().fixes, { unreviewed: true, blocked: 0 });
+    assert.deepEqual(repo.openFindings(), open);
+    assert.equal(repo.review(blockers(1)).code, 0);
+    assert.deepEqual(repo.state().implement, { pending: null, fix_ok: true, stalls: 1 });
+  });
+
+  test("W4-3: it closes no finding, whatever it says of it, and opens what it has found all the same", () => {
+    const statuses = (repo) => Object.fromEntries(Object.values(repo.state().findings_ledger).map((e) => [e.id, e.status]));
+    const unchecked = { receipt: { not_checked_material: 1 } };
+    const repo = new Repo();
+    const r1 = repo.review(blockers(2));
+    assert.equal(r1.code, 0, r1.stderr);
+    const before = repo.state().findings_ledger;
+    assert.deepEqual(statuses(repo), { B1: "open", B2: "open" });
+
+    // The reviewer that found both approves other code, and says with evidence and a reason that one of them is mended.
+    const partial = repo.run("rereview", { resume: r1.sid, subject: "tree-2", findings: [fixed("B1")], ...unchecked });
+    assert.equal(partial.code, 0, partial.stderr);
+    assert.match(partial.stderr, UNSOUND);
+    assert.deepEqual(repo.state().findings_ledger, before, "B1 is not closed, and B2 is not held for being left out");
+
+    // One that asks for changes closes nothing either, but what it has found itself is open from now on.
+    const adverse = repo.run("rereview", {
+      resume: r1.sid, subject: "tree-3", findings: [fixed("B1"), finding("N1", "src/n1.py", { severity: "medium" })], ...unchecked,
+    });
+    assert.equal(adverse.code, 0, adverse.stderr);
+    assert.doesNotMatch(adverse.stderr, UNSOUND);
+    assert.deepEqual(statuses(repo), { B1: "open", B2: "open", N1: "open" });
+
+    // The very same word closes the finding when nothing material was left unchecked.
+    const whole = new Repo();
+    const first = whole.review(blockers(1));
+    const settled = whole.run("rereview", { resume: first.sid, subject: "tree-2", findings: [fixed("B1")], receipt: { not_checked_material: 0 } });
+    assert.equal(settled.code, 0, settled.stderr);
+    assert.deepEqual(statuses(whole), { B1: "fixed" });
+  });
+
+  test("three of them in a row trip the breaker, when each is about another tree", () => {
+    const repo = new Repo();
+    for (let i = 0; i < 2; i++) assert.equal(incomplete(repo).code, 0);
+    const third = incomplete(repo);
+    assert.deepEqual([third.code, third.cb.rule, third.cb.required_action], [76, "round3_non_convergence", "implement"]);
+    assert.equal(third.cb.reason, "3 consecutive incomplete reviews with unchecked material surfaces");
+
+    const same = new Repo();
+    for (let i = 0; i < 3; i++) assert.equal(incomplete(same, { subject: "tree-1" }).code, 0);
+    assert.deepEqual([same.state().rounds.length, same.state().breaker], [1, null]);
+
+    const apart = new Repo();
+    for (let i = 0; i < 2; i++) assert.equal(incomplete(apart).code, 0);
+    assert.equal(apart.review(blockers(1)).code, 0);
+    assert.equal(incomplete(apart).code, 0, "they are not in a row");
+    assert.equal(apart.state().breaker, null);
+  });
+
+  test("what comes after it is not compared with it", () => {
+    const repo = new Repo();
+    assert.equal(incomplete(repo).code, 0);
+    const adverse = repo.review(blockers(2));
+    assert.deepEqual([adverse.code, repo.state().rounds.length, repo.state().breaker], [0, 2, null], adverse.stderr);
+    const next = repo.review(blockers(2, "C"));
+    assert.deepEqual([next.code, next.cb.rule, next.cb.reason], [76, "round2_no_progress", "open blockers per round: 2 -> 2"]);
+  });
+
+  test("an implement run after nothing else than such reviews builds, and fixes nothing", () => {
+    const repo = new Repo();
+    assert.equal(incomplete(repo).code, 0);
+    assert.equal(repo.implement().code, 0);
+    assert.deepEqual(repo.state().implement, { pending: "build", fix_ok: false, stalls: 0 });
+    assert.equal(repo.state().fixes.unreviewed, false);
+
+    const judged = new Repo();
+    assert.equal(judged.review(blockers(1)).code, 0);
+    assert.equal(incomplete(judged).code, 0);
+    assert.equal(judged.implement().code, 0);
+    assert.equal(judged.state().implement.pending, "fix");
+  });
+
+  test("a receipt that does not say what was left unchecked settles the round as before", () => {
+    for (const receipt of [{ not_checked_material: null }, { not_checked_material: 0 }, {}]) {
+      const repo = slicedRepo("T2-localized");
+      const r = repo.review([], { receipt });
+      assert.equal(r.code, 0, r.stderr);
+      assert.doesNotMatch(r.stderr, UNSOUND);
+      assert.equal(repo.state().rounds[0].reviews[r.sid].not_checked_material, receipt.not_checked_material ?? null);
+      assert.equal(repo.state().slices["s-1"].closed, true, JSON.stringify(receipt));
+      // A review that an earlier version has stored has no such field at all.
+      const state = repo.state();
+      delete state.rounds[0].reviews[r.sid].not_checked_material;
+      write(repo.scopeFile(), JSON.stringify(state));
+      assert.equal(repo.review(blockers(1)).code, 0);
+      assert.deepEqual([repo.state().cycle_id, repo.state().rounds.length], [2, 1], JSON.stringify(receipt));
+    }
   });
 });
 
@@ -422,19 +557,17 @@ describe("circuit breaker: implement and architect", () => {
 
   test("F-05: a gate that passes settles a run, and the red test of the next step is no stall", () => {
     const repo = slicedRepo();
-    const seen = () => py("out(cb.record_hook_test_result(sys.argv[1], 'feat/sample', sys.argv[2], True))", [repo.git, repo.work]);
     for (let step = 0; step < 4; step++) {
       repo.edit({ [`tests/test_${step}.py`]: "assert False\n" });
-      assert.equal(seen().baseline, true);
-      assert.equal(repo.state().tests.last, step ? "pass" : null);
+      assert.equal(repo.test(...RED).status, 3);
+      assert.deepEqual([repo.state().tests.reds, repo.state().breaker], [0, null], `step ${step}`);
       assert.equal(repo.implement().code, 0, `step ${step}`);
       assert.equal(repo.test(...PASS).status, 0);
       assert.deepEqual(repo.state().implement, { pending: null, fix_ok: false, stalls: 0 });
     }
 
-    // One red gate is forgiven by the next green one. A red that only a hook saw proves nothing either way.
+    // One red gate is forgiven by the next green one.
     assert.equal(repo.implement().code, 0);
-    assert.equal(seen().baseline, true);
     assertGuard(repo.implement(), "implement_unverified", "verify");
     assert.equal(repo.test(...RED).status, 3);
     assert.equal(repo.implement().code, 0);
@@ -497,7 +630,7 @@ describe("circuit breaker: implement and architect", () => {
 
 describe("circuit breaker: repository, scopes and overrides", () => {
   test("12, 43: a run whose CLI cannot be trusted blocks every role of every branch", () => {
-    for (const [role, status] of [["review", "wrong_model"], ["architect", "tree_modified"], ["audit", "tree_modified"], ["implement", "wrong_model"]]) {
+    for (const [role, status] of [["review", "wrong_model"], ["architect", "tree_modified"], ["implement", "wrong_model"]]) {
       const repo = new Repo();
       const r = repo.run(role, { status });
       assert.equal(r.code, 76, `${role} ${status}`);
@@ -507,7 +640,7 @@ describe("circuit breaker: repository, scopes and overrides", () => {
       assert.equal(path.basename(r.cb.breaker_file), "_repo.json");
       assert.deepEqual([repo.repoState().seq, repo.repoState().breaker.trip_seq], [1, 1]);
       assert.deepEqual(repo.scopes(), {}, "the scope itself has nothing to do with it");
-      for (const next of ["architect", "review", "rereview", "implement", "audit"]) {
+      for (const next of ["architect", "review", "rereview", "implement"]) {
         const refused = repo.preflight(next, { branch: "feat/other", ...(next === "rereview" ? { resume: "sid-x" } : {}) });
         assert.equal(refused.code, 76, next);
         assert.equal(refused.cb.required_action, "doctor");
@@ -541,11 +674,11 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     let r = repo.cb(["doctor-passed", "--trip-seq", seen]);
     assert.equal(r.status, 0);
     assert.match(r.stdout, /STILL_OPEN/);
-    assert.equal(repo.preflight("audit").code, 76);
+    assert.equal(repo.preflight("architect").code, 76);
     r = repo.cb(["doctor-passed", "--trip-seq", ticket()]);
     assert.match(r.stdout, /CLEARED/);
     assert.equal(repo.repoState().breaker, null);
-    assert.equal(repo.preflight("audit").code, 0);
+    assert.equal(repo.preflight("architect").code, 0);
     assert.match(repo.cb(["doctor-passed", "--trip-seq", "2"]).stdout, /NOTHING_TO_CLEAR/);
 
     const outside = fs.mkdtempSync(path.join(TMP, "outside-"));
@@ -570,7 +703,7 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     assert.equal(refused({ branch: "feat/renamed", slice: "s-1" }), 76, "branch renamed, same slice");
     assert.equal(refused({ branch: "feat/renamed", resume: sid }), 76, "branch renamed, same session");
     assert.equal(refused({ branch: "feat/sample" }), 76, "-B with the old name");
-    assert.equal(refused({ branch: "feat/renamed", slice: "s-2" }), 76, "FRESH-F-03: renamed 0-commit branch inherits breaker even with another slice");
+    assert.equal(refused({ branch: "feat/renamed", slice: "s-2" }), 0, "a renamed branch without any commit carries nothing that was stopped");
     git(repo.work, "checkout", "-qb", "feat/unrelated", "main");
     assert.equal(refused({ branch: "feat/unrelated", slice: "s-2" }), 0, "other work on a clean branch");
   });
@@ -734,7 +867,7 @@ describe("circuit breaker: repository, scopes and overrides", () => {
       repo.review(blockers(1));
       const file = repo.scopeFile();
       fs.writeFileSync(file, broken);
-      for (const role of ["architect", "review", "rereview", "implement", "audit"]) {
+      for (const role of ["architect", "review", "rereview", "implement"]) {
         const r = repo.preflight(role);
         assert.equal(r.code, 76, role);
         assert.equal(r.cb.rule, "state_corrupt");
@@ -770,6 +903,33 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     assert.equal(repo.preflight("architect").code, 0);
   });
 
+  test("a breaker that an earlier version opened for a shell write is cleared like any other, and what went with it is dropped", () => {
+    for (const [how, clear] of [["override", (repo) => repo.override().status], ["implement", (repo) => repo.implement().code]]) {
+      const repo = new Repo();
+      assert.equal(repo.review([]).code, 0);
+      const legacy = {
+        shell_writes: { paths: { "src/app.py": "x" }, prev_breaker: null, parked: false },
+        dirty: { files: { "src/app.py": "x" } },
+        fork_heads: [git(repo.work, "rev-parse", "HEAD")],
+        breaker: {
+          rule: "shell_write_bypass", required_action: "implement", level: "block", round: 0, open_blocking: 0, trip_seq: 1,
+          opened_at: "2026-12-01T00:00:00Z", receipt: null, reason: "a shell has written src/app.py",
+          head_sha: null, head_tree: null, head_patch_id: null, reviewed: "whatever",
+        },
+      };
+      write(repo.scopeFile(), JSON.stringify({ ...repo.state(), ...legacy }));
+      const refused = repo.preflight("review");
+      assert.deepEqual([refused.code, refused.cb.rule], [76, "shell_write_bypass"], how);
+      assert.equal(repo.cb(["gate"]).status, 75, how);
+
+      assert.equal(clear(repo), 0, how);
+      const saved = repo.state();
+      assert.equal(saved.breaker, null, how);
+      assert.deepEqual(["shell_writes", "dirty", "fork_heads"].filter((field) => field in saved), [], how);
+      assert.equal(repo.preflight("review").code, 0, how);
+    }
+  });
+
   test("20: runs with a minimal PATH, without HOME, and on the Python of the system", () => {
     const options = { python: STOCK_PYTHON, fullEnv: { PATH: "/usr/bin:/bin" } };
     const repo = new Repo();
@@ -789,7 +949,7 @@ describe("circuit breaker: repository, scopes and overrides", () => {
     const broken = ["main-broken", "arm", "--base", "main", "--sha", "abc", "--symptom", "red", "--owner", "me"];
     for (const args of [arm, broken, ["main-broken", "clear"]]) assert.equal(repo.cb(args, options).status, 0, args.join(" "));
     assert.equal(repo.override("by hand", options).status, 0);
-    assert.equal(repo.run("audit", { ...options, status: "tree_modified" }).code, 76);
+    assert.equal(repo.run("architect", { ...options, status: "tree_modified" }).code, 76);
     const ticket = repo.cb(["repo-ticket"], options).stdout.trim();
     assert.match(repo.cb(["doctor-passed", "--trip-seq", ticket], options).stdout, /CLEARED/);
     assert.equal(repo.cb(["status", "--open", "--json"], options).stdout.trim(), "[]");

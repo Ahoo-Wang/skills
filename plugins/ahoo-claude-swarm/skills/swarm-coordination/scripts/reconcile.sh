@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# reconcile.sh [base-branch] — Rebuild ground-truth swarm state from git, claims, circuit breakers, receipts, PRs,
+# reconcile.sh [base-branch] — Rebuild ground-truth swarm state from git, slices, circuit breakers, receipts, PRs,
 # and live processes.
 # Designed to stay resilient in crash, missing-worktree, and offline states.
 # At last it refreshes synced_prs.jsonl, unless that was done a moment ago. AHOO_SWARM_NO_TELEMETRY=1 leaves this out.
@@ -30,10 +30,16 @@ git worktree list --porcelain | awk '
 done
 
 echo ""
-echo "=== 2. ACTIVE HOTSPOT CLAIMS ==="
+echo "=== 2. ACTIVE SLICES ==="
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
-"$SCRIPT_DIR/claim.sh" list || echo "CLAIMS_UNAVAILABLE"
+slices_found=0
+for s in "$COLLAB/slices"/*.json; do
+  [ -f "$s" ] || continue
+  slices_found=1
+  jq -er '[(.slice_id // "-"), "tier=\(.tier // "-")", "branch=\(.branch // "-")"] | @tsv' "$s" 2>/dev/null || echo "MALFORMED $s"
+done
+[ "$slices_found" = 1 ] || echo "NO_ACTIVE_SLICES"
 
 if [ -f "$COLLAB/main-broken.json" ]; then
   echo ""

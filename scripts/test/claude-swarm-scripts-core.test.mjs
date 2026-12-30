@@ -187,136 +187,6 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(r.status, 0, r.stderr);
   });
 
-  test("claim.sh validates bucket names and TTLs (including octal 08) and flags orphaned locks (F8, F25)", () => {
-    const { work } = makeRepoWithOrigin("claim");
-    for (const bad of ["", ".", "..", "../slices", "a/b"]) {
-      const r = spawnSync(SCRIPTS.claim, ["release", bad, "me"], { cwd: work, encoding: "utf8" });
-      assert.equal(r.status, 64, `bucket=${bad}`);
-    }
-    for (const badTtl of ["0", "08", "010", "src/a.kt"]) {
-      const r = spawnSync(SCRIPTS.claim, ["acquire", "core", "me", "feat/a", badTtl], { cwd: work, encoding: "utf8" });
-      assert.equal(r.status, 64, `ttl=${badTtl}`);
-    }
-
-    // Orphaned lock dir (missing claim.json) is surfaced by list
-    const orphan = path.join(work, ".git/collab/claims/orphan-bucket");
-    fs.mkdirSync(orphan, { recursive: true });
-    const listed = spawnSync(SCRIPTS.claim, ["list"], { cwd: work, encoding: "utf8" });
-    assert.equal(listed.status, 0);
-    assert.match(listed.stdout, /ORPHANED_NO_CLAIM_JSON/);
-  });
-
-  test("W3-R20-02: claim.sh backs off from paths that another branch has claimed, and releases a live claim to its owner only", () => {
-    const { work } = makeRepoWithOrigin("claim-overlap");
-    const claims = path.join(work, ".git/collab/claims");
-    const claim = (...args) => spawnSync(SCRIPTS.claim, args, { cwd: work, encoding: "utf8" });
-    const claimFile = (bucket) => path.join(claims, bucket, "claim.json");
-    const must = (...args) => {
-      const r = claim(...args);
-      assert.equal(r.status, 0, `${args}: ${r.stdout}${r.stderr}`);
-      return r;
-    };
-    /** Gives a claim another end, as if that much time had gone by. */
-    const expire = (bucket) => {
-      const data = JSON.parse(fs.readFileSync(claimFile(bucket), "utf8"));
-      fs.writeFileSync(claimFile(bucket), JSON.stringify({ ...data, expires_at: 1 }));
-    };
-
-    // 1. Overlapping paths in another bucket.
-    must("acquire", "api", "lane-1", "feat/a", "60", "src/api/**", "docs/api.md");
-    assert.deepEqual(JSON.parse(fs.readFileSync(claimFile("api"), "utf8")).paths, ["src/api/**", "docs/api.md"]);
-    assert.deepEqual(fs.readdirSync(path.join(claims, "api")), ["claim.json"], "nothing else is left in the lock");
-    for (const pattern of ["src/api/routes.py", "src/api", "src/**", "src/*", "**", "docs", "docs/*.md", "*/api.md"]) {
-      const r = claim("acquire", "other", "lane-2", "feat/b", "60", "lib/x.py", pattern);
-      assert.equal(r.status, 75, `${pattern}: ${r.stdout}${r.stderr}`);
-      assert.equal(r.stdout, "", pattern);
-      assert.match(r.stderr, /^CLAIM_OVERLAP bucket=api owner=lane-1 branch=feat\/a existing=\S+ requested=/m, pattern);
-      assert.equal(fs.existsSync(path.join(claims, "other")), false, `${pattern}: it takes its own claim back`);
-      assert.equal(fs.existsSync(claimFile("api")), true, pattern);
-    }
-    for (const pattern of ["src/apix/a.py", "src/web/**", "docs/api.md.bak", "*.json", "README.md"]) {
-      must("acquire", "other", "lane-2", "feat/b", "60", pattern);
-      must("release", "other", "lane-2");
-    }
-    // One of the same branch, by whatever name, is no conflict; neither is one that names no paths, or has expired.
-    must("acquire", "same", "lane-3", "refs/heads/feat/a", "60", "src/api/routes.py");
-    must("release", "same", "lane-3");
-    must("acquire", "pathless", "lane-2", "feat/b");
-    expire("api");
-    must("acquire", "late", "lane-2", "feat/b", "60", "src/api/routes.py");
-    must("release", "late", "lane-2");
-
-    // What cannot be compared claims nothing.
-    let r = claim("acquire", "bad", "lane-2", "feat/b", "60", "../etc");
-    assert.equal(r.status, 64, r.stdout + r.stderr);
-    fs.writeFileSync(claimFile("api"), "{torn");
-    r = claim("acquire", "bad", "lane-2", "feat/b", "60", "lib/x.py");
-    assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stderr, /unreadable claim file: .*api\/claim\.json/);
-    assert.equal(fs.existsSync(path.join(claims, "bad")), false);
-
-    // 2. A live claim belongs to its owner.
-    must("acquire", "mine", "lane-1", "feat/a", "60");
-    for (const owner of [[], [""], ["lane-2"]]) {
-      r = claim("release", "mine", ...owner);
-      assert.equal(r.status, 1, `${owner}: ${r.stdout}${r.stderr}`);
-      assert.equal(fs.existsSync(claimFile("mine")), true);
-    }
-    must("release", "mine", "lane-1");
-    assert.equal(fs.existsSync(path.join(claims, "mine")), false);
-
-    // 3. One that has expired, has no claim.json or cannot be read goes without its owner.
-    must("acquire", "old", "lane-1", "feat/a", "60");
-    expire("old");
-    must("release", "old");
-    must("acquire", "old", "lane-1", "feat/a", "60");
-    expire("old");
-    must("release", "old", "lane-2");
-    fs.mkdirSync(path.join(claims, "orphan"));
-    must("release", "orphan");
-    must("release", "api"); // torn above
-    for (const bucket of ["old", "orphan", "api"]) assert.equal(fs.existsSync(path.join(claims, bucket)), false, bucket);
-
-    // 4. Owners and branches are plain names.
-    for (const bad of ["", "-lane", "lane 1", "lane\n1", "lane;rm", "$(id)", "a".repeat(129)]) {
-      const label = JSON.stringify(bad);
-      assert.equal(claim("acquire", "b-1", bad, "feat/a").status, 64, `owner ${label}`);
-      assert.equal(claim("acquire", "b-1", "lane-1", bad).status, 64, `branch ${label}`);
-      assert.equal(claim("renew", "b-1", bad).status, 64, `renewed by ${label}`);
-      if (bad) assert.equal(claim("release", "b-1", bad).status, 64, `released by ${label}`);
-    }
-    assert.equal(fs.existsSync(path.join(claims, "b-1")), false);
-    must("acquire", "b-1", "agent@host:1/x+y", "a".repeat(128));
-  });
-
-  test("CLAIM-ABSOLUTE-PATH: claim.sh takes only paths that are relative to the repository", () => {
-    const { work } = makeRepoWithOrigin("claim-absolute");
-    const lock = path.join(work, ".git/collab/claims/core");
-    const acquire = (...paths) => spawnSync(SCRIPTS.claim, ["acquire", "core", "alice", "feat/a", "60", ...paths], { cwd: work, encoding: "utf8" });
-    for (const bad of [path.join(work, "src/app.py"), `${work}/src/**`, "/etc/hosts", "/", "C:\\src\\app.py", "C:/src/app.py"]) {
-      for (const paths of [[bad], ["src/app.py", bad]]) {
-        const r = acquire(...paths);
-        assert.equal(r.status, 64, `${paths}: ${r.stdout}${r.stderr}`);
-        assert.equal(r.stdout, "", bad);
-        assert.equal(r.stderr, `ERROR: claim path must be repository-relative (got absolute path '${bad}')\n`);
-        assert.equal(fs.existsSync(lock), false, `${bad}: nothing is claimed`);
-      }
-    }
-    for (const bad of ["..", "../other/app.py", "src/../../other", "src/.."]) {
-      const r = acquire(bad);
-      assert.equal(r.status, 64, `${bad}: ${r.stdout}${r.stderr}`);
-      assert.equal(r.stderr, `ERROR: claim path must be repository-relative, without '..' (got '${bad}')\n`);
-      assert.equal(fs.existsSync(lock), false, `${bad}: nothing is claimed`);
-    }
-    const usage = spawnSync(SCRIPTS.claim, [], { cwd: work, encoding: "utf8" });
-    assert.equal(usage.status, 64);
-    assert.match(usage.stderr, /relative to the root of the repository/);
-
-    const r = acquire("src/app.py", "docs/a..b.md");
-    assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(lock, "claim.json"), "utf8")).paths, ["src/app.py", "docs/a..b.md"]);
-  });
-
   test("reconcile.sh survives spaces in path, missing worktrees, empty runs/, offline gh, and sorts 11 receipts newest-first (F7, F23)", () => {
     const { work } = makeRepoWithOrigin("rec");
     const wtWithSpace = path.join(TMP, "wt with space");
@@ -334,9 +204,17 @@ describe("ahoo-claude-swarm scripts", () => {
     });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /status=MISSING/);
+    assert.match(r.stdout, /=== 2\. ACTIVE SLICES ===\nNO_ACTIVE_SLICES\n/);
     assert.match(r.stdout, /NO_RECEIPTS/);
     assert.match(r.stdout, /FORGE_UNAVAILABLE/);
     assert.match(r.stdout, /LIVE LOCAL CLAUDE/);
+
+    // Section 2 lists the slices, and names a file that holds none.
+    const slices = path.join(work, ".git/collab/slices");
+    fs.mkdirSync(slices, { recursive: true });
+    fs.writeFileSync(path.join(slices, "s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T2-localized", branch: "feat/a" }));
+    fs.writeFileSync(path.join(slices, "s-2.json"), "{}");
+    fs.writeFileSync(path.join(slices, "s-3.json"), "{broken");
 
     // F23: 11 receipts with explicit mtimes — newest must appear first, oldest omitted
     for (let i = 1; i <= 11; i++) {
@@ -353,6 +231,10 @@ describe("ahoo-claude-swarm scripts", () => {
       encoding: "utf8",
     });
     assert.equal(r.status, 0, r.stderr);
+    assert.match(
+      r.stdout,
+      /=== 2\. ACTIVE SLICES ===\ns-1\ttier=T2-localized\tbranch=feat\/a\n-\ttier=-\tbranch=-\nMALFORMED .*\/slices\/s-3\.json\n/,
+    );
     assert.ok(r.stdout.includes("sid-11"));
     assert.ok(!r.stdout.includes("sid-1\n"));
   });

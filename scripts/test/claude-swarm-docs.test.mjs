@@ -82,7 +82,6 @@ describe("W3-R22-01: ahoo-claude-swarm docs alignment", () => {
       architect: { cap: 40, limit: "60m" },
       implement: { cap: 40, limit: "60m" },
       review: { cap: 30, limit: "45m" },
-      audit: { cap: 30, limit: "45m" },
       rereview: { cap: 25, limit: "45m" },
     });
 

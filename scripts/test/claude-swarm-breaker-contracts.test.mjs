@@ -7,7 +7,7 @@ import { describe, test } from "node:test";
 import {
   CB, SLICE_CHECK, STOCK_PYTHON, PY_FLAGS, TMP, SYNTHETIC, git, digest, mode, readJson, write, cb, py, finding,
   blockers, minor, fixed, nextRepoCount, Repo, PASS, RED, assertGuard, slicedRepo, bindingOf, approving, recordCritic,
-  gatedRepo, gate, runGate, evidenceFile, headTree, seenByHook,
+  gatedRepo, gate, runGate, evidenceFile, headTree,
 } from "./lib/claude-swarm-breaker-helpers.mjs";
 
 describe("acceptance gates", () => {
@@ -67,21 +67,16 @@ describe("acceptance gates", () => {
     none(repo, "edit");
   });
 
-  test("R2-06: a plain string runs without a shell or not at all", () => {
-    const [greet, chain] = ["GREETING=hi sh tests/greet.sh", "npm run lint && npm test"];
-    const repo = gatedRepo(greet, chain, gate("unit", "true"));
-    repo.commit({ "tests/greet.sh": 'echo "$GREETING"\n' });
-    const id = (text) => `legacy-${digest("sha256", text).slice(0, 12)}`;
-    const r = runGate(repo, id(greet));
-    assert.deepEqual([r.status, r.stdout], [0, "hi\n"], r.stderr);
-    assert.equal(readJson(evidenceFile(repo, headTree(repo), id(greet))).cmd_sha256, digest("sha256", JSON.stringify(["env", "GREETING=hi", "sh", "tests/greet.sh"])));
-
-    const refused = runGate(repo, id(chain));
+  test("R2-06: a plain string is no gate, and nobody guesses what it would run", () => {
+    const plain = gatedRepo(gate("unit", "true"), "npm test");
+    const refused = runGate(plain, "unit");
     assert.equal(refused.status, 64);
-    assert.match(refused.stderr, /needs a shell/);
+    assert.match(refused.stderr, /acceptance_gates\[1\] must be an object with exactly the keys id and argv/);
+
+    const repo = gatedRepo(gate("unit", "true"), gate("lint", "true"));
     const unknown = runGate(repo, "nope");
     assert.equal(unknown.status, 64);
-    assert.match(unknown.stderr, new RegExp(`it has: ${id(greet)}, ${id(chain)}, unit$`, "m"));
+    assert.match(unknown.stderr, /it has: unit, lint$/m);
     assert.equal(runGate(repo, "unit", "--", "true").status, 64);
     assert.equal(runGate(repo, "unit", "--slice", "s-unknown").status, 64);
     assert.equal(runGate(new Repo(), "unit").status, 64, "without a contract there is no gate");
@@ -93,10 +88,6 @@ describe("acceptance gates", () => {
     const passed = { last: "pass", reds: 0, head, tree, fp: null };
     assert.equal(repo.test(...PASS).status, 0);
     assert.deepEqual(repo.state().tests, passed);
-    seenByHook(repo, false);
-    assert.deepEqual(repo.state().tests, passed, "a hook that saw no error takes nothing back");
-    seenByHook(repo, true);
-    assert.deepEqual([repo.state().tests.last, repo.state().tests.tree], ["pass", null]);
 
     repo.edit({ "notes.md": "untracked\n" });
     assert.equal(repo.test(...PASS).status, 0);
@@ -105,8 +96,6 @@ describe("acceptance gates", () => {
     assert.equal(repo.test(...PASS).status, 0);
     assert.equal(repo.test(...RED).status, 3);
     assert.deepEqual([repo.state().tests.last, repo.state().tests.tree], ["red", null]);
-    seenByHook(repo, false);
-    assert.deepEqual(repo.state().tests, { last: null, reds: 0, head: null, tree: null, fp: null });
   });
 
   test("evidence wants every gate of every slice, as it is written now", () => {
@@ -127,12 +116,10 @@ describe("acceptance gates", () => {
     assert.equal(runGate(repo, "lint").status, 0);
     assert.deepEqual(ask(), [0, `GATE_EVIDENCE_OK tree=${tree}`]);
 
-    const chain = "npm run lint && npm test";
-    const other = repo.slice("s-2", "T2-localized", { acceptance_gates: [chain] });
+    const plain = repo.slice("s-2", "T2-localized", { acceptance_gates: ["npm test"] });
     const broken = path.join(TMP, "broken-slice.json");
     write(broken, "[]");
-    const legacy = `legacy-${digest("sha256", chain).slice(0, 12)}`;
-    assert.deepEqual(ask(file, other, broken), [1, missing(legacy, "invalid_slice", "s-2"), missing("-", "invalid_slice", "broken-slice.json")]);
+    assert.deepEqual(ask(file, plain, broken), [1, missing("-", "invalid_slice", "s-2.json"), missing("-", "invalid_slice", "broken-slice.json")]);
 
     // Evidence is about a tree: with the next commit it is gone.
     repo.commit({ "src/app.py": "x = 2\n" });
@@ -235,7 +222,6 @@ describe("slice contracts", () => {
       [/--gate-json/, { gates: ["--gate", "unit=FOO=1"] }],
       [/--gate-json/, { gates: ["--gate", "npm test"] }],
       [/id must match/, { gates: ["--gate", "Unit=npm test"] }],
-      [/must not start with legacy-/, { gates: ["--gate", "legacy-1=npm test"] }],
       [/unique: unit/, { gates: ["--gate", "unit=a", "--gate", "unit=b"] }],
       [/--gate-json is no JSON/, { gates: ["--gate-json", "["] }],
       [/--gate-json must be an object/, { gates: ["--gate-json", "[]"] }],
@@ -290,9 +276,9 @@ describe("slice contracts", () => {
       { branch: null }, { branch: 5 }, { allowed_paths: [] }, { allowed_paths: ["../x"] }, { forbidden_paths: "x" }, { test_paths: "x" }, { test_paths: ["../x"] },
       { test_paths: [""] }, { acceptance_gates: "npm test" }, { acceptance_gates: [" "] }, { acceptance_gates: [5] },
       { acceptance_gates: [{ id: "unit" }] }, { acceptance_gates: [{ ...gate("unit", "a"), cwd: "." }] }, { acceptance_gates: [gate("Unit", "a")] },
-      { acceptance_gates: [gate("legacy-1", "a")] }, { acceptance_gates: [gate("unit")] }, { acceptance_gates: [gate("unit", "a", "")] },
+      { acceptance_gates: [gate("unit")] }, { acceptance_gates: [gate("unit", "a", "")] },
       { acceptance_gates: [gate("unit", " ")] }, { acceptance_gates: [gate("unit", "a", 5)] }, { acceptance_gates: [gate("unit", "a\0")] },
-      { acceptance_gates: [gate("unit", "a"), gate("unit", "b")] }, { acceptance_gates: ["npm test", "npm test"] },
+      { acceptance_gates: [gate("unit", "a"), gate("unit", "b")] }, { acceptance_gates: ["npm test"] }, { acceptance_gates: [gate("unit", "a"), "npm test"] },
     ];
     for (const change of malformed) {
       const [status, stderr] = check(change);
@@ -302,9 +288,60 @@ describe("slice contracts", () => {
     for (const change of [{ acceptance_gates: null }, { test_paths: null }, { acceptance_gates: [gate("unit", "no-such-program")] }]) {
       assert.deepEqual(check(change, "--strict"), [0, ""], JSON.stringify(change));
     }
-    const [status, stderr] = check({ acceptance_gates: ["npm test"] });
-    assert.equal(status, 0);
-    assert.match(stderr, /^WARNING: slice file .*: acceptance_gates holds plain strings/);
+  });
+
+  test("slice-init warns of each slice of another branch that may change the same paths, and writes the contract all the same", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" }, { allowed_paths: ["src/api", "docs/**"] });
+    const file = path.join(repo.git, "collab/slices/s-9.json");
+    const warned = (...allowed) => {
+      const r = init(repo, "--force", "--id", "s-9", "--tier", "T1-trivial", "--branch", "feat/next", "--allowed", ...allowed);
+      assert.deepEqual([r.status, r.stdout], [0, `SLICE_CREATED ${file}\n`], r.stderr);
+      return r.stderr;
+    };
+    const about = (pairs, slice = "s-1", branch = "feat/sample") => `WARNING: slice s-9 overlaps slice ${slice} of branch ${branch}: ${pairs}\n`;
+    for (const [allowed, pairs] of [
+      [["src/api"], "src/api and src/api"], [["src/api/x.py"], "src/api/x.py and src/api"], [["src"], "src and src/api"],
+      [["src/**"], "src/** and src/api"], [["src/api/*.py"], "src/api/*.py and src/api"], [["docs/a.md"], "docs/a.md and docs/**"],
+      [["docs/*/b.md"], "docs/*/b.md and docs/**"], [["**"], "** and src/api, ** and docs/**"],
+    ]) {
+      assert.equal(warned(...allowed), about(pairs), allowed.join());
+    }
+    assert.equal(warned("src/apis", "src/*.py", "doc", "tests/**"), "");
+    const many = Array.from({ length: 7 }, (_, i) => `src/api/${i}.py`);
+    assert.equal(warned(...many), about(many.slice(0, 5).map((name) => `${name} and src/api`).join(", ")), "five of them are enough");
+
+    // The slices of one branch may well share their paths.
+    const beside = init(repo, "--id", "s-8", "--tier", "T1-trivial", "--allowed", "src/**");
+    assert.deepEqual([beside.status, beside.stderr], [0, ""]);
+    fs.rmSync(path.join(repo.git, "collab/slices/s-8.json"));
+
+    // Nobody works on a branch that is not there, and what cannot be read overlaps with nothing.
+    repo.slice("s-2", "T1-trivial", { branch: "feat/other", allowed_paths: ["../lib", 5, "lib/*"] });
+    assert.equal(warned("lib"), "");
+    git(repo.work, "branch", "feat/other", "main");
+    assert.equal(warned("lib"), about("lib and lib/*", "s-2", "feat/other"), "a branch without a commit is not merged");
+    write(path.join(repo.git, "collab/slices/s-3.json"), "{");
+    assert.equal(warned("tests"), "");
+  });
+
+  test("slice-init does not warn of a slice whose reviewed commit the base has already", () => {
+    for (const how of ["--ff-only", "--squash"]) {
+      const repo = slicedRepo("T2-localized");
+      assert.equal(repo.review([], { receipt: approving(repo) }).code, 0);
+      assert.equal(repo.state().slices["s-1"].closed, true);
+      git(repo.work, "checkout", "-qb", "feat/next", "main");
+      const warned = () => {
+        const r = init(repo, "--force", "--id", "s-9", "--tier", "T1-trivial", "--allowed", "src");
+        assert.equal(r.status, 0, r.stderr);
+        return r.stderr;
+      };
+      assert.equal(warned(), "WARNING: slice s-9 overlaps slice s-1 of branch feat/sample: src and **\n", "closed, but not merged");
+      git(repo.work, "checkout", "-q", "main");
+      git(repo.work, "merge", "-q", how, "feat/sample");
+      if (how === "--squash") git(repo.work, "commit", "-qm", "squashed");
+      git(repo.work, "checkout", "-q", "feat/next");
+      assert.equal(warned(), "", how);
+    }
   });
 
   test("active-slice names what a branch ships under: open over closed, highest tier first, with all slices and invalid files", () => {
@@ -413,7 +450,7 @@ describe("tiers that fail closed", () => {
       assert.match(r.cb.reason, /src\/app\.py/);
       assert.match(r.stderr, /circuit-breaker\.py slice-init --id <id> --tier <tier>/);
     }
-    for (const role of ["architect", "implement", "audit"]) assert.equal(repo.preflight(role).code, 0, role);
+    for (const role of ["architect", "implement"]) assert.equal(repo.preflight(role).code, 0, role);
     const held = repo.cb(["gate"]);
     assert.equal(held.status, 75);
     assert.match(held.stdout, /^HOLD: .*\nCIRCUIT_BREAKER_GUARD .*rule=slice_missing required_action=slice_init$/m);
@@ -424,7 +461,7 @@ describe("tiers that fail closed", () => {
     assert.equal(repo.preflight("review", { cwd: new Repo().work }).code, 0);
     const docs = new Repo();
     docs.commit({ "docs/a.md": "a\n", "tests/test_a.py": "" });
-    fs.mkdirSync(path.join(docs.git, "collab/claims"), { recursive: true });
+    docs.slice("s-9", "T1-trivial", { branch: "feat/other" });
     assert.deepEqual([docs.preflight("review").code, docs.cb(["gate"]).status], [0, 0]);
 
     // A base that nobody knows holds only what is to be shipped.
@@ -664,15 +701,18 @@ describe("Wave 1 R1 adversarial regressions (F-01..F-18, N1..N12)", () => {
     assert.equal(repoB.cb(["session-origin", "--session", sid, "--role", "implement", "--ledger", ledgerPath]).stdout.trim(), "review");
   });
 
-  test("F-17: v1 state without findings_ledger seeds open blockers from rounds[-1] on load", () => {
-    const repo = new Repo();
-    const first = repo.review([finding("V1-1", "src/a.py")], { subject: "tree-1" });
-    const sf = repo.scopeFile();
-    const raw = readJson(sf);
-    delete raw.findings_ledger;
-    write(sf, JSON.stringify(raw, null, 2));
-    const statusJson = JSON.parse(repo.cb(["status", "--json"]).stdout);
-    assert.ok(statusJson[0].ledger_open.includes(`V1-1@${first.sid.slice(0, 8)}`));
+  test("F-17: a state without findings_ledger or lineage is corrupt, and nobody guesses what was open in it", () => {
+    for (const field of ["findings_ledger", "lineage"]) {
+      const repo = new Repo();
+      repo.review([finding("V1-1", "src/a.py")], { subject: "tree-1" });
+      const { [field]: _dropped, ...rest } = repo.state();
+      write(repo.scopeFile(), JSON.stringify(rest, null, 2));
+      const refused = repo.preflight("review");
+      assert.deepEqual([refused.code, refused.cb.rule], [76, "state_corrupt"], field);
+      assert.match(refused.cb.reason, /findings_ledger or lineage/);
+      const [row] = JSON.parse(repo.cb(["status", "--json"]).stdout);
+      assert.deepEqual([row.corrupt, row.ledger_open], [true, undefined], field);
+    }
   });
 
   test("F-18: duplicate blocking finding IDs in one review get distinct ledger keys", () => {
