@@ -6,7 +6,7 @@ remove legacy `ahoo-claude-swarm` repository artifacts without losing user hooks
 ## 1. Read-only preview (always run first)
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py migrate
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate
 ```
 
 The preview modifies nothing and reports:
@@ -21,7 +21,7 @@ The preview modifies nothing and reports:
 ## 2. Applying the migration
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py migrate --apply
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate --apply
 ```
 
 Safety guarantees of `--apply`:

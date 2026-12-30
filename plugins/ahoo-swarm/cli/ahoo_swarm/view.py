@@ -300,6 +300,14 @@ class Exporter:
         return ViewIndex(self.root, token, tuple(change for change, _ in changes), tuple(inputs), tuple(f["uid"] for f in prior))
 
 
+def export_tree(repo: gitio.Repo, head: str, root: str, run_id: str, limits: dict, inputs: dict) -> tuple:
+    """Write a read-only .git-free snapshot of a single commit tree (no diff), returning (ViewIndex, entry_paths)."""
+    empty = gitio.Subject({"head_sha": head, "merge_base": head}, ())
+    exporter = Exporter(repo, empty, root)
+    index = exporter.export(run_id, limits, inputs, [])
+    return index, [entry.path for entry in exporter.entries]
+
+
 def load_index(root: str) -> ViewIndex:
     """What index.json of an exported view says; SwarmError when it is not there any more, or not as it was written."""
     try:

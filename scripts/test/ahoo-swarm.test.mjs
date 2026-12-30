@@ -17,12 +17,15 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 
 /** A module may import only from a lower layer, and none may outgrow its ceiling. */
 const MODULES = {
-  "base.py": [0, 160], "risk.py": [0, 210],
+  "base.py": [0, 175], "risk.py": [0, 210],
   "schema.py": [1, 150], "proc.py": [1, 285],
   "gitio.py": [2, 370], "leak.py": [2, 330], "config.py": [2, 310], "receipts.py": [2, 360], "backends/__init__.py": [2, 110],
-  "view.py": [3, 400], "policy.py": [3, 360], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 680],
-  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 430], "doctor.py": [4, 210],
-  "cli.py": [5, 310],
+  "view.py": [3, 410], "policy.py": [3, 360], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 680],
+  "forge.py": [3, 590], "ship_scan.py": [3, 370], "work_ops.py": [3, 290],
+  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 430], "doctor.py": [4, 210], "outcome.py": [4, 240], "work.py": [4, 460],
+  "ship.py": [5, 490], "migrate.py": [5, 360], "retro.py": [5, 500],
+  "ship_cli.py": [6, 220],
+  "cli.py": [7, 365],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -170,7 +173,8 @@ describe("ahoo-swarm: its files", () => {
       }
       for (const [key, value] of Object.entries(schema)) closed(value, `${where}.${key}`);
     };
-    assert.deepEqual(fs.readdirSync(path.join(CLI, "schemas")).sort(), ["config", "receipt", "repo-config", "report"].map((name) => `${name}.schema.json`));
+    assert.deepEqual(fs.readdirSync(path.join(CLI, "schemas")).sort(),
+      ["config", "contract", "outcome", "plan", "receipt", "repo-config", "report", "shipped"].map((name) => `${name}.schema.json`));
     for (const name of fs.readdirSync(path.join(CLI, "schemas"))) closed(JSON.parse(read(`cli/schemas/${name}`)), name);
 
     const { properties } = JSON.parse(read("cli/schemas/report.schema.json"));
@@ -193,20 +197,27 @@ describe("ahoo-swarm: its files", () => {
     const skill = read("skills/cross-review/SKILL.md");
     assert.ok(linesOf(skill) <= 500);
     for (const name of ["high-risk", "workflow", "backends"]) assert.ok(skill.includes(`./references/${name}.md`), name);
-    for (const rel of ["skills/cross-review/SKILL.md", ...walk(path.join(PLUGIN, "skills/cross-review")).filter((name) => name.endsWith(".md")).map((name) => `skills/cross-review/${name}`)]) {
-      for (const [, target] of read(rel).matchAll(/\]\((\.[^)#]+)(?:#[^)]*)?\)/g)) {
-        assert.ok(fs.existsSync(path.resolve(path.dirname(path.join(PLUGIN, rel)), target)), `${rel} leads to ${target}`);
+    const shipSkill = read("skills/ship-pr/SKILL.md");
+    assert.ok(linesOf(shipSkill) <= 500);
+    for (const name of ["ci-triage", "migration"]) assert.ok(shipSkill.includes(`./references/${name}.md`), name);
+    for (const rootSkill of ["cross-review", "ship-pr"]) {
+      for (const rel of walk(path.join(PLUGIN, `skills/${rootSkill}`)).filter((name) => name.endsWith(".md")).map((name) => `skills/${rootSkill}/${name}`)) {
+        for (const [, target] of read(rel).matchAll(/\]\((\.[^)#]+)(?:#[^)]*)?\)/g)) {
+          assert.ok(fs.existsSync(path.resolve(path.dirname(path.join(PLUGIN, rel)), target)), `${rel} leads to ${target}`);
+        }
       }
     }
   });
 
-  test("every command, hold and flag that the skill names is one of the CLI", () => {
-    const cli = read("cli/ahoo_swarm/cli.py");
-    for (const rel of walk(path.join(PLUGIN, "skills/cross-review")).filter((name) => name.endsWith(".md"))) {
-      const text = read(`skills/cross-review/${rel}`);
-      for (const [, command, flags] of text.matchAll(/swarm\.py ([a-z][a-z-]*)((?: [^\n`]*)?)/g)) {
-        assert.ok(cli.includes(`"${command}"`), `${rel}: ${command}`);
-        for (const flag of flags.split(" -- ")[0].match(/--[a-z][a-z-]*/g) ?? []) assert.ok(new RegExp(`"${flag}"`).test(cli), `${rel}: ${command} ${flag}`);
+  test("every command, hold and flag that the skills name is one of the CLI", () => {
+    const cli = read("cli/ahoo_swarm/cli.py") + "\n" + read("cli/ahoo_swarm/ship_cli.py");
+    for (const rootSkill of ["cross-review", "ship-pr"]) {
+      for (const rel of walk(path.join(PLUGIN, `skills/${rootSkill}`)).filter((name) => name.endsWith(".md"))) {
+        const text = read(`skills/${rootSkill}/${rel}`);
+        for (const [, command, flags] of text.matchAll(/swarm\.py ([a-z][a-z-]*)((?: [^\n`]*)?)/g)) {
+          assert.ok(cli.includes(`"${command}"`), `${rootSkill}/${rel}: ${command}`);
+          for (const flag of flags.split(" -- ")[0].match(/--[a-z][a-z-]*/g) ?? []) assert.ok(new RegExp(`"${flag}"`).test(cli), `${rootSkill}/${rel}: ${command} ${flag}`);
+        }
       }
     }
   });

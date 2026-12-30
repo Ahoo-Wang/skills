@@ -30,10 +30,10 @@ The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,
 its `exit` and `outcome`, not by the prose above it. Why something was refused stands on stderr as
 `ahoo-swarm: error[CODE]: …`.
 
-This plugin has the commands `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and `main-broken`, with Claude Code
-as the primary backend and an optional review-only Codex (`--backend codex`) second-family backend. `scan` for a text that
-is to be published and `ship` (`ship-pr`) for the push and the pull request come in the next milestone. Until then push in
-the usual way once `verify` exits 0, and do not call what is not there.
+This plugin has the unified CLI commands `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`,
+`consent`, `main-broken`, `scan`, `ship`, `outcome`, `migrate`, and `retro`, with Claude Code as the primary backend and
+an optional review-only Codex (`--backend codex`) second-family backend. Use the `ship-pr` skill for `scan`, `ship`,
+`outcome`, `migrate`, and `retro`.
 
 ## Pick the mode
 
@@ -138,17 +138,37 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delt
 After `redesign_required`, or when `rework_cap` holds, the next small fix is not the answer. While `rework_cap` holds, the
 CLI starts no review and exports no snapshot either.
 
-1. Look at the change itself, with `git diff origin/main...HEAD` or whatever its target is, and answer the questions of
-   [architect.md](./prompts/architect.md). It is a guide for thinking in prose: no task for `blind-critic`, no report to
-   import, and no approval.
+1. Run `architect` on a read-only `.git`-free snapshot with a prompt file (using [architect.md](./prompts/architect.md) as
+   a guide):
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --prompt design-question.md --base main --json
+```
+
+   `architect` runs Claude Code strictly read-only (`Read`, `Grep`, `Glob`, `--restricted`, `--safe-mode`,
+   `--no-session-persistence`) after a pre-disclosure secret scan, saves the markdown output, and writes an immutable
+   `architect` receipt. It never mutates the worktree and approves nothing.
 2. Show the user the answer, and let them choose the approach.
-3. Commit the redesign. When `rework_cap` holds it too, the user may allow one more round with this command:
+3. For contract-scoped implementation or high-risk rework (instead of unassisted hand-patching), run `implement`:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract.json --prompt task.md -C /abs/repo --json
+```
+
+   - `--contract` is JSON declaring `allowed_paths` (and optional `forbidden_paths` as exact paths or `dir/` prefixes, plus
+     optional data-only `requested_operations`: `delete`, `rename`, `chmod` `"0644"`/`"0755"` only — never shell commands).
+   - Claude Code runs with `--permission-mode acceptEdits` and `--tools Read,Grep,Glob,Edit,Write` (no Bash), default
+     timeout 3600s with a 15m idle watchdog. Post-run scope verification always runs, even on timeout, recording
+     `scope_violated` and `violating_paths` independently.
+   - For legitimate 60m+ tasks, continue a clean timed-out run up to 3 times with `--continue-run <run_id>` (never for
+     blind `review`).
+4. Commit the redesign. When `rework_cap` holds it too, the user may allow one more round with this command:
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold rework_cap --reason "redesigned: one writer instead of two"
 ```
 
-4. Go on as [after findings](#after-findings): the old findings are still open.
+5. Go on as [after findings](#after-findings): the old findings are still open.
 
 ## Gates
 

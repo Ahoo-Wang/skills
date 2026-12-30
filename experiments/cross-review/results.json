@@ -12,5 +12,12 @@
     "change": "owner",
     "why": "Document the optional review-only Codex app-server backend (--backend codex, read_boundary machine, shell_heuristic read evidence, explicit per-repo consent, --max-usd refusal, usageLimitExceeded rate_limited handling, and zero-token doctor --live probes) in cross-review for M2.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "ae6997fe9dee",
+    "change": "owner",
+    "why": "Unify all M1-M4 commands under cli/swarm.py and document strictly read-only architect snapshots and contract-scoped implement (acceptEdits, no Bash, data-only requested_operations, unconditional post-run scope verification, and bounded --continue-run) in cross-review for M4.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

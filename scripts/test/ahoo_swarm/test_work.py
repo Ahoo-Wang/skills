@@ -1,0 +1,229 @@
+import sys; sys.dont_write_bytecode = True
+import json
+import os
+import stat
+import unittest
+
+import _support as sup
+
+FAKE_WORK_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
+    SCEN = json.load(handle)
+MODEL = SCEN.get("model", "claude-opus-5-6")
+AUTH = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}
+SPENT = {"input_tokens": 120, "output_tokens": 40, "cache_read_input_tokens": 800, "cache_creation_input_tokens": 50}
+IN_ALL = {"input_tokens": 200, "output_tokens": 90, "cache_read_input_tokens": 1200, "cache_creation_input_tokens": 100}
+
+def emit(ev):
+    sys.stdout.write(json.dumps(ev) + "\\n")
+    sys.stdout.flush()
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.358 (Claude Code)")
+    sys.exit(0)
+if sys.argv[1:] == ["auth", "status", "--json"]:
+    print(json.dumps(AUTH))
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "has_git": os.path.exists(".git"), "prompt": prompt}) + "\\n")
+
+tools = SCEN.get("tools", ["Read", "Grep", "Glob", "Edit", "Write"] if "Edit" in ",".join(sys.argv) else ["Read", "Grep", "Glob"])
+sid = SCEN.get("session_id", "sess-impl-001")
+emit({"type": "system", "subtype": "init", "session_id": sid, "cwd": os.getcwd(), "tools": tools, "mcp_servers": SCEN.get("mcp_servers", []), "model": MODEL, "effort": SCEN.get("effort", "high")})
+emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+    "id": "msg_1", "role": "assistant", "model": MODEL, "usage": SPENT,
+    "content": [{"type": "text", "text": SCEN.get("text", "Design looks solid.")}],
+}})
+
+for rel, content in SCEN.get("writes", {}).items():
+    full = os.path.join(os.getcwd(), rel)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w", encoding="utf-8") as handle:
+        handle.write(content)
+
+if SCEN.get("sleep"):
+    time.sleep(SCEN["sleep"])
+
+emit({"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+      "result": SCEN.get("result_text", SCEN.get("text", "Done.")),
+      "total_cost_usd": SCEN.get("cost_usd", 0.42), "num_turns": 2, "usage": IN_ALL})
+"""
+
+
+class WorkTests(sup.RepoCase):
+    def fake_work_claude(self, **scenario):
+        folder = os.path.join(self.tmp, "bin")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "claude")
+        self.put(path, FAKE_WORK_CLAUDE, 0o755)
+        if folder not in os.environ["PATH"].split(os.pathsep):
+            os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+        self.put(os.path.join(folder, "scenario.json"), json.dumps(scenario))
+        return folder
+
+    def test_architect_readonly_snapshot_receipt_and_secret_block(self):
+        self.trust()
+        self.fake_work_claude(text="## Architecture\n\nUse an append-only ledger.\n", cost_usd=0.35)
+        prompt = self.put("arch-prompt.md", "Review the module boundaries.")
+        attach = self.put("notes.md", "Extra context.")
+        before = sup.tree_hash(self.repo)
+
+        ran = self.ok("architect", "--prompt", prompt, "--base", "main", "--attach", attach, "--model", "opus", "--effort", "high", "--json")
+        res = ran.result()
+        self.assertEqual(res["outcome"], "ok")
+        self.assertEqual(res["observed_model"], "claude-opus-5-6")
+        self.assertEqual(res["cost_usd"], 0.35)
+        self.assertEqual(res["cleanup"], "confirmed")
+        self.assertTrue(os.path.isfile(res["output_path"]))
+        self.assertEqual(sup.tree_hash(self.repo), before, "architect must never modify repo worktree")
+
+        call = self.calls()[-1]
+        self.assertFalse(call["has_git"], "architect must run in a .git-free snapshot")
+        for flag in ("--restricted", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+                     "--permission-mode", "dontAsk", "--permission-prompts", "none"):
+            self.assertIn(flag, call["argv"])
+        self.assertIn("Read,Grep,Glob", call["argv"])
+
+        ledger = self.receipts()
+        arch = ledger.of("architect")
+        self.assertEqual(len(arch), 1)
+        self.assertTrue(arch[0]["id"].startswith("a-"))
+        self.assertEqual(arch[0]["body"]["usage"]["num_turns"], 2)
+
+        # Pre-disclosure secret check blocks before calling Claude.
+        secret_prompt = self.put("secret-prompt.md", "Token: sk-ant-api03-" + "A" * 48)
+        before_calls = len(self.calls())
+        blocked = self.swarm("architect", "--prompt", secret_prompt)
+        self.assertEqual(blocked.code, 20)
+        self.assertEqual(blocked.error, "pre_disclosure_secret")
+        self.assertEqual(len(self.calls()), before_calls)
+
+        # Empty diff (HEAD == main) falls back cleanly to HEAD-only .git-free snapshot.
+        self.git("checkout", "-q", "main")
+        ran_head = self.ok("architect", "--prompt", prompt, "--json")
+        self.assertEqual(ran_head.result()["outcome"], "ok")
+        self.assertFalse(self.calls()[-1]["has_git"])
+
+    def test_implement_accept_edits_and_data_only_requested_operations(self):
+        self.trust()
+        self.commit("add scripts", {"src/old.py": "x = 1\n", "src/drop.py": "bye\n", "src/run.sh": "#!/bin/sh\necho hi\n"})
+        ops_block = (
+            "Applied edits.\n```ahoo-swarm-ops\n"
+            + json.dumps([
+                {"op": "rename", "src": "src/old.py", "dst": "src/new.py"},
+                {"op": "chmod", "path": "src/run.sh", "mode": "0755"},
+                {"op": "delete", "path": "src/drop.py"},
+            ])
+            + "\n```\n"
+        )
+        self.fake_work_claude(writes={"src/app.py": "def one():\n    return 42\n"}, result_text=ops_block, cost_usd=1.25)
+        contract = self.put("contract.json", json.dumps({"allowed_paths": ["src/"], "forbidden_paths": ["src/secret.py"]}))
+        prompt = self.put("impl-prompt.md", "Update src/app.py and tidy src/.")
+
+        ran = self.ok("implement", "--contract", contract, "--prompt", prompt, "-C", self.repo, "--json")
+        res = ran.result()
+        self.assertEqual(res["outcome"], "ok")
+        self.assertFalse(res["scope_violated"])
+        self.assertEqual(res["violating_paths"], [])
+        self.assertEqual([op["op"] for op in res["applied_operations"]], ["rename", "chmod", "delete"])
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/new.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "src/old.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "src/drop.py")))
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.repo, "src/run.sh")).st_mode), 0o755)
+
+        call = self.calls()[-1]
+        self.assertIn("acceptEdits", call["argv"])
+        self.assertIn("Read,Grep,Glob,Edit,Write", call["argv"])
+        self.assertNotIn("Bash", ",".join(call["argv"]))
+        self.assertEqual(len(self.receipts().of("implement")), 1)
+
+    def test_implement_rejects_derive_command_and_atomic_scope_failure(self):
+        self.trust()
+        # 1) Contract with non-data `derive` op is rejected upfront before calling Claude!
+        bad_contract = self.put("bad-contract.json", json.dumps({
+            "allowed_paths": ["src/"],
+            "requested_operations": [{"op": "derive", "command": "echo pwned"}],
+        }))
+        prompt = self.put("p.md", "Do work.")
+        self.fake_work_claude(text="ok")
+        refused = self.swarm("implement", "--contract", bad_contract, "--prompt", prompt)
+        self.assertEqual(refused.code, 64)
+        self.assertEqual(refused.error, "unsupported_operation")
+        self.assertEqual(len(self.calls()), 0)
+
+        # 2) Model-emitted `derive` op is rejected cleanly without executing anything.
+        good_contract = self.put("good-contract.json", json.dumps({"allowed_paths": ["src/"]}))
+        self.fake_work_claude(result_text='```ahoo-swarm-ops\n[{"op":"derive","cmd":"touch pwn"}]\n```')
+        bad_model = self.swarm("implement", "--contract", good_contract, "--prompt", prompt)
+        self.assertEqual(bad_model.error, "unsupported_operation")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "pwn")))
+
+        # 3) Atomic contract validation: valid delete + out-of-scope chmod -> ZERO files mutated!
+        self.commit("prep atomic", {"src/keep.py": "stay\n"})
+        atomic_ops = '```ahoo-swarm-ops\n' + json.dumps([
+            {"op": "delete", "path": "src/keep.py"},
+            {"op": "chmod", "path": "README.md", "mode": "0755"},
+        ]) + '\n```'
+        self.fake_work_claude(result_text=atomic_ops)
+        viol = self.swarm("implement", "--contract", good_contract, "--prompt", prompt)
+        self.assertEqual(viol.error, "scope_violation")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/keep.py")), "atomic validation must not delete earlier op")
+        rec = self.receipts().of("implement")[-1]["body"]
+        self.assertTrue(rec["scope_violated"])
+        self.assertIn("README.md", rec["violating_paths"])
+
+    def test_implement_timeout_preserves_scope_violated_and_partial_usage(self):
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "ok\n", "README.md": "OUT OF SCOPE\n"}, sleep=5)
+        contract = self.put("c.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p.md", "Edit src/app.py")
+
+        ran = self.swarm("implement", "--contract", contract, "--prompt", prompt, AHOO_SWARM_TEST_TIMEOUT="1")
+        self.assertEqual(ran.code, 124)
+        self.assertDone(ran)
+        rec = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual(rec["outcome"], "timeout")
+        self.assertTrue(rec["scope_violated"], "scope_violated must NEVER be masked by timeout")
+        self.assertIn("README.md", rec["violating_paths"])
+        self.assertIn("scope_violation", rec["reasons"])
+        self.assertIsNotNone(rec["usage"])
+        self.assertTrue(rec["usage"]["cost_estimated_from_partial"])
+
+    def test_implement_timeout_floor_and_bounded_continue_run(self):
+        self.trust()
+        contract = self.put("c.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p.md", "Continue working.")
+        self.fake_work_claude(session_id="sess-chain-1", cost_usd=1.0)
+
+        # Downward timeout below 3600s floor is refused!
+        low = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--timeout", "600")
+        self.assertEqual(low.code, 64)
+        self.assertEqual(low.error, "usage")
+        self.assertEqual(len(self.calls()), 0)
+
+        # Initial run (continuation_index=0), then 3 bounded continuations (1, 2, 3), 4th capped!
+        r0 = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        rid = self.receipts().of("implement")[-1]["id"]
+        for step in (1, 2, 3):
+            self.fake_work_claude(session_id="sess-chain-1", cost_usd=1.0 + step * 0.5)
+            self.ok("implement", "--contract", contract, "--prompt", prompt, "--continue-run", rid, "--json")
+            call = self.calls()[-1]
+            self.assertIn("--resume", call["argv"])
+            self.assertIn("sess-chain-1", call["argv"])
+            latest = self.receipts().of("implement")[-1]
+            self.assertEqual(latest["body"]["continuation_index"], step)
+            self.assertEqual(latest["body"]["continued_from"], rid)
+            rid = latest["id"]
+
+        capped = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", rid)
+        self.assertEqual(capped.code, 21)
+        self.assertEqual(capped.error, "continuation_cap")
+
+
+if __name__ == "__main__":
+    unittest.main()

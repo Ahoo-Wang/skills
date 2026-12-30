@@ -1,0 +1,445 @@
+from __future__ import annotations
+# `architect` (strictly read-only .git-free snapshot) and `implement` (acceptEdits, no Bash, atomic data-only
+# requested_operations, unconditional post-run scope verification, and bounded --continue-run).
+
+import os
+import tempfile
+import time
+from dataclasses import dataclass, field
+
+from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, receipts, view, work_ops
+from ahoo_swarm.backends import claude as claude_backend
+from ahoo_swarm.base import SwarmError, parse_json, private_dir, say, sha256
+
+ARCHITECT_TOOLS = ("Read", "Grep", "Glob")
+IMPLEMENT_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
+IMPLEMENT_TIMEOUT = 3600
+MAX_CONTINUATIONS = 3
+SHOWN_HITS = 50
+
+
+@dataclass
+class ArchitectOrder:
+    prompt_path: str
+    base_ref: str | None = None
+    attach: list = field(default_factory=list)
+    backend: str = "claude"
+    model: str | None = None
+    effort: str | None = None
+    max_usd: float | None = None
+    timeout: int | None = None
+
+
+@dataclass
+class ImplementOrder:
+    contract_path: str
+    prompt_path: str
+    worktree: str | None = None
+    backend: str = "claude"
+    model: str | None = None
+    effort: str | None = None
+    max_usd: float | None = None
+    timeout: int | None = None
+    continue_run: str | None = None
+
+
+class _WorkLog(proc.Log):
+    def __init__(self, path: str, label: str):
+        super().__init__(path)
+        self.label = label
+        self.told = time.monotonic()
+
+    def _add(self, chunk: bytes) -> None:
+        super()._add(chunk)
+        if time.monotonic() - self.told > 60:
+            self.told = time.monotonic()
+            say("ahoo-swarm: %s still running (%d KB of events)" % (self.label, self.size // 1024))
+
+
+class _WorkStream:
+    """Parse Claude stream-json events for architect/implement with strict tool isolation and partial-usage fallback."""
+
+    def __init__(self, root: str, allowed_tools: frozenset):
+        self.root = root
+        self.allowed_tools = allowed_tools
+        self.init: dict | None = None
+        self.results: list = []
+        self.models: set = set()
+        self.tools: set = set()
+        self.session_id: str | None = None
+        self.turns: dict = {}
+        self.texts: list = []
+        self.outside: dict = {}
+        self.escaped: list = []
+        self.written_outside: list = []
+
+    def add(self, raw: bytes) -> None:
+        try:
+            event = parse_json(raw)
+        except ValueError:
+            return
+        if not isinstance(event, dict):
+            return
+        sid = event.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            self.session_id = sid.strip()
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init" and self.init is None:
+            self.init = event
+        elif kind == "result":
+            self.results.append(event)
+        elif kind == "assistant" and isinstance(event.get("message"), dict):
+            self._assistant(event)
+        elif kind == "user" and isinstance(event.get("message"), dict):
+            self._user(event)
+
+    def _assistant(self, event: dict) -> None:
+        msg = event["message"]
+        model = msg.get("model")
+        if event.get("parent_tool_use_id") is None and isinstance(model, str) and model != "<synthetic>":
+            self.models.add(model.strip())
+        if model != "<synthetic>":
+            self._count(msg)
+        blocks = msg.get("content")
+        for block in blocks if isinstance(blocks, list) else ():
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                self.texts.append(block["text"])
+            elif block.get("type") == "tool_use":
+                self._tool_use(block)
+
+    def _tool_use(self, block: dict) -> None:
+        name = str(block.get("name"))
+        self.tools.add(name)
+        given = block["input"] if isinstance(block.get("input"), dict) else {}
+        if name in ("Edit", "Write"):
+            target = given.get("file_path")
+            rel = claude_backend._inside(target, self.root)
+            if rel is None or rel == ".git" or rel.startswith(".git/"):
+                self.written_outside.append("%s %s" % (name, target))
+        else:
+            stray = claude_backend._stray(name, given, self.root)
+            if stray:
+                self.outside[block.get("id")] = "%s %s" % (name, stray)
+
+    def _user(self, event: dict) -> None:
+        blocks = event["message"].get("content")
+        for block in blocks if isinstance(blocks, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                outside = self.outside.pop(block.get("tool_use_id"), None)
+                if outside and not block.get("is_error"):
+                    self.escaped.append(outside)
+
+    def _count(self, message: dict) -> None:
+        name, tokens = message.get("id"), claude_backend._tokens(message.get("usage"))
+        before = self.turns.setdefault(name if isinstance(name, str) and name else len(self.turns), {})
+        before.update({key: max(count, before.get(key, 0)) for key, count in tokens.items()})
+
+    def usage(self) -> dict | None:
+        result = self.results[0] if len(self.results) == 1 else {}
+        told, turns = claude_backend._tokens(result.get("usage")), result.get("num_turns")
+        heard = [tokens for tokens in self.turns.values() if tokens]
+        if any(told.values()) or (told and not heard):
+            return dict(told, num_turns=turns if claude_backend._is_count(turns) and turns >= 0 else len(self.turns),
+                        cost_estimated_from_partial=False)
+        if not heard:
+            return None
+        return dict({name: sum(tokens[name] for tokens in heard) for name in claude_backend.TOKENS},
+                    num_turns=len(self.turns), cost_estimated_from_partial=True)
+
+    def output_text(self) -> str:
+        if len(self.results) == 1 and isinstance(self.results[0].get("result"), str) and self.results[0]["result"].strip():
+            return self.results[0]["result"]
+        return "\n".join(self.texts).strip()
+
+    def isolation(self) -> list:
+        if self.init is None:
+            return ["the session did not report its tools"]
+        given = self.init.get("tools")
+        tools = {str(t) for t in given} if isinstance(given, list) else {"unknown"}
+        found = ["disallowed tool %s" % t for t in sorted((tools | self.tools) - self.allowed_tools)]
+        found += ["MCP servers were enabled"] if self.init.get("mcp_servers") else []
+        if self.escaped:
+            found.append("read escaped workspace: %s" % ", ".join(self.escaped[:5]))
+        if self.written_outside:
+            found.append("write escaped workspace: %s" % ", ".join(self.written_outside[:5]))
+        return found
+
+
+def _ended_problems(done: proc.Result, limits: tuple, label: str) -> list:
+    return {
+        "timeout": [("timeout", "%s did not end within %d seconds" % (label, limits[0]))],
+        "idle": [("idle_timeout", "nothing came from %s for %d seconds" % (label, limits[1]))],
+        "interrupted": [("interrupted", "%s was interrupted" % label)],
+    }.get(done.ended, [])
+
+
+def _check_model_effort(seen: _WorkStream, model: str | None, effort: str | None,
+                        req_model: str | None, req_effort: str | None, exact_model: bool) -> list:
+    issues = []
+    if model is None:
+        issues.append(("model_unconfirmed", "stream does not name one model: %s" % sorted(seen.models)))
+    elif req_model and not claude_backend.is_same_model(req_model, model, exact_model):
+        issues.append(("model_mismatch", "asked for %s, got %s" % (req_model, model)))
+    if req_effort and effort and req_effort != effort:
+        issues.append(("effort_mismatch", "asked for %s, ran with %s" % (req_effort, effort)))
+    return issues
+
+
+def _judge_stream(seen: _WorkStream, done: proc.Result, limits: tuple, label: str, req_model: str | None,
+                  req_effort: str | None, exact_model: bool) -> tuple:
+    """Return (problems, observed_model, observed_effort, cost_usd, usage)."""
+    problems = _ended_problems(done, limits, label)
+    model = (next(iter(seen.models)) or None) if len(seen.models) == 1 else None
+    raw_effort = (seen.init or {}).get("effort")
+    effort = raw_effort if isinstance(raw_effort, str) else None
+    cost = None
+    if len(seen.results) == 1:
+        res = seen.results[0]
+        raw_cost = res.get("total_cost_usd")
+        cost = raw_cost if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
+        problems.extend(("isolation_violation", msg) for msg in seen.isolation())
+        fail = claude_backend._failure(res)
+        if fail:
+            problems.append(fail)
+        elif not problems:
+            problems.extend(_check_model_effort(seen, model, effort, req_model, req_effort, exact_model))
+    elif not problems:
+        problems.extend(("isolation_violation", msg) for msg in seen.isolation())
+        problems.append(("no_result", "stream holds %d results instead of one" % len(seen.results)))
+    if done.exit not in (0, None) and not problems:
+        problems.append(("api_error", "claude exited with %d" % done.exit))
+    return problems, model, effort, cost, seen.usage()
+
+
+def _outcome_of(problems: list) -> str:
+    if not problems:
+        return "ok"
+    code = problems[0][0]
+    if code == "scope_violation":
+        return "scope_violation"
+    if code == "interrupted":
+        return "interrupted"
+    ending = base.CODES[code][0]
+    return {base.TIMEOUT: "timeout", base.BACKEND: "backend_failed"}.get(ending, "invalid")
+
+
+def _build_claude_argv(binary: str, tools: tuple, mode: str, claude_cfg: dict, model: str | None, effort: str | None,
+                       max_usd: float | None, *, resume_session: str | None = None, read_only: bool = False) -> list:
+    argv = [binary, "-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", ",".join(tools)]
+    if read_only:
+        argv += ["--no-session-persistence", "--restricted", "--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none"]
+    else:
+        argv += ["--permission-mode", "acceptEdits"]
+        if resume_session:
+            argv += ["--resume", resume_session]
+    for flag, val in (("--model", model), ("--effort", effort)):
+        if val:
+            argv += [flag, val]
+    if max_usd is not None:
+        argv += ["--max-budget-usd", "%g" % max_usd]
+    if claude_cfg["mode"] == "api":
+        argv += ["--bare"]
+    return argv
+
+
+def _check_consent_and_probe(repo: gitio.Repo, store: receipts.Store, settings: dict, routing: config.Routing) -> tuple:
+    ledger = store.load()
+    if ledger.corrupt:
+        raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
+    given = policy.has_consent(ledger.receipts, "claude", routing.destination)
+    config.check_consent(settings, repo.trust_roots(), given, routing.destination, backend="claude")
+    backend = backends.get("claude")
+    with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
+        backend.probe(settings["claude"], routing, folder)
+    return backend, ledger
+
+
+def _architect_snapshot(repo: gitio.Repo, order: ArchitectOrder, root: str, run_id: str, settings: dict, inputs: dict) -> tuple:
+    """Export .git-free read-only snapshot and run pre-disclosure secret scan. Returns (subject_or_None, index)."""
+    subject = None
+    if order.base_ref is not None:
+        try:
+            subject = gitio.load_subject(repo, order.base_ref)
+        except SwarmError as error:
+            if error.code != "empty_change":
+                raise
+    else:
+        try:
+            subject = gitio.load_subject(repo, None)
+        except SwarmError:
+            subject = None
+    if subject is not None:
+        exporter = view.Exporter(repo, subject, root)
+        index = exporter.export(run_id, settings["review"], inputs, [])
+        names = [entry.path for entry in exporter.entries] + sorted(exporter.changed)
+    else:
+        head = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        if not head:
+            raise SwarmError("empty_change", "repository has no commits yet")
+        index, names = view.export_tree(repo, head, root, run_id, settings["review"], inputs)
+    hits = leak.scan(view.scannable(root), names)
+    if hits:
+        secrets_found = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
+        for hit in hits[:SHOWN_HITS]:
+            say("ahoo-swarm: secret: " + hit.shown(secrets_found))
+        raise SwarmError("pre_disclosure_secret", "%d secrets in architect snapshot; nothing was sent" % len(hits))
+    return subject, index
+
+
+def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
+    if not text:
+        return None, None
+    data = (text.rstrip("\n") + "\n").encode("utf-8")
+    folder = private_dir(os.path.join(store.folder, "outputs"))
+    path = base.durable_write(folder, run_id + ".md", data)
+    return path, sha256(data)
+
+
+def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder,
+                  routing: config.Routing) -> tuple:
+    """Run strictly read-only Claude architect on a .git-free snapshot and write an immutable `architect` receipt."""
+    if order.backend != "claude":
+        raise SwarmError("usage", "architect supports only --backend claude")
+    claude_cfg = settings["claude"]
+    limits = config.review_limits(claude_cfg, order.timeout, os.environ)
+    inputs = {"prompt.md": work_ops.read_text_input(order.prompt_path)}
+    for idx, path in enumerate(order.attach, 1):
+        inputs["attach-%d/%s" % (idx, os.path.basename(path))] = work_ops.read_text_input(path)
+    backend, _ = _check_consent_and_probe(repo, store, settings, routing)
+    req_model = order.model or claude_cfg["model"]
+    req_effort = order.effort or claude_cfg["effort"]
+    max_usd = order.max_usd if order.max_usd is not None else claude_cfg["max_budget_usd"]
+    run_id = base.new_id("a")
+    view.sweep()
+    lease = view.Lease(run_id)
+    try:
+        subject, index = _architect_snapshot(repo, order, lease.path, run_id, settings, inputs)
+        prompt_text = inputs["prompt.md"].decode("utf-8", "replace")
+        argv = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, "architect", claude_cfg, req_model, req_effort, max_usd, read_only=True)
+        log = _WorkLog(store.log_path(run_id), "architect")
+        done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
+                           data=prompt_text.encode("utf-8"), idle_sec=limits[1])
+        seen = _WorkStream(index.root, frozenset(ARCHITECT_TOOLS))
+        with open(log.path, "rb") as handle:
+            for line in handle:
+                seen.add(line)
+        problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
+            seen, done, limits, "architect", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
+        )
+        output_text = seen.output_text()
+        out_path, out_sha = _save_output(store, run_id, output_text)
+        body = {
+            "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
+            "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
+            "reasons": list(dict.fromkeys(code for code, _ in problems)),
+            "input_sha256": {name: sha256(data) for name, data in inputs.items()},
+            "output_path": out_path, "output_sha256": out_sha, "cost_usd": cost_usd, "usage": usage,
+            "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
+        }
+        receipt_path = store.append("architect", subject.data if subject else None, body, receipt_id=run_id)
+        if problems:
+            raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
+        return receipt_path, body, output_text
+    finally:
+        lease.release()
+
+
+def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_digest: str) -> tuple:
+    """Return (prior_session_id, continuation_index) for bounded --continue-run."""
+    if not run_id:
+        return None, 0
+    prior = next((r for r in ledger.of("implement") if r["id"] == run_id), None)
+    if prior is None:
+        raise SwarmError("usage", "no implement receipt %s in this repository" % run_id)
+    pbody = prior["body"]
+    if pbody["contract_sha256"] != contract_digest:
+        raise SwarmError("usage", "cannot continue %s: contract changed since that run" % run_id)
+    if pbody["scope_violated"]:
+        raise SwarmError("scope_violation", "cannot continue %s: prior run violated contract scope" % run_id)
+    if not pbody["session_id"]:
+        raise SwarmError("usage", "cannot continue %s: prior run recorded no session_id" % run_id)
+    next_index = pbody["continuation_index"] + 1
+    if next_index > MAX_CONTINUATIONS:
+        raise SwarmError("continuation_cap", "continuation cap (%d) reached for implement run %s" % (MAX_CONTINUATIONS, run_id))
+    return pbody["session_id"], next_index
+
+
+def _apply_requested_ops(contract: work_ops.Contract, model_text: str, repo_root: str, can_apply: bool) -> tuple:
+    """Validate and (when run succeeded) apply data-only requested_operations atomically. Returns (applied, violating, op_problems)."""
+    try:
+        model_ops = work_ops.extract_model_operations(model_text) if can_apply else []
+        all_ops = [*contract.requested_operations, *model_ops]
+        if not all_ops:
+            return [], [], []
+        validated, op_violations = work_ops.validate_operations(all_ops, contract, repo_root)
+        if op_violations:
+            return [], op_violations, []
+        if not can_apply:
+            return [], [], []
+        return work_ops.apply_operations(validated, repo_root), [], []
+    except SwarmError as error:
+        return [], [], [(error.code, str(error))]
+
+
+def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
+                       routing: config.Routing) -> tuple:
+    if order.backend != "claude":
+        raise SwarmError("usage", "implement supports only --backend claude")
+    limits = config.review_limits(settings["claude"], order.timeout, os.environ, floor=IMPLEMENT_TIMEOUT)
+    contract, contract_raw = work_ops.load_contract(order.contract_path)
+    prompt_raw = work_ops.read_text_input(order.prompt_path)
+    bad_ops = sorted({rel for op in contract.requested_operations
+                      for rel in ((op["src"], op["dst"]) if op["op"] == "rename" else (op["path"],))
+                      if not contract.allows(rel)})
+    if bad_ops:
+        raise SwarmError("scope_violation", "contract requested_operations violate scope: %s" % ", ".join(bad_ops))
+    work_ops.scan_inputs_and_repo(repo, {"contract.json": contract_raw, "prompt.md": prompt_raw})
+    backend, ledger = _check_consent_and_probe(repo, store, settings, routing)
+    resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
+    return limits, contract, prompt_raw, backend, resume_session, cont_index
+
+
+def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
+                  routing: config.Routing) -> tuple:
+    """Run contract-scoped Claude implement (acceptEdits, no Bash) with unconditional post-run scope verification."""
+    claude_cfg = settings["claude"]
+    limits, contract, prompt_raw, backend, resume_session, cont_index = _prepare_implement(repo, store, settings, order, routing)
+    pre_state = work_ops.capture_worktree_state(repo)
+    if pre_state and not order.continue_run:
+        say("ahoo-swarm: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
+    req_model, req_effort = order.model or claude_cfg["model"], order.effort or claude_cfg["effort"]
+    max_usd = order.max_usd if order.max_usd is not None else claude_cfg["max_budget_usd"]
+    run_id = base.new_id("i")
+    argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, "implement", claude_cfg, req_model, req_effort, max_usd,
+                              resume_session=resume_session, read_only=False)
+    log = _WorkLog(store.log_path(run_id), "implement")
+    done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], data=prompt_raw, idle_sec=limits[1])
+    seen = _WorkStream(repo.root, frozenset(IMPLEMENT_TOOLS))
+    with open(log.path, "rb") as handle:
+        for line in handle:
+            seen.add(line)
+    problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
+        seen, done, limits, "implement", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
+    )
+    applied_ops, op_violations, op_problems = _apply_requested_ops(contract, seen.output_text(), repo.root, can_apply=not problems)
+    problems.extend(op_problems)
+    changed_paths = work_ops.diff_worktree_state(repo, pre_state)
+    violating = sorted({*op_violations, *(p for p in changed_paths if not contract.allows(p))})
+    scope_violated = bool(violating)
+    if scope_violated:
+        problems.append(("scope_violation", "out-of-scope paths: %s" % ", ".join(violating[:10])))
+    body = {
+        "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
+        "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
+        "reasons": list(dict.fromkeys(code for code, _ in problems)),
+        "session_id": seen.session_id or resume_session, "continued_from": order.continue_run, "continuation_index": cont_index,
+        "contract_sha256": contract.digest, "scope_violated": scope_violated, "violating_paths": violating,
+        "changed_paths": changed_paths, "applied_operations": applied_ops, "cost_usd": cost_usd, "usage": usage,
+        "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
+    }
+    receipt_path = store.append("implement", None, body, receipt_id=run_id)
+    if problems:
+        raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
+    return receipt_path, body, seen.output_text()

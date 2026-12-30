@@ -2,7 +2,7 @@ import sys; sys.dont_write_bytecode = True
 import contextlib, json, os, pwd, re, secrets, time
 
 # Literal calls only. Whatever hides the word gets no ticket, and the CLI then refuses to go on without a terminal.
-CALL = re.compile(r"""(?:^|[\s;&|/"'])swarm\.py["']?\s+(waive(?=END)|consent(?=END)(?!\s+status(?=END))|migrate(?=END)(?=[^\n;&|]*\s--apply(?=END)))"""
+CALL = re.compile(r"""(?:^|[\s;&|/"'])swarm\.py["']?\s+(waive(?=END)|consent(?=END)(?!\s+status(?=END))|migrate(?=END)(?=[^\n;&|]*\s--apply(?=END))|ship(?=END)(?=[^\n;&|]*\s--waive-overlap(?:[\s=;&|]|$)))"""
                   .replace("END", r"[\s;&|]|$"))
 KEYS = ("CommandLine", "commandLine", "command")
 

@@ -1,27 +1,17 @@
 from __future__ import annotations
-# Standalone M3 CLI dispatcher (`scan`, `ship`, `outcome`, `migrate`) with the exact same `AHOO_SWARM_DONE {...}`
-# contract as `cli.py`, designed for clean 5-line integration into `cli.py` once M2 and M3 merge.
+# Delivery, outcome, migration, and retro subcommands registered into the unified `cli/swarm.py` entrypoint.
 
-import argparse
 import json
 import os
-import signal
-import sys
 
-from ahoo_swarm import base, config, gitio, migrate, outcome, risk, ship, ship_scan
-from ahoo_swarm.base import OK, SwarmError, printable, say
+from ahoo_swarm import config, gitio, migrate, outcome, retro, risk, ship, ship_scan
+from ahoo_swarm.base import SwarmError, printable, say
 from ahoo_swarm.receipts import Store
 
-COMMANDS = ("scan", "ship", "outcome", "migrate")
+COMMANDS = ("scan", "ship", "outcome", "migrate", "retro")
 
 
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        raise SwarmError("usage", message)
-
-
-def _parsers() -> dict:
-    parsers = {name: Parser(prog="swarm_ship.py " + name, allow_abbrev=False, add_help=False) for name in COMMANDS}
+def configure_parsers(parsers: dict) -> None:
     for name in COMMANDS:
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the DONE line")
     for name in ("scan", "ship"):
@@ -48,7 +38,13 @@ def _parsers() -> dict:
     mig("--apply", action="store_true", help="apply safe migration (requires confirmation)")
     mig("--remove-collab", action="store_true", help="also back up and remove legacy .git/collab")
     mig("--force-remove-collab", action="store_true", help="allow removing .git/collab even with open findings")
-    return parsers
+    ret = parsers["retro"].add_argument
+    ret("--global", dest="all_repos", action="store_true", help="aggregate across all repositories in state dir")
+    ret("--since", type=float, metavar="DAYS", help="restrict metrics to the last DAYS days")
+    ret("--sync", action="store_true", help="sync forge PR outcomes before computing metrics")
+    ret("--strict", action="store_true", help="exit 20 if any safety or operational anomaly is detected")
+    ret("--compare-versions", nargs=2, metavar=("OLD", "NEW"), help="compare two cli_version cohorts side-by-side")
+    ret("--include-local", action="store_true", help="include originless/* and local/* temporary stores")
 
 
 def _place() -> tuple:
@@ -90,7 +86,7 @@ def _cmd_scan(args) -> tuple:
         _show("\n".join(rows))
     if not report.ok:
         raise SwarmError("pre_disclosure_secret", "%d leak finding(s) in %s..%s" % (len(report.findings), data["merge_base"][:12], data["head_sha"][:12]))
-    return "ok", None
+    return "ok", None, None
 
 
 def _cmd_ship(args) -> tuple:
@@ -109,7 +105,7 @@ def _cmd_ship(args) -> tuple:
         else:
             _show("shipped: PR #%d (%s) sha=%s mode=%s url=%s" % (
                 body["pr_number"], body["pr_action"], body["head_sha"][:12], body["merge_mode"], body["pr_url"]))
-        return "shipped", receipt_path
+        return "shipped", receipt_path, None
     plan = ship.create_plan(repo, store, settings, req)
     if args.json:
         _print_json(plan)
@@ -117,7 +113,7 @@ def _cmd_ship(args) -> tuple:
         _show("plan:    %s -> %s (%s)\nhead:    %s\ndigest:  %s\naction:  %s%s" % (
             plan["branch"], plan["target_ref"], plan["effective_risk"], plan["head_sha"],
             plan["plan_digest"], plan["pr_action"], " #%d" % plan["pr_number"] if plan["pr_number"] else ""))
-    return "planned", None
+    return "planned", None, None
 
 
 def _cmd_outcome(args) -> tuple:
@@ -131,7 +127,7 @@ def _cmd_outcome(args) -> tuple:
                 result["synced"], result["already_terminal"], result["still_open"], len(result["errors"]))]
             rows += ["error: " + err for err in result["errors"]]
             _show("\n".join(rows))
-        return "ok", result["receipts"][-1] if result["receipts"] else None
+        return "ok", result["receipts"][-1] if result["receipts"] else None, None
     if args.pr is None:
         raise SwarmError("usage", "outcome record requires --pr N")
     if args.escaped_defect and args.no_escaped_defect:
@@ -143,7 +139,7 @@ def _cmd_outcome(args) -> tuple:
         _print_json({"pr_number": args.pr, "escaped_defect": escaped, "root_cause": args.root_cause, "note": args.note, "receipt": path})
     else:
         _show("outcome recorded: PR #%d -> %s" % (args.pr, path))
-    return "recorded", path
+    return "recorded", path, None
 
 
 def _cmd_migrate(args) -> tuple:
@@ -157,53 +153,29 @@ def _cmd_migrate(args) -> tuple:
         _print_json(result)
     else:
         _show(migrate.render(result, applied=args.apply))
-    return "applied" if args.apply else "ok", None
+    return "applied" if args.apply else "ok", None, None
 
 
-RUN = {"scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "migrate": _cmd_migrate}
+def _cmd_retro(args) -> tuple:
+    if args.since is not None and args.since <= 0:
+        raise SwarmError("usage", "--since must be a positive number of days")
+    settings = config.load_user_config(needed=False)
+    opts = retro.RetroOptions(
+        all_repos=args.all_repos, since_days=args.since, sync=args.sync, strict=args.strict,
+        compare_versions=tuple(args.compare_versions) if args.compare_versions else None,
+        include_local=args.include_local,
+    )
+    report = retro.evaluate(os.getcwd(), settings, opts)
+    if args.json:
+        _print_json(report)
+    else:
+        _show(retro.render(report))
+    if args.strict and report["anomalies"]:
+        codes = ", ".join(a["code"] for a in report["anomalies"])
+        raise SwarmError("retro_anomaly", "%d anomalies detected: %s" % (len(report["anomalies"]), codes))
+    return "ok", None, None
 
 
-def _interrupt(*_):
-    raise KeyboardInterrupt
-
-
-def _help(argv: list) -> None:
-    name = next((word for word in argv if word in COMMANDS), None)
-    print(_parsers()[name].format_help() if name else "swarm_ship.py COMMAND ...\ncommands: %s" % ", ".join(COMMANDS))
-
-
-def _dispatch(argv: list) -> tuple:
-    try:
-        if {"-h", "--help"}.intersection(argv[:2]):
-            _help(argv[:2])
-            return "ok", False, OK, None
-        if not argv or argv[0] not in COMMANDS:
-            raise SwarmError("usage", "the first argument is one of: %s" % ", ".join(COMMANDS))
-        args = _parsers()[argv[0]].parse_args(argv[1:])
-        args.command, args.argv = argv[0], argv
-        res_outcome, receipt = RUN[args.command](args)
-        return res_outcome, False, OK, receipt
-    except KeyboardInterrupt:
-        error = SwarmError("interrupted", "stopped by a signal")
-    except SwarmError as caught:
-        error = caught
-    except Exception as caught:
-        last = caught.__traceback__
-        while last.tb_next:
-            last = last.tb_next
-        where = "%s:%d" % (os.path.basename(last.tb_frame.f_code.co_filename), last.tb_lineno)
-        error = SwarmError("internal", "%s in %s" % (type(caught).__name__, where))
-    say("ahoo-swarm: error[%s]: %s" % (error.code, error))
-    return error.outcome, error.retryable, error.exit, error.receipt
-
-
-def main(argv: list) -> int:
-    base.cli_version()
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, _interrupt)
-    res_outcome, retryable, code, receipt = _dispatch(argv)
-    done = {"command": argv[0] if argv and argv[0] in COMMANDS else None, "outcome": res_outcome,
-            "retryable": retryable, "exit": code, "receipt": receipt}
-    sys.stderr.flush()
-    print("AHOO_SWARM_DONE " + json.dumps(done, separators=(",", ":")), flush=True)
-    return code
+RUN = {
+    "scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "migrate": _cmd_migrate, "retro": _cmd_retro,
+}

@@ -25,14 +25,14 @@ git fetch origin
 3. Plan the PR update:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py ship --base main --update 42 --force-rewrite --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --update 42 --force-rewrite --json
 ```
 
    Omit `--force-rewrite` when adding a fast-forward commit on top of the existing PR head.
 4. Execute the plan using the printed `head_sha` and `plan_digest`:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py ship --base main --update 42 --force-rewrite --expect-head <SHA> --expect-plan <DIGEST> --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --update 42 --force-rewrite --expect-head <SHA> --expect-plan <DIGEST> --json
 ```
 
 On GitHub, `ship` disables active auto-merge before pushing so a race cannot merge a superseded commit, pushes with
@@ -46,5 +46,5 @@ If a defect escapes past CI and review and is found after merge, record an enric
 metrics:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py outcome record --pr 42 --escaped-defect --root-cause "edge case in timeout handling"
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py outcome record --pr 42 --escaped-defect --root-cause "edge case in timeout handling"
 ```

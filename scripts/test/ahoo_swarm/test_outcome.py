@@ -7,7 +7,7 @@ import _support as sup
 from test_forge import install_fake_forge
 from ahoo_swarm import gitio, outcome, receipts
 
-SHIP_CLI = os.path.join(sup.PLUGIN, "cli", "swarm_ship.py")
+SHIP_CLI = sup.CLI
 
 
 class OutcomeTests(sup.RepoCase):

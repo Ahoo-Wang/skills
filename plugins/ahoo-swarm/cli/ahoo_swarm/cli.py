@@ -8,11 +8,11 @@ import os
 import signal
 import sys
 
-from ahoo_swarm import backends, base, config, doctor, gate, gitio, policy, review, risk, waive
+from ahoo_swarm import backends, base, config, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
 from ahoo_swarm.base import FAMILIES, OK, SwarmError, printable, say
 from ahoo_swarm.receipts import Store
 
-COMMANDS = ("doctor", "review", "gate", "verify", "waive", "consent", "main-broken")
+COMMANDS = ("doctor", "review", "architect", "implement", "gate", "verify", "waive", "consent", "main-broken", *ship_cli.COMMANDS)
 EXITS = {"changes_requested": base.CHANGES, "redesign_required": base.CHANGES}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -26,9 +26,9 @@ class Parser(argparse.ArgumentParser):
 
 def _parsers() -> dict:
     parsers = {name: Parser(prog="swarm.py " + name, allow_abbrev=False, add_help=False) for name in COMMANDS}
-    for name in ("doctor", "review", "verify"):
+    for name in ("doctor", "review", "architect", "implement", "verify"):
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the last line")
-    for name in ("review", "gate", "verify", "waive", "main-broken"):
+    for name in ("review", "architect", "gate", "verify", "waive", "main-broken"):
         parsers[name].add_argument("--base", metavar="REF", help="the branch that the change goes to")
     parsers["doctor"].add_argument("--live", action="store_true", help="ask Claude Code and Codex for live quota/models, at no cost")
     for name in ("review", "verify", "waive"):
@@ -51,8 +51,20 @@ def _parsers() -> dict:
     add("--host-model", metavar="NAME")
     parsers["gate"].add_argument("--id", required=True)
     parsers["gate"].add_argument("--merged", action="store_true", help="test the merge with the target")
-    for name in ("review", "gate"):
+    for name in ("review", "architect", "implement", "gate"):
         parsers[name].add_argument("--timeout", type=int, metavar="SEC")
+    for name in ("architect", "implement"):
+        add = parsers[name].add_argument
+        add("--prompt", required=True, metavar="FILE")
+        add("--backend", choices=("claude",), default="claude")
+        add("--model")
+        add("--effort", choices=EFFORTS)
+        add("--max-usd", type=float, metavar="N")
+    parsers["architect"].add_argument("--attach", metavar="FILE", action="append", default=[])
+    add = parsers["implement"].add_argument
+    add("--contract", required=True, metavar="FILE")
+    add("-C", dest="worktree", metavar="WORKTREE")
+    add("--continue-run", metavar="RUN_ID")
     add = parsers["waive"].add_argument
     add("--hold", required=True, metavar="CODE")
     add("--reason", required=True)
@@ -62,6 +74,7 @@ def _parsers() -> dict:
     parsers["consent"].add_argument("--backend", choices=("claude", "codex"), default="claude")
     parsers["main-broken"].add_argument("action", choices=("arm", "clear", "status"))
     parsers["main-broken"].add_argument("--reason")
+    ship_cli.configure_parsers(parsers)
     return parsers
 
 
@@ -243,9 +256,41 @@ def _main_broken(args) -> tuple:
     return "ok", None, None
 
 
+def _architect(args) -> tuple:
+    place = _place(settings_needed=True)
+    routing = config.route_for(place.config, args.backend, os.environ, _has_terminal())
+    max_usd = _max_usd(args, place.config["claude"])
+    order = work.ArchitectOrder(
+        prompt_path=args.prompt, base_ref=args.base, attach=list(args.attach), backend=args.backend,
+        model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout,
+    )
+    receipt_path, body, text = work.run_architect(place.repo, place.store, place.config, order, routing)
+    if not args.json and text:
+        _show(text)
+    return body["outcome"], receipt_path, dict(body, output=text)
+
+
+def _implement(args) -> tuple:
+    settings = config.load_user_config(needed=True)
+    repo = gitio.open_repo(args.worktree or os.getcwd())
+    name, warning = gitio.repo_id(repo, settings["host_aliases"])
+    if warning:
+        say("ahoo-swarm: note: " + warning)
+    routing = config.route_for(settings, args.backend, os.environ, _has_terminal())
+    max_usd = _max_usd(args, settings["claude"])
+    order = work.ImplementOrder(
+        contract_path=args.contract, prompt_path=args.prompt, worktree=args.worktree, backend=args.backend,
+        model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout, continue_run=args.continue_run,
+    )
+    receipt_path, body, text = work.run_implement(repo, Store(name), settings, order, routing)
+    if not args.json:
+        _show("implement: %s (changed=%d, ops=%d)" % (body["outcome"], len(body["changed_paths"]), len(body["applied_operations"])))
+    return body["outcome"], receipt_path, dict(body, output=text)
+
+
 RUN = {
-    "doctor": _doctor, "review": _review, "gate": _gate, "verify": _verify, "waive": _waive, "consent": _consent,
-    "main-broken": _main_broken,
+    "doctor": _doctor, "review": _review, "architect": _architect, "implement": _implement, "gate": _gate,
+    "verify": _verify, "waive": _waive, "consent": _consent, "main-broken": _main_broken, **ship_cli.RUN,
 }
 
 

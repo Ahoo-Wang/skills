@@ -24,11 +24,12 @@ Nothing in `.git/hooks/` is installed or modified, and no `git push --dry-run` p
 
 ## The command
 
-The M3 standalone entrypoint lies two directories above this file: `../../cli/swarm_ship.py`. Resolve it to an absolute
-path and invoke it with `-B -I`:
+The unified CLI entrypoint lies two directories above this file: `../../cli/swarm.py`. Resolve it to an absolute path
+and write the **literal path** with `-B -I` (required so the confirmation hook recognizes `migrate --apply` and
+`ship ... --waive-overlap`):
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py scan
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan
 ```
 
 The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,"retryable":…,"exit":…,"receipt":…}`.
@@ -40,7 +41,7 @@ Run `scan` at any time before shipping to check every commit in `base..HEAD` (in
 commit messages and identities, changed paths, branch name, PR title, and PR body file:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py scan --base main --title "Add feature" --body-file pr-body.md
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan --base main --title "Add feature" --body-file pr-body.md
 ```
 
 - Uses the 16 built-in secret detectors, secret-bearing filename checks, AI-attribution checks, and the user's private
@@ -51,12 +52,13 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py scan --base main --title
 
 ## 2. Plan and execute delivery (`ship`)
 
-Fetch `origin` first (`git fetch origin`) and ensure `verify` passes on the current `HEAD` tree.
+Fetch `origin` first (`git fetch origin`) and ensure `verify` passes on the current `HEAD` tree. Keep concurrent heavy
+write branches to 2–3 per repository to minimize `pr_overlap` holds and rebase regressions.
 
 ### Step A: create the plan
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py ship --base main --title "Fix parser" --body-file pr-body.md --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title "Fix parser" --body-file pr-body.md --json
 ```
 
 What the plan step checks before printing `plan_digest`:
@@ -78,7 +80,7 @@ What the plan step checks before printing `plan_digest`:
 Pass the exact `head_sha` and `plan_digest` printed by Step A (plans expire after 5 minutes):
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py ship --base main --title "Fix parser" --body-file pr-body.md --expect-head <SHA> --expect-plan <DIGEST> --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title "Fix parser" --body-file pr-body.md --expect-head <SHA> --expect-plan <DIGEST> --json
 ```
 
 - Pass `--auto-merge` only when you want SHA-pinned squash auto-merge on **GitHub** (`gh pr merge --auto --squash --match-head-commit <SHA>`).
@@ -96,7 +98,7 @@ Sync terminal PR states (`merged` or `closed`) and CI check results for all `shi
 outcome receipt:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py outcome sync --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py outcome sync --json
 ```
 
 - Distinguishes real CI failures (`FAILURE`, `TIMED_OUT`, `ACTION_REQUIRED`, `STARTUP_FAILURE`) from `CANCELLED` runs.
@@ -106,16 +108,33 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py outcome sync --json
 Attach optional human post-merge context without duplicating PR counts or spend:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py outcome record --pr 42 --escaped-defect --root-cause "missing null check" --note "fixed in follow-up"
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py outcome record --pr 42 --escaped-defect --root-cause "missing null check" --note "fixed in follow-up"
 ```
 
-## 4. CI triage and legacy migration
+## 4. Observability and self-iteration (`retro`)
+
+Evaluate delivery quality, spend and timeout waste, multi-backend ROI, rework convergence, and calibrated safety/operational
+anomalies purely from immutable receipts:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py retro --global --sync --strict --json
+```
+
+- Excludes `originless/*` and `local/*` temporary stores by default; pass `--include-local` to inspect them.
+- Pass `--since DAYS` to narrow metrics, and `--compare-versions OLD NEW` to compare two plugin versions side-by-side.
+- `--strict` evaluates zero-tolerance safety alerts (`isolation_violation`, `model_mismatch`, `model_unconfirmed`,
+  `corrupt_receipt`, `gate_mutated_tree`, `scope_violated` regardless of outcome, `cleanup_unconfirmed`) and calibrated
+  operational thresholds (`timeout_rate > 5%`, `timeout_waste_pct > 10%`, `first_push_green_rate < 80%` for `n >= 5`,
+  `blocking_trees >= 4`, `unsynced_shipped_prs > 0`, `gates_missing`/`coverage_gap` waiver rate `> 15%`,
+  `global_active_runs >= 4`) over the union window `(last 50 runs) U (last 24h)` and exits 20 if any anomaly triggers.
+
+## 5. CI triage and legacy migration
 
 - When CI turns red or a PR conflicts with the target branch, see [ci-triage.md](./references/ci-triage.md).
 - When moving a repository off `ahoo-claude-swarm`, see [migration.md](./references/migration.md). Preview first:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py migrate
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate
 ```
 
 ## Never do

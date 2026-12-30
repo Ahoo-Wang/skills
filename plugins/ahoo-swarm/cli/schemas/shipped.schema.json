@@ -26,7 +26,8 @@
     "properties":{"sha":{"$ref":"#/$defs/oid"},"patch_id":{"type":["string","null"]},"key":{"type":"string","pattern":"^[0-9a-f]{16}$"}}}},
    "changed":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","status","old_oid","new_oid"],
     "properties":{"path":{"type":"string"},"status":{"type":"string","enum":["A","D","M","T"]},
-     "old_oid":{"type":["string","null"]},"new_oid":{"type":["string","null"]}}}}}},
+     "old_oid":{"type":["string","null"]},"new_oid":{"type":["string","null"]},
+     "old_mode":{"type":["string","null"]},"new_mode":{"type":["string","null"]}}}}}},
  "shipped":{"type":"object","additionalProperties":false,
   "required":["forge","forge_repo","pr_number","pr_url","pr_action","branch","target_ref","target_tip","head_sha","head_tree","prev_remote_sha","force_rewrite","merge_mode","required_checks","effective_risk","review_receipt_ids","gate_receipt_ids","waiver_ids","plan_digest","first_ship"],
   "properties":{
@@ -49,4 +50,6 @@
    "gate_receipt_ids":{"type":"array","items":{"type":"string","pattern":"^g-[0-9a-f]{16}$"}},
    "waiver_ids":{"type":"array","items":{"type":"string","pattern":"^w-[0-9a-f]{16}$"}},
    "plan_digest":{"$ref":"#/$defs/sha256"},
-   "first_ship":{"type":"boolean"}}}}}
+   "first_ship":{"type":"boolean"},
+   "overlap_count":{"type":"integer","minimum":0},
+   "overlap_waived":{"type":"boolean"}}}}}

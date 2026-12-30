@@ -37,16 +37,17 @@ class Hook(TempCase):
             "waive": "python3 -B -I %s waive --hold run_cap --reason 'x y z'" % CLI,
             "consent": "cd /repo && python3 -B -I %s consent grant" % CLI,
             "migrate": "python3 %s migrate --apply" % CLI,
+            "ship": "python3 -B -I %s ship --base main --waive-overlap 'user approved overlap'" % CLI,
         }
         lines_too = ["python3 '%s' waive --hold x" % CLI, 'python3 "%s"   consent revoke' % CLI, "python3 %s \\\n  waive --hold x" % CLI,
                      "python3 %s migrate --verbose --apply" % CLI, "python3 %s consent grant; echo done" % CLI, "ls;swarm.py waive&&ls",
-                     "python3 %s migrate --apply|cat" % CLI, "swarm.py waive"]
+                     "python3 %s migrate --apply|cat" % CLI, "swarm.py waive", "python3 %s ship --waive-overlap=reason-is-long" % CLI]
         for line in [*lines_too, *lines.values()]:
             answer = self.ask(self.call(line))
             self.assertEqual(answer["decision"], "force_ask", line)
             self.assertIn("decision of the user", answer["reason"])
             self.assertEqual(self.ticket()["command_line"], line, "the one before is gone")
-        self.assertEqual((self.ticket()["schema_version"], self.ticket()["subcommand"]), (1, "migrate"))
+        self.assertEqual((self.ticket()["schema_version"], self.ticket()["subcommand"]), (1, "ship"))
         [path] = self.tickets()
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
@@ -82,6 +83,7 @@ class Hook(TempCase):
 
     def test_lets_everything_else_pass_without_a_word(self):
         quiet = ["verify", "consent status", "consent status; ls", "migrate", "migrate; echo --apply", "migrate --apply-later", "review --author human",
+                 "ship --base main", "ship --base main; echo --waive-overlap", "ship --waive-overlap-later", "retro --global",
                  "waiver", "waive-all", "consent-form", "gate --id waive"]
         others = ["ls", "grep waive notes.md", "echo swarm.py", "python3 other-swarm.py waive --hold x", "python3 my_swarm.py consent grant",
                   "python3 swarm.pyc waive", 'S=%s; python3 "$S" consent grant' % CLI]

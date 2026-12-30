@@ -471,6 +471,8 @@ def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: S
         "merge_mode": merge_mode, "required_checks": required_checks, "effective_risk": live_plan["effective_risk"],
         "review_receipt_ids": live_plan["review_receipt_ids"], "gate_receipt_ids": live_plan["gate_receipt_ids"],
         "waiver_ids": live_plan["waiver_ids"], "plan_digest": live_plan["plan_digest"], "first_ship": not prior_ships,
+        "overlap_count": sum(1 for item in live_plan["overlaps"] if not item.get("stacked")),
+        "overlap_waived": bool(live_plan["overlap_waived"]),
     }
     receipt_path = outcome.append_delivery(store, "shipped", subject.data, body)
     with contextlib.suppress(OSError):

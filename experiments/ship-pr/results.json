@@ -5,5 +5,12 @@
     "change": "first",
     "why": "First release of ship-pr in the Antigravity-only plugin ahoo-swarm: full per-commit and PR metadata leak scanning with POSIX ERE denylist and SHA-256 allowlist compatibility, deterministic two-step plan-and-execute delivery for GitHub and minimal Gitea without modifying git hooks or running dry-run probes, automatic shipped and outcome receipts, and safe legacy hook migration.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "64226e21588f",
+    "change": "owner",
+    "why": "Unify ship-pr under cli/swarm.py, close the ship --waive-overlap confirmation hook gap, and document swarm.py retro observability and self-iteration metrics, union-window strict anomaly detection, and version comparisons for M4.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

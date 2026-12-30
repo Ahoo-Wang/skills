@@ -14,7 +14,7 @@ from ahoo_swarm import base, schema
 from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, sha256
 
 VERSION = 1
-PREFIXES = {"started": "s", "review": "r", "gate": "g", "waiver": "w", "consent": "c", "main_broken": "m"}
+PREFIXES = {"started": "s", "review": "r", "gate": "g", "waiver": "w", "consent": "c", "main_broken": "m", "architect": "a", "implement": "i"}
 LOCK_SECONDS = 30.0
 CLI_SLACK_NS = 120 * 10**9
 FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))

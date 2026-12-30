@@ -6,7 +6,7 @@ import unittest
 import _support as sup
 from ahoo_swarm import gitio, leak, ship_scan
 
-SHIP_CLI = os.path.join(sup.PLUGIN, "cli", "swarm_ship.py")
+SHIP_CLI = sup.CLI
 FAKE_GH_TOKEN = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 FAKE_ATTRIB = "Co-Authored-" + "By: Clau" + "de <noreply@anthro" + "pic.com>"
 

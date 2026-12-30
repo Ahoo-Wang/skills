@@ -139,12 +139,13 @@ def _test_seconds(env, name: str) -> int | None:
     return int(given) if given else None
 
 
-def review_limits(claude: dict, asked: int | None, env) -> tuple:
-    """(seconds for a review, seconds that it may be silent). A caller may give it more time than the settings, and never less:
-    a review that is cut off has cost its tokens, and says nothing."""
-    if asked is not None and asked < claude["timeout_sec"]:
-        raise SwarmError("usage", "--timeout can only raise the limit of a review, which is %d seconds by the settings" % claude["timeout_sec"])
-    seconds = _test_seconds(env, "AHOO_SWARM_TEST_TIMEOUT") or asked or claude["timeout_sec"]
+def review_limits(claude: dict, asked: int | None, env, floor: int | None = None) -> tuple:
+    """(seconds for a run, seconds that it may be silent). A caller may give it more time than the settings, and never less:
+    a run that is cut off has cost its tokens, and says nothing."""
+    minimum = claude["timeout_sec"] if floor is None else max(floor, claude["timeout_sec"])
+    if asked is not None and asked < minimum:
+        raise SwarmError("usage", "--timeout can only raise the limit of a run, which is at least %d seconds" % minimum)
+    seconds = _test_seconds(env, "AHOO_SWARM_TEST_TIMEOUT") or asked or minimum
     return seconds, _test_seconds(env, "AHOO_SWARM_TEST_IDLE_TIMEOUT") or IDLE_SECONDS
 
 

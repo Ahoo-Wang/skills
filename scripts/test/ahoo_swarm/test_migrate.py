@@ -10,7 +10,7 @@ from unittest import mock
 import _support as sup
 from ahoo_swarm import gitio, migrate, receipts
 
-SHIP_CLI = os.path.join(sup.PLUGIN, "cli", "swarm_ship.py")
+SHIP_CLI = sup.CLI
 
 
 def legacy_hook_text(gate_path="/opt/ahoo-claude-swarm/circuit-breaker.py"):
