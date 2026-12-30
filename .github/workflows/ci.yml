@@ -78,3 +78,4 @@ jobs:
           git diff --check HEAD^1 HEAD -- . ':(exclude)plugins'
           git diff --check HEAD^1 HEAD -- plugins/ahoo-agent-skills
           git diff --check HEAD^1 HEAD -- plugins/ahoo-claude-swarm
+          git diff --check HEAD^1 HEAD -- plugins/ahoo-swarm

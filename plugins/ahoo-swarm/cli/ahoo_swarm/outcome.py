@@ -1,0 +1,213 @@
+from __future__ import annotations
+# Immutable delivery receipts (`shipped` and `outcome`) stored under the repository's state directory alongside
+# `receipts/`, sharing its exclusive lock, canonical digest, and durable write guarantees.
+
+import fcntl
+import os
+import re
+from dataclasses import dataclass, field
+
+from ahoo_swarm import base, forge, gitio, receipts, schema
+from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir
+
+VERSION = 1
+PREFIXES = {"shipped": "p", "outcome": "o"}
+SCHEMAS = {"shipped": "shipped.schema.json", "outcome": "outcome.schema.json"}
+FILE_NAME = re.compile(r"(\d{20})-(shipped|outcome)-([po]-[0-9a-f]{16})\.json\Z")
+
+
+@dataclass
+class DeliveryLedger:
+    receipts: list = field(default_factory=list)
+    corrupt: list = field(default_factory=list)
+
+    def of(self, kind: str) -> list:
+        return [entry for entry in self.receipts if entry["kind"] == kind]
+
+
+def ensure_store_dirs(store: receipts.Store, *subfolders: str) -> str:
+    """Create state root -> repos -> repo folder -> subfolders level-by-level with 0700 permissions."""
+    private_dir(store.root, readable=True)
+    private_dir(os.path.dirname(store.folder))
+    cur = private_dir(store.folder)
+    for name in subfolders:
+        cur = private_dir(os.path.join(cur, name))
+    return cur
+
+
+def delivery_dir(store: receipts.Store) -> str:
+    return os.path.join(store.folder, "ship-receipts")
+
+
+def _file_name(receipt: dict) -> str:
+    return "%020d-%s-%s.json" % (receipt["created_ns"], receipt["kind"], receipt["id"])
+
+
+def _listed(folder: str) -> list:
+    try:
+        return sorted(os.listdir(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        raise SwarmError("state_unwritable", "cannot read %s (%s)" % (folder, error.strerror))
+
+
+def _read_one(folder: str, repo_id: str, name: str) -> dict:
+    with open(os.path.join(folder, name), "rb") as handle:
+        receipt = parse_json(handle.read())
+    if not isinstance(receipt, dict):
+        raise ValueError("not a JSON object")
+    if isinstance(receipt.get("schema_version"), int) and receipt["schema_version"] > VERSION:
+        raise ValueError("it was written by a newer version; update the plugin")
+    kind = receipt.get("kind")
+    if kind not in SCHEMAS:
+        raise ValueError("unknown delivery receipt kind")
+    wrong = schema.check(receipt, SCHEMAS[kind])
+    if wrong:
+        raise ValueError(wrong[0])
+    if receipt["digest"] != receipts.digest_of(receipt):
+        raise ValueError("its digest does not fit")
+    if _file_name(receipt) != name or not receipt["id"].startswith(PREFIXES[kind] + "-"):
+        raise ValueError("it has the name of another receipt")
+    if receipt["repo_id"] != repo_id:
+        raise ValueError("it is about another repository")
+    return receipt
+
+
+def _load_unlocked(store: receipts.Store) -> DeliveryLedger:
+    ledger, folder = DeliveryLedger(), delivery_dir(store)
+    if os.path.lexists(folder):
+        private_dir(folder)
+    for name in (n for n in _listed(folder) if n.endswith(".json") and not n.startswith(".")):
+        try:
+            ledger.receipts.append(_read_one(folder, store.repo_id, name))
+        except (OSError, ValueError) as error:
+            ledger.corrupt.append("%s: %s" % (os.path.join(folder, name), error))
+    return ledger
+
+
+def load_delivery(store: receipts.Store) -> DeliveryLedger:
+    if not os.path.lexists(store.lock):
+        return _load_unlocked(store)
+    with store.locked(fcntl.LOCK_SH):
+        return _load_unlocked(store)
+
+
+def append_delivery(store: receipts.Store, kind: str, subject: dict | None, body: dict) -> str:
+    """Append an immutable `shipped` or `outcome` receipt under the repository lock."""
+    if kind not in SCHEMAS:
+        raise SwarmError("internal", "unknown delivery receipt kind: %s" % kind)
+    with store.locked(fcntl.LOCK_EX):
+        folder = private_dir(delivery_dir(store))
+        names = [n for n in _listed(folder) if n.endswith(".json") and not n.startswith(".")]
+        times = [int(m.group(1)) for m in map(FILE_NAME.match, names) if m]
+        receipt = {
+            "schema_version": VERSION, "kind": kind, "id": base.new_id(PREFIXES[kind]),
+            "created_ns": max([base.now_ns()] + [last + 1 for last in times[-1:]]),
+            "repo_id": store.repo_id, "cli_version": base.cli_version(),
+            "state_overridden": "AHOO_SWARM_STATE_DIR" in os.environ, "subject": subject, "body": body,
+        }
+        receipt["digest"] = receipts.digest_of(receipt)
+        wrong = schema.check(receipt, SCHEMAS[kind])
+        if wrong:
+            raise SwarmError("internal", "delivery receipt invalid: %s" % "; ".join(wrong[:3]))
+        try:
+            return base.durable_write(folder, _file_name(receipt), canonical(receipt) + b"\n")
+        except OSError as error:
+            raise SwarmError("state_unwritable", "cannot write delivery receipt (%s)" % error.strerror)
+
+
+def _first_push_green(terminal: str, matched: bool, updates: int, post_open: int | None, info: forge.PrOutcomeInfo) -> bool | None:
+    if not matched or updates > 0 or (post_open is not None and post_open > 0):
+        return False
+    if info.ci_real_failures is not None and info.ci_real_failures > 0:
+        return False
+    if terminal == "merged" and info.checks_known and info.ci_real_failures == 0 and (info.ci_pending or 0) == 0:
+        return True
+    return None
+
+
+def _build_forge_outcome(key: tuple, group: list, info: forge.PrOutcomeInfo) -> dict:
+    forge_name, forge_repo, pr_number = key
+    terminal = info.state.lower()
+    first = group[0]
+    first_sha = first["body"]["head_sha"]
+    matched = bool(info.head_sha and info.head_sha == first_sha)
+    updates = sum(1 for prev, curr in zip(group, group[1:]) if prev["body"]["head_sha"] != curr["body"]["head_sha"])
+    first_commits = len((first.get("subject") or {}).get("commits") or ())
+    post_open = max(0, info.commit_count - first_commits) if info.commit_count is not None else None
+    return {
+        "source": "forge", "enrichment": False, "forge": forge_name, "forge_repo": forge_repo,
+        "pr_number": pr_number, "shipped_receipt_ids": [r["id"] for r in group],
+        "terminal_state": terminal, "merged_at": info.merged_at, "first_ship_sha": first_sha,
+        "final_head_sha": info.head_sha or None, "first_ship_sha_matched": matched,
+        "ship_update_count": updates, "post_open_commits": post_open,
+        "ci_real_failures": info.ci_real_failures, "ci_cancelled": info.ci_cancelled,
+        "first_push_green": _first_push_green(terminal, matched, updates, post_open, info),
+        "escaped_defect": None, "root_cause": None, "note": None,
+    }
+
+
+def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge | None = None,
+                  host_aliases: dict | None = None) -> dict:
+    """Query forge for every shipped PR lacking a terminal outcome receipt and write immutable outcome receipts."""
+    ledger = load_delivery(store)
+    if ledger.corrupt:
+        raise SwarmError("corrupt_receipt", "corrupt delivery receipts: %s" % "; ".join(ledger.corrupt))
+    grouped: dict = {}
+    for receipt in ledger.of("shipped"):
+        body = receipt["body"]
+        grouped.setdefault((body["forge"], body["forge_repo"], body["pr_number"]), []).append(receipt)
+    terminal = {
+        (r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
+        for r in ledger.of("outcome")
+        if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")
+    }
+    adapters, written, errors, open_prs = {}, [], [], []
+    for key, group in grouped.items():
+        if key in terminal:
+            continue
+        forge_name, forge_repo, pr_number = key
+        try:
+            client = adapter or adapters.setdefault(forge_name, forge.open_forge(repo.root, name=forge_name, host_aliases=host_aliases))
+            info = client.query_pr_outcome(pr_number, forge_repo)
+        except SwarmError as error:
+            errors.append("PR #%d (%s): %s" % (pr_number, forge_name, error))
+            continue
+        if info.state == "OPEN":
+            open_prs.append((store.repo_id, forge_name, forge_repo, pr_number))
+            continue
+        written.append(append_delivery(store, "outcome", None, _build_forge_outcome(key, group, info)))
+    return {"synced": len(written), "already_terminal": len(terminal), "still_open": len(open_prs),
+            "open_prs": open_prs, "receipts": written, "errors": errors}
+
+
+def _clean_opt(value: str | None) -> str | None:
+    stripped = value.strip() if value else ""
+    return stripped or None
+
+
+def record_enrichment(repo: gitio.Repo, store: receipts.Store, *, pr_number: int, escaped_defect: bool | None = None,
+                      root_cause: str | None = None, note: str | None = None, forge_name: str | None = None,
+                      host_aliases: dict | None = None) -> str:
+    """Append an optional human enrichment outcome receipt without duplicating PR counts or spend."""
+    cause_text, note_text = _clean_opt(root_cause), _clean_opt(note)
+    if pr_number < 1:
+        raise SwarmError("usage", "--pr must be a positive integer")
+    if escaped_defect is None and not cause_text and not note_text:
+        raise SwarmError("usage", "outcome record needs at least one of --escaped-defect, --root-cause, or --note")
+    ledger = load_delivery(store)
+    if ledger.corrupt:
+        raise SwarmError("corrupt_receipt", "corrupt delivery receipts: %s" % "; ".join(ledger.corrupt))
+    matching = [r for r in ledger.of("shipped") if r["body"]["pr_number"] == pr_number]
+    used_forge = matching[-1]["body"]["forge"] if matching else (forge_name or forge.detect_forge_name(repo.root, host_aliases=host_aliases))
+    used_repo = matching[-1]["body"]["forge_repo"] if matching else ""
+    body = {
+        "source": "human", "enrichment": True, "forge": used_forge, "forge_repo": used_repo,
+        "pr_number": pr_number, "shipped_receipt_ids": [r["id"] for r in matching],
+        "terminal_state": None, "merged_at": None, "first_ship_sha": None, "final_head_sha": None,
+        "first_ship_sha_matched": None, "ship_update_count": None, "post_open_commits": None,
+        "ci_real_failures": None, "ci_cancelled": None, "first_push_green": None,
+        "escaped_defect": escaped_defect, "root_cause": cause_text, "note": note_text,
+    }
+    return append_delivery(store, "outcome", None, body)

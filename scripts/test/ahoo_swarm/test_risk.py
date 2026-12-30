@@ -1,0 +1,123 @@
+import sys; sys.dont_write_bytecode = True
+import unittest
+
+from _support import History, RepoCase, subject
+
+from ahoo_swarm.policy import Lineage, Situation
+from ahoo_swarm.risk import Change, diff_risk_floor, glob_regex
+
+
+def change(path, added=1, deleted=0, status="M", old="100644", new="100644", binary=False):
+    return Change(path, status, old, new, added, deleted, binary)
+
+
+def reasons(*changes, globs=()):
+    level, found = diff_risk_floor(changes, globs)
+    assert (level == "high") == bool(found)
+    return {reason.split(":")[0] for reason in found}
+
+
+class Rules(unittest.TestCase):
+    def test_each_rule_has_what_it_catches_and_what_it_leaves(self):
+        table = {
+            "ci": ([".github/workflows/ci.yml", ".github/actions/x/action.yml", ".gitea/workflows/a.yml", ".forgejo/workflows/a.yml",
+                    ".circleci/config.yml", ".buildkite/pipeline.yml", ".gitlab-ci.yml", "azure-pipelines.yml", ".travis.yml", "Jenkinsfile"],
+                   [".github/FUNDING.yml", "src/workflows/a.ts", "docs/jenkinsfile.txt"]),
+            "build": (["package.json", "web/package.json", "Makefile", "build.gradle.kts", "Dockerfile.prod", "compose.yaml", "setup.py", "setup.cfg",
+                       "CMakeLists.txt", "build.rs", "build.sbt", "Gemfile", "composer.json", "src/App.csproj",
+                       "gradle/wrapper/gradle-wrapper.properties", ".npmrc", ".yarnrc.yml", "pom.xml", "go.mod",
+                       "requirements.txt", "requirements-dev.txt", "backend/requirements.prod.txt"],
+                      ["package.ts", "src/makefile.py", "packages.json", "my-setup.py", "docs/notes.txt"]),
+            "deps_lock": (["yarn.lock", "Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "gradle.lockfile"],
+                          ["src/lockfile.ts", "go.summary"]),
+            "infra": (["main.tf", "env/prod.tfvars", "k8s/app.yaml", "deploy/helm/values.yaml"], ["src/tf.py", "k8s.md"]),
+            "plugin": ([".claude-plugin/plugin.json", "x/.codex-plugin/plugin.json", "hooks.json", "hooks/pre.py", ".husky/pre-push", ".githooks/x",
+                        ".mcp.json", "mcp_config.json", ".claude/settings.local.json", "skills/a/SKILL.md", "agents/critic.md", "rules/a.md",
+                        "skills/a/prompts/x.md", ".ahoo-swarm.json", "schemas/a.json"],
+                       ["src/plugin.py", "docs/skills.md", ".claude/notes.json", "agents/critic.py"]),
+            "security": (["CODEOWNERS", ".github/CODEOWNERS", "policy.rego", "a.cedar", "config/security.yml", "app-auth.json", "rbac.prod.toml"],
+                         ["author.json", "retry-policy.yaml", "locales/auth.json"]),
+            "surface": (["src/auth.ts", "src/UserAuthService.java", "lib/oauth2/client.go", "db/migrations/1.sql", "src/lock.rs", "src/JWTVerifier.kt",
+                         "src/password-reset.ts"],
+                        ["src/author.ts", "src/blocked.ts", "docs/auth.md", "test/auth.test.ts", "src/blockchain.go"]),
+        }
+        for reason, (hits, misses) in table.items():
+            for path in hits:
+                self.assertIn(reason, reasons(change(path)), path)
+            for path in misses:
+                self.assertNotIn(reason, reasons(change(path)), path)
+
+    def test_modes_and_what_is_no_text(self):
+        self.assertEqual(reasons(change("a", old="100644", new="120000", status="T")), {"special_mode"})
+        self.assertEqual(reasons(change("sub", old="160000", new="160000")), {"special_mode"})
+        self.assertEqual(reasons(change("a", old="100644", new="100755")), set())
+        self.assertEqual(reasons(change("bin/tool", binary=True)), {"binary_code"})
+        self.assertEqual(reasons(change("logo.png", binary=True), change("a.woff2", binary=True)), set())
+
+    def test_size_begins_behind_400_lines_and_at_8_files(self):
+        self.assertEqual(reasons(change("src/a.py", 300, 100)), set())
+        self.assertEqual(reasons(change("src/a.py", 300, 101)), {"size"})
+        self.assertEqual(reasons(*[change("src/%d.py" % n) for n in range(7)]), set())
+        self.assertEqual(reasons(*[change("src/%d.py" % n) for n in range(8)]), {"size"})
+
+    def test_units(self):
+        self.assertEqual(reasons(change("a/x.py", 50), change("b/x.py", 50), change("c/x.py", 1)), {"cross_module"})
+        self.assertEqual(reasons(change("a/x.py", 50), change("b/x.py", 49), change("c/x.py", 1)), set())
+        self.assertEqual(reasons(change("a/x.py", 99), change("b/x.py", 99)), set())
+        self.assertEqual(reasons(*[change("packages/%s/x.py" % name, 40) for name in "abc"]), {"cross_module"})
+        self.assertEqual(reasons(*[change("src/%s/x.py" % name, 40) for name in "abc"]), set())
+
+    def test_documents_and_tests_are_no_production(self):
+        self.assertEqual(reasons(change("docs/a.md", 5000), change("test/a.py", 5000), change("src/test/java/A.java", 5000), change("a.spec.ts", 900)), set())
+        self.assertEqual(reasons(change("src/main/kotlin/app/spec/Spec.kt", 5000)), {"size"})
+        self.assertIn("plugin", reasons(change("skills/a/SKILL.md")))
+
+    def test_a_file_that_is_deleted_counts(self):
+        self.assertEqual(reasons(change(".github/workflows/ci.yml", 0, 9, status="D", new="000000")), {"ci"})
+
+    def test_the_repository_adds_its_own(self):
+        self.assertEqual(reasons(change("AGENTS.md"), globs=["AGENTS.md"]), {"repo_rule"})
+        self.assertEqual(reasons(change("src/billing/a/b.py"), globs=["src/Billing/**"]), {"repo_rule"})
+        self.assertEqual(reasons(change("src/a/b.py"), globs=["src/*.py", "?.py"]), set())
+        for glob, good, bad in (("**/x.py", ["x.py", "a/b/x.py"], ["xx.py"]), ("a/**", ["a/b", "a/b/c"], ["ab"]), ("a.?", ["a.b"], ["a.bc", "a./", "axb"])):
+            self.assertTrue(all(glob_regex(glob).match(path) for path in good), glob)
+            self.assertFalse(any(glob_regex(glob).match(path) for path in bad), glob)
+
+
+class Effective(unittest.TestCase):
+    def risk(self, now, history, floor="routine", declared=None):
+        return Lineage(Situation(now, history.receipts, floor=(floor, ["x"] if floor == "high" else []), declared=declared)).risk()[0]
+
+    def test_nobody_talks_it_down(self):
+        past = History()
+        self.assertEqual(self.risk(subject(), past), "routine")
+        self.assertEqual(self.risk(subject(), past, "high", "routine"), "high")
+        self.assertEqual(self.risk(subject(), past, "routine", "high"), "high")
+        past.start(subject(1), risk="high")
+        self.assertEqual(self.risk(subject(2), past, "routine", "routine"), "high")
+
+    def test_a_waiver_takes_the_floor_away_for_one_tree(self):
+        past = History()
+        past.start(subject(1), risk="high")
+        past.waive(subject(1), "risk_floor")
+        self.assertEqual(self.risk(subject(1), past, "high"), "routine")
+        self.assertEqual(self.risk(subject(1), past, "high", "high"), "high")
+        self.assertEqual(self.risk(subject(2), past, "high"), "high")
+
+
+class InARepository(RepoCase):
+    def test_an_attribute_does_not_hide_code(self):
+        self.commit("hide", {".gitattributes": "*.py -diff\n", "src/new.py": "x = 1\n" * 500})
+        found = self.swarm("verify", "--json").result()
+        self.assertEqual(found["risk"], "high")
+        self.assertIn("binary_code: src/new.py", found["reasons"])
+
+    def test_the_target_says_what_else_is_high_and_the_change_does_not(self):
+        self.commit("rules", {".ahoo-swarm.json": '{"schema_version":1,"high_risk_paths":["docs/**"]}'})
+        self.publish()
+        self.commit("change", {"docs/a.md": "b\n", ".ahoo-swarm.json": '{"schema_version":1}'})
+        self.assertIn("repo_rule: docs/a.md", self.swarm("verify", "--json").result()["reasons"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,366 @@
+from __future__ import annotations
+# What git says about a change. Whatever the environment, the settings or the attributes are, the same commits give the
+# same answer.
+
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from typing import NamedTuple
+from urllib.parse import urlsplit
+
+from ahoo_swarm import proc
+from ahoo_swarm.base import SwarmError, sha256
+from ahoo_swarm.risk import Change
+
+MIN_GIT = (2, 39)  # for `patch-id --verbatim`
+MAX_COMMITS, MAX_PATHS = 500, 100  # of one change that are looked at one by one
+LITERAL = {"GIT_LITERAL_PATHSPECS": "1"}  # a path is a name, whatever signs it has
+CONFIG_KEYS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+AUTH_KEYS = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS")
+# Every option that a user, a repository or a version of git may have set otherwise.
+DIFF_FLAGS = (
+    "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
+    "-U3", "--inter-hunk-context=0", "--diff-algorithm=myers", "--indent-heuristic", "--submodule=short", "-O/dev/null",
+    "--ignore-submodules=none", "--no-relative",
+)
+STEADY = ("-c", "core.fsmonitor=false", "-c", "diff.suppressBlankEmpty=false", "-c", "core.quotePath=true")
+_safe: dict = {}
+
+
+class Repo(NamedTuple):
+    root: str
+    git_dir: str
+    common_dir: str
+
+    def trust_roots(self) -> tuple:  # a bare repository is a place of its own, and what lies around it is not
+        return self.root, os.path.dirname(self.common_dir) if os.path.basename(self.common_dir) == ".git" else self.common_dir
+
+
+class RawChange(NamedTuple):
+    path: str
+    status: str
+    old_mode: str
+    new_mode: str
+    old_oid: str | None
+    new_oid: str | None
+
+
+class TreeEntry(NamedTuple):
+    mode: str
+    kind: str
+    oid: str
+    size: int | None
+    path: str
+
+
+@dataclass(frozen=True)
+class Subject:
+    """What a receipt is about, as receipt.schema.json has it. `raw` stays here: it holds the modes too."""
+
+    data: dict
+    raw: tuple
+
+    @property
+    def base(self) -> str:
+        return self.data["merge_base"]
+
+    @property
+    def head(self) -> str:
+        return self.data["head_sha"]
+
+
+def binary() -> str:
+    found = proc.find_binary("git")
+    if not found:
+        raise SwarmError("backend_missing", "there is no git in an absolute entry of PATH")
+    return found
+
+
+def environment(user_config: bool = False) -> dict:
+    """Without anything that points git elsewhere. The user's settings count only where a command needs them."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C",
+    )
+    if user_config:
+        env.update((key, os.environ[key]) for key in (*CONFIG_KEYS, *AUTH_KEYS) if key in os.environ)
+    else:
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return env
+
+
+def _trusted() -> tuple:
+    """The directories of other owners that the user lets git work in, as options. Nothing else of their settings is taken
+    over, and what a repository says about itself does not count."""
+    env = environment(user_config=True)
+    known = tuple(env.get(key) for key in (*CONFIG_KEYS, "HOME", "XDG_CONFIG_HOME"))
+    if known not in _safe:
+        parts = proc.capture([binary(), "config", "-z", "--show-scope", "--get-all", "safe.directory"], "/", env)[1].split(b"\0")
+        named = [text(value) for scope, value in zip(parts[::2], parts[1::2]) if scope in (b"system", b"global")]
+        _safe[known] = tuple(option for value in named for option in ("-c", "safe.directory=" + value))
+    return _safe[known]
+
+
+def _command(root: str, *args: str) -> list:
+    return [binary(), "-C", root, *STEADY, *_trusted(), *args]
+
+
+def attempt(root: str, *args: str, data: bytes | None = None, user_config: bool = False, extra: dict | None = None) -> tuple:
+    """(exit code, stdout, stderr) of git in a directory."""
+    return proc.capture(_command(root, *args), root, dict(environment(user_config), **(extra or {})), data)
+
+
+def git(root: str, *args: str, **options) -> bytes:
+    code, out, err = attempt(root, *args, **options)
+    if code != 0:
+        # A partial clone lacks objects, and none is fetched here.
+        missing = re.search(rb"bad object|unable to read|missing (?:blob|object)|promisor|could not (?:fetch|read)", err)
+        raise SwarmError("object_missing" if missing else "internal", "git %s failed with %s" % (args[0], code))
+    return out
+
+
+def line(root: str, *args: str, **options) -> str:
+    """One line of git, or "" when it fails."""
+    code, out, _ = attempt(root, *args, **options)
+    return out.decode("utf-8", "surrogateescape").strip("\n") if code == 0 else ""
+
+
+def text(path: bytes) -> str:
+    return path.decode("utf-8", "surrogateescape")
+
+
+def version() -> tuple:
+    found = re.search(rb"(\d+)\.(\d+)", proc.capture([binary(), "version"], "/", environment())[1])
+    return tuple(int(part) for part in found.groups()) if found else (0, 0)
+
+
+def open_repo(cwd: str) -> Repo:
+    """The repository of a directory, unless something in it can make git show another history than there is."""
+    if version() < MIN_GIT:
+        raise SwarmError("usage", "git %d.%d or newer is needed" % MIN_GIT)
+    code, out, err = attempt(cwd, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--is-shallow-repository")
+    if b"dubious ownership" in err:
+        raise SwarmError("usage", "git does not work in %s, because it belongs to another user. Who trusts it can say so with "
+                         "git config --global --add safe.directory and the root of the repository" % cwd)
+    parts = text(out).strip("\n").split("\n")
+    if code != 0 or len(parts) != 4:
+        raise SwarmError("usage", "%s is in no worktree of a git repository" % cwd)
+    repo = Repo(os.path.realpath(parts[0]), os.path.realpath(parts[1]), os.path.realpath(os.path.join(cwd, parts[2])))
+    if parts[3] == "true":
+        raise SwarmError("repo_shallow", "this clone is shallow; run git fetch --unshallow first")
+    grafts = os.path.join(repo.common_dir, "info", "grafts")
+    if line(repo.root, "for-each-ref", "--count=1", "refs/replace/") or (os.path.isfile(grafts) and os.path.getsize(grafts)):
+        raise SwarmError("repo_replaced", "replace refs or grafts change what git shows here; remove them first")
+    return repo
+
+
+def resolve_target(repo: Repo, name: str | None) -> tuple:
+    """(full name, commit) of the branch that a change goes to, as it was fetched last."""
+    remote = "refs/remotes/origin/"
+    if name:
+        names = [name] if name.startswith("refs/") else [remote + name, "refs/heads/" + name, "refs/remotes/" + name]
+    else:
+        names = [line(repo.root, "symbolic-ref", "--quiet", remote + "HEAD"), remote + "main", remote + "master"]
+    for ref in filter(None, names):
+        tip = line(repo.root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
+        if tip:
+            return ref, tip
+    raise SwarmError("usage", "there is no branch %s" % name if name else "nothing says where this goes; use --base")
+
+
+def _raw(root: str, base: str, head: str) -> bytes:
+    return git(root, "diff-tree", "-r", "-z", "--raw", "--full-index", "--no-renames", base, head)
+
+
+def _parse_raw(raw: bytes) -> tuple:
+    fields = raw.split(b"\0")[:-1]
+    found = []
+    for head, path in zip(fields[::2], fields[1::2]):
+        old_mode, new_mode, old, new, status = head[1:].decode("ascii").split(" ")
+        found.append(RawChange(text(path), status[0], old_mode, new_mode, *(o if o.strip("0") else None for o in (old, new))))
+    return tuple(found)
+
+
+def _patch_ids(root: str, diff: bytes) -> list:
+    """[(patch id, commit)] of a diff. git patch-id reads a line no further than to its first NUL, so then there is none."""
+    if not diff or b"\0" in diff:
+        return []
+    out = git(root, "patch-id", "--verbatim", data=diff).decode("ascii", "replace")
+    return [tuple(row.split()) for row in out.splitlines() if len(row.split()) == 2]
+
+
+def patch_id(root: str, base: str, head: str) -> str:
+    """The id of a change that is the same after a rebase, or "unbound" when none can stand for it."""
+    code, diff, _ = attempt(root, "diff", *DIFF_FLAGS, base, head)
+    ids = _patch_ids(root, diff) if code == 0 else []
+    return ids[0][0] if len(ids) == 1 else "unbound"
+
+
+def _commits(root: str, base: str, head: str) -> list:
+    """The commits of a change. The key of one survives an amend and a rebase, because its author and date do."""
+    log = ("log", "--no-show-signature", "-n", str(MAX_COMMITS))
+    listed = git(root, *log, "--date=raw", "--format=%H%x00%an%x00%ae%x00%ad", base + ".." + head, "--")
+    patches = git(root, "-c", "log.showRoot=true", *log, "--no-merges", "--format=commit %H", "-p", *DIFF_FLAGS, base + ".." + head, "--")
+    ids = {commit: patch for patch, commit in _patch_ids(root, patches)}
+    found = []
+    for row in listed.splitlines():
+        sha, _, identity = row.partition(b"\0")
+        found.append({"sha": sha.decode("ascii"), "patch_id": ids.get(sha.decode("ascii")), "key": sha256(identity)[:16]})
+    return found
+
+
+def load_subject(repo: Repo, base: str | None) -> Subject:
+    """The whole change of HEAD against the branch it goes to."""
+    target_ref, target_tip = resolve_target(repo, base)
+    head = line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if not head:
+        raise SwarmError("empty_change", "there is no commit yet")
+    bases = line(repo.root, "merge-base", "--all", target_tip, head).split()
+    if len(bases) != 1:
+        raise SwarmError("ambiguous_merge_base", "%s and HEAD have %d merge bases; rebase or merge first" % (target_ref, len(bases)))
+    raw = _raw(repo.root, bases[0], head)
+    if not raw:
+        raise SwarmError("empty_change", "HEAD changes nothing against %s" % target_ref)
+    changes = _parse_raw(raw)
+    return Subject({
+        "head_sha": head, "head_tree": line(repo.root, "rev-parse", "--verify", head + "^{tree}"),  # HEAD may have moved
+        "branch": line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None,
+        "target_ref": target_ref, "target_tip": target_tip, "merge_base": bases[0],
+        "diff_digest": sha256(raw), "patch_id": patch_id(repo.root, bases[0], head),
+        "commits": _commits(repo.root, bases[0], head),
+        "changed": [
+            {"path": c.path, "status": c.status, "old_oid": c.old_oid, "new_oid": c.new_oid, "old_mode": c.old_mode, "new_mode": c.new_mode}
+            for c in changes
+        ],
+    }, changes)
+
+
+def _is_taken(root: str, then: dict, tip: str) -> bool:
+    """Whether the target has some work in its history: as it was, or after a rebase or a squash with the same patches."""
+    if attempt(root, "merge-base", "--is-ancestor", then["head_sha"], tip)[0] == 0:
+        return True
+    paths = [change["path"] for change in then["changed"]][:MAX_PATHS]
+    span = ("rev-list", "--reverse", "--no-merges", then["merge_base"] + ".." + tip, "--", *paths)
+    later = attempt(root, *span, extra=LITERAL)[1].split()[:MAX_COMMITS]  # nothing when the commits are not here any more
+    patches = git(root, "diff-tree", "--stdin", "-r", "-p", *DIFF_FLAGS, data=b"\n".join([*later, b""])) if later else b""
+    own, there = {commit["patch_id"] for commit in then["commits"]}, {patch for patch, _ in _patch_ids(root, patches)}
+    return then["patch_id"] in there or (bool(own) and own <= there)
+
+
+def delivered(root: str, now: dict, receipts: list) -> frozenset:
+    """The ids of the receipts whose work the target has already, wherever this change began. What comes after it on the same
+    branch is another change. Nothing can have landed since for a state that began at the tip."""
+    about = [(r["id"], r["subject"]) for r in receipts if r["subject"] and r["subject"]["merge_base"] != now["target_tip"]]
+    works = {(then["head_sha"], then["merge_base"]): then for _, then in about}
+    taken = {key for key, then in works.items() if _is_taken(root, then, now["target_tip"])}
+    return frozenset(name for name, then in about if (then["head_sha"], then["merge_base"]) in taken)
+
+
+def risk_changes(repo: Repo, subject: Subject) -> list:
+    """The change as risk.py looks at it."""
+    counts = {}
+    out = git(repo.root, "diff-tree", "-r", "-z", "--numstat", "--no-renames", subject.base, subject.head)
+    for row in out.split(b"\0")[:-1]:
+        added, deleted, path = row.split(b"\t", 2)
+        counts[text(path)] = (added, deleted)
+    found = []
+    for change in subject.raw:
+        added, deleted = counts.get(change.path, (b"0", b"0"))
+        lines = (0, 0) if added == b"-" else (int(added), int(deleted))
+        found.append(Change(change.path, change.status, change.old_mode, change.new_mode, *lines, added == b"-"))
+    return found
+
+
+def _host_and_path(url: str) -> tuple | None:
+    """(host, path) of a URL of a remote, or None when it is a place on this computer."""
+    if "://" in url:
+        try:
+            parts = urlsplit(url)
+            scheme, host, port = parts.scheme.lower(), parts.hostname, parts.port
+        except ValueError:
+            return None
+        if scheme not in ("ssh", "git+ssh", "https", "http", "git") or not host:
+            return None
+        usual = {"https": 443, "http": 80, "git": 9418}.get(scheme, port)
+        return host + ("" if port in (None, usual) else ":%d" % port), parts.path
+    scp = re.match(r"(?:[^@/]+@)?(\[[^\]]+\]|[^:/]+):(.+)\Z", url, re.DOTALL)
+    return (scp.group(1).strip("[]"), scp.group(2)) if scp else None
+
+
+def repo_id(repo: Repo, aliases: dict) -> tuple:
+    """(id, warning): the same for every way to reach one repository. A URL is never shown, it may hold a password."""
+    url = line(repo.root, "remote", "get-url", "origin", user_config=True)
+    if not url:
+        roots = sorted(line(repo.root, "rev-list", "--max-parents=0", "HEAD").split())
+        if not roots:
+            raise SwarmError("empty_change", "this repository has no remote origin and no commit yet")
+        return "originless/" + sha256("\n".join(roots).encode())[:16], "there is no remote origin; receipts go by the first commit"
+    found = _host_and_path(url)
+    if not found:
+        place = url[len("file://"):] if url.startswith("file://") else url
+        return "local/" + sha256(os.fsencode(os.path.realpath(os.path.join(repo.root, place))))[:16], ""
+    host, path = found[0].lower(), found[1].strip("/")
+    host = "github.com" if host == "ssh.github.com" else host
+    host = {key.lower(): value.lower() for key, value in aliases.items()}.get(host, host)
+    return (host + "/" + (path[:-4] if path.endswith(".git") else path)).lower(), ""
+
+
+def dirt(root: str) -> str:
+    """Why a worktree is not what its HEAD says, or "" when it is. Here the user's own ignore list counts."""
+    status = git(root, "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none", user_config=True)
+    if status:
+        return "%d paths are changed or untracked" % len(status.split(b"\0")[:-1])
+    for row in git(root, "ls-files", "-v", "-z").split(b"\0")[:-1]:
+        if row[:1].islower() or row[:1] == b"S":
+            return "the index hides changes of %s (assume-unchanged or skip-worktree)" % text(row[2:])
+    return ""
+
+
+def list_tree(root: str, commit: str) -> list:
+    found = []
+    for row in git(root, "ls-tree", "-rlz", "--full-tree", commit).split(b"\0")[:-1]:
+        about, _, path = row.partition(b"\t")
+        mode, kind, oid, size = about.decode("ascii").split()
+        found.append(TreeEntry(mode, kind, oid, None if size == "-" else int(size), text(path)))
+    return found
+
+
+class Blobs:
+    """Objects one after the other: one id goes in, one object comes out, so that neither pipe can fill up."""
+
+    def __init__(self, root: str):
+        self.child = proc.spawn(
+            _command(root, "cat-file", "--batch"), root, environment(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.child.stdin.close()
+        self.child.stdout.close()
+        self.child.wait()
+
+    def read(self, oid: str) -> bytes:
+        self.child.stdin.write(oid.encode("ascii") + b"\n")
+        self.child.stdin.flush()
+        head = self.child.stdout.readline().split()
+        if len(head) != 3:
+            raise SwarmError("object_missing", "object %s is not here; this may be a partial clone" % oid)
+        data = self.child.stdout.read(int(head[2]))
+        self.child.stdout.read(1)
+        return data
+
+
+def base_file(root: str, commit: str, path: str) -> tuple | None:
+    """(object id, bytes) of a file in a commit, or None. Anything but a file there is refused."""
+    row = git(root, "ls-tree", "-z", "--full-tree", commit, "--", path)
+    if not row:
+        return None
+    mode, _, oid = row.split(b"\t")[0].decode("ascii").split()
+    if mode not in ("100644", "100755"):
+        raise SwarmError("repo_config_invalid", "%s is no plain file" % path)
+    with Blobs(root) as blobs:
+        return oid, blobs.read(oid)

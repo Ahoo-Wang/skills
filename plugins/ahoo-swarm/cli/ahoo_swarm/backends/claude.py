@@ -1,0 +1,394 @@
+from __future__ import annotations
+# Claude Code as a reviewer: a new session for each run, that can read the snapshot and do nothing else. What it did is
+# taken from its events, not from what it says about itself.
+
+import json
+import os
+import re
+import unicodedata
+
+from ahoo_swarm import backends, proc, schema
+from ahoo_swarm.backends import LaunchSpec, Probe, ReadResult, RunRequest, ViewIndex
+from ahoo_swarm.base import SwarmError, parse_json
+
+TOOLS = ("Read", "Grep", "Glob")
+# What says where each of them looks: a place, and a pattern for the names below it.
+PLACES = {"Read": ("file_path", None), "Grep": ("path", "glob"), "Glob": ("path", "pattern")}
+# A pattern that may lead out of its place, also by one of its alternatives: {..,x}/*. One from the root or a home always counts.
+ESCAPING = re.compile(r"(?:\A|[{(,|])[/~]|(?:\A|[/{(,|])\.\.(?:[/}),|]|\Z)")
+ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
+AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
+# Nothing else of the environment reaches a model process, above all no token of a forge.
+PASSED = frozenset((
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TZ", "LANG", "LANGUAGE", "CLAUDE_CONFIG_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+))
+NUMBERED = re.compile(r"\s*(\d+)(?:\u2192|\t)")
+OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference profile, whose name does not say what it runs
+LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
+PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 30.0, 10.0, 4 * 1024 * 1024
+WINDOWS = ("five_hour", "seven_day")
+# The names of a receipt, and those of the API.
+TOKENS = {
+    "input_tokens": "input_tokens", "output_tokens": "output_tokens",
+    "cache_read_tokens": "cache_read_input_tokens", "cache_creation_tokens": "cache_creation_input_tokens",
+}
+
+
+def child_env(routing) -> dict:
+    env = {key: value for key, value in proc.scrub(os.environ).items() if key in PASSED or key.startswith("LC_")}
+    return dict(env, **routing.env)
+
+
+def normalize(model: str) -> str:
+    """The name of a model without what a provider puts around it: us.anthropic.claude-x-1-20260101-v1:0 is claude-x-1."""
+    name = model[model.index("claude-"):] if "claude-" in model else model
+    name = re.split(r"[@:\[]", name, maxsplit=1)[0]
+    return re.sub(r"-\d{8}\Z", "", re.sub(r"-v\d+\Z", "", name))
+
+
+def is_same_model(asked: str, seen: str, exact: bool) -> bool:
+    """Whether the model that answered is the one that was asked for. An alias such as opus stands for its family."""
+    if exact or asked == seen:  # a deployment of Foundry has whatever name the user gave it
+        return asked == seen
+    wanted, got = normalize(asked), normalize(seen)
+    if OPAQUE.match(asked):  # the receipt has both names, and more than that nobody can compare
+        return got.startswith("claude-")
+    return wanted == got or ("claude-" not in wanted and got.startswith("claude-%s-" % wanted))
+
+
+def _plain(path: str) -> str:
+    """A path without the prefix that a Mac puts before its temporary directories."""
+    path = os.path.normpath(path)
+    return path[len("/private"):] if path.startswith(("/private/var/", "/private/tmp/")) else path
+
+
+def _inside(path, root: str) -> str | None:
+    """The path below the snapshot that a tool was given, "" for the snapshot itself, or None when it leads elsewhere."""
+    if not isinstance(path, str) or not path:
+        return None
+    path = os.path.expanduser(path) if path.split("/")[0] == "~" else path  # so does the tool, and no snapshot has a ~ at its top
+    full, top = _plain(os.path.join(root, path)), _plain(root)
+    return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
+
+
+def _stray(name: str, given: dict, root: str) -> str | None:
+    """What a tool was given that leads out of the snapshot, its place or its pattern, or None."""
+    place, pattern = (given.get(key) for key in PLACES.get(name, (None, None)))
+    if isinstance(place, str) and place and _inside(place, root) is None:
+        return place
+    return pattern if isinstance(pattern, str) and ESCAPING.search(pattern.replace("\\", "")) else None
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    blocks = content if isinstance(content, list) else []
+    return "\n".join(b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str))
+
+
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _tokens(usage) -> dict:
+    """The tokens that a message or a result names, or nothing when it names none."""
+    given = usage if isinstance(usage, dict) else {}
+    found = {name: given[key] for name, key in TOKENS.items() if _is_count(given.get(key)) and given[key] >= 0}
+    return dict(dict.fromkeys(TOKENS, 0), **found) if found else {}
+
+
+def _lines_in(content: str) -> int:
+    """How many lines a text has. The line end of the last one begins no other."""
+    return content.count("\n") + (not content.endswith("\n") and content != "")
+
+
+def _returned(event: dict, block: dict) -> tuple | None:
+    """(first, last) of the lines that a Read gave back. What cannot be told counts as nothing."""
+    detail = event.get("tool_use_result")
+    file = detail.get("file") if isinstance(detail, dict) else None
+    if isinstance(file, dict) and _is_count(file.get("startLine")) and _is_count(file.get("numLines")):
+        count = file["numLines"]
+        if isinstance(file.get("content"), str):
+            count = min(count, _lines_in(file["content"]))
+        return (file["startLine"], file["startLine"] + count - 1) if file["startLine"] >= 1 and count >= 1 else None
+    # The numbers have to follow one another: whatever comes after the file has none.
+    first = last = None
+    for line in _text_of(block.get("content")).split("\n"):
+        match = NUMBERED.match(line)
+        number = int(match.group(1)) if match else None
+        if number is None or (last is not None and number != last + 1):
+            break
+        first, last = first if first is not None else number, number
+    return (first, last) if first else None
+
+
+def merge(ranges: list) -> list:
+    """Ranges of lines in order, those that touch as one."""
+    out: list = []
+    for first, last in sorted(ranges):
+        if out and first <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], last)
+        else:
+            out.append([first, last])
+    return out
+
+
+class _Stream:
+    """What the events of one run add up to."""
+
+    def __init__(self, view: ViewIndex):
+        self.view = view
+        self.init: dict | None = None
+        self.results: list = []
+        self.models: set = set()
+        self.tools: set = set()
+        self.asked: dict = {}  # tool_use id: path below the snapshot
+        self.outside: dict = {}  # tool_use id: tool and path or pattern, when that leads out of the snapshot
+        self.escaped: list = []  # those of them that were not refused
+        self.read: set = set()  # the paths of which something came back, also of a file without a line
+        self.ranges: dict = {}
+        self.turns: dict = {}  # id of a message, or a number for one without: its tokens
+
+    def add(self, raw: bytes) -> None:
+        try:
+            event = parse_json(raw)
+        except ValueError:
+            return  # a line that was cut, or a note for people
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init" and self.init is None:
+            self.init = event
+        elif kind == "result":
+            self.results.append(event)
+        elif kind in ("assistant", "user") and isinstance(event.get("message"), dict):
+            blocks = event["message"].get("content")
+            blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
+            (self._assistant if kind == "assistant" else self._user)(event, blocks)
+
+    def _assistant(self, event: dict, blocks: list) -> None:
+        model = event["message"].get("model")
+        # Claude Code itself speaks as <synthetic>, for example about an error. A blank name is kept as "": it names nobody.
+        if event.get("parent_tool_use_id") is None and isinstance(model, str) and model != "<synthetic>":
+            self.models.add(model.strip())
+        if model != "<synthetic>":
+            self._count(event["message"])
+        for block in blocks:
+            if block.get("type") != "tool_use":
+                continue
+            name = str(block.get("name"))
+            self.tools.add(name)
+            given = block["input"] if isinstance(block.get("input"), dict) else {}
+            stray, path = _stray(name, given, self.view.root), _inside(given.get("file_path"), self.view.root)
+            if stray:
+                self.outside[block.get("id")] = "%s %s" % (name, stray)
+            elif name == "Read" and path:
+                self.asked[block.get("id")] = path
+
+    def _count(self, message: dict) -> None:
+        """Each block of a message comes as an event of its own, with the tokens of the whole message as far as it was."""
+        name, tokens = message.get("id"), _tokens(message.get("usage"))
+        before = self.turns.setdefault(name if isinstance(name, str) and name else len(self.turns), {})
+        before.update({key: max(count, before.get(key, 0)) for key, count in tokens.items()})
+
+    def usage(self) -> dict | None:
+        """What the run has used, by its result. A run that was ended has none, or an empty one: then the messages that came
+        until then say the least that it was, so that what it cost does not go unseen."""
+        result = self.results[0] if len(self.results) == 1 else {}
+        told, turns = _tokens(result.get("usage")), result.get("num_turns")
+        heard = [tokens for tokens in self.turns.values() if tokens]
+        if any(told.values()) or (told and not heard):
+            return dict(told, num_turns=turns if _is_count(turns) and turns >= 0 else len(self.turns), cost_estimated_from_partial=False)
+        if not heard:
+            return None
+        return dict({name: sum(tokens[name] for tokens in heard) for name in TOKENS}, num_turns=len(self.turns), cost_estimated_from_partial=True)
+
+    def _user(self, event: dict, blocks: list) -> None:
+        results = [block for block in blocks if block.get("type") == "tool_result"]
+        for block in results:
+            path, outside = (asked.pop(block.get("tool_use_id"), None) for asked in (self.asked, self.outside))
+            if outside and not block.get("is_error"):
+                self.escaped.append(outside)
+            if path is None or block.get("is_error"):
+                continue
+            self.read.add(path)
+            # The detail belongs to the event: with several results in one it says nothing about each.
+            found = _returned(event if len(results) == 1 else {}, block)
+            if found:
+                self.ranges.setdefault(path, []).append(found)
+
+    def has_all(self, path: str, lines: int | None) -> bool:
+        """Whether every line of a file came back. One without any has to be opened all the same."""
+        path = unicodedata.normalize("NFC", path)
+        if not lines:
+            return lines == 0 and path in self.read
+        return any(first <= 1 and last >= lines for first, last in merge(self.ranges.get(path, [])))
+
+    def is_read(self, change: backends.ViewChange) -> bool:
+        if change.patch and self.has_all(change.patch, change.patch_lines):
+            return True
+        if change.mode_changed:
+            return False
+        head = self.has_all("files/" + change.path, change.head_lines)
+        base = self.has_all("base/" + change.path, change.base_lines)
+        return {"A": head, "D": base}.get(change.status, head and base)
+
+    def isolation(self) -> list:
+        """What the session could do or did that a reviewer must not."""
+        if self.init is None:
+            return ["the session did not say which tools it has"]
+        given = self.init.get("tools")
+        tools = {str(tool) for tool in given} if isinstance(given, list) else {"unknown"}
+        found = ["it had the tool %s" % tool for tool in sorted((tools | self.tools) - ALLOWED)]
+        found += ["it had MCP servers"] if self.init.get("mcp_servers") else []
+        return found + (["it looked outside of the snapshot: %s" % ", ".join(self.escaped[:5])] if self.escaped else [])
+
+
+def _failure(result: dict) -> tuple | None:
+    """(code, text) for a result that is no answer. What nobody knows is an error of the API."""
+    subtype, text = str(result.get("subtype")), str(result.get("result") or result.get("errors") or "")[:500]
+    if result.get("stop_reason") == "refusal":
+        return "refused_by_model", "the model refused"
+    if subtype == "error_max_budget_usd":
+        return "budget_exhausted", "the run reached its budget"
+    if subtype == "error_max_structured_output_retries":
+        return "schema_invalid", "the model did not give an answer of the right form"
+    if subtype == "success" and not result.get("is_error"):
+        return None
+    limited = result.get("api_error_status") in (429, 529) or LIMITED.search(text)
+    return "rate_limited" if limited else "api_error", "claude ended with %s: %s" % (subtype, text)
+
+
+class ClaudeBackend:
+    name, family, roles = "claude", "claude", ("review",)
+    read_evidence, read_boundary = "tool_exact", "snapshot"
+
+    def _binary(self) -> str:
+        found = proc.find_binary("claude")
+        if not found:
+            raise SwarmError("backend_missing", "there is no claude in an absolute entry of PATH")
+        return found
+
+    def probe(self, claude: dict, routing, tmpdir: str) -> Probe:
+        """The version, and for a signed-in session whether it is one with Anthropic. Costs nothing."""
+        binary, env = self._binary(), child_env(routing)
+        code, out, _ = proc.capture([binary, "--version"], tmpdir, env, timeout=PROBE_SECONDS)
+        version = re.search(rb"\d+\.\d+\.\d+", out)
+        if code != 0 or not version:
+            raise SwarmError("backend_missing", "claude --version does not work")
+        _, out, _ = proc.capture([binary, "auth", "status", "--json"], tmpdir, env, timeout=PROBE_SECONDS)
+        try:
+            status = parse_json(out)
+        except ValueError:
+            status = None
+        facts = {key: status[key] for key in AUTH_FACTS if key in status} if isinstance(status, dict) else {}
+        if claude["mode"] == "signed-in" and not (facts.get("loggedIn") is True and facts.get("apiProvider") == "firstParty"):
+            raise SwarmError("auth_required", "claude is not signed in with Anthropic; run claude auth login")
+        return Probe(version.group(0).decode("ascii"), facts)
+
+    def launch(self, request: RunRequest, claude: dict, routing) -> LaunchSpec:
+        """Never --resume: a review that remembers is not blind. The prompt goes to stdin, so ps does not show it."""
+        form = {key: value for key, value in request.report_schema.items() if key != "$schema"}
+        argv = [
+            self._binary(), "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+            "--json-schema", json.dumps(form, separators=(",", ":")),
+            "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", ",".join(TOOLS),
+            "--permission-mode", "dontAsk", "--permission-prompts", "none",
+        ]
+        for flag, value in (("--model", request.model), ("--effort", request.effort)):
+            argv += [flag, value] if value else []
+        argv += ["--max-budget-usd", "%g" % request.max_usd] if request.max_usd is not None else []
+        argv += ["--bare"] if claude["mode"] == "api" else []
+        return LaunchSpec(argv, child_env(routing), request.view, request.prompt.encode("utf-8"))
+
+    def read(self, lines, view: ViewIndex, request: RunRequest) -> ReadResult:
+        seen = _Stream(view)
+        for line in lines:
+            seen.add(line)
+        out = ReadResult(coverage=backends.coverage_of(view.changed, seen.is_read), usage=seen.usage())
+        out.reads = [{"path": path, "ranges": merge(seen.ranges.get(path, []))} for path in sorted(seen.read)]
+        out.model = (next(iter(seen.models)) or None) if len(seen.models) == 1 else None
+        effort = (seen.init or {}).get("effort")
+        out.effort = effort if isinstance(effort, str) else None
+        self._judge(seen, view, request, out)
+        return out
+
+    def _judge(self, seen: _Stream, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
+        """Say everything that keeps the answer from counting. A report of the right form is kept all the same."""
+        if len(seen.results) != 1:
+            out.problems.append(("no_result", "the stream holds %d results instead of one" % len(seen.results)))
+            return
+        result = seen.results[0]
+        cost = result.get("total_cost_usd")
+        out.cost_usd = cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+        out.problems.extend(("isolation_violation", text) for text in seen.isolation())
+        failure = _failure(result)
+        if failure:
+            out.problems.append(failure)
+            return
+        report = result.get("structured_output")
+        if not isinstance(report, dict):
+            out.problems.append(("no_result", "the result holds no report"))
+            return
+        wrong = schema.check(report, "report.schema.json")
+        if wrong:
+            out.problems.append(("schema_invalid", "; ".join(wrong[:5])))
+            return
+        out.report = report
+        self._compare(seen, view, request, out)
+
+    def _compare(self, seen: _Stream, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
+        """Whether the answer is about this snapshot, from the model that was asked, and after it had read everything."""
+        if out.report["view_token"] != view.token:
+            out.problems.append(("token_mismatch", "the report is not about this snapshot"))
+        if out.model is None:
+            out.problems.append(("model_unconfirmed", "the stream does not name one model: %s" % sorted(seen.models)))
+        elif request.model and not is_same_model(request.model, out.model, request.exact_model):
+            out.problems.append(("model_mismatch", "asked for %s, but %s answered" % (request.model, out.model)))
+        if request.effort and out.effort and request.effort != out.effort:
+            out.problems.append(("effort_mismatch", "asked for %s, but it ran with %s" % (request.effort, out.effort)))
+        if out.coverage["unread"]:
+            out.problems.append(("unread_files", "never read whole: %s" % ", ".join(out.coverage["unread"])))
+
+    def usage(self, routing, tmpdir: str) -> dict:
+        """How much of the quota is used, in percent. Sends no message, so it costs nothing; raises when it cannot tell."""
+        argv = [
+            self._binary(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--no-session-persistence", "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", "",
+        ]
+        turns = [(json.dumps({"type": "control_request", "request_id": name, "request": {"subtype": name}}).encode("ascii"),
+                  lambda line, name=name: _answers(line, name)) for name in ("initialize", "get_usage")]
+        answer = parse_json(proc.converse(argv, tmpdir, child_env(routing), turns, USAGE_SECONDS, USAGE_LINE)[-1])
+        found = {name: used for name, used in ((name, _used(answer, name)) for name in WINDOWS) if used is not None}
+        if not found:
+            raise SwarmError("api_error", "the answer has another form than expected")
+        return found
+
+
+def _answers(line: bytes, name: str) -> bool:
+    try:
+        event = parse_json(line)
+    except ValueError:
+        return False
+    response = event.get("response") if isinstance(event, dict) and event.get("type") == "control_response" else None
+    if not isinstance(response, dict) or response.get("request_id") != name:
+        return False
+    if response.get("subtype") != "success":
+        raise SwarmError("api_error", "claude does not answer %s" % name)
+    return True
+
+
+def _used(value, name: str):
+    """The share that is used of a window, wherever in the answer it stands."""
+    if isinstance(value, dict):
+        window = value.get(name)
+        for key in ("utilization", "used_percentage", "percent_used") if isinstance(window, dict) else ():
+            if isinstance(window.get(key), (int, float)):
+                return window[key]
+    inner = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return next((used for used in (_used(one, name) for one in inner) if used is not None), None)
+
+
+backends.register(ClaudeBackend())

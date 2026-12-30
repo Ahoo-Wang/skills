@@ -1,0 +1,551 @@
+import sys; sys.dont_write_bytecode = True
+import json
+import os
+import unittest
+from unittest import mock
+
+from _support import TempCase, environment, finding, report
+
+from ahoo_swarm import config, proc, schema
+from ahoo_swarm.backends import RunRequest, ViewChange, ViewIndex, claude
+from ahoo_swarm.backends.claude import ClaudeBackend, is_same_model, merge, normalize
+
+TOKEN = "0" * 32
+MODEL = "claude-opus-5-6"
+
+
+def change(path="src/a.py", status="M", patch="diffs/0001.patch", patch_lines=10, head=30, base=20, reason=None, mode=False):
+    return ViewChange(path, status, patch, patch_lines, head if status != "D" else None, base if status != "A" else None, reason, mode)
+
+
+class Stream(TempCase):
+    """Events as Claude Code writes them, and what they come to."""
+
+    def setUp(self):
+        super().setUp()
+        self.view = os.path.join(self.tmp, "view")
+        self.events, self.count = [], 0
+
+    def add(self, kind, message=None, **more):
+        self.events.append(dict({"type": kind, "session_id": "s"}, **({"message": message} if message else {}), **more))
+
+    def start(self, **more):
+        self.add("system", subtype="init", **dict({"tools": ["Read", "Grep", "Glob", "StructuredOutput"], "mcp_servers": [], "model": MODEL}, **more))
+
+    def use(self, name, model=MODEL, parent=None, **given):
+        self.count += 1
+        self.add("assistant", {"role": "assistant", "model": model, "content": [
+            {"type": "text", "text": "I look."}, {"type": "tool_use", "id": "t%d" % self.count, "name": name, "input": given}]}, parent_tool_use_id=parent)
+        return "t%d" % self.count
+
+    def give(self, use, content, detail=None, error=False):
+        block = {"type": "tool_result", "tool_use_id": use, "content": content}
+        self.add("user", {"role": "user", "content": [dict(block, is_error=True) if error else block]}, **({"tool_use_result": detail} if detail else {}))
+
+    def read(self, path, first=1, last=10, how="detail", error=False):
+        """One Read, with its range in the detail of the event, in the numbers of the text, or nowhere."""
+        use = self.use("Read", file_path=path)
+        lines = range(first, last + 1)
+        text = "\n".join("%6d%s%s" % (n, "\t" if how != "arrow" else "\u2192", "x") for n in lines) + "\n\n<system-reminder>\n7\tx\n</system-reminder>"
+        detail = {"type": "text", "file": {"filePath": path, "content": "x\n" * (len(lines) - 1) + "x", "numLines": len(lines), "startLine": first, "totalLines": 99}}
+        content = [{"type": "text", "text": text}] if how == "blocks" else text
+        self.give(use, "no numbers" if how in ("detail", "nothing") else content, detail if how == "detail" else None, error)
+
+    def end(self, value=None, **more):
+        self.add("result", **dict({"subtype": "success", "is_error": False, "structured_output": value or report(), "total_cost_usd": 0.5}, **more))
+
+    def result(self, *changes, asked=None, effort=None, exact=False):
+        view = ViewIndex(self.view, TOKEN, tuple(changes) or (change(),))
+        request = RunRequest("p", self.view, {}, asked, effort, None, exact)
+        lines = [json.dumps(event).encode() + b"\n" for event in self.events]
+        return ClaudeBackend().read(lines, view, request)
+
+    def codes(self, *changes, **options):
+        return [code for code, _ in self.result(*changes, **options).problems]
+
+
+class Reads(Stream):
+    def unread(self, *changes):
+        self.end()
+        found = self.result(*changes)
+        self.assertEqual([code for code, _ in found.problems], ["unread_files"] if found.coverage["unread"] else [])
+        return found.coverage["unread"]
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_a_patch_read_whole_in_each_form(self):
+        for how in ("detail", "text", "arrow", "blocks"):
+            for path in ("diffs/0001.patch", "./diffs/../diffs/0001.patch", os.path.join(self.view, "diffs/0001.patch")):
+                del self.events[1:]
+                self.read(path, how=how)
+                self.assertEqual(self.unread(), [], (how, path))
+        self.assertEqual(self.result().reads, [{"path": "diffs/0001.patch", "ranges": [[1, 10]]}])
+
+    def test_a_mac_has_two_names_for_its_temporary_directory(self):
+        self.view = "/private/tmp/v"
+        self.read("/tmp/v/diffs/0001.patch")
+        self.assertEqual(self.unread(), [])
+
+    def test_a_part_and_parts_that_join(self):
+        self.read("diffs/0001.patch", 1, 6)
+        self.assertEqual(self.unread(), ["src/a.py"])
+        self.events.pop()
+        self.read("diffs/0001.patch", 7, 10, how="text")
+        self.assertEqual(self.unread(), [])
+        del self.events[1:]
+        self.read("diffs/0001.patch", 1, 5)
+        self.read("diffs/0001.patch", 7, 10)
+        self.assertEqual(self.unread(), ["src/a.py"])
+
+    def test_what_counts_as_nothing(self):
+        def nothing(act):
+            del self.events[1:]
+            act()
+            self.assertEqual(self.unread(), ["src/a.py"])
+
+        nothing(lambda: self.read("diffs/0001.patch", error=True))
+        nothing(lambda: self.read("diffs/0001.patch", how="nothing"))
+        nothing(lambda: self.use("Read", file_path="diffs/0001.patch"))
+        nothing(lambda: self.read("diffs/0002.patch"))
+        nothing(lambda: self.give(self.use("Grep", path="diffs/0001.patch"), "1\tx"))
+        nothing(lambda: (self.use("Glob"), self.give("t99", "1\tx")))
+
+    def test_the_detail_cannot_say_more_than_came_back(self):
+        use = self.use("Read", file_path="diffs/0001.patch")
+        self.give(use, "x", {"file": {"startLine": 1, "numLines": 10, "content": "one\ntwo"}})
+        self.assertEqual(self.unread(), ["src/a.py"])
+        self.assertEqual(self.result().reads[0]["ranges"], [[1, 2]])
+
+    def test_a_line_end_at_the_end_begins_no_line(self):
+        for content, last in (("one\ntwo", 2), ("one\ntwo\n", 2), ("one\n\n", 2), ("\n", 1), ("", None)):
+            del self.events[1:]
+            self.give(self.use("Read", file_path="diffs/0001.patch"), "x", {"file": {"startLine": 1, "numLines": 10, "content": content}})
+            self.end()
+            self.assertEqual(self.result().reads[0]["ranges"], [[1, last]] if last else [], repr(content))
+            self.assertEqual(self.result(change(patch_lines=3)).coverage["unread"], ["src/a.py"], repr(content))
+
+    def test_two_results_in_one_event(self):
+        uses = [self.use("Read", file_path="diffs/000%d.patch" % n) for n in (1, 2)]
+        blocks = [{"type": "tool_result", "tool_use_id": use, "content": "\n".join("%d\tx" % n for n in range(1, 11))} for use in uses]
+        self.add("user", {"role": "user", "content": blocks}, tool_use_result={"file": {"startLine": 1, "numLines": 99}})
+        self.assertEqual(self.unread(change(), change("src/b.py", patch="diffs/0002.patch", patch_lines=11)), ["src/b.py"])
+
+    def test_the_file_itself_will_do_too_by_what_became_of_it(self):
+        added, deleted, modified = change(status="A"), change(status="D"), change()
+        self.read("files/src/a.py", 1, 30)
+        self.assertEqual([self.unread(one) for one in (added,)], [[]])
+        self.events.pop()
+        self.assertEqual(self.unread(modified), ["src/a.py"])
+        self.events.pop()
+        self.assertEqual(self.unread(deleted), ["src/a.py"])
+        self.events.pop()
+        self.read("base/src/a.py", 1, 20)
+        self.assertEqual(self.unread(modified), [])
+        self.events.pop()
+        self.assertEqual(self.unread(deleted), [])
+
+    def read_empty(self, path, error=False):
+        """What Claude Code says of a file without a line: there is no range in it."""
+        self.give(self.use("Read", file_path=path), "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>", error=error)
+
+    def after(self, one, *acts):
+        """The files that are unread when only these were done."""
+        del self.events[1:]
+        self.use("Glob", pattern="**")
+        for act in acts:
+            act()
+        return self.unread(one)
+
+    def test_a_file_without_a_line_has_to_be_opened_too(self):
+        added, deleted = change(status="A", patch_lines=3, head=0), change(status="D", patch_lines=3, base=0)
+        for one, side in ((added, "files/src/a.py"), (deleted, "base/src/a.py")):
+            self.assertEqual(self.after(one), ["src/a.py"], "nobody looked at anything")
+            self.assertEqual(self.after(one, lambda: self.read_empty(side, error=True)), ["src/a.py"])
+            self.assertEqual(self.after(one, lambda: self.read_empty("files/src/b.py")), ["src/a.py"])
+            self.assertEqual(self.after(one, lambda: self.read_empty(side)), [])
+            self.assertEqual(self.result().reads, [{"path": side, "ranges": []}])
+            self.assertEqual(self.after(one, lambda: self.read("diffs/0001.patch", 1, 3)), [])
+        self.assertEqual(self.after(added, lambda: self.read_empty("base/src/a.py")), ["src/a.py"])
+
+    def test_a_file_that_was_emptied(self):
+        """What is gone stands in base/ alone, and that it is gone shows only in files/."""
+        emptied, filled = change(head=0), change(base=0)
+        old, new = (lambda: self.read("base/src/a.py", 1, 20)), (lambda: self.read_empty("files/src/a.py"))
+        self.assertEqual(self.after(emptied), ["src/a.py"])
+        self.assertEqual(self.after(emptied, new), ["src/a.py"])
+        self.assertEqual(self.after(emptied, old), ["src/a.py"])
+        self.assertEqual(self.after(emptied, old, new), [])
+        self.assertEqual(self.after(emptied, lambda: self.read("diffs/0001.patch")), [])
+        self.assertEqual(self.after(filled, lambda: self.read("files/src/a.py", 1, 30)), ["src/a.py"])
+        self.assertEqual(self.after(filled, lambda: self.read("files/src/a.py", 1, 30), lambda: self.read_empty("base/src/a.py")), [])
+
+    def test_a_mode_shows_in_the_patch_alone(self):
+        """Nothing in the snapshot is executable: who has read both sides has not seen 100644 become 100755."""
+        def sides():
+            self.read("files/run.sh", 1, 5)
+            self.read("base/run.sh", 1, 5)
+
+        for lines in (3, 12):  # nothing but the mode, or the content as well
+            one = change("run.sh", patch_lines=lines, head=5, base=5, mode=True)
+            self.assertEqual(self.after(one, sides), ["run.sh"])
+            self.assertEqual(self.after(one, sides, lambda: self.read("diffs/0001.patch", 1, lines - 1)), ["run.sh"])
+            self.assertEqual(self.after(one, lambda: self.read("diffs/0001.patch", 1, lines)), [])
+        self.assertEqual(self.after(change("run.sh", patch_lines=12, head=5, base=5), sides), [])
+
+    def test_the_mode_of_a_file_that_came_or_went_too(self):
+        for status, side in (("A", "files/run.sh"), ("D", "base/run.sh")):
+            for mode, expected in ((True, ["run.sh"]), (False, [])):
+                one = change("run.sh", status=status, patch_lines=12, head=5, base=5, mode=mode)
+                self.assertEqual(self.after(one, lambda: self.read(side, 1, 5)), expected, (status, mode))
+                self.assertEqual(self.after(one, lambda: self.read("diffs/0001.patch", 1, 12)), [])
+
+    def test_a_deleted_file_through_its_patch(self):
+        self.read("diffs/0001.patch")
+        self.assertEqual(self.unread(change(status="D")), [])
+
+    def test_what_nobody_can_read_is_not_unread(self):
+        self.read("diffs/0001.patch")
+        self.end()
+        found = self.result(change(), change("logo.png", patch=None, reason="binary"))
+        self.assertEqual(found.problems, [])
+        self.assertEqual(found.coverage, {"changed": 2, "covered": 1, "unread": [], "not_checkable": [{"path": "logo.png", "reason": "binary"}]})
+
+    def test_ranges(self):
+        self.assertEqual(merge([(5, 9), (1, 4), (20, 30), (22, 25)]), [[1, 9], [20, 30]])
+        self.assertEqual(merge([]), [])
+
+
+class Outside(Stream):
+    """Where a tool looked. The snapshot is all that a reviewer may see."""
+
+    TOOLS = {"Read": "file_path", "Grep": "path", "Glob": "path"}
+
+    def look(self, name, place, error=False):
+        return self.call(name, {self.TOOLS[name]: place} if place is not None else {"pattern": "x"}, error)
+
+    def call(self, name, given, error=False):
+        """The problems of a run that has read everything, and has used one tool besides."""
+        self.events = []
+        self.start()
+        self.read("diffs/0001.patch")
+        use = self.use(name, **given)
+        if error is not None:
+            self.give(use, "1\tx", error=error)
+        self.end()
+        return self.codes()
+
+    def test_what_came_back_from_elsewhere_is_a_violation_and_what_was_refused_is_none(self):
+        for name in self.TOOLS:
+            for place in ("/etc/passwd", "..", "../view2/files", "files/../../x", self.view + "2/files", "~", "~/.ssh/config", os.path.dirname(self.view)):
+                self.assertEqual(self.look(name, place), ["isolation_violation"], (name, place))
+                self.assertEqual(self.result().problems[0][1], "it looked outside of the snapshot: %s %s" % (name, place))
+                self.assertEqual(self.look(name, place, error=True), [], (name, place))
+                self.assertEqual(self.look(name, place, error=None), [], "nothing came back")
+
+    def test_the_snapshot_itself_and_what_is_in_it(self):
+        for name in self.TOOLS:
+            for place in (".", "./", "files", "files/../base", "files/~", self.view, self.view + "/", os.path.join(self.view, "files"), "", None):
+                self.assertEqual(self.look(name, place), [], (name, place))
+        self.view = "/private/tmp/v"
+        for place in ("/tmp/v", "/tmp/v/files", "/private/tmp/v"):
+            self.assertEqual(self.look("Grep", place), [], place)
+        self.assertEqual(self.look("Grep", "/tmp/v2"), ["isolation_violation"])
+
+    def test_a_pattern_that_leads_elsewhere(self):
+        """The place is the snapshot, or is not named at all, and the pattern still brings back what lies outside."""
+        patterns = ("/Users/somebody/**", "/etc/*", "../**", "../*.py", "..", "files/../../*", "files/**/..", "~/**", "~/.ssh/*", "~",
+                    "{..,files}/*", "files/{a,../../..}/*", "{/etc,files}/*", "{files,~}/*", "\\../*")
+        for name, key in (("Glob", "pattern"), ("Grep", "glob")):
+            for pattern in patterns:
+                for place in ({}, {"path": self.view}, {"path": "files"}):
+                    given = dict(dict({"pattern": "x"}, **place), **{key: pattern})
+                    self.assertEqual(self.call(name, given), ["isolation_violation"], (name, given))
+                    self.assertEqual(self.result().problems[0][1], "it looked outside of the snapshot: %s %s" % (name, pattern))
+                self.assertEqual(self.call(name, given, error=True), [], (name, given))
+                self.assertEqual(self.call(name, given, error=None), [], "nothing came back")
+        self.assertEqual(self.call("Glob", {"pattern": self.view + "/files/**"}), ["isolation_violation"], "one from the root counts wherever it leads")
+        self.assertEqual(self.call("Glob", {"pattern": "*.py", "path": "/etc"}), ["isolation_violation"])
+
+    def test_a_pattern_that_stays(self):
+        for pattern in ("**/*.py", "*", "files/**", "*.{ts,tsx}", "{files,base}/**/*.md", "a..b/*", "files/.../x", "x..", "back~", "[a-z]*", ".*", 7, None):
+            self.assertEqual(self.call("Glob", {"pattern": pattern}), [], pattern)
+            self.assertEqual(self.call("Grep", {"pattern": "x", "glob": pattern}), [], pattern)
+        for text in ("/etc/passwd", "../x", "~/.ssh"):
+            self.assertEqual(self.call("Grep", {"pattern": text}), [], "that is what it looks for, and not where")
+
+    def test_a_patch_from_elsewhere_is_not_read(self):
+        for place in ("/elsewhere/diffs/0001.patch", "../view2/diffs/0001.patch"):
+            self.events = []
+            self.start()
+            self.read(place)
+            self.end()
+            self.assertEqual(self.codes(), ["isolation_violation", "unread_files"])
+
+
+class Answers(Stream):
+    def judged(self, value=None, start=None, model=MODEL, asked=None, effort=None, exact=False, **result):
+        self.events = []
+        self.start(**(start or {}))
+        self.read("diffs/0001.patch")
+        self.events[1]["message"]["model"] = model
+        self.end(value, **result)
+        return self.codes(asked=asked, effort=effort, exact=exact)
+
+    def test_one_that_counts(self):
+        self.assertEqual(self.judged(), [])
+        found = self.result()
+        self.assertEqual((found.model, found.effort, found.cost_usd, found.report["verdict"]), (MODEL, None, 0.5, "approved"))
+
+    def test_the_result(self):
+        self.assertEqual(self.judged(subtype="error_max_budget_usd"), ["budget_exhausted"])
+        self.assertEqual(self.judged(subtype="error_max_structured_output_retries"), ["schema_invalid"])
+        self.assertEqual(self.judged(subtype="error_during_execution"), ["api_error"])
+        self.assertEqual(self.judged(is_error=True, result="API Error: 500"), ["api_error"])
+        self.assertEqual(self.judged(is_error=True, result="You've hit your session limit"), ["rate_limited"])
+        self.assertEqual(self.judged(is_error=True, api_error_status=429), ["rate_limited"])
+        self.assertEqual(self.judged(stop_reason="refusal"), ["refused_by_model"])
+        self.assertEqual(self.judged(structured_output=None), ["no_result"])
+        self.assertEqual(self.judged(dict(report(), more=1)), ["schema_invalid"])
+        self.assertIsNone(self.result().report)
+
+    def test_one_result_and_no_other(self):
+        self.judged()
+        self.end()
+        self.assertEqual(self.codes(), ["no_result"])
+        del self.events[2:]
+        self.assertEqual(self.codes(), ["no_result"])
+        self.events = []
+        self.assertEqual(self.codes(), ["no_result"])
+
+    def test_the_report_of_another_snapshot_keeps_its_findings(self):
+        self.assertEqual(self.judged(report("changes_requested", [finding()], token="1" * 32)), ["token_mismatch"])
+        self.assertEqual(self.result().report["findings"][0]["id"], "F1")
+
+    def test_a_session_that_could_do_more(self):
+        self.assertEqual(self.judged(start={"tools": ["Read", "Bash"]}), ["isolation_violation"])
+        self.assertEqual(self.judged(start={"mcp_servers": [{"name": "x"}]}), ["isolation_violation"])
+        self.assertEqual(self.judged(start={"tools": None}), ["isolation_violation"])
+        self.judged()
+        self.use("Write", file_path="x")
+        self.assertEqual(self.codes(), ["isolation_violation"])
+        self.judged()
+        del self.events[0]
+        self.assertEqual(self.codes(), ["isolation_violation"])
+
+    def test_the_model(self):
+        self.assertEqual(self.judged(asked="opus"), [])
+        self.assertEqual(self.judged(asked="sonnet"), ["model_mismatch"])
+        self.assertEqual(self.judged(asked="opus", exact=True), ["model_mismatch"])
+        self.assertEqual(self.judged(asked="my-name", model="my-name", exact=True), [])
+        self.assertEqual(self.judged(model=None), ["model_unconfirmed"])
+        self.judged()
+        self.use("Glob", model="claude-haiku-5-5", parent="t1")
+        self.use("Glob", model="<synthetic>")
+        self.assertEqual(self.codes(), [], "a helper of the session and the program itself are not the reviewer")
+        self.use("Glob", model="claude-haiku-5-5")
+        self.assertEqual(self.codes(), ["model_unconfirmed"])
+
+    def test_a_blank_name_confirms_no_model(self):
+        for name in ("", " ", "\t\n"):
+            self.assertEqual(self.judged(model=name), ["model_unconfirmed"], repr(name))
+            self.assertIsNone(self.result().model)
+            self.assertEqual(self.judged(model=name, asked="opus"), ["model_unconfirmed"], repr(name))
+            self.judged()
+            self.use("Glob", model=name)
+            self.assertEqual(self.codes(), ["model_unconfirmed"], "somebody else has answered as well, and nobody knows who")
+        self.judged(model=" %s " % MODEL)
+        self.assertEqual(self.result().model, MODEL)
+
+    def test_names_of_models(self):
+        for name in ("claude-opus-5-6-20261001", "us.anthropic.claude-opus-5-6-20261001-v1:0", "claude-opus-5-6@20261001", "claude-opus-5-6[1m]",
+                     "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v2:0"):
+            self.assertEqual(normalize(name), MODEL, name)
+            self.assertTrue(is_same_model(MODEL, name, False) and is_same_model("opus", name, False))
+        self.assertFalse(is_same_model("claude-opus-5", MODEL, False))
+        self.assertFalse(is_same_model("op", MODEL, False))
+
+    def test_a_name_of_bedrock_that_says_nothing(self):
+        for name in ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",
+                     "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:provisioned-model/abc"):
+            self.assertEqual(self.judged(asked=name), [], name)
+            self.assertEqual(self.judged(asked=name, model=name), [], name)
+            self.assertEqual(self.result(asked=name).model, name)
+            self.assertEqual(self.judged(asked=name, model="us.anthropic.claude-sonnet-5-6-v1:0"), [])
+            self.assertEqual(self.judged(asked=name, model="else-7b"), ["model_mismatch"])
+            self.assertEqual(self.judged(asked=name, model=None), ["model_unconfirmed"])
+        # One that names its model is still held to it.
+        named = "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-sonnet-5-6-v1:0"
+        self.assertEqual(self.judged(asked=named), ["model_mismatch"])
+        self.assertEqual(self.judged(asked="arn:aws:sagemaker:us-east-1:1:endpoint/x"), ["model_mismatch"])
+
+    def test_the_effort_is_compared_when_it_is_told(self):
+        self.assertEqual(self.judged(effort="high"), [])
+        self.assertEqual(self.judged(effort="high", start={"effort": "high"}), [])
+        self.assertEqual(self.judged(effort="high", start={"effort": "low"}), ["effort_mismatch"])
+
+    def test_noise_in_the_stream(self):
+        self.judged()
+        self.events[1:1] = [[], 7, {"type": "stream_event"}, {"type": "assistant", "message": {"content": "text", "model": MODEL}}, {"type": "user", "message": 3}]
+        self.assertEqual(self.codes(), [])
+        self.assertEqual(ClaudeBackend().read([b"\xff\n", b'{"type":', b""], ViewIndex(self.view, TOKEN, ()), RunRequest("", "", {}, None, None, None)).problems[0][0],
+                         "no_result")
+
+
+class Usage(Stream):
+    """What a run has used, also one that was ended before it could say so."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def speak(self, name=None, model=MODEL, **usage):
+        message = dict({"role": "assistant", "model": model, "content": []}, **({"id": name} if name else {}))
+        self.add("assistant", dict(message, usage=usage) if usage else message)
+
+    def used(self):
+        """Tokens in the order of the receipt, the turns, and whether they were added up here."""
+        found = self.result().usage
+        form = schema.load("receipt.schema.json")
+        self.assertEqual(list(schema.errors(found, form["$defs"]["review"]["properties"]["usage"], "$", form)), [])
+        names = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "num_turns", "cost_estimated_from_partial")
+        return tuple(found[name] for name in names) if found else None
+
+    def test_the_result_says_it(self):
+        self.speak("m1", input_tokens=1, output_tokens=1)
+        self.end(num_turns=7, usage={"input_tokens": 5, "output_tokens": 6, "cache_read_input_tokens": 70, "cache_creation_input_tokens": 8, "service_tier": "standard"})
+        self.assertEqual(self.used(), (5, 6, 70, 8, 7, False))
+        self.events[-1].update(usage={"output_tokens": 6}, num_turns=None)
+        self.assertEqual(self.used(), (0, 6, 0, 0, 1, False))
+        self.events[-1].update(subtype="error_during_execution", is_error=True)
+        self.assertEqual((self.codes(), self.used()), (["api_error"], (0, 6, 0, 0, 1, False)), "a run that failed has cost something too")
+
+    def test_a_run_that_was_ended_has_its_messages(self):
+        self.speak("m1", input_tokens=10, output_tokens=2, cache_read_input_tokens=100, cache_creation_input_tokens=20)
+        self.speak("m1", input_tokens=10, output_tokens=9, cache_read_input_tokens=100, cache_creation_input_tokens=20)
+        self.speak("m1", input_tokens=10, output_tokens=4)
+        self.speak("m2", input_tokens=1, output_tokens=3, cache_read_input_tokens=120)
+        self.assertEqual(self.used(), (11, 12, 220, 20, 2, True), "the blocks of one message count once, with the most that they said")
+        self.speak(input_tokens=1)
+        self.speak(input_tokens=1)
+        self.assertEqual(self.used(), (13, 12, 220, 20, 4, True), "without an id each is one by itself")
+        self.speak("m3")
+        self.speak("m4", model="<synthetic>", input_tokens=1000)
+        self.assertEqual(self.used(), (13, 12, 220, 20, 5, True), "the program itself is no turn of the model")
+        self.assertIsNone(self.result().cost_usd, "tokens are counted, and no price is made up")
+        self.assertEqual(self.codes(), ["no_result"])
+
+    def test_a_result_without_numbers_hides_nothing(self):
+        self.speak("m1", input_tokens=10, output_tokens=2)
+        for usage in (None, {}, [], "7", {"input_tokens": 0, "output_tokens": 0}, {"input_tokens": True, "output_tokens": -1, "cache_read_input_tokens": "7"}):
+            self.end(usage=usage, num_turns=9)
+            self.assertEqual(self.used(), (10, 2, 0, 0, 1, True), usage)
+            self.events.pop()
+        self.end(usage={"input_tokens": 5}, num_turns=1)
+        self.end(usage={"input_tokens": 6}, num_turns=1)
+        self.assertEqual(self.used(), (10, 2, 0, 0, 1, True), "of two results nobody knows which one is right")
+
+    def test_nothing_is_known_when_nothing_was_said(self):
+        self.assertIsNone(self.used())
+        self.speak("m1")
+        self.assertIsNone(self.used())
+        self.end()
+        self.assertIsNone(self.used())
+        self.end(usage={"input_tokens": 0}, num_turns=0)
+        del self.events[-2]
+        self.assertEqual(self.used(), (0, 0, 0, 0, 0, False), "that is what the result says")
+
+
+class Launch(TempCase):
+    def routed(self, mode, env=None, **more):
+        settings = dict(config.CLAUDE, mode=mode, attended=True, **more)
+        with environment(**(env or {})):
+            return settings, config.route(settings, os.environ, True)
+
+    def spec(self, mode, env=None, model=None, effort=None, max_usd=None, **more):
+        binary = self.put("bin/claude", "#!/bin/sh\n", 0o755)
+        extra = dict(env or {}, PATH=os.path.dirname(binary), GITHUB_TOKEN="forge", GH_TOKEN="forge", GITLAB_TOKEN="forge", SSH_AUTH_SOCK="s", LC_ALL="C",
+                     CLAUDECODE="1", MAX_THINKING_TOKENS="9", CLAUDE_CODE_EFFORT_LEVEL="low", HTTPS_PROXY="http://proxy")
+        settings, routing = self.routed(mode, extra, **more)
+        with environment(**extra):
+            request = RunRequest("the prompt", "/view", schema.load("report.schema.json"), model, effort, max_usd)
+            return binary, ClaudeBackend().launch(request, settings, routing)
+
+    def test_the_command_of_each_mode(self):
+        cloud = {"env": {"AWS_REGION": "r"}, "cloud_provider": "bedrock"}
+        for mode, options in (("signed-in", {}), ("api", {"env": {"ANTHROPIC_API_KEY": "k"}}), ("cloud", cloud),
+                              ("gateway", {"env": {"ANTHROPIC_API_KEY": "k"}, "gateway_base_url": "https://g.example"})):
+            binary, spec = self.spec(mode, **options)
+            form = spec.argv[spec.argv.index("--json-schema") + 1]
+            self.assertEqual(spec.argv, [
+                binary, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--json-schema", form,
+                "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk",
+                "--permission-prompts", "none"] + (["--bare"] if mode == "api" else []))
+            self.assertEqual(json.loads(form)["additionalProperties"], False)
+            self.assertEqual((spec.cwd, spec.stdin), ("/view", b"the prompt"))
+
+    def test_what_was_asked_for(self):
+        _, spec = self.spec("signed-in", model="opus", effort="high", max_usd=2.5)
+        self.assertEqual(spec.argv[-6:], ["--model", "opus", "--effort", "high", "--max-budget-usd", "2.5"])
+
+    def test_what_the_process_gets_to_see(self):
+        _, spec = self.spec("api", env={"ANTHROPIC_API_KEY": "k"})
+        self.assertEqual(set(spec.env) - {"USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE", "LC_CTYPE", "NO_PROXY", "ALL_PROXY", "HTTP_PROXY", "http_proxy",
+                                          "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"},
+                         {"PATH", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "LC_ALL", "HTTPS_PROXY", "ANTHROPIC_API_KEY"})
+        self.assertNotIn("forge", json.dumps(spec.env))
+
+
+class Fake(Launch):
+    """What a claude says about itself."""
+
+    def fake(self, **scenario):
+        folder = os.path.join(self.tmp, "fake")
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_claude.py"), "rb") as handle:
+            self.put("fake/claude", handle.read(), 0o755)
+        self.put("fake/scenario.json", json.dumps(scenario))
+        scope = environment(PATH=folder + os.pathsep + os.environ["PATH"])
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+        return self.routed("signed-in")
+
+    def test_the_account_stays_unnamed(self):
+        settings, routing = self.fake()
+        found = ClaudeBackend().probe(settings, routing, self.tmp)
+        self.assertEqual((found.version, found.facts), ("2.1.358", {
+            "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}))
+
+    def test_who_is_not_signed_in_with_anthropic(self):
+        for auth in ({"loggedIn": False}, {"apiProvider": "bedrock"}, {"loggedIn": "yes"}):
+            settings, routing = self.fake(auth=auth)
+            self.assertRaisesCode("auth_required", ClaudeBackend().probe, settings, routing, self.tmp)
+
+    def test_no_claude(self):
+        settings, routing = self.routed("signed-in")
+        with environment(PATH="/usr/bin:/bin"):
+            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, settings, routing, self.tmp)
+            self.put("bin/claude", "#!/bin/sh\nexit 1\n", 0o755)
+        with environment(PATH=os.path.join(self.tmp, "bin")):
+            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, settings, routing, self.tmp)
+
+    def test_the_quota(self):
+        _, routing = self.fake()
+        self.assertEqual(ClaudeBackend().usage(routing, self.tmp), {"five_hour": 12, "seven_day": 38})
+        _, routing = self.fake(usage={"pad": "z" * (3 * 2**20), "rate_limits": {"five_hour": {"used_percentage": 7.5}}})
+        self.assertEqual(ClaudeBackend().usage(routing, self.tmp), {"five_hour": 7.5})
+
+    def test_a_quota_in_another_form(self):
+        for usage in ({}, {"rate_limits": []}, {"five_hour": 12}, {"rate_limits": {"five_hour": {"utilization": "12"}}}, [1]):
+            _, routing = self.fake(usage=usage)
+            self.assertRaisesCode("api_error", ClaudeBackend().usage, routing, self.tmp)
+
+    def test_no_answer_at_all(self):
+        for name in ("initialize", "get_usage"):
+            _, routing = self.fake(silent=name)
+            with mock.patch.object(claude, "USAGE_SECONDS", 1.0), mock.patch.object(proc, "GRACE", [(2, 1.0), (9, 5.0)]):
+                self.assertRaisesCode("api_error", ClaudeBackend().usage, routing, self.tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

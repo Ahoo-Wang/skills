@@ -1,0 +1,162 @@
+from __future__ import annotations
+# How much a change can break, by its paths and its size alone. Pure: nobody can talk it down, only a waiver of the user.
+
+import re
+from typing import Iterable, NamedTuple
+
+LEVELS = ("routine", "high")
+
+
+class Change(NamedTuple):
+    path: str
+    status: str
+    old_mode: str
+    new_mode: str
+    added: int
+    deleted: int
+    binary: bool
+
+
+def _any(*patterns: str) -> re.Pattern:
+    return re.compile("|".join(patterns), re.DOTALL)
+
+
+# Each rule looks at a path in small letters. Whatever a reason names, it counts for deleted paths too.
+RULES = (
+    ("ci", _any(
+        r"\A\.github/(?:workflows|actions)/.+", r"\A\.(?:gitea|forgejo)/workflows/.+", r"\A\.(?:circleci|buildkite)/.+",
+        r"\A\.gitlab-ci\.ya?ml\Z", r"\Aazure-pipelines\.ya?ml\Z", r"\A\.travis\.ya?ml\Z", r"(?:\A|/)jenkinsfile\Z",
+    )),
+    ("build", _any(
+        r"(?:\A|/)(?:package\.json|pnpm-workspace\.yaml|pom\.xml|cargo\.toml|pyproject\.toml|go\.mod|libs\.versions\.toml"
+        r"|(?:gnu)?makefile|(?:build|settings)\.gradle(?:\.kts)?|dockerfile(?:\.[\w-]+)?|[\w.-]+\.dockerfile|containerfile"
+        r"|(?:docker-)?compose[\w.-]*\.ya?ml|setup\.(?:py|cfg)|cmakelists\.txt|build\.(?:rs|sbt)|gemfile|composer\.json"
+        r"|[^/]+\.csproj|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt)\Z",
+    )),
+    ("deps_lock", _any(
+        r"\.lock\Z", r"(?:\A|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|gradle\.lockfile)\Z",
+    )),
+    ("infra", _any(r"\.(?:tf|tfvars)\Z", r"(?:\A|/)(?:k8s|helm)/.+")),
+    ("plugin", _any(
+        r"(?:\A|/)\.[^/]+-plugin/.+", r"(?:\A|/)(?:hooks|\.husky|\.githooks|schemas)/.+", r"(?:\A|/)skills/(?:.+/)?prompts/.+",
+        r"(?:\A|/)(?:hooks\.json|\.mcp\.json|mcp_config\.json|skill\.md|\.ahoo-swarm\.json)\Z",
+        r"(?:\A|/)\.claude/settings[^/]*\.json\Z", r"(?:\A|/)(?:agents|rules)/[^/]+\.md\Z",
+    )),
+    ("security", _any(r"(?:\A|/)codeowners\Z", r"\.(?:rego|cedar)\Z")),
+)
+# security.yml, app-auth.json and rbac.prod.toml, but neither author.json nor retry-policy.yaml.
+SECURITY_CONFIG = re.compile(
+    r"\A(?:[\w.-]*[._-])?(?:security|auth|authn|authz|oauth2?|oidc|saml|rbac|acl|iam|permissions?|cors|csp)"
+    r"(?:[._-][\w.-]*)?\.(?:json|jsonc|json5|ya?ml|toml|xml|properties|conf|ini|cfg)\Z"
+)
+TRANSLATION_DIRS = frozenset("locales locale i18n l10n lang langs translations".split())
+SURFACE = frozenset(
+    "auth authn authz oauth oauth2 oidc saml sso jwt rbac acl permission permissions security secret secrets credential "
+    "credentials password passwords crypto cipher migration migrations lock locks mutex lease semaphore".split()
+)
+WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+DOCUMENTS = frozenset("md mdx markdown rst adoc txt png jpg jpeg gif svg webp".split())
+MEDIA = frozenset(
+    "png jpg jpeg gif svg webp ico bmp tiff avif heic woff woff2 ttf otf eot mp3 mp4 m4a webm wav ogg flac mov avi".split()
+)
+JVM_LAYOUT = re.compile(r"(?:\A|/)src/([^/]+)/(?:java|kotlin|scala|groovy|resources)/")
+TEST_DIRS = frozenset("test tests __tests__ __mocks__ e2e spec specs fixtures testdata test_data testing".split())
+TEST_DIR_ENDS = (".tests", ".test", "-test", "-tests", "_test", "_tests")
+TEST_NAME = re.compile(
+    r"\.(?:test|spec|tests)\.[^/]+\Z|_test\.(?:go|py|rs|rb)\Z|_spec\.rb\Z|\Atest_[^/]*\.py\Z|\Aconftest\.py\Z"
+    r"|(?:Test|Tests|Spec)\.(?:kt|java|scala|groovy|cs|swift|php|cpp|cc)\Z|[a-z0-9]IT\.(?:java|kt)\Z"
+)
+GROUPS = frozenset("packages apps services modules plugins libs crates cmd internal pkg".split())
+
+MAX_LINES, MAX_FILES = 400, 8
+MAX_UNITS, MAX_UNIT_LINES = 3, 100
+
+
+def glob_regex(pattern: str) -> re.Pattern:
+    """`**` crosses a slash, `*` and `?` do not."""
+    out, index = "", 0
+    while index < len(pattern):
+        if pattern.startswith("**/", index):
+            out, index = out + "(?:.*/)?", index + 3
+        elif pattern.startswith("**", index):
+            out, index = out + ".*", index + 2
+        else:
+            char = pattern[index]
+            out, index = out + {"*": "[^/]*", "?": "[^/]"}.get(char, re.escape(char)), index + 1
+    return re.compile(r"\A" + out + r"\Z", re.DOTALL)
+
+
+def _extension(path: str) -> str:
+    base = path.rsplit("/", 1)[-1].lower().lstrip(".")
+    return base.rpartition(".")[2] if "." in base else ""
+
+
+REQUIREMENTS = re.compile(r"(?:\A|/)requirements[^/]*\.txt\Z")
+
+
+def is_document(path: str) -> bool:
+    return _extension(path) in DOCUMENTS and not REQUIREMENTS.search(path.lower())
+
+
+def is_test(path: str) -> bool:
+    # The source set of a JVM project is final: src/main/kotlin/app/spec/Spec.kt is production.
+    layout = JVM_LAYOUT.search(path)
+    if layout:
+        name = layout.group(1).lower()
+        return name.startswith("test") or name.endswith("test") or name == "it"
+    *folders, base = path.split("/")
+    return any(f.lower() in TEST_DIRS or f.lower().endswith(TEST_DIR_ENDS) for f in folders) or bool(TEST_NAME.search(base))
+
+
+def is_production(path: str) -> bool:
+    return not is_document(path) and not is_test(path)
+
+
+def _unit(path: str) -> str:
+    parts = path.split("/")
+    return "/".join(parts[:2] if parts[0].lower() in GROUPS and len(parts) > 2 else parts[:1])
+
+
+def _path_reasons(path: str) -> Iterable[str]:
+    lower = path.lower()
+    *folders, base = lower.split("/")
+    for reason, rule in RULES:
+        if rule.search(lower):
+            yield reason
+    if SECURITY_CONFIG.match(base) and not TRANSLATION_DIRS.intersection(folders):
+        yield "security"
+    words = {word.lower() for word in WORD.findall(path)} | set(re.findall(r"[a-z0-9]+", lower))
+    if is_production(path) and words & SURFACE:
+        yield "surface"
+
+
+def _size_reasons(changes: list) -> Iterable[str]:
+    production = [change for change in changes if is_production(change.path)]
+    lines = sum(change.added + change.deleted for change in production)
+    if lines > MAX_LINES or len(production) >= MAX_FILES:
+        yield "size: %d production lines in %d files" % (lines, len(production))
+    units = {_unit(change.path) for change in production}
+    if len(units) >= MAX_UNITS and lines > MAX_UNIT_LINES:
+        yield "cross_module: %d units" % len(units)
+
+
+def diff_risk_floor(changes: Iterable[Change], extra_globs: Iterable[str] = ()) -> tuple:
+    """(level, reasons): the least risk that a change has, whatever its author says."""
+    changes = list(changes)
+    globs = [glob_regex(glob.lower()) for glob in extra_globs]
+    reasons = []
+    for change in changes:
+        found = list(dict.fromkeys(_path_reasons(change.path)))
+        if {change.old_mode, change.new_mode} & {"120000", "160000"}:
+            found.append("special_mode")
+        if change.binary and _extension(change.path) not in MEDIA:
+            found.append("binary_code")
+        if any(glob.search(change.path.lower()) for glob in globs):
+            found.append("repo_rule")
+        reasons.extend("%s: %s" % (reason, change.path) for reason in found)
+    reasons.extend(_size_reasons(changes))
+    return ("high" if reasons else "routine"), reasons
+
+
+def highest(levels: Iterable) -> str:
+    return "high" if "high" in set(levels) else "routine"
