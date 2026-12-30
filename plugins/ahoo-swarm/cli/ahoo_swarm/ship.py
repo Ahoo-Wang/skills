@@ -126,23 +126,23 @@ def _check_remote_history(repo: gitio.Repo, branch: str, head_sha: str, remote_s
 
 
 def _dropped_commits(repo: gitio.Repo, data: dict, remote_sha: str) -> list:
-    """The commits that a rewrite takes from the remote branch: the target does not have them, and none of HEAD stands for them. An
-    author can make two in one second, so each of ours stands for only one of theirs, and first of all for one with the same patch."""
+    """The commits that a rewrite takes from the remote branch: the target does not have them, and no commit of HEAD makes the same
+    patch. An author can make two in one second, so who made one and when proves nothing. One without a patch of its own, as a merge
+    or an empty one, is told too, because nobody can say that it is still there."""
     head = data["head_sha"]
-    left, ours = gitio._commits(repo.root, head, remote_sha), gitio._commits(repo.root, remote_sha, head)
+    left = gitio._commits(repo.root, head, remote_sha)
     if len(left) >= gitio.MAX_COMMITS:
         return left  # there may be more than these, and nobody has looked at those
     not_landed = gitio.git(repo.root, "rev-list", remote_sha, "^" + head, "^" + data["target_tip"], "--").decode("ascii").split()
-    left = [commit for commit in left if commit["sha"] in not_landed]
-    for alike in (("key", "patch_id"), ("key",)):
-        theirs, left = left, []
-        for commit in theirs:
-            twin = next((own for own in ours if all(own[name] == commit[name] for name in alike)), None)
-            if twin:
-                ours.remove(twin)
-            else:
-                left.append(commit)
-    return left
+    ours, dropped = [commit["patch_id"] for commit in gitio._commits(repo.root, remote_sha, head)], []
+    for commit in left:
+        if commit["sha"] not in not_landed:
+            continue
+        if commit["patch_id"] and commit["patch_id"] in ours:
+            ours.remove(commit["patch_id"])  # each of ours stands for only one of theirs
+        else:
+            dropped.append(commit)
+    return dropped
 
 
 def _remote_state(repo: gitio.Repo, data: dict, branch: str, base_short: str, raw_push_url: str, req: ShipRequest, direct: bool) -> tuple:
@@ -178,8 +178,10 @@ def _load_situation(repo: gitio.Repo, store: receipts.Store, settings: dict, sub
 
 def _evidence_ids(situation: policy.Situation, risk: str) -> tuple:
     line = policy.Lineage(situation)
-    # On high risk the first vote may be that of a delta run, which is no approval of its own.
-    reviews = sorted({r["id"] for r in (*line.approvals(), *line.first_votes(risk))})
+    first, second = line.votes(risk)
+    # A delta run is no approval of its own: it counts together with the very vote beside it, and with no other one.
+    stands_on = [first, second] if first and first["body"]["mode"] == "delta" else line.approvals()
+    reviews = sorted({r["id"] for r in stands_on})
     waivers = sorted(w["id"] for w in line.waivers if line.same_tree(w))
     return reviews, sorted(policy.gate_evidence(situation, risk)), waivers
 
@@ -217,9 +219,9 @@ def _check_pr_target(adapter: forge.Forge, base_short: str, branch: str, req: Sh
     return "create", None, None, []
 
 
-def _commit_defaults(repo: gitio.Repo, data: dict, req: ShipRequest) -> tuple:
+def _commit_defaults(repo: gitio.Repo, data: dict, req: ShipRequest, body: bytes | None) -> tuple:
     """(title, body) of a new PR: as the caller gives them, and else as the commit has them when the branch has only one."""
-    title, body = req.title, ship_scan.read_body(req.body, req.body_file)
+    title = req.title
     if req.update_pr is not None or len(data["commits"]) != 1 or (title.strip() and body is not None):
         return title, body
     subject, _, rest = gitio.git(repo.root, "log", "-1", "--no-show-signature", "--format=%s%x00%b", data["head_sha"], "--").partition(b"\0")
@@ -296,13 +298,33 @@ def _plan_digest(plan: dict) -> str:
     return sha256(canonical({key: plan[key] for key in BINDING_KEYS}))
 
 
-def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest, adapter: forge.Forge | None,
-                   saved: dict | None = None, direct: bool = False) -> tuple:
-    """Validate everything and return (plan_dict, subject, client, existing_pr, base_short, raw_push_url, title, body_bytes)."""
-    _confirm_overlap(repo, store, req, saved)
+def _check_clean(repo: gitio.Repo) -> None:
     dirty = gitio.dirt(repo.root)
     if dirty:
         raise SwarmError("worktree_dirty", "worktree is not clean: %s" % dirty)
+
+
+def _check_expiry(saved: dict | None) -> None:
+    if saved is not None and base.now_ns() > saved["expires_ns"]:
+        raise DeliveryError("plan_expired", "plan %s expired; run ship --plan to create a fresh plan" % saved["plan_digest"][:12])
+
+
+def _check_unmoved(repo: gitio.Repo, saved: dict | None, head_sha: str) -> None:
+    """Refuse when what was checked is not what is here any more. The checks ask the forge, and that can take its time."""
+    head = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if head != head_sha:
+        raise DeliveryError("plan_drift", "HEAD moved from %s to %s while it was checked; ship again" % (head_sha[:12], head[:12] or "nothing"))
+    _check_clean(repo)
+    _check_expiry(saved)
+
+
+def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest, adapter: forge.Forge | None,
+                   direct: bool = False) -> tuple:
+    """Validate everything and return (plan_dict, saved_plan, subject, client, existing_pr, base_short, raw_push_url, title, body_bytes)."""
+    given = ship_scan.read_body(req.body, req.body_file)  # before all else: stdin can take for ever, and what was looked up before is old then
+    saved = _load_saved_plan(store, req.expect_plan)
+    _confirm_overlap(repo, store, req, saved)
+    _check_clean(repo)
     legacy = forge.legacy_push_gate_paths(repo)
     if legacy:
         raise DeliveryError(
@@ -321,7 +343,7 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     if verdict.holds:
         texts = "".join("\n  %s: %s" % (hold.code, hold.text) for hold in verdict.holds)
         raise SwarmError(verdict.holds[0].code, "%d holds:%s" % (len(verdict.holds), texts))
-    title, body_bytes = _commit_defaults(repo, data, req)
+    title, body_bytes = _commit_defaults(repo, data, req, given)
     labels = tuple(sorted(set(req.labels)))
     scan_report = ship_scan.scan_range(
         repo, data["merge_base"], data["head_sha"], branch=branch, title=title, body_bytes=body_bytes, labels=labels,
@@ -359,7 +381,7 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     wrong = schema.check(plan, "plan.schema.json")
     if wrong:
         raise SwarmError("internal", "ship plan invalid: %s" % "; ".join(wrong[:3]))
-    return plan, subject, client, existing, base_short, raw_push_url, title, body_bytes
+    return plan, saved, subject, client, existing, base_short, raw_push_url, title, body_bytes
 
 
 def create_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest,
@@ -371,7 +393,10 @@ def create_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: Sh
     return plan
 
 
-def _load_saved_plan(store: receipts.Store, digest: str) -> tuple:
+def _load_saved_plan(store: receipts.Store, digest: str | None) -> dict | None:
+    """The plan that the caller has looked at, or None when they name none."""
+    if digest is None:
+        return None
     if not re.match(r"^[0-9a-f]{64}\Z", digest):
         raise SwarmError("usage", "--expect-plan must be a 64-hex SHA-256 digest")
     path = os.path.join(_plans_dir(store), digest + ".json")
@@ -382,9 +407,8 @@ def _load_saved_plan(store: receipts.Store, digest: str) -> tuple:
         raise DeliveryError("plan_drift", "no saved plan matches %s; run ship --plan first" % digest[:12])
     if not isinstance(saved, dict) or schema.check(saved, "plan.schema.json") or saved.get("plan_digest") != digest:
         raise DeliveryError("plan_drift", "saved plan %s is invalid; re-plan first" % digest[:12])
-    if base.now_ns() > saved["expires_ns"]:
-        raise DeliveryError("plan_expired", "plan %s expired; run ship --plan to create a fresh plan" % digest[:12])
-    return saved, path
+    _check_expiry(saved)
+    return saved
 
 
 def _required_check_names_ok(checks: forge.RequiredChecks) -> bool:
@@ -512,13 +536,13 @@ def _check_expected(req: ShipRequest, saved: dict | None, live: dict) -> None:
 def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest,
                  adapter: forge.Forge | None = None) -> tuple:
     """Check everything, push once, create/update PR, and write an immutable `shipped` receipt. Only --expect-plan needs a saved plan."""
-    saved, saved_path = _load_saved_plan(store, req.expect_plan) if req.expect_plan is not None else (None, None)
-    live_plan, subject, client, existing, base_short, raw_push_url, title, body_bytes = _evaluate_plan(
-        repo, store, settings, req, adapter, saved, direct=saved is None,
+    live_plan, saved, subject, client, existing, base_short, raw_push_url, title, body_bytes = _evaluate_plan(
+        repo, store, settings, req, adapter, direct=req.expect_plan is None,
     )
     _check_expected(req, saved, live_plan)
     auto_disabled = _disable_auto_if_active(client, existing)
     try:
+        _check_unmoved(repo, saved, live_plan["head_sha"])
         _push_ref(repo, raw_push_url, live_plan["branch"], live_plan["head_sha"], live_plan["expected_old_remote_sha"])
     except SwarmError:
         if auto_disabled and existing is not None:
@@ -541,9 +565,9 @@ def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: S
         "overlap_waived": bool(live_plan["overlap_waived"]),
     }
     receipt_path = outcome.append_delivery(store, "shipped", subject.data, body)
-    if saved_path:
-        with contextlib.suppress(OSError):
-            os.unlink(saved_path)
+    if saved is not None:
+        with contextlib.suppress(OSError, SwarmError):
+            os.unlink(os.path.join(_plans_dir(store), saved["plan_digest"] + ".json"))
     if auto_err:
         raise DeliveryError("pr_state_invalid", "pushed PR #%d but auto-merge failed: %s" % (pr.number, auto_err), receipt=receipt_path)
     return body, receipt_path

@@ -19,6 +19,7 @@ WAIVABLE = frozenset((
     "gates_missing", "rework_cap", "run_cap", "risk_floor", "architect_missing",
 ))
 NAMED = frozenset(("claude", "gemini", "openai"))
+DELTA_PROMPT = "prompt/delta.md"  # in input_sha256 of a delta run that was asked to read the whole change, as none was before v1.1
 
 
 @dataclass
@@ -75,6 +76,7 @@ class Lineage:
         self.all = [r for r in about if relates(r["subject"], self.now, r["id"] in situation.delivered_ids)]
         self.started, self.reviews, self.waivers = ([r for r in self.all if r["kind"] == kind] for kind in ("started", "review", "waiver"))
         self.started_by_id = {run["id"]: run for run in self.started}
+        self.full_deltas = {run["id"] for run in self.started if DELTA_PROMPT in run["body"].get("input_sha256", ())}
         self.authors = {family for run in self.started for family in run["body"]["authors"]}
 
     def same_tree(self, receipt: dict) -> bool:
@@ -134,14 +136,17 @@ class Lineage:
         """Latest blocking review start from another tree: reverting back to an earlier tree cannot reuse its pre-rework approval."""
         return max((self._started_ns(r) for r in self.reviews if not self.same_tree(r) and blocking(r)), default=0)
 
+    def _is_whole(self, review: dict) -> bool:
+        """Whether a review looked at all of the change, from where that begins now."""
+        return review["body"]["reviewed_from"] == self.now["merge_base"] == review["subject"]["merge_base"]
+
     def _approves(self, review: dict, partial: bool) -> bool:
         body = review["body"]
-        whole = body["reviewed_from"] == self.now["merge_base"] == review["subject"]["merge_base"]
         return (
             # A delta run knows what was found, so it settles that, and approves nothing.
             body["outcome"] == "approved" and body["mode"] == "blind" and self.same_tree(review)
             and self._started_ns(review) > self._rework_ns()
-            and whole != partial and not body["coverage"]["unread"]
+            and self._is_whole(review) != partial and not body["coverage"]["unread"]
         )
 
     def approvals(self) -> list:
@@ -177,25 +182,23 @@ class Lineage:
         """Blind approvals of another named family than the one of the first vote."""
         return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._codex_allowed(r)]
 
-    def _is_exact(self, review: dict, mode: str) -> bool:
-        """Whether a run of the CLI has read every changed file for certain, from where the change begins now."""
-        body, base = review["body"], self.now["merge_base"]
-        if (body["source"], body["mode"], body["read_evidence"]) != ("cli", mode, "tool_exact") or body["coverage"]["unread"]:
-            return False
-        return body["reviewed_from"] == base == review["subject"]["merge_base"]
+    def _whole_second_votes(self, family: str) -> list:
+        """Those of them that saw all of the change. Beside a delta run a part does not do, also when the user has let it go."""
+        return [vote for vote in self.second_votes(family) if self._approves(vote, partial=False)]
 
     def blind_anchor(self) -> dict | None:
-        """The latest blind review by the CLI, of whatever tree, that a delta run may build on. When that one wants a redesign there
-        is none: what an older one has seen is about an approach that is given up."""
-        last = max((r for r in self.reviews if self._is_exact(r, "blind") and r["body"]["outcome"] not in FAILED), key=self._started_ns, default=None)
-        return last if last and last["body"]["outcome"] != "redesign_required" else None
+        """The latest blind review by the CLI, of whatever state of this work, when a delta run may build on it. There is none when that
+        one began from another merge base or wants a redesign: an older one that would fit does not know what it has seen."""
+        last = max((r for r in self.reviews if _is_exact(r, "blind")), key=self._started_ns, default=None)
+        return last if last and self._is_whole(last) and last["body"]["outcome"] != "redesign_required" else None
 
     def _settles(self, review: dict) -> bool:
-        """Whether a delta run approves this very tree without a gap, and a second family does so blindly. No waiver stands in for that."""
+        """Whether a delta run approves this very tree without a gap, and a second family does so blindly. No waiver stands in for that,
+        and neither does a run that was only asked about the old findings."""
         body = review["body"]
-        fits = self._is_exact(review, "delta") and body["outcome"] == "approved" and body["observed_model"] is not None and not gaps_of(body)
-        return fits and self.same_tree(review) and self._started_ns(review) > self._rework_ns() and any(
-            self._approves(vote, partial=False) for vote in self.second_votes(body["family"]))
+        fits = _is_exact(review, "delta") and body["outcome"] == "approved" and body["observed_model"] is not None and not gaps_of(body)
+        is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
+        return fits and is_full and self._started_ns(review) > self._rework_ns() and bool(self._whole_second_votes(body["family"]))
 
     def settling_votes(self) -> list:
         """The delta runs that do for a first vote on high risk, when little has changed since the blind review that they build on."""
@@ -203,6 +206,16 @@ class Lineage:
         if not anchor or not span or span[0] != anchor["id"] or span[1] > risk_mod.MAX_LINES:
             return []
         return [review for review in self.reviews if self._settles(review)]
+
+    def votes(self, risk: str) -> tuple:
+        """(first, second): the votes that are relied on, None for one that is missing or that the risk does not ask for. Whatever is
+        said of a vote, its gaps as well as its name, is said of these."""
+        first = _best(self.first_votes(risk))
+        if risk != "high":
+            return first, None
+        if first and first["body"]["mode"] == "delta":
+            return first, _best(self._whole_second_votes(first["body"]["family"]))
+        return first, _best(self.second_votes(first["body"]["family"] if first else "claude"))
 
     def is_settled(self, risk: str) -> bool:
         """Whether this very tree has every vote that its risk needs, and no finding is open."""
@@ -216,6 +229,13 @@ def gaps_of(body: dict) -> list:
     return ["%s (%s)" % (gap["path"], gap["reason"]) for gap in body["coverage"]["not_checkable"]] + said
 
 
+def _is_exact(review: dict, mode: str) -> bool:
+    """Whether a run of the CLI has read every changed file for certain, and came to a verdict."""
+    body = review["body"]
+    is_read = (body["source"], body["mode"], body["read_evidence"]) == ("cli", mode, "tool_exact") and not body["coverage"]["unread"]
+    return is_read and body["outcome"] not in FAILED
+
+
 def _best(votes: list):
     """The vote that is relied on: the one with the fewest gaps, and of those the latest."""
     return min(reversed(votes), key=lambda review: len(gaps_of(review["body"]))) if votes else None
@@ -223,26 +243,22 @@ def _best(votes: list):
 
 def _review_holds(line: Lineage, risk: str):
     """What is missing of the votes, but for what the user has waived."""
-    first = _best(line.first_votes(risk))
+    first, second = line.votes(risk)
     if line.partial() and not line.waived("partial_review") and not first:
         yield Hold("partial_review", "this tree was approved, but for a change that began elsewhere; review the whole change")
     if not first and not line.waived("review_missing"):
         wanted = "a fresh blind review by the CLI" + ("" if risk == "high" else ", or by a host of another family than the authors")
         yield Hold("review_missing", "nothing approves this very tree yet; it needs %s" % wanted)
-    second = None
-    if risk == "high":
-        second = _best(line.second_votes(first["body"]["family"] if first else "claude"))
-        if not second and not line.waived("second_family_missing"):
-            yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models")
+    if risk == "high" and not second and not line.waived("second_family_missing"):
+        yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models")
     gaps = sorted({gap for vote in (first, second) if vote for gap in gaps_of(vote["body"]) if not line.is_gap_waived(gap, vote)})
     if gaps:
         yield Hold("coverage_gap", "the approval says nothing about: %s" % "; ".join(gaps), tuple(gaps))
 
 
 def _notes_on_votes(line: Lineage, risk: str):
-    first = _best(line.first_votes(risk))
-    second = _best(line.second_votes(first["body"]["family"])) if first and risk == "high" else None
-    if second and {first["body"]["family"], second["body"]["family"]} <= line.authors:
+    first, second = line.votes(risk)
+    if first and second and {first["body"]["family"], second["body"]["family"]} <= line.authors:
         yield "independence: session_only (both families wrote parts of the change, in other sessions)"
     if first and first["body"]["mode"] == "delta":
         anchor, lines = line.situation.delta_span
@@ -250,9 +266,8 @@ def _notes_on_votes(line: Lineage, risk: str):
 
 
 def _model_notes(line: Lineage, risk: str) -> list:
-    first = _best(line.first_votes(risk))
-    second = _best(line.second_votes(first["body"]["family"])) if first and risk == "high" else None
-    votes = [v for v in (first, second) if v] or [r for r in line.reviews if line.same_tree(r)][-2:]
+    first, second = line.votes(risk)
+    votes = [v for v in (first, second) if v] if first else [r for r in line.reviews if line.same_tree(r)][-2:]
     seen, out = set(), []
     for vote in votes:
         body = vote["body"]
@@ -315,15 +330,25 @@ def covers(link: dict, now: dict, cutoff: int) -> bool:
     return any(ref in (None, now["target_ref"]) and at > cutoff for ref, at in times)
 
 
+def _unlinked_designs(line: Lineage, made: set) -> list:
+    """The receipts of designs from before there were links, when they are for this target and after the last delivery. One that has a
+    link was asked by that: when it does not cover this change, for being made for another target, the receipt does not either."""
+    linked = {link.get("run_id") for link in line.situation.design_links}
+    return [r for r in line.all if r["id"] in made - linked and r["subject"]["target_ref"] == line.now["target_ref"]
+            and r["created_ns"] > line.situation.design_cutoff]
+
+
 def _matched_design(line: Lineage) -> tuple | None:
-    """Return (run_id, label, retroactive) for the latest linked architect design, or None."""
+    """Return (run_id, label, retroactive) for the latest linked architect design, or None. A link alone is none: without a receipt of
+    a run that succeeded nobody knows of a design."""
     now = line.now
-    links = [l for l in line.situation.design_links if covers(l, now, line.situation.design_cutoff)]
+    made = {r["id"] for r in line.situation.receipts if r["kind"] == "architect" and r["body"]["outcome"] == "ok"}
+    links = [l for l in line.situation.design_links if l.get("run_id") in made and covers(l, now, line.situation.design_cutoff)]
     if links:
         best = max(links, key=lambda l: l.get("created_ns", 0))
         retro = (best.get("mode") == "rework" or bool(best.get("had_diff"))) and best.get("head_sha") != now["merge_base"]
         return best["run_id"], best.get("output_path") or best.get("mode") or "architect", retro
-    archs = [r for r in line.all if r["kind"] == "architect" and r["body"]["outcome"] == "ok"]
+    archs = _unlinked_designs(line, made)
     if archs:
         best = archs[-1]
         return best["id"], best["body"].get("output_path") or "architect", True
@@ -444,7 +469,7 @@ def gate_evidence(situation: Situation, risk: str) -> list:
     return found
 
 
-def _waived_gates(line: Lineage) -> set:
+def waived_gates(line: Lineage) -> set:
     """The user let a gate go as it was declared then, and for a merge with the target as it was then."""
     then = (line.situation.config_oid, line.now["target_tip"])
     waivers = [w for w in line.waived("gates_missing") if (w["body"].get("config_oid"), w["subject"]["target_tip"]) == then]
@@ -453,7 +478,7 @@ def _waived_gates(line: Lineage) -> set:
 
 def _gates(line: Lineage, risk: str) -> tuple:
     """([Hold], notes) of the gates that the target branch declares, or the user for this computer."""
-    now, waived = line.situation, _waived_gates(line)
+    now, waived = line.situation, waived_gates(line)
     needed = {name: gate for name, gate in now.gates.items() if gate["required_for"] == "all" or risk == "high"}
     if risk == "high" and not now.gates and now.gates_policy != "ci_only" and "*" not in waived:
         return [Hold("gates_missing", "no_base_gates: the target branch declares no gate, so nothing was tested; only the user can declare "

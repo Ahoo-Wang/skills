@@ -9,7 +9,7 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 
-from ahoo_swarm import base, gitio, leak, receipts, schema
+from ahoo_swarm import base, gitio, leak, receipts, risk, schema
 from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 MAX_INPUT = 1024 * 1024
@@ -43,6 +43,24 @@ def _norm_key(path: str) -> str:
 
 def _rule_matches(rel_path: str, rule: str) -> bool:
     return rel_path.startswith(rule) if rule.endswith("/") else rel_path == rule
+
+
+def _glob_reach(pattern: str) -> str:
+    """The directory that holds all that a glob can match, or the very path when it has no wildcard. As in risk.glob_regex a
+    bracket is none: it stands for itself, as in routes/[id]/."""
+    wildcard = re.search(r"[*?]", pattern)
+    return "".join(pattern[:wildcard.start()].rpartition("/")[:2]) if wildcard else pattern
+
+
+def rule_meets_glob(rule: str, pattern: str, contract: Contract) -> bool:
+    """Whether a rule of a contract lets in something that a glob stands for: it lies in what the glob matches, or it is a
+    directory around that, of which the contract does not forbid that very part."""
+    low, pattern = rule.lower(), pattern.lower()
+    glob, reach = risk.glob_regex(pattern), _norm_key(_glob_reach(pattern))
+    if glob.search(low) or (low.endswith("/") and glob.search(low + "x")):
+        return True
+    around = low.endswith("/") and reach.startswith(_norm_key(low))
+    return around and not any(_rule_matches(reach, _norm_key(other)) for other in contract.forbidden_paths)
 
 
 def is_safe_relpath(path: str, allow_dir_prefix: bool = False) -> bool:
@@ -402,13 +420,42 @@ def link_design_implement(store: receipts.Store, design_id: str, entry: dict, fa
         return save_design_link(store, design_id, rec)
 
 
+def work_run_path(store: receipts.Store, run_id: str) -> str:
+    return os.path.join(store.folder, "work-runs", run_id + ".json")
+
+
 def save_work_run(store: receipts.Store, run_id: str, record: dict) -> str:
     return _write_sidecar(store, "work-runs", run_id + ".json", record)
 
 
 def delete_work_run(store: receipts.Store, run_id: str) -> None:
     with contextlib.suppress(OSError):
-        os.unlink(os.path.join(store.folder, "work-runs", run_id + ".json"))
+        os.unlink(work_run_path(store, run_id))
+
+
+def contract_of_run(record: dict, now: Contract) -> Contract | None:
+    """The contract that a run was started under, by its own record. An older record holds no more than the digest: then it is the
+    contract of `now` when that has the same, and else one that nobody knows any more."""
+    if "contract" not in record:
+        return now if record.get("contract_sha256") == now.digest else None
+    given = record["contract"] if isinstance(record["contract"], dict) else {}
+    allowed, forbidden = given.get("allowed_paths"), given.get("forbidden_paths")
+    if not all(isinstance(rules, list) and all(isinstance(rule, str) for rule in rules) for rules in (allowed, forbidden)):
+        return None
+    return Contract(tuple(allowed), tuple(forbidden), (), str(record.get("contract_sha256")))
+
+
+def crashed_scope(record: dict, touched: list, now: Contract) -> list:
+    """[(code, text)] when a run that crashed went beyond its own contract, or else beyond the one of the run that takes over from
+    it: a wider one must not make good afterwards what that run was not allowed."""
+    own = contract_of_run(record, now)
+    if own is None:
+        return [("scope_violation", "it ran under another contract, and its record does not say what that allowed")]
+    for whose, rules in (("its own contract", own), ("the contract of this run", now)):
+        violating = [path for path in touched if not rules.allows(path)]
+        if violating:
+            return [("scope_violation", "out-of-scope paths: %s (by %s)" % (", ".join(violating[:10]), whose))]
+    return []
 
 
 def load_work_runs(store: receipts.Store) -> list:

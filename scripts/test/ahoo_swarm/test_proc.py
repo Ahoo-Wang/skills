@@ -125,7 +125,50 @@ class Streams(TempCase):
             self.assertEqual(signal.getsignal(number), before)
 
     def test_what_cannot_be_started(self):
-        self.assertRaisesCode("backend_missing", proc.stream, [os.path.join(self.tmp, "nothing")], self.tmp, {}, Kept(), 1.0)
+        started = []
+        self.assertRaisesCode("backend_missing", proc.stream, [os.path.join(self.tmp, "nothing")], self.tmp, {}, Kept(), 1.0, on_start=started.append)
+        self.assertEqual(started, [])
+
+    def test_who_keeps_a_record_is_told_the_group_of_the_child_before_that_gets_its_text(self):
+        started = []
+
+        def note(group):
+            time.sleep(0.5)  # for as long as this takes, the child waits
+            started.append((group, time.time()))
+
+        done, out = self.run_it("import os, sys, time; sys.stdin.read(); print(os.getpgrp(), time.time())", data=b"x", on_start=note)
+        [(group, at)], (own, read_at) = started, out.split()
+        self.assertEqual((done.exit, int(own)), (0, group))
+        self.assertGreaterEqual(float(read_at), at)
+
+    def test_a_child_that_nobody_can_record_does_not_go_on(self):
+        started = []
+
+        def fail(group):
+            started.append(group)
+            raise OSError("the disk is full")
+
+        self.assertRaises(OSError, self.run_it, "import time; time.sleep(60)", on_start=fail)
+        self.assertFalse(proc.group_alive(started[0]))
+
+
+class Groups(TempCase):
+    def test_whether_a_group_is_alive(self):
+        child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        try:
+            self.assertTrue(proc.group_alive(child.pid))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertFalse(proc.group_alive(child.pid))
+
+    def test_a_number_that_names_no_group_is_none(self):
+        for number in (0, -1, -os.getpgrp()):
+            self.assertFalse(proc.group_alive(number), number)
+
+    def test_one_that_may_not_be_asked_counts_as_alive(self):
+        with mock.patch.object(proc.os, "killpg", side_effect=PermissionError):
+            self.assertTrue(proc.group_alive(4242))
 
 
 class Logs(TempCase):
@@ -140,6 +183,14 @@ class Logs(TempCase):
         log.feed(b"two\n")
         log.close()
         self.assertEqual((self.content(log), log.size, log.digest.hexdigest()), (b"one\n", 4, hashlib.sha256(b"one\n").hexdigest()))
+
+    def test_what_it_was_given_is_in_the_file_at_once(self):
+        """However little it is: this process may be killed the moment after, and with it goes every buffer."""
+        log = proc.Log(os.path.join(self.tmp, "log"))
+        self.addCleanup(log.close)
+        for text in (b"one\n", b"one\ntwo\n"):
+            log.feed(text[-4:])
+            self.assertEqual(self.content(log), text)
 
     def test_the_limit(self):
         log = proc.Log(os.path.join(self.tmp, "log"), limit=6)

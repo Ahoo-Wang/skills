@@ -382,6 +382,20 @@ class Clean(RepoCase):
         with environment(GIT_CONFIG_GLOBAL=config):
             self.assertEqual(self.dirt(), "")
 
+    def test_the_paths_that_are_not_committed(self):
+        self.assertEqual(gitio.dirty_paths(self.repo), [])
+        self.put(os.path.join(self.repo, "src/app.py"), "changed\n")
+        for name in ("new/a b.txt", "new/deeper/\u00fc -> x.txt"):
+            self.put(os.path.join(self.repo, name), "x")
+        new = ["new/a b.txt", "new/deeper/\u00fc -> x.txt", "src/app.py"]
+        self.assertEqual(gitio.dirty_paths(self.repo), new)
+        # A rename is of interest to who works on the old name, and to who works on the new one.
+        self.git("mv", "docs/a.md", "docs/b.md")
+        for renames in ("true", "copies", "false"):
+            self.git("config", "status.renames", renames)
+            self.assertEqual(gitio.dirty_paths(self.repo), ["docs/a.md", "docs/b.md", *new])
+        self.assertEqual(gitio.dirty_paths(os.path.join(self.repo, "docs")), ["docs/a.md", "docs/b.md", *new], "from the root, wherever one stands")
+
 
 class Objects(RepoCase):
     def test_a_file_of_a_commit(self):

@@ -2,6 +2,7 @@ from __future__ import annotations
 # One review from the first check to its receipt: by a backend that is started here, or by the host, which takes a snapshot
 # with it and brings back a report. Everything before the admission costs nothing and leaves nothing behind.
 
+import functools
 import os
 import re
 import shlex
@@ -143,10 +144,15 @@ def read_inputs(task: str | None, contract: str | None, attached: list, prompt: 
     return found
 
 
+@functools.lru_cache(maxsize=None)  # an update of the plugin during a run must not part the words from what the receipt says of them
+def _template(name: str) -> bytes:
+    with open(os.path.join(PROMPTS, name), "rb") as handle:
+        return handle.read()
+
+
 def _prompt(order: Order) -> str:
     """The words of the skill, and after them only what the caller has added."""
-    with open(os.path.join(PROMPTS, "delta.md" if order.mode == "delta" else "review.md"), encoding="utf-8") as handle:
-        text = handle.read().rstrip("\n") + "\n"
+    text = _template("delta.md" if order.mode == "delta" else "review.md").decode("utf-8").rstrip("\n") + "\n"
     if order.backend == "codex":
         text += (
             "\n## Reading files with shell commands\n\n"
@@ -177,12 +183,15 @@ def _snapshot(place: Place, order: Order, root: str, run_id: str, prior: list) -
 
 def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, source: str, destination: str, seconds: int) -> dict:
     deadline = base.now_ns() + seconds * 10**9 + (CLI_SLACK_NS if source == "cli" else 0)
+    digests = {name: sha256(data) for name, data in order.inputs.items()}
+    if order.mode == "delta":
+        digests[policy.DELTA_PROMPT] = sha256(_template("delta.md"))
     return {
         "source": source, "mode": order.mode, "backend": "host" if source == "host" else order.backend,
         "destination": destination, "authors": order.authors, "declared_risk": place.situation.declared or "routine",
         "effective_risk": risk, "requested_model": order.model, "requested_effort": order.effort, "timeout_sec": seconds,
         "deadline_ns": deadline, "view_path": index.root, "view_token_sha256": sha256(index.token.encode("ascii")),
-        "input_sha256": {name: sha256(data) for name, data in order.inputs.items()}, "prior_uids": list(index.prior_uids),
+        "input_sha256": digests, "prior_uids": list(index.prior_uids),
     }
 
 

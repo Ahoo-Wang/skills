@@ -298,15 +298,22 @@ class History:
 
     def add(self, kind, about, body):
         self.count += 1
-        prefix = {"main_broken": "m", "consent": "c", "waiver": "w", "gate": "g", "started": "s", "review": "r"}[kind]
+        prefix = {"main_broken": "m", "consent": "c", "waiver": "w", "gate": "g", "started": "s", "review": "r", "architect": "a"}[kind]
         receipt = {"kind": kind, "id": "%s-%016x" % (prefix, self.count), "created_ns": self.count, "subject": about, "body": body}
         self.receipts.append(receipt)
         return receipt
+
+    def architect(self, about=None, outcome="ok", run_id=None, output_path=None):
+        """The receipt of a design, under a given id when a link has to name it."""
+        made = self.add("architect", about, {"outcome": outcome, "output_path": output_path})
+        made["id"] = run_id or made["id"]
+        return made
 
     def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in"):
         run = self.add("started", about, {
             "source": source, "mode": mode, "backend": "host" if source == "host" else backend,
             "destination": "host" if source == "host" else destination, "authors": list(authors), "declared_risk": risk, "deadline_ns": 1,
+            "input_sha256": {"prompt/delta.md": "0" * 64} if mode == "delta" else {},  # as since v1.1
         })
         self.states[run["id"]] = state
         return run

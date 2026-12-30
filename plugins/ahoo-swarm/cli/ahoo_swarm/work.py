@@ -328,20 +328,31 @@ def _build_claude_argv(binary: str, tools: tuple, mode: str, claude_cfg: dict, m
     return argv
 
 
-def _check_consent_and_probe(repo: gitio.Repo, store: receipts.Store, settings: dict, routing: config.Routing) -> tuple:
-    ledger = store.load()
+def _check_consent(repo: gitio.Repo, ledger: receipts.Ledger, settings: dict, routing: config.Routing) -> None:
     if ledger.corrupt:
         raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
     word = policy.consent_word(ledger.receipts, "claude", routing.destination)
     config.check_consent(settings, repo.trust_roots(), word, routing.destination, backend="claude")
+
+
+def _check_consent_again(repo: gitio.Repo, store: receipts.Store, settings: dict, routing: config.Routing) -> None:
+    """The last thing before a run leaves its first trace: while all was made ready, the user may have taken back the consent."""
+    with store.locked():
+        _check_consent(repo, store._load_unlocked(), settings, routing)
+
+
+def _check_consent_and_probe(repo: gitio.Repo, store: receipts.Store, settings: dict, routing: config.Routing) -> tuple:
+    ledger = store.load()
+    _check_consent(repo, ledger, settings, routing)
     backend = backends.get("claude")
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
         backend.probe(settings["claude"], routing, folder)
     return backend, ledger
 
 
-def _architect_snapshot(repo: gitio.Repo, order: ArchitectOrder, root: str, run_id: str, settings: dict, inputs: dict) -> tuple:
-    """Export .git-free read-only snapshot and run pre-disclosure secret scan. Returns (subject_or_None, index)."""
+def _architect_snapshot(repo: gitio.Repo, order: ArchitectOrder, root: str, run_id: str, settings: dict, inputs: dict, head: str) -> tuple:
+    """Export .git-free read-only snapshot and run pre-disclosure secret scan. Without a change it shows the commit `head`.
+    Returns (subject_or_None, index)."""
     subject = None
     if order.base_ref is not None:
         try:
@@ -361,7 +372,6 @@ def _architect_snapshot(repo: gitio.Repo, order: ArchitectOrder, root: str, run_
         index = exporter.export(run_id, settings["review"], inputs, [])
         names = [entry.path for entry in exporter.entries] + sorted(exporter.changed)
     else:
-        head = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
         if not head:
             raise SwarmError("empty_change", "repository has no commits yet")
         index, names = view.export_tree(repo, head, root, run_id, settings["review"], inputs)
@@ -459,16 +469,20 @@ def _safe_target_ref(repo: gitio.Repo, base_ref: str | None) -> str | None:
         return None
 
 
-def _record_architect_design(repo: gitio.Repo, store: receipts.Store, order: ArchitectOrder,
-                             subject, run_id: str, out_path: str | None) -> None:
-    branch = subject.data["branch"] if subject else (gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None)
-    head_sha = subject.data["head_sha"] if subject else gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    target_ref = subject.data["target_ref"] if subject else _safe_target_ref(repo, order.base_ref)
-    work_ops.save_design_link(store, run_id, {
-        "schema_version": 1, "run_id": run_id, "branch": branch, "target_ref": target_ref,
-        "head_sha": head_sha, "mode": order.mode, "had_diff": subject is not None,
-        "output_path": out_path, "created_ns": base.now_ns(), "implement_links": [],
-    })
+def _design_place(repo: gitio.Repo, base_ref: str | None) -> dict:
+    """What a design is about. Asked before Claude begins: by the time it ends, the worktree may be on another branch."""
+    return {
+        "branch": gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None,
+        "head_sha": gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
+        "target_ref": _safe_target_ref(repo, base_ref),
+    }
+
+
+def _record_architect_design(store: receipts.Store, order: ArchitectOrder, place: dict, had_diff: bool, run_id: str, out_path: str | None) -> None:
+    work_ops.save_design_link(store, run_id, dict(
+        place, schema_version=1, run_id=run_id, mode=order.mode, had_diff=had_diff, output_path=out_path, created_ns=base.now_ns(),
+        implement_links=[],
+    ))
 
 
 def _collect_architect_inputs(order: ArchitectOrder) -> dict:
@@ -485,7 +499,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     """Run strictly read-only Claude architect on a .git-free snapshot and write an immutable `architect` receipt."""
     if order.backend != "claude":
         raise SwarmError("usage", "architect supports only --backend claude")
-    claude_cfg = settings["claude"]
+    place, claude_cfg = _design_place(repo, order.base_ref), settings["claude"]
     limits = config.review_limits(claude_cfg, order.timeout, os.environ)
     inputs = _collect_architect_inputs(order)
     backend, _ = _check_consent_and_probe(repo, store, settings, routing)
@@ -495,9 +509,12 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     view.sweep()
     lease = view.Lease(run_id)
     try:
-        subject, index = _architect_snapshot(repo, order, lease.path, run_id, settings, inputs)
+        subject, index = _architect_snapshot(repo, order, lease.path, run_id, settings, inputs, place["head_sha"])
+        if subject is not None:
+            place = {key: subject.data[key] for key in place}  # the state that is in the snapshot
         prompt_text = _architect_prompt(inputs, has_diff=subject is not None, mode=order.mode)
         argv = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, "architect", claude_cfg, req_model, req_effort, max_usd, read_only=True)
+        _check_consent_again(repo, store, settings, routing)
         log = _WorkLog(store.log_path(run_id), "architect")
         with _run_lock(store, run_id):
             done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
@@ -520,7 +537,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         receipt_path = store.append("architect", subject.data if subject else None, body, receipt_id=run_id)
         if problems:
             raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
-        _record_architect_design(repo, store, order, subject, run_id, out_path)
+        _record_architect_design(store, order, place, subject is not None, run_id, out_path)
         return receipt_path, body, output_text
     finally:
         lease.release()
@@ -658,31 +675,35 @@ def _worktree_lock(store: receipts.Store, wt_id: str):
 
 def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
     """The worktree as it was before a run that crashed. What that run did, by git and by its events, has to pass as that of any other."""
-    rid, before = str(orphan.get("run_id")), {path: tuple(mark) for path, mark in (orphan.get("pre_state") or {}).items()}
+    rid, pgid = str(orphan.get("run_id")), orphan.get("pgid")
+    record = work_ops.work_run_path(store, rid)
+    if claude_backend._is_count(pgid) and proc.group_alive(pgid):  # it still writes, so nothing that is looked at now would hold
+        raise SwarmError("state_locked", "previous implement run %s child process group %d is still running; wait for it or end it, or delete %s when "
+                         "that is another program by now" % (rid, pgid, record))
+    before = {path: tuple(mark) for path, mark in (orphan.get("pre_state") or {}).items()}
     log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
     seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
-    violating = [path for path in sorted({*work_ops.diff_worktree_state(repo, before), *seen.written_paths}) if not contract.allows(path)]
-    problems = _isolation_problems(seen, False) + ([("scope_violation", "out-of-scope paths: %s" % ", ".join(violating[:10]))] if violating else [])
+    touched = sorted({*work_ops.diff_worktree_state(repo, before), *seen.written_paths})
+    problems = _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
     if problems:
         raise SwarmError(problems[0][0], "implement run %s crashed (%s); inspect the worktree, then delete %s to go on without that run" % (
-            rid, "; ".join(text for _, text in problems), os.path.join(store.folder, "work-runs", rid + ".json")))
+            rid, "; ".join(text for _, text in problems), record))
     return before
 
 
-def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool) -> dict:
-    """What to compare with afterwards: with --recover-crashed the state before the first run that crashed, so that its edits count too."""
+def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool) -> tuple:
+    """(what to compare with afterwards, the records of the runs that crashed). With --recover-crashed that is the state before the
+    first of them, so that its edits count too. The records stay for now: until the new run has one, they alone hold that state."""
     orphans = sorted((r for r in work_ops.load_work_runs(store) if r.get("worktree_id") == _worktree_id(repo.root)), key=lambda r: r.get("started_ns") or 0)
-    states = [_state_before(repo, store, orphan, contract) for orphan in orphans]  # of all of them, before any is forgotten
+    states = [_state_before(repo, store, orphan, contract) for orphan in orphans]
     if orphans and pre_state and not recover_crashed:
         raise SwarmError("worktree_dirty", "previous implement run %s crashed without writing a receipt (session_id=%s); inspect/clean the worktree or "
                          "rerun with --recover-crashed" % (orphans[-1].get("run_id", "unknown"), orphans[-1].get("session_id") or "unknown"))
-    for orphan in orphans:
-        say("ahoo-swarm: clearing unfinished implement run %s (session_id=%s)" % (orphan.get("run_id", "?"), orphan.get("session_id") or "unknown"))
-        work_ops.delete_work_run(store, str(orphan.get("run_id")))
-    return states[0] if states and recover_crashed else pre_state
+    return (states[0] if states and recover_crashed else pre_state), orphans
 
 
 def _load_design(ledger: receipts.Ledger, design_id: str | None) -> tuple:
+    """(receipt, text) of the design that was asked for, whose text has to be there just as the architect wrote it."""
     if not design_id:
         return None, b""
     arch = next((r for r in ledger.of("architect") if r["id"] == design_id), None)
@@ -691,7 +712,11 @@ def _load_design(ledger: receipts.Ledger, design_id: str | None) -> tuple:
     if arch["body"]["outcome"] != "ok":
         raise SwarmError("usage", "architect receipt %s did not succeed (%s)" % (design_id, arch["body"]["outcome"]))
     out_path = arch["body"].get("output_path")
-    design_raw = work_ops.read_text_input(out_path) if out_path and os.path.isfile(out_path) else b""
+    if not out_path:
+        raise SwarmError("usage", "architect receipt %s has no design text; run architect again" % design_id)
+    design_raw = work_ops.read_text_input(out_path)
+    if not design_raw.strip() or sha256(design_raw) != arch["body"].get("output_sha256"):
+        raise SwarmError("usage", "the design of %s in %s is empty or not as it was written; run architect again" % (design_id, out_path))
     return arch, design_raw
 
 
@@ -712,9 +737,8 @@ def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset) -> _Wo
     return seen
 
 
-def _rule_matches_any_glob(rule: str, globs: list) -> bool:
-    low = rule.lower()
-    return any(g.search(low) or (low.endswith("/") and g.search(low + "x")) for g in globs)
+def _rule_matches_any_glob(rule: str, patterns: list, contract: work_ops.Contract) -> bool:
+    return any(work_ops.rule_meets_glob(rule, pattern, contract) for pattern in patterns)
 
 
 def _contract_architect_triggers(repo: gitio.Repo, target_tip: str, contract: work_ops.Contract, req: dict) -> list:
@@ -722,8 +746,7 @@ def _contract_architect_triggers(repo: gitio.Repo, target_tip: str, contract: wo
     if not prod_rules:
         return []
     triggers = []
-    globs = [risk.glob_regex(g.lower()) for g in req.get("paths", ())]
-    matched = [r for r in contract.allowed_paths if _rule_matches_any_glob(r, globs)]
+    matched = [r for r in contract.allowed_paths if _rule_matches_any_glob(r, req.get("paths", ()), contract)]
     if matched:
         triggers.append("paths: %s" % ", ".join(matched[:3]))
     units = {risk.unit_of(r + "x" if r.endswith("/") else r) for r in prod_rules}
@@ -821,20 +844,26 @@ def _post_implement_scope(repo: gitio.Repo, pre_state: dict, seen: _WorkStream, 
     return applied_ops, changed_paths, violating, left_behind
 
 
-def _start_work_run(store: receipts.Store, repo: gitio.Repo, wt_id: str, run_id: str,
-                    contract: work_ops.Contract, pre_state: dict, resume_session: str | None):
+def _start_work_run(store: receipts.Store, repo: gitio.Repo, wt_id: str, run_id: str, contract: work_ops.Contract, pre_state: dict,
+                    resume_session: str | None, orphans: list):
+    """Put on record what the next run needs should this one crash, and only then forget the runs that it takes over from. Gives a
+    function that adds to the record what is learned later."""
     start_rec = {
         "schema_version": 1, "run_id": run_id, "worktree_id": wt_id, "worktree_path": os.path.realpath(repo.root),
         "contract_sha256": contract.digest, "pre_state": {k: list(v) for k, v in pre_state.items()},
+        "contract": {"allowed_paths": list(contract.allowed_paths), "forbidden_paths": list(contract.forbidden_paths)},
         "session_id": resume_session, "started_ns": base.now_ns(),
     }
-    work_ops.save_work_run(store, run_id, start_rec)
 
-    def on_session(sid: str) -> None:
-        start_rec["session_id"] = sid
+    def note(**learned) -> None:
+        start_rec.update(learned)
         work_ops.save_work_run(store, run_id, start_rec)
 
-    return on_session
+    note()
+    for orphan in orphans:
+        say("ahoo-swarm: clearing unfinished implement run %s (session_id=%s)" % (orphan.get("run_id", "?"), orphan.get("session_id") or "unknown"))
+        work_ops.delete_work_run(store, str(orphan.get("run_id")))
+    return note
 
 
 def _record_implement_design_link(repo: gitio.Repo, store: receipts.Store, order: ImplementOrder,
@@ -864,7 +893,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     limits, contract, prompt_raw, design_raw, arch_rec, backend, resume_session, cont_index, pre_state = _prepare_implement(
         repo, store, settings, order, routing,
     )
-    pre_state = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed)
+    pre_state, orphans = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed)
     if pre_state and not order.continue_run:
         say("ahoo-swarm: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
     req_model, req_effort = order.model or claude_cfg["model"], order.effort or claude_cfg["effort"]
@@ -872,11 +901,12 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     run_id = base.new_id("i")
     argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, "implement", claude_cfg, req_model, req_effort, max_usd,
                               resume_session=resume_session, read_only=False)
-    on_session = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session)
-    log = _WorkLog(store.log_path(run_id), "implement", on_session=on_session)
+    _check_consent_again(repo, store, settings, routing)
+    note = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session, orphans)
+    log = _WorkLog(store.log_path(run_id), "implement", on_session=lambda sid: note(session_id=sid))
     with _run_lock(store, run_id):
-        done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0],
-                           data=_implement_prompt(contract, prompt_raw, design_raw), idle_sec=limits[1])
+        done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], idle_sec=limits[1],
+                           data=_implement_prompt(contract, prompt_raw, design_raw), on_start=lambda pid: note(pgid=pid))
     seen = _read_work_stream(log.path, repo.root, frozenset(IMPLEMENT_TOOLS))
     problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
         seen, done, limits, "implement", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",

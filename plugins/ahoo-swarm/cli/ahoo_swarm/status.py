@@ -38,8 +38,10 @@ def _armed_main_broken(ledger: receipts.Ledger) -> list:
     ]
 
 
-def _unmerged_shipped(repo: gitio.Repo, deliv: outcome.DeliveryLedger, target_tip: str) -> list:
-    shipped_by_pr = {}
+def _unmerged_shipped(repo: gitio.Repo, deliv: outcome.DeliveryLedger) -> list:
+    """The PRs that are not known to have ended, and whose own target does not have them, as it was fetched last. When that target is
+    not here nobody can tell, and another branch says nothing about it."""
+    shipped_by_pr, tips = {}, {}
     for rec in deliv.of("shipped"):
         b = rec["body"]
         shipped_by_pr[(b["forge"], b["forge_repo"], b["pr_number"])] = rec
@@ -53,7 +55,10 @@ def _unmerged_shipped(repo: gitio.Repo, deliv: outcome.DeliveryLedger, target_ti
         if key in terminal:
             continue
         b = rec["body"]
-        if target_tip and gitio.attempt(repo.root, "merge-base", "--is-ancestor", b["head_sha"], target_tip)[0] == 0:
+        ref = b.get("target_ref") or ""
+        if ref not in tips:
+            tips[ref] = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
+        if tips[ref] and gitio.attempt(repo.root, "merge-base", "--is-ancestor", b["head_sha"], tips[ref])[0] == 0:
             continue
         found.append({
             "pr_number": b["pr_number"], "branch": b["branch"], "head_sha": b["head_sha"],
@@ -85,7 +90,7 @@ def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict,
     entry = {
         "path": wt.path, "branch": wt.branch, "head_sha": wt.head, "bare": wt.bare, "detached": wt.detached,
         "missing": wt.missing, "dirty": "", "ahead": 0, "worktree_id": wt_id,
-        "holds": [], "error": None, "blocking_trees": 0, "rework_limit": policy.REWORK_LIMIT, "changed_paths": [],
+        "holds": [], "error": None, "blocking_trees": 0, "rework_limit": policy.REWORK_LIMIT, "changed_paths": [], "uncommitted": [],
         "active_implement_lock": ("wt-" + wt_id + ".lock") in active_locks,
         "crashed_work_run": crashed_by_wt.get(wt_id),
     }
@@ -93,6 +98,8 @@ def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict,
         return entry
     try:
         entry["dirty"] = gitio.dirt(wt.path)
+        if entry["dirty"]:  # work that overlaps with that of others as well, also before the first commit of a branch
+            entry["changed_paths"] = entry["uncommitted"] = gitio.dirty_paths(wt.path)
         wt_repo = gitio.open_repo(wt.path)
         _, tip = gitio.resolve_target(wt_repo, base_ref)
         entry["ahead"] = _ahead_count(wt_repo.root, tip, wt.head)
@@ -102,15 +109,23 @@ def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict,
         if error.exit == base.CONFIG:
             raise  # settings that count for every worktree alike
         if error.code != "empty_change":
-            entry.update(holds=None, error=error.code)  # nobody knows what holds it, which is not the same as nothing
+            # Nobody knows what holds it, which is not the same as nothing. Nor is it compared, and a part of its paths would look so.
+            entry.update(holds=None, error=error.code, changed_paths=[])
         return entry
     verdict = policy.evaluate(situation)
     line = policy.Lineage(situation)
     entry["holds"] = [{"code": h.code, "text": h.text} for h in verdict.holds]
     entry["blocking_trees"] = _blocking_trees(line)
     entry["rework_limit"] = policy.REWORK_LIMIT + line.raises("rework_cap")
-    entry["changed_paths"] = sorted(c["path"] for c in subject.data["changed"])
+    entry["changed_paths"] = sorted({*entry["uncommitted"], *(c["path"] for c in subject.data["changed"])})
     return entry
+
+
+def _stands_on(repo: gitio.Repo, high: dict, low: dict, shared: list) -> bool:
+    """Whether one worktree has all that was done to these paths in another one. What is not committed there is nowhere else."""
+    if not high["head_sha"] or not low["head_sha"] or set(low["uncommitted"]).intersection(shared):
+        return False
+    return gitio.attempt(repo.root, "merge-base", "--is-ancestor", low["head_sha"], high["head_sha"])[0] == 0
 
 
 def _overlaps(repo: gitio.Repo, worktrees: list) -> list:
@@ -122,13 +137,9 @@ def _overlaps(repo: gitio.Repo, worktrees: list) -> list:
             shared = sorted(left_set & set(right["changed_paths"]))
             if not shared:
                 continue
-            stacked = bool(left["head_sha"] and right["head_sha"]) and (
-                gitio.attempt(repo.root, "merge-base", "--is-ancestor", left["head_sha"], right["head_sha"])[0] == 0
-                or gitio.attempt(repo.root, "merge-base", "--is-ancestor", right["head_sha"], left["head_sha"])[0] == 0
-            )
             found.append({
                 "worktrees": [left["branch"] or left["path"], right["branch"] or right["path"]],
-                "paths": shared, "stacked": stacked,
+                "paths": shared, "stacked": _stands_on(repo, right, left, shared) or _stands_on(repo, left, right, shared),
             })
     return found
 
@@ -199,12 +210,15 @@ def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: s
         _inspect_worktree(wt, store, settings, ledger, base_ref, active_set, crashed_by_wt)
         for wt in gitio.list_worktrees(repo.root)
     ]
+    overlaps = _overlaps(repo, wts)
+    for wt in wts:
+        del wt["uncommitted"]  # that was for the comparison; `dirty` and `changed_paths` say it to others
     report = {
         "repo_id": store.repo_id, "target_ref": target_ref, "target_tip": target_tip,
         "worktrees": wts, "locks": locks, "work_runs": work_runs,
         "main_broken": _armed_main_broken(ledger),
-        "unmerged_shipped": _unmerged_shipped(repo, deliv, target_tip),
-        "overlaps": _overlaps(repo, wts),
+        "unmerged_shipped": _unmerged_shipped(repo, deliv),
+        "overlaps": overlaps,
         "uncompared": [{"worktree": wt["branch"] or wt["path"], "error": wt["error"]} for wt in wts if wt["error"]],
         "corrupt_receipts": ledger.corrupt + deliv.corrupt,
     }

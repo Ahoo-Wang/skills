@@ -338,6 +338,12 @@ def dirt(root: str) -> str:
     return ""
 
 
+def dirty_paths(root: str) -> list:
+    """The paths that `dirt` counts as changed or untracked. A rename gives both of its names, as two paths of their own."""
+    status = git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none", user_config=True)
+    return sorted({text(row[3:]) for row in status.split(b"\0")[:-1]})
+
+
 def list_tree(root: str, commit: str) -> list:
     found = []
     for row in git(root, "ls-tree", "-rlz", "--full-tree", commit).split(b"\0")[:-1]:

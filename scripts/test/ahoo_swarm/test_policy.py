@@ -3,7 +3,7 @@ import unittest
 
 from _support import REASON, History, TempCase, finding, gap, oid, subject, uid_of
 
-from ahoo_swarm import config, policy
+from ahoo_swarm import config, policy, ship
 from ahoo_swarm.policy import Situation, evaluate, prelaunch, relates
 from ahoo_swarm.receipts import with_earlier_states
 
@@ -378,6 +378,27 @@ class Delta(unittest.TestCase):
         history, made = settled((3, "redesign_required"), (1, "changes_requested"))
         self.assertEqual(self.held(history, made[1]), [], "the later one, by when it began, has looked at the new approach")
 
+    def test_an_older_blind_run_does_not_stand_in_for_the_latest(self):
+        """That one began from another merge base or wants a redesign. The one before it would fit, and does not know what it has seen."""
+        for more in ({"about": subject(3, base=200)}, {"about": subject(3, base=200), "outcome": "redesign_required"},
+                     {"about": subject(3), "outcome": "redesign_required"}):
+            history, first, _ = self.reworked()
+            self.assertEqual(self.held(history, first), [])
+            history.review(**more)
+            self.assertIsNone(policy.Lineage(situation(history, subject(2))).blind_anchor(), more)
+            self.assertEqual(self.held(history, first), ["review_missing"], more)
+
+    def test_a_delta_run_that_was_only_asked_about_the_old_findings(self):
+        """As all were before v1.1. It settles these, and nobody has asked it for a word on the rest."""
+        for given in ({}, {"index.json": "0" * 64}, None):
+            history, first, run = self.reworked()
+            [started] = [r for r in history.receipts if r["id"] == run["body"]["run_id"]]
+            started["body"].pop("input_sha256")
+            started["body"].update({} if given is None else {"input_sha256": given})
+            self.assertEqual(self.held(history, first), ["review_missing"], given)
+            line = policy.Lineage(situation(history, subject(2), **self.known(first)))
+            self.assertEqual((line.open_findings(), line.settling_votes()), ([], []), given)
+
     def test_a_merge_base_that_has_moved(self):
         history, first, _ = self.reworked()
         self.assertIn("review_missing", self.held(history, first, about=subject(2, base=200)))
@@ -408,6 +429,20 @@ class Delta(unittest.TestCase):
         self.assertFalse([note for note in found.notes if note.startswith("first_vote: ")])
         line = policy.Lineage(situation(history, subject(2), **self.known(blind, 0)))
         self.assertEqual((line.first_votes("high"), line.settling_votes()), ([blind], [run]))
+
+    def test_a_part_that_the_user_let_go_hides_no_gap_of_the_whole(self):
+        """The host has looked twice: at all of the change, but for the schema, and at a part of it without a gap. The delta run counts
+        beside the first one alone, so that is the vote whose gaps hold, and the one that a delivery names."""
+        history, first, run = self.without_host()
+        whole = history.review(subject(2), source="host", not_checked=(gap("the schema"),))
+        history.review(subject(2), source="host", reviewed_from=oid(900))
+        history.waive(subject(2), "partial_review")
+        now = situation(history, subject(2), **self.known(first))
+        self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("the schema",))])
+        history.waive(subject(2), "coverage_gap", gaps=["the schema"])
+        self.assertEqual(evaluate(now).holds, [])
+        self.assertEqual(policy.Lineage(now).votes("high"), (run, whole))
+        self.assertEqual(ship._evidence_ids(now, "high")[0], sorted([run["id"], whole["id"]]))
 
     def test_it_ends_with_the_next_finding_elsewhere(self):
         """Work went on to tree 3, where something was found, and back to tree 2. What was said there before is worth nothing now."""
@@ -1210,6 +1245,7 @@ class V11Policy(unittest.TestCase):
         self.assertIn("architect_missing", policy.waivable(situation(history, multi, require_architect_for=req)))
 
         # Upfront linked design clears hold and emits non-retroactive design note.
+        history.architect(run_id="a-1111111111111111")
         upfront = [{"run_id": "a-1111111111111111", "branch": "feat/x", "target_ref": "refs/remotes/origin/main",
                     "head_sha": multi["merge_base"], "mode": "upfront", "had_diff": False, "output_path": "/tmp/d.md",
                     "created_ns": 10, "implement_links": []}]
@@ -1254,6 +1290,7 @@ class V11Policy(unittest.TestCase):
         now, main, dev = subject(1, files=("src/a.py", "src/b.py")), "refs/remotes/origin/main", "refs/remotes/origin/dev"
         history, run = History(), {"branch": "feat/x", "target_ref": main, "linked_ns": 300}
         history.review(now)
+        history.architect(run_id="a-1111111111111111")
         away = {"branch": "feat/campaign", "created_ns": 100}  # made elsewhere, and before the delivery at 200
         for name, more, expected in (
             ("made before the delivery", {"created_ns": 100}, False),
@@ -1280,6 +1317,39 @@ class V11Policy(unittest.TestCase):
             self.assertEqual([hold.code for hold in evaluate(about).holds], [] if expected else ["architect_missing"], name)
             before = {key: now[key] for key in ("branch", "target_ref", "commits")}  # all that `implement` knows
             self.assertIs(policy.covers(link, before, 200), expected, name)
+
+    def designed(self, about=None, outcome="ok", links=(), cutoff=0):
+        """What is said of a change that needs a design, after a run of the architect about some state, or about none. Its receipt is
+        written at 3."""
+        now, history = subject(1, files=("src/a.py", "src/b.py")), History()
+        history.review(now)
+        if outcome:
+            history.architect(about, outcome, run_id="a-1111111111111111")
+        found = evaluate(situation(history, now, require_architect_for={"paths": ["src/**"]}, design_links=list(links), design_cutoff=cutoff))
+        return [hold.code for hold in found.holds], [note for note in found.notes if note.startswith("design: ")]
+
+    LINK = {"run_id": "a-1111111111111111", "branch": "feat/x", "target_ref": "refs/remotes/origin/main", "head_sha": oid(100), "mode": "upfront",
+            "had_diff": False, "output_path": None, "created_ns": 100, "implement_links": []}
+
+    def test_a_link_alone_is_no_design(self):
+        """It is a file beside the receipts. Only the receipt tells that there was a run, and that it came to something."""
+        held = ["architect_missing"], []
+        self.assertEqual(self.designed(outcome=None, links=[self.LINK]), held)
+        for outcome in ("backend_failed", "timeout", "interrupted", "invalid"):
+            self.assertEqual(self.designed(outcome=outcome, links=[self.LINK]), held, outcome)
+        self.assertEqual(self.designed(links=[dict(self.LINK, run_id="a-2222222222222222")]), held, "that is the design of another link")
+        self.assertEqual(self.designed(links=[self.LINK]), ([], ["design: a-1111111111111111 (upfront)"]))
+
+    def test_a_design_from_before_there_were_links(self):
+        """Its receipt has to do by itself, and is held to the same: this target, and after the last delivery."""
+        held, files = (["architect_missing"], []), ("src/a.py", "src/b.py")
+        now, dev = subject(1, files=files), "refs/remotes/origin/dev"
+        for cutoff in (0, 2):
+            self.assertEqual(self.designed(now, cutoff=cutoff), ([], ["design: a-1111111111111111 (architect, retroactive)"]))
+        self.assertEqual(self.designed(now, cutoff=3), held)
+        self.assertEqual(self.designed(now, outcome="timeout"), held)
+        self.assertEqual(self.designed(subject(1, files=files, target=dev)), held)
+        self.assertEqual(self.designed(now, links=[dict(self.LINK, target_ref=dev)]), held, "it has a link, and that says for what it was made")
 
     def test_early_stop_the_line_observed_model_non_default_target_and_oversized_pr(self):
         from ahoo_swarm.risk import Change

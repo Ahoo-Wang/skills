@@ -7,7 +7,7 @@ import shutil
 import unittest
 
 import _support as sup
-from ahoo_swarm import base, outcome, receipts, status, work, work_ops
+from ahoo_swarm import base, gitio, outcome, receipts, status, work, work_ops
 
 
 class StatusTests(sup.RepoCase):
@@ -44,8 +44,6 @@ class StatusTests(sup.RepoCase):
         # 3) Blocking review on feat/x (1/4), armed main-broken, active & stale locks, crashed work-run, unmerged shipped PR!
         store = receipts.Store(sup.REPO_ID)
         store._make()
-        subj_x = sup.subject(1)
-        from ahoo_swarm import gitio
         real_subj = gitio.load_subject(gitio.open_repo(self.repo), None).data
         run_id = base.new_id("s")
         store.append("started", real_subj, {
@@ -254,6 +252,55 @@ class StatusTests(sup.RepoCase):
         res = self.ok("status", "--json", "--base", "main").result()
         self.assertEqual((res["worktrees"][0]["error"], res["worktrees"][0]["holds"], res["uncompared"]), (None, [], []))
         self.assertIn(" holds=clean ", self.ok("status", "--base", "main").out)
+
+    def test_work_that_is_not_committed_overlaps_too(self):
+        """Two lanes begin on branches of their own, and both edit the same file before the first commit."""
+        for name in ("one", "two"):
+            place = os.path.join(self.tmp, "wt-" + name)
+            self.git("worktree", "add", "-q", "-b", "feat/" + name, place, "refs/remotes/origin/main")
+            self.put(os.path.join(place, "docs/a.md"), name + "\n")
+
+        def look():
+            res = self.ok("status", "--json").result()
+            self.assertNotIn("uncommitted", json.dumps(res))
+            return ({w["branch"]: w for w in res["worktrees"]},
+                    {tuple(sorted(o["worktrees"])): (o["paths"], o["stacked"]) for o in res["overlaps"]})
+
+        worktrees, overlaps = look()
+        for name in ("feat/one", "feat/two"):
+            found = worktrees[name]
+            self.assertEqual((found["changed_paths"], found["ahead"], found["error"], found["holds"]), (["docs/a.md"], 0, None, []))
+        self.assertEqual(worktrees["feat/x"]["changed_paths"], ["src/app.py"])
+        # Both stand on the same commit, and all the same neither has what the other one has done.
+        self.assertEqual(overlaps, {("feat/one", "feat/two"): (["docs/a.md"], False)})
+        self.assertIn("overlap:  feat/", self.ok("status").out)
+
+        # What is committed counts together with what is not.
+        self.put(os.path.join(self.repo, "docs/a.md"), "x\n")
+        worktrees, overlaps = look()
+        self.assertEqual(worktrees["feat/x"]["changed_paths"], ["docs/a.md", "src/app.py"])
+        self.assertEqual(overlaps, dict.fromkeys((("feat/one", "feat/two"), ("feat/one", "feat/x"), ("feat/two", "feat/x")), (["docs/a.md"], False)))
+
+    def test_a_shipped_pr_is_looked_for_in_its_own_target(self):
+        """That the default branch has the work says nothing about a PR for another one, and neither does the reverse."""
+        store, subject = receipts.Store(sup.REPO_ID), gitio.load_subject(gitio.open_repo(self.repo), None).data
+        store._make()
+        start, head = subject["merge_base"], subject["head_sha"]
+        for number, target in enumerate(("main", "dev", "gone"), 1):
+            outcome.append_delivery(store, "shipped", subject, {
+                "forge": "github", "forge_repo": "team/app", "pr_number": number, "pr_url": "https://example.com/pr/%d" % number,
+                "pr_action": "create", "branch": "feat/x", "target_ref": "refs/remotes/origin/" + target,
+                "target_tip": subject["target_tip"], "head_sha": head, "head_tree": subject["head_tree"],
+                "prev_remote_sha": "", "force_rewrite": False, "merge_mode": "open_manual",
+                "required_checks": [], "effective_risk": "routine", "review_receipt_ids": [],
+                "gate_receipt_ids": [], "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True,
+                "overlap_count": 0, "overlap_waived": False,
+            })
+        for main, dev, expected in ((start, start, [1, 2, 3]), (start, head, [1, 3]), (head, start, [2, 3]), (head, head, [3])):
+            self.publish(main)
+            self.git("update-ref", "refs/remotes/origin/dev", dev)
+            found = self.ok("status", "--json").result()["unmerged_shipped"]
+            self.assertEqual([pr["pr_number"] for pr in found], expected, "nobody can tell of the third, whose target is not here")
 
 
 if __name__ == "__main__":

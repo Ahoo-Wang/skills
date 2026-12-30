@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, CONFIG, REASON, REPO_ID, History, RepoCase, clean_env, finding, gap, report, tree_hash
+from _support import CLI, CONFIG, PLUGIN, REASON, REPO_ID, History, RepoCase, clean_env, finding, gap, report, tree_hash
 
 from ahoo_swarm import backends, base, cli, config, doctor, gitio, proc, review, view
 from ahoo_swarm.backends import claude as claude_code, codex_app_server
@@ -368,6 +368,11 @@ class Delta(RepoCase):
         self.assertIn("risk:   high", ran.out)
         self.assertIn("\nnote:   first_vote: delta run %s, 2 production lines after the blind review %s\n" % (delta["body"]["run_id"], anchor["id"]), ran.out)
         self.assertEqual(self.ok("status", "--json").result()["worktrees"][0]["holds"], [], "whoever asks gets the same answer")
+        # What the run was asked is told by its receipt, or it would settle the old findings and no more.
+        asked = {run["id"]: run["body"]["input_sha256"] for run in self.receipts().of("started")}
+        with open(os.path.join(PLUGIN, "skills", "cross-review", "prompts", "delta.md"), "rb") as handle:
+            words = base.sha256(handle.read())
+        self.assertEqual([asked[one["body"]["run_id"]] for one in (anchor, delta)], [{}, {"prompt/delta.md": words}])
 
     def test_as_many_lines_as_may_have_changed(self):
         self.mend(400)

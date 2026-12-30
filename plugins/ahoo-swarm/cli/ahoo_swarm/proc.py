@@ -121,6 +121,7 @@ class Log:
     def _add(self, chunk: bytes) -> None:
         kept = chunk if self.limit is None else chunk[:max(0, self.limit - self.size)]
         self.handle.write(kept)
+        self.handle.flush()  # nobody empties a buffer of ours after a SIGKILL, and what the child did has to be on record then
         self.digest.update(kept)
         self.size += len(kept)
 
@@ -160,6 +161,19 @@ def _group_is_gone(group: int) -> bool:
     except PermissionError:
         return sys.platform == "darwin"  # which says so when only zombies are left
     return False
+
+
+def group_alive(pgid: int) -> bool:
+    """Whether anything is left of a process group that another process of ours has started. One that may not be asked counts as there."""
+    if pgid <= 0:
+        return False  # these stand for our own group, or for everybody
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 def _wait_for(done: Callable, seconds: float):
@@ -211,14 +225,23 @@ class _Signals:
 
 
 def stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None = None, merged: bool = False,
-           idle_sec: float | None = None) -> Result:
+           idle_sec: float | None = None, on_start: Callable | None = None) -> Result:
     """Run a child to its end, its stdout into `sink`. `merged` sends stderr the same way, else its end is kept. A child that
-    writes nothing at all for `idle_sec` is ended early. However this ends, `sink` is closed then, also when somebody still
-    holds the pipe."""
+    writes nothing at all for `idle_sec` is ended early. `on_start` is given the id of the child, which is that of its group too,
+    before the child gets `data`. However this ends, `sink` is closed then, also when somebody still holds the pipe."""
     try:
-        return _stream(argv, cwd, env, sink, timeout, data, merged, idle_sec)
+        return _stream(argv, cwd, env, sink, timeout, data, merged, idle_sec, on_start)
     finally:
         sink.close()
+
+
+def _tell_start(child: subprocess.Popen, on_start: Callable) -> None:
+    """A child of which nobody could keep a record must not go on: after a crash of ours it would be found by no one."""
+    try:
+        on_start(child.pid)
+    except BaseException:
+        stop_group(child)
+        raise
 
 
 def _ending(child: subprocess.Popen, interrupted: threading.Event, heard: list, idle_sec: float | None) -> str | None:
@@ -230,7 +253,8 @@ def _ending(child: subprocess.Popen, interrupted: threading.Event, heard: list, 
     return "idle" if idle_sec is not None and time.monotonic() - heard[0] >= idle_sec else None
 
 
-def _stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None, merged: bool, idle_sec: float | None) -> Result:
+def _stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None, merged: bool, idle_sec: float | None,
+            on_start: Callable | None) -> Result:
     begun = time.monotonic()
     tail, heard = Tail(), [begun]
     with _Signals() as interrupted:
@@ -238,6 +262,8 @@ def _stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes |
             argv, cwd, env, stdin=subprocess.DEVNULL if data is None else subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merged else subprocess.PIPE,
         )
+        if on_start is not None:
+            _tell_start(child, on_start)
         readers = [_thread(_pump, child.stdout, sink, heard)] + ([] if merged else [_thread(_pump, child.stderr, tail, heard)])
         if data is not None:
             _thread(_feed, child.stdin, data)

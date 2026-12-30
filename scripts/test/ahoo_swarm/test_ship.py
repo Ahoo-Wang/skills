@@ -66,7 +66,7 @@ class ShipRepoCase(sup.TempCase):
             "authors": [author], "declared_risk": risk, "effective_risk": risk,
             "requested_model": "claude-opus-5-6" if by_cli else None, "requested_effort": "xhigh" if by_cli else None, "timeout_sec": 60,
             "deadline_ns": base.now_ns() + 60 * 10**9, "view_path": "/tmp/" + run_id,
-            "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
+            "view_token_sha256": "0" * 64, "input_sha256": {"prompt/delta.md": "0" * 64} if mode == "delta" else {}, "prior_uids": [],
         }, receipt_id=run_id)
         store.append("review", subject, dict({
             "run_id": run_id, "source": source, "mode": mode, "reviewed_from": subject["merge_base"],
@@ -738,7 +738,7 @@ class OneStepTests(ShipRepoCase):
         self._git(self.repo, "push", "-q", "origin", "feat/x")
         self.move_target()
         self._git(self.repo, "rebase", "-q", "main")
-        self.revise("change, mended", {"src/app.py": "def one():\n    return 3\n"}, amend=True)
+        self.revise("change, said better", amend=True)
         self.refused("non_fast_forward", *self.words)
         ran = self.shipped("--force-rewrite", *self.words, "--json")
         self.assertTrue(ran.result()["force_rewrite"])
@@ -749,7 +749,7 @@ class OneStepTests(ShipRepoCase):
         theirs = self._git(self.repo, "rev-parse", "HEAD")
         self._git(self.repo, "push", "-q", "origin", "feat/x")
         self._git(self.repo, "reset", "-q", "--hard", "HEAD~1")
-        self.revise("change, mended", {"src/app.py": "def one():\n    return 3\n"}, amend=True)
+        self.revise("change, said better", amend=True)
         named = "drops 1 commit(s) of remote feat/x: %s their work" % theirs[:12]
         ran = self.refused("non_fast_forward", "--force-rewrite", *self.words)
         self.assertIn(named, ran.err)
@@ -770,6 +770,29 @@ class OneStepTests(ShipRepoCase):
         self.assertIn("drops 1 commit(s) of remote feat/x: %s second" % second[:12], ran.err)
         self.assertNotIn(first[:12], ran.err)
 
+    def test_who_made_a_commit_and_when_does_not_tell_what_is_in_it(self):
+        """Another lane works under the same name. Its commit is of the same second as ours, and changes another file."""
+        self._git(self.repo, "checkout", "-q", "-b", "theirs", "HEAD~1")
+        theirs = self.commit("their file", {"theirs.txt": "t\n"})
+        self._git(self.repo, "push", "-q", "origin", "theirs:feat/x")
+        self._git(self.repo, "checkout", "-q", "feat/x")
+        self.assertEqual(len({gitio._commits(self.repo, "main", sha)[0]["key"] for sha in (theirs, self.head)}), 1)
+        named = "drops 1 commit(s) of remote feat/x: %s their file" % theirs[:12]
+        self.assertIn(named, self.refused("non_fast_forward", "--force-rewrite", *self.words).err)
+        plan = self.planned("--force-rewrite", *self.words)
+        self.assertIn(named, plan["warnings"][0])
+        self.shipped("--force-rewrite", *self.words, "--expect-plan", plan["plan_digest"])
+
+    def test_an_amend_with_another_patch_has_to_be_looked_at_first(self):
+        """It may well be the same work, mended. Only the caller can know."""
+        was = self.head
+        self._git(self.repo, "push", "-q", "origin", "feat/x")
+        self.revise("change, mended", {"src/app.py": "def one():\n    return 3\n"}, amend=True)
+        ran = self.refused("non_fast_forward", "--force-rewrite", *self.words)
+        self.assertIn("drops 1 commit(s) of remote feat/x: %s change" % was[:12], ran.err)
+        plan = self.planned("--force-rewrite", *self.words)
+        self.shipped("--force-rewrite", *self.words, "--expect-plan", plan["plan_digest"])
+
     def test_what_the_target_has_is_not_dropped_and_what_nobody_can_count_is(self):
         self.move_target()
         self._git(self.repo, "checkout", "-q", "-b", "theirs", "main")
@@ -781,6 +804,54 @@ class OneStepTests(ShipRepoCase):
         self.assertEqual(ship._dropped_commits(repo, data, theirs), [])
         with mock.patch.object(gitio, "MAX_COMMITS", 1):
             self.assertEqual([commit["sha"] for commit in ship._dropped_commits(repo, data, theirs)], [theirs])
+
+    # What changes while it works
+
+    def meanwhile(self, module, name, cases):
+        """Ship a plan once for each (error, what happens right before this function goes on, how that is undone), and at last in peace."""
+        digest, going_on = ship.create_plan(*self.call(title="T", body="b"))["plan_digest"], getattr(module, name)
+        for error, happens, undo in cases:
+            def slow(*given):
+                happens()
+                return going_on(*given)
+
+            with self.subTest(error), mock.patch.object(module, name, slow):
+                self.assertRaisesCode(error, ship.execute_plan, *self.call(title="T", body="b", expect_plan=digest))
+                self.assertEqual((self.on_remote(), self.changes(), self.deliveries()), ("", [], []))
+            undo()
+        self.shipped("--title", "T", "--body", "b", "--expect-plan", digest)
+
+    def clock(self):
+        """(set it forward by more than a plan lives, set it right again)"""
+        late, now = [0], base.now_ns
+        patched = mock.patch.object(base, "now_ns", lambda: now() + late[0])
+        patched.start()
+        self.addCleanup(patched.stop)
+        return lambda: late.__setitem__(0, 2 * ship.DEFAULT_PLAN_TTL_SEC * 10**9), lambda: late.__setitem__(0, 0)
+
+    def back(self):
+        self._git(self.repo, "reset", "-q", "--hard", self.head)
+
+    def test_what_happens_while_the_body_is_read_is_seen(self):
+        """stdin can take for ever. What was looked up before it would be old by then: the plan, HEAD, and what holds the change."""
+        def target(action):
+            return lambda: self.store()[1].append("main_broken", None, {
+                "action": action, "target_ref": "refs/remotes/origin/main", "reason": sup.REASON})
+
+        self.meanwhile(ship_scan, "read_body", (
+            ("plan_expired", *self.clock()),
+            ("review_missing", lambda: self.commit("nobody has seen this", {"README.md": "# Other\n"}), self.back),
+            ("main_broken", target("armed"), target("cleared")),
+        ))
+
+    def test_what_happens_right_before_the_push_stops_it(self):
+        """The forge is asked in between, and it takes its time too."""
+        new = os.path.join(self.repo, "new.txt")
+        self.meanwhile(ship, "_disable_auto_if_active", (
+            ("plan_expired", *self.clock()),
+            ("plan_drift", lambda: self.commit("nobody has seen this", {"README.md": "# Other\n"}), self.back),
+            ("worktree_dirty", lambda: self.put(new, "n\n"), lambda: os.unlink(new)),
+        ))
 
     # Overlaps
 
