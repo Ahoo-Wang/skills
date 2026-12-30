@@ -128,7 +128,7 @@ def _find_shared_delegates(repo: gitio.Repo) -> list:
                 content = handle.read(1 << 20)
         except OSError:
             continue
-        if HOOK_DELEGATE in content or HOOK_MARKER in content:
+        if HOOK_DELEGATE.partition(";")[0] in content or HOOK_MARKER in content:
             found.append(path)
     return found
 

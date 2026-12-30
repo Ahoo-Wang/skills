@@ -84,7 +84,7 @@ class Schemas(unittest.TestCase):
             for one in form.get("oneOf", []):
                 visit(one)
 
-        for name in ("report", "receipt", "config", "repo-config"):
+        for name in ("report", "receipt", "config", "repo-config", "contract", "outcome", "plan", "shipped"):
             visit(schema.load(name + ".schema.json"))
 
     def test_an_error_is_about_the_kind_that_was_meant(self):

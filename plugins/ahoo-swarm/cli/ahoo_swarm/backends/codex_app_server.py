@@ -29,7 +29,7 @@ LIMITED = re.compile(r"rate.?limit|usage limit|quota|overloaded", re.IGNORECASE)
 RATE_LIMIT_ERRORS = frozenset(("usageLimitExceeded", "rateLimitExceeded", "serverOverloaded", "policyCapacityUnavailable", "flexUnavailable"))
 BUDGET_ERRORS = frozenset(("sessionBudgetExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded"))
 REFUSAL_ERRORS = frozenset(("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"))
-WHOLE_READ_CMDS = frozenset(("cat", "nl", "bat"))
+WHOLE_READ_CMDS = frozenset(("cat", "nl", "bat", "batcat"))
 PARTIAL_CMDS = frozenset(("head", "tail", "sed", "grep", "rg", "awk"))
 ISOLATION_ITEMS = {"mcpToolCall": "mcp_tool_call", "mcp_tool_call": "mcp_tool_call", "fileChange": "file_change", "file_change": "file_change", "webSearch": "web_search", "web_search": "web_search"}
 DECLINE_RESULTS = {
@@ -172,23 +172,25 @@ def _match_token(token: str, cwd: str, root: str, known: tuple) -> set:
     return {rel} if rel in known else set()
 
 
-UNSAFE_SHELL_TOKS = frozenset(("|", "|&", ">", ">>", "&>", "&>>", ">|", "{", "}", "(", ")"))
+UNSAFE_SHELL_CHARS = frozenset("|<>()")
+SEP_SHELL_CHARS = frozenset(";&\n")
+PUNCT_SHELL_CHARS = UNSAFE_SHELL_CHARS | SEP_SHELL_CHARS
 
 
-def _shell_tokens(text: str) -> list:
+def _shell_tokens(text: str) -> list | None:
     try:
         lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>\n()")
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         return list(lexer)
     except ValueError:
-        return text.split()
+        return None
 
 
 def _split_statements(tokens: list) -> list:
     stmts, cur = [], []
     for tok in tokens:
-        if tok in (";", "&&", "||", "&", "\n"):
+        if tok and set(tok) <= SEP_SHELL_CHARS:
             if cur:
                 stmts.append(cur)
                 cur = []
@@ -199,12 +201,19 @@ def _split_statements(tokens: list) -> list:
     return stmts
 
 
-def _has_unsafe_shell(tokens: list) -> bool:
-    return any(tok in UNSAFE_SHELL_TOKS or tok.endswith(">") for tok in tokens)
+def _has_unsafe_shell(tokens: list | None) -> bool:
+    if tokens is None:
+        return True
+    return any(
+        tok in ("{", "}")
+        or (bool(tok) and set(tok) <= PUNCT_SHELL_CHARS and any(c in UNSAFE_SHELL_CHARS for c in tok))
+        or tok.endswith(">")
+        for tok in tokens
+    )
 
 
 def _is_partial_bat(cmd: str, args: list) -> bool:
-    return cmd == "bat" and any(a in ("-r", "--line-range") or a.startswith(("-r", "--line-range=")) for a in args)
+    return cmd in ("bat", "batcat") and any(a in ("-r", "--line-range") or a.startswith(("-r", "--line-range=")) for a in args)
 
 
 def _unwrap_shell(command: str) -> str:

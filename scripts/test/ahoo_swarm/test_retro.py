@@ -303,6 +303,22 @@ class RetroTests(sup.RepoCase):
         self.assertGreaterEqual(glob_bad["corrupt_receipts"], 2)
         self.assertIn("corrupt_receipt", [a["code"] for a in glob_bad["anomalies"]])
 
+    def test_waiver_rate_by_hold_never_exceeds_one_across_shipped_and_unshipped_lines(self):
+        now = 1_800_000_000 * 10**9
+        s1 = receipts.Store(sup.REPO_ID)
+        s2 = receipts.Store("github.com/team/repo-two")
+        sub1, sub2 = sup.subject(301, branch="feat/unshipped"), sup.subject(302, branch="feat/shipped")
+        wbody = {"hold": "gates_missing", "finding_uids": [], "gate_ids": ["*"], "gaps": None,
+                 "config_oid": None, "reason": "no base gates yet", "confirmation": {"method": "hook", "at_ns": now - 100}}
+        _write_core(s1, "waiver", sub1, wbody, created_ns=now - 500)
+        _write_core(s1, "waiver", sub1, wbody, created_ns=now - 400)  # second waiver on same work line
+        _write_core(s2, "waiver", sub2, wbody, created_ns=now - 300)
+        _shipped_and_outcome(s2, sub2, 6, write_outcome=True, created_ns=now - 200)
+        rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True), now_ns=now)
+        rate = rep["convergence"]["waiver_rate_by_hold"]["gates_missing"]
+        self.assertLessEqual(rate, 1.0)
+        self.assertEqual(rate, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

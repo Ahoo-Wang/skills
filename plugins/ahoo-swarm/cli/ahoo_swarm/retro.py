@@ -314,13 +314,16 @@ def _convergence_metrics(core: list, deliv: list, open_pr_overlap_rate: float | 
     counts = [len(trees_by_line.get(k, ())) for k in lines_seen]
     waivers = [r for r in core if r["kind"] == "waiver"]
     hold_counts: dict = {}
+    waived_lines: dict = {}
     for w in waivers:
         h = w["body"]["hold"]
         hold_counts[h] = hold_counts.get(h, 0) + 1
+        waived_lines.setdefault(h, set()).add(_work_line_key(w))
     shipped_keys = {(r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
                     for r in deliv if r["kind"] == "shipped"}
-    denom = len(shipped_keys) or len(lines_seen)
-    waiver_rates = {h: _rate(c, denom) for h, c in sorted(hold_counts.items())}
+    all_waived = {k for s in waived_lines.values() for k in s}
+    denom = max(len(shipped_keys), len(lines_seen), len(all_waived))
+    waiver_rates = {h: _rate(len(waived_lines[h]), denom) for h in sorted(hold_counts)}
     rework_hits = max(hold_counts.get("rework_cap", 0), sum(1 for n in counts if n >= CHURN_ROUNDS))
     return {
         "blocking_trees_per_pr": {

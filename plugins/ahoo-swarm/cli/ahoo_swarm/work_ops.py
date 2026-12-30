@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 
 from ahoo_swarm import base, gitio, leak, schema
@@ -29,9 +30,14 @@ class Contract:
     def allows(self, rel_path: str) -> bool:
         if not is_safe_relpath(rel_path):
             return False
-        return any(_rule_matches(rel_path, rule) for rule in self.allowed_paths) and not any(
-            _rule_matches(rel_path, rule) for rule in self.forbidden_paths
-        )
+        norm = _norm_key(rel_path)
+        allowed = any(_rule_matches(rel_path, rule) for rule in self.allowed_paths)
+        forbidden = any(_rule_matches(norm, _norm_key(rule)) for rule in self.forbidden_paths)
+        return allowed and not forbidden
+
+
+def _norm_key(path: str) -> str:
+    return unicodedata.normalize("NFD", path).casefold()
 
 
 def _rule_matches(rel_path: str, rule: str) -> bool:

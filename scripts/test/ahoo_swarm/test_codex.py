@@ -365,6 +365,31 @@ class CodexEndToEnd(CodexCase):
             codex_app_server._shell_reads("bat -r 1:50 diffs/0001.patch", self.tmp, self.tmp, known2),
             set(),
         )
+        # Multi-line punctuation merging (`|\n`, `\n\n`, `;\n`, `&&\n`), `>&`, and `batcat -r`:
+        self.assertEqual(
+            codex_app_server._shell_reads("nl -ba diffs/0001.patch |\nsed -n '1,200p'", self.tmp, self.tmp, known2),
+            set(),
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch\n\nsed -n '1,200p' diffs/0002.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch;\nsed -n '1,200p' diffs/0002.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch &&\nsed -n '1,200p' diffs/0002.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch >&2", self.tmp, self.tmp, known2),
+            set(),
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("batcat -r 1:50 diffs/0001.patch", self.tmp, self.tmp, known2),
+            set(),
+        )
 
 
 if __name__ == "__main__":

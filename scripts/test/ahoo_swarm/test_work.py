@@ -195,6 +195,20 @@ class WorkTests(sup.RepoCase):
         rec = self.receipts().of("implement")[-1]["body"]
         self.assertTrue(rec["scope_violated"])
         self.assertIn("README.md", rec["violating_paths"])
+        # Refused out-of-scope operation left nothing dirty on disk, so clean retry with the same contract MUST succeed!
+        self.fake_work_claude(writes={"src/app.py": "clean retry after refused op\n"})
+        ok_after_refused = self.ok("implement", "--contract", good_contract, "--prompt", prompt, "--json")
+        self.assertEqual(ok_after_refused.result()["outcome"], "ok")
+
+        # Case-variant forbidden_paths bypass on case-insensitive filesystems (macOS APFS) MUST be refused!
+        self.commit("prep case forbidden", {"src/secret.py": "top secret\n"})
+        c_case = self.put("c-case.json", json.dumps({"allowed_paths": ["src/"], "forbidden_paths": ["src/secret.py", "src/private/"]}))
+        self.fake_work_claude(result_text='```ahoo-swarm-ops\n[{"op":"delete","path":"src/Secret.py"}]\n```')
+        case_viol = self.swarm("implement", "--contract", c_case, "--prompt", prompt)
+        self.assertEqual(case_viol.error, "scope_violation")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/secret.py")))
+        from ahoo_swarm import work_ops
+        self.assertFalse(work_ops.Contract(("src/",), ("src/secret.py", "src/private/"), (), "0" * 64).allows("src/Private/new.py"))
 
     def test_implement_timeout_preserves_scope_violated_and_partial_usage(self):
         self.trust()
@@ -234,6 +248,12 @@ class WorkTests(sup.RepoCase):
         self.fake_work_claude(writes={"src/app.py": "ok in wt2\n"})
         ok_wt2 = self.ok("implement", "--contract", contract, "--prompt", prompt, "-C", wt2, "--json")
         self.assertEqual(ok_wt2.result()["outcome"], "ok")
+        # Accepting & committing a prior violating file makes the worktree clean, so the original contract works again!
+        self.git("add", "README.md")
+        self.git("commit", "-q", "-m", "accept prior edit")
+        self.fake_work_claude(writes={"src/app.py": "clean after commit\n"})
+        ok_committed = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        self.assertEqual(ok_committed.result()["outcome"], "ok")
 
     def test_implement_timeout_floor_and_bounded_continue_run(self):
         self.trust()

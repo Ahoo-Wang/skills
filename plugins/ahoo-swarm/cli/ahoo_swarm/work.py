@@ -539,7 +539,17 @@ def _path_fingerprint(root: str, rel: str) -> str | None:
         return None
 
 
-def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: work_ops.Contract) -> list:
+def _is_untracked_ignored(root: str, rel: str) -> bool:
+    """Whether rel is not tracked in git yet matches gitignore rules (e.g. a stray .env or local.secret)."""
+    if not work_ops.is_safe_relpath(rel):
+        return False
+    tracked = gitio.attempt(root, "ls-files", "--error-unmatch", "--", rel, extra=gitio.LITERAL)[0] == 0
+    if tracked:
+        return False
+    return gitio.attempt(root, "check-ignore", "-q", "--", rel, user_config=True)[0] == 0
+
+
+def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: work_ops.Contract, pre_state: dict) -> list:
     wt_id = _worktree_id(repo.root)
     dirty = set()
     for rec in ledger.of("implement"):
@@ -550,8 +560,9 @@ def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: w
         if not isinstance(fps, dict):
             continue
         for rel, prior_fp in fps.items():
-            if not contract.allows(rel) and _path_fingerprint(repo.root, rel) == prior_fp:
-                dirty.add(rel)
+            if not contract.allows(rel) and (rel in pre_state or _is_untracked_ignored(repo.root, rel)):
+                if _path_fingerprint(repo.root, rel) == prior_fp:
+                    dirty.add(rel)
     return sorted(dirty)
 
 
@@ -571,7 +582,7 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
     backend, ledger = _check_consent_and_probe(repo, store, settings, routing)
     resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
     pre_state = work_ops.capture_worktree_state(repo)
-    prior_dirty = _uncleaned_violations(repo, ledger, contract)
+    prior_dirty = _uncleaned_violations(repo, ledger, contract, pre_state)
     if prior_dirty:
         raise SwarmError("scope_violation", "worktree still has uncleaned violating path(s) from prior implement run: %s"
                          % ", ".join(prior_dirty[:10]))
@@ -587,11 +598,13 @@ def _post_implement_scope(repo: gitio.Repo, pre_state: dict, seen: _WorkStream, 
         contract, seen.output_text(), repo.root, can_apply=(not problems and not pre_violating),
     )
     problems.extend(op_problems)
-    changed_paths = sorted(set(work_ops.diff_worktree_state(repo, pre_state)) | seen.written_paths)
+    post_dirty = set(work_ops.diff_worktree_state(repo, pre_state))
+    changed_paths = sorted(post_dirty | seen.written_paths)
     violating = sorted({*pre_violating, *op_violations, *(p for p in changed_paths if not contract.allows(p))})
     if violating:
         problems.append(("scope_violation", "out-of-scope paths: %s" % ", ".join(violating[:10])))
-    return applied_ops, changed_paths, violating
+    left_behind = [p for p in violating if p in post_dirty or (p in seen.written_paths and _is_untracked_ignored(repo.root, p))]
+    return applied_ops, changed_paths, violating, left_behind
 
 
 def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
@@ -620,9 +633,9 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
         seen, done, limits, "implement", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
     )
-    applied_ops, changed_paths, violating = _post_implement_scope(repo, pre_state, seen, contract, problems)
+    applied_ops, changed_paths, violating, left_behind = _post_implement_scope(repo, pre_state, seen, contract, problems)
     problems = _prioritize_problems(problems)
-    viol_fps = {p: fp for p in violating for fp in (_path_fingerprint(repo.root, p),) if fp is not None}
+    viol_fps = {p: fp for p in left_behind for fp in (_path_fingerprint(repo.root, p),) if fp is not None}
     body = {
         "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),

@@ -23,6 +23,7 @@ LEGACY_HOOK_MARKER = "# ahoo-claude-swarm pre-push gate v1"
 LEGACY_HOOK_DELEGATE = (
     'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?'
 )
+LEGACY_HOOK_DELEGATE_PREFIX = LEGACY_HOOK_DELEGATE.partition(";")[0]
 
 
 def _read_hook_text(path: str) -> str:
@@ -52,7 +53,7 @@ def legacy_push_gate_paths(repo: gitio.Repo) -> list:
         text = _read_hook_text(path)
         if not text:
             continue
-        if (LEGACY_HOOK_MARKER in text and os.access(path, os.X_OK)) or (LEGACY_HOOK_DELEGATE in text and common_active):
+        if (LEGACY_HOOK_MARKER in text and os.access(path, os.X_OK)) or (LEGACY_HOOK_DELEGATE_PREFIX in text and common_active):
             found.append(path)
     return found
 
