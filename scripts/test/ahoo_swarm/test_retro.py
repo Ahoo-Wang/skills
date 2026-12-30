@@ -269,6 +269,38 @@ class RetroTests(sup.RepoCase):
         self.assertEqual(glob["repos_excluded"], 0)
         self.assertGreaterEqual(glob["repos_scanned"], 3)
 
+    def test_union_window_24h_cutoff_tampered_repo_id_and_global_sync_other_repo(self):
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+        # F1: PR shipped 2h ago (unsynced) + 50 core runs in last 30m -> win_cutoff MUST stay <= now - 24h!
+        _shipped_and_outcome(store, sup.subject(101, branch="feat/old-ship"), 101, write_outcome=False,
+                             created_ns=now - 2 * retro.HOUR_NS)
+        for i in range(50):
+            _review_pair(store, sup.subject(110 + i, branch="feat/recent-%d" % i), cost=0.1,
+                         created_ns=now - (30 - i * 0.5) * 60 * 10**9)
+        rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=now)
+        self.assertIn("unsynced_shipped_prs", [a["code"] for a in rep["anomalies"]])
+
+        # Minor: global --sync --strict in repo A must not stay red for open PRs in unsynced repo B.
+        other_store = receipts.Store("github.com/team/other")
+        _shipped_and_outcome(other_store, sup.subject(201, branch="feat/other"), 201, write_outcome=False,
+                             created_ns=now - 3 * retro.HOUR_NS)
+        fake_sync = {"synced": 0, "already_terminal": 0, "still_open": 1,
+                     "open_prs": [(sup.REPO_ID, "github", "team/app", 101)], "receipts": [], "errors": []}
+        with mock.patch("ahoo_swarm.outcome.sync_outcomes", return_value=fake_sync):
+            rep_sync = retro.evaluate(self.repo, {"host_aliases": {}},
+                                      retro.RetroOptions(all_repos=True, sync=True, strict=True), now_ns=now)
+        self.assertNotIn("unsynced_shipped_prs", [a["code"] for a in rep_sync["anomalies"]])
+
+        # F2: Tampered receipt whose repo_id points to a different folder must be flagged as corrupt_receipt!
+        tampered_dir = os.path.join(base.state_root(), "repos", "team-tampered-111111111111", "receipts")
+        os.makedirs(tampered_dir, mode=0o700, exist_ok=True)
+        with open(os.path.join(tampered_dir, "0001-review-r-bad.json"), "w", encoding="utf-8") as handle:
+            json.dump({"repo_id": "github.com/other/nonexistent"}, handle)
+        glob_bad = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True, strict=True), now_ns=now)
+        self.assertGreaterEqual(glob_bad["corrupt_receipts"], 1)
+        self.assertIn("corrupt_receipt", [a["code"] for a in glob_bad["anomalies"]])
+
 
 if __name__ == "__main__":
     unittest.main()

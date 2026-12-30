@@ -172,16 +172,51 @@ def _match_token(token: str, cwd: str, root: str, known: tuple) -> set:
     return {rel} if rel in known else set()
 
 
+def _shell_tokens(text: str) -> list:
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>")
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return text.split()
+
+
+def _split_statements(tokens: list) -> list:
+    stmts, cur = [], []
+    for tok in tokens:
+        if tok in (";", "&&", "||", "&", "\n"):
+            if cur:
+                stmts.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        stmts.append(cur)
+    return stmts
+
+
+def _has_pipe_or_redir(tokens: list) -> bool:
+    return any(tok in ("|", "|&", ">", ">>", "&>", "&>>", ">|") or tok.endswith(">") for tok in tokens)
+
+
+def _unwrap_shell(command: str) -> str:
+    toks = _shell_words(command)
+    return toks[2] if len(toks) >= 3 and os.path.basename(toks[0]) in ("sh", "bash", "zsh") and toks[1] in ("-c", "-lc") else command
+
+
+def _cmd_has_pipe_or_redir(command: str) -> bool:
+    if not isinstance(command, str) or not command:
+        return False
+    return _has_pipe_or_redir(_shell_tokens(_unwrap_shell(command)))
+
+
 def _shell_reads(command: str, start_cwd: str, root: str, known: tuple) -> set:
-    """Whole-file print commands (cat/nl/bat) in a completed shell command matched against known snapshot paths."""
+    """Whole-file print commands (cat/nl/bat) without pipes/stdout redirection matched against known snapshot paths."""
     if not isinstance(command, str) or not command or not known:
         return set()
-    toks = _shell_words(command)
-    inner = toks[2] if len(toks) >= 3 and os.path.basename(toks[0]) in ("sh", "bash", "zsh") and toks[1] in ("-c", "-lc") else command
     cwd, found = start_cwd, set()
-    for part in re.split(r"[;&|\n]+", inner):
-        words = _shell_words(part)
-        if not words:
+    for words in _split_statements(_shell_tokens(_unwrap_shell(command))):
+        if _has_pipe_or_redir(words):
             continue
         cmd = os.path.basename(words[0])
         if cmd == "cd" and len(words) >= 2 and not words[1].startswith("-"):
@@ -315,8 +350,9 @@ class _CodexStream:
         self.counts = {"mcp_tool_call": 0, "file_change": 0, "web_search": 0}
         self.seen_items, self.read_paths, self.command_count = set(), set(), 0
         self.known_paths = tuple(sorted({
-            p for c in view.changed for p in (c.patch, "files/" + c.path if c.head_lines is not None else None,
-                                              "base/" + c.path if c.base_lines is not None else None) if p
+            unicodedata.normalize("NFC", p) for c in view.changed
+            for p in (c.patch, "files/" + c.path if c.head_lines is not None else None,
+                      "base/" + c.path if c.base_lines is not None else None) if p
         }))
 
     def add(self, raw: bytes) -> None:
@@ -340,10 +376,10 @@ class _CodexStream:
             err = _config_routing_error(res)
             if err:
                 self.routing_errors.append(err)
+        elif req_id == 3 or (req_id is None and "thread" in res and "sandbox" in res):
+            self._thread_start(res)
         elif "turn" in res and isinstance(res["turn"], dict) and isinstance(res["turn"].get("id"), str):
             self.turn_id = res["turn"]["id"]
-        elif "thread" in res and "sandbox" in res:
-            self._thread_start(res)
 
     def _thread_start(self, res: dict) -> None:
         self.thread_started = True
@@ -429,20 +465,27 @@ class _CodexStream:
             elif phase is None:
                 self.unphased_message = item["text"]
 
+    def _action_read_path(self, act) -> str | None:
+        if not isinstance(act, dict) or act.get("type") != "read":
+            return None
+        act_cmd = act.get("command") or ""
+        words = _shell_words(act_cmd)
+        if _cmd_has_pipe_or_redir(act_cmd) or (words and os.path.basename(words[0]) in PARTIAL_CMDS):
+            return None
+        return _inside(act.get("path"), self.view.root)
+
     def _command_item(self, item: dict) -> None:
         if item.get("status") != "completed" or item.get("exitCode") not in (0, None):
             return
         self.command_count += 1
+        item_cmd = item.get("command") or ""
         item_cwd = item.get("cwd") if isinstance(item.get("cwd"), str) and _inside(item.get("cwd"), self.view.root) is not None else self.view.root
-        for act in item.get("commandActions") if isinstance(item.get("commandActions"), list) else ():
-            if isinstance(act, dict) and act.get("type") == "read":
-                words = _shell_words(act.get("command") or "")
-                if words and os.path.basename(words[0]) in PARTIAL_CMDS:
-                    continue
-                rel = _inside(act.get("path"), self.view.root)
+        if not _cmd_has_pipe_or_redir(item_cmd):
+            for act in item.get("commandActions") if isinstance(item.get("commandActions"), list) else ():
+                rel = self._action_read_path(act)
                 if rel:
                     self.read_paths.add(rel)
-        self.read_paths |= _shell_reads(item.get("command"), item_cwd, self.view.root, self.known_paths)
+        self.read_paths |= _shell_reads(item_cmd, item_cwd, self.view.root, self.known_paths)
 
     def _turn_completed(self, turn: dict) -> None:
         self.turn_completed = turn

@@ -13,11 +13,38 @@ from ahoo_swarm.base import BACKEND, HELD, USAGE, SwarmError
 
 DELIVERY_CODES = {
     **dict.fromkeys(("pr_overlap", "plan_drift", "base_moved", "plan_expired", "non_fast_forward",
-                     "remote_head_unseen", "pr_state_invalid", "hook_modified", "open_legacy_findings"), (HELD, "held", False)),
+                     "remote_head_unseen", "pr_state_invalid", "hook_modified", "open_legacy_findings",
+                     "legacy_hook_active"), (HELD, "held", False)),
     **dict.fromkeys(("multi_push_url", "push_to_base_branch", "detached_head", "forge_ambiguous", "pr_not_found"),
                     (USAGE, "refused", False)),
     "push_failed": (BACKEND, "failed", False),
 }
+LEGACY_HOOK_MARKER = "# ahoo-claude-swarm pre-push gate v1"
+LEGACY_HOOK_DELEGATE = (
+    'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?'
+)
+
+
+def legacy_push_gate_paths(repo: gitio.Repo) -> list:
+    """Return active legacy `ahoo-claude-swarm` pre-push hook or delegate paths that would block `ship`."""
+    candidates = [os.path.join(repo.common_dir, "hooks", "pre-push")]
+    hooks_path = gitio.line(repo.root, "config", "--get", "core.hooksPath", user_config=True)
+    if hooks_path:
+        resolved = hooks_path if os.path.isabs(hooks_path) else os.path.join(repo.root, hooks_path)
+        candidates.append(os.path.join(resolved, "pre-push"))
+    candidates.append(os.path.join(repo.root, ".husky", "pre-push"))
+    found = []
+    for path in dict.fromkeys(candidates):
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read(1 << 20)
+        except OSError:
+            continue
+        if LEGACY_HOOK_MARKER in text or LEGACY_HOOK_DELEGATE in text:
+            found.append(path)
+    return found
 
 REAL_FAILURE_CONCLUSIONS = frozenset(("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"))
 CANCELLED_CONCLUSIONS = frozenset(("CANCELLED",))

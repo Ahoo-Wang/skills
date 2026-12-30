@@ -1,7 +1,10 @@
 # Migrating from `ahoo-claude-swarm` to `ahoo-swarm`
 
-`ahoo-swarm` does not install `.git/hooks/pre-push` or write `.git/collab/`. Use `migrate` to inspect and cleanly
-remove legacy `ahoo-claude-swarm` repository artifacts without losing user hooks or leak configuration.
+`ahoo-swarm` does not install `.git/hooks/pre-push` or write `.git/collab/`. While both plugins can remain installed in
+Antigravity at the same time, a repository with an active `ahoo-claude-swarm` pre-push hook cannot be delivered by
+`ahoo-swarm ship` until that hook is migrated (`doctor` reports it and `ship` refuses early with `legacy_hook_active`).
+Use `migrate` to inspect and cleanly remove legacy `ahoo-claude-swarm` repository artifacts without losing user hooks or
+leak configuration.
 
 ## 1. Read-only preview (always run first)
 

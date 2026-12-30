@@ -491,6 +491,25 @@ class ShipTests(ShipRepoCase):
         self.assertEqual(plan.code, 0, str(plan))
         self.assertEqual(plan.result()["effective_risk"], "routine")
 
+    def test_active_legacy_pre_push_hook_blocked_upfront_and_reported_by_doctor(self):
+        from ahoo_swarm import forge
+        self.approve_head()
+        hook = os.path.join(self.repo, ".git", "hooks", "pre-push")
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        with open(hook, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n" + forge.LEGACY_HOOK_MARKER + "\nexit 1\n")
+        os.chmod(hook, 0o755)
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+        held = self.run_ship("ship", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                             forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+        self.assertEqual(held.code, 20)
+        self.assertEqual(held.error, "legacy_hook_active")
+        self.assertIn("migrate", held.err)
+        doc = self.run_ship("doctor", "--json")
+        self.assertIn("legacy_hook", doc.result())
+        self.assertIn("migrate", doc.result()["legacy_hook"])
+
 
 if __name__ == "__main__":
     unittest.main()

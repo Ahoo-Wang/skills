@@ -252,6 +252,13 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     dirty = gitio.dirt(repo.root)
     if dirty:
         raise SwarmError("worktree_dirty", "worktree is not clean: %s" % dirty)
+    legacy = forge.legacy_push_gate_paths(repo)
+    if legacy:
+        raise DeliveryError(
+            "legacy_hook_active",
+            "active ahoo-claude-swarm pre-push gate blocks ship (%s); run `swarm.py migrate` then `swarm.py migrate --apply` first"
+            % ", ".join(legacy),
+        )
     subject = gitio.load_subject(repo, req.base)
     data = subject.data
     base_short = _short_branch(data["target_ref"])
@@ -423,13 +430,14 @@ def _configure_auto_merge(client: forge.Forge, pr_number: int, base_short: str, 
         return "auto_merge_failed", check_names, str(error)
 
 
-def _disable_auto_if_active(client: forge.Forge, existing: forge.PullRequest | None) -> None:
+def _disable_auto_if_active(client: forge.Forge, existing: forge.PullRequest | None) -> bool:
     if existing is None or not existing.auto_merge or not client.capabilities.supports_sha_pinned_auto_merge:
-        return
+        return False
     client.disable_auto_merge(existing.number)
     rechecked = client.view_pr(existing.number)
     if rechecked.state != "OPEN" or rechecked.auto_merge:
         raise DeliveryError("pr_state_invalid", "could not confirm auto-merge disabled on PR #%d before push" % existing.number)
+    return True
 
 
 def _sync_pr_after_push(client: forge.Forge, base_short: str, req: ShipRequest, live_plan: dict, body_bytes: bytes | None) -> forge.PullRequest:
@@ -458,8 +466,13 @@ def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: S
     if live_plan["plan_digest"] != req.expect_plan:
         changed = [k for k in BINDING_KEYS if saved.get(k) != live_plan.get(k)]
         raise DeliveryError("plan_drift", "plan inputs drifted (%s); re-plan before shipping" % ", ".join(changed))
-    _disable_auto_if_active(client, existing)
-    _push_ref(repo, raw_push_url, live_plan["branch"], live_plan["head_sha"], live_plan["expected_old_remote_sha"], live_plan["force_rewrite"])
+    auto_disabled = _disable_auto_if_active(client, existing)
+    try:
+        _push_ref(repo, raw_push_url, live_plan["branch"], live_plan["head_sha"], live_plan["expected_old_remote_sha"], live_plan["force_rewrite"])
+    except DeliveryError:
+        if auto_disabled and existing is not None:
+            say("ahoo-swarm: warning: auto-merge was disabled on PR #%d before push failed; re-enable it or retry ship" % existing.number)
+        raise
     pr = _sync_pr_after_push(client, base_short, req, live_plan, body_bytes)
     merge_mode, required_checks, auto_err = _configure_auto_merge(client, pr.number, base_short, live_plan)
     key = (live_plan["forge"], live_plan["forge_repo"], pr.number)

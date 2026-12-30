@@ -42,13 +42,22 @@ emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "messa
 
 for rel, content in SCEN.get("writes", {}).items():
     full = os.path.join(os.getcwd(), rel)
+    tid = "tu_" + rel
     emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
         "id": "msg_w_" + rel, "role": "assistant", "model": MODEL, "usage": SPENT,
-        "content": [{"type": "tool_use", "id": "tu_" + rel, "name": "Write", "input": {"file_path": full, "content": content}}],
+        "content": [{"type": "tool_use", "id": tid, "name": "Write", "input": {"file_path": full, "content": content}}],
     }})
-    os.makedirs(os.path.dirname(full), exist_ok=True)
-    with open(full, "w", encoding="utf-8") as handle:
-        handle.write(content)
+    if rel in SCEN.get("failed_writes", []):
+        emit({"type": "user", "session_id": sid, "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "denied"}],
+        }})
+    else:
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        emit({"type": "user", "session_id": sid, "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": False, "content": "ok"}],
+        }})
 
 if SCEN.get("sleep"):
     time.sleep(SCEN["sleep"])
@@ -146,6 +155,10 @@ class WorkTests(sup.RepoCase):
         self.assertIn("--setting-sources", call["argv"])
         self.assertIn("Read,Grep,Glob,Edit,Write", call["argv"])
         self.assertNotIn("Bash", ",".join(call["argv"]))
+        # Model must receive contract allowed_paths, forbidden_paths, and ahoo-swarm-ops syntax on stdin!
+        self.assertIn("src/", call["prompt"])
+        self.assertIn("src/secret.py", call["prompt"])
+        self.assertIn("ahoo-swarm-ops", call["prompt"])
         self.assertEqual(len(self.receipts().of("implement")), 1)
 
     def test_implement_rejects_derive_command_and_atomic_scope_failure(self):
@@ -190,15 +203,24 @@ class WorkTests(sup.RepoCase):
         prompt = self.put("p.md", "Edit src/app.py")
 
         ran = self.swarm("implement", "--contract", contract, "--prompt", prompt, AHOO_SWARM_TEST_TIMEOUT="1")
-        self.assertEqual(ran.code, 124)
+        # Scope violation MUST decide outcome, exit code (20), and retryable=False even on timeout!
+        self.assertEqual(ran.code, 20)
+        self.assertEqual(ran.error, "scope_violation")
+        self.assertFalse(ran.done["retryable"])
         self.assertDone(ran)
         rec = self.receipts().of("implement")[-1]["body"]
-        self.assertEqual(rec["outcome"], "timeout")
+        self.assertEqual(rec["outcome"], "scope_violation")
         self.assertTrue(rec["scope_violated"], "scope_violated must NEVER be masked by timeout")
         self.assertIn("README.md", rec["violating_paths"])
         self.assertIn("scope_violation", rec["reasons"])
+        self.assertIn("timeout", rec["reasons"])
         self.assertIsNotNone(rec["usage"])
         self.assertTrue(rec["usage"]["cost_estimated_from_partial"])
+        # Repeating the same command with the stray out-of-scope file still dirty MUST be refused!
+        self.fake_work_claude(writes={"src/app.py": "ok2\n"})
+        retry = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(retry.code, 20)
+        self.assertEqual(retry.error, "scope_violation")
 
     def test_implement_timeout_floor_and_bounded_continue_run(self):
         self.trust()
@@ -257,14 +279,28 @@ class WorkTests(sup.RepoCase):
         self.assertTrue(rec["scope_violated"])
         self.assertIn("local.secret", rec["violating_paths"])
 
-        # F6: Isolation violation on a timed-out run is recorded in reasons and blocks --continue-run!
+        # F6: Isolation violation on a timed-out run overrides timeout exit/retryable and blocks --continue-run!
+        os.unlink(os.path.join(self.repo, "local.secret"))
         self.fake_work_claude(session_id="sess-iso-f6", tools=["Read", "Edit", "Write", "Bash"], sleep=5)
         iso = self.swarm("implement", "--contract", contract, "--prompt", prompt, AHOO_SWARM_TEST_TIMEOUT="1")
-        self.assertEqual(iso.code, 124)
+        self.assertEqual(iso.code, 70)
+        self.assertEqual(iso.error, "isolation_violation")
+        self.assertFalse(iso.done["retryable"])
         iso_rec = self.receipts().of("implement")[-1]
         self.assertIn("isolation_violation", iso_rec["body"]["reasons"])
+        self.assertIn("timeout", iso_rec["body"]["reasons"])
         cont = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", iso_rec["id"])
         self.assertEqual(cont.error, "isolation_violation")
+
+        # Minor: failed Write (is_error=True, nothing changed on disk) must NOT trigger scope_violation,
+        # and lone surrogate in architect output must still write a receipt cleanly.
+        self.fake_work_claude(writes={"README.md": "never written"}, failed_writes=["README.md"])
+        ok_fail = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        self.assertFalse(ok_fail.result()["scope_violated"])
+        self.fake_work_claude(result_text="Design \ud800 note")
+        arch_sur = self.ok("architect", "--prompt", prompt, "--json")
+        self.assertEqual(arch_sur.result()["outcome"], "ok")
+        self.assertTrue(os.path.isfile(arch_sur.result()["output_path"]))
 
     def test_adversarial_symlink_chain_realpath_git_tainted_lineage_pre_op_scope_and_binary_secret_name(self):
         from ahoo_swarm import work_ops

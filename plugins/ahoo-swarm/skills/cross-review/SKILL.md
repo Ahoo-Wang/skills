@@ -157,9 +157,13 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract
 
    - `--contract` is JSON declaring `allowed_paths` (and optional `forbidden_paths` as exact paths or `dir/` prefixes, plus
      optional data-only `requested_operations`: `delete`, `rename`, `chmod` `"0644"`/`"0755"` only — never shell commands).
+   - The CLI automatically prepends the contract's `allowed_paths`, `forbidden_paths`, and the fenced ```` ```ahoo-swarm-ops ````
+     JSON block format to the prompt sent to Claude Code so the model always knows its exact boundaries and how to request
+     file deletions, renames, or mode changes without Bash.
    - Claude Code runs with `--permission-mode acceptEdits` and `--tools Read,Grep,Glob,Edit,Write` (no Bash), default
      timeout 3600s with a 15m idle watchdog. Post-run scope verification always runs, even on timeout, recording
-     `scope_violated` and `violating_paths` independently.
+     `scope_violated` and `violating_paths` independently; any scope or isolation violation forces `retryable: false` and
+     blocks subsequent runs until violating dirty paths are cleaned.
    - For legitimate 60m+ tasks, continue a clean timed-out run up to 3 times with `--continue-run <run_id>` (never for
      blind `review`).
 4. Commit the redesign. When `rework_cap` holds it too, the user may allow one more round with this command:

@@ -91,6 +91,7 @@ class _WorkStream:
         self.texts: list = []
         self.outside: dict = {}
         self.escaped: list = []
+        self.pending_writes: dict = {}
         self.written_outside: list = []
         self.written_paths: set = set()
 
@@ -130,6 +131,18 @@ class _WorkStream:
             elif block.get("type") == "tool_use":
                 self._tool_use(block)
 
+    def _record_write(self, ok: bool, payload) -> None:
+        if not ok:
+            self.written_outside.append(payload)
+        else:
+            self.written_paths.update(payload)
+
+    def finalize_pending_writes(self) -> None:
+        """Any Edit/Write without a tool_result (e.g. mid-call timeout) still counts as a write attempt."""
+        for ok, payload in self.pending_writes.values():
+            self._record_write(ok, payload)
+        self.pending_writes.clear()
+
     def _tool_use(self, block: dict) -> None:
         name = str(block.get("name"))
         self.tools.add(name)
@@ -137,10 +150,12 @@ class _WorkStream:
         if name in ("Edit", "Write"):
             target = given.get("file_path")
             ok, rels = _check_write_target(target, self.root)
-            if not ok:
-                self.written_outside.append("%s %s" % (name, target))
+            tid = block.get("id")
+            payload = rels if ok else "%s %s" % (name, target)
+            if tid is not None:
+                self.pending_writes[tid] = (ok, payload)
             else:
-                self.written_paths.update(rels)
+                self._record_write(ok, payload)
         else:
             stray = claude_backend._stray(name, given, self.root)
             if stray:
@@ -150,9 +165,13 @@ class _WorkStream:
         blocks = event["message"].get("content")
         for block in blocks if isinstance(blocks, list) else ():
             if isinstance(block, dict) and block.get("type") == "tool_result":
-                outside = self.outside.pop(block.get("tool_use_id"), None)
+                tid = block.get("tool_use_id")
+                outside = self.outside.pop(tid, None)
                 if outside and not block.get("is_error"):
                     self.escaped.append(outside)
+                pending = self.pending_writes.pop(tid, None)
+                if pending is not None and not block.get("is_error"):
+                    self._record_write(*pending)
 
     def _count(self, message: dict) -> None:
         name, tokens = message.get("id"), claude_backend._tokens(message.get("usage"))
@@ -317,13 +336,23 @@ def _architect_snapshot(repo: gitio.Repo, order: ArchitectOrder, root: str, run_
     return subject, index
 
 
+def _prioritize_problems(problems: list) -> list:
+    """Safety violations (isolation_violation, scope_violation) always decide outcome, exit code, and retryable:false."""
+    rank = {"isolation_violation": 0, "scope_violation": 1}
+    return sorted(problems, key=lambda item: rank.get(item[0], 2))
+
+
 def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
     if not text:
         return None, None
-    data = (text.rstrip("\n") + "\n").encode("utf-8")
-    folder = private_dir(os.path.join(store.folder, "outputs"))
-    path = base.durable_write(folder, run_id + ".md", data)
-    return path, sha256(data)
+    try:
+        data = (text.rstrip("\n") + "\n").encode("utf-8", "replace")
+        folder = private_dir(os.path.join(store.folder, "outputs"))
+        path = base.durable_write(folder, run_id + ".md", data)
+        return path, sha256(data)
+    except (OSError, SwarmError) as error:
+        say("ahoo-swarm: warning: could not save architect output (%s)" % error)
+        return None, None
 
 
 @contextlib.contextmanager
@@ -340,11 +369,35 @@ def _run_lock(store: receipts.Store, run_id: str):
 
 
 def _architect_prompt(inputs: dict) -> str:
-    text = inputs["prompt.md"].decode("utf-8", "replace").rstrip("\n") + "\n"
+    header = (
+        "# Read-only snapshot layout\n\n"
+        "You are running inside a `.git`-free read-only snapshot with Read, Grep, and Glob only (no git/Bash):\n"
+        "- `index.json`: snapshot metadata and changed file list\n"
+        "- `diffs/`: per-file unified patches (when comparing against a target branch)\n"
+        "- `files/` and `base/`: repository files after/before the change\n"
+        "- `inputs/`: prompt and any attached context files\n\n"
+    )
+    text = header + inputs["prompt.md"].decode("utf-8", "replace").rstrip("\n") + "\n"
     attached = sorted(name for name in inputs if name != "prompt.md")
     if attached:
         text += "\n## Attached inputs\n\n" + "".join("- `inputs/%s`\n" % name for name in attached)
     return text
+
+
+def _implement_prompt(contract: work_ops.Contract, prompt_raw: bytes) -> bytes:
+    allowed = ", ".join("`%s`" % p for p in contract.allowed_paths)
+    forbidden = ", ".join("`%s`" % p for p in contract.forbidden_paths) if contract.forbidden_paths else "(none)"
+    header = (
+        "# Execution contract\n\n"
+        "You have Read, Grep, Glob, Edit, and Write (no Bash). Stay strictly within this contract:\n"
+        "- **Allowed paths:** %s\n"
+        "- **Forbidden paths:** %s\n"
+        "- To delete, rename, or chmod files inside allowed paths, end your final response with a fenced "
+        "```ahoo-swarm-ops``` JSON array using only:\n"
+        '  `{"op":"delete","path":"..."}`, `{"op":"rename","src":"...","dst":"..."}`, '
+        '`{"op":"chmod","path":"...","mode":"0644"|"0755"}`.\n\n'
+    ) % (allowed, forbidden)
+    return (header + prompt_raw.decode("utf-8", "replace")).encode("utf-8", "replace")
 
 
 def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder,
@@ -376,9 +429,11 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         with open(log.path, "rb") as handle:
             for line in handle:
                 seen.add(line)
+        seen.finalize_pending_writes()
         problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
             seen, done, limits, "architect", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
         )
+        problems = _prioritize_problems(problems)
         output_text = seen.output_text()
         out_path, out_sha = _save_output(store, run_id, output_text)
         body = {
@@ -474,7 +529,12 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
     work_ops.scan_inputs_and_repo(repo, {"contract.json": contract_raw, "prompt.md": prompt_raw})
     backend, ledger = _check_consent_and_probe(repo, store, settings, routing)
     resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
-    return limits, contract, prompt_raw, backend, resume_session, cont_index
+    pre_state = work_ops.capture_worktree_state(repo)
+    prior_dirty = sorted({p for r in ledger.of("implement") for p in r["body"].get("violating_paths", ()) if p in pre_state})
+    if prior_dirty:
+        raise SwarmError("scope_violation", "worktree still has uncleaned violating path(s) from prior implement run: %s"
+                         % ", ".join(prior_dirty[:10]))
+    return limits, contract, prompt_raw, backend, resume_session, cont_index, pre_state
 
 
 def _post_implement_scope(repo: gitio.Repo, pre_state: dict, seen: _WorkStream, contract: work_ops.Contract,
@@ -497,8 +557,9 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
                   routing: config.Routing) -> tuple:
     """Run contract-scoped Claude implement (acceptEdits, no Bash) with unconditional post-run scope verification."""
     claude_cfg = settings["claude"]
-    limits, contract, prompt_raw, backend, resume_session, cont_index = _prepare_implement(repo, store, settings, order, routing)
-    pre_state = work_ops.capture_worktree_state(repo)
+    limits, contract, prompt_raw, backend, resume_session, cont_index, pre_state = _prepare_implement(
+        repo, store, settings, order, routing,
+    )
     if pre_state and not order.continue_run:
         say("ahoo-swarm: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
     req_model, req_effort = order.model or claude_cfg["model"], order.effort or claude_cfg["effort"]
@@ -508,15 +569,18 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
                               resume_session=resume_session, read_only=False)
     log = _WorkLog(store.log_path(run_id), "implement")
     with _run_lock(store, run_id):
-        done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], data=prompt_raw, idle_sec=limits[1])
+        done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0],
+                           data=_implement_prompt(contract, prompt_raw), idle_sec=limits[1])
     seen = _WorkStream(repo.root, frozenset(IMPLEMENT_TOOLS))
     with open(log.path, "rb") as handle:
         for line in handle:
             seen.add(line)
+    seen.finalize_pending_writes()
     problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
         seen, done, limits, "implement", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
     )
     applied_ops, changed_paths, violating = _post_implement_scope(repo, pre_state, seen, contract, problems)
+    problems = _prioritize_problems(problems)
     body = {
         "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),

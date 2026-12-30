@@ -62,7 +62,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title "Fix
 ```
 
 What the plan step checks before printing `plan_digest`:
-- Clean worktree (`worktree_dirty`) and non-detached, non-base branch (`detached_head`, `push_to_base_branch`).
+- Clean worktree (`worktree_dirty`), no active legacy `ahoo-claude-swarm` pre-push gate (`legacy_hook_active` — run
+  `migrate` / `migrate --apply` first; a repository cannot be delivered by both plugins simultaneously), and non-detached,
+  non-base branch (`detached_head`, `push_to_base_branch`).
 - Exactly one resolved push URL on `origin` (`multi_push_url` refuses multi-URL remotes).
 - Clean merge with `target_tip` via `git merge-tree --write-tree` (`merge_conflict`).
 - All `verify` review, gate, and `main_broken` policy rules (`policy.evaluate`).

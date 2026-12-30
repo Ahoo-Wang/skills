@@ -56,8 +56,9 @@ set to the family `claude`) and Codex is not enabled in settings (and no second-
   `rate_limited` or `api_error` ended do not count there, and exports for the critic neither. All runs together, of every
   kind, are at most three times as many. `review.run_cap` in the settings changes both.
 - Four trees with blocking findings, then `rework_cap` holds. It lets go of a tree that has every approval it needs and no
-  open finding. Before that no review starts and no snapshot is exported: look at the diff with git and think about the
-  approach, by the questions of [architect.md](../prompts/architect.md), which are a guide in prose and nothing to import.
+  open finding. Before that no review starts and no snapshot is exported: run `swarm.py architect --prompt ...` (guided by
+  [architect.md](../prompts/architect.md)) on a read-only `.git`-free snapshot to rethink the approach, then show the
+  answer to the user.
 - A new branch or an amended commit does not start anew: the runs are found again by tree, patch, branch, and the authors
   and dates of the commits. What the target has already does: once the work is merged, rebased or squashed into it, the
   next change on the same branch has its own count and its own findings. That holds as well for a finding from before the

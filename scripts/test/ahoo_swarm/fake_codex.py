@@ -84,13 +84,15 @@ def app_server():
                 thread_model = params["model"]
             if (params.get("config") or {}).get("model_reasoning_effort"):
                 thread_effort = params["config"]["model_reasoning_effort"]
-            emit({"id": req_id, "result": {
+            res_body = {
                 "thread": {"id": THREAD_ID, "model": thread_model, "reasoningEffort": thread_effort, "ephemeral": True},
                 "model": SAID.get("observed_model", thread_model), "modelProvider": SAID.get("model_provider", "openai"),
                 "reasoningEffort": SAID.get("observed_effort", thread_effort),
-                "sandbox": SAID.get("returned_sandbox", {"type": "readOnly", "networkAccess": False}),
                 "approvalPolicy": SAID.get("returned_approval", "never"), "approvalsReviewer": "user", "cwd": params.get("cwd", os.getcwd()),
-            }})
+            }
+            if not SAID.get("omit_sandbox"):
+                res_body["sandbox"] = SAID.get("returned_sandbox", {"type": "readOnly", "networkAccess": False})
+            emit({"id": req_id, "result": res_body})
             emit({"method": "thread/started", "params": {"thread": {"id": THREAD_ID, "model": SAID.get("observed_model", thread_model), "reasoningEffort": SAID.get("observed_effort", thread_effort)}}})
             if SAID.get("stall_after_thread_start"):
                 time.sleep(SAID["stall_after_thread_start"])
@@ -113,7 +115,11 @@ def app_server():
                 if SAID.get("unrelated_command_only"):
                     emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-cmd", "type": "commandExecution", "command": "ls -la", "commandActions": [], "status": "completed", "exitCode": 0}}})
                 elif SAID.get("partial_or_search_cmd"):
-                    emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-cmd", "type": "commandExecution", "command": SAID["partial_or_search_cmd"], "commandActions": [], "status": "completed", "exitCode": 0}}})
+                    acts = []
+                    if SAID.get("piped_command_action"):
+                        acts = [{"type": "read", "name": "nl", "command": "nl -ba " + c["patch"], "path": os.path.join(os.getcwd(), c["patch"])}
+                                for c in idx_data["changed"] if c.get("patch")]
+                    emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-cmd", "type": "commandExecution", "command": SAID["partial_or_search_cmd"], "commandActions": acts, "status": "completed", "exitCode": 0}}})
                 elif SAID.get("glob_command"):
                     emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-cmd", "type": "commandExecution", "command": "/bin/zsh -c 'cat diffs/000[1-9].patch'", "commandActions": [{"type": "unknown", "command": "cat diffs/000[1-9].patch"}], "status": "completed", "exitCode": 0}}})
                 else:

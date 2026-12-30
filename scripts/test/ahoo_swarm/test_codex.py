@@ -315,6 +315,38 @@ class CodexEndToEnd(CodexCase):
         self.assertIsNotNone(codex_app_server._config_routing_error({"config": {"chatgpt_base_url": "https://proxy.example.com/backend-api/"}}))
         self.assertIsNotNone(codex_app_server._config_routing_error({"config": {"openai_base_url": "https://proxy.example.com/v1"}}))
 
+    def test_piped_reads_missing_sandbox_and_nfd_known_paths(self):
+        from ahoo_swarm.backends import codex_app_server
+        self.grant_codex()
+        # Piped partial reads must NEVER count as whole reads (shell path AND commandActions path).
+        self.fake_codex(partial_or_search_cmd="nl -ba diffs/0001.patch | sed -n '1,200p'", piped_command_action=True)
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
+        self.fake_codex(partial_or_search_cmd="cat diffs/0001.patch | head -5")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
+        self.fake_codex(partial_or_search_cmd="cat diffs/0001.patch > /tmp/out.txt")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
+
+        # Omitting `sandbox` in thread/start (id=3) must classify as isolation_violation/routing_conflict, never retryable no_result.
+        self.fake_codex(omit_sandbox=True, model_provider="anthropic")
+        bad = self.ok(*CODEX_REVIEW, code=78)
+        self.assertEqual(bad.error, "routing_conflict")
+        self.assertFalse(bad.done["retryable"])
+        self.fake_codex(omit_sandbox=True)
+        bad_iso = self.ok(*CODEX_REVIEW, code=70)
+        self.assertEqual(bad_iso.error, "isolation_violation")
+        self.assertFalse(bad_iso.done["retryable"])
+
+        # NFD filename in view matches NFC normalized shell token.
+        nfd = "cafe\u0301.txt"
+        idx = codex_app_server.ViewIndex(
+            root=self.tmp, token="tok",
+            changed=(codex_app_server.backends.ViewChange(path=nfd, status="M", patch="diffs/0001.patch", patch_lines=5, head_lines=1, base_lines=1, reason=None, mode_changed=False),),
+            prior_uids=(),
+        )
+        stream = codex_app_server._CodexStream(idx)
+        found = codex_app_server._shell_reads("cat files/caf\u00e9.txt", self.tmp, self.tmp, stream.known_paths)
+        self.assertEqual(found, {"files/caf\u00e9.txt"})
+
 
 if __name__ == "__main__":
     unittest.main()

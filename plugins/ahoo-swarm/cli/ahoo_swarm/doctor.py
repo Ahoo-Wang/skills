@@ -7,7 +7,7 @@ import stat
 import sys
 import tempfile
 
-from ahoo_swarm import backends, base, config, gitio, policy
+from ahoo_swarm import backends, base, config, forge, gitio, policy
 from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError
 from ahoo_swarm.receipts import Store, active_runs
@@ -86,6 +86,9 @@ def _repository(report: Report, cwd: str, settings: dict | None) -> tuple:
         return {"target": ref, "gates": {name: gate["required_for"] for name, gate in declared.gates.items()}}
 
     report.look("target", gates)
+    legacy = forge.legacy_push_gate_paths(repo)
+    if legacy:
+        report.facts["legacy_hook"] = "active ahoo-claude-swarm pre-push gate (%s); run migrate before ship" % ", ".join(legacy)
     return repo, stores[0] if stores else None
 
 

@@ -17,6 +17,7 @@ MIN_GIT = (2, 39)  # for `patch-id --verbatim`
 MAX_COMMITS, MAX_PATHS = 500, 100  # of one change that are looked at one by one
 LITERAL = {"GIT_LITERAL_PATHSPECS": "1"}  # a path is a name, whatever signs it has
 CONFIG_KEYS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+AUTH_KEYS = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS")
 # Every option that a user, a repository or a version of git may have set otherwise.
 DIFF_FLAGS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
@@ -83,7 +84,7 @@ def environment(user_config: bool = False) -> dict:
         GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C",
     )
     if user_config:
-        env.update((key, os.environ[key]) for key in CONFIG_KEYS if key in os.environ)
+        env.update((key, os.environ[key]) for key in (*CONFIG_KEYS, *AUTH_KEYS) if key in os.environ)
     else:
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     return env

@@ -19,5 +19,12 @@
     "change": "owner",
     "why": "Unify all M1-M4 commands under cli/swarm.py and document strictly read-only architect snapshots and contract-scoped implement (acceptEdits, no Bash, data-only requested_operations, unconditional post-run scope verification, and bounded --continue-run) in cross-review for M4.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "3108912e43e0",
+    "change": "owner",
+    "why": "Align prompts/architect.md and references/high-risk.md with .git-free read-only swarm.py architect snapshots, and document automatic contract scope and ahoo-swarm-ops injection plus non-retryable scope_violation enforcement in cross-review.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

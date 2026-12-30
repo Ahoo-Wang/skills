@@ -12,5 +12,12 @@
     "change": "owner",
     "why": "Unify ship-pr under cli/swarm.py, close the ship --waive-overlap confirmation hook gap, and document swarm.py retro observability and self-iteration metrics, union-window strict anomaly detection, and version comparisons for M4.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "599e3cea58dd",
+    "change": "owner",
+    "why": "Document upfront legacy_hook_active detection in ship-pr and migration.md when a repository still has an active ahoo-claude-swarm pre-push hook.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

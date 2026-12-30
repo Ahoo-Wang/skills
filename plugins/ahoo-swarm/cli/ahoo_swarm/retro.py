@@ -87,17 +87,17 @@ def _collect_single(cwd: str, opts: RetroOptions, settings: dict, root: str) -> 
     return {"core": core, "delivery": deliv, "corrupt": bad, "repos_scanned": 1, "repos_excluded": 0, "sync": sync_res}
 
 
-def _sync_cwd_if_repo(cwd: str, settings: dict, root: str):
+def _sync_cwd_if_repo(cwd: str, settings: dict, root: str) -> tuple:
     try:
         repo = gitio.open_repo(cwd)
         rid, _ = gitio.repo_id(repo, settings["host_aliases"])
-        return outcome.sync_outcomes(repo, receipts.Store(rid, root=root), host_aliases=settings.get("host_aliases"))
+        return rid, outcome.sync_outcomes(repo, receipts.Store(rid, root=root), host_aliases=settings.get("host_aliases"))
     except SwarmError:
-        return None
+        return None, None
 
 
 def _collect_global(cwd: str, opts: RetroOptions, settings: dict, root: str) -> dict:
-    sync_res = _sync_cwd_if_repo(cwd, settings, root) if opts.sync else None
+    synced_rid, sync_res = _sync_cwd_if_repo(cwd, settings, root) if opts.sync else (None, None)
     repos_dir = os.path.join(root, "repos")
     names = sorted(os.listdir(repos_dir)) if os.path.isdir(repos_dir) else []
     core_all, deliv_all, corrupt_all, scanned, excluded = [], [], [], 0, 0
@@ -114,11 +114,18 @@ def _collect_global(cwd: str, opts: RetroOptions, settings: dict, root: str) -> 
         if rid is None:
             corrupt_all.append("%s: unreadable receipts" % folder)
             continue
-        c, d, bad = _load_store(receipts.Store(rid, root=root), opts.include_local)
+        store = receipts.Store(rid, root=root)
+        if os.path.realpath(store.folder) != os.path.realpath(folder):
+            corrupt_all.append("%s: repo_id mismatch (%s)" % (folder, rid))
+            continue
+        c, d, bad = _load_store(store, opts.include_local)
         core_all.extend(c)
         deliv_all.extend(d)
         corrupt_all.extend(bad)
-    return {"core": core_all, "delivery": deliv_all, "corrupt": corrupt_all, "repos_scanned": scanned, "repos_excluded": excluded, "sync": sync_res}
+    return {
+        "core": core_all, "delivery": deliv_all, "corrupt": corrupt_all,
+        "repos_scanned": scanned, "repos_excluded": excluded, "sync": sync_res, "synced_repo_id": synced_rid,
+    }
 
 
 def _collect_data(cwd: str, opts: RetroOptions, settings: dict) -> dict:
@@ -194,24 +201,26 @@ def _partition_delivery(deliv: list) -> tuple:
     return shipped_by_pr, forge_out, human_defect
 
 
-def _shipped_flags(shipped_by_pr: dict, forge_out: dict, now_ns: int, known_open: set) -> tuple:
+def _shipped_flags(shipped_by_pr: dict, forge_out: dict, now_ns: int, known_open: set, synced_only: set | None = None) -> tuple:
     updated = sum(1 for k, grp in shipped_by_pr.items()
                   if any(a["body"]["head_sha"] != b["body"]["head_sha"] for a, b in zip(grp, grp[1:]))
                   or (k in forge_out and (forge_out[k]["ship_update_count"] or 0) > 0))
     unsynced = sum(1 for k, grp in shipped_by_pr.items()
-                   if k not in forge_out and k not in known_open and now_ns - grp[0]["created_ns"] > HOUR_NS)
+                   if k not in forge_out and k not in known_open
+                   and (synced_only is None or k[0] in synced_only)
+                   and now_ns - grp[0]["created_ns"] > HOUR_NS)
     overlaps = sum(1 for grp in shipped_by_pr.values()
                    if any((r["body"].get("overlap_count") or 0) > 0 or r["body"].get("overlap_waived") for r in grp))
     return updated, unsynced, overlaps
 
 
-def _delivery_metrics(deliv: list, now_ns: int, known_open: set | None = None) -> dict:
+def _delivery_metrics(deliv: list, now_ns: int, known_open: set | None = None, synced_only: set | None = None) -> dict:
     shipped_by_pr, forge_out, human_defect = _partition_delivery(deliv)
     merged_keys = [k for k, b in forge_out.items() if b["terminal_state"] == "merged"]
     green_known = [b["first_push_green"] for b in forge_out.values() if b["first_push_green"] is not None]
     ci_known = [b["ci_real_failures"] for b in forge_out.values() if b["ci_real_failures"] is not None]
     matched_known = [b["first_ship_sha_matched"] for b in forge_out.values() if b["first_ship_sha_matched"] is not None]
-    updated_prs, unsynced, overlaps = _shipped_flags(shipped_by_pr, forge_out, now_ns, known_open or set())
+    updated_prs, unsynced, overlaps = _shipped_flags(shipped_by_pr, forge_out, now_ns, known_open or set(), synced_only=synced_only)
     escaped = sum(1 for k in merged_keys if human_defect.get(k) is True)
     return {
         "shipped_prs": len(shipped_by_pr), "merged_prs": len(merged_keys),
@@ -448,15 +457,16 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     else:
         core, deliv = core_all, deliv_all
     known_open = {tuple(item) for item in (raw["sync"] or {}).get("open_prs", ())}
-    delivery = _delivery_metrics(deliv, now, known_open=known_open)
+    synced_only = ({raw["synced_repo_id"]} if opts.all_repos and opts.sync and raw.get("synced_repo_id") else None)
+    delivery = _delivery_metrics(deliv, now, known_open=known_open, synced_only=synced_only)
     spend = _spend_metrics(core, delivery["merged_prs"])
     backends_stats = _backend_metrics(core)
     convergence = _convergence_metrics(core, deliv, delivery["open_pr_overlap_rate"])
     window = _union_window(core_all, now)
-    win_cutoff = min((r["created_ns"] for r in window), default=now - UNION_WINDOW_NS)
+    win_cutoff = min([now - UNION_WINDOW_NS, *(r["created_ns"] for r in window)])
     win_waivers = [r for r in core_all if r["kind"] == "waiver" and r["created_ns"] >= win_cutoff]
     win_deliv = _window_delivery_receipts(deliv_all, win_cutoff)
-    win_delivery = _delivery_metrics(win_deliv, now, known_open=known_open)
+    win_delivery = _delivery_metrics(win_deliv, now, known_open=known_open, synced_only=synced_only)
     win_convergence = _convergence_metrics(window + win_waivers, win_deliv, win_delivery["open_pr_overlap_rate"])
     anomalies = _safety_alerts(window, len(raw["corrupt"])) + _operational_alerts(window, win_delivery, win_convergence, raw["global_active_runs"])
     result = {

@@ -89,6 +89,12 @@ def _prompt(order: Order) -> str:
     """The words of the skill, and after them only what the caller has added."""
     with open(os.path.join(PROMPTS, "delta.md" if order.mode == "delta" else "review.md"), encoding="utf-8") as handle:
         text = handle.read().rstrip("\n") + "\n"
+    if order.backend == "codex":
+        text += (
+            "\n## Reading files with shell commands\n\n"
+            "Read each changed patch whole with an unpiped `cat`, `nl`, or `bat` command; piped or redirected commands "
+            "(such as `| head` or `| sed`) do not count as whole reads.\n"
+        )
     others = [name for name in order.inputs if name != "prompt.md"]
     if others:
         text += "\n## What comes with it\n\n" + "".join("- `inputs/%s`\n" % name for name in others)
