@@ -5,6 +5,7 @@ Cross-model blind review for Antigravity. Exports an immutable snapshot of a cha
 ## Skills
 
 - [`cross-review`](./skills/cross-review/SKILL.md) — Have a committed change reviewed blind by a fresh Claude Code session and by Antigravity's own critic, and see what still holds it before it is pushed.
+- [`ship-pr`](./skills/ship-pr/SKILL.md) — Deliver a reviewed branch cleanly to GitHub or Gitea without mutating git hooks: run a full per-commit leak scan, build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with…
 
 ## Suggested Prompts
 
