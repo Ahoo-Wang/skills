@@ -29,8 +29,7 @@ LIMITED = re.compile(r"rate.?limit|usage limit|quota|overloaded", re.IGNORECASE)
 RATE_LIMIT_ERRORS = frozenset(("usageLimitExceeded", "rateLimitExceeded", "serverOverloaded", "policyCapacityUnavailable", "flexUnavailable"))
 BUDGET_ERRORS = frozenset(("sessionBudgetExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded"))
 REFUSAL_ERRORS = frozenset(("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"))
-WHOLE_READ_CMDS = frozenset(("cat", "nl", "bat", "batcat"))
-PARTIAL_CMDS = frozenset(("head", "tail", "sed", "grep", "rg", "awk"))
+WHOLE_READ_CMDS = frozenset(("cat", "nl"))
 ISOLATION_ITEMS = {"mcpToolCall": "mcp_tool_call", "mcp_tool_call": "mcp_tool_call", "fileChange": "file_change", "file_change": "file_change", "webSearch": "web_search", "web_search": "web_search"}
 DECLINE_RESULTS = {
     "item/commandExecution/requestApproval": {"decision": "decline"},
@@ -182,18 +181,25 @@ def _shell_tokens(text: str) -> list | None:
         lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>\n()")
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
+        lexer.commenters = ""
         return list(lexer)
     except ValueError:
         return None
 
 
 def _split_statements(tokens: list) -> list:
-    stmts, cur = [], []
+    stmts, cur, in_comment = [], [], False
     for tok in tokens:
         if tok and set(tok) <= SEP_SHELL_CHARS:
+            if "\n" in tok:
+                in_comment = False
             if cur:
                 stmts.append(cur)
                 cur = []
+        elif in_comment:
+            continue
+        elif tok.startswith("#"):
+            in_comment = True
         else:
             cur.append(tok)
     if cur:
@@ -212,10 +218,6 @@ def _has_unsafe_shell(tokens: list | None) -> bool:
     )
 
 
-def _is_partial_bat(cmd: str, args: list) -> bool:
-    return cmd in ("bat", "batcat") and any(a in ("-r", "--line-range") or a.startswith(("-r", "--line-range=")) for a in args)
-
-
 def _unwrap_shell(command: str) -> str:
     toks = _shell_words(command)
     return toks[2] if len(toks) >= 3 and os.path.basename(toks[0]) in ("sh", "bash", "zsh") and toks[1] in ("-c", "-lc") else command
@@ -228,7 +230,7 @@ def _cmd_has_unsafe_shell(command: str) -> bool:
 
 
 def _shell_reads(command: str, start_cwd: str, root: str, known: tuple) -> set:
-    """Whole-file print commands (cat/nl/bat without pipes, redirection, groups, or line ranges)."""
+    """Whole-file print commands (cat/nl without pipes, redirection, or groups)."""
     if not isinstance(command, str) or not command or not known:
         return set()
     all_tokens = _shell_tokens(_unwrap_shell(command))
@@ -239,7 +241,7 @@ def _shell_reads(command: str, start_cwd: str, root: str, known: tuple) -> set:
         cmd = os.path.basename(words[0])
         if cmd == "cd" and len(words) >= 2 and not words[1].startswith("-"):
             cwd = os.path.normpath(os.path.join(cwd, words[1]))
-        elif cmd in WHOLE_READ_CMDS and not _is_partial_bat(cmd, words[1:]):
+        elif cmd in WHOLE_READ_CMDS:
             for word in words[1:]:
                 if not word.startswith("-"):
                     found |= _match_token(word, cwd, root, known)
@@ -486,10 +488,11 @@ class _CodexStream:
     def _action_read_path(self, act) -> str | None:
         if not isinstance(act, dict) or act.get("type") != "read":
             return None
-        act_cmd = act.get("command") or ""
-        words = _shell_words(act_cmd)
-        cmd = os.path.basename(words[0]) if words else ""
-        if _cmd_has_unsafe_shell(act_cmd) or cmd in PARTIAL_CMDS or _is_partial_bat(cmd, words[1:]):
+        tokens = _shell_tokens(_unwrap_shell(act.get("command") or ""))
+        if _has_unsafe_shell(tokens):
+            return None
+        cmds = [os.path.basename(words[0]) for words in _split_statements(tokens) if words]
+        if not cmds or not any(c in WHOLE_READ_CMDS for c in cmds) or any(c not in WHOLE_READ_CMDS and c != "cd" for c in cmds):
             return None
         return _inside(act.get("path"), self.view.root)
 

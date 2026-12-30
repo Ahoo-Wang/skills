@@ -2,14 +2,15 @@ from __future__ import annotations
 # Contract scope enforcement, worktree state snapshotting, pre-disclosure secret scanning, and atomic data-only
 # requested_operations (delete, rename, chmod — strictly no shell/derive execution) for `implement` and `architect`.
 
+import contextlib
 import os
 import re
 import stat
 import unicodedata
 from dataclasses import dataclass
 
-from ahoo_swarm import base, gitio, leak, schema
-from ahoo_swarm.base import SwarmError, canonical, parse_json, say, sha256
+from ahoo_swarm import base, gitio, leak, receipts, schema
+from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 MAX_INPUT = 1024 * 1024
 MAX_SCAN_FILE = 5 * 1024 * 1024
@@ -96,6 +97,8 @@ def load_contract(path: str) -> tuple:
         raise SwarmError("usage", "contract %s invalid: %s" % (path, "; ".join(wrong[:5])))
     for label in ("allowed_paths", "forbidden_paths"):
         for rule in data.get(label, ()):
+            if "*" in rule or "?" in rule:
+                raise SwarmError("usage", "contract %s rule %r cannot use '*' or '?'; use a `dir/` prefix" % (label, rule))
             if not is_safe_relpath(rule, allow_dir_prefix=True):
                 raise SwarmError("usage", "contract %s has invalid path rule %r" % (label, rule))
     contract = Contract(
@@ -341,3 +344,64 @@ def scan_inputs_and_repo(repo: gitio.Repo | None, named_inputs: dict) -> None:
         for hit in hits[:SHOWN_HITS]:
             say("ahoo-swarm: secret: " + hit.shown(secrets_found))
         raise SwarmError("pre_disclosure_secret", "%d secrets detected before sending to model; nothing was sent" % len(hits))
+
+
+# External sidecar records stored outside receipts/ so v1.0 receipt schemas stay 100% compatible.
+
+
+def _load_json_dir(folder: str) -> list:
+    if not os.path.isdir(folder):
+        return []
+    found = []
+    for name in sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith(".")):
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(folder, name), "rb") as handle:
+                obj = parse_json(handle.read())
+            if isinstance(obj, dict):
+                found.append(obj)
+    return found
+
+
+def _write_sidecar(store: receipts.Store, subdir: str, name: str, data: dict) -> str:
+    store._make()
+    folder = private_dir(os.path.join(store.folder, subdir))
+    return base.durable_write(folder, name, canonical(data) + b"\n", replace=True)
+
+
+def save_design_link(store: receipts.Store, run_id: str, record: dict) -> str:
+    return _write_sidecar(store, "design-links", run_id + ".json", record)
+
+
+def load_design_links(store: receipts.Store) -> list:
+    return _load_json_dir(os.path.join(store.folder, "design-links"))
+
+
+def link_design_implement(store: receipts.Store, design_id: str, entry: dict, fallback: dict | None = None) -> str:
+    folder = os.path.join(store.folder, "design-links")
+    path = os.path.join(folder, design_id + ".json")
+    rec = None
+    with contextlib.suppress(OSError, ValueError):
+        with open(path, "rb") as handle:
+            obj = parse_json(handle.read())
+        if isinstance(obj, dict):
+            rec = obj
+    if rec is None:
+        rec = dict(fallback or {"schema_version": 1, "run_id": design_id, "branch": None, "target_ref": None,
+                                "head_sha": "", "mode": None, "output_path": None, "created_ns": base.now_ns()})
+    links = list(rec.get("implement_links") or [])
+    links.append(entry)
+    rec["implement_links"] = links
+    return save_design_link(store, design_id, rec)
+
+
+def save_work_run(store: receipts.Store, run_id: str, record: dict) -> str:
+    return _write_sidecar(store, "work-runs", run_id + ".json", record)
+
+
+def delete_work_run(store: receipts.Store, run_id: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(store.folder, "work-runs", run_id + ".json"))
+
+
+def load_work_runs(store: receipts.Store) -> list:
+    return _load_json_dir(os.path.join(store.folder, "work-runs"))

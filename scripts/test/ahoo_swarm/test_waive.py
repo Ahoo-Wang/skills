@@ -373,6 +373,17 @@ class Commands(RepoCase):
         self.ok("main-broken", "clear", "--reason", REASON)
         self.assertNotIn("main_broken", self.ok("verify", code=20).out)
 
+    def test_repeatable_hold_waives_multiple_under_single_confirmation(self):
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.confirmed("waive", "--hold", "review_missing", "--hold", "second_family_missing", "--hold", "gates_missing",
+                       "--gate", "*", "--reason", REASON)
+        waivers = self.receipts().of("waiver")
+        self.assertEqual([w["body"]["hold"] for w in waivers], ["review_missing", "second_family_missing", "gates_missing"])
+        self.assertEqual(len({w["body"]["confirmation"]["at_ns"] for w in waivers}), 1)
+        self.assertEqual(waivers[0]["body"]["gate_ids"], [])
+        self.assertEqual(waivers[2]["body"]["gate_ids"], ["*"])
+        self.ok("verify")
+
 
 if __name__ == "__main__":
     unittest.main()

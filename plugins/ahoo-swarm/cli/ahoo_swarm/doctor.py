@@ -7,7 +7,7 @@ import stat
 import sys
 import tempfile
 
-from ahoo_swarm import backends, base, config, forge, gitio, policy
+from ahoo_swarm import backends, base, config, forge, gitio, policy, repos
 from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError
 from ahoo_swarm.receipts import Store, active_runs
@@ -82,14 +82,26 @@ def _repository(report: Report, cwd: str, settings: dict | None) -> tuple:
 
     def gates():
         ref, tip = gitio.resolve_target(repo, None)
-        declared = config.load_repo_config(gitio.base_file(repo.root, tip, config.REPO_CONFIG))
-        return {"target": ref, "gates": {name: gate["required_for"] for name, gate in declared.gates.items()}}
+        found = repos.load(repo.root, tip, name)
+        return {
+            "target": ref, "gates": {gate_id: gate["required_for"] for gate_id, gate in found.gates.items()},
+            "sources": {gate_id: "local" if gate_id in found.local else "repo" for gate_id in found.gates},
+            "shadowed": list(found.shadowed), "gates_policy": found.policy,
+        }
 
     report.look("target", gates)
     legacy = forge.legacy_push_gate_paths(repo)
     if legacy:
         report.facts["legacy_hook"] = "active ahoo-claude-swarm pre-push gate (%s); run migrate before ship" % ", ".join(legacy)
     return repo, stores[0] if stores else None
+
+
+def _consent(settings: dict, repo, store, backend: str, destination: str, command: str) -> str:
+    """Whether this repository may be sent there: "given", or what the user can do about it."""
+    word = policy.consent_word(store.load().receipts, backend, destination)
+    if config.is_allowed(settings, repo.trust_roots(), word, backend):
+        return "given"
+    return "not given for %s %s; %s" % (destination, "any more, the user has taken it back" if word == "revoked" else "yet", command)
 
 
 def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool, live: bool) -> None:
@@ -99,14 +111,8 @@ def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool
         return
     report.facts["routing"] = {"destination": routing.destination, "variables": sorted(routing.env)}
 
-    def consent() -> str:
-        trusted = config.is_trusted(settings, *repo.trust_roots())
-        if trusted or policy.has_consent(store.load().receipts, "claude", routing.destination):
-            return "given"
-        return "not given for %s yet; the user can give it with consent grant" % routing.destination
-
     if store:
-        report.look("consent", consent)
+        report.look("consent", lambda: _consent(settings, repo, store, "claude", routing.destination, "the user can give it with consent grant"))
     backend = backends.get("claude")
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-doctor-") as folder:
         probe = report.look("claude", lambda: backend.probe(claude, routing, folder))
@@ -131,9 +137,7 @@ def _codex(report: Report, settings: dict, repo, store, has_terminal: bool, live
             facts = dict(probe.facts, version=probe.version, destination=routing.destination)
             facts["available"] = bool(facts["login_compatible"] and facts["sandbox"] == "works")
             if store:
-                trusted = bool(repo and config.is_trusted(settings, *repo.trust_roots(), backend="codex"))
-                given = trusted or policy.has_consent(store.load().receipts, "codex", routing.destination)
-                facts["consent"] = "given" if given else "not given for %s yet; run consent grant --backend codex" % routing.destination
+                facts["consent"] = _consent(settings, repo, store, "codex", routing.destination, "run consent grant --backend codex")
             if live and facts["available"]:
                 try:
                     facts.update(backend.live_probe(routing, folder))

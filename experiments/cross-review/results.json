@@ -26,5 +26,12 @@
     "change": "owner",
     "why": "Align prompts/architect.md and references/high-risk.md with .git-free read-only swarm.py architect snapshots, and document automatic contract scope and ahoo-swarm-ops injection plus non-retryable scope_violation enforcement in cross-review.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "786e3823277e",
+    "change": "owner",
+    "why": "Update cross-review for ahoo-swarm v1.1: delegate architect/implement flows to architect-implement, remove legacy prompts/architect.md, document status, architect_missing, local repos.json gates and ci_only policy, Claude-only /** workspace prefix trust with consent revoke override, high-risk clean --delta settling votes and parallel delta/blind runs, explicit impact-based severity rules with (medium, suspected) advisory findings, Read-only spilled tool-results guidance, bare --export-view, auto-matched --import-host-report, and bare gate.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

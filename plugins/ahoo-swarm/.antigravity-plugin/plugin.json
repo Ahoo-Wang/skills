@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ahoo-swarm",
   "displayName": "Ahoo Swarm",
-  "description": "Cross-model blind review, contract-scoped implementation, safe PR delivery, and receipt-backed retro observability for Antigravity. Exports immutable snapshots for fresh Claude Code sessions, Antigravity's blind critic, and an optional review-only Codex app-server backend, enforces target-branch gates and safe plan-and-execute PR shipping, and evaluates delivery quality and safety anomalies via immutable receipts.",
-  "version": "1.0.0+3a842c6ddf2f",
+  "description": "Upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe PR delivery, and receipt-backed retro observability for Antigravity. Exports immutable snapshots for fresh Claude Code sessions, Antigravity's blind critic, and an optional review-only Codex app-server backend, enforces target-branch gates and safe plan-and-execute PR shipping, and evaluates delivery quality and safety anomalies via immutable receipts.",
+  "version": "1.0.0+25e2b1666f8a",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run a blind cross-model review of my current branch",
     "Show what still holds this change before I push it",
-    "Check whether the review backends are set up correctly"
+    "Design this change first, then implement it within a contract"
   ],
   "author": {
     "name": "Ahoo Wang",

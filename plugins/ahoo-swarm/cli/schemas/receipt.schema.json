@@ -98,7 +98,7 @@
  "waiver":{"type":"object","additionalProperties":false,"required":["hold","finding_uids","gate_ids","reason","confirmation"],
   "properties":{
    "config_oid":{"type":["string","null"]},
-   "hold":{"type":"string","enum":["main_broken","open_blocking","partial_review","review_missing","second_family_missing","coverage_gap","gates_missing","rework_cap","run_cap","risk_floor"]},
+   "hold":{"type":"string","enum":["main_broken","open_blocking","partial_review","review_missing","second_family_missing","coverage_gap","gates_missing","rework_cap","run_cap","risk_floor","architect_missing"]},
    "finding_uids":{"type":"array","items":{"type":"string","pattern":"^f-[0-9a-f]{12}$"}},
    "gate_ids":{"type":"array","items":{"type":"string"}},
    "gaps":{"type":["array","null"],"items":{"type":"string"}},

@@ -1,0 +1,9 @@
+[
+  {
+    "date": "2026-12-30",
+    "skill": "395ed835a6a3",
+    "change": "first",
+    "why": "First release of architect-implement in ahoo-swarm v1.1: separates read-only upfront architecture design (--mode upfront) and root-cause rework redesign (--mode rework) with dedicated prompt templates (prompts/upfront.md including replacement-design lifecycle walkthrough, legacy-capability disposition table, and Write-Set DAG; prompts/rework.md), strict no-wildcard path contracts, Red-Before-Fix and consumer sweep guidance, commit-before-gate flow with bare gate, linked --design receipts, worktree exclusivity, crash recovery, and exit-code quick reference.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
+  }
+]

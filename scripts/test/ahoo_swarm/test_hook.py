@@ -116,5 +116,31 @@ class Hook(TempCase):
             self.assertEqual((os.listdir(work), len(os.listdir(folder)) if os.path.isdir(folder) else 0), (["kept.json"], count), repr(value))
 
 
+    def test_multi_conversation_isolates_tickets(self):
+        """A command in conversation B must not clear an active confirmation ticket for conversation A."""
+        waive_a = self.call("python3 %s waive --hold run_cap --reason 'lane a'" % CLI, conversationId="conv-A")
+        consent_b = self.call("python3 %s consent grant" % CLI, conversation_id="conv-B")
+        self.assertEqual(self.ask(waive_a)["decision"], "force_ask")
+        self.assertEqual(self.ticket()["conversation_id"], "conv-A")
+
+        # Conversation B running an unrelated command preserves conversation A's ticket.
+        self.assertEqual(self.ask(self.call("ls", conversationId="conv-B")), {})
+        self.assertEqual(len(self.tickets()), 1)
+        self.assertEqual(self.ticket()["conversation_id"], "conv-A")
+
+        # Conversation B requesting confirmation leaves its own ticket alongside A's.
+        self.assertEqual(self.ask(consent_b)["decision"], "force_ask")
+        self.assertEqual(len(self.tickets()), 2)
+
+        # Conversation A running an unrelated command drops only A's ticket, keeping B's.
+        self.assertEqual(self.ask(self.call("git status", conversationId="conv-A")), {})
+        self.assertEqual(self.ticket()["conversation_id"], "conv-B")
+        self.assertEqual(self.ticket()["subcommand"], "consent")
+
+        # Unscoped command (no conversationId) falls back to global drop for single-session compatibility.
+        self.assertEqual(self.ask(self.call("ls")), {})
+        self.assertEqual(self.tickets(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

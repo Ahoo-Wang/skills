@@ -220,6 +220,24 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual(self.ok("doctor", "--json").result()["codex"]["consent"], "given")
         self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
         self.ok("verify", code=0)
+        # A revocation overrules the settings, also for the approval that is there already, until the next grant.
+        self.confirmed("consent", "revoke", "--backend", "codex")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "consent_required")
+        self.assertEqual(self.ok("verify", code=20).error, "review_missing")
+        self.assertIn("not given", self.ok("doctor", "--json").result()["codex"]["consent"])
+        self.grant_codex()
+        self.ok("verify", code=0)
+
+    def test_codex_is_trusted_for_single_repositories_only(self):
+        """It can read outside of the snapshot, so a directory full of repositories is no answer to where it may go."""
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["trusted_repo_roots"] = [self.tmp + "/**"]
+        cfg["backends"]["codex"] = {"enabled": True, "mode": "signed-in", "attended": True, "trusted_repo_roots": [self.tmp + "/**"]}
+        self.settings(cfg)
+        self.fake_codex()
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "consent_required")
+        self.assertIn("not granted", self.ok("consent", "status", "--backend", "codex").out)
+        self.assertEqual(self.ok("review", "--author", "gemini").done["outcome"], "approved")
 
     def test_structured_codex_error_info_and_lone_surrogate(self):
         self.grant_codex()
@@ -390,6 +408,46 @@ class CodexEndToEnd(CodexCase):
             codex_app_server._shell_reads("batcat -r 1:50 diffs/0001.patch", self.tmp, self.tmp, known2),
             set(),
         )
+
+    def test_v11_bat_removed_command_actions_allowlisted_and_hash_comments_fixed(self):
+        from ahoo_swarm import review
+        from ahoo_swarm.backends import codex_app_server
+        known2 = ("diffs/0001.patch", "diffs/0002.patch")
+        # bat/batcat are no longer allowlisted whole-read commands, even without -r.
+        self.assertEqual(codex_app_server._shell_reads("bat diffs/0001.patch", self.tmp, self.tmp, known2), set())
+        self.assertEqual(codex_app_server._shell_reads("batcat diffs/0001.patch", self.tmp, self.tmp, known2), set())
+        self.assertNotIn("bat", review._prompt(review.Order(authors=["gemini"], backend="codex")))
+
+        # Hash comments must not swallow newlines or hide unsafe shell operators.
+        self.assertEqual(
+            codex_app_server._shell_reads("# read patch\ncat diffs/0001.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch # whole read\ncat diffs/0002.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch", "diffs/0002.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch # | head -5\ncat diffs/0002.patch", self.tmp, self.tmp, known2),
+            set(),
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch # comment\n| head -n 1", self.tmp, self.tmp, known2),
+            set(),
+        )
+
+        # commandActions read allowlist: only cat/nl (after unwrapping shell) are accepted.
+        idx = codex_app_server.ViewIndex(
+            root=self.tmp, token="tok",
+            changed=(codex_app_server.backends.ViewChange(path="a.py", status="M", patch="diffs/0001.patch", patch_lines=5, head_lines=1, base_lines=1, reason=None, mode_changed=False),),
+            prior_uids=(),
+        )
+        stream = codex_app_server._CodexStream(idx)
+        target = os.path.join(self.tmp, "diffs/0001.patch")
+        for bad_cmd in ("bat diffs/0001.patch", "python3 -c 'print(1)'", "cut -c 1-10 diffs/0001.patch", "bash -lc 'head -n 5 diffs/0001.patch'", ""):
+            self.assertIsNone(stream._action_read_path({"type": "read", "command": bad_cmd, "path": target}), bad_cmd)
+        for good_cmd in ("cat diffs/0001.patch", "nl -ba diffs/0001.patch", "bash -lc 'cat diffs/0001.patch'"):
+            self.assertEqual(stream._action_read_path({"type": "read", "command": good_cmd, "path": target}), "diffs/0001.patch", good_cmd)
 
 
 if __name__ == "__main__":

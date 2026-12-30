@@ -284,6 +284,133 @@ class Outside(Stream):
             self.assertEqual(self.codes(), ["isolation_violation", "unread_files"])
 
 
+class Spilled(Stream):
+    """A result that was too long for the model lies in a file of Claude Code. The session may open its own with Read, and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = os.environ["CLAUDE_CONFIG_DIR"]
+        self.projects = os.path.join(self.folder, "projects")
+        self.own = os.path.join(self.projects, "-view", "s", "tool-results")
+        self.place = self.spill(self.own, "toolu_abc123.txt")
+
+    def spill(self, *parts):
+        return self.put(os.path.join(*parts), "1\tx\n")
+
+    def look(self, place, name="Read", key="file_path"):
+        """The problems of a run that has read everything, and has used one tool besides."""
+        self.events = []
+        self.start()
+        self.read("diffs/0001.patch")
+        self.give(self.use(name, **{key: place}), "1\tx")
+        self.end()
+        return self.codes()
+
+    def seen(self):
+        stream = claude._Stream(ViewIndex(self.view, TOKEN, (change(),)))
+        for event in self.events:
+            stream.add(json.dumps(event).encode())
+        return stream
+
+    def test_its_own_may_be_read_and_is_no_evidence(self):
+        for name in ("toolu_abc123.txt", "b07y2j12.txt", "out_1.json"):
+            place = self.spill(self.own, name)
+            self.assertEqual(self.look(place), [], name)
+            self.assertEqual(self.result().reads, [{"path": "diffs/0001.patch", "ranges": [[1, 10]]}], name)
+            self.use("Read", file_path=place)  # without a result, so that it would still be waited for
+            seen = self.seen()
+            self.assertEqual((seen.asked, seen.outside, seen.escaped), ({}, {}, []), name)
+            self.assertEqual((seen.read, list(seen.ranges)), ({"diffs/0001.patch"}, ["diffs/0001.patch"]), name)
+
+    def test_the_same_place_in_other_words(self):
+        self.assertEqual(self.look("~/.claude/projects/-view/s/tool-results/toolu_abc123.txt"), [])
+        for folder in (self.folder, self.folder + "/", claude._plain(self.folder)):  # a Mac has two names for a temporary directory
+            with environment(CLAUDE_CONFIG_DIR=folder):
+                for place in (self.place, claude._plain(self.place)):
+                    self.assertEqual(self.look(place), [], (folder, place))
+
+    def test_the_settings_say_where_it_is(self):
+        with environment(CLAUDE_CONFIG_DIR=None), mock.patch.object(claude, "account_home", return_value=self.home):
+            self.assertEqual(self.look(self.place), [])
+        for folder in (os.path.join(self.tmp, "else"), "home/.claude", "/"):
+            with environment(CLAUDE_CONFIG_DIR=folder):
+                self.assertEqual(self.look(self.place), ["isolation_violation"], folder)
+
+    def test_the_session_is_the_first_that_is_named(self):
+        other = self.spill(self.projects, "-view", "other", "tool-results", "toolu_abc123.txt")
+        for later in (None, "other"):
+            for place, codes in ((self.place, []), (other, ["isolation_violation"])):
+                self.look(place)
+                for event in self.events[1:]:
+                    event["session_id"] = later
+                self.assertEqual(self.codes(), codes, (later, place))
+        for blank in (None, "", " ", 7):
+            self.look(self.place)
+            self.events[0]["session_id"] = blank
+            self.assertEqual(self.codes(), [], "the next event names it")
+            for event in self.events:
+                event["session_id"] = blank
+            self.assertEqual(self.codes(), ["isolation_violation"], repr(blank))
+        for event in self.events:
+            del event["session_id"]
+        self.assertEqual(self.codes(), ["isolation_violation"])
+        for name in (None, "", ".", "..", "s/", "../s", "s\n", "[s]"):
+            self.assertFalse(claude._own_output(self.place, name), repr(name))
+        self.assertTrue(claude._own_output(self.place, "s"))
+
+    def test_what_else_lies_there_stays_outside(self):
+        name = "toolu_abc123.txt"
+        for parts in (
+            ("projects", "-view", "other", "tool-results", name), ("projects", "-view", "s.jsonl"), ("settings.json",),
+            ("projects", "s", "tool-results", name), ("projects", "-view", "s", name), ("projects", "-view", "tool-results", name),
+            ("projects", "-view", "s", "tool-results", "more", name), ("projects", "a", "-view", "s", "tool-results", name),
+            ("projects", "-view", "s", "tool-results2", name), ("projects2", "-view", "s", "tool-results", name),
+            ("projects", "-view", "s", "tool-results", "s.jsonl"), ("projects", "-view", "s", "tool-results", "toolu_abc123"),
+            ("projects", "-view", "s", "tool-results", ".txt"), ("projects", "-view", "s", "tool-results", "a.b.txt"),
+            ("projects", "-view", "s", "tool-results", "a.txt.sh"), ("projects", "-view", "s", "tool-results", "a b.txt"),
+        ):
+            self.assertEqual(self.look(self.spill(self.folder, *parts)), ["isolation_violation"], parts)
+
+    def test_what_is_no_file(self):
+        os.mkdir(os.path.join(self.own, "toolu_folder.txt"))
+        for place in (os.path.join(self.own, "toolu_folder.txt"), os.path.join(self.own, "toolu_gone.txt"), self.own, self.own + "/"):
+            self.assertEqual(self.look(place), ["isolation_violation"], place)
+
+    def test_a_way_that_goes_up_is_refused_wherever_it_ends(self):
+        self.spill(self.folder, "settings.json")
+        for place in (self.own + "/../../settings.json", self.own + "/../../../../settings.json", self.own + "/../tool-results/toolu_abc123.txt",
+                      "~/.claude/projects/../projects/-view/s/tool-results/toolu_abc123.txt", os.path.relpath(self.place, self.view)):
+            self.assertEqual(self.look(place), ["isolation_violation"], place)
+
+    def test_a_link_at_any_step_is_refused(self):
+        steps = [self.folder]
+        for part in os.path.relpath(self.place, self.folder).split("/"):
+            steps.append(os.path.join(steps[-1], part))
+        self.assertEqual((len(steps), steps[-1]), (6, self.place))
+        away = os.path.join(self.tmp, "away")
+        for step in steps:
+            os.rename(step, away)
+            os.symlink(away, step)
+            for folder in (self.folder, self.folder + "/", self.folder + "//", self.folder + "/."):
+                with environment(CLAUDE_CONFIG_DIR=folder):
+                    self.assertTrue(os.path.isfile(self.place), "the link leads to it")
+                    self.assertEqual(self.look(self.place), ["isolation_violation"], (step, folder))
+            os.unlink(step)
+            os.rename(away, step)
+        self.assertEqual(self.look(self.place), [])
+        for target in (self.spill(self.folder, "settings.json"), self.place):
+            evil = os.path.join(self.own, "toolu_evil.txt")
+            os.symlink(target, evil)
+            self.assertEqual(self.look(evil), ["isolation_violation"], target)
+            os.unlink(evil)
+
+    def test_no_other_tool_may_look_there(self):
+        for name, key, place in (("Grep", "path", self.place), ("Grep", "path", self.own), ("Grep", "glob", self.place),
+                                 ("Glob", "path", self.own), ("Glob", "path", self.place), ("Glob", "pattern", self.own + "/*"),
+                                 ("Edit", "file_path", self.place), ("Write", "file_path", self.place)):
+            self.assertEqual(self.look(place, name, key), ["isolation_violation"], (name, key))
+
+
 class Answers(Stream):
     def judged(self, value=None, start=None, model=MODEL, asked=None, effort=None, exact=False, **result):
         self.events = []

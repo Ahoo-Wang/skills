@@ -191,32 +191,51 @@ def _gaps_when(situation: Situation, confirmation: dict, gaps: list) -> list:
     return [gap for gap in waivable(then).get("coverage_gap", ()) if gap in gaps]
 
 
-def waive(store: Store, situation: Situation, learn: Callable, argv: list, root: str, hold: str, reason: str, uids: list, gates: list) -> str:
-    """Let one hold go, for exactly this tree. While the user is asked, another command may do the same: `learn` gives the
-    situation by the ledger as it is when the receipt is written. A gap that nobody has seen by then is not let go along with the
-    others. The path of the receipt."""
+def _waive_body(hold: str, uids: list, gates: list, gaps: list, reason: str, confirmation: dict, situation: Situation) -> dict:
+    body = {
+        "hold": hold, "finding_uids": uids if hold == "open_blocking" else [],
+        "gate_ids": gates if hold == "gates_missing" else [], "reason": reason, "confirmation": confirmation,
+        "config_oid": situation.config_oid if hold == "gates_missing" and gates else None,
+        "gaps": (gaps or None) if hold == "coverage_gap" else None,
+    }
+    if situation.declared == "high":
+        body["declared_risk"] = "high"
+    return body
+
+
+def _check_holds(situation: Situation, holds: list, uids: list, gates: list) -> dict:
+    if uids and "open_blocking" not in holds:
+        raise SwarmError("usage", "--finding applies only when waiving open_blocking")
+    if gates and "gates_missing" not in holds:
+        raise SwarmError("usage", "--gate applies only when waiving gates_missing")
+    return {h: _check_hold(situation, h, uids if h == "open_blocking" else [], gates if h == "gates_missing" else []) for h in holds}
+
+
+def waive(store: Store, situation: Situation, learn: Callable, argv: list, root: str, hold, reason: str, uids: list, gates: list) -> str:
+    """Let one or more holds go under a single user confirmation, writing one standard waiver receipt per hold."""
     reason = _check_reason(reason)
-    gaps, subject = _check_hold(situation, hold, uids, gates), situation.subject
+    holds = [hold] if isinstance(hold, str) else list(dict.fromkeys(hold))
+    gaps_by_hold, subject = _check_holds(situation, holds, uids, gates), situation.subject
+    hold_label = ", ".join(holds)
     summary = "ahoo-swarm waive\n  repository: %s\n  tree:       %s\n  target:     %s\n  hold:       %s %s\n  reason:     %s" % (
-        store.repo_id, subject["head_tree"], subject["target_ref"], hold, " ".join(uids + gates), reason)
+        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join(uids + gates), reason)
+    gaps = gaps_by_hold.get("coverage_gap", [])
     summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in gaps)
     confirmation = confirm(argv, summary, root)
     if gaps:
         gaps = _gaps_when(situation, confirmation, gaps)
 
-    def check(ledger):
-        unseen = sorted(set(_check_hold(learn(ledger), hold, uids, gates)) - set(gaps))
+    with store.locked():
+        live = learn(store._load_unlocked())
+        live_gaps = _check_holds(live, holds, uids, gates).get("coverage_gap", [])
+        unseen = sorted(set(live_gaps) - set(gaps))
         if unseen:
             raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
                              "Show them this one too, and ask again" % "; ".join(map(_on_a_line, unseen)))
-
-    body = {
-        "hold": hold, "finding_uids": uids, "gate_ids": gates, "reason": reason, "confirmation": confirmation,
-        "config_oid": situation.config_oid if gates else None, "gaps": gaps or None,
-    }
-    if situation.declared == "high":
-        body["declared_risk"] = "high"
-    return store.append("waiver", subject, body, check=check)
+        last_path = ""
+        for h in holds:
+            last_path = store._write("waiver", subject, _waive_body(h, uids, gates, gaps, reason, confirmation, situation), None)
+        return last_path
 
 
 def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str, read_boundary: str = "snapshot") -> str:

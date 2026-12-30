@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import sys; sys.dont_write_bytecode = True
 # Deterministic fake `gh` / `gt` binary for M3 forge, ship, and outcome tests.
-# Reads scenario.json in its own directory and appends every call to calls.jsonl.
+# Reads scenario.json in its own directory and appends every call to calls.jsonl, with the text of its --body-file as "body".
 
 import json
 import os
@@ -17,8 +17,15 @@ def load_scenario():
 
 
 def record_call():
+    call = {"tool": TOOL, "argv": ARGV}
+    if "--body-file" in ARGV[:-1]:  # the CLI deletes that file as soon as this has ended
+        try:
+            with open(ARGV[ARGV.index("--body-file") + 1], encoding="utf-8", errors="replace") as handle:
+                call["body"] = handle.read()
+        except OSError:
+            pass
     with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"tool": TOOL, "argv": ARGV}) + "\n")
+        handle.write(json.dumps(call) + "\n")
 
 
 def match_rule(rule, tool, argv):

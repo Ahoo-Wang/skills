@@ -25,9 +25,45 @@
   change, which is why changes of build files count as high risk.
 
 A target that declares no gate holds every change of high risk with `no_base_gates`. Propose the file to the user in a
-change of its own.
+change of its own. Until that is merged, or where it never will be, there are the gates of this computer.
+
+## Gates of this computer
+
+The user can declare gates for a repository on this computer alone, in `~/.config/ahoo-swarm/repos.json`:
+
+```json
+{
+  "schema_version": 1,
+  "repos": {
+    "github.com/owner/name": {
+      "gates": { "unit": { "argv": ["npm", "test"], "timeout_sec": 900 } },
+      "high_risk_paths": ["src/billing/**"]
+    }
+  }
+}
+```
+
+**Never write or change this file on your own account.** Show the user the exact entry, or the exact command that writes it,
+and wait for their yes. It says what counts as tested, and nothing keeps a process of the user from writing `true` there. That
+is why `verify` and `doctor` always say whose word a gate is: `repo` or `local`.
+
+- The key is the id of the repository, in small letters. `doctor` shows it, and `verify` names it with `no_base_gates`.
+- A gate takes the same keys as in `.ahoo-swarm.json`, and a passed one satisfies the hold in the same way. Where the target
+  declares a gate of the same name, that one counts, and `verify` notes `local gate shadowed: unit`.
+- The `high_risk_paths` of both files count.
+- `"gates_policy": "ci_only"` leaves the tests to CI: a change of high risk is no longer held because no gate is declared at
+  all. A gate that is declared has to pass all the same. `verify` notes `gates_policy: ci_only`; without a gate that means
+  that nothing was tested here.
+- Whoever changes `gates` or `gates_policy` ends what was proved under the old ones. Run `gate` again.
+- The file has to belong to the user, and nobody else may write it. With an unknown key, a key in capitals or other mistakes
+  the CLI exits 78 with `config_invalid`, and does not go on without the file.
 
 ## What a gate run does
+
+`gate` alone runs, one after the other, every declared gate that still holds the change. It leaves out what has passed and
+what was waived, and says `ok` when nothing is left. It tests `HEAD`, or the merge once the target has moved, and says which
+on stderr. One that fails or runs out of time keeps no other from running, and the first of them is what the command ends
+with. `--id unit` runs one gate, on `HEAD` unless `--merged` is there. For each of them:
 
 1. It wants a clean worktree, with untracked files counted, and exits 20 with `worktree_dirty` otherwise. It looks once more
    right before the command starts. What the build writes has to be ignored by git.
@@ -38,20 +74,22 @@ change of its own.
 
 | Exit | Code | What it means |
 |---|---|---|
-| 0 | | it passed |
+| 0 | | it passed; without `--id`, each one that was missing did |
 | 20 | `gate_failed` | the command failed; the log says why |
-| 20 | `merge_conflict` | with `--merged`: the change does not merge. Merge or rebase first |
+| 20 | `merge_conflict` | on the merge: the change does not merge. Merge or rebase first |
 | 20 | `gate_spawn_failed` | the command is not there |
+| 20 | `gates_missing` | without `--id`: the risk is high and no gate is declared, so there was nothing to run |
 | 70 | `gate_mutated_tree` | it changed files, or `HEAD` moved: do not commit while a gate runs |
 | 124 | `timeout` | it did not end in time |
 
-The last run decides. A run with `--merged` against the present tip of the target counts more than one on `HEAD`.
+The last run decides. A run on the merge with the present tip of the target counts more than one on `HEAD`.
 
 ## On the merge
 
-`gate --merged` runs in a temporary clone. What git ignores is not there: no `node_modules`, no virtual environment, no
-cache of a build. When a gate fails there for that reason alone, propose a `merged_argv` to the user, in a change of its own.
-It either installs what is missing, or takes it from the worktree, whose absolute path stands in `AHOO_SWARM_SOURCE_ROOT`:
+With `--merged`, and without `--id` also by itself once the target has moved, a gate runs in a temporary clone. What git
+ignores is not there: no `node_modules`, no virtual environment, no cache of a build. When a gate fails there for that reason
+alone, propose a `merged_argv` to the user, for the file that declares the gate. It either installs what is missing, or takes
+it from the worktree, whose absolute path stands in `AHOO_SWARM_SOURCE_ROOT`:
 
 ```sh
 # scripts/test-merged.sh
@@ -60,7 +98,7 @@ ln -s "$AHOO_SWARM_SOURCE_ROOT/node_modules" node_modules
 npm test
 ```
 
-- The variable is there only with `--merged`, so a script can also tell by it where it runs.
+- The variable is there only on the merge, so a script can also tell by it where it runs.
 - git has to ignore the link as well, or the gate ends with `gate_mutated_tree`. The pattern `node_modules/` is for
   directories and does not match a link: write it without the slash.
 - What is installed in the worktree belongs to `HEAD`. When the target has moved its lock file, install anew instead.
@@ -71,11 +109,11 @@ npm test
 
 These do not see one another, and may run at the same time on one commit:
 
-- one `review` by the CLI, in the background;
+- one blind `review` by the CLI, in the background, and after findings one `--delta` run beside it;
 - one export for the critic, and the critic on it;
-- a gate with `--merged`, which works in a clone.
+- a gate on the merge, which works in a clone.
 
-A gate without `--merged` runs in your worktree. Leave the files alone until it ends.
+A gate on `HEAD` runs in your worktree. Leave the files alone until it ends.
 
 Join the results as a **union**: a finding counts when either reviewer has it, and an approval of one takes nothing away
 from the finding of the other. `verify` does the same.

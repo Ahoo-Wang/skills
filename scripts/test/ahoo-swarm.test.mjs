@@ -19,13 +19,13 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 const MODULES = {
   "base.py": [0, 175], "risk.py": [0, 210],
   "schema.py": [1, 150], "proc.py": [1, 285],
-  "gitio.py": [2, 375], "leak.py": [2, 330], "config.py": [2, 310], "receipts.py": [2, 360], "backends/__init__.py": [2, 110],
-  "view.py": [3, 410], "policy.py": [3, 360], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 765],
-  "forge.py": [3, 640], "ship_scan.py": [3, 370], "work_ops.py": [3, 370],
-  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 430], "doctor.py": [4, 210], "outcome.py": [4, 240], "work.py": [4, 670],
-  "ship.py": [5, 520], "migrate.py": [5, 360], "retro.py": [5, 530],
+  "gitio.py": [2, 420], "leak.py": [2, 330], "config.py": [2, 320], "receipts.py": [2, 370], "backends/__init__.py": [2, 110],
+  "view.py": [3, 410], "policy.py": [3, 590], "repos.py": [3, 100], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 765],
+  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 425],
+  "gate.py": [4, 300], "waive.py": [4, 275], "review.py": [4, 520], "doctor.py": [4, 210], "outcome.py": [4, 240], "work.py": [4, 910],
+  "ship.py": [5, 560], "migrate.py": [5, 360], "retro.py": [5, 560], "status.py": [5, 220],
   "ship_cli.py": [6, 220],
-  "cli.py": [7, 365],
+  "cli.py": [7, 385],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -50,6 +50,14 @@ const walk = (dir) => fs.readdirSync(dir, { recursive: true }).map((name) => nam
 const linesOf = (text) => text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
 const bytecode = () => [...walk(PLUGIN), ...walk(SUITE)].filter((name) => /__pycache__|\.pyc$/.test(name));
 const pythonFiles = walk(PLUGIN).filter((name) => name.endsWith(".py")).sort();
+
+// Every skill that is there, so that a new one is held to the same without a word here.
+const SKILLS = fs.readdirSync(path.join(PLUGIN, "skills"), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => name).sort();
+const skillFiles = SKILLS.flatMap((skill) =>
+  walk(path.join(PLUGIN, "skills", skill)).filter((name) => name.endsWith(".md")).sort().map((name) => `skills/${skill}/${name}`));
+/** What the skills name of git, gh, claude and codex without the program before it. A flag in neither list is a mistake. */
+const FOREIGN_FLAGS = new Set(("--auto --cc --force-with-lease --forced-login-method --no-session-persistence --permission-mode --restricted "
+  + "--safe-mode --tools").split(" "));
 
 // 1 for the function, and 1 for each way that the code may take besides. A function within another one counts for both.
 const FACTS = `
@@ -174,7 +182,7 @@ describe("ahoo-swarm: its files", () => {
       for (const [key, value] of Object.entries(schema)) closed(value, `${where}.${key}`);
     };
     assert.deepEqual(fs.readdirSync(path.join(CLI, "schemas")).sort(),
-      ["config", "contract", "outcome", "plan", "receipt", "repo-config", "report", "shipped"].map((name) => `${name}.schema.json`));
+      ["config", "contract", "outcome", "plan", "receipt", "repo-config", "report", "repos", "shipped"].map((name) => `${name}.schema.json`));
     for (const name of fs.readdirSync(path.join(CLI, "schemas"))) closed(JSON.parse(read(`cli/schemas/${name}`)), name);
 
     const { properties } = JSON.parse(read("cli/schemas/report.schema.json"));
@@ -188,7 +196,7 @@ describe("ahoo-swarm: its files", () => {
     }
   });
 
-  test("the critic is short, and the skill leads to files that are there", () => {
+  test("the critic and the skills are short, and the skills lead to files that are there", () => {
     assert.ok(linesOf(read("agents/blind-critic.md")) <= 60);
     assert.match(read("agents/blind-critic.md"), /\nmodel: inherit\ntools:\n {2}- read_file\nsubagent: true\nmainAgent: false\n---\n/);
     // It cannot list a directory, so index.json has to name what goes along, and the critic has to be told to read it first.
@@ -200,24 +208,41 @@ describe("ahoo-swarm: its files", () => {
     const shipSkill = read("skills/ship-pr/SKILL.md");
     assert.ok(linesOf(shipSkill) <= 500);
     for (const name of ["ci-triage", "migration"]) assert.ok(shipSkill.includes(`./references/${name}.md`), name);
-    for (const rootSkill of ["cross-review", "ship-pr"]) {
-      for (const rel of walk(path.join(PLUGIN, `skills/${rootSkill}`)).filter((name) => name.endsWith(".md")).map((name) => `skills/${rootSkill}/${name}`)) {
-        for (const [, target] of read(rel).matchAll(/\]\((\.[^)#]+)(?:#[^)]*)?\)/g)) {
-          assert.ok(fs.existsSync(path.resolve(path.dirname(path.join(PLUGIN, rel)), target)), `${rel} leads to ${target}`);
-        }
+    for (const name of SKILLS) assert.ok(skillFiles.includes(`skills/${name}/SKILL.md`), name);
+    for (const rel of skillFiles) {
+      // Every link but one within the page or to an address.
+      for (const [, target] of read(rel).matchAll(/\]\((?![a-z][a-z+.-]*:)([^)#\s]+)(?:#[^)]*)?\)/g)) {
+        assert.ok(fs.existsSync(path.resolve(path.dirname(path.join(PLUGIN, rel)), target)), `${rel} leads to ${target}`);
       }
     }
   });
 
+  test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
+    const lanes = read("skills/multi-lane-swarm/SKILL.md");
+    assert.ok(linesOf(lanes) <= 200, `${linesOf(lanes)} lines`);
+    // Only there: ship-pr/references/migration.md is about the way from these, and has to name them.
+    for (const legacy of ["slice-init", "circuit-breaker", "install-hooks", "collab/"]) assert.ok(!lanes.includes(legacy), legacy);
+  });
+
   test("every command, hold and flag that the skills name is one of the CLI", () => {
     const cli = read("cli/ahoo_swarm/cli.py") + "\n" + read("cli/ahoo_swarm/ship_cli.py");
-    for (const rootSkill of ["cross-review", "ship-pr"]) {
-      for (const rel of walk(path.join(PLUGIN, `skills/${rootSkill}`)).filter((name) => name.endsWith(".md"))) {
-        const text = read(`skills/${rootSkill}/${rel}`);
-        for (const [, command, flags] of text.matchAll(/swarm\.py ([a-z][a-z-]*)((?: [^\n`]*)?)/g)) {
-          assert.ok(cli.includes(`"${command}"`), `${rootSkill}/${rel}: ${command}`);
-          for (const flag of flags.split(" -- ")[0].match(/--[a-z][a-z-]*/g) ?? []) assert.ok(new RegExp(`"${flag}"`).test(cli), `${rootSkill}/${rel}: ${command} ${flag}`);
-        }
+    const policy = read("cli/ahoo_swarm/policy.py");
+    const commands = [...cli.matchAll(/^COMMANDS = \((.*)\)$/gm)].flatMap(([, list]) => list.match(/"[a-z-]+"/g)).map((name) => name.slice(1, -1));
+    const check = (where, words, foreign) => {
+      for (const flag of words.split(" -- ")[0].match(/--[a-z][a-z-]*/g) ?? []) {
+        assert.ok(cli.includes(`"${flag}"`) || foreign?.has(flag), `${where}: ${flag}`);
+      }
+      for (const [, hold] of words.matchAll(/--hold ([a-z_]+)/g)) assert.ok(policy.includes(`"${hold}"`), `${where}: ${hold}`);
+    };
+    for (const rel of skillFiles) {
+      const text = read(rel);
+      for (const [, command, rest] of text.matchAll(/swarm\.py ([a-z][a-z-]*)((?: [^\n`]*)?)/g)) {
+        assert.ok(commands.includes(command), `${rel}: ${command}`);
+        check(`${rel}: ${command}`, rest);
+      }
+      // In the prose a flag stands by itself, or behind a command without the program before it.
+      for (const [, span] of text.matchAll(/`([^`\n]+)`/g)) {
+        if (span.startsWith("--") || commands.includes(span.split(" ")[0])) check(rel, span, FOREIGN_FLAGS);
       }
     }
   });

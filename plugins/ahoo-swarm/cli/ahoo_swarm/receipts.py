@@ -210,10 +210,20 @@ def _listed(folder: str) -> list:
         raise SwarmError("state_unwritable", "cannot read %s (%s)" % (folder, error.strerror))
 
 
+is_lock_held = _is_held
+
+
+def run_locks(folder: str) -> list:
+    """Lock files under a repository's runs/ directory with live kernel flock status."""
+    return [{"name": name, "path": os.path.join(folder, name), "active": _is_held(os.path.join(folder, name))}
+            for name in _listed(folder) if name.endswith(".lock")]
+
+
 def active_runs(root: str) -> int:
     """How many runs of the CLI go on in all repositories below a state directory. Writes nothing, and waits for nobody."""
     folders = [os.path.join(root, "repos", name, "runs") for name in _listed(os.path.join(root, "repos"))]
-    return sum(_is_held(os.path.join(folder, name)) for folder in folders for name in _listed(folder) if name.endswith(".lock"))
+    return sum(_is_held(os.path.join(folder, name)) for folder in folders for name in _listed(folder)
+               if name.endswith(".lock") and not name.startswith("wt-"))
 
 
 class Store:

@@ -1,0 +1,143 @@
+---
+name: architect-implement
+description: >-
+  Design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.
+  Use for upfront architecture design, comparing design options, contract-scoped implementation, and root-cause
+  redesign after review findings stall (redesign_required, rework_cap, or continuation_cap). Not for blind code
+  review (use cross-review), pushing or opening pull requests (use ship-pr), multi-PR /swarm orchestration (use
+  multi-lane-swarm), or auditing repository rule files (use project-spec).
+---
+
+# Architecture design and contract-scoped implementation
+
+Run `architect` on a read-only `.git`-free snapshot before touching complex boundaries, let the user pick the design,
+and execute edits through `implement` under a strict path contract. Every run writes an immutable receipt; neither
+command approves a change for shipping.
+
+## The command
+
+The CLI lies two directories above this file: `../../cli/swarm.py`. Resolve it to an absolute path once and write the
+**literal path** with `-B -I` into every command:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode upfront --prompt design-question.md --base main --json
+```
+
+The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,"retryable":…,"exit":…,"receipt":…}`.
+Judge every run by `exit` and `outcome`, not prose above it. Refusal details appear on stderr as
+`ahoo-swarm: error[CODE]: …`.
+
+## When to run upfront design
+
+| Run `architect --mode upfront` first | Skip upfront design |
+|---|---|
+| Spans >= 2–3 modules or introduces a new module | Small local fix with one obvious approach |
+| Public contract, SPI, wire protocol, schema, or storage change | Pure documentation or comment edit |
+| Concurrency, locks, state machines, security, or auth | Pure test addition with settled behavior |
+| >= 2 viable approaches with meaningful trade-offs | Single-file edit `<= 10` lines |
+| Target branch `.ahoo-swarm.json` declares `require_architect_for` matching the change | |
+
+When a broad or high-risk diff has no linked design, `verify` emits a non-blocking `design_advised` note. If the target
+branch opts into `require_architect_for`, `implement` and `verify` hold with `architect_missing` until an `architect`
+receipt is linked via `--design` (or the user explicitly runs `waive --hold architect_missing`).
+
+## Upfront design to implementation
+
+1. **Write a neutral `design-question.md`.** Follow [upfront.md](./prompts/upfront.md). State the goal, constraints,
+   and decision tension neutrally; do not steer toward a preferred answer or leak private data.
+2. **Run read-only `architect --mode upfront`:**
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode upfront --prompt design-question.md --base main --json
+```
+
+   - Runs Claude Code strictly read-only (`Read`, `Grep`, `Glob`, `--restricted`, `--safe-mode`,
+     `--no-session-persistence`) inside a `.git`-free snapshot after a pre-disclosure secret scan.
+   - Pass `--attach FILE` for extra context files. Records an immutable `architect` receipt (`a-…`) and a design link
+     in state storage. Never mutates the worktree and never approves a change.
+3. **Present options to the user.** Show the invariants, trade-offs, recommendation, and flip condition. Wait for the
+   user to choose the approach before editing production code.
+4. **Write and refine `contract.json`.** Refine any draft contract into exact scope:
+
+```json
+{
+  "allowed_paths": ["src/core/", "tests/core_test.py"],
+  "forbidden_paths": ["src/core/generated/"],
+  "requested_operations": []
+}
+```
+
+   - `allowed_paths` (non-empty) and optional `forbidden_paths` accept **only** exact repo-relative file paths or
+     directory prefixes ending in `/` (`src/core/`). **Wildcards `*` and `?` (such as `src/**`) are refused with exit
+     64 (`usage`).** Literal bracket filenames such as `[id].tsx` are valid.
+   - `requested_operations` is strictly data-only: `delete`, `rename`, or `chmod` (`"0644"` or `"0755"`). Never shell
+     commands. All operations are validated atomically against the contract before any file mutates.
+5. **Red-Before-Fix and consumer sweep.** Add or run the failing test that proves the bug or new contract first, and
+   grep callers/consumers across the repository so `contract.json` covers every required boundary before editing.
+6. **Run contract-scoped `implement`:**
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract.json --design a-0123456789abcdef --prompt task.md -C /abs/repo --json
+```
+
+   - `--design <a-id>` links the approved `architect` receipt (satisfying `require_architect_for` when configured).
+   - Runs Claude Code with `--permission-mode acceptEdits` and `--tools Read,Grep,Glob,Edit,Write` (no Bash), 3600s
+     default timeout, and a 15m idle watchdog. The CLI automatically prepends contract bounds and the fenced
+     ```` ```ahoo-swarm-ops ```` JSON format so the model can request deletions, renames, or mode changes safely.
+   - **One writer per worktree:** acquires an exclusive worktree lock and fails fast with exit 69 (`state_locked`) if
+     another `implement` runs in the same worktree. Keep the worktree frozen until `implement` exits.
+   - **Post-run scope verification:** always runs, even on timeout or interruption. Any out-of-scope edit records
+     `scope_violated: true`, forces `retryable: false`, and blocks subsequent runs until violating dirty paths are
+     cleaned.
+   - **Bounded continuation:** if a legitimate 60m+ run times out cleanly within scope, continue up to 3 times with
+     `--continue-run <i-id>` (never for blind `review`):
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract.json --prompt task.md --continue-run i-0123456789abcdef -C /abs/repo --json
+```
+
+   - **Crash recovery:** `implement` writes a start record before launching Claude and removes it on clean exit. If a
+     prior process crashed without writing a receipt, the next run refuses with recovery guidance until you inspect or
+     clean the worktree and pass `--recover-crashed` explicitly.
+7. **Commit, run the gates, and hand off.** Commit cleanly on your branch, because a gate counts only for what is
+   committed. Then run `swarm.py gate`: it runs every declared gate that is still missing, and takes the merge by itself
+   once the target has moved. Continue with [cross-review](../cross-review/SKILL.md).
+
+## Rework redesign (`--mode rework`)
+
+When a review returns `redesign_required`, `rework_cap` or `continuation_cap` hits, or `verify` warns of stalled
+blocking rounds (`2/4` or `3/4`), stop small patching:
+
+1. Write a neutral `rework-question.md` guided by [rework.md](./prompts/rework.md). Omit who wrote the code, which
+   reviewer complained, or which answer you hope for.
+2. Run `architect --mode rework` against the committed branch (`--mode rework` exits 64 with `empty_change` if `HEAD`
+   has no committed diff against `--base`):
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode rework --prompt rework-question.md --base main --json
+```
+
+3. Present the root-cause diagnosis and options to the user. Implement the chosen redesign with
+   `swarm.py implement --contract contract.json --design <a-id> --prompt task.md -C /abs/repo --json`, commit, and if
+   `rework_cap` still holds, ask the user to confirm `swarm.py waive --hold rework_cap --reason "…"`.
+4. Return to [cross-review](../cross-review/SKILL.md#after-findings) — earlier findings stay open until closed.
+
+## Exit-code quick table
+
+| Exit | Codes | Action |
+|---|---|---|
+| `20` | `scope_violation`, `architect_missing`, `pre_disclosure_secret`, `rework_cap` | Clean violating paths; run upfront `architect` (or user `waive --hold architect_missing`); remove secret; or switch to `--mode rework` |
+| `21` | `continuation_cap`, `run_cap` | Stop continuing; run `architect --mode rework` or split the task |
+| `64` | `usage`, `empty_change`, `unsupported_operation` | Fix invalid path rules (replace `*`/`?` with `dir/`), commit before `--mode rework`, or fix ops JSON |
+| `69` | `state_locked`, `rate_limited`, `api_error` | Wait for the active writer in this worktree, or retry after backoff |
+| `70` | `isolation_violation`, `model_mismatch`, `model_unconfirmed`, `budget_exhausted`, `no_result` | Check settings/budget; never blindly repeat `isolation_violation` |
+| `78` | `config_missing`, `consent_required`, `auth_required`, `routing_conflict` | Ask the user to configure the backend or run `swarm.py consent grant` |
+| `124` | `timeout`, `idle_timeout` | If `implement` exited within scope, resume with `--continue-run <i-id>` (max 3) or split the task |
+
+## When this skill is wrong
+
+When `architect` or `implement` flags, contract rules, or exit codes differ from what this text says, follow the CLI
+output and say so. If the plugin `ahoo-swarm` is up to date, offer to report it for the user: an issue titled
+`[Skill] architect-implement: <the sentence, shortened>` at
+https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of
+their repository unless it is public. File it only when they agree.

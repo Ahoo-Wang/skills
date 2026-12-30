@@ -1,7 +1,10 @@
 import sys; sys.dont_write_bytecode = True
+import io
 import os
 import subprocess
+import types
 import unittest
+from unittest import mock
 
 import _support as sup
 from ahoo_swarm import gitio, leak, ship_scan
@@ -12,14 +15,15 @@ FAKE_ATTRIB = "Co-Authored-" + "By: Clau" + "de <noreply@anthro" + "pic.com>"
 
 
 class ShipScanTests(sup.RepoCase):
-    def _run_ship_cli(self, *args):
+    def _run_ship_cli(self, *args, data=None):
+        given = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
         env = sup.clean_env(
             AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config,
             HOME=self.home, TMPDIR=os.path.join(self.tmp, "tmp"), PATH=os.environ["PATH"],
         )
         done = subprocess.run(
             ["python3", "-B", "-I", SHIP_CLI, *args], cwd=self.repo, env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, **given,
         )
         return sup.Ran(done)
 
@@ -128,6 +132,52 @@ class ShipScanTests(sup.RepoCase):
         # Scan only the last commit (clean binary only).
         clean = ship_scan.scan_range(repo, subject.head, subject2.head, branch="feat/x")
         self.assertTrue(clean.ok, str(clean.findings))
+
+    def test_the_body_is_scanned_wherever_it_comes_from(self):
+        text = "it is " + FAKE_GH_TOKEN
+        for given, data in ((("--body", text), None), (("--body-file", "-"), text), (("--body-file", self.put("pr.md", text)), None)):
+            with self.subTest(given[0], data=data is not None):
+                ran = self._run_ship_cli("scan", "--base", "main", *given, data=data)
+                self.assertEqual(ran.error, "pre_disclosure_secret", str(ran))
+                self.assertIn("<pr-body>", ran.out)
+                self.assertNotIn(FAKE_GH_TOKEN, ran.out + ran.err)
+        self.assertEqual(self._run_ship_cli("scan", "--base", "main", "--body", "All is well").code, 0)
+        for given in (("--body-file", "-"), ("--body", "a", "--body-file", "b"), ("--body-file", "")):
+            with self.subTest(given):
+                ran = self._run_ship_cli("scan", "--base", "main", *given)
+                self.assertEqual((ran.error, ran.code), ("usage", 64), str(ran))
+
+
+class ReadBodyTests(sup.TempCase):
+    def stdin(self, data, terminal=False):
+        return mock.patch("sys.stdin", types.SimpleNamespace(isatty=lambda: terminal, buffer=io.BytesIO(data)))
+
+    def test_it_takes_text_a_file_or_stdin_as_they_are(self):
+        raw = "Caf\u00e9\r\n\n    x\n".encode("utf-8")
+        self.assertIsNone(ship_scan.read_body(None, None))
+        self.assertEqual(ship_scan.read_body("", None), b"", "that is a body, and an empty one")
+        self.assertEqual(ship_scan.read_body(raw.decode("utf-8"), None), raw)
+        self.assertEqual(ship_scan.read_body(None, self.put("body.md", raw)), raw)
+        with self.stdin(raw):
+            self.assertEqual(ship_scan.read_body(None, "-"), raw)
+
+    def test_it_refuses_what_is_no_body(self):
+        for body, name in (("a", "b"), (None, os.path.join(self.tmp, "missing.md")), (None, self.tmp), (None, "")):
+            with self.subTest(body=body, name=name):
+                self.assertRaisesCode("usage", ship_scan.read_body, body, name)
+        for stdin in (self.stdin(b""), self.stdin(b" \n"), self.stdin(b"typed", terminal=True), mock.patch("sys.stdin", None)):
+            with stdin:
+                self.assertRaisesCode("usage", ship_scan.read_body, None, "-")
+
+    def test_a_body_has_at_most_one_megabyte(self):
+        most = b"x" * ship_scan.MAX_BODY
+        for data, fits in ((most, True), (most + b"x", False)):
+            for source, given in (("text", (data.decode("ascii"), None)), ("file", (None, self.put("body.md", data))), ("stdin", (None, "-"))):
+                with self.subTest(source, fits=fits), self.stdin(data):
+                    if fits:
+                        self.assertEqual(ship_scan.read_body(*given), data)
+                    else:
+                        self.assertRaisesCode("usage", ship_scan.read_body, *given)
 
 
 if __name__ == "__main__":

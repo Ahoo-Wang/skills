@@ -2,31 +2,37 @@ from __future__ import annotations
 # Delivery, outcome, migration, and retro subcommands registered into the unified `cli/swarm.py` entrypoint.
 
 import json
+import math
 import os
 
-from ahoo_swarm import config, gitio, migrate, outcome, retro, risk, ship, ship_scan
+from ahoo_swarm import config, gitio, migrate, outcome, retro, risk, ship, ship_scan, status
 from ahoo_swarm.base import SwarmError, printable, say
 from ahoo_swarm.receipts import Store
 
-COMMANDS = ("scan", "ship", "outcome", "migrate", "retro")
+COMMANDS = ("status", "scan", "ship", "outcome", "migrate", "retro")
 
 
 def configure_parsers(parsers: dict) -> None:
     for name in COMMANDS:
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the DONE line")
+    parsers["status"].add_argument("--base", metavar="REF", help="the target branch")
     for name in ("scan", "ship"):
         parsers[name].add_argument("--base", metavar="REF", help="the target branch")
         parsers[name].add_argument("--title", default="", help="PR title to check/use")
-        parsers[name].add_argument("--body-file", metavar="FILE", help="PR body file to check/use")
+        body = parsers[name].add_mutually_exclusive_group()
+        body.add_argument("--body", metavar="TEXT", help="PR body to check/use")
+        body.add_argument("--body-file", metavar="FILE", help="PR body file to check/use, or - for stdin")
     add = parsers["ship"].add_argument
+    add("--plan", action="store_true", help="check everything and print the plan, but push nothing")
     add("--risk", choices=risk.LEVELS, help="raises the risk, and never lowers it")
     add("--label", action="append", default=[], metavar="NAME", help="PR label (repeatable)")
     add("--update", type=int, metavar="PR", help="update an existing open PR number")
     add("--force-rewrite", action="store_true", help="allow CAS --force-with-lease push when history was rewritten")
     add("--auto-merge", action="store_true", help="enable SHA-pinned squash auto-merge (GitHub only)")
-    add("--waive-overlap", metavar="REASON", help="confirm waiving a high-risk open-PR overlap")
-    add("--expect-head", metavar="SHA", help="execute mode: expected HEAD SHA")
-    add("--expect-plan", metavar="DIGEST", help="execute mode: expected canonical plan_digest")
+    add("--waive-overlap", metavar="REASON", help="confirm waiving a high-risk overlap with the open PRs that --overlap-pr names")
+    add("--overlap-pr", type=int, action="append", default=[], metavar="PR", help="open PR that --waive-overlap is about (repeatable)")
+    add("--expect-head", metavar="SHA", help="refuse when HEAD is another commit")
+    add("--expect-plan", metavar="DIGEST", help="refuse when anything differs from the plan with this plan_digest")
     out = parsers["outcome"].add_argument
     out("action", choices=("sync", "record"))
     out("--pr", type=int, metavar="N", help="PR number for outcome record")
@@ -70,7 +76,7 @@ def _cmd_scan(args) -> tuple:
     data = subject.data
     report = ship_scan.scan_range(
         repo, data["merge_base"], data["head_sha"],
-        branch=data["branch"] or "", title=args.title, body_file=args.body_file,
+        branch=data["branch"] or "", title=args.title, body_bytes=ship_scan.read_body(args.body, args.body_file),
     )
     payload = {
         "ok": report.ok, "commits_scanned": report.commits_scanned, "denylist_matched": report.denylist_matched,
@@ -90,15 +96,16 @@ def _cmd_scan(args) -> tuple:
 
 
 def _cmd_ship(args) -> tuple:
+    if args.plan and (args.expect_head is not None or args.expect_plan is not None):
+        raise SwarmError("usage", "--plan ships nothing, so it goes with neither --expect-head nor --expect-plan")
     repo, store, settings = _place()
-    if bool(args.expect_head) != bool(args.expect_plan):
-        raise SwarmError("usage", "--expect-head and --expect-plan must be passed together")
     req = ship.ShipRequest(
-        base=args.base, risk=args.risk, title=args.title, body_file=args.body_file, labels=tuple(args.label),
+        base=args.base, risk=args.risk, title=args.title, body=args.body, body_file=args.body_file, labels=tuple(args.label),
         update_pr=args.update, force_rewrite=args.force_rewrite, auto_merge=args.auto_merge,
-        waive_overlap=args.waive_overlap, expect_head=args.expect_head, expect_plan=args.expect_plan, argv=tuple(args.argv),
+        waive_overlap=args.waive_overlap, overlap_prs=tuple(args.overlap_pr),
+        expect_head=args.expect_head, expect_plan=args.expect_plan, argv=tuple(args.argv),
     )
-    if req.expect_plan:
+    if not args.plan:
         body, receipt_path = ship.execute_plan(repo, store, settings, req)
         if args.json:
             _print_json(body)
@@ -156,9 +163,19 @@ def _cmd_migrate(args) -> tuple:
     return "applied" if args.apply else "ok", None, None
 
 
+def _cmd_status(args) -> tuple:
+    repo, store, settings = _place()
+    report = status.examine(repo, store, settings, base_ref=args.base)
+    if args.json:
+        _print_json(report)
+    else:
+        _show(status.render(report))
+    return "ok", None, None
+
+
 def _cmd_retro(args) -> tuple:
-    if args.since is not None and args.since <= 0:
-        raise SwarmError("usage", "--since must be a positive number of days")
+    if args.since is not None and (not math.isfinite(args.since) or not 0 < args.since <= 36500):
+        raise SwarmError("usage", "--since must be a finite number of days between 0 and 36500")
     settings = config.load_user_config(needed=False)
     opts = retro.RetroOptions(
         all_repos=args.all_repos, since_days=args.since, sync=args.sync, strict=args.strict,
@@ -177,5 +194,5 @@ def _cmd_retro(args) -> tuple:
 
 
 RUN = {
-    "scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "migrate": _cmd_migrate, "retro": _cmd_retro,
+    "status": _cmd_status, "scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "migrate": _cmd_migrate, "retro": _cmd_retro,
 }

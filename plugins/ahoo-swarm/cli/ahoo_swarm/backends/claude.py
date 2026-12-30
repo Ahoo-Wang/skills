@@ -9,13 +9,15 @@ import unicodedata
 
 from ahoo_swarm import backends, proc, schema
 from ahoo_swarm.backends import LaunchSpec, Probe, ReadResult, RunRequest, ViewIndex
-from ahoo_swarm.base import SwarmError, parse_json
+from ahoo_swarm.base import SwarmError, account_home, parse_json
 
 TOOLS = ("Read", "Grep", "Glob")
 # What says where each of them looks: a place, and a pattern for the names below it.
 PLACES = {"Read": ("file_path", None), "Grep": ("path", "glob"), "Glob": ("path", "pattern")}
 # A pattern that may lead out of its place, also by one of its alternatives: {..,x}/*. One from the root or a home always counts.
 ESCAPING = re.compile(r"(?:\A|[{(,|])[/~]|(?:\A|[/{(,|])\.\.(?:[/}),|]|\Z)")
+SESSION = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+SPILLED = re.compile(r"\A[A-Za-z0-9_-]+\.(?:txt|json)\Z")  # a result that was too long for the model, as Claude Code names its file
 ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
 AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
 # Nothing else of the environment reaches a model process, above all no token of a forge.
@@ -73,11 +75,38 @@ def _inside(path, root: str) -> str | None:
     return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
 
 
-def _stray(name: str, given: dict, root: str) -> str | None:
-    """What a tool was given that leads out of the snapshot, its place or its pattern, or None."""
+def _spill_chain(place: str, session_id: str | None) -> list | None:
+    """Every step down to a spilled tool result of this very session, or None when the place is not one."""
+    place = os.path.expanduser(place) if place.split("/")[0] == "~" else place
+    # Without a slash at the end, behind which a link would not show as one.
+    folder = os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(account_home(), ".claude"))
+    if (not session_id or not SESSION.match(session_id) or not os.path.isabs(folder) or not os.path.isabs(place)
+            or ".." in place.split("/")):
+        return None
+    top, full = _plain(os.path.join(folder, "projects")), _plain(place)
+    parts = full[len(top) + 1:].split("/") if full.startswith(top + "/") else []
+    if len(parts) != 4 or parts[0] in ("", ".", "..") or parts[1:3] != [session_id, "tool-results"] or not SPILLED.match(parts[3]):
+        return None
+    chain = [folder, os.path.join(folder, "projects")]  # from the settings, and never from the path that the model gave
+    for part in parts:
+        chain.append(os.path.join(chain[-1], part))
+    return chain
+
+
+def _own_output(place: str, session_id: str | None) -> bool:
+    """Whether a place is a file in which Claude Code itself put a result of this session, with no link on the way to it."""
+    chain = _spill_chain(place, session_id)
+    if chain is None or any(os.path.islink(step) for step in chain) or not os.path.isfile(chain[-1]):
+        return False
+    return os.path.realpath(chain[-1]) == os.path.join(os.path.realpath(chain[-2]), os.path.basename(chain[-1]))
+
+
+def _stray(name: str, given: dict, root: str, session_id: str | None = None) -> str | None:
+    """What a tool was given that leads out of the snapshot, its place or its pattern, or None. Read, and no other tool, may
+    open again what the session itself was given."""
     place, pattern = (given.get(key) for key in PLACES.get(name, (None, None)))
     if isinstance(place, str) and place and _inside(place, root) is None:
-        return place
+        return None if name == "Read" and _own_output(place, session_id) else place
     return pattern if isinstance(pattern, str) and ESCAPING.search(pattern.replace("\\", "")) else None
 
 
@@ -141,6 +170,7 @@ class _Stream:
     def __init__(self, view: ViewIndex):
         self.view = view
         self.init: dict | None = None
+        self.session_id: str | None = None  # the first that is named; none that comes later replaces it
         self.results: list = []
         self.models: set = set()
         self.tools: set = set()
@@ -158,7 +188,9 @@ class _Stream:
             return  # a line that was cut, or a note for people
         if not isinstance(event, dict):
             return
-        kind = event.get("type")
+        kind, session = event.get("type"), event.get("session_id")
+        if self.session_id is None and isinstance(session, str) and session.strip():
+            self.session_id = session.strip()
         if kind == "system" and event.get("subtype") == "init" and self.init is None:
             self.init = event
         elif kind == "result":
@@ -181,7 +213,8 @@ class _Stream:
             name = str(block.get("name"))
             self.tools.add(name)
             given = block["input"] if isinstance(block.get("input"), dict) else {}
-            stray, path = _stray(name, given, self.view.root), _inside(given.get("file_path"), self.view.root)
+            stray = _stray(name, given, self.view.root, session_id=self.session_id)
+            path = _inside(given.get("file_path"), self.view.root)
             if stray:
                 self.outside[block.get("id")] = "%s %s" % (name, stray)
             elif name == "Read" and path:

@@ -54,6 +54,7 @@ class RepoConfig(NamedTuple):
     oid: str | None
     gates: dict
     high_risk_paths: list
+    require_architect_for: dict | None = None
 
 
 class Routing(NamedTuple):
@@ -79,10 +80,11 @@ def _own_file(path: str) -> bytes | None:
         return None
     except OSError as error:
         raise SwarmError("config_invalid", "cannot read %s (%s)" % (path, error.strerror))
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        os.close(descriptor)  # before fdopen, which has an error of its own for a directory
+        raise SwarmError("config_invalid", "%s must be a file of yours that nobody else can write" % path)
     with os.fdopen(descriptor, "rb") as handle:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise SwarmError("config_invalid", "%s must be a file of yours that nobody else can write" % path)
         return handle.read()
 
 
@@ -99,6 +101,17 @@ def _host_of(url: str, name: str, code: str) -> str:
     return parts.netloc.lower()
 
 
+def _prefix_of(entry: str) -> str | None:
+    """The directory whose repositories an entry like /work/** names, or None for an entry that names a single place."""
+    if not entry.endswith("/**"):
+        return None
+    prefix, home = os.path.realpath(entry[:-3] or "/"), os.path.realpath(account_home())
+    if os.path.commonpath((prefix, home)) == prefix:
+        raise SwarmError("config_invalid", "trusted_repo_roots: %s is too wide, it takes in your whole home; name a directory that "
+                         "holds repositories" % entry)
+    return prefix
+
+
 def load_user_config(needed: bool = True) -> dict:
     """The settings with every default filled in. Where nothing is sent anywhere, there may be none."""
     path = os.path.join(config_dir(), "config.json")
@@ -106,6 +119,8 @@ def load_user_config(needed: bool = True) -> dict:
     if data is None and needed:
         raise SwarmError("config_missing", "write %s first, for example: %s" % (path, EXAMPLE))
     given = _checked(data, "config.schema.json", "config_invalid", path) if data is not None else {}
+    for entry in given.get("trusted_repo_roots", []):
+        _prefix_of(entry)  # refuses one that is too wide now, and not first when something is to be sent
     claude = dict(CLAUDE, **given["backends"]["claude"]) if given else None
     raw_codex = given["backends"].get("codex") if given else None
     codex = {**CODEX, **({"attended": claude["attended"]} if claude else {}), **(raw_codex or {}), "configured": raw_codex is not None}
@@ -124,11 +139,12 @@ def load_user_config(needed: bool = True) -> dict:
 def load_repo_config(found: tuple | None) -> RepoConfig:
     """What the target branch declares; `found` is (object id, bytes) of the file there. HEAD cannot weaken it."""
     if found is None:
-        return RepoConfig(None, {}, [])
+        return RepoConfig(None, {}, [], None)
     oid, data = found
     value = _checked(data, "repo-config.schema.json", "repo_config_invalid", REPO_CONFIG + " of the target branch")
     gates = {name: dict(GATE, **gate) for name, gate in value.get("gates", {}).items()}
-    return RepoConfig(oid, gates, value.get("high_risk_paths", []))
+    req_arch = value.get("require_architect_for")
+    return RepoConfig(oid, gates, value.get("high_risk_paths", []), req_arch if isinstance(req_arch, dict) else None)
 
 
 def _test_seconds(env, name: str) -> int | None:
@@ -150,16 +166,29 @@ def review_limits(claude: dict, asked: int | None, env, floor: int | None = None
 
 
 def is_trusted(config: dict, *roots: str, backend: str = "claude") -> bool:
-    """Whether the user has named one of these, which are a worktree and the repository that it belongs to."""
+    """Whether the user has named one of these, which are a worktree and the repository that it belongs to. For Claude an entry like
+    /work/** names all that lie below a directory. There the repository counts, and not where a worktree of it was put."""
     listed = (config.get("codex") or {}).get("trusted_repo_roots", []) if backend == "codex" else config["trusted_repo_roots"]
-    return bool({os.path.realpath(path) for path in listed}.intersection(map(os.path.realpath, roots)))
+    if {os.path.realpath(path) for path in listed}.intersection(map(os.path.realpath, roots)):
+        return True
+    if backend != "claude":
+        return False
+    main = os.path.realpath(roots[-1])
+    return any(prefix and os.path.commonpath((prefix, main)) == prefix for prefix in map(_prefix_of, listed))
 
 
-def check_consent(config: dict, roots: tuple, given: bool, destination: str, backend: str = "claude") -> None:
+def is_allowed(config: dict, roots: tuple, word: str | None, backend: str = "claude") -> bool:
+    """Whether a repository may be sent somewhere, by the last `word` of the user on that place. Who has taken the consent back
+    is not overruled by the settings: that holds until they give it again."""
+    return word == "granted" or (word != "revoked" and is_trusted(config, *roots, backend=backend))
+
+
+def check_consent(config: dict, roots: tuple, word: str | None, destination: str, backend: str = "claude") -> None:
     """Stop unless the user has named the repository in the settings, or has allowed to send it to this destination."""
-    if not given and not is_trusted(config, *roots, backend=backend):
+    if not is_allowed(config, roots, word, backend):
         hint = "consent grant --backend codex" if backend == "codex" else "consent grant"
-        raise SwarmError("consent_required", "the user has not allowed to send this repository to %s; that is the command %s" % (destination, hint))
+        said = "has taken back the consent" if word == "revoked" else "has not allowed"
+        raise SwarmError("consent_required", "the user %s to send this repository to %s; that is the command %s" % (said, destination, hint))
 
 
 def claude_settings(env) -> tuple:

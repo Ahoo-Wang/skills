@@ -319,6 +319,83 @@ class RetroTests(sup.RepoCase):
         self.assertLessEqual(rate, 1.0)
         self.assertEqual(rate, 1.0)
 
+    def test_v11_prededup_session_reset_since_delivery_first_ship_version_and_escaped_defect_alert(self):
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+
+        # 1) Continuation across --since cutoff AND session reset (usd < prev):
+        # 3 days ago: $5.0 -> 2 days ago reset: $2.0 (delta $2.0, by_session=2.0) -> 1 hour ago: $3.5 (delta $1.5!).
+        i1 = _impl_receipt(store, session_id="sess-rst", cost=5.0, created_ns=now - 3 * retro.DAY_NS, cli_version="1.0.0")
+        i2 = _impl_receipt(store, session_id="sess-rst", cost=2.0, cont_idx=1, cont_from=i1, created_ns=now - 2 * retro.DAY_NS, cli_version="1.0.0")
+        _impl_receipt(store, session_id="sess-rst", cost=3.5, cont_idx=2, cont_from=i2, created_ns=now - retro.HOUR_NS, cli_version="1.1.0")
+
+        # 2) PR 10 shipped 4 days ago on v1.0.0, merged 1 hour ago with outcome recorded on v1.1.0:
+        #    --since 1 must preserve its linked shipped receipt (shipped_prs=1, merged_prs=1),
+        #    and --compare-versions 1.0.0 1.1.0 must credit PR 10 to 1.0.0 (its FIRST shipped receipt!).
+        subj10 = sup.subject(410, branch="feat/old-ship-new-merge")
+        pid10 = _write_delivery(store, "shipped", subj10, {
+            "forge": "github", "forge_repo": "team/app", "pr_number": 10, "pr_url": "https://example.com/pr/10",
+            "pr_action": "create", "branch": subj10["branch"], "target_ref": subj10["target_ref"],
+            "target_tip": subj10["target_tip"], "head_sha": subj10["head_sha"], "head_tree": subj10["head_tree"],
+            "prev_remote_sha": "", "force_rewrite": False, "merge_mode": "auto_merge_pinned",
+            "required_checks": ["ci"], "effective_risk": "routine", "review_receipt_ids": [],
+            "gate_receipt_ids": [], "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True,
+            "overlap_count": 0, "overlap_waived": False,
+        }, created_ns=now - 4 * retro.DAY_NS, cli_version="1.0.0")
+        _write_delivery(store, "outcome", None, {
+            "source": "forge", "enrichment": False, "forge": "github", "forge_repo": "team/app",
+            "pr_number": 10, "shipped_receipt_ids": [pid10], "terminal_state": "merged",
+            "merged_at": "2026-12-30T05:00:00Z", "first_ship_sha": subj10["head_sha"],
+            "final_head_sha": subj10["head_sha"], "first_ship_sha_matched": True,
+            "ship_update_count": 0, "post_open_commits": 0, "ci_real_failures": 0, "ci_cancelled": 0,
+            "first_push_green": True, "escaped_defect": None, "root_cause": None, "note": None,
+        }, created_ns=now - retro.HOUR_NS, cli_version="1.1.0")
+
+        rep = retro.evaluate(
+            self.repo, {"host_aliases": {}},
+            retro.RetroOptions(since_days=1, compare_versions=("1.0.0", "1.1.0")), now_ns=now,
+        )
+        # Pre-deduped spend in last 1 day is ONLY the $1.50 delta (not $3.50)!
+        self.assertAlmostEqual(rep["spend"]["total_usd"], 1.5, places=4)
+        # --since 1 keeps linked shipped receipt for PR 10!
+        self.assertEqual((rep["delivery"]["shipped_prs"], rep["delivery"]["merged_prs"]), (1, 1))
+        # --compare-versions credits PR 10 to its first shipped version (1.0.0), not outcome version (1.1.0)!
+        vc = rep["version_comparison"]
+        self.assertEqual((vc["old"]["shipped_prs"], vc["old"]["merged_prs"]), (1, 1))
+        self.assertEqual((vc["new"]["shipped_prs"], vc["new"]["merged_prs"]), (0, 0))
+        # Full all-time spend: 5.0 + 2.0 (reset) + 1.5 (3.5 - 2.0) = 8.50.
+        rep_all = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=now)
+        self.assertAlmostEqual(rep_all["spend"]["total_usd"], 8.5, places=4)
+
+        # 3) Critical escaped_defect alert in --strict, cleared when resolved with escaped_defect=False.
+        _write_delivery(store, "outcome", None, {
+            "source": "human", "enrichment": True, "forge": "github", "forge_repo": "team/app", "pr_number": 10,
+            "shipped_receipt_ids": [pid10], "terminal_state": None, "merged_at": None, "first_ship_sha": None,
+            "final_head_sha": None, "first_ship_sha_matched": None, "ship_update_count": None, "post_open_commits": None,
+            "ci_real_failures": None, "ci_cancelled": None, "first_push_green": None,
+            "escaped_defect": True, "root_cause": "missed edge", "note": "escaped",
+        }, created_ns=now - 100, cli_version="1.1.0")
+        rep_esc = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=now)
+        esc_alerts = [a for a in rep_esc["anomalies"] if a["code"] == "escaped_defect"]
+        self.assertEqual(len(esc_alerts), 1)
+        self.assertEqual(esc_alerts[0]["severity"], "critical")
+        self.assertEqual(self.swarm("retro", "--strict").code, 20)
+
+        _write_delivery(store, "outcome", None, {
+            "source": "human", "enrichment": True, "forge": "github", "forge_repo": "team/app", "pr_number": 10,
+            "shipped_receipt_ids": [pid10], "terminal_state": None, "merged_at": None, "first_ship_sha": None,
+            "final_head_sha": None, "first_ship_sha_matched": None, "ship_update_count": None, "post_open_commits": None,
+            "ci_real_failures": None, "ci_cancelled": None, "first_push_green": None,
+            "escaped_defect": False, "root_cause": None, "note": "retracted",
+        }, created_ns=now - 50, cli_version="1.1.0")
+        rep_clr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=now)
+        self.assertFalse([a for a in rep_clr["anomalies"] if a["code"] == "escaped_defect"])
+
+        # 4) ship_cli rejects non-finite / out-of-range --since values with exit 64.
+        for bad in ("nan", "inf", "-inf", "0", "-5", "36501"):
+            ran = self.swarm("retro", "--since", bad)
+            self.assertEqual((ran.code, ran.error), (64, "usage"), bad)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,10 @@ class TempCase(unittest.TestCase):
         value["backends"]["claude"].update(claude)
         return self.put(os.path.join(self.config, "config.json"), json.dumps(value), 0o600)
 
+    def local_settings(self, repo_id=REPO_ID, **own):
+        """What the user has set for one repository on this computer: gates, high_risk_paths, gates_policy."""
+        return self.put(os.path.join(self.config, "repos.json"), json.dumps({"schema_version": 1, "repos": {repo_id: own}}), 0o600)
+
     def assertRaisesCode(self, code, call, *args, **options):
         from ahoo_swarm.base import SwarmError
         with self.assertRaises(SwarmError) as caught:
@@ -271,8 +275,8 @@ def subject(tree=1, *, head=None, base=100, tip=None, branch="feat/x", target="r
     }
 
 
-def finding(name="F1", severity="high", file="src/a.py"):
-    return {"id": name, "severity": severity, "evidence": "traced", "file": file, "line": 1, "title": "It breaks",
+def finding(name="F1", severity="high", file="src/a.py", evidence="traced"):
+    return {"id": name, "severity": severity, "evidence": evidence, "file": file, "line": 1, "title": "It breaks",
             "counterexample": "x = 0", "fix_guidance": "Hold x"}
 
 
@@ -310,6 +314,7 @@ class History:
     def review(self, about, outcome="approved", source="cli", mode="blind", authors=("human",), family=None, findings=(), dispositions=None,
                not_checked=(), not_checkable=(), unread=(), reviewed_from=None, model="claude-opus-5-6", risk="routine", said=None, reasons=(),
                run_id=None, read_evidence=None):
+        from ahoo_swarm.review import _blocks
         if run_id is None:
             run = self.start(about, source, mode, authors, risk, "finished")
             rid = run["id"]
@@ -324,7 +329,7 @@ class History:
             "read_evidence": read_evidence or ("tool_exact" if source == "cli" else "self_report"), "reasons": list(reasons),
             "coverage": {"changed": 1, "covered": 1, "unread": list(unread), "not_checkable": [{"path": p, "reason": "binary"} for p in not_checkable]},
             "report": report(said or (outcome if outcome in ("approved", "changes_requested", "redesign_required") else "approved"), own, dispositions, not_checked),
-            "finding_index": [{"uid": uid_of(run, f["id"]), "id": f["id"], "blocking": f["severity"] != "minor"} for f in own],
+            "finding_index": [{"uid": uid_of(run, f["id"]), "id": f["id"], "blocking": _blocks(f)} for f in own],
         }
         return self.add("review", about, body)
 

@@ -19,5 +19,12 @@
     "change": "owner",
     "why": "Document upfront legacy_hook_active detection in ship-pr and migration.md when a repository still has an active ahoo-claude-swarm pre-push hook.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "82dc202e30a4",
+    "change": "owner",
+    "why": "Update ship-pr for ahoo-swarm v1.1: make bare ship execute directly by default with --plan for preview, document optional independent --expect-head/--expect-plan, --body and --body-file - stdin, --overlap-pr binding with --waive-overlap, single-commit PR defaults, graceful existing-PR reuse, full hold text, and main_broken surgical unblock guidance in references/ci-triage.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

@@ -10,14 +10,26 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, CONFIG, REASON, RepoCase, clean_env, finding, gap, tree_hash
+from _support import CLI, CONFIG, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
 
-from ahoo_swarm import cli, doctor, view
+from ahoo_swarm import base, cli, config, doctor, gitio, review, view
 from ahoo_swarm.receipts import Store
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
 REVIEW = ("review", "--author", "human")
 GATES = {".ahoo-swarm.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'}
+
+
+def begin(case, *args):
+    """Start a call whose reviewer sleeps, and wait until it does."""
+    folder, keys = case.fake_claude(sleep=60), ("AHOO_SWARM_STATE_DIR", "AHOO_SWARM_CONFIG_DIR", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "PATH")
+    child = subprocess.Popen(["python3", "-B", "-I", CLI, *args], cwd=case.repo, env=clean_env(**{key: os.environ[key] for key in keys}),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    case.addCleanup(child.terminate)
+    end = time.monotonic() + 30
+    while not os.path.exists(os.path.join(folder, "asleep")) and time.monotonic() < end:
+        time.sleep(0.05)
+    return child
 
 
 class Review(RepoCase):
@@ -133,6 +145,25 @@ class Review(RepoCase):
         self.fake_claude(findings=[finding(severity="minor"), finding(severity="minor")])
         self.assertEqual(self.ok(*REVIEW, code=70).error, "schema_invalid")
 
+    def test_a_mere_suspicion_is_advice(self):
+        self.trust()
+        doubt = finding(severity="medium", file="src/app.py", evidence="suspected")
+        self.fake_claude(verdict="changes_requested", findings=[doubt])
+        ran = self.ok(*REVIEW)
+        self.assertEqual((ran.done["outcome"], self.last()["finding_index"][0]["blocking"]), ("approved", False))
+        self.assertIn("[medium, suspected] src/app.py:1 It breaks", ran.out)
+        self.assertIn("\nnote:   advisory: medium, suspected: src/app.py:1 It breaks\n", self.ok("verify").out)
+        self.commit("more", {"b.txt": "b\n"})
+        self.assertEqual(self.ok(*REVIEW, "--delta", code=64).error, "nothing_to_recheck", "nobody has to settle it")
+        self.assertIn("advisory: medium, suspected", self.ok("verify", code=20).out, "the file is as it was")
+        self.commit("other", {"src/app.py": "def one():\n    return 4\n"})
+        self.assertNotIn("advisory", self.ok("verify", code=20).out)
+        self.fake_claude(verdict="changes_requested")
+        self.assertEqual(self.ok(*REVIEW, code=10).done["outcome"], "changes_requested", "nobody knows what they want")
+        self.fake_claude(verdict="changes_requested", findings=[dict(doubt, evidence="traced")])
+        self.assertEqual(self.ok(*REVIEW, code=10).done["outcome"], "changes_requested")
+        self.assertIn("open_blocking", self.ok("verify", code=20).out)
+
     def test_a_run_that_does_not_count_keeps_what_it_found(self):
         self.trust()
         self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")], unread=["src/app.py"])
@@ -223,6 +254,32 @@ class Review(RepoCase):
     def test_a_consent_that_is_taken_back_before_the_run_is_let_in(self):
         self.settings()
         self.confirmed("consent", "grant")
+        self.taken_back_meanwhile()
+
+    def test_and_one_that_the_settings_have_given(self):
+        self.trust()
+        self.taken_back_meanwhile()
+
+    def test_who_takes_back_the_consent_overrules_the_settings(self):
+        """Until they give it again, whatever trusted_repo_roots says: by the path of the repository, or by one above it."""
+        self.put("prompt.md", "Look at the modules.\n")
+        for named in (self.repo, self.tmp + "/**"):
+            self.settings(dict(CONFIG, trusted_repo_roots=[named]))
+            self.ok(*REVIEW)
+            self.assertIn("anthropic:signed-in: granted (", self.ok("consent", "status").out)
+            self.assertEqual(self.ok("doctor", "--json").result()["consent"], "given")
+            calls = len(self.calls())
+            self.assertIn("the revocation counts for more", self.confirmed("consent", "revoke").err)
+            self.assertEqual(self.ok(*REVIEW, code=78).error, "consent_required")
+            self.assertEqual(self.ok("architect", "--prompt", "../prompt.md", code=78).error, "consent_required")
+            self.assertEqual(len(self.calls()), calls, named)
+            self.assertIn("anthropic:signed-in: not granted (revoked", self.ok("consent", "status").out)
+            self.assertIn("not given for anthropic:signed-in", self.ok("doctor", "--json").result()["consent"])
+            self.confirmed("consent", "grant")
+            self.ok(*REVIEW)
+
+    def taken_back_meanwhile(self):
+        """After the first look at the consent, and before the run is let in."""
         sweep, err = view.sweep, io.StringIO()
 
         def meanwhile():
@@ -248,6 +305,135 @@ class Review(RepoCase):
             ran = self.ok(*REVIEW, "--model", "opus", code=code)
             self.assertEqual((ran.error, self.last()["outcome"]), (error, outcome))
             self.assertIsNotNone(ran.done["receipt"])
+
+
+class Delta(RepoCase):
+    """On high risk a delta run does for another blind one of the CLI, as long as little has changed since the last of these."""
+
+    base_files = dict(RepoCase.base_files, **GATES)
+    change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": "def one():\n    return 2\n"}
+    fix = {"src/app.py": "def one():\n    return 3\n"}  # two production lines
+
+    def setUp(self):
+        super().setUp()
+        self.trust()
+        self.fake_claude()
+
+    def finds(self):
+        """A blind run of the CLI that finds something. Its successors find nothing."""
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        self.fake_claude()
+
+    def host(self):
+        """The blind approval of the second family."""
+        self.ok(*REVIEW, "--export-view")
+        place = self.receipts().of("started")[-1]["body"]["view_path"]
+        with open(os.path.join(place, "index.json"), encoding="utf-8") as handle:
+            index = json.load(handle)
+        said = report(token=index["view_token"], files=[change["path"] for change in index["changed"]])
+        self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)))
+
+    def mend(self, lines):
+        """A finding, the fix of so many production lines, and what everybody says to that."""
+        self.finds()
+        self.commit("fix", dict(self.fix, **{"src/b.py": "b = 1\n" * (lines - 2)}))
+        self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
+        self.host()
+        self.ok("gate")
+
+    def span(self, ledger=None):
+        """What is known about the lines since the blind review that a delta run would build on."""
+        repo = gitio.open_repo(self.repo)
+        return review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None), ledger=ledger).delta_span
+
+    def blind(self):
+        """A blind run of the CLI, and the id of its review."""
+        self.ok(*REVIEW)
+        return self.receipts().of("review")[-1]["id"]
+
+    def test_the_whole_way_with_one_run_of_the_cli_for_each_round(self):
+        self.finds()
+        self.commit("fix", self.fix)
+        self.ok(*REVIEW, "--delta")
+        out = self.ok("verify", code=20).out
+        for hold in ("review_missing", "second_family_missing", "gates_missing"):
+            self.assertIn("\nhold:   %s: " % hold, out, "a delta run alone approves nothing")
+        self.host()
+        self.assertEqual(self.ok("gate").done["outcome"], "passed")
+        ran = self.ok("verify")
+        anchor, delta = (one for one in self.receipts().of("review") if one["body"]["source"] == "cli")
+        self.assertIn("risk:   high", ran.out)
+        self.assertIn("\nnote:   first_vote: delta run %s, 2 production lines after the blind review %s\n" % (delta["body"]["run_id"], anchor["id"]), ran.out)
+        self.assertEqual(self.ok("status", "--json").result()["worktrees"][0]["holds"], [], "whoever asks gets the same answer")
+
+    def test_as_many_lines_as_may_have_changed(self):
+        self.mend(400)
+        self.assertIn(", 400 production lines after the blind review", self.ok("verify").out)
+
+    def test_and_one_more(self):
+        self.mend(401)
+        self.assertIn("1 holds: review_missing", self.ok("verify", code=20).err)
+        self.blind()
+        self.assertNotIn("first_vote", self.ok("verify").out)
+
+    def test_a_delta_run_and_a_blind_one_side_by_side(self):
+        """They ask for different things. Two of a kind would be the same run twice."""
+        self.finds()
+        self.commit("fix", self.fix)
+        child = begin(self, *REVIEW)
+        self.fake_claude()
+        self.assertEqual(self.ok(*REVIEW, code=20).error, "active_review_in_flight")
+        self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=60)
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["outcome"], "interrupted")
+        self.host()
+        self.ok("gate")
+        self.assertIn("first_vote: delta run", self.ok("verify").out, "a run that came to nothing is not what it builds on")
+
+    def test_which_lines_are_counted(self):
+        anchor = self.blind()
+        self.assertEqual(self.span(), (anchor, 0))
+        self.commit("words", {"docs/a.md": "b\n" * 900, "src/test_app.py": "x = 1\n" * 900, "logo.png": b"\x89PNG\0"})
+        self.assertEqual(self.span(), (anchor, 0), "neither documents nor tests nor a picture")
+        self.commit("code", {"src/b.py": "b = 1\n" * 10})
+        self.assertEqual(self.span(), (anchor, 10))
+        self.commit("amended", self.fix, amend=True, GIT_COMMITTER_DATE="2026-02-02T03:04:05Z")
+        self.assertEqual(self.span(), (anchor, 12), "what was added and what was deleted")
+        self.commit("back", {"src/b.py": None, "src/app.py": self.change["src/app.py"]})
+        self.assertEqual(self.span(), (anchor, 0), "the two states are compared, and not the way between them")
+
+    def test_what_nobody_can_count_in_lines(self):
+        self.assertIsNone(self.span(), "there is no blind review yet")
+        anchor, reviewed = self.blind(), self.git("rev-parse", "HEAD")
+        self.commit("tool", {"src/tool.bin": b"\0"})
+        self.assertIsNone(self.span(), "a binary file that is no picture")
+        self.git("reset", "-q", "--hard", reviewed)
+        self.git("update-index", "--add", "--cacheinfo", "160000,%s,vendor/lib" % reviewed)
+        self.git("commit", "-q", "-m", "module")
+        self.assertIsNone(self.span(), "a submodule, which is one line however much is new in it")
+        self.git("reset", "-q", "--hard", reviewed)
+        ledger = self.receipts()
+        self.assertEqual(self.span(ledger), (anchor, 0))
+        next(one for one in ledger.receipts if one["id"] == anchor)["subject"]["head_tree"] = "0" * 39 + "1"
+        self.assertIsNone(self.span(ledger), "a state whose objects are gone")
+
+    def test_a_rebase_wants_a_blind_run(self):
+        anchor = self.blind()
+        self.on_target({"other.txt": "o\n"})
+        self.assertEqual(self.span(), (anchor, 0), "the target alone has moved")
+        self.git("rebase", "-q", "origin/main")
+        self.assertIsNone(self.span())
+
+    def test_another_run_has_become_the_one_that_counts_since_the_first_look(self):
+        anchor, repo = self.blind(), gitio.open_repo(self.repo)
+        self.commit("code", {"src/b.py": "b = 1\n" * 10})
+        place = review.Place(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
+        place.situation = review.load_situation(place.repo, place.store, place.config, place.subject)
+        self.assertEqual(place.situation.delta_span, (anchor, 10))
+        later = self.blind()
+        self.assertEqual(place.learn(place.store.load()).delta_span, (later, 0))
 
 
 class Endings(RepoCase):
@@ -298,13 +484,7 @@ class Endings(RepoCase):
 
     def test_a_signal(self):
         self.trust()
-        folder = self.fake_claude(sleep=60)
-        keys = ("AHOO_SWARM_STATE_DIR", "AHOO_SWARM_CONFIG_DIR", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "PATH")
-        child = subprocess.Popen(["python3", "-B", "-I", CLI, *REVIEW], cwd=self.repo, env=clean_env(**{key: os.environ[key] for key in keys}),
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
-        end = time.monotonic() + 30
-        while not os.path.exists(os.path.join(folder, "asleep")) and time.monotonic() < end:
-            time.sleep(0.05)
+        child = begin(self, *REVIEW)
         self.assertEqual(self.swarm(*REVIEW).error, "active_review_in_flight")
         self.assertIn("active_review_in_flight", self.ok("verify", code=20).out)
         child.send_signal(signal.SIGTERM)
@@ -357,6 +537,36 @@ class Refused(RepoCase):
         self.publish("HEAD")
         self.commit("more", {"b.txt": "b\n"})
         self.refuse("repo_config_invalid", 78)
+
+    def test_a_repos_json_that_is_wrong(self):
+        """It is never taken for none: a gate or a path of high risk would be gone, and nobody would hear of it."""
+        self.trust()
+        self.local_settings("Git.example.com/team/app", gates={"unit": {"argv": ["true"]}})
+        for args in (REVIEW, ("verify",), ("gate", "--id", "unit"), ("status",), ("waive", "--hold", "review_missing", "--reason", REASON),
+                     (*REVIEW, "--export-view", os.path.join(self.tmp, "view"))):
+            self.assertIn("repos.json", self.refuse("config_invalid", 78, *args).err, args)
+        self.assertIn("config_invalid: ", self.refuse("config_invalid", 78, "doctor", "--json").result()["target"])
+        self.local_settings(gates={"unit": {"argv": ["true"]}})
+        self.ok("gate", "--id", "unit")
+
+    def test_a_trusted_root_that_is_too_wide(self):
+        home = base.account_home()
+        for wide in ("/**", home + "/**", os.path.dirname(home) + "/**"):
+            self.settings(dict(CONFIG, trusted_repo_roots=[wide]))
+            for args in (REVIEW, ("verify",), ("consent", "status"), ("doctor",)):
+                self.assertIn("is too wide", self.refuse("config_invalid", 78, *args).err, args)
+
+    def test_a_directory_is_trusted_for_the_repositories_in_it(self):
+        work, away = os.path.join(self.tmp, "work"), os.path.join(self.tmp, "away")
+        app, tree = os.path.join(work, "app"), os.path.join(work, "tree")
+        self.git("clone", "-q", self.repo, app)
+        self.git("worktree", "add", "-q", "-b", "one", away, cwd=app)
+        self.git("worktree", "add", "-q", "-b", "two", tree)  # of a repository that lies elsewhere
+        self.settings(dict(CONFIG, trusted_repo_roots=[work + "/**"]))
+        for cwd, code in ((app, 0), (away, 0), (tree, 78)):
+            self.assertEqual(self.ok(*REVIEW, "--base", "main", cwd=cwd, code=code).error, "consent_required" if code else None, cwd)
+            said = "not granted" if code else "granted (via trusted_repo_roots in config)"
+            self.assertIn("anthropic:signed-in: " + said, self.ok("consent", "status", cwd=cwd).out)
 
     def test_no_claude(self):
         self.trust()
@@ -508,6 +718,18 @@ class ReadOnly(RepoCase):
             self.assertNotIn(hidden, ran.out + ran.err)
         self.assertIn("quota:      five_hour 12, seven_day 38", ran.out)
 
+    def test_the_doctor_says_whose_gates_they_are(self):
+        self.fake_claude()
+        self.trust()
+        self.on_target(GATES)
+        self.assertEqual(self.ok("doctor", "--json").result()["target"], {
+            "target": "refs/remotes/origin/main", "gates": {"unit": "all"}, "sources": {"unit": "repo"}, "shadowed": [], "gates_policy": None})
+        self.local_settings(gates={"unit": {"argv": ["false"]}, "slow": {"argv": ["true"], "required_for": "high"}}, gates_policy="ci_only")
+        self.assertEqual(self.ok("doctor", "--json").result()["target"], {
+            "target": "refs/remotes/origin/main", "gates": {"unit": "all", "slow": "high"}, "sources": {"unit": "repo", "slow": "local"},
+            "shadowed": ["unit"], "gates_policy": "ci_only"})
+        self.assertIn("slow local", self.ok("doctor").out)
+
     def test_the_doctor_counts_the_runs_of_every_repository(self):
         self.fake_claude()
         self.trust()
@@ -591,7 +813,7 @@ class Itself(RepoCase):
         self.commit("change", {"src/app.py": "x\n"})
         self.trust()
         self.fake_claude()
-        for args in (("doctor", "--live"), REVIEW, ("gate", "--id", "unit"), ("gate", "--id", "unit", "--merged"), ("verify",),
+        for args in (("doctor", "--live"), REVIEW, ("gate",), ("gate", "--id", "unit"), ("gate", "--id", "unit", "--merged"), ("verify",),
                      ("review", "--author", "human", "--export-view", os.path.join(self.tmp, "view"))):
             self.ok(*args, python=python)
         # How shlex cuts a line has changed over the versions of Python.

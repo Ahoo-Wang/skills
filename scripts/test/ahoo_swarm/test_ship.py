@@ -1,13 +1,15 @@
 import sys; sys.dont_write_bytecode = True
 import json
 import os
+import shlex
 import subprocess
 import unittest
 from unittest import mock
 
 import _support as sup
 from test_forge import install_fake_forge, read_calls
-from ahoo_swarm import base, gitio, outcome, receipts
+from test_ship_scan import FAKE_GH_TOKEN
+from ahoo_swarm import base, config, forge, gitio, outcome, receipts, ship, ship_scan, waive
 
 SHIP_CLI = sup.CLI
 
@@ -54,45 +56,36 @@ class ShipRepoCase(sup.TempCase):
         rid, _ = gitio.repo_id(repo, {})
         return repo, receipts.Store(rid)
 
-    def approve_head(self, *, high_risk=False, with_gate=False):
+    def vote(self, source="cli", *, mode="blind", risk="routine", author="human", **said):
+        """A run that looked at HEAD, and the id of its review. `said` is where that differs from an approval without a finding."""
         repo, store = self.store()
-        subject = gitio.load_subject(repo, "main").data
-        run_id = base.new_id("s")
+        subject, by_cli, run_id = gitio.load_subject(repo, "main").data, source == "cli", base.new_id("s")
         store.append("started", subject, {
-            "source": "cli", "mode": "blind", "backend": "claude", "destination": "anthropic:signed-in",
-            "authors": ["gemini"], "declared_risk": "high" if high_risk else "routine",
-            "effective_risk": "high" if high_risk else "routine",
-            "requested_model": "claude-opus-5-6", "requested_effort": "xhigh", "timeout_sec": 60,
-            "deadline_ns": base.now_ns() + 60 * 10**9, "view_path": "/tmp/v",
+            "source": source, "mode": mode, "backend": "claude" if by_cli else "host",
+            "destination": "anthropic:signed-in" if by_cli else "host",
+            "authors": [author], "declared_risk": risk, "effective_risk": risk,
+            "requested_model": "claude-opus-5-6" if by_cli else None, "requested_effort": "xhigh" if by_cli else None, "timeout_sec": 60,
+            "deadline_ns": base.now_ns() + 60 * 10**9, "view_path": "/tmp/" + run_id,
             "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
         }, receipt_id=run_id)
-        store.append("review", subject, {
-            "run_id": run_id, "source": "cli", "mode": "blind", "reviewed_from": subject["merge_base"],
-            "outcome": "approved", "reasons": [], "family": "claude", "observed_model": "claude-opus-5-6",
-            "observed_effort": "xhigh", "read_evidence": "tool_exact", "observed_reads": [],
+        store.append("review", subject, dict({
+            "run_id": run_id, "source": source, "mode": mode, "reviewed_from": subject["merge_base"],
+            "outcome": "approved", "reasons": [], "family": "claude" if by_cli else "gemini",
+            "observed_model": "claude-opus-5-6" if by_cli else "gemini-3", "observed_effort": "xhigh" if by_cli else None,
+            "read_evidence": "tool_exact" if by_cli else "self_report", "observed_reads": [],
             "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []},
             "report": sup.report("approved", files=[c["path"] for c in subject["changed"]]),
-            "finding_index": [], "cost_usd": 0.1, "usage": None, "duration_ms": 100,
-            "cleanup": "confirmed", "log_path": None,
-        })
+            "finding_index": [], "cost_usd": 0.1 if by_cli else None, "usage": None, "duration_ms": 100,
+            "cleanup": "confirmed" if by_cli else "not_applicable", "log_path": None,
+        }, **said))
+        return store.load().of("review")[-1]["id"]
+
+    def approve_head(self, *, high_risk=False, with_gate=False):
+        self.vote(author="gemini", risk="high" if high_risk else "routine")
         if high_risk:
-            hrun = base.new_id("s")
-            store.append("started", subject, {
-                "source": "host", "mode": "blind", "backend": "host", "destination": "host",
-                "authors": ["human"], "declared_risk": "high", "effective_risk": "high",
-                "requested_model": None, "requested_effort": None, "timeout_sec": 60,
-                "deadline_ns": base.now_ns() + 60 * 10**9, "view_path": "/tmp/v2",
-                "view_token_sha256": "1" * 64, "input_sha256": {}, "prior_uids": [],
-            }, receipt_id=hrun)
-            store.append("review", subject, {
-                "run_id": hrun, "source": "host", "mode": "blind", "reviewed_from": subject["merge_base"],
-                "outcome": "approved", "reasons": [], "family": "gemini", "observed_model": "gemini-3",
-                "observed_effort": None, "read_evidence": "self_report", "observed_reads": [],
-                "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []},
-                "report": sup.report("approved", files=[c["path"] for c in subject["changed"]]),
-                "finding_index": [], "cost_usd": None, "usage": None, "duration_ms": 50,
-                "cleanup": "not_applicable", "log_path": None,
-            })
+            self.vote("host", risk="high")
+            repo, store = self.store()
+            subject = gitio.load_subject(repo, "main").data
             if with_gate:
                 config_blob = gitio.base_file(repo.root, subject["target_tip"], ".ahoo-swarm.json")
                 store.append("gate", subject, {
@@ -107,7 +100,8 @@ class ShipRepoCase(sup.TempCase):
                     "config_oid": None, "reason": sup.REASON, "confirmation": {"method": "tty", "at_ns": base.now_ns()},
                 })
 
-    def run_ship(self, *args, forge_dir=None, extra_env=None):
+    def run_ship(self, *args, forge_dir=None, extra_env=None, data=None):
+        given = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
         path_val = (forge_dir + os.pathsep if forge_dir else "") + os.environ["PATH"]
         env = sup.clean_env(
             AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config,
@@ -116,13 +110,20 @@ class ShipRepoCase(sup.TempCase):
         )
         done = subprocess.run(
             ["python3", "-B", "-I", SHIP_CLI, *args], cwd=self.repo, env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-            start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True, **given,
         )
         return sup.Ran(done)
 
+    def ask_user(self, *args):
+        """The hook asks the user about this very call, and leaves the ticket for it."""
+        call = {"cwd": self.repo, "toolCall": {"name": "run_command", "args": {
+            "CommandLine": shlex.join(["python3", "-B", "-I", SHIP_CLI, *args]),
+        }}}
+        done = subprocess.run(["python3", "-B", "-I", "-S", sup.HOOK], input=json.dumps(call).encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=sup.clean_env(AHOO_SWARM_STATE_DIR=self.state))
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(json.loads(done.stdout)["decision"], "force_ask")
 
-class ShipTests(ShipRepoCase):
     def _gh_rules(self, head_sha, *, pr_num=42, open_prs=None, required=True, existing=None):
         rules = [
             {"tool": "gh", "prefix": ["repo", "view"], "stdout": {"nameWithOwner": "org/app"}},
@@ -145,12 +146,14 @@ class ShipTests(ShipRepoCase):
         ]
         return rules
 
+
+class ShipTests(ShipRepoCase):
     def test_github_plan_and_execute_writes_shipped_receipt_and_touches_no_hooks(self):
         self.approve_head()
         head = self._git(self.repo, "rev-parse", "HEAD")
         hooks_before = sup.tree_hash(os.path.join(self.repo, ".git", "hooks"))
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
-        plan_ran = self.run_ship("ship", "--base", "main", "--title", "Add feature", "--body-file", self.body_file,
+        plan_ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "Add feature", "--body-file", self.body_file,
                                  "--auto-merge", "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
         self.assertEqual(plan_ran.code, 0, str(plan_ran))
         plan = plan_ran.result()
@@ -180,6 +183,81 @@ class ShipTests(ShipRepoCase):
         self.assertEqual(len(d_ledger.of("shipped")), 1)
         self.assertEqual(d_ledger.of("shipped")[0]["body"]["plan_digest"], plan["plan_digest"])
 
+    def test_a_delivery_names_only_the_runs_that_a_declared_gate_stands_on(self):
+        self.approve_head()
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        _, store = self.store()
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+
+        def gate(*args):
+            ran = self.run_ship("gate", "--base", "main", *args)
+            self.assertEqual(ran.code, 0, str(ran))
+            return store.load().of("gate")[-1]["id"]
+
+        def named():
+            ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json",
+                                forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+            self.assertEqual(ran.code, 0, str(ran))
+            return ran.result()["gate_receipt_ids"]
+
+        gate("--id", "x", "--", "true")
+        self.assertEqual(named(), [], "nobody has declared that one")
+        self.local_settings(store.repo_id, gates={"unit": {"argv": ["true"]}})
+        first = gate("--id", "unit")
+        gate("--id", "unit", "--", "sh", "-c", "true")
+        self.assertEqual(named(), [first], "nor this command for it")
+        last = gate("--id", "unit")
+        self.assertEqual(named(), [last])
+
+        # The target moves on. A run on the merge with it says more than the one on HEAD before.
+        self._git(self.repo, "checkout", "-q", "main")
+        self.commit("upstream", {"other.txt": "o\n"})
+        self._git(self.repo, "push", "-q", "origin", "main")
+        self._git(self.repo, "checkout", "-q", "feat/x")
+        self.assertEqual(named(), [last])
+        merged = gate("--id", "unit", "--merged")
+        self.assertEqual(named(), [merged])
+        gate("--id", "unit")
+        self.assertEqual(named(), [merged])
+
+    def test_high_risk_goes_out_with_a_gate_of_the_user(self):
+        self.approve_head(high_risk=True, with_gate=True)  # that run is of a gate that nobody has declared
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        _, store = self.store()
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+        args = ("ship", "--plan", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file, "--json")
+        more = {"forge_dir": fdir, "extra_env": {"AHOO_SWARM_FORGE": "github"}}
+        self.assertEqual(self.run_ship(*args, **more).error, "gates_missing")
+        self.local_settings(store.repo_id, gates={"unit": {"argv": ["true"], "required_for": "high"}})
+        self.assertEqual(self.run_ship(*args, **more).error, "gates_missing")
+        self.assertEqual(self.run_ship("gate", "--id", "unit").code, 0)
+        ran = self.run_ship(*args, **more)
+        self.assertEqual(ran.code, 0, str(ran))
+        self.assertEqual(ran.result()["gate_receipt_ids"], [store.load().of("gate")[-1]["id"]])
+
+    def test_a_delivery_names_the_delta_run_that_it_stands_on(self):
+        """On high risk that is no approval of its own, and all the same it is why the change may go out."""
+        uid, broken = "f-" + "a" * 12, sup.finding(file="src/app.py")
+        self.vote(risk="high", outcome="changes_requested", report=sup.report("changes_requested", [broken]),
+                  finding_index=[{"uid": uid, "id": broken["id"], "blocking": True}])
+        head = self.commit("fix", {"src/app.py": "def one():\n    return 3\n"})
+        delta = self.vote(risk="high", mode="delta", report=sup.report(dispositions={uid: "fixed"}))
+        self.local_settings(self.store()[1].repo_id, gates={"unit": {"argv": ["true"]}})
+        self.assertEqual(self.run_ship("gate", "--base", "main").code, 0)
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+
+        def ship():
+            return self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json",
+                                 forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+
+        self.assertEqual(ship().error, "review_missing", "without a second family it does for nothing")
+        host = self.vote("host", risk="high")
+        ran = ship()
+        self.assertEqual(ran.code, 0, str(ran))
+        self.assertEqual((ran.result()["effective_risk"], ran.result()["review_receipt_ids"]), ("high", sorted([delta, host])))
+        blind = self.vote(risk="high")
+        self.assertEqual(ship().result()["review_receipt_ids"], sorted([blind, host]), "an ordinary vote needs no help")
+
     def test_gitea_auto_merge_leaves_open_manual_and_never_calls_auto(self):
         self.approve_head()
         head = self._git(self.repo, "rev-parse", "HEAD")
@@ -192,7 +270,7 @@ class ShipTests(ShipRepoCase):
                 "head_sha": head, "head_repo": "org/app", "url": "https://gitea.example/org/app/pulls/9", "merged_at": None,
             }},
         ], tools=("gt",))
-        plan_ran = self.run_ship("ship", "--base", "main", "--title", "Add feature", "--body-file", self.body_file,
+        plan_ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "Add feature", "--body-file", self.body_file,
                                  "--auto-merge", "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "gitea"})
         self.assertEqual(plan_ran.code, 0, str(plan_ran))
         plan = plan_ran.result()
@@ -220,7 +298,7 @@ class ShipTests(ShipRepoCase):
         self._git(self.repo, "config", "--unset-all", "remote.origin.pushurl")
 
         # Drift rejection: plan with title A, execute with title B.
-        plan = self.run_ship("ship", "--base", "main", "--title", "Title A", "--body-file", self.body_file,
+        plan = self.run_ship("ship", "--plan", "--base", "main", "--title", "Title A", "--body-file", self.body_file,
                              "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"}).result()
         drift = self.run_ship("ship", "--base", "main", "--title", "Title B", "--body-file", self.body_file,
                               "--expect-head", head, "--expect-plan", plan["plan_digest"],
@@ -248,23 +326,13 @@ class ShipTests(ShipRepoCase):
                      "changedFiles": 1, "files": [{"path": "src/app.py"}]}]
         fdir = install_fake_forge(self, self._gh_rules(head, open_prs=other_pr), tools=("gh",))
         # High-risk overlap waiver requires user confirmation.
-        waive_args = ["ship", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file,
-                      "--waive-overlap", "coordinated with PR 55 author", "--json"]
+        waive_args = ["ship", "--plan", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file,
+                      "--waive-overlap", "coordinated with PR 55 author", "--overlap-pr", "55", "--json"]
         refused = self.run_ship(*waive_args, forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
         self.assertEqual(refused.error, "confirmation_required")
 
         # Hook ticket generated by hooks/confirm-hook.py for `swarm.py ship ... --waive-overlap` is accepted end-to-end!
-        import shlex
-        hook_call = {"cwd": self.repo, "toolCall": {"name": "run_command", "args": {
-            "CommandLine": shlex.join(["python3", "-B", "-I", SHIP_CLI, *waive_args]),
-        }}}
-        hook_done = subprocess.run(
-            ["python3", "-B", "-I", "-S", sup.HOOK], input=json.dumps(hook_call).encode(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=sup.clean_env(AHOO_SWARM_STATE_DIR=self.state),
-        )
-        self.assertEqual(hook_done.returncode, 0)
-        self.assertEqual(json.loads(hook_done.stdout)["decision"], "force_ask")
+        self.ask_user(*waive_args)
         hook_plan = self.run_ship(*waive_args, forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
         self.assertEqual(hook_plan.code, 0, str(hook_plan))
         self.assertTrue(hook_plan.result()["overlap_waived"])
@@ -274,12 +342,12 @@ class ShipTests(ShipRepoCase):
         settings = cfg.load_user_config(needed=False)
         client = forge.GitHubForge(self.repo, binary=os.path.join(fdir, "gh"))
         req = ship.ShipRequest(base="main", risk="high", title="T", body_file=self.body_file,
-                               waive_overlap="coordinated with PR 55 author")
+                               waive_overlap="coordinated with PR 55 author", overlap_prs=(55,))
         with mock.patch("ahoo_swarm.waive.ask_terminal", return_value=True):
             plan = ship.create_plan(repo, store, settings, req, adapter=client)
         self.assertTrue(plan["overlap_waived"])
         exec_req = ship.ShipRequest(base="main", risk="high", title="T", body_file=self.body_file,
-                                    waive_overlap="coordinated with PR 55 author",
+                                    waive_overlap="coordinated with PR 55 author", overlap_prs=(55,),
                                     expect_head=head, expect_plan=plan["plan_digest"])
         with mock.patch("ahoo_swarm.base.now_ns", return_value=plan["expires_ns"] + 1):
             self.assertRaisesCode("plan_expired", ship.execute_plan, repo, store, settings, exec_req, adapter=client)
@@ -298,7 +366,7 @@ class ShipTests(ShipRepoCase):
         other_pr = [{"number": 55, "headRefName": "feat/other", "headRefOid": "d" * 40,
                      "changedFiles": 1, "files": [{"path": "src/app.py"}]}]
         fdir = install_fake_forge(self, self._gh_rules(head, open_prs=other_pr), tools=("gh",))
-        routine = self.run_ship("ship", "--base", "main", "--title", "T", "--body-file", self.body_file,
+        routine = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
                                 "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
         self.assertEqual(routine.code, 0, str(routine))
         self.assertTrue(routine.result()["warnings"])
@@ -314,7 +382,7 @@ class ShipTests(ShipRepoCase):
         stacked_pr = [{"number": 56, "headRefName": "feat/base-stack", "headRefOid": parent_sha,
                        "changedFiles": 1, "files": [{"path": "src/app.py"}]}]
         fdir2 = install_fake_forge(self, self._gh_rules(head, open_prs=stacked_pr), tools=("gh",))
-        ok = self.run_ship("ship", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file,
+        ok = self.run_ship("ship", "--plan", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file,
                            "--json", forge_dir=fdir2, extra_env={"AHOO_SWARM_FORGE": "github"})
         self.assertEqual(ok.code, 0, str(ok))
         self.assertTrue(ok.result()["overlaps"][0]["stacked"])
@@ -355,7 +423,7 @@ class ShipTests(ShipRepoCase):
         # Fetch origin so remote head is observed -> plan & execute succeed and disable auto-merge BEFORE push!
         self._git(self.repo, "fetch", "-q", "origin")
         fdir2 = install_fake_forge(self, rules, tools=("gh",))
-        plan = self.run_ship("ship", "--base", "main", "--update", "42", "--force-rewrite", "--json",
+        plan = self.run_ship("ship", "--plan", "--base", "main", "--update", "42", "--force-rewrite", "--json",
                              forge_dir=fdir2, extra_env={"AHOO_SWARM_FORGE": "github"}).result()
         exec_ran = self.run_ship(
             "ship", "--base", "main", "--update", "42", "--force-rewrite",
@@ -385,7 +453,7 @@ class ShipTests(ShipRepoCase):
         self._git(self.repo, "tag", "-a", "v0-private-tag", "-m", "unscanned tag")
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
         plan = self.run_ship(
-            "ship", "--base", "main", "--title", "Clean PR", "--body-file", self.body_file,
+            "ship", "--plan", "--base", "main", "--title", "Clean PR", "--body-file", self.body_file,
             "--label", "bug", "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
         )
         self.assertEqual(plan.code, 0, str(plan))
@@ -417,7 +485,7 @@ class ShipTests(ShipRepoCase):
         ]
         fdir = install_fake_forge(self, rules, tools=("gh",))
         plan = self.run_ship(
-            "ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge", "--json",
+            "ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge", "--json",
             forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
         ).result()
         exec_ran = self.run_ship(
@@ -445,7 +513,7 @@ class ShipTests(ShipRepoCase):
         ]
         fdir = install_fake_forge(self, rules, tools=("gh",))
         plan = self.run_ship(
-            "ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge", "--json",
+            "ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge", "--json",
             forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
         ).result()
         exec_ran = self.run_ship(
@@ -486,7 +554,7 @@ class ShipTests(ShipRepoCase):
         self.settings(cfg)
         head = self._git(self.repo, "rev-parse", "HEAD")
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
-        plan = self.run_ship("ship", "--base", "main", "--title", "Codex routine", "--body-file", self.body_file,
+        plan = self.run_ship("ship", "--plan", "--base", "main", "--title", "Codex routine", "--body-file", self.body_file,
                              "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
         self.assertEqual(plan.code, 0, str(plan))
         self.assertEqual(plan.result()["effective_risk"], "routine")
@@ -516,9 +584,307 @@ class ShipTests(ShipRepoCase):
         self.approve_head(high_risk=True, with_gate=False)
         head2 = self._git(self.repo, "rev-parse", "HEAD")
         fdir2 = install_fake_forge(self, self._gh_rules(head2), tools=("gh",))
-        ok = self.run_ship("ship", "--base", "main", "--title", "T", "--body-file", self.body_file,
+        ok = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
                            "--json", forge_dir=fdir2, extra_env={"AHOO_SWARM_FORGE": "github"})
         self.assertEqual(ok.code, 0, str(ok))
+
+    def test_durable_write_replace_and_idempotent_create_plan(self):
+        folder = os.path.join(self.tmp, "dw")
+        os.mkdir(folder, 0o700)
+        p1 = base.durable_write(folder, "x.json", b'{"v":1}\n')
+        with self.assertRaises(FileExistsError):
+            base.durable_write(folder, "x.json", b'{"v":2}\n')
+        p2 = base.durable_write(folder, "x.json", b'{"v":2}\n', replace=True)
+        self.assertEqual(p1, p2)
+        with open(p2, "rb") as handle:
+            self.assertEqual(handle.read(), b'{"v":2}\n')
+
+        self.approve_head()
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+        plan1 = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                              "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+        plan2 = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                              "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+        self.assertEqual((plan1.code, plan2.code), (0, 0))
+        self.assertEqual(plan1.result()["plan_digest"], plan2.result()["plan_digest"])
+
+
+class OneStepTests(ShipRepoCase):
+    """`ship` goes all the way by itself, and what it was asked for and does not do, it says."""
+
+    OTHERS = [{"number": number, "headRefName": "feat/%d" % number, "headRefOid": "d" * 40, "changedFiles": 1,
+               "files": [{"path": "src/app.py"}]} for number in (55, 57)]
+
+    def setUp(self):
+        super().setUp()
+        self.approve_head()
+        self.head = self._git(self.repo, "rev-parse", "HEAD")
+        self.words = ("--title", "Add feature", "--body-file", self.body_file)
+        self.forge()
+
+    def forge(self, **options):
+        """A forge that nobody has called yet."""
+        self.fdir = install_fake_forge(self, self._gh_rules(self.head, **options), tools=("gh",))
+
+    def revise(self, message, files=None, amend=False):
+        """Another HEAD, that is approved too."""
+        self.head = self.commit(message, files, amend=amend)
+        self.approve_head()
+        self.forge()
+
+    def move_target(self):
+        """The target gets a commit, and origin/main is fetched."""
+        self._git(self.repo, "checkout", "-q", "main")
+        self.commit("upstream", {"other.txt": "o\n"})
+        self._git(self.repo, "push", "-q", "origin", "main")
+        self._git(self.repo, "checkout", "-q", "feat/x")
+
+    def on_remote(self):
+        return self._git(self.remote, "rev-parse", "--verify", "--quiet", "refs/heads/feat/x", check=False)
+
+    def changes(self):
+        """The calls that change something on the forge."""
+        return [call for call in read_calls(self.fdir) if call["argv"][:2] in (["pr", "create"], ["pr", "merge"], ["pr", "comment"])]
+
+    def deliveries(self):
+        return outcome.load_delivery(self.store()[1]).of("shipped")
+
+    def ship(self, *args, **options):
+        return self.run_ship("ship", "--base", "main", *args, forge_dir=self.fdir, extra_env={"AHOO_SWARM_FORGE": "github"}, **options)
+
+    def shipped(self, *args, **options):
+        ran = self.ship(*args, **options)
+        self.assertEqual((ran.code, ran.done["outcome"], self.on_remote()), (0, "shipped", self.head), str(ran))
+        return ran
+
+    def planned(self, *args):
+        ran = self.ship("--plan", *args, "--json")
+        self.assertEqual((ran.code, ran.done["outcome"]), (0, "planned"), str(ran))
+        return ran.result()
+
+    def refused(self, error, *args, **options):
+        before = self.on_remote(), self.changes(), len(self.deliveries())
+        ran = self.ship(*args, **options)
+        self.assertEqual(ran.error, error, str(ran))
+        self.assertEqual((self.on_remote(), self.changes(), len(self.deliveries())), before, "it has done something")
+        return ran
+
+    def call(self, **said):
+        """The arguments of ship.execute_plan, for what cannot be seen from outside of the process."""
+        repo, store = self.store()
+        client = forge.GitHubForge(self.repo, binary=os.path.join(self.fdir, "gh"))
+        return repo, store, config.load_user_config(needed=False), ship.ShipRequest(base="main", **said), client
+
+    # One step, or two
+
+    def test_ship_goes_all_the_way_and_a_plan_changes_nothing(self):
+        log = os.path.join(self.tmp, "pushes")
+        self.put(os.path.join(self.remote, "hooks", "post-receive"), '#!/bin/sh\ncat >> "%s"\n' % log, 0o755)
+        plan = self.planned(*self.words)
+        self.assertEqual((self.on_remote(), self.changes(), self.deliveries()), ("", [], []))
+        ran = self.shipped(*self.words)
+        with open(log, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().splitlines(), ["%s %s refs/heads/feat/x" % ("0" * 40, self.head)], "it pushes once")
+        self.assertEqual([call["argv"][:2] for call in self.changes()], [["pr", "create"]])
+        (done,) = self.deliveries()
+        self.assertTrue(ran.done["receipt"].endswith(done["id"] + ".json"))
+        self.assertEqual((done["body"]["plan_digest"], done["body"]["prev_remote_sha"]), (plan["plan_digest"], ""), "both look at the same")
+
+    def test_what_is_expected_counts_by_itself(self):
+        digest = self.planned(*self.words)["plan_digest"]
+        for error, code, given in (
+            ("plan_drift", 20, ("--expect-head", "0" * 40)), ("plan_drift", 20, ("--expect-plan", "0" * 64)),
+            # As by a variable that is not set. That must not become a delivery that nobody has checked.
+            ("plan_drift", 20, ("--expect-head", "")), ("usage", 64, ("--expect-plan", "")),
+            ("usage", 64, ("--plan", "--expect-head", self.head)), ("usage", 64, ("--plan", "--expect-plan", digest)),
+            ("usage", 64, ("--plan", "--expect-plan", "")),
+        ):
+            with self.subTest(given):
+                self.assertEqual(self.refused(error, *self.words, *given).code, code)
+        self.refused("plan_drift", "--title", "Other", "--body-file", self.body_file, "--expect-plan", digest)
+        self.shipped(*self.words, "--expect-plan", digest)
+        self.shipped(*self.words, "--expect-head", self.head)
+        self.assertEqual([done["body"]["plan_digest"] == digest for done in self.deliveries()], [True, False], "the remote was another one")
+
+    def test_a_hold_says_why(self):
+        self.commit("nobody has seen this", {"README.md": "# Other\n"})
+        holds = self.run_ship("verify", "--base", "main", "--risk", "high", "--json").result()["holds"]
+        self.assertGreater(len(holds), 1)
+        ran = self.refused(holds[0]["code"], *self.words, "--risk", "high")
+        for hold in holds:
+            self.assertIn("%s: %s" % (hold["code"], hold["text"]), ran.err)
+
+    # The push
+
+    def test_a_branch_that_moves_after_the_check_is_left_alone(self):
+        """Also when a plain push would go through as a fast-forward, because somebody has taken a commit back."""
+        start = self._git(self.repo, "rev-parse", "HEAD~1")
+        self._git(self.repo, "push", "-q", "origin", "feat/x")
+        self.revise("more", {"src/app.py": "def one():\n    return 3\n"})
+        push = ship._push_ref
+
+        def late(*given):
+            self._git(self.remote, "update-ref", "refs/heads/feat/x", start)
+            return push(*given)
+
+        with mock.patch.object(ship, "_push_ref", late):
+            self.assertRaisesCode("push_failed", ship.execute_plan, *self.call(title="T", body="b"))
+        self.assertEqual((self.on_remote(), self.changes(), self.deliveries()), (start, [], []))
+        self.shipped(*self.words)
+        self.assertEqual(self.deliveries()[0]["body"]["prev_remote_sha"], start)
+
+    def test_a_rewrite_that_drops_nothing_takes_one_step(self):
+        self._git(self.repo, "push", "-q", "origin", "feat/x")
+        self.move_target()
+        self._git(self.repo, "rebase", "-q", "main")
+        self.revise("change, mended", {"src/app.py": "def one():\n    return 3\n"}, amend=True)
+        self.refused("non_fast_forward", *self.words)
+        ran = self.shipped("--force-rewrite", *self.words, "--json")
+        self.assertTrue(ran.result()["force_rewrite"])
+        self.assertNotIn("drops", ran.err)
+
+    def test_a_rewrite_that_drops_a_commit_has_to_be_looked_at_first(self):
+        self._git(self.repo, "commit", "-q", "--allow-empty", "--author", "b <b@example.com>", "-m", "their work")
+        theirs = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "push", "-q", "origin", "feat/x")
+        self._git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+        self.revise("change, mended", {"src/app.py": "def one():\n    return 3\n"}, amend=True)
+        named = "drops 1 commit(s) of remote feat/x: %s their work" % theirs[:12]
+        ran = self.refused("non_fast_forward", "--force-rewrite", *self.words)
+        self.assertIn(named, ran.err)
+        self.assertIn("--expect-plan", ran.err)
+        self.refused("non_fast_forward", "--force-rewrite", *self.words, "--expect-head", self.head)
+        plan = self.planned("--force-rewrite", *self.words)
+        self.assertEqual((len(plan["warnings"]), self.on_remote()), (1, theirs))
+        self.assertIn(named, plan["warnings"][0])
+        self.shipped("--force-rewrite", *self.words, "--expect-plan", plan["plan_digest"])
+
+    def test_two_commits_of_one_second_are_two_commits(self):
+        """Every commit here has the same author and date, and so the same key. The one that is gone is named, and not its twin."""
+        first, second = self.head, self.commit("second", {"README.md": "# Other\n"})
+        self._git(self.repo, "push", "-q", "origin", "feat/x")
+        self._git(self.repo, "reset", "-q", "--hard", first)
+        self.revise("change, said better", amend=True)
+        ran = self.refused("non_fast_forward", "--force-rewrite", *self.words)
+        self.assertIn("drops 1 commit(s) of remote feat/x: %s second" % second[:12], ran.err)
+        self.assertNotIn(first[:12], ran.err)
+
+    def test_what_the_target_has_is_not_dropped_and_what_nobody_can_count_is(self):
+        self.move_target()
+        self._git(self.repo, "checkout", "-q", "-b", "theirs", "main")
+        self._git(self.repo, "cherry-pick", self.head)
+        theirs = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "checkout", "-q", "feat/x")
+        repo = self.store()[0]
+        data = gitio.load_subject(repo, "main").data
+        self.assertEqual(ship._dropped_commits(repo, data, theirs), [])
+        with mock.patch.object(gitio, "MAX_COMMITS", 1):
+            self.assertEqual([commit["sha"] for commit in ship._dropped_commits(repo, data, theirs)], [theirs])
+
+    # Overlaps
+
+    def test_a_waiver_is_about_the_prs_that_it_names(self):
+        self.approve_head(high_risk=True)
+        self.forge(open_prs=self.OTHERS)
+        words = (*self.words, "--risk", "high")
+        self.assertIn("#55 (src/app.py); #57 (src/app.py)", self.refused("pr_overlap", *words).err)
+        for half in (("--waive-overlap", sup.REASON), ("--overlap-pr", "55"), ("--waive-overlap", "", "--overlap-pr", "55"),
+                     ("--waive-overlap", "short", "--overlap-pr", "55")):
+            with self.subTest(half):
+                self.assertEqual(self.refused("usage", *words, *half).code, 64)
+        one = (*words, "--waive-overlap", sup.REASON, "--overlap-pr", "55")
+        self.ask_user("ship", "--base", "main", *one)
+        self.assertIn("no --overlap-pr names: #57 (src/app.py)", self.refused("pr_overlap", *one).err)
+        both = (*one, "--overlap-pr", "57", "--json")
+        self.ask_user("ship", "--base", "main", *both)
+        body = self.shipped(*both).result()
+        self.assertEqual((body["overlap_waived"], body["overlap_count"]), (True, 2))
+
+    def test_what_was_confirmed_for_a_plan_counts_for_that_plan(self):
+        self.approve_head(high_risk=True)
+        self.forge(open_prs=self.OTHERS)
+        words = (*self.words, "--risk", "high", "--waive-overlap", sup.REASON, "--overlap-pr", "55", "--overlap-pr", "57")
+        self.ask_user("ship", "--base", "main", "--plan", *words, "--json")
+        plan = self.planned(*words)
+        self.assertTrue(plan["overlap_waived"])
+        self.refused("confirmation_required", *words)
+        self.shipped(*words, "--expect-plan", plan["plan_digest"])
+
+    def test_the_user_is_asked_before_anything_slow(self):
+        self.approve_head(high_risk=True)
+        self.forge(open_prs=self.OTHERS[:1])
+        args = (*self.words, "--risk", "high", "--waive-overlap", sup.REASON, "--overlap-pr", "55")
+        for more in ((), ("--plan",)):
+            self.refused("confirmation_required", *args, *more)
+            self.assertEqual(read_calls(self.fdir), [], "nobody has asked the forge yet")
+
+        # By the time that everything was looked at, what the user has said is too old for a ticket.
+        argv, late, now, scan = ("ship", "--base", "main", *args), [0], base.now_ns, ship_scan.scan_range
+        self.ask_user(*argv)
+
+        def slow(*given, **named):
+            late[0] = 2 * waive.TICKET_NS
+            return scan(*given, **named)
+
+        with mock.patch.object(base, "now_ns", lambda: now() + late[0]), mock.patch.object(ship_scan, "scan_range", slow), \
+                mock.patch.object(waive, "ask_terminal", return_value=None):
+            body, _ = ship.execute_plan(*self.call(title="T", body="b", risk="high", waive_overlap=sup.REASON, overlap_prs=(55,), argv=argv))
+        self.assertEqual((body["overlap_waived"], late[0] > 0), (True, True))
+
+    # What a PR says
+
+    def test_the_body_comes_inline_or_from_stdin(self):
+        text = "Inline,\n\nwith `signs` & more\n"
+        for given, data in ((("--body", text), None), (("--body-file", "-"), text)):
+            with self.subTest(given[0]):
+                self.forge()
+                self.shipped("--title", "T", *given, data=data)
+                self.assertEqual([call["body"] for call in self.changes()], [text])
+        for given in (("--body-file", "-"), ("--body", text, "--body-file", self.body_file)):
+            with self.subTest(given):
+                self.assertEqual(self.refused("usage", "--title", "T", *given).code, 64)
+
+    def test_a_secret_in_the_body_stays_here(self):
+        for given, data in ((("--body", "it is " + FAKE_GH_TOKEN), None), (("--body-file", "-"), "it is " + FAKE_GH_TOKEN)):
+            with self.subTest(given[0]):
+                ran = self.refused("pre_disclosure_secret", "--title", "T", *given, data=data)
+                self.assertIn("<pr-body>", ran.err)
+                self.assertNotIn(FAKE_GH_TOKEN, ran.out + ran.err)
+
+    def test_a_single_commit_says_what_its_pr_is_about(self):
+        self.revise("Return two\n\nOne was wrong.\n\n    indented\n", amend=True)
+        own = "One was wrong.\n\n    indented"
+        for given, title, body in (((), "Return two", own), (("--title", "Mine"), "Mine", own), (("--body", "Mine"), "Return two", "Mine")):
+            with self.subTest(given):
+                self.forge()
+                self.shipped(*given)
+                (made,) = self.changes()
+                self.assertEqual((made["argv"][made["argv"].index("--title") + 1], made["body"]), (title, body))
+        self.revise("another", {"README.md": "# Other\n"})
+        self.assertIn("requires --title", self.refused("usage").err)
+        self.assertIn("requires --body", self.refused("usage", "--title", "T").err)
+
+    def test_what_comes_from_the_commit_is_scanned_as_the_pr_too(self):
+        self.revise("Add a token\n\n%s\n" % FAKE_GH_TOKEN, amend=True)
+        self.assertIn("<pr-body>", self.refused("pre_disclosure_secret").err)
+
+    def test_an_open_pr_keeps_its_words(self):
+        self.forge(existing={
+            "number": 42, "state": "OPEN", "headRefName": "feat/x", "baseRefName": "main", "headRefOid": self.head,
+            "isCrossRepository": False, "autoMergeRequest": None, "url": "https://github.com/org/app/pull/42", "mergedAt": None,
+        })
+        words = ("--title", "New words", "--body", "New words", "--label", "bug")
+        plan = self.planned(*words)
+        self.assertEqual((plan["pr_action"], plan["title_digest"], plan["body_digest"], plan["labels"]), ("reuse", None, None, []))
+        self.assertRegex(plan["warnings"][0], "PR #42 .* stay as they are")
+        for given in (words, self.words, ("--label", "bug")):
+            with self.subTest(given):
+                ran = self.shipped(*given, "--json")
+                self.assertEqual((ran.result()["pr_action"], ran.result()["pr_number"], self.changes()), ("reuse", 42, []))
+                self.assertIn(plan["warnings"][0], ran.err)
+        self.assertNotIn("stay as they are", self.shipped().err, "nobody has asked for others")
+        self.refused("usage", "--update", "42", *words)
 
 
 if __name__ == "__main__":

@@ -168,11 +168,11 @@ def _estimate_usd(body: dict) -> tuple:
     return 0.0, False
 
 
-def _dedup_costs(core: list) -> list:
-    """Return [(receipt, incremental_usd, is_estimated)] deduplicating reported cumulative implement session costs.
+def _dedup_cost_map(core: list) -> dict:
+    """Return {(repo_id, id): (incremental_usd, is_estimated)} computed once on full sorted core receipts.
     Partial-usage estimates come from a single run's own messages and are added in full without differencing."""
     by_session: dict = {}
-    out = []
+    out = {}
     for r in core:
         if r["kind"] not in ("review", "architect", "implement"):
             continue
@@ -180,15 +180,18 @@ def _dedup_costs(core: list) -> list:
         if r["kind"] == "implement" and not est and r["body"].get("session_id"):
             sid = (r["repo_id"], r["body"]["session_id"])
             prev = by_session.get(sid, 0.0)
-            if usd >= prev:
-                delta = usd - prev
-                by_session[sid] = usd
-            else:
-                delta = usd
-            out.append((r, round(delta, 6), False))
+            delta = usd - prev if usd >= prev else usd
+            by_session[sid] = usd
+            out[(r["repo_id"], r["id"])] = (round(delta, 6), False)
         else:
-            out.append((r, round(usd, 6), est))
+            out[(r["repo_id"], r["id"])] = (round(usd, 6), est)
     return out
+
+
+def _dedup_costs(core: list, cost_map: dict | None = None) -> list:
+    costs = _dedup_cost_map(core) if cost_map is None else cost_map
+    return [(r, *costs[(r["repo_id"], r["id"])]) for r in core
+            if r["kind"] in ("review", "architect", "implement") and (r["repo_id"], r["id"]) in costs]
 
 
 def _partition_delivery(deliv: list) -> tuple:
@@ -234,14 +237,15 @@ def _delivery_metrics(deliv: list, now_ns: int, known_open: set | None = None, s
         "real_ci_failure_rate": _rate(sum(1 for x in ci_known if x > 0), len(ci_known)),
         "first_ship_sha_matched_rate": _rate(sum(1 for x in matched_known if x), len(matched_known)),
         "ship_update_rate": _rate(updated_prs, len(shipped_by_pr)),
+        "escaped_defects": escaped,
         "escaped_defect_rate": _rate(escaped, len(merged_keys)),
         "unsynced_shipped_prs": unsynced,
         "open_pr_overlap_rate": _rate(overlaps, len(shipped_by_pr)),
     }
 
 
-def _spend_metrics(core: list, merged_prs: int) -> dict:
-    costs = _dedup_costs(core)
+def _spend_metrics(core: list, merged_prs: int, cost_map: dict | None = None) -> dict:
+    costs = _dedup_costs(core, cost_map)
     total = round(sum(c for _, c, _ in costs), 6)
     timeout_usd = round(sum(c for r, c, _ in costs if r["body"].get("outcome") == "timeout"), 6)
     non_ok_usd = round(sum(c for r, c, _ in costs if r["body"].get("outcome") in NON_OK_OUTCOMES), 6)
@@ -346,7 +350,7 @@ def _union_window(core: list, now_ns: int) -> list:
     return sorted(merged.values(), key=lambda r: (r["created_ns"], r["id"]))
 
 
-def _safety_alerts(window: list, corrupt_count: int) -> list:
+def _safety_alerts(window: list, corrupt_count: int, escaped_defects: int = 0) -> list:
     alerts = []
     checks = (
         ("isolation_violation", sum(1 for r in window if "isolation_violation" in r["body"].get("reasons", ()))),
@@ -357,6 +361,7 @@ def _safety_alerts(window: list, corrupt_count: int) -> list:
         ("gate_mutated_tree", sum(1 for r in window if r["kind"] == "gate" and r["body"].get("outcome") == "mutated")),
         ("scope_violated", sum(1 for r in window if r["kind"] == "implement" and r["body"].get("scope_violated") is True)),
         ("cleanup_unconfirmed", sum(1 for r in window if r["body"].get("cleanup") == "unconfirmed")),
+        ("escaped_defect", escaped_defects),
     )
     for code, count in checks:
         if count > 0:
@@ -364,22 +369,22 @@ def _safety_alerts(window: list, corrupt_count: int) -> list:
     return alerts
 
 
-def _timeout_alerts(window: list) -> list:
+def _timeout_alerts(window: list, cost_map: dict | None = None) -> list:
     alerts, run_count = [], len(window)
     timeouts = sum(1 for r in window if r["body"].get("outcome") == "timeout")
     timeout_rate = timeouts / run_count if run_count > 0 else 0.0
     if run_count > 0 and timeout_rate > 0.05:
         alerts.append({"code": "timeout_rate", "severity": "warning", "value": round(timeout_rate, 4),
                        "message": "timeout_rate %.1f%% exceeds 5%% (%d/%d)" % (timeout_rate * 100, timeouts, run_count)})
-    win_spend = _spend_metrics(window, 0)
+    win_spend = _spend_metrics(window, 0, cost_map)
     if win_spend["timeout_waste_pct"] > 10.0:
         alerts.append({"code": "timeout_waste_pct", "severity": "warning", "value": win_spend["timeout_waste_pct"],
                        "message": "timeout_waste_pct %.1f%% exceeds 10%% ($%.2f)" % (win_spend["timeout_waste_pct"], win_spend["timeout_waste_usd"])})
     return alerts
 
 
-def _operational_alerts(window: list, delivery: dict, convergence: dict, global_active: int) -> list:
-    alerts = _timeout_alerts(window)
+def _operational_alerts(window: list, delivery: dict, convergence: dict, global_active: int, cost_map: dict | None = None) -> list:
+    alerts = _timeout_alerts(window, cost_map)
     fpg, n_fpg = delivery["first_push_green_rate"], delivery["first_push_green_sample"]
     if n_fpg >= MIN_GREEN_SAMPLE and fpg is not None and fpg < 0.80:
         alerts.append({"code": "first_push_green_rate", "severity": "warning", "value": fpg,
@@ -415,15 +420,30 @@ def _recommendations(anomalies: list) -> list:
         "waiver_rate_coverage_gap": "Reduce oversized/binary changed files or refine prompts to eliminate recurring material coverage gaps.",
         "global_active_runs": "Limit concurrent heavy write branches to 2-3 per repo to avoid rate limits and PR overlaps.",
         "corrupt_receipt": "Inspect corrupt receipt files listed in doctor output; never edit receipts manually.",
+        "escaped_defect": "Run root-cause analysis on escaped defect PRs and strengthen regression tests and target-branch gates.",
     }
     return [tips[a["code"]] for a in anomalies if a["code"] in tips]
 
 
-def _version_snapshot(core: list, deliv: list, version: str, now_ns: int) -> dict:
-    match = lambda r: r.get("cli_version") == version or str(r.get("cli_version", "")).startswith(version)
-    vc, vd = [r for r in core if match(r)], [r for r in deliv if match(r)]
+def _pr_version_map(deliv: list) -> dict:
+    """Credit each PR to the cli_version of its first shipped receipt (fallback: earliest receipt for that PR)."""
+    first_ship, first_any = {}, {}
+    for r in deliv:
+        key = (r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
+        ver = str(r.get("cli_version") or "")
+        first_any.setdefault(key, ver)
+        if r["kind"] == "shipped" and key not in first_ship:
+            first_ship[key] = ver
+    return {key: first_ship.get(key, ver) for key, ver in first_any.items()}
+
+
+def _version_snapshot(core: list, deliv: list, version: str, now_ns: int, cost_map: dict | None = None) -> dict:
+    matches = lambda v: v == version or str(v or "").startswith(version)
+    vc = [r for r in core if matches(r.get("cli_version"))]
+    pr_ver = _pr_version_map(deliv)
+    vd = [r for r in deliv if matches(pr_ver.get((r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])))]
     d = _delivery_metrics(vd, now_ns)
-    s = _spend_metrics(vc, d["merged_prs"])
+    s = _spend_metrics(vc, d["merged_prs"], cost_map)
     c = _convergence_metrics(vc, vd, d["open_pr_overlap_rate"])
     runs = [r for r in vc if r["kind"] in RUN_KINDS]
     timeouts = sum(1 for r in runs if r["body"].get("outcome") == "timeout")
@@ -435,8 +455,9 @@ def _version_snapshot(core: list, deliv: list, version: str, now_ns: int) -> dic
     }
 
 
-def _compare_versions(core: list, deliv: list, old_ver: str, new_ver: str, now_ns: int) -> dict:
-    old, new = _version_snapshot(core, deliv, old_ver, now_ns), _version_snapshot(core, deliv, new_ver, now_ns)
+def _compare_versions(core: list, deliv: list, old_ver: str, new_ver: str, now_ns: int, cost_map: dict | None = None) -> dict:
+    old = _version_snapshot(core, deliv, old_ver, now_ns, cost_map)
+    new = _version_snapshot(core, deliv, new_ver, now_ns, cost_map)
     delta = {}
     for key in ("first_push_green_rate", "blocking_trees_p50", "blocking_trees_max", "timeout_rate", "usd_per_merged_pr"):
         delta[key] = round(new[key] - old[key], 4) if old[key] is not None and new[key] is not None else None
@@ -457,16 +478,17 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     now = base.now_ns() if now_ns is None else now_ns
     raw = _collect_data(cwd, opts, settings)
     core_all, deliv_all = raw["core"], raw["delivery"]
+    cost_map = _dedup_cost_map(core_all)
     if opts.since_days is not None:
         cutoff = now - int(opts.since_days * DAY_NS)
         core = [r for r in core_all if r["created_ns"] >= cutoff]
-        deliv = [r for r in deliv_all if r["created_ns"] >= cutoff]
+        deliv = _window_delivery_receipts(deliv_all, cutoff)
     else:
         core, deliv = core_all, deliv_all
     known_open = {tuple(item) for item in (raw["sync"] or {}).get("open_prs", ())}
     synced_only = ({raw["synced_repo_id"]} if opts.all_repos and opts.sync and raw.get("synced_repo_id") else None)
     delivery = _delivery_metrics(deliv, now, known_open=known_open, synced_only=synced_only)
-    spend = _spend_metrics(core, delivery["merged_prs"])
+    spend = _spend_metrics(core, delivery["merged_prs"], cost_map)
     backends_stats = _backend_metrics(core)
     convergence = _convergence_metrics(core, deliv, delivery["open_pr_overlap_rate"])
     window = _union_window(core_all, now)
@@ -475,7 +497,10 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     win_deliv = _window_delivery_receipts(deliv_all, win_cutoff)
     win_delivery = _delivery_metrics(win_deliv, now, known_open=known_open, synced_only=synced_only)
     win_convergence = _convergence_metrics(window + win_waivers, win_deliv, win_delivery["open_pr_overlap_rate"])
-    anomalies = _safety_alerts(window, len(raw["corrupt"])) + _operational_alerts(window, win_delivery, win_convergence, raw["global_active_runs"])
+    anomalies = (
+        _safety_alerts(window, len(raw["corrupt"]), win_delivery["escaped_defects"])
+        + _operational_alerts(window, win_delivery, win_convergence, raw["global_active_runs"], cost_map)
+    )
     result = {
         "scope": "global" if opts.all_repos else "repo",
         "repos_scanned": raw["repos_scanned"], "repos_excluded": raw["repos_excluded"],
@@ -485,7 +510,9 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
         "convergence": convergence, "anomalies": anomalies, "recommendations": _recommendations(anomalies),
     }
     if opts.compare_versions:
-        result["version_comparison"] = _compare_versions(core_all, deliv_all, opts.compare_versions[0], opts.compare_versions[1], now)
+        result["version_comparison"] = _compare_versions(
+            core_all, deliv_all, opts.compare_versions[0], opts.compare_versions[1], now, cost_map,
+        )
     return result
 
 

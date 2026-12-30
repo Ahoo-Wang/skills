@@ -52,8 +52,10 @@ SECURITY_CONFIG = re.compile(
 TRANSLATION_DIRS = frozenset("locales locale i18n l10n lang langs translations".split())
 SURFACE = frozenset(
     "auth authn authz oauth oauth2 oidc saml sso jwt rbac acl permission permissions security secret secrets credential "
-    "credentials password passwords crypto cipher migration migrations lock locks mutex lease semaphore".split()
+    "credentials password passwords crypto cipher migration migrations lock locks mutex lease semaphore "
+    "concurrency consensus replication protocol codec".split()
 )
+SURFACE_EXT = frozenset(("proto", "avsc"))
 WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 DOCUMENTS = frozenset("md mdx markdown rst adoc txt png jpg jpeg gif svg webp".split())
 MEDIA = frozenset(
@@ -112,9 +114,12 @@ def is_production(path: str) -> bool:
     return not is_document(path) and not is_test(path)
 
 
-def _unit(path: str) -> str:
+def unit_of(path: str) -> str:
     parts = path.split("/")
     return "/".join(parts[:2] if parts[0].lower() in GROUPS and len(parts) > 2 else parts[:1])
+
+
+_unit = unit_of
 
 
 def _path_reasons(path: str) -> Iterable[str]:
@@ -126,7 +131,7 @@ def _path_reasons(path: str) -> Iterable[str]:
     if SECURITY_CONFIG.match(base) and not TRANSLATION_DIRS.intersection(folders):
         yield "security"
     words = {word.lower() for word in WORD.findall(path)} | set(re.findall(r"[a-z0-9]+", lower))
-    if is_production(path) and words & SURFACE:
+    if is_production(path) and (words & SURFACE or _extension(path) in SURFACE_EXT):
         yield "surface"
 
 
