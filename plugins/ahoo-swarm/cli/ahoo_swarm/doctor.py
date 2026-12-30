@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from ahoo_swarm import backends, base, config, gitio, policy
-from ahoo_swarm.backends import claude as _claude  # noqa: F401  (enters itself as a backend)
+from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError
 from ahoo_swarm.receipts import Store, active_runs
 
@@ -73,7 +73,10 @@ def _repository(report: Report, cwd: str, settings: dict | None) -> tuple:
     repo = report.look("repository", lambda: gitio.open_repo(cwd))
     if not repo:
         return None, None
-    name, warning = gitio.repo_id(repo, settings["host_aliases"] if settings else {})
+    found = report.look("repository", lambda: gitio.repo_id(repo, settings["host_aliases"] if settings else {}))
+    if not found:
+        return repo, None
+    name, warning = found
     report.facts["repository"] = {"id": name, "root": repo.root, **({"warning": warning} if warning else {})}
     report.look("receipts", receipts)
 
@@ -111,6 +114,38 @@ def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool
             report.facts["quota"] = _quota(backend, routing, folder)
 
 
+def _codex(report: Report, settings: dict, repo, store, has_terminal: bool, live: bool) -> None:
+    """Optional Codex review backend: reported for visibility, never fails doctor when absent or disabled."""
+    codex = settings["codex"]
+    if codex.get("configured") and not codex["enabled"]:
+        report.facts["codex"] = {"available": False, "status": "disabled", "read_boundary": "machine"}
+        return
+    try:
+        routing = config.route_for(settings, "codex", os.environ, has_terminal)
+    except SwarmError as error:
+        report.facts["codex"] = {"available": False, "status": "%s: %s" % (error.code, error), "read_boundary": "machine"}
+        return
+    backend = backends.get("codex")
+    with tempfile.TemporaryDirectory(prefix="ahoo-swarm-doctor-codex-") as folder:
+        try:
+            probe = backend.probe(codex, routing, folder, strict=False)
+        except SwarmError as error:
+            report.facts["codex"] = {"available": False, "status": "%s: %s" % (error.code, error), "read_boundary": "machine"}
+            return
+        facts = dict(probe.facts, version=probe.version, destination=routing.destination)
+        facts["available"] = bool((codex["mode"] == "api" or facts["logged_in"]) and facts["sandbox"] == "works")
+        if store:
+            trusted = bool(repo and config.is_trusted(settings, *repo.trust_roots(), backend="codex"))
+            given = trusted or policy.has_consent(store.load().receipts, "codex", routing.destination)
+            facts["consent"] = "given" if given else "not given for %s yet; run consent grant --backend codex" % routing.destination
+        if live and facts["available"]:
+            try:
+                facts.update(backend.live_probe(routing, folder))
+            except Exception:
+                facts["live"] = "unavailable"
+        report.facts["codex"] = facts
+
+
 def _quota(backend, routing, folder: str) -> object:
     """In percent. The protocol behind it is not documented, so a surprise says nothing about whether reviews work."""
     try:
@@ -133,6 +168,7 @@ def examine(cwd: str, has_terminal: bool, live: bool) -> Report:
         host = settings["host"]
         report.facts["host"] = "%s reviews" % host["family"] if host["enabled"] else "does not review, so nothing of high risk can be approved"
         _claude_code(report, settings, repo, store, has_terminal, live)
+        _codex(report, settings, repo, store, has_terminal, live)
     return report
 
 

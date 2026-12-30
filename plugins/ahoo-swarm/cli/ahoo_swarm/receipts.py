@@ -130,7 +130,7 @@ def closes(said: str | None, file: str, then: dict, by: dict, now: dict) -> bool
     if file in mended:
         return file in kept
     # It was settled elsewhere, or by a mode alone. A change of mind about the same code is for the user.
-    return said == "fixed" and (bool(kept) or not mended)
+    return said == "fixed" and (kept == mended if mended else not changed(by, now))
 
 
 def _is_settled(raised: dict, receipts: list, gone: set) -> bool:

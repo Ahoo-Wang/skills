@@ -19,10 +19,10 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 const MODULES = {
   "base.py": [0, 160], "risk.py": [0, 210],
   "schema.py": [1, 150], "proc.py": [1, 285],
-  "gitio.py": [2, 360], "leak.py": [2, 330], "config.py": [2, 270], "receipts.py": [2, 340], "backends/__init__.py": [2, 110],
-  "view.py": [3, 400], "policy.py": [3, 360], "backends/claude.py": [3, 450],
-  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 410], "doctor.py": [4, 210],
-  "cli.py": [5, 290],
+  "gitio.py": [2, 370], "leak.py": [2, 330], "config.py": [2, 310], "receipts.py": [2, 340], "backends/__init__.py": [2, 110],
+  "view.py": [3, 400], "policy.py": [3, 360], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 550],
+  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 430], "doctor.py": [4, 210],
+  "cli.py": [5, 310],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -139,7 +139,7 @@ describe("ahoo-swarm: its files", () => {
     assert.equal(manifest.name, "ahoo-swarm");
     assert.doesNotMatch(JSON.stringify(manifest), /@|"email"/);
     assert.ok(manifest.suggestedPrompts.length <= 3);
-    assert.match(manifest.description, /Codex backend is planned/);
+    assert.match(manifest.description, /optional review-only Codex/);
   });
 
   test("there is one small rule, which is loaded on demand", () => {

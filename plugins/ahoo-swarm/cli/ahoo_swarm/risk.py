@@ -31,7 +31,7 @@ RULES = (
         r"(?:\A|/)(?:package\.json|pnpm-workspace\.yaml|pom\.xml|cargo\.toml|pyproject\.toml|go\.mod|libs\.versions\.toml"
         r"|(?:gnu)?makefile|(?:build|settings)\.gradle(?:\.kts)?|dockerfile(?:\.[\w-]+)?|[\w.-]+\.dockerfile|containerfile"
         r"|(?:docker-)?compose[\w.-]*\.ya?ml|setup\.(?:py|cfg)|cmakelists\.txt|build\.(?:rs|sbt)|gemfile|composer\.json"
-        r"|[^/]+\.csproj|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml)\Z",
+        r"|[^/]+\.csproj|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt)\Z",
     )),
     ("deps_lock", _any(
         r"\.lock\Z", r"(?:\A|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|gradle\.lockfile)\Z",
@@ -91,8 +91,11 @@ def _extension(path: str) -> str:
     return base.rpartition(".")[2] if "." in base else ""
 
 
+REQUIREMENTS = re.compile(r"(?:\A|/)requirements[^/]*\.txt\Z")
+
+
 def is_document(path: str) -> bool:
-    return _extension(path) in DOCUMENTS
+    return _extension(path) in DOCUMENTS and not REQUIREMENTS.search(path.lower())
 
 
 def is_test(path: str) -> bool:

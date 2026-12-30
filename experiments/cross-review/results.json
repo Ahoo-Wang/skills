@@ -5,5 +5,12 @@
     "change": "first",
     "why": "First release of cross-review in the Antigravity-only plugin ahoo-swarm: a committed change is reviewed blind by a fresh Claude Code session and by the blind critic of the host, on a snapshot without a repository; findings, gates, consent and waivers are kept as receipts for one exact tree, and verify says from these what still holds the change.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "f40443586ce3",
+    "change": "owner",
+    "why": "Document the optional review-only Codex app-server backend (--backend codex, read_boundary machine, shell_heuristic read evidence, explicit per-repo consent, --max-usd refusal, usageLimitExceeded rate_limited handling, and zero-token doctor --live probes) in cross-review for M2.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

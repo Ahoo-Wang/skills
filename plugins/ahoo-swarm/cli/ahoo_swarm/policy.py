@@ -32,6 +32,8 @@ class Situation:
     config_oid: str | None = None
     run_cap: int = 16
     host_family: str | None = "gemini"  # None when the host does not review
+    codex_enabled: bool = False  # True when the user enabled optional Codex in settings
+    codex_trusted: bool = False  # True when the user explicitly trusted this repo for Codex in settings
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
 
 
@@ -108,12 +110,17 @@ class Lineage:
 
     # Approvals
 
+    def _rework_ns(self) -> int:
+        """Latest blocking finding from another tree: reverting back to an earlier tree cannot reuse its pre-rework approval."""
+        return max((r["created_ns"] for r in self.reviews if not self.same_tree(r) and blocking(r)), default=0)
+
     def _approves(self, review: dict, partial: bool) -> bool:
         body = review["body"]
         whole = body["reviewed_from"] == self.now["merge_base"] == review["subject"]["merge_base"]
         return (
             # A delta run knows what was found, so it settles that, and approves nothing.
             body["outcome"] == "approved" and body["mode"] == "blind" and self.same_tree(review)
+            and review["created_ns"] > self._rework_ns()
             and whole != partial and not body["coverage"]["unread"]
         )
 
@@ -125,10 +132,16 @@ class Lineage:
         """Approvals of this tree that did not look at all of the change as it is now."""
         return [review for review in self.reviews if self._approves(review, partial=True)]
 
+    def _has_codex_consent(self) -> bool:
+        said = [r["body"]["action"] for r in self.situation.receipts if r["kind"] == "consent" and r["body"]["backend"] == "codex"]
+        return said[-1:] == ["granted"]
+
     def first_votes(self, risk: str) -> list:
         def fits(body: dict) -> bool:
             if risk == "high":
                 return body["source"] == "cli" and body["read_evidence"] == "tool_exact" and body["observed_model"] is not None
+            if body["read_evidence"] == "shell_heuristic":
+                return self.situation.codex_trusted or self._has_codex_consent()
             return body["source"] == "cli" or body["family"] not in self.authors
 
         return [review for review in self.approvals() if fits(review["body"])]
@@ -295,19 +308,21 @@ def to_recheck(situation: Situation, source: str) -> list:
     return [dict({key: f.get(key, "") for key in keys}, uid=uid, found_at=review["subject"]["head_sha"]) for uid, f, review in found]
 
 
-def prelaunch(situation: Situation, source: str) -> str:
+def prelaunch(situation: Situation, source: str, backend: str | None = None) -> str:
     """The risk of the change, or SwarmError when a run would be wasted. Costs nothing, and is asked once more on admission."""
     line = Lineage(situation)
     risk = line.risk()[0]
     for hold in _corrupt(situation):
         raise SwarmError(hold.code, hold.text)
-    active = {run["id"] for run in line.started if line.same_tree(run) and run["body"]["source"] == source} & set(_waits_for(line))
+    same_actor = (lambda run: run["body"]["backend"] == backend) if source == "cli" and backend else (lambda run: run["body"]["source"] == source)
+    active = {run["id"] for run in line.started if line.same_tree(run) and same_actor(run)} & set(_waits_for(line))
     if active:
         raise SwarmError("active_review_in_flight", "%s reviews this very tree already" % ", ".join(sorted(active)))
     for hold in (*rework_hold(line, risk), *_run_cap(line)):
         raise SwarmError(hold.code, hold.text)
     settled = line.second_votes("claude") or line.waived("second_family_missing")
-    if risk == "high" and source == "cli" and not settled and situation.host_family in (None, "claude"):
+    has_second = situation.host_family not in (None, "claude") or situation.codex_enabled or backend == "codex"
+    if risk == "high" and source == "cli" and not settled and not has_second:
         raise SwarmError("independent_reviewer_unavailable", "this change of high risk needs a second family of models, and the host "
                          "is off or of the same family; nothing was spent")
     return risk

@@ -216,10 +216,12 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, root:
     }, check=check)
 
 
-def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str) -> str:
+def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str, read_boundary: str = "snapshot") -> str:
     """Allow or forbid that this repository is sent to a destination. The path of the receipt."""
     summary = "ahoo-swarm consent\n  repository: %s\n  action:     %s\n  The whole tree of every reviewed commit goes to: %s (%s)" % (
         store.repo_id, action, destination, backend)
+    if read_boundary == "machine":
+        summary += "\n  read_boundary: machine (read-only sandbox blocks writes and network, not host reads outside the snapshot)"
     confirmation = confirm(argv, summary, root)
     said = {"grant": "granted", "revoke": "revoked"}[action]
     return store.append("consent", None, {

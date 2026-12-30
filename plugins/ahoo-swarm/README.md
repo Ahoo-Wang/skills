@@ -1,6 +1,6 @@
 # Ahoo Swarm
 
-Cross-model blind review for Antigravity. Exports an immutable snapshot of a change, has it reviewed by a fresh Claude Code session and by Antigravity's own blind critic, and reports what still holds delivery: open findings, missing test gates or missing independent reviews. Backends today are Antigravity and Claude Code; an optional Codex backend is planned.
+Cross-model blind review for Antigravity. Exports an immutable snapshot of a change, has it reviewed by a fresh Claude Code session, Antigravity's own blind critic, and an optional review-only Codex app-server backend, and reports what still holds delivery: open findings, missing test gates or missing independent reviews.
 
 ## Skills
 

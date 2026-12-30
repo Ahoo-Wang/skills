@@ -364,6 +364,32 @@ class Findings(unittest.TestCase):
         self.assertFalse(self.open(history, mended))
         self.assertTrue(self.open(history, subject(3, files=("src/a.py", "src/c.py"), blobs={"src/a.py": 1})), "that change is gone again")
 
+    def test_off_file_partial_revert_and_mode_only_revert_reopen(self):
+        three = ("src/a.py", "src/b.py", "src/c.py")
+        history, uid = self.raised()
+        mended = subject(2, files=three, blobs={"src/a.py": 1, "src/b.py": 2, "src/c.py": 2})
+        history.review(mended, mode="delta", dispositions={uid: "fixed"})
+        self.assertFalse(self.open(history, mended))
+        # src/b.py reverted while src/c.py stays edited -> reopens!
+        self.assertTrue(self.open(history, subject(3, files=("src/a.py", "src/c.py"), blobs={"src/a.py": 1, "src/c.py": 2})))
+        # Mode-only fix (same blob OIDs, different head_tree/patch_id) reverts while another file is edited -> reopens!
+        history2, uid2 = self.raised()
+        mode_fixed = subject(2, files=("src/a.py",), blobs={"src/a.py": 1})
+        history2.review(mode_fixed, mode="delta", dispositions={uid2: "fixed"})
+        self.assertFalse(self.open(history2, mode_fixed))
+        self.assertTrue(self.open(history2, subject(3, files=("src/a.py", "src/b.py"), blobs={"src/a.py": 1, "src/b.py": 3})))
+
+    def test_pre_rework_approval_cannot_satisfy_fresh_blind_after_revert_to_t1(self):
+        history = History()
+        t1, t2 = subject(1), subject(2)
+        history.review(t1)  # blind approval at t=1
+        uid = history.review(t2, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        # Reverted back to t1; delta on t1 closes t2's finding because t1 != t2
+        history.review(t1, mode="delta", dispositions={uid: "fixed"})
+        self.assertEqual(holds(history, t1), ["review_missing"], "old pre-rework approval on t1 must not count")
+        history.review(t1)  # fresh blind approval after rework
+        self.assertEqual(holds(history, t1), [])
+
     def test_the_last_word_counts_and_that_of_a_failed_run_does_not(self):
         history, uid = self.raised()
         history.review(amended(2), mode="delta", dispositions={uid: "fixed"})

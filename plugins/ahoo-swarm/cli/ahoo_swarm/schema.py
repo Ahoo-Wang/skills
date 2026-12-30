@@ -14,7 +14,7 @@ TYPES = {
     "boolean": lambda v: isinstance(v, bool),
     "null": lambda v: v is None,
     "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
-    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v),
+    "number": lambda v: not isinstance(v, bool) and (isinstance(v, int) or (isinstance(v, float) and math.isfinite(v))),
 }
 NOTES = frozenset(("$schema", "title", "description", "$defs"))
 _loaded: dict = {}
@@ -124,9 +124,9 @@ CHECKS = {
     "maxItems": _bound("array", len, lambda a, b: a <= b, "has more items than"),
     "minLength": _bound("string", len, lambda a, b: a >= b, "is shorter than"),
     "maxLength": _bound("string", len, lambda a, b: a <= b, "is longer than"),
-    "minimum": _bound("number", float, lambda a, b: a >= b, "is less than"),
-    "maximum": _bound("number", float, lambda a, b: a <= b, "is more than"),
-    "exclusiveMinimum": _bound("number", float, lambda a, b: a > b, "is not more than"),
+    "minimum": _bound("number", lambda v: v, lambda a, b: a >= b, "is less than"),
+    "maximum": _bound("number", lambda v: v, lambda a, b: a <= b, "is more than"),
+    "exclusiveMinimum": _bound("number", lambda v: v, lambda a, b: a > b, "is not more than"),
     "oneOf": _one_of, "$ref": _ref,
 }
 

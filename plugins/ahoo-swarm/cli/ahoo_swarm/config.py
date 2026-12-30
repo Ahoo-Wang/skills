@@ -16,6 +16,11 @@ CLAUDE = {
     "attended": False, "gateway_base_url": None, "cloud_provider": None, "model": None, "effort": None,
     "max_budget_usd": 30, "timeout_sec": 2700,
 }
+CODEX = {
+    "enabled": True, "mode": "signed-in", "attended": False, "model": None, "effort": None, "timeout_sec": 2700,
+    "trusted_repo_roots": [],
+}
+OPENAI_KEY = "OPENAI_API_KEY"
 HOST = {"enabled": True, "family": "gemini"}
 REVIEW = {"run_cap": 16, "view_max_files": 20000, "view_max_total_mb": 200}
 GATE = {"required_for": "all", "timeout_sec": 1800}
@@ -102,6 +107,8 @@ def load_user_config(needed: bool = True) -> dict:
         raise SwarmError("config_missing", "write %s first, for example: %s" % (path, EXAMPLE))
     given = _checked(data, "config.schema.json", "config_invalid", path) if data is not None else {}
     claude = dict(CLAUDE, **given["backends"]["claude"]) if given else None
+    raw_codex = given["backends"].get("codex") if given else None
+    codex = {**CODEX, **({"attended": claude["attended"]} if claude else {}), **(raw_codex or {}), "configured": raw_codex is not None}
     if claude:
         for key, mode in (("gateway_base_url", "gateway"), ("cloud_provider", "cloud")):
             if (claude[key] is not None) != (claude["mode"] == mode):
@@ -109,7 +116,7 @@ def load_user_config(needed: bool = True) -> dict:
         if claude["mode"] == "gateway":
             _host_of(claude["gateway_base_url"], path + ": gateway_base_url", "config_invalid")
     return {
-        "claude": claude, "host": dict(HOST, **given.get("host", {})), "review": dict(REVIEW, **given.get("review", {})),
+        "claude": claude, "codex": codex, "host": dict(HOST, **given.get("host", {})), "review": dict(REVIEW, **given.get("review", {})),
         "trusted_repo_roots": given.get("trusted_repo_roots", []), "host_aliases": given.get("host_aliases", {}),
     }
 
@@ -141,16 +148,17 @@ def review_limits(claude: dict, asked: int | None, env) -> tuple:
     return seconds, _test_seconds(env, "AHOO_SWARM_TEST_IDLE_TIMEOUT") or IDLE_SECONDS
 
 
-def is_trusted(config: dict, *roots: str) -> bool:
+def is_trusted(config: dict, *roots: str, backend: str = "claude") -> bool:
     """Whether the user has named one of these, which are a worktree and the repository that it belongs to."""
-    return bool({os.path.realpath(path) for path in config["trusted_repo_roots"]}.intersection(map(os.path.realpath, roots)))
+    listed = (config.get("codex") or {}).get("trusted_repo_roots", []) if backend == "codex" else config["trusted_repo_roots"]
+    return bool({os.path.realpath(path) for path in listed}.intersection(map(os.path.realpath, roots)))
 
 
-def check_consent(config: dict, roots: tuple, given: bool, destination: str) -> None:
+def check_consent(config: dict, roots: tuple, given: bool, destination: str, backend: str = "claude") -> None:
     """Stop unless the user has named the repository in the settings, or has allowed to send it to this destination."""
-    if not given and not is_trusted(config, *roots):
-        raise SwarmError("consent_required", "the user has not allowed to send this repository to %s; that is the command "
-                         "consent grant" % destination)
+    if not given and not is_trusted(config, *roots, backend=backend):
+        hint = "consent grant --backend codex" if backend == "codex" else "consent grant"
+        raise SwarmError("consent_required", "the user has not allowed to send this repository to %s; that is the command %s" % (destination, hint))
 
 
 def claude_settings(env) -> tuple:
@@ -251,3 +259,26 @@ def route(claude: dict, env, has_terminal: bool) -> Routing:
         if not has_terminal and not claude["attended"]:
             raise SwarmError("attended_required", "nobody seems to be there; set attended to true when you watch these runs")
     return Routing(destination(claude, env), _keys(claude, around))
+
+
+def destination_for(settings: dict, backend: str, env) -> str:
+    if backend == "codex":
+        return "openai:" + (settings.get("codex") or CODEX)["mode"]
+    return destination(settings["claude"], env)
+
+
+def route_for(settings: dict, backend: str, env, has_terminal: bool) -> Routing:
+    if backend != "codex":
+        return route(settings["claude"], env, has_terminal)
+    codex = settings.get("codex") or CODEX
+    if codex.get("configured") and not codex["enabled"]:
+        raise SwarmError("independent_reviewer_unavailable", "the settings say that codex is disabled")
+    if codex["mode"] == "signed-in":
+        if is_ci(env):
+            raise SwarmError("attended_required", "the mode signed-in is for a person, and never for CI; use the mode api")
+        if not has_terminal and not codex["attended"]:
+            raise SwarmError("attended_required", "nobody seems to be there; set attended to true when you watch these runs")
+        return Routing("openai:signed-in", {})
+    if not env.get(OPENAI_KEY):
+        raise SwarmError("auth_required", "the codex mode api needs %s" % OPENAI_KEY)
+    return Routing("openai:api", {OPENAI_KEY: env[OPENAI_KEY]})

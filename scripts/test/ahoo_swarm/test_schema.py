@@ -57,6 +57,13 @@ class Keywords(unittest.TestCase):
     def test_more_than_one_form_that_fits_is_refused(self):
         self.assertNotEqual(wrong("a", {"oneOf": [{"type": "string"}, {"minLength": 1}]}), [])
 
+    def test_huge_json_integers_do_not_overflow(self):
+        huge = 10**400
+        self.assertEqual(wrong(huge, {"type": "number", "minimum": 0, "exclusiveMinimum": 0}), [])
+        self.assertNotEqual(wrong(huge, {"type": "number", "maximum": 14400}), [])
+        self.assertNotEqual(wrong(-huge, {"type": "number", "minimum": 0}), [])
+        self.assertNotEqual(wrong(-huge, {"type": "number", "exclusiveMinimum": 0}), [])
+
 
 class Schemas(unittest.TestCase):
     def receipt(self, **more):

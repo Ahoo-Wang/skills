@@ -10,7 +10,15 @@
    "model":{"type":["string","null"],"minLength":1},
    "effort":{"type":["string","null"],"enum":["low","medium","high","xhigh","max",null]},
    "max_budget_usd":{"type":["number","null"],"exclusiveMinimum":0},
-   "timeout_sec":{"type":"integer","minimum":60,"maximum":14400}}}}},
+   "timeout_sec":{"type":"integer","minimum":60,"maximum":14400}}},
+  "codex":{"type":"object","additionalProperties":false,"properties":{
+   "enabled":{"type":"boolean"},
+   "mode":{"type":"string","enum":["signed-in","api"]},
+   "attended":{"type":"boolean"},
+   "model":{"type":["string","null"],"minLength":1},
+   "effort":{"type":["string","null"],"enum":["low","medium","high","xhigh","max",null]},
+   "timeout_sec":{"type":"integer","minimum":60,"maximum":14400},
+   "trusted_repo_roots":{"type":"array","items":{"type":"string","pattern":"^/"}}}}}},
  "host":{"type":"object","additionalProperties":false,"properties":{
   "enabled":{"type":"boolean"},"family":{"type":"string","enum":["claude","gemini","openai"]}}},
  "review":{"type":"object","additionalProperties":false,"properties":{

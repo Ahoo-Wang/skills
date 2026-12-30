@@ -8,7 +8,7 @@ import os
 import signal
 import sys
 
-from ahoo_swarm import base, config, doctor, gate, gitio, policy, review, risk, waive
+from ahoo_swarm import backends, base, config, doctor, gate, gitio, policy, review, risk, waive
 from ahoo_swarm.base import FAMILIES, OK, SwarmError, printable, say
 from ahoo_swarm.receipts import Store
 
@@ -30,12 +30,12 @@ def _parsers() -> dict:
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the last line")
     for name in ("review", "gate", "verify", "waive", "main-broken"):
         parsers[name].add_argument("--base", metavar="REF", help="the branch that the change goes to")
-    parsers["doctor"].add_argument("--live", action="store_true", help="ask Claude Code for the quota, at no cost")
-    for name in ("review", "verify"):
+    parsers["doctor"].add_argument("--live", action="store_true", help="ask Claude Code and Codex for live quota/models, at no cost")
+    for name in ("review", "verify", "waive"):
         parsers[name].add_argument("--risk", choices=risk.LEVELS, help="raises the risk, and never lowers it")
     add = parsers["review"].add_argument
     add("--author", action="append", choices=FAMILIES, metavar="FAMILY", help="who wrote the change: %s" % ", ".join(FAMILIES))
-    add("--backend", choices=("claude",), default="claude")
+    add("--backend", choices=("claude", "codex"), default="claude")
     add("--model")
     add("--effort", choices=EFFORTS)
     for name in ("--task", "--contract"):
@@ -59,7 +59,7 @@ def _parsers() -> dict:
     add("--finding", action="append", default=[], metavar="UID")
     add("--gate", action="append", default=[], metavar="ID")
     parsers["consent"].add_argument("action", choices=("grant", "revoke", "status"))
-    parsers["consent"].add_argument("--backend", choices=("claude",), default="claude")
+    parsers["consent"].add_argument("--backend", choices=("claude", "codex"), default="claude")
     parsers["main-broken"].add_argument("action", choices=("arm", "clear", "status"))
     parsers["main-broken"].add_argument("--reason")
     return parsers
@@ -95,11 +95,14 @@ def _look(place: review.Place, args) -> review.Place:
     place.subject = gitio.load_subject(place.repo, args.base)
     subject, host = place.subject.data, place.config["host"]
     declared = config.load_repo_config(gitio.base_file(place.repo.root, subject["target_tip"], config.REPO_CONFIG))
+    codex = place.config.get("codex") or {}
     place.situation = policy.Situation(
         subject=subject, receipts=[],
         floor=risk.diff_risk_floor(gitio.risk_changes(place.repo, place.subject), declared.high_risk_paths),
         declared=getattr(args, "risk", None), gates=declared.gates, config_oid=declared.oid,
         run_cap=place.config["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
+        codex_enabled=bool(codex.get("configured") and codex.get("enabled")),
+        codex_trusted=config.is_trusted(place.config, *place.repo.trust_roots(), backend="codex"),
     )
     place.learn(place.store.load())
     return place
@@ -123,19 +126,26 @@ def _doctor(args) -> tuple:
     return "ok", None, None
 
 
+def _max_usd(args, backend_cfg: dict) -> float | None:
+    if args.max_usd is not None and args.backend == "codex":
+        raise SwarmError("usage", "--max-usd is not supported by the codex backend")
+    if args.max_usd is not None and not 0 < args.max_usd < 10000:
+        raise SwarmError("usage", "--max-usd has to be more than 0")
+    if args.backend == "codex":
+        return None
+    return args.max_usd if args.max_usd is not None else backend_cfg["max_budget_usd"]
+
+
 def _order(args, place: review.Place) -> review.Order:
     if not args.author:
         raise SwarmError("author_missing", "say with --author who wrote the change: %s" % ", ".join(FAMILIES))
     if args.prompt and args.delta:
         raise SwarmError("usage", "--prompt and --delta do not go together")
-    if args.max_usd is not None and not 0 < args.max_usd < 10000:
-        raise SwarmError("usage", "--max-usd has to be more than 0")
-    claude = place.config["claude"] or config.CLAUDE
+    backend_cfg = place.config[args.backend] or (config.CODEX if args.backend == "codex" else config.CLAUDE)
     return review.Order(
         authors=sorted(set(args.author)), mode="delta" if args.delta else "guided" if args.prompt else "blind", backend=args.backend,
-        model=args.model or claude["model"], effort=args.effort or claude["effort"],
-        max_usd=args.max_usd if args.max_usd is not None else claude["max_budget_usd"],
-        limits=config.review_limits(claude, args.timeout, os.environ),
+        model=args.model or backend_cfg["model"], effort=args.effort or backend_cfg["effort"], max_usd=_max_usd(args, backend_cfg),
+        limits=config.review_limits(backend_cfg, args.timeout, os.environ),
         inputs=review.read_inputs(args.task, args.contract, args.attach, args.prompt),
     )
 
@@ -165,7 +175,7 @@ def _review(args) -> tuple:
     else:
         place = _place(settings_needed=True)
         order = _order(args, place)
-        routing = config.route(place.config["claude"], os.environ, _has_terminal())
+        routing = config.route_for(place.config, args.backend, os.environ, _has_terminal())
         done = review.run(_look(place, args), order, routing)
     if not args.json:
         _show(review.describe(done))
@@ -209,12 +219,13 @@ def _waive(args) -> tuple:
 
 def _consent(args) -> tuple:
     place = _place(settings_needed=True)
-    destination = config.destination(place.config["claude"], os.environ)
+    destination = config.destination_for(place.config, args.backend, os.environ)
     if args.action == "status":
         given = policy.has_consent(place.store.load().receipts, args.backend, destination)
         print("%s: %s" % (destination, "granted" if given else "not granted"))
         return "ok", None, None
-    return "recorded", waive.consent(place.store, args.argv, place.repo.root, args.action, args.backend, destination), None
+    boundary = backends.get(args.backend).read_boundary
+    return "recorded", waive.consent(place.store, args.argv, place.repo.root, args.action, args.backend, destination, read_boundary=boundary), None
 
 
 def _main_broken(args) -> tuple:

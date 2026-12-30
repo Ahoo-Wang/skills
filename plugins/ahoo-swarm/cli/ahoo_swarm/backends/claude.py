@@ -262,7 +262,8 @@ def _failure(result: dict) -> tuple | None:
 
 
 class ClaudeBackend:
-    name, family, read_evidence = "claude", "claude", "tool_exact"
+    name, family, roles = "claude", "claude", ("review",)
+    read_evidence, read_boundary = "tool_exact", "snapshot"
 
     def _binary(self) -> str:
         found = proc.find_binary("claude")

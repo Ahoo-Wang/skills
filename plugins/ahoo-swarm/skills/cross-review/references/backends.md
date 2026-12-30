@@ -27,9 +27,11 @@ The smallest one names the way that Claude Code is paid for:
 - `signed-in` is for a person who is there. It never runs in CI. Without a terminal, which is how Antigravity runs
   commands, it needs `"attended": true`. Whether the terms of an account allow a use is up to its owner.
 - Everything else may be left out: `model` and `effort` (what Claude Code takes by itself), `max_budget_usd` (30),
-  `timeout_sec` (2700); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (16), `review.view_max_files`
-  (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, absolute paths of repositories or worktrees that need no
-  consent, where a bare repository is named by its own directory; `host_aliases`, names of ssh hosts and what they stand for.
+  `timeout_sec` (2700); `backends.codex` (optional review-only Codex backend: `enabled`, `mode` of `signed-in` or `api`,
+  `attended`, `model`, `effort`, `timeout_sec`); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (16),
+  `review.view_max_files` (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, absolute paths of repositories
+  or worktrees that need no consent for Claude (never bypasses Codex per-repo consent), where a bare repository is named by
+  its own directory; `host_aliases`, names of ssh hosts and what they stand for.
 - `view_max_total_mb` counts what is written into a snapshot: the files, the changed ones as they were before, the patches,
   and what goes along. A binary file, or one of more than 5 MB, is named and not copied, so it does not count. With more the
   CLI exits 64 with `snapshot_too_large`, before a model has seen anything.
@@ -51,6 +53,35 @@ variables: no token of a forge is among them. The CLI takes from its events whic
 read every changed file whole exits 70 with `unread_files`; its findings count all the same. A file without a line has to
 be opened too. That a file became executable, or came or went as one, shows only in its patch, so there the patch has to be
 read.
+
+## Optional Codex backend (`--backend codex`, review-only)
+
+Codex (`codex app-server --stdio`) is an optional, **strictly review-only** second-family backend (`family: openai`,
+`roles: ["review"]`). It is never used for writing code, and never starts a persistent HTTP daemon: each review spawns a
+fresh stdio JSON-RPC v2 session and tears down its process group on exit (`cleanup: confirmed|unconfirmed`).
+
+- **Pre-launch isolation:** Before starting the review thread, the CLI calls `config/read` on the snapshot directory and
+  overrides `features.plugins: false`, `features.apps: false`, `web_search: "disabled"`, and
+  `mcp_servers.<name>.enabled: false` for every configured MCP server, while preserving the user's configured model and
+  provider. `thread/start` runs with `sandbox: "read-only"`, `approvalPolicy: "never"`, `approvalsReviewer: "user"`,
+  `ephemeral: true`, and `threadSource: "user"`. Any server-initiated approval, elicitation, or tool-call request is
+  declined, and any `mcp_tool_call`, `fileChange`, or `webSearch` item fails the run with `isolation_violation`.
+- **Explicit read boundary (`read_boundary: machine`):** Codex's `read-only` sandbox blocks writes and network access, not
+  reads outside the snapshot directory. Its read tracking is `read_evidence: shell_heuristic` (derived from
+  `commandActions`). Because of this boundary:
+  - Codex is a supplementary / second-family reviewer: on `high` risk it can satisfy the second-family vote alongside
+    Claude's `tool_exact` first vote, and never satisfies the first `tool_exact` vote by itself.
+  - Explicit per-repo consent (`swarm.py consent grant --backend codex`, or an explicit entry in
+    `backends.codex.trusted_repo_roots`) is always required before sending a repository to Codex; top-level
+    `trusted_repo_roots` never bypasses Codex consent.
+  - Codex output is scanned for secrets before the receipt is written; if a secret is detected, the report is discarded
+    and the run fails with `isolation_violation`.
+- **Unsupported budget & rate limits:** `--max-usd` is refused upfront with exit 64 (`usage`) on `--backend codex`.
+  `usageLimitExceeded` ends cleanly as `rate_limited` (`retryable: true`) with no automatic fallback.
+- **Zero-token diagnostics:** `swarm.py doctor` probes `codex --version`, `codex login status`, and
+  `codex sandbox -- /usr/bin/true` (`sandbox: works|fails`) optionally without failing when `codex` is not installed.
+  `swarm.py doctor --live` also queries `model/list`, redacted `account/read`, and `account/rateLimits/read` at zero token
+  cost.
 
 ## What it says when it does not work
 

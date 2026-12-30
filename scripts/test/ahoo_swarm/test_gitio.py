@@ -52,6 +52,16 @@ class Identity(RepoCase):
         self.assertIn("no remote origin", warning)
         self.assertIn("no remote origin", self.swarm("verify").err)
 
+    def test_unborn_originless_repo_raises_empty_change_and_doctor_handles_it(self):
+        self.settings()
+        unborn = os.path.join(self.tmp, "unborn")
+        os.mkdir(unborn)
+        self.git("init", "-q", "-b", "main", cwd=unborn)
+        self.assertRaisesCode("empty_change", gitio.repo_id, gitio.open_repo(unborn), {})
+        ran = self.swarm("doctor", "--json", cwd=unborn)
+        self.assertEqual((ran.code, ran.error), (64, "empty_change"))
+        self.assertIn("empty_change:", ran.result()["repository"])
+
 
 class Roots(RepoCase):
     """What the user may name in trusted_repo_roots, from wherever they look at a repository."""

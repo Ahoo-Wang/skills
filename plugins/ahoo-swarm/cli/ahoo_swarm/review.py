@@ -11,7 +11,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, schema, view
-from ahoo_swarm.backends import claude as _claude  # noqa: F401  (enters itself as a backend)
+from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError, parse_json, say, sha256
 from ahoo_swarm.receipts import CLI_SLACK_NS, Store, with_earlier_states
 
@@ -43,7 +43,7 @@ class Place:
 
     def check_consent(self, backend: str, destination: str) -> None:
         given = policy.has_consent(self.situation.receipts, backend, destination)
-        config.check_consent(self.config, self.repo.trust_roots(), given, destination)
+        config.check_consent(self.config, self.repo.trust_roots(), given, destination, backend=backend)
 
 
 @dataclass
@@ -125,7 +125,7 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
 def _admission(place: Place, body: dict):
     """The same checks once more below the lock: another run may have raised the risk by now, or the user taken back the consent."""
     def check(ledger):
-        body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"])
+        body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=body["backend"] if body["source"] == "cli" else None)
         if body["source"] == "cli":
             place.check_consent(body["backend"], body["destination"])
 
@@ -261,7 +261,10 @@ def _ended(done: proc.Result, limits: tuple) -> list:
 
 def _launch(place: Place, order: Order, backend, request: backends.RunRequest, spec, index: backends.ViewIndex, run_id: str) -> Done:
     log = _Log(place.store.log_path(run_id))
-    done = proc.stream(spec.argv, spec.cwd, spec.env, log, order.limits[0], data=spec.stdin, idle_sec=order.limits[1])
+    if hasattr(backend, "stream_run"):
+        done = backend.stream_run(spec, request, index, log, order.limits)
+    else:
+        done = proc.stream(spec.argv, spec.cwd, spec.env, log, order.limits[0], data=spec.stdin, idle_sec=order.limits[1])
     with open(log.path, "rb") as lines:
         seen = backend.read(lines, index, request)
     problems = _ended(done, order.limits) + seen.problems
@@ -273,20 +276,21 @@ def _launch(place: Place, order: Order, backend, request: backends.RunRequest, s
     return _finish(place.store, place.subject.data, {
         "run_id": run_id, "source": "cli", "mode": order.mode, "reviewed_from": place.subject.base, "outcome": outcome,
         "reasons": list(dict.fromkeys(code for code, _ in problems)), "family": backend.family, "observed_model": seen.model,
-        "observed_effort": seen.effort, "read_evidence": backend.read_evidence, "observed_reads": seen.reads,
-        "coverage": seen.coverage, "report": report, "finding_index": findings, "cost_usd": seen.cost_usd, "usage": seen.usage,
-        "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
+        "observed_effort": seen.effort, "read_evidence": backend.read_evidence, "read_boundary": backend.read_boundary,
+        "observed_reads": seen.reads, "coverage": seen.coverage, "report": report, "finding_index": findings, "cost_usd": seen.cost_usd,
+        "usage": seen.usage, "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
     }, problems)
 
 
 def run(place: Place, order: Order, routing: config.Routing) -> Done:
     """Have a backend review the change."""
-    claude, backend = place.config["claude"], backends.get(order.backend)
-    risk = policy.prelaunch(place.situation, "cli")
+    backend = backends.get(order.backend)
+    backend_cfg = place.config[order.backend]
+    risk = policy.prelaunch(place.situation, "cli", backend=order.backend)
     prior = policy.to_recheck(place.situation, "cli") if order.mode == "delta" else []
     place.check_consent(order.backend, routing.destination)
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
-        backend.probe(claude, routing, folder)
+        backend.probe(backend_cfg, routing, folder)
     if gitio.dirt(place.repo.root):
         say("ahoo-swarm: note: the worktree is not clean; the review sees only what is committed")
     view.sweep()
@@ -296,9 +300,9 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
         index = _snapshot(place, order, lease.path, run_id, prior)
         request = backends.RunRequest(
             _prompt(order), index.root, schema.load("report.schema.json"), order.model, order.effort, order.max_usd,
-            exact_model=claude["cloud_provider"] == "foundry",
+            exact_model=order.backend == "claude" and backend_cfg["cloud_provider"] == "foundry",
         )
-        spec = backend.launch(request, claude, routing)
+        spec = backend.launch(request, backend_cfg, routing)
         body = _started(place, order, index, risk, "cli", routing.destination, order.limits[0])
         admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, body))
         say("ahoo-swarm: run %s reviews %d files, risk %s" % (run_id, len(index.changed), body["effective_risk"]))

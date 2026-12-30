@@ -8,7 +8,7 @@ the target branch, and from every `--risk high` that was ever said about this wo
 | | Who | What counts |
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was |
-| Second approval | the critic of the host, of another family of models | a blind run that names every changed file |
+| Second approval | the critic of the host, or `--backend codex`, of another family of models | a blind run that covers every changed file |
 | Gates | the target branch declares them | every gate passed on this tree; when the target has moved, on the merge with it |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
@@ -28,8 +28,10 @@ nothing. `verify` notes `independence: session_only` when both families wrote pa
 5. Run the gates.
 6. `verify`.
 
-All of this goes with the commands of M1: `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and `main-broken`. The
-commands `scan` and `ship` (`ship-pr`), and an optional Codex backend that could give a vote, come in later milestones.
+All of this goes with `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and `main-broken`, using Claude Code as the
+first reviewer and either Antigravity's blind critic or optional `--backend codex` (`openai` family, `read_boundary:
+machine`, requiring explicit `consent grant --backend codex`) as the second family. `scan` and `ship` (`ship-pr`) come in
+the next milestone.
 
 Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off, or
 set to the family `claude`, it exits 22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk. When

@@ -342,6 +342,11 @@ class Commands(RepoCase):
         found = json.loads(self.ok("verify", "--json", code=20).out.splitlines()[0])
         self.assertEqual([hold["code"] for hold in found["holds"]], ["review_missing"])
 
+    def test_waive_accepts_risk_high_on_routine_change(self):
+        self.commit("doc", {"README.md": "# Updated\n"})
+        self.confirmed("waive", "--risk", "high", "--hold", "second_family_missing", "--reason", REASON)
+        self.assertEqual(self.receipts().of("waiver")[-1]["body"]["hold"], "second_family_missing")
+
     def test_consent_is_given_and_taken_back(self):
         self.settings()
         self.assertIn("anthropic:signed-in: not granted", self.ok("consent", "status").out)

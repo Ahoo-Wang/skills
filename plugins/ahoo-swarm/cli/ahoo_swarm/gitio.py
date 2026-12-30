@@ -289,6 +289,8 @@ def repo_id(repo: Repo, aliases: dict) -> tuple:
     url = line(repo.root, "remote", "get-url", "origin", user_config=True)
     if not url:
         roots = sorted(line(repo.root, "rev-list", "--max-parents=0", "HEAD").split())
+        if not roots:
+            raise SwarmError("empty_change", "this repository has no remote origin and no commit yet")
         return "originless/" + sha256("\n".join(roots).encode())[:16], "there is no remote origin; receipts go by the first commit"
     found = _host_and_path(url)
     if not found:

@@ -30,10 +30,10 @@ The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,
 its `exit` and `outcome`, not by the prose above it. Why something was refused stands on stderr as
 `ahoo-swarm: error[CODE]: …`.
 
-This is the first milestone, M1. It has the commands `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and
-`main-broken`, with Claude Code as the backend. `scan` for a text that is to be published, `ship` (`ship-pr`) for the push and
-the pull request, and an optional Codex backend come in later milestones. Until then push in the usual way once `verify`
-exits 0, and do not call what is not there.
+This plugin has the commands `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and `main-broken`, with Claude Code
+as the primary backend and an optional review-only Codex (`--backend codex`) second-family backend. `scan` for a text that
+is to be published and `ship` (`ship-pr`) for the push and the pull request come in the next milestone. Until then push in
+the usual way once `verify` exits 0, and do not call what is not there.
 
 ## Pick the mode
 
@@ -183,7 +183,7 @@ Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; dea
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
 | `review_missing` | Run a blind review of this very tree, also after a delta run |
-| `second_family_missing` | Export a snapshot for the blind critic |
+| `second_family_missing` | Export a snapshot for the blind critic, or run `review --backend codex` |
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is |
 | `gates_missing` | Run the gates that it names. With `no_base_gates` the target declares none: ask the user, who can waive that with `--gate '*'` |
 | `rework_cap` | Four states of this work had blocking findings. [When mending does not end](#when-mending-does-not-end) |

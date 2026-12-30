@@ -1,0 +1,217 @@
+import sys; sys.dont_write_bytecode = True
+import json
+import os
+import shutil
+import unittest
+
+from _support import CONFIG, HERE, REASON, RepoCase, environment
+
+from ahoo_swarm import backends, config, policy
+from ahoo_swarm.backends import RunRequest, ViewChange, ViewIndex, claude as _claude  # noqa: F401
+from ahoo_swarm.backends.codex_app_server import CodexAppServerBackend
+
+FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
+CODEX_REVIEW = ("review", "--author", "gemini", "--backend", "codex")
+
+
+class CodexCase(RepoCase):
+    def fake_codex(self, **scenario):
+        folder = os.path.join(self.tmp, "codex-bin")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "codex")
+        shutil.copyfile(FAKE_CODEX, path)
+        os.chmod(path, 0o755)
+        self.put(os.path.join(folder, "scenario.json"), json.dumps(scenario))
+        os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+        return folder
+
+    def codex_calls(self, folder):
+        path = os.path.join(folder, "codex_calls.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle]
+
+    def grant_codex(self):
+        return self.confirmed("consent", "grant", "--backend", "codex")
+
+
+class CodexBackendUnit(unittest.TestCase):
+    def test_roles_and_boundaries(self):
+        backend = backends.get("codex")
+        self.assertEqual((backend.name, backend.family, backend.roles), ("codex", "openai", ("review",)))
+        self.assertEqual((backend.read_evidence, backend.read_boundary), ("shell_heuristic", "machine"))
+        claude = backends.get("claude")
+        self.assertEqual((claude.roles, claude.read_boundary), (("review",), "snapshot"))
+
+    def test_max_usd_refused_upfront(self):
+        backend = CodexAppServerBackend()
+        req = RunRequest("p", "/tmp/v", {}, None, None, 5.0)
+        with self.assertRaises(Exception) as caught:
+            backend.launch(req, config.CODEX, config.Routing("openai:signed-in", {}))
+        self.assertEqual(caught.exception.code, "usage")
+
+
+class CodexEndToEnd(CodexCase):
+    def setUp(self):
+        super().setUp()
+        self.fake_claude()
+        self.settings()
+
+    def test_handshake_isolation_usage_and_env_scrubbing(self):
+        folder = self.fake_codex(server_requests=[
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "mcpServer/elicitation/request",
+            "item/tool/call",
+        ])
+        self.grant_codex()
+        with environment(
+            CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="s1", CODEX_THREAD_ID="t1", CODEX_SESSION_ID="cs1",
+            AI_AGENT="1", ANTIGRAVITY_SECRET="x", GH_TOKEN="ghp_secret", ANTHROPIC_API_KEY="sk-ant-secret",
+        ):
+            ran = self.ok(*CODEX_REVIEW, "--model", "gpt-6.3-astra", "--effort", "xhigh", "--json")
+        self.assertEqual(ran.done["outcome"], "approved")
+        receipt = self.receipts().of("review")[0]["body"]
+        self.assertEqual((receipt["family"], receipt["observed_model"], receipt["observed_effort"]), ("openai", "gpt-6.3-astra", "xhigh"))
+        self.assertEqual((receipt["read_evidence"], receipt["read_boundary"], receipt["cleanup"]), ("shell_heuristic", "machine", "confirmed"))
+        self.assertEqual(receipt["usage"], {
+            "input_tokens": 120, "output_tokens": 45, "cache_read_tokens": 80, "cache_creation_tokens": 10,
+            "num_turns": 1, "cost_estimated_from_partial": False,
+        })
+        self.assertTrue(receipt["observed_reads"])
+
+        calls = self.codex_calls(folder)
+        spawn = next(c for c in calls if c["event"] == "spawn")
+        self.assertEqual(spawn["argv"], ["app-server", "--stdio"])
+        for forbidden in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "AI_AGENT", "ANTIGRAVITY_SECRET", "GH_TOKEN", "ANTHROPIC_API_KEY"):
+            self.assertNotIn(forbidden, spawn["env"])
+
+        recvs = [c["msg"] for c in calls if c["event"] == "recv"]
+        for msg in recvs:
+            self.assertNotIn("jsonrpc", msg)
+        methods = [m.get("method") for m in recvs]
+        self.assertEqual(methods, ["initialize", "initialized", "config/read", "thread/start", "turn/start", "thread/unsubscribe"])
+
+        thread_start = next(m for m in recvs if m.get("method") == "thread/start")["params"]
+        self.assertEqual((thread_start["sandbox"], thread_start["approvalPolicy"], thread_start["approvalsReviewer"], thread_start["ephemeral"], thread_start["threadSource"]),
+                         ("read-only", "never", "user", True, "user"))
+        cfg = thread_start["config"]
+        self.assertEqual((cfg["features.plugins"], cfg["features.apps"], cfg["web_search"]), (False, False, "disabled"))
+        self.assertEqual((cfg["mcp_servers.github.enabled"], cfg["mcp_servers.postgres.enabled"]), (False, False))
+        self.assertEqual(cfg["model_reasoning_effort"], "xhigh")
+
+        turn_start = next(m for m in recvs if m.get("method") == "turn/start")["params"]
+        self.assertNotIn("$schema", turn_start["outputSchema"])
+        self.assertEqual(turn_start["outputSchema"]["title"], "AhooSwarmReport")
+
+        replies = {c["method"]: c["reply"] for c in calls if c["event"] == "server_request_reply"}
+        self.assertEqual(replies["item/commandExecution/requestApproval"]["result"], {"decision": "decline"})
+        self.assertEqual(replies["item/fileChange/requestApproval"]["result"], {"decision": "decline"})
+        self.assertEqual(replies["mcpServer/elicitation/request"]["result"], {"action": "decline", "content": None})
+        self.assertEqual(replies["item/tool/call"]["result"]["success"], False)
+
+    def test_doctor_live_probes_models_limits_and_redacts_pii(self):
+        self.fake_codex()
+        ran = self.ok("doctor", "--live", "--json")
+        codex = ran.result()["codex"]
+        self.assertEqual((codex["version"], codex["available"], codex["sandbox"], codex["read_boundary"]), ("0.180.0", True, "works", "machine"))
+        self.assertEqual(codex["models"], ["gpt-6.3-astra", "gpt-6.3-mini"])
+        self.assertEqual(codex["account"], {"type": "chatgpt", "planType": "plus", "requiresOpenaiAuth": True})
+        self.assertEqual(codex["rate_limits"]["primary"]["usedPercent"], 24)
+        for hidden in ("person@example.com", "user-secret-123", "SecretWS"):
+            self.assertNotIn(hidden, ran.out + ran.err)
+
+    def test_doctor_gracefully_optional_when_codex_missing_or_sandbox_fails(self):
+        # Missing codex binary on PATH: doctor still succeeds if claude works
+        claude_only = os.path.join(self.tmp, "bin")
+        ran = self.ok("doctor", "--json", PATH=claude_only + os.pathsep + "/usr/bin:/bin")
+        self.assertFalse(ran.result()["codex"]["available"])
+        # Sandbox fails: doctor reports sandbox=fails and available=False without failing doctor,
+        # while explicit review --backend codex refuses with isolation_violation!
+        self.fake_codex(sandbox_fail=True)
+        self.grant_codex()
+        facts = self.ok("doctor", "--json").result()["codex"]
+        self.assertEqual((facts["sandbox"], facts["available"]), ("fails", False))
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "isolation_violation")
+
+    def test_isolation_violations(self):
+        for flag in ("mcp_tool_call", "file_change", "web_search"):
+            self.fake_codex(**{flag: True})
+            self.grant_codex()
+            ran = self.ok(*CODEX_REVIEW, code=70)
+            self.assertEqual(ran.error, "isolation_violation", flag)
+        self.fake_codex(returned_sandbox={"type": "dangerFullAccess"})
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "isolation_violation")
+        self.fake_codex(returned_approval="on-request")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "isolation_violation")
+
+    def test_usage_limit_exceeded_is_retryable_rate_limited_no_fallback(self):
+        self.fake_codex(turn_error={"message": "Quota exceeded", "codexErrorInfo": "usageLimitExceeded"})
+        self.grant_codex()
+        ran = self.ok(*CODEX_REVIEW, code=69)
+        self.assertEqual((ran.error, ran.done["outcome"], ran.done["retryable"]), ("rate_limited", "failed", True))
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["reasons"], ["rate_limited"])
+
+    def test_max_usd_refused_upfront_before_admission(self):
+        folder = self.fake_codex()
+        self.grant_codex()
+        ran = self.ok(*CODEX_REVIEW, "--max-usd", "5", code=64)
+        self.assertEqual(ran.error, "usage")
+        self.assertEqual(self.receipts().of("started"), [])
+        self.assertEqual(self.codex_calls(folder), [])
+
+    def test_output_secret_scan_discards_report_before_receipt(self):
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        self.fake_codex(summary="leaked token " + secret)
+        self.grant_codex()
+        ran = self.ok(*CODEX_REVIEW, code=70)
+        self.assertEqual(ran.error, "isolation_violation")
+        self.assertNotIn(secret, ran.out + ran.err)
+        receipt = self.receipts().of("review")[-1]["body"]
+        self.assertIsNone(receipt["report"])
+
+    def test_rerouted_model_causes_model_mismatch(self):
+        self.fake_codex(reroute_to="gpt-6.3-safe-fallback")
+        self.grant_codex()
+        ran = self.ok(*CODEX_REVIEW, "--model", "gpt-6.3-astra", code=70)
+        self.assertEqual(ran.error, "model_mismatch")
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["observed_model"], "gpt-6.3-safe-fallback")
+
+    def test_explicit_consent_required_and_high_risk_second_family(self):
+        self.fake_codex()
+        self.trust()  # trusted_repo_roots covers claude, NOT codex (read_boundary: machine)!
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "consent_required")
+        self.grant_codex()
+        # High-risk change: codex alone cannot satisfy first_votes (requires tool_exact),
+        # but Claude + Codex satisfy first_votes + second_votes!
+        self.commit("ci", {".github/workflows/ci.yml": "name: ci\n"})
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
+        self.ok("gate", "--id", "unit", "--merged")
+        self.ok(*CODEX_REVIEW)
+        holds = [h["code"] for h in self.ok("verify", "--json", code=20).result()["holds"]]
+        self.assertIn("review_missing", holds)
+        self.assertNotIn("second_family_missing", holds)
+        self.ok("review", "--author", "gemini", "--backend", "claude")
+        self.ok("verify", code=0)
+
+    def test_codex_disabled_in_config_refused(self):
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["backends"]["codex"] = {"enabled": False, "mode": "signed-in", "attended": True}
+        self.settings(cfg)
+        self.fake_codex()
+        self.assertEqual(self.ok("doctor", "--json").result()["codex"]["status"], "disabled")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=22).error, "independent_reviewer_unavailable")
+
+    def test_codex_explicit_trusted_repo_roots(self):
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["backends"]["codex"] = {"enabled": True, "mode": "signed-in", "attended": True, "trusted_repo_roots": [self.repo]}
+        self.settings(cfg)
+        self.fake_codex()
+        self.assertEqual(self.ok("doctor", "--json").result()["codex"]["consent"], "given")
+        self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
+        self.ok("verify", code=0)
+
+
+if __name__ == "__main__":
+    unittest.main()
