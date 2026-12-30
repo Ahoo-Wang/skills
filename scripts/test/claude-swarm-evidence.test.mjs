@@ -7,6 +7,8 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { loadCb } from "./lib/claude-swarm-cb.mjs";
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const COLLAB = path.join(ROOT, "plugins/ahoo-claude-swarm/skills/claude-collab");
 const CB = path.join(COLLAB, "scripts/circuit-breaker.py");
@@ -36,16 +38,11 @@ const write = (file, data) => {
 const readLines = (file) =>
   fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 
-/** Runs Python with circuit-breaker.py as `cb` and change-evidence.py as `ev`, and returns what `out(...)` printed. */
+/** Runs Python with the modules of circuit-breaker.py as `cb` and change-evidence.py as `ev`, and returns what `out(...)` printed. */
 function py(body, args = [], { env = {}, python = "python3" } = {}) {
   const code = [
-    "import importlib.util, json, os, sys",
-    "sys.dont_write_bytecode = True",
-    `spec = importlib.util.spec_from_file_location("circuit_breaker", ${JSON.stringify(CB)})`,
-    "cb = importlib.util.module_from_spec(spec)",
-    "spec.loader.exec_module(cb)",
-    "ev = cb._change_evidence()",
-    "out = lambda value: print(json.dumps(value))",
+    ...loadCb(path.dirname(CB)),
+    "ev = cb.paths._change_evidence()",
     body,
   ].join("\n");
   const r = spawnSync(python, [...PY_FLAGS, "-c", code, ...args], { cwd: TMP, env: { ...ENV, ...env }, encoding: "utf8" });
@@ -198,7 +195,7 @@ describe("what a change says about itself", () => {
     ];
     const body = [
       "rows = json.loads(sys.argv[1])",
-      "ways = [(cb.sensitive_kind,), (), (cb.sensitive_kind, lambda path: cb.classify_path(path)[0])]",
+      "ways = [(cb.paths.sensitive_kind,), (), (cb.paths.sensitive_kind, lambda path: cb.paths.classify_path(path)[0])]",
       "out([[ev.declared_evidence(c, *way) for way in ways] for c in rows])",
     ].join("\n");
     const found = py(body, [JSON.stringify(cases.map(([contract]) => contract))]);
@@ -211,7 +208,7 @@ describe("what a change says about itself", () => {
     const stage = (allowed_paths) => {
       const repo = new Repo();
       repo.slice("T3-cross-file", { allowed_paths });
-      return py("out(cb.inspect_scope(sys.argv[1], cwd=sys.argv[2])['slice']['stage'])", [repo.git, repo.work]);
+      return py("out(cb.hook_api.inspect_scope(sys.argv[1], cwd=sys.argv[2])['slice']['stage'])", [repo.git, repo.work]);
     };
     assert.equal(stage(["src/**", "package-lock.json", "yarn.lock", "SECURITY.md", "src/i18n/auth.json"]), "tier_routing");
     assert.equal(stage(["src/**", "src/auth"]), "architect_routing");
@@ -242,7 +239,7 @@ describe("what a change says about itself", () => {
   test("F6: a large new file does not outgrow the implement run that wrote it by being committed", () => {
     const repo = new Repo();
     repo.edit({ "src/large.py": "x = 1\n".repeat(200_000) }); // more than what is counted of a file that is not tracked
-    const change = "cb._changed_production_files(sys.argv[1], sys.argv[2], 'main')[1]";
+    const change = "cb.slices._changed_production_files(sys.argv[1], sys.argv[2], 'main')[1]";
     const before = py(`out({rel: info["lines"] for rel, info in ${change}.items()})`, [repo.work, repo.git]);
     assert.deepEqual(before, { "src/large.py": null });
     repo.commit({});
@@ -262,7 +259,7 @@ describe("what a change says about itself", () => {
     });
     fs.rmSync(path.join(repo.work, "src/gone.py"));
     const change = (base, tests) =>
-      py("out(cb._changed_production_files(sys.argv[1], sys.argv[2], sys.argv[3], '', json.loads(sys.argv[4])))", [repo.work, repo.git, base, JSON.stringify(tests)]);
+      py("out(cb.slices._changed_production_files(sys.argv[1], sys.argv[2], sys.argv[3], '', json.loads(sys.argv[4])))", [repo.work, repo.git, base, JSON.stringify(tests)]);
     assert.deepEqual(change("main", null), [
       repo.work,
       {
@@ -290,14 +287,14 @@ describe("for hooks: the guard of a T1 slice, and what was denied", () => {
     py(
       [
         "gitdir, work, target = sys.argv[1:]",
-        "ctx = cb.resolve_git_context(work)",
-        "info = cb.inspect_scope(gitdir, cwd=work)",
-        "calls, real = [], cb._git",
+        "ctx = cb.gitctx.resolve_git_context(work)",
+        "info = cb.hook_api.inspect_scope(gitdir, cwd=work)",
+        "calls, real = [], cb.gitctx._git",
         "def counted(*args, **more):",
         "    calls.append(args)",
         "    return real(*args, **more)",
-        "cb._git = counted",
-        "out([cb.floor_guard(gitdir, ctx, info, target), len(calls)])",
+        "patch('_git', counted)",
+        "out([cb.hook_api.floor_guard(gitdir, ctx, info, target), len(calls)])",
       ].join("\n"),
       [repo.git, repo.work, path.join(repo.work, target)],
     );
@@ -391,7 +388,7 @@ describe("for hooks: the guard of a T1 slice, and what was denied", () => {
 
   test("record_hook_denial puts the name of the tool on record, where a swarm works", () => {
     const deny = (repo, tool, env) =>
-      py("cb.record_hook_denial(sys.argv[1], 'branch:feat/sample', 'tier_routing', 'implement', sys.argv[2])\nout(True)", [repo.git, tool], { env });
+      py("cb.hook_api.record_hook_denial(sys.argv[1], 'branch:feat/sample', 'tier_routing', 'implement', sys.argv[2])\nout(True)", [repo.git, tool], { env });
     const rows = (repo) => readLines(path.join(repo.git, "collab/telemetry/breaker_events.jsonl"));
 
     const none = new Repo();
@@ -419,7 +416,7 @@ describe("for hooks: the guard of a T1 slice, and what was denied", () => {
     broken.slice("T3-cross-file");
     write(path.join(broken.git, "collab/telemetry"), "");
     deny(broken, "edit_file");
-    assert.equal(py("out([cb.record_hook_denial(g, None, None, None, None) for g in ('', None, '/no/such/dir')])").length, 3);
+    assert.equal(py("out([cb.hook_api.record_hook_denial(g, None, None, None, None) for g in ('', None, '/no/such/dir')])").length, 3);
   });
 });
 

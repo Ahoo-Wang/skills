@@ -10,6 +10,8 @@ import path from "node:path";
 import { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { loadCb } from "./claude-swarm-cb.mjs";
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 export const PLUGIN = path.join(ROOT, "plugins", "ahoo-claude-swarm");
 export const CB = path.join(PLUGIN, "skills/claude-collab/scripts/circuit-breaker.py");
@@ -48,15 +50,10 @@ export const write = (file, text) => {
 export const cb = (args, { cwd = TMP, env = {}, python = "python3", fullEnv } = {}) =>
   spawnSync(python, [...PY_FLAGS, CB, ...args], { cwd, env: fullEnv ?? { ...ENV, ...env }, encoding: "utf8" });
 
-/** Runs Python with the script loaded as `cb` (as breaker-hook.py does) and returns what `out(...)` printed. */
+/** Runs Python with the modules of the script as `cb` (as breaker-hook.py does) and returns what `out(...)` printed. */
 export function py(body, args = [], { env = {}, python = "python3" } = {}) {
   const code = [
-    "import importlib.util, json, os, sys",
-    "sys.dont_write_bytecode = True",
-    `spec = importlib.util.spec_from_file_location("circuit_breaker", ${JSON.stringify(CB)})`,
-    "cb = importlib.util.module_from_spec(spec)",
-    "spec.loader.exec_module(cb)",
-    "out = lambda value: print(json.dumps(value))",
+    ...loadCb(path.dirname(CB)),
     body,
   ].join("\n");
   const r = spawnSync(python, [...PY_FLAGS, "-c", code, ...args], { cwd: TMP, env: { ...ENV, ...env }, encoding: "utf8" });

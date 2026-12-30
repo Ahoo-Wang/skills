@@ -2164,8 +2164,8 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     };
     const silent = [["all before its imports", before(/^import /m)], ["all but the call of main()", before(/^if __name__ == "__main__":$/m)]];
     for (const [what, input] of silent) {
-      // By way of stdin: circuit-breaker.py is longer than one argument may be on Linux.
-      assert.equal(execFileSync("python3", ["-B", "-I", "-S", "-"], { input, encoding: "utf8" }), "", `${name}, ${what}`);
+      // By way of stdin, and beside cb/, which circuit-breaker.py is made of.
+      assert.equal(execFileSync("python3", ["-B", "-I", "-S", "-"], { input, cwd: SCRIPTS, encoding: "utf8" }), "", `${name}, ${what}`);
     }
     const cuts = [["its first 20 lines", `${whole.split("\n").slice(0, 20).join("\n")}\n`], ...silent];
     for (const [what, text] of cuts) assert.ok(text.trim() && !text.includes("__main__"), `${name}, ${what}`);
@@ -2187,7 +2187,8 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     const repo = slicedRepo("T2-localized");
     const { scripts, start } = pluginCopy(repo);
     // Modules may lie in any directory, and be links within the plugin. Bytecode is nobody's module.
-    write(path.join(scripts, "cb/core.py"), "x = 1\n");
+    const own = fs.readdirSync(path.join(scripts, "cb"));
+    write(path.join(scripts, "cb/extra.py"), "x = 1\n");
     write(path.join(scripts, "cb/deep/er.py"), "x = 1\n");
     write(path.join(scripts, "cb/notes.txt"), "");
     fs.symlinkSync("../lib/receipt.py", path.join(scripts, "cb/linked.py"));
@@ -2209,10 +2210,11 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
       assert.ok(fs.lstatSync(path.join(copies, name)).isFile(), name);
       assert.equal(fs.readFileSync(path.join(copies, name), "utf8"), fs.readFileSync(path.join(scripts, name), "utf8"));
     }
-    assert.deepEqual(fs.readdirSync(path.join(copies, "cb")).sort(), ["core.py", "deep", "linked.py"]);
+    assert.ok(own.includes("core.py"));
+    assert.deepEqual(fs.readdirSync(path.join(copies, "cb")).sort(), [...own, "deep", "extra.py", "linked.py"].sort());
 
     // An upgrade replaces the files in place, and one that is broken off leaves some of them out.
-    write(path.join(scripts, "circuit-breaker.py"), "raise SystemExit('another version')\n");
+    for (const name of ["circuit-breaker.py", "cb/record.py"]) write(path.join(scripts, name), "raise SystemExit('another version')\n");
     fs.rmSync(path.join(scripts, "lib/receipt.py"));
     write(path.join(scripts, "lib/sandbox.py"), "raise SystemExit('another version')\n");
     fs.rmSync(path.join(scripts, "slice-check.py"));

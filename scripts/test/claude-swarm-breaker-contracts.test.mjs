@@ -424,8 +424,8 @@ describe("tiers that fail closed", () => {
       repo.slice("s-1", "T1-trivial");
       assert.equal(repo.preflight("review").code, 76, what);
     }
-    assert.deepEqual(py("out([cb.tier_rank(t) for t in (None, 'T1-trivial', 'T2-localized', 'T3-cross-file', 'T4-high-risk', '', 3, [])])"), [0, 1, 2, 3, 4, 4, 4, 4]);
-    const module = py("out([cb.TIERS, cb._slice_check().TIERS])");
+    assert.deepEqual(py("out([cb.core.tier_rank(t) for t in (None, 'T1-trivial', 'T2-localized', 'T3-cross-file', 'T4-high-risk', '', 3, [])])"), [0, 1, 2, 3, 4, 4, 4, 4]);
+    const module = py("out([cb.core.TIERS, cb.paths._slice_check().TIERS])");
     assert.deepEqual(module[0], module[1], "both scripts know the same tiers");
   });
 
@@ -454,7 +454,7 @@ describe("tiers that fail closed", () => {
     const held = repo.cb(["gate"]);
     assert.equal(held.status, 75);
     assert.match(held.stdout, /^HOLD: .*\nCIRCUIT_BREAKER_GUARD .*rule=slice_missing required_action=slice_init$/m);
-    const [allow, rule] = py("d = cb.check_preflight_decision(sys.argv[1], 'review', cwd=sys.argv[2])\nout([d['allow'], d['rule']])", [repo.git, repo.work]);
+    const [allow, rule] = py("d = cb.preflight.check_preflight_decision(sys.argv[1], 'review', cwd=sys.argv[2])\nout([d['allow'], d['rule']])", [repo.git, repo.work]);
     assert.deepEqual([allow, rule], [false, "slice_missing"]);
 
     // Another repository is another matter, and so are documents.
@@ -1383,7 +1383,7 @@ describe("Wave 1 Final Fresh-Review regressions (QF-01, QF-02, QF-03, QF-07)", (
 
     // Direct _judge_round check: non-active T2 (even if tracked) stays unclosed, and elevated T3->T4 without arch_routed stays unclosed
     const judged = py(`
-st = cb._new_scope_state("branch:feat/sample")
+st = cb.state._new_scope_state("branch:feat/sample")
 st["rounds"] = [{"reviews": {"r1": {"verdict": "approved", "blockers": []}}}]
 st["slices"] = {
     "s-1": {"tier": "T3-cross-file", "routed": "implement", "arch_routed": None, "closed": False},
@@ -1396,7 +1396,7 @@ in_force = [
     {"slice_id": "s-8", "tier": "T2-localized", "contract_sha256": "h8"},
     {"slice_id": "s-9", "tier": "T2-localized", "contract_sha256": "h9"},
 ]
-cb._judge_round(st, {"slice_id": "s-1", "tier": "T3-cross-file"}, {"receipt": "r.json"}, lambda *a: None, "deadbeef", "h1", in_force)
+cb.rounds._judge_round(st, {"slice_id": "s-1", "tier": "T3-cross-file"}, {"receipt": "r.json"}, lambda *a: None, "deadbeef", "h1", in_force)
 out(st["slices"])
 `, []);
     assert.equal(judged["s-1"].closed, true);

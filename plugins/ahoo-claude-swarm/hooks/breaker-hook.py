@@ -13,7 +13,8 @@ decide for themselves before anything is paid, shipped or pushed. So whatever th
 prints `{}` and exits with 0, and never answers `allow`, which would skip the permission prompt of the user. Two exceptions:
 a raw `git push` where a swarm works, and a line that nobody can parse and that mentions what is protected.
 
-circuit-breaker.py takes longer to load than all of this. Nothing loads it before the file system shows that a swarm works.
+The modules of circuit-breaker.py take longer to load than all of this. Nothing loads them before the file system shows
+that a swarm works.
 Standard library only (Python 3.9+), and runs under `python3 -B -I -S`.
 """
 
@@ -21,7 +22,7 @@ from __future__ import annotations
 
 import sys
 
-sys.dont_write_bytecode = True  # before circuit-breaker.py is loaded: never leave __pycache__ in the plugin
+sys.dont_write_bytecode = True  # before `cb` is loaded: never leave __pycache__ in the plugin
 
 import fnmatch
 import functools
@@ -44,13 +45,12 @@ REPEAT_AFTER = 25
 
 @functools.lru_cache(maxsize=None)
 def _breaker():
-    """circuit-breaker.py as a module."""
-    import importlib.util
+    """What circuit-breaker.py is made of: the package `cb`, with the modules that this hook asks."""
+    if SCRIPTS not in sys.path:
+        sys.path.insert(0, SCRIPTS)
+    import cb.core, cb.gitctx, cb.hook_api, cb.messages, cb.paths, cb.preflight, cb.slices, cb.state, cb.view
 
-    spec = importlib.util.spec_from_file_location("circuit_breaker", os.path.join(SCRIPTS, "circuit-breaker.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return cb
 
 
 def _note(exc: BaseException, answer: str = "allowed") -> None:
@@ -100,17 +100,17 @@ def _edit_target(args: dict) -> str:
 
 def _context(cb, path: str) -> dict | None:
     """The checkout that holds `path`. A relative one would be looked up below the directory of this hook."""
-    return cb.resolve_git_context(path) if os.path.isabs(path) else None
+    return cb.gitctx.resolve_git_context(path) if os.path.isabs(path) else None
 
 
 def _session_context(cb, payload: dict, cwd: str) -> dict | None:
     """The checkout of the working directory; outside of any, the first workspace with swarm state."""
     found = filter(None, (_context(cb, path) for path in _workspaces(payload)))
-    return _context(cb, cwd) or next((ctx for ctx in found if cb.has_swarm_state(ctx["git_common_dir"])), None)
+    return _context(cb, cwd) or next((ctx for ctx in found if cb.state.has_swarm_state(ctx["git_common_dir"])), None)
 
 
 def _inspect(cb, ctx: dict) -> dict:
-    return cb.inspect_scope(ctx["git_common_dir"], branch=ctx["branch"], cwd=ctx["worktree_root"])
+    return cb.hook_api.inspect_scope(ctx["git_common_dir"], branch=ctx["branch"], cwd=ctx["worktree_root"])
 
 
 def _blocking_breaker(cb, gitdir: str, info: dict, with_repo: bool) -> dict | None:
@@ -122,7 +122,7 @@ def _blocking_breaker(cb, gitdir: str, info: dict, with_repo: bool) -> dict | No
         return worst
     # Corrupt state and the breaker of the repository outrank that of the scope, which may be open as well.
     files = (info["breaker_file"], *(info.get("inherited") or ()))  # the others: HEAD carries a commit that was stopped there
-    for breaker in cb.list_open_breakers(gitdir):
+    for breaker in cb.view.list_open_breakers(gitdir):
         is_repo = breaker["scope_key"] == "repo"
         applies = with_repo if is_repo else breaker["breaker_file"] in files or breaker["scope_key"] == info["scope_key"]
         if applies and breaker["level"] == "block" and not breaker["corrupt"]:
@@ -209,7 +209,7 @@ def _is_guarded(path: str) -> bool:
 
 
 def _swarm_at(path: str) -> tuple:
-    """circuit-breaker.py and the checkout around a path where a swarm works; else (None, None), and nothing is loaded."""
+    """The package `cb` and the checkout around a path where a swarm works; else (None, None), and nothing is loaded."""
     return (_breaker(), _context(_breaker(), path)) if _is_active(path) else (None, None)
 
 
@@ -627,7 +627,7 @@ def _record_denial(payload: dict, tool: str, args: dict, reason: str) -> None:
         if ctx is not None:
             rule, required_action, scope_key = _denial_meta(reason)
             scope_key = scope_key or ("branch:" + ctx["branch"] if ctx.get("branch") else "repo")
-            cb.record_hook_denial(ctx["git_common_dir"], scope_key, rule, required_action, tool)
+            cb.hook_api.record_hook_denial(ctx["git_common_dir"], scope_key, rule, required_action, tool)
     except Exception:
         pass
 
@@ -651,29 +651,29 @@ def _pre_edit(payload: dict, args: dict) -> dict:
         return _refuse_state(label)
     target = _join(directory, target)
     cb, ctx = _swarm_at(target)
-    if ctx is None or not cb.has_swarm_state(ctx["git_common_dir"]):
+    if ctx is None or not cb.state.has_swarm_state(ctx["git_common_dir"]):
         return {}
     gitdir, root = ctx["git_common_dir"], ctx["worktree_root"]
     artifacts = _text(payload, "artifactDirectoryPath") or None
     # Prompts, receipts and artifacts are how one gets out of an open breaker.
     for private in {gitdir, ctx["git_dir"]}:
-        if cb.classify_path(target, root, private, artifacts)[1] in ("gitdir", "artifact_dir", "outside_worktree"):
+        if cb.paths.classify_path(target, root, private, artifacts)[1] in ("gitdir", "artifact_dir", "outside_worktree"):
             return {}
     info = _inspect(cb, ctx)
     # The breaker of the repository is about the Claude CLI, and says nothing against an edit.
     breaker = _blocking_breaker(cb, gitdir, info, with_repo=False)
     if breaker is not None:
-        return _deny(cb.format_breaker_directive(breaker))
+        return _deny(cb.messages.format_breaker_directive(breaker))
     active, guard = info["slice"] or info.get("settled") or {}, info.get("guard")
     # A T1 slice asks for no run, but its change may be none of T1 any more, also when a review has closed the slice
     # meanwhile. No command is asked that: it takes git.
-    may_outgrow = bool(active) and not active.get("routed") and cb.tier_rank(active.get("tier") or "") < cb.ROUTED_MIN_TIER
-    if not guard and not may_outgrow or not cb.classify_path(target, root, gitdir, artifacts, active.get("test_paths"))[0]:
+    may_outgrow = bool(active) and not active.get("routed") and cb.core.tier_rank(active.get("tier") or "") < cb.core.ROUTED_MIN_TIER
+    if not guard and not may_outgrow or not cb.paths.classify_path(target, root, gitdir, artifacts, active.get("test_paths"))[0]:
         return {}
     if not guard:  # nothing is stored about it: whoever takes back what was too much may go on
-        guard = cb.floor_guard(gitdir, ctx, info, target)
+        guard = cb.hook_api.floor_guard(gitdir, ctx, info, target)
     elif info["routing_required"]:  # from now on, lowering the tier in the slice file does not help any more
-        cb.record_guard_touch(gitdir, ctx["branch"], info["slice"], lock_timeout=LOCK_TIMEOUT, cwd=root)
+        cb.hook_api.record_guard_touch(gitdir, ctx["branch"], info["slice"], lock_timeout=LOCK_TIMEOUT, cwd=root)
     return _deny(guard["message"]) if guard else {}
 
 
@@ -683,10 +683,10 @@ def _pre_swarm(payload: dict, args: dict) -> dict:
         return {}
     cb = _breaker()
     ctx = _session_context(cb, payload, cwd)
-    if ctx is None or not cb.has_slices(ctx["git_common_dir"]):
+    if ctx is None or not cb.slices.has_slices(ctx["git_common_dir"]):
         return {}
     reason = "Swarm model %s differs from the locked default %s and requires user approval."
-    return _decision("ask", reason % (cb.sanitize_message_token(model), SWARM_MODEL))
+    return _decision("ask", reason % (cb.core.sanitize_message_token(model), SWARM_MODEL))
 
 
 def _pre_command(payload: dict, args: dict) -> dict:
@@ -990,7 +990,7 @@ def _judge_claude_run(call: _Call) -> dict:
     if ctx is None:
         return {}
     gitdir, synthetic = ctx["git_common_dir"], call.env.get("AHOO_SWARM_NO_TELEMETRY") == "1"
-    if synthetic and cb.has_slices(gitdir):
+    if synthetic and cb.slices.has_slices(gitdir):
         return _deny(
             "AHOO_SWARM_NO_TELEMETRY=1 marks a synthetic run, which no circuit breaker counts. This repository has "
             "slices, so its runs are real: call claude-run.sh without that variable.",
@@ -1010,7 +1010,7 @@ def _judge_claude_run(call: _Call) -> dict:
     if synthetic:
         os.environ["AHOO_SWARM_NO_TELEMETRY"] = "1"  # judge the run as what it claims to be
     try:
-        res = cb.check_preflight_decision(
+        res = cb.preflight.check_preflight_decision(
             gitdir, role, branch=branch, slice_id=slice_id, cwd=directory, base_ref=base, resume=resume,
             slice_path=joined_slice if joined_slice and os.path.isfile(joined_slice) else "", own_run=own_run,
         )
@@ -1031,7 +1031,7 @@ def _judge_claude_run(call: _Call) -> dict:
 def _branch_breaker(cb, ctx: dict, branch: str) -> dict | None:
     """The breaker that holds `branch`, checked out or not. That of the repository holds every one."""
     gitdir = ctx["git_common_dir"]
-    info = _inspect(cb, ctx) if branch == ctx["branch"] else cb.inspect_scope(gitdir, branch=branch)
+    info = _inspect(cb, ctx) if branch == ctx["branch"] else cb.hook_api.inspect_scope(gitdir, branch=branch)
     return _blocking_breaker(cb, gitdir, info, with_repo=True)
 
 
@@ -1039,14 +1039,14 @@ def _judge_ship(call: _Call) -> dict:
     """ship-gate.sh reads main-broken.json itself, and knows the base that it has to be compared with."""
     cb, ctx = _swarm_at(call.cwd)
     breaker = _branch_breaker(cb, ctx, ctx["branch"]) if ctx else None
-    return _deny(cb.format_breaker_directive(breaker)) if breaker else {}
+    return _deny(cb.messages.format_breaker_directive(breaker)) if breaker else {}
 
 
 def _judge_claude(call: _Call) -> dict:
     args = call.argv[1:]
     headless = any(a in ("-p", "--print", "--bare", "--bg") or a.startswith("--print=") for a in args)
     cb, ctx = _swarm_at(call.cwd) if headless or "ultrareview" in args else (None, None)
-    if ctx is None or not cb.has_slices(ctx["git_common_dir"]):
+    if ctx is None or not cb.slices.has_slices(ctx["git_common_dir"]):
         return {}
     if headless:
         return _deny(
@@ -1082,7 +1082,7 @@ def _git_places(call: _Call, opts: list) -> tuple[str, str, str]:
 def _git_context(cb, places: tuple) -> dict | None:
     git_dir, target, work_tree = places
     if os.path.isabs(git_dir) and os.path.isfile(os.path.join(git_dir, "HEAD")):
-        return cb.context_of_git_dir(git_dir, work_tree)
+        return cb.gitctx.context_of_git_dir(git_dir, work_tree)
     # It may be the file `.git` of a linked worktree as well.
     return _context(cb, git_dir) if git_dir else _context(cb, target) or _context(cb, work_tree)
 
@@ -1117,14 +1117,14 @@ def _judge_push(cb, call: _Call, args: list, places: tuple, moves_hooks: bool) -
         return {}
     gitdir, words = ctx["git_common_dir"], [arg for arg in args if not arg.startswith("-")]
     sides = [re.split(r"[~^]|@\{", side)[0] for word in words for side in word.lstrip("+").split(":")]
-    names = [cb.norm_branch(re.sub(r"\Aheads/", "", side)) for side in sides if _is_literal(side)]
+    names = [cb.gitctx.norm_branch(re.sub(r"\Aheads/", "", side)) for side in sides if _is_literal(side)]
     breaker = next(filter(None, (_branch_breaker(cb, ctx, name) for name in dict.fromkeys([ctx["branch"], *names]))), None)
     # Every branch, or one that nobody here knows.
     is_open = any(arg.startswith(("--al", "--mir", "--br")) or arg in (":", "+:") or re.search(r"[*$`]", arg) for arg in args)
     if breaker is None and is_open:
-        breaker = next((b for b in cb.list_open_breakers(gitdir) if b["level"] == "block" and not b["corrupt"]), None)
+        breaker = next((b for b in cb.view.list_open_breakers(gitdir) if b["level"] == "block" and not b["corrupt"]), None)
     if breaker is not None:
-        return _deny(cb.format_breaker_directive(breaker))
+        return _deny(cb.messages.format_breaker_directive(breaker))
     broken = _main_broken_lines(gitdir)
     if broken and call.env.get("AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX") != "1":
         return _deny(
@@ -1132,7 +1132,7 @@ def _judge_push(cb, call: _Call, args: list, places: tuple, moves_hooks: bool) -
             "Next: wait until its owner has mended it. Only for the push that mends it, ship the fix with "
             "AHOO_SWARM_ALLOW_MAIN_BROKEN_FIX=1 ship.sh ..."
         )
-    if not cb.has_swarm_state(gitdir):
+    if not cb.state.has_swarm_state(gitdir):
         return {}
     is_bypass = moves_hooks or any(arg.startswith("--no-ver") for arg in args)
     return _deny(
@@ -1192,9 +1192,9 @@ def _is_default_branch(cb, gitdir: str, branch: str) -> bool:
     if branch in _DEFAULT_BRANCHES:
         return True
     head = os.fsdecode(_head(os.path.join(gitdir, "refs", "remotes", "origin", "HEAD"))).strip()
-    name = cb.norm_branch(head[len("ref:") :]) if head.startswith("ref:") else ""
+    name = cb.gitctx.norm_branch(head[len("ref:") :]) if head.startswith("ref:") else ""
     # With the reftable format there is no such file, and only git knows.
-    return branch == (name or cb.norm_branch(_origin_head(cb, gitdir)))
+    return branch == (name or cb.gitctx.norm_branch(_origin_head(cb, gitdir)))
 
 
 def _origin_head(cb, gitdir: str) -> str:
@@ -1204,7 +1204,7 @@ def _origin_head(cb, gitdir: str) -> str:
     command = ["git", "--git-dir", gitdir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]
     pipes = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
     try:
-        proc = subprocess.run(command, env=cb._git_env(), timeout=2, **pipes)
+        proc = subprocess.run(command, env=cb.gitctx._git_env(), timeout=2, **pipes)
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
     return proc.stdout.decode("utf-8", "surrogateescape").strip() if proc.returncode == 0 else ""
@@ -1298,10 +1298,10 @@ def pre_invocation(payload: dict) -> dict:
         return {}
     cb = _breaker()
     ctx = _session_context(cb, payload, cwd)
-    if ctx is None or not cb.has_swarm_state(ctx["git_common_dir"]):
+    if ctx is None or not cb.state.has_swarm_state(ctx["git_common_dir"]):
         return {}
     gitdir, branch = ctx["git_common_dir"], ctx["branch"]
-    scope, found = _inspect(cb, ctx), cb.list_open_breakers(gitdir)
+    scope, found = _inspect(cb, ctx), cb.view.list_open_breakers(gitdir)
     # The branch, the slice that is active on it, which may have a breaker of its own, and the scopes whose stopped
     # commits it carries.
     own_keys = {scope["scope_key"]}
@@ -1309,7 +1309,7 @@ def pre_invocation(payload: dict) -> dict:
     if scope["slice"] is not None:
         slice_key = "slice:" + scope["slice"]["slice_id"]
         own_keys.add(slice_key)
-        own_files.add(cb.scope_path(gitdir, slice_key))
+        own_files.add(cb.state.scope_path(gitdir, slice_key))
 
     def is_own(b: dict) -> bool:
         return b["scope_key"] in own_keys or b["breaker_file"] in own_files
@@ -1422,7 +1422,7 @@ def _save_conversation(candidates: list[str], conversations: dict, conversation:
     data = (json.dumps({"schema": 1, "conversations": kept}) + "\n").encode()
     for path in candidates:
         try:
-            _breaker().atomic_write(path, data, 0o600)
+            _breaker().core.atomic_write(path, data, 0o600)
             return True
         except OSError:
             continue

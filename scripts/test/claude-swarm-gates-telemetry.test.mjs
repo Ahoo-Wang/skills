@@ -1804,10 +1804,12 @@ def load(name, file):
     sys.modules[name] = module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-cb, telemetry = load("cb", sys.argv[1]), load("telemetry", sys.argv[2])
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import cb.state
+telemetry = load("telemetry", sys.argv[2])
 temp = tempfile.gettempdir()
 places = ["/tmp", "/tmp/x/.git", "/tmpfoo/.git", "/private/tmp/x", "/var/folders/a/b/T/x", "/var/foldersx", "/srv/work/.git", "/", temp, temp + "/x", sys.argv[3] + "/x"]
-found = {place: [cb._is_temp_path(place), telemetry.is_temp_path(place)] for place in places}
+found = {place: [cb.state._is_temp_path(place), telemetry.is_temp_path(place)] for place in places}
 mirrors = []
 for state in (None, "", "/srv/state"):
     for home in (None, "", "/srv/home", "/tmp/home"):
@@ -1816,7 +1818,7 @@ for state in (None, "", "/srv/state"):
             if value is not None:
                 os.environ[name] = value
         for gitdir in ("/srv/work/.git", "/tmp/work/.git"):
-            mirrors.append([state, home, gitdir, cb._mirror_dir(gitdir), telemetry.mirror_dir(gitdir)])
+            mirrors.append([state, home, gitdir, cb.state._mirror_dir(gitdir), telemetry.mirror_dir(gitdir)])
 print(json.dumps([temp, found, mirrors]))
 `;
     const scratch = path.join(TMP, "scratch"); // a TMPDIR of its own
