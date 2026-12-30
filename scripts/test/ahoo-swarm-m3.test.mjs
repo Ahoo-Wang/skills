@@ -26,11 +26,11 @@ const LAYERS = {
   "ship_cli.py": 6,
 };
 const M3_MODULES = {
-  "forge.py": [3, 560],
-  "ship_scan.py": [3, 350],
+  "forge.py": [3, 590],
+  "ship_scan.py": [3, 370],
   "outcome.py": [4, 240],
-  "ship.py": [5, 410],
-  "migrate.py": [5, 310],
+  "ship.py": [5, 480],
+  "migrate.py": [5, 360],
   "ship_cli.py": [6, 220],
 };
 const M3_SCHEMAS = ["outcome.schema.json", "plan.schema.json", "shipped.schema.json"];

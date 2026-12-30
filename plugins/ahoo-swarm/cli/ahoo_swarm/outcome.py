@@ -25,6 +25,16 @@ class DeliveryLedger:
         return [entry for entry in self.receipts if entry["kind"] == kind]
 
 
+def ensure_store_dirs(store: receipts.Store, *subfolders: str) -> str:
+    """Create state root -> repos -> repo folder -> subfolders level-by-level with 0700 permissions."""
+    private_dir(store.root, readable=True)
+    private_dir(os.path.dirname(store.folder))
+    cur = private_dir(store.folder)
+    for name in subfolders:
+        cur = private_dir(os.path.join(cur, name))
+    return cur
+
+
 def delivery_dir(store: receipts.Store) -> str:
     return os.path.join(store.folder, "ship-receipts")
 
@@ -138,7 +148,8 @@ def _build_forge_outcome(key: tuple, group: list, info: forge.PrOutcomeInfo) -> 
     }
 
 
-def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge | None = None) -> dict:
+def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge | None = None,
+                  host_aliases: dict | None = None) -> dict:
     """Query forge for every shipped PR lacking a terminal outcome receipt and write immutable outcome receipts."""
     ledger = load_delivery(store)
     if ledger.corrupt:
@@ -152,20 +163,23 @@ def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge 
         for r in ledger.of("outcome")
         if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")
     }
-    adapters: dict = {}
-    written, still_open = [], 0
+    adapters, written, errors, still_open = {}, [], [], 0
     for key, group in grouped.items():
         if key in terminal:
             continue
         forge_name, forge_repo, pr_number = key
-        client = adapter or adapters.setdefault(forge_name, forge.open_forge(repo.root, name=forge_name))
-        info = client.query_pr_outcome(pr_number, forge_repo)
+        try:
+            client = adapter or adapters.setdefault(forge_name, forge.open_forge(repo.root, name=forge_name, host_aliases=host_aliases))
+            info = client.query_pr_outcome(pr_number, forge_repo)
+        except SwarmError as error:
+            errors.append("PR #%d (%s): %s" % (pr_number, forge_name, error))
+            continue
         if info.state == "OPEN":
             still_open += 1
             continue
-        body = _build_forge_outcome(key, group, info)
-        written.append(append_delivery(store, "outcome", None, body))
-    return {"synced": len(written), "already_terminal": len(terminal), "still_open": still_open, "receipts": written}
+        written.append(append_delivery(store, "outcome", None, _build_forge_outcome(key, group, info)))
+    return {"synced": len(written), "already_terminal": len(terminal), "still_open": still_open,
+            "receipts": written, "errors": errors}
 
 
 def _clean_opt(value: str | None) -> str | None:

@@ -188,14 +188,36 @@ def _probe_host_in_gt(root: str, host: str) -> bool:
     return False
 
 
-def detect_forge_name(root: str, push_url: str | None = None) -> str:
+def _resolve_ssh_host(root: str, host: str) -> str:
+    ssh = proc.find_binary("ssh")
+    if not ssh or not host:
+        return host
+    code, out, _ = proc.capture([ssh, "-G", host], root, _env_for_forge(), timeout=5.0)
+    if code != 0:
+        return host
+    for line in out.decode("utf-8", "replace").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "hostname":
+            return parts[1].strip().lower() or host
+    return host
+
+
+def _resolve_host(root: str, push_url: str | None, host_aliases: dict | None) -> str:
+    url = push_url if push_url is not None else gitio.line(root, "remote", "get-url", "origin", user_config=True)
+    raw = _host_of_url(url)
+    if not raw:
+        return ""
+    aliases = {k.lower(): v.lower() for k, v in (host_aliases or {}).items()}
+    return aliases.get(raw, _resolve_ssh_host(root, raw))
+
+
+def detect_forge_name(root: str, push_url: str | None = None, host_aliases: dict | None = None) -> str:
     override = (os.environ.get("AHOO_SWARM_FORGE") or "").strip().lower()
     if override:
         if override in ("github", "gitea"):
             return override
         raise SwarmError("usage", "unsupported AHOO_SWARM_FORGE=%s (expected github or gitea)" % override)
-    url = push_url if push_url is not None else gitio.line(root, "remote", "get-url", "origin", user_config=True)
-    host = _host_of_url(url)
+    host = _resolve_host(root, push_url, host_aliases)
     if not host or host in ("github.com", "ssh.github.com") or host.endswith(".github.com"):
         return "github"
     if host == "gitea.com" or host.endswith(".gitea.com"):
@@ -290,7 +312,7 @@ class GitHubForge(Forge):
         return tuple(names), len(objs) < expected
 
     def list_open_prs_with_files(self, base_branch: str, exclude_branch: str | None = None, limit: int = 500) -> list:
-        fields = "number,headRefName,headRefOid,changedFiles,files"
+        fields = "number,headRefName,headRefOid,isCrossRepository,changedFiles,files"
         raw = self._must(["pr", "list", "--state", "open", "--base", base_branch, "--limit", str(limit), "--json", fields], "gh pr list")
         rows = _parse_one_json(raw, "gh pr list")
         if not isinstance(rows, list):
@@ -298,7 +320,7 @@ class GitHubForge(Forge):
         slug, found = None, []
         for row in rows:
             head = str(row.get("headRefName") or "")
-            if exclude_branch and head == exclude_branch:
+            if exclude_branch and head == exclude_branch and not bool(row.get("isCrossRepository")):
                 continue
             inline = [item.get("path") for item in (row.get("files") or []) if isinstance(item, dict) and item.get("path")]
             expected = int(row.get("changedFiles") or len(inline))
@@ -383,7 +405,7 @@ class GitHubForge(Forge):
         commits = data.get("commits")
         commit_count = len(commits) if isinstance(commits, list) else None
         rollup = data.get("statusCheckRollup")
-        if isinstance(rollup, list):
+        if isinstance(rollup, list) and rollup:
             failures, cancelled, pending = self._classify_checks(rollup)
             return PrOutcomeInfo(pr_number, state, str(data.get("headRefOid") or ""), data.get("mergedAt") or None,
                                  commit_count, failures, cancelled, pending, True)
@@ -526,26 +548,29 @@ class GiteaForge(Forge):
         if code != 0:
             return None, None, None, False
         data = _parse_one_json(out, "gt commit status")
-        if not isinstance(data, dict):
-            return None, None, None, False
-        statuses = data.get("statuses")
-        if statuses is None:
-            statuses = []
-        if not isinstance(statuses, list):
+        statuses = data.get("statuses") if isinstance(data, dict) else None
+        if not isinstance(statuses, list) or not statuses:
             return None, None, None, False
         failures = sum(1 for s in statuses if isinstance(s, dict) and str(s.get("status") or "").lower() in ("failure", "error"))
         pending = sum(1 for s in statuses if isinstance(s, dict) and str(s.get("status") or "").lower() == "pending")
         return failures, 0, pending, True
 
+    def _paginated_commits(self, repo_slug: str, pr_number: int) -> int | None:
+        code, out, _ = self._run(["api", "--paginate", "repos/%s/pulls/%d/commits" % (repo_slug, pr_number)])
+        if code != 0:
+            return None
+        pages = _parse_json_stream(out)
+        if not pages or any(page is not None and not isinstance(page, list) for page in pages):
+            return None
+        return sum(len(page) for page in pages if isinstance(page, list))
+
     def query_pr_outcome(self, pr_number: int, repo_slug: str) -> PrOutcomeInfo:
         pr = self.view_pr(pr_number)
-        code, out, _ = self._run(["api", "repos/%s/pulls/%d/commits" % (repo_slug, pr_number)])
-        commits = _parse_one_json(out, "gt pr commits") if code == 0 else None
-        commit_count = len(commits) if isinstance(commits, list) else None
+        commit_count = self._paginated_commits(repo_slug, pr_number)
         failures, cancelled, pending, known = self._commit_statuses(repo_slug, pr.head_sha)
         return PrOutcomeInfo(pr_number, pr.state, pr.head_sha, pr.merged_at, commit_count, failures, cancelled, pending, known)
 
 
-def open_forge(root: str, push_url: str | None = None, name: str | None = None) -> Forge:
-    kind = name or detect_forge_name(root, push_url)
+def open_forge(root: str, push_url: str | None = None, name: str | None = None, host_aliases: dict | None = None) -> Forge:
+    kind = name or detect_forge_name(root, push_url, host_aliases=host_aliases)
     return GitHubForge(root) if kind == "github" else GiteaForge(root)

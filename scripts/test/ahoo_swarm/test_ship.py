@@ -347,6 +347,71 @@ class ShipTests(ShipRepoCase):
         self.assertTrue(any("--disable-auto" in argv for argv in calls))
         self.assertTrue(any(argv[:2] == ["pr", "comment"] for argv in calls))
 
+    def test_consent_and_main_broken_receipts_do_not_crash_ship_and_tags_not_pushed(self):
+        # F1 + F8: consent (subject=None) and cleared main_broken (subject=None) must not crash ship,
+        # and push.followTags=true with an annotated local tag must NOT push the tag.
+        _, store = self.store()
+        store.append("consent", None, {
+            "action": "granted", "backend": "claude", "destination": "anthropic:signed-in",
+            "confirmation": {"method": "tty", "at_ns": base.now_ns()},
+        })
+        store.append("main_broken", None, {
+            "action": "cleared", "target_ref": "refs/remotes/origin/main", "reason": "main green again now",
+        })
+        self.approve_head()
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "config", "push.followTags", "true")
+        self._git(self.repo, "tag", "-a", "v0-private-tag", "-m", "unscanned tag")
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+        plan = self.run_ship(
+            "ship", "--base", "main", "--title", "Clean PR", "--body-file", self.body_file,
+            "--label", "bug", "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
+        )
+        self.assertEqual(plan.code, 0, str(plan))
+        plan_obj = plan.result()
+        self.assertEqual(plan_obj["labels"], ["bug"])
+        # Drift on labels must be rejected (F13).
+        bad_label = self.run_ship(
+            "ship", "--base", "main", "--title", "Clean PR", "--body-file", self.body_file,
+            "--label", "other", "--expect-head", head, "--expect-plan", plan_obj["plan_digest"],
+            forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
+        )
+        self.assertEqual(bad_label.error, "plan_drift")
+        exec_ran = self.run_ship(
+            "ship", "--base", "main", "--title", "Clean PR", "--body-file", self.body_file,
+            "--label", "bug", "--expect-head", head, "--expect-plan", plan_obj["plan_digest"], "--json",
+            forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
+        )
+        self.assertEqual(exec_ran.code, 0, str(exec_ran))
+        self.assertEqual(self._git(self.remote, "tag", "-l"), "")
+
+    def test_auto_merge_failure_still_writes_shipped_receipt(self):
+        # F6: if gh pr merge --auto fails after push, shipped receipt is still written with merge_mode=auto_merge_failed.
+        self.approve_head()
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        rules = [
+            rule if rule.get("prefix", [None, None])[:2] != ["pr", "merge"] or "--auto" not in rule.get("prefix", [])
+            else {"tool": "gh", "prefix": ["pr", "merge", "42", "--auto"], "exit": 1, "stderr": "auto-merge disabled in repo"}
+            for rule in self._gh_rules(head)
+        ]
+        fdir = install_fake_forge(self, rules, tools=("gh",))
+        plan = self.run_ship(
+            "ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge", "--json",
+            forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
+        ).result()
+        exec_ran = self.run_ship(
+            "ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge",
+            "--expect-head", head, "--expect-plan", plan["plan_digest"],
+            forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
+        )
+        self.assertNotEqual(exec_ran.code, 0)
+        self.assertFalse(exec_ran.done["retryable"])
+        self.assertIsNotNone(exec_ran.done["receipt"])
+        _, store = self.store()
+        ships = outcome.load_delivery(store).of("shipped")
+        self.assertEqual(len(ships), 1)
+        self.assertEqual(ships[0]["body"]["merge_mode"], "auto_merge_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

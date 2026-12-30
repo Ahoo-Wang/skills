@@ -42,8 +42,9 @@ class MigrateTests(sup.RepoCase):
         self.put(hook, legacy_hook_text(), 0o755)
         self.put(chained, "#!/bin/sh\necho user-hook\n", 0o750)
         self.put(os.path.join(self.repo, ".husky", "pre-push"), "#!/bin/sh\n" + migrate.HOOK_DELEGATE + "\n", 0o755)
-        self.put(os.path.join(repo.common_dir, "collab", "breakers", "feat-x.json"),
-                 json.dumps({"branch": "feat/x", "findings_ledger": [{"id": "F1", "status": "open"}]}))
+        self.put(os.path.join(repo.common_dir, "collab", "breakers", "branch-feat-x.json"),
+                 json.dumps({"scope_key": "branch:feat/x", "aliases": ["branch:feat/x"], "breaker": None,
+                             "findings_ledger": {"f1": {"id": "F1", "status": "open"}}}))
         self.put(os.path.join(self.config, "private-denylist.txt"), "secret-word\n")
         self.put(os.path.join(self.config, "leak-allowlist.txt"), "0123456789abcdef\n")
 
@@ -119,6 +120,38 @@ class MigrateTests(sup.RepoCase):
         self.assertFalse(os.path.exists(hook))
         self.assertFalse(os.path.exists(collab))
         self.assertTrue(os.path.isdir(os.path.join(applied["backup_dir"], "collab")))
+
+    def test_apply_on_empty_state_dir_keeps_0700_and_restores_symlink_and_detects_tripped_breaker(self):
+        # F4 + F9 + F16: empty state_root stays 0700 so Store.append works; symlink chained hook restored; real cb/state.py breaker detected.
+        repo, store = self._store()
+        hook = os.path.join(repo.common_dir, "hooks", "pre-push")
+        chained = os.path.join(repo.common_dir, "hooks", migrate.CHAINED_NAME)
+        target_script = self.put("my-hook.sh", "#!/bin/sh\necho linked\n", 0o755)
+        self.put(hook, legacy_hook_text(), 0o755)
+        os.symlink(target_script, chained)
+        # Real legacy cb/state.py tripped breaker (non-null breaker, empty findings_ledger).
+        self.put(os.path.join(repo.common_dir, "collab", "breakers", "_repo.json"),
+                 json.dumps({"scope_key": "_repo", "breaker": {"level": "block", "required_action": "stop"}, "findings_ledger": {}}))
+        info = migrate.inspect_repo(repo)
+        self.assertEqual(info["chained_kind"], "symlink")
+        self.assertEqual(len(info["open_findings"]), 1)
+        self.assertRaisesCode("open_legacy_findings", migrate.apply_migration, repo, store,
+                              ["migrate", "--apply", "--remove-collab"], remove_collab=True)
+        # Apply on a completely fresh state dir under umask 022, then verify Store.append works!
+        fresh_state = os.path.join(self.tmp, "fresh-state")
+        fresh_store = receipts.Store(store.repo_id, root=fresh_state)
+        old_umask = os.umask(0o022)
+        try:
+            with mock.patch("ahoo_swarm.waive.ask_terminal", return_value=True):
+                migrate.apply_migration(repo, fresh_store, ["migrate", "--apply"])
+        finally:
+            os.umask(old_umask)
+        self.assertTrue(os.path.islink(hook))
+        self.assertEqual(os.readlink(hook), target_script)
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.dirname(fresh_store.folder)).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(fresh_store.folder).st_mode), 0o700)
+        # Subsequent Store.append succeeds with zero state_unwritable error.
+        fresh_store.append("main_broken", None, {"action": "cleared", "target_ref": "refs/remotes/origin/main", "reason": "verified clean now"})
 
 
 if __name__ == "__main__":

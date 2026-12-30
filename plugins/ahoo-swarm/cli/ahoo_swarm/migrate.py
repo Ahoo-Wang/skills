@@ -10,8 +10,8 @@ import shutil
 import stat
 import time
 
-from ahoo_swarm import base, gitio, receipts, waive
-from ahoo_swarm.base import account_home, config_dir, parse_json, private_dir
+from ahoo_swarm import base, gitio, outcome, receipts, waive
+from ahoo_swarm.base import account_home, config_dir, parse_json
 from ahoo_swarm.forge import DeliveryError
 
 HOOK_MARKER = "# ahoo-claude-swarm pre-push gate v1"
@@ -152,9 +152,21 @@ def _is_branch_merged(repo: gitio.Repo, branch: str, base_tip: str) -> bool:
     return gitio.attempt(repo.root, "merge-base", "--is-ancestor", branch_tip, base_tip)[0] == 0
 
 
+def _branch_from_scope(data: dict) -> str | None:
+    if isinstance(data.get("branch"), str) and data["branch"]:
+        return data["branch"]
+    candidates = [data.get("scope_key")] + (data.get("aliases") if isinstance(data.get("aliases"), list) else [])
+    for item in candidates:
+        if isinstance(item, str) and item.startswith("branch:") and len(item) > len("branch:"):
+            return item[len("branch:"):]
+    return None
+
+
 def _ledger_open_count(data: dict) -> int:
     ledger = data.get("findings_ledger")
-    entries = list(ledger.values()) if isinstance(ledger, dict) else (ledger if isinstance(ledger, list) else [])
+    if ledger is not None and not isinstance(ledger, (dict, list)):
+        return 1
+    entries = list(ledger.values()) if isinstance(ledger, dict) else (ledger or [])
     if not entries:
         return int(data.get("open_blocking") or 0)
     return sum(1 for item in entries if isinstance(item, dict) and str(item.get("status") or "open").lower() == "open")
@@ -167,12 +179,12 @@ def _breaker_status(path: str, name: str) -> dict | None:
     except (OSError, ValueError):
         return {"file": name, "branch": None, "open_findings": 1, "unreadable": True}
     if not isinstance(data, dict):
-        return None
+        return {"file": name, "branch": None, "open_findings": 1, "unreadable": True}
     open_count = _ledger_open_count(data)
-    tripped = bool(data.get("tripped") or data.get("blocking") or data.get("state") == "open")
+    tripped = bool(data.get("breaker") is not None or data.get("tripped") or data.get("blocking") or data.get("state") == "open")
     if open_count <= 0 and not tripped:
         return None
-    branch = str(data.get("branch") or "") or None
+    branch = None if name == "_repo.json" else _branch_from_scope(data)
     return {"file": name, "branch": branch, "open_findings": max(open_count, 1), "unreadable": False}
 
 
@@ -201,6 +213,17 @@ def _preserved_user_configs() -> list:
     return found
 
 
+def _inspect_chained(path: str) -> tuple:
+    if not os.path.lexists(path):
+        return "absent", None
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink", None
+    if stat.S_ISREG(info.st_mode):
+        return "file", oct(stat.S_IMODE(info.st_mode))
+    return "other", None
+
+
 def inspect_repo(repo: gitio.Repo) -> dict:
     """Read-only inspection of legacy `ahoo-claude-swarm` artifacts in this repository."""
     hooks_dir = os.path.join(repo.common_dir, "hooks")
@@ -208,8 +231,7 @@ def inspect_repo(repo: gitio.Repo) -> dict:
     chained_path = os.path.join(hooks_dir, CHAINED_NAME)
     collab_dir = os.path.join(repo.common_dir, "collab")
     hook_status = _classify_hook(hook_path)
-    chained_present = os.path.isfile(chained_path) and not os.path.islink(chained_path)
-    chained_mode = stat.S_IMODE(os.lstat(chained_path).st_mode) if chained_present else None
+    chained_kind, chained_mode = _inspect_chained(chained_path)
     delegates = _find_shared_delegates(repo)
     collab_present = os.path.isdir(collab_dir)
     open_findings = _open_breaker_findings(repo, collab_dir) if collab_present else []
@@ -217,6 +239,8 @@ def inspect_repo(repo: gitio.Repo) -> dict:
     warnings = []
     if hook_status in ("legacy_modified", "foreign", "symlink"):
         warnings.append("pre-push hook is %s; migrate --apply will refuse to overwrite it" % hook_status)
+    if chained_kind == "other":
+        warnings.append("%s is neither a regular file nor a symlink; migrate --apply will refuse" % chained_path)
     if delegates:
         warnings.append("shared/Husky pre-push delegate found (%s); remove the legacy delegate line manually" % ", ".join(delegates))
     if open_findings:
@@ -224,7 +248,8 @@ def inspect_repo(repo: gitio.Repo) -> dict:
         warnings.append("unmerged legacy collab/breakers have open findings: %s" % names)
     return {
         "hook_path": hook_path, "hook_status": hook_status,
-        "chained_path": chained_path if chained_present else None, "chained_mode": oct(chained_mode) if chained_mode is not None else None,
+        "chained_path": chained_path if chained_kind != "absent" else None,
+        "chained_kind": chained_kind, "chained_mode": chained_mode,
         "shared_delegates": delegates, "collab_dir": collab_dir if collab_present else None,
         "open_findings": open_findings, "preserved_configs": preserved,
         "warnings": warnings, "uninstall_reminder": UNINSTALL_CMD,
@@ -233,7 +258,9 @@ def inspect_repo(repo: gitio.Repo) -> dict:
 
 def _copy_to_backup(backup_dir: str, src: str, name: str) -> None:
     dst = os.path.join(backup_dir, name)
-    if os.path.isdir(src):
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    elif os.path.isdir(src):
         shutil.copytree(src, dst, symlinks=True)
     else:
         shutil.copy2(src, dst)
@@ -245,6 +272,8 @@ def _validate_apply(info: dict, remove_collab: bool, force_remove_collab: bool) 
         raise DeliveryError("hook_modified", "pre-push hook at %s is %s; refusing to overwrite user changes" % (info["hook_path"], hook_status))
     if hook_status == "foreign" and info["chained_path"]:
         raise DeliveryError("hook_modified", "pre-push hook at %s is not the legacy gate; refusing to overwrite with chained hook" % info["hook_path"])
+    if info["chained_kind"] == "other":
+        raise DeliveryError("hook_modified", "chained hook %s is not a file or symlink" % info["chained_path"])
     if remove_collab and info["open_findings"] and not force_remove_collab:
         raise DeliveryError("open_legacy_findings", "refusing to delete .git/collab with open findings on unmerged branches; pass --force-remove-collab to override")
     actions = []
@@ -257,7 +286,11 @@ def _validate_apply(info: dict, remove_collab: bool, force_remove_collab: bool) 
 
 def _apply_hook_change(info: dict, backup_dir: str) -> str:
     _copy_to_backup(backup_dir, info["hook_path"], "pre-push")
-    if info["chained_path"]:
+    if info["chained_kind"] == "symlink":
+        _copy_to_backup(backup_dir, info["chained_path"], CHAINED_NAME)
+        os.replace(info["chained_path"], info["hook_path"])
+        return "restored symlink pre-push from %s" % CHAINED_NAME
+    if info["chained_kind"] == "file":
         mode = stat.S_IMODE(os.lstat(info["chained_path"]).st_mode)
         _copy_to_backup(backup_dir, info["chained_path"], CHAINED_NAME)
         os.replace(info["chained_path"], info["hook_path"])
@@ -279,7 +312,7 @@ def apply_migration(repo: gitio.Repo, store: receipts.Store, argv: list, *,
     )
     confirmation = waive.confirm(argv, summary, repo.root)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
-    backup_dir = private_dir(os.path.join(private_dir(os.path.join(store.folder, "migration-backups")), stamp))
+    backup_dir = outcome.ensure_store_dirs(store, "migration-backups", stamp)
     applied = []
     if info["hook_status"] == "legacy_unmodified":
         applied.append(_apply_hook_change(info, backup_dir))

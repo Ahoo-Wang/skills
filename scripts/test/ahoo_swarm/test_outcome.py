@@ -116,7 +116,7 @@ class OutcomeTests(sup.RepoCase):
                 "head_sha": sha, "head_repo": "org/app", "url": "https://gitea.example/org/app/pulls/7",
                 "merged_at": "2026-12-30T04:00:00Z",
             }},
-            {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/pulls/7/commits"], "stdout": [{"sha": sha}]},
+            {"tool": "gt", "prefix": ["--no-input", "api", "--paginate", "repos/org/app/pulls/7/commits"], "stdout": [{"sha": sha}]},
             {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/commits/%s/status" % sha],
              "stdout": {"statuses": [{"status": "success"}]}},
         ], tools=("gt",))
@@ -139,6 +139,28 @@ class OutcomeTests(sup.RepoCase):
         self.assertEqual(human["root_cause"], "missing edge guard")
         self.assertIsNone(human["terminal_state"])
         self.assertIsNone(human["first_push_green"])
+
+    def test_outcome_sync_isolates_errors_and_empty_checks_is_unknown(self):
+        # F14: one unreadable PR does not stop syncing later PRs; empty statusCheckRollup yields first_push_green=None.
+        repo, store = self._store()
+        sha = gitio.load_subject(repo, "main").head
+        self._write_shipped(store, repo, pr_number=201, forge_name="github", head_sha=sha)
+        self._write_shipped(store, repo, pr_number=202, forge_name="github", head_sha=sha)
+        fdir = install_fake_forge(self, [
+            {"tool": "gh", "prefix": ["pr", "view", "201"], "exit": 1, "stderr": "not found"},
+            {"tool": "gh", "prefix": ["pr", "view", "202"], "stdout": {
+                "number": 202, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T05:00:00Z",
+                "commits": [{"oid": sha}], "statusCheckRollup": [],
+            }},
+        ], tools=("gh",))
+        ran = self._run_cli("outcome", "sync", "--json", forge_dir=fdir)
+        self.assertEqual(ran.code, 0, str(ran))
+        res = ran.result()
+        self.assertEqual(res["synced"], 1)
+        self.assertEqual(len(res["errors"]), 1)
+        outs = outcome.load_delivery(store).of("outcome")
+        self.assertEqual(len(outs), 1)
+        self.assertIsNone(outs[0]["body"]["first_push_green"])
 
 
 if __name__ == "__main__":

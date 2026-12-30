@@ -137,24 +137,36 @@ def _hunk_ended(raw_line: bytes, parents: int, new_rem: int) -> bool:
     return b"-" not in markers or bool(markers.strip(b" -"))
 
 
+def _lf_lines(raw: bytes):
+    """Split strictly on LF (0x0A), never bare CR, matching git and leak.scan_text."""
+    pos, end = 0, len(raw)
+    while pos < end:
+        nl = raw.find(b"\n", pos)
+        if nl == -1:
+            yield raw[pos:]
+            return
+        yield raw[pos:nl + 1]
+        pos = nl + 1
+
+
 def _parse_patch(patch: bytes) -> tuple:
     """Hunk-counted parser returning ({(commit, path): Stream}, added_bytes)."""
     streams, added, commit, path = {}, bytearray(), None, None
     in_hunk, parents, old_rem, new_rem, new_line = False, 1, [], 0, 0
-    for raw_line in patch.splitlines(keepends=True):
+    for raw_line in _lf_lines(patch):
         if in_hunk and _hunk_ended(raw_line, parents, new_rem):
             in_hunk = False
         if not in_hunk:
             if raw_line.startswith(b"@@"):
                 parents, old_rem, new_line, new_rem = _start_hunk(raw_line)
-                in_hunk = new_rem > 0 or any(old_rem)
+                in_hunk = new_rem > 0 or any(rem > 0 for rem in old_rem)
             else:
                 commit, path = _parse_header(raw_line, commit, path)
             continue
         if raw_line.startswith(b"\\ "):
             continue
         old_rem, new_rem, new_line = _apply_hunk_line(raw_line, parents, old_rem, new_rem, new_line, commit, path, streams, added)
-        in_hunk = new_rem > 0 or any(old_rem)
+        in_hunk = new_rem > 0 or any(rem > 0 for rem in old_rem)
     if in_hunk and new_rem > 0:
         raise SwarmError("internal", "git patch ended inside a hunk")
     return streams, bytes(added)
@@ -190,7 +202,8 @@ def _parse_added_names(raw: bytes) -> list:
     return files
 
 
-def _build_metadata_streams(commits: list, paths_raw: bytes, branch: str, title: str, body: bytes | None) -> tuple:
+def _build_metadata_streams(commits: list, paths_raw: bytes, branch: str, title: str,
+                            body: bytes | None, labels: tuple = ()) -> tuple:
     streams = []
 
     def add(commit: str | None, label: str, rows: list) -> None:
@@ -200,6 +213,8 @@ def _build_metadata_streams(commits: list, paths_raw: bytes, branch: str, title:
         add(None, "<branch-name>", _lines_of(os.fsencode(branch)))
     if title:
         add(None, "<pr-title>", _lines_of(os.fsencode(title)))
+    if labels:
+        add(None, "<pr-labels>", [os.fsencode(label) for label in labels])
     for commit, rows in commits:
         add(commit, "<commit-identity>", rows[:4])
         add(commit, "<commit-message>", rows[4:])
@@ -309,9 +324,9 @@ def _format_secret_hits(raw_hits: list, added_names: list, file_streams: dict, d
 
 
 def scan_range(repo: gitio.Repo, base_rev: str, head_rev: str, *, branch: str = "", title: str = "",
-               body_file: str | None = None, body_bytes: bytes | None = None) -> ScanReport:
-    """Scan every commit in base_rev..head_rev plus branch, PR title and PR body."""
-    if body_file is not None:
+               body_file: str | None = None, body_bytes: bytes | None = None, labels: tuple = ()) -> ScanReport:
+    """Scan every commit in base_rev..head_rev plus branch, PR title, labels and PR body."""
+    if body_bytes is None and body_file is not None:
         if not os.path.isfile(body_file):
             raise SwarmError("usage", "PR body file not found: %s" % body_file)
         with open(body_file, "rb") as handle:
@@ -326,7 +341,7 @@ def scan_range(repo: gitio.Repo, base_rev: str, head_rev: str, *, branch: str = 
                           "--find-renames", "--cc", "--format=%x1e%H", span, "--")
     file_streams, added_bytes = _parse_patch(patch)
     commits = _parse_commits(commits_raw)
-    meta_streams, meta_bytes = _build_metadata_streams(commits, paths_raw, branch, title, body_bytes)
+    meta_streams, meta_bytes = _build_metadata_streams(commits, paths_raw, branch, title, body_bytes, labels)
     combined = meta_bytes + added_bytes
     findings, warnings, denylist_matched = _check_denylist(combined)
     attr = leak.ere_match([ATTRIBUTION_ERE], combined)

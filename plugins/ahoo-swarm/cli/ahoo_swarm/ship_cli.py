@@ -121,14 +121,16 @@ def _cmd_ship(args) -> tuple:
 
 
 def _cmd_outcome(args) -> tuple:
-    repo, store, _ = _place()
+    repo, store, settings = _place()
     if args.action == "sync":
-        result = outcome.sync_outcomes(repo, store)
+        result = outcome.sync_outcomes(repo, store, host_aliases=settings.get("host_aliases"))
         if args.json:
             _print_json(result)
         else:
-            _show("outcome sync: synced=%d already_terminal=%d still_open=%d" % (
-                result["synced"], result["already_terminal"], result["still_open"]))
+            rows = ["outcome sync: synced=%d already_terminal=%d still_open=%d errors=%d" % (
+                result["synced"], result["already_terminal"], result["still_open"], len(result["errors"]))]
+            rows += ["error: " + err for err in result["errors"]]
+            _show("\n".join(rows))
         return "ok", result["receipts"][-1] if result["receipts"] else None
     if args.pr is None:
         raise SwarmError("usage", "outcome record requires --pr N")

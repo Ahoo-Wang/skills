@@ -1,5 +1,5 @@
 {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"AhooSwarmShipPlan","type":"object","additionalProperties":false,
-"required":["schema_version","repo_id","push_url","forge","forge_repo","branch","target_ref","target_tip","expected_old_remote_sha","head_sha","head_tree","pr_number","pr_action","title_digest","body_digest","effective_risk","review_receipt_ids","gate_receipt_ids","waiver_ids","force_rewrite","auto_merge_requested","overlap_waived","overlaps","warnings","created_ns","expires_ns","plan_digest"],
+"required":["schema_version","repo_id","push_url","forge","forge_repo","branch","target_ref","target_tip","expected_old_remote_sha","head_sha","head_tree","pr_number","pr_action","title_digest","body_digest","labels","effective_risk","review_receipt_ids","gate_receipt_ids","waiver_ids","force_rewrite","auto_merge_requested","overlap_waived","overlaps","warnings","created_ns","expires_ns","plan_digest"],
 "properties":{
  "schema_version":{"const":1},
  "repo_id":{"type":"string","minLength":1},
@@ -16,6 +16,7 @@
  "pr_action":{"type":"string","enum":["create","reuse","update"]},
  "title_digest":{"oneOf":[{"type":"null"},{"$ref":"#/$defs/sha256"}]},
  "body_digest":{"oneOf":[{"type":"null"},{"$ref":"#/$defs/sha256"}]},
+ "labels":{"type":"array","items":{"type":"string"}},
  "effective_risk":{"type":"string","enum":["routine","high"]},
  "review_receipt_ids":{"type":"array","items":{"type":"string","pattern":"^r-[0-9a-f]{16}$"}},
  "gate_receipt_ids":{"type":"array","items":{"type":"string","pattern":"^g-[0-9a-f]{16}$"}},

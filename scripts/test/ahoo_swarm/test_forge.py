@@ -43,6 +43,11 @@ class ForgeDetectTests(sup.RepoCase):
             self.assertEqual(forge.detect_forge_name(self.repo, "https://github.com/org/repo.git"), "gitea")
         with sup.environment(AHOO_SWARM_FORGE="gitlab"):
             self.assertRaisesCode("usage", forge.detect_forge_name, self.repo, "https://github.com/org/repo.git")
+        # Host alias mapping (F15).
+        self.assertEqual(
+            forge.detect_forge_name(self.repo, "git@gh-work:org/repo.git", host_aliases={"gh-work": "github.com"}),
+            "github",
+        )
 
     def test_detect_custom_host_via_cli_auth_and_ambiguous(self):
         folder = install_fake_forge(self, [
@@ -113,7 +118,7 @@ class GiteaForgeTests(sup.RepoCase):
             }},
             {"tool": "gt", "prefix": ["--no-input", "pr", "list", "--state", "open"], "stdout": "null"},
             {"tool": "gt", "prefix": ["--no-input", "pr", "merge", "7", "--squash", "--match-head-commit", sha, "--yes"], "stdout": ""},
-            {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/pulls/7/commits"], "stdout": [{"sha": sha}]},
+            {"tool": "gt", "prefix": ["--no-input", "api", "--paginate", "repos/org/app/pulls/7/commits"], "stdout": [{"sha": sha}]},
             {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/commits/%s/status" % sha],
              "stdout": {"statuses": [{"status": "success"}, {"status": "failure"}]}},
         ], tools=("gt",))

@@ -107,6 +107,28 @@ class ShipScanTests(sup.RepoCase):
         self.put(os.path.join(repo.common_dir, "shallow"), subject.head + "\n")
         self.assertRaisesCode("repo_shallow", ship_scan.scan_range, repo, subject.base, subject.head, branch="feat/x")
 
+    def test_bare_cr_does_not_bypass_scan_and_binary_with_cr_does_not_crash(self):
+        # F2: bare CR followed by space must not corrupt hunk counting or hide the next line's secret.
+        self.commit("cr payload", {
+            "src/cr.txt": b"progress\r next\nTOKEN = '" + FAKE_GH_TOKEN.encode("ascii") + b"'\n",
+            "assets/img.bin": b"\x89PNG\r\n\x1a\n\x00\x0dXYZ\x0dABC\n",
+        })
+        repo = gitio.open_repo(self.repo)
+        subject = gitio.load_subject(repo, "main")
+        report = ship_scan.scan_range(repo, subject.base, subject.head, branch="feat/x")
+        self.assertFalse(report.ok)
+        self.assertIn("github_token", "\n".join(report.findings))
+
+        # Clean binary file with bare CR bytes scans cleanly without crashing.
+        self.commit("clean binary", {
+            "src/cr.txt": b"clean\n",
+            "assets/img.bin": b"\x89PNG\r\n\x1a\n\x00\x0dXYZ\x0dABC\n",
+        })
+        subject2 = gitio.load_subject(repo, "main")
+        # Scan only the last commit (clean binary only).
+        clean = ship_scan.scan_range(repo, subject.head, subject2.head, branch="feat/x")
+        self.assertTrue(clean.ok, str(clean.findings))
+
 
 if __name__ == "__main__":
     unittest.main()

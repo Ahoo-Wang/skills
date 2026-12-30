@@ -42,7 +42,7 @@
    "head_tree":{"$ref":"#/$defs/oid"},
    "prev_remote_sha":{"type":"string","pattern":"^(|[0-9a-f]{40}|[0-9a-f]{64})$"},
    "force_rewrite":{"type":"boolean"},
-   "merge_mode":{"type":"string","enum":["auto_merge_pinned","open_manual"]},
+   "merge_mode":{"type":"string","enum":["auto_merge_pinned","open_manual","auto_merge_failed"]},
    "required_checks":{"type":"array","items":{"type":"string"}},
    "effective_risk":{"type":"string","enum":["routine","high"]},
    "review_receipt_ids":{"type":"array","items":{"type":"string","pattern":"^r-[0-9a-f]{16}$"}},
