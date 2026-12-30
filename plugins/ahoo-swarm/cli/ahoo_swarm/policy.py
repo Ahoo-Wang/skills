@@ -40,6 +40,7 @@ class Situation:
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
     require_architect_for: dict | None = None  # optional target-branch policy from .ahoo-swarm.json
     design_links: list = field(default_factory=list)  # external design-links/*.json records
+    design_cutoff: int = 0  # when the last receipt was written about work of this branch that the target has by now
     change_stats: list = field(default_factory=list)  # list[risk.Change] with exact line counts when available
     new_modules: frozenset = frozenset()  # newly added production units when require_architect_for.new_module is set
     non_default_target: str | None = None  # origin default ref name when target_ref differs from it
@@ -304,28 +305,20 @@ def _architect_triggers(subject: dict, req: dict, new_modules: frozenset) -> lis
     return triggers
 
 
-def _link_matches(link: dict, now: dict, delivered_cutoff: int) -> bool:
-    if link.get("created_ns", 0) <= delivered_cutoff:
-        return False
-    branch = now.get("branch")
-    for impl in link.get("implement_links") or ():
-        if branch and impl.get("branch") == branch:
-            return True
-    if branch and link.get("branch") == branch and link.get("target_ref") in (None, now["target_ref"]):
-        return True
-    commit_shas = {c["sha"] for c in now["commits"]} | {now["head_sha"]}
-    return bool(link.get("head_sha") and link["head_sha"] in commit_shas and link.get("target_ref") in (None, now["target_ref"]))
+def covers(link: dict, now: dict, cutoff: int) -> bool:
+    """Whether a design was made on this branch or on a commit of it, or linked to a run here, for this target and after the last
+    delivery from the branch. `implement` asks the same before there is a change, so of `now` only its place and commits count."""
+    branch, target = now["branch"], link.get("target_ref")
+    is_here = (branch and link.get("branch") == branch) or link.get("head_sha") in {commit["sha"] for commit in now["commits"]}
+    runs = [run for run in link.get("implement_links") or () if branch and run.get("branch") == branch]
+    times = ([(target, link.get("created_ns", 0))] if is_here else []) + [(run.get("target_ref") or target, run.get("linked_ns", 0)) for run in runs]
+    return any(ref in (None, now["target_ref"]) and at > cutoff for ref, at in times)
 
 
 def _matched_design(line: Lineage) -> tuple | None:
     """Return (run_id, label, retroactive) for the latest linked architect design, or None."""
     now = line.now
-    delivered_cutoff = max(
-        (r["created_ns"] for r in line.situation.receipts if r["id"] in line.situation.delivered_ids
-         and r["subject"] and r["subject"].get("branch") == now.get("branch") and now.get("branch")),
-        default=0,
-    )
-    links = [l for l in line.situation.design_links if _link_matches(l, now, delivered_cutoff)]
+    links = [l for l in line.situation.design_links if covers(l, now, line.situation.design_cutoff)]
     if links:
         best = max(links, key=lambda l: l.get("created_ns", 0))
         retro = (best.get("mode") == "rework" or bool(best.get("had_diff"))) and best.get("head_sha") != now["merge_base"]
@@ -419,6 +412,11 @@ def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
     # From another merge base the same two trees merge into something else.
     onto = [r for r in runs if all(r["subject"][key] == line.now[key] for key in ("target_tip", "merge_base"))]
     return [r for r in onto if r["body"]["scope"] == "merged"], [r for r in runs if r["body"]["scope"] == "head"]
+
+
+def is_judged_on_merge(situation: Situation, name: str) -> bool:
+    """Whether a declared gate ran on the merge with the target as it is: from then on only such a run changes what is said of it."""
+    return bool(_gate_runs(Lineage(situation), name, situation.gates[name])[0])
 
 
 def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:

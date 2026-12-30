@@ -54,14 +54,18 @@ class Family(TempCase):
         for model in ("claude-opus-5-6", "us.anthropic.claude-x", "Opus", "sonnet", "gpt-6.3-astra", "GPT", "codex-mini", "o3", "o4-mini", "openai/o1"):
             self.assertIn("--host-family", str(self.assertRaisesCode("usage", review.host_family, None, "gemini", model)), model)
             self.assertEqual(review.host_family("gemini", "gemini", model), "gemini", "who says it is believed")
-        for model in (None, "gemini-3-pro", "a-model", "solo3", "proto4", "o"):
+        for model in ("Gemini Carbon (High)", "gemini-3-pro", "a-model", "solo3", "proto4", "o"):
             self.assertEqual(review.host_family(None, "gemini", model), "gemini", model)
 
     def test_the_usual_one_is_that_of_the_settings(self):
         self.assertEqual(review.host_family(None, "claude", "claude-opus-5-6"), "claude")
-        self.assertEqual(review.host_family(None, "claude", None), "claude")
         self.assertRaisesCode("usage", review.host_family, None, "claude", "gemini-3-pro")
         self.assertEqual(review.host_family("openai", "claude", None), "openai")
+
+    def test_nobody_is_taken_for_the_usual_one_without_a_word(self):
+        for usual in ("gemini", "claude", "openai"):
+            error = self.assertRaisesCode("usage", review.host_family, None, usual, None)
+            self.assertIn("pass --host-family or --host-model when importing a host report", str(error))
 
 
 class Host(RepoCase):
@@ -293,22 +297,27 @@ class Host(RepoCase):
         for args in (("--run", self.run_id, *FAMILY, "--author", "human"), ("--run", self.run_id, *FAMILY, "--delta"),
                      ("--run", self.run_id, "--host-family", "human"), ("--run", self.run_id, *FAMILY, "--timeout", "60"),
                      ("--run", self.run_id, *FAMILY, "--max-usd", "5"), ("--run", self.run_id, *FAMILY, "--max-usd", "0"),
-                     ("--export-view",), ("--export-view", ""), ("--run", ""), ("--author", "human")):
+                     ("--export-view", *FAMILY), ("--export-view", "", *FAMILY), ("--run", "", *FAMILY), ("--author", "human", *FAMILY)):
             self.assertEqual(self.ok(*IMPORT, path, *args, code=64).error, "usage", args)
+        for args in ((), ("--run", self.run_id), ("--host-model", " ")):
+            ran = self.ok(*IMPORT, path, *args, code=64)
+            self.assertEqual(ran.error, "usage", args)
+            self.assertIn("pass --host-family or --host-model", ran.err)
         self.assertEqual(self.receipts().states, {self.run_id: "running"})
         self.assertEqual(self.export("--model", "opus", code=64).error, "usage")
         self.assertEqual(self.ok("review", "--author", "human", "--export-view", "--model", "opus", code=64).error, "usage")
 
-    def test_the_run_and_the_family_can_be_left_out(self):
-        for args in ((), ("--run",), FAMILY):
+    def test_the_run_can_be_left_out_and_either_the_family_or_the_model(self):
+        carbon = ("--host-model", "Gemini Carbon (High)")
+        for args, model in ((carbon, carbon[1]), (("--host-family", "gemini"), None), (FAMILY, "a-model"), ((*carbon, "--run"), carbon[1])):
             self.export()
-            self.ok(*IMPORT, self.answer(), *args, *((self.run_id,) if args == ("--run",) else ()))
+            self.ok(*IMPORT, self.answer(), *args, *((self.run_id,) if args[-1] == "--run" else ()))
             body = self.receipts().of("review")[-1]["body"]
-            self.assertEqual((body["run_id"], body["family"], body["outcome"]), (self.run_id, "gemini", "approved"), args)
+            self.assertEqual((body["run_id"], body["family"], body["observed_model"], body["outcome"]), (self.run_id, "gemini", model, "approved"), args)
         self.ok("verify")
 
     def test_a_snapshot_with_a_place_of_its_own(self):
-        """Nobody has to name a directory, and the command for the way back can be pasted as it is."""
+        """Nobody has to name a directory, and the command for the way back wants nothing but the name of the model."""
         for named in ((), (os.path.join(self.tmp, "the critic's view"),)):
             ran = self.ok("review", "--author", "claude", "--export-view", *named)
             self.assertEqual(ran.done["outcome"], "exported")
@@ -319,8 +328,9 @@ class Host(RepoCase):
             line = next(row for row in ran.out.splitlines() if row.startswith("import: "))
             words = shlex.split(line.partition(":")[2])
             self.assertTrue(os.path.samefile(words[3], CLI), line)
-            self.assertEqual(words[4:], [*IMPORT, os.path.join(self.view, "report.json"), "--run", self.run_id, "--host-family", "gemini"])
+            self.assertEqual(words[4:], [*IMPORT, os.path.join(self.view, "report.json"), "--run", self.run_id, "--host-model", "<model>"])
             os.rename(self.answer(), words[6])
+            self.assertEqual(self.ok(*words[4:-1], "claude-opus-5-6", code=64).error, "usage", "the hint takes no family for granted")
             self.assertEqual(self.ok(*words[4:]).done["outcome"], "approved")
             self.assertFalse(os.path.exists(self.view), "the report has gone with it, and stands in the receipt")
         self.assertEqual(os.listdir(view.views_dir()), [])
@@ -332,7 +342,7 @@ class Host(RepoCase):
         self.fake_claude()
         for args in (("--export-view", ""), ("--export-view=",), ("--export-view", "  "), ("--import-host-report", ""), ("--run", ""), ("--host-model", "")):
             self.assertEqual(self.ok("review", "--author", "claude", *args, code=64).error, "usage", args)
-        self.assertEqual(self.ok(*IMPORT, "", code=64).error, "usage")
+        self.assertEqual(self.ok(*IMPORT, "", *FAMILY, code=64).error, "usage")
         self.ok("review", "--author", "claude", "--export-view")
         self.assertEqual(self.calls(), [])
         self.assertEqual([run["body"]["source"] for run in self.receipts().of("started")], ["host"])
@@ -350,18 +360,18 @@ class Host(RepoCase):
             body = self.receipts().of("review")[-1]["body"]
             self.assertEqual((body["run_id"], body["family"], body["observed_model"]), (run_id, "gemini", "gemini-3-pro"))
         count = len(self.receipts().receipts)
-        self.assertIn("run %s has a report already" % run_id, self.ok(*IMPORT, path, code=64).err)
+        self.assertIn("run %s has a report already" % run_id, self.ok(*IMPORT, path, *FAMILY, code=64).err)
         self.assertEqual(len(self.receipts().receipts), count)
 
     def test_a_report_that_belongs_to_no_run(self):
         self.export()
         before = tree_hash(self.state)
-        ran = self.ok(*IMPORT, self.answer(token="1" * 32), code=70)
+        ran = self.ok(*IMPORT, self.answer(token="1" * 32), *FAMILY, code=70)
         self.assertEqual((ran.error, ran.done["receipt"]), ("token_mismatch", None))
         self.assertEqual(tree_hash(self.state), before)
         self.assertTrue(os.path.isdir(self.view))
-        self.assertEqual(self.ok(*IMPORT, self.answer(text="no json"), code=70).error, "schema_invalid")
-        self.ok(*IMPORT, self.answer())
+        self.assertEqual(self.ok(*IMPORT, self.answer(text="no json"), *FAMILY, code=70).error, "schema_invalid")
+        self.ok(*IMPORT, self.answer(), *FAMILY)
 
     def test_a_report_that_came_too_late_also_when_it_lies_in_the_view(self):
         self.ok("review", "--author", "claude", "--export-view")
@@ -370,7 +380,7 @@ class Host(RepoCase):
         path = os.path.join(self.view, "report.json")
         os.rename(self.answer(), path)
         self.expire(self.run_id)
-        ran = self.ok(*IMPORT, path, code=64)
+        ran = self.ok(*IMPORT, path, *FAMILY, code=64)
         self.assertIn("the time of run %s is over; export again" % self.run_id, ran.err)
         self.assertFalse(os.path.exists(self.view))
         self.assertEqual(self.receipts().of("review"), [])
@@ -386,7 +396,7 @@ class Host(RepoCase):
         self.assertEqual(self.receipts().of("review")[0]["body"]["family"], "claude")
         self.trust(host={"family": "openai"})
         self.export()
-        self.ok(*IMPORT, self.answer())
+        self.ok(*IMPORT, self.answer(), "--host-model", "a-model")
         self.assertEqual(self.receipts().of("review")[1]["body"]["family"], "openai", "the settings say who the host is")
 
     def test_a_mere_suspicion_is_advice(self):

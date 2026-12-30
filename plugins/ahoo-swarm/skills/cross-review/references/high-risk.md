@@ -67,8 +67,9 @@ A delta run and a blind one may go on at the same time for one tree. A second on
   read, so its receipt says `self_report`, and it can never be the first approval.
 - `--import-host-report FILE` finds the export by the token in the report. `--run` names it all the same, and is refused when
   the token says otherwise. A report whose token belongs to no export of this repository ends with `token_mismatch`.
-- `--host-family` left out is `host.family` of the settings, `gemini` by default. When the name in `--host-model` speaks for
-  another family, the import is refused until you say which it is. A critic on a Claude model is no second family beside
+- An import needs `--host-model`, `--host-family` or both, and is refused without: nobody but you knows what the critic ran on.
+  With the model alone the family is `host.family` of the settings, `gemini` by default. When the name of the model speaks for
+  another one, the import is refused until you say which it is. A critic on a Claude model is no second family beside
   Claude Code: say `claude`, and get the second approval elsewhere.
 - Take its answer as it is. When the import says `schema_invalid` or `token_mismatch`, nothing was recorded: ask the same
   critic for an answer of the right form, or export again. Do not mend the answer yourself.
@@ -128,8 +129,9 @@ write such a ticket, a terminal, a receipt or `repos.json` itself. What must not
 be held by the server, with branch protection and required checks.
 
 - What the user confirmed through the hook is good for one minute, for the very command that they saw, and in the repository
-  that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent: then
-  ask again. A command that takes its words from a variable is never confirmed.
+  that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent or in
+  another conversation or repository. So run the confirmed command alone, with no command beside it, and ask again when it
+  ends with `confirmation_required`. A command that takes its words from a variable is never confirmed.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
 - A waiver of `gates_missing` is for the target and the gates as they are now. When the target moves they hold again, whether
   its `.ahoo-swarm.json` has changed or not, and also when `gates` or `gates_policy` in `repos.json` change.

@@ -81,18 +81,19 @@ Before dispatching any lane:
   1. `swarm.py review --author <family> --export-view`, which prints the directory of the snapshot.
   2. `invoke_subagent` on `blind-critic` with **only the exported absolute path** (no summary, round, or hints).
   3. Save the critic's raw JSON unchanged and run
-     `swarm.py review --import-host-report /abs/view/report.json --host-family gemini --host-model NAME`. The token in the
-     report finds the export, so reports of several lanes cannot be mixed up. Name the family that the critic really ran on.
+     `swarm.py review --import-host-report /abs/view/report.json --host-model "NAME"`. Name the model that the critic really
+     ran on, and add its `--host-family` when that is not Gemini; without either flag the import is refused. The token in
+     the report finds the export, so reports of several lanes cannot be mixed up.
 - **Parallel verification on one frozen commit:** run CLI `review`, `gate`, and the air-gapped `blind-critic`
   simultaneously. Merge findings by union before committing any fix.
 - **After a fix:** run `swarm.py review --author <family> --delta` and a fresh `blind-critic` side by side. On high risk
   both together can be enough without another blind CLI `review`, up to 400 changed production lines
   ([conditions](../cross-review/references/high-risk.md#when-a-delta-run-is-enough)); on routine risk run the blind
   `review` too. `medium` findings that are only `suspected` are advice, and do not hold a lane.
-- **Confirmation tickets across lanes:** `confirm-hook.py` scopes one-minute user confirmation tickets (`waive`,
-  `consent`, `migrate --apply`, `ship --waive-overlap`) by conversation when Antigravity passes a conversation ID, and
-  clears all tickets when absent. Run user-confirmed commands standalone and avoid racing two confirmations in one
-  conversation.
+- **Confirmation tickets across lanes:** the user's yes to `waive`, `consent`, `migrate --apply` or
+  `ship --waive-overlap` lasts one minute, and **any other `run_command` on this computer, from any lane or agent, drops
+  every pending confirmation**. Run a confirmed command alone: hold the commands of all lanes until it has ended, and
+  never have two confirmations open at once. On `confirmation_required`, ask the user again.
 
 ## 5. Cross-swarm protocol (exactly 3 signals)
 
@@ -117,7 +118,8 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 
 `status` is offline and read-only: it reports every linked worktree (branch, dirty state, ahead count), active/stale
 locks, armed `main-broken` targets, per-worktree `verify` holds and blocking rounds (`n/4`), unmerged local `shipped`
-PRs, and pairwise changed-path overlaps. When a worker dies, replace the **worker** while keeping its **worktree** and
+PRs, and pairwise changed-path overlaps. A worktree with an `error` (`error=<code>`, also listed under `uncompared`) was
+not evaluated: treat it as neither clean nor free of overlaps until you have mended it. When a worker dies, replace the **worker** while keeping its **worktree** and
 branch; never start two writers in one worktree.
 
 ## 7. Overrides over native `/swarm` defaults

@@ -376,22 +376,30 @@ def load_design_links(store: receipts.Store) -> list:
     return _load_json_dir(os.path.join(store.folder, "design-links"))
 
 
+def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tuple:
+    """(design links, when the last receipt was written about work of this branch that the target has by now): a design from before
+    that moment was for that work. Of `now` only branch and target_tip count, so a change that is not made yet is told the same."""
+    links = load_design_links(store)
+    own = [r for r in known if r["subject"] and r["subject"]["branch"] == now["branch"]] if links and now["branch"] else []
+    landed = gitio.delivered(root, now, own)
+    return links, max((r["created_ns"] for r in own if r["id"] in landed), default=0)
+
+
 def link_design_implement(store: receipts.Store, design_id: str, entry: dict, fallback: dict | None = None) -> str:
-    folder = os.path.join(store.folder, "design-links")
-    path = os.path.join(folder, design_id + ".json")
-    rec = None
-    with contextlib.suppress(OSError, ValueError):
-        with open(path, "rb") as handle:
-            obj = parse_json(handle.read())
-        if isinstance(obj, dict):
-            rec = obj
-    if rec is None:
-        rec = dict(fallback or {"schema_version": 1, "run_id": design_id, "branch": None, "target_ref": None,
-                                "head_sha": "", "mode": None, "output_path": None, "created_ns": base.now_ns()})
-    links = list(rec.get("implement_links") or [])
-    links.append(entry)
-    rec["implement_links"] = links
-    return save_design_link(store, design_id, rec)
+    """Add a run to the record of its design. Lanes in other worktrees share that, so it is read and written below one lock."""
+    path = os.path.join(store.folder, "design-links", design_id + ".json")
+    with store.locked():
+        rec = None
+        with contextlib.suppress(OSError, ValueError):
+            with open(path, "rb") as handle:
+                obj = parse_json(handle.read())
+            if isinstance(obj, dict):
+                rec = obj
+        if rec is None:
+            rec = dict(fallback or {"schema_version": 1, "run_id": design_id, "branch": None, "target_ref": None,
+                                    "head_sha": "", "mode": None, "output_path": None, "created_ns": base.now_ns()})
+        rec["implement_links"] = [*(rec.get("implement_links") or ()), entry]
+        return save_design_link(store, design_id, rec)
 
 
 def save_work_run(store: receipts.Store, run_id: str, record: dict) -> str:

@@ -4,8 +4,11 @@ import os
 import stat
 import subprocess
 import unittest
+from unittest import mock
 
 from _support import HOOK, TempCase, clean_env
+
+from ahoo_swarm import waive
 
 CLI = "/opt/plugins/ahoo-swarm/cli/swarm.py"
 
@@ -115,31 +118,23 @@ class Hook(TempCase):
             self.assertEqual((done.returncode, done.stderr, json.loads(done.stdout)["decision"]), (0, b"", "force_ask"), repr(value))
             self.assertEqual((os.listdir(work), len(os.listdir(folder)) if os.path.isdir(folder) else 0), (["kept.json"], count), repr(value))
 
-
-    def test_multi_conversation_isolates_tickets(self):
-        """A command in conversation B must not clear an active confirmation ticket for conversation A."""
-        waive_a = self.call("python3 %s waive --hold run_cap --reason 'lane a'" % CLI, conversationId="conv-A")
-        consent_b = self.call("python3 %s consent grant" % CLI, conversation_id="conv-B")
-        self.assertEqual(self.ask(waive_a)["decision"], "force_ask")
-        self.assertEqual(self.ticket()["conversation_id"], "conv-A")
-
-        # Conversation B running an unrelated command preserves conversation A's ticket.
-        self.assertEqual(self.ask(self.call("ls", conversationId="conv-B")), {})
-        self.assertEqual(len(self.tickets()), 1)
-        self.assertEqual(self.ticket()["conversation_id"], "conv-A")
-
-        # Conversation B requesting confirmation leaves its own ticket alongside A's.
-        self.assertEqual(self.ask(consent_b)["decision"], "force_ask")
-        self.assertEqual(len(self.tickets()), 2)
-
-        # Conversation A running an unrelated command drops only A's ticket, keeping B's.
-        self.assertEqual(self.ask(self.call("git status", conversationId="conv-A")), {})
-        self.assertEqual(self.ticket()["conversation_id"], "conv-B")
-        self.assertEqual(self.ticket()["subcommand"], "consent")
-
-        # Unscoped command (no conversationId) falls back to global drop for single-session compatibility.
-        self.assertEqual(self.ask(self.call("ls")), {})
-        self.assertEqual(self.tickets(), [])
+    def test_a_refused_question_is_no_yes_for_another_conversation(self):
+        """The CLI cannot tell which conversation calls it. A ticket that outlived the no of the user in conversation A would let a
+        call of conversation B through whose words the hook cannot see."""
+        grant = ["consent", "grant"]
+        asked = self.call("python3 %s consent grant" % CLI, conversationId="conv-A")
+        self.assertEqual(self.ask(asked)["decision"], "force_ask")
+        self.assertGreater(waive.use_ticket(grant), 0, "with nothing in between it is good")
+        for line, left in (
+            ('S=%s; python3 "$S" consent grant' % CLI, []), ("ls", []), ("python3 %s verify" % CLI, []),
+            ("python3 %s waive --hold run_cap" % CLI, ["waive"]),
+        ):
+            for key in ("conversationId", "conversation_id"):
+                self.assertEqual(self.ask(asked)["decision"], "force_ask")
+                self.ask(self.call(line, **{key: "conv-B"}))
+                self.assertEqual([self.ticket()["subcommand"]] if self.tickets() else [], left, line)
+                with mock.patch.object(waive, "TTY", os.path.join(self.tmp, "no-terminal")):
+                    self.assertRaisesCode("confirmation_required", waive.confirm, grant, "s", "")
 
 
 if __name__ == "__main__":

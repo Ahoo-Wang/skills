@@ -63,8 +63,9 @@ raises it; nothing but a waiver of the user lowers it.
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py consent grant
 ```
 
-The yes of the user is good for this one command, in this repository, and for one minute. Whatever command is run next
-ends it. So run `consent` and `waive` by themselves, and nothing beside them.
+The yes of the user is good for this one command, in this repository, and for one minute. Any other command that Antigravity
+runs on this computer ends it, also one of another agent or conversation. So run `consent` and `waive` alone, with nothing
+beside them, and ask again when the CLI says `confirmation_required`.
 
 A user with many repositories below one directory can trust them all for Claude in the settings, with an entry such as
 `/work/**`, and `consent revoke` takes a single one out again:
@@ -119,12 +120,13 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --expo
    `report.json` in that directory, then:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --import-host-report /abs/view/report.json --host-family gemini --host-model NAME
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --import-host-report /abs/view/report.json --host-model "NAME"
 ```
 
-   The token in the report says which export it belongs to, so `--run` can be left out. `--host-family` is the family of the
-   model that the critic ran on, and it runs on yours. Left out, it is that of the settings: `gemini`, unless they say
-   otherwise. So always give it when that would be wrong. The report has to come within 30 minutes.
+   `NAME` is the model that the critic really ran on, and it runs on yours: write what you run on, and never guess it. When
+   that is no Gemini model, add its family, such as `--host-family claude`. Without either of the two flags the import is
+   refused. The token in the report says which export it belongs to, so `--run` can be left out. The report has to come
+   within 30 minutes.
 3. The gates, see [Gates](#gates).
 
 ## After findings
@@ -177,9 +179,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py gate
 ```
 
 This runs every declared gate that still holds the change, one after the other, and ends with `ok` when there is none. It
-wants a clean worktree, and tests the tree of `HEAD` where it lies. Once the target has moved it tests the merge with the
-target instead, in a temporary clone, where ignored files such as `node_modules` are missing. A gate may have a command of
-its own for that, [`merged_argv`](./references/workflow.md#on-the-merge).
+wants a clean worktree, and tests the tree of `HEAD` where it lies. Once the target has moved, or the gate ran on the merge
+before, it tests the merge with the target instead, in a temporary clone, where ignored files such as `node_modules` are
+missing. A gate may have a command of its own for that, [`merged_argv`](./references/workflow.md#on-the-merge).
 
 `--merged` takes the merge at once. `--id unit` runs one gate, also one that has passed, and on `HEAD` unless you add
 `--merged`. When a gate ran on both, the merge decides. A command of your own behind `--` needs `--id`, and is recorded, but

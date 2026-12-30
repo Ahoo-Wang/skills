@@ -64,6 +64,9 @@ def app_server():
         elif method == "initialized":
             continue
         elif method == "config/read":
+            if SAID.get("config_read_error"):
+                emit({"id": req_id, "error": {"code": -32601, "message": "unknown method"}})
+                continue
             if SAID.get("empty_config_read"):
                 emit({"id": req_id, "result": {}})
                 continue

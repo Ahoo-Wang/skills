@@ -47,7 +47,7 @@ class Place:
         now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
-        now.design_links = work_ops.load_design_links(self.store)
+        now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
         now.delta_span = _delta_span(self.repo, now)  # another run may have become the one that counts since the first look
         return now
 
@@ -82,6 +82,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     loaded = ledger if ledger is not None else store.load()
     related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data)]
     landed = with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
+    designs, cutoff = work_ops.load_designs(store, repo.root, loaded.receipts, data)
     stats = gitio.risk_changes(repo, subject)
     host, codex = settings["host"], settings.get("codex") or {}
     req_arch = declared.require_architect_for
@@ -94,7 +95,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
         codex_enabled=bool(codex.get("configured") and codex.get("enabled")),
         codex_trusted=config.is_trusted(settings, *repo.trust_roots(), backend="codex"),
-        delivered_ids=landed, require_architect_for=req_arch, design_links=work_ops.load_design_links(store),
+        delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
         change_stats=stats, new_modules=new_mods,
         non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
@@ -290,10 +291,11 @@ def _finish(store: Store, subject: dict, body: dict, problems: list, check=None)
 
 
 def _import_call(body: dict) -> str:
-    """The command that brings the report back, ready for a shell. Its file lies in the view, and so goes away with that."""
+    """The command that brings the report back, ready for a shell but for the name of the model: it takes no family for granted that
+    the critic may not be of. The file lies in the view, and so goes away with that."""
     return shlex.join([
         os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(CLI_DIR, "swarm.py"), "review",
-        "--import-host-report", os.path.join(body["view_path"], "report.json"), "--run", body["run_id"], "--host-family", body["host_family"],
+        "--import-host-report", os.path.join(body["view_path"], "report.json"), "--run", body["run_id"], "--host-model", "<model>",
     ])
 
 
@@ -433,7 +435,7 @@ def export(place: Place, order: Order, folder: str | None) -> Done:
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
-    return Done("exported", admitted.receipt, dict(body, run_id=run_id, host_family=place.config["host"]["family"]))
+    return Done("exported", admitted.receipt, dict(body, run_id=run_id))
 
 
 def _parse_report(path: str) -> dict:
@@ -474,8 +476,10 @@ def _run_of(ledger, token_sha256: str) -> str:
 
 
 def host_family(given: str | None, usual: str, model: str | None) -> str:
-    """The family of the models of the host. When nobody says it that is the usual one, unless the name of the model speaks against
-    it: a critic of the family that has reviewed already must not pass as a second one."""
+    """The family of the models of the host: as it was given, or the usual one when the name of the model does not speak against it.
+    A critic of the family that has reviewed already must not pass as a second one, so without either word there is none."""
+    if not given and not model:
+        raise SwarmError("usage", "pass --host-family or --host-model when importing a host report")
     others = [family for family, names in MODEL_NAMES.items() if family != usual and names.search((model or "").lower())]
     if given is None and others:
         raise SwarmError("usage", "the model %s is not of the family %s; say with --host-family of which it is" % (model, usual))

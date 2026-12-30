@@ -139,8 +139,8 @@ class _WorkStream:
         if not isinstance(event, dict):
             return
         sid = event.get("session_id")
-        if isinstance(sid, str) and sid.strip():
-            self.session_id = sid.strip()
+        if self.session_id is None and isinstance(sid, str) and sid.strip():
+            self.session_id = sid.strip()  # the first that is named; none that comes later replaces it
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init" and self.init is None:
             self.init = event
@@ -728,15 +728,13 @@ def _contract_architect_triggers(repo: gitio.Repo, target_tip: str, contract: wo
     return triggers
 
 
-def _has_branch_design(store: receipts.Store, branch: str | None, target_ref: str) -> bool:
-    if not branch:
-        return False
-    for link in work_ops.load_design_links(store):
-        if link.get("branch") == branch and link.get("target_ref") in (None, target_ref):
-            return True
-        if any(impl.get("branch") == branch for impl in link.get("implement_links") or ()):
-            return True
-    return False
+def _has_branch_design(repo: gitio.Repo, store: receipts.Store, ledger: receipts.Ledger, target_ref: str, target_tip: str) -> bool:
+    """Whether `verify` will take a design for what comes next on this branch: asked by the same rule, before anything is spent."""
+    shas = gitio.line(repo.root, "rev-list", "-n", str(gitio.MAX_COMMITS), target_tip + "..HEAD").split()
+    now = {"branch": gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None, "target_ref": target_ref,
+           "target_tip": target_tip, "commits": [{"sha": sha} for sha in shas]}
+    links, cutoff = work_ops.load_designs(store, repo.root, ledger.receipts, now)
+    return any(policy.covers(link, now, cutoff) for link in links)
 
 
 def _check_pre_implement_architect(repo: gitio.Repo, store: receipts.Store, ledger: receipts.Ledger,
@@ -750,8 +748,7 @@ def _check_pre_implement_architect(repo: gitio.Repo, store: receipts.Store, ledg
     declared = config.load_repo_config(gitio.base_file(repo.root, target_tip, config.REPO_CONFIG))
     if not declared.require_architect_for:
         return
-    branch = gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None
-    if _has_branch_design(store, branch, target_ref):
+    if _has_branch_design(repo, store, ledger, target_ref, target_tip):
         return
     head_tree = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
     if any(w["body"]["hold"] == "architect_missing" and w["subject"] and w["subject"]["head_tree"] == head_tree
@@ -835,10 +832,13 @@ def _record_implement_design_link(repo: gitio.Repo, store: receipts.Store, order
                                   arch_rec, wt_id: str, run_id: str) -> None:
     branch = gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None
     head_sha = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    # `implement` takes no --base, so the target is the one that the design was made for, and else the default.
+    design = next((link for link in work_ops.load_design_links(store) if link.get("run_id") == order.design), {})
+    target_ref = design.get("target_ref") or _safe_target_ref(repo, None)
     work_ops.link_design_implement(
         store, order.design,
-        {"branch": branch, "worktree_id": wt_id, "head_sha": head_sha, "implement_run_id": run_id, "linked_ns": base.now_ns()},
-        fallback={"schema_version": 1, "run_id": order.design, "branch": branch, "target_ref": _safe_target_ref(repo, None),
+        {"branch": branch, "target_ref": target_ref, "worktree_id": wt_id, "head_sha": head_sha, "implement_run_id": run_id, "linked_ns": base.now_ns()},
+        fallback={"schema_version": 1, "run_id": order.design, "branch": branch, "target_ref": target_ref,
                   "head_sha": head_sha, "mode": None, "had_diff": bool(arch_rec and arch_rec.get("subject")),
                   "output_path": arch_rec["body"].get("output_path") if arch_rec else None,
                   "created_ns": arch_rec["created_ns"] if arch_rec else base.now_ns()},

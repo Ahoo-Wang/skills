@@ -583,7 +583,8 @@ class CodexAppServerBackend:
         return Probe(version.group(0).decode("ascii"), facts)
 
     def live_probe(self, routing, tmpdir: str) -> dict:
-        """Zero-token app-server probe: model/list, redacted account/read, and account/rateLimits/read."""
+        """Zero-token app-server probe: model/list, redacted account/read, and account/rateLimits/read, and as `routing_error`
+        why `_handshake` would refuse a review with these settings, when it would."""
         method = "api" if routing.destination == "openai:api" else "chatgpt"
         argv = [self._binary(), "app-server", "--stdio", "--forced-login-method", method]
         session = _RpcSession(argv, tmpdir, child_env(routing), None, (LIVE_SECONDS, LIVE_SECONDS))
@@ -593,15 +594,19 @@ class CodexAppServerBackend:
             if not init or "error" in init:
                 raise SwarmError("api_error", "codex app-server did not answer initialize")
             session.send({"method": "initialized", "params": {}})
-            models_msg = session.call(2, "model/list", {"includeHidden": False}, None) or {}
-            acct_msg = session.call(3, "account/read", {}, None) or {}
-            limits_msg = session.call(4, "account/rateLimits/read", {}, None) or {}
+            cfg_msg = session.call(2, "config/read", {"cwd": tmpdir}, None)
+            models_msg = session.call(3, "model/list", {"includeHidden": False}, None) or {}
+            acct_msg = session.call(4, "account/read", {}, None) or {}
+            limits_msg = session.call(5, "account/rateLimits/read", {}, None) or {}
             session.protocol_done = True
         finally:
             session.close()
+        unanswered = not cfg_msg or "error" in cfg_msg
+        routing_error = "codex app-server did not answer config/read" if unanswered else _config_routing_error(cfg_msg.get("result"))
         raw_models = (models_msg.get("result") or {}).get("data") or ()
         models = [m["id"] for m in raw_models if isinstance(m, dict) and isinstance(m.get("id"), str) and not m.get("hidden")]
-        return {"models": models, "account": _sanitized_account(acct_msg.get("result")), "rate_limits": _sanitized_rate_limits(limits_msg.get("result"))}
+        found = {"models": models, "account": _sanitized_account(acct_msg.get("result")), "rate_limits": _sanitized_rate_limits(limits_msg.get("result"))}
+        return dict(found, routing_error=routing_error) if routing_error else found
 
     def launch(self, request: RunRequest, settings: dict, routing) -> LaunchSpec:
         if request.max_usd is not None:

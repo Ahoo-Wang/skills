@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from ahoo_swarm import base, gitio, proc
 from ahoo_swarm.base import SwarmError, say
-from ahoo_swarm.policy import Situation, declared_argv, gate_authority, missing_gates
+from ahoo_swarm.policy import Situation, declared_argv, gate_authority, is_judged_on_merge, missing_gates
 from ahoo_swarm.receipts import Store
 
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -197,8 +197,9 @@ def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> t
 
 
 def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: int | None = None, merged: bool = False) -> tuple:
-    """Run each declared gate that still holds the change, on the merge once the target has moved. ("passed", receipt of the last one),
-    or ("ok", None) when none was missing. One that fails keeps no other from running, and the first of these is raised at the end."""
+    """Run each declared gate that still holds the change, on the merge once the target has moved or the gate ran there before: what is
+    run is what `verify` goes by. ("passed", receipt of the last one), or ("ok", None) when none was missing. One that fails keeps no
+    other from running, and the first of these is raised at the end."""
     missing, subject = missing_gates(situation), situation.subject
     if "*" in missing:
         raise SwarmError("gates_missing", "no gate is declared for this change of high risk, so there is nothing that could be run and it "
@@ -206,9 +207,10 @@ def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: i
     merged = merged or subject["target_tip"] != subject["merge_base"]
     outcome, path, first = "ok", None, None
     for name in missing:
-        say("ahoo-swarm: gate %s runs on %s" % (name, "the merge with the target" if merged else "HEAD"))
+        on_merge = merged or is_judged_on_merge(situation, name)
+        say("ahoo-swarm: gate %s runs on %s" % (name, "the merge with the target" if on_merge else "HEAD"))
         try:
-            outcome, path = run(repo, store, situation, Order(name, None, merged, timeout))
+            outcome, path = run(repo, store, situation, Order(name, None, on_merge, timeout))
         except SwarmError as error:
             if error.code not in GOES_ON:
                 raise

@@ -488,6 +488,86 @@ class WorkTests(sup.RepoCase):
         self.assertIn("guide/rework.md", ran_rw.result()["input_sha256"])
         self.assertIn("diffs/", self.calls()[-1]["prompt"])
 
+    def test_implement_and_verify_agree_on_whether_a_design_still_counts(self):
+        """One whose work was delivered from this branch is used up, for both of them. Linked anew it counts again, for both of them."""
+        from ahoo_swarm import receipts, work_ops
+        self.trust()
+        self.on_target({".ahoo-swarm.json": json.dumps({
+            "schema_version": 1, "gates": {"unit": {"argv": ["true"]}}, "require_architect_for": {"paths": ["core/**"]}})})
+        self.git("checkout", "-q", "-B", "feat/x", "refs/remotes/origin/main")
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("p-core.md", "Work on the core.")
+        implement = ("implement", "--contract", self.put("c-core.json", json.dumps({"allowed_paths": ["core/"]})), "--prompt", prompt)
+
+        def design(*args):
+            self.fake_work_claude(text="## Design\n\nKeep state isolated.\n")
+            self.ok("architect", "--prompt", prompt, "--mode", "upfront", *args)
+            return self.receipts().of("architect")[-1]["id"]
+
+        def lane(name, *args):
+            """A run that writes a file of the core, which is committed then."""
+            files = {"core/%s.py" % name: "x = 1\n" * 12}
+            self.fake_work_claude(writes=files)
+            self.ok(*implement, *args)
+            self.commit(name, files)
+
+        def is_held():
+            return "architect_missing" in [hold["code"] for hold in self.swarm("verify", "--json").result()["holds"]]
+
+        def runs(run_id):
+            return next(link["implement_links"] for link in work_ops.load_design_links(store) if link["run_id"] == run_id)
+
+        campaign = design()
+        lane("a")
+        self.assertFalse(is_held())
+        self.ok("gate")  # a receipt about the work that is delivered now
+        self.publish()
+
+        # The branch goes on with files of its own, so nothing but its name ties it to what was delivered.
+        self.fake_work_claude(writes={"core/b.py": "x = 1\n" * 12})
+        count = len(self.calls())
+        blocked = self.swarm(*implement)
+        self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"))
+        self.assertEqual(len(self.calls()), count, "nothing was spent")
+        self.commit("b", {"core/b.py": "x = 1\n" * 12})
+        self.assertTrue(is_held())
+        self.assertEqual(self.swarm(*implement).error, "architect_missing", "a commit changes nothing about that")
+
+        # The design for all lanes is older than the delivery, and was linked after it.
+        lane("c", "--design", campaign)
+        self.assertEqual([(run["branch"], run["target_ref"]) for run in runs(campaign)], [("feat/x", "refs/remotes/origin/main")])
+        self.assertFalse(is_held())
+        lane("d")
+
+        # `implement` is told no target, so a run is linked for the one that its design was made for.
+        self.git("update-ref", "refs/remotes/origin/dev", "refs/remotes/origin/main")
+        other = design("--base", "dev")
+        lane("e", "--design", other)
+        self.assertEqual([run["target_ref"] for run in runs(other)], ["refs/remotes/origin/dev"])
+
+    def test_two_lanes_that_link_one_design_at_once_are_both_kept(self):
+        import contextlib
+        import threading
+        from unittest import mock
+        from ahoo_swarm import receipts, work_ops
+        store, design, save = receipts.Store(sup.REPO_ID), "a-1111111111111111", work_ops.save_design_link
+        save(store, design, {"schema_version": 1, "run_id": design, "branch": "main", "created_ns": 1, "implement_links": []})
+        both = threading.Barrier(2)
+
+        def late(*given):
+            """Wait for the other lane, which has read the same record by then if nothing keeps it from that."""
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(1)
+            return save(*given)
+
+        with mock.patch.object(work_ops, "save_design_link", late):
+            lanes = [threading.Thread(target=work_ops.link_design_implement, args=(store, design, {"branch": name})) for name in ("feat/a", "feat/b")]
+            for lane in lanes:
+                lane.start()
+            for lane in lanes:
+                lane.join(30)
+        [link] = work_ops.load_design_links(store)
+        self.assertEqual(sorted(run["branch"] for run in link["implement_links"]), ["feat/a", "feat/b"])
+
     def test_v11_contract_wildcards_rejected_brackets_allowed(self):
         self.trust()
         prompt = self.put("p-wc.md", "Work.")
@@ -610,6 +690,11 @@ class SpilledTests(sup.TempCase):
 
     def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1"):
         """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it."""
+        found = self.problems(place, name, key, session, later)
+        self.assertLessEqual({code for code, _ in found}, {"isolation_violation"})
+        return [text for _, text in found]
+
+    def problems(self, place, name, key, session, later):
         from ahoo_swarm import work
         seen = work._WorkStream(self.root, frozenset(work.IMPLEMENT_TOOLS))
         for sid, event in (
@@ -619,7 +704,7 @@ class SpilledTests(sup.TempCase):
         ):
             seen.add(json.dumps(dict(event, **({"session_id": sid} if sid else {}))).encode())
         seen.finalize_pending_writes()
-        return seen.isolation()
+        return work._isolation_problems(seen, True)
 
     def assertEscapes(self, place, kind="read", **options):
         found = self.isolation(place, **options)
@@ -637,6 +722,12 @@ class SpilledTests(sup.TempCase):
         for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-1.jsonl",), ("sess-1", "toolu_abc123.txt"),
                       ("sess-1", "tool-results", "more", "toolu_abc123.txt"), ("sess-1", "tool-results", "sess-1.jsonl")):
             self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", *parts), "x\n"))
+
+    def test_a_later_event_does_not_make_it_another_session(self):
+        """The first event says whose files these are. One that names another session opens nothing of that one."""
+        other = self.put(os.path.join(self.folder, "projects", "-root", "sess-2", "tool-results", "toolu_abc123.txt"), "x\n")
+        self.assertEscapes(other, later="sess-2")
+        self.assertEqual(self.isolation(self.place, later="sess-2"), [])
 
     def test_ways_around_it(self):
         self.put(os.path.join(self.folder, "settings.json"), "{}")

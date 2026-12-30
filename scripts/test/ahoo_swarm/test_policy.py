@@ -1248,6 +1248,39 @@ class V11Policy(unittest.TestCase):
             ["architect_missing"],
         )
 
+    def test_a_design_counts_until_its_work_is_delivered(self):
+        """One that was made on the branch counts from then on, and one that a run was linked to from the time of that: a design for
+        many lanes is older than what most of them have delivered."""
+        now, main, dev = subject(1, files=("src/a.py", "src/b.py")), "refs/remotes/origin/main", "refs/remotes/origin/dev"
+        history, run = History(), {"branch": "feat/x", "target_ref": main, "linked_ns": 300}
+        history.review(now)
+        away = {"branch": "feat/campaign", "created_ns": 100}  # made elsewhere, and before the delivery at 200
+        for name, more, expected in (
+            ("made before the delivery", {"created_ns": 100}, False),
+            ("made at the time of it", {"created_ns": 200}, False),
+            ("made after it", {"created_ns": 300}, True),
+            ("made after it for another target", {"created_ns": 300, "target_ref": dev}, False),
+            ("made after it, and nobody knows for which target", {"created_ns": 300, "target_ref": None}, True),
+            ("made on a commit of this change", dict(away, created_ns=300, head_sha=now["head_sha"]), True),
+            ("made on such a commit before the delivery", dict(away, head_sha=now["head_sha"]), False),
+            ("made after it on another branch", dict(away, created_ns=300), False),
+            ("linked after it", dict(away, implement_links=[run]), True),
+            ("linked before it", dict(away, implement_links=[dict(run, linked_ns=150)]), False),
+            ("linked before it, and made after it elsewhere", dict(away, created_ns=300, implement_links=[dict(run, linked_ns=150)]), False),
+            ("linked before it and once more after it", dict(away, implement_links=[dict(run, linked_ns=150), run]), True),
+            ("linked on another branch", dict(away, implement_links=[dict(run, branch="feat/y")]), False),
+            ("linked for another target", dict(away, implement_links=[dict(run, target_ref=dev)]), False),
+            ("linked for this target, and made for another", dict(away, target_ref=dev, implement_links=[run]), True),
+            ("linked when no run named a target", dict(away, implement_links=[dict(run, target_ref=None)]), True),
+            ("linked when no run named a target, and made for another", dict(away, target_ref=dev, implement_links=[dict(run, target_ref=None)]), False),
+        ):
+            link = dict({"run_id": "a-1111111111111111", "branch": "feat/x", "target_ref": main, "head_sha": now["merge_base"], "mode": "upfront",
+                         "had_diff": False, "output_path": None, "created_ns": 100, "implement_links": []}, **more)
+            about = situation(history, now, require_architect_for={"paths": ["src/**"]}, design_links=[link], design_cutoff=200)
+            self.assertEqual([hold.code for hold in evaluate(about).holds], [] if expected else ["architect_missing"], name)
+            before = {key: now[key] for key in ("branch", "target_ref", "commits")}  # all that `implement` knows
+            self.assertIs(policy.covers(link, before, 200), expected, name)
+
     def test_early_stop_the_line_observed_model_non_default_target_and_oversized_pr(self):
         from ahoo_swarm.risk import Change
         # 2nd blocking tree with stall signals (no progress, same file, new critical/high) -> stop_the_line 2/4.

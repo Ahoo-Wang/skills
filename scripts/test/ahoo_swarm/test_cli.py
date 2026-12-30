@@ -6,13 +6,14 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 import unittest
 from unittest import mock
 
-from _support import CLI, CONFIG, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
+from _support import CLI, CONFIG, REASON, REPO_ID, History, RepoCase, clean_env, finding, gap, report, tree_hash
 
-from ahoo_swarm import base, cli, config, doctor, gitio, review, view
+from ahoo_swarm import backends, base, cli, config, doctor, gitio, review, view
 from ahoo_swarm.receipts import Store
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
@@ -332,7 +333,7 @@ class Delta(RepoCase):
         with open(os.path.join(place, "index.json"), encoding="utf-8") as handle:
             index = json.load(handle)
         said = report(token=index["view_token"], files=[change["path"] for change in index["changed"]])
-        self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)))
+        self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)), "--host-model", "Gemini Carbon (High)")
 
     def mend(self, lines):
         """A finding, the fix of so many production lines, and what everybody says to that."""
@@ -713,6 +714,8 @@ class ReadOnly(RepoCase):
         self.assertEqual((facts["quota"], facts["routing"]), ({"five_hour": 12, "seven_day": 38}, {"destination": "anthropic:signed-in", "variables": []}))
         self.assertEqual((facts["repository"]["id"], facts["target"]["gates"]), ("git.example.com/team/app", {"unit": "all"}))
         self.assertIn("not given for anthropic:signed-in", facts["consent"])
+        self.assertEqual(facts["consent_status"], {"allowed": False, "state": "missing", "source": "none", "destination": "anthropic:signed-in"})
+        self.assertNotIn("quota_error", facts)
         ran = self.ok("doctor", "--live")
         for hidden in ("person@example.com", "Secret Org", "org-1"):
             self.assertNotIn(hidden, ran.out + ran.err)
@@ -785,12 +788,103 @@ class ReadOnly(RepoCase):
     def test_a_quota_that_nobody_can_read_is_no_error(self):
         self.fake_claude(usage={"other": 1})
         self.trust()
-        self.assertEqual(self.ok("doctor", "--live", "--json").result()["quota"], "unavailable")
+        facts = self.ok("doctor", "--live", "--json").result()
+        self.assertEqual((facts["quota"], facts["quota_error"]), ("unavailable", "api_error"))
 
     def test_the_doctor_outside_of_a_repository_and_without_settings(self):
         ran = self.ok("doctor", "--json", cwd=self.home, code=78)
         self.assertEqual(ran.error, "config_missing")
         self.assertIn("usage", ran.result()["repository"])
+
+
+class Doctor(RepoCase):
+    """It asks Claude Code and Codex side by side, and waits for neither beyond the limit."""
+
+    ORDER = ["routing", "consent", "consent_status", "claude", "quota", "codex"]
+
+    def setUp(self):
+        super().setUp()
+        self.trust()
+        self.released = threading.Event()
+        self.addCleanup(self.released.set)
+
+    def hang(self, *_, **__):
+        self.released.wait(60)
+        raise base.SwarmError("interrupted", "nobody waits for this any more")
+
+    def look(self, live=True, **said):
+        """What the doctor finds when the backends act like this: claude, quota, codex and server are called instead of them."""
+        claude, codex = type(backends.get("claude")), type(backends.get("codex"))
+        facts = {"login_compatible": True, "sandbox": "works"}
+        with mock.patch.object(claude, "probe", said.get("claude", lambda *_: backends.Probe("2.1.0"))), \
+                mock.patch.object(claude, "usage", said.get("quota", lambda *_: {"five_hour": 12})), \
+                mock.patch.object(codex, "probe", said.get("codex", lambda *_, **__: backends.Probe("0.1.0", facts))), \
+                mock.patch.object(codex, "live_probe", said.get("server", lambda *_: {"models": []})):
+            return doctor.examine(self.repo, False, live)
+
+    def names(self, report):
+        return [name for name in report.facts if name in (*self.ORDER, "quota_error")]
+
+    def test_both_at_once_and_always_in_the_same_order(self):
+        asked = threading.Event()
+
+        def after_codex(*_):
+            """Claude Code is asked first. It answers only when the server of Codex has been asked too."""
+            if not asked.wait(30):
+                raise AssertionError("one after the other")
+            return backends.Probe("2.1.0")
+
+        report = self.look(claude=after_codex, server=lambda *_: asked.set() or {"models": []})
+        self.assertIsNone(report.problem)
+        self.assertEqual(self.names(report), self.ORDER)
+        self.assertEqual((report.facts["claude"], report.facts["quota"], report.facts["codex"]["available"]), ({"version": "2.1.0"}, {"five_hour": 12}, True))
+        self.assertEqual(self.names(self.look(live=False)), [name for name in self.ORDER if name != "quota"])
+
+    def test_one_that_does_not_answer_in_time(self):
+        for limit, live in (("LIMIT", False), ("LIVE_LIMIT", True)):
+            with mock.patch.object(doctor, limit, 2.0):
+                report = self.look(live=live, claude=self.hang)
+                self.assertEqual((report.facts["claude"], report.problem.code), ("timeout: probe timed out", "timeout"))
+                self.assertEqual(self.names(report), ["routing", "consent", "consent_status", "claude", "codex"])
+                self.assertTrue(report.facts["codex"]["available"], "the other one has nothing to do with it")
+
+                report = self.look(live=live, codex=self.hang)
+                self.assertEqual(report.facts["codex"], {
+                    "available": False, "reason_code": "timeout", "status": "timeout: codex probe timed out", "read_boundary": "machine"})
+                self.assertEqual((report.facts["claude"], report.problem), ({"version": "2.1.0"}, None), "nobody needs codex")
+
+    def test_a_quota_that_does_not_come_in_time_says_nothing_against_claude(self):
+        with mock.patch.object(doctor, "LIVE_LIMIT", 2.0):
+            report = self.look(quota=self.hang)
+        self.assertEqual((report.facts["claude"], report.facts["quota"], report.facts["quota_error"]), ({"version": "2.1.0"}, "unavailable", "timeout"))
+        self.assertIsNone(report.problem)
+
+    def test_a_mistake_of_our_own_is_not_passed_over(self):
+        def broken(*_, **__):
+            raise ValueError("a mistake")
+
+        for name in ("claude", "codex"):
+            self.assertRaises(ValueError, self.look, **{name: broken})
+
+    def test_whose_word_the_consent_goes_by(self):
+        repo, place = gitio.open_repo(self.repo), "anthropic:signed-in"
+        for trusted, said, expected in (
+            (False, (), (False, "missing", "none")),
+            (True, (), (True, "trusted", "config")),
+            (False, ("granted",), (True, "granted", "receipt")),
+            (True, ("granted",), (True, "granted", "both")),
+            (False, ("granted", "revoked"), (False, "revoked", "none")),
+            (True, ("granted", "revoked"), (False, "revoked", "none")),
+            (True, ("revoked", "granted"), (True, "granted", "both")),
+        ):
+            for backend, there in (("claude", place), ("codex", "openai:signed-in")):
+                history, roots = History(), [self.repo] if trusted else []
+                for action in said:
+                    history.consent(action, backend, there)
+                settings = {"trusted_repo_roots": roots, "codex": {"trusted_repo_roots": roots}}
+                store = mock.Mock(**{"load.return_value": history})
+                self.assertEqual(doctor._consent_status(settings, repo, store, backend, there),
+                                 dict(zip(("allowed", "state", "source"), expected), destination=there), (backend, trusted, said))
 
 
 class Itself(RepoCase):

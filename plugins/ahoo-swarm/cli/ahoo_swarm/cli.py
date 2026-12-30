@@ -48,8 +48,8 @@ def _parsers() -> dict:
     add("--export-view", nargs="?", const=AUTO_VIEW, metavar="DIR", help="write a snapshot for the critic of the host, and start no run")
     add("--import-host-report", metavar="FILE")
     add("--run", metavar="s-ID", help="the exported run; without it the token of the report says which")
-    add("--host-family", choices=("claude", "gemini", "openai"), help="without it that of the settings, which is gemini unless they say otherwise")
-    add("--host-model", metavar="NAME")
+    add("--host-family", choices=("claude", "gemini", "openai"), help="that of the critic; without it that of the settings, if --host-model fits it")
+    add("--host-model", metavar="NAME", help="what the critic ran on; an import needs this or --host-family")
     parsers["gate"].add_argument("--id", help="one gate; without it every declared one that is missing")
     parsers["gate"].add_argument("--merged", action="store_true", help="test the merge with the target")
     for name in ("review", "architect", "implement", "gate"):

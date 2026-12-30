@@ -16,6 +16,8 @@ def configure_parsers(parsers: dict) -> None:
     for name in COMMANDS:
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the DONE line")
     parsers["status"].add_argument("--base", metavar="REF", help="the target branch")
+    parsers["status"].add_argument("--redact", action="store_true", help="hash repo/branch/worktree identifiers and hide changed filenames "
+                                   "for safe patrol output")
     for name in ("scan", "ship"):
         parsers[name].add_argument("--base", metavar="REF", help="the target branch")
         parsers[name].add_argument("--title", default="", help="PR title to check/use")
@@ -165,7 +167,7 @@ def _cmd_migrate(args) -> tuple:
 
 def _cmd_status(args) -> tuple:
     repo, store, settings = _place()
-    report = status.examine(repo, store, settings, base_ref=args.base)
+    report = status.examine(repo, store, settings, base_ref=args.base, redact=args.redact)
     if args.json:
         _print_json(report)
     else:

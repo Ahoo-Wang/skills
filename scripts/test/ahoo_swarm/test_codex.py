@@ -113,10 +113,34 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual(replies["mcpServer/elicitation/request"]["result"], {"action": "decline", "content": None})
         self.assertEqual(replies["item/tool/call"]["result"]["success"], False)
 
+    def test_doctor_live_sees_the_routing_conflict_that_a_review_would_run_into(self):
+        proxy = "https://proxy.example.com/v1"
+        for scenario, said in (
+            ({"config_provider": "corp-proxy"}, "codex model_provider is corp-proxy, not openai"),
+            ({"openai_base_url": proxy}, "codex openai_base_url overrides the OpenAI endpoint"),
+            ({"empty_config_read": True}, "config/read did not return a config object"),
+            ({"config_read_error": True}, "codex app-server did not answer config/read"),
+        ):
+            folder = self.fake_codex(**scenario)
+            ran = self.ok("doctor", "--live", "--json")
+            codex = ran.result()["codex"]
+            self.assertEqual((codex["available"], codex["reason_code"], codex["status"], codex["routing_error"]),
+                             (False, "routing_conflict", "routing_conflict: " + said, said))
+            self.assertEqual((codex["rate_limits"]["primary"]["usedPercent"], codex["models"]), (24, ["gpt-6.3-astra", "gpt-6.3-mini"]))
+            self.assertNotIn(proxy, ran.out + ran.err)
+        # It asks as a review does, and in a directory of its own.
+        asked = [c["msg"] for c in self.codex_calls(folder) if c["event"] == "recv"][-6:]
+        self.assertEqual([(m.get("id"), m["method"]) for m in asked], [
+            (1, "initialize"), (None, "initialized"), (2, "config/read"), (3, "model/list"), (4, "account/read"), (5, "account/rateLimits/read")])
+        self.assertIn("ahoo-swarm-doctor-codex-", asked[2]["params"]["cwd"])
+        # Without --live nobody asks the server, so nothing is said about it.
+        self.assertNotIn("reason_code", self.ok("doctor", "--json").result()["codex"])
+
     def test_doctor_live_probes_models_limits_and_redacts_pii(self):
         self.fake_codex()
         ran = self.ok("doctor", "--live", "--json")
         codex = ran.result()["codex"]
+        self.assertFalse({"routing_error", "reason_code", "status"} & set(codex))
         self.assertEqual((codex["version"], codex["available"], codex["sandbox"], codex["read_boundary"]), ("0.180.0", True, "works", "machine"))
         self.assertEqual(codex["models"], ["gpt-6.3-astra", "gpt-6.3-mini"])
         self.assertEqual(codex["account"], {"type": "chatgpt", "planType": "plus", "requiresOpenaiAuth": True})
@@ -217,14 +241,19 @@ class CodexEndToEnd(CodexCase):
         cfg["backends"]["codex"] = {"enabled": True, "mode": "signed-in", "attended": True, "trusted_repo_roots": [self.repo]}
         self.settings(cfg)
         self.fake_codex()
-        self.assertEqual(self.ok("doctor", "--json").result()["codex"]["consent"], "given")
+        facts = self.ok("doctor", "--json").result()
+        self.assertEqual((facts["codex"]["consent"], facts["codex"]["consent_status"]), (
+            "given", {"allowed": True, "state": "trusted", "source": "config", "destination": "openai:signed-in"}))
+        self.assertEqual(facts["consent_status"], {"allowed": False, "state": "missing", "source": "none", "destination": "anthropic:signed-in"})
         self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
         self.ok("verify", code=0)
         # A revocation overrules the settings, also for the approval that is there already, until the next grant.
         self.confirmed("consent", "revoke", "--backend", "codex")
         self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "consent_required")
         self.assertEqual(self.ok("verify", code=20).error, "review_missing")
-        self.assertIn("not given", self.ok("doctor", "--json").result()["codex"]["consent"])
+        codex = self.ok("doctor", "--json").result()["codex"]
+        self.assertIn("not given", codex["consent"])
+        self.assertEqual(codex["consent_status"], {"allowed": False, "state": "revoked", "source": "none", "destination": "openai:signed-in"})
         self.grant_codex()
         self.ok("verify", code=0)
 

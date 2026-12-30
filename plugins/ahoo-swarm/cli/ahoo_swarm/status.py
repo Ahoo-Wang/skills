@@ -8,6 +8,9 @@ import os
 from ahoo_swarm import base, gitio, outcome, policy, receipts, review, work_ops
 from ahoo_swarm.base import SwarmError, sha256
 
+REDACTED = "<redacted>"
+USUAL_BRANCHES = ("main", "master", "HEAD")  # their names say nothing about the work
+
 
 def _worktree_id(path: str) -> str:
     return sha256(os.path.realpath(path).encode("utf-8", "surrogateescape"))[:16]
@@ -82,21 +85,25 @@ def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict,
     entry = {
         "path": wt.path, "branch": wt.branch, "head_sha": wt.head, "bare": wt.bare, "detached": wt.detached,
         "missing": wt.missing, "dirty": "", "ahead": 0, "worktree_id": wt_id,
-        "holds": [], "blocking_trees": 0, "rework_limit": policy.REWORK_LIMIT, "changed_paths": [],
+        "holds": [], "error": None, "blocking_trees": 0, "rework_limit": policy.REWORK_LIMIT, "changed_paths": [],
         "active_implement_lock": ("wt-" + wt_id + ".lock") in active_locks,
         "crashed_work_run": crashed_by_wt.get(wt_id),
     }
     if wt.missing or wt.bare:
         return entry
-    entry["dirty"] = gitio.dirt(wt.path)
     try:
+        entry["dirty"] = gitio.dirt(wt.path)
         wt_repo = gitio.open_repo(wt.path)
         _, tip = gitio.resolve_target(wt_repo, base_ref)
         entry["ahead"] = _ahead_count(wt_repo.root, tip, wt.head)
         subject = gitio.load_subject(wt_repo, base_ref)
-    except SwarmError:
+        situation = review.load_situation(wt_repo, store, settings, subject, ledger=ledger)
+    except SwarmError as error:
+        if error.exit == base.CONFIG:
+            raise  # settings that count for every worktree alike
+        if error.code != "empty_change":
+            entry.update(holds=None, error=error.code)  # nobody knows what holds it, which is not the same as nothing
         return entry
-    situation = review.load_situation(wt_repo, store, settings, subject, ledger=ledger)
     verdict = policy.evaluate(situation)
     line = policy.Lineage(situation)
     entry["holds"] = [{"code": h.code, "text": h.text} for h in verdict.holds]
@@ -126,7 +133,58 @@ def _overlaps(repo: gitio.Repo, worktrees: list) -> list:
     return found
 
 
-def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: str | None = None) -> dict:
+def _mark(kind: str, name: str, size: int = 12) -> str:
+    """The same for the same name in every call, so that one look can be compared with the next."""
+    return "%s:%s" % (kind, sha256(name.encode("utf-8", "surrogateescape"))[:size])
+
+
+def _redact_branch(name: str | None) -> str | None:
+    return name if name is None or name in USUAL_BRANCHES else _mark("branch", name, 8)
+
+
+def _redact_ref(ref: str | None) -> str | None:
+    """A target stays readable only when it is a usual one of origin or of the repository itself."""
+    usual = any(ref == prefix + name for prefix in ("refs/remotes/origin/", "refs/heads/") for name in USUAL_BRANCHES)
+    return ref if usual else _redact_branch(ref)
+
+
+def _redact_label(label: str) -> str:
+    """A worktree goes by its branch, or by its path when it has none. No branch has a name that begins with a slash."""
+    return _mark("wt", label) if label.startswith("/") else _redact_branch(label)
+
+
+def _redact_run(run: dict) -> dict:
+    return dict(run, worktree_path="wt:" + run["worktree_id"], session_id=REDACTED if run["session_id"] else None)
+
+
+def _redact_worktree(wt: dict) -> dict:
+    return dict(
+        wt, path="wt:" + wt["worktree_id"], branch=_redact_branch(wt["branch"]), dirty="dirty" if wt["dirty"] else "",
+        changed_paths=[], changed_paths_count=len(wt["changed_paths"]),
+        holds=None if wt["holds"] is None else [{"code": h["code"], "text": REDACTED} for h in wt["holds"]],
+        crashed_work_run=_redact_run(wt["crashed_work_run"]) if wt["crashed_work_run"] else None,
+    )
+
+
+def redact_report(report: dict) -> dict:
+    """The report without what it is that somebody works on: a hash for each name, and a number for the paths."""
+    return dict(
+        report,
+        repo_id=_mark("repo", report["repo_id"]) if report["repo_id"] else report["repo_id"],
+        target_ref=_redact_ref(report["target_ref"]),
+        worktrees=[_redact_worktree(wt) for wt in report["worktrees"]],
+        work_runs={state: [_redact_run(run) for run in runs] for state, runs in report["work_runs"].items()},
+        main_broken=[dict(m, target_ref=_redact_ref(m["target_ref"]), reason=REDACTED) for m in report["main_broken"]],
+        unmerged_shipped=[dict(p, branch=_redact_branch(p["branch"]), forge_repo=_mark("forge_repo", p["forge_repo"]), pr_url=None)
+                          for p in report["unmerged_shipped"]],
+        overlaps=[dict(o, worktrees=[_redact_label(label) for label in o["worktrees"]], paths=[], path_count=len(o["paths"]))
+                  for o in report["overlaps"]],
+        uncompared=[dict(u, worktree=_redact_label(u["worktree"])) for u in report["uncompared"]],
+        corrupt_receipts=["<redacted:%d>" % number for number, _ in enumerate(report["corrupt_receipts"], 1)],
+    )
+
+
+def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: str | None = None, redact: bool = False) -> dict:
     """Inspect all worktrees, locks, holds, main-broken targets, unmerged shipped PRs, and overlaps offline."""
     ledger = store.load()
     deliv = outcome.load_delivery(store)
@@ -140,14 +198,23 @@ def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: s
         _inspect_worktree(wt, store, settings, ledger, base_ref, active_set, crashed_by_wt)
         for wt in gitio.list_worktrees(repo.root)
     ]
-    return {
+    report = {
         "repo_id": store.repo_id, "target_ref": target_ref, "target_tip": target_tip,
         "worktrees": wts, "locks": locks, "work_runs": work_runs,
         "main_broken": _armed_main_broken(ledger),
         "unmerged_shipped": _unmerged_shipped(repo, deliv, target_tip),
         "overlaps": _overlaps(repo, wts),
+        "uncompared": [{"worktree": wt["branch"] or wt["path"], "error": wt["error"]} for wt in wts if wt["error"]],
         "corrupt_receipts": ledger.corrupt + deliv.corrupt,
     }
+    return redact_report(report) if redact else report
+
+
+def _verdict(wt: dict) -> tuple:
+    """(what is said of a worktree that has no flag, what holds it or why nobody knows)"""
+    if wt["error"]:
+        return "?", "error=" + wt["error"]
+    return "ok", "holds=" + (",".join(h["code"] for h in wt["holds"]) or "clean")
 
 
 def _wt_line(wt: dict) -> str:
@@ -165,10 +232,13 @@ def _wt_line(wt: dict) -> str:
         flags.append("implement-active")
     if wt["crashed_work_run"]:
         flags.append("CRASHED(%s)" % wt["crashed_work_run"]["run_id"])
-    holds = ",".join(h["code"] for h in wt["holds"]) or "clean"
-    return "worktree: %s (%s) [%s] holds=%s %s" % (
-        label, (wt["head_sha"] or "-")[:12], " ".join(flags) or "ok", holds, wt["path"],
-    )
+    state, found = _verdict(wt)
+    return "worktree: %s (%s) [%s] %s %s" % (label, (wt["head_sha"] or "-")[:12], " ".join(flags) or state, found, wt["path"])
+
+
+def _overlap_line(o: dict) -> str:
+    shared = ", ".join(o["paths"][:5]) or "%d paths" % o["path_count"]  # only a redacted report has no paths, and their number instead
+    return "overlap:  %s <-> %s%s: %s" % (o["worktrees"][0], o["worktrees"][1], " [stacked]" if o["stacked"] else "", shared)
 
 
 def render(report: dict) -> str:
@@ -181,9 +251,8 @@ def render(report: dict) -> str:
     if wrs["crashed"]:
         rows += ["crashed:  %s wt=%s session=%s" % (r["run_id"], r["worktree_id"], r["session_id"] or "unknown") for r in wrs["crashed"]]
     rows += ["broken:   %s (%s)" % (m["target_ref"], m["reason"]) for m in report["main_broken"]]
-    rows += ["shipped:  PR #%d %s (%s) %s" % (p["pr_number"], p["branch"], p["head_sha"][:12], p["pr_url"]) for p in report["unmerged_shipped"]]
-    rows += ["overlap:  %s <-> %s%s: %s" % (
-        o["worktrees"][0], o["worktrees"][1], " [stacked]" if o["stacked"] else "", ", ".join(o["paths"][:5]))
-        for o in report["overlaps"]]
+    rows += ["shipped:  PR #%d %s (%s) %s" % (p["pr_number"], p["branch"], p["head_sha"][:12], p["pr_url"] or "-") for p in report["unmerged_shipped"]]
+    rows += [_overlap_line(o) for o in report["overlaps"]]
+    rows += ["overlap:  unknown for %s, which was not compared (error=%s)" % (u["worktree"], u["error"]) for u in report["uncompared"]]
     rows += ["corrupt:  " + msg for msg in report["corrupt_receipts"]]
     return "\n".join(rows)

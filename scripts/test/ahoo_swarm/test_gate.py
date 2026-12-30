@@ -228,6 +228,21 @@ class Missing(GateCase):
     def test_the_merge_when_it_is_asked_for(self):
         self.assertEqual(self.ran_gates("--merged"), [("unit", "merged", "passed")])
 
+    def test_one_that_ran_on_the_merge_is_run_there_again(self):
+        """The merge decides once a gate ran on it, also where the target has not moved. A pass on HEAD would end with 0, and
+        `verify` would hold the change as before."""
+        ready = os.path.join(self.tmp, "ready")
+        self.high('test -z "$AHOO_SWARM_SOURCE_ROOT" || test -e "%s"' % ready)  # only the merge is told of another worktree
+        self.assertEqual(self.gate(None, "--id", "unit", "--merged", code=20)["scope"], "merged")
+        self.assertEqual(self.ran_gates(code=20), [("unit", "merged", "failed"), ("slow", "head", "passed"), ("cached", "head", "passed")])
+        self.assertEqual(self.ran.error, "gate_failed")
+        self.assertIn("gate unit runs on the merge with the target", self.ran.err)
+        self.assertIn("gates_missing: unit: its last run on the merged tree", self.ok("verify", code=20).out)
+        self.put(ready, "")
+        self.assertEqual(self.ran_gates(), [("unit", "merged", "passed")])
+        self.assertNotIn("gates_missing", self.ok("verify", code=20).out)
+        self.assertEqual((self.ran_gates(), self.ran.done["outcome"]), ([], "ok"))
+
     def test_one_that_fails_keeps_no_other_from_running(self):
         self.high("test \"$0\" != gate.sh")  # it fails as `sh gate.sh`, and not as ./gate.sh
         self.assertEqual(self.ran_gates(code=20), [("unit", "head", "failed"), ("slow", "head", "passed"), ("cached", "head", "failed")])
