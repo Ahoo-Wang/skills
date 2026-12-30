@@ -656,21 +656,30 @@ def _worktree_lock(store: receipts.Store, wt_id: str):
         os.close(fd)
 
 
-def _check_crashed_work_runs(store: receipts.Store, wt_id: str, pre_state: dict, recover_crashed: bool) -> None:
-    orphans = [r for r in work_ops.load_work_runs(store) if r.get("worktree_id") == wt_id]
-    if not orphans:
-        return
-    if pre_state and not recover_crashed:
-        last = orphans[-1]
-        raise SwarmError(
-            "worktree_dirty",
-            "previous implement run %s crashed without writing a receipt (session_id=%s); inspect/clean the worktree or rerun with --recover-crashed"
-            % (last.get("run_id", "unknown"), last.get("session_id") or "unknown"),
-        )
+def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
+    """The worktree as it was before a run that crashed. What that run did, by git and by its events, has to pass as that of any other."""
+    rid, before = str(orphan.get("run_id")), {path: tuple(mark) for path, mark in (orphan.get("pre_state") or {}).items()}
+    log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
+    seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
+    violating = [path for path in sorted({*work_ops.diff_worktree_state(repo, before), *seen.written_paths}) if not contract.allows(path)]
+    problems = _isolation_problems(seen, False) + ([("scope_violation", "out-of-scope paths: %s" % ", ".join(violating[:10]))] if violating else [])
+    if problems:
+        raise SwarmError(problems[0][0], "implement run %s crashed (%s); inspect the worktree, then delete %s to go on without that run" % (
+            rid, "; ".join(text for _, text in problems), os.path.join(store.folder, "work-runs", rid + ".json")))
+    return before
+
+
+def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool) -> dict:
+    """What to compare with afterwards: with --recover-crashed the state before the first run that crashed, so that its edits count too."""
+    orphans = sorted((r for r in work_ops.load_work_runs(store) if r.get("worktree_id") == _worktree_id(repo.root)), key=lambda r: r.get("started_ns") or 0)
+    states = [_state_before(repo, store, orphan, contract) for orphan in orphans]  # of all of them, before any is forgotten
+    if orphans and pre_state and not recover_crashed:
+        raise SwarmError("worktree_dirty", "previous implement run %s crashed without writing a receipt (session_id=%s); inspect/clean the worktree or "
+                         "rerun with --recover-crashed" % (orphans[-1].get("run_id", "unknown"), orphans[-1].get("session_id") or "unknown"))
     for orphan in orphans:
         say("ahoo-swarm: clearing unfinished implement run %s (session_id=%s)" % (orphan.get("run_id", "?"), orphan.get("session_id") or "unknown"))
-        if orphan.get("run_id"):
-            work_ops.delete_work_run(store, orphan["run_id"])
+        work_ops.delete_work_run(store, str(orphan.get("run_id")))
+    return states[0] if states and recover_crashed else pre_state
 
 
 def _load_design(ledger: receipts.Ledger, design_id: str | None) -> tuple:
@@ -855,7 +864,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     limits, contract, prompt_raw, design_raw, arch_rec, backend, resume_session, cont_index, pre_state = _prepare_implement(
         repo, store, settings, order, routing,
     )
-    _check_crashed_work_runs(store, wt_id, pre_state, order.recover_crashed)
+    pre_state = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed)
     if pre_state and not order.continue_run:
         say("ahoo-swarm: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
     req_model, req_effort = order.model or claude_cfg["model"], order.effort or claude_cfg["effort"]

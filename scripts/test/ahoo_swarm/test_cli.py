@@ -13,7 +13,8 @@ from unittest import mock
 
 from _support import CLI, CONFIG, REASON, REPO_ID, History, RepoCase, clean_env, finding, gap, report, tree_hash
 
-from ahoo_swarm import backends, base, cli, config, doctor, gitio, review, view
+from ahoo_swarm import backends, base, cli, config, doctor, gitio, proc, review, view
+from ahoo_swarm.backends import claude as claude_code, codex_app_server
 from ahoo_swarm.receipts import Store
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
@@ -858,6 +859,52 @@ class Doctor(RepoCase):
             report = self.look(quota=self.hang)
         self.assertEqual((report.facts["claude"], report.facts["quota"], report.facts["quota_error"]), ({"version": "2.1.0"}, "unavailable", "timeout"))
         self.assertIsNone(report.problem)
+
+    def test_the_limits_are_longer_than_all_that_a_backend_can_take(self):
+        """Whoever hangs is stopped by its own limit, also when it obeys only the last signal, and so before the doctor goes on without it."""
+        stopping = sum(seconds for _, seconds in proc.GRACE)
+        claude, codex = 2 * claude_code.PROBE_SECONDS, 3 * codex_app_server.PROBE_SECONDS
+        self.assertGreater(doctor.LIMIT, max(claude, codex))
+        self.assertGreater(doctor.LIVE_LIMIT, claude + claude_code.USAGE_SECONDS + proc.SETTLE + stopping)
+        self.assertGreater(doctor.LIVE_LIMIT, codex + codex_app_server.LIVE_SECONDS + codex_app_server.EOF_SETTLE + stopping + proc.DRAIN)
+
+    def test_children_that_hang_leave_nothing_behind(self):
+        for name in ("claude", "codex"):
+            self.put("hung/" + name, "#!/bin/sh\nexec sleep 60\n", 0o755)
+        os.environ["PATH"] = os.path.join(self.tmp, "hung") + os.pathsep + os.environ["PATH"]
+        before = set(threading.enumerate())
+        with mock.patch.object(claude_code, "PROBE_SECONDS", 1.0), mock.patch.object(codex_app_server, "PROBE_SECONDS", 1.0):
+            report = doctor.examine(self.repo, False, True)
+        self.assertEqual((report.problem.code, report.facts["codex"]["available"]), ("backend_missing", False))
+        self.assertEqual(set(threading.enumerate()) - before, set(), "no thread outlives it")
+        self.assertEqual([name for name in os.listdir(os.environ["TMPDIR"]) if name.startswith("ahoo-swarm-doctor-")], [])
+
+    def test_what_is_told_of_one_that_still_writes_no_longer_changes(self):
+        begun = threading.Event()
+
+        def find(report):
+            report.note(claude="a")
+            begun.set()
+            self.released.wait(60)
+
+        one = doctor._Asked(find)
+        self.assertTrue(begun.wait(30))
+        found, late = one.told()
+        one.report.note(base.SwarmError("timeout", "later"), claude="b", codex="c")
+        self.assertEqual((found.facts, found.problem, late), ({"claude": "a"}, None, True))
+        with one.report.lock:
+            reader = threading.Thread(target=one.told, daemon=True)
+            reader.start()
+            reader.join(0.2)
+            self.assertTrue(reader.is_alive(), "it waits for who is writing")
+        reader.join(30)
+        self.assertFalse(reader.is_alive())
+
+    def test_why_nobody_knows_of_the_consent_is_said_where_people_look(self):
+        with mock.patch.object(doctor, "_consent_status", side_effect=base.SwarmError("corrupt_receipt", "r-1")):
+            report = self.look()
+        self.assertEqual((report.facts["consent"], report.problem.code), ("corrupt_receipt: r-1", "corrupt_receipt"))
+        self.assertNotIn("consent_status", report.facts)
 
     def test_a_mistake_of_our_own_is_not_passed_over(self):
         def broken(*_, **__):

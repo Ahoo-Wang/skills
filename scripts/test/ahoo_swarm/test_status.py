@@ -168,7 +168,7 @@ class StatusTests(sup.RepoCase):
             "work_runs": {"active": [{"run_id": "i-1", "worktree_id": "ab12", "worktree_path": "/srv/secret", "session_id": None}], "crashed": []},
             "main_broken": [{"target_ref": ref, "reason": "secret"} for ref in ("refs/heads/main", "refs/heads/secret/main", "refs/remotes/secret/main")],
             "unmerged_shipped": [], "overlaps": [{"worktrees": ["/srv/secret", "HEAD"], "paths": ["secret.py", "b.py"], "stacked": False}],
-            "uncompared": [{"worktree": "/srv/secret", "error": "usage"}, {"worktree": "secret", "error": "internal"}],
+            "uncompared": [{"worktree": "/srv/secret", "error": "usage"}, {"worktree": "secret", "error": "internal"}, {"worktree": "/srv/secret-2", "error": "usage"}],
             "corrupt_receipts": ["/srv/secret/1.json: its digest does not fit", "/srv/secret/2.json: its digest does not fit"],
         }
         before = copy.deepcopy(plain)
@@ -180,11 +180,33 @@ class StatusTests(sup.RepoCase):
         self.assertEqual([w["holds"] for w in found["worktrees"]], [None, [], [], []], "that nobody knows is still told from nothing")
         self.assertEqual(found["work_runs"]["active"], [{"run_id": "i-1", "worktree_id": "ab12", "worktree_path": "wt:ab12", "session_id": None}])
         self.assertEqual([m["target_ref"].split(":")[0] for m in found["main_broken"]], ["refs/heads/main", "branch", "branch"])
-        path = "wt:" + base.sha256(b"/srv/secret")[:12]
-        self.assertEqual(found["overlaps"], [{"worktrees": [path, "HEAD"], "paths": [], "path_count": 2, "stacked": False}])
+        self.assertEqual(found["overlaps"], [{"worktrees": ["wt:ab12", "HEAD"], "paths": [], "path_count": 2, "stacked": False}])
         self.assertEqual(found["uncompared"], [
-            {"worktree": path, "error": "usage"}, {"worktree": "branch:" + base.sha256(b"secret")[:8], "error": "internal"}])
+            {"worktree": "wt:ab12", "error": "usage"}, {"worktree": "branch:" + base.sha256(b"secret")[:8], "error": "internal"},
+            {"worktree": "wt:" + work._worktree_id("/srv/secret-2"), "error": "usage"}])
         self.assertEqual(found["corrupt_receipts"], ["<redacted:1>", "<redacted:2>"])
+
+    def test_a_worktree_without_a_branch_has_one_redacted_name(self):
+        """Its id, wherever it is named: also when the path is given as a link leads to it."""
+        place = os.path.join(self.tmp, "wt-detached")
+        self.git("worktree", "add", "-q", "--detach", place, "feat/x")
+        plain, found = (self.ok("status", "--json", *args).result() for args in ((), ("--redact",)))
+        self.assertEqual([o["worktrees"] for o in plain["overlaps"]], [["feat/x", place]])
+        name = "wt:" + work._worktree_id(place)
+        self.assertRegex(name, r"\Awt:[0-9a-f]{16}\Z")
+        self.assertEqual([w["path"] for w in found["worktrees"] if w["detached"]], [name])
+        self.assertEqual([o["worktrees"][1] for o in found["overlaps"]], [name])
+
+        link = os.path.join(self.tmp, "wt-link")
+        os.symlink(place, link)
+        linked = dict(plain, worktrees=[dict(w, path=link if w["detached"] else w["path"]) for w in plain["worktrees"]])
+        for label in (link, place):
+            self.assertEqual(status.redact_report(dict(linked, uncompared=[{"worktree": label, "error": "usage"}]))["uncompared"], [{"worktree": name, "error": "usage"}])
+
+        self.put("wt-detached/.git", "this leads nowhere\n")
+        found = self.ok("status", "--json", "--redact").result()
+        self.assertEqual(found["uncompared"], [{"worktree": name, "error": "internal"}])
+        self.assertIn("overlap:  unknown for %s, " % name, self.ok("status", "--redact").out)
 
     def test_a_worktree_that_nobody_could_look_at_is_not_clean_and_stops_no_other(self):
         base_sha, files = self.git("rev-parse", "refs/remotes/origin/main"), self.git("rev-parse", "refs/remotes/origin/main^{tree}")

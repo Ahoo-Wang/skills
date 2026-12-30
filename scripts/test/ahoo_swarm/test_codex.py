@@ -303,6 +303,53 @@ class CodexEndToEnd(CodexCase):
         self.fake_codex(model_provider=None)
         self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
 
+    # OpenAI under another name, as Codex Desktop writes it into the settings.
+    OFFICIAL = {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "wire_api": "responses", "requires_openai_auth": True}
+
+    def test_openai_under_another_name_will_do_for_the_doctor_and_for_a_review(self):
+        self.grant_codex()
+        own = {"custom": dict(self.OFFICIAL, env_key=None, http_headers={}), "corp": {"base_url": "https://proxy.example.com/v1"}}
+        self.fake_codex(config_provider="custom", model_providers=own)
+        codex = self.ok("doctor", "--live", "--json").result()["codex"]
+        self.assertTrue(codex["available"])
+        self.assertNotIn("routing_error", codex)
+        self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
+
+        # What the settings were found to be says nothing about a thread that goes by another provider after all.
+        self.fake_codex(config_provider="custom", model_providers=own, model_provider="corp")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+        # Both refuse the same settings.
+        self.fake_codex(config_provider="corp", model_providers=own)
+        codex = self.ok("doctor", "--live", "--json").result()["codex"]
+        self.assertEqual((codex["available"], codex["routing_error"]), (False, "codex model_provider is corp, not openai"))
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+
+    def test_which_provider_is_openai_itself(self):
+        from ahoo_swarm.backends import codex_app_server
+        detours = ("model_catalog_url", "usage_url", "env_key", "experimental_bearer_token", "auth", "gateway_oauth", "aws", "project_id",
+                   "location", "credential_file", "query_params", "http_headers", "env_http_headers")
+        refused = "codex model_provider is custom, not openai"
+
+        def wrong(providers, **more):
+            return codex_app_server._config_routing_error({"config": dict({"model_provider": " custom ", "model_providers": providers}, **more)})
+
+        for change in ({}, {"base_url": None}, {"base_url": "https://api.openai.com/v1/"}, dict.fromkeys(detours), dict.fromkeys(detours, "")):
+            self.assertIsNone(wrong({"custom": dict(self.OFFICIAL, **change)}), change)
+        for change in (*({key: "x"} for key in detours), {"http_headers": {"x-a": "b"}}, {"base_url": "https://proxy.example.com/v1"},
+                       {"requires_openai_auth": False}, {"requires_openai_auth": None}, {"requires_openai_auth": "true"}):
+            self.assertEqual(wrong({"custom": dict(self.OFFICIAL, **change)}), refused, change)
+        for providers in (None, [], {}, {"custom": None}, {"custom": "openai"}, {"other": self.OFFICIAL}):
+            self.assertEqual(wrong(providers), refused, providers)
+        self.assertIn("chatgpt_base_url", wrong({"custom": self.OFFICIAL}, chatgpt_base_url="https://proxy.example.com/backend-api"))
+
+    def test_a_provider_that_changes_during_the_run(self):
+        from ahoo_swarm.backends import codex_app_server
+        stream = codex_app_server._CodexStream(codex_app_server.ViewIndex(root=self.tmp, token="tok", changed=(), prior_uids=()))
+        stream.add(json.dumps({"id": 2, "result": {"config": {"model_provider": "custom", "model_providers": {"custom": self.OFFICIAL}}}}).encode())
+        for name, expected in (("custom", []), ("openai", []), ("corp", ["codex modelProvider changed to corp"])):
+            stream.add(json.dumps({"method": "thread/settings/updated", "params": {"threadSettings": {"modelProvider": name}}}).encode())
+            self.assertEqual(stream.routing_errors, expected, name)
+
     def test_coverage_requires_successful_read_not_unrelated_or_failed_command(self):
         self.grant_codex()
         self.fake_codex(unrelated_command_only=True)

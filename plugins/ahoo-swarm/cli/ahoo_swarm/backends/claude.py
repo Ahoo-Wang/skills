@@ -29,7 +29,7 @@ PASSED = frozenset((
 NUMBERED = re.compile(r"\s*(\d+)(?:\u2192|\t)")
 OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference profile, whose name does not say what it runs
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
-PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 30.0, 12.0, 4 * 1024 * 1024
+PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 12.0, 10.0, 4 * 1024 * 1024
 WINDOWS = ("five_hour", "seven_day")
 # The names of a receipt, and those of the API.
 TOKENS = {

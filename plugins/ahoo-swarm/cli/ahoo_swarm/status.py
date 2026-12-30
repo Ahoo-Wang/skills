@@ -148,9 +148,9 @@ def _redact_ref(ref: str | None) -> str | None:
     return ref if usual else _redact_branch(ref)
 
 
-def _redact_label(label: str) -> str:
-    """A worktree goes by its branch, or by its path when it has none. No branch has a name that begins with a slash."""
-    return _mark("wt", label) if label.startswith("/") else _redact_branch(label)
+def _redact_label(label: str, marks: dict) -> str:
+    """A worktree goes by its branch, or by its path when it has none, and that by its id. No branch has a name that begins with a slash."""
+    return (marks.get(label) or "wt:" + _worktree_id(label)) if label.startswith("/") else _redact_branch(label)
 
 
 def _redact_run(run: dict) -> dict:
@@ -168,6 +168,7 @@ def _redact_worktree(wt: dict) -> dict:
 
 def redact_report(report: dict) -> dict:
     """The report without what it is that somebody works on: a hash for each name, and a number for the paths."""
+    marks = {path: "wt:" + wt["worktree_id"] for wt in report["worktrees"] for path in (wt["path"], os.path.realpath(wt["path"]))}
     return dict(
         report,
         repo_id=_mark("repo", report["repo_id"]) if report["repo_id"] else report["repo_id"],
@@ -177,9 +178,9 @@ def redact_report(report: dict) -> dict:
         main_broken=[dict(m, target_ref=_redact_ref(m["target_ref"]), reason=REDACTED) for m in report["main_broken"]],
         unmerged_shipped=[dict(p, branch=_redact_branch(p["branch"]), forge_repo=_mark("forge_repo", p["forge_repo"]), pr_url=None)
                           for p in report["unmerged_shipped"]],
-        overlaps=[dict(o, worktrees=[_redact_label(label) for label in o["worktrees"]], paths=[], path_count=len(o["paths"]))
+        overlaps=[dict(o, worktrees=[_redact_label(label, marks) for label in o["worktrees"]], paths=[], path_count=len(o["paths"]))
                   for o in report["overlaps"]],
-        uncompared=[dict(u, worktree=_redact_label(u["worktree"])) for u in report["uncompared"]],
+        uncompared=[dict(u, worktree=_redact_label(u["worktree"], marks)) for u in report["uncompared"]],
         corrupt_receipts=["<redacted:%d>" % number for number, _ in enumerate(report["corrupt_receipts"], 1)],
     )
 

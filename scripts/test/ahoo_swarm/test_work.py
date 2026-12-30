@@ -664,6 +664,92 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(rec_clean.result()["outcome"], "ok")
         self.assertEqual(work_ops.load_work_runs(store), [])
 
+    def crash(self, run_id, started=1, pre_state=None, events=None):
+        """What an implement run leaves that was killed: its start record, whose path is given, and what it had said until then."""
+        from ahoo_swarm import receipts, work, work_ops
+        store, session = receipts.Store(sup.REPO_ID), "sess-" + run_id
+        record = work_ops.save_work_run(store, run_id, {
+            "schema_version": 1, "run_id": run_id, "worktree_id": work._worktree_id(self.repo), "worktree_path": os.path.realpath(self.repo),
+            "contract_sha256": "0" * 64, "pre_state": {path: list(mark) for path, mark in (pre_state or {}).items()},
+            "session_id": session, "started_ns": started,
+        })
+        if events is not None:
+            init = {"type": "system", "subtype": "init", "session_id": session, "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []}
+            self.put(store.log_path(run_id), "".join(json.dumps(event) + "\n" for event in (init, *events)), 0o600)
+        return record
+
+    def used(self, name, **given):
+        return {"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t1", "name": name, "input": given}]}}
+
+    def test_a_run_that_crashed_is_held_to_the_contract_whatever_is_asked(self):
+        self.trust()
+        self.commit("ignore", {".gitignore": "local.secret\n"})
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        ignored, readme = (os.path.join(self.repo, name) for name in ("local.secret", "README.md"))
+        implement = ("implement", "--contract", self.put("c.json", json.dumps({"allowed_paths": ["src/"]})), "--prompt", self.put("p.md", "Work."))
+        came_back = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}
+
+        def check(number, error, said, events):
+            record = self.crash("i-%016x" % number, events=events)
+            for more in ((), ("--recover-crashed",)):
+                ran = self.swarm(*implement, *more)
+                self.assertEqual((ran.code, ran.error), ({"scope_violation": 20, "isolation_violation": 70}[error], error), str(ran))
+                self.assertIn(said, ran.err)
+                self.assertIn(record, ran.err, "it says how to go on")
+                self.assertTrue(os.path.isfile(record), "what is not settled is not forgotten")
+            os.unlink(record)
+
+        # Git says nothing of a file that it ignores, but the events do, also when nobody knows whether the write came to its end.
+        self.put(ignored, "x\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        check(1, "scope_violation", "out-of-scope paths: local.secret", [self.used("Write", file_path=ignored)])
+        os.unlink(ignored)
+
+        # The worktree speaks for itself, with events and without.
+        self.put(readme, "out of scope\n")
+        check(2, "scope_violation", "out-of-scope paths: README.md", [])
+        check(3, "scope_violation", "out-of-scope paths: README.md", None)
+        self.git("checkout", "--", "README.md")
+
+        for number, said, events in (
+            (4, "disallowed tool Bash", [self.used("Bash", command="true")]),
+            (5, "write escaped workspace", [self.used("Write", file_path=os.path.join(self.tmp, "outside.txt"))]),
+            (6, "read escaped workspace", [self.used("Read", file_path="/etc/hosts"), came_back]),
+        ):
+            check(number, "isolation_violation", said, events)
+        self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "nothing was spent")
+        self.ok(*implement)
+
+    def test_what_crashed_runs_have_changed_counts_for_the_one_that_recovers_them(self):
+        from ahoo_swarm import gitio, receipts, work_ops
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement = ("implement", "--contract", self.put("c.json", json.dumps({"allowed_paths": ["src/"]})), "--prompt", self.put("p.md", "Work."))
+        one, two = (os.path.join(self.repo, "src", name) for name in ("one.py", "two.py"))
+
+        def state():
+            return work_ops.capture_worktree_state(gitio.open_repo(self.repo))
+
+        # What the user had changed before is no work of either run, although the contract does not cover it.
+        self.put(os.path.join(self.repo, "README.md"), "# Mine\n")
+        before = state()
+        self.put(one, "one = 1\n")
+        between = state()
+        self.put(two, "two = 2\n")
+        # The one that came first has the name that comes last.
+        self.crash("i-2222222222222222", started=1, pre_state=before, events=[self.used("Write", file_path=one)])
+        self.crash("i-1111111111111111", started=2, pre_state=between)
+
+        refused = self.swarm(*implement)
+        self.assertEqual((refused.code, refused.error), (20, "worktree_dirty"))
+        self.assertIn("sess-i-1111111111111111", refused.err)
+        self.assertEqual(len(work_ops.load_work_runs(receipts.Store(sup.REPO_ID))), 2)
+
+        self.ok(*implement, "--recover-crashed")
+        body = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual((body["changed_paths"], body["scope_violated"]), (["src/app.py", "src/one.py", "src/two.py"], False))
+        self.assertEqual(work_ops.load_work_runs(receipts.Store(sup.REPO_ID)), [])
+
     def test_a_spilled_result_of_the_own_session_may_be_read_back_in_both_kinds_of_work(self):
         self.trust()
         projects = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x")

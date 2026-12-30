@@ -291,11 +291,11 @@ def _finish(store: Store, subject: dict, body: dict, problems: list, check=None)
 
 
 def _import_call(body: dict) -> str:
-    """The command that brings the report back, ready for a shell but for the name of the model: it takes no family for granted that
-    the critic may not be of. The file lies in the view, and so goes away with that."""
+    """The command that brings the report back, ready for a shell but for who the critic is: as it stands it is refused, so that no
+    family is taken for granted. The file lies in the view, and so goes away with that."""
     return shlex.join([
-        os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(CLI_DIR, "swarm.py"), "review",
-        "--import-host-report", os.path.join(body["view_path"], "report.json"), "--run", body["run_id"], "--host-model", "<model>",
+        os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(CLI_DIR, "swarm.py"), "review", "--import-host-report",
+        os.path.join(body["view_path"], "report.json"), "--run", body["run_id"], "--host-family", "<claude|gemini|openai>", "--host-model", "<model>",
     ])
 
 
@@ -476,13 +476,13 @@ def _run_of(ledger, token_sha256: str) -> str:
 
 
 def host_family(given: str | None, usual: str, model: str | None) -> str:
-    """The family of the models of the host: as it was given, or the usual one when the name of the model does not speak against it.
-    A critic of the family that has reviewed already must not pass as a second one, so without either word there is none."""
+    """The family of the models of the host: as it was given, or the usual one when the name of the model speaks for that and no other.
+    A critic of the family that has reviewed already must not pass as a second one, so a name that nobody knows stands for none."""
     if not given and not model:
         raise SwarmError("usage", "pass --host-family or --host-model when importing a host report")
-    others = [family for family, names in MODEL_NAMES.items() if family != usual and names.search((model or "").lower())]
-    if given is None and others:
-        raise SwarmError("usage", "the model %s is not of the family %s; say with --host-family of which it is" % (model, usual))
+    named = {family for family, names in MODEL_NAMES.items() if names.search((model or "").lower())}
+    if given is None and named != {usual}:
+        raise SwarmError("usage", "cannot tell from %s that it is of family %s; pass --host-family" % (model, usual))
     return given or usual
 
 

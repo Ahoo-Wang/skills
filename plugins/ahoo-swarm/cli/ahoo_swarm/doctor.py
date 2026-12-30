@@ -14,26 +14,30 @@ from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  #
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError
 from ahoo_swarm.receipts import Store, active_runs
 
-LIMIT, LIVE_LIMIT = 15.0, 18.0  # seconds for both backends together, which are asked side by side
+# Seconds for both backends, asked side by side: longer than either can take, also to stop its children, so that none is left behind.
+LIMIT, LIVE_LIMIT = 40.0, 95.0
 ORDER = ("routing", "consent", "consent_status", "claude", "quota", "quota_error", "codex")
 
 
 class Report:
-    """Facts by name, and the first thing that is in the way."""
+    """Facts by name, and the first thing that is in the way. One thread may copy it while another still writes, so both take the lock."""
 
     def __init__(self):
-        self.facts: dict = {}
+        self.facts, self.lock = {}, threading.Lock()
         self.problem: SwarmError | None = None
+
+    def note(self, problem: SwarmError | None = None, /, **facts) -> None:
+        with self.lock:
+            self.facts.update(facts)
+            self.problem = self.problem or problem
 
     def look(self, name: str, find) -> object:
         """Write down what `find` says, or why it cannot; None then."""
         try:
             value = find()
         except SwarmError as error:
-            self.facts[name] = "%s: %s" % (error.code, error)
-            self.problem = self.problem or error
-            return None
-        self.facts[name] = value
+            return self.note(error, **{name: "%s: %s" % (error.code, error)})
+        self.note(**{name: value})
         return value
 
 
@@ -42,8 +46,7 @@ def _settings(report: Report) -> dict | None:
 
     def look():
         found.append(config.load_user_config())
-        claude = found[0]["claude"]
-        return {key: value for key, value in claude.items() if value is not None}
+        return {key: value for key, value in found[0]["claude"].items() if value is not None}
 
     report.look("config", look)
     return found[0] if found else None
@@ -132,20 +135,20 @@ def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool
     if not report.look("routing", route):
         return
     if store:
-        status = report.look("consent_status", lambda: _consent_status(settings, repo, store, "claude", found[0].destination))
-        # Why nobody knows it is said where people look; the other one has its fields or is not there.
-        report.facts["consent"] = _consent(status, "the user can give it with consent grant") if status else report.facts.pop("consent_status")
+        own = Report()  # why nobody knows it is said where people look; the other one has its fields or is not there
+        status = own.look("consent", lambda: _consent_status(settings, repo, store, "claude", found[0].destination))
+        given = dict(consent=_consent(status, "the user can give it with consent grant"), consent_status=status) if status else own.facts
+        report.note(own.problem, **given)
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-doctor-") as folder:
         if report.look("claude", probe) and live:
-            report.facts.update(_quota(backend, found[0], folder))
+            report.note(**_quota(backend, found[0], folder))
 
 
 def _codex(report: Report, settings: dict, repo, store, has_terminal: bool, live: bool) -> None:
     """Optional Codex review backend: reported for visibility, never fails doctor when absent, broken, or disabled."""
     codex = settings["codex"]
     if codex.get("configured") and not codex["enabled"]:
-        report.facts["codex"] = {"available": False, "status": "disabled", "read_boundary": "machine"}
-        return
+        return report.note(codex={"available": False, "status": "disabled", "read_boundary": "machine"})
     try:
         routing = config.route_for(settings, "codex", os.environ, has_terminal)
         backend = backends.get("codex")
@@ -158,10 +161,10 @@ def _codex(report: Report, settings: dict, repo, store, has_terminal: bool, live
                 facts.update(consent=_consent(status, "run consent grant --backend codex"), consent_status=status)
             if live and facts["available"]:
                 facts.update(_codex_live(backend, routing, folder))
-            report.facts["codex"] = facts
+            report.note(codex=facts)
     except (SwarmError, OSError) as error:
         label = "%s: %s" % (error.code, error) if isinstance(error, SwarmError) else str(error)
-        report.facts["codex"] = {"available": False, "status": label, "read_boundary": "machine"}
+        report.note(codex={"available": False, "status": label, "read_boundary": "machine"})
 
 
 def _codex_live(backend, routing, folder: str) -> dict:
@@ -203,17 +206,17 @@ class _Asked:
         late, report = self.thread.is_alive(), Report()
         if self.error:
             raise self.error
-        report.facts, report.problem = dict(self.report.facts), self.report.problem
+        with self.report.lock:
+            report.note(self.report.problem, **self.report.facts)
         return report, late
 
 
 def _claude_is_late(report: Report, live: bool) -> None:
     """Claude Code did not answer, or only its quota is missing: that says nothing against what it had answered before."""
     if "claude" not in report.facts:
-        report.problem = report.problem or SwarmError("timeout", "probe timed out")
-        report.facts["claude"] = "timeout: probe timed out"
+        report.note(SwarmError("timeout", "probe timed out"), claude="timeout: probe timed out")
     elif live and isinstance(report.facts["claude"], dict) and "quota" not in report.facts:
-        report.facts.update(quota="unavailable", quota_error="timeout")
+        report.note(quota="unavailable", quota_error="timeout")
 
 
 def _ask_both(report: Report, live: bool, *about) -> None:
@@ -228,8 +231,7 @@ def _ask_both(report: Report, live: bool, *about) -> None:
     if codex_late:
         codex.facts.setdefault("codex", dict(available=False, reason_code="timeout", status="timeout: codex probe timed out", read_boundary="machine"))
     found = {**claude.facts, **codex.facts}
-    report.facts.update({name: found[name] for name in ORDER if name in found})
-    report.problem = report.problem or claude.problem or codex.problem
+    report.note(claude.problem or codex.problem, **{name: found[name] for name in ORDER if name in found})
 
 
 def examine(cwd: str, has_terminal: bool, live: bool) -> Report:

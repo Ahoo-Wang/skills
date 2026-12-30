@@ -23,7 +23,7 @@ PASSED = frozenset((
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
 ))
-PROBE_SECONDS, LIVE_SECONDS, UNSUB_SECONDS, EOF_SETTLE = 30.0, 20.0, 2.0, 2.0
+PROBE_SECONDS, LIVE_SECONDS, UNSUB_SECONDS, EOF_SETTLE = 12.0, 12.0, 2.0, 2.0
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 LIMITED = re.compile(r"rate.?limit|usage limit|quota|overloaded", re.IGNORECASE)
 RATE_LIMIT_ERRORS = frozenset(("usageLimitExceeded", "rateLimitExceeded", "serverOverloaded", "policyCapacityUnavailable", "flexUnavailable"))
@@ -65,23 +65,38 @@ OFFICIAL_ENDPOINTS = {
     "chatgpt_base_url": frozenset(("https://chatgpt.com/backend-api", "https://chat.openai.com/backend-api")),
     "openai_base_url": frozenset(("https://api.openai.com/v1",)),
 }
+# What leads the requests of a provider elsewhere, or sends a key or anything else along with them.
+DETOURS = ("model_catalog_url", "usage_url", "env_key", "experimental_bearer_token", "auth", "gateway_oauth", "aws", "project_id",
+           "location", "credential_file", "query_params", "http_headers", "env_http_headers")
 
 
 def _is_official_url(key: str, value) -> bool:
     return not isinstance(value, str) or not value.strip() or value.strip().rstrip("/").lower() in OFFICIAL_ENDPOINTS[key]
 
 
+def _is_official_provider(prov_cfg) -> bool:
+    """Whether a provider is OpenAI under another name, as Codex Desktop sets one up: its address, its login, and no detour."""
+    return (isinstance(prov_cfg, dict) and _is_official_url("openai_base_url", prov_cfg.get("base_url"))
+            and prov_cfg.get("requires_openai_auth") is True and not any(prov_cfg.get(key) for key in DETOURS))
+
+
+def _provider_name(res) -> str:
+    """The provider that the settings name, by which a thread names it too. Only _config_routing_error says whether it may be used."""
+    cfg = res.get("config") if isinstance(res, dict) else None
+    name = cfg.get("model_provider") if isinstance(cfg, dict) else None
+    return (name.strip() if isinstance(name, str) else "") or "openai"
+
+
 def _config_routing_error(res) -> str | None:
     if not isinstance(res, dict) or not isinstance(res.get("config"), dict):
         return "config/read did not return a config object"
-    cfg = res["config"]
-    provider = cfg.get("model_provider")
-    if isinstance(provider, str) and provider.strip() and provider.strip() != "openai":
-        return "codex model_provider is %s, not openai" % provider.strip()
+    cfg, provider = res["config"], _provider_name(res)
+    providers = cfg.get("model_providers") if isinstance(cfg.get("model_providers"), dict) else {}
+    if provider != "openai" and not _is_official_provider(providers.get(provider)):
+        return "codex model_provider is %s, not openai" % provider
     for key in ("openai_base_url", "chatgpt_base_url"):
         if not _is_official_url(key, cfg.get(key)):
             return "codex %s overrides the OpenAI endpoint" % key
-    providers = cfg.get("model_providers") if isinstance(cfg.get("model_providers"), dict) else {}
     openai_cfg = providers.get("openai") if isinstance(providers.get("openai"), dict) else {}
     if not _is_official_url("openai_base_url", openai_cfg.get("base_url")):
         return "codex model_providers.openai.base_url overrides the OpenAI endpoint"
@@ -363,7 +378,7 @@ class _CodexStream:
     """What the NDJSON events of one Codex app-server review run add up to."""
 
     def __init__(self, view: ViewIndex):
-        self.view, self.thread_started, self.config_checked = view, False, False
+        self.view, self.provider, self.thread_started, self.config_checked = view, "openai", False, False
         self.thread_id = self.turn_id = self.model = self.effort = None
         self.final_answer = self.unphased_message = self.token_usage = self.turn_completed = None
         self.isolation_errors, self.routing_errors, self.rpc_errors, self.rerouted = [], [], [], []
@@ -393,7 +408,7 @@ class _CodexStream:
     def _result(self, res: dict, req_id) -> None:
         if req_id == 2:
             self.config_checked = True
-            err = _config_routing_error(res)
+            err, self.provider = _config_routing_error(res), _provider_name(res)
             if err:
                 self.routing_errors.append(err)
         elif req_id == 3 or (req_id is None and "thread" in res and "sandbox" in res):
@@ -407,7 +422,7 @@ class _CodexStream:
             self.isolation_errors.append("sandbox is not read-only: %s" % res.get("sandbox"))
         if res.get("approvalPolicy") != "never":
             self.isolation_errors.append("approvalPolicy is %s, not never" % res.get("approvalPolicy"))
-        if res.get("modelProvider") != "openai":
+        if res.get("modelProvider") not in ("openai", self.provider):
             self.routing_errors.append("codex modelProvider is %s, not openai" % res.get("modelProvider"))
         thread = res.get("thread") if isinstance(res.get("thread"), dict) else {}
         if isinstance(thread.get("id"), str) and thread["id"]:
@@ -448,7 +463,7 @@ class _CodexStream:
 
     def _settings_updated(self, settings: dict) -> None:
         self._set_meta(settings.get("model"), settings.get("effort"))
-        if settings.get("modelProvider") not in (None, "openai"):
+        if settings.get("modelProvider") not in (None, "openai", self.provider):
             self.routing_errors.append("codex modelProvider changed to %s" % settings["modelProvider"])
         if settings.get("sandboxPolicy") is not None and not _is_readonly_sandbox(settings["sandboxPolicy"]):
             self.isolation_errors.append("sandbox changed to non-read-only")
@@ -538,11 +553,11 @@ def _parse_answer(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def _verified_thread_id(started: dict | None) -> str | None:
+def _verified_thread_id(started: dict | None, provider: str) -> str | None:
     res = started.get("result") if isinstance(started, dict) and isinstance(started.get("result"), dict) else None
     if not res or not _is_readonly_sandbox(res.get("sandbox")) or res.get("approvalPolicy") != "never":
         return None
-    if res.get("modelProvider") != "openai":
+    if res.get("modelProvider") not in ("openai", provider):
         return None
     tid = res["thread"].get("id") if isinstance(res.get("thread"), dict) else None
     return tid if isinstance(tid, str) and tid else None
@@ -644,7 +659,7 @@ class CodexAppServerBackend:
         }
         if request.model:
             params["model"] = request.model
-        return _verified_thread_id(session.call(3, "thread/start", params, interrupted))
+        return _verified_thread_id(session.call(3, "thread/start", params, interrupted), _provider_name(cfg.get("result")))
 
     def _run_turn(self, session: _RpcSession, request: RunRequest, thread_id: str, interrupted) -> None:
         form = {key: value for key, value in request.report_schema.items() if key != "$schema"}

@@ -50,16 +50,21 @@ class Settle(TempCase):
 
 
 class Family(TempCase):
-    def test_the_name_of_a_model_can_speak_against_the_usual_one(self):
-        for model in ("claude-opus-5-6", "us.anthropic.claude-x", "Opus", "sonnet", "gpt-6.3-astra", "GPT", "codex-mini", "o3", "o4-mini", "openai/o1"):
-            self.assertIn("--host-family", str(self.assertRaisesCode("usage", review.host_family, None, "gemini", model)), model)
+    def test_the_name_of_a_model_has_to_speak_for_the_usual_one(self):
+        """One that speaks for another family, for two of them or for none at all may be of any."""
+        for model in ("claude-opus-5-6", "us.anthropic.claude-x", "Opus", "sonnet", "gpt-6.3-astra", "GPT", "codex-mini", "o3", "o4-mini", "openai/o1",
+                      "a-model", "solo3", "proto4", "o", "<model>", "gemini-or-claude"):
+            error = self.assertRaisesCode("usage", review.host_family, None, "gemini", model)
+            self.assertEqual(str(error), "cannot tell from %s that it is of family gemini; pass --host-family" % model)
             self.assertEqual(review.host_family("gemini", "gemini", model), "gemini", "who says it is believed")
-        for model in ("Gemini Carbon (High)", "gemini-3-pro", "a-model", "solo3", "proto4", "o"):
+        for model in ("Gemini Carbon (High)", "gemini-3-pro"):
             self.assertEqual(review.host_family(None, "gemini", model), "gemini", model)
 
     def test_the_usual_one_is_that_of_the_settings(self):
-        self.assertEqual(review.host_family(None, "claude", "claude-opus-5-6"), "claude")
-        self.assertRaisesCode("usage", review.host_family, None, "claude", "gemini-3-pro")
+        for usual, model in (("claude", "claude-opus-5-6"), ("openai", "gpt-6.3-astra")):
+            self.assertEqual(review.host_family(None, usual, model), usual)
+            for other in ("gemini-3-pro", "a-model"):
+                self.assertRaisesCode("usage", review.host_family, None, usual, other)
         self.assertEqual(review.host_family("openai", "claude", None), "openai")
 
     def test_nobody_is_taken_for_the_usual_one_without_a_word(self):
@@ -317,7 +322,7 @@ class Host(RepoCase):
         self.ok("verify")
 
     def test_a_snapshot_with_a_place_of_its_own(self):
-        """Nobody has to name a directory, and the command for the way back wants nothing but the name of the model."""
+        """Nobody has to name a directory, and the command for the way back wants nothing but who the critic is."""
         for named in ((), (os.path.join(self.tmp, "the critic's view"),)):
             ran = self.ok("review", "--author", "claude", "--export-view", *named)
             self.assertEqual(ran.done["outcome"], "exported")
@@ -328,10 +333,12 @@ class Host(RepoCase):
             line = next(row for row in ran.out.splitlines() if row.startswith("import: "))
             words = shlex.split(line.partition(":")[2])
             self.assertTrue(os.path.samefile(words[3], CLI), line)
-            self.assertEqual(words[4:], [*IMPORT, os.path.join(self.view, "report.json"), "--run", self.run_id, "--host-model", "<model>"])
+            self.assertEqual(words[4:], [*IMPORT, os.path.join(self.view, "report.json"), "--run", self.run_id,
+                                         "--host-family", "<claude|gemini|openai>", "--host-model", "<model>"])
             os.rename(self.answer(), words[6])
-            self.assertEqual(self.ok(*words[4:-1], "claude-opus-5-6", code=64).error, "usage", "the hint takes no family for granted")
-            self.assertEqual(self.ok(*words[4:]).done["outcome"], "approved")
+            for left in (words[4:], [*words[4:9], "--host-model", "<model>"], [*words[4:9], "--host-model", "claude-opus-5-6"]):
+                self.assertEqual(self.ok(*left, code=64).error, "usage", "the hint takes no family for granted")
+            self.assertEqual(self.ok(*words[4:10], "gemini", *words[11:]).done["outcome"], "approved")
             self.assertFalse(os.path.exists(self.view), "the report has gone with it, and stands in the receipt")
         self.assertEqual(os.listdir(view.views_dir()), [])
         self.assertEqual([run["body"]["source"] for run in self.receipts().of("started")], ["host", "host"])
@@ -396,7 +403,10 @@ class Host(RepoCase):
         self.assertEqual(self.receipts().of("review")[0]["body"]["family"], "claude")
         self.trust(host={"family": "openai"})
         self.export()
-        self.ok(*IMPORT, self.answer(), "--host-model", "a-model")
+        path = self.answer()
+        self.assertIn("cannot tell from a-model", self.ok(*IMPORT, path, "--host-model", "a-model", code=64).err)
+        self.assertEqual(self.receipts().states[self.run_id], "running")
+        self.ok(*IMPORT, path, "--host-model", "gpt-6.3-astra")
         self.assertEqual(self.receipts().of("review")[1]["body"]["family"], "openai", "the settings say who the host is")
 
     def test_a_mere_suspicion_is_advice(self):
