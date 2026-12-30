@@ -213,27 +213,24 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
       ts: "2026-12-27T00:00:00Z", repo: "sample", forge: "github", pr: 7, branch: "feat/x", slice_id: "s-1", tier: "T2-localized",
       commits_count: 2, review_rounds: 5, total_claude_usd: 1.5, first_push_green_inferred: true, ...more,
     });
-    /** Section 0 says this of the rework, and --strict fails on it when it is an alert. Nothing else is wrong here. */
+    /** Section 0 says this of the rework and counts it as an anomaly. It is no breach: --strict says and does nothing more. */
     const assertRework = (ledgers, expected, name) => {
       const repo = withLedgers(ledgers);
       if (ledgers.synced) writeLines(path.join(repo.telemetry, "synced_prs.jsonl"), ledgers.synced);
       const wanted = { ...NONE, ...expected };
-      const { high_review_rounds_count: slices, implement_stall_trips: trips } = wanted;
-      const isAlert = slices + trips > 0;
-      const breach = `STRICT_BREACH: rework churn: ${slices} slice(s) with >= 3 review rounds in the last 20 outcomes, `
-        + `${trips} implement_stall trip(s) in the last 50 breaker events or 24h\n`;
-      for (const [args, status, said] of [[[], 0, ""], [["--strict"], isAlert ? 1 : 0, isAlert ? breach : ""]]) {
+      const isAlert = wanted.high_review_rounds_count + wanted.implement_stall_trips > 0;
+      for (const args of [[], ["--strict"]]) {
         const r = retro(repo, args);
-        assert.deepEqual([r.status, r.stderr], [status, said], `${name} ${args}`);
+        assert.deepEqual([r.status, r.stderr], [0, ""], `${name} ${args}`);
         const found = alerts(r);
         assert.deepEqual(Object.fromEntries(Object.keys(NONE).map((key) => [key, found[key]])), { ...wanted, rework_churn_alert: isAlert }, `${name} ${args}`);
         assert.equal(anomalies(r), isAlert ? 1 : 0, `${name} ${args}`);
       }
     };
 
-    test("a slice was reworked too often from three review rounds on", () => {
-      for (const rounds of [1, 2, null, "3", undefined]) assertRework({ outcomes: [outcome({ review_rounds: rounds })] }, {}, `${rounds} rounds`);
-      for (const rounds of [3, 4]) {
+    test("a slice was reworked too often from four review rounds on", () => {
+      for (const rounds of [1, 2, 3, null, "4", undefined]) assertRework({ outcomes: [outcome({ review_rounds: rounds })] }, {}, `${rounds} rounds`);
+      for (const rounds of [4, 5]) {
         assertRework({ outcomes: [outcome({ review_rounds: rounds }), outcome()] }, {
           high_review_rounds_count: 1, high_review_rounds: [high(rounds)],
         }, `${rounds} rounds`);
@@ -241,8 +238,8 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
     });
 
     test("only the 20 latest outcomes count, by their time and not by their place", () => {
-      const HIGH = outcome({ review_rounds: 3 });
-      const one = { high_review_rounds_count: 1, high_review_rounds: [high(3)] };
+      const HIGH = outcome({ review_rounds: 4 });
+      const one = { high_review_rounds_count: 1, high_review_rounds: [high(4)] };
       assertRework({ outcomes: [HIGH, ...times(19, outcome())] }, one, "20th from the end");
       assertRework({ outcomes: [HIGH, ...times(20, outcome())] }, {}, "21st from the end");
       assertRework({ outcomes: [...times(20, outcome()), { ...HIGH, ts: "2026-12-26T00:00:00Z" }] }, {}, "the last one, and the oldest");
@@ -250,10 +247,10 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
     });
 
     test("all of them are counted, and the last ten are listed", () => {
-      const outcomes = Array.from({ length: 12 }, (_, i) => outcome({ slice_id: `s-${i}`, pr: i + 1, review_rounds: 3 }));
+      const outcomes = Array.from({ length: 12 }, (_, i) => outcome({ slice_id: `s-${i}`, pr: i + 1, review_rounds: 4 }));
       assertRework({ outcomes }, {
         high_review_rounds_count: 12,
-        high_review_rounds: outcomes.slice(2).map(({ slice_id, pr }) => high(3, { slice_id, pr })),
+        high_review_rounds: outcomes.slice(2).map(({ slice_id, pr }) => high(4, { slice_id, pr })),
       }, "twelve slices");
     });
 
@@ -279,10 +276,17 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
       assertRework({ events: [REFUSED, event("round3_non_convergence", "trip"), { ...STALL, synthetic: true }] }, {}, "none of them is a stall");
     });
 
-    test("--strict names both kinds in one breach", () => {
-      assertRework({ outcomes: [outcome({ review_rounds: 3 }), outcome({ slice_id: "s-2", review_rounds: 6 })], events: [STALL, STALL, STALL] }, {
-        high_review_rounds_count: 2, high_review_rounds: [high(3), high(6, { slice_id: "s-2" })], implement_stall_trips: 3,
+    test("both kinds are one anomaly, and --strict still fails on a breach beside them", () => {
+      const churned = { outcomes: [outcome({ review_rounds: 4 }), outcome({ slice_id: "s-2", review_rounds: 6 })], events: [STALL, STALL, STALL] };
+      assertRework(churned, {
+        high_review_rounds_count: 2, high_review_rounds: [high(4), high(6, { slice_id: "s-2" })], implement_stall_trips: 3,
       }, "both");
+      const r = retro(withLedgers({ ...churned, runs: [run({ status: "wrong_model" })] }), ["--strict"]);
+      assert.equal(r.status, 1);
+      assert.equal(
+        r.stderr,
+        "STRICT_BREACH: 0 unresolved escaped defect(s) in all outcomes, 1 wrong_model/tree_modified run(s) in the last 50 runs or 24h\n",
+      );
     });
   });
 

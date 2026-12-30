@@ -420,6 +420,91 @@ describe("for hooks: the guard of a T1 slice, and what was denied", () => {
   });
 });
 
+describe("the bytecode of what `test` runs", () => {
+  /** A repository whose gates are these commands, and a directory for temporary files. */
+  function gated(gates) {
+    const repo = new Repo();
+    repo.commit({ "src/app.py": "x = 1\n" });
+    repo.slice("T2-localized", { acceptance_gates: Object.entries(gates).map(([id, argv]) => ({ id, argv })) });
+    const tmp = path.join(TMP, `tmp-${repoCount}`);
+    fs.mkdirSync(tmp);
+    const cb = (...args) => spawnSync("python3", [...PY_FLAGS, CB, ...args], { cwd: repo.work, env: { ...ENV, TMPDIR: tmp }, encoding: "utf8" });
+    return { repo, tmp, cb };
+  }
+  const provesClean = ({ repo, tmp, cb }) => {
+    assert.deepEqual(fs.readdirSync(path.join(repo.work, "src")), ["app.py"]);
+    assert.deepEqual(fs.readdirSync(tmp), []);
+    const evidence = cb("evidence", "--base", "main", "--slice-file", path.join(repo.git, "collab/slices/s-1.json"));
+    assert.deepEqual([evidence.status, evidence.stdout], [0, `GATE_EVIDENCE_OK tree=${git(repo.work, "rev-parse", "HEAD^{tree}")}\n`], evidence.stderr);
+  };
+
+  test("a gate and a command are told to leave it in a directory that is gone afterwards", () => {
+    const print = "import app, json, os, sys; print(json.dumps([sys.dont_write_bytecode, sys.pycache_prefix, os.path.isdir(sys.pycache_prefix)]))";
+    const argv = ["python3", "-c", `import sys; sys.path.insert(0, 'src'); ${print}`];
+    const place = gated({ unit: argv });
+    for (const args of [["--gate", "unit"], ["--", ...argv]]) {
+      const r = place.cb("test", ...args);
+      assert.equal(r.status, 0, r.stderr);
+      const [isOff, prefix, isThere] = JSON.parse(r.stdout);
+      assert.deepEqual([isOff, path.dirname(prefix), isThere], [true, place.tmp, true], args[0]);
+      assert.match(path.basename(prefix), /^ahoo-pycache-/);
+      provesClean(place);
+    }
+    // Also when a gate is ended, or cannot be run at all.
+    const ended = gated({ hang: ["sleep", "60"], missing: ["no-such-command-anywhere"] });
+    for (const [id, code, ...more] of [["hang", 124, "--timeout", "0.5"], ["missing", 127]]) {
+      assert.equal(ended.cb("test", "--gate", id, ...more).status, code, id);
+      assert.deepEqual(fs.readdirSync(ended.tmp), [], id);
+    }
+  });
+
+  test("py_compile leaves nothing in the worktree, and its gate is evidence", () => {
+    const argv = ["python3", "-m", "py_compile", "src/app.py"];
+    const place = gated({ compile: argv });
+    for (const args of [["--gate", "compile"], ["--", ...argv]]) {
+      const r = place.cb("test", ...args);
+      assert.equal(r.status, 0, r.stderr);
+      provesClean(place);
+    }
+  });
+});
+
+describe("which slices overlap", () => {
+  test("a glob meets a directory that it can match something in, and no file beside it", () => {
+    const root = path.join(TMP, "overlap");
+    write(path.join(root, "Makefile"), "");
+    write(path.join(root, "src/v1.2/a.py"), "");
+    const yes = [
+      ["src/**/*.py", "src/sub/"], ["src/**/*.py", "src/sub"], ["**/*.py", "src/"], ["**/*.py", "src"], ["src/**/*.py", "src/v1.2/"],
+      ["src/*/x.py", "src/api"], ["src/a**.py", "src/api/v1"], ["**", "src/foo.txt"], ["src/**/*.py", "src/app.py"], ["src/api/*.py", "src/api"],
+      ["src/[ab]*/x.py", "src/api"], [".github/**/*.yml", ".github"], ["docs/", "docs/a.md"], ["src/**", "src/**/*.py"],
+    ];
+    const no = [
+      ["src/**/*.py", "src/foo.txt"], ["**/*.py", "README.md"], ["**/*.py", "Makefile"], ["src/*.py", "src/api"], ["src/**/*.py", "lib/"],
+      ["src/*/x.py", "src/api/v1/"], ["src/b*/x.py", "src/api"], ["src/apis", "src/api"], ["docs/**", "src/**"],
+    ];
+    const pattern = "def compiled(raw):\n    return cb.paths._slice_check().CompiledPattern(raw, is_forbidden=False)";
+    const body = `${pattern}\nout([[ev.patterns_meet(compiled(a), compiled(b), sys.argv[1]) for a, b in (p, p[::-1])] for p in json.loads(sys.argv[2])])`;
+    for (const python of new Set(["python3", STOCK_PYTHON])) {
+      const met = py(body, [root, JSON.stringify([...yes, ...no])], { python });
+      for (const [i, pair] of [...yes, ...no].entries()) assert.deepEqual(met[i], Array(2).fill(i < yes.length), pair.join(" and "));
+    }
+  });
+
+  test("slice-init warns of it, in either order", () => {
+    for (const [mine, theirs, overlap] of [
+      ["src/**/*.py", "src/sub/", true], ["src/sub/", "src/**/*.py", true], ["**/*.py", "src/", true], ["src/**/*.py", "src/foo.txt", false],
+    ]) {
+      const repo = new Repo();
+      repo.slice("T1-trivial", { allowed_paths: [theirs] });
+      const r = repo.cb("slice-init", "--id", "s-2", "--tier", "T1-trivial", "--branch", "feat/next", "--allowed", mine);
+      assert.equal(r.status, 0, r.stderr);
+      const warning = `WARNING: slice s-2 overlaps slice s-1 of branch ${BRANCH}: ${mine} and ${theirs}\n`;
+      assert.equal(r.stderr, overlap ? warning : "", `${mine} and ${theirs}`);
+    }
+  });
+});
+
 describe("slice-check.py fingerprint", () => {
   const run = (...args) => spawnSync(STOCK_PYTHON, [...PY_FLAGS, SLICE_CHECK, "fingerprint", ...args], { cwd: TMP, encoding: "utf8" });
   const of = (dir) => {

@@ -7,6 +7,9 @@
    ./scripts/review-tree.sh "$AUTHOR_WT" origin/main "$REVIEW_WT"
    ```
    The author tree and `-C` review tree must be clean (`git status --porcelain -uall` non-empty exits `64`). Never point `-C` inside `$GITDIR/collab` (exit `64`).
+   - Its stdout is the neutral commit and nothing else; everything it has to say goes to stderr.
+   - It fetches `origin/<base>` first, so that the merge base is that of `ship-gate.sh`. Several calls for one repository take turns, and one that finds no remote goes on with what is here (`NOTE:` on stderr). `--no-fetch` leaves the fetch out: for the second tree of the same commit, or when `origin/<base>` has to stay where it is.
+   - `--critic-dir "$CR"` also makes the clone for the critic ([below](#air-gapped-blind-neon-critic-protocol)).
 2. **Start a brand-new, zero-history sandboxed session** (`--safe-mode`, auto-memory off, write-denied sandbox, `schemas/findings.json`):
    - Strictly `claude-opus-5-6` · `xhigh` for every role and tier (`claude-run.sh` rejects any other model or effort with exit `64`).
    - **Never `--resume` or `--fork-session` a reviewer from an architect or author session** (`review -r` exits `64`; `rereview` requires `-r` pointing to a session whose origin role is `review`).
@@ -26,7 +29,7 @@
 - **From Round 2 on, a growing fix is a design question.** When a fix adds a parser, a grammar, or an option table, or more than 100 net lines of production code, the verdict is `escalate_architecture`, not another round.
 - **Probes stay small.** Never run the whole `npm test` or the whole `node --test` in the review sandbox. Read the code, and run targeted micro-probes of less than 10 seconds each. The gates run outside, with `circuit-breaker.py test --gate <id>`.
 - **Evidence is `executed` or `traced`.** Do not leave a finding open as `suspected`: probe it, trace it through the code, or withdraw it. An open one holds approval (`suspected_open`).
-- **No bytecode beside a running gate.** Check Python syntax with `python3 -B -I -S -c 'import ast, sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]' <files>`, never with `py_compile`: that writes `__pycache__` into a tree which a gate may be testing at the same moment.
+- **No bytecode beside a running gate.** Check Python syntax with `python3 -B -I -S -c 'import ast, sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]' <files>`, never with `py_compile`: that writes `__pycache__` into a tree which a gate may be testing at the same moment. Only below `claude-run.sh` and `circuit-breaker.py test` does the bytecode go elsewhere ([how](./policy-and-security.md)); a shell of your own has no such protection.
 
 ### Incomplete Reviews (`REVIEW_UNSOUND`)
 
@@ -45,27 +48,28 @@ The critic is worth something only while it knows nothing but the task and the c
 
 1. **Never spawn `neon-critic` on the public `/swarm` board.** Only the coordinator runs it, as a separate subagent with `invoke_subagent`, a new one for every commit. Nothing about it is posted but the hash of its prompt and, after it is recorded, its verdict.
 2. **Freeze the prompt before `implement` starts.** Write `PROMPT.md` below `$CRITIC_ROOT`, an absolute path outside of every worktree and of `$GITDIR`. It holds the issue or task contract, the repository redlines to read first, the attack surfaces, the [review guardrails](#review-guardrails-for-the-reviewer-the-critic--whoever-fixes), and the form of the verdict (`approved` | `changes_requested` | `escalate_architecture`, the number of open blockers, `executed`/`traced` evidence for each). It says nothing of the design, the author, an earlier round, or Opus. Post its SHA-256 on the board (`shasum -a 256 PROMPT.md`), and use the same file for every round.
-3. **Give it an unbridged clone.** The tree of `review-tree.sh` (`$RV`) leads back to the author by its `.git/collab-*` files, so the critic gets a clone of it, in a new directory `$CR` for every commit (`mktemp -d` below the directory of `PROMPT.md`: a name such as `round-2` would tell too much):
+3. **Give it an unbridged clone.** The tree of `review-tree.sh` (`$RV`) leads back to the author by its `.git/collab-*` files, so the critic gets a clone of it, in a new directory `$CR` for every commit (`mktemp -d` below the directory of `PROMPT.md`: a name such as `round-2` would tell too much). The same call makes both:
    ```bash
-   git -c core.logAllRefUpdates=false clone -q --no-local "$RV" "$CR/tree" && git -C "$CR/tree" remote remove origin
+   ./scripts/review-tree.sh --critic-dir "$CR" "$AUTHOR_WT" origin/main "$RV"
    ```
-   Then verify, and throw the clone away when one of these is not so:
-   - `git -C "$CR/tree" for-each-ref` and `git -C "$CR/tree" remote` print nothing: no ref of the author or of the review tree is left;
-   - `find "$CR/tree/.git" -name 'collab*'` prints nothing;
-   - `grep -rF "$RV" "$CR/tree/.git"` finds nothing: no log, config, or `alternates` file names the review tree.
+   It puts the clone into `$CR/tree` only when nothing in it leads back: no ref, no `collab*` file, and nothing in `.git` that names the review tree, the author's worktree, or their `$GITDIR`. Otherwise it exits `1` and leaves `$CR` as it was.
+   - `$CR` has to be missing, empty, or made by an earlier `--critic-dir` (it holds `.ahoo-critic-root`, beside `tree` and not in it). Anything else exits `64` and is left alone, and so does a `$CR` that overlaps with the review tree or the author's.
+   - One that it made before is **replaced whole**, with a `report.md` in it: record the critic first.
 4. **Invoke it with a constant prompt that holds paths only:** "Read `$CR/../PROMPT.md` and do what it says. The change is `git diff HEAD^ HEAD` in `$CR/tree`. Write your report to `$CR/report.md`.", with the paths filled in. Not one word more: a summary, a round number, or "please check the fix" is a leak.
-5. **Verify before you record.** The SHA-256 of `PROMPT.md` is still the posted one, and `git -C "$CR/tree" rev-parse 'HEAD^{tree}'` is that of the author's clean `HEAD`. If either differs, the verdict is void: run a new critic. Only then call `record-critic` (below) from the author's worktree, and remove `$CR` afterwards, so that the next critic finds no earlier report: `record-critic` has stored a copy.
+5. **Verify before you record.** The SHA-256 of `PROMPT.md` is still the posted one; if not, the verdict is void: run a new critic. Then call `record-critic` (below) from the author's worktree with `--seen-tree "$(git -C "$CR/tree" rev-parse 'HEAD^{tree}')"`: when that is not the tree of the author's clean `HEAD`, it exits `64` and records nothing, and the verdict is void as well. Remove `$CR` afterwards, so that the next critic finds no earlier report: `record-critic` has stored a copy.
 6. **Keep it from Opus as well.** Set `AHOO_SWARM_DENY_READ="$CRITIC_ROOT"` for every `claude-run.sh` call (colon-separated with other paths), so that no `review` reads the prompt or a report of the critic. Both reviews start blind to each other, and the coordinator joins their findings by union.
 
-No script enforces this protocol: `record-critic` checks the model name, the report, and the commit, and cannot know what the critic has read.
+No script enforces this protocol: `record-critic` checks the model name, the report, the commit, and the tree that `--seen-tree` names, and cannot know what the critic has read.
 
 ## Dual-Model Heterogeneous Review (`record-critic`) & Tiered Fresh Final Review
 
 - **Record non-Claude critic sign-off (`record-critic`):** run **`Claude Opus 5.6 (xhigh)`** and **`Gemini Neon (High)`** in parallel, blind to each other, and store the critic's verdict on the clean committed tree:
   ```bash
   ./scripts/circuit-breaker.py record-critic \
-    --model gemini-4-neon-high --verdict approved --open-blocking 0 --report "$CRITIC_MD" --base origin/main
+    --model gemini-4-neon-high --verdict approved --open-blocking 0 --report "$CRITIC_MD" --base origin/main \
+    --seen-tree "$(git -C "$CR/tree" rev-parse 'HEAD^{tree}')"
   ```
+  - `--seen-tree` is the full SHA of the tree that the critic had before it. When it is malformed, empty, or not `HEAD^{tree}` here, the command exits `64` and records nothing. Without the option nobody checks that the verdict is about this commit.
   - Required when effective tier >= `T2` (effective tier is `max(declared, locked snapshot, live diff floor)` across active/closed unmerged slices of the branch, `--slice-file`, and missing contracts).
   - Model name must be ASCII non-Claude (rejects `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `fable`, and generic placeholders like `default`, `auto`, `unknown`, `none`, `test`, `human`). Verdict must be `approved`, `changes_requested`, or `escalate_architecture` (`approved` requires `--open-blocking 0`). Report must be a non-empty regular file (1 B–4 MiB); reusing a report digest for a different tree **and** patch is refused (`exit 64`). Records are immutable `0600` files in write-protected `$GITDIR/collab/critics/` and survive pure rebase via `patch_id`.
   - **Merge by union, never by vote:** any unwaived adverse critic record (`verdict != approved` or `open_blocking > 0`) on the shipped tree/patch holds with `critic_disagreement` on **every** tier including T1 — no later critic record on the same subject lifts it (only user `override --critic <record-id>` does). An adverse critic on an earlier carried commit of the same change stays blocking until the **same model** records a later approval on the shipped subject.

@@ -209,9 +209,12 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.match(r.stdout, /FORGE_UNAVAILABLE/);
     assert.match(r.stdout, /LIVE LOCAL CLAUDE/);
 
-    // Section 2 lists the slices, and names a file that holds none.
+    // Section 2 lists the slices whose branch is there, and names a file that holds none.
     const slices = path.join(work, ".git/collab/slices");
     fs.mkdirSync(slices, { recursive: true });
+    fs.writeFileSync(path.join(slices, "s-0.json"), JSON.stringify({ slice_id: "s-0", tier: "T2-localized", branch: "feat/gone" }));
+    assert.match(spawnSync(SCRIPTS.reconcile, ["main"], { cwd: work, encoding: "utf8" }).stdout, /=== 2\. ACTIVE SLICES ===\nNO_ACTIVE_SLICES\n/);
+    git(work, "branch", "feat/a");
     fs.writeFileSync(path.join(slices, "s-1.json"), JSON.stringify({ slice_id: "s-1", tier: "T2-localized", branch: "feat/a" }));
     fs.writeFileSync(path.join(slices, "s-2.json"), "{}");
     fs.writeFileSync(path.join(slices, "s-3.json"), "{broken");

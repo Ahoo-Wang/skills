@@ -496,10 +496,8 @@ def cmd_approval(args) -> int:
 
 def _critic_reuse(gitdir: str, report_sha256: str, tree: str, patch_id: str) -> str:
     """The id of a record that has this very report for other code, or "": a report is about what its author has read."""
-    for c in _critic_records(gitdir)[0]:
-        if c["report_sha256"] == report_sha256 and c["tree"] != tree and c["patch_id"] != patch_id:
-            return c["id"]
-    return ""
+    others = (c for c in _critic_records(gitdir)[0] if c["tree"] != tree and c["patch_id"] != patch_id)
+    return next((c["id"] for c in others if c["report_sha256"] == report_sha256), "")
 
 
 def _read_critic_report(path: str) -> bytes:
@@ -562,6 +560,8 @@ def cmd_record_critic(args) -> int:
     tree, patch_id = bound["tree"], bound["patch_id"]
     if not bound["base_sha"] or not _is_real(tree) or not _is_real(patch_id):
         raise UsageError("HEAD is no change of a known base (patch_id=%s); pass --base <branch>" % patch_id)
+    if args.seen_tree is not None and (not _is_full_sha(args.seen_tree) or args.seen_tree != tree):
+        raise UsageError("--seen-tree is %r, but HEAD^{tree} here is %s; nothing was recorded" % (args.seen_tree[:64], tree))
 
     def refuse_reuse() -> None:
         other = _critic_reuse(gitdir, digest, tree, patch_id)

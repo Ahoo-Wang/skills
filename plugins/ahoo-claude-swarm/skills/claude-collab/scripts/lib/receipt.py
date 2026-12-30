@@ -314,6 +314,8 @@ def cmd_assemble(args) -> int:
         "actual_models": sorted(models) if isinstance(models, dict) else [],
         **counts,
     }
+    if args.tree_modified_paths:  # the only names of files in a receipt, and claude-run.sh leaves them out of the ledgers
+        receipt["tree_modified_paths"] = args.tree_modified_paths
     if not args.in_git:  # inside of a repository, `record` adds this field
         receipt["circuit_breaker"] = no_breaker(args.synthetic)
     write_private(args.receipt, json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
@@ -365,6 +367,7 @@ def _parser() -> argparse.ArgumentParser:
     assemble.add_argument("--resume-gap", type=json.loads, default=None, metavar="SECONDS|null")
     assemble.add_argument("--scope-violated", type=json.loads, default=None, metavar="true|false|null")
     assemble.add_argument("--scope-check", default="", choices=("", "ok", "violation", "error"))
+    assemble.add_argument("--tree-modified-paths", type=lambda text: json.loads(text_of(text)), default=None, metavar="JSON|null")
     assemble.add_argument("--in-git", type=_flag, required=True, metavar="0|1")
     assemble.add_argument("--synthetic", type=_flag, default=False, metavar="0|1", help="whether nothing is logged")
     return parser

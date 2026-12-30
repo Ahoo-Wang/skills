@@ -192,7 +192,7 @@ def cmd_status(args) -> int:
     for row in rows:
         entry = _entry_at(entries, row["breaker_file"])
         if entry and entry["state"] and "findings_ledger" in entry["state"]:
-            row["ledger_open"] = ledger_open(entry["state"])
+            row.update(ledger_open=ledger_open(entry["state"]), lineage_rounds=entry["state"]["lineage"].get("rounds", 0))
     for entry in entries if not args.open else []:
         st = entry["state"]
         if st is None or st["breaker"] is not None:
@@ -200,8 +200,8 @@ def cmd_status(args) -> int:
         row = {"scope_key": st["scope_key"], "breaker_file": entry["path"], "state": "CLOSED", "corrupt": False}
         if "rounds" in st:
             row.update(
-                round=len(st["rounds"]), cycle_id=st["cycle_id"], implement=st["implement"], tests=st["tests"],
-                slices=st["slices"], current_slice=st["current_slice"], ledger_open=ledger_open(st),
+                round=len(st["rounds"]), cycle_id=st["cycle_id"], implement=st["implement"], tests=st["tests"], slices=st["slices"],
+                current_slice=st["current_slice"], ledger_open=ledger_open(st), lineage_rounds=st["lineage"].get("rounds", 0),
             )
         rows.append(row)
     if args.json:

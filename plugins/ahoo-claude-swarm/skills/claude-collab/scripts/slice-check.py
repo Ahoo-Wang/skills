@@ -28,13 +28,15 @@ USAGE = """Usage: slice-check.py <command> ...
   validate [--strict] SLICE                      check a slice contract; --strict requires slice_id, branch, tier, and non-empty acceptance_gates for T3/T4
   check-stdin SLICE                              check NUL-separated paths from stdin against the paths of a slice
   check-union SLICE [SLICE ...]                  the same against all slices of a branch: forbidden by none, allowed by one of them
-  snapshot CWD SLICE OUT                         write the state of the working tree to OUT
+  snapshot CWD SLICE|- OUT                       write the state of the working tree to OUT; `-` is for a run without a slice
   check-run CWD BEFORE BEFORE_HEAD SLICE         check what changed since that snapshot
+  changed CWD BEFORE BEFORE_HEAD                 print what changed since one of `-`: a JSON array of up to 20 paths, or nothing
   fingerprint CWD                                print one SHA-256 of HEAD and of all that is not committed on top of it
 """
 
 # An untracked file that is larger stands in a fingerprint with its size and time alone.
 MAX_HASHED_BYTES = 64 * 1024 * 1024
+MAX_NAMED_PATHS = 20  # by `changed`
 
 
 def norm_git_path(p: str) -> str:
@@ -152,11 +154,11 @@ def glob_to_re(pat: str, match_descendants: bool) -> re.Pattern[str]:
 
 class CompiledPattern:
     def __init__(self, raw: str, is_forbidden: bool) -> None:
-        self.pat, had_trailing = norm_pattern(raw)
+        self.pat, self.had_trailing = norm_pattern(raw)
         self.has_glob = any(ch in self.pat for ch in ("*", "?", "["))
         # Forbidden globs and explicit directory globs (trailing '/') always match descendants;
         # allowed globs without a trailing '/' match the exact path (so 'src/*' does not widen to '**').
-        descends = is_forbidden or had_trailing
+        descends = is_forbidden or self.had_trailing
         self.regex = glob_to_re(self.pat, descends) if (self.pat and self.has_glob) else None
 
     def matches(self, path: str) -> bool:
@@ -387,7 +389,7 @@ def hash_path(repo_root: str, rel: str, code: str) -> str:
     return f"missing:{code}"
 
 
-def snapshot_repo(cwd: str, forbidden: list[CompiledPattern]) -> dict[str, str]:
+def snapshot_repo(cwd: str, forbidden: list[CompiledPattern], hash_file=hash_path) -> dict[str, str]:
     repo_root = git_toplevel(cwd)
     res: dict[str, str] = {}
 
@@ -414,7 +416,7 @@ def snapshot_repo(cwd: str, forbidden: list[CompiledPattern]) -> dict[str, str]:
                 np = norm_git_path(p)
                 if only_forbidden and not any(pat.matches(np) for pat in forbidden):
                     continue
-                res[np] = hash_path(repo_root, p, code)
+                res[np] = hash_file(repo_root, p, code)
 
     scan([], only_forbidden=False)
     if forbidden:
@@ -452,7 +454,7 @@ def untracked_paths(status: bytes) -> list[bytes]:
     return sorted(found)
 
 
-def hash_untracked(repo_root: str, rel: str) -> str:
+def hash_untracked(repo_root: str, rel: str, code: str = "?") -> str:
     """hash_path(), but a very large file is not read."""
     try:
         info = os.lstat(os.path.join(repo_root, rel))
@@ -460,7 +462,7 @@ def hash_untracked(repo_root: str, rel: str) -> str:
             return f"large:{info.st_size}:{info.st_mtime_ns}"
     except FileNotFoundError:
         pass  # it is gone meanwhile, and hash_path() has a word for that
-    return hash_path(repo_root, rel, "?")
+    return hash_path(repo_root, rel, code)
 
 
 def fingerprint(cwd: str) -> str:
@@ -487,58 +489,65 @@ def fingerprint(cwd: str) -> str:
     return digest.hexdigest()
 
 
+def touched_paths(cwd: str, before_path: str, before_head: str, after_map: dict[str, str]) -> set[str]:
+    """What has changed since a snapshot, committed or not; raises when nobody can tell."""
+    with open(before_path, "r", encoding="utf-8") as f:
+        before_map = json.load(f)
+    repo_root = git_toplevel(cwd)
+    touched = {k for k in set(before_map) | set(after_map) if before_map.get(k) != after_map.get(k)}
+    after_head_proc = subprocess.run(
+        ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    after_head = after_head_proc.stdout.decode().strip() if after_head_proc.returncode == 0 else ""
+    if before_head and not after_head:
+        raise RuntimeError("HEAD is no longer resolvable after run")
+    if not before_head and not after_head:
+        sym = subprocess.run(
+            ["git", "-C", repo_root, "symbolic-ref", "-q", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        ref = sym.stdout.decode().strip() if sym.returncode == 0 else ""
+        if not ref:
+            raise RuntimeError("HEAD is neither a valid commit nor a symbolic unborn branch")
+        ref_exists = subprocess.run(
+            ["git", "-C", repo_root, "show-ref", "--verify", "--quiet", ref],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ).returncode == 0
+        if ref_exists:
+            raise RuntimeError(f"symbolic HEAD {ref} exists yet failed rev-parse")
+    if before_head != after_head:
+        # Without a commit before the run, everything that is committed now is new.
+        names = (
+            ["diff", "--no-relative", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", before_head, after_head]
+            if before_head else ["ls-tree", "-r", "-z", "--name-only", after_head]
+        )
+        out = subprocess.check_output(["git", "-C", repo_root, "-c", "core.quotePath=false", *names])
+        touched |= {norm_git_path(item.decode("utf-8", "surrogateescape")) for item in out.split(b"\0") if item}
+    return touched
+
+
+def changed(cwd: str, before_path: str, before_head: str) -> int:
+    """Name what has changed since a snapshot without a slice, each path as JSON can hold it."""
+    try:
+        paths = sorted(touched_paths(cwd, before_path, before_head, snapshot_repo(cwd, [], hash_untracked)))[:MAX_NAMED_PATHS]
+    except Exception as exc:
+        sys.stderr.write(f"ERROR: cannot tell what has changed: {exc}\n")
+        return 1
+    if paths:
+        text = json.dumps([os.fsencode(p).decode("utf-8", "replace") for p in paths], ensure_ascii=False)
+        sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
+    return 0
+
+
 def check_run(cwd: str, before_path: str, before_head: str, slice_path: str) -> int:
     """Judges what has changed since a snapshot, by what the slice allows and forbids. Returns the exit code."""
     allowed, forbidden = load_slice(slice_path)
     try:
-        with open(before_path, "r", encoding="utf-8") as f:
-            before_map = json.load(f)
-        after_map = snapshot_repo(cwd, forbidden)
-        repo_root = git_toplevel(cwd)
-        touched = {
-            k for k in (set(before_map.keys()) | set(after_map.keys()))
-            if before_map.get(k) != after_map.get(k)
-        }
-        after_head_proc = subprocess.run(
-            ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", "HEAD"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        after_head = after_head_proc.stdout.decode().strip() if after_head_proc.returncode == 0 else ""
-        if before_head and not after_head:
-            raise RuntimeError("HEAD is no longer resolvable after run")
-        if not before_head and not after_head:
-            sym = subprocess.run(
-                ["git", "-C", repo_root, "symbolic-ref", "-q", "HEAD"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            ref = sym.stdout.decode().strip() if sym.returncode == 0 else ""
-            if not ref:
-                raise RuntimeError("HEAD is neither a valid commit nor a symbolic unborn branch")
-            ref_exists = subprocess.run(
-                ["git", "-C", repo_root, "show-ref", "--verify", "--quiet", ref],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            ).returncode == 0
-            if ref_exists:
-                raise RuntimeError(f"symbolic HEAD {ref} exists yet failed rev-parse")
-        if before_head and after_head and before_head != after_head:
-            diff_out = subprocess.check_output(
-                ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "--no-relative", "--no-renames", "--ignore-submodules=none"]
-                + ["--name-only", "-z", before_head, after_head]
-            )
-            for item in diff_out.split(b"\0"):
-                if item:
-                    touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
-        elif not before_head and after_head:
-            # Repository had no initial commit before the run and the run created commit(s) on HEAD.
-            tree_out = subprocess.check_output(
-                ["git", "-C", repo_root, "-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", after_head]
-            )
-            for item in tree_out.split(b"\0"):
-                if item:
-                    touched.add(norm_git_path(item.decode("utf-8", "surrogateescape")))
+        touched = touched_paths(cwd, before_path, before_head, snapshot_repo(cwd, forbidden))
     except Exception as exc:
         sys.stderr.write(f"ERROR: failed to evaluate slice scope: {exc}\n")
         return 1
@@ -591,9 +600,9 @@ def main() -> int:
         if len(sys.argv) != 5:
             return 64
         cwd, slice_path, out_path = sys.argv[2], sys.argv[3], sys.argv[4]
-        _, forbidden = load_slice(slice_path)
+        forbidden = [] if slice_path == "-" else load_slice(slice_path)[1]
         try:
-            snap = snapshot_repo(cwd, forbidden)
+            snap = snapshot_repo(cwd, forbidden, hash_untracked if slice_path == "-" else hash_path)
             with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(snap, f)
         except Exception as exc:
@@ -603,6 +612,9 @@ def main() -> int:
 
     if cmd == "check-run":
         return check_run(*sys.argv[2:]) if len(sys.argv) == 6 else 64
+
+    if cmd == "changed":
+        return changed(*sys.argv[2:]) if len(sys.argv) == 5 else 64
 
     if cmd == "fingerprint":
         if len(sys.argv) != 3:

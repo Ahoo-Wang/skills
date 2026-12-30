@@ -314,8 +314,8 @@ class Repo extends Place {
   }
 
   /** One review-tree.sh for what is checked out in `author`. */
-  reviewTree(target, { base = "main", author = this.work, cwd = TMP } = {}) {
-    return exec(REVIEW_TREE, [author, base, target], { cwd, env: this.env });
+  reviewTree(target, { base = "main", author = this.work, cwd = TMP, options = [], env = {} } = {}) {
+    return exec(REVIEW_TREE, [...options, author, base, target], { cwd, env: { ...this.env, ...env } });
   }
 
   cb(args, { cwd = this.work, env = {}, fullEnv } = {}) {
@@ -1468,9 +1468,9 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
     const logs = ["settings.json", "raw.json", "stderr.log", "receipt.json", "session_id"];
     write(path.join(repo.home, "usual"), "");
 
-    // An output directory that is used again may hold files that everybody can read.
+    // An output directory may hold files that everybody can read, as long as they are not what a run has to say.
     const next = path.join(repo.home, "runs/1");
-    for (const name of logs) write(path.join(next, name), "old\n", { mode: 0o644 });
+    for (const name of ["stderr.log", "session_id"]) write(path.join(next, name), "old\n", { mode: 0o644 });
     const built = await repo.implement({ reply: { ...DONE, edit: { "src/new.py": "y = 1\n" } } });
     assertClear(built);
     assert.equal(built.out, next);
@@ -1487,16 +1487,6 @@ describe("claude-run.sh: what claude may not read, and who may read what a run l
 
     // refused() sees to it that the receipt is all there is.
     assert.equal(mode((await repo.refused("review", "cli_integrity")).file), "600");
-
-    // Where an earlier run was, its files stay what they are, but not readable for everybody.
-    const used = path.join(repo.home, "runs", String(repo.runs + 1));
-    for (const name of logs) write(path.join(used, name), "old\n", { mode: 0o644 });
-    const again = await repo.review(null, { reply: null });
-    assert.deepEqual([again.out, again.code, again.stdout], [used, 76, `breaker_refused ${again.file}\n`]);
-    for (const name of logs) {
-      assert.equal(mode(path.join(used, name)), "600", `refused: ${name}`);
-      if (name !== "receipt.json") assert.equal(fs.readFileSync(path.join(used, name), "utf8"), "old\n");
-    }
 
     const plain = new Place();
     const outside = await plain.review([]);
@@ -1853,9 +1843,127 @@ describe("review-tree.sh, and claude-run.sh in what it makes", parallel, () => {
     }
 
     await untouched(repo, at("review"), /^ERROR: AUTHOR_WT \(.*\) is no git worktree$/m, { author: repo.home });
-    for (const args of [[], [repo.work, "main"], [repo.work, "main", at("review"), "extra"], [repo.work, "main", ""]]) {
+    const whole = [repo.work, "main", at("review")];
+    for (const args of [
+      [], [repo.work, "main"], [...whole, "extra"], [repo.work, "main", ""], ["--no-fetch"], ["--critic-dir", at("critic")],
+      ["--critic-dir", "", ...whole], ["--critic", at("critic"), ...whole], [...whole, "--no-fetch"],
+    ]) {
       const r = await exec(REVIEW_TREE, args, { cwd: TMP, env: repo.env });
-      assert.deepEqual([r.code, r.stdout, r.stderr], [64, "", "Usage: review-tree.sh AUTHOR_WT BASE REVIEW_WT\n"]);
+      const usage = "Usage: review-tree.sh [--no-fetch] [--critic-dir DIR] AUTHOR_WT BASE REVIEW_WT\n";
+      assert.deepEqual([r.code, r.stdout, r.stderr], [64, "", usage], args.join(" "));
+    }
+  });
+
+  /** A `git` that a test has put in front: `body` is what it does when one of its arguments is `command`. */
+  function gitWith(repo, command, body) {
+    const bin = path.join(repo.home, `bin-${command}`);
+    const real = execFileSync("sh", ["-c", "command -v git"], { env: ENV, encoding: "utf8" }).trim();
+    write(path.join(bin, "git"), `#!/bin/sh\nreal='${real}'\ncase " $* " in *" ${command} "*) ${body} ;; esac\nexec "$real" "$@"\n`, { mode: 0o755 });
+    return { PATH: `${bin}:${repo.env.PATH}` };
+  }
+
+  /** A repository with an origin, whose main has gone on since it was fetched. */
+  function behindOrigin() {
+    const { repo, at } = authored();
+    git(repo.home, "init", "-q", "--bare", "-b", "main", at("origin.git"));
+    git(repo.work, "remote", "add", "origin", at("origin.git"));
+    git(repo.work, "push", "-q", "origin", "main");
+    git(repo.work, "fetch", "-q", "origin");
+    const before = git(repo.work, "rev-parse", "origin/main");
+    git(repo.home, "clone", "-q", at("origin.git"), at("other"));
+    write(at("other/README.md"), "more\n");
+    git(at("other"), "add", "-A");
+    git(at("other"), "commit", "-qm", "more");
+    git(at("other"), "push", "-q", "origin", "main");
+    return { repo, at, before, after: git(at("other"), "rev-parse", "HEAD") };
+  }
+
+  test("--no-fetch takes the base as it is, and without it origin is asked", async () => {
+    const { repo, at, before, after } = behindOrigin();
+    for (const [options, expected] of [[["--no-fetch"], before], [[], after]]) {
+      const r = await made(repo, at("review"), { base: "origin/main", options });
+      assert.equal(r.stderr, "");
+      assert.equal(git(repo.work, "rev-parse", "origin/main"), expected, options.join());
+    }
+  });
+
+  test("of several that fetch for one repository, each waits for the one before, and nothing is left there", async () => {
+    const { repo, at, after } = behindOrigin();
+    const [log, tmp] = [at("fetches"), at("tmp")];
+    fs.mkdirSync(tmp);
+    const env = { ...gitWith(repo, "fetch", `echo begin >>'${log}'; sleep 0.2; "$real" "$@"; rc=$?; echo end >>'${log}'; exit $rc`), TMPDIR: tmp };
+    const runs = await Promise.all(["one", "two", "three", "four"].map((name) => repo.reviewTree(at(name), { base: "origin/main", env })));
+    for (const r of runs) assert.deepEqual([r.code, r.stderr], [0, ""]);
+    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), Array(4).fill(["begin", "end"]).flat());
+    assert.equal(git(repo.work, "rev-parse", "origin/main"), after);
+    const [lock, ...more] = fs.readdirSync(tmp);
+    assert.match(lock, /^ahoo-fetch-[0-9a-f]{64}\.lock$/);
+    assert.deepEqual(more, []);
+    assert.ok(!fs.existsSync(path.join(repo.git, "collab")));
+  });
+
+  test("--critic-dir adds a clone that leads to nobody", async () => {
+    const { repo, at } = authored({ "src/app.py": "x = 1\n" });
+    git(repo.work, "update-ref", "refs/remotes/origin/main", "main");
+    const [tree, critic] = [at("review"), at("critics/c1")];
+    const options = ["--no-fetch", "--critic-dir", critic];
+    const clone = path.join(critic, "tree");
+    const isNew = async () => {
+      await made(repo, tree, { base: "origin/main", options });
+      assert.deepEqual(fs.readdirSync(critic).sort(), [".ahoo-critic-root", "tree"]);
+      for (const args of [["rev-parse", "HEAD"], ["diff", "HEAD^", "HEAD"], ["log", "--format=%H %s"]]) assert.equal(git(clone, ...args), git(tree, ...args), args[0]);
+      for (const args of [["status", "--porcelain", "--ignored"], ["for-each-ref"], ["remote"], ["branch", "--show-current"]]) assert.equal(git(clone, ...args), "", args[0]);
+      const files = fs.readdirSync(path.join(clone, ".git"), { recursive: true });
+      assert.deepEqual(files.filter((name) => /collab|logs|alternates/.test(name)), []);
+      for (const name of files.filter((file) => fs.statSync(path.join(clone, ".git", file)).isFile())) {
+        const text = fs.readFileSync(path.join(clone, ".git", name), "latin1");
+        for (const trace of [repo.home, "feat/x", "origin/main"]) assert.ok(!text.includes(trace), `${name} names ${trace}`);
+      }
+    };
+    await isNew();
+    // The next commit gets a new one, in which nothing of the last critic is left.
+    write(path.join(critic, "report.md"), "what the last critic has found\n");
+    write(path.join(clone, "probe.py"), "");
+    repo.commit({ "src/app.py": "x = 2\n" });
+    await isNew();
+    assert.equal(fs.readFileSync(path.join(clone, "src/app.py"), "utf8"), "x = 2\n");
+    fs.rmSync(critic, { recursive: true });
+    fs.mkdirSync(critic);
+    await isNew();
+
+    // When something in it tells where it came from, there is none, and the last one stays.
+    write(path.join(critic, "report.md"), "keep\n");
+    for (const dir of [critic, at("critics/c2")]) {
+      const before = listing(repo);
+      const r = await repo.reviewTree(tree, { options: ["--critic-dir", dir], env: gitWith(repo, "remote", "exit 0") });
+      assert.deepEqual([r.code, r.stdout], [1, ""], r.stderr);
+      assert.match(r.stderr, /^ERROR: the clone for the critic would lead back to the author; /m);
+      assert.deepEqual(listing(repo).filter((name) => !name.startsWith("bin-") && !name.startsWith("review") && !name.startsWith("work")),
+        before.filter((name) => !name.startsWith("bin-") && !name.startsWith("review") && !name.startsWith("work")));
+    }
+    assert.equal(fs.readFileSync(path.join(critic, "report.md"), "utf8"), "keep\n");
+  });
+
+  test("--critic-dir never lands on what it has not made, nor on, in or around the author or the review tree", async () => {
+    const { repo, at } = authored();
+    const tree = at("trees/review");
+    write(at("directory/keep.txt"), "keep\n");
+    write(at("file"), "keep\n");
+    fs.mkdirSync(at("target"));
+    fs.symlinkSync(at("target"), at("link"));
+    fs.symlinkSync(at("nowhere"), at("dangling"));
+    const refused = (dir, message) => untouched(repo, tree, message, { options: ["--critic-dir", dir], cwd: repo.home });
+    for (const name of ["directory", "file"]) await refused(at(name), /^ERROR: --critic-dir \(.*\) was not made by review-tree\.sh; it is left alone$/m);
+    for (const dir of [at("link"), `${at("link")}/`, at("dangling"), `${at("dangling")}/x`]) await refused(dir, /^ERROR: --critic-dir \(.*\) .*symbolic link$/m);
+    const overlaps = /^ERROR: --critic-dir \(.*\) overlaps with .*, which has to stay as it is$/m;
+    for (const dir of [repo.work, path.join(repo.work, "new"), "work/src", repo.git, repo.home, "/", tree, `${tree}/critic`, at("trees")]) await refused(dir, overlaps);
+
+    // Where names differ only in case and are the same, that shows when the review tree is there.
+    if (fs.existsSync(at("WORK"))) {
+      const r = await repo.reviewTree(tree, { options: ["--critic-dir", at("trees/REVIEW/critic")] });
+      assert.deepEqual([r.code, r.stdout], [64, ""], r.stderr);
+      assert.match(r.stderr, overlaps);
+      assert.equal(git(tree, "status", "--porcelain"), "");
     }
   });
 
@@ -2075,8 +2183,8 @@ describe("claude-run.sh: environment", parallel, () => {
     const foreign = path.join(plain.home, "foreign.txt");
     const logs = ["settings.json", "raw.json", "stderr.log", "receipt.json", "session_id"];
     write(foreign, "keep\n", { mode: 0o644 });
-    for (const name of ["settings.json", "stderr.log", "receipt.json"]) write(path.join(next, name), "old\n", { mode: 0o644 });
-    for (const name of ["raw.json", "session_id"]) fs.symlinkSync(foreign, path.join(next, name));
+    write(path.join(next, "stderr.log"), "old\n", { mode: 0o644 });
+    fs.symlinkSync(foreign, path.join(next, "session_id"));
     const outside = await plain.review([], { fullEnv: bare(plain, PATH) });
     assert.equal(outside.code, 0, outside.stderr);
     assert.equal(outside.out, next);
@@ -2116,8 +2224,9 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
 
   /**
    * A repository, a copy of the plugin and an output directory that an approved review has left. `broken` puts `text` in
-   * place of a module and starts a run, once in a new output directory and once in a copy of that one. It has to end with
-   * 1 and `message`, after `launches` launches, and to leave nothing that passes for its outcome.
+   * place of a module and starts a run in a new output directory. It has to end with 1 and `message`, after `launches`
+   * launches, and to leave nothing that passes for its outcome. `reused` starts one in a copy of the used directory: that
+   * is refused before any script is asked, and stays as it is.
    */
   async function approvedRepo() {
     const repo = slicedRepo("T2-localized");
@@ -2128,30 +2237,39 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     assert.deepEqual([first.code, first.stdout], [0, `ok ${first.file}\n`], first.stderr);
     assertFields(readJson(first.file), { status: "ok", verdict: "approved" });
 
+    const files = (dir) => fs.readdirSync(dir).sort().map((name) => [name, mode(path.join(dir, name)), fs.readFileSync(path.join(dir, name), "utf8")]);
+    const reused = async (label, o) => {
+      const out = path.join(repo.home, "reused", String(++count));
+      fs.cpSync(approved, out, { recursive: true });
+      const before = [files(out), repo.launches().length, repo.ledgers(), repo.state()];
+      const run = await start(out, o);
+      assert.deepEqual([run.code, run.stdout], [64, ""], `${label}, reused: ${run.stderr}`);
+      const names = "receipt.json, settings.json, raw.json";
+      assert.equal(run.stderr, `ERROR: -o OUTDIR (${out}) already contains artifacts from an earlier run (${names}); use a fresh output directory\n`, label);
+      assert.deepEqual([files(out), repo.launches().length, repo.ledgers(), repo.state()], before, `${label}, reused`);
+    };
     const broken = async (name, what, text, message, { launches = 0, ...o } = {}) => {
       const module = path.join(scripts, name);
       const whole = fs.readFileSync(module);
       fs.writeFileSync(module, text);
-      for (const dir of ["fresh", "reused"]) {
-        const label = `${name}, ${what}, ${dir}`;
-        const out = path.join(repo.home, "broken", String(++count));
-        if (dir === "reused") fs.cpSync(approved, out, { recursive: true });
-        const before = [repo.launches().length, repo.ledgers(), repo.state()];
-        if (launches) repo.enqueue(reviewed([]));
-        const run = await start(out, o);
-        assert.deepEqual([run.code, run.stdout], [1, ""], `${label}: ${run.stderr}`);
-        assert.match(run.stderr, message, label);
-        assert.equal(repo.launches().length, before[0] + launches, `${label}: launches`);
-        assert.ok(!fs.existsSync(run.file), `${label}: a receipt is left`);
-        // An abort leaves neither receipt.json nor settings.json, also after a launch.
-        assert.ok(!fs.existsSync(path.join(out, "settings.json")), `${label}: settings.json`);
-        assert.deepEqual(repo.ledgers(), before[1], `${label}: logged`);
-        assert.deepEqual(repo.state()?.rounds, before[2]?.rounds, `${label}: recorded`);
-        if (dir === "fresh" && /^ERROR: cannot copy /.test(run.stderr)) assert.ok(!fs.existsSync(out), `${label}: made ${out}`);
-      }
+      const label = `${name}, ${what}`;
+      const out = path.join(repo.home, "broken", String(++count));
+      const before = [repo.launches().length, repo.ledgers(), repo.state()];
+      if (launches) repo.enqueue(reviewed([]));
+      const run = await start(out, o);
+      assert.deepEqual([run.code, run.stdout], [1, ""], `${label}: ${run.stderr}`);
+      assert.match(run.stderr, message, label);
+      assert.equal(repo.launches().length, before[0] + launches, `${label}: launches`);
+      assert.ok(!fs.existsSync(run.file), `${label}: a receipt is left`);
+      // An abort leaves neither receipt.json nor settings.json, also after a launch.
+      assert.ok(!fs.existsSync(path.join(out, "settings.json")), `${label}: settings.json`);
+      assert.deepEqual(repo.ledgers(), before[1], `${label}: logged`);
+      assert.deepEqual(repo.state()?.rounds, before[2]?.rounds, `${label}: recorded`);
+      if (/^ERROR: cannot copy /.test(run.stderr)) assert.ok(!fs.existsSync(out), `${label}: made ${out}`);
+      await reused(label, o);
       fs.writeFileSync(module, whole);
     };
-    return { repo, scripts, start, first, approved, broken };
+    return { repo, scripts, start, first, approved, broken, reused };
   }
 
   /** What is left of a module that was cut short before it calls main(). Most of it is Python that says nothing and exits 0. */
@@ -2425,17 +2543,16 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     assertFields(unrecorded.receipt, { status: "ok", verdict: "approved", circuit_breaker: undefined });
   });
 
-  test("F-03: however a run ends without a receipt of its own, that of an earlier run does not stay", async () => {
-    const { repo, start, first, approved } = await approvedRepo();
+  test("F-03: a run that ends without a receipt leaves none, and one that finds the outcome of another is refused and touches nothing", async () => {
+    const { repo, start, first, reused } = await approvedRepo();
     const ended = async (what, code, message, o) => {
       const out = path.join(repo.home, "ended", String(++count));
-      fs.cpSync(approved, out, { recursive: true });
       const run = await start(out, o);
       assert.deepEqual([run.code, run.stdout], [code, ""], `${what}: ${run.stderr}`);
       assert.match(run.stderr, message, what);
       for (const name of ["receipt.json", "settings.json"]) assert.ok(!fs.existsSync(path.join(out, name)), `${what}: ${name} is left`);
-      assert.ok(fs.existsSync(path.join(out, "raw.json")), `${what}: what is no outcome stays`);
       assert.equal(repo.launches().length, 1, `${what}: launched`);
+      await reused(what, o);
     };
     const { session_id: sid } = readJson(first.file);
     const bad = path.join(repo.home, "bad.json");
@@ -2458,12 +2575,31 @@ describe("claude-run.sh: the scripts that a run calls are its own copies", paral
     git(repo.work, "worktree", "add", "-q", "--detach", detached);
     await ended("a scope that nobody can tell", 64, /^ERROR: ambiguous scope; pass -B <branch>/m, { flags: ["-C", detached] });
 
-    // What is refused before any script is asked has not touched the directory at all.
-    const kept = path.join(repo.home, "kept");
-    fs.cpSync(approved, kept, { recursive: true });
-    const stray = await start(kept, { flags: ["stray"] });
-    assert.deepEqual([stray.code, stray.stdout], [64, ""], stray.stderr);
-    for (const name of fs.readdirSync(approved)) assert.deepEqual(fs.readFileSync(path.join(kept, name)), fs.readFileSync(path.join(approved, name)), name);
+    // One of the three is enough, whatever it is: also an empty file, or a link that leads nowhere.
+    for (const name of ["receipt.json", "settings.json", "raw.json"]) {
+      for (const kind of ["file", "link"]) {
+        const out = path.join(repo.home, "one", `${name}-${kind}`);
+        fs.mkdirSync(out, { recursive: true });
+        if (kind === "file") write(path.join(out, name), "");
+        else fs.symlinkSync(path.join(repo.home, "nowhere"), path.join(out, name));
+        const run = await start(out);
+        assert.deepEqual([run.code, run.stdout], [64, ""], `${name}, ${kind}: ${run.stderr}`);
+        assert.ok(run.stderr.includes(` already contains artifacts from an earlier run (${name}); `), run.stderr);
+        assert.deepEqual(fs.readdirSync(out), [name]);
+        assert.equal(fs.lstatSync(path.join(out, name)).isSymbolicLink(), kind === "link");
+      }
+    }
+    assert.equal(repo.launches().length, 1);
+
+    // A directory that holds something else is nobody's outcome.
+    git(repo.work, "worktree", "remove", "--force", detached);
+    assert.equal((await repo.override()).code, 0);
+    const shared = path.join(repo.home, "shared");
+    write(path.join(shared, "PROMPT.md"), "mine\n");
+    repo.enqueue(reviewed([]));
+    const run = await start(shared);
+    assert.deepEqual([run.code, run.stdout], [0, `ok ${run.file}\n`], run.stderr);
+    assert.equal(fs.readFileSync(path.join(shared, "PROMPT.md"), "utf8"), "mine\n");
   });
 });
 
@@ -3118,6 +3254,63 @@ describe("Wave 3 R11, R14 and R19 — budgets, what a receipt says of a review, 
     const other = { "notes/draft.txt": "other\n" };
     assert.equal(other["notes/draft.txt"].length, draft["notes/draft.txt"].length);
     assertTripped(await design(other), "cli_integrity", "doctor", "tree_modified");
+  });
+
+  test("a tree_modified run names what has changed, on stderr and in its receipt, but in no ledger", async () => {
+    const named = async (role, before, edit, paths) => {
+      const repo = new Repo();
+      repo.edit(before);
+      const reply = role === "review" ? { ...reviewed([]), edit: edit(repo) } : { ...DONE, edit: edit(repo) };
+      const run = await repo.run(role, { reply });
+      assertTripped(run, "cli_integrity", "doctor", "tree_modified");
+      assert.ok(run.stderr.startsWith(`TREE_MODIFIED_PATHS: ${JSON.stringify(paths).replaceAll('","', '", "')}\n`), run.stderr);
+      assert.deepEqual(run.receipt.tree_modified_paths, paths);
+      const { tree_modified_paths, ...rest } = run.receipt;
+      for (const ledger of repo.ledgers()) assert.deepEqual(ledger, [rest]);
+    };
+    const many = Array.from({ length: 25 }, (_, i) => `out/${i + 10}.txt`);
+    await Promise.all([
+      named("review", {}, () => ({ "src/app.py": "x = 9\n" }), ["src/app.py"]),
+      // What was there before is not what the run has done, unless it has changed since.
+      named(
+        "architect", { "src/app.py": "x = 1\n", "notes/draft.txt": "first\n", "notes/mine.txt": "mine\n" },
+        () => ({ "notes/draft.txt": "other\n", "notes/mine.txt": "mine\n", 'dir/größe "1".txt': "" }), ['dir/größe "1".txt', "notes/draft.txt"],
+      ),
+      named("architect", {}, () => Object.fromEntries(many.map((name) => [name, ""])), many.slice(0, 20)),
+      // A commit that somebody makes meanwhile leaves the files as they are.
+      named("architect", {}, (repo) => {
+        const tree = git(repo.work, "rev-parse", "HEAD^{tree}");
+        const blob = git(repo.work, "rev-parse", "HEAD:src/app.py");
+        const other = execFileSync("git", ["-C", repo.work, "mktree"], { input: `100644 blob ${blob}\tmoved.py\n`, encoding: "utf8" }).trim();
+        assert.notEqual(other, tree);
+        return { ".git/refs/heads/feat/x": `${git(repo.work, "commit-tree", other, "-p", "HEAD", "-m", "meanwhile")}\n` };
+      }, ["moved.py", "src/app.py"]),
+    ]);
+    const clean = await new Repo().run("architect");
+    assertClear(clean);
+    assert.ok(!("tree_modified_paths" in clean.receipt) && !clean.stderr.includes("TREE_MODIFIED_PATHS"));
+  });
+
+  test("architect does not start on a branch where an implement run is at work, and anywhere else it does", async () => {
+    const repo = slicedRepo("T2-localized");
+    const at = (name) => path.join(repo.home, name);
+    git(repo.work, "worktree", "add", "-q", "--detach", at("detached"));
+    git(repo.work, "worktree", "add", "-q", "-b", "feat/y", at("other"), "main");
+    const building = repo.implement({ reply: { ...DONE, edit: { "src/app.py": "x = 2\n" }, touch: at("started"), waitFor: at("go") } });
+    await appears(at("started"));
+    const collab = () => fs.readdirSync(path.join(repo.git, "collab"), { recursive: true }).sort();
+    const before = collab();
+    const refusal = /^ERROR: an implement run is at work in \S+ on feat\/x; give architect a worktree of its own: git worktree add --detach DIR HEAD, then -C DIR -B feat\/x -S SLICE_ID$/m;
+    for (const cwd of [repo.work, path.join(repo.work, "src")]) await repo.invalid("architect", refusal, { cwd });
+    assert.deepEqual(collab(), before, "no lock is left in the directory of the swarm");
+    assertClear(await repo.run("architect", { cwd: at("detached"), flags: ["-B", "feat/x", "-S", "s-t3"] }));
+    assertClear(await repo.run("architect", { cwd: at("other") }));
+    write(at("go"), "");
+    assertClear(await building);
+
+    // Nobody is at work any more, also when the tree is dirty.
+    repo.edit({ "src/app.py": "x = 3\n" });
+    assertClear(await repo.run("architect"));
   });
 });
 

@@ -209,6 +209,44 @@ describe("claude-exec.py run: what a child gets", parallel, () => {
     assert.ok(!fs.existsSync(marker));
   });
 
+  /** An empty directory for temporary files, and a worktree with a module in it. */
+  function places(name) {
+    const [tmp, work] = ["tmp", "work"].map((dir) => path.join(TMP, name, dir));
+    fs.mkdirSync(tmp, { recursive: true });
+    write(path.join(work, "src/app.py"), "x = 1\n");
+    return { tmp, work, env: { ...usual, TMPDIR: tmp } };
+  }
+
+  test("python3 is told to leave its bytecode in a directory that goes with the run, whatever the caller has set", async () => {
+    const { tmp, work, env } = places("told");
+    const print = "import json, os, sys; print(json.dumps([sys.dont_write_bytecode, sys.pycache_prefix, os.path.isdir(sys.pycache_prefix)]))";
+    const own = { PYTHONDONTWRITEBYTECODE: "", PYTHONPYCACHEPREFIX: work };
+    for (const more of [[], ["--pass-env", "PYTHONDONTWRITEBYTECODE,PYTHONPYCACHEPREFIX"]]) {
+      const r = await claudeExec(["run", "--limit", "60s", ...more, "--", PYTHON, "-c", print], { env: { ...env, ...own }, cwd: work });
+      assert.equal(r.code, 0, r.stderr);
+      const [isOff, prefix, isThere] = JSON.parse(r.stdout);
+      assert.deepEqual([isOff, path.dirname(prefix), isThere], [true, tmp, true]);
+      assert.deepEqual(fs.readdirSync(tmp), [], "it is gone with the run");
+    }
+    // Also when the limit ends the run, or there is no such command.
+    for (const [command, code] of [[["sleep", "60"], 124], [["no-such-command-anywhere"], 127]]) {
+      const r = await claudeExec(["run", "--limit", "0.3s", "--kill-after", "1s", "--", ...command], { env, cwd: work });
+      assert.equal(r.code, code, r.stderr);
+      assert.deepEqual(fs.readdirSync(tmp), [], command[0]);
+    }
+    const version = await claudeExec(["version", "--cwd", work], { env });
+    assert.equal(version.code, 0);
+    assert.deepEqual(fs.readdirSync(tmp), [], "asking for the version makes none");
+  });
+
+  test("py_compile, which writes also when it is told not to, writes nothing into the worktree", async () => {
+    const { tmp, work, env } = places("compiled");
+    const r = await claudeExec(["run", "--limit", "60s", "--", PYTHON, "-m", "py_compile", "src/app.py"], { env, cwd: work });
+    assert.deepEqual([r.code, r.stderr], [0, ""]);
+    assert.deepEqual(fs.readdirSync(work, { recursive: true }).sort(), ["src", "src/app.py"]);
+    assert.deepEqual(fs.readdirSync(tmp), []);
+  });
+
   test("W3-R16-04: durations and commands that cannot be used", async () => {
     const marker = path.join(TMP, "was-started-too");
     const run = ["--", "touch", marker];
