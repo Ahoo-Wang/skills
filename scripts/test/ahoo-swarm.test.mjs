@@ -21,9 +21,9 @@ const MODULES = {
   "schema.py": [1, 150], "proc.py": [1, 285],
   "gitio.py": [2, 370], "leak.py": [2, 330], "config.py": [2, 310], "receipts.py": [2, 360], "backends/__init__.py": [2, 110],
   "view.py": [3, 410], "policy.py": [3, 360], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 680],
-  "forge.py": [3, 590], "ship_scan.py": [3, 370], "work_ops.py": [3, 320],
-  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 430], "doctor.py": [4, 210], "outcome.py": [4, 240], "work.py": [4, 490],
-  "ship.py": [5, 490], "migrate.py": [5, 360], "retro.py": [5, 500],
+  "forge.py": [3, 590], "ship_scan.py": [3, 370], "work_ops.py": [3, 370],
+  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 430], "doctor.py": [4, 210], "outcome.py": [4, 240], "work.py": [4, 540],
+  "ship.py": [5, 490], "migrate.py": [5, 360], "retro.py": [5, 520],
   "ship_cli.py": [6, 220],
   "cli.py": [7, 365],
 };

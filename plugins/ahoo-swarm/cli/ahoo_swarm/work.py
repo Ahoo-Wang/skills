@@ -58,6 +58,24 @@ class _WorkLog(proc.Log):
             say("ahoo-swarm: %s still running (%d KB of events)" % (self.label, self.size // 1024))
 
 
+def _has_git_component(rel: str) -> bool:
+    return any(part.casefold() == ".git" for part in rel.split("/") if part)
+
+
+def _check_write_target(target, root: str) -> tuple:
+    """Verify both lexical path and realpath stay inside root and never touch .git (case-insensitive)."""
+    lex = claude_backend._inside(target, root)
+    if lex is None or _has_git_component(lex):
+        return False, ()
+    real_root = os.path.realpath(root)
+    raw_abs = os.path.expanduser(target) if isinstance(target, str) and target.split("/")[0] == "~" else target
+    real_target = os.path.realpath(raw_abs if os.path.isabs(raw_abs) else os.path.join(root, raw_abs))
+    real_rel = claude_backend._inside(real_target, real_root)
+    if real_rel is None or _has_git_component(real_rel):
+        return False, ()
+    return True, tuple(p for p in (lex, real_rel) if p)
+
+
 class _WorkStream:
     """Parse Claude stream-json events for architect/implement with strict tool isolation and partial-usage fallback."""
 
@@ -118,11 +136,11 @@ class _WorkStream:
         given = block["input"] if isinstance(block.get("input"), dict) else {}
         if name in ("Edit", "Write"):
             target = given.get("file_path")
-            rel = claude_backend._inside(target, self.root)
-            if rel is None or rel == ".git" or rel.startswith(".git/"):
+            ok, rels = _check_write_target(target, self.root)
+            if not ok:
                 self.written_outside.append("%s %s" % (name, target))
-            elif rel:
-                self.written_paths.add(rel)
+            else:
+                self.written_paths.update(rels)
         else:
             stray = claude_backend._stray(name, given, self.root)
             if stray:
@@ -379,31 +397,51 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         lease.release()
 
 
+def _continuation_lineage(impls: list, start_id: str) -> list:
+    """All implement receipts in the connected component linked by continued_from edges or shared session_id."""
+    by_id = {r["id"]: r for r in impls}
+    seen_ids = {start_id}
+    changed = True
+    while changed:
+        changed = False
+        sids = {by_id[i]["body"].get("session_id") for i in seen_ids} - {None, ""}
+        for r in impls:
+            rid = r["id"]
+            if rid in seen_ids:
+                continue
+            parent, sid = r["body"].get("continued_from"), r["body"].get("session_id")
+            if parent in seen_ids or (sid and sid in sids) or any(by_id[i]["body"].get("continued_from") == rid for i in seen_ids):
+                seen_ids.add(rid)
+                changed = True
+    return [by_id[i] for i in seen_ids]
+
+
 def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_digest: str) -> tuple:
-    """Return (prior_session_id, continuation_index) for bounded --continue-run."""
+    """Return (prior_session_id, continuation_index) for bounded --continue-run across the full lineage."""
     if not run_id:
         return None, 0
-    prior = next((r for r in ledger.of("implement") if r["id"] == run_id), None)
+    impls = ledger.of("implement")
+    prior = next((r for r in impls if r["id"] == run_id), None)
     if prior is None:
         raise SwarmError("usage", "no implement receipt %s in this repository" % run_id)
     pbody = prior["body"]
     if pbody["contract_sha256"] != contract_digest:
         raise SwarmError("usage", "cannot continue %s: contract changed since that run" % run_id)
-    if pbody["scope_violated"]:
-        raise SwarmError("scope_violation", "cannot continue %s: prior run violated contract scope" % run_id)
-    if "isolation_violation" in pbody.get("reasons", ()):
-        raise SwarmError("isolation_violation", "cannot continue %s: prior run had an isolation violation" % run_id)
     if not pbody["session_id"]:
         raise SwarmError("usage", "cannot continue %s: prior run recorded no session_id" % run_id)
-    chain_count = sum(1 for r in ledger.of("implement") if r["body"].get("session_id") == pbody["session_id"])
-    next_index = max(pbody["continuation_index"] + 1, chain_count)
+    lineage = _continuation_lineage(impls, run_id)
+    if any(r["body"]["scope_violated"] for r in lineage):
+        raise SwarmError("scope_violation", "cannot continue %s: continuation lineage contains a scope violation" % run_id)
+    if any("isolation_violation" in r["body"].get("reasons", ()) for r in lineage):
+        raise SwarmError("isolation_violation", "cannot continue %s: continuation lineage contains an isolation violation" % run_id)
+    next_index = max(len(lineage), max(r["body"]["continuation_index"] for r in lineage) + 1)
     if next_index > MAX_CONTINUATIONS:
         raise SwarmError("continuation_cap", "continuation cap (%d) reached for implement run %s" % (MAX_CONTINUATIONS, run_id))
     return pbody["session_id"], next_index
 
 
 def _apply_requested_ops(contract: work_ops.Contract, model_text: str, repo_root: str, can_apply: bool) -> tuple:
-    """Validate and (when run succeeded) apply data-only requested_operations atomically. Returns (applied, violating, op_problems)."""
+    """Validate and (when run succeeded cleanly within scope) apply data-only requested_operations atomically."""
     try:
         model_ops = work_ops.extract_model_operations(model_text) if can_apply else []
         all_ops = [*contract.requested_operations, *model_ops]
@@ -417,6 +455,8 @@ def _apply_requested_ops(contract: work_ops.Contract, model_text: str, repo_root
         return work_ops.apply_operations(validated, repo_root), [], []
     except SwarmError as error:
         return [], [], [(error.code, str(error))]
+    except OSError as error:
+        return [], [], [("unsupported_operation", "requested operation failed (%s)" % (error.strerror or type(error).__name__))]
 
 
 def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
@@ -435,6 +475,22 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
     backend, ledger = _check_consent_and_probe(repo, store, settings, routing)
     resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
     return limits, contract, prompt_raw, backend, resume_session, cont_index
+
+
+def _post_implement_scope(repo: gitio.Repo, pre_state: dict, seen: _WorkStream, contract: work_ops.Contract,
+                          problems: list) -> tuple:
+    """Verify scope before and after data-only requested_operations; return (applied_ops, changed_paths, violating)."""
+    pre_changed = sorted(set(work_ops.diff_worktree_state(repo, pre_state)) | seen.written_paths)
+    pre_violating = [p for p in pre_changed if not contract.allows(p)]
+    applied_ops, op_violations, op_problems = _apply_requested_ops(
+        contract, seen.output_text(), repo.root, can_apply=(not problems and not pre_violating),
+    )
+    problems.extend(op_problems)
+    changed_paths = sorted(set(work_ops.diff_worktree_state(repo, pre_state)) | seen.written_paths)
+    violating = sorted({*pre_violating, *op_violations, *(p for p in changed_paths if not contract.allows(p))})
+    if violating:
+        problems.append(("scope_violation", "out-of-scope paths: %s" % ", ".join(violating[:10])))
+    return applied_ops, changed_paths, violating
 
 
 def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
@@ -460,19 +516,13 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
         seen, done, limits, "implement", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
     )
-    applied_ops, op_violations, op_problems = _apply_requested_ops(contract, seen.output_text(), repo.root, can_apply=not problems)
-    problems.extend(op_problems)
-    changed_paths = sorted(set(work_ops.diff_worktree_state(repo, pre_state)) | seen.written_paths)
-    violating = sorted({*op_violations, *(p for p in changed_paths if not contract.allows(p))})
-    scope_violated = bool(violating)
-    if scope_violated:
-        problems.append(("scope_violation", "out-of-scope paths: %s" % ", ".join(violating[:10])))
+    applied_ops, changed_paths, violating = _post_implement_scope(repo, pre_state, seen, contract, problems)
     body = {
         "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
         "reasons": list(dict.fromkeys(code for code, _ in problems)),
         "session_id": seen.session_id or resume_session, "continued_from": order.continue_run, "continuation_index": cont_index,
-        "contract_sha256": contract.digest, "scope_violated": scope_violated, "violating_paths": violating,
+        "contract_sha256": contract.digest, "scope_violated": bool(violating), "violating_paths": violating,
         "changed_paths": changed_paths, "applied_operations": applied_ops, "cost_usd": cost_usd, "usage": usage,
         "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
     }

@@ -248,6 +248,27 @@ class RetroTests(sup.RepoCase):
         self.assertEqual(rep["delivery"]["unsynced_shipped_prs"], 0)
         self.assertNotIn("unsynced_shipped_prs", [a["code"] for a in rep["anomalies"]])
 
+    def test_strict_invariant_to_since_and_remote_repo_with_local_slug_not_excluded(self):
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+        # 5 red PRs shipped & merged 3 days ago, plus 1 recent review (so union window last-50 covers 3 days ago).
+        for pr in range(1, 6):
+            _shipped_and_outcome(store, sup.subject(80 + pr, branch="feat/r%d" % pr), pr, green=False,
+                                 real_fail=1, created_ns=now - 3 * retro.DAY_NS + pr * 10)
+        _review_pair(store, sup.subject(90, branch="feat/recent"), cost=0.1, created_ns=now - 3 * retro.DAY_NS)
+        # Even with --since 1 (displaying last 1 day), --strict still evaluates union window and alerts on first_push_green_rate!
+        rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(since_days=1, strict=True), now_ns=now)
+        self.assertIn("first_push_green_rate", [a["code"] for a in rep["anomalies"]])
+
+        # M4-06: Remote repo whose slug starts with "local-" (e.g., github.com/org/local-tools) is NOT excluded!
+        remote_local_name = "github.com/org/" + "local-tools"
+        _review_pair(receipts.Store(remote_local_name), sup.subject(91), cost=1.0, created_ns=now - 1000)
+        # Also test a repo whose sanitized slug itself starts with "local-" (host name "local-git.example.com/a/b").
+        _review_pair(receipts.Store("local-git.example.com/a/b"), sup.subject(92), cost=2.0, created_ns=now - 500)
+        glob = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True), now_ns=now)
+        self.assertEqual(glob["repos_excluded"], 0)
+        self.assertGreaterEqual(glob["repos_scanned"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

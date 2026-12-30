@@ -138,11 +138,29 @@ def _sim_kind(root: str, rel_path: str, sim: dict) -> str:
     return "dir" if stat.S_ISDIR(info.st_mode) else ("file" if stat.S_ISREG(info.st_mode) else "other")
 
 
+def _parents_valid_sim(root: str, rel_path: str, sim: dict) -> bool:
+    """Every parent prefix along rel_path must be absent or a directory in both disk and simulated state."""
+    parts = rel_path.split("/")
+    for idx in range(1, len(parts)):
+        prefix = "/".join(parts[:idx])
+        if _sim_kind(root, prefix, sim) not in ("absent", "dir"):
+            return False
+    return True
+
+
+def _mark_parent_dirs(root: str, rel_path: str, sim: dict) -> None:
+    parts = rel_path.split("/")
+    for idx in range(1, len(parts)):
+        prefix = "/".join(parts[:idx])
+        if _sim_kind(root, prefix, sim) == "absent":
+            sim[prefix] = "dir"
+
+
 def _validate_one_op(idx: int, op: dict, contract: Contract, root: str, sim: dict, violations: set) -> None:
     kind = op["op"]
     paths = (op["src"], op["dst"]) if kind == "rename" else (op["path"],)
     for rel in paths:
-        if not is_safe_relpath(rel) or not _no_symlink_escape(root, rel):
+        if not is_safe_relpath(rel) or not _no_symlink_escape(root, rel) or not _parents_valid_sim(root, rel, sim):
             raise SwarmError("unsupported_operation", "requested_operations[%d]: unsafe path %r" % (idx, rel))
         if not contract.allows(rel):
             violations.add(rel)
@@ -156,6 +174,7 @@ def _validate_one_op(idx: int, op: dict, contract: Contract, root: str, sim: dic
         src_kind, dst_kind = _sim_kind(root, op["src"], sim), _sim_kind(root, op["dst"], sim)
         if src_kind not in ("file", "link") or dst_kind == "dir":
             raise SwarmError("usage", "requested_operations[%d]: invalid rename %s -> %s" % (idx, op["src"], op["dst"]))
+        _mark_parent_dirs(root, op["dst"], sim)
         sim[op["src"]], sim[op["dst"]] = "absent", src_kind
     elif kind == "chmod":
         if _sim_kind(root, op["path"], sim) != "file":
@@ -172,21 +191,31 @@ def validate_operations(ops: list, contract: Contract, repo_root: str) -> tuple:
     return list(ops), sorted(violations)
 
 
+def _check_runtime_target(root: str, rel: str, allowed_kinds: tuple) -> str:
+    if not _no_symlink_escape(root, rel):
+        raise SwarmError("unsupported_operation", "unsafe symlink parent during operation on %s" % rel)
+    kind = _sim_kind(root, rel, {})
+    if kind not in allowed_kinds:
+        raise SwarmError("unsupported_operation", "unexpected target kind %s for %s" % (kind, rel))
+    return os.path.join(root, rel)
+
+
 def apply_operations(ops: list, repo_root: str) -> list:
-    """Execute pre-validated data-only operations and return receipt records."""
+    """Execute pre-validated data-only operations with runtime symlink/lstat guards and return receipt records."""
     applied = []
     for op in ops:
         kind = op["op"]
         if kind == "delete":
-            os.unlink(os.path.join(repo_root, op["path"]))
+            os.unlink(_check_runtime_target(repo_root, op["path"], ("file", "link")))
             applied.append({"op": "delete", "paths": [op["path"]]})
         elif kind == "rename":
-            src, dst = os.path.join(repo_root, op["src"]), os.path.join(repo_root, op["dst"])
+            src = _check_runtime_target(repo_root, op["src"], ("file", "link"))
+            dst = _check_runtime_target(repo_root, op["dst"], ("absent", "file", "link"))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             os.replace(src, dst)
             applied.append({"op": "rename", "paths": [op["src"], op["dst"]]})
         elif kind == "chmod":
-            target = os.path.join(repo_root, op["path"])
+            target = _check_runtime_target(repo_root, op["path"], ("file",))
             os.chmod(target, int(op["mode"], 8))
             applied.append({"op": "chmod", "paths": [op["path"]]})
     return applied
@@ -263,31 +292,43 @@ def _read_scan_file(root: str, rel: str):
     return None if b"\0" in data[:8000] else data
 
 
-def _scan_worktree_files(repo: gitio.Repo):
-    """Yield (path, bytes) for tracked text files in HEAD plus dirty, untracked, and non-vendor gitignored files."""
+def _collect_head_scan(repo: gitio.Repo, files: list, names: list) -> None:
     head = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if head:
-        with gitio.Blobs(repo.root) as blobs:
-            for entry in gitio.list_tree(repo.root, head):
-                if entry.mode in ("120000", "160000") or entry.size is None or entry.size > MAX_SCAN_FILE:
-                    continue
+    if not head:
+        return
+    with gitio.Blobs(repo.root) as blobs:
+        for entry in gitio.list_tree(repo.root, head):
+            names.append(entry.path)
+            if entry.mode == "120000" and entry.size is not None and entry.size <= 4096:
+                files.append((entry.path, blobs.read(entry.oid)))
+            elif entry.mode not in ("120000", "160000") and entry.size is not None and entry.size <= MAX_SCAN_FILE:
                 data = blobs.read(entry.oid)
                 if b"\0" not in data[:8000]:
-                    yield entry.path, data
+                    files.append((entry.path, data))
+
+
+def _collect_worktree_scan(repo: gitio.Repo, files: list, names: list) -> None:
     for rel in sorted(set(_porcelain_paths(repo.root)) | set(_ignored_files(repo.root))):
+        names.append(rel)
+        full = os.path.join(repo.root, rel)
+        if os.path.islink(full):
+            try:
+                files.append((rel, os.fsencode(os.readlink(full))))
+            except OSError:
+                pass
+            continue
         data = _read_scan_file(repo.root, rel)
         if data is not None:
-            yield rel, data
+            files.append((rel, data))
 
 
 def scan_inputs_and_repo(repo: gitio.Repo | None, named_inputs: dict) -> None:
-    """Pre-disclosure leak scan across prompt/contract/attachments and (when present) repository files."""
+    """Pre-disclosure leak scan across prompt/contract/attachments and (when present) all repository files & names."""
     files = list(named_inputs.items())
     names = list(named_inputs)
     if repo is not None:
-        for path, data in _scan_worktree_files(repo):
-            files.append((path, data))
-            names.append(path)
+        _collect_head_scan(repo, files, names)
+        _collect_worktree_scan(repo, files, names)
     hits = leak.scan(files, names)
     if hits:
         secrets_found = {hit.value for hit in hits if hit.rule != "sensitive_filename"}

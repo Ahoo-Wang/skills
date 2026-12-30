@@ -106,7 +106,8 @@ def _collect_global(cwd: str, opts: RetroOptions, settings: dict, root: str) -> 
         if not os.path.isdir(folder) or not _has_json_files(folder):
             continue
         rid = _peek_repo_id(folder)
-        if not opts.include_local and (_is_local_slug(slug) or (rid and _is_local_id(rid))):
+        is_local = _is_local_id(rid) if rid is not None else _is_local_slug(slug)
+        if not opts.include_local and is_local:
             excluded += 1
             continue
         scanned += 1
@@ -426,6 +427,15 @@ def _compare_versions(core: list, deliv: list, old_ver: str, new_ver: str, now_n
     return {"old": old, "new": new, "delta": delta}
 
 
+def _window_delivery_receipts(deliv_all: list, win_cutoff: int) -> list:
+    """All delivery receipts for PRs with any shipped/outcome event at or after win_cutoff (preserving linked shipped receipts)."""
+    active_prs = {
+        (r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
+        for r in deliv_all if r["created_ns"] >= win_cutoff
+    }
+    return [r for r in deliv_all if (r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"]) in active_prs]
+
+
 def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None = None) -> dict:
     """Compute full retro telemetry, union-window anomaly alerts, optional version comparison, and recommendations."""
     now = base.now_ns() if now_ns is None else now_ns
@@ -445,9 +455,10 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     window = _union_window(core_all, now)
     win_cutoff = min((r["created_ns"] for r in window), default=now - UNION_WINDOW_NS)
     win_waivers = [r for r in core_all if r["kind"] == "waiver" and r["created_ns"] >= win_cutoff]
-    win_deliv = [r for r in deliv_all if r["created_ns"] >= win_cutoff]
-    win_convergence = _convergence_metrics(window + win_waivers, win_deliv, delivery["open_pr_overlap_rate"])
-    anomalies = _safety_alerts(window, len(raw["corrupt"])) + _operational_alerts(window, delivery, win_convergence, raw["global_active_runs"])
+    win_deliv = _window_delivery_receipts(deliv_all, win_cutoff)
+    win_delivery = _delivery_metrics(win_deliv, now, known_open=known_open)
+    win_convergence = _convergence_metrics(window + win_waivers, win_deliv, win_delivery["open_pr_overlap_rate"])
+    anomalies = _safety_alerts(window, len(raw["corrupt"])) + _operational_alerts(window, win_delivery, win_convergence, raw["global_active_runs"])
     result = {
         "scope": "global" if opts.all_repos else "repo",
         "repos_scanned": raw["repos_scanned"], "repos_excluded": raw["repos_excluded"],

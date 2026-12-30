@@ -258,13 +258,71 @@ class WorkTests(sup.RepoCase):
         self.assertIn("local.secret", rec["violating_paths"])
 
         # F6: Isolation violation on a timed-out run is recorded in reasons and blocks --continue-run!
-        self.fake_work_claude(tools=["Read", "Edit", "Write", "Bash"], sleep=5)
+        self.fake_work_claude(session_id="sess-iso-f6", tools=["Read", "Edit", "Write", "Bash"], sleep=5)
         iso = self.swarm("implement", "--contract", contract, "--prompt", prompt, AHOO_SWARM_TEST_TIMEOUT="1")
         self.assertEqual(iso.code, 124)
         iso_rec = self.receipts().of("implement")[-1]
         self.assertIn("isolation_violation", iso_rec["body"]["reasons"])
         cont = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", iso_rec["id"])
         self.assertEqual(cont.error, "isolation_violation")
+
+    def test_adversarial_symlink_chain_realpath_git_tainted_lineage_pre_op_scope_and_binary_secret_name(self):
+        from ahoo_swarm import work_ops
+        self.trust()
+        # M4-01: Chained rename moving a symlink into a parent dir prefix then deleting through it MUST be refused!
+        outside_dir = os.path.join(self.tmp, "outside")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_victim = self.put(os.path.join(outside_dir, "victim.txt"), "keep\n")
+        os.symlink(outside_dir, os.path.join(self.repo, "src/link_dir"))
+        self.git("add", "src/link_dir")
+        self.git("commit", "-q", "-m", "add symlink")
+        contract_obj = work_ops.Contract(allowed_paths=("src/",), forbidden_paths=(), requested_operations=(), digest="0" * 64)
+        self.assertRaisesCode("unsupported_operation", work_ops.validate_operations, [
+            {"op": "rename", "src": "src/link_dir", "dst": "src/dir"},
+            {"op": "delete", "path": "src/dir/victim.txt"},
+        ], contract_obj, self.repo)
+        self.assertTrue(os.path.isfile(outside_victim))
+
+        # M4-02: Symlink inside allowed_paths resolving outside root or case-insensitive .GIT -> isolation_violation!
+        os.symlink(outside_victim, os.path.join(self.repo, "src/escape.txt"))
+        self.fake_work_claude(writes={"src/escape.txt": "pwned\n"})
+        contract = self.put("c-adv.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p-adv.md", "Edit src.")
+        esc = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(esc.error, "isolation_violation")
+        os.unlink(os.path.join(self.repo, "src/escape.txt"))
+
+        # M4-04: Out-of-scope Edit prevents destructive contract requested_operations from running!
+        self.commit("prep m4-04", {"src/keep_me.py": "important\n"})
+        c_ops = self.put("c-m404.json", json.dumps({
+            "allowed_paths": ["src/"],
+            "requested_operations": [{"op": "delete", "path": "src/keep_me.py"}],
+        }))
+        self.fake_work_claude(writes={"README.md": "out of scope\n"})
+        blocked_op = self.swarm("implement", "--contract", c_ops, "--prompt", prompt)
+        self.assertEqual(blocked_op.error, "scope_violation")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/keep_me.py")), "must NOT delete when Edit violated scope")
+
+        # M4-03: Taint propagates across connected continuation lineage even if continuing an earlier clean ancestor!
+        self.git("checkout", "--", "README.md")
+        self.fake_work_claude(session_id="sess-taint-0", writes={"src/app.py": "v1\n"})
+        self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        clean_root_id = self.receipts().of("implement")[-1]["id"]
+        # Child run rotates session_id and violates scope!
+        self.fake_work_claude(session_id="sess-taint-1", writes={"README.md": "bad\n"})
+        self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", clean_root_id)
+        self.git("checkout", "--", "README.md")
+        # Attempting to continue the clean root MUST fail because its connected lineage is tainted!
+        tainted = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", clean_root_id)
+        self.assertEqual(tainted.error, "scope_violation")
+
+        # M4-05: Binary sensitive filename (.p12) in worktree is caught by pre-disclosure scan!
+        p12 = self.put(os.path.join(self.repo, "prod.p12"), b"\x00\x01\x02binary-keystore")
+        self.fake_work_claude(writes={"src/app.py": "v2\n"})
+        sec = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(sec.code, 20)
+        self.assertEqual(sec.error, "pre_disclosure_secret")
+        os.unlink(p12)
 
 
 if __name__ == "__main__":
