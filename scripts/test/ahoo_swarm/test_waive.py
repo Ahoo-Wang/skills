@@ -345,7 +345,12 @@ class Commands(RepoCase):
     def test_waive_accepts_risk_high_on_routine_change(self):
         self.commit("doc", {"README.md": "# Updated\n"})
         self.confirmed("waive", "--risk", "high", "--hold", "second_family_missing", "--reason", REASON)
-        self.assertEqual(self.receipts().of("waiver")[-1]["body"]["hold"], "second_family_missing")
+        waiver = self.receipts().of("waiver")[-1]["body"]
+        self.assertEqual((waiver["hold"], waiver.get("declared_risk")), ("second_family_missing", "high"))
+        # Plain verify must still see risk=high and gates_missing (not silently drop back to routine!)
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual(found["risk"], "high")
+        self.assertIn("gates_missing", [h["code"] for h in found["holds"]])
 
     def test_consent_is_given_and_taken_back(self):
         self.settings()

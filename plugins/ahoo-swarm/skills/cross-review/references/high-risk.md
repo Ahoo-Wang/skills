@@ -33,9 +33,10 @@ first reviewer and either Antigravity's blind critic or optional `--backend code
 machine`, requiring explicit `consent grant --backend codex`) as the second family. `scan` and `ship` (`ship-pr`) come in
 the next milestone.
 
-Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off, or
-set to the family `claude`, it exits 22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk. When
-the user waives `second_family_missing` for this tree, the CLI reviews it all the same.
+Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off (or
+set to the family `claude`) and Codex is not enabled in settings (and no second-family vote or waiver exists yet), it exits
+22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk. When the user waives
+`second_family_missing` for this tree, or enables Codex, the CLI reviews it all the same.
 
 ## The critic of the host
 

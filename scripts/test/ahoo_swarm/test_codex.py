@@ -4,11 +4,11 @@ import os
 import shutil
 import unittest
 
-from _support import CONFIG, HERE, REASON, RepoCase, environment
+from _support import CONFIG, HERE, REASON, RepoCase, environment, finding
 
 from ahoo_swarm import backends, config, policy
 from ahoo_swarm.backends import RunRequest, ViewChange, ViewIndex, claude as _claude  # noqa: F401
-from ahoo_swarm.backends.codex_app_server import CodexAppServerBackend
+from ahoo_swarm.backends.codex_app_server import CodexAppServerBackend, child_env
 
 FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
 CODEX_REVIEW = ("review", "--author", "gemini", "--backend", "codex")
@@ -44,12 +44,14 @@ class CodexBackendUnit(unittest.TestCase):
         claude = backends.get("claude")
         self.assertEqual((claude.roles, claude.read_boundary), (("review",), "snapshot"))
 
-    def test_max_usd_refused_upfront(self):
-        backend = CodexAppServerBackend()
-        req = RunRequest("p", "/tmp/v", {}, None, None, 5.0)
-        with self.assertRaises(Exception) as caught:
-            backend.launch(req, config.CODEX, config.Routing("openai:signed-in", {}))
-        self.assertEqual(caught.exception.code, "usage")
+    def test_child_env_scrubs_markers_and_forge_tokens(self):
+        with environment(
+            CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="s1", CODEX_THREAD_ID="t1", CODEX_SESSION_ID="cs1",
+            AI_AGENT="1", ANTIGRAVITY_SECRET="x", GH_TOKEN="ghp_secret", ANTHROPIC_API_KEY="sk-ant-secret",
+        ):
+            env = child_env(config.Routing("openai:signed-in", {}))
+        for forbidden in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "AI_AGENT", "ANTIGRAVITY_SECRET", "GH_TOKEN", "ANTHROPIC_API_KEY"):
+            self.assertNotIn(forbidden, env)
 
 
 class CodexEndToEnd(CodexCase):
@@ -66,11 +68,11 @@ class CodexEndToEnd(CodexCase):
             "item/tool/call",
         ])
         self.grant_codex()
-        with environment(
+        ran = self.ok(
+            *CODEX_REVIEW, "--model", "gpt-6.3-astra", "--effort", "xhigh", "--json",
             CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="s1", CODEX_THREAD_ID="t1", CODEX_SESSION_ID="cs1",
             AI_AGENT="1", ANTIGRAVITY_SECRET="x", GH_TOKEN="ghp_secret", ANTHROPIC_API_KEY="sk-ant-secret",
-        ):
-            ran = self.ok(*CODEX_REVIEW, "--model", "gpt-6.3-astra", "--effort", "xhigh", "--json")
+        )
         self.assertEqual(ran.done["outcome"], "approved")
         receipt = self.receipts().of("review")[0]["body"]
         self.assertEqual((receipt["family"], receipt["observed_model"], receipt["observed_effort"]), ("openai", "gpt-6.3-astra", "xhigh"))
@@ -83,7 +85,7 @@ class CodexEndToEnd(CodexCase):
 
         calls = self.codex_calls(folder)
         spawn = next(c for c in calls if c["event"] == "spawn")
-        self.assertEqual(spawn["argv"], ["app-server", "--stdio"])
+        self.assertEqual(spawn["argv"], ["app-server", "--stdio", "--forced-login-method", "chatgpt"])
         for forbidden in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "AI_AGENT", "ANTIGRAVITY_SECRET", "GH_TOKEN", "ANTHROPIC_API_KEY"):
             self.assertNotIn(forbidden, spawn["env"])
 
@@ -211,6 +213,64 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual(self.ok("doctor", "--json").result()["codex"]["consent"], "given")
         self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
         self.ok("verify", code=0)
+
+    def test_structured_codex_error_info_and_lone_surrogate(self):
+        self.grant_codex()
+        self.fake_codex(turn_error={"message": "stream disconnected", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}}})
+        ran = self.ok(*CODEX_REVIEW, code=69)
+        self.assertEqual((ran.error, ran.done["retryable"]), ("api_error", True))
+        self.fake_codex(turn_error={"message": "busy", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}}})
+        ran = self.ok(*CODEX_REVIEW, code=69)
+        self.assertEqual((ran.error, ran.done["retryable"]), ("rate_limited", True))
+        # Lone high surrogate in final agentMessage must not crash _extract_report
+        self.fake_codex(raw_output='{"bad":"\ud800"}')
+        ran = self.ok(*CODEX_REVIEW, code=70)
+        self.assertEqual(ran.error, "schema_invalid")
+
+    def test_slow_eof_exit_and_unsubscribe_error_preserve_review_and_findings(self):
+        self.grant_codex()
+        self.fake_codex(sleep_after_eof=2.5)
+        self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
+        self.fake_codex(unsubscribe_error=True, verdict="changes_requested", findings=[finding(file="src/app.py")])
+        ran = self.ok(*CODEX_REVIEW, code=10)
+        self.assertEqual(ran.done["outcome"], "changes_requested")
+        self.assertEqual(len(self.receipts().of("review")[-1]["body"]["finding_index"]), 1)
+
+    def test_non_openai_provider_refused_with_routing_conflict(self):
+        self.grant_codex()
+        self.fake_codex(config_provider="corp-proxy")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+        self.fake_codex(model_provider="anthropic", observed_model="claude-opus-5-6")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+
+    def test_coverage_requires_successful_read_not_unrelated_or_failed_command(self):
+        self.grant_codex()
+        self.fake_codex(unrelated_command_only=True)
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
+        self.fake_codex(cmd_exit=1)
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
+        self.fake_codex(glob_command=True)
+        self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
+
+    def test_foreign_thread_notification_and_startup_crash_and_stalled_write(self):
+        self.grant_codex()
+        self.fake_codex(verdict="changes_requested", findings=[finding(file="src/app.py")], foreign_thread_approved=True)
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=10).done["outcome"], "changes_requested")
+        self.fake_codex(crash_on_start=1)
+        self.assertNotEqual(self.ok(*CODEX_REVIEW, code=70).error, "isolation_violation")
+        # Stalled stdin reader with large prompt > pipe buffer must time out cleanly, never hang
+        self.fake_codex(stall_after_thread_start=30)
+        big = self.put("big-prompt.md", "x" * 400000)
+        ran = self.ok(*CODEX_REVIEW, "--prompt", big, code=124, AHOO_SWARM_TEST_TIMEOUT="2")
+        self.assertEqual(ran.error, "timeout")
+
+    def test_doctor_host_disabled_with_codex_enabled_message(self):
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["host"] = {"enabled": False, "family": "gemini"}
+        cfg["backends"]["codex"] = {"enabled": True, "mode": "signed-in", "attended": True}
+        self.settings(cfg)
+        self.fake_codex()
+        self.assertIn("codex is enabled", self.ok("doctor", "--json").result()["host"])
 
 
 if __name__ == "__main__":

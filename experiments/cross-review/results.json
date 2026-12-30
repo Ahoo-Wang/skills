@@ -8,7 +8,7 @@
   },
   {
     "date": "2026-12-30",
-    "skill": "f40443586ce3",
+    "skill": "5ea1ff4d87ff",
     "change": "owner",
     "why": "Document the optional review-only Codex app-server backend (--backend codex, read_boundary machine, shell_heuristic read evidence, explicit per-repo consent, --max-usd refusal, usageLimitExceeded rate_limited handling, and zero-token doctor --live probes) in cross-review for M2.",
     "shown": "https://github.com/Ahoo-Wang/skills"

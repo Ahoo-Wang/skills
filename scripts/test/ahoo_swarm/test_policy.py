@@ -390,6 +390,54 @@ class Findings(unittest.TestCase):
         history.review(t1)  # fresh blind approval after rework
         self.assertEqual(holds(history, t1), [])
 
+    def test_delayed_host_import_and_late_older_tree_finding_use_start_time(self):
+        # Delayed host import of T1 started BEFORE T2 blocking review cannot count as fresh blind on revert to T1
+        history = History()
+        t1, t2 = subject(1), subject(2)
+        t1_host_start = history.start(t1, source="host")
+        uid = history.review(t2, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        # Import the pre-rework host review of T1 AFTER T2's blocking finding
+        history.review(t1, source="host", run_id=t1_host_start["id"])
+        history.review(t1, mode="delta", dispositions={uid: "fixed"})
+        self.assertEqual(holds(history, t1), ["review_missing"])
+        # Conversely, a late import of an old T1 finding does NOT void T2's approval started after T1's review started
+        h2 = History()
+        old_start = h2.start(t1, source="host")
+        h2.review(t2)  # T2 approved AFTER old_start
+        uid2 = h2.review(t1, source="host", run_id=old_start["id"], outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        h2.review(t2, mode="delta", dispositions={uid2: "fixed"})
+        self.assertEqual(holds(h2, t2), [])
+
+    def test_mode_only_fix_with_modes_recorded_distinguishes_preserve_vs_revert(self):
+        history = History()
+        s1 = subject(1, files=("script.sh",), blobs={"script.sh": 1})
+        s1["changed"][0].update(old_mode="100644", new_mode="100644")
+        s2 = subject(2, files=("script.sh", "README.md"), blobs={"script.sh": 1, "README.md": 2})
+        s2["changed"][0].update(old_mode="100644", new_mode="100755")
+        s2["changed"][1].update(old_mode="100644", new_mode="100644")
+        uid = history.review(s1, outcome="changes_requested", findings=[finding(file="script.sh")])["body"]["finding_index"][0]["uid"]
+        history.review(s2, mode="delta", dispositions={uid: "fixed"})
+        # Keeping script.sh at 100755 while editing README.md stays closed
+        s3 = subject(3, files=("script.sh", "README.md"), blobs={"script.sh": 1, "README.md": 3})
+        s3["changed"][0].update(old_mode="100644", new_mode="100755")
+        s3["changed"][1].update(old_mode="100644", new_mode="100644")
+        self.assertFalse(self.open(history, s3))
+        # Reverting script.sh back to 100644 while README.md stays edited reopens
+        s4 = subject(4, files=("script.sh", "README.md"), blobs={"script.sh": 1, "README.md": 2})
+        s4["changed"][0].update(old_mode="100644", new_mode="100644")
+        s4["changed"][1].update(old_mode="100644", new_mode="100644")
+        self.assertTrue(self.open(history, s4))
+
+    def test_routine_codex_consent_is_destination_specific(self):
+        history = History()
+        history.consent("granted", backend="codex", destination="openai:signed-in")
+        history.consent("revoked", backend="codex", destination="openai:api")
+        run = history.start(subject(1), backend="codex", destination="openai:signed-in")
+        history.review(subject(1), run_id=run["id"], family="openai", read_evidence="shell_heuristic")
+        self.assertEqual(holds(history, subject(1)), [])
+        history.consent("revoked", backend="codex", destination="openai:signed-in")
+        self.assertEqual(holds(history, subject(1)), ["review_missing"])
+
     def test_the_last_word_counts_and_that_of_a_failed_run_does_not(self):
         history, uid = self.raised()
         history.review(amended(2), mode="delta", dispositions={uid: "fixed"})

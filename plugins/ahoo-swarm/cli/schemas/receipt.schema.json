@@ -40,7 +40,8 @@
     "properties":{"sha":{"$ref":"#/$defs/oid"},"patch_id":{"type":["string","null"]},"key":{"type":"string","pattern":"^[0-9a-f]{16}$"}}}},
    "changed":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","status","old_oid","new_oid"],
     "properties":{"path":{"type":"string"},"status":{"type":"string","enum":["A","D","M","T"]},
-     "old_oid":{"type":["string","null"]},"new_oid":{"type":["string","null"]}}}}}},
+     "old_oid":{"type":["string","null"]},"new_oid":{"type":["string","null"]},
+     "old_mode":{"type":["string","null"]},"new_mode":{"type":["string","null"]}}}}}},
  "started":{"type":"object","additionalProperties":false,
   "required":["source","mode","backend","destination","authors","declared_risk","effective_risk","requested_model","requested_effort","timeout_sec","deadline_ns","view_path","view_token_sha256","input_sha256","prior_uids"],
   "properties":{
@@ -99,6 +100,7 @@
    "finding_uids":{"type":"array","items":{"type":"string","pattern":"^f-[0-9a-f]{12}$"}},
    "gate_ids":{"type":"array","items":{"type":"string"}},
    "gaps":{"type":["array","null"],"items":{"type":"string"}},
+   "declared_risk":{"$ref":"#/$defs/risk"},
    "reason":{"type":"string","minLength":10},"confirmation":{"$ref":"#/$defs/confirmation"}}},
  "consent":{"type":"object","additionalProperties":false,"required":["action","backend","destination","confirmation"],
   "properties":{"action":{"type":"string","enum":["granted","revoked"]},"backend":{"type":"string","enum":["claude","codex"]},

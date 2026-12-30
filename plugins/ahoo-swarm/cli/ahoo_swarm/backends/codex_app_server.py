@@ -2,10 +2,13 @@ from __future__ import annotations
 # Optional Codex app-server backend (strictly review-only): per-run stdio JSON-RPC v2 session with read-only sandbox,
 # pre-launch isolation overrides, server-request declines, shell-heuristic read tracking, and output secret scanning.
 
+import fnmatch
 import json
 import os
 import queue
 import re
+import select
+import shlex
 import subprocess
 import time
 import unicodedata
@@ -20,12 +23,13 @@ PASSED = frozenset((
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
 ))
-PROBE_SECONDS, LIVE_SECONDS, UNSUB_SECONDS = 30.0, 20.0, 2.0
+PROBE_SECONDS, LIVE_SECONDS, UNSUB_SECONDS, EOF_SETTLE = 30.0, 20.0, 2.0, 2.0
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 LIMITED = re.compile(r"rate.?limit|usage limit|quota|overloaded", re.IGNORECASE)
 RATE_LIMIT_ERRORS = frozenset(("usageLimitExceeded", "rateLimitExceeded", "serverOverloaded", "policyCapacityUnavailable", "flexUnavailable"))
 BUDGET_ERRORS = frozenset(("sessionBudgetExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded"))
 REFUSAL_ERRORS = frozenset(("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"))
+READ_CMDS = frozenset(("cat", "nl", "sed", "head", "tail", "awk", "bat", "less", "more", "rg", "grep", "diff", "python", "python3"))
 ISOLATION_ITEMS = {"mcpToolCall": "mcp_tool_call", "mcp_tool_call": "mcp_tool_call", "fileChange": "file_change", "file_change": "file_change", "webSearch": "web_search", "web_search": "web_search"}
 DECLINE_RESULTS = {
     "item/commandExecution/requestApproval": {"decision": "decline"},
@@ -74,12 +78,21 @@ def _is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _http_status(value) -> int | None:
+    if isinstance(value, dict):
+        if isinstance(value.get("httpStatusCode"), int):
+            return value["httpStatusCode"]
+        return next((code for code in (_http_status(v) for v in value.values()) if code is not None), None)
+    return None
+
+
 def _error_code(info, message: str) -> str:
-    if info in RATE_LIMIT_ERRORS or LIMITED.search(message):
+    tag = info if isinstance(info, str) else next(iter(info), None) if isinstance(info, dict) and info else None
+    if tag in RATE_LIMIT_ERRORS or _http_status(info) in (429, 529) or LIMITED.search(message):
         return "rate_limited"
-    if info == "unauthorized":
+    if tag == "unauthorized" or _http_status(info) == 401:
         return "auth_required"
-    return "budget_exhausted" if info in BUDGET_ERRORS else ("refused_by_model" if info in REFUSAL_ERRORS else "api_error")
+    return "budget_exhausted" if tag in BUDGET_ERRORS else ("refused_by_model" if tag in REFUSAL_ERRORS else "api_error")
 
 
 def _login_status(code: int | None, out: bytes, err: bytes) -> tuple:
@@ -111,17 +124,55 @@ def _sanitized_rate_limits(res) -> dict:
     return out
 
 
+def _shell_words(text: str) -> list:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _match_token(token: str, cwd: str, root: str, known: tuple) -> set:
+    rel = _inside(os.path.join(cwd, token), root) if not os.path.isabs(token) else _inside(token, root)
+    if not rel:
+        return set()
+    if any(ch in rel for ch in "*?["):
+        return {k for k in known if fnmatch.fnmatchcase(k, rel)}
+    return {rel} if rel in known else set()
+
+
+def _shell_reads(command: str, root: str, known: tuple) -> set:
+    """Best-effort shell-heuristic extraction of snapshot paths read by a completed read command."""
+    if not isinstance(command, str) or not command or not known:
+        return set()
+    toks = _shell_words(command)
+    inner = toks[2] if len(toks) >= 3 and os.path.basename(toks[0]) in ("sh", "bash", "zsh") and toks[1] in ("-c", "-lc") else command
+    cwd, found = root, set()
+    for part in re.split(r"[;&|\n]+", inner):
+        words = _shell_words(part)
+        if not words:
+            continue
+        cmd = os.path.basename(words[0])
+        if cmd == "cd" and len(words) >= 2 and not words[1].startswith("-"):
+            cwd = os.path.normpath(os.path.join(cwd, words[1]))
+        elif cmd in READ_CMDS:
+            for word in words[1:]:
+                if not word.startswith("-"):
+                    found |= _match_token(word, cwd, root, known)
+    return found
+
+
 class _RpcSession:
-    """One per-run stdio JSON-RPC v2 session with concurrent stderr drain and process-group teardown."""
+    """One per-run stdio JSON-RPC v2 session with deadline-aware writes, concurrent stderr drain, and teardown."""
 
     def __init__(self, argv: list, cwd: str, env: dict, log, limits: tuple):
         self.argv, self.cwd, self.env, self.log = argv, cwd, env, log
         self.timeout, self.idle, self.begun = float(limits[0]), float(limits[1]), time.monotonic()
         self.heard, self.tail, self.incoming = [self.begun], proc.Tail(), queue.Queue()
-        self.child, self.readers, self.ended = None, [], "exit"
+        self.child, self.readers, self.ended, self.protocol_done = None, [], "exit", False
 
     def start(self) -> None:
         self.child = proc.spawn(self.argv, self.cwd, self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        os.set_blocking(self.child.stdin.fileno(), False)
         lines = proc.Lines(self._on_line)
         self.readers = [
             proc._thread(lambda: (proc._pump(self.child.stdout, lines, self.heard), self.incoming.put(None))),
@@ -132,13 +183,6 @@ class _RpcSession:
         if self.log is not None:
             self.log.feed(line + b"\n")
         self.incoming.put(line)
-
-    def send(self, payload: dict) -> None:
-        try:
-            self.child.stdin.write((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
-            self.child.stdin.flush()
-        except OSError:
-            pass
 
     def _expired(self, interrupted, deadline: float | None) -> bool:
         now = time.monotonic()
@@ -151,6 +195,22 @@ class _RpcSession:
         else:
             return deadline is not None and now >= deadline
         return True
+
+    def send(self, payload: dict, interrupted=None, deadline: float | None = None) -> bool:
+        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        fd, view = self.child.stdin.fileno(), memoryview(data)
+        while view and not self._expired(interrupted, deadline):
+            try:
+                _, ready, _ = select.select([], [fd], [], 0.1)
+                if not ready:
+                    continue
+                wrote = os.write(fd, view)
+                view = view[wrote:]
+            except BlockingIOError:
+                continue
+            except OSError:
+                return False
+        return not view
 
     def next_msg(self, interrupted, deadline: float | None = None) -> dict | None:
         limit = min(self.begun + self.timeout, deadline) if deadline is not None else self.begun + self.timeout
@@ -166,13 +226,14 @@ class _RpcSession:
             except ValueError:
                 continue
             if isinstance(msg, dict) and "id" in msg and "method" in msg:
-                self.send(_decline_payload(msg))
+                self.send(_decline_payload(msg), interrupted, deadline)
             elif isinstance(msg, dict):
                 return msg
         return None
 
     def call(self, req_id: int, method: str, params: dict, interrupted, deadline: float | None = None) -> dict | None:
-        self.send({"id": req_id, "method": method, "params": params})
+        if not self.send({"id": req_id, "method": method, "params": params}, interrupted, deadline):
+            return None
         while True:
             msg = self.next_msg(interrupted, deadline)
             if msg is None or msg.get("id") == req_id:
@@ -183,15 +244,17 @@ class _RpcSession:
             self.child.stdin.close()
         except OSError:
             pass
-        gone = (self.ended == "exit" and proc._wait_for(
-            lambda: self.child.poll() is not None and proc._group_is_gone(self.child.pid), proc.SETTLE
-        )) or proc.stop_group(self.child)
+        settle = EOF_SETTLE if self.protocol_done else proc.SETTLE
+        exited = self.ended == "exit" and proc._wait_for(
+            lambda: self.child.poll() is not None and proc._group_is_gone(self.child.pid), settle
+        )
+        gone = exited or proc.stop_group(self.child)
         drained = proc._wait_for(lambda: not any(r.is_alive() for r in self.readers), proc.DRAIN)
         if self.log is not None:
             self.log.close()
+        code = self.child.returncode if self.ended == "exit" and (exited or not self.protocol_done) else None
         return proc.Result(
-            exit=self.child.returncode if self.ended == "exit" else None, ended=self.ended,
-            cleanup="confirmed" if gone and drained else "unconfirmed",
+            exit=code, ended=self.ended, cleanup="confirmed" if gone and drained else "unconfirmed",
             duration_ms=int((time.monotonic() - self.begun) * 1000), stderr=bytes(self.tail.kept),
         )
 
@@ -201,10 +264,15 @@ class _CodexStream:
 
     def __init__(self, view: ViewIndex):
         self.view, self.thread_started = view, False
-        self.isolation_errors, self.rpc_errors, self.rerouted = [], [], []
-        self.model = self.effort = self.final_answer = self.last_message = self.token_usage = self.turn_completed = None
+        self.thread_id = self.turn_id = self.model = self.effort = None
+        self.final_answer = self.last_message = self.token_usage = self.turn_completed = None
+        self.isolation_errors, self.routing_errors, self.rpc_errors, self.rerouted = [], [], [], []
         self.counts = {"mcp_tool_call": 0, "file_change": 0, "web_search": 0}
         self.seen_items, self.read_paths, self.command_count = set(), set(), 0
+        self.known_paths = tuple(sorted({
+            p for c in view.changed for p in (c.patch, "files/" + c.path if c.head_lines is not None else None,
+                                              "base/" + c.path if c.base_lines is not None else None) if p
+        }))
 
     def add(self, raw: bytes) -> None:
         try:
@@ -214,21 +282,35 @@ class _CodexStream:
         if not isinstance(msg, dict):
             return
         if isinstance(msg.get("error"), dict):
-            self.rpc_errors.append(str(msg["error"].get("message") or msg["error"])[:500])
+            if msg.get("id") in (None, 1, 2, 3, 4):
+                self.rpc_errors.append(str(msg["error"].get("message") or msg["error"])[:500])
         elif isinstance(msg.get("result"), dict):
-            self._result(msg["result"])
+            self._result(msg["result"], msg.get("id"))
         elif isinstance(msg.get("method"), str):
             self._notify(msg["method"], msg.get("params") if isinstance(msg.get("params"), dict) else {})
 
-    def _result(self, res: dict) -> None:
-        if "thread" not in res or "sandbox" not in res:
-            return
+    def _result(self, res: dict, req_id) -> None:
+        if req_id == 2 and isinstance(res.get("config"), dict):
+            provider = res["config"].get("model_provider")
+            if isinstance(provider, str) and provider.strip() and provider.strip() != "openai":
+                self.routing_errors.append("codex model_provider is %s, not openai" % provider.strip())
+        elif "turn" in res and isinstance(res["turn"], dict) and isinstance(res["turn"].get("id"), str):
+            self.turn_id = res["turn"]["id"]
+        elif "thread" in res and "sandbox" in res:
+            self._thread_start(res)
+
+    def _thread_start(self, res: dict) -> None:
         self.thread_started = True
         if not _is_readonly_sandbox(res.get("sandbox")):
             self.isolation_errors.append("sandbox is not read-only: %s" % res.get("sandbox"))
         if res.get("approvalPolicy") != "never":
             self.isolation_errors.append("approvalPolicy is %s, not never" % res.get("approvalPolicy"))
+        provider = res.get("modelProvider")
+        if provider is not None and provider != "openai":
+            self.routing_errors.append("codex modelProvider is %s, not openai" % provider)
         thread = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+        if isinstance(thread.get("id"), str) and thread["id"]:
+            self.thread_id = thread["id"]
         self._set_meta(res.get("model") or thread.get("model"), res.get("reasoningEffort") or thread.get("reasoningEffort"))
 
     def _set_meta(self, model, effort) -> None:
@@ -237,7 +319,20 @@ class _CodexStream:
         if isinstance(effort, str) and effort.strip():
             self.effort = effort.strip()
 
+    def _matches_scope(self, params: dict, turn_id=None) -> bool:
+        tid = params.get("threadId") or (params.get("thread") or {}).get("id")
+        if self.thread_id and tid is not None and tid != self.thread_id:
+            return False
+        cur_turn = turn_id if turn_id is not None else params.get("turnId")
+        return not (self.turn_id and cur_turn is not None and cur_turn != self.turn_id)
+
     def _notify(self, method: str, params: dict) -> None:
+        if method == "turn/completed" and isinstance(params.get("turn"), dict):
+            if self._matches_scope(params, params["turn"].get("id")):
+                self._turn_completed(params["turn"])
+            return
+        if not self._matches_scope(params):
+            return
         if method == "thread/started" and isinstance(params.get("thread"), dict):
             self._set_meta(params["thread"].get("model"), params["thread"].get("reasoningEffort"))
         elif method == "thread/settings/updated":
@@ -249,11 +344,11 @@ class _CodexStream:
             self._token_usage(params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else {})
         elif method == "item/completed" and isinstance(params.get("item"), dict):
             self._item(params["item"])
-        elif method == "turn/completed" and isinstance(params.get("turn"), dict):
-            self._turn_completed(params["turn"])
 
     def _settings_updated(self, settings: dict) -> None:
         self._set_meta(settings.get("model"), settings.get("effort"))
+        if settings.get("modelProvider") not in (None, "openai"):
+            self.routing_errors.append("codex modelProvider changed to %s" % settings["modelProvider"])
         if settings.get("sandboxPolicy") is not None and not _is_readonly_sandbox(settings["sandboxPolicy"]):
             self.isolation_errors.append("sandbox changed to non-read-only")
         if settings.get("approvalPolicy") not in (None, "never"):
@@ -281,15 +376,21 @@ class _CodexStream:
         if itype in ISOLATION_ITEMS:
             self.counts[ISOLATION_ITEMS[itype]] += 1
         elif itype in ("commandExecution", "command_execution"):
-            self.command_count += 1
-            for act in item.get("commandActions") if isinstance(item.get("commandActions"), list) else ():
-                rel = _inside(act.get("path"), self.view.root) if isinstance(act, dict) and act.get("type") == "read" else None
-                if rel:
-                    self.read_paths.add(rel)
+            self._command_item(item)
         elif itype in ("agentMessage", "agent_message") and isinstance(item.get("text"), str) and item["text"].strip():
             self.last_message = item["text"]
             if item.get("phase") == "final_answer":
                 self.final_answer = item["text"]
+
+    def _command_item(self, item: dict) -> None:
+        if item.get("status") != "completed" or item.get("exitCode") not in (0, None):
+            return
+        self.command_count += 1
+        for act in item.get("commandActions") if isinstance(item.get("commandActions"), list) else ():
+            rel = _inside(act.get("path"), self.view.root) if isinstance(act, dict) and act.get("type") == "read" else None
+            if rel:
+                self.read_paths.add(rel)
+        self.read_paths |= _shell_reads(item.get("command"), self.view.root, self.known_paths)
 
     def _turn_completed(self, turn: dict) -> None:
         self.turn_completed = turn
@@ -305,15 +406,10 @@ class _CodexStream:
 
     def isolation(self) -> list:
         found = list(self.isolation_errors)
-        if not self.thread_started and not self.rpc_errors:
+        ran_turn = bool(self.turn_completed or self.command_count or self.last_message or self.final_answer)
+        if ran_turn and not self.thread_started:
             found.append("thread/start sandbox and approvalPolicy were never confirmed")
         return found + ["codex executed %d %s item(s)" % (n, k) for k, n in self.counts.items() if n > 0]
-
-
-def _repo_path(path: str, known: set) -> str:
-    path = path[2:] if path.startswith("./") else path
-    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
-    return inner if path not in known and inner in known else path
 
 
 def _parse_answer(text: str) -> dict | None:
@@ -328,6 +424,8 @@ def _parse_answer(text: str) -> dict | None:
 def _verified_thread_id(started: dict | None) -> str | None:
     res = started.get("result") if isinstance(started, dict) and isinstance(started.get("result"), dict) else None
     if not res or not _is_readonly_sandbox(res.get("sandbox")) or res.get("approvalPolicy") != "never":
+        return None
+    if res.get("modelProvider") not in (None, "openai"):
         return None
     tid = res["thread"].get("id") if isinstance(res.get("thread"), dict) else None
     return tid if isinstance(tid, str) and tid else None
@@ -367,7 +465,9 @@ class CodexAppServerBackend:
 
     def live_probe(self, routing, tmpdir: str) -> dict:
         """Zero-token app-server probe: model/list, redacted account/read, and account/rateLimits/read."""
-        session = _RpcSession([self._binary(), "app-server", "--stdio"], tmpdir, child_env(routing), None, (LIVE_SECONDS, LIVE_SECONDS))
+        method = "api" if routing.destination == "openai:api" else "chatgpt"
+        argv = [self._binary(), "app-server", "--stdio", "--forced-login-method", method]
+        session = _RpcSession(argv, tmpdir, child_env(routing), None, (LIVE_SECONDS, LIVE_SECONDS))
         session.start()
         try:
             init = session.call(1, "initialize", {"clientInfo": {"name": "ahoo-swarm", "version": cli_version()}, "capabilities": {"experimentalApi": True}}, None)
@@ -377,6 +477,7 @@ class CodexAppServerBackend:
             models_msg = session.call(2, "model/list", {"includeHidden": False}, None) or {}
             acct_msg = session.call(3, "account/read", {}, None) or {}
             limits_msg = session.call(4, "account/rateLimits/read", {}, None) or {}
+            session.protocol_done = True
         finally:
             session.close()
         raw_models = (models_msg.get("result") or {}).get("data") or ()
@@ -386,7 +487,8 @@ class CodexAppServerBackend:
     def launch(self, request: RunRequest, settings: dict, routing) -> LaunchSpec:
         if request.max_usd is not None:
             raise SwarmError("usage", "--max-usd is not supported by the codex backend")
-        return LaunchSpec([self._binary(), "app-server", "--stdio"], child_env(routing), request.view, b"")
+        method = "api" if settings.get("mode") == "api" else "chatgpt"
+        return LaunchSpec([self._binary(), "app-server", "--stdio", "--forced-login-method", method], child_env(routing), request.view, b"")
 
     def stream_run(self, spec: LaunchSpec, request: RunRequest, index: ViewIndex, log, limits: tuple) -> proc.Result:
         """Run one isolated review turn over per-run stdio JSON-RPC v2 and tear down the process group cleanly."""
@@ -408,9 +510,12 @@ class CodexAppServerBackend:
         init = session.call(1, "initialize", {"clientInfo": {"name": "ahoo-swarm", "version": cli_version()}, "capabilities": {"experimentalApi": True}}, interrupted)
         if not init or "error" in init:
             return None
-        session.send({"method": "initialized", "params": {}})
+        session.send({"method": "initialized", "params": {}}, interrupted)
         cfg = session.call(2, "config/read", {"cwd": index.root}, interrupted)
         if not cfg or "error" in cfg:
+            return None
+        provider = ((cfg.get("result") or {}).get("config") or {}).get("model_provider")
+        if isinstance(provider, str) and provider.strip() and provider.strip() != "openai":
             return None
         params = {
             "cwd": index.root, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
@@ -427,9 +532,14 @@ class CodexAppServerBackend:
         turn_resp = session.call(4, "turn/start", params, interrupted)
         if not turn_resp or "error" in turn_resp:
             return
+        turn_id = ((turn_resp.get("result") or {}).get("turn") or {}).get("id")
         while True:
             msg = session.next_msg(interrupted)
-            if msg is None or (msg.get("method") == "turn/completed" and (msg.get("params") or {}).get("threadId") in (None, thread_id)):
+            if msg is None:
+                return
+            p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if msg.get("method") == "turn/completed" and p.get("threadId") in (None, thread_id) and (not turn_id or (p.get("turn") or {}).get("id") in (None, turn_id)):
+                session.protocol_done = True
                 return
 
     def read(self, lines, view: ViewIndex, request: RunRequest) -> ReadResult:
@@ -440,48 +550,45 @@ class CodexAppServerBackend:
         self._judge(seen, view, request, out)
         return out
 
-    def _coverage(self, seen: _CodexStream, view: ViewIndex, report: dict | None) -> dict:
-        known = {change.path for change in view.changed}
-        named = {unicodedata.normalize("NFC", _repo_path(p, known)) for p in (report or {}).get("reviewed_files", ())}
-
+    def _coverage(self, seen: _CodexStream, view: ViewIndex) -> dict:
         def is_read(change: backends.ViewChange) -> bool:
             if change.patch and unicodedata.normalize("NFC", change.patch) in seen.read_paths:
                 return True
-            if not change.mode_changed:
-                head = unicodedata.normalize("NFC", "files/" + change.path) in seen.read_paths
-                base = unicodedata.normalize("NFC", "base/" + change.path) in seen.read_paths
-                if {"A": head, "D": base}.get(change.status, head and base):
-                    return True
-            return seen.command_count > 0 and unicodedata.normalize("NFC", change.path) in named
+            if change.mode_changed:
+                return False
+            head = unicodedata.normalize("NFC", "files/" + change.path) in seen.read_paths
+            base = unicodedata.normalize("NFC", "base/" + change.path) in seen.read_paths
+            return {"A": head, "D": base}.get(change.status, head and base)
 
         return backends.coverage_of(view.changed, is_read)
 
     def _judge(self, seen: _CodexStream, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
+        out.problems.extend(("routing_conflict", text) for text in seen.routing_errors)
         out.problems.extend(("isolation_violation", text) for text in seen.isolation())
-        out.coverage = self._coverage(seen, view, None)
-        if seen.rpc_errors:
+        out.coverage = self._coverage(seen, view)
+        if seen.rpc_errors and not seen.turn_completed:
             out.problems.append((_error_code(None, seen.rpc_errors[0]), "codex app-server error: %s" % seen.rpc_errors[0]))
             return
         if not seen.turn_completed:
-            out.problems.append(("no_result", "codex did not emit turn/completed"))
+            if not out.problems:
+                out.problems.append(("no_result", "codex did not emit turn/completed"))
             return
         status = seen.turn_completed.get("status")
         if status == "interrupted":
             out.problems.append(("interrupted", "codex turn was interrupted"))
-            return
-        if status != "completed":
+        elif status != "completed":
             err = seen.turn_completed.get("error") if isinstance(seen.turn_completed.get("error"), dict) else {}
             msg = str(err.get("message") or status)[:500]
             out.problems.append((_error_code(err.get("codexErrorInfo"), msg), "codex ended with %s: %s" % (status, msg)))
-            return
-        self._extract_report(seen, view, request, out)
+        else:
+            self._extract_report(seen, view, request, out)
 
     def _extract_report(self, seen: _CodexStream, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
         text = seen.final_answer if seen.final_answer is not None else seen.last_message
         if not text:
             out.problems.append(("no_result", "codex returned no final agentMessage"))
             return
-        hits = leak.scan([("codex-output.json", text.encode("utf-8", "surrogateescape"))])
+        hits = leak.scan([("codex-output.json", text.encode("utf-8", "replace"))])
         if hits:
             secrets = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
             for hit in hits[:20]:
@@ -493,7 +600,7 @@ class CodexAppServerBackend:
         if wrong:
             out.problems.append(("schema_invalid", "; ".join(wrong[:5])))
             return
-        out.report, out.coverage = report, self._coverage(seen, view, report)
+        out.report = report
         self._compare(view, request, out)
 
     def _compare(self, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:

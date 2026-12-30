@@ -75,8 +75,10 @@ def changed(a: dict, b: dict) -> bool:
 
 
 def _differ(a: dict, b: dict) -> set:
-    """The paths of which two states of a change make something else."""
-    one, other = ({c["path"]: c["new_oid"] or "deleted" for c in subject["changed"]} for subject in (a, b))
+    """The paths of which two states of a change make something else (including mode-only changes when recorded)."""
+    with_modes = all("new_mode" in c for subject in (a, b) for c in subject["changed"])
+    mark = (lambda c: (c["new_oid"] or "deleted", c.get("new_mode"))) if with_modes else (lambda c: c["new_oid"] or "deleted")
+    one, other = ({c["path"]: mark(c) for c in subject["changed"]} for subject in (a, b))
     return {path for path in {*one, *other} if one.get(path) != other.get(path)}
 
 

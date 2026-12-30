@@ -228,7 +228,10 @@ def load_subject(repo: Repo, base: str | None) -> Subject:
         "target_ref": target_ref, "target_tip": target_tip, "merge_base": bases[0],
         "diff_digest": sha256(raw), "patch_id": patch_id(repo.root, bases[0], head),
         "commits": _commits(repo.root, bases[0], head),
-        "changed": [{"path": c.path, "status": c.status, "old_oid": c.old_oid, "new_oid": c.new_oid} for c in changes],
+        "changed": [
+            {"path": c.path, "status": c.status, "old_oid": c.old_oid, "new_oid": c.new_oid, "old_mode": c.old_mode, "new_mode": c.new_mode}
+            for c in changes
+        ],
     }, changes)
 
 

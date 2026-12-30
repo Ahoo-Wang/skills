@@ -20,7 +20,7 @@ const MODULES = {
   "base.py": [0, 160], "risk.py": [0, 210],
   "schema.py": [1, 150], "proc.py": [1, 285],
   "gitio.py": [2, 370], "leak.py": [2, 330], "config.py": [2, 310], "receipts.py": [2, 340], "backends/__init__.py": [2, 110],
-  "view.py": [3, 400], "policy.py": [3, 360], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 550],
+  "view.py": [3, 400], "policy.py": [3, 360], "backends/claude.py": [3, 450], "backends/codex_app_server.py": [3, 640],
   "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 430], "doctor.py": [4, 210],
   "cli.py": [5, 310],
 };
@@ -88,7 +88,7 @@ const facts = (() => {
 })();
 
 // Every module of the standard library of Python 3.9 that the plugin uses. A new one is added here on purpose.
-const STDLIB = new Set(("__future__ argparse base64 contextlib dataclasses fcntl functools hashlib json math os platform pwd queue re secrets "
+const STDLIB = new Set(("__future__ argparse base64 contextlib dataclasses fcntl fnmatch functools hashlib json math os platform pwd queue re secrets "
   + "select shlex shutil signal stat subprocess sys tempfile threading time typing unicodedata urllib.parse").split(" "));
 
 describe("ahoo-swarm: its files", () => {

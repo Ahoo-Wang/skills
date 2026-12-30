@@ -60,6 +60,7 @@ class Lineage:
         about = [r for r in situation.receipts if r["subject"] is not None]
         self.all = [r for r in about if relates(r["subject"], self.now, r["id"] in situation.delivered_ids)]
         self.started, self.reviews, self.waivers = ([r for r in self.all if r["kind"] == kind] for kind in ("started", "review", "waiver"))
+        self.started_by_id = {run["id"]: run for run in self.started}
         self.authors = {family for run in self.started for family in run["body"]["authors"]}
 
     def same_tree(self, receipt: dict) -> bool:
@@ -86,13 +87,14 @@ class Lineage:
         """The least risk by the diff and by what was said before. Only this can be waived, and not what is asked for now."""
         if self.waived("risk_floor"):
             return "routine"
-        return highest([self.situation.floor[0]] + [run["body"]["declared_risk"] for run in self.started])
+        declared = [run["body"]["declared_risk"] for run in self.started] + [w["body"].get("declared_risk") for w in self.waivers]
+        return highest([self.situation.floor[0]] + declared)
 
     def risk(self) -> tuple:
         declared = self.situation.declared or "routine"
         if self.waived("risk_floor"):
             return declared, ["the floor was waived for this tree"]
-        said = "high" in [declared] + [run["body"]["declared_risk"] for run in self.started]
+        said = "high" in [declared] + [run["body"]["declared_risk"] for run in self.started] + [w["body"].get("declared_risk") for w in self.waivers]
         return highest([declared, self.floor()]), (["declared: --risk high"] if said else []) + list(self.situation.floor[1])
 
     # Findings
@@ -110,9 +112,13 @@ class Lineage:
 
     # Approvals
 
+    def _started_ns(self, review: dict) -> int:
+        run = self.started_by_id.get(review["body"]["run_id"])
+        return run["created_ns"] if run else review["created_ns"]
+
     def _rework_ns(self) -> int:
-        """Latest blocking finding from another tree: reverting back to an earlier tree cannot reuse its pre-rework approval."""
-        return max((r["created_ns"] for r in self.reviews if not self.same_tree(r) and blocking(r)), default=0)
+        """Latest blocking review start from another tree: reverting back to an earlier tree cannot reuse its pre-rework approval."""
+        return max((self._started_ns(r) for r in self.reviews if not self.same_tree(r) and blocking(r)), default=0)
 
     def _approves(self, review: dict, partial: bool) -> bool:
         body = review["body"]
@@ -120,7 +126,7 @@ class Lineage:
         return (
             # A delta run knows what was found, so it settles that, and approves nothing.
             body["outcome"] == "approved" and body["mode"] == "blind" and self.same_tree(review)
-            and review["created_ns"] > self._rework_ns()
+            and self._started_ns(review) > self._rework_ns()
             and whole != partial and not body["coverage"]["unread"]
         )
 
@@ -132,19 +138,23 @@ class Lineage:
         """Approvals of this tree that did not look at all of the change as it is now."""
         return [review for review in self.reviews if self._approves(review, partial=True)]
 
-    def _has_codex_consent(self) -> bool:
+    def _has_codex_consent(self, review: dict) -> bool:
+        run = self.started_by_id.get(review["body"]["run_id"])
+        if run:
+            return has_consent(self.situation.receipts, "codex", run["body"]["destination"])
         said = [r["body"]["action"] for r in self.situation.receipts if r["kind"] == "consent" and r["body"]["backend"] == "codex"]
         return said[-1:] == ["granted"]
 
     def first_votes(self, risk: str) -> list:
-        def fits(body: dict) -> bool:
+        def fits(review: dict) -> bool:
+            body = review["body"]
             if risk == "high":
                 return body["source"] == "cli" and body["read_evidence"] == "tool_exact" and body["observed_model"] is not None
             if body["read_evidence"] == "shell_heuristic":
-                return self.situation.codex_trusted or self._has_codex_consent()
+                return self.situation.codex_trusted or self._has_codex_consent(review)
             return body["source"] == "cli" or body["family"] not in self.authors
 
-        return [review for review in self.approvals() if fits(review["body"])]
+        return [review for review in self.approvals() if fits(review)]
 
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""

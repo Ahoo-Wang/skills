@@ -299,24 +299,37 @@ class History:
         self.receipts.append(receipt)
         return receipt
 
-    def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running"):
-        run = self.add("started", about, {"source": source, "mode": mode, "authors": list(authors), "declared_risk": risk, "deadline_ns": 1})
+    def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in"):
+        run = self.add("started", about, {
+            "source": source, "mode": mode, "backend": "host" if source == "host" else backend,
+            "destination": "host" if source == "host" else destination, "authors": list(authors), "declared_risk": risk, "deadline_ns": 1,
+        })
         self.states[run["id"]] = state
         return run
 
     def review(self, about, outcome="approved", source="cli", mode="blind", authors=("human",), family=None, findings=(), dispositions=None,
-               not_checked=(), not_checkable=(), unread=(), reviewed_from=None, model="claude-opus-5-6", risk="routine", said=None, reasons=()):
-        run = self.start(about, source, mode, authors, risk, "finished")
+               not_checked=(), not_checkable=(), unread=(), reviewed_from=None, model="claude-opus-5-6", risk="routine", said=None, reasons=(),
+               run_id=None, read_evidence=None):
+        if run_id is None:
+            run = self.start(about, source, mode, authors, risk, "finished")
+            rid = run["id"]
+        else:
+            rid = run_id
+            self.states[rid] = "finished"
+            run = {"id": rid}
         own = list(findings)
         body = {
-            "run_id": run["id"], "source": source, "mode": mode, "reviewed_from": reviewed_from or about["merge_base"],
+            "run_id": rid, "source": source, "mode": mode, "reviewed_from": reviewed_from or about["merge_base"],
             "outcome": outcome, "family": family or ("claude" if source == "cli" else "gemini"), "observed_model": model,
-            "read_evidence": "tool_exact" if source == "cli" else "self_report", "reasons": list(reasons),
+            "read_evidence": read_evidence or ("tool_exact" if source == "cli" else "self_report"), "reasons": list(reasons),
             "coverage": {"changed": 1, "covered": 1, "unread": list(unread), "not_checkable": [{"path": p, "reason": "binary"} for p in not_checkable]},
             "report": report(said or (outcome if outcome in ("approved", "changes_requested", "redesign_required") else "approved"), own, dispositions, not_checked),
             "finding_index": [{"uid": uid_of(run, f["id"]), "id": f["id"], "blocking": f["severity"] != "minor"} for f in own],
         }
         return self.add("review", about, body)
+
+    def consent(self, action, backend="claude", destination="anthropic:signed-in"):
+        return self.add("consent", None, {"action": action, "backend": backend, "destination": destination})
 
     def gate(self, about, name="unit", outcome="passed", scope="head", argv=("npm", "test"), authority="base_config", config=oid(77)):
         return self.add("gate", about, {"gate_id": name, "outcome": outcome, "scope": scope, "argv": list(argv), "authority": authority, "config_oid": config})

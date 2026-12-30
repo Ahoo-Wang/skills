@@ -165,8 +165,10 @@ def examine(cwd: str, has_terminal: bool, live: bool) -> Report:
     settings = _settings(report)
     repo, store = _repository(report, cwd, settings)
     if settings:
-        host = settings["host"]
-        report.facts["host"] = "%s reviews" % host["family"] if host["enabled"] else "does not review, so nothing of high risk can be approved"
+        host, codex = settings["host"], settings["codex"]
+        has_codex = bool(codex.get("configured") and codex.get("enabled"))
+        off_note = "does not review (codex is enabled as second family)" if has_codex else "does not review, so nothing of high risk can be approved"
+        report.facts["host"] = "%s reviews" % host["family"] if host["enabled"] else off_note
         _claude_code(report, settings, repo, store, has_terminal, live)
         _codex(report, settings, repo, store, has_terminal, live)
     return report

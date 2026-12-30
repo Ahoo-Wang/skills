@@ -210,10 +210,13 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, root:
             raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
                              "Show them this one too, and ask again" % "; ".join(map(_on_a_line, unseen)))
 
-    return store.append("waiver", subject, {
+    body = {
         "hold": hold, "finding_uids": uids, "gate_ids": gates, "reason": reason, "confirmation": confirmation,
         "config_oid": situation.config_oid if gates else None, "gaps": gaps or None,
-    }, check=check)
+    }
+    if situation.declared == "high":
+        body["declared_risk"] = "high"
+    return store.append("waiver", subject, body, check=check)
 
 
 def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str, read_boundary: str = "snapshot") -> str:
