@@ -1,0 +1,138 @@
+import sys; sys.dont_write_bytecode = True
+import json
+import os
+import shutil
+import unittest
+
+import _support as sup
+from ahoo_swarm import forge
+
+
+def install_fake_forge(case, rules, tools=("gh", "gt")):
+    folder = os.path.join(case.tmp, "forge-bin")
+    os.makedirs(folder, exist_ok=True)
+    src = os.path.join(sup.HERE, "fake_forge.py")
+    for tool in tools:
+        dst = os.path.join(folder, tool)
+        shutil.copy(src, dst)
+        os.chmod(dst, 0o755)
+    case.put(os.path.join(folder, "scenario.json"), json.dumps({"rules": rules}))
+    state = os.path.join(folder, "state.json")
+    if os.path.exists(state):
+        os.unlink(state)
+    calls = os.path.join(folder, "calls.jsonl")
+    if os.path.exists(calls):
+        os.unlink(calls)
+    return folder
+
+
+def read_calls(folder):
+    path = os.path.join(folder, "calls.jsonl")
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle]
+
+
+class ForgeDetectTests(sup.RepoCase):
+    def test_detect_known_hosts_and_override(self):
+        self.assertEqual(forge.detect_forge_name(self.repo, "https://github.com/org/repo.git"), "github")
+        self.assertEqual(forge.detect_forge_name(self.repo, "git@ssh.github.com:org/repo.git"), "github")
+        self.assertEqual(forge.detect_forge_name(self.repo, "https://gitea.com/org/repo.git"), "gitea")
+        with sup.environment(AHOO_SWARM_FORGE="gitea"):
+            self.assertEqual(forge.detect_forge_name(self.repo, "https://github.com/org/repo.git"), "gitea")
+        with sup.environment(AHOO_SWARM_FORGE="gitlab"):
+            self.assertRaisesCode("usage", forge.detect_forge_name, self.repo, "https://github.com/org/repo.git")
+
+    def test_detect_custom_host_via_cli_auth_and_ambiguous(self):
+        folder = install_fake_forge(self, [
+            {"tool": "gh", "prefix": ["auth", "status"], "exit": 1},
+            {"tool": "gt", "prefix": ["--no-input", "auth", "status"], "stdout": [{"host": "https://git.internal.corp"}]},
+        ])
+        with sup.environment(PATH=folder + os.pathsep + os.environ["PATH"]):
+            self.assertEqual(forge.detect_forge_name(self.repo, "https://git.internal.corp/team/app.git"), "gitea")
+            self.assertRaisesCode("forge_ambiguous", forge.detect_forge_name, self.repo, "https://unknown.corp/team/app.git")
+
+
+class GitHubForgeTests(sup.RepoCase):
+    def test_github_pr_overlap_pagination_auto_merge_and_outcomes(self):
+        sha = "a" * 40
+        folder = install_fake_forge(self, [
+            {"tool": "gh", "prefix": ["repo", "view"], "stdout": {"nameWithOwner": "org/app"}},
+            {"tool": "gh", "prefix": ["pr", "list", "--state", "open", "--base", "main", "--limit", "500"], "stdout": [
+                {"number": 10, "headRefName": "feat/other", "headRefOid": "b" * 40, "changedFiles": 3, "files": [{"path": "a.py"}]},
+                {"number": 11, "headRefName": "feat/x", "headRefOid": sha, "changedFiles": 1, "files": [{"path": "src/app.py"}]},
+            ]},
+            {"tool": "gh", "prefix": ["api", "--paginate", "repos/org/app/pulls/10/files"],
+             "stdout": '[{"filename":"a.py"},{"filename":"b.py"}]\n[{"filename":"c.py","previous_filename":"src/app.py"}]'},
+            {"tool": "gh", "prefix": ["api", "repos/org/app/branches/main/protection/required_status_checks"],
+             "stdout": {"checks": [{"context": "ci/test"}]}},
+            {"tool": "gh", "prefix": ["api", "--paginate", "repos/org/app/rules/branches/main"],
+             "stdout": '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci/lint"}]}}]'},
+            {"tool": "gh", "prefix": ["pr", "merge", "12", "--auto", "--squash", "--match-head-commit", sha], "stdout": ""},
+            {"tool": "gh", "prefix": ["pr", "merge", "12", "--disable-auto"], "stdout": ""},
+            {"tool": "gh", "prefix": ["pr", "view", "12"], "contains": ["number,state,headRefOid,mergedAt,commits,statusCheckRollup"], "stdout": {
+                "number": 12, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T01:00:00Z",
+                "commits": [{"oid": sha}],
+                "statusCheckRollup": [
+                    {"conclusion": "SUCCESS", "status": "COMPLETED"},
+                    {"conclusion": "CANCELLED", "status": "COMPLETED"},
+                    {"conclusion": "TIMED_OUT", "status": "COMPLETED"},
+                ],
+            }},
+        ], tools=("gh",))
+        client = forge.GitHubForge(self.repo, binary=os.path.join(folder, "gh"))
+        self.assertTrue(client.capabilities.supports_sha_pinned_auto_merge)
+        self.assertEqual(client.repo_slug(), "org/app")
+        prs = client.list_open_prs_with_files("main", exclude_branch="feat/x")
+        self.assertEqual(len(prs), 1)
+        self.assertEqual(prs[0].number, 10)
+        self.assertFalse(prs[0].truncated)
+        self.assertIn("src/app.py", prs[0].files)
+        checks = client.required_status_checks("main", "org/app")
+        self.assertTrue(checks.determined)
+        self.assertEqual(checks.names, ("ci/lint", "ci/test"))
+        self.assertEqual(client.enable_auto_merge(12, sha), "auto_merge_pinned")
+        client.disable_auto_merge(12)
+        info = client.query_pr_outcome(12, "org/app")
+        self.assertEqual(info.state, "MERGED")
+        self.assertEqual(info.ci_real_failures, 1)
+        self.assertEqual(info.ci_cancelled, 1)
+        self.assertEqual(info.ci_pending, 0)
+        self.assertTrue(info.checks_known)
+
+
+class GiteaForgeTests(sup.RepoCase):
+    def test_gitea_minimal_no_auto_no_timeline_and_immediate_merge(self):
+        sha = "c" * 40
+        folder = install_fake_forge(self, [
+            {"tool": "gt", "prefix": ["--no-input", "repo", "view"], "stdout": {"full_name": "org/app"}},
+            {"tool": "gt", "prefix": ["--no-input", "pr", "view", "7"], "stdout": {
+                "number": 7, "state": "open", "merged": False, "head": "feat/x", "base": "main",
+                "head_sha": sha, "head_repo": "org/app", "url": "https://gitea.example/org/app/pulls/7", "merged_at": None,
+            }},
+            {"tool": "gt", "prefix": ["--no-input", "pr", "list", "--state", "open"], "stdout": "null"},
+            {"tool": "gt", "prefix": ["--no-input", "pr", "merge", "7", "--squash", "--match-head-commit", sha, "--yes"], "stdout": ""},
+            {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/pulls/7/commits"], "stdout": [{"sha": sha}]},
+            {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/commits/%s/status" % sha],
+             "stdout": {"statuses": [{"status": "success"}, {"status": "failure"}]}},
+        ], tools=("gt",))
+        client = forge.GiteaForge(self.repo, binary=os.path.join(folder, "gt"))
+        self.assertFalse(client.capabilities.supports_sha_pinned_auto_merge)
+        pr = client.view_pr(7)
+        self.assertEqual(pr.state, "OPEN")
+        self.assertFalse(pr.auto_merge)
+        self.assertEqual(client.list_open_prs_with_files("main"), [])
+        self.assertRaisesCode("usage", client.enable_auto_merge, 7, sha)
+        self.assertEqual(client.merge_pr_now(7, sha), "merged_immediate")
+        info = client.query_pr_outcome(7, "org/app")
+        self.assertEqual(info.commit_count, 1)
+        self.assertEqual(info.ci_real_failures, 1)
+        calls = read_calls(folder)
+        self.assertTrue(all(call["argv"][0] == "--no-input" for call in calls))
+        self.assertFalse(any("--auto" in call["argv"] for call in calls))
+        self.assertFalse(any("timeline" in call["argv"] for call in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

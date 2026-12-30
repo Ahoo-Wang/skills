@@ -1,0 +1,135 @@
+---
+name: ship-pr
+description: >-
+  Deliver a reviewed branch cleanly to GitHub or Gitea without mutating git hooks: run a full per-commit leak scan,
+  build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with fast-forward
+  or compare-and-swap protection, open or update a pull request, optionally enable SHA-pinned GitHub auto-merge,
+  sync merged PR outcomes, and migrate safely from legacy ahoo-claude-swarm hooks. Use when pushing a reviewed branch,
+  opening or updating a PR, triaging red CI, syncing PR outcomes, or migrating legacy hooks. Do NOT use for code review.
+---
+
+# Safe PR delivery (`ship-pr`)
+
+`ship` replaces fragile pre-push shell hooks with a two-step plan-and-execute command in pure Python:
+
+1. **Plan** (`ship` without `--expect-plan`): checks clean worktree, non-base branch, single push URL, `git merge-tree`
+   conflict check, `verify` policy holds, full per-commit and PR-metadata leak scan, remote target stability, and
+   open-PR file overlaps, then prints a canonical JSON plan with `plan_digest`.
+2. **Execute** (`ship --expect-head <SHA> --expect-plan <DIGEST>`): re-validates every plan input, fails closed on any
+   drift or `base_moved`, pushes `<SHA>:refs/heads/<branch>` once, confirms the remote ref matches `<SHA>`, creates or
+   updates the PR without AI attribution, configures GitHub auto-merge only when requested and backed by confirmed
+   required checks, and writes an immutable `shipped` receipt.
+
+Nothing in `.git/hooks/` is installed or modified, and no `git push --dry-run` probe is run.
+
+## The command
+
+The M3 standalone entrypoint lies two directories above this file: `../../cli/swarm_ship.py`. Resolve it to an absolute
+path and invoke it with `-B -I`:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py scan
+```
+
+The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,"retryable":…,"exit":…,"receipt":…}`.
+Why a command stopped stands on stderr as `ahoo-swarm: error[CODE]: …`.
+
+## 1. Per-commit and PR leak scan (`scan`)
+
+Run `scan` at any time before shipping to check every commit in `base..HEAD` (including merge commits via `--cc`),
+commit messages and identities, changed paths, branch name, PR title, and PR body file:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py scan --base main --title "Add feature" --body-file pr-body.md
+```
+
+- Uses the 16 built-in secret detectors, secret-bearing filename checks, AI-attribution checks, and the user's private
+  denylist (`~/.gemini/config/private-denylist.txt`) via POSIX ERE (`grep -aEiq` under `LC_ALL=C`).
+- Shares `~/.gemini/config/leak-allowlist.txt` SHA-256 fingerprints with `ahoo-claude-swarm`.
+- Never prints secret values or denylist patterns; redacts paths when a denylist rule or secret matches.
+- Rejects shallow history boundaries intersecting the scanned range (`repo_shallow`).
+
+## 2. Plan and execute delivery (`ship`)
+
+Fetch `origin` first (`git fetch origin`) and ensure `verify` passes on the current `HEAD` tree.
+
+### Step A: create the plan
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py ship --base main --title "Fix parser" --body-file pr-body.md --json
+```
+
+What the plan step checks before printing `plan_digest`:
+- Clean worktree (`worktree_dirty`) and non-detached, non-base branch (`detached_head`, `push_to_base_branch`).
+- Exactly one resolved push URL on `origin` (`multi_push_url` refuses multi-URL remotes).
+- Clean merge with `target_tip` via `git merge-tree --write-tree` (`merge_conflict`).
+- All `verify` review, gate, and `main_broken` policy rules (`policy.evaluate`).
+- Full `scan` across `merge_base..HEAD`, branch, title, and body (`pre_disclosure_secret`).
+- Remote target tip via `git ls-remote` (`base_moved` if remote moved since fetch).
+- Fast-forward check against remote branch SHA (`non_fast_forward`, or `remote_head_unseen` if `--force-rewrite` is
+  passed while local `refs/remotes/origin/<branch>` does not match the remote branch SHA).
+- Open-PR file overlaps across up to 500 open PRs targeting the base branch:
+  - Stacked ancestor PRs (`other.head_sha` is an ancestor of `HEAD`) are allowed with a note.
+  - On **routine** risk, overlaps emit a warning and stay in `plan["warnings"]`.
+  - On **high** risk, overlaps hold with `pr_overlap` unless the user confirms `--waive-overlap "<reason>"`.
+
+### Step B: execute the verified plan
+
+Pass the exact `head_sha` and `plan_digest` printed by Step A (plans expire after 5 minutes):
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py ship --base main --title "Fix parser" --body-file pr-body.md --expect-head <SHA> --expect-plan <DIGEST> --json
+```
+
+- Pass `--auto-merge` only when you want SHA-pinned squash auto-merge on **GitHub** (`gh pr merge --auto --squash --match-head-commit <SHA>`).
+  GitHub auto-merge is enabled only when required status checks are confirmed on the base branch.
+- On **Gitea** (`gt --no-input`), SHA-pinned `--auto` merge is not supported: passing `--auto-merge` prints a clear note
+  and leaves the PR open for manual or post-CI immediate merge.
+- Pass `--update <PR>` when updating an existing open PR. On GitHub, active auto-merge is disabled before pushing.
+- Pass `--force-rewrite` only after rebasing or amending commits; `ship` enforces compare-and-swap
+  `--force-with-lease=refs/heads/<branch>:<expected_old_remote_sha>` and refuses to overwrite unseen remote commits.
+- Every successful execution writes an immutable `kind: "shipped"` receipt for outcome tracking.
+
+## 3. Sync and enrich PR outcomes (`outcome`)
+
+Sync terminal PR states (`merged` or `closed`) and CI check results for all `shipped` receipts lacking a terminal
+outcome receipt:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py outcome sync --json
+```
+
+- Distinguishes real CI failures (`FAILURE`, `TIMED_OUT`, `ACTION_REQUIRED`, `STARTUP_FAILURE`) from `CANCELLED` runs.
+- Records `first_ship_sha_matched`, `ship_update_count`, `post_open_commits`, `ci_real_failures`, and `first_push_green`.
+- Re-running `outcome sync` skips PRs that already have a terminal forge outcome.
+
+Attach optional human post-merge context without duplicating PR counts or spend:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py outcome record --pr 42 --escaped-defect --root-cause "missing null check" --note "fixed in follow-up"
+```
+
+## 4. CI triage and legacy migration
+
+- When CI turns red or a PR conflicts with the target branch, see [ci-triage.md](./references/ci-triage.md).
+- When moving a repository off `ahoo-claude-swarm`, see [migration.md](./references/migration.md). Preview first:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm_ship.py migrate
+```
+
+## Never do
+
+- Never bypass `ship` with a raw `git push` on a branch governed by `ahoo-swarm` review receipts.
+- Never add AI or tool attribution to commit messages, PR titles, PR bodies, or update comments.
+- Never pass `--force-rewrite` without first fetching `origin` and verifying no unseen remote commits exist.
+- Never schedule `--auto` auto-merge on Gitea.
+- Never pass `--apply` or `--force-remove-collab` on `migrate` without showing the preview to the user first.
+
+## When this skill is wrong
+
+When `scan`, `ship`, `outcome`, or `migrate` rejects a valid change, misses an overlap or leak, or disagrees with your
+forge's behavior, follow the repository's rules and say so. If the plugin `ahoo-swarm` is up to date, offer to report it
+for the user: an issue titled `[Skill] ship-pr: <the sentence, shortened>` at
+https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of
+their repository unless it is public. File it only when they agree.
