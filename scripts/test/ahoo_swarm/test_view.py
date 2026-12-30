@@ -1,0 +1,237 @@
+import sys; sys.dont_write_bytecode = True
+import json
+import os
+import stat
+import subprocess
+import time
+import unittest
+from unittest import mock
+
+from _support import RepoCase, clean_env
+
+from ahoo_swarm import gitio, view
+
+LIMITS = {"view_max_files": 20000, "view_max_total_mb": 200}
+
+
+class ViewCase(RepoCase):
+    def export(self, cwd=None, inputs=None, prior=(), **limits):
+        repo = gitio.open_repo(cwd or self.repo)
+        subject = gitio.load_subject(repo, None)
+        self.root = os.path.join(self.tmp, "view-%d" % time.time_ns())
+        os.mkdir(self.root, 0o700)
+        found = view.Exporter(repo, subject, self.root).export("s-" + "0" * 16, dict(LIMITS, **limits), inputs or {}, list(prior))
+        with open(os.path.join(self.root, "index.json"), encoding="utf-8") as handle:
+            self.index = json.load(handle)
+        return found
+
+    def files(self, top="files"):
+        folder = os.path.join(self.root, top)
+        return sorted(os.path.relpath(os.path.join(at, name), folder) for at, _, names in os.walk(folder) for name in names)
+
+    def read(self, name):
+        with open(os.path.join(self.root, name), "rb") as handle:
+            return handle.read()
+
+    def gaps(self, material=True):
+        return {gap["path"]: gap["reason"] for gap in self.index["not_checkable"] if gap["material"] == material}
+
+    def tree(self, entries, parent="refs/remotes/origin/main"):
+        """HEAD with a tree that no worktree could hold: {path: (mode, bytes or an id)}, on top of what the target has."""
+        rows = b""
+        for path, (mode, data) in entries.items():
+            if isinstance(data, bytes):
+                done = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.repo, input=data, stdout=subprocess.PIPE, env=clean_env())
+                data = done.stdout.decode().strip()
+            kind = {"160000": "commit", "040000": "tree"}.get(mode, "blob")
+            rows += ("%s %s %s\t" % (mode, kind, data)).encode() + path.encode("utf-8", "surrogateescape") + b"\0"
+        own = self.git("mktree", "-z", "--missing", data=rows)
+        self.git("update-ref", "HEAD", self.git("commit-tree", own, "-p", parent, "-m", "tree"))
+        return own
+
+
+class Snapshot(ViewCase):
+    base_files = dict(RepoCase.base_files, **{"old.txt": "gone\n", "run.sh": "#!/bin/sh\n"})
+    change = {"src/app.py": "def one():\n    return 2\n", "old.txt": None, "src/new.py": "x = 1\n"}
+
+    def test_holds_the_whole_tree_the_old_files_and_a_patch_for_each_change(self):
+        found = self.export(cwd=os.path.join(self.repo, "docs"), inputs={"task.md": b"do it\n", "attach-1/a.txt": b"a"})
+        self.assertEqual(self.files(), ["README.md", "docs/a.md", "run.sh", "src/app.py", "src/new.py"])
+        self.assertEqual(self.files("base"), ["old.txt", "src/app.py"])
+        self.assertEqual(self.files("inputs"), ["attach-1/a.txt", "task.md"])
+        self.assertEqual(self.files("diffs"), ["0001.patch", "0002.patch", "0003.patch"])
+        self.assertEqual(self.read("base/old.txt"), b"gone\n")
+        rows = {row["path"]: row for row in self.index["changed"]}
+        self.assertEqual({path: row["status"] for path, row in rows.items()}, {"old.txt": "D", "src/app.py": "M", "src/new.py": "A"})
+        self.assertEqual((rows["src/app.py"]["head_lines"], rows["src/app.py"]["base_lines"]), (2, 2))
+        self.assertEqual((rows["old.txt"]["head_lines"], rows["old.txt"]["base_lines"]), (None, 1))
+        patch = self.read(rows["src/app.py"]["patch"])
+        self.assertIn(b"-    return 1\n+    return 2\n", patch)
+        self.assertEqual(rows["src/app.py"]["patch_lines"], patch.count(b"\n"))
+        self.assertEqual(self.index["view_token"], found.token)
+        self.assertRegex(found.token, r"\A[0-9a-f]{32}\Z")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "prior.json")))
+        self.assertEqual(view.load_index(self.root), view.ViewIndex(self.root, found.token, found.changed))
+
+    def test_nothing_in_it_is_a_link_runs_or_belongs_to_others(self):
+        self.export()
+        for top, folders, names in os.walk(self.root):
+            for name in folders + names:
+                info = os.lstat(os.path.join(top, name))
+                self.assertFalse(stat.S_ISLNK(info.st_mode))
+                if stat.S_ISREG(info.st_mode):
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o600, name)
+        self.assertEqual(stat.S_IMODE(os.stat(self.root).st_mode), 0o700)
+
+    def test_an_attribute_of_the_change_hides_nothing(self):
+        self.commit("hide", {".gitattributes": "*.py -diff\n"})
+        self.export()
+        patches = {row["path"]: row["patch"] for row in self.index["changed"]}
+        self.assertIn(b"+    return 2\n", self.read(patches["src/app.py"]))
+        self.assertEqual(self.gaps(), {})
+
+    def test_prior_findings_go_along(self):
+        found = self.export(prior=[{"uid": "f-" + "a" * 12, "title": "t"}])
+        self.assertEqual(json.loads(self.read("prior.json"))[0]["title"], "t")
+        self.assertEqual(found.prior_uids, ("f-" + "a" * 12,))
+
+    def test_what_is_scanned_is_all_that_leaves_besides_the_patches(self):
+        self.export(inputs={"task.md": b"t"})
+        found = sorted(path for path, _ in view.scannable(self.root))
+        self.assertEqual(found, sorted(["README.md", "docs/a.md", "run.sh", "src/app.py", "src/new.py", "old.txt", "src/app.py", "inputs/task.md"]))
+
+    def test_the_diff_lines_of_a_file_are_never_a_header(self):
+        self.commit("trap", {"trap.txt": "diff --git a/x b/x\nindex 1..2\n@@ -1 +1 @@\n", "z.txt": "z\n"})
+        self.export()
+        self.assertEqual(len(self.files("diffs")), 5)
+
+    def test_a_mode_alone_and_an_empty_file(self):
+        os.chmod(os.path.join(self.repo, "run.sh"), 0o755)
+        self.commit("mode", {"empty": ""})
+        self.export()
+        rows = {row["path"]: row for row in self.index["changed"]}
+        self.assertEqual(rows["empty"]["head_lines"], 0)
+        self.assertIn(b"new mode 100755", self.read(rows["run.sh"]["patch"]))
+
+    def test_the_caps(self):
+        for limits in ({"view_max_files": 4}, {"view_max_total_mb": 0}):
+            self.assertRaisesCode("snapshot_too_large", self.export, **limits)
+        with mock.patch.object(view, "MAX_CHANGED", 2):
+            self.assertRaisesCode("snapshot_too_large", self.export)
+        with mock.patch.object(view, "SPARE", 1 << 62):
+            self.assertRaisesCode("snapshot_too_large", self.export)
+
+
+class NotCheckable(ViewCase):
+    def test_each_reason_for_a_change_and_for_the_rest(self):
+        self.commit("more", {
+            "logo.bin": b"\0\1", "big.txt": "x\n" * 3 * 1024 * 1024, "long.js": "y" * 2001 + "\n",
+            "model.dat": "version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 1\n",
+        })
+        os.symlink("../../etc/passwd", os.path.join(self.repo, "link"))
+        self.git("add", "-A")
+        self.git("update-index", "--add", "--cacheinfo", "160000,%s,sub" % self.git("rev-parse", "main"))
+        self.git("commit", "-q", "-m", "special")
+        self.export()
+        reasons = {"logo.bin": "binary", "big.txt": "too_large", "long.js": "overlong_line", "model.dat": "lfs", "link": "symlink", "sub": "submodule"}
+        self.assertEqual(self.gaps(), reasons)
+        self.assertEqual(self.files(), ["README.md", "docs/a.md", "long.js", "model.dat", "src/app.py"])
+        self.assertEqual([gap["target"] for gap in self.index["not_checkable"] if gap["path"] == "link"], ["../../etc/passwd"])
+        patches = {row["path"]: row["patch"] for row in self.index["changed"]}
+        self.assertEqual([path for path, patch in patches.items() if patch], ["long.js", "model.dat", "src/app.py"])
+        self.publish()
+        self.git("update-index", "--force-remove", "sub")
+        self.git("update-index", "--add", "--cacheinfo", "160000,%s,sub" % self.git("rev-parse", "main"))
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        self.put(os.path.join(self.repo, "src/app.py"), "x\n")
+        self.git("add", "src/app.py")
+        self.git("commit", "-q", "-m", "y")
+        self.export()
+        self.assertEqual(self.gaps(), {})
+        del reasons["long.js"]  # nobody looks for long lines where nothing changed
+        self.assertEqual(self.gaps(material=False), reasons)
+
+    def test_a_file_that_becomes_a_link(self):
+        os.unlink(os.path.join(self.repo, "docs/a.md"))
+        os.symlink("../README.md", os.path.join(self.repo, "docs/a.md"))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "link")
+        self.export()
+        self.assertEqual([row["status"] for row in self.index["changed"]], ["T", "M"])
+        self.assertEqual(self.gaps(), {"docs/a.md": "symlink"})
+        self.assertEqual(self.read("base/docs/a.md"), b"a\n")
+        self.assertNotIn("docs/a.md", self.files())
+
+    def test_a_submodule_that_moves(self):
+        self.git("update-index", "--add", "--cacheinfo", "160000,%s,sub" % self.git("rev-parse", "main"))
+        self.git("commit", "-q", "-m", "sub")
+        self.publish()
+        self.git("update-index", "--cacheinfo", "160000,%s,sub" % self.git("rev-parse", "HEAD"))
+        self.git("commit", "-q", "-m", "moved")
+        self.export()
+        self.assertEqual(self.gaps(), {"sub": "submodule"})
+
+
+class Paths(ViewCase):
+    def test_a_path_that_leaves_the_snapshot_stops_everything(self):
+        blob = ("100644", b"x\n")
+        inner = self.tree({"config": blob})
+        for name in ("..", ".git", ".GIT", ".g\u200cit", ".git. ", "git~1", "."):
+            self.tree({"a.txt": blob, name: ("040000", inner)})
+            self.assertRaisesCode("unsafe_tree", self.export)
+            self.assertFalse(os.path.exists(os.path.join(self.root, "files")))
+        self.tree({"a.txt": blob, ".github": ("040000", inner), ".gitignore": blob})
+        self.export()
+        self.assertEqual(self.files(), [".github/config", ".gitignore", "a.txt"])
+
+    def test_names_that_a_mac_takes_for_one_are_left_out_on_every_computer(self):
+        blob = ("100644", b"x\n")
+        folder = self.tree({"b.txt": blob})
+        self.tree({"README": blob, "readme": blob, "caf\u00e9": blob, "cafe\u0301": blob, "Dir": ("040000", folder), "dir": blob, "fine": blob})
+        self.export()
+        self.assertEqual(self.files(), ["fine"])
+        self.assertEqual({path for path, reason in self.gaps().items() if reason == "collision"},
+                         {"README", "readme", "caf\u00e9", "cafe\u0301", "Dir/b.txt", "dir"})
+
+    def test_which_names_collide(self):
+        self.assertEqual(view.colliding(["a/B/c", "a/b/d", "x"]), {"a/B/c", "a/b/d"})
+        self.assertEqual(view.colliding(["stra\u00dfe", "strasse", "\u212b", "\u00e5"]), {"stra\u00dfe", "strasse", "\u212b", "\u00e5"})
+        self.assertEqual(view.colliding(["a", "b", "a.b", "c/a"]), set())
+
+    def test_a_name_that_no_file_can_have(self):
+        self.tree({"b\udcff": ("100644", b"x\n"), "n" * 256: ("100644", b"x\n"), "fine": ("100644", b"x\n")})
+        self.export()
+        self.assertEqual(self.files(), ["fine"])
+        self.assertEqual(sorted(reason for path, reason in self.gaps().items() if path not in ("README.md", "docs/a.md", "src/app.py")),
+                         ["unrepresentable_path"] * 2)
+
+
+class Leases(ViewCase):
+    def test_a_view_that_somebody_needs_stays_and_one_that_was_left_goes(self):
+        alive, left, fresh = (view.Lease("s-%016x" % number) for number in range(3))
+        for lease in (left, fresh):
+            os.close(lease.descriptor)
+        old = time.time() - 2 * view.STALE_SECONDS
+        for lease in (alive, left):
+            os.utime(lease.path + ".lock", (old, old))
+        code = "import sys; sys.path.insert(0, %r); from ahoo_swarm import view; view.sweep()" % os.path.dirname(os.path.dirname(view.__file__))
+        subprocess.run(["python3", "-B", "-c", code], check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        self.assertEqual([os.path.isdir(lease.path) for lease in (alive, left, fresh)], [True, False, True])
+        alive.release()
+        self.assertEqual(sorted(os.listdir(view.views_dir())), [os.path.basename(fresh.path), os.path.basename(fresh.path) + ".lock"])
+
+    def test_the_directory_of_views_has_to_be_our_own(self):
+        os.chmod(os.path.dirname(view.views_dir()), 0o755)
+        self.assertRaisesCode("state_unwritable", view.views_dir)
+
+    def test_only_the_view_of_the_run_is_deleted(self):
+        self.export()
+        self.assertFalse(view.discard(self.root, "s-" + "1" * 16))
+        self.assertFalse(view.discard(self.repo, "s-" + "0" * 16))
+        self.assertTrue(os.path.isdir(self.root) and os.path.isdir(self.repo))
+        self.assertTrue(view.discard(self.root, "s-" + "0" * 16))
+        self.assertFalse(os.path.exists(self.root))
+
+
+if __name__ == "__main__":
+    unittest.main()

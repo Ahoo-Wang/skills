@@ -1,0 +1,377 @@
+from __future__ import annotations
+# One review from the first check to its receipt: by a backend that is started here, or by the host, which takes a snapshot
+# with it and brings back a report. Everything before the admission costs nothing and leaves nothing behind.
+
+import os
+import re
+import shutil
+import tempfile
+import time
+import unicodedata
+from dataclasses import dataclass, field
+
+from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, schema, view
+from ahoo_swarm.backends import claude as _claude  # noqa: F401  (enters itself as a backend)
+from ahoo_swarm.base import PLUGIN_DIR, SwarmError, parse_json, say, sha256
+from ahoo_swarm.receipts import CLI_SLACK_NS, Store
+
+HOST_NS = 30 * 60 * 10**9
+MAX_INPUT = 1024 * 1024
+MAX_REPORT = 4 * 1024 * 1024
+FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
+PROMPTS = os.path.join(PLUGIN_DIR, "skills", "cross-review", "prompts")
+SHOWN_HITS = 50
+
+
+@dataclass
+class Place:
+    """Where a review happens, and what is known there."""
+
+    repo: gitio.Repo
+    store: Store
+    config: dict
+    subject: gitio.Subject | None = None
+    situation: policy.Situation | None = None
+
+
+@dataclass
+class Order:
+    """What was asked for."""
+
+    authors: list
+    mode: str = "blind"
+    backend: str = "claude"
+    model: str | None = None
+    effort: str | None = None
+    max_usd: float | None = None
+    seconds: int = 2700
+    inputs: dict = field(default_factory=dict)  # name below inputs/: bytes
+
+
+@dataclass
+class Done:
+    outcome: str
+    receipt: str
+    body: dict
+
+
+def read_inputs(task: str | None, contract: str | None, attached: list, prompt: str | None) -> dict:
+    """The files that go along, by the name that the reviewer finds them under."""
+    named = [("task.md", task), ("contract.md", contract), ("prompt.md", prompt)]
+    named += [("attach-%d/%s" % (number, os.path.basename(path)), path) for number, path in enumerate(attached, 1)]
+    found = {}
+    for name, path in named:
+        if path is None:
+            continue
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(MAX_INPUT + 1)
+        except OSError as error:
+            raise SwarmError("usage", "cannot read %s (%s)" % (path, error.strerror))
+        if len(data) > MAX_INPUT or b"\0" in data:
+            raise SwarmError("usage", "%s has to be a text of at most 1 MB" % path)
+        found[name] = data
+    return found
+
+
+def _prompt(order: Order) -> str:
+    """The words of the skill, and after them only what the caller has added."""
+    with open(os.path.join(PROMPTS, "delta.md" if order.mode == "delta" else "review.md"), encoding="utf-8") as handle:
+        text = handle.read().rstrip("\n") + "\n"
+    others = [name for name in order.inputs if name != "prompt.md"]
+    if others:
+        text += "\n## What comes with it\n\n" + "".join("- `inputs/%s`\n" % name for name in others)
+    if "prompt.md" in order.inputs:
+        text += "\n## What the caller asks for besides\n\n" + order.inputs["prompt.md"].decode("utf-8", "replace") + "\n"
+    return text
+
+
+def _snapshot(place: Place, order: Order, root: str, run_id: str, prior: list) -> backends.ViewIndex:
+    """Write the snapshot, and refuse it when a secret would leave with it."""
+    exporter = view.Exporter(place.repo, place.subject, root)
+    index = exporter.export(run_id, place.config["review"], order.inputs, prior)
+    hits = leak.scan(view.scannable(root), [entry.path for entry in exporter.entries] + sorted(exporter.changed))
+    if hits:
+        secrets = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
+        for hit in hits[:SHOWN_HITS]:
+            say("ahoo-swarm: secret: " + hit.shown(secrets))
+        raise SwarmError("pre_disclosure_secret", "%d secrets are in the snapshot, so nothing was sent. Take them out, or put the "
+                         "fingerprint of a false alarm into %s" % (len(hits), os.path.join(base.config_dir(), "leak-allowlist.txt")))
+    return index
+
+
+def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, source: str, destination: str, deadline: int) -> dict:
+    return {
+        "source": source, "mode": order.mode, "backend": "host" if source == "host" else order.backend,
+        "destination": destination, "authors": order.authors, "declared_risk": place.situation.declared or "routine",
+        "effective_risk": risk, "requested_model": order.model, "requested_effort": order.effort, "deadline_ns": deadline,
+        "view_path": index.root, "view_token_sha256": sha256(index.token.encode("ascii")),
+        "input_sha256": {name: sha256(data) for name, data in order.inputs.items()}, "prior_uids": list(index.prior_uids),
+    }
+
+
+def _admission(place: Place, source: str):
+    """The same checks once more below the lock: another run may have started in the meantime."""
+    def check(ledger):
+        now = place.situation
+        now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
+        policy.prelaunch(now, source)
+
+    return check
+
+
+# The report
+
+
+def _repository_path(path: str, known: set) -> str:
+    """A path as the repository has it, also when the reviewer gave the one in the snapshot."""
+    path = path[2:] if path.startswith("./") else path
+    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
+    return inner if path not in known and inner in known else path
+
+
+def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
+    """(outcome, report, finding_index): what a report of the right form comes to. SwarmError when it contradicts itself."""
+    findings = [dict(finding, file=_repository_path(finding["file"], paths)) for finding in report["findings"]]
+    if len({finding["id"] for finding in findings}) != len(findings):
+        raise SwarmError("schema_invalid", "two findings have the same id")
+    said = [entry["uid"] for entry in report["prior_dispositions"]]
+    if sorted(said) != sorted(prior_uids):
+        raise SwarmError("schema_invalid", "prior_dispositions has to name each finding of prior.json once, and no other")
+    outcome = report["verdict"]
+    blocking = [finding for finding in findings if finding["severity"] != "minor"]
+    if outcome == "redesign_required" and not blocking:
+        # Without a finding nothing would remember it.
+        findings.append({
+            "id": "redesign-" + run_id[2:10], "severity": "high", "evidence": "suspected", "file": "", "line": 0,
+            "title": "The approach has to change", "counterexample": report["summary"], "fix_guidance": "",
+        })
+    if outcome == "approved" and (blocking or any(entry["status"] == "open" for entry in report["prior_dispositions"])):
+        outcome = "changes_requested"
+    index = [{
+        "uid": "f-" + sha256((run_id + "\0" + finding["id"]).encode("utf-8", "surrogatepass"))[:12], "id": finding["id"],
+        "blocking": finding["severity"] != "minor",
+    } for finding in findings]
+    return outcome, dict(report, findings=findings), index
+
+
+def _judge(problems: list, report: dict | None, run_id: str, prior_uids: tuple, paths: set) -> tuple:
+    """(outcome, report, finding_index) for the receipt. What was found counts, also when the run itself does not."""
+    index: list = []
+    outcome = "invalid"
+    if report is not None:
+        try:
+            outcome, report, index = settle(report, run_id, prior_uids, paths)
+        except SwarmError as error:
+            problems.append((error.code, str(error)))
+            report = None
+    if problems:
+        ending = base.CODES[problems[0][0]][0]
+        outcome = problems[0][0] if problems[0][0] in ("timeout", "interrupted") else "backend_failed" if ending == base.BACKEND else "invalid"
+    return outcome, report, index
+
+
+def _paths(subject: dict) -> set:
+    return {change["path"] for change in subject["changed"]}
+
+
+def _finish(store: Store, subject: dict, body: dict, problems: list, check=None) -> Done:
+    path = store.append("review", subject, body, check=check)
+    if problems:
+        raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (text, code) for code, text in problems), receipt=path)
+    # A guided run was told what to look for: it can find something, but its approval counts for nothing.
+    recorded = body["mode"] == "guided" and body["outcome"] == "approved"
+    return Done("recorded" if recorded else body["outcome"], path, body)
+
+
+def describe(done: Done) -> str:
+    """A review for people."""
+    body = done.body
+    if done.outcome == "exported":
+        return "run:      %s\nview:     %s\ndeadline: 30 minutes from now" % (body["run_id"], body["view_path"])
+    report, uids = body["report"], {entry["id"]: entry["uid"] for entry in body["finding_index"]}
+    rows = ["%s by %s (%s, %s)" % (body["outcome"], body["observed_model"] or body["family"], body["mode"], body["source"]), report["summary"]]
+    for finding in report["findings"]:
+        rows.append("\n%s [%s, %s] %s:%d %s" % (
+            uids[finding["id"]], finding["severity"], finding["evidence"], finding["file"] or "-", finding["line"], finding["title"]))
+        rows += ["  fails: " + finding["counterexample"]] if finding["counterexample"] else []
+        rows += ["  mend:  " + finding["fix_guidance"]] if finding["fix_guidance"] else []
+    rows += ["not checked%s: %s (%s)" % (", material" if gap["material"] else "", gap["surface"], gap["reason"]) for gap in report["not_checked"]]
+    if done.outcome == "recorded":
+        rows.append("A guided run was told what to look for, so it approves nothing.")
+    return "\n".join(rows)
+
+
+# A backend that is started here
+
+
+class _Log:
+    """The events of a run, for a file. Says now and then that it still goes on."""
+
+    def __init__(self, path: str):
+        self.path, self.told = path, time.monotonic()
+        self.handle = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
+
+    def feed(self, chunk: bytes) -> None:
+        self.handle.write(chunk)
+        if time.monotonic() - self.told > 60:
+            self.told = time.monotonic()
+            say("ahoo-swarm: the review goes on (%d KB of events)" % (self.handle.tell() // 1024))
+
+    def close(self) -> None:
+        self.handle.close()
+
+
+def _ended(done: proc.Result, seconds: int) -> list:
+    """What the end of the process says about the run, before anything that it printed."""
+    if done.ended == "timeout":
+        return [("timeout", "the review did not end within %d seconds" % seconds)]
+    return [("interrupted", "the review was interrupted")] if done.ended == "interrupted" else []
+
+
+def _launch(place: Place, order: Order, backend, request: backends.RunRequest, spec, index: backends.ViewIndex, run_id: str) -> Done:
+    log = _Log(place.store.log_path(run_id))
+    done = proc.stream(spec.argv, spec.cwd, spec.env, log, order.seconds, data=spec.stdin)
+    with open(log.path, "rb") as lines:
+        seen = backend.read(lines, index, request)
+    problems = _ended(done, order.seconds) + seen.problems
+    if done.exit not in (0, None) and not problems:
+        problems.append(("api_error", "it exited with %d" % done.exit))
+    if problems and done.stderr:
+        say("ahoo-swarm: stderr: " + done.stderr[-2000:].decode("utf-8", "replace").strip())
+    outcome, report, findings = _judge(problems, seen.report, run_id, index.prior_uids, _paths(place.subject.data))
+    return _finish(place.store, place.subject.data, {
+        "run_id": run_id, "source": "cli", "mode": order.mode, "reviewed_from": place.subject.base, "outcome": outcome,
+        "reasons": list(dict.fromkeys(code for code, _ in problems)), "family": backend.family, "observed_model": seen.model,
+        "observed_effort": seen.effort, "read_evidence": backend.read_evidence, "observed_reads": seen.reads,
+        "coverage": seen.coverage, "report": report, "finding_index": findings, "cost_usd": seen.cost_usd,
+        "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
+    }, problems)
+
+
+def run(place: Place, order: Order, routing: config.Routing) -> Done:
+    """Have a backend review the change."""
+    claude, backend = place.config["claude"], backends.get(order.backend)
+    risk = policy.prelaunch(place.situation, "cli")
+    prior = policy.to_recheck(place.situation, "cli") if order.mode == "delta" else []
+    trusted = config.is_trusted(place.config, place.repo.root, os.path.dirname(place.repo.common_dir))
+    if not trusted and not policy.has_consent(place.situation.receipts, order.backend, routing.destination):
+        raise SwarmError("consent_required", "the user has not allowed to send this repository to %s; that is the command "
+                         "consent grant" % routing.destination)
+    with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
+        backend.probe(claude, routing, folder)
+    if gitio.dirt(place.repo.root):
+        say("ahoo-swarm: note: the worktree is not clean; the review sees only what is committed")
+    view.sweep()
+    run_id = base.new_id("s")
+    lease = view.Lease(run_id)
+    try:
+        index = _snapshot(place, order, lease.path, run_id, prior)
+        request = backends.RunRequest(
+            _prompt(order), index.root, schema.load("report.schema.json"), order.model, order.effort, order.max_usd,
+            exact_model=claude["cloud_provider"] == "foundry",
+        )
+        spec = backend.launch(request, claude, routing)
+        deadline = base.now_ns() + order.seconds * 10**9 + CLI_SLACK_NS
+        body = _started(place, order, index, risk, "cli", routing.destination, deadline)
+        admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, "cli"))
+        say("ahoo-swarm: run %s reviews %d files, risk %s" % (run_id, len(index.changed), risk))
+        try:
+            return _launch(place, order, backend, request, spec, index, run_id)
+        finally:
+            admitted.release()
+    finally:
+        lease.release()
+
+
+# The host as a reviewer
+
+
+def _new_folder(path: str, repo: gitio.Repo) -> str:
+    """A directory for an exported view, that is not there yet and lies outside of the repository."""
+    parent, name = os.path.split(os.path.abspath(path))
+    full = os.path.join(os.path.realpath(parent), name)
+    if not os.path.isdir(parent) or os.path.lexists(full):
+        raise SwarmError("usage", "%s has to be a new directory below one that is there" % path)
+    if any(os.path.commonpath((full, place)) == place for place in repo):
+        raise SwarmError("usage", "%s has to lie outside of the repository" % path)
+    os.mkdir(full, 0o700)
+    return full
+
+
+def export(place: Place, order: Order, folder: str) -> Done:
+    """Write a snapshot for the blind critic of the host, and begin its run."""
+    if not place.config["host"]["enabled"]:
+        raise SwarmError("independent_reviewer_unavailable", "the settings say that the host does not review")
+    risk = policy.prelaunch(place.situation, "host")
+    prior = policy.to_recheck(place.situation, "host") if order.mode == "delta" else []
+    root, run_id = _new_folder(folder, place.repo), base.new_id("s")
+    try:
+        index = _snapshot(place, order, root, run_id, prior)
+        body = _started(place, order, index, risk, "host", "host", base.now_ns() + HOST_NS)
+        admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, "host"))
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    return Done("exported", admitted.receipt, dict(body, run_id=run_id))
+
+
+def _parse_report(path: str) -> dict:
+    """The answer of the host: JSON, or one fenced block of it."""
+    try:
+        with open(path, "rb") as handle:
+            text = handle.read(MAX_REPORT).decode("utf-8")
+    except (OSError, ValueError) as error:
+        raise SwarmError("usage", "cannot read %s (%s)" % (path, type(error).__name__))
+    fenced = FENCED.match(text)
+    try:
+        report = parse_json(fenced.group(1) if fenced else text)
+    except ValueError as error:
+        raise SwarmError("schema_invalid", "%s holds no JSON: %s" % (path, error))
+    wrong = schema.check(report, "report.schema.json")
+    if wrong:
+        raise SwarmError("schema_invalid", "; ".join(wrong[:5]))
+    return report
+
+
+def _host_run(ledger, run_id: str) -> dict:
+    """The exported run that a report belongs to, unless it is over."""
+    found = next((run for run in ledger.of("started") if run["id"] == run_id and run["body"]["source"] == "host"), None)
+    if not found:
+        raise SwarmError("usage", "there is no exported run %s in this repository" % run_id)
+    state = ledger.states[run_id]
+    if state != "running":
+        raise SwarmError("usage", "run %s has a report already" % run_id if state == "finished" else "the time of run %s is over; export again" % run_id)
+    return found
+
+
+def import_report(place: Place, path: str, run_id: str, family: str, model: str | None) -> Done:
+    """Take the report of the host for the change that was exported, wherever HEAD is by now."""
+    started = _host_run(place.store.load(), run_id)
+    subject, body = started["subject"], started["body"]
+    report = _parse_report(path)
+    if sha256(report["view_token"].encode("ascii")) != body["view_token_sha256"]:
+        raise SwarmError("token_mismatch", "the report is not about the snapshot of run %s" % run_id)
+    index, known = view.load_index(body["view_path"]), _paths(subject)
+    if index.token != report["view_token"] or {change.path for change in index.changed} != known:
+        raise SwarmError("usage", "the snapshot in %s is not the one of run %s any more" % (index.root, run_id))
+    named = {unicodedata.normalize("NFC", _repository_path(name, known)) for name in report["reviewed_files"]}
+    coverage = backends.coverage_of(index.changed, lambda change: unicodedata.normalize("NFC", change.path) in named)
+    unread = coverage["unread"]
+    problems = [("unread_files", "the report does not name: %s" % ", ".join(unread))] if unread else []
+    outcome, report, findings = _judge(problems, report, run_id, tuple(body["prior_uids"]), known)
+    if report is None:
+        raise SwarmError(problems[-1][0], problems[-1][1])  # it can be asked for again
+    try:
+        done = _finish(place.store, subject, {
+            "run_id": run_id, "source": "host", "mode": body["mode"], "reviewed_from": subject["merge_base"], "outcome": outcome,
+            "reasons": [code for code, _ in problems], "family": family, "observed_model": model, "observed_effort": None,
+            "read_evidence": "self_report", "observed_reads": [], "coverage": coverage, "report": report,
+            "finding_index": findings, "cost_usd": None, "duration_ms": 0, "cleanup": "not_applicable", "log_path": None,
+        }, problems, check=lambda ledger: _host_run(ledger, run_id))
+    except SwarmError as error:
+        if error.receipt:
+            view.discard(body["view_path"], run_id)
+        raise
+    view.discard(body["view_path"], run_id)
+    return done

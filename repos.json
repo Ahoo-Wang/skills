@@ -4,6 +4,10 @@
     {
       "name": "ahoo-claude-swarm",
       "targets": ["antigravity"]
+    },
+    {
+      "name": "ahoo-swarm",
+      "targets": ["antigravity"]
     }
   ],
   "repos": [

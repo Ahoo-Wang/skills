@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ahoo-swarm",
+  "displayName": "Ahoo Swarm",
+  "description": "Cross-model blind review for Antigravity. Exports an immutable snapshot of a change, has it reviewed by a fresh Claude Code session and by Antigravity's own blind critic, and reports what still holds delivery: open findings, missing test gates or missing independent reviews. Backends today are Antigravity and Claude Code; an optional Codex backend is planned.",
+  "version": "1.0.0+57687717f780",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run a blind cross-model review of my current branch",
+    "Show what still holds this change before I push it",
+    "Check whether the review backends are set up correctly"
+  ],
+  "author": {
+    "name": "Ahoo Wang",
+    "url": "https://github.com/Ahoo-Wang"
+  },
+  "homepage": "https://github.com/Ahoo-Wang/skills",
+  "repository": "https://github.com/Ahoo-Wang/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "antigravity",
+    "swarm",
+    "claude-code",
+    "code-review",
+    "blind-review"
+  ]
+}

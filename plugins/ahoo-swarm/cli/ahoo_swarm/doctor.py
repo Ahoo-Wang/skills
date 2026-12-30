@@ -1,0 +1,136 @@
+from __future__ import annotations
+# Says whether a review could run here, and what is missing. Writes nothing, sends no code and shows no account.
+
+import os
+import platform
+import sys
+import tempfile
+
+from ahoo_swarm import backends, base, config, gitio, policy
+from ahoo_swarm.backends import claude as _claude  # noqa: F401  (enters itself as a backend)
+from ahoo_swarm.base import PLUGIN_DIR, SwarmError
+from ahoo_swarm.receipts import Store
+
+
+class Report:
+    """Facts by name, and the first thing that is in the way."""
+
+    def __init__(self):
+        self.facts: dict = {}
+        self.problem: SwarmError | None = None
+
+    def look(self, name: str, find) -> object:
+        """Write down what `find` says, or why it cannot; None then."""
+        try:
+            value = find()
+        except SwarmError as error:
+            self.facts[name] = "%s: %s" % (error.code, error)
+            self.problem = self.problem or error
+            return None
+        self.facts[name] = value
+        return value
+
+
+def _settings(report: Report) -> dict | None:
+    found: list = []
+
+    def look():
+        found.append(config.load_user_config())
+        claude = found[0]["claude"]
+        return {key: value for key, value in claude.items() if value is not None}
+
+    report.look("config", look)
+    return found[0] if found else None
+
+
+def _state() -> str:
+    """Where the receipts go. A directory that is not there yet is made with the first receipt."""
+    root = base.state_root()
+    if not os.path.isdir(root):
+        return "%s (not there yet)" % root
+    if not os.access(root, os.W_OK):
+        raise SwarmError("state_unwritable", "%s cannot be written" % root)
+    return root + (" (from AHOO_SWARM_STATE_DIR)" if os.environ.get("AHOO_SWARM_STATE_DIR") else "")
+
+
+def _receipts(store: Store) -> str:
+    ledger = store.load()
+    if ledger.corrupt:
+        raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
+    running = sum(1 for state in ledger.states.values() if state == "running")
+    return "%d receipts, %d runs going on" % (len(ledger.receipts), running)
+
+
+def _repository(report: Report, cwd: str, settings: dict | None) -> tuple:
+    """(repository, store), or Nones outside of one."""
+    repo = report.look("repository", lambda: gitio.open_repo(cwd))
+    if not repo:
+        return None, None
+    name, warning = gitio.repo_id(repo, settings["host_aliases"] if settings else {})
+    report.facts["repository"] = {"id": name, "root": repo.root, **({"warning": warning} if warning else {})}
+    store = Store(name)
+    report.look("receipts", lambda: _receipts(store))
+
+    def gates():
+        ref, tip = gitio.resolve_target(repo, None)
+        declared = config.load_repo_config(gitio.base_file(repo.root, tip, config.REPO_CONFIG))
+        return {"target": ref, "gates": {name: gate["required_for"] for name, gate in declared.gates.items()}}
+
+    report.look("target", gates)
+    return repo, store
+
+
+def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool, live: bool) -> None:
+    claude = settings["claude"]
+    routing = report.look("routing", lambda: config.route(claude, os.environ, has_terminal))
+    if not routing:
+        return
+    report.facts["routing"] = {"destination": routing.destination, "variables": sorted(routing.env)}
+
+    def consent() -> str:
+        trusted = config.is_trusted(settings, repo.root, os.path.dirname(repo.common_dir))
+        if trusted or policy.has_consent(store.load().receipts, "claude", routing.destination):
+            return "given"
+        return "not given for %s yet; the user can give it with consent grant" % routing.destination
+
+    if store:
+        report.look("consent", consent)
+    backend = backends.get("claude")
+    with tempfile.TemporaryDirectory(prefix="ahoo-swarm-doctor-") as folder:
+        probe = report.look("claude", lambda: backend.probe(claude, routing, folder))
+        if not probe:
+            return
+        report.facts["claude"] = dict(probe.facts, version=probe.version)
+        if live:
+            report.facts["quota"] = _quota(backend, routing, folder)
+
+
+def _quota(backend, routing, folder: str) -> object:
+    """In percent. The protocol behind it is not documented, so a surprise says nothing about whether reviews work."""
+    try:
+        return backend.usage(routing, folder)
+    except Exception:
+        return "unavailable"
+
+
+def examine(cwd: str, has_terminal: bool, live: bool) -> Report:
+    report = Report()
+    report.facts.update(plugin=base.cli_version(), python=platform.python_version() + " " + sys.executable)
+    report.look("git", lambda: "%s %s" % (gitio.binary(), ".".join(map(str, gitio.version()))))
+    report.look("state", _state)
+    hook = os.path.join(PLUGIN_DIR, "hooks", "confirm-hook.py")
+    report.facts["hook"] = "comes with the plugin" if os.path.isfile(hook) else "missing; waive and consent then need a terminal"
+    settings = _settings(report)
+    repo, store = _repository(report, cwd, settings)
+    if settings:
+        host = settings["host"]
+        report.facts["host"] = "%s reviews" % host["family"] if host["enabled"] else "does not review, so nothing of high risk can be approved"
+        _claude_code(report, settings, repo, store, has_terminal, live)
+    return report
+
+
+def render(report: Report) -> str:
+    def shown(value) -> str:
+        return ", ".join("%s %s" % (key, shown(one)) for key, one in value.items()) if isinstance(value, dict) else str(value)
+
+    return "\n".join("%-11s %s" % (name + ":", shown(value)) for name, value in report.facts.items())

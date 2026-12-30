@@ -1,0 +1,221 @@
+// plugins/ahoo-swarm: what its files have to be, and its behavior, which the Python tests in ahoo_swarm/ hold. Each of
+// these runs as a test of its own here, so that CI needs to know of nothing but `node --test`.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "..", "..");
+const PLUGIN = path.join(ROOT, "plugins/ahoo-swarm");
+const CLI = path.join(PLUGIN, "cli");
+const SUITE = path.join(HERE, "ahoo_swarm");
+const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
+
+/** A module may import only from a lower layer, and none may outgrow its ceiling. */
+const MODULES = {
+  "base.py": [0, 160], "risk.py": [0, 210],
+  "schema.py": [1, 150], "proc.py": [1, 270],
+  "gitio.py": [2, 360], "leak.py": [2, 330], "config.py": [2, 270], "receipts.py": [2, 340], "backends/__init__.py": [2, 110],
+  "view.py": [3, 400], "policy.py": [3, 360], "backends/claude.py": [3, 450],
+  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 400], "doctor.py": [4, 210],
+  "cli.py": [5, 290],
+};
+const MAX_COMPLEXITY = 15;
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ahoo-swarm-suite-"));
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+const ENV = { ...process.env, PYTHONDONTWRITEBYTECODE: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+for (const name of Object.keys(ENV)) if (/^(ANTHROPIC_|CLAUDE|AHOO_SWARM_|ANTIGRAVITY_|GIT_(?!CONFIG_GLOBAL))/.test(name)) delete ENV[name];
+
+const read = (rel) => fs.readFileSync(path.join(PLUGIN, rel), "utf8");
+const walk = (dir) => fs.readdirSync(dir, { recursive: true }).map((name) => name.split(path.sep).join("/"));
+const linesOf = (text) => text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+const bytecode = () => [...walk(PLUGIN), ...walk(SUITE)].filter((name) => /__pycache__|\.pyc$/.test(name));
+const pythonFiles = walk(PLUGIN).filter((name) => name.endsWith(".py")).sort();
+
+// 1 for the function, and 1 for each way that the code may take besides. A function within another one counts for both.
+const FACTS = `
+import ast, json, sys
+names = "If IfExp For AsyncFor While ExceptHandler With AsyncWith Assert comprehension match_case".split()
+BRANCHES = tuple(getattr(ast, name) for name in names if hasattr(ast, name))
+def complexity(function):
+    total = 1
+    for node in ast.walk(function):
+        if isinstance(node, BRANCHES):
+            total += 1
+        elif isinstance(node, ast.BoolOp):
+            total += len(node.values) - 1
+    return total
+found = {}
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as source:
+        tree = ast.parse(source.read(), path, feature_version=(3, 9))
+    facts = found[path] = {"complexity": {}, "imports": []}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            facts["complexity"][node.name] = max(complexity(node), facts["complexity"].get(node.name, 0))
+        elif isinstance(node, ast.Import):
+            facts["imports"] += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "%s imports relative to itself" % path
+            facts["imports"].append(node.module)
+            facts["imports"] += [node.module + "." + alias.name for alias in node.names if node.module.startswith("ahoo_swarm")]
+        elif isinstance(node, ast.Match if hasattr(ast, "Match") else ()):
+            raise SystemExit("%s uses match" % path)
+print(json.dumps(found))
+`;
+const facts = (() => {
+  const run = spawnSync("python3", ["-B", "-I", "-c", FACTS, ...pythonFiles], { cwd: PLUGIN, env: ENV, encoding: "utf8" });
+  return () => {
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout);
+  };
+})();
+
+// Every module of the standard library of Python 3.9 that the plugin uses. A new one is added here on purpose.
+const STDLIB = new Set(("__future__ argparse base64 contextlib dataclasses fcntl hashlib json math os platform pwd queue re secrets "
+  + "select shlex shutil signal stat subprocess sys tempfile threading time typing unicodedata urllib.parse").split(" "));
+
+describe("ahoo-swarm: its files", () => {
+  test("no bytecode is written: the first line of the entry and of the package says so", () => {
+    for (const rel of ["cli/swarm.py", "cli/ahoo_swarm/__init__.py"]) assert.equal(read(rel).split("\n")[0], FIRST_LINE, rel);
+    for (const rel of Object.keys(MODULES)) {
+      assert.equal(read(`cli/ahoo_swarm/${rel}`).split("\n")[0], "from __future__ import annotations", rel);
+    }
+  });
+
+  test("every module has a layer and a ceiling, and keeps them", () => {
+    const names = pythonFiles.filter((rel) => rel.startsWith("cli/ahoo_swarm/")).map((rel) => rel.slice("cli/ahoo_swarm/".length));
+    assert.deepEqual(names.filter((name) => name !== "__init__.py"), Object.keys(MODULES).sort());
+    assert.deepEqual(Object.entries(MODULES).map(([name, [, ceiling]]) => [name, linesOf(read(`cli/ahoo_swarm/${name}`)), ceiling])
+      .filter(([, lines, ceiling]) => lines > ceiling), [], "[file, lines, ceiling]");
+    assert.ok(linesOf(read("cli/swarm.py")) <= 12);
+    assert.ok(linesOf(read("cli/ahoo_swarm/__init__.py")) <= 3);
+    assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 60);
+  });
+
+  test("a module imports only from lower layers, and else only the standard library", () => {
+    const layerOf = (name) => {
+      const rel = name.replace(/^ahoo_swarm\.?/, "").replaceAll(".", "/");
+      return MODULES[`${rel}.py`]?.[0] ?? MODULES[`${rel}/__init__.py`]?.[0];
+    };
+    for (const [file, { imports }] of Object.entries(facts())) {
+      const own = MODULES[file.replace("cli/ahoo_swarm/", "")]?.[0] ?? Infinity;
+      for (const name of imports) {
+        if (!name.startsWith("ahoo_swarm")) assert.ok(STDLIB.has(name), `${file} imports ${name}`);
+        else if (layerOf(name) !== undefined) assert.ok(layerOf(name) < own, `${file} (layer ${own}) imports ${name} (layer ${layerOf(name)})`);
+      }
+    }
+  });
+
+  test("no function is more complex than the limit, and all is syntax of Python 3.9", () => {
+    const over = Object.entries(facts()).flatMap(([file, { complexity }]) =>
+      Object.entries(complexity).filter(([, value]) => value > MAX_COMPLEXITY).map(([name, value]) => [file, name, value]));
+    assert.deepEqual(over, [], "[file, function, complexity]");
+    for (const rel of pythonFiles) assert.doesNotMatch(read(rel), /slots=True|strict=True|zip\([^)]*strict=/, rel);
+  });
+
+  test("it calls neither jq nor shasum nor uuidgen", () => {
+    for (const rel of pythonFiles) assert.doesNotMatch(read(rel), /["'](?:jq|shasum|uuidgen|sha256sum)["']/, rel);
+  });
+
+  test("the manifest names no address, and has at most three prompts", () => {
+    const manifest = JSON.parse(read(".antigravity-plugin/plugin.json"));
+    assert.equal(manifest.name, "ahoo-swarm");
+    assert.doesNotMatch(JSON.stringify(manifest), /@|"email"/);
+    assert.ok(manifest.suggestedPrompts.length <= 3);
+    assert.match(manifest.description, /Codex backend is planned/);
+  });
+
+  test("there is one small rule, which is loaded on demand", () => {
+    assert.deepEqual(fs.readdirSync(path.join(PLUGIN, "rules")), ["delivery-principles.md"]);
+    const rule = read("rules/delivery-principles.md");
+    assert.ok(Buffer.byteLength(rule) < 1024, `${Buffer.byteLength(rule)} bytes`);
+    assert.match(rule, /^---\ntrigger: model_decision\n/);
+    assert.doesNotMatch(rule, /alwaysApply/);
+  });
+
+  test("the hook looks at run_command and at nothing else", () => {
+    const hooks = JSON.parse(read("hooks.json"));
+    assert.deepEqual(Object.keys(hooks), ["ahoo-swarm-confirm"]);
+    const { enabled, ...events } = hooks["ahoo-swarm-confirm"];
+    assert.equal(enabled, true);
+    assert.deepEqual(Object.keys(events), ["PreToolUse"]);
+    assert.deepEqual(events.PreToolUse.map(({ matcher }) => matcher), ["^run_command$"]);
+    assert.equal(events.PreToolUse[0].hooks[0].command, "python3 -B -I -S ./hooks/confirm-hook.py");
+  });
+
+  test("the schemas are closed, and the critic is told the form of a report", () => {
+    const closed = (schema, where) => {
+      if (schema === null || typeof schema !== "object") return;
+      if (Array.isArray(schema)) return schema.forEach((one, n) => closed(one, `${where}[${n}]`));
+      if (schema.properties && schema.type === "object") {
+        const open = where === "receipt.schema.json.properties";
+        assert.ok(open || schema.additionalProperties !== undefined, `${where} takes unknown keys`);
+      }
+      for (const [key, value] of Object.entries(schema)) closed(value, `${where}.${key}`);
+    };
+    assert.deepEqual(fs.readdirSync(path.join(CLI, "schemas")).sort(), ["config", "receipt", "repo-config", "report"].map((name) => `${name}.schema.json`));
+    for (const name of fs.readdirSync(path.join(CLI, "schemas"))) closed(JSON.parse(read(`cli/schemas/${name}`)), name);
+
+    const { properties } = JSON.parse(read("cli/schemas/report.schema.json"));
+    for (const rel of ["agents/blind-critic.md", "skills/cross-review/prompts/review.md"]) {
+      const text = read(rel);
+      const form = JSON.parse(text.slice(text.indexOf('{"view_token"'), text.lastIndexOf('"reason":""}]}') + '"reason":""}]}'.length));
+      assert.deepEqual(Object.keys(form).sort(), Object.keys(properties).sort(), rel);
+      for (const list of ["findings", "prior_dispositions", "not_checked"]) {
+        assert.deepEqual(Object.keys(form[list][0]).sort(), Object.keys(properties[list].items.properties).sort(), `${rel}: ${list}`);
+      }
+    }
+  });
+
+  test("the critic is short, and the skill leads to files that are there", () => {
+    assert.ok(linesOf(read("agents/blind-critic.md")) <= 60);
+    assert.match(read("agents/blind-critic.md"), /\nmodel: inherit\ntools:\n {2}- read_file\nsubagent: true\nmainAgent: false\n---\n/);
+    const skill = read("skills/cross-review/SKILL.md");
+    assert.ok(linesOf(skill) <= 500);
+    for (const name of ["high-risk", "workflow", "backends"]) assert.ok(skill.includes(`./references/${name}.md`), name);
+    for (const rel of ["skills/cross-review/SKILL.md", ...walk(path.join(PLUGIN, "skills/cross-review")).filter((name) => name.endsWith(".md")).map((name) => `skills/cross-review/${name}`)]) {
+      for (const [, target] of read(rel).matchAll(/\]\((\.[^)#]+)(?:#[^)]*)?\)/g)) {
+        assert.ok(fs.existsSync(path.resolve(path.dirname(path.join(PLUGIN, rel)), target)), `${rel} leads to ${target}`);
+      }
+    }
+  });
+
+  test("every command, hold and flag that the skill names is one of the CLI", () => {
+    const cli = read("cli/ahoo_swarm/cli.py");
+    for (const rel of walk(path.join(PLUGIN, "skills/cross-review")).filter((name) => name.endsWith(".md"))) {
+      const text = read(`skills/cross-review/${rel}`);
+      for (const [, command, flags] of text.matchAll(/swarm\.py ([a-z][a-z-]*)((?: [^\n`]*)?)/g)) {
+        assert.ok(cli.includes(`"${command}"`), `${rel}: ${command}`);
+        for (const flag of flags.split(" -- ")[0].match(/--[a-z][a-z-]*/g) ?? []) assert.ok(new RegExp(`"${flag}"`).test(cli), `${rel}: ${command} ${flag}`);
+      }
+    }
+  });
+});
+
+const run = (file, env) => new Promise((resolve) => {
+  const child = spawn("python3", ["-B", "-m", "unittest", file], { cwd: SUITE, env, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
+  child.on("close", (status) => resolve({ status, output }));
+});
+
+describe("ahoo-swarm: its behavior", { concurrency: 4 }, () => {
+  const files = fs.readdirSync(SUITE).filter((name) => /^test_.*\.py$/.test(name)).sort();
+  for (const file of files) {
+    test(file, async () => {
+      const own = fs.mkdtempSync(path.join(tmp, `${path.basename(file, ".py")}-`));
+      const env = { ...ENV, TMPDIR: own, AHOO_SWARM_STATE_DIR: path.join(own, "state"), AHOO_SWARM_CONFIG_DIR: path.join(own, "config"), HOME: own };
+      const { status, output } = await run(file, env);
+      assert.equal(status, 0, output);
+      assert.match(output, /\nRan [1-9]\d* tests? in /, "it has tests");
+    });
+  }
+
+  test("none of it leaves bytecode behind", () => assert.deepEqual(bytecode(), []));
+});

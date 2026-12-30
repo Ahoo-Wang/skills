@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""A claude for the tests. It speaks the events of Claude Code 2.1.358, and does what scenario.json beside it says: a
+variable of the environment would not get here."""
+import json
+import os
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
+    SAID = json.load(handle)
+MODEL = SAID.get("model", "claude-opus-5-6")
+AUTH = {
+    "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "person@example.com",
+    "orgId": "org-1", "orgName": "Secret Org", "subscriptionType": "max",
+}
+
+
+def emit(event):
+    sys.stdout.write(json.dumps(event) + "\n")
+    sys.stdout.flush()
+
+
+def answer_controls():
+    for line in sys.stdin:
+        request = json.loads(line)
+        name = request["request"]["subtype"]
+        if name == SAID.get("silent"):
+            time.sleep(60)
+        emit({"type": "system", "subtype": "status"})
+        response = {"models": [{"value": "opus"}]} if name == "initialize" else SAID.get("usage", {
+            "rate_limits": {"five_hour": {"utilization": 12, "resets_at": "x"}, "seven_day": {"utilization": 38}}, "email": "person@example.com",
+        })
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": request["request_id"], "response": response}})
+
+
+def read_file(number, path):
+    """The two events of one Read of a whole file."""
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        text = handle.read()
+    lines = text.split("\n")[:-1] if text.endswith("\n") else text.split("\n")
+    use = "toolu_%d" % number
+    emit({"type": "assistant", "parent_tool_use_id": None, "message": {
+        "role": "assistant", "model": MODEL, "content": [{"type": "tool_use", "id": use, "name": "Read", "input": {"file_path": path}}]}})
+    shown = "\n".join("%6d\t%s" % (n, line) for n, line in enumerate(lines, 1))
+    emit({"type": "user", "parent_tool_use_id": None, "message": {
+        "role": "user", "content": [{"type": "tool_result", "tool_use_id": use, "content": shown}]},
+        "tool_use_result": {"type": "text", "file": {
+            "filePath": path, "content": text, "numLines": len(lines), "startLine": 1, "totalLines": len(lines)}}})
+
+
+def report(index):
+    verdict = SAID.get("verdict", "approved")
+    said = []
+    if os.path.exists("prior.json"):
+        with open("prior.json", encoding="utf-8") as handle:
+            said = [{"uid": one["uid"], "status": SAID.get("settled", "fixed"), "rationale": "The code sees to it in line 1."} for one in json.load(handle)]
+    return {
+        "view_token": SAID.get("token", index["view_token"]), "verdict": verdict, "summary": SAID.get("summary", "looked at it"),
+        "reviewed_files": [change["path"] for change in index["changed"]], "findings": SAID.get("findings", []),
+        "prior_dispositions": said, "checked_sound": [], "not_checked": SAID.get("not_checked", []),
+    }
+
+
+def review():
+    prompt = sys.stdin.read()
+    with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ), "prompt": prompt, "cwd": os.getcwd()}) + "\n")
+    if SAID.get("stderr_bytes"):
+        sys.stderr.write("e" * SAID["stderr_bytes"])
+    emit({"type": "system", "subtype": "init", "cwd": os.getcwd(), "tools": ["Glob", "Grep", "Read", "StructuredOutput"], "mcp_servers": [], "model": MODEL})
+    emit({"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "model": MODEL, "content": [{"type": "text", "text": "I look."}]}})
+    with open("index.json", encoding="utf-8") as handle:
+        index = json.load(handle)
+    for number, change in enumerate(index["changed"]):
+        if change["patch"] and change["path"] not in SAID.get("unread", []):
+            read_file(number, os.path.join(os.getcwd(), change["patch"]))
+    if SAID.get("sleep"):
+        if SAID.get("ignore_sigint"):
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        with open(os.path.join(HERE, "asleep"), "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+        time.sleep(SAID["sleep"])
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": "done", "structured_output": report(index), "total_cost_usd": 0.25}
+    result.update(SAID.get("result", {}))
+    emit(result)
+    sys.exit(SAID.get("exit", 0))
+
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.358 (Claude Code)")
+elif sys.argv[1:] == ["auth", "status", "--json"]:
+    print(json.dumps(dict(AUTH, **SAID.get("auth", {}))))
+elif "--input-format" in sys.argv:
+    answer_controls()
+else:
+    review()

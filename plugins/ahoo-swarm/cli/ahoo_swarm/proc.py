@@ -1,0 +1,224 @@
+from __future__ import annotations
+# Child processes: never through a shell, in a session of their own, and gone with all their children when we are done.
+
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from ahoo_swarm.base import SwarmError
+
+MAX_LINE = 8 * 1024 * 1024
+KEPT_STDERR = 64 * 1024
+CHUNK = 64 * 1024
+# What the group gets at the limit, and how long it has to go after each.
+GRACE = [(signal.SIGINT, 20.0), (signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)]
+DRAIN = 5.0
+SETTLE = 0.5
+# By these a tool takes itself for a part of the session that started it.
+MARKERS = frozenset(("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "AI_AGENT"))
+
+
+@dataclass
+class Result:
+    exit: int | None  # None when we ended it
+    ended: str  # "exit", "timeout" or "interrupted"
+    cleanup: str  # "confirmed" or "unconfirmed"
+    duration_ms: int
+    stderr: bytes
+
+
+def find_binary(name: str, env=None) -> str | None:
+    """An executable of an absolute PATH entry: a relative one would run what the repository holds."""
+    for folder in (os.environ if env is None else env).get("PATH", "").split(os.pathsep):
+        path = os.path.join(folder, name)
+        if os.path.isabs(folder) and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def scrub(env) -> dict:
+    """The environment without the markers of an agent's session."""
+    return {
+        key: value for key, value in env.items()
+        if key not in MARKERS and (not key.startswith("ANTIGRAVITY_") or key == "ANTIGRAVITY_DATA_DIR")
+    }
+
+
+def capture(argv: list, cwd: str, env: dict, data: bytes | None = None, timeout: float = 600.0) -> tuple:
+    """(exit code, stdout, stderr) of a short helper such as git. The exit code is None when it did not end in time."""
+    given = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
+    try:
+        done = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **given)
+    except subprocess.TimeoutExpired as late:
+        return None, late.stdout or b"", late.stderr or b""
+    return done.returncode, done.stdout, done.stderr
+
+
+class Lines:
+    """Cuts a stream into lines for `sink`. What is longer than the limit goes on in pieces, so memory stays bounded."""
+
+    def __init__(self, sink: Callable, carriage: bool = False, limit: int = MAX_LINE):
+        self.sink, self.carriage, self.limit, self.rest = sink, carriage, limit, bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        *lines, rest = (chunk.replace(b"\r", b"\n") if self.carriage else chunk).split(b"\n")
+        for line in lines:
+            self.sink(bytes(self.rest) + line)
+            self.rest.clear()
+        self.rest += rest
+        if len(self.rest) > self.limit:
+            self.close()
+
+    def close(self) -> None:
+        if self.rest:
+            self.sink(bytes(self.rest))
+            self.rest.clear()
+
+
+class Tail:
+    """The last bytes of a stream."""
+
+    def __init__(self, limit: int = KEPT_STDERR):
+        self.limit, self.kept = limit, bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        self.kept += chunk
+        del self.kept[:-self.limit]
+
+    def close(self) -> None:
+        pass
+
+
+def _pump(pipe, sink) -> None:
+    with pipe:
+        for chunk in iter(lambda: os.read(pipe.fileno(), CHUNK), b""):
+            sink.feed(chunk)
+    sink.close()
+
+
+def _feed(pipe, data: bytes) -> None:
+    try:
+        with pipe:
+            pipe.write(data)
+    except OSError:
+        pass  # it ended before it had read everything
+
+
+def _thread(work: Callable, *args) -> threading.Thread:
+    thread = threading.Thread(target=work, args=args, daemon=True)
+    thread.start()
+    return thread
+
+
+def _group_is_gone(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return sys.platform == "darwin"  # which says so when only zombies are left
+    return False
+
+
+def _wait_for(done: Callable, seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    while not done():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def stop_group(child: subprocess.Popen) -> bool:
+    """End the child and all that it started in its session. False when something is left."""
+    def gone():
+        return child.poll() is not None and _group_is_gone(child.pid)
+
+    for number, seconds in GRACE:
+        try:
+            os.killpg(child.pid, number)
+        except OSError:
+            pass
+        if _wait_for(gone, seconds):
+            return True
+    return False
+
+
+def spawn(argv: list, cwd: str, env: dict, **pipes) -> subprocess.Popen:
+    try:
+        return subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, close_fds=True, **pipes)
+    except (OSError, ValueError) as error:
+        raise SwarmError("backend_missing", "cannot start %s (%s)" % (argv[0], getattr(error, "strerror", None) or error))
+
+
+class _Signals:
+    """While a child runs, a signal to us only takes a note: the child has to be stopped and the receipt written first."""
+
+    def __enter__(self):
+        self.seen = threading.Event()
+        self.before = {}
+        if threading.current_thread() is threading.main_thread():
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                self.before[number] = signal.signal(number, lambda *_: self.seen.set())
+        return self.seen
+
+    def __exit__(self, *_):
+        for number, handler in self.before.items():
+            signal.signal(number, handler)
+
+
+def stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None = None, merged: bool = False) -> Result:
+    """Run a child to its end, its stdout into `sink`. `merged` sends stderr the same way, else its end is kept."""
+    begun = time.monotonic()
+    tail = Tail()
+    with _Signals() as interrupted:
+        child = spawn(
+            argv, cwd, env, stdin=subprocess.DEVNULL if data is None else subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merged else subprocess.PIPE,
+        )
+        readers = [_thread(_pump, child.stdout, sink)] + ([] if merged else [_thread(_pump, child.stderr, tail)])
+        if data is not None:
+            _thread(_feed, child.stdin, data)
+        _wait_for(lambda: child.poll() is not None or interrupted.is_set(), timeout)
+        ended = "exit" if child.poll() is not None else "interrupted" if interrupted.is_set() else "timeout"
+        gone = (ended == "exit" and _wait_for(lambda: _group_is_gone(child.pid), SETTLE)) or stop_group(child)
+        # A pipe that stays open is held by something that left the group.
+        drained = _wait_for(lambda: not any(reader.is_alive() for reader in readers), DRAIN)
+    return Result(
+        exit=child.returncode if ended == "exit" else None, ended=ended, cleanup="confirmed" if gone and drained else "unconfirmed",
+        duration_ms=int((time.monotonic() - begun) * 1000), stderr=bytes(tail.kept),
+    )
+
+
+def converse(argv: list, cwd: str, env: dict, turns: list, timeout: float, limit: int = MAX_LINE) -> list:
+    """Send each request and wait for the line that answers it. `turns` are (request, whether a line is its answer)."""
+    heard: queue.Queue = queue.Queue()
+    lines = Lines(heard.put, limit=limit)
+    child = spawn(argv, cwd, env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    _thread(_pump, child.stdout, lines)
+    end, answers = time.monotonic() + timeout, []
+    try:
+        for request, is_answer in turns:
+            child.stdin.write(request + b"\n")
+            child.stdin.flush()
+            while True:
+                line = heard.get(timeout=max(0.0, end - time.monotonic()))
+                if is_answer(line):
+                    answers.append(line)
+                    break
+    except (queue.Empty, OSError):
+        raise SwarmError("api_error", "no answer within %d seconds" % timeout)
+    finally:
+        try:
+            child.stdin.close()
+        except OSError:
+            pass
+        _wait_for(lambda: child.poll() is not None, SETTLE)
+        stop_group(child)
+    return answers

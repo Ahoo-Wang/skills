@@ -1,0 +1,191 @@
+from __future__ import annotations
+# Runs a gate that the target branch declares, on exactly the tree of HEAD or on the merge with the target, and writes down
+# what came of it. The change decides neither what is run nor what the output says.
+
+import hashlib
+import os
+import re
+import shutil
+import sys
+import tempfile
+from dataclasses import dataclass
+
+from ahoo_swarm import base, gitio, proc
+from ahoo_swarm.base import SwarmError, say
+from ahoo_swarm.policy import Situation
+from ahoo_swarm.receipts import Store
+
+NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+MAX_LOG = 32 * 1024 * 1024
+NOBODY = {
+    "GIT_AUTHOR_NAME": "ahoo-swarm", "GIT_AUTHOR_EMAIL": "ahoo-swarm@example.invalid",
+    "GIT_COMMITTER_NAME": "ahoo-swarm", "GIT_COMMITTER_EMAIL": "ahoo-swarm@example.invalid",
+}
+# Set by git for its hooks: with these the commands of a gate would work on another repository.
+PLACES = frozenset((
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX", "GIT_NAMESPACE",
+))
+# How a gate that did not pass ends: code of the error, and what to say.
+ENDS = {
+    "failed": ("gate_failed", "the gate failed"),
+    "conflict": ("merge_conflict", "the change does not merge with the target"),
+    "spawn_failed": ("gate_spawn_failed", "the command of the gate cannot be started"),
+    "timeout": ("timeout", "the gate did not end in time"),
+    "interrupted": ("interrupted", "the gate was interrupted"),
+    "mutated": ("gate_mutated_tree", "the gate changed what it was testing"),
+}
+
+
+@dataclass
+class Order:
+    """What was asked for."""
+
+    gate_id: str
+    command: list | None
+    merged: bool
+    timeout: int | None
+
+
+@dataclass
+class Tested:
+    """What came of it, as far as it got."""
+
+    outcome: str
+    tree: str | None
+    exit: int | None = None
+    duration_ms: int = 0
+    cleanup: str = "not_applicable"
+    log: str | None = None
+    log_sha256: str | None = None
+
+
+class Log:
+    """The output of a gate, for a file and for whoever reads along. A sign before each line keeps the output from saying
+    anything in our name."""
+
+    def __init__(self, path: str):
+        self.handle = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
+        self.size, self.digest = 0, hashlib.sha256()
+        self.lines = proc.Lines(self._show, carriage=True)
+
+    def _show(self, line: bytes) -> None:
+        sys.stderr.write("| " + base.printable(line.decode("utf-8", "replace")) + "\n")
+
+    def feed(self, chunk: bytes) -> None:
+        kept = chunk[:max(0, MAX_LOG - self.size)]
+        self.handle.write(kept)
+        self.digest.update(kept)
+        self.size += len(kept)
+        self.lines.feed(chunk)
+
+    def close(self) -> None:
+        self.lines.close()
+        sys.stderr.flush()
+        self.handle.close()
+
+
+def _choose(order: Order, situation: Situation) -> tuple:
+    """(argv, authority, seconds): what the target declares, or a command that proves nothing about it."""
+    if not NAME.match(order.gate_id):
+        raise SwarmError("usage", "a gate is named with small letters, digits, dots and dashes")
+    declared = situation.gates.get(order.gate_id)
+    if order.command is None and declared is None:
+        raise SwarmError("usage", "%s declares no gate %s; known: %s" % (
+            situation.subject["target_ref"], order.gate_id, ", ".join(sorted(situation.gates)) or "none"))
+    argv = order.command or declared["argv"]
+    if declared and argv == declared["argv"]:
+        return argv, "base_config", order.timeout or declared["timeout_sec"]
+    say("ahoo-swarm: note: this command is not the one that the target branch declares, so it satisfies no gate")
+    return argv, "ad_hoc", order.timeout or 1800
+
+
+def _state(root: str) -> tuple:
+    """What a gate must leave as it was."""
+    return (
+        gitio.line(root, "rev-parse", "--verify", "--quiet", "HEAD"),
+        gitio.line(root, "rev-parse", "--verify", "--quiet", "HEAD^{tree}"), gitio.dirt(root),
+    )
+
+
+def _resolve(argv: list, root: str) -> list:
+    """The command with the program that it means: a path goes from the root of the repository, a name by PATH."""
+    if os.sep in argv[0]:
+        return [os.path.normpath(os.path.join(root, argv[0])), *argv[1:]]
+    found = proc.find_binary(argv[0])
+    if not found:
+        raise SwarmError("backend_missing", "there is no %s in an absolute entry of PATH" % argv[0])
+    return [found, *argv[1:]]
+
+
+def _run(argv: list, root: str, seconds: int, log_path: str) -> Tested:
+    before = _state(root)
+    log = Log(log_path)
+    env = {key: value for key, value in proc.scrub(os.environ).items() if key not in PLACES}
+    try:
+        done = proc.stream(_resolve(argv, root), root, env, log, seconds, merged=True)
+    except SwarmError as error:
+        log.close()
+        say("ahoo-swarm: %s" % error)
+        return Tested("spawn_failed", before[1], log=log_path, log_sha256=log.digest.hexdigest())
+    outcome = done.ended if done.ended != "exit" else "passed" if done.exit == 0 else "failed"
+    after = _state(root)
+    if after != before:
+        say("ahoo-swarm: %s" % (after[2] or "HEAD is another commit than before"))
+        outcome = "mutated"
+    return Tested(outcome, before[1], done.exit, done.duration_ms, done.cleanup, log_path, log.digest.hexdigest())
+
+
+def _merge(clone: str, subject: dict) -> str | None:
+    """Check out the merge of the target and HEAD in a clone; its tree, or None for a conflict."""
+    code, out, _ = gitio.attempt(clone, "merge-tree", "--write-tree", subject["target_tip"], subject["head_sha"])
+    if code == 1:
+        say("ahoo-swarm: " + out.decode("utf-8", "replace"))
+        return None
+    if code != 0:
+        raise SwarmError("internal", "git merge-tree failed with %s" % code)
+    tree = out.split(b"\n")[0].decode("ascii")
+    parents = ("-p", subject["target_tip"], "-p", subject["head_sha"])
+    commit = gitio.git(clone, "commit-tree", tree, *parents, "-m", "merge under test", extra=NOBODY).decode("ascii").strip()
+    gitio.git(clone, "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", commit)
+    return tree
+
+
+def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_path: str) -> Tested:
+    """In a clone that borrows the objects of the repository, so that nothing is written there."""
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="ahoo-swarm-gate-"))
+    try:
+        clone = os.path.join(folder, "merged")
+        gitio.git(repo.root, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", repo.root, clone)
+        if _merge(clone, subject) is None:
+            return Tested("conflict", None)
+        return _run(argv, clone, seconds, log_path)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> tuple:
+    """Run a gate and write its receipt. (outcome, path of the receipt), or SwarmError when it did not pass."""
+    subject = situation.subject
+    argv, authority, seconds = _choose(order, situation)
+    dirt = gitio.dirt(repo.root)
+    if dirt:
+        raise SwarmError("worktree_dirty", "%s; a gate counts only for what is committed" % dirt)
+    receipt_id = base.new_id("g")
+    log_path = store.log_path(receipt_id)
+    if order.merged:
+        done = _run_merged(repo, subject, argv, seconds, log_path)
+    else:
+        done = _run(argv, repo.root, seconds, log_path)
+        if done.tree != subject["head_tree"]:
+            raise SwarmError("gate_mutated_tree", "HEAD moved before the gate began; run it again")
+    path = store.append("gate", subject, {
+        "gate_id": order.gate_id, "scope": "merged" if order.merged else "head", "authority": authority,
+        "config_oid": situation.config_oid, "argv": argv, "tested_tree": done.tree, "outcome": done.outcome,
+        "child_exit": done.exit, "timeout_sec": seconds, "duration_ms": done.duration_ms, "cleanup": done.cleanup,
+        "log_path": done.log, "log_sha256": done.log_sha256,
+    }, receipt_id=receipt_id)
+    if done.outcome != "passed":
+        code, text = ENDS[done.outcome]
+        raise SwarmError(code, "%s (gate %s, log %s)" % (text, order.gate_id, done.log or "none"), receipt=path)
+    return "passed", path

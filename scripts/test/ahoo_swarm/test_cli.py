@@ -1,0 +1,362 @@
+import sys; sys.dont_write_bytecode = True
+import contextlib
+import io
+import json
+import os
+import signal
+import subprocess
+import time
+import unittest
+from unittest import mock
+
+from _support import CLI, REASON, RepoCase, clean_env, finding, tree_hash
+
+from ahoo_swarm import cli
+
+TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
+REVIEW = ("review", "--author", "human")
+GATES = {".ahoo-swarm.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'}
+
+
+class Review(RepoCase):
+    """A run of a backend, from the consent to the verdict on the whole change."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_claude()
+
+    def last(self):
+        return self.receipts().of("review")[-1]["body"]
+
+    def test_the_whole_way_with_rework(self):
+        self.settings()
+        ran = self.ok(*REVIEW, code=78)
+        self.assertEqual((ran.error, ran.done["receipt"], self.calls()), ("consent_required", None, []))
+        self.confirmed("consent", "grant")
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="files/src/app.py"), finding("F2", "minor", "src/app.py")])
+        ran = self.ok(*REVIEW, code=10)
+        self.assertEqual((ran.done["outcome"], ran.done["retryable"]), ("changes_requested", False))
+        self.assertIn("[high, traced] src/app.py:1 It breaks", ran.out)
+        body, uid = self.last(), self.last()["finding_index"][0]["uid"]
+        self.assertEqual([entry["blocking"] for entry in body["finding_index"]], [True, False])
+        self.assertIn("open_blocking: %s" % uid, self.ok("verify", code=20).out)
+        self.assertEqual(self.ok(*REVIEW, "--delta", code=64).error, "nothing_to_recheck")
+
+        self.commit("fix", {"src/app.py": "def one():\n    return 3\n"}, amend=True, GIT_COMMITTER_DATE="2026-02-02T03:04:05Z")
+        self.fake_claude()
+        self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
+        self.assertIn("Prior", self.calls()[-1]["prompt"].title())
+        self.assertEqual(self.last()["report"]["prior_dispositions"][0]["uid"], uid)
+        self.assertEqual(self.ok("verify").done, {"command": "verify", "outcome": "ok", "retryable": False, "exit": 0, "receipt": None})
+
+    def test_what_is_written_down(self):
+        self.trust()
+        before = os.listdir(os.environ["TMPDIR"])
+        ran = self.ok(*REVIEW, "--author", "claude", "--model", "opus", "--json")
+        body = self.last()
+        self.assertEqual({key: body[key] for key in ("source", "mode", "outcome", "family", "observed_model", "observed_effort", "read_evidence", "reasons", "cleanup", "cost_usd")}, {
+            "source": "cli", "mode": "blind", "outcome": "approved", "family": "claude", "observed_model": "claude-opus-5-6", "observed_effort": None,
+            "read_evidence": "tool_exact", "reasons": [], "cleanup": "confirmed", "cost_usd": 0.25})
+        self.assertEqual(body["coverage"], {"changed": 1, "covered": 1, "unread": [], "not_checkable": []})
+        started = self.receipts().of("started")[0]["body"]
+        self.assertEqual((started["authors"], started["effective_risk"], started["requested_model"], started["destination"]), (["claude", "human"], "routine", "opus", "anthropic:signed-in"))
+        self.assertFalse(os.path.exists(started["view_path"]), "the snapshot is gone")
+        self.assertEqual(self.receipts().states, {body["run_id"]: "finished"})
+        self.assertEqual(ran.result()["run_id"], body["run_id"])
+        self.assertEqual(os.path.basename(ran.done["receipt"]).split("-")[1], "review")
+        self.assertTrue(os.path.isfile(body["log_path"]))
+        call = self.calls()[0]
+        self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(started["view_path"]))
+        self.assertNotIn("resume", " ".join(call["argv"]))
+        self.assertNotIn("AHOO_SWARM_STATE_DIR", call["env"])
+        self.assertLessEqual(set(os.listdir(os.environ["TMPDIR"])) - set(before), {"ahoo-swarm-%d" % os.getuid()})
+
+    def test_what_goes_along(self):
+        self.trust()
+        for name in ("task", "contract", "one", "two"):
+            self.put(name + ".txt", name + "\n")
+        self.ok(*REVIEW, *("--task", "../task.txt", "--contract", "../contract.txt", "--attach", "../one.txt", "--attach", "../two.txt"))
+        for name in ("task.md", "contract.md", "attach-1/one.txt", "attach-2/two.txt"):
+            self.assertIn("`inputs/%s`" % name, self.calls()[0]["prompt"])
+        self.assertEqual(self.swarm(*REVIEW, "--task", "../none").error, "usage")
+
+    def test_a_guided_run_approves_nothing(self):
+        self.trust()
+        self.put("ask.md", "Look at the numbers.\n")
+        ran = self.ok(*REVIEW, "--prompt", "../ask.md")
+        self.assertEqual(ran.done["outcome"], "recorded")
+        self.assertIn("Look at the numbers.", self.calls()[0]["prompt"])
+        self.assertIn("review_missing", self.ok("verify", code=20).out)
+
+    def test_a_worktree_with_other_things_in_it_only_warns(self):
+        self.trust()
+        self.put(os.path.join(self.repo, "src/app.py"), "changed\n")
+        self.assertIn("sees only what is committed", self.ok(*REVIEW).err)
+
+    def test_an_answer_that_contradicts_itself(self):
+        self.trust()
+        self.fake_claude(verdict="approved", findings=[finding(file="src/app.py")])
+        self.assertEqual(self.ok(*REVIEW, code=10).done["outcome"], "changes_requested")
+        self.fake_claude(verdict="redesign_required")
+        self.assertEqual(self.ok(*REVIEW, code=10).done["outcome"], "redesign_required")
+        self.assertEqual(self.last()["report"]["findings"][0]["title"], "The approach has to change")
+        self.fake_claude(findings=[finding(severity="minor"), finding(severity="minor")])
+        self.assertEqual(self.ok(*REVIEW, code=70).error, "schema_invalid")
+
+    def test_a_run_that_does_not_count_keeps_what_it_found(self):
+        self.trust()
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")], unread=["src/app.py"])
+        ran = self.ok(*REVIEW, code=70)
+        self.assertEqual((ran.error, ran.done["outcome"], ran.done["retryable"]), ("unread_files", "failed", True))
+        self.assertEqual((self.last()["outcome"], self.last()["coverage"]["unread"]), ("invalid", ["src/app.py"]))
+        with open(ran.done["receipt"], encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["body"], self.last())
+        self.assertIn("open_blocking", self.ok("verify", code=20).out)
+
+    def test_how_a_backend_can_fail(self):
+        self.trust(review={"run_cap": 50})
+        for scenario, code, error, outcome in (
+            ({"token": "1" * 32}, 70, "token_mismatch", "invalid"),
+            ({"result": {"is_error": True, "result": "usage limit reached"}, "exit": 1}, 69, "rate_limited", "backend_failed"),
+            ({"exit": 3, "stderr_bytes": 200000}, 69, "api_error", "backend_failed"),
+            ({"model": "claude-haiku-5-5"}, 70, "model_mismatch", "invalid"),
+        ):
+            self.fake_claude(**scenario)
+            ran = self.ok(*REVIEW, "--model", "opus", code=code)
+            self.assertEqual((ran.error, self.last()["outcome"]), (error, outcome))
+            self.assertIsNotNone(ran.done["receipt"])
+
+
+class Endings(RepoCase):
+    def gone(self):
+        with open(os.path.join(self.tmp, "bin", "asleep"), encoding="ascii") as handle:
+            self.assertRaises(ProcessLookupError, os.kill, int(handle.read()), 0)
+
+    def test_the_limit(self):
+        self.trust()
+        self.fake_claude(sleep=60)
+        ran = self.ok(*REVIEW, "--timeout", "4", code=124)
+        self.assertEqual((ran.error, ran.done["outcome"], ran.done["retryable"]), ("timeout", "timeout", True))
+        self.assertEqual((self.receipts().of("review")[0]["body"]["outcome"], list(self.receipts().states.values())), ("timeout", ["finished"]))
+        self.gone()
+
+    def test_a_signal(self):
+        self.trust()
+        folder = self.fake_claude(sleep=60)
+        keys = ("AHOO_SWARM_STATE_DIR", "AHOO_SWARM_CONFIG_DIR", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "PATH")
+        child = subprocess.Popen(["python3", "-B", "-I", CLI, *REVIEW], cwd=self.repo, env=clean_env(**{key: os.environ[key] for key in keys}),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        end = time.monotonic() + 30
+        while not os.path.exists(os.path.join(folder, "asleep")) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual(self.swarm(*REVIEW).error, "active_review_in_flight")
+        self.assertIn("active_review_in_flight", self.ok("verify", code=20).out)
+        child.send_signal(signal.SIGTERM)
+        out = child.communicate(timeout=60)[0].decode()
+        done = json.loads(out.splitlines()[-1].partition(" ")[2])
+        self.assertEqual((child.returncode, done["outcome"], done["exit"], done["retryable"]), (70, "failed", 70, True))
+        self.assertEqual((self.receipts().of("review")[0]["body"]["outcome"], os.path.isfile(done["receipt"])), ("interrupted", True))
+        self.gone()
+
+
+class Refused(RepoCase):
+    """What costs nothing: no run starts, and nothing is written down."""
+
+    def refuse(self, error, code, *args, count=0, **options):
+        ran = self.ok(*(args or REVIEW), code=code, **options)
+        self.assertEqual((ran.error, ran.done["receipt"]), (error, None), str(ran))
+        self.assertEqual((self.calls(), len(self.receipts().of("started"))), ([], count))
+        return ran
+
+    def setUp(self):
+        super().setUp()
+        self.fake_claude()
+
+    def test_calls_that_are_wrong(self):
+        self.trust()
+        self.assertEqual(self.ok(code=64).done["command"], None)
+        self.assertEqual(self.ok("--json", "review", code=64).done["command"], None)
+        self.refuse("author_missing", 64, "review")
+        for args in (("--author", "gpt"), ("--author", "human", "--delt"), ("--author", "human", "--prompt", "a", "--delta"), ("--author", "human", "--max-usd", "0"),
+                     ("--author", "human", "--timeout", "99999"), ("--author", "human", "--risk", "low"), ("--author", "human", "--run", "s-1"), ("--author", "human", "rest")):
+            self.refuse("usage", 64, "review", *args)
+        self.refuse("usage", 64, *REVIEW, "--base", "nothing")
+        self.refuse("empty_change", 64, *REVIEW, "--base", "feat/x")
+
+    def test_settings(self):
+        self.refuse("config_missing", 78)
+        self.put(os.path.join(self.config, "config.json"), "{", 0o600)
+        self.refuse("config_invalid", 78)
+        self.trust()
+        self.refuse("routing_conflict", 78, ANTHROPIC_BASE_URL="https://else.example.com")
+        self.refuse("attended_required", 78, CI="true")
+        self.trust(attended=False)
+        self.refuse("attended_required", 78)
+        self.trust(mode="api")
+        self.refuse("auth_required", 78)
+        self.trust()
+        self.fake_claude(auth={"loggedIn": False})
+        self.refuse("auth_required", 78)
+        self.commit("broken", {".ahoo-swarm.json": "{"})
+        self.publish("HEAD")
+        self.commit("more", {"b.txt": "b\n"})
+        self.refuse("repo_config_invalid", 78)
+
+    def test_no_claude(self):
+        self.trust()
+        self.refuse("backend_missing", 69, PATH="/usr/bin:/bin")
+
+    def test_state_that_others_can_write(self):
+        self.trust()
+        os.chmod(self.state, 0o777)
+        self.assertEqual(self.ok(*REVIEW, code=69).error, "state_unwritable")
+        self.assertEqual(self.calls(), [])
+
+    def test_the_caps(self):
+        self.trust(review={"run_cap": 1})
+        self.ok(*REVIEW)
+        os.unlink(os.path.join(self.tmp, "bin", "calls.jsonl"))
+        self.commit("more", {"b.txt": "b\n"})
+        self.refuse("run_cap", 21, count=1)
+        self.confirmed("waive", "--hold", "run_cap", "--reason", REASON)
+        self.ok(*REVIEW)
+
+    def test_high_risk_with_nobody_for_the_second_vote(self):
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        for host in ({"enabled": False}, {"family": "claude"}):
+            self.trust(host=host)
+            self.refuse("independent_reviewer_unavailable", 22)
+        self.trust()
+        self.ok(*REVIEW)
+        out = self.ok("verify", code=20).out
+        self.assertIn("ci: .github/workflows/ci.yml", out)
+        self.assertIn("second_family_missing", out)
+
+    def test_a_secret_in_whatever_would_leave(self):
+        self.trust()
+        self.put("secret.txt", "token = %s\n" % TOKEN)
+        for flag, name in (("--task", "task.md"), ("--contract", "contract.md"), ("--attach", "attach-1/secret.txt"), ("--prompt", "prompt.md")):
+            ran = self.refuse("pre_disclosure_secret", 20, *REVIEW, flag, "../secret.txt")
+            self.assertIn("github_token inputs/%s:1" % name, ran.err)
+            self.assertNotIn(TOKEN, ran.err + ran.out)
+        self.on_target({"src/app.py": "KEY = '%s'\n" % TOKEN})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("remove it", {"src/app.py": "KEY = None\n"})
+        ran = self.refuse("pre_disclosure_secret", 20)
+        self.assertIn("src/app.py:1", ran.err)
+        fingerprint = ran.err.partition("fingerprint=")[2][:16]
+        self.put(os.path.join(self.config, "leak-allowlist.txt"), fingerprint + "\n")
+        self.ok(*REVIEW)
+        self.assertNotIn(TOKEN, json.dumps(self.receipts().receipts))
+
+    def test_a_secret_in_the_name_of_a_file(self):
+        self.trust()
+        self.commit("name", {TOKEN + ".txt": "x\n"})
+        ran = self.refuse("pre_disclosure_secret", 20)
+        self.assertNotIn(TOKEN, ran.err + ran.out)
+        self.assertIn("<redacted>:0", ran.err)
+
+
+class ReadOnly(RepoCase):
+    def test_what_only_looks_leaves_nothing(self):
+        self.fake_claude()
+        self.trust()
+        self.ok("main-broken", "arm", "--reason", REASON)
+        self.ok("main-broken", "clear", "--reason", REASON)
+        before = tree_hash(self.tmp)
+        for args, code in ((("doctor",), 0), (("doctor", "--live", "--json"), 0), (("verify",), 20), (("verify", "--json"), 20), (("consent", "status"), 0),
+                           (("main-broken", "status"), 0), (("review", "--help"), 0), (("--help",), 0)):
+            ran = self.ok(*args, code=code)
+            self.assertIsNone(ran.done["receipt"])
+            self.assertEqual(tree_hash(self.tmp), before, args)
+
+    def test_nothing_is_made_where_nothing_was(self):
+        self.trust()
+        before = tree_hash(self.tmp)
+        self.ok("verify", code=20)
+        self.ok("doctor", code=69, PATH="/usr/bin:/bin")
+        self.assertEqual(tree_hash(self.tmp), before)
+
+    def test_what_the_doctor_says(self):
+        self.fake_claude()
+        self.settings()
+        self.on_target(GATES)
+        ran = self.ok("doctor", "--live", "--json")
+        facts = ran.result()
+        self.assertEqual(facts["claude"], {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max", "version": "2.1.358"})
+        self.assertEqual((facts["quota"], facts["routing"]), ({"five_hour": 12, "seven_day": 38}, {"destination": "anthropic:signed-in", "variables": []}))
+        self.assertEqual((facts["repository"]["id"], facts["target"]["gates"]), ("git.example.com/team/app", {"unit": "all"}))
+        self.assertIn("not given for anthropic:signed-in", facts["consent"])
+        ran = self.ok("doctor", "--live")
+        for hidden in ("person@example.com", "Secret Org", "org-1"):
+            self.assertNotIn(hidden, ran.out + ran.err)
+        self.assertIn("quota:      five_hour 12, seven_day 38", ran.out)
+
+    def test_a_quota_that_nobody_can_read_is_no_error(self):
+        self.fake_claude(usage={"other": 1})
+        self.trust()
+        self.assertEqual(self.ok("doctor", "--live", "--json").result()["quota"], "unavailable")
+
+    def test_the_doctor_outside_of_a_repository_and_without_settings(self):
+        ran = self.ok("doctor", "--json", cwd=self.home, code=78)
+        self.assertEqual(ran.error, "config_missing")
+        self.assertIn("usage", ran.result()["repository"])
+
+
+class Itself(RepoCase):
+    def test_it_starts_in_both_ways_from_everywhere(self):
+        for python in (("python3", "-B"), ("python3", "-B", "-I")):
+            for cwd in (self.repo, os.path.join(self.repo, "docs")):
+                self.assertEqual(self.ok("verify", python=python, cwd=cwd, code=20).error, "review_missing")
+        # A module of the repository is never taken for one of ours.
+        self.put(os.path.join(self.repo, "json.py"), "raise SystemExit(99)\n")
+        self.put(os.path.join(self.repo, "ahoo_swarm.py"), "raise SystemExit(99)\n")
+        self.ok("verify", code=20)
+
+    def test_the_python_of_the_system(self):
+        """On a Mac that is 3.9, the oldest one that has to do."""
+        python = ("/usr/bin/python3", "-B", "-I")
+        if not os.path.exists(python[0]):
+            self.skipTest("there is no %s" % python[0])
+        self.on_target(GATES)
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", {"src/app.py": "x\n"})
+        self.trust()
+        self.fake_claude()
+        for args in (("doctor", "--live"), REVIEW, ("gate", "--id", "unit"), ("gate", "--id", "unit", "--merged"), ("verify",),
+                     ("review", "--author", "human", "--export-view", os.path.join(self.tmp, "view"))):
+            self.ok(*args, python=python)
+
+    def test_a_relative_path_to_it(self):
+        relative = os.path.relpath(CLI, self.repo)
+        done = subprocess.run(["python3", "-B", relative, "main-broken", "status"], cwd=self.repo, stdout=subprocess.PIPE,
+                              env=clean_env(AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config))
+        self.assertEqual(done.returncode, 0)
+
+    def test_an_error_of_our_own_tells_nothing_of_what_was_read(self):
+        def broken(_):
+            raise ValueError("the text of " + TOKEN)
+
+        out, err = io.StringIO(), io.StringIO()
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            with mock.patch.dict(cli.RUN, verify=broken), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(cli.main(["verify"]), 70)
+        finally:
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
+        self.assertIn('{"command":"verify","outcome":"failed","retryable":false,"exit":70,"receipt":null}', out.getvalue())
+        self.assertIn("error[internal]: ValueError in test_cli.py:", err.getvalue())
+        self.assertNotIn(TOKEN, err.getvalue() + out.getvalue())
+
+    def test_a_name_with_signs_that_a_terminal_obeys(self):
+        self.commit("name", {"a\x1b[2J\nAHOO_SWARM_DONE {}.md": "x\n"})
+        self.fake_claude(verdict="changes_requested", summary="s\nAHOO_SWARM_DONE {}\x1b[2J", findings=[finding(file="src/app.py")])
+        self.trust()
+        ran = self.ok(*REVIEW, code=10)
+        self.assertNotIn("\x1b", ran.out + ran.err)
+        self.assertIn("\n  AHOO_SWARM_DONE {}", ran.out)
+
+
+if __name__ == "__main__":
+    unittest.main()

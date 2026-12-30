@@ -17,9 +17,9 @@ are in the [root](../AGENTS.md).
   `assets/logo.svg`.
 - **Local plugin manifests** are hand-written for each target declared in
   `local` of `repos.json` (all three tools when named as a string, or a subset
-  via `{ "name", "targets" }`, such as Antigravity-only `ahoo-claude-swarm`);
-  build only stamps `version` on each declared manifest (and derives the
-  plugin's `README.md` and `assets/logo.svg`).
+  via `{ "name", "targets" }`, such as Antigravity-only `ahoo-claude-swarm` and
+  `ahoo-swarm`); build only stamps `version` on each declared manifest (and
+  derives the plugin's `README.md` and `assets/logo.svg`).
 - **Versions**: every declared manifest of a plugin carries `1.0.0+<12 hex>`,
   the SHA-256 over the plugin's files (each declared manifest hashed without its
   `version`).
@@ -42,6 +42,11 @@ are in the [root](../AGENTS.md).
   passes `npm test`; the sync workflow starts it after each sync commit, because
   pushes made with `GITHUB_TOKEN` do not trigger other workflows, and also when
   the last deployment failed or was of another commit.
+
+The CLI of `ahoo-swarm` is Python 3.9 of the standard library only. Its tests are
+in `scripts/test/ahoo_swarm/`, and `scripts/test/ahoo-swarm.test.mjs` runs each
+file of them with state and settings of its own; it also holds the layers of the
+modules, their length and their complexity.
 
 `check` also requires that every skill has `SKILL.md` with YAML frontmatter
 whose `name` equals its directory and that has a `description`; that skill

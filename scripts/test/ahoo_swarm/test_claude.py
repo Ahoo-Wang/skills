@@ -1,0 +1,334 @@
+import sys; sys.dont_write_bytecode = True
+import json
+import os
+import unittest
+from unittest import mock
+
+from _support import TempCase, environment, finding, report
+
+from ahoo_swarm import config, proc, schema
+from ahoo_swarm.backends import RunRequest, ViewChange, ViewIndex, claude
+from ahoo_swarm.backends.claude import ClaudeBackend, is_same_model, merge, normalize
+
+TOKEN = "0" * 32
+MODEL = "claude-opus-5-6"
+
+
+def change(path="src/a.py", status="M", patch="diffs/0001.patch", patch_lines=10, head=30, base=20, reason=None):
+    return ViewChange(path, status, patch, patch_lines, head if status != "D" else None, base if status != "A" else None, reason)
+
+
+class Stream(TempCase):
+    """Events as Claude Code writes them, and what they come to."""
+
+    def setUp(self):
+        super().setUp()
+        self.view = os.path.join(self.tmp, "view")
+        self.events, self.count = [], 0
+
+    def add(self, kind, message=None, **more):
+        self.events.append(dict({"type": kind, "session_id": "s"}, **({"message": message} if message else {}), **more))
+
+    def start(self, **more):
+        self.add("system", subtype="init", **dict({"tools": ["Read", "Grep", "Glob", "StructuredOutput"], "mcp_servers": [], "model": MODEL}, **more))
+
+    def use(self, name, model=MODEL, parent=None, **given):
+        self.count += 1
+        self.add("assistant", {"role": "assistant", "model": model, "content": [
+            {"type": "text", "text": "I look."}, {"type": "tool_use", "id": "t%d" % self.count, "name": name, "input": given}]}, parent_tool_use_id=parent)
+        return "t%d" % self.count
+
+    def give(self, use, content, detail=None, error=False):
+        block = {"type": "tool_result", "tool_use_id": use, "content": content}
+        self.add("user", {"role": "user", "content": [dict(block, is_error=True) if error else block]}, **({"tool_use_result": detail} if detail else {}))
+
+    def read(self, path, first=1, last=10, how="detail", error=False):
+        """One Read, with its range in the detail of the event, in the numbers of the text, or nowhere."""
+        use = self.use("Read", file_path=path)
+        lines = range(first, last + 1)
+        text = "\n".join("%6d%s%s" % (n, "\t" if how != "arrow" else "\u2192", "x") for n in lines) + "\n\n<system-reminder>\n7\tx\n</system-reminder>"
+        detail = {"type": "text", "file": {"filePath": path, "content": "x\n" * (len(lines) - 1) + "x", "numLines": len(lines), "startLine": first, "totalLines": 99}}
+        content = [{"type": "text", "text": text}] if how == "blocks" else text
+        self.give(use, "no numbers" if how in ("detail", "nothing") else content, detail if how == "detail" else None, error)
+
+    def end(self, value=None, **more):
+        self.add("result", **dict({"subtype": "success", "is_error": False, "structured_output": value or report(), "total_cost_usd": 0.5}, **more))
+
+    def result(self, *changes, asked=None, effort=None, exact=False):
+        view = ViewIndex(self.view, TOKEN, tuple(changes) or (change(),))
+        request = RunRequest("p", self.view, {}, asked, effort, None, exact)
+        lines = [json.dumps(event).encode() + b"\n" for event in self.events]
+        return ClaudeBackend().read(lines, view, request)
+
+    def codes(self, *changes, **options):
+        return [code for code, _ in self.result(*changes, **options).problems]
+
+
+class Reads(Stream):
+    def unread(self, *changes):
+        self.end()
+        found = self.result(*changes)
+        self.assertEqual([code for code, _ in found.problems], ["unread_files"] if found.coverage["unread"] else [])
+        return found.coverage["unread"]
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_a_patch_read_whole_in_each_form(self):
+        for how in ("detail", "text", "arrow", "blocks"):
+            for path in ("diffs/0001.patch", "./diffs/../diffs/0001.patch", os.path.join(self.view, "diffs/0001.patch")):
+                del self.events[1:]
+                self.read(path, how=how)
+                self.assertEqual(self.unread(), [], (how, path))
+        self.assertEqual(self.result().reads, [{"path": "diffs/0001.patch", "ranges": [[1, 10]]}])
+
+    def test_a_mac_has_two_names_for_its_temporary_directory(self):
+        self.view = "/private/tmp/v"
+        self.read("/tmp/v/diffs/0001.patch")
+        self.assertEqual(self.unread(), [])
+
+    def test_a_part_and_parts_that_join(self):
+        self.read("diffs/0001.patch", 1, 6)
+        self.assertEqual(self.unread(), ["src/a.py"])
+        self.events.pop()
+        self.read("diffs/0001.patch", 7, 10, how="text")
+        self.assertEqual(self.unread(), [])
+        del self.events[1:]
+        self.read("diffs/0001.patch", 1, 5)
+        self.read("diffs/0001.patch", 7, 10)
+        self.assertEqual(self.unread(), ["src/a.py"])
+
+    def test_what_counts_as_nothing(self):
+        def nothing(act):
+            del self.events[1:]
+            act()
+            self.assertEqual(self.unread(), ["src/a.py"])
+
+        nothing(lambda: self.read("diffs/0001.patch", error=True))
+        nothing(lambda: self.read("diffs/0001.patch", how="nothing"))
+        nothing(lambda: self.use("Read", file_path="diffs/0001.patch"))
+        nothing(lambda: self.read("/elsewhere/diffs/0001.patch"))
+        nothing(lambda: self.read("../view2/diffs/0001.patch"))
+        nothing(lambda: self.read("diffs/0002.patch"))
+        nothing(lambda: self.give(self.use("Grep", path="diffs/0001.patch"), "1\tx"))
+        nothing(lambda: (self.use("Glob"), self.give("t99", "1\tx")))
+
+    def test_the_detail_cannot_say_more_than_came_back(self):
+        use = self.use("Read", file_path="diffs/0001.patch")
+        self.give(use, "x", {"file": {"startLine": 1, "numLines": 10, "content": "one\ntwo"}})
+        self.assertEqual(self.unread(), ["src/a.py"])
+        self.assertEqual(self.result().reads[0]["ranges"], [[1, 2]])
+
+    def test_two_results_in_one_event(self):
+        uses = [self.use("Read", file_path="diffs/000%d.patch" % n) for n in (1, 2)]
+        blocks = [{"type": "tool_result", "tool_use_id": use, "content": "\n".join("%d\tx" % n for n in range(1, 11))} for use in uses]
+        self.add("user", {"role": "user", "content": blocks}, tool_use_result={"file": {"startLine": 1, "numLines": 99}})
+        self.assertEqual(self.unread(change(), change("src/b.py", patch="diffs/0002.patch", patch_lines=11)), ["src/b.py"])
+
+    def test_the_file_itself_will_do_too_by_what_became_of_it(self):
+        added, deleted, modified = change(status="A"), change(status="D"), change()
+        self.read("files/src/a.py", 1, 30)
+        self.assertEqual([self.unread(one) for one in (added,)], [[]])
+        self.events.pop()
+        self.assertEqual(self.unread(modified), ["src/a.py"])
+        self.events.pop()
+        self.assertEqual(self.unread(deleted), ["src/a.py"])
+        self.events.pop()
+        self.read("base/src/a.py", 1, 20)
+        self.assertEqual(self.unread(modified), [])
+        self.events.pop()
+        self.assertEqual(self.unread(deleted), [])
+
+    def test_a_deleted_file_through_its_patch(self):
+        self.read("diffs/0001.patch")
+        self.assertEqual(self.unread(change(status="D")), [])
+
+    def test_what_nobody_can_read_is_not_unread(self):
+        self.read("diffs/0001.patch")
+        self.end()
+        found = self.result(change(), change("logo.png", patch=None, reason="binary"))
+        self.assertEqual(found.problems, [])
+        self.assertEqual(found.coverage, {"changed": 2, "covered": 1, "unread": [], "not_checkable": [{"path": "logo.png", "reason": "binary"}]})
+
+    def test_ranges(self):
+        self.assertEqual(merge([(5, 9), (1, 4), (20, 30), (22, 25)]), [[1, 9], [20, 30]])
+        self.assertEqual(merge([]), [])
+
+
+class Answers(Stream):
+    def judged(self, value=None, start=None, model=MODEL, asked=None, effort=None, exact=False, **result):
+        self.events = []
+        self.start(**(start or {}))
+        self.read("diffs/0001.patch")
+        self.events[1]["message"]["model"] = model
+        self.end(value, **result)
+        return self.codes(asked=asked, effort=effort, exact=exact)
+
+    def test_one_that_counts(self):
+        self.assertEqual(self.judged(), [])
+        found = self.result()
+        self.assertEqual((found.model, found.effort, found.cost_usd, found.report["verdict"]), (MODEL, None, 0.5, "approved"))
+
+    def test_the_result(self):
+        self.assertEqual(self.judged(subtype="error_max_budget_usd"), ["budget_exhausted"])
+        self.assertEqual(self.judged(subtype="error_max_structured_output_retries"), ["schema_invalid"])
+        self.assertEqual(self.judged(subtype="error_during_execution"), ["api_error"])
+        self.assertEqual(self.judged(is_error=True, result="API Error: 500"), ["api_error"])
+        self.assertEqual(self.judged(is_error=True, result="You've hit your session limit"), ["rate_limited"])
+        self.assertEqual(self.judged(is_error=True, api_error_status=429), ["rate_limited"])
+        self.assertEqual(self.judged(stop_reason="refusal"), ["refused_by_model"])
+        self.assertEqual(self.judged(structured_output=None), ["no_result"])
+        self.assertEqual(self.judged(dict(report(), more=1)), ["schema_invalid"])
+        self.assertIsNone(self.result().report)
+
+    def test_one_result_and_no_other(self):
+        self.judged()
+        self.end()
+        self.assertEqual(self.codes(), ["no_result"])
+        del self.events[2:]
+        self.assertEqual(self.codes(), ["no_result"])
+        self.events = []
+        self.assertEqual(self.codes(), ["no_result"])
+
+    def test_the_report_of_another_snapshot_keeps_its_findings(self):
+        self.assertEqual(self.judged(report("changes_requested", [finding()], token="1" * 32)), ["token_mismatch"])
+        self.assertEqual(self.result().report["findings"][0]["id"], "F1")
+
+    def test_a_session_that_could_do_more(self):
+        self.assertEqual(self.judged(start={"tools": ["Read", "Bash"]}), ["isolation_violation"])
+        self.assertEqual(self.judged(start={"mcp_servers": [{"name": "x"}]}), ["isolation_violation"])
+        self.assertEqual(self.judged(start={"tools": None}), ["isolation_violation"])
+        self.judged()
+        self.use("Write", file_path="x")
+        self.assertEqual(self.codes(), ["isolation_violation"])
+        self.judged()
+        del self.events[0]
+        self.assertEqual(self.codes(), ["isolation_violation"])
+
+    def test_the_model(self):
+        self.assertEqual(self.judged(asked="opus"), [])
+        self.assertEqual(self.judged(asked="sonnet"), ["model_mismatch"])
+        self.assertEqual(self.judged(asked="opus", exact=True), ["model_mismatch"])
+        self.assertEqual(self.judged(asked="my-name", model="my-name", exact=True), [])
+        self.assertEqual(self.judged(model=None), ["model_unconfirmed"])
+        self.judged()
+        self.use("Glob", model="claude-haiku-5-5", parent="t1")
+        self.use("Glob", model="<synthetic>")
+        self.assertEqual(self.codes(), [], "a helper of the session and the program itself are not the reviewer")
+        self.use("Glob", model="claude-haiku-5-5")
+        self.assertEqual(self.codes(), ["model_unconfirmed"])
+
+    def test_names_of_models(self):
+        for name in ("claude-opus-5-6-20261001", "us.anthropic.claude-opus-5-6-20261001-v1:0", "claude-opus-5-6@20261001", "claude-opus-5-6[1m]",
+                     "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v2:0"):
+            self.assertEqual(normalize(name), MODEL, name)
+            self.assertTrue(is_same_model(MODEL, name, False) and is_same_model("opus", name, False))
+        self.assertFalse(is_same_model("claude-opus-5", MODEL, False))
+        self.assertFalse(is_same_model("op", MODEL, False))
+
+    def test_the_effort_is_compared_when_it_is_told(self):
+        self.assertEqual(self.judged(effort="high"), [])
+        self.assertEqual(self.judged(effort="high", start={"effort": "high"}), [])
+        self.assertEqual(self.judged(effort="high", start={"effort": "low"}), ["effort_mismatch"])
+
+    def test_noise_in_the_stream(self):
+        self.judged()
+        self.events[1:1] = [[], 7, {"type": "stream_event"}, {"type": "assistant", "message": {"content": "text", "model": MODEL}}, {"type": "user", "message": 3}]
+        self.assertEqual(self.codes(), [])
+        self.assertEqual(ClaudeBackend().read([b"\xff\n", b'{"type":', b""], ViewIndex(self.view, TOKEN, ()), RunRequest("", "", {}, None, None, None)).problems[0][0],
+                         "no_result")
+
+
+class Launch(TempCase):
+    def routed(self, mode, env=None, **more):
+        settings = dict(config.CLAUDE, mode=mode, attended=True, **more)
+        with environment(**(env or {})):
+            return settings, config.route(settings, os.environ, True)
+
+    def spec(self, mode, env=None, model=None, effort=None, max_usd=None, **more):
+        binary = self.put("bin/claude", "#!/bin/sh\n", 0o755)
+        extra = dict(env or {}, PATH=os.path.dirname(binary), GITHUB_TOKEN="forge", GH_TOKEN="forge", GITLAB_TOKEN="forge", SSH_AUTH_SOCK="s", LC_ALL="C",
+                     CLAUDECODE="1", MAX_THINKING_TOKENS="9", CLAUDE_CODE_EFFORT_LEVEL="low", HTTPS_PROXY="http://proxy")
+        settings, routing = self.routed(mode, extra, **more)
+        with environment(**extra):
+            request = RunRequest("the prompt", "/view", schema.load("report.schema.json"), model, effort, max_usd)
+            return binary, ClaudeBackend().launch(request, settings, routing)
+
+    def test_the_command_of_each_mode(self):
+        cloud = {"env": {"AWS_REGION": "r"}, "cloud_provider": "bedrock"}
+        for mode, options in (("signed-in", {}), ("api", {"env": {"ANTHROPIC_API_KEY": "k"}}), ("cloud", cloud),
+                              ("gateway", {"env": {"ANTHROPIC_API_KEY": "k"}, "gateway_base_url": "https://g.example"})):
+            binary, spec = self.spec(mode, **options)
+            form = spec.argv[spec.argv.index("--json-schema") + 1]
+            self.assertEqual(spec.argv, [
+                binary, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--json-schema", form,
+                "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk",
+                "--permission-prompts", "none"] + (["--bare"] if mode == "api" else []))
+            self.assertEqual(json.loads(form)["additionalProperties"], False)
+            self.assertEqual((spec.cwd, spec.stdin), ("/view", b"the prompt"))
+
+    def test_what_was_asked_for(self):
+        _, spec = self.spec("signed-in", model="opus", effort="high", max_usd=2.5)
+        self.assertEqual(spec.argv[-6:], ["--model", "opus", "--effort", "high", "--max-budget-usd", "2.5"])
+
+    def test_what_the_process_gets_to_see(self):
+        _, spec = self.spec("api", env={"ANTHROPIC_API_KEY": "k"})
+        self.assertEqual(set(spec.env) - {"USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE", "LC_CTYPE", "NO_PROXY", "ALL_PROXY", "HTTP_PROXY", "http_proxy",
+                                          "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"},
+                         {"PATH", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "LC_ALL", "HTTPS_PROXY", "ANTHROPIC_API_KEY"})
+        self.assertNotIn("forge", json.dumps(spec.env))
+
+
+class Fake(Launch):
+    """What a claude says about itself."""
+
+    def fake(self, **scenario):
+        folder = os.path.join(self.tmp, "fake")
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_claude.py"), "rb") as handle:
+            self.put("fake/claude", handle.read(), 0o755)
+        self.put("fake/scenario.json", json.dumps(scenario))
+        scope = environment(PATH=folder + os.pathsep + os.environ["PATH"])
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+        return self.routed("signed-in")
+
+    def test_the_account_stays_unnamed(self):
+        settings, routing = self.fake()
+        found = ClaudeBackend().probe(settings, routing, self.tmp)
+        self.assertEqual((found.version, found.facts), ("2.1.358", {
+            "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}))
+
+    def test_who_is_not_signed_in_with_anthropic(self):
+        for auth in ({"loggedIn": False}, {"apiProvider": "bedrock"}, {"loggedIn": "yes"}):
+            settings, routing = self.fake(auth=auth)
+            self.assertRaisesCode("auth_required", ClaudeBackend().probe, settings, routing, self.tmp)
+
+    def test_no_claude(self):
+        settings, routing = self.routed("signed-in")
+        with environment(PATH="/usr/bin:/bin"):
+            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, settings, routing, self.tmp)
+            self.put("bin/claude", "#!/bin/sh\nexit 1\n", 0o755)
+        with environment(PATH=os.path.join(self.tmp, "bin")):
+            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, settings, routing, self.tmp)
+
+    def test_the_quota(self):
+        _, routing = self.fake()
+        self.assertEqual(ClaudeBackend().usage(routing, self.tmp), {"five_hour": 12, "seven_day": 38})
+        _, routing = self.fake(usage={"pad": "z" * (3 * 2**20), "rate_limits": {"five_hour": {"used_percentage": 7.5}}})
+        self.assertEqual(ClaudeBackend().usage(routing, self.tmp), {"five_hour": 7.5})
+
+    def test_a_quota_in_another_form(self):
+        for usage in ({}, {"rate_limits": []}, {"five_hour": 12}, {"rate_limits": {"five_hour": {"utilization": "12"}}}, [1]):
+            _, routing = self.fake(usage=usage)
+            self.assertRaisesCode("api_error", ClaudeBackend().usage, routing, self.tmp)
+
+    def test_no_answer_at_all(self):
+        for name in ("initialize", "get_usage"):
+            _, routing = self.fake(silent=name)
+            with mock.patch.object(claude, "USAGE_SECONDS", 1.0), mock.patch.object(proc, "GRACE", [(2, 1.0), (9, 5.0)]):
+                self.assertRaisesCode("api_error", ClaudeBackend().usage, routing, self.tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

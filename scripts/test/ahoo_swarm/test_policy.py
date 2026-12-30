@@ -1,0 +1,380 @@
+import sys; sys.dont_write_bytecode = True
+import unittest
+
+from _support import REASON, History, TempCase, finding, oid, subject, uid_of
+
+from ahoo_swarm import policy
+from ahoo_swarm.policy import Situation, evaluate, prelaunch, relates
+
+UNIT = {"argv": ["npm", "test"], "required_for": "all"}
+SLOW = {"argv": ["npm", "run", "e2e"], "required_for": "high"}
+HIGH = ("high", ["ci: .github/workflows/ci.yml"])
+
+
+def situation(history, about, **more):
+    more.setdefault("gates", {})
+    more.setdefault("config_oid", oid(77))
+    return Situation(about, history.receipts, history.states, **more)
+
+
+def holds(history, about, **more):
+    return [hold.code for hold in evaluate(situation(history, about, **more)).holds]
+
+
+def amended(tree, was=1, branch="feat/x", **more):
+    """The same work after an amend and a rebase: only the author and the date of its commit are as before."""
+    before = subject(was)["commits"][0]
+    return subject(tree, base=200, branch=branch, commits=[{"sha": oid(1000 + tree), "patch_id": oid(5000 + tree), "key": before["key"]}], **more)
+
+
+class Lineage(unittest.TestCase):
+    def test_what_belongs_together(self):
+        first = subject(1)
+        other_commit = [{"sha": oid(9), "patch_id": oid(9), "key": "9" * 16}]
+        cases = {
+            "the same tree": (subject(1, head=9, branch=None, patch=oid(9), commits=other_commit), True),
+            "a commit on top": (subject(2, branch="b", commits=first["commits"] + other_commit), True),
+            "the same patch elsewhere": (subject(2, branch="b", patch=first["patch_id"], commits=other_commit, files=("z",)), True),
+            "one patch of several": (subject(2, branch="b", commits=other_commit + [dict(first["commits"][0], sha=oid(8), key="8" * 16)], files=("z",)), True),
+            "amended on the same branch": (subject(2, commits=other_commit), True),
+            "amended under a new name": (amended(2, branch="feat/y"), True),
+            "amended without a branch": (amended(2, branch=None), True),
+            "amended for another target": (amended(2, target="refs/remotes/origin/dev"), False),
+            "the same branch and other files": (subject(2, commits=other_commit, files=("z",)), False),
+            "another branch": (subject(2, branch="b", commits=other_commit), False),
+            "nobody knows a branch": (subject(2, branch=None, commits=other_commit), False),
+        }
+        for name, (now, expected) in cases.items():
+            self.assertEqual(relates(first, now), expected, name)
+
+    def test_two_unbound_patches_are_not_the_same(self):
+        other = subject(2, branch="b", patch="unbound", commits=[])
+        self.assertFalse(relates(subject(1, patch="unbound", commits=[]), other))
+
+
+class Votes(unittest.TestCase):
+    """What has to approve, by the risk and the authors."""
+
+    def check(self, expected, *reviews, floor=("routine", []), about=None, **more):
+        history = History()
+        for review in reviews:
+            history.review(subject(1), **review)
+        more.setdefault("gates", {"unit": UNIT} if floor is HIGH else {})
+        if more["gates"]:
+            history.gate(subject(1))
+        self.assertEqual(holds(history, about or subject(1), floor=floor, **more), expected)
+
+    def test_routine(self):
+        self.check(["review_missing"])
+        self.check([], {})
+        self.check([], {"mode": "delta"})
+        self.check([], {"authors": ("claude",)})
+        self.check(["review_missing"], {"mode": "guided", "outcome": "recorded"})
+        self.check([], {"source": "host", "authors": ("claude",)})
+        self.check(["review_missing"], {"source": "host", "authors": ("gemini",)})
+        self.check(["review_missing"], {"unread": ("src/a.py",)})
+        self.check(["review_missing"], {"outcome": "changes_requested"})
+        self.check(["review_missing"], {}, about=subject(2))
+
+    def test_high(self):
+        cli, host = {"risk": "high"}, {"source": "host", "risk": "high"}
+        self.check(["review_missing", "second_family_missing"], floor=HIGH)
+        self.check(["second_family_missing"], cli, floor=HIGH)
+        self.check(["review_missing"], host, floor=HIGH)
+        self.check([], cli, host, floor=HIGH)
+        self.check([], host, cli, floor=HIGH)
+        self.check(["second_family_missing"], cli, dict(host, family="other"), floor=HIGH)
+        self.check(["second_family_missing"], cli, dict(host, family="claude"), floor=HIGH)
+        self.check(["review_missing"], dict(cli, mode="delta"), host, floor=HIGH)
+        self.check(["review_missing"], dict(cli, model=None), host, floor=HIGH)
+        self.check(["second_family_missing"], cli, dict(host, mode="delta"), floor=HIGH)
+
+    def test_both_families_wrote_it(self):
+        history = History()
+        authors = ("claude", "gemini")
+        history.review(subject(1), authors=authors)
+        history.review(subject(1), source="host", authors=authors)
+        history.gate(subject(1))
+        found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT}))
+        self.assertEqual(found.holds, [])
+        self.assertTrue(any(note.startswith("independence: session_only") for note in found.notes))
+
+    def test_an_approval_that_began_elsewhere(self):
+        # A deletion of 386 lines was approved from a later commit, and a target that moved changes the merge base too.
+        self.check(["partial_review", "review_missing"], {"reviewed_from": oid(900)})
+        self.check([], {"reviewed_from": oid(900)}, {})
+        self.check(["partial_review", "review_missing"], {}, about=subject(1, base=200))
+
+    def test_what_nobody_could_read(self):
+        self.check(["coverage_gap"], {"not_checkable": ("logo.png",)})
+        self.check(["coverage_gap"], {"not_checked": ({"surface": "the schema", "reason": "absent", "material": True},)})
+        self.check([], {"not_checked": ({"surface": "the build", "reason": "no shell", "material": False},)})
+        self.check([], {"not_checkable": ("logo.png",)}, {})
+        self.check([], {}, {"not_checkable": ("logo.png",)})
+
+    def test_the_risk_is_the_highest_that_anybody_said(self):
+        history = History()
+        history.review(subject(1), risk="high")
+        found = evaluate(situation(history, amended(2), declared="routine"))
+        self.assertEqual((found.risk, found.reasons), ("high", ["declared: --risk high"]))
+        history.waive(amended(2), "risk_floor")
+        self.assertEqual(evaluate(situation(history, amended(2), floor=HIGH)).risk, "routine")
+        self.assertEqual(evaluate(situation(history, amended(2), floor=HIGH, declared="high")).risk, "high")
+        self.assertEqual(evaluate(situation(history, amended(3), floor=HIGH)).risk, "high", "the waiver ends with its tree")
+
+
+class Findings(unittest.TestCase):
+    def raised(self, **more):
+        """A history in which tree 1 has one finding, and the uid of that."""
+        history = History()
+        review = history.review(subject(1), **dict({"outcome": "changes_requested", "findings": [finding()]}, **more))
+        return history, review["body"]["finding_index"][0]["uid"]
+
+    def open(self, history, about):
+        return "open_blocking" in holds(history, about)
+
+    def test_they_go_with_the_work(self):
+        history, _ = self.raised()
+        self.assertTrue(self.open(history, amended(2)), "amended and rebased")
+        self.assertTrue(self.open(history, amended(2, branch="feat/y")), "on a branch of another name")
+        unrelated = subject(9, branch="z", commits=[{"sha": oid(9), "patch_id": oid(9), "key": "9" * 16}])
+        self.assertFalse(self.open(history, unrelated))
+
+    def test_a_minor_one_and_one_of_a_run_that_failed(self):
+        history = History()
+        history.review(subject(1), findings=[finding(severity="minor")])
+        self.assertEqual(holds(history, subject(1)), [])
+        history, _ = self.raised(outcome="invalid", said="changes_requested")
+        self.assertTrue(self.open(history, subject(1)))
+
+    def test_a_new_approval_of_the_same_tree_closes_nothing(self):
+        history, _ = self.raised()
+        history.review(subject(1))
+        self.assertEqual(holds(history, subject(1)), ["open_blocking"])
+
+    def test_fixed_closes_it_when_the_code_has_changed(self):
+        history, uid = self.raised()
+        history.review(amended(2), mode="delta", dispositions={uid: "fixed"})
+        self.assertEqual(holds(history, amended(2)), [])
+        self.assertTrue(self.open(history, subject(1)), "a revert brings it back")
+        history, uid = self.raised()
+        history.review(subject(1), mode="delta", dispositions={uid: "fixed"})
+        self.assertTrue(self.open(history, subject(1)), "nothing has changed")
+
+    def test_a_rebase_alone_is_no_change(self):
+        history, uid = self.raised()
+        rebased = subject(2, base=200, patch=subject(1)["patch_id"])
+        history.review(rebased, mode="delta", dispositions={uid: "fixed"})
+        self.assertTrue(self.open(history, rebased))
+
+    def test_withdrawn_closes_it_only_with_other_code(self):
+        for blob, expected in ((1, True), (2, False)):
+            history, uid = self.raised()
+            now = subject(2, files=("src/a.py", "src/b.py"), blobs={"src/a.py": blob})
+            history.review(now, mode="delta", dispositions={uid: "withdrawn"})
+            self.assertEqual(self.open(history, now), expected)
+
+    def test_the_last_word_counts_and_that_of_a_failed_run_does_not(self):
+        history, uid = self.raised()
+        history.review(amended(2), mode="delta", dispositions={uid: "fixed"})
+        history.review(amended(3), mode="delta", dispositions={uid: "open"}, outcome="changes_requested")
+        self.assertTrue(self.open(history, amended(3)))
+        history.review(amended(4), mode="delta", dispositions={uid: "fixed"}, outcome="invalid")
+        self.assertTrue(self.open(history, amended(4)))
+        history.review(amended(4), mode="blind", dispositions={uid: "fixed"})
+        self.assertTrue(self.open(history, amended(4)), "a blind run was not asked")
+
+    def test_the_host_has_no_say_over_the_cli(self):
+        history, uid = self.raised()
+        history.review(amended(2), source="host", mode="delta", dispositions={uid: "fixed"})
+        self.assertTrue(self.open(history, amended(2)))
+        history, uid = self.raised(source="host")
+        history.review(amended(2), source="host", mode="delta", dispositions={uid: "fixed"})
+        self.assertFalse(self.open(history, amended(2)))
+
+    def test_a_waiver_names_it(self):
+        history = History()
+        review = history.review(subject(1), outcome="changes_requested", findings=[finding("F1"), finding("F2")])
+        first, second = [entry["uid"] for entry in review["body"]["finding_index"]]
+        history.waive(subject(1), "open_blocking", uids=[first])
+        found = next(hold for hold in evaluate(situation(history, subject(1))).holds if hold.code == "open_blocking")
+        self.assertEqual(found.items, (second,))
+        self.assertIn("%s high src/a.py:1 It breaks" % second, found.text)
+        found = next(hold for hold in evaluate(situation(history, amended(2))).holds if hold.code == "open_blocking")
+        self.assertEqual(found.items, (first, second), "the waiver ends with its tree")
+
+    def test_what_a_delta_run_gets(self):
+        history, uid = self.raised()
+        for about in (subject(1), subject(2, base=200, patch=subject(1)["patch_id"])):
+            self.assertRaises(policy.SwarmError, policy.to_recheck, situation(history, about), "cli")
+        found = policy.to_recheck(situation(history, amended(2)), "cli")
+        self.assertEqual([(row["uid"], row["found_at"], row["counterexample"]) for row in found], [(uid, oid(1001), "x = 0")])
+        self.assertRaises(policy.SwarmError, policy.to_recheck, situation(history, amended(2)), "host")
+        self.assertRaises(policy.SwarmError, policy.to_recheck, situation(History(), amended(2)), "cli")
+        self.assertEqual(uid, uid_of(history.receipts[0], "F1"))
+
+
+class Gates(unittest.TestCase):
+    def check(self, expected, *runs, about=None, floor=("routine", []), gates=None, text=None):
+        history = History()
+        history.review(subject(1))
+        history.review(subject(1), source="host")
+        for run in runs:
+            history.gate(run.pop("about", subject(1)), **run)
+        gates = {"unit": UNIT, "slow": SLOW} if gates is None else gates
+        found = evaluate(situation(history, about or subject(1), floor=floor, gates=gates))
+        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(expected))] if expected else [])
+        if text:
+            self.assertIn(text, (found.holds[0].text if found.holds else "\n".join(found.notes)))
+
+    def test_only_the_declared_gate_on_this_tree_counts(self):
+        self.check(["unit"], text="did not run")
+        self.check([], {})
+        self.check(["unit"], {"argv": ("true",)})
+        self.check(["unit"], {"authority": "ad_hoc"})
+        self.check(["unit"], {"config": oid(78)})
+        self.check(["unit"], {"about": amended(5)})
+
+    def test_the_last_run_decides(self):
+        self.check([], {"outcome": "failed"}, {}, text="gate unit passed after 1 runs that did not")
+        self.check(["unit"], {}, {"outcome": "failed"}, text="ended with failed")
+        self.check(["unit"], {"outcome": "mutated"})
+
+    def test_a_run_on_the_merge_beats_one_on_head(self):
+        self.check(["unit"], {"outcome": "failed", "scope": "merged"}, {}, text="merged tree ended with failed")
+        self.check([], {"outcome": "failed"}, {"scope": "merged"})
+        self.check([], {"outcome": "failed", "scope": "merged", "about": subject(1, tip=150)}, {}, about=subject(1, tip=160))
+
+    def test_high_risk_needs_all_of_them_on_what_will_be_merged(self):
+        slow = {"name": "slow", "argv": ("npm", "run", "e2e")}
+        self.check(["slow"], {}, floor=HIGH)
+        self.check([], {}, dict(slow), floor=HIGH)
+        moved = subject(1, tip=150)
+        self.check(["unit", "slow"], {}, dict(slow), about=moved, floor=HIGH, text="run it with --merged")
+        self.check([], {"scope": "merged", "about": moved}, dict(slow, scope="merged", about=moved), about=moved, floor=HIGH)
+        self.check([], {}, about=moved)
+
+    def test_none_is_declared(self):
+        self.check([], gates={})
+        self.check(["*"], gates={}, floor=HIGH, text="no_base_gates")
+
+    def test_a_waiver_names_them(self):
+        history = History()
+        history.review(subject(1))
+        history.review(subject(1), source="host")
+        history.waive(subject(1), "gates_missing", gates=["unit"])
+        found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT, "slow": SLOW}))
+        self.assertEqual([hold.items for hold in found.holds], [("slow",)])
+        history.waive(subject(1), "gates_missing", gates=["*"])
+        self.assertEqual(holds(history, subject(1), floor=HIGH), [])
+
+
+class Others(unittest.TestCase):
+    def approved(self):
+        history = History()
+        history.review(subject(1))
+        return history
+
+    def test_order_and_everything_at_once(self):
+        history = History()
+        history.review(subject(1), outcome="changes_requested", findings=[finding()], reviewed_from=oid(900))
+        history.review(subject(1), reviewed_from=oid(900), not_checkable=("a.png",))
+        history.start(subject(1))
+        history.add("main_broken", None, {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON})
+        self.assertEqual(holds(history, subject(1), floor=HIGH, corrupt=["x.json"]), [
+            "corrupt_receipt", "active_review_in_flight", "main_broken", "open_blocking", "partial_review", "review_missing",
+            "second_family_missing", "gates_missing"])
+
+    def test_a_run_that_has_not_ended(self):
+        history = self.approved()
+        history.start(amended(2))
+        self.assertEqual(holds(history, subject(1)), ["active_review_in_flight"])
+        history.states[history.receipts[-1]["id"]] = "abandoned"
+        found = evaluate(situation(history, subject(1)))
+        self.assertEqual(found.holds, [])
+        self.assertIn("ended without a result and still counts", found.notes[0])
+
+    def test_a_target_that_is_broken(self):
+        history = self.approved()
+        body = {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON}
+        history.add("main_broken", None, dict(body, target_ref="refs/remotes/origin/dev"))
+        self.assertEqual(holds(history, subject(1)), [])
+        history.add("main_broken", None, body)
+        self.assertEqual(holds(history, subject(1)), ["main_broken"])
+        history.waive(subject(1), "main_broken")
+        self.assertEqual(holds(history, subject(1)), [])
+        history.add("main_broken", None, body)
+        self.assertEqual(holds(history, subject(1)), ["main_broken"], "it broke once more, after the waiver")
+        history.add("main_broken", None, dict(body, action="cleared"))
+        self.assertEqual(holds(history, subject(1)), [])
+
+    def test_a_waiver_is_for_one_tree_and_one_target(self):
+        for hold in ("review_missing", "second_family_missing"):
+            history = History()
+            history.waive(subject(1), hold)
+            self.assertNotIn(hold, holds(history, subject(1), floor=HIGH))
+            self.assertIn(hold, holds(history, amended(2), floor=HIGH))
+            self.assertIn(hold, holds(history, subject(1, target="refs/remotes/origin/dev"), floor=HIGH))
+        history = History()
+        history.review(subject(1), reviewed_from=oid(900), not_checkable=("a.png",))
+        history.waive(subject(1), "partial_review")
+        self.assertEqual(holds(history, subject(1)), ["coverage_gap"])
+        history.waive(subject(1), "coverage_gap")
+        found = evaluate(situation(history, subject(1)))
+        self.assertEqual(found.holds, [])
+        self.assertIn("waived by the user: coverage_gap (%s)" % REASON, found.notes)
+
+    def test_rework(self):
+        history = History()
+        for tree in (1, 2, 3):
+            history.review(amended(tree), outcome="changes_requested", findings=[finding()])
+        history.review(amended(3), outcome="changes_requested", findings=[finding()])
+        self.assertNotIn("rework_cap", holds(history, amended(9)), "three states, one of them twice")
+        history.review(amended(4), outcome="changes_requested", findings=[finding()])
+        self.assertIn("rework_cap", holds(history, amended(9)))
+        history.review(amended(9))
+        self.assertNotIn("rework_cap", holds(history, amended(9)), "this tree is approved")
+        self.assertIn("rework_cap", holds(history, amended(10)))
+        history.waive(amended(9), "rework_cap")
+        self.assertNotIn("rework_cap", holds(history, amended(10)), "a waiver is for one more")
+        history.review(amended(5), outcome="changes_requested", findings=[finding()])
+        self.assertIn("rework_cap", holds(history, amended(10)))
+
+    def test_consent_is_the_last_word(self):
+        history = History()
+        self.assertFalse(policy.has_consent(history.receipts, "claude", "anthropic:api"))
+        for action, expected in (("granted", True), ("revoked", False), ("granted", True)):
+            history.add("consent", None, {"action": action, "backend": "claude", "destination": "anthropic:api"})
+            self.assertEqual(policy.has_consent(history.receipts, "claude", "anthropic:api"), expected)
+        self.assertFalse(policy.has_consent(history.receipts, "claude", "gateway:https://g.example"))
+
+
+class Prelaunch(TempCase):
+    def test_what_would_be_wasted(self):
+        history = History()
+        self.assertEqual(prelaunch(situation(history, subject(1)), "cli"), "routine")
+        self.assertRaisesCode("corrupt_receipt", prelaunch, situation(history, subject(1), corrupt=["x"]), "cli")
+        run = history.start(subject(1))
+        self.assertRaisesCode("active_review_in_flight", prelaunch, situation(history, subject(1)), "cli")
+        self.assertEqual(prelaunch(situation(history, subject(1)), "host"), "routine")
+        self.assertEqual(prelaunch(situation(history, amended(2)), "cli"), "routine")
+        history.states[run["id"]] = "abandoned"
+        self.assertRaisesCode("run_cap", prelaunch, situation(history, subject(1), run_cap=1), "cli")
+        history.waive(subject(1), "run_cap")
+        self.assertEqual(prelaunch(situation(history, amended(2), run_cap=1), "cli"), "routine")
+        for tree in (1, 2, 3, 4):
+            history.review(amended(tree), outcome="changes_requested", findings=[finding()])
+        self.assertRaisesCode("rework_cap", prelaunch, situation(history, amended(9)), "cli")
+
+    def test_high_risk_needs_somebody_who_can_give_the_second_vote(self):
+        for family, code in ((None, 1), ("claude", 1), ("gemini", 0)):
+            history = History()
+            now = situation(history, subject(1), floor=HIGH, host_family=family)
+            if code:
+                self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, now, "cli")
+                history.review(subject(1), source="host")
+            self.assertEqual(prelaunch(now, "cli"), "high")
+
+
+if __name__ == "__main__":
+    unittest.main()

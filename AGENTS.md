@@ -174,8 +174,8 @@ plugin whose `policy` installs it by default is always refused.
 - **Add or edit a local plugin**: create `plugins/<plugin>/` with manifests for
   the tools it targets (all three by default, or declare
   `{ "name": "<plugin>", "targets": ["antigravity"] }` in `local` of
-  `repos.json` for a tool-specific plugin such as `ahoo-claude-swarm`), then run
-  `npm run build`. Each skill ends with where to
+  `repos.json` for a tool-specific plugin such as `ahoo-claude-swarm` or
+  `ahoo-swarm`), then run `npm run build`. Each skill ends with where to
   report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`), and every
   change of it has an entry in `experiments/<skill>/results.json`
   ([how](experiments/README.md)); tests hold both. A local plugin also has to be
@@ -248,6 +248,7 @@ npm test
 git diff --check --merge-base origin/main -- . ':(exclude)plugins'
 git diff --check --merge-base origin/main -- plugins/ahoo-agent-skills
 git diff --check --merge-base origin/main -- plugins/ahoo-claude-swarm
+git diff --check --merge-base origin/main -- plugins/ahoo-swarm
 ```
 
 `.github/workflows/ci.yml` runs the same on every pull request and push to

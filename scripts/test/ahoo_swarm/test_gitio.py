@@ -1,0 +1,203 @@
+import sys; sys.dont_write_bytecode = True
+import os
+import subprocess
+import unittest
+
+from _support import RepoCase, clean_env, environment
+
+from ahoo_swarm import gitio
+
+
+class Identity(RepoCase):
+    def id_of(self, url, aliases=None):
+        self.git("config", "remote.origin.url", url)
+        return gitio.repo_id(gitio.open_repo(self.repo), aliases or {})[0]
+
+    def test_every_way_to_reach_a_repository_gives_one_id(self):
+        for url in (
+            "https://github.com/Team/App.git", "https://github.com/team/app", "https://github.com:443/team/app.git/", "http://github.com/team/app",
+            "git@github.com:Team/App.git", "github.com:team/app", "ssh://git@github.com/team/app.git", "ssh://git@github.com:22/team/app",
+            "ssh://git@ssh.github.com:443/team/app.git", "git://github.com/team/app.git", "https://user:pass@github.com/team/app.git",
+        ):
+            self.assertEqual(self.id_of(url), "github.com/team/app", url)
+
+    def test_a_port_that_is_not_usual_belongs_to_the_id_and_an_alias_stands_for_a_host(self):
+        self.assertEqual(self.id_of("https://git.example.com:8443/a/b"), "git.example.com:8443/a/b")
+        self.assertEqual(self.id_of("ssh://git@git.example.com:2222/a/b"), "git.example.com/a/b")
+        self.assertEqual(self.id_of("work:a/b.git", {"Work": "GitHub.com"}), "github.com/a/b")
+
+    def test_the_users_own_names_for_a_url_count(self):
+        config = self.put("gitconfig", '[url "https://github.com/"]\n\tinsteadOf = gh:\n')
+        with environment(GIT_CONFIG_GLOBAL=config):
+            self.assertEqual(self.id_of("gh:team/app"), "github.com/team/app")
+
+    def test_a_password_is_never_shown(self):
+        secret = "hunter" + "2hunter2"
+        self.git("config", "remote.origin.url", "https://me:%s@git.example.com/team/app.git" % secret)
+        ran = self.swarm("verify", "--json")
+        self.assertNotIn(secret, ran.out + ran.err)
+        ran = self.swarm("doctor")
+        self.assertNotIn(secret, ran.out + ran.err)
+        self.assertIn("git.example.com/team/app", ran.out)
+
+    def test_a_remote_on_this_computer_and_none_at_all(self):
+        local = self.id_of(os.path.join(self.tmp, "origin.git"))
+        self.assertRegex(local, r"\Alocal/[0-9a-f]{16}\Z")
+        self.assertEqual(self.id_of("../origin.git"), local)
+        self.assertEqual(self.id_of("file://" + os.path.join(self.tmp, "origin.git")), local)
+        self.git("config", "--unset", "remote.origin.url")
+        name, warning = gitio.repo_id(gitio.open_repo(self.repo), {})
+        self.assertRegex(name, r"\Aoriginless/[0-9a-f]{16}\Z")
+        self.assertIn("no remote origin", warning)
+        self.assertIn("no remote origin", self.swarm("verify").err)
+
+
+class Refused(RepoCase):
+    def test_a_shallow_clone(self):
+        shallow = os.path.join(self.tmp, "shallow")
+        self.git("clone", "-q", "--depth", "1", "--branch", "feat/x", "file://" + self.repo, shallow)
+        self.assertRaisesCode("repo_shallow", gitio.open_repo, shallow)
+
+    def test_replaced_commits_and_grafts(self):
+        self.git("replace", "HEAD", "HEAD^")
+        self.assertRaisesCode("repo_replaced", gitio.open_repo, self.repo)
+        self.git("replace", "-d", "HEAD")
+        gitio.open_repo(self.repo)
+        self.put(os.path.join(self.repo, ".git/info/grafts"), self.git("rev-parse", "HEAD") + "\n")
+        self.assertRaisesCode("repo_replaced", gitio.open_repo, self.repo)
+
+    def test_two_merge_bases_and_none(self):
+        one = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        two = self.commit("other", {"b.txt": "b\n"})
+        self.git("merge", "-q", "--no-edit", one)
+        self.publish()
+        self.git("checkout", "-q", "feat/x")
+        self.git("merge", "-q", "--no-edit", two)
+        self.commit("more", {"c.txt": "c\n"})
+        repo = gitio.open_repo(self.repo)
+        self.assertIn("2 merge bases", str(self.assertRaisesCode("ambiguous_merge_base", gitio.load_subject, repo, None)))
+        self.git("checkout", "-q", "--orphan", "alone")
+        self.commit("alone")
+        self.assertRaisesCode("ambiguous_merge_base", gitio.load_subject, repo, None)
+
+    def test_nothing_changed_and_no_target(self):
+        repo = gitio.open_repo(self.repo)
+        self.publish()
+        self.assertRaisesCode("empty_change", gitio.load_subject, repo, None)
+        self.assertRaisesCode("usage", gitio.load_subject, repo, "nowhere")
+        self.assertRaisesCode("usage", gitio.open_repo, self.tmp)
+
+
+class Change(RepoCase):
+    change = {"src/app.py": "def one():\n    return 2\n", "new.txt": "n\n", "README.md": None}
+
+    def subject(self, base=None, cwd=None):
+        return gitio.load_subject(gitio.open_repo(cwd or self.repo), base).data
+
+    def test_what_it_is(self):
+        found = self.subject()
+        self.assertEqual(found["target_ref"], "refs/remotes/origin/main")
+        self.assertEqual((found["branch"], found["merge_base"]), ("feat/x", self.git("rev-parse", "main")))
+        self.assertEqual([(c["path"], c["status"]) for c in found["changed"]], [("README.md", "D"), ("new.txt", "A"), ("src/app.py", "M")])
+        self.assertIsNone(found["changed"][0]["new_oid"])
+        self.assertIsNone(found["changed"][1]["old_oid"])
+        self.assertRegex(found["patch_id"], r"\A[0-9a-f]{40}\Z")
+        self.assertEqual([c["patch_id"] for c in found["commits"]], [found["patch_id"]])
+
+    def test_the_same_from_a_directory_below(self):
+        self.assertEqual(self.subject(cwd=os.path.join(self.repo, "docs")), self.subject())
+
+    def test_the_target_by_its_names(self):
+        self.git("branch", "develop", "main")
+        for name, ref in {"main": "refs/remotes/origin/main", "origin/main": "refs/remotes/origin/main", "develop": "refs/heads/develop",
+                          "refs/heads/main": "refs/heads/main"}.items():
+            self.assertEqual(self.subject(name)["target_ref"], ref)
+        self.git("symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+        self.assertEqual(self.subject()["target_ref"], "refs/remotes/origin/main")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.assertRaisesCode("usage", self.subject)
+
+    def test_a_rebase_and_an_amend_keep_what_ties_them_together(self):
+        before = self.subject()
+        self.on_target({"other.txt": "o\n"})
+        self.git("rebase", "-q", "origin/main")
+        rebased = self.subject()
+        self.assertNotEqual(rebased["head_tree"], before["head_tree"])
+        self.assertEqual(rebased["patch_id"], before["patch_id"])
+        self.commit("changed", {"src/app.py": "def one():\n    return 3\n"}, amend=True, GIT_COMMITTER_DATE="2026-02-02T00:00:00Z")
+        amended = self.subject()
+        self.assertNotEqual(amended["patch_id"], before["patch_id"])
+        self.assertEqual([c["key"] for c in amended["commits"]], [c["key"] for c in before["commits"]])
+
+    def test_the_environment_and_the_settings_change_nothing(self):
+        right = self.subject()
+        other = os.path.join(self.tmp, "other")
+        os.mkdir(other)
+        self.git("init", "-q", cwd=other)
+        config = self.put("gitconfig", "[diff]\n\tnoprefix = true\n\talgorithm = patience\n\tcontext = 9\n\torderFile = %s\n" % self.put("order", "src/*\n"))
+        for key, value in {"diff.renames": "true", "diff.mnemonicPrefix": "true", "diff.external": "false", "core.quotePath": "false", "log.showSignature": "true"}.items():
+            self.git("config", key, value)
+        with environment(GIT_DIR=os.path.join(other, ".git"), GIT_WORK_TREE=other, GIT_INDEX_FILE="/nowhere", GIT_CONFIG_GLOBAL=config,
+                         GIT_EXTERNAL_DIFF="false", GIT_DIFF_OPTS="-u0", GIT_OBJECT_DIRECTORY="/nowhere", GIT_CONFIG_COUNT="1",
+                         GIT_CONFIG_KEY_0="diff.context", GIT_CONFIG_VALUE_0="1"):
+            self.assertEqual(self.subject(), right)
+
+    def test_no_patch_id_stands_for_a_diff_with_a_nul(self):
+        self.commit("nul", {".gitattributes": "*.dat diff\n", "a.dat": b"a\0b\n"})
+        found = self.subject()
+        self.assertEqual(found["patch_id"], "unbound")
+        self.assertEqual({c["patch_id"] for c in found["commits"]}, {None})
+        self.assertRegex(found["diff_digest"], r"\A[0-9a-f]{64}\Z")
+
+    def test_a_name_that_is_no_utf8_goes_through_a_receipt(self):
+        from ahoo_swarm.base import canonical, parse_json
+        raw = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.repo, input=b"x\n", stdout=subprocess.PIPE, env=clean_env()).stdout.strip()
+        subprocess.run(["git", "update-index", "--index-info"], cwd=self.repo, input=b"100644 " + raw + b"\tb\xff.txt\n", check=True, env=clean_env())
+        self.git("commit", "-q", "-m", "odd")
+        found = self.subject()
+        self.assertIn("b\udcff.txt", [c["path"] for c in found["changed"]])
+        self.assertEqual(parse_json(canonical(found)), found)
+
+
+class Clean(RepoCase):
+    def dirt(self):
+        return gitio.dirt(self.repo)
+
+    def test_untracked_changed_and_hidden_files_are_seen(self):
+        self.assertEqual(self.dirt(), "")
+        path = self.put(os.path.join(self.repo, "docs/new.txt"), "x")
+        self.assertIn("1 paths", self.dirt())
+        os.unlink(path)
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            self.git("update-index", flag, "src/app.py")
+            self.put(os.path.join(self.repo, "src/app.py"), "hidden\n")
+            self.assertIn("src/app.py", self.dirt())
+            self.git("update-index", flag.replace("--", "--no-"), "src/app.py")
+            self.git("checkout", "-q", "--", "src/app.py")
+        self.git("config", "status.showUntrackedFiles", "no")
+        self.put(os.path.join(self.repo, "new.txt"), "x")
+        self.assertNotEqual(self.dirt(), "")
+
+    def test_what_the_user_ignores_everywhere_does_not_count(self):
+        self.put(os.path.join(self.repo, "a.swp"), "x")
+        self.assertNotEqual(self.dirt(), "")
+        config = self.put("gitconfig", "[core]\n\texcludesFile = %s\n" % self.put("ignore", "*.swp\n"))
+        with environment(GIT_CONFIG_GLOBAL=config):
+            self.assertEqual(self.dirt(), "")
+
+
+class Objects(RepoCase):
+    def test_a_file_of_a_commit(self):
+        self.assertEqual(gitio.base_file(self.repo, "main", "README.md")[1], b"# App\n")
+        self.assertIsNone(gitio.base_file(self.repo, "main", "nothing"))
+        self.assertRaisesCode("repo_config_invalid", gitio.base_file, self.repo, "main", "docs")
+
+    def test_an_object_that_is_not_here(self):
+        with gitio.Blobs(self.repo) as blobs:
+            self.assertEqual(blobs.read(self.git("rev-parse", "main:README.md")), b"# App\n")
+            self.assertRaisesCode("object_missing", blobs.read, "0" * 39 + "1")
+
+
+if __name__ == "__main__":
+    unittest.main()

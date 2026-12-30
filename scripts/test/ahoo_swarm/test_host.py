@@ -1,0 +1,168 @@
+import sys; sys.dont_write_bytecode = True
+import json
+import os
+import unittest
+
+from _support import RepoCase, finding, report, tree_hash
+
+FAMILY = ("--host-family", "gemini", "--host-model", "a-model")
+
+
+class Host(RepoCase):
+    """A second family of models looks at a snapshot, and brings back a report."""
+
+    change = {"src/app.py": "def one():\n    return 2\n", "src/b.py": "b\n"}
+
+    def export(self, *args, author="claude", code=0, **options):
+        self.view = os.path.join(self.tmp, "view-%d" % len(os.listdir(self.tmp)))
+        ran = self.ok("review", "--author", author, "--export-view", self.view, "--json", *args, code=code, **options)
+        self.run_id = ran.result()["run_id"] if not code else None
+        return ran
+
+    def answer(self, text=None, **more):
+        """The report as the critic of the host gives it, for the snapshot that was exported last."""
+        with open(os.path.join(self.view, "index.json"), encoding="utf-8") as handle:
+            index = json.load(handle)
+        value = report(**dict({"token": index["view_token"], "files": [change["path"] for change in index["changed"]]}, **more))
+        return self.put("report.json", (text or "%s").replace("%s", json.dumps(value)))
+
+    def bring(self, code=0, run=None, family=FAMILY, **more):
+        return self.ok("review", "--import-host-report", self.answer(**more), "--run", run or self.run_id, *family, code=code)
+
+    def test_out_and_back(self):
+        ran = self.export()
+        self.assertEqual((ran.done["outcome"], ran.result()["view_path"]), ("exported", self.view))
+        self.assertTrue(os.path.isfile(os.path.join(self.view, "files", "src", "b.py")))
+        self.assertEqual(self.receipts().states, {self.run_id: "running"})
+        self.assertIn("active_review_in_flight", self.ok("verify", code=20).out)
+        self.assertEqual(self.bring().done["outcome"], "approved")
+        self.assertFalse(os.path.exists(self.view))
+        body = self.receipts().of("review")[0]["body"]
+        self.assertEqual({key: body[key] for key in ("source", "family", "observed_model", "read_evidence", "cost_usd", "cleanup", "log_path")}, {
+            "source": "host", "family": "gemini", "observed_model": "a-model", "read_evidence": "self_report", "cost_usd": None, "cleanup": "not_applicable", "log_path": None})
+        self.ok("verify")
+
+    def test_a_family_that_wrote_it_does_not_approve_it(self):
+        self.export(author="gemini")
+        self.bring()
+        self.assertIn("review_missing", self.ok("verify", code=20).out)
+
+    def test_both_votes_on_a_change_of_high_risk(self):
+        self.on_target({".ahoo-swarm.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.trust()
+        self.fake_claude()
+        self.export()
+        self.bring()
+        self.assertIn("review_missing", self.ok("verify", code=20).out)
+        self.ok("review", "--author", "claude")
+        self.ok("gate", "--id", "unit")
+        self.assertIn("risk:   high", self.ok("verify").out)
+
+    def test_the_forms_of_an_answer(self):
+        for text in ("```json\n%s\n```\n", "Here it is:\n\n```\n%s\n```\nThat is all.", "\n %s \n"):
+            self.export()
+            self.bring(text=text)
+        self.export()
+        for text in ("no json", "```json\n%s\n```\n```json\n{}\n```", '{"more": 1, "report": %s}'):
+            self.assertEqual(self.bring(code=70, text=text).error, "schema_invalid")
+        self.assertEqual(self.receipts().states[self.run_id], "running", "it can be asked for again")
+        self.bring()
+
+    def test_an_answer_about_another_snapshot(self):
+        self.export()
+        ran = self.bring(code=70, token="1" * 32)
+        self.assertEqual((ran.error, ran.done["receipt"]), ("token_mismatch", None))
+        self.assertTrue(os.path.isdir(self.view))
+
+    def test_each_run_takes_one_report(self):
+        self.export()
+        path = self.answer()
+        call = ("review", "--import-host-report", path, "--run", self.run_id, *FAMILY)
+        self.ok(*call)
+        count = len(self.receipts().receipts)
+        self.assertEqual(self.ok(*call, code=64).error, "usage")
+        self.assertEqual(self.ok(*call[:4], "s-" + "0" * 16, *FAMILY, code=64).error, "usage")
+        self.assertEqual(len(self.receipts().receipts), count)
+
+    def test_it_is_about_what_was_exported_wherever_head_is(self):
+        self.export()
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        self.commit("later", {"c.txt": "c\n"})
+        self.bring()
+        self.assertEqual(self.receipts().of("review")[0]["subject"]["head_tree"], tree)
+        self.assertIn("review_missing", self.ok("verify", code=20).out)
+
+    def test_a_file_that_the_report_does_not_name(self):
+        self.export()
+        ran = self.bring(code=70, files=["src/app.py"])
+        self.assertEqual((ran.error, self.receipts().of("review")[0]["body"]["outcome"]), ("unread_files", "invalid"))
+        self.assertIn("src/b.py", ran.err)
+        self.assertFalse(os.path.exists(self.view))
+        self.export()
+        self.bring(files=["files/src/app.py", "./src/b.py"])
+
+    def test_the_time_is_over(self):
+        self.export()
+        from ahoo_swarm.receipts import Store, digest_of
+        folder = os.path.join(Store("git.example.com/team/app").folder, "receipts")
+        path = os.path.join(folder, os.listdir(folder)[0])
+        with open(path, encoding="utf-8") as handle:
+            receipt = json.load(handle)
+        receipt["body"]["deadline_ns"] = 1
+        receipt["digest"] = digest_of(receipt)
+        self.put(path, json.dumps(receipt), 0o600)
+        ran = self.bring(code=64)
+        self.assertIn("export again", ran.err)
+        self.assertIn("ended without a result", self.ok("verify", code=20).out)
+
+    def test_its_findings_block_and_a_later_look_settles_them(self):
+        self.export()
+        ran = self.bring(code=10, verdict="changes_requested", findings=[finding(file="src/b.py")])
+        self.assertEqual(ran.done["outcome"], "changes_requested")
+        uid = self.receipts().of("review")[0]["body"]["finding_index"][0]["uid"]
+        self.commit("fix", {"src/b.py": "better\n"})
+        self.export("--delta")
+        with open(os.path.join(self.view, "prior.json"), encoding="utf-8") as handle:
+            self.assertEqual([row["uid"] for row in json.load(handle)], [uid])
+        self.assertEqual(self.bring(code=70).error, "schema_invalid")
+        self.bring(dispositions={uid: "fixed"})
+        self.ok("verify")
+
+    def test_where_it_may_be_written(self):
+        for place in (self.tmp, os.path.join(self.repo, "view"), os.path.join(self.repo, ".git", "view"), os.path.join(self.tmp, "none", "view")):
+            before = tree_hash(self.tmp)
+            self.assertEqual(self.ok("review", "--author", "claude", "--export-view", place, code=64).error, "usage", place)
+            self.assertEqual(tree_hash(self.tmp), before)
+
+    def test_what_does_not_go_out(self):
+        self.trust(host={"enabled": False})
+        self.assertEqual(self.export(code=22).error, "independent_reviewer_unavailable")
+        self.trust(review={"run_cap": 1})
+        self.put("secret.txt", "gl" + "pat-" + "aZ3kP9qL2mX7vB5nR8tY")
+        self.assertEqual(self.export("--task", "../secret.txt", code=20).error, "pre_disclosure_secret")
+        self.assertFalse(os.path.exists(self.view))
+        self.assertEqual(self.receipts().receipts, [])
+        self.export()
+        self.commit("more", {"c.txt": "c\n"})
+        self.assertEqual(self.export(code=21).error, "run_cap")
+        self.assertFalse(os.path.exists(self.view))
+
+    def test_a_snapshot_that_somebody_has_replaced(self):
+        self.export()
+        self.put(os.path.join(self.view, ".ahoo-swarm-view"), "s-" + "0" * 16)
+        self.bring()
+        self.assertTrue(os.path.isdir(self.view), "only the one of this run is deleted")
+
+    def test_calls_that_are_wrong(self):
+        self.export()
+        path = self.answer()
+        for args in (("--run", self.run_id), FAMILY, ("--run", self.run_id, *FAMILY, "--author", "human"), ("--run", self.run_id, *FAMILY, "--delta"),
+                     ("--run", self.run_id, "--host-family", "human")):
+            self.assertEqual(self.ok("review", "--import-host-report", path, *args, code=64).error, "usage", args)
+        self.assertEqual(self.export("--model", "opus", code=64).error, "usage")
+
+
+if __name__ == "__main__":
+    unittest.main()

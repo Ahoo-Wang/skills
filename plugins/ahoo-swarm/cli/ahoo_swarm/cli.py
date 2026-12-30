@@ -1,0 +1,287 @@
+from __future__ import annotations
+# The commands. Whatever happens, the last line on stdout is AHOO_SWARM_DONE with what came of it, and only this module
+# writes it.
+
+import argparse
+import json
+import os
+import signal
+import sys
+
+from ahoo_swarm import base, config, doctor, gate, gitio, policy, review, risk, waive
+from ahoo_swarm.base import FAMILIES, OK, SwarmError, printable, say
+from ahoo_swarm.receipts import Store
+
+COMMANDS = ("doctor", "review", "gate", "verify", "waive", "consent", "main-broken")
+EXITS = {"changes_requested": base.CHANGES, "redesign_required": base.CHANGES}
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+class Parser(argparse.ArgumentParser):
+    """Says what is wrong as every other error, so that the DONE line comes after it."""
+
+    def error(self, message):
+        raise SwarmError("author_missing" if "--author" in message and "required" in message else "usage", message)
+
+
+def _parsers() -> dict:
+    parsers = {name: Parser(prog="swarm.py " + name, allow_abbrev=False, add_help=False) for name in COMMANDS}
+    for name in ("doctor", "review", "verify"):
+        parsers[name].add_argument("--json", action="store_true", help="one line with the result before the last line")
+    for name in ("review", "gate", "verify", "waive", "main-broken"):
+        parsers[name].add_argument("--base", metavar="REF", help="the branch that the change goes to")
+    parsers["doctor"].add_argument("--live", action="store_true", help="ask Claude Code for the quota, at no cost")
+    for name in ("review", "verify"):
+        parsers[name].add_argument("--risk", choices=risk.LEVELS, help="raises the risk, and never lowers it")
+    add = parsers["review"].add_argument
+    add("--author", action="append", choices=FAMILIES, metavar="FAMILY", help="who wrote the change: %s" % ", ".join(FAMILIES))
+    add("--backend", choices=("claude",), default="claude")
+    add("--model")
+    add("--effort", choices=EFFORTS)
+    for name in ("--task", "--contract"):
+        add(name, metavar="FILE")
+    add("--attach", metavar="FILE", action="append", default=[])
+    add("--prompt", metavar="FILE", help="ask for something besides; such a run cannot approve")
+    add("--delta", action="store_true", help="check whether open findings are settled")
+    add("--max-usd", type=float, metavar="N")
+    add("--export-view", metavar="DIR")
+    add("--import-host-report", metavar="FILE")
+    add("--run", metavar="s-ID")
+    add("--host-family", choices=("claude", "gemini", "openai"))
+    add("--host-model", metavar="NAME")
+    parsers["gate"].add_argument("--id", required=True)
+    parsers["gate"].add_argument("--merged", action="store_true", help="test the merge with the target")
+    for name in ("review", "gate"):
+        parsers[name].add_argument("--timeout", type=int, metavar="SEC")
+    add = parsers["waive"].add_argument
+    add("--hold", required=True, metavar="CODE")
+    add("--reason", required=True)
+    add("--finding", action="append", default=[], metavar="UID")
+    add("--gate", action="append", default=[], metavar="ID")
+    parsers["consent"].add_argument("action", choices=("grant", "revoke", "status"))
+    parsers["consent"].add_argument("--backend", choices=("claude",), default="claude")
+    parsers["main-broken"].add_argument("action", choices=("arm", "clear", "status"))
+    parsers["main-broken"].add_argument("--reason")
+    return parsers
+
+
+def _parse(argv: list) -> argparse.Namespace:
+    command = argv[0]
+    own, rest = argv[1:], None
+    if command == "gate" and "--" in own:
+        cut = own.index("--")
+        own, rest = own[:cut], own[cut + 1:]
+        if not rest:
+            raise SwarmError("usage", "there is no command behind --")
+    args = _parsers()[command].parse_args(own)
+    args.command, args.argv, args.rest = command, argv, rest
+    if getattr(args, "timeout", None) is not None and not 1 <= args.timeout <= 14400:
+        raise SwarmError("usage", "--timeout is 1 to 14400 seconds")
+    return args
+
+
+def _place(settings_needed: bool = False) -> review.Place:
+    """This repository and its receipts, without looking at the change."""
+    settings = config.load_user_config(settings_needed)
+    repo = gitio.open_repo(os.getcwd())
+    name, warning = gitio.repo_id(repo, settings["host_aliases"])
+    if warning:
+        say("ahoo-swarm: note: " + warning)
+    return review.Place(repo, Store(name), settings)
+
+
+def _look(place: review.Place, args) -> review.Place:
+    """Add the change and all that is known about it."""
+    place.subject = gitio.load_subject(place.repo, args.base)
+    subject, host = place.subject.data, place.config["host"]
+    declared = config.load_repo_config(gitio.base_file(place.repo.root, subject["target_tip"], config.REPO_CONFIG))
+    ledger = place.store.load()
+    place.situation = policy.Situation(
+        subject=subject, receipts=ledger.receipts, states=ledger.states, corrupt=ledger.corrupt,
+        floor=risk.diff_risk_floor(gitio.risk_changes(place.repo, place.subject), declared.high_risk_paths),
+        declared=getattr(args, "risk", None), gates=declared.gates, config_oid=declared.oid,
+        run_cap=place.config["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
+    )
+    return place
+
+
+def _has_terminal() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+# Each command gives (outcome, path of its receipt or None, what --json shows or None).
+
+
+def _doctor(args) -> tuple:
+    report = doctor.examine(os.getcwd(), _has_terminal(), args.live)
+    if args.json:
+        _print_json(report.facts)
+    else:
+        _show(doctor.render(report))
+    if report.problem:
+        raise report.problem
+    return "ok", None, None
+
+
+def _order(args, place: review.Place) -> review.Order:
+    if not args.author:
+        raise SwarmError("author_missing", "say with --author who wrote the change: %s" % ", ".join(FAMILIES))
+    if args.prompt and args.delta:
+        raise SwarmError("usage", "--prompt and --delta do not go together")
+    if args.max_usd is not None and not 0 < args.max_usd < 10000:
+        raise SwarmError("usage", "--max-usd has to be more than 0")
+    claude = place.config["claude"] or config.CLAUDE
+    return review.Order(
+        authors=sorted(set(args.author)), mode="delta" if args.delta else "guided" if args.prompt else "blind", backend=args.backend,
+        model=args.model or claude["model"], effort=args.effort or claude["effort"],
+        max_usd=args.max_usd if args.max_usd is not None else claude["max_budget_usd"],
+        seconds=args.timeout or claude["timeout_sec"],
+        inputs=review.read_inputs(args.task, args.contract, args.attach, args.prompt),
+    )
+
+
+def _import(args) -> review.Done:
+    if not args.run or not args.host_family:
+        raise SwarmError("usage", "--import-host-report needs --run and --host-family")
+    others = (args.author, args.base, args.risk, args.model, args.effort, args.task, args.contract, args.attach, args.prompt, args.delta)
+    if any(others) or args.export_view:
+        raise SwarmError("usage", "--import-host-report goes with --run, --host-family and --host-model, and nothing else")
+    return review.import_report(_place(), args.import_host_report, args.run, args.host_family, args.host_model)
+
+
+def _review(args) -> tuple:
+    if args.import_host_report:
+        done = _import(args)
+    elif args.run or args.host_family or args.host_model:
+        raise SwarmError("usage", "--run, --host-family and --host-model go with --import-host-report")
+    elif args.export_view:
+        if args.prompt or args.model or args.effort:
+            raise SwarmError("usage", "--prompt, --model and --effort are not for a snapshot of the host")
+        place = _place()
+        order = _order(args, place)
+        order.model = order.effort = None
+        done = review.export(_look(place, args), order, args.export_view)
+    else:
+        place = _place(settings_needed=True)
+        order = _order(args, place)
+        routing = config.route(place.config["claude"], os.environ, _has_terminal())
+        done = review.run(_look(place, args), order, routing)
+    if not args.json:
+        _show(review.describe(done))
+    keys = ("run_id", "outcome", "coverage", "finding_index", "report", "cost_usd", "observed_model", "deadline_ns", "view_path")
+    return done.outcome, done.receipt, {key: done.body[key] for key in keys if key in done.body}
+
+
+def _gate(args) -> tuple:
+    place = _look(_place(), args)
+    outcome, path = gate.run(place.repo, place.store, place.situation, gate.Order(args.id, args.rest, args.merged, args.timeout))
+    return outcome, path, None
+
+
+def _verify(args) -> tuple:
+    place = _look(_place(), args)
+    found, subject = policy.evaluate(place.situation), place.subject.data
+    result = {
+        "head_sha": subject["head_sha"], "head_tree": subject["head_tree"], "target_ref": subject["target_ref"],
+        "target_tip": subject["target_tip"], "risk": found.risk, "reasons": found.reasons, "notes": found.notes,
+        "holds": [{"code": hold.code, "text": hold.text, "items": list(hold.items), "waivable": hold.code in policy.WAIVABLE} for hold in found.holds],
+    }
+    if args.json:
+        _print_json(result)
+    else:
+        rows = ["change: %s onto %s (%s, as it was fetched last)" % (subject["head_sha"][:12], subject["target_ref"], subject["target_tip"][:12]),
+                "risk:   %s" % "; ".join([found.risk] + found.reasons[:8])]
+        rows += ["note:   " + note for note in found.notes]
+        rows += ["hold:   %s: %s" % (hold.code, hold.text) for hold in found.holds]
+        _show("\n".join(rows))
+    if found.holds:
+        raise SwarmError(found.holds[0].code, "%d holds: %s" % (len(found.holds), ", ".join(hold.code for hold in found.holds)))
+    return "ok", None, None
+
+
+def _waive(args) -> tuple:
+    place = _look(_place(), args)
+    return "recorded", waive.waive(
+        place.store, place.situation, args.argv, place.repo.root, args.hold, args.reason, args.finding, args.gate), None
+
+
+def _consent(args) -> tuple:
+    place = _place(settings_needed=True)
+    destination = config.destination(place.config["claude"])
+    if args.action == "status":
+        given = policy.has_consent(place.store.load().receipts, args.backend, destination)
+        print("%s: %s" % (destination, "granted" if given else "not granted"))
+        return "ok", None, None
+    return "recorded", waive.consent(place.store, args.argv, place.repo.root, args.action, args.backend, destination), None
+
+
+def _main_broken(args) -> tuple:
+    place = _place()
+    target_ref, _ = gitio.resolve_target(place.repo, args.base)
+    if args.action != "status":
+        return "recorded", waive.main_broken(place.store, args.action, target_ref, args.reason), None
+    said = [r["body"] for r in place.store.load().of("main_broken") if r["body"]["target_ref"] == target_ref][-1:]
+    _show("%s: %s" % (target_ref, "%s (%s)" % (said[0]["action"], said[0]["reason"]) if said else "nothing is known against it"))
+    return "ok", None, None
+
+
+RUN = {
+    "doctor": _doctor, "review": _review, "gate": _gate, "verify": _verify, "waive": _waive, "consent": _consent,
+    "main-broken": _main_broken,
+}
+
+
+def _show(text: str) -> None:
+    """Print for people. A model wrote parts of it, and none of these may look like our last line."""
+    print(printable(text).replace("\nAHOO_SWARM_DONE", "\n  AHOO_SWARM_DONE"))
+
+
+def _print_json(value) -> None:
+    print(json.dumps(value, separators=(",", ":"), ensure_ascii=True))
+
+
+def _interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def _help(argv: list) -> None:
+    name = next((word for word in argv if word in COMMANDS), None)
+    print(_parsers()[name].format_help() if name else "swarm.py COMMAND ...\ncommands: %s" % ", ".join(COMMANDS))
+
+
+def _dispatch(argv: list) -> tuple:
+    """(outcome, retryable, exit, receipt) of a command. Every way out of it comes back here."""
+    try:
+        if {"-h", "--help"}.intersection(argv[:2]):
+            _help(argv[:2])
+            return "ok", False, OK, None
+        if not argv or argv[0] not in COMMANDS:
+            raise SwarmError("usage", "the first argument is one of: %s" % ", ".join(COMMANDS))
+        args = _parse(argv)
+        outcome, receipt, result = RUN[args.command](args)
+        if result is not None and args.json:
+            _print_json(result)
+        return outcome, False, EXITS.get(outcome, OK), receipt
+    except KeyboardInterrupt:
+        error = SwarmError("interrupted", "stopped by a signal")
+    except SwarmError as caught:
+        error = caught
+    except Exception as caught:
+        # Only where it happened: the text of an exception may quote what was read.
+        last = caught.__traceback__
+        while last.tb_next:
+            last = last.tb_next
+        where = "%s:%d" % (os.path.basename(last.tb_frame.f_code.co_filename), last.tb_lineno)
+        error = SwarmError("internal", "%s in %s" % (type(caught).__name__, where))
+    say("ahoo-swarm: error[%s]: %s" % (error.code, error))
+    return error.outcome, error.retryable, error.exit, error.receipt
+
+
+def main(argv: list) -> int:
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, _interrupt)
+    outcome, retryable, code, receipt = _dispatch(argv)
+    done = {"command": argv[0] if argv and argv[0] in COMMANDS else None, "outcome": outcome, "retryable": retryable, "exit": code, "receipt": receipt}
+    sys.stderr.flush()
+    print("AHOO_SWARM_DONE " + json.dumps(done, separators=(",", ":")), flush=True)
+    return code
