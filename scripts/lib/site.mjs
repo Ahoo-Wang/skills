@@ -215,7 +215,7 @@ function renderPlugin(plugin, data, t) {
   const search = [plugin.name, plugin.source?.name, plugin.description, ...plugin.keywords]
     .concat(plugin.skills.flatMap((s) => [s.name, s.summary]))
     .filter(Boolean)
-    .join(" ")
+    .join("\n")
     .toLowerCase();
   const source = plugin.source
     ? `<a class="source" href="${escapeHtml(plugin.source.url)}"><span class="visually-hidden">${escapeHtml(t.plugins.from)}: </span>${escapeHtml(plugin.source.name)}</a>`

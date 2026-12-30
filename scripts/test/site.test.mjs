@@ -91,6 +91,11 @@ describe("published pages", () => {
       assert.equal(buttons.length, html.match(/class="copy"/g).length);
       for (const [, command, label] of buttons) assert.ok(label.endsWith(command), label);
     });
+
+    test(`${lang}: no generated line exceeds 1800 characters`, () => {
+      const long = html.split("\n").map((l, i) => [i + 1, l.length]).filter(([, n]) => n > 1800);
+      assert.deepEqual(long, [], `${rel} has overlong lines [line, length]`);
+    });
   }
 
   test("every label for a screen reader is in the language of the page", () => {
