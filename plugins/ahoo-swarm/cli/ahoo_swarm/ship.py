@@ -19,7 +19,7 @@ BINDING_KEYS = (
     "schema_version", "repo_id", "push_url", "forge", "forge_repo", "branch", "target_ref", "target_tip",
     "expected_old_remote_sha", "head_sha", "head_tree", "pr_number", "pr_action", "title_digest", "body_digest",
     "labels", "effective_risk", "review_receipt_ids", "gate_receipt_ids", "waiver_ids", "force_rewrite",
-    "auto_merge_requested", "overlap_waived",
+    "auto_merge_requested", "overlap_waived", "overlaps",
 )
 
 
@@ -133,9 +133,9 @@ def _load_situation(repo: gitio.Repo, store: receipts.Store, settings: dict, sub
     data = subject.data
     declared = config.load_repo_config(gitio.base_file(repo.root, data["target_tip"], config.REPO_CONFIG))
     ledger = store.load()
-    # Filter to receipts with a subject (excluding consent and main_broken) before lineage computation.
-    with_subject = [r for r in ledger.receipts if r["subject"] is not None]
-    landed = receipts.with_earlier_states(with_subject, gitio.delivered(repo.root, data, with_subject), data)
+    # Match review.Place.learn: filter to subject receipts that relate to this change before lineage computation.
+    related = [r for r in ledger.receipts if r["subject"] is not None and receipts.relates(r["subject"], data)]
+    landed = receipts.with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
     host = settings["host"]
     return policy.Situation(
         subject=data, receipts=ledger.receipts, states=ledger.states, corrupt=ledger.corrupt,
@@ -193,8 +193,15 @@ def _read_body_once(body_file: str | None) -> bytes | None:
         return handle.read()
 
 
+def _blocking_signature(overlaps: list) -> list:
+    return sorted(
+        ((o["pr"], tuple(sorted(o["files"])), bool(o["truncated"])) for o in overlaps if not o.get("stacked")),
+        key=lambda item: item[0],
+    )
+
+
 def _resolve_overlap_hold(repo: gitio.Repo, store: receipts.Store, branch: str, effective_risk: str,
-                          blocking: list, req: ShipRequest, already_waived: bool) -> tuple:
+                          blocking: list, req: ShipRequest, saved_waived_overlaps: list | None) -> tuple:
     summary = "; ".join("#%d (%s)" % (o["pr"], "truncated" if o["truncated"] else ", ".join(o["files"][:5])) for o in blocking)
     if effective_risk != "high":
         say("ahoo-swarm: warning: open-PR overlap: %s" % summary)
@@ -202,16 +209,19 @@ def _resolve_overlap_hold(repo: gitio.Repo, store: receipts.Store, branch: str, 
     reason = (req.waive_overlap or "").strip()
     if len(reason) < waive.MIN_REASON:
         raise DeliveryError("pr_overlap", "high-risk change overlaps open PR(s): %s" % summary)
-    if not already_waived:
-        text = "ahoo-swarm ship --waive-overlap\n  repository: %s\n  branch:     %s\n  overlaps:   %s\n  reason:     %s" % (
-            store.repo_id, branch, summary, reason,
-        )
-        waive.confirm(list(req.argv), text, repo.root)
+    if saved_waived_overlaps is not None:
+        if _blocking_signature(blocking) != _blocking_signature(saved_waived_overlaps):
+            raise DeliveryError("plan_drift", "open-PR overlaps changed after plan confirmation (%s); re-plan first" % summary)
+        return True, ["high-risk open-PR overlap waived by user: %s" % summary]
+    text = "ahoo-swarm ship --waive-overlap\n  repository: %s\n  branch:     %s\n  overlaps:   %s\n  reason:     %s" % (
+        store.repo_id, branch, summary, reason,
+    )
+    waive.confirm(list(req.argv), text, repo.root)
     return True, ["high-risk open-PR overlap waived by user: %s" % summary]
 
 
 def _check_overlaps(repo: gitio.Repo, adapter: forge.Forge, base_short: str, branch: str, subject: dict,
-                    effective_risk: str, req: ShipRequest, store: receipts.Store, already_waived: bool) -> tuple:
+                    effective_risk: str, req: ShipRequest, store: receipts.Store, saved_waived_overlaps: list | None) -> tuple:
     changed = {item["path"] for item in subject["changed"]}
     overlaps = []
     for pr in adapter.list_open_prs_with_files(base_short, exclude_branch=branch, limit=500):
@@ -222,10 +232,11 @@ def _check_overlaps(repo: gitio.Repo, adapter: forge.Forge, base_short: str, bra
         overlaps.append({"pr": pr.number, "files": shared, "stacked": stacked, "truncated": pr.truncated})
         if stacked:
             say("ahoo-swarm: note: PR #%d is a stacked ancestor of HEAD; overlap allowed" % pr.number)
+    overlaps.sort(key=lambda item: (item["pr"], item["files"], item["truncated"]))
     blocking = [item for item in overlaps if not item["stacked"]]
     if not blocking:
         return overlaps, [], False
-    overlap_waived, warnings = _resolve_overlap_hold(repo, store, branch, effective_risk, blocking, req, already_waived)
+    overlap_waived, warnings = _resolve_overlap_hold(repo, store, branch, effective_risk, blocking, req, saved_waived_overlaps)
     return overlaps, warnings, overlap_waived
 
 
@@ -234,7 +245,7 @@ def _plan_digest(plan: dict) -> str:
 
 
 def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest,
-                   adapter: forge.Forge | None, already_waived: bool = False) -> tuple:
+                   adapter: forge.Forge | None, saved_waived_overlaps: list | None = None) -> tuple:
     """Validate everything and return (plan_dict, subject, client, existing_pr, base_short, raw_push_url, body_bytes)."""
     dirty = gitio.dirt(repo.root)
     if dirty:
@@ -269,7 +280,9 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     forge_repo = client.repo_slug()
     _check_forge_repo_matches(push_url, forge_repo)
     pr_action, pr_number, existing = _check_pr_target(client, base_short, branch, req)
-    overlaps, warnings, overlap_waived = _check_overlaps(repo, client, base_short, branch, data, verdict.risk, req, store, already_waived)
+    overlaps, warnings, overlap_waived = _check_overlaps(
+        repo, client, base_short, branch, data, verdict.risk, req, store, saved_waived_overlaps,
+    )
     reviews, gates, waivers = _evidence_ids(situation)
     now = base.now_ns()
     plan = {
@@ -390,20 +403,22 @@ def _configure_auto_merge(client: forge.Forge, pr_number: int, base_short: str, 
         say("ahoo-swarm: note: %s does not support SHA-pinned auto-merge; leaving PR #%d open for manual or post-CI merge"
             % (client.capabilities.name, pr_number))
         return "open_manual", [], None
-    checks = client.required_status_checks(base_short, plan["forge_repo"])
-    if not _required_check_names_ok(checks):
-        say("ahoo-swarm: note: required status checks not confirmed on %s; leaving PR #%d open" % (base_short, pr_number))
-        return "open_manual", list(checks.names), None
+    check_names: list = []
     try:
+        checks = client.required_status_checks(base_short, plan["forge_repo"])
+        check_names = list(checks.names)
+        if not _required_check_names_ok(checks):
+            say("ahoo-swarm: note: required status checks not confirmed on %s; leaving PR #%d open" % (base_short, pr_number))
+            return "open_manual", check_names, None
         live = client.view_pr(pr_number)
         allowed_shas = {plan["head_sha"], plan["expected_old_remote_sha"]} - {""}
         if live.state != "OPEN" or live.cross_repo or live.head != plan["branch"] or live.base != base_short or live.head_sha not in allowed_shas:
-            return "auto_merge_failed", list(checks.names), "PR #%d changed before enabling auto-merge" % pr_number
+            return "auto_merge_failed", check_names, "PR #%d changed before enabling auto-merge" % pr_number
         mode = client.enable_auto_merge(pr_number, plan["head_sha"])
-        return mode, list(checks.names), None
+        return mode, check_names, None
     except SwarmError as error:
         say("ahoo-swarm: note: push succeeded but auto-merge stayed OFF on PR #%d: %s" % (pr_number, error))
-        return "auto_merge_failed", list(checks.names), str(error)
+        return "auto_merge_failed", check_names, str(error)
 
 
 def _disable_auto_if_active(client: forge.Forge, existing: forge.PullRequest | None) -> None:
@@ -432,8 +447,9 @@ def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: S
     if not req.expect_head or not req.expect_plan:
         raise SwarmError("usage", "executing a ship plan requires both --expect-head and --expect-plan")
     saved, saved_path = _load_saved_plan(store, req.expect_plan)
+    saved_waived = saved.get("overlaps") if saved.get("overlap_waived") else None
     live_plan, subject, client, existing, base_short, raw_push_url, body_bytes = _evaluate_plan(
-        repo, store, settings, req, adapter, already_waived=bool(saved.get("overlap_waived")),
+        repo, store, settings, req, adapter, saved_waived_overlaps=saved_waived,
     )
     if live_plan["head_sha"] != req.expect_head:
         raise DeliveryError("plan_drift", "HEAD drifted: expected %s, got %s" % (req.expect_head[:12], live_plan["head_sha"][:12]))

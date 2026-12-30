@@ -138,6 +138,23 @@ class GiteaForgeTests(sup.RepoCase):
         self.assertFalse(any("--auto" in call["argv"] for call in calls))
         self.assertFalse(any("timeline" in call["argv"] for call in calls))
 
+    def test_gitea_overlap_does_not_skip_cross_repo_pr_with_same_branch(self):
+        # F5: a fork PR with head == exclude_branch must NOT be excluded from open PR file overlap checks.
+        sha = "d" * 40
+        folder = install_fake_forge(self, [
+            {"tool": "gt", "prefix": ["--no-input", "repo", "view"], "stdout": {"full_name": "org/app"}},
+            {"tool": "gt", "prefix": ["--no-input", "pr", "list", "--state", "open"], "stdout": [
+                {"number": 20, "head": "feat/x", "head_sha": sha, "head_repo": "org/app"},
+                {"number": 21, "head": "feat/x", "head_sha": "e" * 40, "head_repo": "fork/app"},
+            ]},
+            {"tool": "gt", "prefix": ["--no-input", "api", "--paginate", "repos/org/app/pulls/21/files"],
+             "stdout": [{"filename": "src/app.py"}]},
+        ], tools=("gt",))
+        client = forge.GiteaForge(self.repo, binary=os.path.join(folder, "gt"))
+        prs = client.list_open_prs_with_files("main", exclude_branch="feat/x")
+        self.assertEqual([pr.number for pr in prs], [21])
+        self.assertEqual(prs[0].files, ("src/app.py",))
+
 
 if __name__ == "__main__":
     unittest.main()

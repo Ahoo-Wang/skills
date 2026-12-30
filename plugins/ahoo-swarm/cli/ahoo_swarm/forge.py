@@ -401,7 +401,11 @@ class GitHubForge(Forge):
     def query_pr_outcome(self, pr_number: int, repo_slug: str) -> PrOutcomeInfo:
         fields = "number,state,headRefOid,mergedAt,commits,statusCheckRollup"
         data = _parse_one_json(self._must(["pr", "view", str(pr_number), "--json", fields], "gh pr view"), "gh pr view")
+        if not isinstance(data, dict):
+            raise SwarmError("api_error", "malformed GitHub PR outcome object")
         state = str(data.get("state") or "").upper()
+        if state not in ("OPEN", "CLOSED", "MERGED"):
+            raise SwarmError("api_error", "unknown GitHub PR state: %s" % state)
         commits = data.get("commits")
         commit_count = len(commits) if isinstance(commits, list) else None
         rollup = data.get("statusCheckRollup")
@@ -431,18 +435,20 @@ class GiteaForge(Forge):
             raise SwarmError("api_error", "gt repo view returned no full_name")
         return slug
 
+    def _is_cross_repo(self, obj: dict, slug: str) -> bool:
+        head_repo = obj.get("head_repo")
+        repo_name = head_repo.get("full_name", "") if isinstance(head_repo, dict) else str(head_repo or "")
+        return bool(repo_name) and (not slug or repo_name.lower() != slug.lower())
+
     def _to_pr(self, obj: dict, slug: str) -> PullRequest:
         if not isinstance(obj, dict) or not isinstance(obj.get("number"), int):
             raise SwarmError("api_error", "malformed Gitea PR object")
         state = "MERGED" if obj.get("merged") is True else str(obj.get("state") or "").upper()
         if state not in ("OPEN", "CLOSED", "MERGED"):
             raise SwarmError("api_error", "unknown Gitea PR state: %s" % state)
-        head_repo = obj.get("head_repo")
-        repo_name = head_repo.get("full_name", "") if isinstance(head_repo, dict) else str(head_repo or "")
-        cross = bool(repo_name) and (not slug or repo_name.lower() != slug.lower())
         return PullRequest(
             number=obj["number"], state=state, head=str(obj.get("head") or ""), base=str(obj.get("base") or ""),
-            head_sha=str(obj.get("head_sha") or ""), cross_repo=cross, auto_merge=False,
+            head_sha=str(obj.get("head_sha") or ""), cross_repo=self._is_cross_repo(obj, slug), auto_merge=False,
             url=str(obj.get("url") or ""), merged_at=obj.get("merged_at") or None,
         )
 
@@ -477,7 +483,8 @@ class GiteaForge(Forge):
         return tuple(names), False
 
     def list_open_prs_with_files(self, base_branch: str, exclude_branch: str | None = None, limit: int = 500) -> list:
-        raw = self._must(["pr", "list", "--state", "open", "--base", base_branch, "--limit", str(limit), "--json", "number,head,head_sha"], "gt pr list")
+        raw = self._must(["pr", "list", "--state", "open", "--base", base_branch, "--limit", str(limit),
+                          "--json", "number,head,head_sha,head_repo"], "gt pr list")
         rows = _parse_one_json(raw, "gt pr list")
         if rows is None:
             return []
@@ -486,7 +493,7 @@ class GiteaForge(Forge):
         slug, found = self.repo_slug(), []
         for row in rows:
             head = str(row.get("head") or "")
-            if exclude_branch and head == exclude_branch:
+            if exclude_branch and head == exclude_branch and not self._is_cross_repo(row, slug):
                 continue
             files, truncated = self._pr_files(slug, int(row["number"]))
             found.append(OpenPrFiles(int(row["number"]), head, str(row.get("head_sha") or ""), files, truncated))

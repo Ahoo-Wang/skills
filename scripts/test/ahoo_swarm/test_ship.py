@@ -270,6 +270,13 @@ class ShipTests(ShipRepoCase):
         with mock.patch("ahoo_swarm.base.now_ns", return_value=plan["expires_ns"] + 1):
             self.assertRaisesCode("plan_expired", ship.execute_plan, repo, store, settings, exec_req, adapter=client)
 
+        # F1 TOCTOU: if a new overlapping PR appears before execute, plan_drift is raised instead of reusing old waiver!
+        two_prs = other_pr + [{"number": 57, "headRefName": "feat/new-overlap", "headRefOid": "e" * 40,
+                               "changedFiles": 1, "files": [{"path": "src/app.py"}]}]
+        fdir_new = install_fake_forge(self, self._gh_rules(head, open_prs=two_prs), tools=("gh",))
+        client_new = forge.GitHubForge(self.repo, binary=os.path.join(fdir_new, "gh"))
+        self.assertRaisesCode("plan_drift", ship.execute_plan, repo, store, settings, exec_req, adapter=client_new)
+
     def test_overlap_routine_warns_high_risk_holds_stacked_allowed(self):
         # Routine risk with overlap -> WARN, succeeds.
         self.approve_head()
@@ -406,6 +413,33 @@ class ShipTests(ShipRepoCase):
         )
         self.assertNotEqual(exec_ran.code, 0)
         self.assertFalse(exec_ran.done["retryable"])
+        self.assertIsNotNone(exec_ran.done["receipt"])
+        _, store = self.store()
+        ships = outcome.load_delivery(store).of("shipped")
+        self.assertEqual(len(ships), 1)
+        self.assertEqual(ships[0]["body"]["merge_mode"], "auto_merge_failed")
+
+    def test_required_checks_api_error_after_push_still_writes_shipped_receipt(self):
+        # F3: if required_status_checks raises SwarmError after push, shipped receipt is still written.
+        self.approve_head()
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        rules = [
+            rule if rule.get("prefix", [None, None])[:2] != ["api", "repos/org/app/branches/main/protection/required_status_checks"]
+            else {"tool": "gh", "prefix": ["api", "repos/org/app/branches/main/protection/required_status_checks"],
+                  "stdout": "not-json{", "exit": 0}
+            for rule in self._gh_rules(head)
+        ]
+        fdir = install_fake_forge(self, rules, tools=("gh",))
+        plan = self.run_ship(
+            "ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge", "--json",
+            forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
+        ).result()
+        exec_ran = self.run_ship(
+            "ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--auto-merge",
+            "--expect-head", head, "--expect-plan", plan["plan_digest"],
+            forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"},
+        )
+        self.assertNotEqual(exec_ran.code, 0)
         self.assertIsNotNone(exec_ran.done["receipt"])
         _, store = self.store()
         ships = outcome.load_delivery(store).of("shipped")

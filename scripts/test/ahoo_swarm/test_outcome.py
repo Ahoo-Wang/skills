@@ -146,18 +146,21 @@ class OutcomeTests(sup.RepoCase):
         sha = gitio.load_subject(repo, "main").head
         self._write_shipped(store, repo, pr_number=201, forge_name="github", head_sha=sha)
         self._write_shipped(store, repo, pr_number=202, forge_name="github", head_sha=sha)
+        self._write_shipped(store, repo, pr_number=203, forge_name="github", head_sha=sha)
         fdir = install_fake_forge(self, [
             {"tool": "gh", "prefix": ["pr", "view", "201"], "exit": 1, "stderr": "not found"},
             {"tool": "gh", "prefix": ["pr", "view", "202"], "stdout": {
                 "number": 202, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T05:00:00Z",
                 "commits": [{"oid": sha}], "statusCheckRollup": [],
             }},
+            # F4: malformed non-dict / unknown state payload raises api_error and is isolated per PR.
+            {"tool": "gh", "prefix": ["pr", "view", "203"], "stdout": "[]"},
         ], tools=("gh",))
         ran = self._run_cli("outcome", "sync", "--json", forge_dir=fdir)
         self.assertEqual(ran.code, 0, str(ran))
         res = ran.result()
         self.assertEqual(res["synced"], 1)
-        self.assertEqual(len(res["errors"]), 1)
+        self.assertEqual(len(res["errors"]), 2)
         outs = outcome.load_delivery(store).of("outcome")
         self.assertEqual(len(outs), 1)
         self.assertIsNone(outs[0]["body"]["first_push_green"])
