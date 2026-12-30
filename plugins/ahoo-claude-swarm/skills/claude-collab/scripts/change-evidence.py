@@ -46,21 +46,16 @@ TEST_DIR_SUFFIXES = (".tests", ".test", "-test", "-tests", "_test", "_tests")
 DOC_DIRS = ("docs", "doc")
 
 _WORD_RE = re.compile(r"[A-Z]+(?![a-z])\d*|[A-Z]?[a-z]+\d*|\d+")
-_circuit_breaker = None
 
 
 def _beside():
-    """circuit-breaker.py beside this file, for whoever does not bring along what it knows of a path."""
-    global _circuit_breaker
-    if _circuit_breaker is None:
-        import importlib.util
+    """cb/paths.py beside this file, for whoever does not bring along what it knows of a path."""
+    scripts = os.path.dirname(os.path.abspath(__file__))
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from cb import paths
 
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "circuit-breaker.py")
-        spec = importlib.util.spec_from_file_location("_circuit_breaker", script)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _circuit_breaker = module
-    return _circuit_breaker
+    return paths
 
 
 def _default_sensitive_kind(path: str) -> str:

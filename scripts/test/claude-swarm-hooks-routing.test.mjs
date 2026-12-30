@@ -336,11 +336,13 @@ describe("hooks: robustness", () => {
   });
 
   test("A5: circuit-breaker.py is only loaded where a swarm works, so every other call stays fast", () => {
-    // A copy of the hook next to a circuit-breaker.py that does nothing but leave a trace.
+    // A copy of the hook next to a circuit-breaker.py and a package cb that do nothing but leave a trace.
     const plugin = mkdir("spied plugin");
     const trace = path.join(TMP, "loaded.log");
     fs.cpSync(path.dirname(HOOK_SH), path.join(plugin, "hooks"), { recursive: true });
-    write(path.join(plugin, "skills/claude-collab/scripts/circuit-breaker.py"), `open(${JSON.stringify(trace)}, "a").write("loaded\\n")\n`);
+    for (const name of ["circuit-breaker.py", "cb/__init__.py"]) {
+      write(path.join(plugin, "skills/claude-collab/scripts", name), `open(${JSON.stringify(trace)}, "a").write("loaded\\n")\n`);
+    }
     const loads = (event, input) => {
       fs.rmSync(trace, { force: true });
       hook(event, input, { cwd: plugin });

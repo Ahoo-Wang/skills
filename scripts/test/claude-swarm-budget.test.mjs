@@ -11,7 +11,6 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
 const PLUGIN = "plugins/ahoo-claude-swarm";
-const LEGACY = `${PLUGIN}/skills/claude-collab/scripts/circuit-breaker.py`; // the only one that may have functions over the limit
 const BUDGETS = JSON.parse(fs.readFileSync(path.join(HERE, "claude-swarm-budgets.json"), "utf8"));
 
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -108,10 +107,10 @@ describe("ahoo-claude-swarm: the budget of its scripts", () => {
     assert.deepEqual(all.filter(({ length }) => length > limit), [], "what is longer belongs into a file of its own, which can be tested");
   });
 
-  test("no Python function is more complex than the limit, but for those of circuit-breaker.py that are listed", () => {
+  test("no Python function is more complex than the limit, and no file has an exception", () => {
     const limit = BUDGETS.max_cyclomatic_complexity;
     const allowed = BUDGETS.cc_allowlist;
-    assert.deepEqual(Object.keys(allowed).filter((rel) => rel !== LEGACY), [], "no other file may have an exception");
+    assert.deepEqual(Object.keys(allowed), [], "no file may have an exception");
     const found = complexities(scripts.filter((rel) => rel.endsWith(".py")));
     const over = Object.entries(found).flatMap(([rel, functions]) =>
       Object.entries(functions).filter(([name, value]) => value > (allowed[rel]?.[name] ?? limit)).map(([name, value]) => [rel, name, value]));

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The push gate: one reviewed commit, one token, one push.
 
-circuit-breaker.py loads this file for `push-token`, `install-hooks` and `pre-push`, and passes itself as `cb`.
+circuit-breaker.py loads this file for `push-token`, `install-hooks` and `pre-push`. What it asks of the breaker is in cb/.
 
 `push-token issue` asks decide_approval() once more and writes $GITDIR/collab/push-tokens/<sha>.json, which is good for
 two minutes. The pre-push hook that `install-hooks` writes lets a branch through only for such a token, and uses it up.
@@ -26,6 +26,22 @@ import json
 import os
 import re
 import time
+
+SCRIPTS = os.path.dirname(os.path.realpath(__file__))
+if SCRIPTS not in sys.path:  # circuit-breaker.py has seen to that already
+    sys.path.insert(0, SCRIPTS)
+
+from cb.core import CLI_LOCK_TIMEOUT, EX_ERROR, EX_HOLD, EX_USAGE, PLUGIN_ROOT, PUSH_GATE_COMMANDS, SCRIPT_PATH
+from cb.core import StateUnavailable, UsageError, _Lock, _collab, _is_full_sha, _is_int, _list_names, _need_text, _read_text
+from cb.core import _sanitize_text, _warn, argument_parser, atomic_write, atomic_write_json, sanitize_message_token
+from cb.gitctx import _git, _git_line, _has_replace_or_grafts, _has_shadowed_origin_ref, _head, _is_clean, _is_reftable
+from cb.gitctx import _replace_text, _shadow_text, context_of_git_dir, norm_branch, resolve_git_context
+from cb.state import _event, _log_event, has_swarm_state
+from cb.rounds import _read_receipt, receipt_digest
+from cb.view import _resolve_run
+from cb.preflight import _need_gitdir
+from cb.approval import decide_approval
+from cb.evidence import ship_slices
 
 TOKEN_VERSION = 1
 PUSH_TOKEN_TTL = 120  # seconds; there is no way to ask for more
@@ -139,24 +155,23 @@ def is_our_pre_push_hook(path: str) -> bool:
     return len(lines) > 1 and lines[1].rstrip(b"\r\n") == HOOK_MARKER.encode("ascii")
 
 
-def format_refusals(cb, refusals: list) -> str:
+def format_refusals(refusals: list) -> str:
     """What a refused push says: a line for each ref, what to do instead, and then the details."""
     refusals = refusals or [{"ref": "-", "reason": "internal_error", "detail": ""}]
     lines = [
-        "PUSH_GATE ref=%s reason=%s"
-        % (cb.sanitize_message_token(r.get("ref"), 200), cb.sanitize_message_token(r.get("reason")))
+        "PUSH_GATE ref=%s reason=%s" % (sanitize_message_token(r.get("ref"), 200), sanitize_message_token(r.get("reason")))
         for r in refusals
     ]
     import shlex
 
-    ship = shlex.quote(os.path.join(cb.PLUGIN_ROOT, "skills", "pr-delivery", "scripts", "ship.sh"))
+    ship = shlex.quote(os.path.join(PLUGIN_ROOT, "skills", "pr-delivery", "scripts", "ship.sh"))
     lines.append(
         "Next: do not push by hand. ship.sh checks the reviewed commit, gets its push token and pushes it once: "
         "%s BASE RECEIPT TITLE BODY_FILE" % ship
     )
     for detail in dict.fromkeys(r.get("detail") or "" for r in refusals):
         if detail:
-            lines.append("Detail: " + cb._sanitize_text(detail, 300))
+            lines.append("Detail: " + _sanitize_text(detail, 300))
     return "\n".join(lines)
 
 
@@ -165,8 +180,8 @@ def format_refusals(cb, refusals: list) -> str:
 # --------------------------------------------------------------------------------------------------
 
 
-def _token_path(cb, gitdir: str, sha: str) -> str:
-    return cb._collab(gitdir, "push-tokens", sha + ".json")
+def _token_path(gitdir: str, sha: str) -> str:
+    return _collab(gitdir, "push-tokens", sha + ".json")
 
 
 def _load_token(path: str) -> tuple:
@@ -197,9 +212,7 @@ def _load_token(path: str) -> tuple:
     return (data, "") if isinstance(data, dict) else (None, "unreadable")
 
 
-def _check_token(
-    cb, path: str, sha: str, tree: str | None = None, branch: str | None = None, now: float | None = None
-) -> tuple:
+def _check_token(path: str, sha: str, tree: str | None = None, branch: str | None = None, now: float | None = None) -> tuple:
     """(token, "") when the file allows to push this commit right now, else (None, the first reason why not).
 
     `now` is when the push began, if another hook has kept it waiting since. Only the end of the token is judged by it,
@@ -209,11 +222,11 @@ def _check_token(
     if data is None:
         return None, reason
     # Before the other fields: another version may have others.
-    if not cb._is_int(data.get("token_version")) or data["token_version"] != TOKEN_VERSION:
+    if not _is_int(data.get("token_version")) or data["token_version"] != TOKEN_VERSION:
         return None, "version"
     if not all(isinstance(data.get(field), str) for field in ("sha", "tree", "branch")):
         return None, "unreadable"
-    if not all(cb._is_int(data.get(field)) for field in ("created_unix", "expires_unix")):
+    if not all(_is_int(data.get(field)) for field in ("created_unix", "expires_unix")):
         return None, "unreadable"
     real_now, created = time.time(), data["created_unix"]
     if created > real_now + CLOCK_SKEW_MAX:
@@ -227,7 +240,7 @@ def _check_token(
         return None, "sha_mismatch"
     if tree is not None and data["tree"] != tree:
         return None, "tree_mismatch"
-    if branch is not None and cb.norm_branch(data["branch"]) != cb.norm_branch(branch):
+    if branch is not None and norm_branch(data["branch"]) != norm_branch(branch):
         return None, "branch_mismatch"
     return data, ""
 
@@ -249,9 +262,9 @@ def _normal_url(url) -> str:
     return "%s://%s%s" % (scheme, authority, path) if scheme else path
 
 
-def _push_url(cb, root: str) -> str:
+def _push_url(root: str) -> str:
     """Where a push to origin goes, as _normal_url() has it; "" without such a remote."""
-    url = cb._git_line(root, "remote", "get-url", "--push", "origin") or cb._git_line(root, "remote", "get-url", "origin")
+    url = _git_line(root, "remote", "get-url", "--push", "origin") or _git_line(root, "remote", "get-url", "origin")
     return _normal_url(url.partition("\n")[0])
 
 
@@ -259,90 +272,90 @@ def _utc(seconds: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
 
 
-def _need_sha(cb, value, flag: str) -> str:
-    if not cb._is_full_sha(value):
-        raise cb.UsageError("%s must be a full object id" % flag)
+def _need_sha(value, flag: str) -> str:
+    if not _is_full_sha(value):
+        raise UsageError("%s must be a full object id" % flag)
     return value
 
 
-def _slice_labels(cb, gitdir: str, cwd: str, branch: str, base: str, slice_id: str) -> dict:
+def _slice_labels(gitdir: str, cwd: str, branch: str, base: str, slice_id: str) -> dict:
     """`slice_id` and `tier` of what the branch ships under, as far as each is known.
 
     ship.sh notes them down when the push is out. They decide nothing: no check of a token looks at them, and that they
     cannot be found out refuses none.
     """
     try:
-        primary = cb.ship_slices(gitdir, cb._resolve_run(gitdir, branch, slice_id, "", cwd, base=base))[0]
-    except (cb.UsageError, cb.StateUnavailable, OSError, ValueError, RecursionError):
+        primary = ship_slices(gitdir, _resolve_run(gitdir, branch, slice_id, "", cwd, base=base))[0]
+    except (UsageError, StateUnavailable, OSError, ValueError, RecursionError):
         primary = None
     labels = {"slice_id": slice_id} if primary is None else {k: primary.get(k) for k in ("slice_id", "tier")}
     return {k: v for k, v in labels.items() if isinstance(v, str) and v and (k, v) != ("tier", "unspecified")}
 
 
-def _cmd_issue(cb, args) -> int:
-    sha, tree = _need_sha(cb, args.sha, "--sha"), _need_sha(cb, args.tree, "--tree")
-    branch = cb.norm_branch(cb._need_text(args.branch, "--branch"))
-    base = cb._need_text(args.base, "--base")
-    receipt = cb._need_text(args.receipt, "--receipt")
+def _cmd_issue(args) -> int:
+    sha, tree = _need_sha(args.sha, "--sha"), _need_sha(args.tree, "--tree")
+    branch = norm_branch(_need_text(args.branch, "--branch"))
+    base = _need_text(args.base, "--base")
+    receipt = _need_text(args.receipt, "--receipt")
     if not branch or branch.startswith("-") or base.startswith("-"):
-        raise cb.UsageError("--branch and --base must name branches")
-    base_sha = _need_sha(cb, args.base_sha, "--base-sha") if args.base_sha else ""
+        raise UsageError("--branch and --base must name branches")
+    base_sha = _need_sha(args.base_sha, "--base-sha") if args.base_sha else ""
     pr = None
     if args.pr is not None:
         if not re.match(r"\A[1-9][0-9]{0,17}\Z", args.pr):
-            raise cb.UsageError("--pr must be a positive number")
+            raise UsageError("--pr must be a positive number")
         pr = int(args.pr)
-    gitdir, cwd = cb._need_gitdir(args), args.cwd or os.getcwd()
-    ctx = cb.resolve_git_context(cwd)
+    gitdir, cwd = _need_gitdir(args), args.cwd or os.getcwd()
+    ctx = resolve_git_context(cwd)
     if ctx is None or ctx["git_common_dir"] != os.path.realpath(gitdir):
-        raise cb.UsageError("--cwd is no checkout of this repository: %s" % cwd)
+        raise UsageError("--cwd is no checkout of this repository: %s" % cwd)
     root = ctx["worktree_root"]
 
     def refuse(text: str) -> int:
-        cb._warn("PUSH_TOKEN_REFUSED " + text)
-        return cb.EX_ERROR
+        _warn("PUSH_TOKEN_REFUSED " + text)
+        return EX_ERROR
 
-    disguise = cb._has_replace_or_grafts(gitdir)
+    disguise = _has_replace_or_grafts(gitdir)
     if disguise:
-        return refuse("reason=replace_or_grafts: " + cb._replace_text(disguise))
-    shadow = cb._has_shadowed_origin_ref(gitdir, base)
+        return refuse("reason=replace_or_grafts: " + _replace_text(disguise))
+    shadow = _has_shadowed_origin_ref(gitdir, base)
     if shadow:
-        return refuse("reason=shadowed_base_ref: " + cb._sanitize_text(cb._shadow_text(shadow), 300))
+        return refuse("reason=shadowed_base_ref: " + _sanitize_text(_shadow_text(shadow), 300))
 
     def is_elsewhere() -> str:
         """What HEAD is instead of the commit that the token is asked for, or ""."""
-        if cb._head(root) != sha:
+        if _head(root) != sha:
             return "reason=head_moved: HEAD is not %s" % sha
-        if cb._head(root, "HEAD^{tree}") != tree:
+        if _head(root, "HEAD^{tree}") != tree:
             return "reason=tree_mismatch: the tree of HEAD is not %s" % tree
         return ""
 
     elsewhere = is_elsewhere()
     if elsewhere:
         return refuse(elsewhere)
-    if cb.norm_branch(ctx["branch"]) != branch:
-        names = (cb.sanitize_message_token(ctx["branch"]), cb.sanitize_message_token(branch))
+    if norm_branch(ctx["branch"]) != branch:
+        names = (sanitize_message_token(ctx["branch"]), sanitize_message_token(branch))
         return refuse("reason=branch_mismatch: %s is checked out, and not %s" % names)
-    if not cb._is_clean(root):
+    if not _is_clean(root):
         return refuse("reason=dirty_tree: the worktree has changes, untracked files or index entries that are hidden from git")
 
-    found = cb.decide_approval(
+    found = decide_approval(
         gitdir, cwd, branch=branch, slice_id=args.slice, slice_file=args.slice_file, base=base, receipt=receipt
     )
     if found["code"] != 0:
-        head = "HOLD" if found["code"] == cb.EX_HOLD else "REJECT"
-        cb._warn("PUSH_TOKEN_REFUSED %s: %s\n%s" % (head, found["word"], found["text"]))
+        head = "HOLD" if found["code"] == EX_HOLD else "REJECT"
+        _warn("PUSH_TOKEN_REFUSED %s: %s\n%s" % (head, found["word"], found["text"]))
         return found["code"]
     try:
-        digest = cb.receipt_digest(cb._read_receipt(receipt))
+        digest = receipt_digest(_read_receipt(receipt))
     except (OSError, ValueError, RecursionError) as exc:
         return refuse("reason=unreadable_receipt: %s" % type(exc).__name__)
 
     import secrets
 
-    remote_url = _push_url(cb, root)
-    labels = _slice_labels(cb, gitdir, cwd, branch, base, args.slice)
-    with cb._Lock(gitdir, cb.CLI_LOCK_TIMEOUT):
+    remote_url = _push_url(root)
+    labels = _slice_labels(gitdir, cwd, branch, base, args.slice)
+    with _Lock(gitdir, CLI_LOCK_TIMEOUT):
         elsewhere = is_elsewhere()
         if elsewhere:
             return refuse(elsewhere)
@@ -352,7 +365,7 @@ def _cmd_issue(cb, args) -> int:
             "sha": sha,
             "tree": tree,
             "branch": branch,
-            "base": cb.norm_branch(base),
+            "base": norm_branch(base),
             **({"base_sha": base_sha} if base_sha else {}),  # what the base was when the gate looked at it
             "receipt_sha256": digest,
             "created_at": _utc(created),
@@ -367,51 +380,51 @@ def _cmd_issue(cb, args) -> int:
             **({"remote_url": remote_url} if remote_url else {}),  # the only place that this commit may be pushed to
             **labels,
         }
-        cb.atomic_write_json(_token_path(cb, gitdir, sha), token, mode=0o600)
+        atomic_write_json(_token_path(gitdir, sha), token, mode=0o600)
     print(json.dumps(token))
     return 0
 
 
-def _cmd_verify(cb, args) -> int:
-    sha = _need_sha(cb, args.sha, "--sha")
+def _cmd_verify(args) -> int:
+    sha = _need_sha(args.sha, "--sha")
     # An empty variable of a script must not turn into a check that is left out.
     for value, flag in ((args.tree, "--tree"), (args.branch, "--branch")):
         if value is not None:
-            cb._need_text(value, flag)
-    gitdir = cb._need_gitdir(args)
-    path = _token_path(cb, gitdir, sha)
+            _need_text(value, flag)
+    gitdir = _need_gitdir(args)
+    path = _token_path(gitdir, sha)
     if args.consume and os.path.lexists(path):  # without a token there is nothing to lock, and no state to create
-        with cb._Lock(gitdir, cb.CLI_LOCK_TIMEOUT):
-            token, reason = _check_token(cb, path, sha, args.tree, args.branch)
+        with _Lock(gitdir, CLI_LOCK_TIMEOUT):
+            token, reason = _check_token(path, sha, args.tree, args.branch)
             if token is not None:
                 try:
                     os.unlink(path)  # before the lock is released: of two that ask at once, one gets it
                 except FileNotFoundError:
                     token, reason = None, "missing"
     else:
-        token, reason = _check_token(cb, path, sha, args.tree, args.branch)
+        token, reason = _check_token(path, sha, args.tree, args.branch)
     if token is None:
-        cb._warn("PUSH_TOKEN_INVALID reason=%s" % reason)
-        return cb.EX_ERROR
+        _warn("PUSH_TOKEN_INVALID reason=%s" % reason)
+        return EX_ERROR
     print(json.dumps(token))
     return 0
 
 
-def _cmd_prune(cb, args) -> int:
-    sha = "" if args.sha is None else _need_sha(cb, args.sha, "--sha")
-    gitdir = cb._need_gitdir(args)
-    directory = cb._collab(gitdir, "push-tokens")
+def _cmd_prune(args) -> int:
+    sha = "" if args.sha is None else _need_sha(args.sha, "--sha")
+    gitdir = _need_gitdir(args)
+    directory = _collab(gitdir, "push-tokens")
     if not os.path.isdir(directory):  # the lock would leave a trace where nobody works with a swarm
         return 0
-    with cb._Lock(gitdir, cb.CLI_LOCK_TIMEOUT):
+    with _Lock(gitdir, CLI_LOCK_TIMEOUT):
         if sha:
-            paths = [_token_path(cb, gitdir, sha)]
+            paths = [_token_path(gitdir, sha)]
         else:
             now, paths = int(time.time()), []
-            for name in cb._list_names(directory, ".json"):
+            for name in _list_names(directory, ".json"):
                 path = os.path.join(directory, name)
                 data = _load_token(path)[0]
-                if data is not None and cb._is_int(data.get("expires_unix")) and data["expires_unix"] <= now:
+                if data is not None and _is_int(data.get("expires_unix")) and data["expires_unix"] <= now:
                     paths.append(path)
         for path in paths:
             try:
@@ -426,10 +439,10 @@ def _cmd_prune(cb, args) -> int:
 # --------------------------------------------------------------------------------------------------
 
 
-def _hook_text(cb) -> bytes:
+def _hook_text() -> bytes:
     import shlex
 
-    names = {"marker": HOOK_MARKER, "chained": CHAINED_NAME, "script": shlex.quote(cb.SCRIPT_PATH)}
+    names = {"marker": HOOK_MARKER, "chained": CHAINED_NAME, "script": shlex.quote(SCRIPT_PATH)}
     return (HOOK_TEMPLATE % names).encode("utf-8", "surrogateescape")
 
 
@@ -460,11 +473,11 @@ def _husky_user_hook(hook_path: str) -> str:
     return os.path.join(holder, name) if has_runner or os.path.basename(holder) == ".husky" else ""
 
 
-def _install_hook(cb, hook_path: str, force: bool) -> int:
+def _install_hook(hook_path: str, force: bool) -> int:
     """Write our hook to `hook_path`. With `force` another one that is there is kept beside it, and runs first."""
-    text = _hook_text(cb)
+    text = _hook_text()
     if not os.path.lexists(hook_path):
-        cb.atomic_write(hook_path, text, 0o755)
+        atomic_write(hook_path, text, 0o755)
         print("HOOK_INSTALLED %s" % hook_path)
         return 0
     if is_our_pre_push_hook(hook_path):
@@ -472,28 +485,28 @@ def _install_hook(cb, hook_path: str, force: bool) -> int:
             os.chmod(hook_path, 0o755)
             print("HOOK_CURRENT %s" % hook_path)
         else:
-            cb.atomic_write(hook_path, text, 0o755)
+            atomic_write(hook_path, text, 0o755)
             print("HOOK_UPDATED %s" % hook_path)
         return 0
     if HOOK_DELEGATE.partition(";")[0].encode("ascii") in _read_hook(hook_path):
-        cb._warn(
+        _warn(
             "HOOK_EXISTS %s\nThat hook has the line of a shared one, which runs $GITDIR/hooks/pre-push. Kept beside the new "
             "hook, it would call that without end, so nothing was written. Take the line out first." % hook_path
         )
-        return cb.EX_ERROR
+        return EX_ERROR
     if not force:
-        cb._warn(
+        _warn(
             "HOOK_EXISTS %s\nThere is another pre-push hook. install-hooks --force keeps it as %s beside the new one, which "
             "runs it first; that is a decision of the user." % (hook_path, CHAINED_NAME)
         )
-        return cb.EX_ERROR
+        return EX_ERROR
     chained = os.path.join(os.path.dirname(hook_path), CHAINED_NAME)
     if os.path.lexists(chained):
-        cb._warn("ERROR: %s exists already, and so does another hook at %s: join the two by hand" % (chained, hook_path))
-        return cb.EX_ERROR
+        _warn("ERROR: %s exists already, and so does another hook at %s: join the two by hand" % (chained, hook_path))
+        return EX_ERROR
     os.rename(hook_path, chained)
     try:
-        cb.atomic_write(hook_path, text, 0o755)
+        atomic_write(hook_path, text, 0o755)
     except BaseException:
         os.rename(chained, hook_path)  # without the new hook, nothing would run the old one
         raise
@@ -501,21 +514,21 @@ def _install_hook(cb, hook_path: str, force: bool) -> int:
     return 0
 
 
-def _cmd_install_hooks(cb, args) -> int:
+def _cmd_install_hooks(args) -> int:
     """Write the hook of this repository, and nothing outside of its git directory, also not with --force. Shared hooks, to
     which core.hooksPath leads, need a line that runs it, and exit code 1 says that somebody has to add it."""
-    gitdir = os.path.realpath(cb._need_gitdir(args))
-    ctx = cb.resolve_git_context(args.cwd or os.getcwd())
+    gitdir = os.path.realpath(_need_gitdir(args))
+    ctx = resolve_git_context(args.cwd or os.getcwd())
     if ctx is None or ctx["git_common_dir"] != gitdir:
-        ctx = cb.resolve_git_context(gitdir)  # with --gitdir alone: the checkout around it, if it has one
+        ctx = resolve_git_context(gitdir)  # with --gitdir alone: the checkout around it, if it has one
         if ctx is not None and ctx["git_common_dir"] != gitdir:
             ctx = None
     # From the root: git takes a relative core.hooksPath from there, but answers relative to where it was asked.
     place = ctx["worktree_root"] if ctx else gitdir
-    hook_path = cb._git_line(place, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push")
+    hook_path = _git_line(place, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push")
     if not os.path.isabs(hook_path):
-        cb._warn("ERROR: git does not tell where its hooks are (it takes git 2.31 or later)")
-        return cb.EX_ERROR
+        _warn("ERROR: git does not tell where its hooks are (it takes git 2.31 or later)")
+        return EX_ERROR
     is_shared = not _is_private(os.path.dirname(hook_path), ctx, gitdir)
     own_hook = os.path.join(gitdir, "hooks", "pre-push")
     # git may have followed links to its answer. So what is written is the path before them, once it is known to stay inside.
@@ -526,14 +539,14 @@ def _cmd_install_hooks(cb, args) -> int:
         found = ("HOOK_EXISTS", own_hook, leads_to)
         if not _is_private(os.path.dirname(own_hook), ctx, gitdir):
             found = ("HOOK_DIR_SHARED", os.path.dirname(own_hook), os.path.dirname(leads_to))
-        cb._warn(
+        _warn(
             "%s %s\nThis is a symbolic link out of the git directory, to %s, which can be committed or serve other "
             "repositories as well. So nothing was written, and --force does not change that. Let the user put a copy in the "
             "place of the link, or remove it and lead git to the shared hooks with core.hooksPath. Then run install-hooks "
             "again." % found
         )
-        return cb.EX_ERROR
-    code = _install_hook(cb, own_hook, args.force)
+        return EX_ERROR
+    code = _install_hook(own_hook, args.force)
     if code or not is_shared:
         return code
 
@@ -544,7 +557,7 @@ def _cmd_install_hooks(cb, args) -> int:
     if user_hook:
         where = "%s, which Husky runs by way of that generated wrapper (do not edit the wrapper)" % user_hook
     fed_delegate = HOOK_DELEGATE.replace('|| "$h"', "|| printf '%s\\n' \"$input\" | \"$h\"")
-    cb._warn(
+    _warn(
         "HOOK_PATH_SHARED %s\n"
         "core.hooksPath leads out of the git directory, to hooks that are committed or that other repositories use as "
         "well, so nothing was written there. Add this line to %s, at the top of the hook, before any `exit`, `exec`, or "
@@ -559,7 +572,7 @@ def _cmd_install_hooks(cb, args) -> int:
         "as %s beside the new one, which runs it first.%s"
         % (hook_path, where, HOOK_DELEGATE, fed_delegate, CHAINED_NAME, leftover)
     )
-    return cb.EX_ERROR
+    return EX_ERROR
 
 
 # --------------------------------------------------------------------------------------------------
@@ -570,13 +583,13 @@ def _cmd_install_hooks(cb, args) -> int:
 class _Remote:
     """What a remote has as its default branch. Each question is asked once, and only when some ref depends on it."""
 
-    def __init__(self, cb, gitdir: str, cwd: str, remote: str, url: str, live: bool) -> None:
-        self.cb, self.gitdir, self.cwd, self.live = cb, gitdir, cwd, live
+    def __init__(self, gitdir: str, cwd: str, remote: str, url: str, live: bool) -> None:
+        self.gitdir, self.cwd, self.live = gitdir, cwd, live
         self.remote, self.places = remote, [p for p in dict.fromkeys((url, remote)) if p] or ["origin"]
         self._head = None
 
     def _ask(self, place: str, flag: str, *patterns: str) -> str | None:
-        out = self.cb._git(
+        out = _git(
             self.cwd, "ls-remote", flag, "--", place, *patterns, timeout=LS_REMOTE_TIMEOUT,
             extra_env={"GIT_TERMINAL_PROMPT": "0"},
         )
@@ -604,7 +617,7 @@ class _Remote:
                 full = value[len("ref:") :].strip()
                 if full.startswith("refs/heads/"):
                     names.add(full[len("refs/heads/") :])
-            elif self.cb._is_full_sha(value):
+            elif _is_full_sha(value):
                 sha = value
         if sha and not names:  # an old server does not say what HEAD points to: any branch on its commit may be it
             for line in (self._ask(place, "--heads") or "").splitlines():
@@ -620,10 +633,10 @@ class _Remote:
             if not re.match(r"\A[A-Za-z0-9._][A-Za-z0-9._/-]*\Z", remote) or ".." in remote:
                 continue  # a push by URL has no such ref
             prefix = "refs/remotes/%s/" % remote
-            if self.cb._is_reftable(self.gitdir):
-                target = self.cb._git_line(self.gitdir, "symbolic-ref", "--quiet", prefix + "HEAD")
+            if _is_reftable(self.gitdir):
+                target = _git_line(self.gitdir, "symbolic-ref", "--quiet", prefix + "HEAD")
             else:
-                text = self.cb._read_text(os.path.join(self.gitdir, prefix + "HEAD")).strip()
+                text = _read_text(os.path.join(self.gitdir, prefix + "HEAD")).strip()
                 target = text[len("ref:") :].strip() if text.startswith("ref:") else ""
             if target.startswith(prefix):
                 names.add(target[len(prefix) :])
@@ -634,10 +647,10 @@ def _is_zero(sha: str) -> bool:
     return bool(sha) and set(sha) == {"0"} and len(sha) in (40, 64)
 
 
-def _token_fault(cb, need: tuple, url: str, now: float | None) -> str:
+def _token_fault(need: tuple, url: str, now: float | None) -> str:
     """Why the token of a branch does not let it through to `url`, or ""."""
     path, sha, tree, branch, ref = need
-    token, reason = _check_token(cb, path, sha, tree, branch, now)
+    token, reason = _check_token(path, sha, tree, branch, now)
     if token is None:
         return reason
     # norm_branch() takes origin/x for x, but they are two branches of a remote.
@@ -649,7 +662,7 @@ def _token_fault(cb, need: tuple, url: str, now: float | None) -> str:
 
 
 def judge_push(
-    cb, gitdir: str, cwd: str, updates: list, consume: bool = False, remote: str = "", url: str = "",
+    gitdir: str, cwd: str, updates: list, consume: bool = False, remote: str = "", url: str = "",
     use_ls_remote: bool | None = None, now: float | None = None,
 ) -> dict:
     """Whether these updates of refs may be pushed: {ok, refusals: [{ref, reason, detail}]}.
@@ -659,15 +672,15 @@ def judge_push(
     refused, none. The remote is asked for its default branch when a tag is pushed and, unless `use_ls_remote` says
     otherwise, when a branch is deleted with `consume`. `now` is that of _check_token().
     """
-    if not updates or not cb.has_swarm_state(gitdir):
+    if not updates or not has_swarm_state(gitdir):
         return {"ok": True, "refusals": []}
-    disguise = cb._has_replace_or_grafts(gitdir)
+    disguise = _has_replace_or_grafts(gitdir)
     if disguise:
-        detail = cb._replace_text(disguise)
+        detail = _replace_text(disguise)
         refs = dict.fromkeys(str(update.get("remote_ref") or "-") for update in updates)
         return {"ok": False, "refusals": [{"ref": ref, "reason": "replace_or_grafts", "detail": detail} for ref in refs]}
     cwd = cwd or gitdir
-    there = _Remote(cb, gitdir, cwd, remote, url, consume if use_ls_remote is None else use_ls_remote)
+    there = _Remote(gitdir, cwd, remote, url, consume if use_ls_remote is None else use_ls_remote)
     refusals, needed = [], []
 
     def refuse(ref: str, reason: str, detail: str = "") -> None:
@@ -676,36 +689,36 @@ def judge_push(
     for update in updates:
         ref, sha = str(update.get("remote_ref") or ""), str(update.get("local_sha") or "")
         is_deleted = _is_zero(sha)
-        if not is_deleted and not cb._is_full_sha(sha):
+        if not is_deleted and not _is_full_sha(sha):
             refuse(ref, "unresolved_ref", "it is not known which commit would be pushed")
         elif ref.startswith("refs/heads/") and len(ref) > len("refs/heads/"):
             branch = ref[len("refs/heads/") :]
             if not is_deleted:
-                tree = cb._git_line(cwd, "rev-parse", "--verify", "--quiet", sha + "^{tree}")
-                needed.append((_token_path(cb, gitdir, sha), sha, tree or "unknown", branch, ref))
+                tree = _git_line(cwd, "rev-parse", "--verify", "--quiet", sha + "^{tree}")
+                needed.append((_token_path(gitdir, sha), sha, tree or "unknown", branch, ref))
             elif branch in PROTECTED_BRANCHES or branch in there.default_branches():
                 refuse(ref, "protected_branch_delete", "a default branch is not deleted")
         elif ref.startswith("refs/tags/") and len(ref) > len("refs/tags/"):
             if is_deleted:
                 refuse(ref, "tag_delete_forbidden", "what was published under a tag stays there")
                 continue
-            commit = cb._git_line(cwd, "rev-parse", "--verify", "--quiet", sha + "^{commit}")
+            commit = _git_line(cwd, "rev-parse", "--verify", "--quiet", sha + "^{commit}")
             tip = there.head()[1]
-            if not commit or not tip or cb._git(cwd, "merge-base", "--is-ancestor", commit, tip) is None:
+            if not commit or not tip or _git(cwd, "merge-base", "--is-ancestor", commit, tip) is None:
                 text = "a tag is pushed only for a commit that the default branch of the remote has; fetch it when it is merged"
                 refuse(ref, "unmerged_tag", text)
         else:
             refuse(ref, "unsupported_ref", "only branches and tags are pushed")
     for need in needed:
-        reason = _token_fault(cb, need, url, now)
+        reason = _token_fault(need, url, now)
         if reason:
             refuse(need[4], reason, "there is no valid push token for this commit on this branch")
     if refusals or not consume or not needed:
         return {"ok": not refusals, "refusals": refusals}
 
-    with cb._Lock(gitdir, cb.CLI_LOCK_TIMEOUT):
+    with _Lock(gitdir, CLI_LOCK_TIMEOUT):
         for need in needed:  # again: another push may have used one up meanwhile
-            reason = _token_fault(cb, need, url, now)
+            reason = _token_fault(need, url, now)
             if reason:
                 refuse(need[4], reason, "there is no valid push token for this commit on this branch")
         if not refusals:
@@ -714,23 +727,23 @@ def judge_push(
     return {"ok": not refusals, "refusals": refusals}
 
 
-def _pushing_context(cb, args) -> tuple:
+def _pushing_context(args) -> tuple:
     """(common git directory, directory to ask git in) of the repository that is pushed from."""
     if args.gitdir or args.cwd:
-        return cb._need_gitdir(args), args.cwd or args.gitdir
+        return _need_gitdir(args), args.cwd or args.gitdir
     here, ctx = os.getcwd(), None
     # git sets it for its hooks when it was told, or has found out, that the repository is another one than around here.
     git_dir = os.path.abspath(os.environ["GIT_DIR"]) if os.environ.get("GIT_DIR") else ""
     if git_dir and os.path.isfile(os.path.join(git_dir, "HEAD")):
-        ctx = cb.context_of_git_dir(git_dir, here)
+        ctx = context_of_git_dir(git_dir, here)
     else:
-        ctx = cb.resolve_git_context(here)
+        ctx = resolve_git_context(here)
         if ctx is None:  # a bare repository
-            git_dir = cb._git_line(here, "rev-parse", "--absolute-git-dir")
-            ctx = cb.context_of_git_dir(git_dir, here) if git_dir else None
+            git_dir = _git_line(here, "rev-parse", "--absolute-git-dir")
+            ctx = context_of_git_dir(git_dir, here) if git_dir else None
     if ctx is None:
-        raise cb.UsageError("not inside a git repository; pass --gitdir or --cwd")
-    around = cb.resolve_git_context(here)
+        raise UsageError("not inside a git repository; pass --gitdir or --cwd")
+    around = resolve_git_context(here)
     is_around = around is not None and around["git_dir"] == ctx["git_dir"]
     return ctx["git_common_dir"], here if is_around else ctx["git_dir"]
 
@@ -750,46 +763,46 @@ def _updates_of(text: str) -> list:
     return updates
 
 
-def _cmd_pre_push(cb, args) -> int:
+def _cmd_pre_push(args) -> int:
     """Decide on a push. With --check-only nothing is used up or put on record: the hook asks once more behind another one."""
     gitdir = ""
     # What is no plain time says nothing, and then the present one counts.
     started_at = float(args.started_at) if re.match(r"\A[0-9]{1,12}\Z", args.started_at or "") else None
     try:
         text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
-        gitdir, cwd = _pushing_context(cb, args)
+        gitdir, cwd = _pushing_context(args)
         collab = os.path.join(gitdir, "collab")
         is_unreadable = os.path.lexists(collab) and not os.access(collab, os.R_OK | os.X_OK)
-        if not is_unreadable and not cb.has_swarm_state(gitdir):
+        if not is_unreadable and not has_swarm_state(gitdir):
             return 0
         if os.environ.get(SKIP_VARIABLE) == "1":
             if args.check_only:
                 return 0
             info = {"rule": "push_gate", "required_action": None, "round": 0}
-            event = cb._event("override", "repo", "env", SKIP_VARIABLE + "=1", info)
-            cb._log_event(gitdir, event)
-            cb._warn("WARNING: %s=1 lets this push through without a token" % SKIP_VARIABLE)
+            event = _event("override", "repo", "env", SKIP_VARIABLE + "=1", info)
+            _log_event(gitdir, event)
+            _warn("WARNING: %s=1 lets this push through without a token" % SKIP_VARIABLE)
             return 0
         if is_unreadable:
             detail = "%s cannot be read or searched, so nobody knows what stands against this push; fix its permissions" % collab
-            cb._warn(format_refusals(cb, [{"ref": "-", "reason": "collab_unreadable", "detail": detail}]))
-            return cb.EX_ERROR
+            _warn(format_refusals([{"ref": "-", "reason": "collab_unreadable", "detail": detail}]))
+            return EX_ERROR
         found = judge_push(
-            cb, gitdir, cwd, _updates_of(text), consume=not args.check_only, remote=args.remote, url=args.url, now=started_at
+            gitdir, cwd, _updates_of(text), consume=not args.check_only, remote=args.remote, url=args.url, now=started_at
         )
         if found["ok"]:
             return 0
-        cb._warn(format_refusals(cb, found["refusals"]))
-        return cb.EX_ERROR
+        _warn(format_refusals(found["refusals"]))
+        return EX_ERROR
     except Exception as exc:  # whatever it is, what cannot be judged is not pushed where a swarm works
         try:
-            if gitdir and not cb.has_swarm_state(gitdir):
+            if gitdir and not has_swarm_state(gitdir):
                 return 0
         except Exception:
             pass
         detail = "%s: %s" % (type(exc).__name__, exc)
-        cb._warn(format_refusals(cb, [{"ref": "-", "reason": "internal_error", "detail": detail}]))
-        return cb.EX_ERROR
+        _warn(format_refusals([{"ref": "-", "reason": "internal_error", "detail": detail}]))
+        return EX_ERROR
 
 
 # --------------------------------------------------------------------------------------------------
@@ -797,24 +810,14 @@ def _cmd_pre_push(cb, args) -> int:
 # --------------------------------------------------------------------------------------------------
 
 
-def _parser(cb, command: str):
-    import argparse
-
-    class Parser(argparse.ArgumentParser):
-        def __init__(self, *args, **kwargs) -> None:
-            super().__init__(*args, allow_abbrev=False, **kwargs)
-
-        def error(self, message: str) -> None:
-            self.print_usage(sys.stderr)
-            self.exit(cb.EX_USAGE, "ERROR: %s\n" % message)
-
+def _parser(command: str):
     def finish(p, handler):
         p.set_defaults(handler=handler)
         p.add_argument("--gitdir", default="", help="common git directory (default: that of --cwd)")
         p.add_argument("--cwd", default="", help="worktree to work on (default: current directory)")
         return p
 
-    parser = Parser(prog="circuit-breaker.py " + command, description=cb.PUSH_GATE_COMMANDS.get(command, ""))
+    parser = argument_parser(prog="circuit-breaker.py " + command, description=PUSH_GATE_COMMANDS.get(command, ""))
     if command == "install-hooks":
         finish(parser, _cmd_install_hooks)
         parser.add_argument(
@@ -862,13 +865,13 @@ def _parser(cb, command: str):
     return parser
 
 
-def main(cb, argv: list) -> int:
+def main(argv: list) -> int:
     """`argv` begins with the name of the subcommand. circuit-breaker.py turns what is raised here into its exit code."""
     try:
-        args = _parser(cb, argv[0]).parse_args(argv[1:])
+        args = _parser(argv[0]).parse_args(argv[1:])
     except SystemExit as exc:  # --help, or a wrong call
-        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else cb.EX_USAGE)
-    return args.handler(cb, args)
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else EX_USAGE)
+    return args.handler(args)
 
 
 if __name__ == "__main__":

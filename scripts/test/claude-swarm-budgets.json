@@ -2,8 +2,24 @@
   "files": {
     "plugins/ahoo-claude-swarm/hooks/breaker-hook.py": 1450,
     "plugins/ahoo-claude-swarm/hooks/breaker-hook.sh": 30,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/__init__.py": 19,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/admin.py": 478,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/approval.py": 642,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/commits.py": 271,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/core.py": 221,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/evidence.py": 748,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/gitctx.py": 246,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/hook_api.py": 281,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/messages.py": 155,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/paths.py": 260,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/preflight.py": 473,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/record.py": 438,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/rounds.py": 491,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/slices.py": 623,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/state.py": 368,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/cb/view.py": 595,
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/change-evidence.py": 300,
-    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/circuit-breaker.py": 6445,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/circuit-breaker.py": 220,
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/claude-exec.py": 350,
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/claude-run.sh": 890,
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/doctor.sh": 210,
@@ -27,14 +43,5 @@
   },
   "max_embedded_script_lines": 40,
   "max_cyclomatic_complexity": 40,
-  "cc_allowlist": {
-    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/circuit-breaker.py": {
-      "_checked_state": 59,
-      "_inherited": 51,
-      "_record_locked": 82,
-      "_view": 87,
-      "cmd_evidence": 42,
-      "decide_approval": 147
-    }
-  }
+  "cc_allowlist": {}
 }

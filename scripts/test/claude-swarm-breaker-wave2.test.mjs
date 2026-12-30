@@ -392,7 +392,7 @@ describe("Wave 2 R5 — new_severe_blocker, ancestry inheritance, QF-15/16/17, a
     assert.equal(repo.preflight("review").code, 76);
     assert.equal(repo.cb(["gate"]).status, 75);
 
-    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/child', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    const inspected = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/child', cwd=sys.argv[2]))", [repo.git, repo.work]);
     assert.ok(inspected.inherited.length >= 1, "inherited breaker file must be listed");
     assert.equal(inspected.guard.rule, "round3_non_convergence");
     assert.equal(inspected.guard.required_action, "implement");
@@ -406,7 +406,7 @@ describe("Wave 2 R5 — new_severe_blocker, ancestry inheritance, QF-15/16/17, a
       repo.commit({ "src/app.py": "x = 1\n" });
       repo.tripRound3();
       git(repo.work, "checkout", "-q", "--detach", "HEAD");
-      const inspected = py("out(cb.inspect_scope(sys.argv[1], '', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      const inspected = py("out(cb.hook_api.inspect_scope(sys.argv[1], '', cwd=sys.argv[2]))", [repo.git, repo.work]);
       assert.ok(inspected.inherited.length >= 1, "detached HEAD must inherit open breaker");
       assert.equal(inspected.guard.rule, "round3_non_convergence");
     }
@@ -464,7 +464,7 @@ describe("Wave 2 R5 — new_severe_blocker, ancestry inheritance, QF-15/16/17, a
   test("R5-08: QF-16 keeps a closed non-active T2 closed on blocked review; QF-17 canonical override ignores older-alias slices without --slice", () => {
     // QF-16: blocked review on s-2 does NOT reopen closed non-active T2 slice s-1
     const qf16 = py(`
-st = cb._new_scope_state("branch:feat/sample")
+st = cb.state._new_scope_state("branch:feat/sample")
 st["rounds"] = [{"reviews": {"r1": {"verdict": "changes_requested", "blockers": [{"id": "B1", "file": "src/a.py"}]}}}]
 st["slices"] = {
     "s-1": {"tier": "T2-localized", "routed": None, "arch_routed": None, "closed": True, "closed_head": "aaa"},
@@ -474,7 +474,7 @@ in_force = [
     {"slice_id": "s-1", "tier": "T2-localized"},
     {"slice_id": "s-2", "tier": "T2-localized"},
 ]
-cb._judge_round(st, {"slice_id": "s-2", "tier": "T2-localized"}, {"receipt": "r.json"}, lambda *a: None, "ccc", "h2", in_force)
+cb.rounds._judge_round(st, {"slice_id": "s-2", "tier": "T2-localized"}, {"receipt": "r.json"}, lambda *a: None, "ccc", "h2", in_force)
 out(st["slices"])
 `);
     assert.equal(qf16["s-1"].closed, true, "closed non-active T2 slice must stay closed");
@@ -505,7 +505,7 @@ out(st["slices"])
     repo.commit({ "src/app.py": "x = 1\n" });
     repo.slice("s-other", "T1-trivial", { branch: "feat/other" });
 
-    const qInspect = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    const qInspect = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
     assert.equal(qInspect.guard.rule, "slice_missing");
     assert.equal(repo.preflight("review").code, 76);
     assert.equal(repo.cb(["gate"]).status, 75);
@@ -515,7 +515,7 @@ out(st["slices"])
     const apprRepo = slicedRepo("T1-trivial", { "src/app.py": "x = 1\n" });
     const rev = apprRepo.review([], { receipt: approving(apprRepo) });
     const decided = py(
-      "out(cb.decide_approval(sys.argv[1], sys.argv[2], 'feat/sample', 's-1', '', 'main', sys.argv[3]))",
+      "out(cb.approval.decide_approval(sys.argv[1], sys.argv[2], 'feat/sample', 's-1', '', 'main', sys.argv[3]))",
       [apprRepo.git, apprRepo.work, rev.receipt],
     );
     assert.equal(decided.code, 0);
@@ -569,7 +569,7 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
       repo.tripRound3();
       git(repo.work, "checkout", "-qb", "feat/f10-a-renamed");
       git(repo.work, "commit", "--amend", "-qm", "reworded message only");
-      const ins = py("out(cb.inspect_scope(sys.argv[1], 'feat/f10-a-renamed', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      const ins = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/f10-a-renamed', cwd=sys.argv[2]))", [repo.git, repo.work]);
       assert.equal(ins.guard?.rule, "round3_non_convergence", "rename + message-only amend must keep breaker");
     }
 
@@ -579,7 +579,7 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
       repo.slice("s-f10-b", "T3-cross-file");
       repo.commit({ "src/app.py": "x = 1\n" });
       // Touch T3 guard so heads are recorded
-      py("cb.record_guard_touch(sys.argv[1], 'feat/f10-b', {'slice_id': 's-f10-b', 'tier': 'T3-cross-file'}); out(True)", [repo.git]);
+      py("cb.hook_api.record_guard_touch(sys.argv[1], 'feat/f10-b', {'slice_id': 's-f10-b', 'tier': 'T3-cross-file'}); out(True)", [repo.git]);
       git(repo.work, "checkout", "-q", "main");
       write(path.join(repo.work, "README.md"), "main moved\n");
       git(repo.work, "add", "-A");
@@ -587,7 +587,7 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
       git(repo.work, "checkout", "-q", "feat/f10-b");
       git(repo.work, "checkout", "-qb", "feat/f10-b-rebased");
       git(repo.work, "rebase", "-q", "main");
-      const inspect = () => py("out(cb.inspect_scope(sys.argv[1], 'feat/f10-b-rebased', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      const inspect = () => py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/f10-b-rebased', cwd=sys.argv[2]))", [repo.git, repo.work]);
       assert.equal(inspect().guard?.rule, "slice_missing");
       repo.slice("s-f10-c", "T1-trivial", { branch: "feat/f10-b-rebased" });
       assert.equal(inspect().guard, null);
@@ -607,13 +607,13 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
     git(repo.work, "checkout", "-qb", "hotfix/a", "refs/remotes/origin/release/1.0");
     repo.branch = "hotfix/a";
     repo.slice("s-hfa", "T3-cross-file");
-    py("cb.record_guard_touch(sys.argv[1], 'hotfix/a', {'slice_id': 's-hfa', 'tier': 'T3-cross-file'}); out(True)", [repo.git]);
+    py("cb.hook_api.record_guard_touch(sys.argv[1], 'hotfix/a', {'slice_id': 's-hfa', 'tier': 'T3-cross-file'}); out(True)", [repo.git]);
 
     // hotfix/b cut from same origin/release/1.0 with its own T2 slice
     git(repo.work, "checkout", "-qb", "hotfix/b", "refs/remotes/origin/release/1.0");
     repo.branch = "hotfix/b";
     repo.slice("s-hfb", "T2-localized");
-    const ins = py("out(cb.inspect_scope(sys.argv[1], 'hotfix/b', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    const ins = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'hotfix/b', cwd=sys.argv[2]))", [repo.git, repo.work]);
     assert.equal(ins.guard, null, `hotfix/b must not inherit hotfix/a's T3 contract: ${JSON.stringify(ins.guard)}`);
   });
 
@@ -662,7 +662,7 @@ describe("Wave 2 R1 adversarial regressions (F-02..F-05, F-10, F-11, F-15, F-16,
 
   test("F-16: new_severe_blocker catches cross-session medium->critical ID collision and same-session medium->high escalation", () => {
     const res = py(`
-st = cb._new_scope_state("branch:feat/f16")
+st = cb.state._new_scope_state("branch:feat/f16")
 before = {
     "F-01@s1111111": {"id": "F-01", "sid": "s1111111", "file": "a.py", "severity": "medium", "status": "open"},
     "F-02@s1111111": {"id": "F-02", "sid": "s1111111", "file": "b.py", "severity": "high", "status": "open"},
@@ -675,7 +675,7 @@ st["findings_ledger"] = {
     # Cross-session known high -> critical same ID + file -> already known severe
     "F-02@s2222222": {"id": "F-02", "sid": "s2222222", "file": "b.py", "severity": "critical", "status": "open"},
 }
-out(cb._new_severe(before, st))
+out(cb.rounds._new_severe(before, st))
 `);
     assert.deepEqual(res, ["F-01@s1111111", "F-01@s2222222"]);
   });
@@ -688,7 +688,7 @@ out(cb._new_severe(before, st))
       fs.mkdirSync(collab, { recursive: true });
       fs.chmodSync(collab, 0o000);
       try {
-        const active = py("out([cb.has_swarm_state(sys.argv[1]), cb.swarm_active(sys.argv[1])])", [repo.git]);
+        const active = py("out([cb.state.has_swarm_state(sys.argv[1]), cb.state.swarm_active(sys.argv[1])])", [repo.git]);
         assert.deepEqual(active, [true, true]);
       } finally {
         fs.chmodSync(collab, 0o755);
@@ -735,7 +735,7 @@ out(cb._new_severe(before, st))
         git(repo.work, "update-ref", ref, sha);
       }
       git(repo.work, "checkout", "-qb", "feat/f20-renamed");
-      const ins = py("out(cb.inspect_scope(sys.argv[1], 'feat/f20-renamed', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      const ins = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/f20-renamed', cwd=sys.argv[2]))", [repo.git, repo.work]);
       assert.equal(ins.guard?.rule, "round3_non_convergence", `F-20: PR/arbitrary refs must not drop breaker: ${JSON.stringify(ins)}`);
     }
 
@@ -863,7 +863,7 @@ out(cb._new_severe(before, st))
         git(repo.work, "update-ref", `refs/remotes/origin/${baseName}`, "main");
       }
       const res = py(
-        "out([cb._is_base_branch(n) for n in ['1.0.x', 'v2.x', 'stable/2026', 'support/lts', 'maintenance/3', 'releases/1.0', 'feat/x', 'pr/12']])",
+        "out([cb.gitctx._is_base_branch(n) for n in ['1.0.x', 'v2.x', 'stable/2026', 'support/lts', 'maintenance/3', 'releases/1.0', 'feat/x', 'pr/12']])",
         [],
       );
       assert.deepEqual(res, [true, true, true, true, true, true, false, false]);
@@ -907,7 +907,7 @@ describe("Wave 3 R9 — sensitive configuration and evidence for a design", () =
   test("W3-R9-01: every rule of sensitive_kind, and what looks like one", () => {
     const rows = Object.entries(SENSITIVE).flatMap(([kind, files]) => files.map((file) => [file, kind]));
     for (const python of new Set(["python3", STOCK_PYTHON])) {
-      const body = "out([[cb.sensitive_kind(f), *cb.classify_path(f)] for f in json.loads(sys.argv[1])])";
+      const body = "out([[cb.paths.sensitive_kind(f), *cb.paths.classify_path(f)] for f in json.loads(sys.argv[1])])";
       const found = py(body, [JSON.stringify(rows.map(([file]) => file))], { python });
       for (const [i, [file, kind]] of rows.entries()) {
         assert.equal(found[i][0], kind, `${python}: ${file}`);
@@ -928,7 +928,7 @@ describe("Wave 3 R9 — sensitive configuration and evidence for a design", () =
       ["vite.config.ts", null, false, "build_config"],
       ["src/data.json", null, false, "non_source"],
     ];
-    const body = "out([list(cb.classify_path(f, test_paths=t)) for f, t, *_ in json.loads(sys.argv[1])])";
+    const body = "out([list(cb.paths.classify_path(f, test_paths=t)) for f, t, *_ in json.loads(sys.argv[1])])";
     assert.deepEqual(py(body, [JSON.stringify(rows)]), rows.map(([, , ...expected]) => expected));
   });
 
@@ -951,7 +951,7 @@ describe("Wave 3 R9 — sensitive configuration and evidence for a design", () =
       [".github/workflows/tests/README.md", "non_source"],
     ];
     const rows = [...live.map((file) => [file, true, "sensitive_config"]), ...rest.map(([file, why]) => [file, false, why])];
-    const body = "out([[f, *cb.classify_path(f, test_paths=['.github', '.claude/settings.test.json'])] for f in json.loads(sys.argv[1])])";
+    const body = "out([[f, *cb.paths.classify_path(f, test_paths=['.github', '.claude/settings.test.json'])] for f in json.loads(sys.argv[1])])";
     for (const python of new Set(["python3", STOCK_PYTHON])) {
       assert.deepEqual(py(body, [JSON.stringify(rows.map(([file]) => file))], { python }), rows, python);
     }

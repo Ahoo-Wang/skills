@@ -49,7 +49,7 @@ describe("T3/T4 routing guard", () => {
     code.commit({ "docs/a.md": "a\n" });
     for (const base of ["HEAD", "origin/nope"]) assert.match(refused(code, base), UNKNOWN, base);
     for (const base of ["HEAD^", "main", undefined]) assert.match(refused(code, base), /src\/app\.py/, `${base} cannot narrow it`);
-    assert.equal(py("ctx = cb.resolve_git_context(sys.argv[1])\nout(cb._change_base(ctx, '--all', '', False))", [code.work]), "", "an option is no base");
+    assert.equal(py("ctx = cb.gitctx.resolve_git_context(sys.argv[1])\nout(cb.slices._change_base(ctx, '--all', '', False))", [code.work]), "", "an option is no base");
 
     const docs = slicedRepo("T3-cross-file", { "docs/a.md": "a\n" });
     for (const base of ["main", undefined]) assert.equal(docs.preflight("review", { base }).code, 0, base);
@@ -149,7 +149,7 @@ describe("T3/T4 routing guard", () => {
     git(repo.work, "checkout", "-q", "main");
     git(repo.work, "worktree", "add", "-q", tree, "feat/sample");
     const files = ["src/a.py", ...["src/a.py", "tests/a.py", "docs/a.md"].map((f) => path.join(tree, f)), ...["slices/s1.json", "runs/r/a.py"].map((f) => path.join(repo.git, "collab", f))];
-    const reasons = py("tree, gitdir, files = json.loads(sys.argv[1])\nout([cb.classify_path(f, tree, gitdir)[1] for f in files])", [JSON.stringify([tree, repo.git, files])]);
+    const reasons = py("tree, gitdir, files = json.loads(sys.argv[1])\nout([cb.paths.classify_path(f, tree, gitdir)[1] for f in files])", [JSON.stringify([tree, repo.git, files])]);
     assert.deepEqual(reasons, ["production", "production", "test_directory", "non_source", "gitdir", "gitdir"]);
     assertGuard(repo.preflight("review", { cwd: tree }), "tier_routing", "implement");
   });
@@ -419,7 +419,7 @@ describe("T3/T4 routing guard", () => {
     }
     assert.equal(repo.cb(["gate", "--slice", "s-9"]).status, 75);
     assert.equal(repo.cb(["gate"]).status, 75);
-    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', 's-9', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    const inspected = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/sample', 's-9', cwd=sys.argv[2]))", [repo.git, repo.work]);
     assert.equal(inspected.routing_required, true);
     assert.equal(inspected.slice.slice_id, "s-1");
 
@@ -442,7 +442,7 @@ describe("T3/T4 routing guard", () => {
     const denied = hookEdit(repo, "src/one.py");
     assert.equal(denied.decision, "deny", JSON.stringify(denied));
     assert.match(denied.reason, /rule=(?:tier_routing|architect_routing) .*slice=s-1 /);
-    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', 's-2', cwd=sys.argv[2]))", [repo.git, repo.work]);
+    const inspected = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/sample', 's-2', cwd=sys.argv[2]))", [repo.git, repo.work]);
     assert.deepEqual([inspected.routing_required, inspected.slice.slice_id], [true, "s-1"]);
     assert.match(inspected.warnings.join("\n"), superseded);
 
@@ -537,7 +537,7 @@ describe("T3/T4 routing guard", () => {
     // A hook that snapshots another slice does not move the lock either.
     const [touched] = locked();
     const info = { slice_id: "s-2", tier: "T3-cross-file", test_paths: [], file: null };
-    const entry = py("out(cb.record_guard_touch(sys.argv[1], 'feat/sample', json.loads(sys.argv[2])))", [touched.git, JSON.stringify(info)]);
+    const entry = py("out(cb.hook_api.record_guard_touch(sys.argv[1], 'feat/sample', json.loads(sys.argv[2])))", [touched.git, JSON.stringify(info)]);
     assert.equal(entry.tier, "T3-cross-file");
     assert.equal(touched.state().current_slice, "s-1");
   });
@@ -660,7 +660,7 @@ describe("T3/T4 routing guard", () => {
       assert.equal(repo.state().slices["s-1"].closed, false, tier);
 
       repo.commit({ "src/a.py": "x = 1\n" });
-      const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
+      const inspected = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work]);
       assert.equal(inspected.routing_required, true, tier);
       assert.equal(inspected.slice.slice_id, "s-1", tier);
       const refused = repo.preflight("review");
@@ -676,7 +676,7 @@ describe("T3/T4 routing guard", () => {
     st.slices["s-1"].closed = true;
     write(legacy.scopeFile(), JSON.stringify(st));
     legacy.commit({ "src/a.py": "x = 1\n" });
-    const inspected = py("out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [legacy.git, legacy.work]);
+    const inspected = py("out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]))", [legacy.git, legacy.work]);
     assert.equal(inspected.routing_required, true);
     assertGuard(legacy.preflight("review"), "tier_routing", "implement");
     assert.equal(legacy.cb(["gate"]).status, 75);
@@ -794,7 +794,7 @@ describe("helpers for hooks", () => {
         [
           "root, gitdir, artifacts, rows = json.loads(sys.argv[1])",
           "calls = [(r[0], root, gitdir, artifacts, r[2] if len(r) > 2 else None) for r in rows]",
-          "out([[cb.is_production_source(*c)] + list(cb.classify_path(*c)) for c in calls])",
+          "out([[cb.paths.is_production_source(*c)] + list(cb.paths.classify_path(*c)) for c in calls])",
         ].join("\n"),
         [JSON.stringify([root, gitdir, artifactDir, rows])],
         { python },
@@ -808,7 +808,7 @@ describe("helpers for hooks", () => {
     }
     // An artifact directory around the worktree exempts nothing in it.
     assert.deepEqual(run([[path.join(root, "src/app.py")], [path.join(artifacts, "x.py")]], path.join(TMP, "classify")).map((r) => r[0]), [true, false]);
-    assert.deepEqual(py("out([cb.is_production_source('src/app.py'), cb.is_production_source('tests/app.py')])"), [true, false]);
+    assert.deepEqual(py("out([cb.paths.is_production_source('src/app.py'), cb.paths.is_production_source('tests/app.py')])"), [true, false]);
   });
 
   test("44: red test runs on changed code are counted, after a first one for free", () => {
@@ -853,8 +853,8 @@ describe("helpers for hooks", () => {
 
   test("resolve_git_context reads checkouts, worktrees and markers without running git", () => {
     const repo = new Repo();
-    const noGit = "cb._git = lambda *args: sys.exit('git was called')\n";
-    const context = (dir, before = noGit) => py(`${before}out(cb.resolve_git_context(sys.argv[1]))`, [dir]);
+    const noGit = "patch('_git', lambda *args: sys.exit('git was called'))\n";
+    const context = (dir, before = noGit) => py(`${before}out(cb.gitctx.resolve_git_context(sys.argv[1]))`, [dir]);
     const main = { worktree_root: repo.work, git_dir: repo.git, git_common_dir: repo.git, branch: "feat/sample" };
     assert.deepEqual(context(repo.work), main);
     assert.deepEqual(context(path.join(repo.work, "src/not/there/yet.py")), main);
@@ -876,7 +876,7 @@ describe("helpers for hooks", () => {
       assert.equal(context(reftable, "").branch, "feat/table");
     }
 
-    const has = () => py("out([cb.has_swarm_state(sys.argv[1]), cb.has_slices(sys.argv[1])])", [repo.git]);
+    const has = () => py("out([cb.state.has_swarm_state(sys.argv[1]), cb.slices.has_slices(sys.argv[1])])", [repo.git]);
     assert.deepEqual(has(), [false, false]);
     repo.review([]);
     assert.deepEqual(has(), [true, false]);
@@ -889,9 +889,9 @@ describe("helpers for hooks", () => {
   test("inspect_scope and check_preflight_decision only look, unless a touch is to be recorded", () => {
     const repo = slicedRepo();
     const stock = { python: STOCK_PYTHON };
-    const inspect = (more = "") => py(`out(cb.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]${more}))`, [repo.git, repo.work], stock);
+    const inspect = (more = "") => py(`out(cb.hook_api.inspect_scope(sys.argv[1], 'feat/sample', cwd=sys.argv[2]${more}))`, [repo.git, repo.work], stock);
     const decide = (role) =>
-      py("out(cb.check_preflight_decision(sys.argv[1], sys.argv[3], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work, role], stock);
+      py("out(cb.preflight.check_preflight_decision(sys.argv[1], sys.argv[3], 'feat/sample', cwd=sys.argv[2]))", [repo.git, repo.work, role], stock);
 
     let info = inspect();
     assert.equal(info.state, "CLOSED");
@@ -920,14 +920,14 @@ describe("helpers for hooks", () => {
     repo.tripRound3();
     info = inspect();
     assert.deepEqual([info.state, info.blocking, info.required_action, info.round], ["OPEN", true, "implement", 3]);
-    const open = py("out(cb.list_open_breakers(sys.argv[1]))", [repo.git]);
+    const open = py("out(cb.view.list_open_breakers(sys.argv[1]))", [repo.git]);
     assert.deepEqual(open.map((b) => [b.scope_key, b.rule]), [["branch:feat/sample", "round3_non_convergence"]]);
   });
 
   test("check_preflight_decision tells a breaker that would open from one that is open, and knows sessions", () => {
     const repo = new Repo();
     const decide = (role, more = "") => {
-      const body = `d = cb.check_preflight_decision(sys.argv[1], sys.argv[3], cwd=sys.argv[2]${more})\nout([d['allow'], d['exit_code'], d['rule'], d['tripped']])`;
+      const body = `d = cb.preflight.check_preflight_decision(sys.argv[1], sys.argv[3], cwd=sys.argv[2]${more})\nout([d['allow'], d['exit_code'], d['rule'], d['tripped']])`;
       return py(body, [repo.git, repo.work, role], { python: STOCK_PYTHON });
     };
     assert.deepEqual(decide("implement"), [true, 0, null, false]);
@@ -956,8 +956,8 @@ describe("helpers for hooks", () => {
         "evil = json.loads(sys.argv[1])",
         "info = {'scope_key': 'branch:' + evil, 'breaker_file': '/g/collab/breakers/branch-x-1.json', 'rule': 'manual',",
         "        'required_action': 'implement', 'level': 'block', 'reason': evil, 'slice_id': evil, 'tier': 'T3'}",
-        "out([cb.sanitize_message_token(evil), cb.sanitize_message_token('x' * 200), cb.sanitize_message_token(''),",
-        "     cb.format_breaker_directive(info), cb.format_routing_directive(info)])",
+        "out([cb.core.sanitize_message_token(evil), cb.core.sanitize_message_token('x' * 200), cb.core.sanitize_message_token(''),",
+        "     cb.messages.format_breaker_directive(info), cb.messages.format_routing_directive(info)])",
       ].join("\n"),
       [JSON.stringify(evil)],
     );
@@ -1056,7 +1056,7 @@ describe("what a receipt is about", () => {
   test("an isolated review tree works on the state and the branches of its author", () => {
     const repo = slicedRepo();
     const isolated = isolatedTree(repo);
-    const ctx = py("cb._git = lambda *args: sys.exit('git was called')\nout(cb.resolve_git_context(sys.argv[1]))", [isolated]);
+    const ctx = py("patch('_git', lambda *args: sys.exit('git was called'))\nout(cb.gitctx.resolve_git_context(sys.argv[1]))", [isolated]);
     assert.deepEqual(ctx, { worktree_root: isolated, git_dir: path.join(isolated, ".git"), git_common_dir: repo.git, branch: "feat/sample" });
 
     const refused = repo.preflight("review", { cwd: isolated, branch: "" });
@@ -1242,9 +1242,9 @@ describe("findings ledger", () => {
 
     const newest = py(
       [
-        "st = cb._new_scope_state('branch:x')",
+        "st = cb.state._new_scope_state('branch:x')",
         "review = {'verdict': 'approved', 'blockers': []}",
-        "for n in range(503): cb._log_review(st, str(n), {}, review, 'r')",
+        "for n in range(503): cb.rounds._log_review(st, str(n), {}, review, 'r')",
         "out([len(st['review_log']), st['review_log'][0]['session_id'], st['review_log'][-1]['session_id']])",
       ].join("\n"),
     );
