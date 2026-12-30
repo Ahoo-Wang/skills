@@ -3,16 +3,16 @@
 # Unified OS-sandboxed runner for local Claude Code CLI (macOS bash 3.2 compatible) with auto-telemetry.
 #
 # stdout is one line, `<status> <receipt.json>`, or nothing when this run has no receipt: claude was not launched because of
-# 1 or 64, or lib/receipt.py failed after it had ended (1). That leaves no receipt.json or settings.json in OUTDIR, not even
-# those of an earlier run. Only a call that is refused before any script of this plugin is asked, as for a wrong option, a
-# missing python3 or an unfit tree, leaves OUTDIR alone. One that is refused with 76 has a receipt.json of its own, and what
-# else was there stays.
+# 1 or 64, or lib/receipt.py failed after it had ended (1). That leaves no receipt.json or settings.json in OUTDIR. OUTDIR
+# belongs to one run: when it holds the receipt.json, settings.json or raw.json of an earlier one, that is 64, and it is left
+# as it is.
 # Exit codes:
 #   0  - status ok, and no circuit breaker is in the way
 #   1  - any other status, or an internal error, such as a script of this plugin that is missing, was cut short or gave no
 #        answer: that it exits with 0 is none
-#   64 - invalid usage, a tree that is not fit for a review, a session that another role began, a scope that
-#        circuit-breaker.py cannot tell (pass -B), or a name in AHOO_SWARM_PASS_ENV that claude-exec.py refuses
+#   64 - invalid usage, an OUTDIR that was used before, a tree that is not fit for a review, an architect on the branch where
+#        an implement run is at work, a session that another role began, a scope that circuit-breaker.py cannot tell (pass
+#        -B), or a name in AHOO_SWARM_PASS_ENV that claude-exec.py refuses
 #   76 - circuit breaker: `breaker_refused` when claude was not launched, else the status of the finished run
 #
 # The model, the effort and the time limit are those of the role, and no option changes them. -b is what this very run may
@@ -197,6 +197,15 @@ if [ -n "$SCHEMA" ]; then
   [ -f "$SCHEMA" ] || { echo "ERROR: schema file not found: $SCHEMA" >&2; exit 64; }
   SCHEMA_ABS=$(cd "$(dirname "$SCHEMA")" && pwd -P)/$(basename "$SCHEMA")
 fi
+# What an earlier run has left, also as a link, is its evidence: nothing of it is replaced or taken away.
+out_used=''
+for name in receipt.json settings.json raw.json; do
+  if [ -e "$OUT/$name" ] || [ -L "$OUT/$name" ]; then out_used="$out_used${out_used:+, }$name"; fi
+done
+[ -z "$out_used" ] || {
+  echo "ERROR: -o OUTDIR ($OUT) already contains artifacts from an earlier run ($out_used); use a fresh output directory" >&2
+  exit 64
+}
 
 # Where claude keeps its settings and sessions. It starts in -C DIR, so that is where a relative path begins.
 HOME_DIR=${HOME:-}
@@ -276,10 +285,13 @@ if [ "$IN_GIT" = 1 ]; then
       ;;
   esac
   # A receipt names the tree and the patch of HEAD, and can only stand for a review of exactly these.
+  need_clean_tree() {
+    dirty=$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
+    [ -z "$dirty" ] || { echo "ERROR: $ROLE needs a clean tree; commit first ($CWD)" >&2; exit 64; }
+  }
   case "$ROLE" in
     review|rereview)
-      dirty=$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
-      [ -z "$dirty" ] || { echo "ERROR: $ROLE needs a clean tree; commit first ($CWD)" >&2; exit 64; }
+      need_clean_tree
       if [ -n "$BASE_REF" ]; then
         base_ok=1
         case "$BASE_REF" in
@@ -298,6 +310,18 @@ if [ "$IN_GIT" = 1 ]; then
             ;;
         esac
         [ "$base_ok" = 1 ] || { echo "ERROR: base $BASE_REF has no merge base with HEAD" >&2; exit 64; }
+      fi
+      ;;
+    architect)
+      # What an implement run writes on the branch that is checked out here would end this run as tree_modified.
+      if [ -n "$WT_GITDIR" ] && attached=$(git -C "$CWD" symbolic-ref -q --short HEAD); then
+        python3 -B -I -S -c 'import fcntl, os, sys
+try: fcntl.flock(os.open(sys.argv[1], os.O_RDONLY), fcntl.LOCK_SH | fcntl.LOCK_NB)
+except BlockingIOError: sys.exit(75)
+except OSError: pass' "$WT_GITDIR" || [ $? -ne 75 ] || {
+          echo "ERROR: an implement run is at work in $CWD on $attached; give architect a worktree of its own: git worktree add --detach DIR HEAD, then -C DIR -B $attached -S SLICE_ID" >&2
+          exit 64
+        }
       fi
       ;;
   esac
@@ -335,11 +359,10 @@ SCRATCH=$(cd "$SCRATCH_RAW" && pwd -P)
 RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { rm -rf "$SCRATCH"; echo "ERROR: mktemp -d failed" >&2; exit 1; }
 [ -n "$RUNNER_STATE_RAW" ] && [ -d "$RUNNER_STATE_RAW" ] || { rm -rf "$SCRATCH"; echo "ERROR: invalid runner state dir" >&2; exit 1; }
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
-# However this run ends before it has a receipt of its own, what an earlier run has left in the same $OUT must not pass for
-# its outcome, least of all a receipt that approves something.
+# However this run ends before its receipt is complete, nothing in $OUT may pass for one.
 OUT_STALE=1
 cleanup() {
-  [ "$OUT_STALE" = 0 ] || [ -z "$OUT" ] || rm -f -- "$OUT/settings.json" "$OUT/receipt.json" || true
+  [ "$OUT_STALE" = 0 ] || rm -f -- "$OUT/settings.json" "$OUT/receipt.json" || true
   rm -rf "$SCRATCH" "$RUNNER_STATE"
 }
 trap cleanup EXIT
@@ -466,11 +489,8 @@ OUT=$(cd "$OUT" && pwd -P)
 # What a run leaves in $OUT may quote private code, so only its owner may read it. A missing file stays missing.
 lock_file() {
   [ -f "$1" ] || return 0
-  if command -v chmod >/dev/null 2>&1; then
-    chmod 600 "$1"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -B -I -S -c 'import os, sys; os.chmod(sys.argv[1], 0o600)' "$1"
-  fi
+  ! command -v chmod >/dev/null 2>&1 || { chmod 600 "$1"; return; }
+  python3 -B -I -S -c 'import os, sys; os.chmod(sys.argv[1], 0o600)' "$1"
 }
 
 # Creates an empty file that is to be written with `>` afterwards. What was there is removed and not emptied: an old
@@ -512,10 +532,6 @@ if [ "$IN_GIT" = 1 ]; then
   if [ "$cb_rc" -eq 76 ]; then
     OUT_STALE=0 # the receipt is that of this refusal
     lock_file "$OUT/receipt.json"
-    # An earlier run may have left these, but never as a link. Whoever cannot lock them still has to learn of the refusal.
-    for name in settings.json raw.json stderr.log session_id; do
-      [ -L "$OUT/$name" ] || lock_file "$OUT/$name" || true
-    done
     printf 'breaker_refused %s\n' "$OUT/receipt.json"
     exit 76
   fi
@@ -536,15 +552,12 @@ fi
 # reviewer that is asked to build is none any more. Only the breaker state and the ledgers know how it began.
 ORIGIN=$ROLE
 if [ "$IS_RESUME" = 1 ]; then
-  ORIGIN=unknown
-  if command -v python3 >/dev/null 2>&1; then
-    helper_rc=0
-    ORIGIN=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" session-origin \
-      --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}") || helper_rc=$?
-    [ "$helper_rc" -ne 64 ] || exit 64
-    [ "$helper_rc" -eq 0 ] && [ -n "$ORIGIN" ] \
-      || abort "circuit-breaker.py session-origin did not complete (exit code $helper_rc); claude was not launched"
-  fi
+  helper_rc=0
+  ORIGIN=$(AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" session-origin \
+    --gitdir "$GITDIR" --cwd "$CWD" --session "$SID" --role "$ROLE" --ledger "${STATE_DIR:+$STATE_DIR/runs.jsonl}") || helper_rc=$?
+  [ "$helper_rc" -ne 64 ] || exit 64
+  [ "$helper_rc" -eq 0 ] && [ -n "$ORIGIN" ] \
+    || abort "circuit-breaker.py session-origin did not complete (exit code $helper_rc); claude was not launched"
   case "$ROLE:$ORIGIN" in
     rereview:review|architect:architect|implement:implement) ;;
     rereview:unknown)
@@ -570,8 +583,6 @@ for d in ${ADD[@]+"${ADD[@]}"}; do
   d_abs=$(cd "$d" && pwd -P)
   add_args+=(--add-dir="$d_abs")
 done
-# This run is let through, so what an earlier one has left in the same $OUT goes before claude starts.
-rm -f -- "$OUT/settings.json" "$OUT/receipt.json"
 helper_rc=0
 helper_out=$(python3 -B -I -S "$SANDBOX_PY" build-settings \
   --out="$OUT" \
@@ -637,9 +648,7 @@ else
 fi
 
 [ -z "$SCHEMA_ABS" ] || args+=(--json-schema "$(cat "$SCHEMA_ABS")")
-for d in ${ADD[@]+"${ADD[@]}"}; do
-  args+=(--add-dir "$(cd "$d" && pwd -P)")
-done
+for d in ${add_args[@]+"${add_args[@]}"}; do args+=(--add-dir "${d#--add-dir=}"); done
 
 # What the worktree holds, with the content of its untracked files. Fails when git cannot tell.
 fp() {
@@ -664,11 +673,14 @@ is_fp() {
 # For implement with -l SLICE_JSON, freeze a validated copy of slice.json and snapshot repo state
 # inside $RUNNER_STATE (write-denied to the agent sandbox) before running claude.
 BEFORE_HEAD=''
+[ "$IN_GIT" = 0 ] || BEFORE_HEAD=$(git -C "$CWD" rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
 BEFORE_SNAP="$RUNNER_STATE/before_snap.json"
 FROZEN_SLICE="$RUNNER_STATE/slice.json"
-if [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
+if [ "$RO:$IN_GIT" = 1:1 ]; then
+  # Only to name what has changed, should this run end as tree_modified. Whether it does is for fp() to say.
+  python3 -B -I -S "$SLICE_CHECK" snapshot "$CWD" - "$BEFORE_SNAP" 2>/dev/null || true
+elif [ "$RO" = 0 ] && [ -n "$SLICE_ABS" ] && [ "$IN_GIT" = 1 ]; then
   cp "$SLICE_ABS" "$FROZEN_SLICE"
-  BEFORE_HEAD=$(git -C "$CWD" rev-parse --verify --quiet HEAD 2>/dev/null || echo "")
   ask "$SLICE_CHECK" snapshot "$CWD" "$FROZEN_SLICE" "$BEFORE_SNAP"
   [ -s "$BEFORE_SNAP" ] || abort "slice-check.py snapshot wrote nothing; claude was not launched"
 fi
@@ -678,12 +690,7 @@ before=$(fp) || helper_rc=$?
 [ "$helper_rc" -eq 0 ] && is_fp "$before" \
   || abort "slice-check.py fingerprint did not complete (exit code $helper_rc); claude was not launched"
 # Looked at again, because it may have changed since: the receipt names a commit, and claude reads the files.
-case "$ROLE:$IN_GIT" in
-  review:1|rereview:1)
-    dirty=$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none) || { echo "ERROR: git cannot tell whether $CWD is clean" >&2; exit 64; }
-    [ -z "$dirty" ] || { echo "ERROR: $ROLE needs a clean tree; commit first ($CWD)" >&2; exit 64; }
-    ;;
-esac
+case "$ROLE:$IN_GIT" in review:1|rereview:1) need_clean_tree ;; esac
 private_file "$OUT/session_id"
 printf '%s\n' "$SID" >"$OUT/session_id"
 
@@ -698,6 +705,13 @@ if [ "$IN_GIT" = 1 ] && [ "$IS_RESUME" = 0 ] && [ "${AHOO_SWARM_NO_TELEMETRY:-0}
     private_file "$GITDIR/collab/sessions/$SID"
     printf '%s\n' "$ROLE" >"$GITDIR/collab/sessions/$SID"
   fi
+fi
+
+# Tells an architect that somebody is at work in this worktree. The lock is on its git directory, so it leaves no file and
+# ends with the last process that holds it: this one or claude-exec.py, which does not hand it to claude.
+if [ "$ROLE" = implement ] && [ -n "$WT_GITDIR" ] && [ -r "$WT_GITDIR" ]; then
+  exec 9<"$WT_GITDIR"
+  python3 -B -I -S -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null || true
 fi
 
 rc=0
@@ -741,6 +755,11 @@ case "$ROLE:$IN_GIT" in
     [ -z "$(git -C "$CWD" status --porcelain -uall --ignore-submodules=none 2>/dev/null || echo dirty)" ] || status=tree_modified
     ;;
 esac
+MODIFIED_PATHS='' # a JSON array, or nothing when nobody can tell
+if [ "$status:$IN_GIT" = tree_modified:1 ]; then
+  MODIFIED_PATHS=$(python3 -B -I -S "$SLICE_CHECK" changed "$CWD" "$BEFORE_SNAP" "$BEFORE_HEAD" 2>/dev/null) || MODIFIED_PATHS=''
+  [ -z "$MODIFIED_PATHS" ] || printf 'TREE_MODIFIED_PATHS: %s\n' "$MODIFIED_PATHS" >&2
+fi
 
 # Check implement edits against frozen slice.json via shared slice-check.py unconditionally
 # (even when Claude exited via timeout, api_error, or budget cap, so dirty out-of-scope edits are never silently missed).
@@ -804,6 +823,7 @@ helper_out=$(python3 -B -I -S "$RECEIPT_PY" assemble \
   --status="$status" \
   --scope-violated="$SCOPE_VIOLATED" \
   --scope-check="$SCOPE_CHECK" \
+  --tree-modified-paths="${MODIFIED_PATHS:-null}" \
   --session-id="$SID" \
   --session-origin="$ORIGIN" \
   --independence="$INDEPENDENCE" \
@@ -849,7 +869,7 @@ fi
 
 # Auto-mirror compact receipt line to global & repo-local telemetry ledgers (unless disabled for synthetic runs).
 if [ "${AHOO_SWARM_NO_TELEMETRY:-0}" != "1" ]; then
-  line=$(jq -c . "$OUT/receipt.json")
+  line=$(jq -c 'del(.tree_modified_paths)' "$OUT/receipt.json") # the ledgers name no file
   if [ -n "$STATE_DIR" ]; then
     mkdir -p "$STATE_DIR" 2>/dev/null || true
     printf '%s\n' "$line" >>"$STATE_DIR/runs.jsonl" 2>/dev/null || true

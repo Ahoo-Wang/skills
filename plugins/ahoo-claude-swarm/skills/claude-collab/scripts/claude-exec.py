@@ -34,9 +34,11 @@ import math
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 EX_USAGE = 64
@@ -118,13 +120,14 @@ def parse_pass_env(text: str | None) -> frozenset[str]:
 
 
 def child_environment(opted_in: frozenset[str] = frozenset()) -> dict[str, str]:
-    """What a child gets of the variables of this process."""
-    return {
+    """What a child gets of the variables of this process, and that no python3 of its own leaves bytecode where it imports."""
+    env = {
         name: value
         for name, value in os.environ.items()
         if name not in THINKING_NAMES
         and (name in ALLOWED_NAMES or name.startswith(ALLOWED_PREFIXES) or name in opted_in)
     }
+    return dict(env, PYTHONDONTWRITEBYTECODE="1")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -206,6 +209,16 @@ def run_command(command: list[str], env: dict[str, str], limit: float, kill_afte
     # is reset to its default for a new program, and one that is ignored stays so.
     for signum in FORWARDED_SIGNALS:
         signal.signal(signum, _note_signal)
+    # py_compile writes its bytecode also when nothing else does. In $TMPDIR, which is the scratch directory of the run, so
+    # that claude may write there, and it goes with the run.
+    bytecode = tempfile.mkdtemp(prefix="pycache-")
+    try:
+        return _run_to_end(command, dict(env, PYTHONPYCACHEPREFIX=bytecode), limit, kill_after, forward_grace)
+    finally:
+        shutil.rmtree(bytecode, ignore_errors=True)
+
+
+def _run_to_end(command: list[str], env: dict[str, str], limit: float, kill_after: float, forward_grace: float) -> int:
     try:
         proc = subprocess.Popen(command, start_new_session=True, env=env)
     except OSError as exc:

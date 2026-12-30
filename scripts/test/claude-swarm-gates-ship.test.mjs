@@ -5,7 +5,8 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
-  CB, PLUGIN, SCRIPTS, TMP, write, readLines, writeLines, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo, section, NO_HOME,
+  CB, PLUGIN, SCRIPTS, TMP, write, readJson, readLines, writeLines, stubBin, GH_BROKEN, GH_SHIPS, PYTHON_BROKEN, ENV, git, nextRepoCount, Repo, docsRepo,
+  section, NO_HOME,
 } from "./lib/claude-swarm-gates-helpers.mjs";
 
 describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () => {
@@ -900,5 +901,69 @@ describe("reconcile.sh: section 2C (case 23)", () => {
     const repo = new Repo();
     repo.arm();
     assert.equal(reconcile(repo, { PATH: `${PYTHON_BROKEN}:${ENV.PATH}` }), "BREAKERS_UNAVAILABLE");
+  });
+
+  test("names every scope with three rounds and no fresh approval, for as long as its branch is there", () => {
+    const repo = new Repo();
+    repo.arm();
+    repo.arm({ scope: "slice:s-9" });
+    const states = fs.readdirSync(repo.breakers).filter((name) => /^[^._].*\.json$/.test(name)).map((name) => path.join(repo.breakers, name));
+    const rounds = (n) => {
+      for (const file of states) {
+        const state = readJson(file);
+        write(file, JSON.stringify({ ...state, lineage: { ...state.lineage, rounds: n } }));
+      }
+    };
+    const stops = () => reconcile(repo).split("\n").filter((line) => line.startsWith("STOP_THE_LINE")).sort();
+    const [branch, slice] = ["branch:feat/x", "slice:s-9"].map((scope) => `STOP_THE_LINE ${scope} lineage_rounds=3`);
+    rounds(2);
+    assert.deepEqual(stops(), []);
+    rounds(3);
+    assert.deepEqual(stops(), [branch, slice], "beside an open breaker");
+    for (const scope of ["branch:feat/x", "slice:s-9"]) repo.mustCb("override", "--scope", scope, "--reason", "accepted by the owner");
+    const rows = JSON.parse(repo.mustCb("status", "--json").stdout).filter((row) => row.scope_key !== "repo");
+    assert.deepEqual(rows.map((row) => row.lineage_rounds), [3, 3]);
+    assert.deepEqual(stops(), [branch, slice], "whatever the breaker says");
+    git(repo.work, "checkout", "-q", "main");
+    git(repo.work, "branch", "-qD", "feat/x");
+    assert.deepEqual(stops(), [slice]);
+  });
+
+  test("section 3 has the last ten reviews of the ledger, and the receipts on disk only when that has none", () => {
+    const repo = new Repo();
+    const receipts = () => section(repo.run(SCRIPTS.reconcile, ["main"]).stdout, "3. RECENT REVIEW RECEIPTS (last 10)");
+    assert.equal(receipts(), "NO_RECEIPTS");
+    const row = (n, more = {}) => ({
+      ts: `2026-12-28T00:${n + 10}:00Z`, role: "review", model: "claude-opus-5-6", status: "ok", verdict: "approved", open_blocking: 0,
+      session_cost_usd: 1.25, session_id: `sid-${n}`, ...more,
+    });
+    const line = (n, role = "review", said = "verdict=approved\tblockers=0\t$1.25") => `2026-12-28T00:${n + 10}:00Z\t${role}\tclaude-opus-5-6\tok\t${said}\tsid-${n}`;
+    write(path.join(repo.git, "collab/runs/r-1/receipt.json"), JSON.stringify(row(1)));
+    const ledger = path.join(repo.telemetry, "runs.jsonl");
+    write(ledger, `${JSON.stringify(row(0, { role: "implement" }))}\n`);
+    assert.equal(receipts(), line(1), "the ledger has no review yet");
+
+    const rows = Array.from({ length: 12 }, (_, i) => row(i + 2, i % 2 ? { role: "rereview", verdict: null, open_blocking: null, session_cost_usd: null } : {}));
+    write(ledger, ["{broken", "[]", ...rows.flatMap((one) => [one, row(50, { role: "implement" }), row(51, { role: "architect" })]).map((one) => JSON.stringify(one)), ""].join("\n"));
+    const expected = rows.map((_, i) => (i % 2 ? line(i + 2, "rereview", "verdict=-\tblockers=-\t$0") : line(i + 2))).reverse().slice(0, 10);
+    assert.deepEqual(receipts().split("\n"), expected, "the newest first");
+  });
+
+  test("section 5 has a short line for each process, with the OUTDIR of a run", () => {
+    const repo = new Repo();
+    const processes = (lines) => {
+      const ps = stubBin("bin-ps", "ps", `cat <<'EOF'\n${lines.join("\n")}\nEOF`);
+      return section(repo.run(SCRIPTS.reconcile, ["main"], { PATH: `${ps}:${ENV.PATH}` }).stdout, "5. LIVE LOCAL CLAUDE / BUILD PROCESSES").split("\n");
+    };
+    assert.deepEqual(processes(["  1 00:01 /sbin/launchd", "  2 00:01 vim claude.md"]), ["NONE"]);
+    const schema = `--json-schema {"type":"${"x".repeat(5000)}"}`;
+    const runner = " 11 10:00 /bin/bash ./claude-run.sh implement -p p.md -C /w -o /tmp/out-1 -T T2-localized";
+    const claude = ` 12 09:59 claude -p --model claude-opus-5-6 --settings /tmp/out-1/settings.json ${schema}`;
+    assert.deepEqual(processes([runner, claude, " 13 01:00 gradle -o build", "  1 00:01 /sbin/launchd"]), [
+      `${runner.trim()} -o /tmp/out-1`,
+      `${claude.slice(0, 100)} -o /tmp/out-1`,
+      " 13 01:00 gradle -o build",
+    ]);
+    assert.equal(processes(Array.from({ length: 30 }, (_, i) => ` ${i + 10} 00:01 pnpm test`)).length, 20);
   });
 });

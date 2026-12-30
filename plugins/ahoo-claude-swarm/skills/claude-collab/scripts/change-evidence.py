@@ -14,6 +14,7 @@ import sys
 
 sys.dont_write_bytecode = True  # never leave __pycache__ in the plugin
 
+import fnmatch
 import os
 import re
 
@@ -104,6 +105,36 @@ def literal_prefix(pattern) -> str:
         if segment not in ("", "."):
             segments.append(segment)
     return "/".join(segments)
+
+
+def _can_match_in(pattern: str, directory: str) -> bool:
+    """Whether a slice pattern with wildcards can match something in a directory."""
+    folder = directory.split("/")
+    for n, segment in enumerate(pattern.split("/")):
+        if n == len(folder):
+            return True
+        head, deep, _ = segment.partition("**")
+        if folder[n] != segment and not fnmatch.fnmatchcase(folder[n], head + "*" if deep else segment):
+            return False
+        if deep:
+            return True
+    return False
+
+
+def patterns_meet(a, b, root: str) -> bool:
+    """Whether two patterns that slice-check.py has compiled may match the same path. What has no wildcard is a directory
+    when a slash ends it, or when it has no suffix and is no file below `root`."""
+
+    def holds(outer: str, inner: str) -> bool:
+        return not outer or inner == outer or inner.startswith(outer + "/")
+
+    one, other = (literal_prefix(x.pat) if x.has_glob else x.pat for x in (a, b))
+    if a.has_glob == b.has_glob:
+        return holds(one, other) or holds(other, one)
+    wild, plain = (a, b) if a.has_glob else (b, a)
+    is_file = "." in os.path.basename(plain.pat).lstrip(".") or os.path.isfile(os.path.join(root, plain.pat))
+    inside = (plain.had_trailing or not is_file) and _can_match_in(wild.pat, plain.pat)
+    return inside or wild.matches(plain.pat) or holds(plain.pat, literal_prefix(wild.pat))
 
 
 def module_of(rel: str, root: str) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -140,7 +141,7 @@ def cmd_slice_init(args) -> int:
 
 def _warn_overlap(gitdir: str, row: dict, cwd: str) -> None:
     """Warn of each slice of another branch that may change what this new one may change as well. It holds nothing."""
-    branch, prefix = norm_branch(row["branch"]), _change_evidence().literal_prefix
+    branch, meet = norm_branch(row["branch"]), _change_evidence().patterns_meet
 
     def compiled(patterns: list) -> list:
         found = []
@@ -151,17 +152,6 @@ def _warn_overlap(gitdir: str, row: dict, cwd: str) -> None:
                 pass  # nobody can say what it means
         return found
 
-    def holds(outer: str, inner: str) -> bool:
-        return not outer or inner == outer or inner.startswith(outer + "/")
-
-    def meet(a, b) -> bool:
-        if a.has_glob and b.has_glob:
-            return holds(prefix(a.pat), prefix(b.pat)) or holds(prefix(b.pat), prefix(a.pat))
-        if a.has_glob or b.has_glob:
-            wild, plain = (a, b) if a.has_glob else (b, a)
-            return wild.matches(plain.pat) or holds(plain.pat, prefix(wild.pat))
-        return holds(a.pat, b.pat) or holds(b.pat, a.pat)
-
     def is_merged(info: dict) -> bool:
         """Only by the commit that has closed it: a branch without any commit of its own looks merged as well."""
         st = _scope_entry(gitdir, "branch:" + info["branch"])["state"]
@@ -169,18 +159,15 @@ def _warn_overlap(gitdir: str, row: dict, cwd: str) -> None:
         where, tip = _carry_base(run) if _is_full_sha(sha) else ("", "")
         return bool(tip) and (_has_commit(run, where, tip, sha) or _tree_in_base(run, where, tip, sha))
 
-    def shown(pattern: str) -> str:
-        return re.sub(r"[^A-Za-z0-9_./@+*?\[\]-]+", "_", pattern)[:80]
-
     run, own = _run_on(gitdir, branch, cwd), compiled(row["allowed_paths"])
     for info in load_slices(gitdir)[0]:
         if info["slice_id"] == row["slice_id"] or info["branch"] in ("", branch):
             continue
-        pairs = [(x, y) for x, a in own for y, b in compiled(info["allowed_paths"]) if meet(a, b)]
+        pairs = [(x, y) for x, a in own for y, b in compiled(info["allowed_paths"]) if meet(a, b, cwd)]
         if not pairs or not _resolve_ref(gitdir, "refs/heads/" + info["branch"]) or is_merged(info):
             continue
         names = tuple(map(sanitize_message_token, (row["slice_id"], info["slice_id"], info["branch"])))
-        paths = ", ".join("%s and %s" % (shown(x), shown(y)) for x, y in pairs[:5])
+        paths = ", ".join(" and ".join(re.sub(r"[^A-Za-z0-9_./@+*?\[\]-]+", "_", p)[:80] for p in pair) for pair in pairs[:5])
         _warn("WARNING: slice %s overlaps slice %s of branch %s: %s" % (*names, paths))
 
 
@@ -423,7 +410,19 @@ def _end_group(child, signum: int) -> None:
     child.wait()
 
 
-def _run_tailed(argv: list[str], cwd: str, timeout: float = 0.0) -> tuple[int, bytes | None]:
+@contextlib.contextmanager
+def _without_bytecode():
+    """The environment of a gate whose python3 leaves nothing in the worktree. py_compile writes also when told not to."""
+    import shutil
+    import tempfile
+    cache = tempfile.mkdtemp(prefix="ahoo-pycache-")
+    try:
+        yield dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=cache)
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def _run_tailed(argv: list[str], cwd: str, env: dict[str, str], timeout: float = 0.0) -> tuple[int, bytes | None]:
     """(exit code, output) of a command that runs without a shell; no output (None) when it did not run to its end.
 
     It writes to a file, which is shown as it grows. A daemon that it leaves behind would hold a pipe open for as
@@ -438,7 +437,7 @@ def _run_tailed(argv: list[str], cwd: str, timeout: float = 0.0) -> tuple[int, b
         with os.fdopen(fd, "wb") as sink, open(log, "rb") as tail:
             try:
                 child = subprocess.Popen(
-                    argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True
+                    argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True
                 )
             except OSError as exc:
                 return _cannot_run(argv, exc), None
@@ -540,7 +539,7 @@ def _run_gate(gitdir: str, args, cwd: str) -> tuple[int, bool, str]:
     clean, where, commit, place = _is_clean(root), root, head, ""
     signals = _GateSignals()
     try:
-        with signals:
+        with _without_bytecode() as env, signals:
             try:
                 if args.merged:
                     base = _head(root, _remote_name(args.base) + "^{commit}") if merged else ""
@@ -554,7 +553,7 @@ def _run_gate(gitdir: str, args, cwd: str) -> tuple[int, bool, str]:
                     if not commit or not _add_worktree(root, where, commit):
                         raise StateUnavailable("cannot check out the merged tree in %s" % where)
                     clean = clean and _is_clean(where)
-                code, output = _run_tailed(argv, where, args.timeout)
+                code, output = _run_tailed(argv, where, env, args.timeout)
                 untouched = _is_clean(where, untracked=False) and _head(where) == commit and _head(root) == head
             finally:
                 signals.cleaning = True
@@ -611,7 +610,8 @@ def cmd_test(args) -> int:
     gitdir = _cli_gitdir(args)
     before = _head(cwd, "HEAD^{tree}") if gitdir and _is_clean(cwd) else ""
     try:
-        code = subprocess.run(args.command, cwd=cwd).returncode
+        with _without_bytecode() as env:
+            code = subprocess.run(args.command, cwd=cwd, env=env).returncode
     except KeyboardInterrupt:
         return 130
     except OSError as exc:

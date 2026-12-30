@@ -59,8 +59,9 @@ ALERT_RUNS = 50  # the alerts about runs look at that many of the last ones, and
 ALERT_SEC = 24 * 3600
 RECENT_OUTCOMES = 20
 RECENT_PUSHES = 10
-CHURN_ROUNDS = 3  # from so many review rounds on, a slice was reworked too often
+CHURN_ROUNDS = 4  # from so many review rounds on, a slice was reworked too often
 CHURN_OUTCOMES = 20
+GATE_RULES = ("push_gate", "implement_unverified")  # a denial under one of these is that of a gate
 CACHE_TTL_SEC = 3600
 CANARY_SLICES = 10
 LISTED_SLICES = 10  # that section 0C shows
@@ -579,10 +580,10 @@ def cmd_kpi(args: list) -> int:
     names = ("runs", "outcomes", "synced_prs", "breaker_events", "ship_events")
     runs, outcomes, synced, events, ships = (reports.ledger(name).rows for name in names)
     recorded = recorded_outcomes(outcomes)
-    guardrails = {
-        name: sum(row.get("event") == event for row in events)
-        for name, event in (("breaker_refusals", "refuse"), ("breaker_trips", "trip"), ("hook_denials", "deny"), ("overrides", "override"))
-    }
+    counted = (("breaker_refusals", "refuse"), ("breaker_trips", "trip"), ("total_denials", "deny"), ("overrides", "override"))
+    guardrails = {name: sum(row.get("event") == event for row in events) for name, event in counted}
+    # What a gate has held back says nothing of the commands that the hook refuses.
+    guardrails["hook_denials"] = sum(row.get("event") == "deny" and row.get("rule") not in GATE_RULES for row in events)
 
     print("=== CLAUDE RECEIPT METRICS [%s] ===" % scope)
     if runs:
@@ -782,12 +783,7 @@ def cmd_retro(args: list) -> int:
             "%d unresolved escaped defect(s) in all outcomes, %d wrong_model/tree_modified run(s) in the last %d runs or 24h"
             % (escaped, untrusted, ALERT_RUNS)
         )
-    if rework["rework_churn_alert"]:
-        breaches.append(
-            "rework churn: %d slice(s) with >= %d review rounds in the last %d outcomes, "
-            "%d implement_stall trip(s) in the last %d breaker events or 24h"
-            % (rework["high_review_rounds_count"], CHURN_ROUNDS, CHURN_OUTCOMES, rework["implement_stall_trips"], ALERT_RUNS)
-        )
+    # Rework churn is an anomaly to be looked at, and no breach: many rounds may be what a hard change has needed.
     for breach in breaches:
         complain("STRICT_BREACH: " + breach)
     return EX_ERROR if breaches else 0

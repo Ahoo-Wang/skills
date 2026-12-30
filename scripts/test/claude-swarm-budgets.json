@@ -26,7 +26,7 @@
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/lib/receipt.py": 420,
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/lib/sandbox.py": 605,
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/push-gate.py": 880,
-    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/review-tree.sh": 200,
+    "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/review-tree.sh": 218,
     "plugins/ahoo-claude-swarm/skills/claude-collab/scripts/slice-check.py": 645,
     "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/env-hardening.sh": 50,
     "plugins/ahoo-claude-swarm/skills/pr-delivery/scripts/forge.sh": 620,

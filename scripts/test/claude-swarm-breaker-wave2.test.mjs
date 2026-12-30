@@ -154,6 +154,22 @@ describe("Wave 2 R4 — dual-model critic records and tiered fresh review (R4-01
     assert.equal(okCorrupt.status, 0, okCorrupt.stderr);
   });
 
+  test("record-critic --seen-tree takes only the tree that is checked out here, and records nothing otherwise", () => {
+    const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
+    const critics = path.join(repo.git, "collab/critics");
+    const [tree, other] = ["HEAD^{tree}", "main^{tree}"].map((rev) => git(repo.work, "rev-parse", rev));
+    for (const seen of [other, tree.slice(0, 12), tree.toUpperCase(), `${tree} `, "HEAD^{tree}", ""]) {
+      const r = recordCritic(repo, { extra: ["--seen-tree", seen] });
+      assert.deepEqual([r.status, r.stdout], [64, ""], seen);
+      assert.ok(r.stderr.includes(`--seen-tree is '${seen}', but HEAD^{tree} here is ${tree}; nothing was recorded`), r.stderr);
+      assert.equal(fs.existsSync(critics), false, seen);
+    }
+    const r = recordCritic(repo, { extra: ["--seen-tree", tree] });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, new RegExp(`^CRITIC_RECORDED \\S+ tree=${tree}$`, "m"));
+    assert.equal(fs.readdirSync(critics).filter((name) => name.endsWith(".json")).length, 1);
+  });
+
   test("R4-06: critic survives a pure rebase by patch_id; partial-base critic does not satisfy approval", () => {
     const repo = slicedRepo("T2-localized", { "src/app.py": "x = 1\n" });
     const first = git(repo.work, "rev-parse", "HEAD");

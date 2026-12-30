@@ -1087,8 +1087,10 @@ esac`,
   test("W4-6: kpi.sh counts what the circuit breaker has done, also before the first run", () => {
     const event = (name, more = {}) => ({ ts: "2026-12-27T00:00:00Z", repo: "work", scope_key: "branch:feat/x", event: name, rule: "manual", ...more });
     const names = ["refuse", "refuse", "trip", "deny", "deny", "deny", "override", "arm", "clear", "test", "stale"];
-    const breaker_events = [...names.map((name) => event(name)), event("trip", { synthetic: true })];
-    const COUNTS = { breaker_refusals: 2, breaker_trips: 1, hook_denials: 3, overrides: 1 };
+    const gates = ["push_gate", "push_gate", "implement_unverified"].map((rule) => event("deny", { rule, actor: "hook" }));
+    const breaker_events = [...names.map((name) => event(name)), ...gates, event("trip", { synthetic: true })];
+    // What a gate has held back is a denial as well, but says nothing of the commands that the hook refuses.
+    const COUNTS = { breaker_refusals: 2, breaker_trips: 1, hook_denials: 3, total_denials: 6, overrides: 1 };
     const receipts = (r) => section(r.stdout, "CLAUDE RECEIPT METRICS");
 
     let r = passes(withLedgers({ breaker_events, runs: [run()] }), SCRIPTS.kpi);
@@ -1099,7 +1101,12 @@ esac`,
     assert.deepEqual(JSON.parse(section(r.stdout, "GUARDRAIL METRICS [REPO (work)] ===")), COUNTS);
 
     r = passes(withLedgers({ runs: [run()] }), SCRIPTS.kpi);
-    assert.deepEqual(JSON.parse(receipts(r)).guardrails, { breaker_refusals: 0, breaker_trips: 0, hook_denials: 0, overrides: 0 });
+    assert.deepEqual(JSON.parse(receipts(r)).guardrails, { breaker_refusals: 0, breaker_trips: 0, hook_denials: 0, total_denials: 0, overrides: 0 });
+    r = passes(withLedgers({ breaker_events: gates }), SCRIPTS.kpi);
+    assert.deepEqual(
+      JSON.parse(section(r.stdout, "GUARDRAIL METRICS [REPO (work)] ===")),
+      { breaker_refusals: 0, breaker_trips: 0, hook_denials: 0, total_denials: 3, overrides: 0 },
+    );
     r = passes(withLedgers({ breaker_events: [event("arm")] }), SCRIPTS.kpi);
     assert.doesNotMatch(r.stdout, /GUARDRAIL METRICS/, "there is nothing to say");
   });

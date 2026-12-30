@@ -87,6 +87,7 @@ def _add_approval_commands(commands) -> None:
     p.add_argument("--verdict", required=True, help=", ".join(approval.CRITIC_VERDICTS))
     p.add_argument("--open-blocking", required=True, metavar="N", help="number of its open blocking findings")
     p.add_argument("--report", required=True, metavar="FILE", help="what it has written; a copy is kept")
+    p.add_argument("--seen-tree", metavar="SHA", help="HEAD^{tree} of what it has read; that of HEAD here, or refused")
     p.add_argument("--base", default="", help="base branch of the change (default: collab-base, else a trunk)")
 
 

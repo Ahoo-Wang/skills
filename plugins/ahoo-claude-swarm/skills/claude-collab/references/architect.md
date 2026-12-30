@@ -51,3 +51,15 @@ Give the refuted patches and their counterexamples to the prompt as facts (rule 
 ```bash
 ./scripts/claude-run.sh architect -B feat/x -C "$WT" -p "$PROMPT_MD" -o "$OUT_DIR"
 ```
+
+**Never beside a running `implement` (exit `64`):** `architect` reads the tree for a long time, and an edit by somebody else in the meantime voids its receipt (`tree_modified`) and stops the whole repository until `doctor.sh` passes. So `claude-run.sh architect` refuses to start when both are true:
+
+1. a branch is checked out in `-C` (`HEAD` is attached), and
+2. an `implement` run is at work in that same worktree. It holds a lock (`flock`) on the git directory of the worktree, which ends with the process, so nothing stale is left behind.
+
+Everything else starts as before: a detached worktree, a branch on which no `implement` runs, whether its tree is clean or not, and an `implement` in another worktree. The guard looks once, before launch. It does not see a worker that edits by hand, nor an `implement` that starts after `architect` did. While others may write there, give `architect` a worktree of its own:
+
+```bash
+git worktree add --detach "$ARCH_WT" feat/x
+./scripts/claude-run.sh architect -B feat/x -S <slice-id> -C "$ARCH_WT" -p "$PROMPT_MD" -o "$OUT_DIR"
+```
