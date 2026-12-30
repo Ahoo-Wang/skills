@@ -23,9 +23,13 @@ nothing. `verify` notes `independence: session_only` when both families wrote pa
 2. Run the CLI review and the critic of the host. They may run side by side, because neither sees the other.
 3. Mend what either has found, all at once, and commit.
 4. Now, on the new tree: one `--delta` run for the old findings, one fresh blind run, one fresh export for the critic. A
-   finding of the CLI can only be closed by a delta run of the CLI; one of the critic by either.
+   finding of the CLI can only be closed by a delta run of the CLI; one of the critic by either. The delta run approves
+   nothing, here as for a change of `routine` risk, which needs the fresh blind run too.
 5. Run the gates.
 6. `verify`.
+
+All of this goes with the commands of M1: `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and `main-broken`. The
+commands `scan` and `ship` (`ship-pr`), and an optional Codex backend that could give a vote, come in later milestones.
 
 Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off, or
 set to the family `claude`, it exits 22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk.
@@ -38,25 +42,32 @@ set to the family `claude`, it exits 22 with `independent_reviewer_unavailable`.
 - Take its answer as it is. When the import says `schema_invalid` or `token_mismatch`, nothing was recorded: ask the same
   critic for an answer of the right form, or export again. Do not mend the answer yourself.
 - An export counts as a run, whether a report comes back or not. `active_review_in_flight` holds until its report is
-  imported, or until its 30 minutes are over.
+  imported, or until its 30 minutes are over. The next export or import then deletes what is left of the snapshot.
 - The import binds the report to the commit that was exported, wherever `HEAD` is by then.
 
 ## How often
 
 - Eight runs for one piece of work, then `review` exits 21 with `run_cap`. `review.run_cap` in the settings changes it.
-- Four trees with blocking findings, then `rework_cap` holds. A new branch or an amended commit does not start anew: the
-  runs are found again by tree, patch, branch, and the authors and dates of the commits.
-- A waiver of the user for either allows one more.
+- Four trees with blocking findings, then `rework_cap` holds. It lets go of a tree that has every approval it needs and no
+  open finding. Before that no review starts and no snapshot is exported: look at the diff with git and think about the
+  approach, by the questions of [architect.md](../prompts/architect.md), which are a guide in prose and nothing to import.
+- A new branch or an amended commit does not start anew: the runs are found again by tree, patch, branch, and the authors
+  and dates of the commits. What the target has already does: once the work is merged, rebased or squashed into it, the
+  next change on the same branch has its own count and its own findings. The same code once more brings the old ones back.
+- A waiver of the user for either cap allows one more. It is taken only when the cap is reached.
 
 ## Findings that stay open
 
 | The delta run says | When it closes the finding |
 |---|---|
-| `fixed` | when the change is another one than when it was found, then and now |
-| `withdrawn` | when the file of the finding was changed since; else the user decides |
+| `fixed` | when the code was changed since it was found, in its file or elsewhere, and that change is still there |
+| `withdrawn` | when the file of the finding was changed since, and still is; else the user decides |
 | `open` | not at all |
 
-A revert to the code in which it was found opens it again.
+A file that goes back to the code in which something was found opens the finding again, also when the rest of the change
+stays as it is now.
+
+What a run with `token_mismatch` found is kept in its receipt, and holds nothing: nobody knows which code it is about.
 
 ## What a waiver is, and what it is not
 
@@ -65,6 +76,11 @@ by mistake. It is no protection against somebody who wants to get around it: a p
 write such a ticket, a terminal or a receipt itself. What must not get into a branch without a review has to be held by
 the server, with branch protection and required checks.
 
+- What the user confirmed through the hook is good for one minute, for the very command that they saw, and in the repository
+  that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent: then
+  ask again. A command that takes its words from a variable is never confirmed.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
+- A waiver of `gates_missing` is for the gates as the target declares them now. When its `.ahoo-swarm.json` changes, they
+  hold again.
 - `corrupt_receipt` and `active_review_in_flight` cannot be waived, and neither can a secret that would leave with the
   snapshot. A false alarm goes into the allowlist, see [backends.md](./backends.md#secrets).

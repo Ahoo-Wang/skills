@@ -5,7 +5,7 @@ import unittest
 
 from _support import CONFIG, TempCase
 
-from ahoo_swarm import config
+from ahoo_swarm import config, schema
 
 GATEWAY = "https://Gate.example.com:8443/v1"
 # One mode each: what it is set to, and an environment that is enough for it.
@@ -19,7 +19,7 @@ CONFLICTS = {
     "api": ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "apiKeyHelper"),
     "signed-in": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_FOUNDRY", "apiKeyHelper"),
     "gateway": ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "apiKeyHelper"),
-    "cloud": ("CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL"),
+    "cloud": ("CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "apiKeyHelper"),
 }
 
 
@@ -38,7 +38,40 @@ class Route(TempCase):
         self.assertEqual(self.route("gateway"), ("gateway:gate.example.com:8443", {"ANTHROPIC_BASE_URL": GATEWAY, "ANTHROPIC_AUTH_TOKEN": "t-1"}))
         self.assertEqual(self.route("cloud"), ("cloud:bedrock", {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r-1", "AWS_PROFILE": "p-1"}))
         self.assertEqual(self.route("cloud", {"ANTHROPIC_VERTEX_PROJECT_ID": "p", "CLOUD_ML_REGION": "r"}, cloud_provider="vertex").destination, "cloud:vertex")
-        self.assertEqual(self.route("cloud", {"ANTHROPIC_FOUNDRY_RESOURCE": "f"}, cloud_provider="foundry").destination, "cloud:foundry")
+        self.assertEqual(self.route("cloud", {"ANTHROPIC_FOUNDRY_RESOURCE": "f"}, cloud_provider="foundry").destination, "cloud:foundry:f")
+
+    def foundry(self, settings=None, **env):
+        return self.route("cloud", {"ANTHROPIC_FOUNDRY_" + key: value for key, value in env.items()}, cloud_provider="foundry", settings=settings)
+
+    def test_consent_for_a_foundry_is_for_one_server(self):
+        """Whoever changes the address changes where the code goes, so the old consent must not do."""
+        places = [
+            ({"RESOURCE": "Team-One"}, "cloud:foundry:team-one"), ({"RESOURCE": "team-two"}, "cloud:foundry:team-two"),
+            ({"BASE_URL": "https://One.example.com/anthropic"}, "cloud:foundry:one.example.com"),
+            ({"BASE_URL": "https://one.example.com:8443/"}, "cloud:foundry:one.example.com:8443"),
+            ({"BASE_URL": "https://team-one/"}, "cloud:foundry:team-one:443"),
+            ({"BASE_URL": "https://else.example.com", "RESOURCE": "team-one"}, "cloud:foundry:else.example.com"),
+        ]
+        for env, expected in places:
+            self.assertEqual(self.foundry(**env).destination, expected)
+        self.assertRegex(self.foundry(RESOURCE="t\u00e9am one").destination, r"\Acloud:foundry:[0-9a-f]{16}\Z")
+        found = self.foundry(BASE_URL="https://else.example.com", RESOURCE="team-one", API_KEY="k")
+        self.assertEqual(found.env, {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_BASE_URL": "https://else.example.com", "ANTHROPIC_FOUNDRY_API_KEY": "k"})
+        found = self.foundry(settings={"env": {"ANTHROPIC_FOUNDRY_BASE_URL": "https://set.example.com"}}, RESOURCE="team-one")
+        self.assertEqual(found.destination, "cloud:foundry:set.example.com", "the settings of Claude Code count too")
+
+    def test_an_address_of_a_foundry_that_is_refused(self):
+        for url in ("https://me:hunter2@one.example.com", "https://me@one.example.com", "http://one.example.com/hunter2", "https://?hunter2", "https://one:hunter2/", "hunter2"):
+            error = self.assertRaisesCode("routing_conflict", self.foundry, BASE_URL=url)
+            self.assertIn("ANTHROPIC_FOUNDRY_BASE_URL", str(error))
+            self.assertNotIn("hunter2", str(error))
+        self.assertRaisesCode("auth_required", self.foundry)
+
+    def test_every_destination_goes_into_a_receipt(self):
+        wanted = schema.load("receipt.schema.json")["$defs"]["destination"]["pattern"]
+        for found in (self.route("api"), self.route("signed-in"), self.route("gateway"), self.route("cloud"), self.foundry(RESOURCE="f"),
+                      self.foundry(RESOURCE="t\u00e9am one"), self.foundry(BASE_URL="https://[::1]:8443/"), self.foundry(BASE_URL="https://a_b.example.com")):
+            self.assertRegex(found.destination, wanted)
 
     def test_what_a_mode_cannot_do_without(self):
         for mode, env in (("api", {}), ("gateway", {}), ("cloud", {"AWS_PROFILE": "p"})):
@@ -99,6 +132,12 @@ class Files(TempCase):
                        {"mode": "gateway", "gateway_base_url": "http://g.example"}, {"mode": "gateway", "gateway_base_url": "https://u:p@g.example"}):
             self.settings(**claude)
             self.assertRaisesCode("config_invalid", config.load_user_config)
+        for url in ("https://?v=1", "https://#x", "https://", "https:///v1", "https://:8443/", "https://g.example:port/", "https://g.example:0", "https://@g.example",
+                    "https://[::1", "HTTPS://g.example"):
+            self.settings(mode="gateway", gateway_base_url=url)
+            self.assertEqual(self.assertRaisesCode("config_invalid", config.load_user_config).exit, 78, url)
+        self.settings(mode="gateway", gateway_base_url="https://g.example/v1?x=a@b")
+        config.load_user_config()
         os.chmod(self.settings(), 0o666)
         self.assertRaisesCode("config_invalid", config.load_user_config)
 

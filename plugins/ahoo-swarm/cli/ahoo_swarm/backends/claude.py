@@ -21,6 +21,7 @@ PASSED = frozenset((
     "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
 ))
 NUMBERED = re.compile(r"\s*(\d+)(?:\u2192|\t)")
+OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference profile, whose name does not say what it runs
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 30.0, 10.0, 4 * 1024 * 1024
 WINDOWS = ("five_hour", "seven_day")
@@ -40,9 +41,11 @@ def normalize(model: str) -> str:
 
 def is_same_model(asked: str, seen: str, exact: bool) -> bool:
     """Whether the model that answered is the one that was asked for. An alias such as opus stands for its family."""
-    if exact:  # a deployment of Foundry has whatever name the user gave it
+    if exact or asked == seen:  # a deployment of Foundry has whatever name the user gave it
         return asked == seen
     wanted, got = normalize(asked), normalize(seen)
+    if OPAQUE.match(asked):  # the receipt has both names, and more than that nobody can compare
+        return got.startswith("claude-")
     return wanted == got or ("claude-" not in wanted and got.startswith("claude-%s-" % wanted))
 
 
@@ -112,6 +115,7 @@ class _Stream:
         self.models: set = set()
         self.tools: set = set()
         self.asked: dict = {}  # tool_use id: path below the snapshot
+        self.read: set = set()  # the paths of which something came back, also of a file without a line
         self.ranges: dict = {}
 
     def add(self, raw: bytes) -> None:
@@ -151,21 +155,24 @@ class _Stream:
             path = self.asked.pop(block.get("tool_use_id"), None)
             if path is None or block.get("is_error"):
                 continue
+            self.read.add(path)
             # The detail belongs to the event: with several results in one it says nothing about each.
             found = _returned(event if len(results) == 1 else {}, block)
             if found:
                 self.ranges.setdefault(path, []).append(found)
 
     def has_all(self, path: str, lines: int | None) -> bool:
-        """Whether every line of a file came back."""
-        if lines is None:
-            return False
-        got = merge(self.ranges.get(unicodedata.normalize("NFC", path), []))
-        return lines == 0 or any(first <= 1 and last >= lines for first, last in got)
+        """Whether every line of a file came back. One without any has to be opened all the same."""
+        path = unicodedata.normalize("NFC", path)
+        if not lines:
+            return lines == 0 and path in self.read
+        return any(first <= 1 and last >= lines for first, last in merge(self.ranges.get(path, [])))
 
     def is_read(self, change: backends.ViewChange) -> bool:
         if change.patch and self.has_all(change.patch, change.patch_lines):
             return True
+        if change.mode_changed:
+            return False
         head = self.has_all("files/" + change.path, change.head_lines)
         base = self.has_all("base/" + change.path, change.base_lines)
         return {"A": head, "D": base}.get(change.status, head and base)
@@ -241,7 +248,7 @@ class ClaudeBackend:
         for line in lines:
             seen.add(line)
         out = ReadResult(coverage=backends.coverage_of(view.changed, seen.is_read))
-        out.reads = [{"path": path, "ranges": merge(found)} for path, found in sorted(seen.ranges.items())]
+        out.reads = [{"path": path, "ranges": merge(seen.ranges.get(path, []))} for path in sorted(seen.read)]
         out.model = next(iter(seen.models)) if len(seen.models) == 1 else None
         effort = (seen.init or {}).get("effort")
         out.effort = effort if isinstance(effort, str) else None

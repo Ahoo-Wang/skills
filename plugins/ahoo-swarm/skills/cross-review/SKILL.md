@@ -30,6 +30,11 @@ The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,
 its `exit` and `outcome`, not by the prose above it. Why something was refused stands on stderr as
 `ahoo-swarm: error[CODE]: …`.
 
+This is the first milestone, M1. It has the commands `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and
+`main-broken`, with Claude Code as the backend. `scan` for a text that is to be published, `ship` (`ship-pr`) for the push and
+the pull request, and an optional Codex backend come in later milestones. Until then push in the usual way once `verify`
+exits 0, and do not call what is not there.
+
 ## Pick the mode
 
 | The situation | What to do |
@@ -38,7 +43,7 @@ its `exit` and `outcome`, not by the prose above it. Why something was refused s
 | `verify` says `risk: high`, or you know it is | [High-risk review](#high-risk-review) |
 | A review found something, and it was mended | [After findings](#after-findings) |
 | "May I push this?" | `verify`, then [Reading holds](#reading-holds) |
-| `redesign_required`, or `rework_cap` holds | Stop mending. Let the critic answer [architect.md](./prompts/architect.md), and ask the user |
+| `redesign_required`, or `rework_cap` holds | Stop mending, and see [When mending does not end](#when-mending-does-not-end) |
 
 The risk is `routine` or `high`. The CLI takes it from the paths and the size of the diff: CI, build files, lock files,
 infrastructure, plugins and skills, security, migrations, locks, more than 400 changed lines, and more. `--risk high`
@@ -56,6 +61,9 @@ raises it; nothing but a waiver of the user lowers it.
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py consent grant
 ```
+
+The yes of the user is good for this one command, in this repository, and for one minute. Whatever command is run next
+ends it. So run `consent` and `waive` by themselves, and nothing beside them.
 
 ## Routine review
 
@@ -112,10 +120,27 @@ A finding is open until something closes it. A new review that does not mention 
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delta
 ```
 
-4. For a change of high risk a fresh blind review and a fresh critic have to follow. A delta run knows the findings, so
-   it does not count as blind.
+4. Then have the same tree reviewed blind once more, whatever its risk: `review` without `--delta`, and for a change of
+   high risk a fresh critic as well. A delta run was told what to look for. It settles findings, and approves nothing.
 
 `minor` findings hold nothing. Say which of them you left, and why.
+
+### When mending does not end
+
+After `redesign_required`, or when `rework_cap` holds, the next small fix is not the answer. While `rework_cap` holds, the
+CLI starts no review and exports no snapshot either.
+
+1. Look at the change itself, with `git diff origin/main...HEAD` or whatever its target is, and answer the questions of
+   [architect.md](./prompts/architect.md). It is a guide for thinking in prose: no task for `blind-critic`, no report to
+   import, and no approval.
+2. Show the user the answer, and let them choose the approach.
+3. Commit the redesign. When `rework_cap` holds it too, the user may allow one more round with this command:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold rework_cap --reason "redesigned: one writer instead of two"
+```
+
+4. Go on as [after findings](#after-findings): the old findings are still open.
 
 ## Gates
 
@@ -148,11 +173,11 @@ Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; dea
 | `main_broken` | The target is marked as broken. Mend it there first |
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
-| `review_missing` | Run a review of this very tree |
+| `review_missing` | Run a blind review of this very tree, also after a delta run |
 | `second_family_missing` | Export a snapshot for the blind critic |
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is |
 | `gates_missing` | Run the gates that it names. With `no_base_gates` the target declares none: ask the user |
-| `rework_cap` | Four states of this work had blocking findings. Think about the approach, and ask the user |
+| `rework_cap` | Four states of this work had blocking findings. [When mending does not end](#when-mending-does-not-end) |
 
 `main-broken arm --reason "…"` tells everybody who works in this repository on this computer that the target is broken,
 and `main-broken clear --reason "…"` takes it back.
@@ -163,7 +188,8 @@ What the user wants to let go all the same, the user waives. Show them the hold 
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --reason "the logo was looked at by hand"
 ```
 
-A waiver is for this one tree. `open_blocking` takes `--finding f-…`, and `gates_missing` takes `--gate ID`.
+A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
+takes `--gate ID`. A waiver of a gate ends when the target declares its gates anew.
 
 ## Never do
 

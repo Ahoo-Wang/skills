@@ -17,6 +17,8 @@ CLI = os.path.join(PLUGIN, "cli", "swarm.py")
 HOOK = os.path.join(PLUGIN, "hooks", "confirm-hook.py")
 sys.path.insert(0, os.path.dirname(CLI))
 
+from ahoo_swarm.config import CI_MARKERS  # noqa: E402
+
 DONE = "AHOO_SWARM_DONE "
 DONE_KEYS = ["command", "outcome", "retryable", "exit", "receipt"]
 URL = "https://git.example.com/team/app.git"
@@ -27,7 +29,7 @@ CONFIG = {"schema_version": 1, "backends": {"claude": {"mode": "signed-in", "att
 
 def clean_env(**more):
     """The environment without what could reach a user's own state, session or keys."""
-    away = ("ANTHROPIC_", "CLAUDE", "AHOO_SWARM_", "ANTIGRAVITY_", "GIT_", "AWS_", "CI", "GITHUB_ACTIONS", "CODEX_")
+    away = ("ANTHROPIC_", "CLAUDE", "AHOO_SWARM_", "ANTIGRAVITY_", "GIT_", "AWS_", "CODEX_", *CI_MARKERS)
     env = {key: value for key, value in os.environ.items() if not key.startswith(away)}
     env.update(PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     env.update({key: str(value) for key, value in more.items()})
@@ -86,6 +88,7 @@ class TempCase(unittest.TestCase):
         scope = environment(
             AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config, HOME=self.home, TMPDIR=os.path.join(self.tmp, "tmp"),
             CLAUDE_CONFIG_DIR=os.path.join(self.home, ".claude"), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+            **dict.fromkeys(CI_MARKERS),  # a test that is about CI says so itself
         )
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
@@ -192,9 +195,9 @@ class RepoCase(TempCase):
         self.assertEqual(sum(line.startswith(DONE) for line in ran.out.replace("\r", "\n").split("\n")), 1, str(ran))
         self.assertEqual(ran.done["exit"], ran.code)
 
-    def hook(self, line, **env):
-        """What the hook answers to a command, with the ticket that it leaves."""
-        call = {"toolCall": {"name": "run_command", "args": {"CommandLine": line}}}
+    def hook(self, line, cwd=None, **env):
+        """What the hook answers to a command that is to run in a directory, with the ticket that it leaves."""
+        call = {"cwd": cwd or self.repo, "toolCall": {"name": "run_command", "args": {"CommandLine": line}}}
         done = subprocess.run(["python3", "-B", "-I", "-S", HOOK], input=json.dumps(call).encode(), stdout=subprocess.PIPE,
                               env=clean_env(AHOO_SWARM_STATE_DIR=self.state, **env))
         self.assertEqual(done.returncode, 0)
@@ -314,8 +317,9 @@ class History:
     def gate(self, about, name="unit", outcome="passed", scope="head", argv=("npm", "test"), authority="base_config", config=oid(77)):
         return self.add("gate", about, {"gate_id": name, "outcome": outcome, "scope": scope, "argv": list(argv), "authority": authority, "config_oid": config})
 
-    def waive(self, about, hold, uids=(), gates=()):
-        return self.add("waiver", about, {"hold": hold, "finding_uids": list(uids), "gate_ids": list(gates), "reason": REASON})
+    def waive(self, about, hold, uids=(), gates=(), config=oid(77)):
+        return self.add("waiver", about, {"hold": hold, "finding_uids": list(uids), "gate_ids": list(gates), "reason": REASON,
+                                          "config_oid": config if gates else None})
 
 
 def uid_of(run, name):

@@ -5,6 +5,7 @@ import os
 import re
 import stat
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from ahoo_swarm import schema
 from ahoo_swarm.base import SwarmError, account_home, config_dir, parse_json, sha256
@@ -31,13 +32,16 @@ CLOUDS = {
     "vertex": ((("ANTHROPIC_VERTEX_PROJECT_ID",), ("CLOUD_ML_REGION",)), (
         "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CONFIG",
     )),
-    "foundry": ((("ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_FOUNDRY_BASE_URL"),), (
+    "foundry": ((("ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_RESOURCE"),), (
         "ANTHROPIC_FOUNDRY_API_KEY", "AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_CONFIG_DIR",
     )),
 }
 # With these a request to the provider would go somewhere else.
 CLOUD_DETOURS = ("ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL")
-CI_MARKERS = ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI", "JENKINS_URL", "TEAMCITY_VERSION", "TF_BUILD")
+FOUNDRY_URL, FOUNDRY_NAME = "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_RESOURCE"
+CI_MARKERS = (
+    "CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI", "JENKINS_URL", "TEAMCITY_VERSION", "TF_BUILD", "TRAVIS",
+)
 
 
 class RepoConfig(NamedTuple):
@@ -76,6 +80,19 @@ def _own_file(path: str) -> bytes | None:
         return handle.read()
 
 
+def _host_of(url: str, name: str, code: str) -> str:
+    """host[:port] of an https address in small letters. Nothing of an address that is refused is shown: it may hold a password."""
+    try:
+        parts = urlsplit(url)
+        fits = parts.scheme == "https" and parts.hostname and parts.username is None and parts.password is None
+        fits = fits and (parts.port is None or parts.port > 0)  # asking for a port that is no number raises
+    except ValueError:
+        fits = False
+    if not fits:
+        raise SwarmError(code, "%s has to be an https address with a host, and must hold no user and no password" % name)
+    return parts.netloc.lower()
+
+
 def load_user_config(needed: bool = True) -> dict:
     """The settings with every default filled in. Where nothing is sent anywhere, there may be none."""
     path = os.path.join(config_dir(), "config.json")
@@ -88,9 +105,8 @@ def load_user_config(needed: bool = True) -> dict:
         for key, mode in (("gateway_base_url", "gateway"), ("cloud_provider", "cloud")):
             if (claude[key] is not None) != (claude["mode"] == mode):
                 raise SwarmError("config_invalid", "%s: %s belongs to the mode %s, and only there" % (path, key, mode))
-        if "@" in (claude["gateway_base_url"] or "").split("?")[0]:
-            # The schema lets it through, and its first part would become the name of the destination.
-            raise SwarmError("config_invalid", "%s: gateway_base_url must hold no user and no password" % path)
+        if claude["mode"] == "gateway":
+            _host_of(claude["gateway_base_url"], path + ": gateway_base_url", "config_invalid")
     return {
         "claude": claude, "host": dict(HOST, **given.get("host", {})), "review": dict(REVIEW, **given.get("review", {})),
         "trusted_repo_roots": given.get("trusted_repo_roots", []), "host_aliases": given.get("host_aliases", {}),
@@ -136,7 +152,7 @@ def _conflicts(claude: dict, env: dict, helper: bool) -> list:
     mode, own = claude["mode"], SWITCH + str(claude["cloud_provider"]).upper()
     refused = {
         "api": (TOKEN, BASE_URL, HELPER), "signed-in": (TOKEN, BASE_URL, HELPER, KEY),
-        "gateway": (HELPER,), "cloud": (KEY, TOKEN, BASE_URL, *CLOUD_DETOURS),
+        "gateway": (HELPER,), "cloud": (KEY, TOKEN, BASE_URL, HELPER, *CLOUD_DETOURS),
     }[mode]
     found = [name for name in refused if (helper if name == HELPER else env.get(name))]
     found += sorted(name for name in env if name.startswith(SWITCH) and name != own and _is_set(env[name]))
@@ -145,13 +161,30 @@ def _conflicts(claude: dict, env: dict, helper: bool) -> list:
     return found
 
 
-def destination(claude: dict) -> str:
-    """Where a mode sends code. Consent is given for this, so another mode asks again."""
+def _label(name: str, known: str) -> str:
+    """A name as receipts take it. Without the spelling that their pattern knows, a hash still tells two of them apart."""
+    return name if re.match(known + r"\Z", name) else sha256(name.encode("utf-8", "surrogateescape"))[:16]
+
+
+def _foundry(env: dict) -> str:
+    """The server of a Foundry, or the name of its resource."""
+    if env.get(FOUNDRY_URL):
+        host = _host_of(env[FOUNDRY_URL], FOUNDRY_URL, "routing_conflict")
+        # A host of one word is told from a resource of that name by its port.
+        return _label(host if "." in host or ":" in host else host + ":443", r"[a-z0-9.:-]+")
+    if env.get(FOUNDRY_NAME):
+        return _label(env[FOUNDRY_NAME].lower(), r"[a-z0-9-]+")
+    raise SwarmError("auth_required", "the mode cloud needs %s or %s" % (FOUNDRY_URL, FOUNDRY_NAME))
+
+
+def destination(claude: dict, env) -> str:
+    """Where a mode sends code. Consent is given for this, so another mode, server or resource asks again."""
     if claude["mode"] == "gateway":
-        host = re.match(r"https://([^/@\s?#]+)", claude["gateway_base_url"]).group(1).lower()
-        # Without the spelling that the pattern of receipts knows, a hash still tells two gateways apart.
-        return "gateway:" + (host if re.match(r"[a-z0-9.:-]+\Z", host) else sha256(host.encode())[:16])
-    return "cloud:" + claude["cloud_provider"] if claude["mode"] == "cloud" else "anthropic:" + claude["mode"]
+        return "gateway:" + _label(_host_of(claude["gateway_base_url"], "gateway_base_url", "config_invalid"), r"[a-z0-9.:-]+")
+    if claude["mode"] != "cloud":
+        return "anthropic:" + claude["mode"]
+    provider = claude["cloud_provider"]
+    return "cloud:" + provider + (":" + _foundry({**env, **claude_settings(env)[0]}) if provider == "foundry" else "")
 
 
 def _keys(claude: dict, env: dict) -> dict:
@@ -169,7 +202,9 @@ def _keys(claude: dict, env: dict) -> dict:
         if not any(env.get(name) for name in names):
             raise SwarmError("auth_required", "the mode %s needs %s" % (mode, " or ".join(names)))
     wanted = [name for names in needed for name in names] + list(more)
-    return dict(fixed, **{name: env[name] for name in wanted if env.get(name)})
+    # Of an address and a resource only the address goes along, because the consent was given for that.
+    left_out = FOUNDRY_NAME if env.get(FOUNDRY_URL) else None
+    return dict(fixed, **{name: env[name] for name in wanted if env.get(name) and name != left_out})
 
 
 def is_ci(env) -> bool:
@@ -190,4 +225,4 @@ def route(claude: dict, env, has_terminal: bool) -> Routing:
             raise SwarmError("attended_required", "the mode signed-in is for a person, and never for CI; use the mode api")
         if not has_terminal and not claude["attended"]:
             raise SwarmError("attended_required", "nobody seems to be there; set attended to true when you watch these runs")
-    return Routing(destination(claude), _keys(claude, around))
+    return Routing(destination(claude, env), _keys(claude, around))

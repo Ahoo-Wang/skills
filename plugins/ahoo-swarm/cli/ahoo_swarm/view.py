@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import time
 import unicodedata
@@ -20,6 +21,8 @@ MARKER = ".ahoo-swarm-view"
 MAX_CHANGED = 2000
 MAX_FILE, MAX_PATCH, MAX_LINE = 5 * 1024 * 1024, 2 * 1024 * 1024, 2000
 MAX_NAME, MAX_PATH = 255, 900  # bytes; a Mac takes no more than 1024 for a whole path
+MAX_TARGET = 4096  # bytes; no system follows a longer link
+MAX_NAMED = 200_000  # bytes of paths in one call of git
 SPARE = 256 * 1024 * 1024
 STALE_SECONDS = 3600
 LISTED = 200  # unchanged files that index.json names as not checkable
@@ -35,7 +38,7 @@ class Side(NamedTuple):
 
     data: bytes | None  # None when it is not in the snapshot
     reason: str | None  # why nobody can check it
-    target: str | None = None  # where a link leads
+    target: str | int | None = None  # where a link leads, or how many bytes that takes when it is too long to be shown
 
 
 ABSENT = Side(None, None)
@@ -84,39 +87,36 @@ def _content(mode: str, oid: str, size: int | None, blobs: gitio.Blobs) -> Side:
     if mode == MODULE:
         return Side(None, "submodule")
     if mode == LINK:
-        return Side(None, "symlink", gitio.text(blobs.read(oid)))
-    if size is not None and size > MAX_FILE:
+        # The first part of a longer one could end within a secret, and no rule finds a half.
+        return Side(None, "symlink", size if size is None or size > MAX_TARGET else gitio.text(blobs.read(oid)))
+    if size is None or size > MAX_FILE:
         return Side(None, "too_large")
     data = blobs.read(oid)
-    if len(data) > MAX_FILE:
-        return Side(None, "too_large")
     if b"\0" in data[:8000]:
         return Side(None, "binary")
     return Side(data, "lfs" if data.startswith(LFS) else None)
 
 
-def _write(root: str, relative: str, data: bytes) -> None:
-    path = os.path.join(root, relative)
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    with os.fdopen(os.open(path, FLAGS, 0o600), "wb") as handle:
-        handle.write(data)
+def _weight(entries) -> int:
+    """How many bytes files may take in a snapshot. One that is too large stays out, and so does what is no file."""
+    return sum(e.size for e in entries if e.mode not in (LINK, MODULE) and e.size is not None and e.size <= MAX_FILE)
 
 
 def _count(data: bytes | None) -> int | None:
     return None if data is None else data.count(b"\n") + (not data.endswith(b"\n") and data != b"")
 
 
-def _put(root: str, folder: str, path: str, side: Side, collisions: set) -> Side:
-    """Write one side, unless its path or its content stand against it."""
-    reason = _path_reason(path, collisions, os.path.join(root, folder))
-    if reason:
-        return Side(None, reason, side.target)
-    if side.data is not None:
-        try:
-            _write(root, os.path.join(folder, path), side.data)
-        except (FileExistsError, NotADirectoryError, IsADirectoryError):
-            return Side(None, "collision")
-    return side
+def _in_parts(paths: list):
+    """The paths in their order, in lists that each fit into a command line."""
+    part, size = [], 0
+    for path in paths:
+        part.append(path)
+        size += len(path.encode("utf-8")) + 1
+        if size > MAX_NAMED:
+            yield part
+            part, size = [], 0
+    if part:
+        yield part
 
 
 def _index_line(section: bytes) -> tuple:
@@ -138,7 +138,7 @@ def _fits(change: gitio.RawChange, sections: list) -> bool:
     return (old, new) == (change.old_oid or "0" * len(old), change.new_oid or "0" * len(new))
 
 
-def split_patch(patch: bytes, raw: tuple) -> list:
+def split_patch(patch: bytes, raw) -> list:
     """The part of a patch for each changed file. A line of a file has a sign before it, so none looks like a header."""
     cuts = [match.start() for match in re.finditer(rb"^diff --git ", patch, re.MULTILINE)]
     sections = [patch[start:end] for start, end in zip(cuts, cuts[1:] + [len(patch)])]
@@ -162,15 +162,6 @@ def _reason_of(new: Side, old: Side, patch: bytes) -> str | None:
     return "overlong_line" if any(len(line) > MAX_LINE for line in patch.split(b"\n")) else None
 
 
-def _check_limits(entries: list, changed: int, parent: str, limits: dict) -> None:
-    size = sum(entry.size or 0 for entry in entries)
-    if len(entries) > limits["view_max_files"] or size > limits["view_max_total_mb"] * 1024 * 1024 or changed > MAX_CHANGED:
-        raise SwarmError("snapshot_too_large", "%d files, %d MB and %d changes are more than a snapshot may have"
-                         % (len(entries), size // (1024 * 1024), changed))
-    if shutil.disk_usage(parent).free < 2 * size + SPARE:
-        raise SwarmError("snapshot_too_large", "there is not enough free space below %s" % parent)
-
-
 class Exporter:
     """Writes one snapshot into a new directory."""
 
@@ -178,13 +169,49 @@ class Exporter:
         self.repo, self.subject, self.root = repo, subject, root
         self.entries = gitio.list_tree(repo.root, subject.head)
         self.changed = {change.path for change in subject.raw}
+        self.former = [entry for entry in gitio.list_tree(repo.root, subject.base) if entry.path in self.changed]
         self.unchanged: list = []  # what cannot be checked, but did not change
+        self.left = 0  # bytes that may still be written
+
+    def _check_limits(self, limits: dict, more: int) -> None:
+        """Before anything is written: files/, base/ and the `more` bytes that go along have to fit. How long the patches are
+        shows later, and counts then; here they need their place on the disk, at most each side with a sign before each line."""
+        parent, self.left = os.path.dirname(self.root), limits["view_max_total_mb"] * 1024 * 1024
+        size = _weight(self.entries) + _weight(self.former) + more
+        if len(self.entries) > limits["view_max_files"] or size > self.left or len(self.changed) > MAX_CHANGED:
+            raise SwarmError("snapshot_too_large", "%d files, %d MB and %d changes are more than a snapshot may have"
+                             % (len(self.entries), size // (1024 * 1024), len(self.changed)))
+        patches = 2 * _weight([*self.former, *(entry for entry in self.entries if entry.path in self.changed)])
+        if shutil.disk_usage(parent).free < 2 * size + patches + SPARE:
+            raise SwarmError("snapshot_too_large", "there is not enough free space below %s" % parent)
+
+    def _write(self, relative: str, data: bytes) -> None:
+        self.left -= len(data)
+        if self.left < 0:
+            raise SwarmError("snapshot_too_large", "with its patches the snapshot is larger than review.view_max_total_mb allows")
+        path = os.path.join(self.root, relative)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with os.fdopen(os.open(path, FLAGS, 0o600), "wb") as handle:
+            handle.write(data)
+
+    def _put(self, folder: str, entry: gitio.TreeEntry, blobs, collisions: set) -> Side:
+        """Write one side of a file, unless its path or its content stand against it."""
+        side = _content(entry.mode, entry.oid, entry.size, blobs)
+        reason = _path_reason(entry.path, collisions, os.path.join(self.root, folder))
+        if reason:
+            return Side(None, reason, side.target)
+        if side.data is not None:
+            try:
+                self._write(os.path.join(folder, entry.path), side.data)
+            except (FileExistsError, NotADirectoryError, IsADirectoryError):
+                return Side(None, "collision")
+        return side
 
     def _head(self, blobs) -> dict:
         """Write files/ and give the side of each changed file."""
         collisions, sides = colliding([entry.path for entry in self.entries]), {}
         for entry in self.entries:
-            side = _put(self.root, "files", entry.path, _content(entry.mode, entry.oid, entry.size, blobs), collisions)
+            side = self._put("files", entry, blobs, collisions)
             if entry.path in self.changed:
                 sides[entry.path] = side
             elif side.reason:
@@ -192,26 +219,36 @@ class Exporter:
         return sides
 
     def _base(self, blobs) -> dict:
-        former = [change for change in self.subject.raw if change.old_oid]
-        collisions = colliding([change.path for change in former])
-        return {
-            c.path: _put(self.root, "base", c.path, _content(c.old_mode, c.old_oid, None, blobs), collisions) for c in former
-        }
+        collisions = colliding([entry.path for entry in self.former])
+        return {entry.path: self._put("base", entry, blobs, collisions) for entry in self.former}
+
+    def _patches(self, wanted: list) -> dict:
+        """{path: patch} of these files alone: of the others git would write out every byte as text, for nobody."""
+        # --text: no attribute in the change hides its own diff. And a Mac must not spell the names in its own way.
+        call = ("-c", "core.precomposeunicode=false", "diff", *gitio.DIFF_FLAGS, "-U10", "--text", self.subject.base, self.subject.head)
+        found = {}
+        for part in _in_parts(wanted):
+            names = set(part)
+            # The name of a file that became a directory stands for all that is in there as well.
+            about = [change for change in self.subject.raw if names.intersection(_prefixes(change.path))]
+            patch = gitio.git(self.repo.root, *call, "--", *part, extra=gitio.LITERAL)
+            found.update(zip((change.path for change in about), split_patch(patch, about)))
+        return found
 
     def _changes(self, heads: dict, bases: dict) -> list:
         """(ViewChange, target of a link) of every change, whose patch is written when somebody can read it."""
-        flags = (*gitio.DIFF_FLAGS, "-U10", "--text")  # --text: no attribute in the change hides its own diff
-        patches = split_patch(gitio.git(self.repo.root, "diff", *flags, self.subject.base, self.subject.head), self.subject.raw)
+        sides = {path: (heads.get(path, ABSENT), bases.get(path, ABSENT)) for path in self.changed}
+        patches = self._patches([c.path for c in self.subject.raw if {side.reason for side in sides[c.path]} <= {None, "lfs"}])
         found = []
-        for number, (change, patch) in enumerate(zip(self.subject.raw, patches), 1):
-            new, old = heads.get(change.path, ABSENT), bases.get(change.path, ABSENT)
+        for number, change in enumerate(self.subject.raw, 1):
+            (new, old), patch = sides[change.path], patches.get(change.path, b"")
             reason, name = _reason_of(new, old, patch), "diffs/%04d.patch" % number
             has_patch = reason in (None, "lfs", "overlong_line")
             if has_patch:
-                _write(self.root, name, patch)
+                self._write(name, patch)
             found.append((ViewChange(
                 change.path, change.status, name if has_patch else None, _count(patch) if has_patch else 0,
-                _count(new.data), _count(old.data), reason,
+                _count(new.data), _count(old.data), reason, change.status == "M" and change.old_mode != change.new_mode,
             ), new.target or old.target))
         return found
 
@@ -220,13 +257,14 @@ class Exporter:
         def lines(rows):
             return "[" + ",".join("\n  " + json.dumps(row, ensure_ascii=True) for row in rows) + "]"
 
-        rows, blocked = [], []
-        for change, target in changes:
-            rows.append({key: getattr(change, key) for key in ("path", "status", "patch", "patch_lines", "head_lines", "base_lines")})
-            if change.reason:
-                blocked.append(dict({"path": change.path, "reason": change.reason, "material": True}, **({"target": target} if target else {})))
-        for path, side in self.unchanged[:LISTED]:
-            blocked.append(dict({"path": path, "reason": side.reason, "material": False}, **({"target": side.target} if side.target else {})))
+        def gap(path, reason, material, target):
+            shown = {"target_bytes" if isinstance(target, int) else "target": target} if target else {}
+            return dict({"path": path, "reason": reason, "material": material}, **shown)
+
+        keys = ("path", "status", "mode_changed", "patch", "patch_lines", "head_lines", "base_lines")
+        rows = [{key: getattr(change, key) for key in keys} for change, _ in changes]
+        blocked = [gap(change.path, change.reason, True, target) for change, target in changes if change.reason]
+        blocked += [gap(path, side.reason, False, side.target) for path, side in self.unchanged[:LISTED]]
         head = {"view_token": token, "base": self.subject.base, "head": self.subject.head,
                 "not_checkable_not_listed": max(0, len(self.unchanged) - LISTED)}
         text = json.dumps(head)[:-1] + ',\n "changed": %s,\n "not_checkable": %s}\n' % (lines(rows), lines(blocked))
@@ -234,18 +272,19 @@ class Exporter:
 
     def export(self, run_id: str, limits: dict, inputs: dict, prior: list) -> ViewIndex:
         """`inputs` are {name: bytes} for inputs/, `prior` the findings that a delta run has to settle."""
-        _check_limits(self.entries, len(self.subject.raw), os.path.dirname(self.root), limits)
+        given = {"inputs/" + name: data for name, data in inputs.items()}
+        if prior:
+            given["prior.json"] = json.dumps(prior, indent=1, ensure_ascii=True).encode("ascii")
+        self._check_limits(limits, sum(map(len, given.values())))
         for path in [entry.path for entry in self.entries] + sorted(self.changed):
             _refuse_unsafe(path)
-        _write(self.root, MARKER, base.canonical({"run": run_id}))
+        self._write(MARKER, base.canonical({"run": run_id}))
         with gitio.Blobs(self.repo.root) as blobs:
             changes = self._changes(self._head(blobs), self._base(blobs))
         token = secrets.token_hex(16)
-        _write(self.root, "index.json", self._index(token, changes))
-        for name, data in inputs.items():
-            _write(self.root, "inputs/" + name, data)
-        if prior:
-            _write(self.root, "prior.json", json.dumps(prior, indent=1, ensure_ascii=True).encode("ascii"))
+        self._write("index.json", self._index(token, changes))
+        for name, data in given.items():
+            self._write(name, data)
         return ViewIndex(self.root, token, tuple(change for change, _ in changes), tuple(inputs), tuple(f["uid"] for f in prior))
 
 
@@ -262,7 +301,12 @@ def load_index(root: str) -> ViewIndex:
 
 
 def scannable(root: str):
-    """(path, bytes) of all that a reader finds besides the patches, whose lines stand in files/ and base/ already."""
+    """(path, bytes) of all that a reader finds besides the patches, whose lines stand in files/ and base/ already. Where a link
+    leads stands in index.json alone."""
+    with open(os.path.join(root, "index.json"), "rb") as handle:
+        for gap in parse_json(handle.read())["not_checkable"]:
+            if "target" in gap:
+                yield gap["path"], gap["target"].encode("utf-8", "surrogateescape")
     for folder, _, names in os.walk(root):
         for name in names:
             path = os.path.join(folder, name)
@@ -313,12 +357,13 @@ def sweep() -> None:
 
 
 def discard(root: str, run_id: str) -> bool:
-    """Delete an exported view, when it is the one of this run and nothing else."""
+    """Delete an exported view, when it is a directory of ours, the one of this run, and nothing else."""
     try:
+        info = os.lstat(root)
         with open(os.path.join(root, MARKER), "rb") as handle:
-            is_own = parse_json(handle.read()) == {"run": run_id}
+            is_own = parse_json(handle.read()) == {"run": run_id} and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
     except (OSError, ValueError):
         return False
-    if is_own and not os.path.islink(root):
+    if is_own:
         shutil.rmtree(root, ignore_errors=True)
     return is_own

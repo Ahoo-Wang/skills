@@ -5,7 +5,7 @@
   "claude":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{
    "mode":{"type":"string","enum":["api","signed-in","gateway","cloud"]},
    "attended":{"type":"boolean"},
-   "gateway_base_url":{"type":"string","pattern":"^https://[^/@\\s]+"},
+   "gateway_base_url":{"type":"string","pattern":"^https://[^/@\\s?#]+"},
    "cloud_provider":{"type":"string","enum":["bedrock","vertex","foundry"]},
    "model":{"type":["string","null"],"minLength":1},
    "effort":{"type":["string","null"],"enum":["low","medium","high","xhigh","max",null]},

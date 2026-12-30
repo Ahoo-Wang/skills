@@ -121,6 +121,74 @@ class Snapshot(ViewCase):
         with mock.patch.object(view, "SPARE", 1 << 62):
             self.assertRaisesCode("snapshot_too_large", self.export)
 
+    def refused(self, **options):
+        """Too large by what is known beforehand, so that nothing at all was written."""
+        self.assertRaisesCode("snapshot_too_large", self.export, view_max_total_mb=1, **options)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_the_files_that_a_change_deletes_count(self):
+        """Of the tree as it is now next to nothing is left, but all that was there goes along in base/."""
+        self.on_target({"gone/%d.txt" % number: "%d\n" % number * 200_000 for number in range(4)})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.git("rm", "-q", "-r", "gone")
+        self.commit("delete them")
+        self.refused()
+        self.export(view_max_total_mb=5)
+        self.assertEqual(len(self.files("base")), 4)
+
+    def test_what_goes_along_counts(self):
+        half = b"x\n" * (300 * 1024)
+        self.export(inputs={"attach-1/a.txt": half}, view_max_total_mb=1)
+        self.refused(inputs={"attach-1/a.txt": half, "attach-2/a.txt": half})
+        self.refused(prior=[{"uid": "f-" + "a" * 12, "title": "t" * 1024 * 1024}])
+
+    def test_the_patches_count_when_they_are_written(self):
+        self.commit("large", {"large.txt": "".join("%06d\n" % number for number in range(100_000))})
+        self.export(view_max_total_mb=2)
+        error = self.assertRaisesCode("snapshot_too_large", self.export, view_max_total_mb=1)
+        self.assertIn("with its patches", str(error))
+
+    def test_what_is_too_large_to_be_shown_does_not_count(self):
+        self.commit("asset", {"video.bin": b"\0" * (6 * 1024 * 1024)})
+        self.export(view_max_total_mb=1)
+        self.assertEqual(self.gaps(), {"video.bin": "too_large"})
+
+    def test_git_writes_no_patch_that_nobody_will_see(self):
+        """With --text a binary file of 6 MB comes out as text, only to be thrown away."""
+        os.symlink("x", os.path.join(self.repo, "link"))
+        self.commit("assets", {"video.bin": b"\0\1\2\n" * (2 * 1024 * 1024), "logo.png": b"\0\n" * 4, "model.dat": "version https://git-lfs.github.com/spec/v1\n"})
+        calls, run = [], gitio.git
+
+        def git(root, *args, **options):
+            out = run(root, *args, **options)
+            if "--text" in args:
+                calls.append((args[args.index("--") + 1:], len(out)))
+            return out
+
+        with mock.patch.object(gitio, "git", git):
+            self.export()
+        [(paths, size)] = calls
+        self.assertEqual(sorted(paths), ["model.dat", "old.txt", "src/app.py", "src/new.py"])
+        self.assertLess(size, 4096)
+        self.assertEqual(self.gaps(), {"link": "symlink", "logo.png": "binary", "model.dat": "lfs", "video.bin": "too_large"})
+
+    def test_many_paths_go_to_git_in_parts(self):
+        self.commit("many", {"many/%s-%03d.txt" % ("n" * 40, number): "%d\n" % number for number in range(60)})
+        whole = [(change.path, change.patch_lines) for change in self.export().changed]
+        with mock.patch.object(view, "MAX_NAMED", 500):
+            self.assertEqual([(change.path, change.patch_lines) for change in self.export().changed], whole)
+        for row in self.index["changed"]:
+            self.assertIn(row["path"].encode(), self.read(row["patch"]).split(b"\n")[0])
+
+    def test_the_mode_of_a_file_is_told(self):
+        os.chmod(os.path.join(self.repo, "run.sh"), 0o755)
+        self.commit("mode")
+        found = {change.path: change.mode_changed for change in self.export().changed}
+        self.assertEqual(found, {"old.txt": False, "run.sh": True, "src/app.py": False, "src/new.py": False})
+        self.assertEqual({change.path: change.mode_changed for change in view.load_index(self.root).changed}, found)
+        patch = next(row["patch"] for row in self.index["changed"] if row["path"] == "run.sh")
+        self.assertIn(b"old mode 100644\nnew mode 100755\n", self.read(patch))
+
 
 class NotCheckable(ViewCase):
     def test_each_reason_for_a_change_and_for_the_rest(self):
@@ -162,6 +230,32 @@ class NotCheckable(ViewCase):
         self.assertEqual(self.read("base/docs/a.md"), b"a\n")
         self.assertNotIn("docs/a.md", self.files())
 
+    def test_where_a_link_leads_is_shown_and_scanned_up_to_a_limit(self):
+        longest = "a/" * (view.MAX_TARGET // 2)
+        self.tree({"short": ("120000", b"../x"), "longest": ("120000", longest.encode()), "longer": ("120000", longest.encode() + b"b"), "odd": ("120000", b"\xff\n")})
+        for material in (True, False):
+            self.export()
+            rows = {gap["path"]: gap for gap in self.index["not_checkable"] if gap["reason"] == "symlink"}
+            self.assertEqual({gap["material"] for gap in rows.values()}, {material})
+            self.assertEqual({path: gap.get("target") for path, gap in rows.items()}, {"short": "../x", "longest": longest, "longer": None, "odd": "\udcff\n"})
+            self.assertEqual({path: gap.get("target_bytes") for path, gap in rows.items()}, {"short": None, "longest": None, "longer": 4097, "odd": None})
+            self.assertNotIn(b"a/b\"", self.read("index.json"), "no part of the one that is too long")
+            found = dict(view.scannable(self.root))
+            self.assertEqual({path: found.get(path) for path in rows}, {"short": b"../x", "longest": longest.encode(), "longer": None, "odd": b"\xff\n"})
+            self.publish()
+            self.git("read-tree", "HEAD")
+            self.git("update-index", "--add", "--cacheinfo", "100644,%s,more.txt" % self.git("rev-parse", "main:README.md"))
+            self.git("commit", "-q", "--allow-empty", "-m", "more")
+
+    def test_a_file_that_becomes_a_directory(self):
+        os.unlink(os.path.join(self.repo, "docs/a.md"))
+        self.commit("directory", {"docs/a.md/index.md": "a\n", "docs/a.md/more.md": "b\n"})
+        self.export()
+        rows = {row["path"]: row for row in self.index["changed"]}
+        self.assertEqual({path: row["status"] for path, row in rows.items()}, {"docs/a.md": "D", "docs/a.md/index.md": "A", "docs/a.md/more.md": "A", "src/app.py": "M"})
+        for path, row in rows.items():
+            self.assertTrue(self.read(row["patch"]).startswith(b"diff --git a/%s b/" % path.encode()), path)
+
     def test_a_submodule_that_moves(self):
         self.git("update-index", "--add", "--cacheinfo", "160000,%s,sub" % self.git("rev-parse", "main"))
         self.git("commit", "-q", "-m", "sub")
@@ -197,6 +291,16 @@ class Paths(ViewCase):
         self.assertEqual(view.colliding(["a/B/c", "a/b/d", "x"]), {"a/B/c", "a/b/d"})
         self.assertEqual(view.colliding(["stra\u00dfe", "strasse", "\u212b", "\u00e5"]), {"stra\u00dfe", "strasse", "\u212b", "\u00e5"})
         self.assertEqual(view.colliding(["a", "b", "a.b", "c/a"]), set())
+
+    def test_a_name_with_signs_that_git_reads_in_its_own_way(self):
+        """A pathspec takes [1] and :(top) for something else, and git on a Mac spells an accent anew."""
+        blob = ("100644", b"x\n")
+        self.tree({"b [1].txt": blob, "b 1.txt": blob, "cafe\u0301.txt": blob, ":(top)x": blob, "*": blob, "-U0": blob})
+        self.export()
+        rows = {row["path"]: row for row in self.index["changed"] if row["status"] == "A"}
+        self.assertEqual(set(rows), {"b [1].txt", "b 1.txt", "cafe\u0301.txt", ":(top)x", "*", "-U0"})
+        for path, row in rows.items():
+            self.assertIn(b"+x\n", self.read(row["patch"]), path)
 
     def test_a_name_that_no_file_can_have(self):
         self.tree({"b\udcff": ("100644", b"x\n"), "n" * 256: ("100644", b"x\n"), "fine": ("100644", b"x\n")})

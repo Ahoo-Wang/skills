@@ -1,4 +1,6 @@
 import sys; sys.dont_write_bytecode = True
+import contextlib
+import io
 import json
 import os
 import re
@@ -12,7 +14,7 @@ from unittest import mock
 
 from _support import CLI, REASON, RepoCase, TempCase, clean_env, finding
 
-from ahoo_swarm import waive
+from ahoo_swarm import cli, waive
 
 ARGV = ["waive", "--hold", "review_missing", "--reason", REASON]
 WAIVE = ("waive", "--reason", REASON, "--hold")
@@ -33,12 +35,43 @@ class Tickets(TempCase):
         self.assertFalse(waive.use_ticket(ARGV))
         self.assertEqual(os.listdir(os.path.join(self.state, "hook-tickets")), [])
 
+    def left(self):
+        return os.listdir(os.path.join(self.state, "hook-tickets"))
+
     def test_how_old_it_may_be(self):
-        self.ticket(age=599)
+        self.ticket(age=55)
         self.assertTrue(waive.use_ticket(ARGV))
-        for age in (601, -60):
+        for age in (61, 599, -60):
             self.ticket(age=age)
             self.assertFalse(waive.use_ticket(ARGV))
+            self.assertEqual(self.left(), [], "what is of no use any more is gone")
+
+    def test_the_older_ones_for_the_same_call_go_with_it(self):
+        for age in (1, 20, 40):
+            self.ticket(age=age)
+        other = self.ticket("swarm.py consent grant", age=30, subcommand="consent")
+        self.assertTrue(waive.use_ticket(ARGV))
+        self.assertEqual(self.left(), [os.path.basename(other)])
+        self.assertFalse(waive.use_ticket(ARGV))
+        self.assertTrue(waive.use_ticket(["consent", "grant"]))
+
+    def test_it_is_for_the_repository_that_the_command_ran_in(self):
+        here, there = (os.path.join(self.tmp, name) for name in ("here", "there"))
+        for folder in (os.path.join(here, "src"), there, here + "-too"):
+            os.makedirs(folder)
+        os.symlink(here, os.path.join(self.tmp, "link"))
+        call = "python3 -B %s %s" % (CLI, shlex.join(ARGV))
+        for cwd, line, expected in (
+            (here, call, True), (os.path.join(here, "src"), call, True), (os.path.join(self.tmp, "link"), call, True), (None, call, True),
+            (there, call, False), (here + "-too", call, False), (self.tmp, call, False),
+            (there, "cd %s && %s" % (here, call), True), (here, "cd %s; %s" % (there, call), False), (here, "cd src && " + call, True),
+            (here, "cd src; cd ..; " + call, True), (here, "cd ../there && " + call, False), (None, "cd %s && %s" % (there, call), False),
+            (None, "cd %s && %s" % (here, call), True), (None, 'cd "$X" && ' + call, False), (there, "echo cd %s; %s" % (here, call), False),
+        ):
+            path = self.ticket(line, cwd=cwd)
+            self.assertIs(waive.use_ticket(ARGV, here), expected, (cwd, line))
+            if not expected:
+                os.unlink(path)  # it stays, for whoever it was meant for
 
     def test_one_that_is_not_from_the_hook(self):
         self.ticket(mode=0o644)
@@ -55,11 +88,16 @@ class Tickets(TempCase):
     def test_the_command_that_the_user_saw(self):
         call = shlex.join(ARGV)
         for line in ("python3 -B x/swarm.py " + call, "cd /r && python3 '/a b/swarm.py' %s 2>&1 | tail -5" % call, "swarm.py %s ; ls" % call,
-                     "swarm.py waive --hold review_missing \\\n --reason '%s'" % REASON):
+                     "swarm.py waive --hold review_missing \\\n --reason '%s'" % REASON, "swarm.py %s; echo done" % call, "swarm.py %s&& echo ok" % call,
+                     "swarm.py %s||exit 1" % call, "swarm.py %s|cat" % call, "swarm.py %s 2>&1" % call, "swarm.py %s 2>&1; ls" % call, "ls;swarm.py " + call):
             self.assertTrue(waive._names_us(line, ARGV), line)
         for line in ("swarm.py %s --finding x" % call, "swarm.py waive --hold review_missing --reason \"$WHY\"", "swarm.py $ARGS", "echo " + call,
-                     "swarm.py " + call.replace("review", "other"), "swarm.py " + call + " > file", "swarm.py '" + REASON, ""):
+                     "swarm.py " + call.replace("review", "other"), "swarm.py " + call + " > file", "swarm.py '" + REASON, "", "other-swarm.py " + call,
+                     "swarm.py %s & ls" % call, "swarm.py waive; --hold review_missing --reason '%s'" % REASON, "swarm.py '%s'" % call.replace("'", "")):
             self.assertFalse(waive._names_us(line, ARGV), line)
+        self.assertTrue(waive._names_us("swarm.py consent grant; echo done", ["consent", "grant"]))
+        quoted = ["waive", "--hold", "review_missing", "--reason", "this; that && a # b | c"]
+        self.assertTrue(waive._names_us("swarm.py %s; ls" % shlex.join(quoted), quoted), "a sign within quotes ends nothing")
 
 
 class Terminal(TempCase):
@@ -154,8 +192,76 @@ class Commands(RepoCase):
         self.commit("more", {"b.txt": "b\n"})
         self.assertEqual(self.swarm(*WAIVE, "review_missing").error, "confirmation_required")
 
+    def shell(self, line, cwd=None):
+        """Run a line as the host does it: the hook sees it first, and when that asks the user says yes."""
+        asked = self.hook(line, cwd).get("decision") == "force_ask"
+        done = subprocess.run(["sh", "-c", line], cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                              start_new_session=True, env=clean_env(AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config))
+        return asked, done.stdout.decode()
+
+    def test_what_is_attached_to_the_call(self):
+        self.settings()
+        grant = "python3 -B -I %s consent grant" % CLI
+        for line in (grant + "; echo done", grant + "&& echo ok", grant + " 2>&1", grant + " 2>&1|cat", "true;" + grant):
+            asked, out = self.shell(line)
+            self.assertTrue(asked)
+            self.assertIn('"outcome":"recorded"', out, line)
+        asked, out = self.shell("python3 -B -I %s %s&& echo ok" % (CLI, shlex.join(ARGV)))
+        self.assertIn('"outcome":"recorded"', out)
+        self.assertTrue(out.endswith("ok\n"))
+
+    def test_a_question_that_the_user_refused_is_no_yes_for_later(self):
+        self.settings()
+        for call in (ARGV, ["consent", "grant"]):
+            words = shlex.join(call)
+            for after in ("ls", 'S=%s; python3 -B -I "$S" %s' % (CLI, words)):
+                self.assertEqual(self.hook("python3 -B -I %s %s" % (CLI, words))["decision"], "force_ask")
+                asked, out = self.shell(after)
+                self.assertFalse(asked)
+                self.assertNotIn("recorded", out)
+                self.assertEqual(self.ok(*call, code=20).error, "confirmation_required")
+        self.assertIn("confirmation_required", out)
+        self.assertEqual(self.receipts().receipts, [])
+
+    def test_a_yes_for_another_repository(self):
+        line = shlex.join(["python3", "-B", "-I", CLI, *ARGV])
+        self.hook(line, cwd=self.home)
+        self.assertEqual(self.ok(*ARGV, code=20).error, "confirmation_required")
+        self.hook(line, cwd=os.path.join(self.repo, "docs"))
+        self.ok(*ARGV)
+
+    def test_two_that_waive_the_same_at_once(self):
+        """The second user is asked before the first waiver is written: it must not lift a cap by two."""
+        self.trust(review={"run_cap": 1})
+        self.fake_claude()
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.ok("review", "--author", "human")
+        self.commit("more", {"b.txt": "b\n"})
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        for number, hold in enumerate(("run_cap", "risk_floor", "review_missing"), 1):
+            def first(*_):
+                self.confirmed(*WAIVE, hold)
+                return {"method": "hook", "at_ns": 1}
+
+            err = io.StringIO()
+            with mock.patch.object(waive, "confirm", first), contextlib.redirect_stderr(err):
+                self.assertEqual(cli._dispatch([*WAIVE, hold])[2], 64, hold)
+            self.assertIn("error[usage]: %s does not hold this change now" % hold, err.getvalue())
+            self.assertEqual(len(self.receipts().of("waiver")), number)
+
+    def test_a_gate_that_the_target_declares_anew_is_not_waived(self):
+        def declare(*argv):
+            self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": argv}}})})
+
+        declare("true")
+        self.confirmed(*WAIVE, "gates_missing", "--gate", "unit")
+        self.assertNotIn("hold:   gates_missing", self.ok("verify", code=20).out)
+        declare("make", "test")
+        self.assertIn("hold:   gates_missing", self.ok("verify", code=20).out)
+
     def test_what_cannot_be_waived_is_refused_before_anybody_is_asked(self):
-        for args in (("corrupt_receipt",), ("active_review_in_flight",), ("pre_disclosure_secret",), ("nonsense",), ("open_blocking",), ("gates_missing",),
+        for args in (("corrupt_receipt",), ("run_cap",), ("rework_cap",), ("risk_floor",), ("active_review_in_flight",), ("pre_disclosure_secret",), ("nonsense",), ("open_blocking",), ("gates_missing",),
                      ("open_blocking", "--finding", "f-000000000000"), ("coverage_gap",), ("review_missing", "--gate", "unit"), ("gates_missing", "--gate", "unit")):
             self.assertEqual(self.swarm(*WAIVE, *args).error, "usage", args)
         self.assertEqual(self.swarm("waive", "--hold", "review_missing", "--reason", "short").error, "usage")

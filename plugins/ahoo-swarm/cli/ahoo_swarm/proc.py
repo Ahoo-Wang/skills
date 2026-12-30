@@ -1,6 +1,7 @@
 from __future__ import annotations
 # Child processes: never through a shell, in a session of their own, and gone with all their children when we are done.
 
+import hashlib
 import os
 import queue
 import signal
@@ -95,6 +96,38 @@ class Tail:
         pass
 
 
+class Log:
+    """What a child writes, for a file. Once it is closed nothing is added: who has left the group may hold the pipe for longer,
+    and the file, its digest and whoever reads it have to agree."""
+
+    def __init__(self, path: str, limit: int | None = None):
+        self.path, self.limit, self.size, self.digest = path, limit, 0, hashlib.sha256()
+        self.lock = threading.Lock()
+        self.handle = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
+
+    def feed(self, chunk: bytes) -> None:
+        with self.lock:
+            if not self.handle.closed:
+                self._add(chunk)
+
+    def close(self) -> None:
+        with self.lock:
+            if not self.handle.closed:
+                try:
+                    self._end()
+                finally:
+                    self.handle.close()
+
+    def _add(self, chunk: bytes) -> None:
+        kept = chunk if self.limit is None else chunk[:max(0, self.limit - self.size)]
+        self.handle.write(kept)
+        self.digest.update(kept)
+        self.size += len(kept)
+
+    def _end(self) -> None:
+        """What is left to do below the lock, before the file is closed."""
+
+
 def _pump(pipe, sink) -> None:
     with pipe:
         for chunk in iter(lambda: os.read(pipe.fileno(), CHUNK), b""):
@@ -174,7 +207,15 @@ class _Signals:
 
 
 def stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None = None, merged: bool = False) -> Result:
-    """Run a child to its end, its stdout into `sink`. `merged` sends stderr the same way, else its end is kept."""
+    """Run a child to its end, its stdout into `sink`. `merged` sends stderr the same way, else its end is kept. However this
+    ends, `sink` is closed then, also when somebody still holds the pipe."""
+    try:
+        return _stream(argv, cwd, env, sink, timeout, data, merged)
+    finally:
+        sink.close()
+
+
+def _stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None, merged: bool) -> Result:
     begun = time.monotonic()
     tail = Tail()
     with _Signals() as interrupted:

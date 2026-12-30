@@ -1,7 +1,7 @@
 [
   {
     "date": "2026-12-30",
-    "skill": "5265b29f9f7a",
+    "skill": "69d92b4e3528",
     "change": "first",
     "why": "First release of cross-review in the Antigravity-only plugin ahoo-swarm: a committed change is reviewed blind by a fresh Claude Code session and by the blind critic of the host, on a snapshot without a repository; findings, gates, consent and waivers are kept as receipts for one exact tree, and verify says from these what still holds the change.",
     "shown": "https://github.com/Ahoo-Wang/skills"

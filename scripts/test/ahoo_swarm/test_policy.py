@@ -51,6 +51,34 @@ class Lineage(unittest.TestCase):
         other = subject(2, branch="b", patch="unbound", commits=[])
         self.assertFalse(relates(subject(1, patch="unbound", commits=[]), other))
 
+    def test_what_was_delivered_is_another_change_unless_it_is_the_same_code(self):
+        first = subject(1)
+        self.assertTrue(relates(first, subject(2, base=200)), "the same branch and the same file")
+        self.assertFalse(relates(first, subject(2, base=200), delivered=True))
+        self.assertFalse(relates(first, amended(2), delivered=True), "nor does the date of a commit tie them together")
+        for same in (subject(1, base=200, head=9), subject(2, base=200, patch=first["patch_id"]), subject(2, base=200, commits=first["commits"])):
+            self.assertTrue(relates(first, same, delivered=True))
+
+    def test_the_second_change_on_a_branch_that_lives_on(self):
+        """Findings, runs, waivers of a cap and the declared risk belong to the change that they came from."""
+        history = History()
+        for tree in (1, 2, 3, 4):
+            history.review(subject(tree), outcome="changes_requested", findings=[finding()], risk="high")
+        history.waive(subject(4), "run_cap")
+        second, landed = subject(5, base=200), frozenset(r["id"] for r in history.receipts)
+        self.assertIn("open_blocking", holds(history, second))
+        now = situation(history, second, delivered_ids=landed, run_cap=1)
+        found = evaluate(now)
+        self.assertEqual(([hold.code for hold in found.holds], found.risk), (["review_missing"], "routine"))
+        self.assertEqual(prelaunch(now, "cli"), "routine", "the runs of the first change do not count")
+        history.review(second)
+        self.assertEqual(holds(history, second, delivered_ids=landed), [])
+        with self.assertRaises(policy.SwarmError) as caught:
+            prelaunch(situation(history, second, delivered_ids=landed, run_cap=1), "cli")
+        self.assertEqual(caught.exception.code, "run_cap", "a waiver from before does not lift the cap of this one")
+        # The same code once more brings back what was found in it.
+        self.assertIn("open_blocking", holds(history, subject(1, base=200), delivered_ids=landed))
+
 
 class Votes(unittest.TestCase):
     """What has to approve, by the risk and the authors."""
@@ -67,7 +95,9 @@ class Votes(unittest.TestCase):
     def test_routine(self):
         self.check(["review_missing"])
         self.check([], {})
-        self.check([], {"mode": "delta"})
+        self.check(["review_missing"], {"mode": "delta"})
+        self.check([], {"mode": "delta"}, {})
+        self.check([], {}, {"mode": "delta"})
         self.check([], {"authors": ("claude",)})
         self.check(["review_missing"], {"mode": "guided", "outcome": "recorded"})
         self.check([], {"source": "host", "authors": ("claude",)})
@@ -155,6 +185,8 @@ class Findings(unittest.TestCase):
     def test_fixed_closes_it_when_the_code_has_changed(self):
         history, uid = self.raised()
         history.review(amended(2), mode="delta", dispositions={uid: "fixed"})
+        self.assertEqual(holds(history, amended(2)), ["review_missing"], "who knew what to look for approves nothing")
+        history.review(amended(2))
         self.assertEqual(holds(history, amended(2)), [])
         self.assertTrue(self.open(history, subject(1)), "a revert brings it back")
         history, uid = self.raised()
@@ -173,6 +205,27 @@ class Findings(unittest.TestCase):
             now = subject(2, files=("src/a.py", "src/b.py"), blobs={"src/a.py": blob})
             history.review(now, mode="delta", dispositions={uid: "withdrawn"})
             self.assertEqual(self.open(history, now), expected)
+
+    def test_a_partial_revert_brings_it_back(self):
+        """The file with the finding is as it was, and something else is still different."""
+        two = ("src/a.py", "src/b.py")
+        for said in ("fixed", "withdrawn"):
+            history, uid = self.raised()
+            mended = subject(2, files=two, blobs={"src/a.py": 2, "src/b.py": 2})
+            history.review(mended, mode="delta", dispositions={uid: said})
+            self.assertFalse(self.open(history, mended), said)
+            self.assertFalse(self.open(history, subject(3, files=two, blobs={"src/a.py": 2, "src/b.py": 3})), "work goes on elsewhere")
+            self.assertFalse(self.open(history, subject(4, files=two, blobs={"src/a.py": 4, "src/b.py": 2})), "or in the file itself")
+            self.assertTrue(self.open(history, subject(5, files=two, blobs={"src/a.py": 1, "src/b.py": 2})), said)
+            self.assertTrue(self.open(history, subject(6, files=two, blobs={"src/a.py": 1, "src/b.py": 6})), said)
+
+    def test_a_fix_in_another_file_ends_with_that_file(self):
+        two = ("src/a.py", "src/b.py")
+        history, uid = self.raised()
+        mended = subject(2, files=two, blobs={"src/a.py": 1, "src/b.py": 2})
+        history.review(mended, mode="delta", dispositions={uid: "fixed"})
+        self.assertFalse(self.open(history, mended))
+        self.assertTrue(self.open(history, subject(3, files=("src/a.py", "src/c.py"), blobs={"src/a.py": 1})), "that change is gone again")
 
     def test_the_last_word_counts_and_that_of_a_failed_run_does_not(self):
         history, uid = self.raised()
@@ -265,8 +318,23 @@ class Gates(unittest.TestCase):
         history.waive(subject(1), "gates_missing", gates=["unit"])
         found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT, "slow": SLOW}))
         self.assertEqual([hold.items for hold in found.holds], [("slow",)])
-        history.waive(subject(1), "gates_missing", gates=["*"])
-        self.assertEqual(holds(history, subject(1), floor=HIGH), [])
+        history.waive(subject(1), "gates_missing", gates=["*"], config=None)
+        self.assertEqual(holds(history, subject(1), floor=HIGH, config_oid=None), [])
+
+    def test_a_waiver_is_for_the_gates_as_the_target_declared_them_then(self):
+        history = History()
+        history.review(subject(1))
+        history.waive(subject(1), "gates_missing", gates=["unit"])
+        self.assertEqual(holds(history, subject(1), gates={"unit": UNIT}), [])
+        self.assertEqual(holds(history, subject(1), gates={"unit": dict(UNIT, argv=["true"])}, config_oid=oid(78)), ["gates_missing"])
+        history = History()
+        history.review(subject(1))
+        history.review(subject(1), source="host")
+        history.waive(subject(1), "gates_missing", gates=["*"], config=None)
+        self.assertEqual(holds(history, subject(1), floor=HIGH, config_oid=None), [])
+        self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["gates_missing"], "there are gates now")
+        history.receipts[-1]["body"].pop("config_oid")  # one of the first version did not say it
+        self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["gates_missing"])
 
 
 class Others(unittest.TestCase):
@@ -333,12 +401,47 @@ class Others(unittest.TestCase):
         history.review(amended(4), outcome="changes_requested", findings=[finding()])
         self.assertIn("rework_cap", holds(history, amended(9)))
         history.review(amended(9))
-        self.assertNotIn("rework_cap", holds(history, amended(9)), "this tree is approved")
+        self.assertIn("rework_cap", holds(history, amended(9)), "it is approved, and findings are open")
         self.assertIn("rework_cap", holds(history, amended(10)))
         history.waive(amended(9), "rework_cap")
         self.assertNotIn("rework_cap", holds(history, amended(10)), "a waiver is for one more")
         history.review(amended(5), outcome="changes_requested", findings=[finding()])
         self.assertIn("rework_cap", holds(history, amended(10)))
+
+    def test_what_ends_the_hold_for_rework(self):
+        """All the votes that the risk needs, and nothing open: one approval of two does not."""
+        history = History()
+        uids = [history.review(amended(tree), outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"] for tree in (1, 2, 3, 4)]
+        settled = dict.fromkeys(uids, "fixed")
+        history.review(amended(9), mode="delta", dispositions=settled)
+        self.assertEqual(holds(history, amended(9)), ["review_missing", "rework_cap"])
+        history.review(amended(9))
+        self.assertEqual(holds(history, amended(9)), [])
+        self.assertIn("rework_cap", holds(history, amended(9), floor=HIGH))
+        self.assertIn("rework_cap", holds(history, amended(10)), "the next state is another one")
+        history.review(amended(9), source="host")
+        self.assertNotIn("rework_cap", holds(history, amended(9), floor=HIGH))
+        history.review(amended(9), source="host", outcome="changes_requested", findings=[finding("F9")])
+        self.assertIn("rework_cap", holds(history, amended(9), floor=HIGH))
+
+    def test_what_can_be_waived_now(self):
+        history = History()
+        self.assertEqual(policy.waivable(situation(history, subject(1))), {"review_missing": ()})
+        now = situation(history, subject(1), floor=HIGH, run_cap=1, corrupt=["x"], gates={"unit": UNIT})
+        self.assertEqual(policy.waivable(now), {"review_missing": (), "second_family_missing": (), "gates_missing": ("unit",), "risk_floor": ()})
+        history.start(subject(1))
+        self.assertIn("run_cap", policy.waivable(now))
+        history.waive(subject(1), "run_cap")
+        self.assertNotIn("run_cap", policy.waivable(now), "once is enough")
+        history.waive(subject(1), "risk_floor")
+        self.assertNotIn("risk_floor", policy.waivable(now))
+        self.assertNotIn("risk_floor", policy.waivable(situation(History(), subject(1), declared="high")), "what is asked for now is no floor")
+        history = History()
+        for tree in (1, 2, 3, 4):
+            history.review(amended(tree), outcome="changes_requested", findings=[finding()])
+        self.assertIn("rework_cap", policy.waivable(situation(history, amended(4))))
+        history.waive(amended(4), "rework_cap")
+        self.assertNotIn("rework_cap", policy.waivable(situation(history, amended(4))))
 
     def test_consent_is_the_last_word(self):
         history = History()

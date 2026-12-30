@@ -28,10 +28,21 @@ const MAX_COMPLEXITY = 15;
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ahoo-swarm-suite-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-const ENV = { ...process.env, PYTHONDONTWRITEBYTECODE: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
-for (const name of Object.keys(ENV)) if (/^(ANTHROPIC_|CLAUDE|AHOO_SWARM_|ANTIGRAVITY_|GIT_(?!CONFIG_GLOBAL))/.test(name)) delete ENV[name];
-
 const read = (rel) => fs.readFileSync(path.join(PLUGIN, rel), "utf8");
+
+/** What the plugin itself takes for CI. A test that is about that sets it by itself; the others hold what a person sees. */
+const CI_MARKERS = (/^CI_MARKERS = \(([^)]*)\)/m.exec(read("cli/ahoo_swarm/config.py"))?.[1] ?? "").match(/\w+/g) ?? [];
+
+/** The environment for the Python tests: nothing of a user's session, keys or settings, and not that the suite runs in CI. */
+const cleaned = (from) => {
+  const env = { ...from, PYTHONDONTWRITEBYTECODE: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  for (const name of Object.keys(env)) {
+    if (CI_MARKERS.includes(name) || /^(ANTHROPIC_|CLAUDE|AHOO_SWARM_|ANTIGRAVITY_|GIT_(?!CONFIG_GLOBAL))/.test(name)) delete env[name];
+  }
+  return env;
+};
+const ENV = cleaned(process.env);
+
 const walk = (dir) => fs.readdirSync(dir, { recursive: true }).map((name) => name.split(path.sep).join("/"));
 const linesOf = (text) => text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
 const bytecode = () => [...walk(PLUGIN), ...walk(SUITE)].filter((name) => /__pycache__|\.pyc$/.test(name));
@@ -198,8 +209,8 @@ describe("ahoo-swarm: its files", () => {
   });
 });
 
-const run = (file, env) => new Promise((resolve) => {
-  const child = spawn("python3", ["-B", "-m", "unittest", file], { cwd: SUITE, env, stdio: ["ignore", "pipe", "pipe"] });
+const run = (file, env, ...options) => new Promise((resolve) => {
+  const child = spawn("python3", ["-B", "-m", "unittest", ...options, file], { cwd: SUITE, env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
   child.on("close", (status) => resolve({ status, output }));
@@ -216,6 +227,19 @@ describe("ahoo-swarm: its behavior", { concurrency: 4 }, () => {
       assert.match(output, /\nRan [1-9]\d* tests? in /, "it has tests");
     });
   }
+
+  test("CI around the suite reaches neither the environment of the tests nor what they set up", async () => {
+    for (const name of ["CI", "GITHUB_ACTIONS", "BUILDKITE", "CIRCLECI", "GITLAB_CI", "JENKINS_URL", "TF_BUILD", "TRAVIS"]) {
+      assert.ok(CI_MARKERS.includes(name), name);
+    }
+    const around = { ...process.env, ...Object.fromEntries(CI_MARKERS.map((name) => [name, "true"])) };
+    assert.deepEqual(Object.keys(cleaned(around)).filter((name) => CI_MARKERS.includes(name)), []);
+    // These begin with an account that is signed in, which the plugin refuses in CI: the helpers of the tests see to it as well.
+    const env = { ...cleaned(around), CI: "true", GITHUB_ACTIONS: "true", TMPDIR: tmp };
+    const { status, output } = await run("test_claude.py", env, "-k", "Launch");
+    assert.equal(status, 0, output);
+    assert.match(output, /\nRan [1-9]\d* tests? in /);
+  });
 
   test("none of it leaves bytecode behind", () => assert.deepEqual(bytecode(), []));
 });

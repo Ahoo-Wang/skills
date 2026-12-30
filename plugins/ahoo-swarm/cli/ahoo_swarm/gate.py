@@ -2,7 +2,6 @@ from __future__ import annotations
 # Runs a gate that the target branch declares, on exactly the tree of HEAD or on the merge with the target, and writes down
 # what came of it. The change decides neither what is run nor what the output says.
 
-import hashlib
 import os
 import re
 import shutil
@@ -60,29 +59,24 @@ class Tested:
     log_sha256: str | None = None
 
 
-class Log:
+class Log(proc.Log):
     """The output of a gate, for a file and for whoever reads along. A sign before each line keeps the output from saying
     anything in our name."""
 
     def __init__(self, path: str):
-        self.handle = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
-        self.size, self.digest = 0, hashlib.sha256()
+        super().__init__(path, MAX_LOG)
         self.lines = proc.Lines(self._show, carriage=True)
 
     def _show(self, line: bytes) -> None:
         sys.stderr.write("| " + base.printable(line.decode("utf-8", "replace")) + "\n")
 
-    def feed(self, chunk: bytes) -> None:
-        kept = chunk[:max(0, MAX_LOG - self.size)]
-        self.handle.write(kept)
-        self.digest.update(kept)
-        self.size += len(kept)
+    def _add(self, chunk: bytes) -> None:
+        super()._add(chunk)
         self.lines.feed(chunk)
 
-    def close(self) -> None:
+    def _end(self) -> None:
         self.lines.close()
         sys.stderr.flush()
-        self.handle.close()
 
 
 def _choose(order: Order, situation: Situation) -> tuple:
@@ -101,11 +95,9 @@ def _choose(order: Order, situation: Situation) -> tuple:
 
 
 def _state(root: str) -> tuple:
-    """What a gate must leave as it was."""
-    return (
-        gitio.line(root, "rev-parse", "--verify", "--quiet", "HEAD"),
-        gitio.line(root, "rev-parse", "--verify", "--quiet", "HEAD^{tree}"), gitio.dirt(root),
-    )
+    """(commit, tree, why it is not clean) of a worktree."""
+    commit = gitio.line(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    return commit, gitio.line(root, "rev-parse", "--verify", "--quiet", commit + "^{tree}"), gitio.dirt(root)
 
 
 def _resolve(argv: list, root: str) -> list:
@@ -118,8 +110,18 @@ def _resolve(argv: list, root: str) -> list:
     return [found, *argv[1:]]
 
 
-def _run(argv: list, root: str, seconds: int, log_path: str) -> Tested:
-    before = _state(root)
+def _refuse_other_state(root: str, commit: str, tree: str) -> None:
+    """Right before a gate starts: what was checked earlier may have changed since, and a pass would then prove nothing."""
+    now = _state(root)
+    if now[2]:
+        raise SwarmError("worktree_dirty", "%s; a gate counts only for what is committed" % now[2])
+    if now[:2] != (commit, tree):
+        raise SwarmError("gate_mutated_tree", "HEAD moved before the gate began; run it again")
+
+
+def _run(argv: list, root: str, commit: str, tree: str, seconds: int, log_path: str) -> Tested:
+    """Run a command on exactly this commit, with nothing beside it before and after."""
+    _refuse_other_state(root, commit, tree)
     log = Log(log_path)
     env = {key: value for key, value in proc.scrub(os.environ).items() if key not in PLACES}
     try:
@@ -127,17 +129,17 @@ def _run(argv: list, root: str, seconds: int, log_path: str) -> Tested:
     except SwarmError as error:
         log.close()
         say("ahoo-swarm: %s" % error)
-        return Tested("spawn_failed", before[1], log=log_path, log_sha256=log.digest.hexdigest())
+        return Tested("spawn_failed", tree, log=log_path, log_sha256=log.digest.hexdigest())
     outcome = done.ended if done.ended != "exit" else "passed" if done.exit == 0 else "failed"
     after = _state(root)
-    if after != before:
+    if after != (commit, tree, ""):
         say("ahoo-swarm: %s" % (after[2] or "HEAD is another commit than before"))
         outcome = "mutated"
-    return Tested(outcome, before[1], done.exit, done.duration_ms, done.cleanup, log_path, log.digest.hexdigest())
+    return Tested(outcome, tree, done.exit, done.duration_ms, done.cleanup, log_path, log.digest.hexdigest())
 
 
-def _merge(clone: str, subject: dict) -> str | None:
-    """Check out the merge of the target and HEAD in a clone; its tree, or None for a conflict."""
+def _merge(clone: str, subject: dict) -> tuple | None:
+    """Check out the merge of the target and HEAD in a clone; (commit, tree), or None for a conflict."""
     code, out, _ = gitio.attempt(clone, "merge-tree", "--write-tree", subject["target_tip"], subject["head_sha"])
     if code == 1:
         say("ahoo-swarm: " + out.decode("utf-8", "replace"))
@@ -148,7 +150,7 @@ def _merge(clone: str, subject: dict) -> str | None:
     parents = ("-p", subject["target_tip"], "-p", subject["head_sha"])
     commit = gitio.git(clone, "commit-tree", tree, *parents, "-m", "merge under test", extra=NOBODY).decode("ascii").strip()
     gitio.git(clone, "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", commit)
-    return tree
+    return commit, tree
 
 
 def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_path: str) -> Tested:
@@ -157,9 +159,8 @@ def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_p
     try:
         clone = os.path.join(folder, "merged")
         gitio.git(repo.root, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", repo.root, clone)
-        if _merge(clone, subject) is None:
-            return Tested("conflict", None)
-        return _run(argv, clone, seconds, log_path)
+        merged = _merge(clone, subject)
+        return _run(argv, clone, *merged, seconds, log_path) if merged else Tested("conflict", None)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -176,9 +177,7 @@ def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> t
     if order.merged:
         done = _run_merged(repo, subject, argv, seconds, log_path)
     else:
-        done = _run(argv, repo.root, seconds, log_path)
-        if done.tree != subject["head_tree"]:
-            raise SwarmError("gate_mutated_tree", "HEAD moved before the gate began; run it again")
+        done = _run(argv, repo.root, subject["head_sha"], subject["head_tree"], seconds, log_path)
     path = store.append("gate", subject, {
         "gate_id": order.gate_id, "scope": "merged" if order.merged else "head", "authority": authority,
         "config_oid": situation.config_oid, "argv": argv, "tested_tree": done.tree, "outcome": done.outcome,

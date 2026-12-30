@@ -95,13 +95,13 @@ def _look(place: review.Place, args) -> review.Place:
     place.subject = gitio.load_subject(place.repo, args.base)
     subject, host = place.subject.data, place.config["host"]
     declared = config.load_repo_config(gitio.base_file(place.repo.root, subject["target_tip"], config.REPO_CONFIG))
-    ledger = place.store.load()
     place.situation = policy.Situation(
-        subject=subject, receipts=ledger.receipts, states=ledger.states, corrupt=ledger.corrupt,
+        subject=subject, receipts=[],
         floor=risk.diff_risk_floor(gitio.risk_changes(place.repo, place.subject), declared.high_risk_paths),
         declared=getattr(args, "risk", None), gates=declared.gates, config_oid=declared.oid,
         run_cap=place.config["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
     )
+    place.learn(place.store.load())
     return place
 
 
@@ -202,12 +202,12 @@ def _verify(args) -> tuple:
 def _waive(args) -> tuple:
     place = _look(_place(), args)
     return "recorded", waive.waive(
-        place.store, place.situation, args.argv, place.repo.root, args.hold, args.reason, args.finding, args.gate), None
+        place.store, place.situation, place.learn, args.argv, place.repo.root, args.hold, args.reason, args.finding, args.gate), None
 
 
 def _consent(args) -> tuple:
     place = _place(settings_needed=True)
-    destination = config.destination(place.config["claude"])
+    destination = config.destination(place.config["claude"], os.environ)
     if args.action == "status":
         given = policy.has_consent(place.store.load().receipts, args.backend, destination)
         print("%s: %s" % (destination, "granted" if given else "not granted"))

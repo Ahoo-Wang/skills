@@ -154,6 +154,17 @@ class Patterns(TempCase):
     def test_an_option_is_no_option(self):
         self.assertIs(leak.ere_match(["-v"], b"x"), False)
 
+    def test_the_grep_is_never_one_of_the_place_where_we_stand(self):
+        """One that is planted there would say that nothing was found."""
+        self.put("grep", "#!/bin/sh\ntouch %s/planted\nexit 1\n" % self.tmp, 0o755)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.tmp)
+        with environment(PATH=".:" + os.environ["PATH"]):
+            self.assertIs(leak.ere_match(["x"], b"x"), True)
+        with environment(PATH=".:" + self.home):
+            self.assertRaisesCode("backend_missing", leak.ere_match, ["x"], b"x")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "planted")))
+
 
 if __name__ == "__main__":
     unittest.main()

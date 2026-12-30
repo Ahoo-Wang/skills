@@ -27,8 +27,8 @@ change of its own.
 
 ## What a gate run does
 
-1. It wants a clean worktree, with untracked files counted, and exits 20 with `worktree_dirty` otherwise. What the build
-   writes has to be ignored by git.
+1. It wants a clean worktree, with untracked files counted, and exits 20 with `worktree_dirty` otherwise. It looks once more
+   right before the command starts. What the build writes has to be ignored by git.
 2. It runs the command from the root of the repository, without a terminal and with an empty stdin. Its output goes to
    stderr, each line behind a `| `, and to the log that the receipt names.
 3. Afterwards the worktree and `HEAD` have to be as they were. Otherwise the result is `gate_mutated_tree`, whatever the

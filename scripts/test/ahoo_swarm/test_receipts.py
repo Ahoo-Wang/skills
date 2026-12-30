@@ -1,4 +1,5 @@
 import sys; sys.dont_write_bytecode = True
+import fcntl
 import json
 import os
 import signal
@@ -120,6 +121,32 @@ class Files(TempCase):
         self.write()
         with self.store.locked(), mock.patch.object(receipts, "LOCK_SECONDS", 0.2):
             self.assertRaisesCode("state_locked", self.write)
+            self.assertRaisesCode("state_locked", self.store.load)
+
+    def test_nobody_writes_while_somebody_reads(self):
+        """Else a run could end between the look at the files and the look at who is alive, and its findings would be lost."""
+        self.write()
+        free, names = [], Store._names
+
+        def look(store):
+            for how in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+                with open(store.lock, "rb") as handle:
+                    try:
+                        fcntl.flock(handle, how | fcntl.LOCK_NB)
+                        free.append(True)
+                    except BlockingIOError:
+                        free.append(False)
+            return names(store)
+
+        with mock.patch.object(Store, "_names", look):
+            self.assertEqual(len(self.store.load().receipts), 1)
+        self.assertEqual(free, [False, True], "another reader does not wait")
+
+    def test_a_check_sees_what_is_there_below_the_lock_that_it_holds(self):
+        self.write()
+        seen = []
+        self.store.append("main_broken", None, BROKEN, check=lambda ledger: seen.append(len(ledger.receipts)))
+        self.assertEqual((seen, len(self.store.load().receipts)), ([1], 2))
 
     def test_without_a_state_directory_it_goes_below_the_home_of_the_account(self):
         os.environ["AHOO_SWARM_STATE_DIR"] = ""
@@ -151,9 +178,12 @@ class Runs(TempCase):
         self.assertEqual(self.state_of(run_id), "abandoned")
         self.assertEqual(len(Store("a/b").load().of("started")), 1)
 
-    def test_a_run_past_its_deadline_is_over(self):
+    def test_a_run_past_its_deadline_goes_on_while_somebody_holds_its_lock(self):
         run_id, child = self.own(1, seconds=-1)
         child.stdout.readline()
+        self.assertEqual(self.state_of(run_id), "running", "the computer slept, and the reviewer still writes")
+        child.kill()
+        child.wait()
         self.assertEqual(self.state_of(run_id), "abandoned")
 
     def test_of_two_that_want_the_last_place_one_gets_it(self):

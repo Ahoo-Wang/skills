@@ -11,7 +11,7 @@ from unittest import mock
 
 from _support import CLI, REASON, RepoCase, clean_env, finding, tree_hash
 
-from ahoo_swarm import cli
+from ahoo_swarm import cli, view
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
 REVIEW = ("review", "--author", "human")
@@ -47,6 +47,10 @@ class Review(RepoCase):
         self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
         self.assertIn("Prior", self.calls()[-1]["prompt"].title())
         self.assertEqual(self.last()["report"]["prior_dispositions"][0]["uid"], uid)
+        out = self.ok("verify", code=20).out
+        self.assertIn("review_missing: nothing approves this very tree yet", out, "it settles what was found, and approves nothing")
+        self.assertNotIn("open_blocking", out)
+        self.assertEqual(self.ok(*REVIEW).done["outcome"], "approved")
         self.assertEqual(self.ok("verify").done, {"command": "verify", "outcome": "ok", "retryable": False, "exit": 0, "receipt": None})
 
     def test_what_is_written_down(self):
@@ -112,6 +116,44 @@ class Review(RepoCase):
         with open(ran.done["receipt"], encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["body"], self.last())
         self.assertIn("open_blocking", self.ok("verify", code=20).out)
+
+    def test_what_was_found_in_another_snapshot_holds_nothing(self):
+        self.trust()
+        self.fake_claude(token="1" * 32, verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.assertEqual(self.ok(*REVIEW, code=70).error, "token_mismatch")
+        self.assertEqual((self.last()["report"]["findings"][0]["id"], self.last()["finding_index"]), ("F1", []))
+        self.assertNotIn("open_blocking", self.ok("verify", code=20).out)
+
+    def test_the_risk_that_counts_is_that_at_the_admission(self):
+        """Between the first look and the lock another run says that the change is of high risk."""
+        self.trust()
+        sweep, err = view.sweep, io.StringIO()
+
+        def meanwhile():
+            sweep()
+            self.ok(*REVIEW, "--risk", "high")
+
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        with mock.patch.object(view, "sweep", meanwhile), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli._dispatch(list(REVIEW))[2], 0, err.getvalue())
+        started = [run["body"] for run in self.receipts().of("started")]
+        self.assertEqual([(run["declared_risk"], run["effective_risk"]) for run in started], [("high", "high"), ("routine", "high")])
+        self.assertIn("reviews 1 files, risk high", err.getvalue())
+
+    def test_the_next_change_on_a_branch_that_lives_on(self):
+        self.trust(review={"run_cap": 1})
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        self.on_target({"src/app.py": self.change["src/app.py"]}, message="squashed")
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("second", {"src/app.py": "def one():\n    return 22\n"})
+        out = self.ok("verify", code=20).out
+        self.assertIn("hold:   review_missing", out)
+        self.assertNotIn("open_blocking", out)
+        self.fake_claude()
+        self.ok(*REVIEW)
+        self.ok("verify")
 
     def test_how_a_backend_can_fail(self):
         self.trust(review={"run_cap": 50})
@@ -256,6 +298,21 @@ class Refused(RepoCase):
         self.assertNotIn(TOKEN, ran.err + ran.out)
         self.assertIn("<redacted>:0", ran.err)
 
+    def test_a_secret_in_where_a_link_leads(self):
+        """The link itself does not go along, but index.json says where it leads, also when nobody changed it."""
+        self.trust()
+        os.symlink("/srv/%s/data" % TOKEN, os.path.join(self.repo, "docs/link"))
+        self.commit("link")
+        place = os.path.join(self.tmp, "view")
+        for _ in ("changed", "unchanged"):
+            for args in (REVIEW, (*REVIEW, "--export-view", place)):
+                ran = self.refuse("pre_disclosure_secret", 20, *args)
+                self.assertIn("github_token docs/link:1", ran.err)
+                self.assertNotIn(TOKEN, ran.err + ran.out)
+                self.assertFalse(os.path.exists(place))
+            self.publish()
+            self.commit("more", {"b.txt": "b\n"})
+
 
 class ReadOnly(RepoCase):
     def test_what_only_looks_leaves_nothing(self):
@@ -326,6 +383,10 @@ class Itself(RepoCase):
         for args in (("doctor", "--live"), REVIEW, ("gate", "--id", "unit"), ("gate", "--id", "unit", "--merged"), ("verify",),
                      ("review", "--author", "human", "--export-view", os.path.join(self.tmp, "view"))):
             self.ok(*args, python=python)
+        # How shlex cuts a line has changed over the versions of Python.
+        for after in ("; echo done", "&& echo ok", " 2>&1|cat", ""):
+            self.hook("%s %s consent grant%s" % (" ".join(python), CLI, after))
+            self.ok("consent", "grant", python=python)
 
     def test_a_relative_path_to_it(self):
         relative = os.path.relpath(CLI, self.repo)

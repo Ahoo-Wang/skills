@@ -64,6 +64,7 @@ class Store:
         self.root = root or base.state_root()
         self.folder = os.path.join(self.root, "repos", "%s-%s" % (slug, sha256(repo_id.encode("utf-8", "surrogateescape"))[:12]))
         self.receipts, self.runs, self.logs = (os.path.join(self.folder, name) for name in ("receipts", "runs", "logs"))
+        self.lock = os.path.join(self.folder, "lock")
 
     def _make(self) -> None:
         private_dir(self.root, readable=True)
@@ -75,18 +76,19 @@ class Store:
         return os.path.join(self.logs, receipt_id + ".log")
 
     @contextlib.contextmanager
-    def locked(self):
-        """One writer at a time, so that what was counted still holds when the receipt is written."""
-        self._make()
+    def locked(self, how: int = fcntl.LOCK_EX):
+        """One writer at a time, so that what was counted still holds when the receipt is written; readers side by side."""
+        if how == fcntl.LOCK_EX:
+            self._make()
         try:
-            descriptor = _open_lock(os.path.join(self.folder, "lock"))
+            descriptor = _open_lock(self.lock) if how == fcntl.LOCK_EX else os.open(self.lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError as error:
             raise SwarmError("state_unwritable", "cannot open the lock (%s)" % error.strerror)
         try:
             end = time.monotonic() + LOCK_SECONDS
             while True:
                 try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(descriptor, how | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     if time.monotonic() >= end:
@@ -122,7 +124,15 @@ class Store:
         return receipt
 
     def load(self) -> Ledger:
-        """All receipts. One that cannot be read is told apart, because nobody knows what it held."""
+        """All receipts as they were at one moment. Without the lock a run could end between the look at the files and the look
+        at who is alive: neither its result nor the run itself would be seen, and its findings would hold nothing."""
+        if not os.path.lexists(self.lock):
+            return self._load_unlocked()  # nobody has written here yet
+        with self.locked(fcntl.LOCK_SH):
+            return self._load_unlocked()
+
+    def _load_unlocked(self) -> Ledger:
+        """Only below the lock. A receipt that cannot be read is told apart, because nobody knows what it held."""
         ledger = Ledger()
         if os.path.lexists(self.receipts):
             private_dir(self.receipts)
@@ -139,9 +149,9 @@ class Store:
     def _state(self, run: dict, finished: set, now: int) -> str:
         if run["id"] in finished:
             return "finished"
-        if now >= run["body"]["deadline_ns"]:
-            return "abandoned"
-        return "running" if run["body"]["source"] == "host" or self._is_held(run["id"]) else "abandoned"
+        # A process that is there is there, whatever the clock says: a computer may have slept. The host has none to look at.
+        alive = now < run["body"]["deadline_ns"] if run["body"]["source"] == "host" else self._is_held(run["id"])
+        return "running" if alive else "abandoned"
 
     def _is_held(self, run_id: str) -> bool:
         """The kernel lets go of a lock when its owner dies, however that was. An id of a process may be another's by then."""
@@ -179,13 +189,13 @@ class Store:
         """Write a receipt and give its path. `check` looks at the ledger below the same lock, and raises to refuse."""
         with self.locked():
             if check:
-                check(self.load())
+                check(self._load_unlocked())
             return self._write(kind, subject, body, receipt_id)
 
     def admit(self, run_id: str, subject: dict, body: dict, check: Callable) -> Run:
         """Let a run in: whatever happens from here on, it was started and counts."""
         with self.locked():
-            check(self.load())
+            check(self._load_unlocked())
             descriptor = None
             if body["source"] == "cli":
                 descriptor = _open_lock(os.path.join(self.runs, run_id + ".lock"))

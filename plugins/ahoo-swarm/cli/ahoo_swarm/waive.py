@@ -10,29 +10,54 @@ import shlex
 import stat
 import sys
 import time
+from typing import Callable
 
 from ahoo_swarm import base
 from ahoo_swarm.base import CLI_DIR, SwarmError, parse_json, say
-from ahoo_swarm.policy import WAIVABLE, Situation, evaluate
+from ahoo_swarm.policy import WAIVABLE, Situation, waivable
 from ahoo_swarm.receipts import Store
 
-TICKET_NS = 10 * 60 * 10**9
+TICKET_NS = 60 * 10**9
 TTY_SECONDS, TRIES = 120.0, 3
 TTY = "/dev/tty"
 LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"
-ENDS = frozenset((";", "&&", "||", "|", "2>&1"))
+ENDS = frozenset((";", "&&", "||", "|"))
 MIN_REASON = 10
 
 
-def _names_us(line: str, argv: list) -> bool:
-    """Whether a command line holds this very call. What the shell has filled in was not what the user saw."""
+def _words(line: str) -> list:
+    """The words of a command line. What separates two commands is a word of its own, also right behind another one."""
+    lexer = shlex.shlex(line.replace("\\\n", " "), posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split, lexer.commenters = True, ""
     try:
-        words = shlex.split(line.replace("\\\n", " "))
+        return list(lexer)
     except ValueError:
-        return False
+        return []
+
+
+def _ends(rest: list) -> bool:
+    """Whether a command is over before these words. The lexer cuts 2>&1 into three."""
+    rest = rest[3:] if rest[:3] == ["2>", "&", "1"] else rest
+    return not rest or rest[0] in ENDS
+
+
+def _is_here(cwd: str, root: str) -> bool:
+    """Whether a line ran in this repository. When nobody has said where it ran, nothing speaks against it; but a cd to a
+    place that depends on that does not name one."""
+    if not root or not cwd:
+        return True
+    root = os.path.realpath(root)
+    return os.path.isabs(cwd) and os.path.commonpath((os.path.realpath(cwd), root)) == root
+
+
+def _names_us(line: str, argv: list, cwd: str = "", root: str = "") -> bool:
+    """Whether a command line that ran in `cwd` holds this very call. What the shell has filled in was not what the user saw."""
+    words = _words(line)
     for index, word in enumerate(words):
+        if word == "cd" and _ends(words[index + 2:]) and (index == 0 or words[index - 1] in ENDS):
+            cwd = os.path.join(cwd, *words[index + 1:index + 2])
         end = index + 1 + len(argv)
-        if word.endswith("swarm.py") and words[index + 1:end] == argv and (end == len(words) or words[end] in ENDS):
+        if os.path.basename(word) == "swarm.py" and words[index + 1:end] == argv and _ends(words[end:]) and _is_here(cwd, root):
             return True
     return False
 
@@ -51,28 +76,35 @@ def _read_ticket(path: str) -> dict | None:
     return ticket if isinstance(ticket, dict) and isinstance(ticket.get("created_ns"), int) else None
 
 
-def use_ticket(argv: list) -> bool:
-    """Whether the hook has asked the user about this very call. Each ticket is good for one."""
-    folder = os.path.join(base.state_root(), "hook-tickets")
+def _take(path: str) -> bool:
+    """Whether a ticket was still there. A rename lets only one of two through that want it."""
+    taken = path + ".used-" + secrets.token_hex(4)
+    try:
+        os.rename(path, taken)
+    except OSError:
+        return False
+    with contextlib.suppress(OSError):
+        os.unlink(taken)
+    return True
+
+
+def use_ticket(argv: list, root: str = "") -> bool:
+    """Whether the hook has asked the user about this very call in this repository. Each ticket is good for one call; the older
+    ones for the same go with it, because what they asked for was refused, or is done now."""
+    folder, used = os.path.join(base.state_root(), "hook-tickets"), False
     try:
         names = sorted((name for name in os.listdir(folder) if name.endswith(".json")), reverse=True)
     except OSError:
         return False
     for path in (os.path.join(folder, name) for name in names):
         ticket = _read_ticket(path)
-        if ticket is None or not 0 <= base.now_ns() - ticket["created_ns"] <= TICKET_NS:
+        if ticket is None:
             continue
-        if ticket.get("subcommand") != argv[0] or not _names_us(str(ticket.get("command_line")), argv):
-            continue
-        taken = path + ".used-" + secrets.token_hex(4)
-        try:
-            os.rename(path, taken)
-        except OSError:
-            continue  # somebody else took it
-        with contextlib.suppress(OSError):
-            os.unlink(taken)
-        return True
-    return False
+        if not 0 <= base.now_ns() - ticket["created_ns"] <= TICKET_NS:
+            _take(path)
+        elif ticket.get("subcommand") == argv[0] and _names_us(str(ticket.get("command_line")), argv, str(ticket.get("cwd") or ""), root):
+            used = _take(path) or used
+    return used
 
 
 def _ask(descriptor: int, text: str, end: float) -> str | None:
@@ -102,7 +134,7 @@ def ask_terminal(summary: str) -> bool | None:
 
 def confirm(argv: list, summary: str, root: str) -> dict:
     """The user's word for this call, from the hook or from the terminal, or SwarmError with the command to type."""
-    if use_ticket(argv):
+    if use_ticket(argv, root):
         return {"method": "hook", "at_ns": base.now_ns()}
     answer = ask_terminal(summary)
     if answer:
@@ -120,21 +152,20 @@ def _check_reason(reason: str | None) -> str:
 
 
 def _check_hold(situation: Situation, hold: str, uids: list, gates: list) -> None:
-    """A waiver has to be about something that holds now."""
+    """A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it."""
     if hold not in WAIVABLE:
         raise SwarmError("usage", "%s cannot be waived; known: %s" % (hold, ", ".join(sorted(WAIVABLE))))
     if (hold == "open_blocking") != bool(uids) or (hold == "gates_missing") != bool(gates):
         raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate, and nothing else takes either")
-    if hold in ("run_cap", "risk_floor"):
-        return
-    present = {held.code: held.items for held in evaluate(situation).holds}
+    present = waivable(situation)
     unknown = set(uids + gates) - set(present.get(hold, ()))
     if hold not in present or unknown:
         raise SwarmError("usage", "%s does not hold this change now%s" % (hold, ": " + ", ".join(sorted(unknown)) if unknown else ""))
 
 
-def waive(store: Store, situation: Situation, argv: list, root: str, hold: str, reason: str, uids: list, gates: list) -> str:
-    """Let one hold go, for exactly this tree. The path of the receipt."""
+def waive(store: Store, situation: Situation, learn: Callable, argv: list, root: str, hold: str, reason: str, uids: list, gates: list) -> str:
+    """Let one hold go, for exactly this tree. While the user is asked, another command may do the same: `learn` gives the
+    situation by the ledger as it is when the receipt is written. The path of the receipt."""
     reason = _check_reason(reason)
     _check_hold(situation, hold, uids, gates)
     subject = situation.subject
@@ -143,7 +174,8 @@ def waive(store: Store, situation: Situation, argv: list, root: str, hold: str, 
     confirmation = confirm(argv, summary, root)
     return store.append("waiver", subject, {
         "hold": hold, "finding_uids": uids, "gate_ids": gates, "reason": reason, "confirmation": confirmation,
-    })
+        "config_oid": situation.config_oid if gates else None,
+    }, check=lambda ledger: _check_hold(learn(ledger), hold, uids, gates))
 
 
 def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str) -> str:

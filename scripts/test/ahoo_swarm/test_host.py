@@ -103,19 +103,45 @@ class Host(RepoCase):
         self.export()
         self.bring(files=["files/src/app.py", "./src/b.py"])
 
-    def test_the_time_is_over(self):
-        self.export()
+    def expire(self, run_id):
+        """The time of an exported run is over."""
         from ahoo_swarm.receipts import Store, digest_of
         folder = os.path.join(Store("git.example.com/team/app").folder, "receipts")
-        path = os.path.join(folder, os.listdir(folder)[0])
+        path = os.path.join(folder, next(name for name in os.listdir(folder) if run_id in name))
         with open(path, encoding="utf-8") as handle:
             receipt = json.load(handle)
         receipt["body"]["deadline_ns"] = 1
         receipt["digest"] = digest_of(receipt)
         self.put(path, json.dumps(receipt), 0o600)
+
+    def test_the_time_is_over(self):
+        self.export()
+        self.expire(self.run_id)
         ran = self.bring(code=64)
         self.assertIn("export again", ran.err)
+        self.assertFalse(os.path.exists(self.view), "nobody needs it any more")
         self.assertIn("ended without a result", self.ok("verify", code=20).out)
+
+    def test_what_is_left_of_a_run_whose_time_is_over_goes_and_nothing_else(self):
+        views = {}
+        for name in ("over", "taken", "linked", "alive"):
+            self.commit(name, {name: "x\n"})
+            self.export()
+            views[name] = self.view
+            if name != "alive":
+                self.expire(self.run_id)
+        self.put(os.path.join(views["taken"], ".ahoo-swarm-view"), "my own notes\n")
+        aside = os.path.join(self.tmp, "aside")
+        os.rename(views["linked"], aside)
+        os.symlink(aside, views["linked"])
+        unrelated = self.put("unrelated/notes.txt", "x\n")
+        before = tree_hash(self.tmp)
+        self.ok("verify", code=20)
+        self.assertEqual(tree_hash(self.tmp), before, "to look deletes nothing")
+        self.commit("next", {"next": "x\n"})
+        self.export()
+        self.assertEqual({name: os.path.exists(path) for name, path in views.items()}, {"over": False, "taken": True, "linked": True, "alive": True})
+        self.assertTrue(os.path.isfile(os.path.join(aside, "index.json")) and os.path.isfile(unrelated))
 
     def test_its_findings_block_and_a_later_look_settles_them(self):
         self.export()
@@ -128,6 +154,9 @@ class Host(RepoCase):
             self.assertEqual([row["uid"] for row in json.load(handle)], [uid])
         self.assertEqual(self.bring(code=70).error, "schema_invalid")
         self.bring(dispositions={uid: "fixed"})
+        self.assertIn("1 holds: review_missing", self.ok("verify", code=20).err, "it knew what was found, so it approves nothing")
+        self.export()
+        self.bring()
         self.ok("verify")
 
     def test_where_it_may_be_written(self):

@@ -14,8 +14,8 @@ TOKEN = "0" * 32
 MODEL = "claude-opus-5-6"
 
 
-def change(path="src/a.py", status="M", patch="diffs/0001.patch", patch_lines=10, head=30, base=20, reason=None):
-    return ViewChange(path, status, patch, patch_lines, head if status != "D" else None, base if status != "A" else None, reason)
+def change(path="src/a.py", status="M", patch="diffs/0001.patch", patch_lines=10, head=30, base=20, reason=None, mode=False):
+    return ViewChange(path, status, patch, patch_lines, head if status != "D" else None, base if status != "A" else None, reason, mode)
 
 
 class Stream(TempCase):
@@ -140,6 +140,54 @@ class Reads(Stream):
         self.events.pop()
         self.assertEqual(self.unread(deleted), [])
 
+    def read_empty(self, path, error=False):
+        """What Claude Code says of a file without a line: there is no range in it."""
+        self.give(self.use("Read", file_path=path), "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>", error=error)
+
+    def after(self, one, *acts):
+        """The files that are unread when only these were done."""
+        del self.events[1:]
+        self.use("Glob", pattern="**")
+        for act in acts:
+            act()
+        return self.unread(one)
+
+    def test_a_file_without_a_line_has_to_be_opened_too(self):
+        added, deleted = change(status="A", patch_lines=3, head=0), change(status="D", patch_lines=3, base=0)
+        for one, side in ((added, "files/src/a.py"), (deleted, "base/src/a.py")):
+            self.assertEqual(self.after(one), ["src/a.py"], "nobody looked at anything")
+            self.assertEqual(self.after(one, lambda: self.read_empty(side, error=True)), ["src/a.py"])
+            self.assertEqual(self.after(one, lambda: self.read_empty("files/src/b.py")), ["src/a.py"])
+            self.assertEqual(self.after(one, lambda: self.read_empty(side)), [])
+            self.assertEqual(self.result().reads, [{"path": side, "ranges": []}])
+            self.assertEqual(self.after(one, lambda: self.read("diffs/0001.patch", 1, 3)), [])
+        self.assertEqual(self.after(added, lambda: self.read_empty("base/src/a.py")), ["src/a.py"])
+
+    def test_a_file_that_was_emptied(self):
+        """What is gone stands in base/ alone, and that it is gone shows only in files/."""
+        emptied, filled = change(head=0), change(base=0)
+        old, new = (lambda: self.read("base/src/a.py", 1, 20)), (lambda: self.read_empty("files/src/a.py"))
+        self.assertEqual(self.after(emptied), ["src/a.py"])
+        self.assertEqual(self.after(emptied, new), ["src/a.py"])
+        self.assertEqual(self.after(emptied, old), ["src/a.py"])
+        self.assertEqual(self.after(emptied, old, new), [])
+        self.assertEqual(self.after(emptied, lambda: self.read("diffs/0001.patch")), [])
+        self.assertEqual(self.after(filled, lambda: self.read("files/src/a.py", 1, 30)), ["src/a.py"])
+        self.assertEqual(self.after(filled, lambda: self.read("files/src/a.py", 1, 30), lambda: self.read_empty("base/src/a.py")), [])
+
+    def test_a_mode_shows_in_the_patch_alone(self):
+        """Nothing in the snapshot is executable: who has read both sides has not seen 100644 become 100755."""
+        def sides():
+            self.read("files/run.sh", 1, 5)
+            self.read("base/run.sh", 1, 5)
+
+        for lines in (3, 12):  # nothing but the mode, or the content as well
+            one = change("run.sh", patch_lines=lines, head=5, base=5, mode=True)
+            self.assertEqual(self.after(one, sides), ["run.sh"])
+            self.assertEqual(self.after(one, sides, lambda: self.read("diffs/0001.patch", 1, lines - 1)), ["run.sh"])
+            self.assertEqual(self.after(one, lambda: self.read("diffs/0001.patch", 1, lines)), [])
+        self.assertEqual(self.after(change("run.sh", patch_lines=12, head=5, base=5), sides), [])
+
     def test_a_deleted_file_through_its_patch(self):
         self.read("diffs/0001.patch")
         self.assertEqual(self.unread(change(status="D")), [])
@@ -226,6 +274,20 @@ class Answers(Stream):
             self.assertTrue(is_same_model(MODEL, name, False) and is_same_model("opus", name, False))
         self.assertFalse(is_same_model("claude-opus-5", MODEL, False))
         self.assertFalse(is_same_model("op", MODEL, False))
+
+    def test_a_name_of_bedrock_that_says_nothing(self):
+        for name in ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",
+                     "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:provisioned-model/abc"):
+            self.assertEqual(self.judged(asked=name), [], name)
+            self.assertEqual(self.judged(asked=name, model=name), [], name)
+            self.assertEqual(self.result(asked=name).model, name)
+            self.assertEqual(self.judged(asked=name, model="us.anthropic.claude-sonnet-5-6-v1:0"), [])
+            self.assertEqual(self.judged(asked=name, model="else-7b"), ["model_mismatch"])
+            self.assertEqual(self.judged(asked=name, model=None), ["model_unconfirmed"])
+        # One that names its model is still held to it.
+        named = "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-sonnet-5-6-v1:0"
+        self.assertEqual(self.judged(asked=named), ["model_mismatch"])
+        self.assertEqual(self.judged(asked="arn:aws:sagemaker:us-east-1:1:endpoint/x"), ["model_mismatch"])
 
     def test_the_effort_is_compared_when_it_is_told(self):
         self.assertEqual(self.judged(effort="high"), [])

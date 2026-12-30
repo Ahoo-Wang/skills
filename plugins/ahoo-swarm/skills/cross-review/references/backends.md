@@ -16,14 +16,22 @@ The smallest one names the way that Claude Code is paid for:
 | `cloud` | Bedrock, Vertex or Foundry, by `cloud_provider` | the variables of that provider |
 
 - There is no default. When the environment or the `settings.json` of Claude Code says something else than the mode, for
-  example another `ANTHROPIC_BASE_URL`, the CLI exits 78 with `routing_conflict` and names the variable. Do not unset it
-  on your own: ask the user which of the two is right.
+  example another `ANTHROPIC_BASE_URL` or an `apiKeyHelper`, the CLI exits 78 with `routing_conflict` and names it. Do not
+  unset it on your own: ask the user which of the two is right.
+- Consent is for one destination: the server of a gateway, and for Foundry the server in `ANTHROPIC_FOUNDRY_BASE_URL`, or
+  the resource in `ANTHROPIC_FOUNDRY_RESOURCE` when no address is set. With another one the CLI asks anew. An address has
+  to begin with `https://` and must hold no user and no password.
+- With `cloud` and Bedrock, `model` may be the ARN of an inference profile. When that does not name its model, the CLI can
+  only see that a model of the family `claude-` answered; the receipt has both names.
 - `signed-in` is for a person who is there. It never runs in CI. Without a terminal, which is how Antigravity runs
   commands, it needs `"attended": true`. Whether the terms of an account allow a use is up to its owner.
 - Everything else may be left out: `model` and `effort` (what Claude Code takes by itself), `max_budget_usd` (30),
   `timeout_sec` (2700); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (8), `review.view_max_files`
   (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, absolute paths that need no consent; `host_aliases`,
   names of ssh hosts and what they stand for.
+- `view_max_total_mb` counts all that a snapshot holds: the files, the changed ones as they were before, the patches, and
+  what goes along. A file of more than 5 MB is named and not copied, so it does not count. With more the CLI exits 64 with
+  `snapshot_too_large`, before a model has seen anything.
 - The file has to belong to the user, and nobody else may write it.
 
 `--model`, `--effort`, `--max-usd` and `--timeout` change one run. The receipt says which model answered, and whether it is
@@ -34,7 +42,8 @@ the one that was asked for.
 Claude Code is started anew for each run, with `Read`, `Grep` and `Glob` and no other tool, without MCP servers, settings,
 hooks, memory or `CLAUDE.md`, and in a directory that holds the snapshot and no repository. It gets a short list of
 variables: no token of a forge is among them. The CLI takes from its events which lines it has read. A review that did not
-read every changed file whole exits 70 with `unread_files`; its findings count all the same.
+read every changed file whole exits 70 with `unread_files`; its findings count all the same. A file without a line has to
+be opened too, and that a file became executable shows only in its patch, so there the patch has to be read.
 
 ## What it says when it does not work
 
@@ -56,8 +65,9 @@ tried again.
 ## Secrets
 
 Before anything leaves, the CLI looks for keys, tokens, passwords and files that hold them: in the whole tree, in the
-files as they were before the change, in the names of files, and in everything that `--task`, `--contract`, `--attach` and
-`--prompt` take along. With one it exits 20 before a model has seen anything. It shows where, and never what.
+files as they were before the change, in the names of files, in the targets of symbolic links, and in everything that
+`--task`, `--contract`, `--attach` and `--prompt` take along. With one it exits 20 before a model has seen anything. It
+shows where, and never what.
 
 - A real secret has to go: out of the commit, and to be replaced where it was in use, because it stands in the history.
 - A false alarm: the user puts its fingerprint into `~/.config/ahoo-swarm/leak-allowlist.txt`, one in a line. That of
@@ -70,4 +80,5 @@ whether a text may be published.
 
 Receipts, and the events of every run, lie in `~/.local/state/ahoo-swarm/`, readable by the user alone. The events hold the
 parts of the code that the reviewer has read. `AHOO_SWARM_STATE_DIR` puts them elsewhere; the older plugin
-`ahoo-claude-swarm` uses the same variable. The snapshot itself is deleted when the run ends.
+`ahoo-claude-swarm` uses the same variable. The snapshot itself is deleted when the run ends. One that was exported for the
+host is deleted when its report is imported, or by the next export or import once its 30 minutes are over.

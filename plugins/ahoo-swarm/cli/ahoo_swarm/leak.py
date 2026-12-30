@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 from typing import Iterable, NamedTuple
 
-from ahoo_swarm.base import account_home, config_dir, parse_json, sha256
+from ahoo_swarm import proc
+from ahoo_swarm.base import SwarmError, account_home, config_dir, parse_json, sha256
 
 
 class Hit(NamedTuple):
@@ -246,6 +247,9 @@ def scan(files: Iterable, names: Iterable = ()) -> list:
 def ere_match(patterns: Iterable, data: bytes) -> bool | None:
     """Whether a POSIX extended regular expression matches; None when one is not valid. Python reads [[:digit:]] otherwise."""
     env = {key: value for key, value in os.environ.items() if key != "GREP_OPTIONS"}
+    grep = proc.find_binary("grep")
+    if not grep:
+        raise SwarmError("backend_missing", "there is no grep in an absolute entry of PATH")
     with tempfile.NamedTemporaryFile() as handle:
         handle.write(data)
         handle.flush()
@@ -254,7 +258,7 @@ def ere_match(patterns: Iterable, data: bytes) -> bool | None:
             if "\0" in pattern:
                 return None
             status = subprocess.call(
-                ["grep", "-aEiq", "--", pattern, handle.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                [grep, "-aEiq", "--", pattern, handle.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, env=dict(env, LC_ALL="C"),
             )
             if status not in (0, 1):

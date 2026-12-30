@@ -25,7 +25,7 @@
  "mode":{"type":"string","enum":["blind","delta","guided"]},
  "risk":{"type":"string","enum":["routine","high"]},
  "cleanup":{"type":"string","enum":["confirmed","unconfirmed","not_applicable"]},
- "destination":{"type":"string","pattern":"^(anthropic:(api|signed-in)|gateway:[a-z0-9.:-]+|cloud:(bedrock|vertex|foundry)|host)$"},
+ "destination":{"type":"string","pattern":"^(anthropic:(api|signed-in)|gateway:[a-z0-9.:-]+|cloud:(bedrock|vertex|foundry(:[a-z0-9.:-]+)?)|host)$"},
  "confirmation":{"type":"object","additionalProperties":false,"required":["method","at_ns"],
   "properties":{"method":{"type":"string","enum":["hook","tty"]},"at_ns":{"type":"integer"}}},
  "subject":{"type":"object","additionalProperties":false,
@@ -86,6 +86,7 @@
    "cleanup":{"$ref":"#/$defs/cleanup"},"log_path":{"type":["string","null"]},"log_sha256":{"type":["string","null"]}}},
  "waiver":{"type":"object","additionalProperties":false,"required":["hold","finding_uids","gate_ids","reason","confirmation"],
   "properties":{
+   "config_oid":{"type":["string","null"]},
    "hold":{"type":"string","enum":["main_broken","open_blocking","partial_review","review_missing","second_family_missing","coverage_gap","gates_missing","rework_cap","run_cap","risk_floor"]},
    "finding_uids":{"type":"array","items":{"type":"string","pattern":"^f-[0-9a-f]{12}$"}},
    "gate_ids":{"type":"array","items":{"type":"string"}},

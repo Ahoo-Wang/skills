@@ -30,6 +30,7 @@ class Situation:
     config_oid: str | None = None
     run_cap: int = 8
     host_family: str | None = "gemini"  # None when the host does not review
+    delivered_ids: frozenset = frozenset()  # receipts of work that the target had already when this change began
 
 
 @dataclass(frozen=True)
@@ -51,8 +52,9 @@ def _of(rows: list, key: str) -> set:
     return {row[key] for row in rows} - {None}
 
 
-def relates(then: dict, now: dict) -> bool:
-    """Whether a receipt is about an earlier or another state of the same work."""
+def relates(then: dict, now: dict, delivered: bool = False) -> bool:
+    """Whether a receipt is about an earlier or another state of the same work. What was `delivered` is so only when this change
+    holds the very same code once more: a branch that lives on takes neither the findings nor the runs of its last change along."""
     def share(rows: str, key: str) -> bool:
         return bool(_of(then[rows], key) & _of(now[rows], key))
 
@@ -60,6 +62,8 @@ def relates(then: dict, now: dict) -> bool:
         return True
     if then["patch_id"] == now["patch_id"] != "unbound" or share("commits", "patch_id"):
         return True
+    if delivered:
+        return False
     # An amend with a rebase leaves none of these, and a branch may get a new name. The author and date of a commit stay.
     same_line = (then["branch"] is not None and then["branch"] == now["branch"]) or share("commits", "key")
     return same_line and then["target_ref"] == now["target_ref"] and share("changed", "path")
@@ -71,8 +75,10 @@ def changed(a: dict, b: dict) -> bool:
     return a["head_tree"] != b["head_tree"] and a[by] != b[by]
 
 
-def _blob(subject: dict, path: str):
-    return next(((c["new_oid"], c["status"]) for c in subject["changed"] if c["path"] == path), None)
+def _differ(a: dict, b: dict) -> set:
+    """The paths of which two states of a change make something else."""
+    one, other = ({c["path"]: c["new_oid"] or "deleted" for c in subject["changed"]} for subject in (a, b))
+    return {path for path in {*one, *other} if one.get(path) != other.get(path)}
 
 
 class Lineage:
@@ -80,7 +86,8 @@ class Lineage:
 
     def __init__(self, situation: Situation):
         self.now, self.situation = situation.subject, situation
-        self.all = [r for r in situation.receipts if r["subject"] is not None and relates(r["subject"], self.now)]
+        about = [r for r in situation.receipts if r["subject"] is not None]
+        self.all = [r for r in about if relates(r["subject"], self.now, r["id"] in situation.delivered_ids)]
         self.started = [r for r in self.all if r["kind"] == "started"]
         self.reviews = [r for r in self.all if r["kind"] == "review"]
         self.waivers = [r for r in self.all if r["kind"] == "waiver"]
@@ -100,14 +107,18 @@ class Lineage:
         """By how much a cap was lifted. That holds for all of the work, or the next commit would run into it again."""
         return sum(1 for w in self.waivers if w["body"]["hold"] == hold)
 
-    def risk(self) -> tuple:
-        declared = [self.situation.declared or "routine"]
+    def floor(self) -> str:
+        """The least risk by the diff and by what was said before. Only this can be waived, and not what is asked for now."""
         if self.waived("risk_floor"):
-            return highest(declared), ["the floor was waived for this tree"]
-        level, reasons = self.situation.floor
-        earlier = [run["body"]["declared_risk"] for run in self.started]
-        said = ["declared: --risk high"] if "high" in declared + earlier else []
-        return highest(declared + earlier + [level]), said + list(reasons)
+            return "routine"
+        return highest([self.situation.floor[0]] + [run["body"]["declared_risk"] for run in self.started])
+
+    def risk(self) -> tuple:
+        declared = self.situation.declared or "routine"
+        if self.waived("risk_floor"):
+            return declared, ["the floor was waived for this tree"]
+        said = "high" in [declared] + [run["body"]["declared_risk"] for run in self.started]
+        return highest([declared, self.floor()]), (["declared: --risk high"] if said else []) + list(self.situation.floor[1])
 
     # Findings
 
@@ -128,11 +139,16 @@ class Lineage:
     def _closed(self, uid: str, finding: dict, raised: dict) -> bool:
         if any(uid in waiver["body"]["finding_uids"] for waiver in self.waived("open_blocking")):
             return True
-        said, review = self._last_word(uid, raised)
-        if said in (None, "open") or not changed(raised["subject"], review["subject"]) or not changed(raised["subject"], self.now):
+        (said, review), then = self._last_word(uid, raised), raised["subject"]
+        if said in (None, "open") or not changed(then, review["subject"]) or not changed(then, self.now):
             return False
-        # A change of mind about the same code is for the user.
-        return said == "fixed" or _blob(raised["subject"], finding["file"]) != _blob(review["subject"], finding["file"])
+        # Whatever else is different by now: code that went back to what it was brings back what was found in it.
+        mended = _differ(then, review["subject"])
+        kept = mended & _differ(then, self.now)
+        if finding["file"] in mended:
+            return finding["file"] in kept
+        # It was settled elsewhere, or by a mode alone. A change of mind about the same code is for the user.
+        return said == "fixed" and (bool(kept) or not mended)
 
     def open_findings(self) -> list:
         """[(uid, finding, the review that raised it)] of what blocks and is still open."""
@@ -152,7 +168,8 @@ class Lineage:
         body = review["body"]
         whole = body["reviewed_from"] == self.now["merge_base"] == review["subject"]["merge_base"]
         return (
-            body["outcome"] == "approved" and body["mode"] != "guided" and self.same_tree(review)
+            # A delta run knows what was found, so it settles that, and approves nothing.
+            body["outcome"] == "approved" and body["mode"] == "blind" and self.same_tree(review)
             and whole != partial and not body["coverage"]["unread"]
         )
 
@@ -165,20 +182,21 @@ class Lineage:
         return [review for review in self.reviews if self._approves(review, partial=True)]
 
     def first_votes(self, risk: str) -> list:
-        found = []
-        for review in self.approvals():
-            body = review["body"]
+        def fits(body: dict) -> bool:
             if risk == "high":
-                fits = body["source"] == "cli" and body["mode"] == "blind" and body["read_evidence"] == "tool_exact"
-                fits = fits and body["observed_model"] is not None
-            else:
-                fits = body["source"] == "cli" or body["family"] not in self.authors
-            found.extend([review] if fits else [])
-        return found
+                return body["source"] == "cli" and body["read_evidence"] == "tool_exact" and body["observed_model"] is not None
+            return body["source"] == "cli" or body["family"] not in self.authors
+
+        return [review for review in self.approvals() if fits(review["body"])]
 
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""
-        return [r for r in self.approvals() if r["body"]["mode"] == "blind" and r["body"]["family"] in NAMED - {family}]
+        return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family}]
+
+    def is_settled(self, risk: str) -> bool:
+        """Whether this very tree has every vote that its risk needs, and no finding is open."""
+        voted = any(risk != "high" or self.second_votes(vote["body"]["family"]) for vote in self.first_votes(risk))
+        return voted and not self.open_findings()
 
 
 def _gaps(review: dict) -> list:
@@ -197,12 +215,11 @@ def _review_holds(line: Lineage, risk: str):
     if line.partial() and not line.waived("partial_review") and not first:
         yield Hold("partial_review", "this tree was approved, but for a change that began elsewhere; review the whole change")
     if not first:
-        wanted = "a fresh blind review by the CLI" if risk == "high" else "a review by the CLI, or by a host of another family than the authors"
+        wanted = "a fresh blind review by the CLI" + ("" if risk == "high" else ", or by a host of another family than the authors")
         yield Hold("review_missing", "nothing approves this very tree yet; it needs %s" % wanted)
     second = None
     if risk == "high":
-        others = line.second_votes(first["body"]["family"] if first else "claude")
-        second = _best(others)
+        second = _best(line.second_votes(first["body"]["family"] if first else "claude"))
         if not second:
             yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models")
     gaps = sorted({gap for vote in (first, second) if vote for gap in _gaps(vote)})
@@ -243,7 +260,9 @@ def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
 def _gates(line: Lineage, risk: str) -> tuple:
     """([Hold], notes) of the gates that the target branch declares."""
     needed = {name: gate for name, gate in line.situation.gates.items() if gate["required_for"] == "all" or risk == "high"}
-    waived = {name for waiver in line.waived("gates_missing") for name in waiver["body"]["gate_ids"]}
+    # What the target declares now may be another gate of the same name than the one that the user let go.
+    waivers = [w["body"] for w in line.waived("gates_missing") if w["body"].get("config_oid") == line.situation.config_oid]
+    waived = {name for body in waivers for name in body["gate_ids"]}
     if risk == "high" and not line.situation.gates and "*" not in waived:
         return [Hold("gates_missing", "no_base_gates: the target branch declares no gate, so nothing was tested", ("*",))], []
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
@@ -258,10 +277,15 @@ def _main_broken(situation: Situation, line: Lineage):
         yield Hold("main_broken", "%s is marked as broken: %s" % (line.now["target_ref"], entries[-1]["body"]["reason"]))
 
 
-def rework_hold(line: Lineage):
+def rework_hold(line: Lineage, risk: str):
     trees = {r["subject"]["head_tree"] for r in line.reviews if any(f["blocking"] for f in r["body"]["finding_index"])}
-    if len(trees) >= REWORK_LIMIT + line.raises("rework_cap") and not line.approvals():
+    if len(trees) >= REWORK_LIMIT + line.raises("rework_cap") and not line.is_settled(risk):
         yield Hold("rework_cap", "%d states of this work ended with blocking findings; think about the approach, not the next fix" % len(trees))
+
+
+def _run_cap(line: Lineage):
+    if len(line.started) >= line.situation.run_cap + line.raises("run_cap"):
+        yield Hold("run_cap", "%d runs were started for this work, which is the cap" % len(line.started))
 
 
 def _corrupt(situation: Situation):
@@ -284,17 +308,21 @@ def evaluate(situation: Situation) -> Verdict:
     if findings:
         texts = ["%s %s %s:%d %s" % (uid, f["severity"], f["file"] or "-", f["line"], f["title"]) for uid, f, _ in findings]
         holds.append(Hold("open_blocking", "; ".join(texts), tuple(uid for uid, _, _ in findings)))
-    codes = ("partial_review", "review_missing", "second_family_missing", "coverage_gap")
-    waived = {code for code in codes if line.waived(code)}
-    holds.extend(hold for hold in _review_holds(line, risk) if hold.code not in waived)
+    holds.extend(hold for hold in _review_holds(line, risk) if not line.waived(hold.code))
     gate_holds, gate_notes = _gates(line, risk)
-    holds.extend(gate_holds)
-    holds.extend(rework_hold(line))
+    holds += [*gate_holds, *rework_hold(line, risk)]
     notes = list(_notes_on_votes(line, risk)) + gate_notes
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
               if situation.states.get(r["id"]) == "abandoned"]
     notes += ["waived by the user: %s (%s)" % (w["body"]["hold"], w["body"]["reason"]) for w in line.waivers if line.same_tree(w)]
     return Verdict(risk, reasons, holds, notes)
+
+
+def waivable(situation: Situation) -> dict:
+    """{code: items} of everything that the user could let go now, also of what holds no delivery but the next run."""
+    line = Lineage(situation)
+    found = {hold.code: hold.items for hold in (*evaluate(situation).holds, *_run_cap(line)) if hold.code in WAIVABLE}
+    return dict(found, risk_floor=()) if line.floor() == "high" else found
 
 
 def to_recheck(situation: Situation, source: str) -> list:
@@ -316,10 +344,8 @@ def prelaunch(situation: Situation, source: str) -> str:
     active = {run["id"] for run in line.started if line.same_tree(run) and run["body"]["source"] == source} & set(_waits_for(line))
     if active:
         raise SwarmError("active_review_in_flight", "%s reviews this very tree already" % ", ".join(sorted(active)))
-    for hold in rework_hold(line):
+    for hold in (*rework_hold(line, risk), *_run_cap(line)):
         raise SwarmError(hold.code, hold.text)
-    if len(line.started) >= situation.run_cap + line.raises("run_cap"):
-        raise SwarmError("run_cap", "%d runs were started for this work, which is the cap" % len(line.started))
     if risk == "high" and source == "cli" and not line.second_votes("claude") and situation.host_family in (None, "claude"):
         raise SwarmError("independent_reviewer_unavailable", "this change of high risk needs a second family of models, and the host "
                          "is off or of the same family; nothing was spent")

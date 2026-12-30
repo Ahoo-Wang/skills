@@ -33,6 +33,14 @@ class Place:
     subject: gitio.Subject | None = None
     situation: policy.Situation | None = None
 
+    def learn(self, ledger) -> policy.Situation:
+        """What is known about the change by these receipts."""
+        now = self.situation
+        now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
+        about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
+        now.delivered_ids = gitio.delivered(self.repo.root, now.subject, about)
+        return now
+
 
 @dataclass
 class Order:
@@ -110,14 +118,19 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
     }
 
 
-def _admission(place: Place, source: str):
-    """The same checks once more below the lock: another run may have started in the meantime."""
+def _admission(place: Place, body: dict):
+    """The same checks once more below the lock: another run may have started in the meantime, and may have raised the risk."""
     def check(ledger):
-        now = place.situation
-        now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
-        policy.prelaunch(now, source)
+        body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"])
 
     return check
+
+
+def _sweep_exports(known) -> None:
+    """Delete the snapshots for which the host brought no report in time. The marker in each says whether it is that one."""
+    for run in known.receipts:
+        if run["kind"] == "started" and run["body"]["source"] == "host" and known.states[run["id"]] == "abandoned":
+            view.discard(run["body"]["view_path"], run["id"])
 
 
 # The report
@@ -156,7 +169,8 @@ def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
 
 
 def _judge(problems: list, report: dict | None, run_id: str, prior_uids: tuple, paths: set) -> tuple:
-    """(outcome, report, finding_index) for the receipt. What was found counts, also when the run itself does not."""
+    """(outcome, report, finding_index) for the receipt. What was found counts, also when the run itself does not. What was
+    found in another snapshot is only kept: nobody knows which code it is about."""
     index: list = []
     outcome = "invalid"
     if report is not None:
@@ -165,6 +179,8 @@ def _judge(problems: list, report: dict | None, run_id: str, prior_uids: tuple, 
         except SwarmError as error:
             problems.append((error.code, str(error)))
             report = None
+    if any(code == "token_mismatch" for code, _ in problems):
+        index = []
     if problems:
         ending = base.CODES[problems[0][0]][0]
         outcome = problems[0][0] if problems[0][0] in ("timeout", "interrupted") else "backend_failed" if ending == base.BACKEND else "invalid"
@@ -205,21 +221,18 @@ def describe(done: Done) -> str:
 # A backend that is started here
 
 
-class _Log:
+class _Log(proc.Log):
     """The events of a run, for a file. Says now and then that it still goes on."""
 
     def __init__(self, path: str):
-        self.path, self.told = path, time.monotonic()
-        self.handle = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb")
+        super().__init__(path)
+        self.told = time.monotonic()
 
-    def feed(self, chunk: bytes) -> None:
-        self.handle.write(chunk)
+    def _add(self, chunk: bytes) -> None:
+        super()._add(chunk)
         if time.monotonic() - self.told > 60:
             self.told = time.monotonic()
-            say("ahoo-swarm: the review goes on (%d KB of events)" % (self.handle.tell() // 1024))
-
-    def close(self) -> None:
-        self.handle.close()
+            say("ahoo-swarm: the review goes on (%d KB of events)" % (self.size // 1024))
 
 
 def _ended(done: proc.Result, seconds: int) -> list:
@@ -274,8 +287,8 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
         spec = backend.launch(request, claude, routing)
         deadline = base.now_ns() + order.seconds * 10**9 + CLI_SLACK_NS
         body = _started(place, order, index, risk, "cli", routing.destination, deadline)
-        admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, "cli"))
-        say("ahoo-swarm: run %s reviews %d files, risk %s" % (run_id, len(index.changed), risk))
+        admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, body))
+        say("ahoo-swarm: run %s reviews %d files, risk %s" % (run_id, len(index.changed), body["effective_risk"]))
         try:
             return _launch(place, order, backend, request, spec, index, run_id)
         finally:
@@ -303,13 +316,14 @@ def export(place: Place, order: Order, folder: str) -> Done:
     """Write a snapshot for the blind critic of the host, and begin its run."""
     if not place.config["host"]["enabled"]:
         raise SwarmError("independent_reviewer_unavailable", "the settings say that the host does not review")
+    _sweep_exports(place.situation)
     risk = policy.prelaunch(place.situation, "host")
     prior = policy.to_recheck(place.situation, "host") if order.mode == "delta" else []
     root, run_id = _new_folder(folder, place.repo), base.new_id("s")
     try:
         index = _snapshot(place, order, root, run_id, prior)
         body = _started(place, order, index, risk, "host", "host", base.now_ns() + HOST_NS)
-        admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, "host"))
+        admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, body))
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -347,7 +361,9 @@ def _host_run(ledger, run_id: str) -> dict:
 
 def import_report(place: Place, path: str, run_id: str, family: str, model: str | None) -> Done:
     """Take the report of the host for the change that was exported, wherever HEAD is by now."""
-    started = _host_run(place.store.load(), run_id)
+    ledger = place.store.load()
+    _sweep_exports(ledger)
+    started = _host_run(ledger, run_id)
     subject, body = started["subject"], started["body"]
     report = _parse_report(path)
     if sha256(report["view_token"].encode("ascii")) != body["view_token_sha256"]:

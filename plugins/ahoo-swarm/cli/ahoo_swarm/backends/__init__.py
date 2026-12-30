@@ -18,6 +18,7 @@ class ViewChange:
     head_lines: int | None  # None when the file is not in files/
     base_lines: int | None
     reason: str | None  # why nobody can check it in the snapshot
+    mode_changed: bool = False  # what the patch alone shows: nothing in the snapshot is executable
 
 
 @dataclass(frozen=True)

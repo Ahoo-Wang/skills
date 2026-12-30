@@ -14,7 +14,8 @@ from ahoo_swarm.base import SwarmError, sha256
 from ahoo_swarm.risk import Change
 
 MIN_GIT = (2, 39)  # for `patch-id --verbatim`
-MAX_COMMITS = 500  # of one change that are looked at one by one
+MAX_COMMITS, MAX_PATHS = 500, 100  # of one change that are looked at one by one
+LITERAL = {"GIT_LITERAL_PATHSPECS": "1"}  # a path is a name, whatever signs it has
 CONFIG_KEYS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
 # Every option that a user, a repository or a version of git may have set otherwise.
 DIFF_FLAGS = (
@@ -23,6 +24,7 @@ DIFF_FLAGS = (
     "--ignore-submodules=none", "--no-relative",
 )
 STEADY = ("-c", "core.fsmonitor=false", "-c", "diff.suppressBlankEmpty=false", "-c", "core.quotePath=true")
+_safe: dict = {}
 
 
 class Repo(NamedTuple):
@@ -84,10 +86,25 @@ def environment(user_config: bool = False) -> dict:
     return env
 
 
+def _trusted() -> tuple:
+    """The directories of other owners that the user lets git work in, as options. Nothing else of their settings is taken
+    over, and what a repository says about itself does not count."""
+    env = environment(user_config=True)
+    known = tuple(env.get(key) for key in (*CONFIG_KEYS, "HOME", "XDG_CONFIG_HOME"))
+    if known not in _safe:
+        parts = proc.capture([binary(), "config", "-z", "--show-scope", "--get-all", "safe.directory"], "/", env)[1].split(b"\0")
+        named = [text(value) for scope, value in zip(parts[::2], parts[1::2]) if scope in (b"system", b"global")]
+        _safe[known] = tuple(option for value in named for option in ("-c", "safe.directory=" + value))
+    return _safe[known]
+
+
+def _command(root: str, *args: str) -> list:
+    return [binary(), "-C", root, *STEADY, *_trusted(), *args]
+
+
 def attempt(root: str, *args: str, data: bytes | None = None, user_config: bool = False, extra: dict | None = None) -> tuple:
     """(exit code, stdout, stderr) of git in a directory."""
-    env = dict(environment(user_config), **(extra or {}))
-    return proc.capture([binary(), "-C", root, *STEADY, *args], root, env, data)
+    return proc.capture(_command(root, *args), root, dict(environment(user_config), **(extra or {})), data)
 
 
 def git(root: str, *args: str, **options) -> bytes:
@@ -118,9 +135,12 @@ def open_repo(cwd: str) -> Repo:
     """The repository of a directory, unless something in it can make git show another history than there is."""
     if version() < MIN_GIT:
         raise SwarmError("usage", "git %d.%d or newer is needed" % MIN_GIT)
-    found = line(cwd, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--is-shallow-repository")
-    parts = found.split("\n")
-    if len(parts) != 4:
+    code, out, err = attempt(cwd, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--is-shallow-repository")
+    if b"dubious ownership" in err:
+        raise SwarmError("usage", "git does not work in %s, because it belongs to another user. Who trusts it can say so with "
+                         "git config --global --add safe.directory and the root of the repository" % cwd)
+    parts = text(out).strip("\n").split("\n")
+    if code != 0 or len(parts) != 4:
         raise SwarmError("usage", "%s is in no worktree of a git repository" % cwd)
     repo = Repo(os.path.realpath(parts[0]), os.path.realpath(parts[1]), os.path.realpath(os.path.join(cwd, parts[2])))
     if parts[3] == "true":
@@ -200,13 +220,34 @@ def load_subject(repo: Repo, base: str | None) -> Subject:
         raise SwarmError("empty_change", "HEAD changes nothing against %s" % target_ref)
     changes = _parse_raw(raw)
     return Subject({
-        "head_sha": head, "head_tree": line(repo.root, "rev-parse", "--verify", "HEAD^{tree}"),
+        "head_sha": head, "head_tree": line(repo.root, "rev-parse", "--verify", head + "^{tree}"),  # HEAD may have moved
         "branch": line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None,
         "target_ref": target_ref, "target_tip": target_tip, "merge_base": bases[0],
         "diff_digest": sha256(raw), "patch_id": patch_id(repo.root, bases[0], head),
         "commits": _commits(repo.root, bases[0], head),
         "changed": [{"path": c.path, "status": c.status, "old_oid": c.old_oid, "new_oid": c.new_oid} for c in changes],
     }, changes)
+
+
+def _is_taken(root: str, then: dict, tip: str) -> bool:
+    """Whether the target has some work in its history: as it was, or after a rebase or a squash with the same patches."""
+    if attempt(root, "merge-base", "--is-ancestor", then["head_sha"], tip)[0] == 0:
+        return True
+    paths = [change["path"] for change in then["changed"]][:MAX_PATHS]
+    span = ("rev-list", "--reverse", "--no-merges", then["merge_base"] + ".." + tip, "--", *paths)
+    later = attempt(root, *span, extra=LITERAL)[1].split()[:MAX_COMMITS]  # nothing when the commits are not here any more
+    patches = git(root, "diff-tree", "--stdin", "-r", "-p", *DIFF_FLAGS, data=b"\n".join([*later, b""])) if later else b""
+    own, there = {commit["patch_id"] for commit in then["commits"]}, {patch for patch, _ in _patch_ids(root, patches)}
+    return then["patch_id"] in there or (bool(own) and own <= there)
+
+
+def delivered(root: str, now: dict, receipts: list) -> frozenset:
+    """The ids of the receipts whose work the target had already when this change began. What comes after it on the same
+    branch is another change."""
+    about = [(r["id"], r["subject"]) for r in receipts if r["subject"] and r["subject"]["merge_base"] != now["merge_base"]]
+    works = {(then["head_sha"], then["merge_base"]): then for _, then in about}
+    taken = {key for key, then in works.items() if _is_taken(root, then, now["merge_base"])}
+    return frozenset(name for name, then in about if (then["head_sha"], then["merge_base"]) in taken)
 
 
 def risk_changes(repo: Repo, subject: Subject) -> list:
@@ -281,7 +322,7 @@ class Blobs:
 
     def __init__(self, root: str):
         self.child = proc.spawn(
-            [binary(), "-C", root, "cat-file", "--batch"], root, environment(),
+            _command(root, "cat-file", "--batch"), root, environment(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
 

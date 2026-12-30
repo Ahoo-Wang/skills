@@ -17,12 +17,20 @@ class Hook(TempCase):
         self.assertEqual((done.returncode, done.stderr), (0, b""))
         return json.loads(done.stdout)
 
-    def call(self, line, name="run_command", key="CommandLine"):
-        return json.dumps({"toolCall": {"name": name, "args": {key: line}}}).encode()
+    def call(self, line, name="run_command", key="CommandLine", args=None, **event):
+        given = {key: line}
+        given.update(args or {})
+        return json.dumps(dict(event, toolCall={"name": name, "args": given})).encode()
 
     def tickets(self):
         folder = os.path.join(self.state, "hook-tickets")
         return sorted(os.path.join(folder, name) for name in os.listdir(folder)) if os.path.isdir(folder) else []
+
+    def ticket(self):
+        """The only one that there is."""
+        [path] = self.tickets()
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
 
     def test_asks_for_every_decision_of_the_user(self):
         lines = {
@@ -31,22 +39,53 @@ class Hook(TempCase):
             "migrate": "python3 %s migrate --apply" % CLI,
         }
         lines_too = ["python3 '%s' waive --hold x" % CLI, 'python3 "%s"   consent revoke' % CLI, "python3 %s \\\n  waive --hold x" % CLI,
-                     "python3 %s migrate --verbose --apply" % CLI]
-        for line in [*lines.values(), *lines_too]:
+                     "python3 %s migrate --verbose --apply" % CLI, "python3 %s consent grant; echo done" % CLI, "ls;swarm.py waive&&ls",
+                     "python3 %s migrate --apply|cat" % CLI, "swarm.py waive"]
+        for line in [*lines_too, *lines.values()]:
             answer = self.ask(self.call(line))
             self.assertEqual(answer["decision"], "force_ask", line)
             self.assertIn("decision of the user", answer["reason"])
-        self.assertEqual(len(self.tickets()), 7)
-        with open(self.tickets()[0], encoding="utf-8") as handle:
-            ticket = json.load(handle)
-        self.assertEqual((ticket["schema_version"], ticket["subcommand"], ticket["command_line"]), (1, "waive", lines["waive"]))
-        for path in self.tickets():
-            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(self.tickets()[0])).st_mode), 0o700)
+            self.assertEqual(self.ticket()["command_line"], line, "the one before is gone")
+        self.assertEqual((self.ticket()["schema_version"], self.ticket()["subcommand"]), (1, "migrate"))
+        [path] = self.tickets()
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+
+    def test_a_ticket_says_where_the_command_was_to_run(self):
+        line = "python3 %s consent grant" % CLI
+        for given, expected in (
+            ({}, None), ({"cwd": "/a"}, "/a"), ({"workspacePaths": ["/w", "/v"]}, "/w"), ({"cwd": "/a", "workspacePaths": ["/w"]}, "/a"),
+            ({"cwd": "/a", "args": {"Cwd": "/b"}}, "/b"), ({"cwd": "/a", "args": {"cwd": "sub"}}, "/a/sub"), ({"args": {"Cwd": "sub"}}, None),
+        ):
+            self.ask(self.call(line, **given))
+            self.assertEqual(self.ticket()["cwd"], expected, given)
+        self.assertEqual(self.ask(self.call(line, cwd=7))["decision"], "force_ask", "it still asks")
+        self.assertEqual(self.tickets(), [])
+
+    def test_whatever_is_run_next_clears_the_ticket(self):
+        """Nobody tells the hook that the user said no. What is run after that must not find a yes."""
+        waive = self.call("python3 %s waive --hold x" % CLI)
+        hidden = 'S=%s; python3 "$S" waive --hold x' % CLI
+        for after in (self.call("ls"), self.call(hidden), self.call("python3 %s verify" % CLI), b"", b"[]"):
+            self.ask(waive)
+            self.assertEqual(self.ticket()["subcommand"], "waive")
+            self.assertEqual(self.ask(after), {})
+            self.assertEqual(self.tickets(), [], after)
+
+    def test_a_ticket_that_cannot_be_deleted_keeps_no_other(self):
+        stuck = os.path.join(self.state, "hook-tickets", "0.json")
+        os.makedirs(stuck)  # nobody unlinks a directory
+        self.ask(self.call("python3 %s waive" % CLI))
+        self.assertEqual(len(self.tickets()), 2)
+        self.assertEqual(self.ask(self.call("ls")), {})
+        self.assertEqual(self.tickets(), [stuck])
 
     def test_lets_everything_else_pass_without_a_word(self):
-        quiet = ["verify", "consent status", "migrate", "migrate; echo --apply", "review --author human", "waiver", "gate --id waive"]
-        for line in ["python3 %s %s" % (CLI, rest) for rest in quiet] + ["ls", "grep waive notes.md", "echo swarm.py"]:
+        quiet = ["verify", "consent status", "consent status; ls", "migrate", "migrate; echo --apply", "migrate --apply-later", "review --author human",
+                 "waiver", "waive-all", "consent-form", "gate --id waive"]
+        others = ["ls", "grep waive notes.md", "echo swarm.py", "python3 other-swarm.py waive --hold x", "python3 my_swarm.py consent grant",
+                  "python3 swarm.pyc waive", 'S=%s; python3 "$S" consent grant' % CLI]
+        for line in ["python3 %s %s" % (CLI, rest) for rest in quiet] + others:
             self.assertEqual(self.ask(self.call(line)), {}, line)
         for name in ("write_file", "swarm", None):
             self.assertEqual(self.ask(self.call("python3 %s waive" % CLI, name=name)), {}, name)

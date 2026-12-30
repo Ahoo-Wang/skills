@@ -1,4 +1,5 @@
 import sys; sys.dont_write_bytecode = True
+import hashlib
 import os
 import signal
 import subprocess
@@ -106,6 +107,56 @@ class Streams(TempCase):
 
     def test_what_cannot_be_started(self):
         self.assertRaisesCode("backend_missing", proc.stream, [os.path.join(self.tmp, "nothing")], self.tmp, {}, Kept(), 1.0)
+
+
+class Logs(TempCase):
+    def content(self, log):
+        with open(log.path, "rb") as handle:
+            return handle.read()
+
+    def test_nothing_is_added_once_it_is_closed(self):
+        log = proc.Log(os.path.join(self.tmp, "log"))
+        log.feed(b"one\n")
+        log.close()
+        log.feed(b"two\n")
+        log.close()
+        self.assertEqual((self.content(log), log.size, log.digest.hexdigest()), (b"one\n", 4, hashlib.sha256(b"one\n").hexdigest()))
+
+    def test_the_limit(self):
+        log = proc.Log(os.path.join(self.tmp, "log"), limit=6)
+        for _ in range(3):
+            log.feed(b"abcd")
+        log.close()
+        self.assertEqual((self.content(log), log.digest.hexdigest()), (b"abcdab", hashlib.sha256(b"abcdab").hexdigest()))
+
+    def test_many_that_write_while_it_is_closed(self):
+        """A chunk is there with its digest, or not at all."""
+        for number in range(20):
+            log = proc.Log(os.path.join(self.tmp, "log-%d" % number))
+            threads = [threading.Thread(target=lambda: [log.feed(b"x" * 1000) for _ in range(200)]) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            log.close()
+            for thread in threads:
+                thread.join()
+            found = self.content(log)
+            self.assertEqual((len(found), hashlib.sha256(found).hexdigest()), (log.size, log.digest.hexdigest()))
+
+    def test_it_is_closed_however_a_child_ends(self):
+        for argv, code in ((["sh", "-c", "echo x"], None), (["sh", "-c", "exit 3"], None), ([os.path.join(self.tmp, "nothing")], "backend_missing")):
+            log = proc.Log(os.path.join(self.tmp, "log-%s-%d" % (code, len(os.listdir(self.tmp)))))
+            call = (argv, self.tmp, dict(os.environ), log, 20.0)
+            self.assertRaisesCode(code, proc.stream, *call) if code else proc.stream(*call)
+            self.assertTrue(log.handle.closed)
+
+    def test_the_file_is_closed_also_when_its_end_fails(self):
+        class Failing(proc.Log):
+            def _end(self):
+                raise OSError("no")
+
+        log = Failing(os.path.join(self.tmp, "log"))
+        self.assertRaises(OSError, log.close)
+        self.assertTrue(log.handle.closed)
 
 
 class Lines(unittest.TestCase):

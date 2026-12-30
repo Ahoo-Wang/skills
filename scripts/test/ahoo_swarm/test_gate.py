@@ -1,10 +1,17 @@
 import sys; sys.dont_write_bytecode = True
+import contextlib
+import hashlib
+import io
 import json
 import os
 import stat
+import time
 import unittest
+from unittest import mock
 
 from _support import DONE, RepoCase, tree_hash
+
+from ahoo_swarm import cli, gate, proc
 
 GATES = {
     "unit": {"argv": ["sh", "gate.sh"]},
@@ -86,6 +93,58 @@ class OnHead(GateCase):
             self.git("update-index", "--no-skip-worktree", "src/app.py")
             self.git("reset", "-q", "--hard")
             self.git("clean", "-qfd")
+
+    def in_process(self, meanwhile, *args):
+        """Run a gate in this process, and do something else right before it starts: the error, or None."""
+        real = gate._refuse_other_state
+
+        def late(*about):
+            meanwhile()
+            return real(*about)
+
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        out = io.StringIO()
+        with mock.patch.object(gate, "_refuse_other_state", late), contextlib.redirect_stderr(out):
+            found = cli._dispatch(["gate", "--id", "unit", *args])
+        self.assertNotIn("| ", out.getvalue(), "it did not start")
+        self.assertIsNone(found[3], "there is no receipt")
+        return out.getvalue().partition("error[")[2].partition("]")[0]
+
+    def test_what_changes_between_the_check_and_the_start(self):
+        """The gate must neither run on a tree that nobody committed, nor pass for a commit that it never saw."""
+        self.commit("gate", {"gate.sh": "echo ran\n"})
+        self.assertEqual(self.in_process(lambda: self.put(os.path.join(self.repo, "src/app.py"), "mended by hand\n")), "worktree_dirty")
+        self.git("checkout", "-q", "--", "src/app.py")
+        self.assertEqual(self.in_process(lambda: self.put(os.path.join(self.repo, "new.txt"), "x\n")), "worktree_dirty")
+        os.unlink(os.path.join(self.repo, "new.txt"))
+        self.assertEqual(self.in_process(lambda: self.commit("same tree")), "gate_mutated_tree")
+        self.assertEqual(self.in_process(lambda: self.commit("later", {"later.txt": "x\n"})), "gate_mutated_tree")
+        self.assertEqual(self.receipts().receipts, [])
+
+    def test_a_tree_that_is_dirty_before_and_after_in_the_same_way(self):
+        """The change is there before the start and the gate alters nothing: only the look before it can tell."""
+        self.commit("gate", {"gate.sh": "exit 0\n"})
+        with mock.patch.object(gate, "_state", side_effect=[("c", "t", "1 paths are changed or untracked")] * 2):
+            self.assertRaisesCode("worktree_dirty", gate._run, ["true"], self.repo, "c", "t", 5, os.path.join(self.tmp, "log"))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "log")))
+
+    def test_who_goes_on_writing_does_not_change_the_log(self):
+        """A child in a session of its own holds the pipe after the gate has ended. The digest is that of the file all the same."""
+        script = "exec python3 -B -c \"import subprocess; print('begun', flush=True); subprocess.Popen(['sh', '-c', '%s'], start_new_session=True)\"" % (
+            "while echo more; do sleep 0.02; done")
+        self.commit("gate", {"gate.sh": script + "\n"})
+        path, state = os.path.join(self.tmp, "log"), gate._state(self.repo)
+        with mock.patch.object(proc, "DRAIN", 1.0), contextlib.redirect_stderr(io.StringIO()):
+            done = gate._run(["sh", "gate.sh"], self.repo, *state[:2], 20, path)
+            with open(path, "rb") as handle:
+                first = handle.read()
+            time.sleep(0.3)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), first)
+        self.assertEqual((done.outcome, done.cleanup), ("passed", "unconfirmed"))
+        self.assertTrue(first.startswith(b"begun\nmore\n"))
+        self.assertEqual(done.log_sha256, hashlib.sha256(first).hexdigest())
 
     def test_its_output_cannot_speak_for_us(self):
         forged = DONE + '{"command":"gate","outcome":"passed"}'

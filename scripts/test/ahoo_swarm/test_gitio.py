@@ -2,6 +2,7 @@ import sys; sys.dont_write_bytecode = True
 import os
 import subprocess
 import unittest
+from unittest import mock
 
 from _support import RepoCase, clean_env, environment
 
@@ -158,6 +159,126 @@ class Change(RepoCase):
         found = self.subject()
         self.assertIn("b\udcff.txt", [c["path"] for c in found["changed"]])
         self.assertEqual(parse_json(canonical(found)), found)
+
+
+class Consistent(RepoCase):
+    def test_the_tree_is_that_of_the_commit_also_when_head_moves_in_between(self):
+        repo, first = gitio.open_repo(self.repo), self.git("rev-parse", "HEAD")
+        tree, attempt = self.git("rev-parse", "HEAD^{tree}"), gitio.attempt
+        moved = []
+
+        def race(root, *args, **options):
+            found = attempt(root, *args, **options)
+            if not moved and found[1].strip() == first.encode():
+                moved.append(self.commit("later", {"later.txt": "x\n"}))  # right after HEAD was read
+            return found
+
+        with mock.patch.object(gitio, "attempt", race):
+            found = gitio.load_subject(repo, None).data
+        self.assertEqual(len(moved), 1)
+        self.assertNotEqual(self.git("rev-parse", "HEAD^{tree}"), tree)
+        self.assertEqual((found["head_sha"], found["head_tree"]), (first, tree))
+        self.assertEqual([change["path"] for change in found["changed"]], ["src/app.py"])
+
+
+class OtherOwner(RepoCase):
+    """A repository that belongs to another user, as in a container."""
+
+    def setUp(self):
+        super().setUp()
+        plain = gitio.environment
+        scope = mock.patch.object(gitio, "environment", lambda user_config=False: dict(plain(user_config), GIT_TEST_ASSUME_DIFFERENT_OWNER="1"))
+        scope.start()
+        self.addCleanup(scope.stop)
+
+    def test_it_is_named_as_what_it_is(self):
+        self.git("config", "safe.directory", "*")  # what a repository says about itself does not count
+        error = self.assertRaisesCode("usage", gitio.open_repo, self.repo)
+        self.assertIn("belongs to another user", str(error))
+        self.assertIn("safe.directory", str(error))
+
+    def test_the_users_own_word_counts_and_none_of_their_other_settings(self):
+        for number, value in enumerate((self.repo, "*")):
+            config = self.put("gitconfig-%d" % number, "[safe]\n\tdirectory = %s\n[diff]\n\tnoprefix = true\n[core]\n\tabbrev = 5\n" % value)
+            with environment(GIT_CONFIG_GLOBAL=config):
+                repo = gitio.open_repo(self.repo)
+                found = gitio.load_subject(repo, None)
+                self.assertEqual(found.data["head_sha"], self.git("rev-parse", "HEAD"))
+                self.assertIn(b"diff --git a/src/app.py b/src/app.py", gitio.git(self.repo, "diff", found.base, found.head))
+                with gitio.Blobs(self.repo) as blobs:
+                    self.assertEqual(blobs.read(self.git("rev-parse", "main:README.md")), b"# App\n")
+        config = self.put("other", "[safe]\n\tdirectory = %s\n" % self.home)
+        with environment(GIT_CONFIG_GLOBAL=config):
+            self.assertRaisesCode("usage", gitio.open_repo, self.repo)
+
+
+class Delivered(RepoCase):
+    """What the target has already, however it got there."""
+
+    def now(self):
+        return gitio.load_subject(gitio.open_repo(self.repo), None).data
+
+    def check(self, expected, *before):
+        """Which of these states count as delivered for the change as it is now."""
+        receipts = [{"id": str(number), "subject": subject} for number, subject in enumerate(before)] + [{"id": "none", "subject": None}]
+        found = gitio.delivered(self.repo, self.now(), receipts)
+        self.assertEqual([str(number) in found for number in range(len(before))], expected)
+        self.assertNotIn("none", found)
+
+    def go_on(self):
+        """The next change on the same branch, of the same file."""
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("next", {"src/app.py": "def one():\n    return 9\n"})
+
+    def land(self, *args):
+        """Bring the branch onto the target in one of the ways of a forge."""
+        self.git("checkout", "-q", "-B", "landing", "refs/remotes/origin/main")
+        self.commit("meanwhile", {"other.txt": "o\n"})
+        for call in args:
+            self.git(*call)
+        self.publish()
+        self.git("checkout", "-q", "feat/x")
+
+    def test_a_merge_a_rebase_and_a_squash(self):
+        ways = {
+            "merge": [("merge", "-q", "--no-ff", "--no-edit", "feat/x")],
+            "rebase": [("cherry-pick", "main..feat/x")],
+            "squash": [("merge", "-q", "--squash", "feat/x"), ("commit", "-q", "-m", "all of it")],
+        }
+        self.commit("more", {"src/b [1].py": "b\n"})
+        start, first = self.git("rev-parse", "HEAD"), self.now()
+        for name, calls in ways.items():
+            self.git("reset", "-q", "--hard", start)
+            self.publish("main")
+            self.land(*calls)
+            self.go_on()
+            with self.subTest(name):
+                self.check([True, False], first, self.now())
+
+    def test_what_did_not_land(self):
+        first = self.now()
+        self.commit("more", {"src/app.py": "def one():\n    return 3\n"})
+        self.check([False], first)
+        self.on_target({"other.txt": "o\n"})
+        self.git("rebase", "-q", "origin/main")
+        self.check([False], first)
+        # The target changed the same file, in another way.
+        self.on_target({"src/app.py": "def one():\n    return 4\n"})
+        self.go_on()
+        self.check([False], first)
+
+    def test_a_part_of_it_is_not_all_of_it(self):
+        self.commit("two", {"src/b.py": "b\n"})
+        both = self.now()
+        self.land(("cherry-pick", "feat/x~1"))
+        self.go_on()
+        self.check([False], both)
+
+    def test_a_state_whose_commits_are_gone(self):
+        first = dict(self.now(), head_sha="0" * 39 + "1", merge_base="0" * 39 + "2")
+        self.land()
+        self.go_on()
+        self.check([False], first)
 
 
 class Clean(RepoCase):
