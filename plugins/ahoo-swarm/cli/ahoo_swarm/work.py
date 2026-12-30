@@ -741,6 +741,18 @@ def _rule_matches_any_glob(rule: str, patterns: list, contract: work_ops.Contrac
     return any(work_ops.rule_meets_glob(rule, pattern, contract) for pattern in patterns)
 
 
+def _contract_modules(repo: gitio.Repo, target_tip: str, contract: work_ops.Contract, prod_rules: list) -> tuple:
+    """(the modules that a contract opens, the directories in which it lets a new one begin). A directory that only groups modules, as
+    packages/ does, stands for those that the target has in it and the contract does not forbid, and without any for itself."""
+    groups = [r for r in prod_rules if r.endswith("/") and r[:-1].lower() in risk.GROUPS and work_ops.rule_meets_glob(r, r + "*/**", contract)]
+    there = [e.path for e in gitio.list_tree(repo.root, target_tip) if risk.is_production(e.path) and contract.allows(e.path)] if groups else []
+    units: set = set()
+    for rule in prod_rules:
+        below = {risk.unit_of(path) for path in there if path.startswith(rule)} if rule in groups else set()
+        units |= below or {risk.unit_of(rule + "x" if rule.endswith("/") else rule)}
+    return units, groups
+
+
 def _contract_architect_triggers(repo: gitio.Repo, target_tip: str, contract: work_ops.Contract, req: dict) -> list:
     prod_rules = [r for r in contract.allowed_paths if _is_prod_rule(r)]
     if not prod_rules:
@@ -749,24 +761,27 @@ def _contract_architect_triggers(repo: gitio.Repo, target_tip: str, contract: wo
     matched = [r for r in contract.allowed_paths if _rule_matches_any_glob(r, req.get("paths", ()), contract)]
     if matched:
         triggers.append("paths: %s" % ", ".join(matched[:3]))
-    units = {risk.unit_of(r + "x" if r.endswith("/") else r) for r in prod_rules}
+    units, groups = _contract_modules(repo, target_tip, contract, prod_rules)
     min_mod = req.get("min_modules")
     if isinstance(min_mod, int) and len(units) >= min_mod:
         triggers.append("%d modules >= %d" % (len(units), min_mod))
     if req.get("new_module"):
-        fresh = [u for u in sorted(units) if not gitio.line(repo.root, "ls-tree", "--name-only", target_tip, "--", u)]
+        fresh = [group + "*" for group in groups] or [
+            u for u in sorted(units) if not gitio.line(repo.root, "ls-tree", "--name-only", target_tip, "--", u)]
         if fresh:
             triggers.append("new_module: %s" % ", ".join(fresh[:3]))
     return triggers
 
 
 def _has_branch_design(repo: gitio.Repo, store: receipts.Store, ledger: receipts.Ledger, target_ref: str, target_tip: str) -> bool:
-    """Whether `verify` will take a design for what comes next on this branch: asked by the same rule, before anything is spent."""
+    """Whether `verify` will take a design for what comes next on this branch: asked by the same rule, before anything is spent. A link
+    alone is none here either: the receipt has to be there of a run that succeeded."""
     shas = gitio.line(repo.root, "rev-list", "-n", str(gitio.MAX_COMMITS), target_tip + "..HEAD").split()
     now = {"branch": gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None, "target_ref": target_ref,
            "target_tip": target_tip, "commits": [{"sha": sha} for sha in shas]}
     links, cutoff = work_ops.load_designs(store, repo.root, ledger.receipts, now)
-    return any(policy.covers(link, now, cutoff) for link in links)
+    made = {r["id"] for r in ledger.of("architect") if r["body"].get("outcome") == "ok"}
+    return any(link.get("run_id") in made and policy.covers(link, now, cutoff) for link in links)
 
 
 def _check_pre_implement_architect(repo: gitio.Repo, store: receipts.Store, ledger: receipts.Ledger,

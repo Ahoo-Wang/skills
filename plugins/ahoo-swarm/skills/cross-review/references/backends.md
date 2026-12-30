@@ -84,11 +84,14 @@ fresh stdio JSON-RPC v2 session and tears down its process group on exit (`clean
 - **Pre-launch isolation:** Before starting the review thread, the CLI calls `config/read` on the snapshot directory and
   overrides `features.plugins: false`, `features.apps: false`, `web_search: "disabled"`, and
   `mcp_servers.<name>.enabled: false` for every configured MCP server, while preserving the user's configured OpenAI model
-  and verifying `modelProvider == "openai"` (non-OpenAI providers are refused with `routing_conflict` so consent for
-  `openai:*` never sends code elsewhere; `--forced-login-method` pins `chatgpt` in `signed-in` mode and `api` in `api`
-  mode). `thread/start` runs with `sandbox: "read-only"`, `approvalPolicy: "never"`, `approvalsReviewer: "user"`,
-  `ephemeral: true`, and `threadSource: "user"`. Any server-initiated approval, elicitation, or tool-call request is
-  declined, and any `mcp_tool_call`, `fileChange`, or `webSearch` item fails the run with `isolation_violation`.
+  and verifying the provider: `modelProvider == "openai"`, or one that is OpenAI under another name, as the official
+  `custom` provider that Codex Desktop sets up. Such a one needs `requires_openai_auth: true`, a `base_url` that is empty or
+  OpenAI's own, and no field that sets a proxy, a header, a key or another route. All other providers are refused with
+  `routing_conflict`, so consent for `openai:*` never sends code elsewhere. `--forced-login-method` pins `chatgpt` in
+  `signed-in` mode and `api` in `api` mode. `thread/start` runs with `sandbox: "read-only"`, `approvalPolicy: "never"`,
+  `approvalsReviewer: "user"`, `ephemeral: true`, and `threadSource: "user"`. Any server-initiated approval, elicitation,
+  or tool-call request is declined, and any `mcp_tool_call`, `fileChange`, or `webSearch` item fails the run with
+  `isolation_violation`.
 - **Explicit read boundary (`read_boundary: machine`):** Codex's `read-only` sandbox blocks writes and network access, not
   reads outside the snapshot directory. Its read tracking is `read_evidence: shell_heuristic` (derived from completed
   successful `commandExecution` `commandActions` and read-command snapshot paths). Because of this boundary:

@@ -52,13 +52,30 @@ class Settle(TempCase):
 class Family(TempCase):
     def test_the_name_of_a_model_has_to_speak_for_the_usual_one(self):
         """One that speaks for another family, for two of them or for none at all may be of any."""
-        for model in ("claude-opus-5-6", "us.anthropic.claude-x", "Opus", "sonnet", "gpt-6.3-astra", "GPT", "codex-mini", "o3", "o4-mini", "openai/o1",
-                      "a-model", "solo3", "proto4", "o", "<model>", "gemini-or-claude"):
+        others = ("claude-opus-5-6", "us.anthropic.claude-x", "Opus", "sonnet", "gpt-6.3-astra", "GPT", "codex-mini", "o3", "o4-mini", "openai/o1", "gemini-or-claude")
+        unknown = ("a-model", "my-custom-critic", "solo3", "proto4", "o", "<model>")
+        for model in others + unknown:
             error = self.assertRaisesCode("usage", review.host_family, None, "gemini", model)
             self.assertEqual(str(error), "cannot tell from %s that it is of family gemini; pass --host-family" % model)
+        for model in unknown:
             self.assertEqual(review.host_family("gemini", "gemini", model), "gemini", "who says it is believed")
+        for model in others:
+            self.assertRaisesCode("usage", review.host_family, "gemini", "gemini", model)
         for model in ("Gemini Carbon (High)", "gemini-3-pro"):
-            self.assertEqual(review.host_family(None, "gemini", model), "gemini", model)
+            for given in (None, "gemini"):
+                self.assertEqual(review.host_family(given, "gemini", model), "gemini", model)
+
+    def test_a_family_that_the_model_contradicts_is_refused(self):
+        """Whatever the usual one is: a model of the first family would pass as a second one by a word alone."""
+        for given, model, others in (
+            ("gemini", "claude-opus-5-6", "claude"), ("gemini", "o3", "openai"), ("claude", "Gemini Carbon (High)", "gemini"), ("openai", "sonnet", "claude"),
+            ("gemini", "gemini-or-claude", "claude"), ("openai", "claude-or-gemini", "claude, gemini"),
+        ):
+            for usual in ("gemini", "claude", "openai"):
+                error = self.assertRaisesCode("usage", review.host_family, given, usual, model)
+                self.assertEqual(str(error), "--host-family %s contradicts --host-model %s (%s)" % (given, model, others))
+        for given, model in (("claude", "claude-opus-5-6"), ("openai", "gpt-6.3-astra"), ("claude", "a-model"), ("openai", None)):
+            self.assertEqual(review.host_family(given, "gemini", model), given)
 
     def test_the_usual_one_is_that_of_the_settings(self):
         for usual, model in (("claude", "claude-opus-5-6"), ("openai", "gpt-6.3-astra")):
@@ -408,6 +425,17 @@ class Host(RepoCase):
         self.assertEqual(self.receipts().states[self.run_id], "running")
         self.ok(*IMPORT, path, "--host-model", "gpt-6.3-astra")
         self.assertEqual(self.receipts().of("review")[1]["body"]["family"], "openai", "the settings say who the host is")
+
+    def test_a_critic_is_not_of_a_family_that_its_model_contradicts(self):
+        self.export()
+        path = self.answer()
+        ran = self.ok(*IMPORT, path, "--host-family", "gemini", "--host-model", "claude-opus-5-6", code=64)
+        self.assertEqual(ran.error, "usage")
+        self.assertIn("--host-family gemini contradicts --host-model claude-opus-5-6 (claude)", ran.err)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"}, "it can be brought once more")
+        self.ok(*IMPORT, path, "--host-family", "gemini", "--host-model", "my-custom-critic")
+        body = self.receipts().of("review")[0]["body"]
+        self.assertEqual((body["family"], body["observed_model"], body["outcome"]), ("gemini", "my-custom-critic", "approved"))
 
     def test_a_mere_suspicion_is_advice(self):
         self.export()

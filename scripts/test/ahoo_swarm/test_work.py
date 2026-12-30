@@ -1011,6 +1011,101 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(self.calls(), [])
         self.ok(*self.implement("src/", forbidden=["src/core/"]))
 
+    def test_a_glob_with_a_wildcard_before_its_end_is_met_by_every_directory_that_can_hold_a_match(self):
+        from ahoo_swarm import work_ops
+
+        def meets(rule, glob, *forbidden):
+            return work_ops.rule_meets_glob(rule, glob, work_ops.Contract((rule,), forbidden, (), "0" * 64))
+
+        for rule in ("src/", "src/sub/"):
+            for glob in ("**/auth/**", "**/*.proto", "src/**/auth/**", "**/core/**"):
+                self.assertTrue(meets(rule, glob), (rule, glob))
+        for rule, glob, forbidden, expected in (
+            ("src/", "*/auth/**", (), True), ("src/auth/", "*/auth/**", (), True), ("src/sub/", "*/auth/**", (), False),  # `*` crosses no slash
+            ("other/", "src/**/auth/**", (), False), ("other/", "src/**/*.proto", (), False), ("sr/", "src/**/auth/**", (), False),
+            ("src/", "src/auth/**", ("src/auth/",), False), ("src/", "*/auth/**", ("src/auth/",), False), ("src/", "*/auth/**", ("SRC/Auth/",), False),
+            ("src/", "**/auth/**", ("src/auth/",), True), ("src/", "src/**/auth/**", ("src/auth/", "src/sub/"), True),
+            ("src/sub/", "**/auth/**", ("src/",), False), ("src/auth/", "**/auth/**", ("src/auth/",), False),
+            ("src/", "src/auth/*.py", ("src/auth/a.py",), True), ("src/", "src/*/a.proto", ("src/sub/",), True),
+            ("src/auth/a.py", "**/auth/**", (), True), ("src/a.py", "**/auth/**", (), False), ("src/a.proto", "**/*.proto", (), True),
+            ("src/a.py", "**/*.proto", (), False), ("src/a.proto", "**/*.proto", ("src/a.proto",), False),
+        ):
+            self.assertEqual(meets(rule, glob, *forbidden), expected, (rule, glob, forbidden))
+
+        self.trust()
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["**/auth/**"]}})})
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        blocked = self.swarm(*self.implement("src/"))
+        self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"), str(blocked))
+        self.assertIn("paths: src/", blocked.err)
+        self.assertEqual(self.calls(), [])
+        self.ok(*self.implement("src/app.py"))
+
+    def test_a_rule_meets_a_glob_just_when_some_path_does(self):
+        """Held against every path of up to four short names, by the expression that `verify` takes and by what the contract allows."""
+        import itertools
+        from ahoo_swarm import risk, work_ops
+        paths = ["/".join(names) for depth in range(1, 5) for names in itertools.product(("a", "b", "c", "ab", "a.p"), repeat=depth)]
+        matched = {glob: {path for path in paths if risk.glob_regex(glob).search(path)} for glob in (
+            "**", "*", "a", "a/b", "a/*", "a/?", "a/a*", "a/**", "a/**b", "a/b/**", "b/**", "a/a*/**", "a/*/b", "a/?/*.p", "a/**/b/**",
+            "*/b/**", "**/a", "**/b/**", "**/*.p",
+        )}
+        for rule in ("a/", "a/b/", "b/", "a/b", "a/a.p"):
+            for forbidden in ((), ("a/",), ("a/b/",), ("a/a/", "a/b/"), ("a/b",), ("a/b/a/", "a/a.p")):
+                contract = work_ops.Contract((rule,), forbidden, (), "0" * 64)
+                allowed = {path for path in paths if contract.allows(path)}
+                for glob, found in matched.items():
+                    self.assertEqual(work_ops.rule_meets_glob(rule, glob, contract), not found.isdisjoint(allowed), (rule, glob, forbidden))
+
+    def test_a_directory_that_groups_modules_stands_for_those_in_it(self):
+        from ahoo_swarm import gitio, work, work_ops
+        self.on_target({"packages/" + name: "x\n" for name in ("a/x.py", "b/y.py", "c/notes.md")})
+        repo, tip = gitio.open_repo(self.repo), self.git("rev-parse", "refs/remotes/origin/main")
+
+        def triggers(req, *allowed, forbidden=()):
+            return work._contract_architect_triggers(repo, tip, work_ops.Contract(allowed, forbidden, (), "0" * 64), req)
+
+        for least, allowed, forbidden, expected in (
+            (2, ("packages/",), (), 2), (2, ("packages/a/", "packages/b/"), (), 2), (2, ("packages/", "packages/a/"), (), 2),
+            (3, ("packages/", "src/"), (), 3), (2, ("packages/", "src/"), ("packages/b/",), 2), (2, ("apps/", "src/"), (), 2),
+            (3, ("packages/",), (), None),  # c holds nothing but a document
+            (2, ("packages/",), ("packages/b/",), None), (2, ("packages/a/",), (), None), (2, ("apps/",), (), None), (2, ("src/",), (), None),
+        ):
+            found = triggers({"min_modules": least}, *allowed, forbidden=forbidden)
+            self.assertEqual(found, ["%d modules >= %d" % (expected, least)] if expected else [], (allowed, forbidden))
+        for allowed, forbidden, expected in (
+            ("packages/", (), "packages/*"), ("packages/", ("packages/a/", "packages/b/"), "packages/*"), ("apps/", (), "apps/*"),
+            ("packages/d/", (), "packages/d"), ("lib/", (), "lib"), ("packages/a/", (), None), ("src/", (), None),
+        ):
+            found = triggers({"new_module": True}, allowed, forbidden=forbidden)
+            self.assertEqual(found, ["new_module: " + expected] if expected else [], (allowed, forbidden))
+
+    def test_a_link_is_no_design_without_the_receipt_of_a_run_that_succeeded(self):
+        """By the same rule as for `verify`, so that nothing is spent on what that holds afterwards."""
+        from ahoo_swarm import receipts, work_ops
+        self.trust()
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["core/**"]}})})
+        store, implement = receipts.Store(sup.REPO_ID), self.implement("core/")
+        architect = ("architect", "--prompt", implement[4], "--mode", "upfront")
+        self.fake_work_claude(tools=["Read", "Grep", "Glob", "Bash"])
+        self.assertEqual(self.swarm(*architect).error, "isolation_violation")
+        failed = self.receipts().of("architect")[-1]
+        self.assertNotEqual(failed["body"]["outcome"], "ok")
+
+        count = len(self.calls())
+        for run_id in ("a-1111111111111111", failed["id"]):
+            work_ops.save_design_link(store, run_id, {
+                "schema_version": 1, "run_id": run_id, "branch": "feat/x", "target_ref": "refs/remotes/origin/main", "head_sha": "",
+                "created_ns": time.time_ns(), "implement_links": []})
+            blocked = self.swarm(*implement)
+            self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"), (run_id, str(blocked)))
+        self.assertEqual(len(self.calls()), count, "nothing was spent")
+
+        self.fake_work_claude(text="## Design\n\nKeep state isolated.\n")
+        self.ok(*architect)
+        self.fake_work_claude(writes={"core/a.py": "x = 1\n"})
+        self.ok(*implement)
+
     def test_a_spilled_result_of_the_own_session_may_be_read_back_in_both_kinds_of_work(self):
         self.trust()
         projects = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x")

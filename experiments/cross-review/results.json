@@ -29,7 +29,7 @@
   },
   {
     "date": "2026-12-30",
-    "skill": "723ff2a4d6aa",
+    "skill": "5bbc76ae2005",
     "change": "owner",
     "why": "Update cross-review for ahoo-swarm v1.1: delegate architect/implement flows to architect-implement, remove legacy prompts/architect.md, document status, architect_missing, local repos.json gates and ci_only policy, Claude-only /** workspace prefix trust with consent revoke override, high-risk clean --delta settling votes and parallel delta/blind runs, explicit impact-based severity rules with (medium, suspected) advisory findings, Read-only spilled tool-results guidance, bare --export-view, auto-matched --import-host-report, and bare gate.",
     "shown": "https://github.com/Ahoo-Wang/skills"

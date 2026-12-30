@@ -9,7 +9,7 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 
-from ahoo_swarm import base, gitio, leak, receipts, risk, schema
+from ahoo_swarm import base, gitio, leak, receipts, schema
 from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 MAX_INPUT = 1024 * 1024
@@ -45,22 +45,50 @@ def _rule_matches(rel_path: str, rule: str) -> bool:
     return rel_path.startswith(rule) if rule.endswith("/") else rel_path == rule
 
 
-def _glob_reach(pattern: str) -> str:
-    """The directory that holds all that a glob can match, or the very path when it has no wildcard. As in risk.glob_regex a
-    bracket is none: it stands for itself, as in routes/[id]/."""
-    wildcard = re.search(r"[*?]", pattern)
-    return "".join(pattern[:wildcard.start()].rpartition("/")[:2]) if wildcard else pattern
+def _passed(tokens: list, at: int) -> set:
+    """Where one can be in a glob on coming to a token: there, or behind it when it may stand for nothing."""
+    found = {at}
+    while at < len(tokens) and tokens[at] in ("**/", "**", "*"):
+        at += 1
+        found.add(at)
+    return found
+
+
+def _step(tokens: list, places: set, char: str) -> set:
+    """Where one can be in a glob after one more character, by the rules of risk.glob_regex."""
+    found: set = set()
+    for at in places - {len(tokens)}:
+        token = tokens[at]
+        if token == "**/":
+            found |= {at} | (_passed(tokens, at + 1) if char == "/" else set())
+        elif token == "**" or (token == "*" and char != "/"):
+            found |= _passed(tokens, at)
+        elif token == char or (token == "?" and char != "/"):
+            found |= _passed(tokens, at + 1)
+    return found
 
 
 def rule_meets_glob(rule: str, pattern: str, contract: Contract) -> bool:
-    """Whether a rule of a contract lets in something that a glob stands for: it lies in what the glob matches, or it is a
-    directory around that, of which the contract does not forbid that very part."""
-    low, pattern = rule.lower(), pattern.lower()
-    glob, reach = risk.glob_regex(pattern), _norm_key(_glob_reach(pattern))
-    if glob.search(low) or (low.endswith("/") and glob.search(low + "x")):
-        return True
-    around = low.endswith("/") and reach.startswith(_norm_key(low))
-    return around and not any(_rule_matches(reach, _norm_key(other)) for other in contract.forbidden_paths)
+    """Whether a rule of a contract lets in any path that a glob matches, also one that is not there yet. Below a directory the paths
+    are followed character by character for as long as something forbidden lies ahead: past all of that nothing holds one back."""
+    low, glob, *walls = (unicodedata.normalize("NFC", _norm_key(one)) for one in (rule, pattern, *contract.forbidden_paths))
+    tokens, closed = re.findall(r"\*\*/|\*\*|.", glob, re.DOTALL), tuple(wall for wall in walls if wall.endswith("/"))
+    places = _passed(tokens, 0)
+    for char in low:
+        places = _step(tokens, places, char)
+    todo = [(low, places)]
+    while todo:
+        path, places = todo.pop()
+        if not places or path.startswith(closed):
+            continue
+        if len(tokens) in places and not path.endswith("/") and path not in walls:
+            return True
+        if low.endswith("/"):
+            if not any(wall.startswith(path) for wall in walls):
+                return True
+            # NUL is in no path and in no rule, so it stands for every character that is not named here.
+            todo += [(path + char, _step(tokens, places, char)) for char in {"\0", *glob} - set("*?") if (path + char)[-2:] != "//"]
+    return False
 
 
 def is_safe_relpath(path: str, allow_dir_prefix: bool = False) -> bool:
