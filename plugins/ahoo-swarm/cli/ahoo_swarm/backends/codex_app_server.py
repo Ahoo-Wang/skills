@@ -29,7 +29,8 @@ LIMITED = re.compile(r"rate.?limit|usage limit|quota|overloaded", re.IGNORECASE)
 RATE_LIMIT_ERRORS = frozenset(("usageLimitExceeded", "rateLimitExceeded", "serverOverloaded", "policyCapacityUnavailable", "flexUnavailable"))
 BUDGET_ERRORS = frozenset(("sessionBudgetExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded"))
 REFUSAL_ERRORS = frozenset(("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"))
-READ_CMDS = frozenset(("cat", "nl", "sed", "head", "tail", "awk", "bat", "less", "more", "rg", "grep", "diff", "python", "python3"))
+WHOLE_READ_CMDS = frozenset(("cat", "nl", "bat"))
+PARTIAL_CMDS = frozenset(("head", "tail", "sed", "grep", "rg", "awk"))
 ISOLATION_ITEMS = {"mcpToolCall": "mcp_tool_call", "mcp_tool_call": "mcp_tool_call", "fileChange": "file_change", "file_change": "file_change", "webSearch": "web_search", "web_search": "web_search"}
 DECLINE_RESULTS = {
     "item/commandExecution/requestApproval": {"decision": "decline"},
@@ -59,6 +60,23 @@ def _is_readonly_sandbox(sandbox) -> bool:
     if sandbox in ("read-only", "readOnly"):
         return True
     return isinstance(sandbox, dict) and sandbox.get("type") == "readOnly" and sandbox.get("networkAccess") in (None, False)
+
+
+def _config_routing_error(res) -> str | None:
+    if not isinstance(res, dict) or not isinstance(res.get("config"), dict):
+        return "config/read did not return a config object"
+    cfg = res["config"]
+    provider = cfg.get("model_provider")
+    if isinstance(provider, str) and provider.strip() and provider.strip() != "openai":
+        return "codex model_provider is %s, not openai" % provider.strip()
+    for key in ("openai_base_url", "chatgpt_base_url"):
+        if isinstance(cfg.get(key), str) and cfg[key].strip():
+            return "codex %s overrides the OpenAI endpoint" % key
+    providers = cfg.get("model_providers") if isinstance(cfg.get("model_providers"), dict) else {}
+    openai_cfg = providers.get("openai") if isinstance(providers.get("openai"), dict) else {}
+    if isinstance(openai_cfg.get("base_url"), str) and openai_cfg["base_url"].strip():
+        return "codex model_providers.openai.base_url overrides the OpenAI endpoint"
+    return None
 
 
 def _isolation_overrides(config_result: dict, effort: str | None) -> dict:
@@ -93,6 +111,10 @@ def _error_code(info, message: str) -> str:
     if tag == "unauthorized" or _http_status(info) == 401:
         return "auth_required"
     return "budget_exhausted" if tag in BUDGET_ERRORS else ("refused_by_model" if tag in REFUSAL_ERRORS else "api_error")
+
+
+def _safe_error_text(text: str) -> str:
+    return "<redacted: error message contained a secret>" if leak.scan([("codex-error.txt", text.encode("utf-8", "replace"))]) else text
 
 
 def _login_status(code: int | None, out: bytes, err: bytes) -> tuple:
@@ -140,13 +162,13 @@ def _match_token(token: str, cwd: str, root: str, known: tuple) -> set:
     return {rel} if rel in known else set()
 
 
-def _shell_reads(command: str, root: str, known: tuple) -> set:
-    """Best-effort shell-heuristic extraction of snapshot paths read by a completed read command."""
+def _shell_reads(command: str, start_cwd: str, root: str, known: tuple) -> set:
+    """Whole-file print commands (cat/nl/bat) in a completed shell command matched against known snapshot paths."""
     if not isinstance(command, str) or not command or not known:
         return set()
     toks = _shell_words(command)
     inner = toks[2] if len(toks) >= 3 and os.path.basename(toks[0]) in ("sh", "bash", "zsh") and toks[1] in ("-c", "-lc") else command
-    cwd, found = root, set()
+    cwd, found = start_cwd, set()
     for part in re.split(r"[;&|\n]+", inner):
         words = _shell_words(part)
         if not words:
@@ -154,11 +176,22 @@ def _shell_reads(command: str, root: str, known: tuple) -> set:
         cmd = os.path.basename(words[0])
         if cmd == "cd" and len(words) >= 2 and not words[1].startswith("-"):
             cwd = os.path.normpath(os.path.join(cwd, words[1]))
-        elif cmd in READ_CMDS:
+        elif cmd in WHOLE_READ_CMDS:
             for word in words[1:]:
                 if not word.startswith("-"):
                     found |= _match_token(word, cwd, root, known)
     return found
+
+
+def _collect_strings(value, out: list) -> None:
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_strings(v, out)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_strings(item, out)
 
 
 class _RpcSession:
@@ -186,6 +219,8 @@ class _RpcSession:
 
     def _expired(self, interrupted, deadline: float | None) -> bool:
         now = time.monotonic()
+        if self.protocol_done:
+            return (interrupted is not None and interrupted.is_set()) or (deadline is not None and now >= deadline)
         if interrupted and interrupted.is_set():
             self.ended = "interrupted"
         elif now >= self.begun + self.timeout:
@@ -202,10 +237,8 @@ class _RpcSession:
         while view and not self._expired(interrupted, deadline):
             try:
                 _, ready, _ = select.select([], [fd], [], 0.1)
-                if not ready:
-                    continue
-                wrote = os.write(fd, view)
-                view = view[wrote:]
+                if ready:
+                    view = view[os.write(fd, view):]
             except BlockingIOError:
                 continue
             except OSError:
@@ -213,7 +246,9 @@ class _RpcSession:
         return not view
 
     def next_msg(self, interrupted, deadline: float | None = None) -> dict | None:
-        limit = min(self.begun + self.timeout, deadline) if deadline is not None else self.begun + self.timeout
+        limit = deadline if self.protocol_done and deadline is not None else (
+            min(self.begun + self.timeout, deadline) if deadline is not None else self.begun + self.timeout
+        )
         while not self._expired(interrupted, deadline):
             try:
                 raw = self.incoming.get(timeout=min(0.1, max(0.01, limit - time.monotonic())))
@@ -263,9 +298,9 @@ class _CodexStream:
     """What the NDJSON events of one Codex app-server review run add up to."""
 
     def __init__(self, view: ViewIndex):
-        self.view, self.thread_started = view, False
+        self.view, self.thread_started, self.config_checked = view, False, False
         self.thread_id = self.turn_id = self.model = self.effort = None
-        self.final_answer = self.last_message = self.token_usage = self.turn_completed = None
+        self.final_answer = self.unphased_message = self.token_usage = self.turn_completed = None
         self.isolation_errors, self.routing_errors, self.rpc_errors, self.rerouted = [], [], [], []
         self.counts = {"mcp_tool_call": 0, "file_change": 0, "web_search": 0}
         self.seen_items, self.read_paths, self.command_count = set(), set(), 0
@@ -283,17 +318,18 @@ class _CodexStream:
             return
         if isinstance(msg.get("error"), dict):
             if msg.get("id") in (None, 1, 2, 3, 4):
-                self.rpc_errors.append(str(msg["error"].get("message") or msg["error"])[:500])
+                self.rpc_errors.append(_safe_error_text(str(msg["error"].get("message") or msg["error"])[:500]))
         elif isinstance(msg.get("result"), dict):
             self._result(msg["result"], msg.get("id"))
         elif isinstance(msg.get("method"), str):
             self._notify(msg["method"], msg.get("params") if isinstance(msg.get("params"), dict) else {})
 
     def _result(self, res: dict, req_id) -> None:
-        if req_id == 2 and isinstance(res.get("config"), dict):
-            provider = res["config"].get("model_provider")
-            if isinstance(provider, str) and provider.strip() and provider.strip() != "openai":
-                self.routing_errors.append("codex model_provider is %s, not openai" % provider.strip())
+        if req_id == 2:
+            self.config_checked = True
+            err = _config_routing_error(res)
+            if err:
+                self.routing_errors.append(err)
         elif "turn" in res and isinstance(res["turn"], dict) and isinstance(res["turn"].get("id"), str):
             self.turn_id = res["turn"]["id"]
         elif "thread" in res and "sandbox" in res:
@@ -305,9 +341,8 @@ class _CodexStream:
             self.isolation_errors.append("sandbox is not read-only: %s" % res.get("sandbox"))
         if res.get("approvalPolicy") != "never":
             self.isolation_errors.append("approvalPolicy is %s, not never" % res.get("approvalPolicy"))
-        provider = res.get("modelProvider")
-        if provider is not None and provider != "openai":
-            self.routing_errors.append("codex modelProvider is %s, not openai" % provider)
+        if res.get("modelProvider") != "openai":
+            self.routing_errors.append("codex modelProvider is %s, not openai" % res.get("modelProvider"))
         thread = res.get("thread") if isinstance(res.get("thread"), dict) else {}
         if isinstance(thread.get("id"), str) and thread["id"]:
             self.thread_id = thread["id"]
@@ -378,19 +413,26 @@ class _CodexStream:
         elif itype in ("commandExecution", "command_execution"):
             self._command_item(item)
         elif itype in ("agentMessage", "agent_message") and isinstance(item.get("text"), str) and item["text"].strip():
-            self.last_message = item["text"]
-            if item.get("phase") == "final_answer":
+            phase = item.get("phase")
+            if phase == "final_answer":
                 self.final_answer = item["text"]
+            elif phase is None:
+                self.unphased_message = item["text"]
 
     def _command_item(self, item: dict) -> None:
         if item.get("status") != "completed" or item.get("exitCode") not in (0, None):
             return
         self.command_count += 1
+        item_cwd = item.get("cwd") if isinstance(item.get("cwd"), str) and _inside(item.get("cwd"), self.view.root) is not None else self.view.root
         for act in item.get("commandActions") if isinstance(item.get("commandActions"), list) else ():
-            rel = _inside(act.get("path"), self.view.root) if isinstance(act, dict) and act.get("type") == "read" else None
-            if rel:
-                self.read_paths.add(rel)
-        self.read_paths |= _shell_reads(item.get("command"), self.view.root, self.known_paths)
+            if isinstance(act, dict) and act.get("type") == "read":
+                words = _shell_words(act.get("command") or "")
+                if words and os.path.basename(words[0]) in PARTIAL_CMDS:
+                    continue
+                rel = _inside(act.get("path"), self.view.root)
+                if rel:
+                    self.read_paths.add(rel)
+        self.read_paths |= _shell_reads(item.get("command"), item_cwd, self.view.root, self.known_paths)
 
     def _turn_completed(self, turn: dict) -> None:
         self.turn_completed = turn
@@ -406,7 +448,7 @@ class _CodexStream:
 
     def isolation(self) -> list:
         found = list(self.isolation_errors)
-        ran_turn = bool(self.turn_completed or self.command_count or self.last_message or self.final_answer)
+        ran_turn = bool(self.turn_completed or self.command_count or self.unphased_message or self.final_answer)
         if ran_turn and not self.thread_started:
             found.append("thread/start sandbox and approvalPolicy were never confirmed")
         return found + ["codex executed %d %s item(s)" % (n, k) for k, n in self.counts.items() if n > 0]
@@ -425,7 +467,7 @@ def _verified_thread_id(started: dict | None) -> str | None:
     res = started.get("result") if isinstance(started, dict) and isinstance(started.get("result"), dict) else None
     if not res or not _is_readonly_sandbox(res.get("sandbox")) or res.get("approvalPolicy") != "never":
         return None
-    if res.get("modelProvider") not in (None, "openai"):
+    if res.get("modelProvider") != "openai":
         return None
     tid = res["thread"].get("id") if isinstance(res.get("thread"), dict) else None
     return tid if isinstance(tid, str) and tid else None
@@ -442,7 +484,7 @@ class CodexAppServerBackend:
         return found
 
     def probe(self, settings: dict, routing, tmpdir: str, strict: bool = True) -> Probe:
-        """Zero-token probe: version, login status, and read-only sandbox check in tmpdir (writes nothing to HOME)."""
+        """Zero-token probe: version, mode-compatible login status, and read-only sandbox check in tmpdir."""
         binary, env = self._binary(), child_env(routing)
         isolated_home = os.path.join(tmpdir, "codex-home")
         os.makedirs(isolated_home, mode=0o700, exist_ok=True)
@@ -456,9 +498,11 @@ class CodexAppServerBackend:
         logged_in, login_status = _login_status(*proc.capture([binary, "login", "status"], tmpdir, login_env, timeout=PROBE_SECONDS))
         scode, _, _ = proc.capture([binary, "sandbox", "--", "/usr/bin/true"], tmpdir, isolated_env, timeout=PROBE_SECONDS)
         sandbox = "works" if scode == 0 else "fails"
-        facts = {"logged_in": logged_in, "login_status": login_status, "sandbox": sandbox, "read_boundary": self.read_boundary, "roles": list(self.roles)}
-        if strict and settings.get("mode", "signed-in") == "signed-in" and not logged_in:
-            raise SwarmError("auth_required", "codex is not signed in; run codex login")
+        mode = settings.get("mode", "signed-in")
+        login_ok = (logged_in and login_status != "api") if mode == "signed-in" else bool(routing.env.get("OPENAI_API_KEY"))
+        facts = {"logged_in": logged_in, "login_status": login_status, "login_compatible": login_ok, "sandbox": sandbox, "read_boundary": self.read_boundary, "roles": list(self.roles)}
+        if strict and not login_ok:
+            raise SwarmError("auth_required", "codex is not signed in with ChatGPT; run codex login" if mode == "signed-in" else "OPENAI_API_KEY is required")
         if strict and sandbox != "works":
             raise SwarmError("isolation_violation", "codex sandbox does not work on this computer")
         return Probe(version.group(0).decode("ascii"), facts)
@@ -512,10 +556,7 @@ class CodexAppServerBackend:
             return None
         session.send({"method": "initialized", "params": {}}, interrupted)
         cfg = session.call(2, "config/read", {"cwd": index.root}, interrupted)
-        if not cfg or "error" in cfg:
-            return None
-        provider = ((cfg.get("result") or {}).get("config") or {}).get("model_provider")
-        if isinstance(provider, str) and provider.strip() and provider.strip() != "openai":
+        if not cfg or "error" in cfg or _config_routing_error(cfg.get("result")):
             return None
         params = {
             "cwd": index.root, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
@@ -578,24 +619,30 @@ class CodexAppServerBackend:
             out.problems.append(("interrupted", "codex turn was interrupted"))
         elif status != "completed":
             err = seen.turn_completed.get("error") if isinstance(seen.turn_completed.get("error"), dict) else {}
-            msg = str(err.get("message") or status)[:500]
-            out.problems.append((_error_code(err.get("codexErrorInfo"), msg), "codex ended with %s: %s" % (status, msg)))
+            raw_msg = str(err.get("message") or status)[:500]
+            out.problems.append((_error_code(err.get("codexErrorInfo"), raw_msg), "codex ended with %s: %s" % (status, _safe_error_text(raw_msg))))
         else:
             self._extract_report(seen, view, request, out)
 
     def _extract_report(self, seen: _CodexStream, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
-        text = seen.final_answer if seen.final_answer is not None else seen.last_message
+        text = seen.final_answer if seen.final_answer is not None else seen.unphased_message
         if not text:
             out.problems.append(("no_result", "codex returned no final agentMessage"))
             return
-        hits = leak.scan([("codex-output.json", text.encode("utf-8", "replace"))])
+        report = _parse_answer(text)
+        decoded: list = []
+        if report is not None:
+            _collect_strings(report, decoded)
+        scan_inputs = [("codex-output.json", text.encode("utf-8", "replace"))]
+        if decoded:
+            scan_inputs.append(("codex-decoded.txt", "\n".join(decoded).encode("utf-8", "replace")))
+        hits = leak.scan(scan_inputs)
         if hits:
             secrets = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
             for hit in hits[:20]:
                 say("ahoo-swarm: secret in codex output: " + hit.shown(secrets))
             out.problems.append(("isolation_violation", "codex output contained %d secret(s); report discarded" % len(hits)))
             return
-        report = _parse_answer(text)
         wrong = schema.check(report, "report.schema.json") if report is not None else ["codex final message is not a JSON object"]
         if wrong:
             out.problems.append(("schema_invalid", "; ".join(wrong[:5])))

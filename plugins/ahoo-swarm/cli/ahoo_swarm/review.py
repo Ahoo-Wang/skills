@@ -270,8 +270,14 @@ def _launch(place: Place, order: Order, backend, request: backends.RunRequest, s
     problems = _ended(done, order.limits) + seen.problems
     if done.exit not in (0, None) and not problems:
         problems.append(("api_error", "it exited with %d" % done.exit))
+    if order.backend == "codex" and any(code == "isolation_violation" and "secret" in text for code, text in problems):
+        with open(log.path, "wb") as handle:
+            handle.write(b"[redacted: codex output contained a secret]\n")
     if problems and done.stderr:
-        say("ahoo-swarm: stderr: " + done.stderr[-2000:].decode("utf-8", "replace").strip())
+        err_text = done.stderr[-2000:].decode("utf-8", "replace").strip()
+        if order.backend == "codex" and leak.scan([("codex-stderr.txt", err_text.encode("utf-8", "replace"))]):
+            err_text = "<redacted: stderr contained a secret>"
+        say("ahoo-swarm: stderr: " + err_text)
     outcome, report, findings = _judge(problems, seen.report, run_id, index.prior_uids, _paths(place.subject.data))
     return _finish(place.store, place.subject.data, {
         "run_id": run_id, "source": "cli", "mode": order.mode, "reviewed_from": place.subject.base, "outcome": outcome,

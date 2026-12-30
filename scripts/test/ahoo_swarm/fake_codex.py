@@ -64,8 +64,13 @@ def app_server():
         elif method == "initialized":
             continue
         elif method == "config/read":
+            if SAID.get("empty_config_read"):
+                emit({"id": req_id, "result": {}})
+                continue
             servers = SAID.get("mcp_servers", {"github": {"command": "npx"}, "postgres": {"command": "pg"}})
             cfg = {"model": MODEL, "model_provider": SAID.get("config_provider", "openai"), "mcp_servers": servers}
+            if SAID.get("openai_base_url"):
+                cfg["openai_base_url"] = SAID["openai_base_url"]
             emit({"id": req_id, "result": {"config": cfg}})
         elif method == "model/list":
             data = SAID.get("models", [{"id": "gpt-6.3-astra", "hidden": False}, {"id": "gpt-6.3-mini", "hidden": False}, {"id": "gpt-secret-hidden", "hidden": True}])
@@ -107,6 +112,8 @@ def app_server():
                 unread = set(SAID.get("unread", []))
                 if SAID.get("unrelated_command_only"):
                     emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-cmd", "type": "commandExecution", "command": "ls -la", "commandActions": [], "status": "completed", "exitCode": 0}}})
+                elif SAID.get("partial_or_search_cmd"):
+                    emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-cmd", "type": "commandExecution", "command": SAID["partial_or_search_cmd"], "commandActions": [], "status": "completed", "exitCode": 0}}})
                 elif SAID.get("glob_command"):
                     emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-cmd", "type": "commandExecution", "command": "/bin/zsh -c 'cat diffs/000[1-9].patch'", "commandActions": [{"type": "unknown", "command": "cat diffs/000[1-9].patch"}], "status": "completed", "exitCode": 0}}})
                 else:
@@ -126,7 +133,8 @@ def app_server():
                 emit({"method": "turn/completed", "params": {"threadId": THREAD_ID, "turn": {"id": "turn-1", "status": "failed", "error": SAID["turn_error"]}}})
             else:
                 text = SAID.get("raw_output") if "raw_output" in SAID else json.dumps(build_report())
-                emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-msg", "type": "agentMessage", "phase": "final_answer", "text": text}}})
+                phase = SAID.get("message_phase", "final_answer")
+                emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "item": {"id": "i-msg", "type": "agentMessage", "phase": phase, "text": text}}})
                 if SAID.get("foreign_thread_approved"):
                     foreign = dict(build_report(), verdict="approved", findings=[])
                     emit({"method": "item/completed", "params": {"threadId": "other-thread", "turnId": "turn-9", "item": {"id": "i-foreign", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(foreign)}}})

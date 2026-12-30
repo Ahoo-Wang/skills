@@ -115,35 +115,31 @@ def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool
 
 
 def _codex(report: Report, settings: dict, repo, store, has_terminal: bool, live: bool) -> None:
-    """Optional Codex review backend: reported for visibility, never fails doctor when absent or disabled."""
+    """Optional Codex review backend: reported for visibility, never fails doctor when absent, broken, or disabled."""
     codex = settings["codex"]
     if codex.get("configured") and not codex["enabled"]:
         report.facts["codex"] = {"available": False, "status": "disabled", "read_boundary": "machine"}
         return
     try:
         routing = config.route_for(settings, "codex", os.environ, has_terminal)
-    except SwarmError as error:
-        report.facts["codex"] = {"available": False, "status": "%s: %s" % (error.code, error), "read_boundary": "machine"}
-        return
-    backend = backends.get("codex")
-    with tempfile.TemporaryDirectory(prefix="ahoo-swarm-doctor-codex-") as folder:
-        try:
+        backend = backends.get("codex")
+        with tempfile.TemporaryDirectory(prefix="ahoo-swarm-doctor-codex-") as folder:
             probe = backend.probe(codex, routing, folder, strict=False)
-        except SwarmError as error:
-            report.facts["codex"] = {"available": False, "status": "%s: %s" % (error.code, error), "read_boundary": "machine"}
-            return
-        facts = dict(probe.facts, version=probe.version, destination=routing.destination)
-        facts["available"] = bool((codex["mode"] == "api" or facts["logged_in"]) and facts["sandbox"] == "works")
-        if store:
-            trusted = bool(repo and config.is_trusted(settings, *repo.trust_roots(), backend="codex"))
-            given = trusted or policy.has_consent(store.load().receipts, "codex", routing.destination)
-            facts["consent"] = "given" if given else "not given for %s yet; run consent grant --backend codex" % routing.destination
-        if live and facts["available"]:
-            try:
-                facts.update(backend.live_probe(routing, folder))
-            except Exception:
-                facts["live"] = "unavailable"
-        report.facts["codex"] = facts
+            facts = dict(probe.facts, version=probe.version, destination=routing.destination)
+            facts["available"] = bool(facts["login_compatible"] and facts["sandbox"] == "works")
+            if store:
+                trusted = bool(repo and config.is_trusted(settings, *repo.trust_roots(), backend="codex"))
+                given = trusted or policy.has_consent(store.load().receipts, "codex", routing.destination)
+                facts["consent"] = "given" if given else "not given for %s yet; run consent grant --backend codex" % routing.destination
+            if live and facts["available"]:
+                try:
+                    facts.update(backend.live_probe(routing, folder))
+                except Exception:
+                    facts["live"] = "unavailable"
+            report.facts["codex"] = facts
+    except (SwarmError, OSError) as error:
+        label = "%s: %s" % (error.code, error) if isinstance(error, SwarmError) else str(error)
+        report.facts["codex"] = {"available": False, "status": label, "read_boundary": "machine"}
 
 
 def _quota(backend, routing, folder: str) -> object:

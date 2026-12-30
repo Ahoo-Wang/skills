@@ -220,11 +220,16 @@ def _waive(args) -> tuple:
 def _consent(args) -> tuple:
     place = _place(settings_needed=True)
     destination = config.destination_for(place.config, args.backend, os.environ)
+    trusted = config.is_trusted(place.config, *place.repo.trust_roots(), backend=args.backend)
     if args.action == "status":
         given = policy.has_consent(place.store.load().receipts, args.backend, destination)
-        print("%s: %s" % (destination, "granted" if given else "not granted"))
+        state = "granted (receipt and trusted_repo_roots in config)" if given and trusted else (
+            "granted (via trusted_repo_roots in config)" if trusted else ("granted" if given else "not granted"))
+        print("%s: %s" % (destination, state))
         return "ok", None, None
     boundary = backends.get(args.backend).read_boundary
+    if args.action == "revoke" and trusted:
+        say("ahoo-swarm: note: this repository is also listed in trusted_repo_roots in config.json")
     return "recorded", waive.consent(place.store, args.argv, place.repo.root, args.action, args.backend, destination, read_boundary=boundary), None
 
 

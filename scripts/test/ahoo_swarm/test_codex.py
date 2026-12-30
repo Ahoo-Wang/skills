@@ -149,7 +149,7 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "isolation_violation")
 
     def test_usage_limit_exceeded_is_retryable_rate_limited_no_fallback(self):
-        self.fake_codex(turn_error={"message": "Quota exceeded", "codexErrorInfo": "usageLimitExceeded"})
+        self.fake_codex(turn_error={"message": "request denied", "codexErrorInfo": "usageLimitExceeded"})
         self.grant_codex()
         ran = self.ok(*CODEX_REVIEW, code=69)
         self.assertEqual((ran.error, ran.done["outcome"], ran.done["retryable"]), ("rate_limited", "failed", True))
@@ -165,13 +165,20 @@ class CodexEndToEnd(CodexCase):
 
     def test_output_secret_scan_discards_report_before_receipt(self):
         secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-        self.fake_codex(summary="leaked token " + secret)
+        # Include newline immediately before token so JSON-escaped \nghp_... tests decoded-field scanning too!
+        self.fake_codex(summary="leaked token\n" + secret)
         self.grant_codex()
         ran = self.ok(*CODEX_REVIEW, code=70)
         self.assertEqual(ran.error, "isolation_violation")
         self.assertNotIn(secret, ran.out + ran.err)
         receipt = self.receipts().of("review")[-1]["body"]
         self.assertIsNone(receipt["report"])
+        with open(receipt["log_path"], encoding="utf-8") as handle:
+            self.assertNotIn(secret, handle.read())
+        # Failed turn error message carrying a secret must also be redacted from stderr
+        self.fake_codex(turn_error={"message": "failed with " + secret, "codexErrorInfo": "other"})
+        ran2 = self.ok(*CODEX_REVIEW, code=69)
+        self.assertNotIn(secret, ran2.out + ran2.err)
 
     def test_rerouted_model_causes_model_mismatch(self):
         self.fake_codex(reroute_to="gpt-6.3-safe-fallback")
@@ -240,17 +247,46 @@ class CodexEndToEnd(CodexCase):
         self.grant_codex()
         self.fake_codex(config_provider="corp-proxy")
         self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+        self.fake_codex(openai_base_url="https://proxy.example.com/v1")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+        self.fake_codex(empty_config_read=True)
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
         self.fake_codex(model_provider="anthropic", observed_model="claude-opus-5-6")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+        self.fake_codex(model_provider=None)
         self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
 
     def test_coverage_requires_successful_read_not_unrelated_or_failed_command(self):
         self.grant_codex()
         self.fake_codex(unrelated_command_only=True)
         self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
+        self.fake_codex(partial_or_search_cmd="head -n 1 diffs/0001.patch")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
+        self.fake_codex(partial_or_search_cmd="grep -F diffs/0001.patch index.json")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
         self.fake_codex(cmd_exit=1)
         self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "unread_files")
         self.fake_codex(glob_command=True)
         self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
+
+    def test_commentary_phase_login_mismatch_api_mode_and_consent_status(self):
+        self.grant_codex()
+        self.fake_codex(message_phase="commentary")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=70).error, "no_result")
+        # API-key login does not satisfy signed-in ChatGPT mode
+        self.fake_codex(login_text="Logged in using an API key")
+        self.assertFalse(self.ok("doctor", "--json").result()["codex"]["available"])
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "auth_required")
+        # mode=api uses --forced-login-method api + OPENAI_API_KEY and consent status reflects trusted_repo_roots
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["backends"]["codex"] = {"enabled": True, "mode": "api", "trusted_repo_roots": [self.repo]}
+        self.settings(cfg)
+        folder = self.fake_codex(logged_in=False)
+        self.assertIn("via trusted_repo_roots", self.ok("consent", "status", "--backend", "codex").out)
+        ran = self.ok(*CODEX_REVIEW, OPENAI_API_KEY="sk-test-key")
+        self.assertEqual(ran.done["outcome"], "approved")
+        spawn = [c for c in self.codex_calls(folder) if c["event"] == "spawn"][-1]
+        self.assertEqual(spawn["argv"], ["app-server", "--stdio", "--forced-login-method", "api"])
 
     def test_foreign_thread_notification_and_startup_crash_and_stalled_write(self):
         self.grant_codex()

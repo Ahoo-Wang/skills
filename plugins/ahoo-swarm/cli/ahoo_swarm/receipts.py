@@ -75,10 +75,16 @@ def changed(a: dict, b: dict) -> bool:
 
 
 def _differ(a: dict, b: dict) -> set:
-    """The paths of which two states of a change make something else (including mode-only changes when recorded)."""
-    with_modes = all("new_mode" in c for subject in (a, b) for c in subject["changed"])
-    mark = (lambda c: (c["new_oid"] or "deleted", c.get("new_mode"))) if with_modes else (lambda c: c["new_oid"] or "deleted")
-    one, other = ({c["path"]: mark(c) for c in subject["changed"]} for subject in (a, b))
+    """The paths of which two states of a change differ in blob content."""
+    one, other = ({c["path"]: c["new_oid"] or "deleted" for c in subject["changed"]} for subject in (a, b))
+    return {path for path in {*one, *other} if one.get(path) != other.get(path)}
+
+
+def _differ_modes(a: dict, b: dict) -> set:
+    """The paths whose file mode differs between two states, when both subjects record modes."""
+    if not all("new_mode" in c for subject in (a, b) for c in subject["changed"]):
+        return set()
+    one, other = ({c["path"]: c.get("new_mode") for c in subject["changed"]} for subject in (a, b))
     return {path for path in {*one, *other} if one.get(path) != other.get(path)}
 
 
@@ -126,13 +132,17 @@ def closes(said: str | None, file: str, then: dict, by: dict, now: dict) -> bool
     """Whether what was `said` about the state `by` closes for the state `now` a finding in a file of the state `then`."""
     if said in (None, "open") or not changed(then, by) or not changed(then, now):
         return False
-    # Whatever else is different by now: code that went back to what it was brings back what was found in it.
-    mended = _differ(then, by)
-    kept = mended & _differ(then, now)
+    # Whatever else is different by now: code or mode that went back to what it was brings back what was found in it.
+    mended, modes = _differ(then, by), _differ_modes(then, by)
+    kept, kept_modes = mended & _differ(then, now), modes & _differ_modes(then, now)
     if file in mended:
         return file in kept
-    # It was settled elsewhere, or by a mode alone. A change of mind about the same code is for the user.
-    return said == "fixed" and (kept == mended if mended else not changed(by, now))
+    if file in modes:
+        return file in kept_modes
+    # It was settled elsewhere, or by a legacy mode-only change. A change of mind about the same code is for the user.
+    if mended or modes:
+        return said == "fixed" and kept == mended and kept_modes == modes
+    return said == "fixed" and not changed(by, now)
 
 
 def _is_settled(raised: dict, receipts: list, gone: set) -> bool:

@@ -427,6 +427,18 @@ class Findings(unittest.TestCase):
         s4["changed"][0].update(old_mode="100644", new_mode="100644")
         s4["changed"][1].update(old_mode="100644", new_mode="100644")
         self.assertTrue(self.open(history, s4))
+        # Restoring faulty blob content while changing file mode MUST reopen a content finding!
+        h2 = History()
+        c1 = subject(1, files=("script.sh",), blobs={"script.sh": 1})
+        c1["changed"][0].update(old_mode="100644", new_mode="100644")
+        c2 = subject(2, files=("script.sh",), blobs={"script.sh": 2})
+        c2["changed"][0].update(old_mode="100644", new_mode="100644")
+        c3 = subject(3, files=("script.sh", "README.md"), blobs={"script.sh": 1, "README.md": 3})
+        c3["changed"][0].update(old_mode="100644", new_mode="100755")
+        c3["changed"][1].update(old_mode="100644", new_mode="100644")
+        uid2 = h2.review(c1, outcome="changes_requested", findings=[finding(file="script.sh")])["body"]["finding_index"][0]["uid"]
+        h2.review(c2, mode="delta", dispositions={uid2: "fixed"})
+        self.assertTrue(self.open(h2, c3))
 
     def test_routine_codex_consent_is_destination_specific(self):
         history = History()
