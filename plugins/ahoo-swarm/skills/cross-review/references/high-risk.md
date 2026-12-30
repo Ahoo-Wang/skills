@@ -28,10 +28,10 @@ nothing. `verify` notes `independence: session_only` when both families wrote pa
 5. Run the gates.
 6. `verify`.
 
-All of this goes with `doctor`, `review`, `gate`, `verify`, `waive`, `consent` and `main-broken`, using Claude Code as the
-first reviewer and either Antigravity's blind critic or optional `--backend codex` (`openai` family, `read_boundary:
-machine`, requiring explicit `consent grant --backend codex`) as the second family. `scan` and `ship` (`ship-pr`) come in
-the next milestone.
+All of this goes with `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`, `consent` and
+`main-broken`, using Claude Code as the first reviewer and either Antigravity's blind critic or optional `--backend codex`
+(`openai` family, `read_boundary: machine`, requiring explicit `consent grant --backend codex`) as the second family. Once
+`verify` exits 0, deliver the branch with `scan` and `ship` (see the `ship-pr` skill).
 
 Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off (or
 set to the family `claude`) and Codex is not enabled in settings (and no second-family vote or waiver exists yet), it exits

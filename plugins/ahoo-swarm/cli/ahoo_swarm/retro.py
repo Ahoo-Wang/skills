@@ -157,14 +157,15 @@ def _estimate_usd(body: dict) -> tuple:
 
 
 def _dedup_costs(core: list) -> list:
-    """Return [(receipt, incremental_usd, is_estimated)] deduplicating implement continuation sessions (monotonic max)."""
+    """Return [(receipt, incremental_usd, is_estimated)] deduplicating reported cumulative implement session costs.
+    Partial-usage estimates come from a single run's own messages and are added in full without differencing."""
     by_session: dict = {}
     out = []
     for r in core:
         if r["kind"] not in ("review", "architect", "implement"):
             continue
         usd, est = _estimate_usd(r["body"])
-        if r["kind"] == "implement" and r["body"].get("session_id"):
+        if r["kind"] == "implement" and not est and r["body"].get("session_id"):
             sid = (r["repo_id"], r["body"]["session_id"])
             prev = by_session.get(sid, 0.0)
             if usd >= prev:
@@ -172,7 +173,7 @@ def _dedup_costs(core: list) -> list:
                 by_session[sid] = usd
             else:
                 delta = usd
-            out.append((r, round(delta, 6), est))
+            out.append((r, round(delta, 6), False))
         else:
             out.append((r, round(usd, 6), est))
     return out
@@ -192,22 +193,24 @@ def _partition_delivery(deliv: list) -> tuple:
     return shipped_by_pr, forge_out, human_defect
 
 
-def _shipped_flags(shipped_by_pr: dict, forge_out: dict, now_ns: int) -> tuple:
+def _shipped_flags(shipped_by_pr: dict, forge_out: dict, now_ns: int, known_open: set) -> tuple:
     updated = sum(1 for k, grp in shipped_by_pr.items()
-                  if len(grp) > 1 or (k in forge_out and (forge_out[k]["ship_update_count"] or 0) > 0))
-    unsynced = sum(1 for k, grp in shipped_by_pr.items() if k not in forge_out and now_ns - grp[0]["created_ns"] > HOUR_NS)
+                  if any(a["body"]["head_sha"] != b["body"]["head_sha"] for a, b in zip(grp, grp[1:]))
+                  or (k in forge_out and (forge_out[k]["ship_update_count"] or 0) > 0))
+    unsynced = sum(1 for k, grp in shipped_by_pr.items()
+                   if k not in forge_out and k not in known_open and now_ns - grp[0]["created_ns"] > HOUR_NS)
     overlaps = sum(1 for grp in shipped_by_pr.values()
                    if any((r["body"].get("overlap_count") or 0) > 0 or r["body"].get("overlap_waived") for r in grp))
     return updated, unsynced, overlaps
 
 
-def _delivery_metrics(deliv: list, now_ns: int) -> dict:
+def _delivery_metrics(deliv: list, now_ns: int, known_open: set | None = None) -> dict:
     shipped_by_pr, forge_out, human_defect = _partition_delivery(deliv)
     merged_keys = [k for k, b in forge_out.items() if b["terminal_state"] == "merged"]
     green_known = [b["first_push_green"] for b in forge_out.values() if b["first_push_green"] is not None]
     ci_known = [b["ci_real_failures"] for b in forge_out.values() if b["ci_real_failures"] is not None]
     matched_known = [b["first_ship_sha_matched"] for b in forge_out.values() if b["first_ship_sha_matched"] is not None]
-    updated_prs, unsynced, overlaps = _shipped_flags(shipped_by_pr, forge_out, now_ns)
+    updated_prs, unsynced, overlaps = _shipped_flags(shipped_by_pr, forge_out, now_ns, known_open or set())
     escaped = sum(1 for k in merged_keys if human_defect.get(k) is True)
     return {
         "shipped_prs": len(shipped_by_pr), "merged_prs": len(merged_keys),
@@ -434,7 +437,8 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
         deliv = [r for r in deliv_all if r["created_ns"] >= cutoff]
     else:
         core, deliv = core_all, deliv_all
-    delivery = _delivery_metrics(deliv, now)
+    known_open = {tuple(item) for item in (raw["sync"] or {}).get("open_prs", ())}
+    delivery = _delivery_metrics(deliv, now, known_open=known_open)
     spend = _spend_metrics(core, delivery["merged_prs"])
     backends_stats = _backend_metrics(core)
     convergence = _convergence_metrics(core, deliv, delivery["open_pr_overlap_rate"])

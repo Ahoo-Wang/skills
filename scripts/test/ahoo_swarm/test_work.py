@@ -42,6 +42,10 @@ emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "messa
 
 for rel, content in SCEN.get("writes", {}).items():
     full = os.path.join(os.getcwd(), rel)
+    emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+        "id": "msg_w_" + rel, "role": "assistant", "model": MODEL, "usage": SPENT,
+        "content": [{"type": "tool_use", "id": "tu_" + rel, "name": "Write", "input": {"file_path": full, "content": content}}],
+    }})
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w", encoding="utf-8") as handle:
         handle.write(content)
@@ -223,6 +227,38 @@ class WorkTests(sup.RepoCase):
         capped = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", rid)
         self.assertEqual(capped.code, 21)
         self.assertEqual(capped.error, "continuation_cap")
+
+    def test_implement_catches_gitignored_write_gitignored_env_secret_and_timeout_isolation(self):
+        self.trust()
+        self.commit("add gitignore", {".gitignore": ".env\nlocal.secret\n"})
+        contract = self.put("c-ign.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p-ign.md", "Edit src/app.py")
+
+        # F2: gitignored .env holding a secret blocks pre-disclosure BEFORE calling Claude!
+        env_file = self.put(os.path.join(self.repo, ".env"), "API_KEY=sk-ant-api03-" + "B" * 48 + "\n")
+        self.fake_work_claude(writes={"src/app.py": "ok\n"})
+        blocked = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(blocked.code, 20)
+        self.assertEqual(blocked.error, "pre_disclosure_secret")
+        self.assertEqual(len(self.calls()), 0)
+        os.unlink(env_file)
+
+        # F1: Write to gitignored path outside contract is caught via stream-json Write tool tracking!
+        self.fake_work_claude(writes={"local.secret": "out of scope ignored file\n"})
+        viol = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(viol.error, "scope_violation")
+        rec = self.receipts().of("implement")[-1]["body"]
+        self.assertTrue(rec["scope_violated"])
+        self.assertIn("local.secret", rec["violating_paths"])
+
+        # F6: Isolation violation on a timed-out run is recorded in reasons and blocks --continue-run!
+        self.fake_work_claude(tools=["Read", "Edit", "Write", "Bash"], sleep=5)
+        iso = self.swarm("implement", "--contract", contract, "--prompt", prompt, AHOO_SWARM_TEST_TIMEOUT="1")
+        self.assertEqual(iso.code, 124)
+        iso_rec = self.receipts().of("implement")[-1]
+        self.assertIn("isolation_violation", iso_rec["body"]["reasons"])
+        cont = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", iso_rec["id"])
+        self.assertEqual(cont.error, "isolation_violation")
 
 
 if __name__ == "__main__":

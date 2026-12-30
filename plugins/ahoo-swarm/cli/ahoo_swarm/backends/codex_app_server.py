@@ -62,6 +62,16 @@ def _is_readonly_sandbox(sandbox) -> bool:
     return isinstance(sandbox, dict) and sandbox.get("type") == "readOnly" and sandbox.get("networkAccess") in (None, False)
 
 
+OFFICIAL_ENDPOINTS = {
+    "chatgpt_base_url": frozenset(("https://chatgpt.com/backend-api", "https://chat.openai.com/backend-api")),
+    "openai_base_url": frozenset(("https://api.openai.com/v1",)),
+}
+
+
+def _is_official_url(key: str, value) -> bool:
+    return not isinstance(value, str) or not value.strip() or value.strip().rstrip("/").lower() in OFFICIAL_ENDPOINTS[key]
+
+
 def _config_routing_error(res) -> str | None:
     if not isinstance(res, dict) or not isinstance(res.get("config"), dict):
         return "config/read did not return a config object"
@@ -70,11 +80,11 @@ def _config_routing_error(res) -> str | None:
     if isinstance(provider, str) and provider.strip() and provider.strip() != "openai":
         return "codex model_provider is %s, not openai" % provider.strip()
     for key in ("openai_base_url", "chatgpt_base_url"):
-        if isinstance(cfg.get(key), str) and cfg[key].strip():
+        if not _is_official_url(key, cfg.get(key)):
             return "codex %s overrides the OpenAI endpoint" % key
     providers = cfg.get("model_providers") if isinstance(cfg.get("model_providers"), dict) else {}
     openai_cfg = providers.get("openai") if isinstance(providers.get("openai"), dict) else {}
-    if isinstance(openai_cfg.get("base_url"), str) and openai_cfg["base_url"].strip():
+    if not _is_official_url("openai_base_url", openai_cfg.get("base_url")):
         return "codex model_providers.openai.base_url overrides the OpenAI endpoint"
     return None
 

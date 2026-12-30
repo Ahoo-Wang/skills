@@ -230,6 +230,24 @@ class RetroTests(sup.RepoCase):
         self.assertIsNotNone(vc["delta"]["first_push_green_rate"])
         self.assertIsNotNone(vc["delta"]["usd_per_merged_pr"])
 
+    def test_continued_timeout_estimates_sum_in_full_and_confirmed_open_pr_not_unsynced(self):
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+        usage_p = {"input_tokens": 100000, "output_tokens": 10000, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+                   "num_turns": 3, "cost_estimated_from_partial": True}
+        # F4: Two timed-out runs in the same session both have partial estimates ($2.25 each -> $4.50 total, NOT $2.25!).
+        i1 = _impl_receipt(store, session_id="sess-tt", cost=None, outcome_val="timeout", created_ns=now - 2000, usage=usage_p)
+        _impl_receipt(store, session_id="sess-tt", cost=None, outcome_val="timeout", cont_idx=1, cont_from=i1, created_ns=now - 1000, usage=usage_p)
+        # F5: PR open > 1h confirmed OPEN by sync must NOT trigger unsynced_shipped_prs!
+        _shipped_and_outcome(store, sup.subject(77, branch="feat/open"), 77, write_outcome=False, created_ns=now - 3 * retro.HOUR_NS)
+        fake_sync = {"synced": 0, "already_terminal": 0, "still_open": 1,
+                     "open_prs": [(sup.REPO_ID, "github", "team/app", 77)], "receipts": [], "errors": []}
+        with mock.patch("ahoo_swarm.outcome.sync_outcomes", return_value=fake_sync):
+            rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(sync=True, strict=True), now_ns=now)
+        self.assertAlmostEqual(rep["spend"]["timeout_waste_usd"], 4.5, places=2)
+        self.assertEqual(rep["delivery"]["unsynced_shipped_prs"], 0)
+        self.assertNotIn("unsynced_shipped_prs", [a["code"] for a in rep["anomalies"]])
+
 
 if __name__ == "__main__":
     unittest.main()

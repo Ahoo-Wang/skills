@@ -15,7 +15,7 @@
   },
   {
     "date": "2026-12-30",
-    "skill": "ae6997fe9dee",
+    "skill": "3f428d8679cd",
     "change": "owner",
     "why": "Unify all M1-M4 commands under cli/swarm.py and document strictly read-only architect snapshots and contract-scoped implement (acceptEdits, no Bash, data-only requested_operations, unconditional post-run scope verification, and bounded --continue-run) in cross-review for M4.",
     "shown": "https://github.com/Ahoo-Wang/skills"

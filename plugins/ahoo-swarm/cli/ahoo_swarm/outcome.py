@@ -133,7 +133,7 @@ def _build_forge_outcome(key: tuple, group: list, info: forge.PrOutcomeInfo) -> 
     first = group[0]
     first_sha = first["body"]["head_sha"]
     matched = bool(info.head_sha and info.head_sha == first_sha)
-    updates = max(0, len(group) - 1)
+    updates = sum(1 for prev, curr in zip(group, group[1:]) if prev["body"]["head_sha"] != curr["body"]["head_sha"])
     first_commits = len((first.get("subject") or {}).get("commits") or ())
     post_open = max(0, info.commit_count - first_commits) if info.commit_count is not None else None
     return {
@@ -163,7 +163,7 @@ def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge 
         for r in ledger.of("outcome")
         if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")
     }
-    adapters, written, errors, still_open = {}, [], [], 0
+    adapters, written, errors, open_prs = {}, [], [], []
     for key, group in grouped.items():
         if key in terminal:
             continue
@@ -175,11 +175,11 @@ def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge 
             errors.append("PR #%d (%s): %s" % (pr_number, forge_name, error))
             continue
         if info.state == "OPEN":
-            still_open += 1
+            open_prs.append((store.repo_id, forge_name, forge_repo, pr_number))
             continue
         written.append(append_delivery(store, "outcome", None, _build_forge_outcome(key, group, info)))
-    return {"synced": len(written), "already_terminal": len(terminal), "still_open": still_open,
-            "receipts": written, "errors": errors}
+    return {"synced": len(written), "already_terminal": len(terminal), "still_open": len(open_prs),
+            "open_prs": open_prs, "receipts": written, "errors": errors}
 
 
 def _clean_opt(value: str | None) -> str | None:

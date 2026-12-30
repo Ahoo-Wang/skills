@@ -308,6 +308,13 @@ class CodexEndToEnd(CodexCase):
         self.fake_codex()
         self.assertIn("codex is enabled", self.ok("doctor", "--json").result()["host"])
 
+    def test_official_default_chatgpt_and_openai_urls_allowed_while_proxy_refused(self):
+        from ahoo_swarm.backends import codex_app_server
+        self.assertIsNone(codex_app_server._config_routing_error({"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/"}}))
+        self.assertIsNone(codex_app_server._config_routing_error({"config": {"openai_base_url": "https://api.openai.com/v1"}}))
+        self.assertIsNotNone(codex_app_server._config_routing_error({"config": {"chatgpt_base_url": "https://proxy.example.com/backend-api/"}}))
+        self.assertIsNotNone(codex_app_server._config_routing_error({"config": {"openai_base_url": "https://proxy.example.com/v1"}}))
+
 
 if __name__ == "__main__":
     unittest.main()

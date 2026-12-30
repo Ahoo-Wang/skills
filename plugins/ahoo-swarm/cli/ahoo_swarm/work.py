@@ -72,6 +72,7 @@ class _WorkStream:
         self.outside: dict = {}
         self.escaped: list = []
         self.written_outside: list = []
+        self.written_paths: set = set()
 
     def add(self, raw: bytes) -> None:
         try:
@@ -118,6 +119,8 @@ class _WorkStream:
             rel = claude_backend._inside(target, self.root)
             if rel is None or rel == ".git" or rel.startswith(".git/"):
                 self.written_outside.append("%s %s" % (name, target))
+            elif rel:
+                self.written_paths.add(rel)
         else:
             stray = claude_backend._stray(name, given, self.root)
             if stray:
@@ -187,6 +190,12 @@ def _check_model_effort(seen: _WorkStream, model: str | None, effort: str | None
     return issues
 
 
+def _isolation_problems(seen: _WorkStream, has_result: bool) -> list:
+    if not has_result and not (seen.init is not None or seen.escaped or seen.written_outside or (seen.tools - seen.allowed_tools)):
+        return []
+    return [("isolation_violation", msg) for msg in seen.isolation()]
+
+
 def _judge_stream(seen: _WorkStream, done: proc.Result, limits: tuple, label: str, req_model: str | None,
                   req_effort: str | None, exact_model: bool) -> tuple:
     """Return (problems, observed_model, observed_effort, cost_usd, usage)."""
@@ -195,18 +204,18 @@ def _judge_stream(seen: _WorkStream, done: proc.Result, limits: tuple, label: st
     raw_effort = (seen.init or {}).get("effort")
     effort = raw_effort if isinstance(raw_effort, str) else None
     cost = None
-    if len(seen.results) == 1:
+    has_result = len(seen.results) == 1
+    problems.extend(_isolation_problems(seen, has_result))
+    if has_result:
         res = seen.results[0]
         raw_cost = res.get("total_cost_usd")
         cost = raw_cost if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-        problems.extend(("isolation_violation", msg) for msg in seen.isolation())
         fail = claude_backend._failure(res)
         if fail:
             problems.append(fail)
         elif not problems:
             problems.extend(_check_model_effort(seen, model, effort, req_model, req_effort, exact_model))
     elif not problems:
-        problems.extend(("isolation_violation", msg) for msg in seen.isolation())
         problems.append(("no_result", "stream holds %d results instead of one" % len(seen.results)))
     if done.exit not in (0, None) and not problems:
         problems.append(("api_error", "claude exited with %d" % done.exit))
@@ -358,6 +367,8 @@ def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_
         raise SwarmError("usage", "cannot continue %s: contract changed since that run" % run_id)
     if pbody["scope_violated"]:
         raise SwarmError("scope_violation", "cannot continue %s: prior run violated contract scope" % run_id)
+    if "isolation_violation" in pbody.get("reasons", ()):
+        raise SwarmError("isolation_violation", "cannot continue %s: prior run had an isolation violation" % run_id)
     if not pbody["session_id"]:
         raise SwarmError("usage", "cannot continue %s: prior run recorded no session_id" % run_id)
     next_index = pbody["continuation_index"] + 1
@@ -425,7 +436,7 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     )
     applied_ops, op_violations, op_problems = _apply_requested_ops(contract, seen.output_text(), repo.root, can_apply=not problems)
     problems.extend(op_problems)
-    changed_paths = work_ops.diff_worktree_state(repo, pre_state)
+    changed_paths = sorted(set(work_ops.diff_worktree_state(repo, pre_state)) | seen.written_paths)
     violating = sorted({*op_violations, *(p for p in changed_paths if not contract.allows(p))})
     scope_violated = bool(violating)
     if scope_violated:

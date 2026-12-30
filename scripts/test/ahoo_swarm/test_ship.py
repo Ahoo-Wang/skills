@@ -460,6 +460,37 @@ class ShipTests(ShipRepoCase):
         self.assertEqual(len(ships), 1)
         self.assertEqual(ships[0]["body"]["merge_mode"], "auto_merge_failed")
 
+    def test_ship_accepts_codex_approval_when_repo_trusted_in_codex_settings(self):
+        # F3: ship._load_situation must propagate codex_enabled and codex_trusted just like verify.
+        repo, store = self.store()
+        subject = gitio.load_subject(repo, "main").data
+        run_id = base.new_id("s")
+        store.append("started", subject, {
+            "source": "cli", "mode": "blind", "backend": "codex", "destination": "openai:signed-in",
+            "authors": ["gemini"], "declared_risk": "routine", "effective_risk": "routine",
+            "requested_model": "gpt-6.3-astra", "requested_effort": "xhigh", "timeout_sec": 60,
+            "deadline_ns": base.now_ns() + 60 * 10**9, "view_path": "/tmp/v",
+            "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
+        }, receipt_id=run_id)
+        store.append("review", subject, {
+            "run_id": run_id, "source": "cli", "mode": "blind", "reviewed_from": subject["merge_base"],
+            "outcome": "approved", "reasons": [], "family": "openai", "observed_model": "gpt-6.3-astra",
+            "observed_effort": "xhigh", "read_evidence": "shell_heuristic", "read_boundary": "machine",
+            "observed_reads": [], "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []},
+            "report": sup.report("approved", files=[c["path"] for c in subject["changed"]]),
+            "finding_index": [], "cost_usd": None, "usage": None, "duration_ms": 100,
+            "cleanup": "confirmed", "log_path": None,
+        })
+        cfg = json.loads(json.dumps(sup.CONFIG))
+        cfg["backends"]["codex"] = {"enabled": True, "mode": "signed-in", "attended": True, "trusted_repo_roots": [self.repo]}
+        self.settings(cfg)
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+        plan = self.run_ship("ship", "--base", "main", "--title", "Codex routine", "--body-file", self.body_file,
+                             "--json", forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+        self.assertEqual(plan.code, 0, str(plan))
+        self.assertEqual(plan.result()["effective_risk"], "routine")
+
 
 if __name__ == "__main__":
     unittest.main()

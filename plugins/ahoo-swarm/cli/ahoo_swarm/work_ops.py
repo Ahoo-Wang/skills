@@ -232,28 +232,51 @@ def diff_worktree_state(repo: gitio.Repo, before: dict) -> list:
     return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
 
 
+SKIP_IGNORED_DIRS = frozenset((
+    "node_modules", ".venv", "venv", "target", "build", "dist", ".gradle", ".cache", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache",
+))
+
+
+def _ignored_files(repo_root: str) -> list:
+    """Gitignored files in the worktree (excluding large dependency/build directories) so .env/secrets are still scanned."""
+    code, raw, _ = gitio.attempt(repo_root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    if code != 0 or not raw:
+        return []
+    found = []
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        rel = gitio.text(entry)
+        if not SKIP_IGNORED_DIRS.intersection(rel.split("/")[:-1]):
+            found.append(rel)
+    return found
+
+
+def _read_scan_file(root: str, rel: str):
+    full = os.path.join(root, rel)
+    if not os.path.lexists(full) or os.path.islink(full) or not os.path.isfile(full):
+        return None
+    if os.lstat(full).st_size > MAX_SCAN_FILE:
+        return None
+    with open(full, "rb") as handle:
+        data = handle.read(MAX_SCAN_FILE)
+    return None if b"\0" in data[:8000] else data
+
+
 def _scan_worktree_files(repo: gitio.Repo):
-    """Yield (path, bytes) for tracked text files in HEAD plus dirty/untracked text files."""
+    """Yield (path, bytes) for tracked text files in HEAD plus dirty, untracked, and non-vendor gitignored files."""
     head = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    seen: set = set()
     if head:
         with gitio.Blobs(repo.root) as blobs:
             for entry in gitio.list_tree(repo.root, head):
-                seen.add(entry.path)
                 if entry.mode in ("120000", "160000") or entry.size is None or entry.size > MAX_SCAN_FILE:
                     continue
                 data = blobs.read(entry.oid)
                 if b"\0" not in data[:8000]:
                     yield entry.path, data
-    for rel in _porcelain_paths(repo.root):
-        full = os.path.join(repo.root, rel)
-        if not os.path.lexists(full) or os.path.islink(full) or not os.path.isfile(full):
-            continue
-        if os.lstat(full).st_size > MAX_SCAN_FILE:
-            continue
-        with open(full, "rb") as handle:
-            data = handle.read(MAX_SCAN_FILE)
-        if b"\0" not in data[:8000]:
+    for rel in sorted(set(_porcelain_paths(repo.root)) | set(_ignored_files(repo.root))):
+        data = _read_scan_file(repo.root, rel)
+        if data is not None:
             yield rel, data
 
 

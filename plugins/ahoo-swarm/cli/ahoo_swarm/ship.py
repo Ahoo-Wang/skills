@@ -136,12 +136,14 @@ def _load_situation(repo: gitio.Repo, store: receipts.Store, settings: dict, sub
     # Match review.Place.learn: filter to subject receipts that relate to this change before lineage computation.
     related = [r for r in ledger.receipts if r["subject"] is not None and receipts.relates(r["subject"], data)]
     landed = receipts.with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
-    host = settings["host"]
+    host, codex = settings["host"], settings.get("codex") or {}
     return policy.Situation(
         subject=data, receipts=ledger.receipts, states=ledger.states, corrupt=ledger.corrupt,
         floor=risk.diff_risk_floor(gitio.risk_changes(repo, subject), declared.high_risk_paths),
         declared=declared_risk, gates=declared.gates, config_oid=declared.oid,
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
+        codex_enabled=bool(codex.get("configured") and codex.get("enabled")),
+        codex_trusted=config.is_trusted(settings, *repo.trust_roots(), backend="codex"),
         delivered_ids=landed,
     )
 
@@ -157,8 +159,8 @@ def _evidence_ids(situation: policy.Situation) -> tuple:
 def _check_forge_repo_matches(push_url: str, forge_repo: str) -> None:
     if "://" not in push_url:
         return
-    path = urlsplit(push_url).path.strip("/")
-    if path and path.lower() != forge_repo.lower():
+    path, slug = urlsplit(push_url).path.strip("/").lower(), forge_repo.strip("/").lower()
+    if path and path != slug and not path.endswith("/" + slug):
         raise SwarmError("usage", "push URL repository %s does not match forge repository %s" % (path, forge_repo))
 
 
