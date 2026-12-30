@@ -142,6 +142,8 @@ class WorkTests(sup.RepoCase):
 
         call = self.calls()[-1]
         self.assertIn("acceptEdits", call["argv"])
+        self.assertIn("--safe-mode", call["argv"])
+        self.assertIn("--setting-sources", call["argv"])
         self.assertIn("Read,Grep,Glob,Edit,Write", call["argv"])
         self.assertNotIn("Bash", ",".join(call["argv"]))
         self.assertEqual(len(self.receipts().of("implement")), 1)
@@ -212,7 +214,7 @@ class WorkTests(sup.RepoCase):
 
         # Initial run (continuation_index=0), then 3 bounded continuations (1, 2, 3), 4th capped!
         r0 = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
-        rid = self.receipts().of("implement")[-1]["id"]
+        first_id = rid = self.receipts().of("implement")[-1]["id"]
         for step in (1, 2, 3):
             self.fake_work_claude(session_id="sess-chain-1", cost_usd=1.0 + step * 0.5)
             self.ok("implement", "--contract", contract, "--prompt", prompt, "--continue-run", rid, "--json")
@@ -227,6 +229,10 @@ class WorkTests(sup.RepoCase):
         capped = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", rid)
         self.assertEqual(capped.code, 21)
         self.assertEqual(capped.error, "continuation_cap")
+        # Repeating the original run_id cannot bypass the session-wide continuation cap!
+        repeat_capped = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", first_id)
+        self.assertEqual(repeat_capped.code, 21)
+        self.assertEqual(repeat_capped.error, "continuation_cap")
 
     def test_implement_catches_gitignored_write_gitignored_env_secret_and_timeout_isolation(self):
         self.trust()

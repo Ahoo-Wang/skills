@@ -443,7 +443,11 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     backends_stats = _backend_metrics(core)
     convergence = _convergence_metrics(core, deliv, delivery["open_pr_overlap_rate"])
     window = _union_window(core_all, now)
-    anomalies = _safety_alerts(window, len(raw["corrupt"])) + _operational_alerts(window, delivery, convergence, raw["global_active_runs"])
+    win_cutoff = min((r["created_ns"] for r in window), default=now - UNION_WINDOW_NS)
+    win_waivers = [r for r in core_all if r["kind"] == "waiver" and r["created_ns"] >= win_cutoff]
+    win_deliv = [r for r in deliv_all if r["created_ns"] >= win_cutoff]
+    win_convergence = _convergence_metrics(window + win_waivers, win_deliv, delivery["open_pr_overlap_rate"])
+    anomalies = _safety_alerts(window, len(raw["corrupt"])) + _operational_alerts(window, delivery, win_convergence, raw["global_active_runs"])
     result = {
         "scope": "global" if opts.all_repos else "repo",
         "repos_scanned": raw["repos_scanned"], "repos_excluded": raw["repos_excluded"],

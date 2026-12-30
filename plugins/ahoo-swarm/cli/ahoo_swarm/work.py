@@ -2,6 +2,8 @@ from __future__ import annotations
 # `architect` (strictly read-only .git-free snapshot) and `implement` (acceptEdits, no Bash, atomic data-only
 # requested_operations, unconditional post-run scope verification, and bounded --continue-run).
 
+import contextlib
+import fcntl
 import os
 import tempfile
 import time
@@ -240,7 +242,7 @@ def _build_claude_argv(binary: str, tools: tuple, mode: str, claude_cfg: dict, m
     if read_only:
         argv += ["--no-session-persistence", "--restricted", "--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none"]
     else:
-        argv += ["--permission-mode", "acceptEdits"]
+        argv += ["--safe-mode", "--setting-sources", "", "--permission-mode", "acceptEdits"]
         if resume_session:
             argv += ["--resume", resume_session]
     for flag, val in (("--model", model), ("--effort", effort)):
@@ -306,6 +308,27 @@ def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
     return path, sha256(data)
 
 
+@contextlib.contextmanager
+def _run_lock(store: receipts.Store, run_id: str):
+    """Hold a runs/<run_id>.lock for the lifetime of an architect/implement run so active_runs() counts it."""
+    store._make()
+    path = os.path.join(store.runs, run_id + ".lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _architect_prompt(inputs: dict) -> str:
+    text = inputs["prompt.md"].decode("utf-8", "replace").rstrip("\n") + "\n"
+    attached = sorted(name for name in inputs if name != "prompt.md")
+    if attached:
+        text += "\n## Attached inputs\n\n" + "".join("- `inputs/%s`\n" % name for name in attached)
+    return text
+
+
 def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder,
                   routing: config.Routing) -> tuple:
     """Run strictly read-only Claude architect on a .git-free snapshot and write an immutable `architect` receipt."""
@@ -325,11 +348,12 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     lease = view.Lease(run_id)
     try:
         subject, index = _architect_snapshot(repo, order, lease.path, run_id, settings, inputs)
-        prompt_text = inputs["prompt.md"].decode("utf-8", "replace")
+        prompt_text = _architect_prompt(inputs)
         argv = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, "architect", claude_cfg, req_model, req_effort, max_usd, read_only=True)
         log = _WorkLog(store.log_path(run_id), "architect")
-        done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
-                           data=prompt_text.encode("utf-8"), idle_sec=limits[1])
+        with _run_lock(store, run_id):
+            done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
+                               data=prompt_text.encode("utf-8"), idle_sec=limits[1])
         seen = _WorkStream(index.root, frozenset(ARCHITECT_TOOLS))
         with open(log.path, "rb") as handle:
             for line in handle:
@@ -371,7 +395,8 @@ def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_
         raise SwarmError("isolation_violation", "cannot continue %s: prior run had an isolation violation" % run_id)
     if not pbody["session_id"]:
         raise SwarmError("usage", "cannot continue %s: prior run recorded no session_id" % run_id)
-    next_index = pbody["continuation_index"] + 1
+    chain_count = sum(1 for r in ledger.of("implement") if r["body"].get("session_id") == pbody["session_id"])
+    next_index = max(pbody["continuation_index"] + 1, chain_count)
     if next_index > MAX_CONTINUATIONS:
         raise SwarmError("continuation_cap", "continuation cap (%d) reached for implement run %s" % (MAX_CONTINUATIONS, run_id))
     return pbody["session_id"], next_index
@@ -426,7 +451,8 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, "implement", claude_cfg, req_model, req_effort, max_usd,
                               resume_session=resume_session, read_only=False)
     log = _WorkLog(store.log_path(run_id), "implement")
-    done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], data=prompt_raw, idle_sec=limits[1])
+    with _run_lock(store, run_id):
+        done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], data=prompt_raw, idle_sec=limits[1])
     seen = _WorkStream(repo.root, frozenset(IMPLEMENT_TOOLS))
     with open(log.path, "rb") as handle:
         for line in handle:
