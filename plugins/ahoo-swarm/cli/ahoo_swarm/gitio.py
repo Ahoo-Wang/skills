@@ -242,11 +242,11 @@ def _is_taken(root: str, then: dict, tip: str) -> bool:
 
 
 def delivered(root: str, now: dict, receipts: list) -> frozenset:
-    """The ids of the receipts whose work the target had already when this change began. What comes after it on the same
-    branch is another change."""
-    about = [(r["id"], r["subject"]) for r in receipts if r["subject"] and r["subject"]["merge_base"] != now["merge_base"]]
+    """The ids of the receipts whose work the target has already, wherever this change began. What comes after it on the same
+    branch is another change. Nothing can have landed since for a state that began at the tip."""
+    about = [(r["id"], r["subject"]) for r in receipts if r["subject"] and r["subject"]["merge_base"] != now["target_tip"]]
     works = {(then["head_sha"], then["merge_base"]): then for _, then in about}
-    taken = {key for key, then in works.items() if _is_taken(root, then, now["merge_base"])}
+    taken = {key for key, then in works.items() if _is_taken(root, then, now["target_tip"])}
     return frozenset(name for name, then in about if (then["head_sha"], then["merge_base"]) in taken)
 
 

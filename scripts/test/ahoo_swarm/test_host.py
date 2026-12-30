@@ -159,6 +159,24 @@ class Host(RepoCase):
         self.bring()
         self.ok("verify")
 
+    def test_a_redesign_finds_its_place_among_as_many_findings_as_fit(self):
+        """None of them blocks, so one that does is added: with an id that no other has, and still no more than 200."""
+        self.export()
+        name = "redesign-%s-" % self.run_id[2:10]
+        minor = [finding(id_, "minor", "src/b.py") for id_ in (name + "1", *("F%d" % number for number in range(199)))]
+        ran = self.bring(code=10, verdict="redesign_required", findings=minor)
+        self.assertEqual(ran.done["outcome"], "redesign_required")
+        body = self.receipts().of("review")[0]["body"]
+        ids = [one["id"] for one in body["report"]["findings"]]
+        self.assertEqual(ids, [one["id"] for one in minor[:199]] + [name + "2"])
+        self.assertEqual([entry["id"] for entry in body["finding_index"] if entry["blocking"]], [name + "2"])
+        self.assertIn("The approach has to change", self.ok("verify", code=20).out)
+
+    def test_a_blank_name_of_a_model_is_none(self):
+        self.export()
+        self.bring(family=("--host-family", "gemini", "--host-model", " "))
+        self.assertIsNone(self.receipts().of("review")[0]["body"]["observed_model"])
+
     def test_where_it_may_be_written(self):
         for place in (self.tmp, os.path.join(self.repo, "view"), os.path.join(self.repo, ".git", "view"), os.path.join(self.tmp, "none", "view")):
             before = tree_hash(self.tmp)

@@ -43,6 +43,27 @@ class Run:
             self.descriptor = None
 
 
+def _marks(subject: dict) -> set:
+    """What two states have in common when the very same code is in both."""
+    own = {commit[key] for commit in subject["commits"] for key in ("sha", "patch_id")}
+    return (own | {subject["head_tree"], subject["patch_id"]}) - {None, "unbound"}
+
+
+def with_earlier_states(receipts: list, landed: frozenset, now: dict) -> frozenset:
+    """The ids in `landed`, and those of the receipts about the states before. A squash shows only the last state of a work; that
+    the others went into it is told by their commits, whose authors and dates stay, and by the order of the receipts. When this
+    change holds the landed code once more, what was found on the way there still counts."""
+    found, into = set(landed), set()
+    for receipt in reversed(receipts):
+        about = receipt["subject"]
+        keys = {commit["key"] for commit in about["commits"]}
+        if receipt["id"] in landed:
+            into |= set() if _marks(about) & _marks(now) else keys
+        elif keys and keys <= into:
+            found.add(receipt["id"])
+    return frozenset(found)
+
+
 def digest_of(receipt: dict) -> str:
     return sha256(canonical({key: value for key, value in receipt.items() if key != "digest"}))
 

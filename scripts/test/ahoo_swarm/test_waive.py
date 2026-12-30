@@ -259,6 +259,10 @@ class Commands(RepoCase):
         self.assertNotIn("hold:   gates_missing", self.ok("verify", code=20).out)
         declare("make", "test")
         self.assertIn("hold:   gates_missing", self.ok("verify", code=20).out)
+        self.confirmed(*WAIVE, "gates_missing", "--gate", "unit")
+        self.assertNotIn("hold:   gates_missing", self.ok("verify", code=20).out)
+        self.on_target({"other.txt": "o\n"})  # its gates are the same, and what the change will be merged with is not
+        self.assertIn("hold:   gates_missing", self.ok("verify", code=20).out)
 
     def test_what_cannot_be_waived_is_refused_before_anybody_is_asked(self):
         for args in (("corrupt_receipt",), ("run_cap",), ("rework_cap",), ("risk_floor",), ("active_review_in_flight",), ("pre_disclosure_secret",), ("nonsense",), ("open_blocking",), ("gates_missing",),

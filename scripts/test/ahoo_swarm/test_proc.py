@@ -182,10 +182,22 @@ class Lines(unittest.TestCase):
 class Talk(TempCase):
     CHILD = "import sys, time\nfor line in sys.stdin:\n    print('noise'); print('for ' + line.strip() + ' ' + 'z' * %d, flush=True)"
 
-    def talk(self, code, timeout=10.0):
+    def talk(self, code, timeout=10.0, **options):
         turns = [(name, lambda line, name=name: line.startswith(b"for " + name)) for name in (b"one", b"two")]
         with mock.patch.object(proc, "GRACE", FAST):
-            return proc.converse([sys.executable, "-B", "-c", code], self.tmp, dict(os.environ), turns, timeout)
+            return proc.converse([sys.executable, "-B", "-c", code], self.tmp, dict(os.environ), turns, timeout, **options)
+
+    def test_nobody_waits_for_a_child_that_has_ended(self):
+        """Before the first answer, after a line that is none, and between two answers."""
+        for code in ("pass", "import sys; sys.stdin.readline(); print('noise')", "import sys; print('for ' + sys.stdin.readline())"):
+            begun = time.monotonic()
+            error = self.assertRaisesCode("api_error", self.talk, code, 60.0)
+            self.assertIn("ended before it had answered", str(error))
+            self.assertLess(time.monotonic() - begun, 15, code)
+
+    def test_a_line_that_comes_in_pieces_is_not_the_end(self):
+        code = "import sys\nfor line in sys.stdin:\n    print('n' * 300000); print('for ' + line.strip(), flush=True)"
+        self.assertEqual(self.talk(code, limit=1000), [b"for one", b"for two"])
 
     def test_each_request_gets_its_answer_also_a_very_long_one(self):
         found = self.talk(self.CHILD % (4 * 2**20))

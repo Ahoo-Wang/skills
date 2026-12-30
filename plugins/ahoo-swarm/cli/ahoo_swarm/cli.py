@@ -146,7 +146,7 @@ def _import(args) -> review.Done:
     others = (args.author, args.base, args.risk, args.model, args.effort, args.task, args.contract, args.attach, args.prompt, args.delta)
     if any(others) or args.export_view:
         raise SwarmError("usage", "--import-host-report goes with --run, --host-family and --host-model, and nothing else")
-    return review.import_report(_place(), args.import_host_report, args.run, args.host_family, args.host_model)
+    return review.import_report(_place(), args.import_host_report, args.run, args.host_family, (args.host_model or "").strip() or None)
 
 
 def _review(args) -> tuple:

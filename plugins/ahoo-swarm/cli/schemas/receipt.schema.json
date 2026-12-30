@@ -60,7 +60,7 @@
    "outcome":{"type":"string","enum":["approved","changes_requested","redesign_required","invalid","backend_failed","timeout","interrupted"]},
    "reasons":{"type":"array","items":{"type":"string"}},
    "family":{"$ref":"#/$defs/family"},
-   "observed_model":{"type":["string","null"]},"observed_effort":{"type":["string","null"]},
+   "observed_model":{"type":["string","null"],"minLength":1},"observed_effort":{"type":["string","null"]},
    "read_evidence":{"type":"string","enum":["tool_exact","self_report","none"]},
    "observed_reads":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","ranges"],
     "properties":{"path":{"type":"string"},"ranges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":1}}}}}},

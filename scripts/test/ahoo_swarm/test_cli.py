@@ -155,6 +155,25 @@ class Review(RepoCase):
         self.ok(*REVIEW)
         self.ok("verify")
 
+    def test_the_next_change_after_a_squash_of_reworked_code(self):
+        """The target gets the last state alone: neither the finding of the first one nor the runs may come along."""
+        self.trust(review={"run_cap": 3})
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        mended = {"src/app.py": "def one():\n    return 3\n"}
+        self.commit("mended", mended)
+        self.fake_claude()
+        self.ok(*REVIEW, "--delta")
+        self.ok(*REVIEW)
+        self.ok("verify")
+        self.on_target(mended, message="squashed")
+        for start in ("main", "refs/remotes/origin/main"):  # from where the first one began, and from what was fetched
+            self.git("reset", "-q", "--hard", start)
+            self.commit("second", {"src/app.py": "def one():\n    return 22\n"})
+            self.assertIn("1 holds: review_missing", self.ok("verify", code=20).err, start)
+        self.ok(*REVIEW)
+        self.ok("verify")
+
     def test_how_a_backend_can_fail(self):
         self.trust(review={"run_cap": 50})
         for scenario, code, error, outcome in (
@@ -273,6 +292,16 @@ class Refused(RepoCase):
         out = self.ok("verify", code=20).out
         self.assertIn("ci: .github/workflows/ci.yml", out)
         self.assertIn("second_family_missing", out)
+
+    def test_the_user_can_do_without_the_second_vote(self):
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.trust(host={"enabled": False})
+        self.refuse("independent_reviewer_unavailable", 22)
+        self.confirmed("waive", "--hold", "second_family_missing", "--reason", REASON)
+        self.ok(*REVIEW)
+        self.assertIn("1 holds: gates_missing", self.ok("verify", code=20).err)
+        self.commit("more", {"b.txt": "b\n"})
+        self.assertEqual(self.ok(*REVIEW, code=22).error, "independent_reviewer_unavailable", "the waiver ends with its tree")
 
     def test_a_secret_in_whatever_would_leave(self):
         self.trust()

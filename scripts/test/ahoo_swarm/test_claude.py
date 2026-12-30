@@ -108,8 +108,6 @@ class Reads(Stream):
         nothing(lambda: self.read("diffs/0001.patch", error=True))
         nothing(lambda: self.read("diffs/0001.patch", how="nothing"))
         nothing(lambda: self.use("Read", file_path="diffs/0001.patch"))
-        nothing(lambda: self.read("/elsewhere/diffs/0001.patch"))
-        nothing(lambda: self.read("../view2/diffs/0001.patch"))
         nothing(lambda: self.read("diffs/0002.patch"))
         nothing(lambda: self.give(self.use("Grep", path="diffs/0001.patch"), "1\tx"))
         nothing(lambda: (self.use("Glob"), self.give("t99", "1\tx")))
@@ -188,6 +186,13 @@ class Reads(Stream):
             self.assertEqual(self.after(one, lambda: self.read("diffs/0001.patch", 1, lines)), [])
         self.assertEqual(self.after(change("run.sh", patch_lines=12, head=5, base=5), sides), [])
 
+    def test_the_mode_of_a_file_that_came_or_went_too(self):
+        for status, side in (("A", "files/run.sh"), ("D", "base/run.sh")):
+            for mode, expected in ((True, ["run.sh"]), (False, [])):
+                one = change("run.sh", status=status, patch_lines=12, head=5, base=5, mode=mode)
+                self.assertEqual(self.after(one, lambda: self.read(side, 1, 5)), expected, (status, mode))
+                self.assertEqual(self.after(one, lambda: self.read("diffs/0001.patch", 1, 12)), [])
+
     def test_a_deleted_file_through_its_patch(self):
         self.read("diffs/0001.patch")
         self.assertEqual(self.unread(change(status="D")), [])
@@ -202,6 +207,48 @@ class Reads(Stream):
     def test_ranges(self):
         self.assertEqual(merge([(5, 9), (1, 4), (20, 30), (22, 25)]), [[1, 9], [20, 30]])
         self.assertEqual(merge([]), [])
+
+
+class Outside(Stream):
+    """Where a tool looked. The snapshot is all that a reviewer may see."""
+
+    TOOLS = {"Read": "file_path", "Grep": "path", "Glob": "path"}
+
+    def look(self, name, place, error=False):
+        """The problems of a run that has read everything, and has used one tool besides."""
+        self.events = []
+        self.start()
+        self.read("diffs/0001.patch")
+        use = self.use(name, **({self.TOOLS[name]: place} if place is not None else {"pattern": "x"}))
+        if error is not None:
+            self.give(use, "1\tx", error=error)
+        self.end()
+        return self.codes()
+
+    def test_what_came_back_from_elsewhere_is_a_violation_and_what_was_refused_is_none(self):
+        for name in self.TOOLS:
+            for place in ("/etc/passwd", "..", "../view2/files", "files/../../x", self.view + "2/files", "~", "~/.ssh/config", os.path.dirname(self.view)):
+                self.assertEqual(self.look(name, place), ["isolation_violation"], (name, place))
+                self.assertEqual(self.result().problems[0][1], "it looked outside of the snapshot: %s %s" % (name, place))
+                self.assertEqual(self.look(name, place, error=True), [], (name, place))
+                self.assertEqual(self.look(name, place, error=None), [], "nothing came back")
+
+    def test_the_snapshot_itself_and_what_is_in_it(self):
+        for name in self.TOOLS:
+            for place in (".", "./", "files", "files/../base", "files/~", self.view, self.view + "/", os.path.join(self.view, "files"), "", None):
+                self.assertEqual(self.look(name, place), [], (name, place))
+        self.view = "/private/tmp/v"
+        for place in ("/tmp/v", "/tmp/v/files", "/private/tmp/v"):
+            self.assertEqual(self.look("Grep", place), [], place)
+        self.assertEqual(self.look("Grep", "/tmp/v2"), ["isolation_violation"])
+
+    def test_a_patch_from_elsewhere_is_not_read(self):
+        for place in ("/elsewhere/diffs/0001.patch", "../view2/diffs/0001.patch"):
+            self.events = []
+            self.start()
+            self.read(place)
+            self.end()
+            self.assertEqual(self.codes(), ["isolation_violation", "unread_files"])
 
 
 class Answers(Stream):
@@ -266,6 +313,17 @@ class Answers(Stream):
         self.assertEqual(self.codes(), [], "a helper of the session and the program itself are not the reviewer")
         self.use("Glob", model="claude-haiku-5-5")
         self.assertEqual(self.codes(), ["model_unconfirmed"])
+
+    def test_a_blank_name_confirms_no_model(self):
+        for name in ("", " ", "\t\n"):
+            self.assertEqual(self.judged(model=name), ["model_unconfirmed"], repr(name))
+            self.assertIsNone(self.result().model)
+            self.assertEqual(self.judged(model=name, asked="opus"), ["model_unconfirmed"], repr(name))
+            self.judged()
+            self.use("Glob", model=name)
+            self.assertEqual(self.codes(), ["model_unconfirmed"], "somebody else has answered as well, and nobody knows who")
+        self.judged(model=" %s " % MODEL)
+        self.assertEqual(self.result().model, MODEL)
 
     def test_names_of_models(self):
         for name in ("claude-opus-5-6-20261001", "us.anthropic.claude-opus-5-6-20261001-v1:0", "claude-opus-5-6@20261001", "claude-opus-5-6[1m]",

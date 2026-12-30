@@ -5,6 +5,7 @@ from _support import REASON, History, TempCase, finding, oid, subject, uid_of
 
 from ahoo_swarm import policy
 from ahoo_swarm.policy import Situation, evaluate, prelaunch, relates
+from ahoo_swarm.receipts import with_earlier_states
 
 UNIT = {"argv": ["npm", "test"], "required_for": "all"}
 SLOW = {"argv": ["npm", "run", "e2e"], "required_for": "high"}
@@ -79,6 +80,45 @@ class Lineage(unittest.TestCase):
         # The same code once more brings back what was found in it.
         self.assertIn("open_blocking", holds(history, subject(1, base=200), delivered_ids=landed))
 
+    def reworked(self, settled=True):
+        """A finding, and a commit on top after which all was approved: that state alone is what a squash brings to the target."""
+        history, first = History(), subject(1)
+        mended = subject(2, commits=first["commits"] + subject(2)["commits"])
+        uid = history.review(first, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        if settled:
+            history.review(mended, mode="delta", dispositions={uid: "fixed"})
+        history.review(mended)
+        landed = frozenset(r["id"] for r in history.receipts if r["subject"] is mended)
+        return history, landed, lambda about: holds(history, about, delivered_ids=with_earlier_states(history.receipts, landed, about))
+
+    def test_what_was_found_on_the_way_to_a_squash_stays_behind_with_it(self):
+        history, landed, after = self.reworked()
+        second = subject(5, base=200)
+        self.assertIn("open_blocking", holds(history, second, delivered_ids=landed), "by the landed state alone nobody knows that it was settled")
+        self.assertEqual(after(second), ["review_missing"])
+        behind = with_earlier_states(history.receipts, landed, second)
+        self.assertEqual(prelaunch(situation(history, second, run_cap=1, delivered_ids=behind), "cli"), "routine", "nor do its runs count")
+
+    def test_an_amend_of_what_has_landed_is_the_next_change(self):
+        """Its commit has the author and the date of the one that landed, but its receipts came later."""
+        history, _, after = self.reworked()
+        key = subject(1)["commits"][0]["key"]
+        third, fourth = (subject(tree, base=200, commits=[{"sha": oid(1000 + tree), "patch_id": oid(5000 + tree), "key": key}]) for tree in (6, 7))
+        self.assertEqual(after(third), ["review_missing"])
+        history.review(third, outcome="changes_requested", findings=[finding("F2")])
+        self.assertEqual(after(fourth), ["open_blocking", "review_missing"])
+
+    def test_the_landed_code_once_more_and_a_part_that_did_not_land(self):
+        history, _, after = self.reworked(settled=False)
+        self.assertNotIn("open_blocking", after(subject(5, base=200)))
+        self.assertIn("open_blocking", after(subject(2, base=200, head=9)), "it was taken back on the target, and comes again as it was")
+        # Two commits were reviewed, and only the first of them went out.
+        history, both = History(), subject(1)["commits"] + subject(2)["commits"]
+        history.review(subject(3, commits=both), outcome="changes_requested", findings=[finding()])
+        history.review(subject(1))
+        now, landed = subject(5, base=200), frozenset(r["id"] for r in history.receipts[2:])
+        self.assertIn("open_blocking", holds(history, now, delivered_ids=with_earlier_states(history.receipts, landed, now)))
+
 
 class Votes(unittest.TestCase):
     """What has to approve, by the risk and the authors."""
@@ -141,6 +181,29 @@ class Votes(unittest.TestCase):
         self.check([], {"not_checked": ({"surface": "the build", "reason": "no shell", "material": False},)})
         self.check([], {"not_checkable": ("logo.png",)}, {})
         self.check([], {}, {"not_checkable": ("logo.png",)})
+
+    def test_a_waiver_of_a_gap_ends_with_the_next_approval_that_has_one(self):
+        history = History()
+        history.review(subject(1), not_checkable=("logo.png",))
+        history.waive(subject(1), "coverage_gap")
+        self.assertEqual(holds(history, subject(1)), [])
+        history.review(subject(1), not_checked=({"surface": "the schema", "reason": "absent", "material": True},))
+        self.assertEqual(holds(history, subject(1)), ["coverage_gap"], "nobody has shown this one to the user")
+        history.waive(subject(1), "coverage_gap")
+        self.assertEqual(holds(history, subject(1)), [])
+
+    def test_a_waiver_of_a_gap_is_for_each_vote_by_itself(self):
+        for later in ((), ({"surface": "the schema", "reason": "absent", "material": True},)):
+            history = History()
+            history.review(subject(1), not_checkable=("logo.png",))
+            history.gate(subject(1))
+            history.waive(subject(1), "coverage_gap")
+            history.review(subject(1), source="host", not_checked=later)
+            found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})).holds
+            self.assertEqual([hold.code for hold in found], ["coverage_gap"] if later else [], "a later vote without a gap takes nothing back")
+            for hold in found:
+                self.assertIn("the schema", hold.text)
+                self.assertNotIn("logo.png", hold.text, "that one was let go")
 
     def test_the_risk_is_the_highest_that_anybody_said(self):
         history = History()
@@ -298,6 +361,14 @@ class Gates(unittest.TestCase):
         self.check([], {"outcome": "failed"}, {"scope": "merged"})
         self.check([], {"outcome": "failed", "scope": "merged", "about": subject(1, tip=150)}, {}, about=subject(1, tip=160))
 
+    def test_a_merge_from_another_base_is_another_merge(self):
+        """The same tree onto the same target, but what the two have in common decides what comes out."""
+        now, other = subject(1, tip=150), subject(1, base=90, tip=150)
+        self.check([], {"scope": "merged", "about": now}, about=now)
+        self.check(["unit"], {"scope": "merged", "about": other}, about=now, text="did not run")
+        self.check([], {"scope": "merged", "outcome": "failed", "about": other}, {}, about=now)
+        self.check(["unit"], {"scope": "merged", "about": other}, {}, about=now, floor=HIGH, gates={"unit": UNIT}, text="run it with --merged")
+
     def test_high_risk_needs_all_of_them_on_what_will_be_merged(self):
         slow = {"name": "slow", "argv": ("npm", "run", "e2e")}
         self.check(["slow"], {}, floor=HIGH)
@@ -335,6 +406,14 @@ class Gates(unittest.TestCase):
         self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["gates_missing"], "there are gates now")
         history.receipts[-1]["body"].pop("config_oid")  # one of the first version did not say it
         self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["gates_missing"])
+
+    def test_a_waiver_of_a_gate_ends_when_the_target_moves(self):
+        """Its .ahoo-swarm.json is the same as before, and what the change will be merged with is not."""
+        history = History()
+        history.review(subject(1))
+        history.waive(subject(1, tip=150), "gates_missing", gates=["unit"])
+        self.assertEqual(holds(history, subject(1, tip=150), gates={"unit": UNIT}), [])
+        self.assertEqual(holds(history, subject(1, tip=160), gates={"unit": UNIT}), ["gates_missing"])
 
 
 class Others(unittest.TestCase):
@@ -477,6 +556,16 @@ class Prelaunch(TempCase):
                 self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, now, "cli")
                 history.review(subject(1), source="host")
             self.assertEqual(prelaunch(now, "cli"), "high")
+
+    def test_the_user_can_let_the_second_vote_go(self):
+        for family in (None, "claude"):
+            history = History()
+            now = situation(history, subject(1), floor=HIGH, host_family=family)
+            self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, now, "cli")
+            history.waive(subject(1), "second_family_missing")
+            self.assertEqual(prelaunch(now, "cli"), "high")
+            for other in (amended(2), subject(1, target="refs/remotes/origin/dev")):
+                self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, situation(history, other, floor=HIGH, host_family=family), "cli")
 
 
 if __name__ == "__main__":

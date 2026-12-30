@@ -1,6 +1,7 @@
 from __future__ import annotations
 # The snapshot that a reviewer gets: the bytes of the commits, without a repository, a link or anything that runs.
 
+import contextlib
 import fcntl
 import json
 import os
@@ -27,7 +28,7 @@ SPARE = 256 * 1024 * 1024
 STALE_SECONDS = 3600
 LISTED = 200  # unchanged files that index.json names as not checkable
 LFS = b"version https://git-lfs.github.com/spec/"
-LINK, MODULE = "120000", "160000"
+EXECUTABLE, LINK, MODULE = "100755", "120000", "160000"
 # What Git takes out of a name before it compares it with .git, because HFS+ does.
 IGNORABLE = frozenset(map(chr, (*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF)))
 FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -154,6 +155,13 @@ def split_patch(patch: bytes, raw) -> list:
     return found
 
 
+def _has_mode_to_see(change: gitio.RawChange) -> bool:
+    """Whether the patch alone shows a mode that matters: nothing in files/ and base/ is executable, whatever it was."""
+    if change.status == "M":
+        return change.old_mode != change.new_mode
+    return EXECUTABLE == {"A": change.new_mode, "D": change.old_mode}.get(change.status)
+
+
 def _reason_of(new: Side, old: Side, patch: bytes) -> str | None:
     if new.reason or old.reason:
         return new.reason or old.reason
@@ -225,14 +233,17 @@ class Exporter:
     def _patches(self, wanted: list) -> dict:
         """{path: patch} of these files alone: of the others git would write out every byte as text, for nobody."""
         # --text: no attribute in the change hides its own diff. And a Mac must not spell the names in its own way.
-        call = ("-c", "core.precomposeunicode=false", "diff", *gitio.DIFF_FLAGS, "-U10", "--text", self.subject.base, self.subject.head)
-        found = {}
-        for part in _in_parts(wanted):
-            names = set(part)
-            # The name of a file that became a directory stands for all that is in there as well.
-            about = [change for change in self.subject.raw if names.intersection(_prefixes(change.path))]
-            patch = gitio.git(self.repo.root, *call, "--", *part, extra=gitio.LITERAL)
-            found.update(zip((change.path for change in about), split_patch(patch, about)))
+        call = ("-c", "core.precomposeunicode=false", "diff", *gitio.DIFF_FLAGS, "-U10", "--text")
+        # The name of a file that a directory replaced, or that replaced one, stands for all that is in there as well. That has
+        # always the other status: what is below a deleted file was added, and the other way round.
+        folders = {prefix for change in self.subject.raw for prefix in _prefixes(change.path)[:-1]}
+        changes, groups, found = {change.path: change for change in self.subject.raw}, {}, {}
+        for path in wanted:
+            groups.setdefault(("--diff-filter=" + changes[path].status,) if path in folders else (), []).append(path)
+        for only, paths in groups.items():
+            for part in _in_parts(paths):
+                patch = gitio.git(self.repo.root, *call, *only, self.subject.base, self.subject.head, "--", *part, extra=gitio.LITERAL)
+                found.update(zip(part, split_patch(patch, [changes[path] for path in part])))
         return found
 
     def _changes(self, heads: dict, bases: dict) -> list:
@@ -248,7 +259,7 @@ class Exporter:
                 self._write(name, patch)
             found.append((ViewChange(
                 change.path, change.status, name if has_patch else None, _count(patch) if has_patch else 0,
-                _count(new.data), _count(old.data), reason, change.status == "M" and change.old_mode != change.new_mode,
+                _count(new.data), _count(old.data), reason, _has_mode_to_see(change),
             ), new.target or old.target))
         return found
 
@@ -331,9 +342,13 @@ class Lease:
         os.mkdir(self.path, 0o700)
 
     def release(self) -> None:
-        shutil.rmtree(self.path, ignore_errors=True)
-        os.unlink(self.path + ".lock")
-        os.close(self.descriptor)
+        """However this goes, the lock is let go, and an error on the way here stays the one that is told."""
+        try:
+            shutil.rmtree(self.path, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                os.unlink(self.path + ".lock")
+        finally:
+            os.close(self.descriptor)
 
 
 def sweep() -> None:
@@ -347,7 +362,7 @@ def sweep() -> None:
             continue
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if time.time() - os.stat(path + ".lock").st_mtime > STALE_SECONDS:
+            if time.time() - os.fstat(descriptor).st_mtime > STALE_SECONDS:  # of the file that is locked, whatever has its name now
                 shutil.rmtree(path, ignore_errors=True)
                 os.unlink(path + ".lock")
         except OSError:

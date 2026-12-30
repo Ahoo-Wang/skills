@@ -189,7 +189,8 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --r
 ```
 
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
-takes `--gate ID`. A waiver of a gate ends when the target declares its gates anew.
+takes `--gate ID`. A waiver of a gate ends when the target moves, and one of `coverage_gap` with a later approval that has a
+gap itself.
 
 ## Never do
 

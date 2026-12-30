@@ -1,4 +1,5 @@
 import sys; sys.dont_write_bytecode = True
+import fcntl
 import json
 import os
 import stat
@@ -35,6 +36,20 @@ class ViewCase(RepoCase):
 
     def gaps(self, material=True):
         return {gap["path"]: gap["reason"] for gap in self.index["not_checkable"] if gap["material"] == material}
+
+    def diffs_of_export(self):
+        """Export, and give [(paths, output)] of each call of git that writes patches."""
+        calls, run = [], gitio.git
+
+        def git(root, *args, **options):
+            out = run(root, *args, **options)
+            if "--text" in args:
+                calls.append((args[args.index("--") + 1:], out))
+            return out
+
+        with mock.patch.object(gitio, "git", git):
+            self.export()
+        return calls
 
     def tree(self, entries, parent="refs/remotes/origin/main"):
         """HEAD with a tree that no worktree could hold: {path: (mode, bytes or an id)}, on top of what the target has."""
@@ -157,19 +172,9 @@ class Snapshot(ViewCase):
         """With --text a binary file of 6 MB comes out as text, only to be thrown away."""
         os.symlink("x", os.path.join(self.repo, "link"))
         self.commit("assets", {"video.bin": b"\0\1\2\n" * (2 * 1024 * 1024), "logo.png": b"\0\n" * 4, "model.dat": "version https://git-lfs.github.com/spec/v1\n"})
-        calls, run = [], gitio.git
-
-        def git(root, *args, **options):
-            out = run(root, *args, **options)
-            if "--text" in args:
-                calls.append((args[args.index("--") + 1:], len(out)))
-            return out
-
-        with mock.patch.object(gitio, "git", git):
-            self.export()
-        [(paths, size)] = calls
+        [(paths, patch)] = self.diffs_of_export()
         self.assertEqual(sorted(paths), ["model.dat", "old.txt", "src/app.py", "src/new.py"])
-        self.assertLess(size, 4096)
+        self.assertLess(len(patch), 4096)
         self.assertEqual(self.gaps(), {"link": "symlink", "logo.png": "binary", "model.dat": "lfs", "video.bin": "too_large"})
 
     def test_many_paths_go_to_git_in_parts(self):
@@ -188,6 +193,19 @@ class Snapshot(ViewCase):
         self.assertEqual({change.path: change.mode_changed for change in view.load_index(self.root).changed}, found)
         patch = next(row["patch"] for row in self.index["changed"] if row["path"] == "run.sh")
         self.assertIn(b"old mode 100644\nnew mode 100755\n", self.read(patch))
+
+    def test_the_mode_of_a_file_that_comes_or_goes_is_told(self):
+        self.put(os.path.join(self.repo, "gone.sh"), "#!/bin/sh\n", 0o755)
+        self.commit("tool")
+        self.publish()
+        os.unlink(os.path.join(self.repo, "gone.sh"))
+        self.put(os.path.join(self.repo, "new.sh"), "#!/bin/sh\n", 0o755)
+        self.commit("tools", {"plain.txt": "x\n", "run.sh": None})
+        self.assertEqual({change.path: change.mode_changed for change in self.export().changed},
+                         {"gone.sh": True, "new.sh": True, "plain.txt": False, "run.sh": False})
+        patches = {row["path"]: self.read(row["patch"]) for row in self.index["changed"]}
+        self.assertIn(b"\ndeleted file mode 100755\n", patches["gone.sh"])
+        self.assertIn(b"\nnew file mode 100755\n", patches["new.sh"])
 
 
 class NotCheckable(ViewCase):
@@ -256,6 +274,31 @@ class NotCheckable(ViewCase):
         for path, row in rows.items():
             self.assertTrue(self.read(row["patch"]).startswith(b"diff --git a/%s b/" % path.encode()), path)
 
+    def test_the_name_of_a_file_does_not_bring_what_is_below_it(self):
+        """A file gives way to a directory with much that nobody can read, and comes back. git takes its name for all of that."""
+        def check(status, below, expected):
+            calls = self.diffs_of_export()
+            self.assertEqual(sorted(path for paths, _ in calls for path in paths), ["assets", "assets.md", "assets/a.txt"])
+            self.assertLess(sum(len(out) for _, out in calls), 2048)
+            self.assertEqual(self.gaps(), {"assets/big.txt": "too_large", "assets/logo.png": "binary"})
+            rows = {row["path"]: row for row in self.index["changed"]}
+            self.assertEqual({path: row["status"] for path, row in rows.items()}, {
+                "assets": status, "assets.md": below, "assets/a.txt": below, "assets/big.txt": below, "assets/logo.png": below})
+            self.assertEqual(self.read(rows["assets"]["patch"]).decode(), "diff --git a/assets b/assets\n%s\\ No newline at end of file\n" % expected)
+            self.assertEqual(rows["assets"]["patch_lines"], 9)
+            self.assertTrue(self.read(rows["assets/a.txt"]["patch"]).startswith(b"diff --git a/assets/a.txt b/assets/a.txt\n"))
+
+        self.commit("file", {"assets": "one\ntwo"})
+        self.publish()
+        blob, none = self.git("rev-parse", "HEAD:assets"), "0" * 40
+        os.unlink(os.path.join(self.repo, "assets"))
+        self.commit("directory", {"assets/big.txt": "x\n" * 3 * 1024 * 1024, "assets/logo.png": b"\0\n" * 4, "assets/a.txt": "a\n", "assets.md": "m\n"})
+        check("D", "A", "deleted file mode 100644\nindex %s..%s\n--- a/assets\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n" % (blob, none))
+        self.publish()
+        self.git("rm", "-q", "-r", "assets", "assets.md")
+        self.commit("file again", {"assets": "one\ntwo"})
+        check("A", "D", "new file mode 100644\nindex %s..%s\n--- /dev/null\n+++ b/assets\n@@ -0,0 +1,2 @@\n+one\n+two\n" % (none, blob))
+
     def test_a_submodule_that_moves(self):
         self.git("update-index", "--add", "--cacheinfo", "160000,%s,sub" % self.git("rev-parse", "main"))
         self.git("commit", "-q", "-m", "sub")
@@ -323,6 +366,35 @@ class Leases(ViewCase):
         self.assertEqual([os.path.isdir(lease.path) for lease in (alive, left, fresh)], [True, False, True])
         alive.release()
         self.assertEqual(sorted(os.listdir(view.views_dir())), [os.path.basename(fresh.path), os.path.basename(fresh.path) + ".lock"])
+
+    def test_the_age_is_that_of_the_file_that_is_locked(self):
+        """Right after the lock was taken another file has its name: an old one says nothing about the view that is there."""
+        lease, flock = view.Lease("s-" + "1" * 16), fcntl.flock
+        os.close(lease.descriptor)
+        old = time.time() - 2 * view.STALE_SECONDS
+
+        def swap(descriptor, how):
+            flock(descriptor, how)
+            os.utime(self.put("other", ""), (old, old))
+            os.replace(os.path.join(self.tmp, "other"), lease.path + ".lock")
+
+        with mock.patch.object(view.fcntl, "flock", swap):
+            view.sweep()
+        self.assertTrue(os.path.isdir(lease.path))
+
+    def test_a_lease_ends_also_when_its_lock_cannot_be_deleted(self):
+        gone, kept = view.Lease("s-" + "1" * 16), view.Lease("s-" + "2" * 16)
+        os.unlink(gone.path + ".lock")
+        gone.release()
+        with self.assertRaisesRegex(ValueError, "what went wrong before"):
+            try:
+                raise ValueError("what went wrong before")
+            finally:
+                with mock.patch.object(view.os, "unlink", side_effect=PermissionError):
+                    kept.release()
+        for lease in (gone, kept):
+            self.assertRaises(OSError, os.fstat, lease.descriptor)
+            self.assertFalse(os.path.exists(lease.path))
 
     def test_the_directory_of_views_has_to_be_our_own(self):
         os.chmod(os.path.dirname(view.views_dir()), 0o755)

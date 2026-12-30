@@ -93,6 +93,11 @@ class Schemas(unittest.TestCase):
         body = dict(self.receipt()["body"], more=1)
         self.assertNotEqual(schema.check(self.receipt(body=body), "receipt.schema.json"), [])
 
+    def test_the_model_that_answered_has_a_name_or_is_unknown(self):
+        form = schema.load("receipt.schema.json")["$defs"]["review"]["properties"]["observed_model"]
+        for value, fits in (("claude-opus-5-6", True), (None, True), ("", False), (1, False)):
+            self.assertEqual(wrong(value, form) == [], fits, value)
+
     def test_a_report_that_is_whole_fits_and_one_that_is_not_does_not(self):
         good = report("changes_requested", [finding()], {"f-" + "a" * 12: "fixed"}, [{"surface": "x", "material": True, "reason": ""}])
         self.assertEqual(schema.check(good, "report.schema.json"), [])

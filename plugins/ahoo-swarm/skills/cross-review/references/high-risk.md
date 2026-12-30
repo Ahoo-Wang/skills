@@ -32,7 +32,8 @@ All of this goes with the commands of M1: `doctor`, `review`, `gate`, `verify`, 
 commands `scan` and `ship` (`ship-pr`), and an optional Codex backend that could give a vote, come in later milestones.
 
 Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off, or
-set to the family `claude`, it exits 22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk.
+set to the family `claude`, it exits 22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk. When
+the user waives `second_family_missing` for this tree, the CLI reviews it all the same.
 
 ## The critic of the host
 
@@ -80,7 +81,8 @@ the server, with branch protection and required checks.
   that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent: then
   ask again. A command that takes its words from a variable is never confirmed.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
-- A waiver of `gates_missing` is for the gates as the target declares them now. When its `.ahoo-swarm.json` changes, they
-  hold again.
+- A waiver of `gates_missing` is for the target as it is now. When that moves they hold again, whether its
+  `.ahoo-swarm.json` has changed or not.
+- A waiver of `coverage_gap` is for the approvals that are there. One that comes later, and has a gap itself, holds again.
 - `corrupt_receipt` and `active_review_in_flight` cannot be waived, and neither can a secret that would leave with the
   snapshot. A false alarm goes into the allowlist, see [backends.md](./backends.md#secrets).

@@ -255,6 +255,18 @@ class Delivered(RepoCase):
             with self.subTest(name):
                 self.check([True, False], first, self.now())
 
+    def test_a_squash_that_the_next_change_does_not_stand_on(self):
+        """The branch began anew where the first change had begun. What the target has shows only at its tip."""
+        self.commit("more", {"src/b.py": "b\n"})
+        first = self.now()
+        self.land(("merge", "-q", "--squash", "feat/x"), ("commit", "-q", "-m", "all of it"))
+        self.git("reset", "-q", "--hard", "main")
+        self.commit("next", {"src/app.py": "def one():\n    return 9\n"})
+        self.assertEqual(self.now()["merge_base"], first["merge_base"])
+        self.assertNotIn(first["patch_id"], ["unbound", *(commit["patch_id"] for commit in first["commits"])], "only the change as a whole landed")
+        self.check([True, False], first, self.now())
+        self.check([False], dict(first, patch_id="unbound"))
+
     def test_what_did_not_land(self):
         first = self.now()
         self.commit("more", {"src/app.py": "def one():\n    return 3\n"})

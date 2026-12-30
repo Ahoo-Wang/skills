@@ -30,7 +30,7 @@ class Situation:
     config_oid: str | None = None
     run_cap: int = 8
     host_family: str | None = "gemini"  # None when the host does not review
-    delivered_ids: frozenset = frozenset()  # receipts of work that the target had already when this change began
+    delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
 
 
 @dataclass(frozen=True)
@@ -88,9 +88,7 @@ class Lineage:
         self.now, self.situation = situation.subject, situation
         about = [r for r in situation.receipts if r["subject"] is not None]
         self.all = [r for r in about if relates(r["subject"], self.now, r["id"] in situation.delivered_ids)]
-        self.started = [r for r in self.all if r["kind"] == "started"]
-        self.reviews = [r for r in self.all if r["kind"] == "review"]
-        self.waivers = [r for r in self.all if r["kind"] == "waiver"]
+        self.started, self.reviews, self.waivers = ([r for r in self.all if r["kind"] == kind] for kind in ("started", "review", "waiver"))
         self.authors = {family for run in self.started for family in run["body"]["authors"]}
 
     def same_tree(self, receipt: dict) -> bool:
@@ -211,18 +209,20 @@ def _best(votes: list):
 
 
 def _review_holds(line: Lineage, risk: str):
+    """What is missing of the votes, but for what the user has waived."""
     first = _best(line.first_votes(risk))
     if line.partial() and not line.waived("partial_review") and not first:
         yield Hold("partial_review", "this tree was approved, but for a change that began elsewhere; review the whole change")
-    if not first:
+    if not first and not line.waived("review_missing"):
         wanted = "a fresh blind review by the CLI" + ("" if risk == "high" else ", or by a host of another family than the authors")
         yield Hold("review_missing", "nothing approves this very tree yet; it needs %s" % wanted)
     second = None
     if risk == "high":
         second = _best(line.second_votes(first["body"]["family"] if first else "claude"))
-        if not second:
+        if not second and not line.waived("second_family_missing"):
             yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models")
-    gaps = sorted({gap for vote in (first, second) if vote for gap in _gaps(vote)})
+    # A waiver is about the gaps that the user was shown, and not about those of an approval that came after it.
+    gaps = sorted({gap for vote in (first, second) if vote and not line.waived("coverage_gap", vote["created_ns"]) for gap in _gaps(vote)})
     if gaps:
         yield Hold("coverage_gap", "the approval says nothing about: %s" % "; ".join(gaps))
 
@@ -237,10 +237,10 @@ def _notes_on_votes(line: Lineage, risk: str):
 def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
     """(runs on the merge with the target as it is, runs on HEAD) of a gate as the target declares it now."""
     wanted = {"gate_id": name, "authority": "base_config", "argv": gate["argv"], "config_oid": line.situation.config_oid}
-    runs = [r for r in line.all if r["kind"] == "gate" and line.same_tree(r)]
-    runs = [r for r in runs if all(r["body"][key] == value for key, value in wanted.items())]
-    merged = [r for r in runs if r["body"]["scope"] == "merged" and r["subject"]["target_tip"] == line.now["target_tip"]]
-    return merged, [r for r in runs if r["body"]["scope"] == "head"]
+    runs = [r for r in line.all if r["kind"] == "gate" and line.same_tree(r) and all(r["body"][key] == value for key, value in wanted.items())]
+    # From another merge base the same two trees merge into something else.
+    onto = [r for r in runs if all(r["subject"][key] == line.now[key] for key in ("target_tip", "merge_base"))]
+    return [r for r in onto if r["body"]["scope"] == "merged"], [r for r in runs if r["body"]["scope"] == "head"]
 
 
 def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
@@ -260,9 +260,10 @@ def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
 def _gates(line: Lineage, risk: str) -> tuple:
     """([Hold], notes) of the gates that the target branch declares."""
     needed = {name: gate for name, gate in line.situation.gates.items() if gate["required_for"] == "all" or risk == "high"}
-    # What the target declares now may be another gate of the same name than the one that the user let go.
-    waivers = [w["body"] for w in line.waived("gates_missing") if w["body"].get("config_oid") == line.situation.config_oid]
-    waived = {name for body in waivers for name in body["gate_ids"]}
+    # The user let a gate go as the target declared it then, and for a merge with the target as it was then.
+    then = (line.situation.config_oid, line.now["target_tip"])
+    waivers = [w for w in line.waived("gates_missing") if (w["body"].get("config_oid"), w["subject"]["target_tip"]) == then]
+    waived = {name for w in waivers for name in w["body"]["gate_ids"]}
     if risk == "high" and not line.situation.gates and "*" not in waived:
         return [Hold("gates_missing", "no_base_gates: the target branch declares no gate, so nothing was tested", ("*",))], []
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
@@ -308,9 +309,8 @@ def evaluate(situation: Situation) -> Verdict:
     if findings:
         texts = ["%s %s %s:%d %s" % (uid, f["severity"], f["file"] or "-", f["line"], f["title"]) for uid, f, _ in findings]
         holds.append(Hold("open_blocking", "; ".join(texts), tuple(uid for uid, _, _ in findings)))
-    holds.extend(hold for hold in _review_holds(line, risk) if not line.waived(hold.code))
     gate_holds, gate_notes = _gates(line, risk)
-    holds += [*gate_holds, *rework_hold(line, risk)]
+    holds += [*_review_holds(line, risk), *gate_holds, *rework_hold(line, risk)]
     notes = list(_notes_on_votes(line, risk)) + gate_notes
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
               if situation.states.get(r["id"]) == "abandoned"]
@@ -346,7 +346,8 @@ def prelaunch(situation: Situation, source: str) -> str:
         raise SwarmError("active_review_in_flight", "%s reviews this very tree already" % ", ".join(sorted(active)))
     for hold in (*rework_hold(line, risk), *_run_cap(line)):
         raise SwarmError(hold.code, hold.text)
-    if risk == "high" and source == "cli" and not line.second_votes("claude") and situation.host_family in (None, "claude"):
+    settled = line.second_votes("claude") or line.waived("second_family_missing")
+    if risk == "high" and source == "cli" and not settled and situation.host_family in (None, "claude"):
         raise SwarmError("independent_reviewer_unavailable", "this change of high risk needs a second family of models, and the host "
                          "is off or of the same family; nothing was spent")
     return risk

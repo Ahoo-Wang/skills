@@ -242,19 +242,22 @@ def converse(argv: list, cwd: str, env: dict, turns: list, timeout: float, limit
     heard: queue.Queue = queue.Queue()
     lines = Lines(heard.put, limit=limit)
     child = spawn(argv, cwd, env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    _thread(_pump, child.stdout, lines)
+    _thread(lambda: (_pump(child.stdout, lines), heard.put(None)))  # None: nothing more comes
     end, answers = time.monotonic() + timeout, []
     try:
         for request, is_answer in turns:
             child.stdin.write(request + b"\n")
             child.stdin.flush()
-            while True:
-                line = heard.get(timeout=max(0.0, end - time.monotonic()))
+            for line in iter(lambda: heard.get(timeout=max(0.0, end - time.monotonic())), None):
                 if is_answer(line):
                     answers.append(line)
                     break
-    except (queue.Empty, OSError):
+            else:
+                raise EOFError
+    except queue.Empty:
         raise SwarmError("api_error", "no answer within %d seconds" % timeout)
+    except (OSError, EOFError):
+        raise SwarmError("api_error", "it ended before it had answered")
     finally:
         try:
             child.stdin.close()

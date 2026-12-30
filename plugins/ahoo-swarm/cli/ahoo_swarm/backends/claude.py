@@ -12,6 +12,7 @@ from ahoo_swarm.backends import LaunchSpec, Probe, ReadResult, RunRequest, ViewI
 from ahoo_swarm.base import SwarmError, parse_json
 
 TOOLS = ("Read", "Grep", "Glob")
+PLACES = {"Read": "file_path", "Grep": "path", "Glob": "path"}  # what says where each of them looks
 ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
 AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
 # Nothing else of the environment reaches a model process, above all no token of a forge.
@@ -56,11 +57,12 @@ def _plain(path: str) -> str:
 
 
 def _inside(path, root: str) -> str | None:
-    """The path below the snapshot that a tool was given, or None when it leads elsewhere."""
+    """The path below the snapshot that a tool was given, "" for the snapshot itself, or None when it leads elsewhere."""
     if not isinstance(path, str) or not path:
         return None
+    path = os.path.expanduser(path) if path.split("/")[0] == "~" else path  # so does the tool, and no snapshot has a ~ at its top
     full, top = _plain(os.path.join(root, path)), _plain(root)
-    return unicodedata.normalize("NFC", full[len(top) + 1:]) if full.startswith(top + "/") else None
+    return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
 
 
 def _text_of(content) -> str:
@@ -115,6 +117,8 @@ class _Stream:
         self.models: set = set()
         self.tools: set = set()
         self.asked: dict = {}  # tool_use id: path below the snapshot
+        self.outside: dict = {}  # tool_use id: tool and path, when that leads out of the snapshot
+        self.escaped: list = []  # those of them that were not refused
         self.read: set = set()  # the paths of which something came back, also of a file without a line
         self.ranges: dict = {}
 
@@ -137,22 +141,27 @@ class _Stream:
 
     def _assistant(self, event: dict, blocks: list) -> None:
         model = event["message"].get("model")
-        # Claude Code itself speaks as <synthetic>, for example about an error.
+        # Claude Code itself speaks as <synthetic>, for example about an error. A blank name is kept as "": it names nobody.
         if event.get("parent_tool_use_id") is None and isinstance(model, str) and model != "<synthetic>":
-            self.models.add(model)
+            self.models.add(model.strip())
         for block in blocks:
             if block.get("type") != "tool_use":
                 continue
-            self.tools.add(str(block.get("name")))
-            given = block.get("input") if isinstance(block.get("input"), dict) else {}
-            path = _inside(given.get("file_path"), self.view.root)
-            if block.get("name") == "Read" and path:
+            name = str(block.get("name"))
+            self.tools.add(name)
+            place = (block.get("input") if isinstance(block.get("input"), dict) else {}).get(PLACES.get(name))
+            path = _inside(place, self.view.root)
+            if name == "Read" and path:
                 self.asked[block.get("id")] = path
+            elif path is None and isinstance(place, str) and place:
+                self.outside[block.get("id")] = "%s %s" % (name, place)
 
     def _user(self, event: dict, blocks: list) -> None:
         results = [block for block in blocks if block.get("type") == "tool_result"]
         for block in results:
-            path = self.asked.pop(block.get("tool_use_id"), None)
+            path, outside = (asked.pop(block.get("tool_use_id"), None) for asked in (self.asked, self.outside))
+            if outside and not block.get("is_error"):
+                self.escaped.append(outside)
             if path is None or block.get("is_error"):
                 continue
             self.read.add(path)
@@ -184,7 +193,8 @@ class _Stream:
         given = self.init.get("tools")
         tools = {str(tool) for tool in given} if isinstance(given, list) else {"unknown"}
         found = ["it had the tool %s" % tool for tool in sorted((tools | self.tools) - ALLOWED)]
-        return found + (["it had MCP servers"] if self.init.get("mcp_servers") else [])
+        found += ["it had MCP servers"] if self.init.get("mcp_servers") else []
+        return found + (["it looked outside of the snapshot: %s" % ", ".join(self.escaped[:5])] if self.escaped else [])
 
 
 def _failure(result: dict) -> tuple | None:
@@ -249,7 +259,7 @@ class ClaudeBackend:
             seen.add(line)
         out = ReadResult(coverage=backends.coverage_of(view.changed, seen.is_read))
         out.reads = [{"path": path, "ranges": merge(seen.ranges.get(path, []))} for path in sorted(seen.read)]
-        out.model = next(iter(seen.models)) if len(seen.models) == 1 else None
+        out.model = (next(iter(seen.models)) or None) if len(seen.models) == 1 else None
         effort = (seen.init or {}).get("effort")
         out.effort = effort if isinstance(effort, str) else None
         self._judge(seen, view, request, out)
@@ -284,7 +294,7 @@ class ClaudeBackend:
         if out.report["view_token"] != view.token:
             out.problems.append(("token_mismatch", "the report is not about this snapshot"))
         if out.model is None:
-            out.problems.append(("model_unconfirmed", "the stream names %d models" % len(seen.models)))
+            out.problems.append(("model_unconfirmed", "the stream does not name one model: %s" % sorted(seen.models)))
         elif request.model and not is_same_model(request.model, out.model, request.exact_model):
             out.problems.append(("model_mismatch", "asked for %s, but %s answered" % (request.model, out.model)))
         if request.effort and out.effort and request.effort != out.effort:

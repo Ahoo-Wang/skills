@@ -43,7 +43,8 @@ Claude Code is started anew for each run, with `Read`, `Grep` and `Glob` and no 
 hooks, memory or `CLAUDE.md`, and in a directory that holds the snapshot and no repository. It gets a short list of
 variables: no token of a forge is among them. The CLI takes from its events which lines it has read. A review that did not
 read every changed file whole exits 70 with `unread_files`; its findings count all the same. A file without a line has to
-be opened too, and that a file became executable shows only in its patch, so there the patch has to be read.
+be opened too. That a file became executable, or came or went as one, shows only in its patch, so there the patch has to be
+read.
 
 ## What it says when it does not work
 
@@ -55,7 +56,7 @@ be opened too, and that a file became executable shows only in its patch, so the
 | 70 | `unread_files`, `no_result`, `schema_invalid`, `token_mismatch` | run it once more. For a large change split it, or give it more budget |
 | 70 | `budget_exhausted` | raise `--max-usd` with the user's word, or split the change |
 | 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model; look at the settings |
-| 70 | `isolation_violation` | it had a tool that it must not have. Report it, do not repeat it |
+| 70 | `isolation_violation` | it had a tool that it must not have, or saw something outside of the snapshot. Report it, do not repeat it |
 | 78 | `auth_required`, `consent_required`, `attended_required` | the user has to do something; the message says what |
 | 124 | `timeout` | raise `--timeout`, or split the change |
 

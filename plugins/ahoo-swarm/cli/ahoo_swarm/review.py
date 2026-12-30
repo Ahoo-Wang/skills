@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, schema, view
 from ahoo_swarm.backends import claude as _claude  # noqa: F401  (enters itself as a backend)
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError, parse_json, say, sha256
-from ahoo_swarm.receipts import CLI_SLACK_NS, Store
+from ahoo_swarm.receipts import CLI_SLACK_NS, Store, with_earlier_states
 
 HOST_NS = 30 * 60 * 10**9
 MAX_INPUT = 1024 * 1024
@@ -38,7 +38,7 @@ class Place:
         now = self.situation
         now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
-        now.delivered_ids = gitio.delivered(self.repo.root, now.subject, about)
+        now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         return now
 
 
@@ -143,6 +143,16 @@ def _repository_path(path: str, known: set) -> str:
     return inner if path not in known and inner in known else path
 
 
+def _add_redesign(findings: list, run_id: str, summary: str) -> None:
+    """Without a finding nothing would remember it. All others are minor here, so the last one makes room when no more fit."""
+    taken, names = {finding["id"] for finding in findings}, ("redesign-%s-%d" % (run_id[2:10], n) for n in range(1, len(findings) + 2))
+    del findings[schema.load("report.schema.json")["properties"]["findings"]["maxItems"] - 1:]
+    findings.append({
+        "id": next(name for name in names if name not in taken), "severity": "high", "evidence": "suspected", "file": "", "line": 0,
+        "title": "The approach has to change", "counterexample": summary, "fix_guidance": "",
+    })
+
+
 def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
     """(outcome, report, finding_index): what a report of the right form comes to. SwarmError when it contradicts itself."""
     findings = [dict(finding, file=_repository_path(finding["file"], paths)) for finding in report["findings"]]
@@ -154,11 +164,7 @@ def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
     outcome = report["verdict"]
     blocking = [finding for finding in findings if finding["severity"] != "minor"]
     if outcome == "redesign_required" and not blocking:
-        # Without a finding nothing would remember it.
-        findings.append({
-            "id": "redesign-" + run_id[2:10], "severity": "high", "evidence": "suspected", "file": "", "line": 0,
-            "title": "The approach has to change", "counterexample": report["summary"], "fix_guidance": "",
-        })
+        _add_redesign(findings, run_id, report["summary"])
     if outcome == "approved" and (blocking or any(entry["status"] == "open" for entry in report["prior_dispositions"])):
         outcome = "changes_requested"
     index = [{
