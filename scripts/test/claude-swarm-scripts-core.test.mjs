@@ -204,7 +204,7 @@ describe("ahoo-claude-swarm scripts", () => {
     });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /status=MISSING/);
-    assert.match(r.stdout, /=== 2\. ACTIVE HOTSPOT CLAIMS \(retired; active slices\) ===\nNO_ACTIVE_SLICES\n/);
+    assert.match(r.stdout, /=== 2\. ACTIVE SLICES ===\nNO_ACTIVE_SLICES\n/);
     assert.match(r.stdout, /NO_RECEIPTS/);
     assert.match(r.stdout, /FORGE_UNAVAILABLE/);
     assert.match(r.stdout, /LIVE LOCAL CLAUDE/);
@@ -233,7 +233,7 @@ describe("ahoo-claude-swarm scripts", () => {
     assert.equal(r.status, 0, r.stderr);
     assert.match(
       r.stdout,
-      /=== 2\. .* ===\ns-1\ttier=T2-localized\tbranch=feat\/a\n-\ttier=-\tbranch=-\nMALFORMED .*\/slices\/s-3\.json\n/,
+      /=== 2\. ACTIVE SLICES ===\ns-1\ttier=T2-localized\tbranch=feat\/a\n-\ttier=-\tbranch=-\nMALFORMED .*\/slices\/s-3\.json\n/,
     );
     assert.ok(r.stdout.includes("sid-11"));
     assert.ok(!r.stdout.includes("sid-1\n"));

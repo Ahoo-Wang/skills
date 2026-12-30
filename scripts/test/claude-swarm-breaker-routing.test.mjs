@@ -220,10 +220,9 @@ describe("T3/T4 routing guard", () => {
     assert.deepEqual(repo.scopes(), {});
   });
 
-  test("32: architect and audit runs are not guarded", () => {
+  test("32: architect runs are not guarded", () => {
     const repo = slicedRepo();
     assert.equal(repo.run("architect").code, 0);
-    assert.equal(repo.run("audit").code, 0);
     assertGuard(repo.preflight("review"), "tier_routing", "implement");
   });
 
@@ -1094,7 +1093,7 @@ describe("what a receipt is about", () => {
     const review = repo.review([]);
     assert.equal(repo.run("rereview", { resume: review.sid, findings: [], subject: "tree-2" }).code, 0);
     const built = repo.implement();
-    const failed = repo.run("audit", { status: "timeout" });
+    const failed = repo.run("architect", { status: "timeout" });
     assert.deepEqual([review, built, failed].map((r) => origin(r.sid)), ["review", "implement", "unknown"]);
     assert.deepEqual(repo.state().session_roles, { [review.sid]: "review", [built.sid]: "implement" });
 
@@ -1315,7 +1314,7 @@ describe("approval", () => {
       ["synthetic_receipt", { circuit_breaker: { ...cb, synthetic: true } }],
       ["unrecorded_receipt", { circuit_breaker: { ...cb, phase: "preflight" } }],
       ["unrecorded_receipt", { circuit_breaker: { ...cb, state: "UNAVAILABLE" } }],
-      ["role", { role: "audit" }],
+      ["role", { role: "architect" }],
       ["role", { session_origin_role: "implement" }],
       ["role", { session_origin_role: null }],
       ["status", { status: "timeout" }],

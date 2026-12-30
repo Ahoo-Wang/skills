@@ -17,8 +17,7 @@
 #   7. HOLD    open circuit breaker or unresolved directive, production code without a slice contract, or a T2/T3/T4 slice
 #              without its runs
 #   8. REJECT  an acceptance gate of a slice has not passed on this code
-#   9. HOLD    a file that another branch has claimed, also under --local-only, or that an open PR changes as well; also
-#              when a claim cannot be read or claim-check.py was cut short. REJECT when the forge cannot tell
+#   9. HOLD    a file that an open PR changes as well; REJECT when the forge cannot tell. Not asked for under --local-only
 #  10. REJECT  HEAD or its branch is not what it was in step 2, or the base not what it was in step 1
 #  11. REJECT  no push token can be issued for this commit (not asked for under --local-only, which pushes nothing)
 # Exit 64 before all of these = wrong call.
@@ -87,7 +86,6 @@ PR_TITLE=${POSITIONAL[3]:-}
 
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 SLICE_CHECK="$PLUGIN_ROOT/skills/claude-collab/scripts/slice-check.py"
-CLAIM_CHECK="$PLUGIN_ROOT/skills/swarm-coordination/scripts/claim-check.py"
 PLUGIN_JSON="$PLUGIN_ROOT/.antigravity-plugin/plugin.json"
 [ -f "$PLUGIN_JSON" ] || PLUGIN_JSON="$PLUGIN_ROOT/plugin.json"
 PLUGIN_VER=$(jq -r '.version // "unknown"' "$PLUGIN_JSON" 2>/dev/null || echo "unknown")
@@ -503,28 +501,7 @@ if [ ${#SLICES[@]} -gt 0 ]; then
   esac
 fi
 
-# 9. What another branch has claimed (claim.sh) and has not shipped yet is in no PR, so nobody but the claim can tell. This
-# needs no forge, and holds under --local-only as well. Without any claim there is no such directory.
-if [ -d "$GITDIR/collab/claims" ]; then
-  claim_rc=0
-  claim_out=''
-  if is_whole "$CLAIM_CHECK"; then
-    claim_out=$(git -C "$REPO" -c core.quotePath=false diff --no-relative --no-renames --ignore-submodules=none --name-only -z "$mb" HEAD \
-      | python3 -B -I -S "$CLAIM_CHECK" conflicts --claims-dir "$GITDIR/collab/claims" --branch "$BRANCH") || claim_rc=$?
-  else
-    claim_rc=1
-    echo "ERROR: $CLAIM_CHECK is missing or was cut short; is the plugin installed completely?" >&2
-  fi
-  if [ "$claim_rc" -ne 0 ]; then
-    claim_why=claim_unreadable
-    [ "$claim_rc" -ne 75 ] || claim_why=claim_conflict
-    log_event "HOLD" "$claim_why" "$tree" "$pid" "$claim_why"
-    echo "HOLD: $claim_why"
-    [ -z "$claim_out" ] || printf '%s\n' "$claim_out"
-    exit 75
-  fi
-fi
-# Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
+# 9. Check file overlap across up to 500 open PRs on GitHub (`gh`) or Gitea (`gt`), skipped only under --local-only.
 # Explicitly fail closed if forge detection or PR listing fails (never rely on errexit inside $(...)).
 if [ "$LOCAL_ONLY" = 0 ]; then
   if ! FORGE=$(forge_detect); then

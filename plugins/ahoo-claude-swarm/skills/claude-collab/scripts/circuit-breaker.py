@@ -13,7 +13,6 @@ State lives in `$GITDIR/collab/` (shared by all linked worktrees, impossible to 
                                  what an acceptance gate said about a tree, with its output in the .log beside it
   critics/<id>.json              what a second model said about a tree, with its report in the .report beside it;
                                  written once and never replaced
-  .prodfp/leases/<pid>.json      an implement run that is at work; nothing here reads it any more
   .tickets/<nonce>               a run that preflight has let start and that `record` has not counted yet
   telemetry/breaker_events.jsonl every transition
 
@@ -50,7 +49,7 @@ EX_USAGE = 64
 EX_HOLD = 75
 EX_REFUSED = 76
 
-ROLES = ("architect", "review", "rereview", "implement", "audit")
+ROLES = ("architect", "review", "rereview", "implement")
 REVIEW_ROLES = ("review", "rereview")
 INTEGRITY_STATUSES = ("wrong_model", "tree_modified")
 REVIEW_MODEL = "claude-opus-5-6"
@@ -360,9 +359,6 @@ def swarm_active(git_common_dir: str, own_run: str = "") -> bool:
 def has_slices(git_common_dir: str) -> bool:
     """Whether a slice contract exists."""
     return bool(_list_names(os.path.join(git_common_dir, "collab", "slices"), ".json"))
-
-
-has_slices_or_claims = has_slices  # the name by which breaker-hook.py still asks
 
 
 def _is_reftable(git_common_dir: str) -> bool:
@@ -2954,9 +2950,6 @@ def cmd_preflight(args) -> int:
         except StateUnavailable as exc:
             give_up(exc)
             raise
-    if run["role"] == "implement" and not synthetic and args.lease_pid > 0:  # claude-run.sh removes it when it ends
-        lease = _collab(gitdir, ".prodfp", "leases", "%d.json" % args.lease_pid)
-        atomic_write_json(lease, {"pid": args.lease_pid, "ts": _now()}, mode=0o600)
     atomic_write_json(args.ticket, ticket)
     return 0
 
@@ -3067,7 +3060,8 @@ def _apply_ledger(
 ) -> None:
     """Open what a review blocks on, and close what it accounts for.
 
-    With `open_only` it closes nothing: a review that comes late knows nothing of what was found since.
+    With `open_only` it closes nothing: a review that comes late knows nothing of what was found since, and one that left
+    something material unchecked cannot say that all is well.
 
     An approval as such closes nothing, or a fresh reviewer that never heard of a finding would settle it. A
     finding is closed by `fixed` (other code than it was found in), or by `withdrawn` or a lower severity (the
@@ -3247,6 +3241,45 @@ def _closing_head(gitdir: str, receipt: dict, aliases: list[str]) -> str | None:
     return None if _git(gitdir, "merge-base", "--is-ancestor", head, base_sha) is not None else head
 
 
+def _close_converged_slices(st: dict, own: str | None, targets: list, closed_head: str, where: str) -> None:
+    """An approved round is the end of the slices that it is about, when they had the runs that their tier asks for.
+
+    `own` is the active slice, and `targets` are all of the branch, as (slice_id, tier, contract_sha256).
+    """
+    for sid, tier, digest in targets:
+        entry = st["slices"].get(sid)
+        if entry is None:
+            if sid != own or tier_rank(tier) >= 3:
+                continue  # only planned so far, or nobody has noted down yet which runs it had
+            entry = st["slices"][sid] = {"tier": tier, "routed": None}
+        rank = max(_entry_rank(entry), tier_rank(tier))  # its file may have raised the tier since
+        if sid != own and rank < 3:
+            continue
+        is_closed = not _stage(rank, entry)
+        entry["closed"] = is_closed
+        _forget_closing(entry)
+        if is_closed and closed_head:
+            entry["closed_head"] = closed_head
+            about = _described(st["heads"], closed_head, where)
+            entry.update({k: v for k, v in (("closed_tree", about["tree"]), ("closed_patch_id", about["patch_id"])) if v})
+        if is_closed and digest:
+            entry["contract_sha256"] = digest
+
+
+def _adverse_round_rule(st: dict, judged: list[dict], severe_new) -> str | None:
+    """The rule that a round which did not converge trips, or None. `judged` are the rounds that can be compared."""
+    if any(r.get("verdict") == "escalate_architecture" for r in st["rounds"][-1]["reviews"].values()):
+        return "escalate_architecture"
+    if max(st["implement"]["stalls"], st["fixes"]["blocked"]) >= MAX_STALLS:
+        return "implement_stall"
+    if len(judged) >= MAX_ROUNDS:
+        return "round3_non_convergence"
+    rule = regressed(judged[0], judged[1]) if len(judged) == 2 else None
+    if rule is None and len(judged) >= 2 and severe_new:
+        return "new_severe_blocker"  # fewer blockers, but the last fix has brought or uncovered one that weighs
+    return rule
+
+
 def _judge_round(
     st: dict, active: dict | None, review: dict, log, closed_head: str | None = "", contract_sha256: str = "",
     in_force: list[dict] | None = None, severe_new=(), head_sha: str | None = None, where: str = "",
@@ -3273,24 +3306,8 @@ def _judge_round(
         if st["breaker"] is not None and not _is_blocking(st["breaker"]):
             log("clear", "review approved", st["breaker"])
             _close_breaker(st)
-        for sid, tier, digest in targets if closed_head is not None else []:
-            entry = st["slices"].get(sid)
-            if entry is None:
-                if sid != own or tier_rank(tier) >= 3:
-                    continue  # only planned so far, or nobody has noted down yet which runs it had
-                entry = st["slices"][sid] = {"tier": tier, "routed": None}
-            rank = max(_entry_rank(entry), tier_rank(tier))  # its file may have raised the tier since
-            if sid != own and rank < 3:
-                continue
-            is_closed = not _stage(rank, entry)
-            entry["closed"] = is_closed
-            _forget_closing(entry)
-            if is_closed and closed_head:
-                entry["closed_head"] = closed_head
-                about = _described(st["heads"], closed_head, where)
-                entry.update({k: v for k, v in (("closed_tree", about["tree"]), ("closed_patch_id", about["patch_id"])) if v})
-            if is_closed and digest:
-                entry["contract_sha256"] = digest
+        if closed_head is not None:
+            _close_converged_slices(st, own, targets, closed_head, where)
         return False
 
     if is_incomplete(rounds[-1]):
@@ -3317,17 +3334,7 @@ def _judge_round(
         st["fixes"] = {"unreviewed": False, "blocked": st["fixes"]["blocked"] + 1}
 
     judged = [r for r in rounds if not is_incomplete(r)]  # an incomplete one has no blockers to compare with
-    rule = None
-    if any(r.get("verdict") == "escalate_architecture" for r in rounds[-1]["reviews"].values()):
-        rule = "escalate_architecture"
-    elif max(st["implement"]["stalls"], st["fixes"]["blocked"]) >= MAX_STALLS:
-        rule = "implement_stall"
-    elif len(judged) >= MAX_ROUNDS:
-        rule = "round3_non_convergence"
-    elif len(judged) == 2:
-        rule = regressed(judged[0], judged[1])
-    if rule is None and len(judged) >= 2 and severe_new:
-        rule = "new_severe_blocker"  # fewer blockers, but the last fix has brought or uncovered one that weighs
+    rule = _adverse_round_rule(st, judged, severe_new)
     if rule is None:
         return False
     reason = "open blockers per round: " + " -> ".join(str(len(open_blockers(r))) for r in judged)
@@ -3617,7 +3624,8 @@ def _record_locked(
                 _mark_rework(st, "round2")
         _add_to_round(st, sid, review, subject)
         before = {k: dict(e) for k, e in st["findings_ledger"].items() if e["status"] == "open"}
-        _apply_ledger(st, sid, raw, review, receipt, subject, ticket.get("cwd") or "")
+        is_unsound = is_incomplete(st["rounds"][-1]) or _has_unchecked(review)
+        _apply_ledger(st, sid, raw, review, receipt, subject, ticket.get("cwd") or "", open_only=is_unsound)
         closed_head = _closing_head(gitdir, receipt, known_as)
         tripped = _judge_round(
             st, active, review, log, closed_head, ticket.get("contract_sha256") or "", in_force=ticket.get("in_force"),
@@ -6249,7 +6257,6 @@ def _parser():
         p.add_argument(flag, default="", help=text)
     p.add_argument("--ticket", required=True, help="written when the run may start; `record` needs it")
     p.add_argument("--receipt", required=True, help="receipt.json, written when the run is refused")
-    p.add_argument("--lease-pid", type=int, default=0, metavar="PID", help="process that an implement run lives as long as")
 
     p = commands.add_parser("record", help="Feed the outcome of a run back.", description="Feed the outcome of a run back.")
     p.set_defaults(handler=cmd_record)

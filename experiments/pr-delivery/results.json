@@ -89,5 +89,12 @@
     "change": "owner",
     "why": "Prove the git pre-push gate by asking git instead of reading hooks: ship-gate.sh no longer analyzes the shell text of a hook, but tries a git push --dry-run of HEAD to a branch name that is never created, before it issues a token; it goes on only when the push gate refuses that very ref, holds with push_hook_missing (exit 75) when the trial goes through, and with push_hook_unproven (exit 75) when it fails before the gate, with the lines of git that say why; hooks_path_bypass is gone, because the trial runs under the core.hooksPath in force; push_hook_missing prints the same one-line delegate for shared hooks as install-hooks. Source env-hardening.sh in ship-gate.sh in place of its own copy, read the plugin version from .antigravity-plugin/plugin.json with one fallback, add default_state_dir to env-hardening.sh so that ship-gate.sh and ship.sh write no global ledger for a repository in a directory for temporary files while AHOO_SWARM_STATE_DIR is not set, have ship.sh warn and log push_gate_not_run when its push moved the branch and no hook used up the token, shorten the matching of required check names in forge.sh to keep the budget for embedded scripts (meant to give the same answers), and align SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/58"
+  },
+  {
+    "date": "2026-12-29",
+    "skill": "bc69a8ddd42c",
+    "change": "owner",
+    "why": "Follow the end of local claims: step 9 of ship-gate.sh is only the queue of open PRs that touch the same files, skipped under --local-only, and claim-check.py with its answers claim_conflict and claim_unreadable is gone. SKILL.md says so, and that a slice contract stays with the branch that it names, so that missing_contract is about a contract of this branch that was deleted or given to another one and a renamed branch needs its own slice-init; it names material_unchecked where the receipt is checked, and runway.md keeps overlapping lanes parked with their work committed instead of asking for a claim.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/59"
   }
 ]

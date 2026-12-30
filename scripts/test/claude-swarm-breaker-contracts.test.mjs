@@ -450,7 +450,7 @@ describe("tiers that fail closed", () => {
       assert.match(r.cb.reason, /src\/app\.py/);
       assert.match(r.stderr, /circuit-breaker\.py slice-init --id <id> --tier <tier>/);
     }
-    for (const role of ["architect", "implement", "audit"]) assert.equal(repo.preflight(role).code, 0, role);
+    for (const role of ["architect", "implement"]) assert.equal(repo.preflight(role).code, 0, role);
     const held = repo.cb(["gate"]);
     assert.equal(held.status, 75);
     assert.match(held.stdout, /^HOLD: .*\nCIRCUIT_BREAKER_GUARD .*rule=slice_missing required_action=slice_init$/m);

@@ -29,7 +29,7 @@
 # claude may read neither the state of this runner nor the credential stores: those under $HOME, those that a
 # variable like KUBECONFIG has moved elsewhere, and what the symbolic links in them lead to. AHOO_SWARM_DENY_READ
 # adds paths to these, separated by colons: absolute, starting with ~/, or relative to -C DIR.
-# review, rereview and audit are blind as well: they may not read $GITDIR/collab, where other runs left their word, nor
+# review and rereview are blind as well: they may not read $GITDIR/collab, where other runs left their word, nor
 # the global ledgers (that below $HOME too, whatever AHOO_SWARM_STATE_DIR says), their own OUTDIR and what other sessions of
 # claude have left in its directory ($CLAUDE_CONFIG_DIR, else ~/.claude): projects, history.jsonl, file-history, plans,
 # todos and tasks; nor, in a tree that review-tree.sh made, the repository and the worktree of the author. What somebody has
@@ -45,7 +45,7 @@ main() {
 usage() {
   cat >&2 <<'EOF'
 Usage: claude-run.sh ROLE -p PROMPT -o OUTDIR [-C DIR] [-r SESSION] [-b BUDGET] [-s SCHEMA] [-T TIER] [-S SLICE_ID] [-B BRANCH] [-M BASE_REF] [-l SLICE_JSON] [-a DIR]...
-Roles: architect | review | rereview | implement | audit
+Roles: architect | review | rereview | implement
 Tiers: T1-trivial | T2-localized | T3-cross-file | T4-high-risk
 Every role runs claude-opus-5-6 with --effort xhigh, up to a time limit of its own.
 EOF
@@ -133,7 +133,7 @@ case "$ROLE" in
     CAP=40
     LIMIT=60m
     ;;
-  review|audit)
+  review)
     [ -z "$SID" ] || { echo "ERROR: $ROLE always starts a fresh session; -r is not allowed" >&2; exit 64; }
     CAP=30
     LIMIT=45m
@@ -266,7 +266,7 @@ fi
 if [ "$IN_GIT" = 1 ]; then
   # What lies in $GITDIR/collab is denied to these roles below, and so would be the tree that they are to look at.
   case "$ROLE" in
-    review|rereview|audit)
+    review|rereview)
       case "$CWD/" in
         "$GITDIR/collab/"*|"$GITDIR_REAL/collab/"*)
           echo "ERROR: $ROLE cannot work below \$GITDIR/collab, which it may not read ($CWD); put the review tree elsewhere" >&2
@@ -335,15 +335,12 @@ SCRATCH=$(cd "$SCRATCH_RAW" && pwd -P)
 RUNNER_STATE_RAW=$(mktemp -d "${TMPDIR:-/tmp}/claude-runner-state.XXXXXX") || { rm -rf "$SCRATCH"; echo "ERROR: mktemp -d failed" >&2; exit 1; }
 [ -n "$RUNNER_STATE_RAW" ] && [ -d "$RUNNER_STATE_RAW" ] || { rm -rf "$SCRATCH"; echo "ERROR: invalid runner state dir" >&2; exit 1; }
 RUNNER_STATE=$(cd "$RUNNER_STATE_RAW" && pwd -P)
-# An implement run says there that it is at work, for the hooks. `record` removes it, and this does when nothing is recorded.
-LEASE_FILE=''
 # However this run ends before it has a receipt of its own, what an earlier run has left in the same $OUT must not pass for
 # its outcome, least of all a receipt that approves something.
 OUT_STALE=1
 cleanup() {
   [ "$OUT_STALE" = 0 ] || [ -z "$OUT" ] || rm -f -- "$OUT/settings.json" "$OUT/receipt.json" || true
   rm -rf "$SCRATCH" "$RUNNER_STATE"
-  [ -z "${LEASE_FILE:-}" ] || rm -f -- "$LEASE_FILE" 2>/dev/null || true
 }
 trap cleanup EXIT
 ! command -v chmod >/dev/null 2>&1 || chmod 700 "$RUNNER_STATE" # as mktemp has made it already
@@ -496,11 +493,6 @@ fi
 # Circuit breaker and T3/T4 routing guard: ask before paying, and fail closed when nobody can answer.
 CB_TICKET="$RUNNER_STATE/breaker-ticket.json"
 if [ "$IN_GIT" = 1 ]; then
-  lease_args=()
-  if [ "$ROLE" = implement ] && [ -n "$GITDIR" ]; then
-    LEASE_FILE="$GITDIR/collab/.prodfp/leases/$$.json"
-    lease_args=(--lease-pid "$$")
-  fi
   cb_rc=0
   AHOO_SWARM_SCRIPTS_DIR="$ORIG_SCRIPT_DIR" python3 -B -I -S "$CB" preflight \
     --gitdir "$GITDIR" \
@@ -515,7 +507,6 @@ if [ "$IN_GIT" = 1 ]; then
     --session-id "$SID" \
     --model "$MODEL" \
     --effort "$EFFORT" \
-    ${lease_args[@]+"${lease_args[@]}"} \
     --ticket "$CB_TICKET" \
     --receipt "$OUT/receipt.json" || cb_rc=$?
   if [ "$cb_rc" -eq 76 ]; then
@@ -645,7 +636,6 @@ else
   args+=(--session-id "$SID")
 fi
 
-[ "$ROLE" != "audit" ] || args+=(--no-session-persistence)
 [ -z "$SCHEMA_ABS" ] || args+=(--json-schema "$(cat "$SCHEMA_ABS")")
 for d in ${ADD[@]+"${ADD[@]}"}; do
   args+=(--add-dir "$(cd "$d" && pwd -P)")

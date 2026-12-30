@@ -4,9 +4,9 @@ Quality-first multi-agent delivery bundle for Antigravity pairing /swarm (Gemini
 
 ## Skills
 
-- [`claude-collab`](./skills/claude-collab/SKILL.md) — Run the local claude CLI (Opus 5.6 locked to --effort xhigh, strictly in English) as blank-slate architect, quality-first bounded implementer, zero-bias blind reviewer, --resume delta re-reviewer, or read-only…
+- [`claude-collab`](./skills/claude-collab/SKILL.md) — Run the local claude CLI (Opus 5.6 locked to --effort xhigh, strictly in English) as blank-slate architect, quality-first bounded implementer, zero-bias blind reviewer, or --resume delta re-reviewer with OS sandbox…
 - [`pr-delivery`](./skills/pr-delivery/SKILL.md) — Take a locally reviewed commit to merged cleanly: machine-checked ship gate (review receipt binding to git tree/patch-id, merge-tree conflict check, 500-PR file-overlap queue, leak scan), single-push ready PR…
-- [`swarm-coordination`](./skills/swarm-coordination/SKILL.md) — Split, claim, dispatch, and recover work across two or more agents or concurrent sessions using Antigravity /swarm.
+- [`swarm-coordination`](./skills/swarm-coordination/SKILL.md) — Split, dispatch, and recover work across two or more agents or concurrent sessions using Antigravity /swarm.
 
 ## Suggested Prompts
 

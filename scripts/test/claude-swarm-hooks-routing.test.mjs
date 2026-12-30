@@ -167,7 +167,7 @@ describe("hooks: T2-T4 routing", () => {
     const away = mkdir("away");
     const swarms = {
       "a slice of another branch": (repo) => repo.slice("s-9", "T2-localized", { branch: "feat/other" }),
-      "a claim": (repo) => fs.mkdirSync(path.join(repo.collab, "claims/core"), { recursive: true }),
+      "evidence of a gate": (repo) => fs.mkdirSync(path.join(repo.collab, "evidence"), { recursive: true }),
     };
     for (const [what, make] of Object.entries(swarms)) {
       const repo = new Repo();
@@ -378,7 +378,7 @@ describe("hooks: robustness", () => {
     });
     assert.ok(Math.min(...times) < LATENCY_BUDGET_MS, `${times.map(Math.round)} ms (budget ${LATENCY_BUDGET_MS} ms)`);
 
-    for (const name of ["slices", "breakers", "claims", "runs", "telemetry", "evidence", "sessions", "critics", "push-tokens", "main-broken.json"]) {
+    for (const name of ["slices", "breakers", "runs", "telemetry", "evidence", "sessions", "critics", "push-tokens", "main-broken.json"]) {
       const repo = new Repo();
       if (name.endsWith(".json")) write(path.join(repo.collab, name), "{}");
       else fs.mkdirSync(path.join(repo.collab, name), { recursive: true });
@@ -543,8 +543,8 @@ describe("hooks: robustness", () => {
     assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`));
     assertAllowed(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$(git rev-parse --git-common-dir)/collab/runs/r-1"`));
 
-    // Once another collab entry exists (e.g. claims/), unresolved -o still denies slice_missing
-    write(path.join(repo.collab, "claims", "bucket.json"), '{"owner":"w1"}\n');
+    // Once another collab entry exists (e.g. evidence/), unresolved -o still denies slice_missing
+    write(path.join(repo.collab, "evidence", "old.json"), "{}\n");
     assertDenied(run(repo.work, `${SCRIPTS}/claude-run.sh review -p ${firstRun}/prompt.md -o "$OUT_DIR"`), /rule=slice_missing/);
   });
 
@@ -558,7 +558,7 @@ describe("hooks: robustness", () => {
     // FRESH-F-01: direct agent invocations of record, preflight, doctor-passed, push-token issue (and via test --) are denied
     for (const cmd of [
       `${cb} record --ticket t.json --subject s --receipt r.json`,
-      `${cb} preflight --role implement --lease-pid 1 --ticket t.json --receipt r.json`,
+      `${cb} preflight --role implement --ticket t.json --receipt r.json`,
       `${cb} doctor-passed --trip-seq 1`,
       `${cb} push-token issue --sha a`,
       `${cb} test -- ${cb} record --ticket t.json --subject s --receipt r.json`,
@@ -603,7 +603,6 @@ describe("hooks: robustness", () => {
 
     // R3-F-27: swarm-coordination scripts with free-text "git push" notes are NOT false-positive blocked
     assertAllowed(run(repo.work, `${coordDir}/record-outcome.sh -N "first git push rejected"`));
-    assertAllowed(run(repo.work, `${coordDir}/claim.sh claim w1 "git push notes"`));
   });
 
   test("Wave 2 final micro-fixes (F1, F2, F3): direct calls of push-gate.py, the options of a shell, and globs", () => {
@@ -894,7 +893,6 @@ describe("Wave 3 S2 — the lowest tier of a change, what is for the user to say
       ].flatMap((args) => [`${CB} ${args}`, `python3 -B -I -S ${CB} ${args}`, `CB=${CB}; python3 "$CB" ${args}`]),
       "coordination": [
         "reconcile.sh main", "kpi.sh --global", "retro.sh --strict", "sync-outcomes.sh --refresh main", 'record-outcome.sh -N "first git push rejected"',
-        "claim.sh claim core lane-1",
       ].flatMap((line) => [line, `${COORDINATE}/${line}`, `bash ${COORDINATE}/${line}`]),
       "tests and checks": [
         `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_PARAMETERS="'user.useConfigOnly=true'" npm test`, "node --test scripts/test", "npm run build && npm run check",

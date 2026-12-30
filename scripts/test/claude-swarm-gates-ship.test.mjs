@@ -209,7 +209,7 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     const r = repo.shipGate();
     repo.assertHold(r, "circuit_breaker", { detail: "tier_routing" });
     assert.match(r.stdout, /rule=tier_routing required_action=implement slice=s-1/);
-    // Without moving feat/x's scope aside, preflight itself blocks the elsewhere review (QF-15).
+    // QF-15: a contract stays with the branch that it was written for, and says nothing of what another one carries.
     const qf15 = new Repo();
     git(qf15.work, "reset", "--hard", "-q", "main");
     qf15.slice({ slice_id: "s-1", tier: "T3-cross-file", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
@@ -221,12 +221,12 @@ describe("ship-gate.sh: circuit breaker and synthetic receipts (case 21)", () =>
     qf15.commit();
     git(qf15.work, "checkout", "-qB", "feat/other");
     qf15.slice({ slice_id: "s-other", tier: "T1-trivial" });
-    const preRefused = qf15.cb(
+    const elsewhere = qf15.cb(
       "preflight", "--role", "review", "--branch", "feat/other", "--base", "origin/main",
       "--session-id", "sid-evade", "--ticket", path.join(qf15.out, "t-evade.json"), "--receipt", path.join(qf15.out, "r-evade.json"),
     );
-    assert.equal(preRefused.status, 76, preRefused.stdout + preRefused.stderr);
-    assert.match(preRefused.stderr, /rule=missing_contract/);
+    assert.equal(elsewhere.status, 0, elsewhere.stdout + elsewhere.stderr);
+    assert.doesNotMatch(elsewhere.stderr, /missing_contract/);
   });
 
   test("F-18: ship-gate.sh passes a docs-only T3 branch targeting a non-default base branch ahead of main", () => {
@@ -798,7 +798,6 @@ describe("ship-gate.sh: a script that exits with 0 and says nothing has checked 
   const LEAK_SCAN = "skills/pr-delivery/scripts/leak-scan.sh";
   const SLICE_CHECK = "skills/claude-collab/scripts/slice-check.py";
   const CIRCUIT_BREAKER = "skills/claude-collab/scripts/circuit-breaker.py";
-  const CLAIM_CHECK = "skills/swarm-coordination/scripts/claim-check.py";
   const original = (name) => fs.readFileSync(path.join(PLUGIN, name), "utf8");
 
   /** The ship-gate.sh of a copy of the whole plugin, in which one script holds `text` instead. */
@@ -850,20 +849,6 @@ describe("ship-gate.sh: a script that exits with 0 and says nothing has checked 
     assert.match(r.stderr, /^REJECT: \S+\/slice-check\.py is missing or was cut short/m);
   });
 
-  test("F-01: a claim-check.py that was cut short holds what may be claimed", () => {
-    const repo = new Repo();
-    repo.approve();
-    const now = Math.floor(Date.now() / 1000);
-    write(path.join(repo.git, "collab/claims/core/claim.json"), JSON.stringify({
-      bucket: "core", owner: "lane-2", branch: "feat/y", acquired_at: now - 60, expires_at: now + 3600, paths: ["src/**"],
-    }));
-    repo.assertHold(gateWith()(repo), "claim_conflict", { detail: "claim_conflict" });
-
-    const r = gateWith(CLAIM_CHECK, withoutCall(CLAIM_CHECK))(repo);
-    repo.assertHold(r, "claim_unreadable", { detail: "claim_unreadable" });
-    assert.match(r.stderr, /^ERROR: \S+\/claim-check\.py is missing or was cut short/m);
-  });
-
   test("F-01: a circuit-breaker.py that was cut short holds every push", () => {
     const repo = new Repo();
     repo.approve();
@@ -875,7 +860,7 @@ describe("reconcile.sh: section 2C (case 23)", () => {
   const reconcile = (repo, env) => {
     const r = repo.run(SCRIPTS.reconcile, ["main"], env);
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    const at = ["2. ACTIVE HOTSPOT CLAIMS", "2C. OPEN CIRCUIT BREAKERS", "3. RECENT REVIEW RECEIPTS", "4. OPEN PRS", "5. LIVE LOCAL"].map(
+    const at = ["2. ACTIVE SLICES", "2C. OPEN CIRCUIT BREAKERS", "3. RECENT REVIEW RECEIPTS", "4. OPEN PRS", "5. LIVE LOCAL"].map(
       (title) => r.stdout.indexOf(`=== ${title}`),
     );
     assert.ok(at.every((pos, i) => pos > (at[i - 1] ?? -1)), r.stdout);

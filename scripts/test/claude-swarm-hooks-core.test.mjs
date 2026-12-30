@@ -71,14 +71,14 @@ describe("hooks: edits while a breaker is open", () => {
 describe("hooks: commands", () => {
   test("4: claude-run.sh is refused for the roles that preflight would refuse", () => {
     const claude = (repo, role, more = "") => run(repo.work, `${SCRIPTS}/claude-run.sh ${role} -p p.md -o out ${more}`);
-    const roles = (repo) => ["review", "rereview", "implement", "architect", "audit"].map((role) => claude(repo, role).decision ?? "-");
-    assert.deepEqual(roles(new Repo().arm("implement")), ["deny", "deny", "-", "-", "-"]);
-    assert.deepEqual(roles(new Repo().arm("architect")), ["deny", "deny", "deny", "-", "-"]);
-    assert.deepEqual(roles(new Repo().armRepo()), ["deny", "deny", "deny", "deny", "deny"]);
-    assert.deepEqual(roles(new Repo()), ["-", "-", "-", "-", "-"]);
+    const roles = (repo) => ["review", "rereview", "implement", "architect"].map((role) => claude(repo, role).decision ?? "-");
+    assert.deepEqual(roles(new Repo().arm("implement")), ["deny", "deny", "-", "-"]);
+    assert.deepEqual(roles(new Repo().arm("architect")), ["deny", "deny", "deny", "-"]);
+    assert.deepEqual(roles(new Repo().armRepo()), ["deny", "deny", "deny", "deny"]);
+    assert.deepEqual(roles(new Repo()), ["-", "-", "-", "-"]);
     const corrupt = new Repo().arm();
     fs.writeFileSync(corrupt.scopeFiles()[0], "{");
-    assert.deepEqual(roles(corrupt), ["-", "-", "-", "-", "-"], "claude-run.sh refuses these itself");
+    assert.deepEqual(roles(corrupt), ["-", "-", "-", "-"], "claude-run.sh refuses these itself");
 
     // -B, -S and -l name the scope from any checkout, unless only the shell knows them.
     const repo = new Repo().arm();
@@ -323,20 +323,18 @@ describe("hooks: commands", () => {
 
   test("7: raw claude, synthetic runs, other models and overrides", () => {
     const sliced = slicedRepo("T2-localized");
-    const claimed = new Repo();
-    fs.mkdirSync(path.join(claimed.collab, "claims/core"), { recursive: true });
     const plain = new Repo();
     fs.mkdirSync(path.join(plain.collab, "breakers"), { recursive: true });
     const swarm = (repo, args) => hook("pre-tool-use", toolCall(repo.work, "swarm", { action: "start", ...args }));
     for (const flags of ["-p hi", "--print hi", "--print=hi", "--bare", "--bg hi", "--model x -p hi"]) {
-      for (const repo of [sliced, claimed]) assertDenied(run(repo.work, `claude ${flags}`), /claude-run\.sh/, flags);
+      assertDenied(run(sliced.work, `claude ${flags}`), /claude-run\.sh/, flags);
       assertAllowed(run(plain.work, `claude ${flags}`), flags);
     }
     for (const line of ["claude", "claude --version", "claude mcp list"]) assertAllowed(run(sliced.work, line), line);
     assertDecision(run(sliced.work, "claude ultrareview"), "ask", /user confirmation/);
     assertAllowed(run(plain.work, "claude ultrareview"));
 
-    for (const line of ["AHOO_SWARM_NO_TELEMETRY=1 claude-run.sh review -p p -o o", "export AHOO_SWARM_NO_TELEMETRY=1; bash claude-run.sh audit -p p -o o"]) {
+    for (const line of ["AHOO_SWARM_NO_TELEMETRY=1 claude-run.sh review -p p -o o", "export AHOO_SWARM_NO_TELEMETRY=1; bash claude-run.sh architect -p p -o o"]) {
       assertDenied(run(sliced.work, line), /AHOO_SWARM_NO_TELEMETRY=1/, line);
       assertAllowed(run(plain.work, line), line);
     }

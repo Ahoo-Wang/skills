@@ -363,7 +363,7 @@ describe("retro.sh: anomalies, breaker events and --strict (case 24)", () => {
           run({ slice_id: "s-3", verdict: "changes_requested" }),
           run({ slice_id: "s-4" }),
           approved("s-5", { role: "implement" }),
-          approved("s-6", { role: "audit" }),
+          approved("s-6", { role: "architect" }),
           approved(""),
           approved(undefined),
           approved(7, { circuit_breaker: { routing: { slice_id: 7 } } }),

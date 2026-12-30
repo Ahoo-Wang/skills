@@ -22,7 +22,6 @@ export const SCRIPTS = {
   leakScan: path.join(PLUGIN, "skills/pr-delivery/scripts/leak-scan.sh"),
   kpi: path.join(PLUGIN, "skills/swarm-coordination/scripts/kpi.sh"),
   syncOutcomes: path.join(PLUGIN, "skills/swarm-coordination/scripts/sync-outcomes.sh"),
-  claimCheck: path.join(PLUGIN, "skills/swarm-coordination/scripts/claim-check.py"),
 };
 const SCHEMA_SHA256 = createHash("sha256")
   .update(fs.readFileSync(path.join(PLUGIN, "skills/claude-collab/schemas/findings.json")))
@@ -248,8 +247,8 @@ export class Repo {
 
   /**
    * Has HEAD reviewed on another branch, whose slice waits for no run, as if its code had come from there.
-   * Existing scope files are moved aside during the elsewhere review and restored afterwards so ship-time defences
-   * remain testable even though preflight now blocks the QF-15 evasion directly.
+   * Existing scope files are moved aside during the elsewhere review and restored afterwards, so that ship-time defences
+   * remain testable also where an open breaker, which follows the commits, would refuse that review.
    */
   approveElsewhere() {
     const branch = this.branch();

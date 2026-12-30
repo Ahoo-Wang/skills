@@ -34,7 +34,7 @@ SCRIPTS = os.path.join(PLUGIN_ROOT, "skills", "claude-collab", "scripts")
 
 LOCK_TIMEOUT = 1.0
 SWARM_MODEL = "gemini-4-neon-high"
-ROLES = ("architect", "review", "rereview", "implement", "audit")
+ROLES = ("architect", "review", "rereview", "implement")
 DECISION_RANK = {"ask": 1, "force_ask": 2, "deny": 3}
 _COMMAND_KEYS = ("CommandLine", "commandLine", "command")
 STATE_FILE = ".ahoo-cb-hook-state"
@@ -136,7 +136,7 @@ _STATE_NAMES = (  # in $GITDIR/collab; everything else in there, like runs/, may
     "breakers", "slices", "evidence", "sessions", "critics", "push-tokens", "telemetry", ".prodfp", ".tickets",
     "main-broken.json",
 )
-_ACTIVITY = tuple(name for name in _STATE_NAMES if name[0] != ".") + ("claims", "runs")
+_ACTIVITY = tuple(name for name in _STATE_NAMES if name[0] != ".") + ("runs",)
 _BRIDGES = ("collab-gitdir", "collab-worktree", "collab-branch", "collab-base")  # in $GITDIR: what a borrowed tree belongs to
 _PRIVATE_LISTS = ("private-denylist.txt", "leak-allowlist.txt")  # in ~/.gemini/config
 _PRIVATE_LABELS = ("gemini/config", *_PRIVATE_LISTS)
@@ -683,7 +683,7 @@ def _pre_swarm(payload: dict, args: dict) -> dict:
         return {}
     cb = _breaker()
     ctx = _session_context(cb, payload, cwd)
-    if ctx is None or not cb.has_slices_or_claims(ctx["git_common_dir"]):
+    if ctx is None or not cb.has_slices(ctx["git_common_dir"]):
         return {}
     reason = "Swarm model %s differs from the locked default %s and requires user approval."
     return _decision("ask", reason % (cb.sanitize_message_token(model), SWARM_MODEL))
@@ -795,9 +795,9 @@ _GIT_DIR_TEXT_RE = re.compile(r"(?:(?:\A|/)\.git|\$\{?(?:\w*_)?git_?(?:common_?)
 # The scripts of this plugin, which write its state by right. Any project may have others by the names of the second ones.
 _OWN_SCRIPTS = (
     "circuit-breaker.py", "claude-run.sh", "ship.sh", "ship-gate.sh", "leak-scan.sh", "slice-check.py", "push-gate.py",
-    "doctor.sh", "review-tree.sh", "claim-check.py", "change-evidence.py",
+    "doctor.sh", "review-tree.sh", "change-evidence.py",
 )
-_GENERIC_SCRIPTS = ("claim.sh", "record-outcome.sh", "sync-outcomes.sh", "reconcile.sh", "retro.sh", "kpi.sh")
+_GENERIC_SCRIPTS = ("record-outcome.sh", "sync-outcomes.sh", "reconcile.sh", "retro.sh", "kpi.sh")
 _INTERPRETERS = ("node", "nodejs", "bun", "perl", "ruby")  # and Python
 
 _USER_VARIABLES = (
@@ -990,10 +990,10 @@ def _judge_claude_run(call: _Call) -> dict:
     if ctx is None:
         return {}
     gitdir, synthetic = ctx["git_common_dir"], call.env.get("AHOO_SWARM_NO_TELEMETRY") == "1"
-    if synthetic and cb.has_slices_or_claims(gitdir):
+    if synthetic and cb.has_slices(gitdir):
         return _deny(
             "AHOO_SWARM_NO_TELEMETRY=1 marks a synthetic run, which no circuit breaker counts. This repository has "
-            "slices or claims, so its runs are real: call claude-run.sh without that variable.",
+            "slices, so its runs are real: call claude-run.sh without that variable.",
         )
     if role not in ROLES:
         return {}
@@ -1046,11 +1046,11 @@ def _judge_claude(call: _Call) -> dict:
     args = call.argv[1:]
     headless = any(a in ("-p", "--print", "--bare", "--bg") or a.startswith("--print=") for a in args)
     cb, ctx = _swarm_at(call.cwd) if headless or "ultrareview" in args else (None, None)
-    if ctx is None or not cb.has_slices_or_claims(ctx["git_common_dir"]):
+    if ctx is None or not cb.has_slices(ctx["git_common_dir"]):
         return {}
     if headless:
         return _deny(
-            "This repository has slices or claims, so Claude runs in it only by way of claude-run.sh: a raw headless "
+            "This repository has slices, so Claude runs in it only by way of claude-run.sh: a raw headless "
             "claude has no sandbox, no receipt and no circuit breaker.\n"
             "Next: %s <role> -C <worktree> -p <prompt.md> -o <outdir>" % _script("claude-run.sh")
         )

@@ -30,7 +30,7 @@ git worktree list --porcelain | awk '
 done
 
 echo ""
-echo "=== 2. ACTIVE HOTSPOT CLAIMS (retired; active slices) ==="
+echo "=== 2. ACTIVE SLICES ==="
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 slices_found=0

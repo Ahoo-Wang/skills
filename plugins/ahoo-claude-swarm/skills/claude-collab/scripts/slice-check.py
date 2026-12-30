@@ -156,8 +156,8 @@ class CompiledPattern:
         self.has_glob = any(ch in self.pat for ch in ("*", "?", "["))
         # Forbidden globs and explicit directory globs (trailing '/') always match descendants;
         # allowed globs without a trailing '/' match the exact path (so 'src/*' does not widen to '**').
-        self.descends = is_forbidden or had_trailing  # claim-check.py asks for this as well
-        self.regex = glob_to_re(self.pat, self.descends) if (self.pat and self.has_glob) else None
+        descends = is_forbidden or had_trailing
+        self.regex = glob_to_re(self.pat, descends) if (self.pat and self.has_glob) else None
 
     def matches(self, path: str) -> bool:
         if self.pat == "":
