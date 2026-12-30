@@ -111,6 +111,8 @@ class Schemas(unittest.TestCase):
         waiver = {"hold": "run_cap", "finding_uids": [], "gate_ids": [], "reason": "long enough", "confirmation": {"method": "tty", "at_ns": 1}}
         value = self.receipt(kind="waiver", id="w-" + "0" * 16, subject=subject(), body=waiver)
         self.assertEqual(schema.check(value, "receipt.schema.json"), [])
+        for gaps, fits in ((None, True), (["logo.png (binary)"], True), ([1], False), ("logo.png", False)):
+            self.assertEqual(schema.check(dict(value, body=dict(waiver, gaps=gaps)), "receipt.schema.json") == [], fits, gaps)
         self.assertEqual(History().review(subject())["kind"], "review")
 
 

@@ -1,7 +1,7 @@
 import sys; sys.dont_write_bytecode = True
 import unittest
 
-from _support import REASON, History, TempCase, finding, oid, subject, uid_of
+from _support import REASON, History, TempCase, finding, gap, oid, subject, uid_of
 
 from ahoo_swarm import policy
 from ahoo_swarm.policy import Situation, evaluate, prelaunch, relates
@@ -94,10 +94,72 @@ class Lineage(unittest.TestCase):
     def test_what_was_found_on_the_way_to_a_squash_stays_behind_with_it(self):
         history, landed, after = self.reworked()
         second = subject(5, base=200)
-        self.assertIn("open_blocking", holds(history, second, delivered_ids=landed), "by the landed state alone nobody knows that it was settled")
+        self.assertEqual(holds(history, second, delivered_ids=landed), ["review_missing"], "that the run that settled it has landed takes nothing back")
         self.assertEqual(after(second), ["review_missing"])
         behind = with_earlier_states(history.receipts, landed, second)
         self.assertEqual(prelaunch(situation(history, second, run_cap=1, delivered_ids=behind), "cli"), "routine", "nor do its runs count")
+
+    def squashed(self, *said, source="cli", by="cli", blob=2):
+        """A finding for each of these words, in a state of two commits. They became one on the branch, with the rework, before
+        anybody looked again: that one is none of the two, and it is all that a squash brings to the target."""
+        history, first = History(), subject(1, commits=subject(1)["commits"] + subject(11)["commits"])
+        squash = subject(2, files=("src/a.py", "src/b.py"), blobs={"src/a.py": blob})
+        raised = history.review(first, outcome="changes_requested", source=source, findings=[finding("F%d" % n) for n, _ in enumerate(said)])
+        uids = [entry["uid"] for entry in raised["body"]["finding_index"]]
+        history.review(squash, mode="delta", source=by, dispositions=dict(zip(uids, said)), outcome="changes_requested" if "open" in said else "approved")
+        history.review(squash)
+        landed = frozenset(r["id"] for r in history.receipts if r["subject"] is squash)
+        return history, landed, uids, {raised["id"], raised["body"]["run_id"]}
+
+    def test_a_squash_on_the_branch_before_the_one_onto_the_target(self):
+        """No commit tells any more that the first state went into what landed. What a landed run has closed does."""
+        second = subject(5, base=200)
+        for said in (("fixed",), ("withdrawn",), ("fixed", "withdrawn")):
+            history, landed, _, raised = self.squashed(*said)
+            behind = with_earlier_states(history.receipts, landed, second)
+            self.assertEqual(behind, landed | raised, said)
+            self.assertEqual(holds(history, second, delivered_ids=behind), ["review_missing"], said)
+            self.assertEqual(holds(history, second, delivered_ids=landed), ["review_missing"], "the word of a run that has landed counts by itself")
+            self.assertEqual(prelaunch(situation(history, second, run_cap=1, delivered_ids=behind), "cli"), "routine", "its run does not count either")
+
+    def test_what_a_landed_run_did_not_close_stays_open(self):
+        second = subject(5, base=200)
+
+        def still_open(history, landed):
+            behind = with_earlier_states(history.receipts, landed, second)
+            return [hold.items for hold in evaluate(situation(history, second, delivered_ids=behind)).holds if hold.code == "open_blocking"], behind
+
+        history, landed, uids, _ = self.squashed("fixed", "open")
+        self.assertEqual(still_open(history, landed), ([(uids[1],)], landed), "the review stays for the one that is open, and for that one alone")
+        history, landed, uids, _ = self.squashed("withdrawn", blob=1)
+        self.assertEqual(still_open(history, landed), ([tuple(uids)], landed), "a change of mind about the same code was never enough")
+        history, landed, uids, _ = self.squashed("fixed", by="host")
+        self.assertEqual(still_open(history, landed), ([tuple(uids)], landed), "the host has no say over the CLI")
+        history, landed, uids, _ = self.squashed("fixed", source="host", by="host")
+        self.assertEqual(still_open(history, landed)[0], [])
+        # A run on what came after the landing has the last word.
+        history, landed, uids, _ = self.squashed("fixed")
+        history.review(subject(4, base=200), mode="delta", dispositions={uids[0]: "open"}, outcome="changes_requested")
+        self.assertEqual(still_open(history, landed), ([tuple(uids)], landed))
+
+    def test_the_code_from_before_the_squash_once_more(self):
+        history, landed, _, _ = self.squashed("fixed")
+        for about, expected in ((subject(1, base=200, head=9), True), (subject(2, base=200, head=9), False)):
+            behind = with_earlier_states(history.receipts, landed, about)
+            self.assertEqual("open_blocking" in holds(history, about, delivered_ids=behind), expected)
+        self.assertEqual(behind, landed, "the landed code is back, so all that was found on the way to it still counts")
+
+    def test_a_squash_after_a_squash(self):
+        """The run that settled the first finding found another one, which the next run settled. Only that last one landed."""
+        history = History()
+        one, two = (subject(n, commits=subject(n)["commits"] + subject(n + 10)["commits"]) for n in (1, 2))
+        first = history.review(one, outcome="changes_requested", findings=[finding("F1")])["body"]["finding_index"][0]["uid"]
+        then = history.review(two, mode="delta", outcome="changes_requested", findings=[finding("F2")], dispositions={first: "fixed"})
+        history.review(subject(3), mode="delta", dispositions={then["body"]["finding_index"][0]["uid"]: "fixed"})
+        second = subject(5, base=200)
+        behind = with_earlier_states(history.receipts, frozenset(r["id"] for r in history.receipts[-2:]), second)
+        self.assertEqual(behind, frozenset(r["id"] for r in history.receipts))
+        self.assertEqual(holds(history, second, delivered_ids=behind), ["review_missing"])
 
     def test_an_amend_of_what_has_landed_is_the_next_change(self):
         """Its commit has the author and the date of the one that landed, but its receipts came later."""
@@ -204,6 +266,18 @@ class Votes(unittest.TestCase):
             for hold in found:
                 self.assertIn("the schema", hold.text)
                 self.assertNotIn("logo.png", hold.text, "that one was let go")
+
+    def test_a_waiver_of_a_gap_is_for_the_gaps_that_it_names(self):
+        """Another vote was there already when it was written, with a gap that nobody had shown to the user."""
+        history = History()
+        history.review(subject(1), not_checkable=("logo.png",))
+        history.review(subject(1), source="host", not_checked=(gap("the schema"),))
+        history.gate(subject(1))
+        now = situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})
+        self.assertEqual(policy.waivable(now)["coverage_gap"], ("logo.png (binary)", "the schema"))
+        for named, left in ((["logo.png (binary)"], ["the schema"]), (["something else"], ["the schema"]), (["the schema"], [])):
+            history.waive(subject(1), "coverage_gap", gaps=named)
+            self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", (one,)) for one in left], named)
 
     def test_the_risk_is_the_highest_that_anybody_said(self):
         history = History()
@@ -381,6 +455,7 @@ class Gates(unittest.TestCase):
     def test_none_is_declared(self):
         self.check([], gates={})
         self.check(["*"], gates={}, floor=HIGH, text="no_base_gates")
+        self.check(["*"], gates={}, floor=HIGH, text="--gate '*'")
 
     def test_a_waiver_names_them(self):
         history = History()

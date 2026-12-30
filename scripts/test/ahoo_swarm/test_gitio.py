@@ -6,7 +6,7 @@ from unittest import mock
 
 from _support import RepoCase, clean_env, environment
 
-from ahoo_swarm import gitio
+from ahoo_swarm import config, gitio
 
 
 class Identity(RepoCase):
@@ -51,6 +51,28 @@ class Identity(RepoCase):
         self.assertRegex(name, r"\Aoriginless/[0-9a-f]{16}\Z")
         self.assertIn("no remote origin", warning)
         self.assertIn("no remote origin", self.swarm("verify").err)
+
+
+class Roots(RepoCase):
+    """What the user may name in trusted_repo_roots, from wherever they look at a repository."""
+
+    def roots(self, cwd):
+        return gitio.open_repo(cwd).trust_roots()
+
+    def test_a_repository_and_a_worktree_of_it(self):
+        tree = os.path.join(self.tmp, "tree")
+        self.git("worktree", "add", "-q", tree, "main")
+        self.assertEqual(self.roots(os.path.join(self.repo, "docs")), (self.repo, self.repo))
+        self.assertEqual(self.roots(tree), (tree, self.repo))
+
+    def test_a_worktree_of_a_bare_one(self):
+        """What lies around it is any directory of the user, with other repositories in it."""
+        bare, tree = os.path.join(self.tmp, "all", "app.git"), os.path.join(self.tmp, "tree")
+        self.git("clone", "-q", "--bare", self.repo, bare)
+        self.git("worktree", "add", "-q", tree, "main", cwd=bare)
+        self.assertEqual(self.roots(tree), (tree, bare))
+        for named, expected in ((os.path.dirname(bare), False), (bare, True), (tree, True)):
+            self.assertIs(config.is_trusted({"trusted_repo_roots": [named]}, *self.roots(tree)), expected, named)
 
 
 class Refused(RepoCase):

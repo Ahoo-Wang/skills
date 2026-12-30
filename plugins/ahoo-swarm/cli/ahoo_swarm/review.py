@@ -41,6 +41,10 @@ class Place:
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         return now
 
+    def check_consent(self, backend: str, destination: str) -> None:
+        given = policy.has_consent(self.situation.receipts, backend, destination)
+        config.check_consent(self.config, self.repo.trust_roots(), given, destination)
+
 
 @dataclass
 class Order:
@@ -68,9 +72,7 @@ def read_inputs(task: str | None, contract: str | None, attached: list, prompt: 
     named = [("task.md", task), ("contract.md", contract), ("prompt.md", prompt)]
     named += [("attach-%d/%s" % (number, os.path.basename(path)), path) for number, path in enumerate(attached, 1)]
     found = {}
-    for name, path in named:
-        if path is None:
-            continue
+    for name, path in (pair for pair in named if pair[1] is not None):
         try:
             with open(path, "rb") as handle:
                 data = handle.read(MAX_INPUT + 1)
@@ -119,9 +121,11 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
 
 
 def _admission(place: Place, body: dict):
-    """The same checks once more below the lock: another run may have started in the meantime, and may have raised the risk."""
+    """The same checks once more below the lock: another run may have raised the risk by now, or the user taken back the consent."""
     def check(ledger):
         body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"])
+        if body["source"] == "cli":
+            place.check_consent(body["backend"], body["destination"])
 
     return check
 
@@ -273,10 +277,7 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
     claude, backend = place.config["claude"], backends.get(order.backend)
     risk = policy.prelaunch(place.situation, "cli")
     prior = policy.to_recheck(place.situation, "cli") if order.mode == "delta" else []
-    trusted = config.is_trusted(place.config, place.repo.root, os.path.dirname(place.repo.common_dir))
-    if not trusted and not policy.has_consent(place.situation.receipts, order.backend, routing.destination):
-        raise SwarmError("consent_required", "the user has not allowed to send this repository to %s; that is the command "
-                         "consent grant" % routing.destination)
+    place.check_consent(order.backend, routing.destination)
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
         backend.probe(claude, routing, folder)
     if gitio.dirt(place.repo.root):

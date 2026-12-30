@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ahoo_swarm.base import SwarmError
+from ahoo_swarm.receipts import blocking, changed, closes, last_word, relates
 from ahoo_swarm.risk import highest
 
 REWORK_LIMIT = 4
@@ -12,7 +13,6 @@ WAIVABLE = frozenset((
     "main_broken", "open_blocking", "partial_review", "review_missing", "second_family_missing", "coverage_gap",
     "gates_missing", "rework_cap", "run_cap", "risk_floor",
 ))
-FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))
 NAMED = frozenset(("claude", "gemini", "openai"))
 
 
@@ -37,7 +37,7 @@ class Situation:
 class Hold:
     code: str
     text: str
-    items: tuple = ()  # finding uids or gate ids
+    items: tuple = ()  # finding uids, gate ids or gaps
 
 
 @dataclass
@@ -46,39 +46,6 @@ class Verdict:
     reasons: list
     holds: list
     notes: list
-
-
-def _of(rows: list, key: str) -> set:
-    return {row[key] for row in rows} - {None}
-
-
-def relates(then: dict, now: dict, delivered: bool = False) -> bool:
-    """Whether a receipt is about an earlier or another state of the same work. What was `delivered` is so only when this change
-    holds the very same code once more: a branch that lives on takes neither the findings nor the runs of its last change along."""
-    def share(rows: str, key: str) -> bool:
-        return bool(_of(then[rows], key) & _of(now[rows], key))
-
-    if then["head_tree"] == now["head_tree"] or then["head_sha"] in _of(now["commits"], "sha"):
-        return True
-    if then["patch_id"] == now["patch_id"] != "unbound" or share("commits", "patch_id"):
-        return True
-    if delivered:
-        return False
-    # An amend with a rebase leaves none of these, and a branch may get a new name. The author and date of a commit stay.
-    same_line = (then["branch"] is not None and then["branch"] == now["branch"]) or share("commits", "key")
-    return same_line and then["target_ref"] == now["target_ref"] and share("changed", "path")
-
-
-def changed(a: dict, b: dict) -> bool:
-    """Whether the work itself differs, and not only what it stands on."""
-    by = "diff_digest" if "unbound" in (a["patch_id"], b["patch_id"]) else "patch_id"
-    return a["head_tree"] != b["head_tree"] and a[by] != b[by]
-
-
-def _differ(a: dict, b: dict) -> set:
-    """The paths of which two states of a change make something else."""
-    one, other = ({c["path"]: c["new_oid"] or "deleted" for c in subject["changed"]} for subject in (a, b))
-    return {path for path in {*one, *other} if one.get(path) != other.get(path)}
 
 
 class Lineage:
@@ -101,6 +68,12 @@ class Lineage:
             and w["subject"]["target_ref"] == self.now["target_ref"] and w["created_ns"] > after
         ]
 
+    def is_gap_waived(self, gap: str, vote: dict) -> bool:
+        """A waiver is about the gaps that the user was shown, and not about those of an approval that came after it. One from
+        before waivers named them is about all that there were."""
+        waivers = self.waived("coverage_gap", vote["created_ns"])
+        return any(gap in (waiver["body"].get("gaps") or [gap]) for waiver in waivers)
+
     def raises(self, hold: str) -> int:
         """By how much a cap was lifted. That holds for all of the work, or the next commit would run into it again."""
         return sum(1 for w in self.waivers if w["body"]["hold"] == hold)
@@ -120,45 +93,16 @@ class Lineage:
 
     # Findings
 
-    def _last_word(self, uid: str, raised: dict) -> tuple:
-        """(status, the delta run that gave it) of a finding, or (None, None). The host has no say over the CLI."""
-        for review in reversed(self.reviews):
-            body = review["body"]
-            if review["created_ns"] <= raised["created_ns"]:
-                break
-            counts = body["mode"] == "delta" and body["outcome"] not in FAILED and body["report"]
-            if not counts or (raised["body"]["source"], body["source"]) == ("cli", "host"):
-                continue
-            for entry in body["report"]["prior_dispositions"]:
-                if entry["uid"] == uid:
-                    return entry["status"], review
-        return None, None
-
     def _closed(self, uid: str, finding: dict, raised: dict) -> bool:
         if any(uid in waiver["body"]["finding_uids"] for waiver in self.waived("open_blocking")):
             return True
-        (said, review), then = self._last_word(uid, raised), raised["subject"]
-        if said in (None, "open") or not changed(then, review["subject"]) or not changed(then, self.now):
-            return False
-        # Whatever else is different by now: code that went back to what it was brings back what was found in it.
-        mended = _differ(then, review["subject"])
-        kept = mended & _differ(then, self.now)
-        if finding["file"] in mended:
-            return finding["file"] in kept
-        # It was settled elsewhere, or by a mode alone. A change of mind about the same code is for the user.
-        return said == "fixed" and (bool(kept) or not mended)
+        # Also a run whose work the target has by now: that one is about another change, and the finding may still be about this one.
+        said, by = last_word(uid, raised, self.situation.receipts)
+        return by is not None and closes(said, finding["file"], raised["subject"], by["subject"], self.now)
 
     def open_findings(self) -> list:
         """[(uid, finding, the review that raised it)] of what blocks and is still open."""
-        found = []
-        for review in self.reviews:
-            report = review["body"]["report"]
-            named = {finding["id"]: finding for finding in report["findings"]} if report else {}
-            for entry in review["body"]["finding_index"]:
-                finding = named.get(entry["id"], {"file": "", "title": entry["id"], "line": 0, "severity": "high"})
-                if entry["blocking"] and not self._closed(entry["uid"], finding, review):
-                    found.append((entry["uid"], finding, review))
-        return found
+        return [(uid, finding, review) for review in self.reviews for uid, finding in blocking(review) if not self._closed(uid, finding, review)]
 
     # Approvals
 
@@ -221,10 +165,9 @@ def _review_holds(line: Lineage, risk: str):
         second = _best(line.second_votes(first["body"]["family"] if first else "claude"))
         if not second and not line.waived("second_family_missing"):
             yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models")
-    # A waiver is about the gaps that the user was shown, and not about those of an approval that came after it.
-    gaps = sorted({gap for vote in (first, second) if vote and not line.waived("coverage_gap", vote["created_ns"]) for gap in _gaps(vote)})
+    gaps = sorted({gap for vote in (first, second) if vote for gap in _gaps(vote) if not line.is_gap_waived(gap, vote)})
     if gaps:
-        yield Hold("coverage_gap", "the approval says nothing about: %s" % "; ".join(gaps))
+        yield Hold("coverage_gap", "the approval says nothing about: %s" % "; ".join(gaps), tuple(gaps))
 
 
 def _notes_on_votes(line: Lineage, risk: str):
@@ -265,7 +208,8 @@ def _gates(line: Lineage, risk: str) -> tuple:
     waivers = [w for w in line.waived("gates_missing") if (w["body"].get("config_oid"), w["subject"]["target_tip"]) == then]
     waived = {name for w in waivers for name in w["body"]["gate_ids"]}
     if risk == "high" and not line.situation.gates and "*" not in waived:
-        return [Hold("gates_missing", "no_base_gates: the target branch declares no gate, so nothing was tested", ("*",))], []
+        return [Hold("gates_missing", "no_base_gates: the target branch declares no gate, so nothing was tested; only the user can let "
+                     "that go, with waive --hold gates_missing --gate '*'", ("*",))], []
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
     missing = {name: state[0] for name, state in states.items() if state[0]}
     holds = [Hold("gates_missing", "; ".join("%s: %s" % pair for pair in missing.items()), tuple(missing))] if missing else []

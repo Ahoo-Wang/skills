@@ -118,6 +118,14 @@ class Reads(Stream):
         self.assertEqual(self.unread(), ["src/a.py"])
         self.assertEqual(self.result().reads[0]["ranges"], [[1, 2]])
 
+    def test_a_line_end_at_the_end_begins_no_line(self):
+        for content, last in (("one\ntwo", 2), ("one\ntwo\n", 2), ("one\n\n", 2), ("\n", 1), ("", None)):
+            del self.events[1:]
+            self.give(self.use("Read", file_path="diffs/0001.patch"), "x", {"file": {"startLine": 1, "numLines": 10, "content": content}})
+            self.end()
+            self.assertEqual(self.result().reads[0]["ranges"], [[1, last]] if last else [], repr(content))
+            self.assertEqual(self.result(change(patch_lines=3)).coverage["unread"], ["src/a.py"], repr(content))
+
     def test_two_results_in_one_event(self):
         uses = [self.use("Read", file_path="diffs/000%d.patch" % n) for n in (1, 2)]
         blocks = [{"type": "tool_result", "tool_use_id": use, "content": "\n".join("%d\tx" % n for n in range(1, 11))} for use in uses]
@@ -215,11 +223,14 @@ class Outside(Stream):
     TOOLS = {"Read": "file_path", "Grep": "path", "Glob": "path"}
 
     def look(self, name, place, error=False):
+        return self.call(name, {self.TOOLS[name]: place} if place is not None else {"pattern": "x"}, error)
+
+    def call(self, name, given, error=False):
         """The problems of a run that has read everything, and has used one tool besides."""
         self.events = []
         self.start()
         self.read("diffs/0001.patch")
-        use = self.use(name, **({self.TOOLS[name]: place} if place is not None else {"pattern": "x"}))
+        use = self.use(name, **given)
         if error is not None:
             self.give(use, "1\tx", error=error)
         self.end()
@@ -241,6 +252,28 @@ class Outside(Stream):
         for place in ("/tmp/v", "/tmp/v/files", "/private/tmp/v"):
             self.assertEqual(self.look("Grep", place), [], place)
         self.assertEqual(self.look("Grep", "/tmp/v2"), ["isolation_violation"])
+
+    def test_a_pattern_that_leads_elsewhere(self):
+        """The place is the snapshot, or is not named at all, and the pattern still brings back what lies outside."""
+        patterns = ("/Users/somebody/**", "/etc/*", "../**", "../*.py", "..", "files/../../*", "files/**/..", "~/**", "~/.ssh/*", "~",
+                    "{..,files}/*", "files/{a,../../..}/*", "{/etc,files}/*", "{files,~}/*", "\\../*")
+        for name, key in (("Glob", "pattern"), ("Grep", "glob")):
+            for pattern in patterns:
+                for place in ({}, {"path": self.view}, {"path": "files"}):
+                    given = dict(dict({"pattern": "x"}, **place), **{key: pattern})
+                    self.assertEqual(self.call(name, given), ["isolation_violation"], (name, given))
+                    self.assertEqual(self.result().problems[0][1], "it looked outside of the snapshot: %s %s" % (name, pattern))
+                self.assertEqual(self.call(name, given, error=True), [], (name, given))
+                self.assertEqual(self.call(name, given, error=None), [], "nothing came back")
+        self.assertEqual(self.call("Glob", {"pattern": self.view + "/files/**"}), ["isolation_violation"], "one from the root counts wherever it leads")
+        self.assertEqual(self.call("Glob", {"pattern": "*.py", "path": "/etc"}), ["isolation_violation"])
+
+    def test_a_pattern_that_stays(self):
+        for pattern in ("**/*.py", "*", "files/**", "*.{ts,tsx}", "{files,base}/**/*.md", "a..b/*", "files/.../x", "x..", "back~", "[a-z]*", ".*", 7, None):
+            self.assertEqual(self.call("Glob", {"pattern": pattern}), [], pattern)
+            self.assertEqual(self.call("Grep", {"pattern": "x", "glob": pattern}), [], pattern)
+        for text in ("/etc/passwd", "../x", "~/.ssh"):
+            self.assertEqual(self.call("Grep", {"pattern": text}), [], "that is what it looks for, and not where")
 
     def test_a_patch_from_elsewhere_is_not_read(self):
         for place in ("/elsewhere/diffs/0001.patch", "../view2/diffs/0001.patch"):

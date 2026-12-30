@@ -54,7 +54,8 @@ the user waives `second_family_missing` for this tree, the CLI reviews it all th
   approach, by the questions of [architect.md](../prompts/architect.md), which are a guide in prose and nothing to import.
 - A new branch or an amended commit does not start anew: the runs are found again by tree, patch, branch, and the authors
   and dates of the commits. What the target has already does: once the work is merged, rebased or squashed into it, the
-  next change on the same branch has its own count and its own findings. The same code once more brings the old ones back.
+  next change on the same branch has its own count and its own findings. That holds as well for a finding from before the
+  branch itself was squashed, when a delta run on what landed has closed it. The same code once more brings the old ones back.
 - A waiver of the user for either cap allows one more. It is taken only when the cap is reached.
 
 ## Findings that stay open
@@ -83,6 +84,7 @@ the server, with branch protection and required checks.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
 - A waiver of `gates_missing` is for the target as it is now. When that moves they hold again, whether its
   `.ahoo-swarm.json` has changed or not.
-- A waiver of `coverage_gap` is for the approvals that are there. One that comes later, and has a gap itself, holds again.
+- A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names them. A gap that comes up
+  while the user is asked stops it, and an approval that comes later, and has a gap itself, holds again.
 - `corrupt_receipt` and `active_review_in_flight` cannot be waived, and neither can a secret that would leave with the
   snapshot. A false alarm goes into the allowlist, see [backends.md](./backends.md#secrets).

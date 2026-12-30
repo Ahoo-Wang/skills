@@ -1,6 +1,6 @@
 from __future__ import annotations
-# The receipts of a repository: files that are written once and never again, in the order in which they were written. They
-# keep mistakes away, and no one who works as the same user.
+# The receipts of a repository: files that are written once and never again, in the order in which they were written, and how
+# they hang together. They keep mistakes away, and no one who works as the same user.
 
 import contextlib
 import fcntl
@@ -17,6 +17,7 @@ VERSION = 1
 PREFIXES = {"started": "s", "review": "r", "gate": "g", "waiver": "w", "consent": "c", "main_broken": "m"}
 LOCK_SECONDS = 30.0
 CLI_SLACK_NS = 120 * 10**9
+FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))
 FILE_NAME = re.compile(r"(\d{20})-([a-z_]+)-([a-z]-[0-9a-f]{16})\.json\Z")
 
 
@@ -43,24 +44,120 @@ class Run:
             self.descriptor = None
 
 
+# Two states of a work, each the subject of a receipt
+
+
+def _of(rows: list, key: str) -> set:
+    return {row[key] for row in rows} - {None}
+
+
+def relates(then: dict, now: dict, delivered: bool = False) -> bool:
+    """Whether a receipt is about an earlier or another state of the same work. What was `delivered` is so only when this change
+    holds the very same code once more: a branch that lives on takes neither the findings nor the runs of its last change along."""
+    def share(rows: str, key: str) -> bool:
+        return bool(_of(then[rows], key) & _of(now[rows], key))
+
+    if then["head_tree"] == now["head_tree"] or then["head_sha"] in _of(now["commits"], "sha"):
+        return True
+    if then["patch_id"] == now["patch_id"] != "unbound" or share("commits", "patch_id"):
+        return True
+    if delivered:
+        return False
+    # An amend with a rebase leaves none of these, and a branch may get a new name. The author and date of a commit stay.
+    same_line = (then["branch"] is not None and then["branch"] == now["branch"]) or share("commits", "key")
+    return same_line and then["target_ref"] == now["target_ref"] and share("changed", "path")
+
+
+def changed(a: dict, b: dict) -> bool:
+    """Whether the work itself differs, and not only what it stands on."""
+    by = "diff_digest" if "unbound" in (a["patch_id"], b["patch_id"]) else "patch_id"
+    return a["head_tree"] != b["head_tree"] and a[by] != b[by]
+
+
+def _differ(a: dict, b: dict) -> set:
+    """The paths of which two states of a change make something else."""
+    one, other = ({c["path"]: c["new_oid"] or "deleted" for c in subject["changed"]} for subject in (a, b))
+    return {path for path in {*one, *other} if one.get(path) != other.get(path)}
+
+
 def _marks(subject: dict) -> set:
     """What two states have in common when the very same code is in both."""
     own = {commit[key] for commit in subject["commits"] for key in ("sha", "patch_id")}
     return (own | {subject["head_tree"], subject["patch_id"]}) - {None, "unbound"}
 
 
+# Findings, and what became of them
+
+
+def blocking(receipt: dict) -> list:
+    """[(uid, finding)] of what blocks in a review; nothing for any other receipt."""
+    if receipt["kind"] != "review":
+        return []
+    report = receipt["body"]["report"]
+    named = {finding["id"]: finding for finding in report["findings"]} if report else {}
+    return [(entry["uid"], named.get(entry["id"], {"file": "", "title": entry["id"], "line": 0, "severity": "high"}))
+            for entry in receipt["body"]["finding_index"] if entry["blocking"]]
+
+
+def _word_on(uid: str, raised: dict, receipt: dict) -> str | None:
+    """What a receipt says about a finding, when it has a say: a delta run that did not fail. The host has none over the CLI."""
+    body = receipt["body"]
+    counts = receipt["kind"] == "review" and body["mode"] == "delta" and body["outcome"] not in FAILED and body["report"]
+    if not counts or (raised["body"]["source"], body["source"]) == ("cli", "host"):
+        return None
+    return next((entry["status"] for entry in body["report"]["prior_dispositions"] if entry["uid"] == uid), None)
+
+
+def last_word(uid: str, raised: dict, receipts: list) -> tuple:
+    """(status, the delta run that gave it) of a finding, or (None, None). It names the finding, so it counts whatever state it
+    was about, also one that the target has by now; what it is worth for another one is told by `closes`."""
+    for receipt in reversed(receipts):
+        if receipt["created_ns"] <= raised["created_ns"]:
+            break
+        said = _word_on(uid, raised, receipt)
+        if said:
+            return said, receipt
+    return None, None
+
+
+def closes(said: str | None, file: str, then: dict, by: dict, now: dict) -> bool:
+    """Whether what was `said` about the state `by` closes for the state `now` a finding in a file of the state `then`."""
+    if said in (None, "open") or not changed(then, by) or not changed(then, now):
+        return False
+    # Whatever else is different by now: code that went back to what it was brings back what was found in it.
+    mended = _differ(then, by)
+    kept = mended & _differ(then, now)
+    if file in mended:
+        return file in kept
+    # It was settled elsewhere, or by a mode alone. A change of mind about the same code is for the user.
+    return said == "fixed" and (bool(kept) or not mended)
+
+
+def _is_settled(raised: dict, receipts: list, gone: set) -> bool:
+    """Whether something blocked in a review, and runs that are `gone` with their work have the last word on all of it and closed it."""
+    found = blocking(raised)
+    for uid, finding in found:
+        said, by = last_word(uid, raised, receipts)
+        if by is None or by["id"] not in gone or not closes(said, finding["file"], raised["subject"], by["subject"], by["subject"]):
+            return False
+    return bool(found)
+
+
 def with_earlier_states(receipts: list, landed: frozenset, now: dict) -> frozenset:
     """The ids in `landed`, and those of the receipts about the states before. A squash shows only the last state of a work; that
-    the others went into it is told by their commits, whose authors and dates stay, and by the order of the receipts. When this
-    change holds the landed code once more, what was found on the way there still counts."""
-    found, into = set(landed), set()
+    the others went into it is told by their commits, whose authors and dates stay, and by the order of the receipts. A squash on
+    the branch itself leaves no such commit: there it is told by what a landed run has closed. When this change holds the landed
+    code once more, what was found on the way there still counts."""
+    found, into, gone, marks = set(landed), set(), set(), _marks(now)
     for receipt in reversed(receipts):
-        about = receipt["subject"]
-        keys = {commit["key"] for commit in about["commits"]}
-        if receipt["id"] in landed:
-            into |= set() if _marks(about) & _marks(now) else keys
-        elif keys and keys <= into:
-            found.add(receipt["id"])
+        name, keys = receipt["id"], {commit["key"] for commit in receipt["subject"]["commits"]}
+        is_back = bool(_marks(receipt["subject"]) & marks)
+        if name in landed:
+            into |= set() if is_back else keys
+        elif (keys and keys <= into) or _is_settled(receipt, receipts, gone):
+            found.update((name, receipt["body"].get("run_id", name)))  # and the start of that run
+        if name in found and not is_back:
+            gone.add(name)
     return frozenset(found)
 
 

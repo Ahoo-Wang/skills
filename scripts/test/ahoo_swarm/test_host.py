@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 
-from _support import RepoCase, finding, report, tree_hash
+from _support import PLUGIN, RepoCase, finding, report, tree_hash
 
 FAMILY = ("--host-family", "gemini", "--host-model", "a-model")
 
@@ -41,6 +41,22 @@ class Host(RepoCase):
         self.assertEqual({key: body[key] for key in ("source", "family", "observed_model", "read_evidence", "cost_usd", "cleanup", "log_path")}, {
             "source": "host", "family": "gemini", "observed_model": "a-model", "read_evidence": "self_report", "cost_usd": None, "cleanup": "not_applicable", "log_path": None})
         self.ok("verify")
+
+    def test_the_critic_finds_what_goes_along(self):
+        """It can read files and list no directory, so index.json names them, and it is told to begin with them."""
+        self.put("task.txt", "Return two.\n")
+        self.put("notes.txt", "n\n")
+        for args, expected in (((), []), (("--task", "../task.txt", "--attach", "../notes.txt"), ["inputs/attach-1/notes.txt", "inputs/task.md"])):
+            self.export(*args)
+            with open(os.path.join(self.view, "index.json"), encoding="utf-8") as handle:
+                index = json.load(handle)
+            self.assertEqual(index["inputs"], expected)
+            for name in expected:
+                self.assertTrue(os.path.isfile(os.path.join(self.view, name)), name)
+            self.bring()
+        with open(os.path.join(PLUGIN, "agents", "blind-critic.md"), encoding="utf-8") as handle:
+            steps = handle.read()
+        self.assertLess(steps.index("every file that its `inputs` lists"), steps.index("For every entry in `changed`"))
 
     def test_a_family_that_wrote_it_does_not_approve_it(self):
         self.export(author="gemini")
@@ -206,7 +222,8 @@ class Host(RepoCase):
         self.export()
         path = self.answer()
         for args in (("--run", self.run_id), FAMILY, ("--run", self.run_id, *FAMILY, "--author", "human"), ("--run", self.run_id, *FAMILY, "--delta"),
-                     ("--run", self.run_id, "--host-family", "human")):
+                     ("--run", self.run_id, "--host-family", "human"), ("--run", self.run_id, *FAMILY, "--timeout", "60"),
+                     ("--run", self.run_id, *FAMILY, "--max-usd", "5"), ("--run", self.run_id, *FAMILY, "--max-usd", "0")):
             self.assertEqual(self.ok("review", "--import-host-report", path, *args, code=64).error, "usage", args)
         self.assertEqual(self.export("--model", "opus", code=64).error, "usage")
 

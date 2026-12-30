@@ -187,6 +187,9 @@ describe("ahoo-swarm: its files", () => {
   test("the critic is short, and the skill leads to files that are there", () => {
     assert.ok(linesOf(read("agents/blind-critic.md")) <= 60);
     assert.match(read("agents/blind-critic.md"), /\nmodel: inherit\ntools:\n {2}- read_file\nsubagent: true\nmainAgent: false\n---\n/);
+    // It cannot list a directory, so index.json has to name what goes along, and the critic has to be told to read it first.
+    assert.match(read("cli/ahoo_swarm/view.py"), /"inputs": inputs/);
+    assert.match(read("agents/blind-critic.md"), /\n\d\. Read every file that its `inputs` lists, before you judge any patch\.[^]*\n\d\. For every entry in `changed`/);
     const skill = read("skills/cross-review/SKILL.md");
     assert.ok(linesOf(skill) <= 500);
     for (const name of ["high-risk", "workflow", "backends"]) assert.ok(skill.includes(`./references/${name}.md`), name);

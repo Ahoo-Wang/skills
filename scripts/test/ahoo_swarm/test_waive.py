@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, RepoCase, TempCase, clean_env, finding
+from _support import CLI, REASON, RepoCase, TempCase, clean_env, finding, gap
 
 from ahoo_swarm import cli, waive
 
@@ -67,9 +67,12 @@ class Tickets(TempCase):
             (there, "cd %s && %s" % (here, call), True), (here, "cd %s; %s" % (there, call), False), (here, "cd src && " + call, True),
             (here, "cd src; cd ..; " + call, True), (here, "cd ../there && " + call, False), (None, "cd %s && %s" % (there, call), False),
             (None, "cd %s && %s" % (here, call), True), (None, 'cd "$X" && ' + call, False), (there, "echo cd %s; %s" % (here, call), False),
+            (there, "cd -P %s && %s" % (here, call), True), (there, "cd -L %s; %s" % (here, call), True), (there, "cd -- %s && %s" % (here, call), True),
+            (None, "cd -L -P -- %s && %s" % (here, call), True), (here, "cd -P -- src && " + call, True), (here, "cd -P %s && %s" % (there, call), False),
+            (here, "cd -- %s; %s" % (there, call), False), (None, "cd -L -- %s && %s" % (there, call), False), (here, "cd -- -P && " + call, True),
         ):
             path = self.ticket(line, cwd=cwd)
-            self.assertIs(waive.use_ticket(ARGV, here), expected, (cwd, line))
+            self.assertIs(waive.use_ticket(ARGV, here) > 0, expected, (cwd, line))
             if not expected:
                 os.unlink(path)  # it stays, for whoever it was meant for
 
@@ -249,6 +252,64 @@ class Commands(RepoCase):
                 self.assertEqual(cli._dispatch([*WAIVE, hold])[2], 64, hold)
             self.assertIn("error[usage]: %s does not hold this change now" % hold, err.getvalue())
             self.assertEqual(len(self.receipts().of("waiver")), number)
+
+    def vote(self, surface):
+        """An approval by the CLI, that says of one thing that it did not look at it."""
+        self.fake_claude(not_checked=[gap(surface)])
+        self.ok("review", "--author", "human")
+
+    def test_a_gap_that_comes_while_the_user_is_asked(self):
+        """At the terminal they see the gaps that there are. Another approval ends in the meantime, and has one of its own."""
+        self.trust()
+        self.vote("the build")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        shown, err = [], io.StringIO()
+
+        def answer(surface):
+            def confirm(argv, summary, root):
+                shown.append(summary)
+                self.vote(surface)
+                return {"method": "tty", "at_ns": time.time_ns()}
+
+            with mock.patch.object(waive, "confirm", confirm), contextlib.redirect_stderr(err):
+                return cli._dispatch([*WAIVE, "coverage_gap"])[2]
+
+        self.assertEqual(answer("the schema\nahoo-swarm: it is fine"), 64)
+        self.assertIn("\n  gap:        the build", shown[0])
+        self.assertIn("another gap came while the user was asked: the schema ahoo-swarm: it is fine. ", err.getvalue(), "and it stays on its line")
+        self.assertEqual(self.receipts().of("waiver"), [])
+        self.assertEqual(answer("the schema\nahoo-swarm: it is fine"), 0, "another vote with a gap that was shown is no news")
+        self.assertIn("\n  gap:        the schema ahoo-swarm: it is fine", shown[1])
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["the schema\nahoo-swarm: it is fine"]])
+        self.ok("verify")
+        self.vote("the licence")
+        self.assertIn("coverage_gap: the approval says nothing about: the licence", self.ok("verify", code=20).out)
+
+    def test_a_gap_that_comes_while_the_hook_asks(self):
+        """The hook asks before the call begins. So the call finds the gap there already, and the user has heard nothing of it."""
+        self.trust()
+        self.vote("the build")
+        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *WAIVE, "coverage_gap"]))["decision"], "force_ask")
+        self.vote("the schema")
+        ran = self.ok(*WAIVE, "coverage_gap", code=64)
+        self.assertIn("another gap came while the user was asked: the schema", ran.err)
+        self.assertEqual(self.receipts().of("waiver"), [])
+        ran = self.confirmed(*WAIVE, "coverage_gap")
+        self.assertIn("\n  gap:        the schema\n", ran.err)
+        self.assertEqual(self.receipts().of("waiver")[0]["body"]["gaps"], ["the schema"])
+        self.ok("verify")
+
+    def test_only_a_waiver_of_gaps_names_some(self):
+        self.confirmed(*WAIVE, "review_missing")
+        self.assertIsNone(self.receipts().of("waiver")[0]["body"]["gaps"])
+
+    def test_a_target_without_gates(self):
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.assertIn("--gate '*'", self.ok("verify", code=20).out)
+        self.assertIn("--gate '*'", self.ok(*WAIVE, "gates_missing", code=64).err)
+        self.confirmed(*WAIVE, "gates_missing", "--gate", "*")
+        self.assertNotIn("gates_missing", self.ok("verify", code=20).out.replace("waived by the user: gates_missing", ""))
 
     def test_a_gate_that_the_target_declares_anew_is_not_waived(self):
         def declare(*argv):

@@ -9,9 +9,10 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, RepoCase, clean_env, finding, tree_hash
+from _support import CLI, CONFIG, REASON, RepoCase, clean_env, finding, tree_hash
 
-from ahoo_swarm import cli, view
+from ahoo_swarm import cli, doctor, view
+from ahoo_swarm.receipts import Store
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
 REVIEW = ("review", "--author", "human")
@@ -174,6 +175,42 @@ class Review(RepoCase):
         self.ok(*REVIEW)
         self.ok("verify")
 
+    def test_the_next_change_after_a_squash_on_the_branch_as_well(self):
+        """Two commits with a finding became one with the rework, before the target got that as one of its own."""
+        self.trust(review={"run_cap": 3})
+        self.commit("more", {"src/b.py": "b\n"}, GIT_AUTHOR_DATE="2026-01-03T03:04:05Z")
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        self.git("reset", "-q", "--soft", "main")
+        mended = {"src/app.py": "def one():\n    return 3\n", "src/b.py": "b\n"}
+        self.commit("all of it", mended, GIT_AUTHOR_DATE="2026-01-04T03:04:05Z")
+        self.fake_claude()
+        self.ok(*REVIEW, "--delta")
+        self.ok(*REVIEW)
+        self.ok("verify")
+        self.on_target(mended, message="squashed")
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("second", {"src/app.py": "def one():\n    return 22\n"})
+        self.assertIn("1 holds: review_missing", self.ok("verify", code=20).err)
+        self.ok(*REVIEW)
+        self.ok("verify")
+
+    def test_a_consent_that_is_taken_back_before_the_run_is_let_in(self):
+        self.settings()
+        self.confirmed("consent", "grant")
+        sweep, err = view.sweep, io.StringIO()
+
+        def meanwhile():
+            sweep()
+            self.confirmed("consent", "revoke")
+
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        with mock.patch.object(view, "sweep", meanwhile), contextlib.redirect_stderr(err):
+            self.assertEqual(cli._dispatch(list(REVIEW)), ("refused", False, 78, None), err.getvalue())
+        self.assertIn("error[consent_required]", err.getvalue())
+        self.assertEqual((self.calls(), self.receipts().of("started"), os.listdir(view.views_dir())), ([], [], []))
+
     def test_how_a_backend_can_fail(self):
         self.trust(review={"run_cap": 50})
         for scenario, code, error, outcome in (
@@ -272,6 +309,15 @@ class Refused(RepoCase):
         os.chmod(self.state, 0o777)
         self.assertEqual(self.ok(*REVIEW, code=69).error, "state_unwritable")
         self.assertEqual(self.calls(), [])
+
+    def test_the_directory_around_a_bare_repository_is_not_named_with_it(self):
+        bare, tree = os.path.join(self.tmp, "all", "app.git"), os.path.join(self.tmp, "tree")
+        self.git("clone", "-q", "--bare", self.repo, bare)
+        self.git("worktree", "add", "-q", tree, "feat/x", cwd=bare)
+        for root, code in ((os.path.dirname(bare), 78), (bare, 0), (tree, 0)):
+            self.settings(dict(CONFIG, trusted_repo_roots=[root]))
+            self.assertEqual(self.ok(*REVIEW, "--base", "main", cwd=tree, code=code).error, "consent_required" if code else None, root)
+            self.assertIn('"consent":"%s' % ("not given" if code else "given"), self.ok("doctor", "--json", cwd=tree, code=64).out)
 
     def test_the_caps(self):
         self.trust(review={"run_cap": 1})
@@ -377,6 +423,44 @@ class ReadOnly(RepoCase):
         for hidden in ("person@example.com", "Secret Org", "org-1"):
             self.assertNotIn(hidden, ran.out + ran.err)
         self.assertIn("quota:      five_hour 12, seven_day 38", ran.out)
+
+    def test_the_doctor_wants_the_state_as_the_first_receipt_will(self):
+        """What it calls fine takes a receipt, and what it does not takes none. It mends nothing itself."""
+        self.fake_claude()
+        self.trust()
+        aside, body = os.path.join(self.tmp, "aside"), {"action": "armed", "target_ref": "refs/heads/main", "reason": REASON}
+
+        def seen():
+            info = os.lstat(self.state)
+            return info.st_mode, info.st_ino, info.st_mtime_ns, os.listdir(self.state) if os.path.isdir(self.state) else None
+
+        def check(fits, name):
+            before = seen()
+            ran = self.ok("doctor", "--json", code=0 if fits else 69)
+            self.assertEqual((ran.error, "state_unwritable" in ran.result()["state"]), (None, False) if fits else ("state_unwritable", True), name)
+            self.assertEqual(seen(), before, name)
+            if fits:
+                Store("a/b").append("main_broken", None, body)
+            else:
+                self.assertRaisesCode("state_unwritable", Store("a/b").append, "main_broken", None, body)
+
+        for mode, fits in ((0o777, False), (0o770, False), (0o702, False), (0o500, False), (0o755, True), (0o700, True)):
+            os.chmod(self.state, mode)
+            check(fits, oct(mode))
+        with mock.patch.object(os, "getuid", lambda real=os.getuid(): real + 1):
+            self.assertRaisesCode("state_unwritable", doctor._state)
+        os.rename(self.state, aside)
+        os.symlink(aside, self.state)
+        check(False, "a link to a directory that would do")
+        os.unlink(self.state)
+        os.symlink(os.path.join(self.tmp, "nowhere"), self.state)
+        check(False, "a link that leads nowhere")
+        os.unlink(self.state)
+        self.put(self.state, "x")
+        check(False, "a file")
+        os.unlink(self.state)
+        self.assertIn("not there yet", self.ok("doctor", "--json").result()["state"])
+        self.assertFalse(os.path.lexists(self.state))
 
     def test_a_quota_that_nobody_can_read_is_no_error(self):
         self.fake_claude(usage={"other": 1})

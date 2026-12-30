@@ -90,6 +90,7 @@
    "hold":{"type":"string","enum":["main_broken","open_blocking","partial_review","review_missing","second_family_missing","coverage_gap","gates_missing","rework_cap","run_cap","risk_floor"]},
    "finding_uids":{"type":"array","items":{"type":"string","pattern":"^f-[0-9a-f]{12}$"}},
    "gate_ids":{"type":"array","items":{"type":"string"}},
+   "gaps":{"type":["array","null"],"items":{"type":"string"}},
    "reason":{"type":"string","minLength":10},"confirmation":{"$ref":"#/$defs/confirmation"}}},
  "consent":{"type":"object","additionalProperties":false,"required":["action","backend","destination","confirmation"],
   "properties":{"action":{"type":"string","enum":["granted","revoked"]},"backend":{"const":"claude"},

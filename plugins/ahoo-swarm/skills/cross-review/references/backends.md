@@ -20,18 +20,19 @@ The smallest one names the way that Claude Code is paid for:
   unset it on your own: ask the user which of the two is right.
 - Consent is for one destination: the server of a gateway, and for Foundry the server in `ANTHROPIC_FOUNDRY_BASE_URL`, or
   the resource in `ANTHROPIC_FOUNDRY_RESOURCE` when no address is set. With another one the CLI asks anew. An address has
-  to begin with `https://` and must hold no user and no password.
+  to begin with `https://` and must hold no user and no password. A consent that is taken back while a run is prepared
+  stops that run before anything leaves.
 - With `cloud` and Bedrock, `model` may be the ARN of an inference profile. When that does not name its model, the CLI can
   only see that a model of the family `claude-` answered; the receipt has both names.
 - `signed-in` is for a person who is there. It never runs in CI. Without a terminal, which is how Antigravity runs
   commands, it needs `"attended": true`. Whether the terms of an account allow a use is up to its owner.
 - Everything else may be left out: `model` and `effort` (what Claude Code takes by itself), `max_budget_usd` (30),
   `timeout_sec` (2700); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (8), `review.view_max_files`
-  (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, absolute paths that need no consent; `host_aliases`,
-  names of ssh hosts and what they stand for.
-- `view_max_total_mb` counts all that a snapshot holds: the files, the changed ones as they were before, the patches, and
-  what goes along. A file of more than 5 MB is named and not copied, so it does not count. With more the CLI exits 64 with
-  `snapshot_too_large`, before a model has seen anything.
+  (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, absolute paths of repositories or worktrees that need no
+  consent, where a bare repository is named by its own directory; `host_aliases`, names of ssh hosts and what they stand for.
+- `view_max_total_mb` counts what is written into a snapshot: the files, the changed ones as they were before, the patches,
+  and what goes along. A binary file, or one of more than 5 MB, is named and not copied, so it does not count. With more the
+  CLI exits 64 with `snapshot_too_large`, before a model has seen anything.
 - The file has to belong to the user, and nobody else may write it.
 
 `--model`, `--effort`, `--max-usd` and `--timeout` change one run. The receipt says which model answered, and whether it is
@@ -56,7 +57,7 @@ read.
 | 70 | `unread_files`, `no_result`, `schema_invalid`, `token_mismatch` | run it once more. For a large change split it, or give it more budget |
 | 70 | `budget_exhausted` | raise `--max-usd` with the user's word, or split the change |
 | 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model; look at the settings |
-| 70 | `isolation_violation` | it had a tool that it must not have, or saw something outside of the snapshot. Report it, do not repeat it |
+| 70 | `isolation_violation` | it had a tool that it must not have, or got an answer to a path or a pattern that leads out of the snapshot. Report it, do not repeat it |
 | 78 | `auth_required`, `consent_required`, `attended_required` | the user has to do something; the message says what |
 | 124 | `timeout` | raise `--timeout`, or split the change |
 

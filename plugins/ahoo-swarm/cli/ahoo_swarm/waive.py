@@ -10,6 +10,7 @@ import shlex
 import stat
 import sys
 import time
+from dataclasses import replace
 from typing import Callable
 
 from ahoo_swarm import base
@@ -50,12 +51,20 @@ def _is_here(cwd: str, root: str) -> bool:
     return os.path.isabs(cwd) and os.path.commonpath((os.path.realpath(cwd), root)) == root
 
 
+def _without_options(rest: list) -> list:
+    """The words behind a cd from its directory on."""
+    while rest[:1] in (["-L"], ["-P"]):
+        rest = rest[1:]
+    return rest[1:] if rest[:1] == ["--"] else rest
+
+
 def _names_us(line: str, argv: list, cwd: str = "", root: str = "") -> bool:
     """Whether a command line that ran in `cwd` holds this very call. What the shell has filled in was not what the user saw."""
     words = _words(line)
     for index, word in enumerate(words):
-        if word == "cd" and _ends(words[index + 2:]) and (index == 0 or words[index - 1] in ENDS):
-            cwd = os.path.join(cwd, *words[index + 1:index + 2])
+        if word == "cd" and (index == 0 or words[index - 1] in ENDS):
+            goal = _without_options(words[index + 1:])
+            cwd = os.path.join(cwd, *goal[:1]) if _ends(goal[1:]) else cwd
         end = index + 1 + len(argv)
         if os.path.basename(word) == "swarm.py" and words[index + 1:end] == argv and _ends(words[end:]) and _is_here(cwd, root):
             return True
@@ -88,14 +97,14 @@ def _take(path: str) -> bool:
     return True
 
 
-def use_ticket(argv: list, root: str = "") -> bool:
-    """Whether the hook has asked the user about this very call in this repository. Each ticket is good for one call; the older
-    ones for the same go with it, because what they asked for was refused, or is done now."""
-    folder, used = os.path.join(base.state_root(), "hook-tickets"), False
+def use_ticket(argv: list, root: str = "") -> int:
+    """When the hook has asked the user about this very call in this repository, or 0 when it has not. Each ticket is good for one
+    call; the older ones for the same go with it, because what they asked for was refused, or is done now."""
+    folder, asked = os.path.join(base.state_root(), "hook-tickets"), 0
     try:
         names = sorted((name for name in os.listdir(folder) if name.endswith(".json")), reverse=True)
     except OSError:
-        return False
+        return 0
     for path in (os.path.join(folder, name) for name in names):
         ticket = _read_ticket(path)
         if ticket is None:
@@ -103,8 +112,8 @@ def use_ticket(argv: list, root: str = "") -> bool:
         if not 0 <= base.now_ns() - ticket["created_ns"] <= TICKET_NS:
             _take(path)
         elif ticket.get("subcommand") == argv[0] and _names_us(str(ticket.get("command_line")), argv, str(ticket.get("cwd") or ""), root):
-            used = _take(path) or used
-    return used
+            asked = max(asked, ticket["created_ns"]) if _take(path) else asked
+    return asked
 
 
 def _ask(descriptor: int, text: str, end: float) -> str | None:
@@ -133,9 +142,12 @@ def ask_terminal(summary: str) -> bool | None:
 
 
 def confirm(argv: list, summary: str, root: str) -> dict:
-    """The user's word for this call, from the hook or from the terminal, or SwarmError with the command to type."""
-    if use_ticket(argv, root):
-        return {"method": "hook", "at_ns": base.now_ns()}
+    """The user's word for this call, from the hook or from the terminal, or SwarmError with the command to type. The hook has
+    asked before this call began: the time is that of the question, and what the word was about is shown now."""
+    asked = use_ticket(argv, root)
+    if asked:
+        say(summary)
+        return {"method": "hook", "at_ns": asked}
     answer = ask_terminal(summary)
     if answer:
         return {"method": "tty", "at_ns": base.now_ns()}
@@ -151,31 +163,57 @@ def _check_reason(reason: str | None) -> str:
     return reason.strip()
 
 
-def _check_hold(situation: Situation, hold: str, uids: list, gates: list) -> None:
-    """A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it."""
+def _check_hold(situation: Situation, hold: str, uids: list, gates: list) -> list:
+    """A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it. The
+    gaps that hold when it is about these, which nobody has to name."""
     if hold not in WAIVABLE:
         raise SwarmError("usage", "%s cannot be waived; known: %s" % (hold, ", ".join(sorted(WAIVABLE))))
     if (hold == "open_blocking") != bool(uids) or (hold == "gates_missing") != bool(gates):
-        raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate, and nothing else takes either")
+        raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate (--gate '*' when the target declares none), "
+                         "and nothing else takes either")
     present = waivable(situation)
     unknown = set(uids + gates) - set(present.get(hold, ()))
     if hold not in present or unknown:
         raise SwarmError("usage", "%s does not hold this change now%s" % (hold, ": " + ", ".join(sorted(unknown)) if unknown else ""))
+    return list(present[hold]) if hold == "coverage_gap" else []
+
+
+def _on_a_line(gap: str) -> str:
+    """A gap as it is shown. A model wrote it, and what it says must not look like another line of ours."""
+    return " ".join(gap.split())
+
+
+def _gaps_when(situation: Situation, confirmation: dict, gaps: list) -> list:
+    """Those of the gaps that the user can have known: what the hook asked about was asked before the gaps were looked up."""
+    if confirmation["method"] != "hook":
+        return gaps
+    then = replace(situation, receipts=[r for r in situation.receipts if r["created_ns"] <= confirmation["at_ns"]])
+    return [gap for gap in waivable(then).get("coverage_gap", ()) if gap in gaps]
 
 
 def waive(store: Store, situation: Situation, learn: Callable, argv: list, root: str, hold: str, reason: str, uids: list, gates: list) -> str:
     """Let one hold go, for exactly this tree. While the user is asked, another command may do the same: `learn` gives the
-    situation by the ledger as it is when the receipt is written. The path of the receipt."""
+    situation by the ledger as it is when the receipt is written. A gap that nobody has seen by then is not let go along with the
+    others. The path of the receipt."""
     reason = _check_reason(reason)
-    _check_hold(situation, hold, uids, gates)
-    subject = situation.subject
+    gaps, subject = _check_hold(situation, hold, uids, gates), situation.subject
     summary = "ahoo-swarm waive\n  repository: %s\n  tree:       %s\n  target:     %s\n  hold:       %s %s\n  reason:     %s" % (
         store.repo_id, subject["head_tree"], subject["target_ref"], hold, " ".join(uids + gates), reason)
+    summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in gaps)
     confirmation = confirm(argv, summary, root)
+    if gaps:
+        gaps = _gaps_when(situation, confirmation, gaps)
+
+    def check(ledger):
+        unseen = sorted(set(_check_hold(learn(ledger), hold, uids, gates)) - set(gaps))
+        if unseen:
+            raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
+                             "Show them this one too, and ask again" % "; ".join(map(_on_a_line, unseen)))
+
     return store.append("waiver", subject, {
         "hold": hold, "finding_uids": uids, "gate_ids": gates, "reason": reason, "confirmation": confirmation,
-        "config_oid": situation.config_oid if gates else None,
-    }, check=lambda ledger: _check_hold(learn(ledger), hold, uids, gates))
+        "config_oid": situation.config_oid if gates else None, "gaps": gaps or None,
+    }, check=check)
 
 
 def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str) -> str:

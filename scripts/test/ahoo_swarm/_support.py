@@ -276,6 +276,10 @@ def finding(name="F1", severity="high", file="src/a.py"):
             "counterexample": "x = 0", "fix_guidance": "Hold x"}
 
 
+def gap(surface="the build", material=True):
+    return {"surface": surface, "material": material, "reason": "absent"}
+
+
 def report(verdict="approved", findings=(), dispositions=None, not_checked=(), token="0" * 32, files=("src/a.py",)):
     said = [{"uid": uid, "status": status, "rationale": "This is long enough to be one."} for uid, status in (dispositions or {}).items()]
     return {"view_token": token, "verdict": verdict, "summary": "s", "reviewed_files": list(files), "findings": list(findings),
@@ -317,9 +321,9 @@ class History:
     def gate(self, about, name="unit", outcome="passed", scope="head", argv=("npm", "test"), authority="base_config", config=oid(77)):
         return self.add("gate", about, {"gate_id": name, "outcome": outcome, "scope": scope, "argv": list(argv), "authority": authority, "config_oid": config})
 
-    def waive(self, about, hold, uids=(), gates=(), config=oid(77)):
+    def waive(self, about, hold, uids=(), gates=(), config=oid(77), gaps=None):
         return self.add("waiver", about, {"hold": hold, "finding_uids": list(uids), "gate_ids": list(gates), "reason": REASON,
-                                          "config_oid": config if gates else None})
+                                          "config_oid": config if gates else None, "gaps": gaps})
 
 
 def uid_of(run, name):

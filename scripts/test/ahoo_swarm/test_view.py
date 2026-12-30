@@ -74,6 +74,7 @@ class Snapshot(ViewCase):
         self.assertEqual(self.files(), ["README.md", "docs/a.md", "run.sh", "src/app.py", "src/new.py"])
         self.assertEqual(self.files("base"), ["old.txt", "src/app.py"])
         self.assertEqual(self.files("inputs"), ["attach-1/a.txt", "task.md"])
+        self.assertEqual(self.index["inputs"], ["inputs/attach-1/a.txt", "inputs/task.md"], "who cannot list a directory finds them here")
         self.assertEqual(self.files("diffs"), ["0001.patch", "0002.patch", "0003.patch"])
         self.assertEqual(self.read("base/old.txt"), b"gone\n")
         rows = {row["path"]: row for row in self.index["changed"]}
@@ -147,9 +148,33 @@ class Snapshot(ViewCase):
         self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
         self.git("rm", "-q", "-r", "gone")
         self.commit("delete them")
-        self.refused()
+        self.assertRaisesCode("snapshot_too_large", self.export, view_max_total_mb=1)
         self.export(view_max_total_mb=5)
         self.assertEqual(len(self.files("base")), 4)
+
+    def test_what_is_not_written_does_not_count(self):
+        """A repository full of pictures: next to nothing of it goes into a snapshot, whether somebody changed them or not."""
+        self.commit("pictures", {"assets/%d.png" % number: b"\0" * (600 * 1024) for number in range(4)})
+        room = mock.Mock(free=view.SPARE + 2 * 1024 * 1024)  # as much as a snapshot of 1 MB can take, whatever lies in the tree
+        for material in (True, False):
+            with mock.patch.object(view.shutil, "disk_usage", return_value=room):
+                self.export(view_max_total_mb=1)
+            self.assertEqual(self.gaps(material), {"assets/%d.png" % number: "binary" for number in range(4)})
+            self.assertEqual([name for name in self.files() if name.startswith("assets")], [])
+            self.publish()
+            self.commit("text", {"b.txt": "after %s\n" % material})
+        room.free -= 1
+        with mock.patch.object(view.shutil, "disk_usage", return_value=room):
+            self.refused()
+
+    def test_what_is_written_counts_to_the_byte(self):
+        repo = gitio.open_repo(self.repo)
+        root = os.path.join(self.tmp, "view")
+        os.mkdir(root)
+        exporter = view.Exporter(repo, gitio.load_subject(repo, None), root)
+        exporter.export("s-" + "0" * 16, LIMITS, {"task.md": b"do it\n"}, [])
+        size = sum(os.path.getsize(os.path.join(at, name)) for at, _, names in os.walk(root) for name in names)
+        self.assertEqual(LIMITS["view_max_total_mb"] * 1024 * 1024 - exporter.left, size)
 
     def test_what_goes_along_counts(self):
         half = b"x\n" * (300 * 1024)

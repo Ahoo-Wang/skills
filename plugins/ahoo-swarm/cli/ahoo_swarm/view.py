@@ -182,25 +182,26 @@ class Exporter:
         self.left = 0  # bytes that may still be written
 
     def _check_limits(self, limits: dict, more: int) -> None:
-        """Before anything is written: files/, base/ and the `more` bytes that go along have to fit. How long the patches are
-        shows later, and counts then; here they need their place on the disk, at most each side with a sign before each line."""
+        """Before anything is written: the `more` bytes that go along have to fit. Which files are text, and how long the patches
+        are, shows later, and counts when it is written. Here all of it needs its place on the disk, at most as much as may be
+        written: files/, base/, and in a patch each side with a sign before each line."""
         parent, self.left = os.path.dirname(self.root), limits["view_max_total_mb"] * 1024 * 1024
+        if len(self.entries) > limits["view_max_files"] or more > self.left or len(self.changed) > MAX_CHANGED:
+            raise SwarmError("snapshot_too_large", "%d files, %d changes and %d MB that go along are more than a snapshot may have"
+                             % (len(self.entries), len(self.changed), more // (1024 * 1024)))
         size = _weight(self.entries) + _weight(self.former) + more
-        if len(self.entries) > limits["view_max_files"] or size > self.left or len(self.changed) > MAX_CHANGED:
-            raise SwarmError("snapshot_too_large", "%d files, %d MB and %d changes are more than a snapshot may have"
-                             % (len(self.entries), size // (1024 * 1024), len(self.changed)))
         patches = 2 * _weight([*self.former, *(entry for entry in self.entries if entry.path in self.changed)])
-        if shutil.disk_usage(parent).free < 2 * size + patches + SPARE:
+        if shutil.disk_usage(parent).free < min(2 * size + patches, 2 * self.left) + SPARE:
             raise SwarmError("snapshot_too_large", "there is not enough free space below %s" % parent)
 
     def _write(self, relative: str, data: bytes) -> None:
-        self.left -= len(data)
-        if self.left < 0:
+        if len(data) > self.left:
             raise SwarmError("snapshot_too_large", "with its patches the snapshot is larger than review.view_max_total_mb allows")
         path = os.path.join(self.root, relative)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         with os.fdopen(os.open(path, FLAGS, 0o600), "wb") as handle:
             handle.write(data)
+        self.left -= len(data)
 
     def _put(self, folder: str, entry: gitio.TreeEntry, blobs, collisions: set) -> Side:
         """Write one side of a file, unless its path or its content stand against it."""
@@ -263,7 +264,7 @@ class Exporter:
             ), new.target or old.target))
         return found
 
-    def _index(self, token: str, changes: list) -> bytes:
+    def _index(self, token: str, changes: list, inputs: list) -> bytes:
         """index.json with a line for every file, so that it can be read in parts."""
         def lines(rows):
             return "[" + ",".join("\n  " + json.dumps(row, ensure_ascii=True) for row in rows) + "]"
@@ -276,7 +277,7 @@ class Exporter:
         rows = [{key: getattr(change, key) for key in keys} for change, _ in changes]
         blocked = [gap(change.path, change.reason, True, target) for change, target in changes if change.reason]
         blocked += [gap(path, side.reason, False, side.target) for path, side in self.unchanged[:LISTED]]
-        head = {"view_token": token, "base": self.subject.base, "head": self.subject.head,
+        head = {"view_token": token, "base": self.subject.base, "head": self.subject.head, "inputs": inputs,
                 "not_checkable_not_listed": max(0, len(self.unchanged) - LISTED)}
         text = json.dumps(head)[:-1] + ',\n "changed": %s,\n "not_checkable": %s}\n' % (lines(rows), lines(blocked))
         return text.encode("ascii")
@@ -293,7 +294,7 @@ class Exporter:
         with gitio.Blobs(self.repo.root) as blobs:
             changes = self._changes(self._head(blobs), self._base(blobs))
         token = secrets.token_hex(16)
-        self._write("index.json", self._index(token, changes))
+        self._write("index.json", self._index(token, changes, sorted("inputs/" + name for name in inputs)))
         for name, data in given.items():
             self._write(name, data)
         return ViewIndex(self.root, token, tuple(change for change, _ in changes), tuple(inputs), tuple(f["uid"] for f in prior))

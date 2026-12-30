@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import platform
+import stat
 import sys
 import tempfile
 
@@ -44,11 +45,15 @@ def _settings(report: Report) -> dict | None:
 
 
 def _state() -> str:
-    """Where the receipts go. A directory that is not there yet is made with the first receipt."""
+    """Where the receipts go. A directory that is not there yet is made with the first receipt; one that is there has to be what
+    base.private_dir wants, which would make it."""
     root = base.state_root()
-    if not os.path.isdir(root):
+    if not os.path.lexists(root):
         return "%s (not there yet)" % root
-    if not os.access(root, os.W_OK):
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise SwarmError("state_unwritable", "%s must be a directory of yours that nobody else can write, and no link" % root)
+    if not os.access(root, os.W_OK | os.X_OK):
         raise SwarmError("state_unwritable", "%s cannot be written" % root)
     return root + (" (from AHOO_SWARM_STATE_DIR)" if os.environ.get("AHOO_SWARM_STATE_DIR") else "")
 
@@ -88,7 +93,7 @@ def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool
     report.facts["routing"] = {"destination": routing.destination, "variables": sorted(routing.env)}
 
     def consent() -> str:
-        trusted = config.is_trusted(settings, repo.root, os.path.dirname(repo.common_dir))
+        trusted = config.is_trusted(settings, *repo.trust_roots())
         if trusted or policy.has_consent(store.load().receipts, "claude", routing.destination):
             return "given"
         return "not given for %s yet; the user can give it with consent grant" % routing.destination

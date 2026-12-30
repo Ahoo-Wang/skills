@@ -82,7 +82,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --task
 - `--base REF` when the change does not go to the default branch of `origin`.
 - It takes minutes. Start it in the background, and wait for the DONE line. Do not start a second one for the same tree.
 
-Exit 0 is an approval, exit 10 means findings, and anything else is no verdict at all.
+Exit 0 is an approval only after a blind review: the call had no `--delta`, no `--prompt` and no `--export-view`, and the
+`outcome` is `approved`. The import of a report counts as the export that it belongs to. After any other call exit 0 says that
+the call did its work, and `verify` says what holds the change. Exit 10 means findings, and anything else is no verdict at all.
 
 ## High-risk review
 
@@ -176,7 +178,7 @@ Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; dea
 | `review_missing` | Run a blind review of this very tree, also after a delta run |
 | `second_family_missing` | Export a snapshot for the blind critic |
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is |
-| `gates_missing` | Run the gates that it names. With `no_base_gates` the target declares none: ask the user |
+| `gates_missing` | Run the gates that it names. With `no_base_gates` the target declares none: ask the user, who can waive that with `--gate '*'` |
 | `rework_cap` | Four states of this work had blocking findings. [When mending does not end](#when-mending-does-not-end) |
 
 `main-broken arm --reason "…"` tells everybody who works in this repository on this computer that the target is broken,
@@ -189,8 +191,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --r
 ```
 
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
-takes `--gate ID`. A waiver of a gate ends when the target moves, and one of `coverage_gap` with a later approval that has a
-gap itself.
+takes `--gate ID`, or `--gate '*'` for `no_base_gates`: with the quotes, or the shell puts the names of files there. A waiver
+of a gate ends when the target moves. One of `coverage_gap` is for the gaps that `verify` names, and ends with a later
+approval that has a gap itself. When another gap comes up while the user is asked, nothing is waived: show it to them, and
+ask again.
 
 ## Never do
 
@@ -199,7 +203,7 @@ gap itself.
 - Never edit, delete or write a receipt, a ticket or the report of a critic.
 - Never tell a reviewer who wrote the change, what you think of it, or that it "only needs a quick look".
 - Never repeat a review of the same tree until one approves. Open findings stay, and the runs are counted.
-- Never call an exit other than 0 an approval. Say what was not reviewed.
+- Never call an exit other than 0 an approval, nor the exit 0 of anything but a blind review. Say what was not reviewed.
 
 ## When this skill is wrong
 

@@ -12,7 +12,10 @@ from ahoo_swarm.backends import LaunchSpec, Probe, ReadResult, RunRequest, ViewI
 from ahoo_swarm.base import SwarmError, parse_json
 
 TOOLS = ("Read", "Grep", "Glob")
-PLACES = {"Read": "file_path", "Grep": "path", "Glob": "path"}  # what says where each of them looks
+# What says where each of them looks: a place, and a pattern for the names below it.
+PLACES = {"Read": ("file_path", None), "Grep": ("path", "glob"), "Glob": ("path", "pattern")}
+# A pattern that may lead out of its place, also by one of its alternatives: {..,x}/*. One from the root or a home always counts.
+ESCAPING = re.compile(r"(?:\A|[{(,|])[/~]|(?:\A|[/{(,|])\.\.(?:[/}),|]|\Z)")
 ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
 AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
 # Nothing else of the environment reaches a model process, above all no token of a forge.
@@ -65,6 +68,14 @@ def _inside(path, root: str) -> str | None:
     return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
 
 
+def _stray(name: str, given: dict, root: str) -> str | None:
+    """What a tool was given that leads out of the snapshot, its place or its pattern, or None."""
+    place, pattern = (given.get(key) for key in PLACES.get(name, (None, None)))
+    if isinstance(place, str) and place and _inside(place, root) is None:
+        return place
+    return pattern if isinstance(pattern, str) and ESCAPING.search(pattern.replace("\\", "")) else None
+
+
 def _text_of(content) -> str:
     if isinstance(content, str):
         return content
@@ -76,6 +87,11 @@ def _is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _lines_in(content: str) -> int:
+    """How many lines a text has. The line end of the last one begins no other."""
+    return content.count("\n") + (not content.endswith("\n") and content != "")
+
+
 def _returned(event: dict, block: dict) -> tuple | None:
     """(first, last) of the lines that a Read gave back. What cannot be told counts as nothing."""
     detail = event.get("tool_use_result")
@@ -83,7 +99,7 @@ def _returned(event: dict, block: dict) -> tuple | None:
     if isinstance(file, dict) and _is_count(file.get("startLine")) and _is_count(file.get("numLines")):
         count = file["numLines"]
         if isinstance(file.get("content"), str):
-            count = min(count, file["content"].count("\n") + 1)
+            count = min(count, _lines_in(file["content"]))
         return (file["startLine"], file["startLine"] + count - 1) if file["startLine"] >= 1 and count >= 1 else None
     # The numbers have to follow one another: whatever comes after the file has none.
     first = last = None
@@ -117,7 +133,7 @@ class _Stream:
         self.models: set = set()
         self.tools: set = set()
         self.asked: dict = {}  # tool_use id: path below the snapshot
-        self.outside: dict = {}  # tool_use id: tool and path, when that leads out of the snapshot
+        self.outside: dict = {}  # tool_use id: tool and path or pattern, when that leads out of the snapshot
         self.escaped: list = []  # those of them that were not refused
         self.read: set = set()  # the paths of which something came back, also of a file without a line
         self.ranges: dict = {}
@@ -149,12 +165,12 @@ class _Stream:
                 continue
             name = str(block.get("name"))
             self.tools.add(name)
-            place = (block.get("input") if isinstance(block.get("input"), dict) else {}).get(PLACES.get(name))
-            path = _inside(place, self.view.root)
-            if name == "Read" and path:
+            given = block["input"] if isinstance(block.get("input"), dict) else {}
+            stray, path = _stray(name, given, self.view.root), _inside(given.get("file_path"), self.view.root)
+            if stray:
+                self.outside[block.get("id")] = "%s %s" % (name, stray)
+            elif name == "Read" and path:
                 self.asked[block.get("id")] = path
-            elif path is None and isinstance(place, str) and place:
-                self.outside[block.get("id")] = "%s %s" % (name, place)
 
     def _user(self, event: dict, blocks: list) -> None:
         results = [block for block in blocks if block.get("type") == "tool_result"]

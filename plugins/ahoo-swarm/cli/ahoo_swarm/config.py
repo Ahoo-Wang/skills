@@ -128,6 +128,13 @@ def is_trusted(config: dict, *roots: str) -> bool:
     return bool({os.path.realpath(path) for path in config["trusted_repo_roots"]}.intersection(map(os.path.realpath, roots)))
 
 
+def check_consent(config: dict, roots: tuple, given: bool, destination: str) -> None:
+    """Stop unless the user has named the repository in the settings, or has allowed to send it to this destination."""
+    if not given and not is_trusted(config, *roots):
+        raise SwarmError("consent_required", "the user has not allowed to send this repository to %s; that is the command "
+                         "consent grant" % destination)
+
+
 def claude_settings(env) -> tuple:
     """(variables, whether there is a key helper) of the user's own Claude Code settings, which a review does not load."""
     folder = env.get("CLAUDE_CONFIG_DIR") or os.path.join(account_home(), ".claude")
