@@ -134,7 +134,7 @@ def _cmd_outcome(args) -> tuple:
         raise SwarmError("usage", "pass only one of --escaped-defect or --no-escaped-defect")
     escaped = True if args.escaped_defect else (False if args.no_escaped_defect else None)
     path = outcome.record_enrichment(repo, store, pr_number=args.pr, escaped_defect=escaped,
-                                     root_cause=args.root_cause, note=args.note)
+                                     root_cause=args.root_cause, note=args.note, host_aliases=settings.get("host_aliases"))
     if args.json:
         _print_json({"pr_number": args.pr, "escaped_defect": escaped, "root_cause": args.root_cause, "note": args.note, "receipt": path})
     else:

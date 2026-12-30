@@ -172,9 +172,13 @@ def _match_token(token: str, cwd: str, root: str, known: tuple) -> set:
     return {rel} if rel in known else set()
 
 
+UNSAFE_SHELL_TOKS = frozenset(("|", "|&", ">", ">>", "&>", "&>>", ">|", "{", "}", "(", ")"))
+
+
 def _shell_tokens(text: str) -> list:
     try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>")
+        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>\n()")
+        lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         return list(lexer)
     except ValueError:
@@ -195,8 +199,12 @@ def _split_statements(tokens: list) -> list:
     return stmts
 
 
-def _has_pipe_or_redir(tokens: list) -> bool:
-    return any(tok in ("|", "|&", ">", ">>", "&>", "&>>", ">|") or tok.endswith(">") for tok in tokens)
+def _has_unsafe_shell(tokens: list) -> bool:
+    return any(tok in UNSAFE_SHELL_TOKS or tok.endswith(">") for tok in tokens)
+
+
+def _is_partial_bat(cmd: str, args: list) -> bool:
+    return cmd == "bat" and any(a in ("-r", "--line-range") or a.startswith(("-r", "--line-range=")) for a in args)
 
 
 def _unwrap_shell(command: str) -> str:
@@ -204,24 +212,25 @@ def _unwrap_shell(command: str) -> str:
     return toks[2] if len(toks) >= 3 and os.path.basename(toks[0]) in ("sh", "bash", "zsh") and toks[1] in ("-c", "-lc") else command
 
 
-def _cmd_has_pipe_or_redir(command: str) -> bool:
+def _cmd_has_unsafe_shell(command: str) -> bool:
     if not isinstance(command, str) or not command:
         return False
-    return _has_pipe_or_redir(_shell_tokens(_unwrap_shell(command)))
+    return _has_unsafe_shell(_shell_tokens(_unwrap_shell(command)))
 
 
 def _shell_reads(command: str, start_cwd: str, root: str, known: tuple) -> set:
-    """Whole-file print commands (cat/nl/bat) without pipes/stdout redirection matched against known snapshot paths."""
+    """Whole-file print commands (cat/nl/bat without pipes, redirection, groups, or line ranges)."""
     if not isinstance(command, str) or not command or not known:
         return set()
+    all_tokens = _shell_tokens(_unwrap_shell(command))
+    if _has_unsafe_shell(all_tokens):
+        return set()
     cwd, found = start_cwd, set()
-    for words in _split_statements(_shell_tokens(_unwrap_shell(command))):
-        if _has_pipe_or_redir(words):
-            continue
+    for words in _split_statements(all_tokens):
         cmd = os.path.basename(words[0])
         if cmd == "cd" and len(words) >= 2 and not words[1].startswith("-"):
             cwd = os.path.normpath(os.path.join(cwd, words[1]))
-        elif cmd in WHOLE_READ_CMDS:
+        elif cmd in WHOLE_READ_CMDS and not _is_partial_bat(cmd, words[1:]):
             for word in words[1:]:
                 if not word.startswith("-"):
                     found |= _match_token(word, cwd, root, known)
@@ -470,7 +479,8 @@ class _CodexStream:
             return None
         act_cmd = act.get("command") or ""
         words = _shell_words(act_cmd)
-        if _cmd_has_pipe_or_redir(act_cmd) or (words and os.path.basename(words[0]) in PARTIAL_CMDS):
+        cmd = os.path.basename(words[0]) if words else ""
+        if _cmd_has_unsafe_shell(act_cmd) or cmd in PARTIAL_CMDS or _is_partial_bat(cmd, words[1:]):
             return None
         return _inside(act.get("path"), self.view.root)
 
@@ -480,7 +490,7 @@ class _CodexStream:
         self.command_count += 1
         item_cmd = item.get("command") or ""
         item_cwd = item.get("cwd") if isinstance(item.get("cwd"), str) and _inside(item.get("cwd"), self.view.root) is not None else self.view.root
-        if not _cmd_has_pipe_or_redir(item_cmd):
+        if not _cmd_has_unsafe_shell(item_cmd):
             for act in item.get("commandActions") if isinstance(item.get("commandActions"), list) else ():
                 rel = self._action_read_path(act)
                 if rel:

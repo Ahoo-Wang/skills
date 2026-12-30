@@ -347,6 +347,25 @@ class CodexEndToEnd(CodexCase):
         found = codex_app_server._shell_reads("cat files/caf\u00e9.txt", self.tmp, self.tmp, stream.known_paths)
         self.assertEqual(found, {"files/caf\u00e9.txt"})
 
+        # Newline separation, grouped pipes, and bat line ranges: partial reads must never count as whole!
+        known2 = ("diffs/0001.patch", "diffs/0002.patch")
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch\nsed -n '1,200p' diffs/0002.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("pwd\ncat diffs/0001.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("{ cat diffs/0001.patch; cat diffs/0002.patch; } | head -5", self.tmp, self.tmp, known2),
+            set(),
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("bat -r 1:50 diffs/0001.patch", self.tmp, self.tmp, known2),
+            set(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

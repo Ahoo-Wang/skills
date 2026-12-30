@@ -106,18 +106,22 @@ def _collect_global(cwd: str, opts: RetroOptions, settings: dict, root: str) -> 
         if not os.path.isdir(folder) or not _has_json_files(folder):
             continue
         rid = _peek_repo_id(folder)
-        is_local = _is_local_id(rid) if rid is not None else _is_local_slug(slug)
-        if not opts.include_local and is_local:
-            excluded += 1
-            continue
-        scanned += 1
         if rid is None:
+            if not opts.include_local and _is_local_slug(slug):
+                excluded += 1
+                continue
+            scanned += 1
             corrupt_all.append("%s: unreadable receipts" % folder)
             continue
         store = receipts.Store(rid, root=root)
         if os.path.realpath(store.folder) != os.path.realpath(folder):
+            scanned += 1
             corrupt_all.append("%s: repo_id mismatch (%s)" % (folder, rid))
             continue
+        if not opts.include_local and _is_local_id(rid):
+            excluded += 1
+            continue
+        scanned += 1
         c, d, bad = _load_store(store, opts.include_local)
         core_all.extend(c)
         deliv_all.extend(d)

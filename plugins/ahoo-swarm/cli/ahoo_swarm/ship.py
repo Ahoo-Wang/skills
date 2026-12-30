@@ -365,7 +365,11 @@ def _push_ref(repo: gitio.Repo, raw_push_url: str, branch: str, head_sha: str, o
     if code != 0:
         detail = err.decode("utf-8", "replace").strip().splitlines()[:2]
         raise DeliveryError("push_failed", "git push failed%s" % (": " + " ".join(detail) if detail else ""))
-    actual, _ = _remote_refs(repo, raw_push_url, branch, branch)
+    try:
+        actual, _ = _remote_refs(repo, raw_push_url, branch, branch)
+    except SwarmError:
+        say("ahoo-swarm: warning: git push succeeded for %s, but post-push ls-remote verification failed" % branch)
+        raise
     if actual != head_sha:
         raise DeliveryError("push_failed", "remote %s is %s after push, expected %s" % (branch, actual[:12] or "missing", head_sha[:12]))
 
@@ -434,7 +438,11 @@ def _disable_auto_if_active(client: forge.Forge, existing: forge.PullRequest | N
     if existing is None or not existing.auto_merge or not client.capabilities.supports_sha_pinned_auto_merge:
         return False
     client.disable_auto_merge(existing.number)
-    rechecked = client.view_pr(existing.number)
+    try:
+        rechecked = client.view_pr(existing.number)
+    except SwarmError:
+        say("ahoo-swarm: warning: auto-merge was disabled on PR #%d, but rechecking PR state failed" % existing.number)
+        raise
     if rechecked.state != "OPEN" or rechecked.auto_merge:
         raise DeliveryError("pr_state_invalid", "could not confirm auto-merge disabled on PR #%d before push" % existing.number)
     return True
@@ -469,7 +477,7 @@ def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: S
     auto_disabled = _disable_auto_if_active(client, existing)
     try:
         _push_ref(repo, raw_push_url, live_plan["branch"], live_plan["head_sha"], live_plan["expected_old_remote_sha"], live_plan["force_rewrite"])
-    except DeliveryError:
+    except SwarmError:
         if auto_disabled and existing is not None:
             say("ahoo-swarm: warning: auto-merge was disabled on PR #%d before push failed; re-enable it or retry ship" % existing.number)
         raise

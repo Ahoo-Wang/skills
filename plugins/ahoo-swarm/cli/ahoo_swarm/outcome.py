@@ -188,7 +188,8 @@ def _clean_opt(value: str | None) -> str | None:
 
 
 def record_enrichment(repo: gitio.Repo, store: receipts.Store, *, pr_number: int, escaped_defect: bool | None = None,
-                      root_cause: str | None = None, note: str | None = None, forge_name: str | None = None) -> str:
+                      root_cause: str | None = None, note: str | None = None, forge_name: str | None = None,
+                      host_aliases: dict | None = None) -> str:
     """Append an optional human enrichment outcome receipt without duplicating PR counts or spend."""
     cause_text, note_text = _clean_opt(root_cause), _clean_opt(note)
     if pr_number < 1:
@@ -199,7 +200,7 @@ def record_enrichment(repo: gitio.Repo, store: receipts.Store, *, pr_number: int
     if ledger.corrupt:
         raise SwarmError("corrupt_receipt", "corrupt delivery receipts: %s" % "; ".join(ledger.corrupt))
     matching = [r for r in ledger.of("shipped") if r["body"]["pr_number"] == pr_number]
-    used_forge = matching[-1]["body"]["forge"] if matching else (forge_name or forge.detect_forge_name(repo.root))
+    used_forge = matching[-1]["body"]["forge"] if matching else (forge_name or forge.detect_forge_name(repo.root, host_aliases=host_aliases))
     used_repo = matching[-1]["body"]["forge_repo"] if matching else ""
     body = {
         "source": "human", "enrichment": True, "forge": used_forge, "forge_repo": used_repo,

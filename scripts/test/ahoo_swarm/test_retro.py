@@ -292,13 +292,15 @@ class RetroTests(sup.RepoCase):
                                       retro.RetroOptions(all_repos=True, sync=True, strict=True), now_ns=now)
         self.assertNotIn("unsynced_shipped_prs", [a["code"] for a in rep_sync["anomalies"]])
 
-        # F2: Tampered receipt whose repo_id points to a different folder must be flagged as corrupt_receipt!
-        tampered_dir = os.path.join(base.state_root(), "repos", "team-tampered-111111111111", "receipts")
-        os.makedirs(tampered_dir, mode=0o700, exist_ok=True)
-        with open(os.path.join(tampered_dir, "0001-review-r-bad.json"), "w", encoding="utf-8") as handle:
-            json.dump({"repo_id": "github.com/other/nonexistent"}, handle)
+        # F2 + N5: Tampered receipt whose repo_id points to another folder (even local/x!) must be flagged as corrupt_receipt!
+        for slug, fake_rid in (("team-tampered-111111111111", "github.com/other/nonexistent"),
+                               ("team-tampered-local-222222222222", "local/0123456789abcdef")):
+            tampered_dir = os.path.join(base.state_root(), "repos", slug, "receipts")
+            os.makedirs(tampered_dir, mode=0o700, exist_ok=True)
+            with open(os.path.join(tampered_dir, "0001-review-r-bad.json"), "w", encoding="utf-8") as handle:
+                json.dump({"repo_id": fake_rid}, handle)
         glob_bad = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True, strict=True), now_ns=now)
-        self.assertGreaterEqual(glob_bad["corrupt_receipts"], 1)
+        self.assertGreaterEqual(glob_bad["corrupt_receipts"], 2)
         self.assertIn("corrupt_receipt", [a["code"] for a in glob_bad["anomalies"]])
 
 

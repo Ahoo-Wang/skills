@@ -25,24 +25,34 @@ LEGACY_HOOK_DELEGATE = (
 )
 
 
+def _read_hook_text(path: str) -> str:
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read(1 << 20)
+    except OSError:
+        return ""
+
+
 def legacy_push_gate_paths(repo: gitio.Repo) -> list:
-    """Return active legacy `ahoo-claude-swarm` pre-push hook or delegate paths that would block `ship`."""
-    candidates = [os.path.join(repo.common_dir, "hooks", "pre-push")]
+    """Return active legacy `ahoo-claude-swarm` pre-push gate paths (ignoring inert delegate lines when common hook is absent)."""
+    common_hook = os.path.join(repo.common_dir, "hooks", "pre-push")
+    common_active = os.access(common_hook, os.X_OK) and LEGACY_HOOK_MARKER in _read_hook_text(common_hook)
+    found = [common_hook] if common_active else []
+    candidates = []
     hooks_path = gitio.line(repo.root, "config", "--get", "core.hooksPath", user_config=True)
     if hooks_path:
         resolved = hooks_path if os.path.isabs(hooks_path) else os.path.join(repo.root, hooks_path)
         candidates.append(os.path.join(resolved, "pre-push"))
     candidates.append(os.path.join(repo.root, ".husky", "pre-push"))
-    found = []
     for path in dict.fromkeys(candidates):
-        if not os.path.isfile(path):
+        if os.path.realpath(path) == os.path.realpath(common_hook):
             continue
-        try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                text = handle.read(1 << 20)
-        except OSError:
+        text = _read_hook_text(path)
+        if not text:
             continue
-        if LEGACY_HOOK_MARKER in text or LEGACY_HOOK_DELEGATE in text:
+        if (LEGACY_HOOK_MARKER in text and os.access(path, os.X_OK)) or (LEGACY_HOOK_DELEGATE in text and common_active):
             found.append(path)
     return found
 

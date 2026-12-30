@@ -145,20 +145,25 @@ class Lineage:
         said = [r["body"]["action"] for r in self.situation.receipts if r["kind"] == "consent" and r["body"]["backend"] == "codex"]
         return said[-1:] == ["granted"]
 
+    def _codex_allowed(self, review: dict) -> bool:
+        if review["body"]["read_evidence"] != "shell_heuristic":
+            return True
+        return self.situation.codex_trusted or self._has_codex_consent(review)
+
     def first_votes(self, risk: str) -> list:
         def fits(review: dict) -> bool:
             body = review["body"]
             if risk == "high":
                 return body["source"] == "cli" and body["read_evidence"] == "tool_exact" and body["observed_model"] is not None
             if body["read_evidence"] == "shell_heuristic":
-                return self.situation.codex_trusted or self._has_codex_consent(review)
+                return self._codex_allowed(review)
             return body["source"] == "cli" or body["family"] not in self.authors
 
         return [review for review in self.approvals() if fits(review)]
 
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""
-        return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family}]
+        return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._codex_allowed(r)]
 
     def is_settled(self, risk: str) -> bool:
         """Whether this very tree has every vote that its risk needs, and no finding is open."""

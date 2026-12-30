@@ -510,6 +510,16 @@ class ShipTests(ShipRepoCase):
         self.assertIn("legacy_hook", doc.result())
         self.assertIn("migrate", doc.result()["legacy_hook"])
 
+        # Inert .husky/pre-push delegate without an active common hook must NOT block ship!
+        os.unlink(hook)
+        self.commit("add husky delegate", {".husky/pre-push": "#!/bin/sh\n" + forge.LEGACY_HOOK_DELEGATE + "\n"})
+        self.approve_head(high_risk=True, with_gate=False)
+        head2 = self._git(self.repo, "rev-parse", "HEAD")
+        fdir2 = install_fake_forge(self, self._gh_rules(head2), tools=("gh",))
+        ok = self.run_ship("ship", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                           "--json", forge_dir=fdir2, extra_env={"AHOO_SWARM_FORGE": "github"})
+        self.assertEqual(ok.code, 0, str(ok))
+
 
 if __name__ == "__main__":
     unittest.main()

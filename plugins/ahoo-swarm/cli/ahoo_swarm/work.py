@@ -514,6 +514,47 @@ def _apply_requested_ops(contract: work_ops.Contract, model_text: str, repo_root
         return [], [], [("unsupported_operation", "requested operation failed (%s)" % (error.strerror or type(error).__name__))]
 
 
+def _worktree_id(root: str) -> str:
+    return sha256(os.path.realpath(root).encode("utf-8", "surrogateescape"))[:16]
+
+
+def _path_fingerprint(root: str, rel: str) -> str | None:
+    """Content/stat fingerprint for a path inside root (including gitignored files), or None when absent."""
+    if not work_ops.is_safe_relpath(rel):
+        return None
+    full = os.path.join(root, rel)
+    if not os.path.lexists(full):
+        return None
+    try:
+        info = os.lstat(full)
+        if os.path.islink(full):
+            return "link:" + sha256(os.readlink(full).encode("utf-8", "surrogateescape"))[:32]
+        if os.path.isdir(full):
+            return "dir:%d" % info.st_mtime_ns
+        if info.st_size > 5 * 1024 * 1024:
+            return "large:%d:%d" % (info.st_size, info.st_mtime_ns)
+        with open(full, "rb") as handle:
+            return "file:" + sha256(handle.read())
+    except OSError:
+        return None
+
+
+def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: work_ops.Contract) -> list:
+    wt_id = _worktree_id(repo.root)
+    dirty = set()
+    for rec in ledger.of("implement"):
+        body = rec["body"]
+        if body.get("worktree_id") != wt_id:
+            continue
+        fps = body.get("violating_fingerprints")
+        if not isinstance(fps, dict):
+            continue
+        for rel, prior_fp in fps.items():
+            if not contract.allows(rel) and _path_fingerprint(repo.root, rel) == prior_fp:
+                dirty.add(rel)
+    return sorted(dirty)
+
+
 def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
                        routing: config.Routing) -> tuple:
     if order.backend != "claude":
@@ -530,7 +571,7 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
     backend, ledger = _check_consent_and_probe(repo, store, settings, routing)
     resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
     pre_state = work_ops.capture_worktree_state(repo)
-    prior_dirty = sorted({p for r in ledger.of("implement") for p in r["body"].get("violating_paths", ()) if p in pre_state})
+    prior_dirty = _uncleaned_violations(repo, ledger, contract)
     if prior_dirty:
         raise SwarmError("scope_violation", "worktree still has uncleaned violating path(s) from prior implement run: %s"
                          % ", ".join(prior_dirty[:10]))
@@ -581,12 +622,14 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     )
     applied_ops, changed_paths, violating = _post_implement_scope(repo, pre_state, seen, contract, problems)
     problems = _prioritize_problems(problems)
+    viol_fps = {p: fp for p in violating for fp in (_path_fingerprint(repo.root, p),) if fp is not None}
     body = {
         "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
         "reasons": list(dict.fromkeys(code for code, _ in problems)),
         "session_id": seen.session_id or resume_session, "continued_from": order.continue_run, "continuation_index": cont_index,
-        "contract_sha256": contract.digest, "scope_violated": bool(violating), "violating_paths": violating,
+        "contract_sha256": contract.digest, "worktree_id": _worktree_id(repo.root),
+        "scope_violated": bool(violating), "violating_paths": violating, "violating_fingerprints": viol_fps,
         "changed_paths": changed_paths, "applied_operations": applied_ops, "cost_usd": cost_usd, "usage": usage,
         "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
     }

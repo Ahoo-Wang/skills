@@ -221,6 +221,19 @@ class WorkTests(sup.RepoCase):
         retry = self.swarm("implement", "--contract", contract, "--prompt", prompt)
         self.assertEqual(retry.code, 20)
         self.assertEqual(retry.error, "scope_violation")
+        # Widening contract to allow README.md lets implement + --continue-run succeed cleanly!
+        wider = self.put("c-wide.json", json.dumps({"allowed_paths": ["src/", "README.md"]}))
+        self.fake_work_claude(session_id="sess-wide", writes={"README.md": "allowed now\n"})
+        w1 = self.ok("implement", "--contract", wider, "--prompt", prompt, "--json")
+        w1_id = self.receipts().of("implement")[-1]["id"]
+        w2 = self.ok("implement", "--contract", wider, "--prompt", prompt, "--continue-run", w1_id, "--json")
+        self.assertEqual(w2.result()["outcome"], "ok")
+        # A separate worktree is NOT blocked by an uncleaned violation in the first worktree!
+        wt2 = os.path.join(self.tmp, "wt2")
+        self.git("worktree", "add", "-q", "-b", "feat/other-wt", wt2, "main")
+        self.fake_work_claude(writes={"src/app.py": "ok in wt2\n"})
+        ok_wt2 = self.ok("implement", "--contract", contract, "--prompt", prompt, "-C", wt2, "--json")
+        self.assertEqual(ok_wt2.result()["outcome"], "ok")
 
     def test_implement_timeout_floor_and_bounded_continue_run(self):
         self.trust()
@@ -271,13 +284,18 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(len(self.calls()), 0)
         os.unlink(env_file)
 
-        # F1: Write to gitignored path outside contract is caught via stream-json Write tool tracking!
+        # F1: Write to gitignored path outside contract is caught via stream-json Write tool tracking,
+        # AND retrying while that gitignored stray file remains on disk is also refused!
         self.fake_work_claude(writes={"local.secret": "out of scope ignored file\n"})
         viol = self.swarm("implement", "--contract", contract, "--prompt", prompt)
         self.assertEqual(viol.error, "scope_violation")
         rec = self.receipts().of("implement")[-1]["body"]
         self.assertTrue(rec["scope_violated"])
         self.assertIn("local.secret", rec["violating_paths"])
+        self.fake_work_claude(writes={"src/app.py": "retry without cleaning ignored\n"})
+        retry_ign = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(retry_ign.code, 20)
+        self.assertEqual(retry_ign.error, "scope_violation")
 
         # F6: Isolation violation on a timed-out run overrides timeout exit/retryable and blocks --continue-run!
         os.unlink(os.path.join(self.repo, "local.secret"))
