@@ -15,7 +15,7 @@ from ahoo_swarm.backends import claude as _claude  # noqa: F401  (enters itself 
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError, parse_json, say, sha256
 from ahoo_swarm.receipts import CLI_SLACK_NS, Store, with_earlier_states
 
-HOST_NS = 30 * 60 * 10**9
+HOST_SECONDS = 30 * 60
 MAX_INPUT = 1024 * 1024
 MAX_REPORT = 4 * 1024 * 1024
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
@@ -56,7 +56,7 @@ class Order:
     model: str | None = None
     effort: str | None = None
     max_usd: float | None = None
-    seconds: int = 2700
+    limits: tuple = (2700, config.IDLE_SECONDS)  # seconds in all, and without a word
     inputs: dict = field(default_factory=dict)  # name below inputs/: bytes
 
 
@@ -65,6 +65,7 @@ class Done:
     outcome: str
     receipt: str
     body: dict
+    coverage_gaps: int | None = None  # None as long as there is no report
 
 
 def read_inputs(task: str | None, contract: str | None, attached: list, prompt: str | None) -> dict:
@@ -110,12 +111,13 @@ def _snapshot(place: Place, order: Order, root: str, run_id: str, prior: list) -
     return index
 
 
-def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, source: str, destination: str, deadline: int) -> dict:
+def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, source: str, destination: str, seconds: int) -> dict:
+    deadline = base.now_ns() + seconds * 10**9 + (CLI_SLACK_NS if source == "cli" else 0)
     return {
         "source": source, "mode": order.mode, "backend": "host" if source == "host" else order.backend,
         "destination": destination, "authors": order.authors, "declared_risk": place.situation.declared or "routine",
-        "effective_risk": risk, "requested_model": order.model, "requested_effort": order.effort, "deadline_ns": deadline,
-        "view_path": index.root, "view_token_sha256": sha256(index.token.encode("ascii")),
+        "effective_risk": risk, "requested_model": order.model, "requested_effort": order.effort, "timeout_sec": seconds,
+        "deadline_ns": deadline, "view_path": index.root, "view_token_sha256": sha256(index.token.encode("ascii")),
         "input_sha256": {name: sha256(data) for name, data in order.inputs.items()}, "prior_uids": list(index.prior_uids),
     }
 
@@ -193,7 +195,7 @@ def _judge(problems: list, report: dict | None, run_id: str, prior_uids: tuple, 
         index = []
     if problems:
         ending = base.CODES[problems[0][0]][0]
-        outcome = problems[0][0] if problems[0][0] in ("timeout", "interrupted") else "backend_failed" if ending == base.BACKEND else "invalid"
+        outcome = "interrupted" if problems[0][0] == "interrupted" else {base.TIMEOUT: "timeout", base.BACKEND: "backend_failed"}.get(ending, "invalid")
     return outcome, report, index
 
 
@@ -207,7 +209,10 @@ def _finish(store: Store, subject: dict, body: dict, problems: list, check=None)
         raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (text, code) for code, text in problems), receipt=path)
     # A guided run was told what to look for: it can find something, but its approval counts for nothing.
     recorded = body["mode"] == "guided" and body["outcome"] == "approved"
-    return Done("recorded" if recorded else body["outcome"], path, body)
+    done = Done("recorded" if recorded else body["outcome"], path, body, len(policy.gaps_of(body)))
+    if done.outcome == "approved" and done.coverage_gaps:
+        say("ahoo-swarm: warning: approved with %d material coverage gap(s); verify will hold until resolved or waived" % done.coverage_gaps)
+    return done
 
 
 def describe(done: Done) -> str:
@@ -245,19 +250,21 @@ class _Log(proc.Log):
             say("ahoo-swarm: the review goes on (%d KB of events)" % (self.size // 1024))
 
 
-def _ended(done: proc.Result, seconds: int) -> list:
+def _ended(done: proc.Result, limits: tuple) -> list:
     """What the end of the process says about the run, before anything that it printed."""
-    if done.ended == "timeout":
-        return [("timeout", "the review did not end within %d seconds" % seconds)]
-    return [("interrupted", "the review was interrupted")] if done.ended == "interrupted" else []
+    return {
+        "timeout": [("timeout", "the review did not end within %d seconds" % limits[0])],
+        "idle": [("idle_timeout", "nothing came from the reviewer for %d seconds" % limits[1])],
+        "interrupted": [("interrupted", "the review was interrupted")],
+    }.get(done.ended, [])
 
 
 def _launch(place: Place, order: Order, backend, request: backends.RunRequest, spec, index: backends.ViewIndex, run_id: str) -> Done:
     log = _Log(place.store.log_path(run_id))
-    done = proc.stream(spec.argv, spec.cwd, spec.env, log, order.seconds, data=spec.stdin)
+    done = proc.stream(spec.argv, spec.cwd, spec.env, log, order.limits[0], data=spec.stdin, idle_sec=order.limits[1])
     with open(log.path, "rb") as lines:
         seen = backend.read(lines, index, request)
-    problems = _ended(done, order.seconds) + seen.problems
+    problems = _ended(done, order.limits) + seen.problems
     if done.exit not in (0, None) and not problems:
         problems.append(("api_error", "it exited with %d" % done.exit))
     if problems and done.stderr:
@@ -267,7 +274,7 @@ def _launch(place: Place, order: Order, backend, request: backends.RunRequest, s
         "run_id": run_id, "source": "cli", "mode": order.mode, "reviewed_from": place.subject.base, "outcome": outcome,
         "reasons": list(dict.fromkeys(code for code, _ in problems)), "family": backend.family, "observed_model": seen.model,
         "observed_effort": seen.effort, "read_evidence": backend.read_evidence, "observed_reads": seen.reads,
-        "coverage": seen.coverage, "report": report, "finding_index": findings, "cost_usd": seen.cost_usd,
+        "coverage": seen.coverage, "report": report, "finding_index": findings, "cost_usd": seen.cost_usd, "usage": seen.usage,
         "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
     }, problems)
 
@@ -292,8 +299,7 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
             exact_model=claude["cloud_provider"] == "foundry",
         )
         spec = backend.launch(request, claude, routing)
-        deadline = base.now_ns() + order.seconds * 10**9 + CLI_SLACK_NS
-        body = _started(place, order, index, risk, "cli", routing.destination, deadline)
+        body = _started(place, order, index, risk, "cli", routing.destination, order.limits[0])
         admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, body))
         say("ahoo-swarm: run %s reviews %d files, risk %s" % (run_id, len(index.changed), body["effective_risk"]))
         try:
@@ -329,7 +335,7 @@ def export(place: Place, order: Order, folder: str) -> Done:
     root, run_id = _new_folder(folder, place.repo), base.new_id("s")
     try:
         index = _snapshot(place, order, root, run_id, prior)
-        body = _started(place, order, index, risk, "host", "host", base.now_ns() + HOST_NS)
+        body = _started(place, order, index, risk, "host", "host", HOST_SECONDS)
         admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, body))
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
@@ -390,7 +396,7 @@ def import_report(place: Place, path: str, run_id: str, family: str, model: str 
             "run_id": run_id, "source": "host", "mode": body["mode"], "reviewed_from": subject["merge_base"], "outcome": outcome,
             "reasons": [code for code, _ in problems], "family": family, "observed_model": model, "observed_effort": None,
             "read_evidence": "self_report", "observed_reads": [], "coverage": coverage, "report": report,
-            "finding_index": findings, "cost_usd": None, "duration_ms": 0, "cleanup": "not_applicable", "log_path": None,
+            "finding_index": findings, "cost_usd": None, "usage": None, "duration_ms": 0, "cleanup": "not_applicable", "log_path": None,
         }, problems, check=lambda ledger: _host_run(ledger, run_id))
     except SwarmError as error:
         if error.receipt:

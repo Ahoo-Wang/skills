@@ -18,10 +18,10 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 /** A module may import only from a lower layer, and none may outgrow its ceiling. */
 const MODULES = {
   "base.py": [0, 160], "risk.py": [0, 210],
-  "schema.py": [1, 150], "proc.py": [1, 270],
+  "schema.py": [1, 150], "proc.py": [1, 285],
   "gitio.py": [2, 360], "leak.py": [2, 330], "config.py": [2, 270], "receipts.py": [2, 340], "backends/__init__.py": [2, 110],
   "view.py": [3, 400], "policy.py": [3, 360], "backends/claude.py": [3, 450],
-  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 400], "doctor.py": [4, 210],
+  "gate.py": [4, 300], "waive.py": [4, 240], "review.py": [4, 410], "doctor.py": [4, 210],
   "cli.py": [5, 290],
 };
 const MAX_COMPLEXITY = 15;
@@ -88,7 +88,7 @@ const facts = (() => {
 })();
 
 // Every module of the standard library of Python 3.9 that the plugin uses. A new one is added here on purpose.
-const STDLIB = new Set(("__future__ argparse base64 contextlib dataclasses fcntl hashlib json math os platform pwd queue re secrets "
+const STDLIB = new Set(("__future__ argparse base64 contextlib dataclasses fcntl functools hashlib json math os platform pwd queue re secrets "
   + "select shlex shutil signal stat subprocess sys tempfile threading time typing unicodedata urllib.parse").split(" "));
 
 describe("ahoo-swarm: its files", () => {

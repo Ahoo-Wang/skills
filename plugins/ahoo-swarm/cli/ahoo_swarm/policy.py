@@ -9,6 +9,8 @@ from ahoo_swarm.receipts import blocking, changed, closes, last_word, relates
 from ahoo_swarm.risk import highest
 
 REWORK_LIMIT = 4
+TOTAL_RUNS = 3  # times the cap, for runs of every kind: also what costs nothing must not go on for ever
+TRANSIENT = frozenset(("api_error", "rate_limited"))
 WAIVABLE = frozenset((
     "main_broken", "open_blocking", "partial_review", "review_missing", "second_family_missing", "coverage_gap",
     "gates_missing", "rework_cap", "run_cap", "risk_floor",
@@ -28,7 +30,7 @@ class Situation:
     declared: str | None = None  # --risk
     gates: dict = field(default_factory=dict)
     config_oid: str | None = None
-    run_cap: int = 8
+    run_cap: int = 16
     host_family: str | None = "gemini"  # None when the host does not review
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
 
@@ -141,15 +143,15 @@ class Lineage:
         return voted and not self.open_findings()
 
 
-def _gaps(review: dict) -> list:
-    body = review["body"]
+def gaps_of(body: dict) -> list:
+    """What a review says nothing about, and what could hide a defect that blocks."""
     said = [gap["surface"] for gap in (body["report"] or {}).get("not_checked", []) if gap["material"]]
     return ["%s (%s)" % (gap["path"], gap["reason"]) for gap in body["coverage"]["not_checkable"]] + said
 
 
 def _best(votes: list):
     """The vote that is relied on: the one with the fewest gaps, and of those the latest."""
-    return min(reversed(votes), key=lambda review: len(_gaps(review))) if votes else None
+    return min(reversed(votes), key=lambda review: len(gaps_of(review["body"]))) if votes else None
 
 
 def _review_holds(line: Lineage, risk: str):
@@ -165,7 +167,7 @@ def _review_holds(line: Lineage, risk: str):
         second = _best(line.second_votes(first["body"]["family"] if first else "claude"))
         if not second and not line.waived("second_family_missing"):
             yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models")
-    gaps = sorted({gap for vote in (first, second) if vote for gap in _gaps(vote) if not line.is_gap_waived(gap, vote)})
+    gaps = sorted({gap for vote in (first, second) if vote for gap in gaps_of(vote["body"]) if not line.is_gap_waived(gap, vote)})
     if gaps:
         yield Hold("coverage_gap", "the approval says nothing about: %s" % "; ".join(gaps), tuple(gaps))
 
@@ -177,10 +179,16 @@ def _notes_on_votes(line: Lineage, risk: str):
         yield "independence: session_only (both families wrote parts of the change, in other sessions)"
 
 
+def declared_argv(gate: dict, scope: str) -> list:
+    """The command that the target declares for a gate on the tree of HEAD ("head"), or on the merge with the target ("merged")."""
+    return (gate.get("merged_argv") if scope == "merged" else None) or gate["argv"]
+
+
 def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
     """(runs on the merge with the target as it is, runs on HEAD) of a gate as the target declares it now."""
-    wanted = {"gate_id": name, "authority": "base_config", "argv": gate["argv"], "config_oid": line.situation.config_oid}
-    runs = [r for r in line.all if r["kind"] == "gate" and line.same_tree(r) and all(r["body"][key] == value for key, value in wanted.items())]
+    wanted = {"gate_id": name, "authority": "base_config", "config_oid": line.situation.config_oid}
+    runs = [r for r in line.all if r["kind"] == "gate" and line.same_tree(r) and all(r["body"][key] == value for key, value in wanted.items())
+            and r["body"]["argv"] == declared_argv(gate, r["body"]["scope"])]
     # From another merge base the same two trees merge into something else.
     onto = [r for r in runs if all(r["subject"][key] == line.now[key] for key in ("target_tip", "merge_base"))]
     return [r for r in onto if r["body"]["scope"] == "merged"], [r for r in runs if r["body"]["scope"] == "head"]
@@ -229,8 +237,16 @@ def rework_hold(line: Lineage, risk: str):
 
 
 def _run_cap(line: Lineage):
-    if len(line.started) >= line.situation.run_cap + line.raises("run_cap"):
-        yield Hold("run_cap", "%d runs were started for this work, which is the cap" % len(line.started))
+    """What the host reviews costs nothing here, and what a passing failure of the backend ended has no result. Neither uses up
+    the cap, or the work would run into it before it had its rounds. All runs together have a ceiling of their own."""
+    failed = {r["body"]["run_id"] for r in line.situation.receipts if r["kind"] == "review" and r["body"]["outcome"] == "backend_failed"
+              and TRANSIENT.intersection(r["body"]["reasons"])}
+    billable = sum(1 for run in line.started if run["body"]["source"] == "cli" and run["id"] not in failed)
+    cap, more = line.situation.run_cap, line.raises("run_cap")
+    if billable >= cap + more:
+        yield Hold("run_cap", "%d runs of the CLI were started for this work, which is the cap" % billable)
+    elif len(line.started) >= TOTAL_RUNS * cap + more:
+        yield Hold("run_cap", "%d runs of every kind were started for this work, which is the ceiling for all together" % len(line.started))
 
 
 def _corrupt(situation: Situation):

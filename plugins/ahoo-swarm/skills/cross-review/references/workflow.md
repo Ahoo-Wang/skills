@@ -8,7 +8,7 @@
 {
   "schema_version": 1,
   "gates": {
-    "unit": { "argv": ["npm", "test"], "timeout_sec": 900 },
+    "unit": { "argv": ["npm", "test"], "merged_argv": ["sh", "scripts/test-merged.sh"], "timeout_sec": 900 },
     "integration": { "argv": ["./gradlew", "integrationTest"], "required_for": "high" }
   },
   "high_risk_paths": ["src/billing/**", "AGENTS.md"]
@@ -16,6 +16,8 @@
 ```
 
 - `argv` is a command and its arguments, and no line for a shell. For several steps write a script, and name that.
+- `merged_argv` is the command for `gate --merged`, where it needs another one, see
+  [On the merge](#on-the-merge). Without it `argv` runs there too. Each counts only on the tree that it is declared for.
 - `required_for` is `all`, the default, or `high`. `timeout_sec` is 1800 when it is not there.
 - In `high_risk_paths` `**` goes through directories; `*` and `?` stay within one.
 - The CLI reads the file from the **tip of the target branch**, never from the change. So the file has to be merged before
@@ -45,6 +47,26 @@ change of its own.
 
 The last run decides. A run with `--merged` against the present tip of the target counts more than one on `HEAD`.
 
+## On the merge
+
+`gate --merged` runs in a temporary clone. What git ignores is not there: no `node_modules`, no virtual environment, no
+cache of a build. When a gate fails there for that reason alone, propose a `merged_argv` to the user, in a change of its own.
+It either installs what is missing, or takes it from the worktree, whose absolute path stands in `AHOO_SWARM_SOURCE_ROOT`:
+
+```sh
+# scripts/test-merged.sh
+set -e
+ln -s "$AHOO_SWARM_SOURCE_ROOT/node_modules" node_modules
+npm test
+```
+
+- The variable is there only with `--merged`, so a script can also tell by it where it runs.
+- git has to ignore the link as well, or the gate ends with `gate_mutated_tree`. The pattern `node_modules/` is for
+  directories and does not match a link: write it without the slash.
+- What is installed in the worktree belongs to `HEAD`. When the target has moved its lock file, install anew instead.
+- Only read there. Whatever a gate writes through the link changes the worktree of the user, and nothing notices it when git
+  ignores it.
+
 ## Side by side
 
 These do not see one another, and may run at the same time on one commit:
@@ -64,3 +86,6 @@ about a tree that is gone.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/ahoo-swarm/`, and removing a worktree does not remove them.
+
+`doctor` says in `active_runs_all_repos` how many reviews of the CLI go on at this moment on this computer, in every
+repository. They share the quota of one account: when several do, wait before you start another.

@@ -305,13 +305,13 @@ class History:
         return run
 
     def review(self, about, outcome="approved", source="cli", mode="blind", authors=("human",), family=None, findings=(), dispositions=None,
-               not_checked=(), not_checkable=(), unread=(), reviewed_from=None, model="claude-opus-5-6", risk="routine", said=None):
+               not_checked=(), not_checkable=(), unread=(), reviewed_from=None, model="claude-opus-5-6", risk="routine", said=None, reasons=()):
         run = self.start(about, source, mode, authors, risk, "finished")
         own = list(findings)
         body = {
             "run_id": run["id"], "source": source, "mode": mode, "reviewed_from": reviewed_from or about["merge_base"],
             "outcome": outcome, "family": family or ("claude" if source == "cli" else "gemini"), "observed_model": model,
-            "read_evidence": "tool_exact" if source == "cli" else "self_report", "reasons": [],
+            "read_evidence": "tool_exact" if source == "cli" else "self_report", "reasons": list(reasons),
             "coverage": {"changed": 1, "covered": 1, "unread": list(unread), "not_checkable": [{"path": p, "reason": "binary"} for p in not_checkable]},
             "report": report(said or (outcome if outcome in ("approved", "changes_requested", "redesign_required") else "approved"), own, dispositions, not_checked),
             "finding_index": [{"uid": uid_of(run, f["id"]), "id": f["id"], "blocking": f["severity"] != "minor"} for f in own],

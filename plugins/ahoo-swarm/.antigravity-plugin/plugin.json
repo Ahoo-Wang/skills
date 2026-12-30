@@ -3,7 +3,7 @@
   "name": "ahoo-swarm",
   "displayName": "Ahoo Swarm",
   "description": "Cross-model blind review for Antigravity. Exports an immutable snapshot of a change, has it reviewed by a fresh Claude Code session and by Antigravity's own blind critic, and reports what still holds delivery: open findings, missing test gates or missing independent reviews. Backends today are Antigravity and Claude Code; an optional Codex backend is planned.",
-  "version": "1.0.0+ba8a18b1cca6",
+  "version": "1.0.0+0581a7b80ac4",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run a blind cross-model review of my current branch",

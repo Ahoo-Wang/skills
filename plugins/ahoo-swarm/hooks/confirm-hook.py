@@ -9,7 +9,8 @@ KEYS = ("CommandLine", "commandLine", "command")
 
 def ticket_folder():
     home = pwd.getpwuid(os.getuid()).pw_dir
-    return os.path.join(os.environ.get("AHOO_SWARM_STATE_DIR") or os.path.join(home, ".local", "state", "ahoo-swarm"), "hook-tickets")
+    root = os.environ.get("AHOO_SWARM_STATE_DIR", os.path.join(home, ".local", "state", "ahoo-swarm"))
+    return os.path.join(root, "hook-tickets") if root.strip() else ""  # the CLI takes an empty one for an error; "" is no directory
 
 
 def drop_tickets(folder):

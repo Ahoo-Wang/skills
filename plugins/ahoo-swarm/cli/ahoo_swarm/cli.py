@@ -135,7 +135,7 @@ def _order(args, place: review.Place) -> review.Order:
         authors=sorted(set(args.author)), mode="delta" if args.delta else "guided" if args.prompt else "blind", backend=args.backend,
         model=args.model or claude["model"], effort=args.effort or claude["effort"],
         max_usd=args.max_usd if args.max_usd is not None else claude["max_budget_usd"],
-        seconds=args.timeout or claude["timeout_sec"],
+        limits=config.review_limits(claude, args.timeout, os.environ),
         inputs=review.read_inputs(args.task, args.contract, args.attach, args.prompt),
     )
 
@@ -170,7 +170,8 @@ def _review(args) -> tuple:
     if not args.json:
         _show(review.describe(done))
     keys = ("run_id", "outcome", "coverage", "finding_index", "report", "cost_usd", "observed_model", "deadline_ns", "view_path")
-    return done.outcome, done.receipt, {key: done.body[key] for key in keys if key in done.body}
+    gaps = {} if done.coverage_gaps is None else {"coverage_gaps": done.coverage_gaps}
+    return done.outcome, done.receipt, dict({key: done.body[key] for key in keys if key in done.body}, **gaps)
 
 
 def _gate(args) -> tuple:
@@ -279,6 +280,7 @@ def _dispatch(argv: list) -> tuple:
 
 
 def main(argv: list) -> int:
+    base.cli_version()  # looked up now, before an update of the plugin can change what the receipts of this run say
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, _interrupt)
     outcome, retryable, code, receipt = _dispatch(argv)

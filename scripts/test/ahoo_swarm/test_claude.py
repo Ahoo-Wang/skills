@@ -393,6 +393,70 @@ class Answers(Stream):
                          "no_result")
 
 
+class Usage(Stream):
+    """What a run has used, also one that was ended before it could say so."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def speak(self, name=None, model=MODEL, **usage):
+        message = dict({"role": "assistant", "model": model, "content": []}, **({"id": name} if name else {}))
+        self.add("assistant", dict(message, usage=usage) if usage else message)
+
+    def used(self):
+        """Tokens in the order of the receipt, the turns, and whether they were added up here."""
+        found = self.result().usage
+        form = schema.load("receipt.schema.json")
+        self.assertEqual(list(schema.errors(found, form["$defs"]["review"]["properties"]["usage"], "$", form)), [])
+        names = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "num_turns", "cost_estimated_from_partial")
+        return tuple(found[name] for name in names) if found else None
+
+    def test_the_result_says_it(self):
+        self.speak("m1", input_tokens=1, output_tokens=1)
+        self.end(num_turns=7, usage={"input_tokens": 5, "output_tokens": 6, "cache_read_input_tokens": 70, "cache_creation_input_tokens": 8, "service_tier": "standard"})
+        self.assertEqual(self.used(), (5, 6, 70, 8, 7, False))
+        self.events[-1].update(usage={"output_tokens": 6}, num_turns=None)
+        self.assertEqual(self.used(), (0, 6, 0, 0, 1, False))
+        self.events[-1].update(subtype="error_during_execution", is_error=True)
+        self.assertEqual((self.codes(), self.used()), (["api_error"], (0, 6, 0, 0, 1, False)), "a run that failed has cost something too")
+
+    def test_a_run_that_was_ended_has_its_messages(self):
+        self.speak("m1", input_tokens=10, output_tokens=2, cache_read_input_tokens=100, cache_creation_input_tokens=20)
+        self.speak("m1", input_tokens=10, output_tokens=9, cache_read_input_tokens=100, cache_creation_input_tokens=20)
+        self.speak("m1", input_tokens=10, output_tokens=4)
+        self.speak("m2", input_tokens=1, output_tokens=3, cache_read_input_tokens=120)
+        self.assertEqual(self.used(), (11, 12, 220, 20, 2, True), "the blocks of one message count once, with the most that they said")
+        self.speak(input_tokens=1)
+        self.speak(input_tokens=1)
+        self.assertEqual(self.used(), (13, 12, 220, 20, 4, True), "without an id each is one by itself")
+        self.speak("m3")
+        self.speak("m4", model="<synthetic>", input_tokens=1000)
+        self.assertEqual(self.used(), (13, 12, 220, 20, 5, True), "the program itself is no turn of the model")
+        self.assertIsNone(self.result().cost_usd, "tokens are counted, and no price is made up")
+        self.assertEqual(self.codes(), ["no_result"])
+
+    def test_a_result_without_numbers_hides_nothing(self):
+        self.speak("m1", input_tokens=10, output_tokens=2)
+        for usage in (None, {}, [], "7", {"input_tokens": 0, "output_tokens": 0}, {"input_tokens": True, "output_tokens": -1, "cache_read_input_tokens": "7"}):
+            self.end(usage=usage, num_turns=9)
+            self.assertEqual(self.used(), (10, 2, 0, 0, 1, True), usage)
+            self.events.pop()
+        self.end(usage={"input_tokens": 5}, num_turns=1)
+        self.end(usage={"input_tokens": 6}, num_turns=1)
+        self.assertEqual(self.used(), (10, 2, 0, 0, 1, True), "of two results nobody knows which one is right")
+
+    def test_nothing_is_known_when_nothing_was_said(self):
+        self.assertIsNone(self.used())
+        self.speak("m1")
+        self.assertIsNone(self.used())
+        self.end()
+        self.assertIsNone(self.used())
+        self.end(usage={"input_tokens": 0}, num_turns=0)
+        del self.events[-2]
+        self.assertEqual(self.used(), (0, 0, 0, 0, 0, False), "that is what the result says")
+
+
 class Launch(TempCase):
     def routed(self, mode, env=None, **more):
         settings = dict(config.CLAUDE, mode=mode, attended=True, **more)

@@ -2,6 +2,7 @@ from __future__ import annotations
 # What every other module stands on: errors with their exit codes, ids, canonical JSON, paths and durable writes.
 
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -33,7 +34,7 @@ for _exit, _outcome, _again, _names in (
      "budget_exhausted unsafe_tree gate_mutated_tree internal"),
     (CONFIG, "refused", False, "config_missing config_invalid repo_config_invalid routing_conflict auth_required "
      "attended_required consent_required"),
-    (TIMEOUT, "timeout", True, "timeout"),
+    (TIMEOUT, "timeout", True, "timeout idle_timeout"),
 ):
     CODES.update((_name, (_exit, _outcome, _again)) for _name in _names.split())
 
@@ -101,13 +102,17 @@ def account_home() -> str:
 
 
 def state_root() -> str:
-    return os.environ.get("AHOO_SWARM_STATE_DIR") or os.path.join(account_home(), ".local", "state", "ahoo-swarm")
+    root = os.environ.get("AHOO_SWARM_STATE_DIR")
+    if root is not None and not root.strip():
+        raise SwarmError("state_unwritable", "AHOO_SWARM_STATE_DIR is set but empty; unset it to use the default state directory")
+    return root or os.path.join(account_home(), ".local", "state", "ahoo-swarm")
 
 
 def config_dir() -> str:
     return os.environ.get("AHOO_SWARM_CONFIG_DIR") or os.path.join(account_home(), ".config", "ahoo-swarm")
 
 
+@functools.lru_cache(maxsize=1)  # an update of the plugin during a run does not change the code that is running
 def cli_version() -> str:
     try:
         with open(os.path.join(PLUGIN_DIR, ".antigravity-plugin", "plugin.json"), "rb") as handle:

@@ -80,11 +80,17 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --task
 - `--task` and `--contract` take what the change should do, in the words of whoever wanted it. Leave out your own
   reasoning, your doubts, and what an earlier review found: with it the review is not blind.
 - `--base REF` when the change does not go to the default branch of `origin`.
-- It takes minutes. Start it in the background, and wait for the DONE line. Do not start a second one for the same tree.
+- It takes minutes, and may take up to 45 of them. Start it in the background, and wait for the DONE line. Do not start a
+  second one for the same tree, and do not end it yourself: one that hangs ends by itself. `--timeout` can only raise the
+  limit of the settings, never lower it.
 
 Exit 0 is an approval only after a blind review: the call had no `--delta`, no `--prompt` and no `--export-view`, and the
 `outcome` is `approved`. The import of a report counts as the export that it belongs to. After any other call exit 0 says that
 the call did its work, and `verify` says what holds the change. Exit 10 means findings, and anything else is no verdict at all.
+
+An approval may still have gaps: files that nobody could read, or something that the reviewer could not judge. Then stderr
+warns of `material coverage gap(s)`, `coverage_gaps` in the output of `--json` is their number, and `verify` holds the change
+with `coverage_gap`. Tell the user at once, before the change is taken for done.
 
 ## High-risk review
 
@@ -155,8 +161,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py gate --id unit --merged
 ```
 
 The first tests the tree of `HEAD` where it lies, and wants a clean worktree. The second tests the merge with the target in
-a temporary clone, where ignored files such as `node_modules` are missing. Take `--merged` when the target has moved. When
-both ran, the merged one decides. A command of your own behind `--` is recorded, but satisfies no gate.
+a temporary clone, where ignored files such as `node_modules` are missing. A target may declare a command of its own for that,
+[`merged_argv`](./references/workflow.md#on-the-merge). Take `--merged` when the target has moved. When both ran, the merged
+one decides. A command of your own behind `--` is recorded, but satisfies no gate.
 
 [workflow.md](./references/workflow.md) shows how to declare gates, and how to run reviews and gates side by side.
 

@@ -5,11 +5,12 @@ import os
 import signal
 import stat
 import subprocess
+import threading
 import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, TempCase, subject
+from _support import CLI, REASON, TempCase, subject, tree_hash
 
 from ahoo_swarm import base, receipts
 from ahoo_swarm.receipts import Store
@@ -25,7 +26,7 @@ about, body, cap = json.loads(sys.argv[3])
 def check(ledger):
     if len(ledger.of("started")) >= cap:
         raise SystemExit(21)
-run = Store("a/b").admit(sys.argv[2], about, body, check)
+run = Store(sys.argv[4]).admit(sys.argv[2], about, body, check)
 print("in", flush=True)
 time.sleep(60)
 """
@@ -35,7 +36,7 @@ def started(source="cli", seconds=600):
     return {
         "source": source, "mode": "blind", "backend": "claude" if source == "cli" else "host", "destination": "anthropic:api" if source == "cli" else "host",
         "authors": ["human"], "declared_risk": "routine", "effective_risk": "routine", "requested_model": None, "requested_effort": None,
-        "deadline_ns": time.time_ns() + seconds * 10**9, "view_path": "/v", "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
+        "timeout_sec": 600, "deadline_ns": time.time_ns() + seconds * 10**9, "view_path": "/v", "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
     }
 
 
@@ -149,17 +150,34 @@ class Files(TempCase):
         self.assertEqual((seen, len(self.store.load().receipts)), ([1], 2))
 
     def test_without_a_state_directory_it_goes_below_the_home_of_the_account(self):
-        os.environ["AHOO_SWARM_STATE_DIR"] = ""
+        del os.environ["AHOO_SWARM_STATE_DIR"]
         self.assertEqual(Store("a/b").root, os.path.join(base.account_home(), ".local", "state", "ahoo-swarm"))
         self.assertNotIn(self.home, Store("a/b").root)
 
+    def test_one_that_is_set_and_empty_does_not_lead_to_the_home(self):
+        """Somebody wanted the receipts elsewhere, and what was to say where went wrong."""
+        for value in ("", " ", "\t\n"):
+            os.environ["AHOO_SWARM_STATE_DIR"] = value
+            for call in (base.state_root, lambda: Store("a/b")):
+                self.assertIn("set but empty", str(self.assertRaisesCode("state_unwritable", call)), repr(value))
+
+    def test_an_update_of_the_plugin_does_not_show_in_the_receipts_of_a_run(self):
+        plugin = os.path.join(self.tmp, "plugin")
+        self.addCleanup(base.cli_version.cache_clear)
+        base.cli_version.cache_clear()
+        with mock.patch.object(base, "PLUGIN_DIR", plugin):
+            for version in ("1.0.0+old", "1.0.0+new"):
+                self.put("plugin/.antigravity-plugin/plugin.json", json.dumps({"version": version}))
+                self.write()
+        self.assertEqual([receipt["cli_version"] for receipt in self.store.load().receipts], ["1.0.0+old"] * 2)
+
 
 class Runs(TempCase):
-    def own(self, number, cap=8, seconds=600):
+    def own(self, number, cap=8, seconds=600, repo="a/b"):
         """Another process that starts a run and keeps it."""
         run_id = "s-%016x" % number
         child = subprocess.Popen(
-            [sys.executable, "-B", "-c", OWNER, os.path.dirname(CLI), run_id, json.dumps([subject(), started(seconds=seconds), cap])],
+            [sys.executable, "-B", "-c", OWNER, os.path.dirname(CLI), run_id, json.dumps([subject(), started(seconds=seconds), cap]), repo],
             stdout=subprocess.PIPE, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
@@ -199,6 +217,39 @@ class Runs(TempCase):
         store.admit("s-" + "1" * 16, subject(), started("host"), lambda ledger: None)
         store.admit("s-" + "2" * 16, subject(), started("host", -1), lambda ledger: None)
         self.assertEqual(sorted(store.load().states.values()), ["abandoned", "running"])
+
+    def test_the_runs_of_all_repositories(self):
+        self.assertEqual(receipts.active_runs(self.state), 0)
+        self.assertEqual(receipts.active_runs(os.path.join(self.tmp, "nowhere")), 0)
+        self.assertEqual(os.listdir(self.state), [], "to look makes nothing")
+        children = [self.own(number, repo=repo)[1] for number, repo in ((1, "a/b"), (2, "c/d"), (3, "c/d"))]
+        for child in children:
+            self.assertEqual(child.stdout.readline(), b"in\n")
+        Store("e/f").admit("s-" + "e" * 16, subject(), started("host"), lambda ledger: None)
+        Store("e/f").admit("s-" + "f" * 16, subject(), started(), lambda ledger: None).release()
+        self.put(os.path.join(self.state, "repos", ".DS_Store"), "x")
+        before = tree_hash(self.state)
+        self.assertEqual(receipts.active_runs(self.state), 3, "neither the host, which has no process, nor a run that is over")
+        self.assertEqual(tree_hash(self.state), before)
+        children[1].kill()
+        children[1].wait()
+        self.assertEqual(receipts.active_runs(self.state), 2)
+        os.chmod(os.path.join(self.state, "repos"), 0)
+        self.assertRaisesCode("state_unwritable", receipts.active_runs, self.state)
+        os.chmod(os.path.join(self.state, "repos"), 0o700)
+
+    def test_who_counts_the_runs_keeps_none_out(self):
+        """Another command tries the lock of a run right when that is made, and holds it for a moment."""
+        store, run_id = Store("a/b"), "s-" + "1" * 16
+        store.append("main_broken", None, BROKEN)
+        descriptor = receipts._open_lock(os.path.join(store.runs, run_id + ".lock"))
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        timer = threading.Timer(0.3, os.close, (descriptor,))
+        timer.start()
+        run = store.admit(run_id, subject(), started(), lambda ledger: None)
+        timer.join()
+        self.assertEqual(self.state_of(run_id), "running")
+        run.release()
 
     def test_a_check_that_refuses_writes_nothing(self):
         def refuse(ledger):

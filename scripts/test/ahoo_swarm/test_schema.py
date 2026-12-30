@@ -98,6 +98,35 @@ class Schemas(unittest.TestCase):
         for value, fits in (("claude-opus-5-6", True), (None, True), ("", False), (1, False)):
             self.assertEqual(wrong(value, form) == [], fits, value)
 
+    def test_what_a_run_has_used(self):
+        whole = schema.load("receipt.schema.json")
+        review, started = (whole["$defs"][name] for name in ("review", "started"))
+        self.assertIn("usage", review["required"])
+        self.assertIn("timeout_sec", started["required"])
+
+        def fits(value, form):
+            return not list(schema.errors(value, form, "$", whole))
+
+        usage = {"input_tokens": 0, "output_tokens": 1, "cache_read_tokens": 2, "cache_creation_tokens": 3, "num_turns": 4, "cost_estimated_from_partial": True}
+        form = review["properties"]["usage"]
+        self.assertTrue(fits(usage, form) and fits(None, form))
+        for key in usage:
+            self.assertFalse(fits({name: value for name, value in usage.items() if name != key}, form), key)
+            for value in (-1, 1.5, "1", None):
+                self.assertFalse(fits(dict(usage, **{key: value}), form), (key, value))
+        self.assertFalse(fits(dict(usage, thinking_tokens=1), form))
+        for value, expected in ((1, True), (14400, True), (0, False), (None, False), (2.5, False)):
+            self.assertEqual(fits(value, started["properties"]["timeout_sec"]), expected, value)
+
+    def test_a_gate_may_have_another_command_for_the_merge(self):
+        def fits(**more):
+            return not schema.check({"schema_version": 1, "gates": {"unit": dict({"argv": ["npm", "test"]}, **more)}}, "repo-config.schema.json")
+
+        self.assertTrue(fits() and fits(merged_argv=["sh", "merged.sh"]))
+        for value in ([], "sh merged.sh", [""], [1], None):
+            self.assertFalse(fits(merged_argv=value), value)
+        self.assertNotEqual(schema.check({"schema_version": 1, "gates": {"unit": {"merged_argv": ["true"]}}}, "repo-config.schema.json"), [], "one for HEAD is needed")
+
     def test_a_report_that_is_whole_fits_and_one_that_is_not_does_not(self):
         good = report("changes_requested", [finding()], {"f-" + "a" * 12: "fixed"}, [{"surface": "x", "material": True, "reason": ""}])
         self.assertEqual(schema.check(good, "report.schema.json"), [])

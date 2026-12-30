@@ -17,8 +17,9 @@ CLAUDE = {
     "max_budget_usd": 30, "timeout_sec": 2700,
 }
 HOST = {"enabled": True, "family": "gemini"}
-REVIEW = {"run_cap": 8, "view_max_files": 20000, "view_max_total_mb": 200}
+REVIEW = {"run_cap": 16, "view_max_files": 20000, "view_max_total_mb": 200}
 GATE = {"required_for": "all", "timeout_sec": 1800}
+IDLE_SECONDS = 900
 
 KEY, TOKEN, BASE_URL = "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"
 HELPER = "apiKeyHelper"
@@ -121,6 +122,23 @@ def load_repo_config(found: tuple | None) -> RepoConfig:
     value = _checked(data, "repo-config.schema.json", "repo_config_invalid", REPO_CONFIG + " of the target branch")
     gates = {name: dict(GATE, **gate) for name, gate in value.get("gates", {}).items()}
     return RepoConfig(oid, gates, value.get("high_risk_paths", []))
+
+
+def _test_seconds(env, name: str) -> int | None:
+    """What a test of this plugin sets, to see a limit reached within seconds. No text for agents names these variables."""
+    given = env.get(name)
+    if given is not None and not re.match(r"[1-9][0-9]{0,4}\Z", given):
+        raise SwarmError("usage", "%s has to be a positive number of seconds" % name)
+    return int(given) if given else None
+
+
+def review_limits(claude: dict, asked: int | None, env) -> tuple:
+    """(seconds for a review, seconds that it may be silent). A caller may give it more time than the settings, and never less:
+    a review that is cut off has cost its tokens, and says nothing."""
+    if asked is not None and asked < claude["timeout_sec"]:
+        raise SwarmError("usage", "--timeout can only raise the limit of a review, which is %d seconds by the settings" % claude["timeout_sec"])
+    seconds = _test_seconds(env, "AHOO_SWARM_TEST_TIMEOUT") or asked or claude["timeout_sec"]
+    return seconds, _test_seconds(env, "AHOO_SWARM_TEST_IDLE_TIMEOUT") or IDLE_SECONDS
 
 
 def is_trusted(config: dict, *roots: str) -> bool:

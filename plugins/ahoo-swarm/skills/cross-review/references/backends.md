@@ -27,7 +27,7 @@ The smallest one names the way that Claude Code is paid for:
 - `signed-in` is for a person who is there. It never runs in CI. Without a terminal, which is how Antigravity runs
   commands, it needs `"attended": true`. Whether the terms of an account allow a use is up to its owner.
 - Everything else may be left out: `model` and `effort` (what Claude Code takes by itself), `max_budget_usd` (30),
-  `timeout_sec` (2700); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (8), `review.view_max_files`
+  `timeout_sec` (2700); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (16), `review.view_max_files`
   (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, absolute paths of repositories or worktrees that need no
   consent, where a bare repository is named by its own directory; `host_aliases`, names of ssh hosts and what they stand for.
 - `view_max_total_mb` counts what is written into a snapshot: the files, the changed ones as they were before, the patches,
@@ -35,8 +35,13 @@ The smallest one names the way that Claude Code is paid for:
   CLI exits 64 with `snapshot_too_large`, before a model has seen anything.
 - The file has to belong to the user, and nobody else may write it.
 
-`--model`, `--effort`, `--max-usd` and `--timeout` change one run. The receipt says which model answered, and whether it is
-the one that was asked for.
+`--model`, `--effort` and `--max-usd` change one run. The receipt says which model answered, and whether it is the one that
+was asked for.
+
+`review --timeout` can only raise the limit of one run above `timeout_sec`, up to 14400 seconds. A lower one exits 64, and
+nothing is started: a review that is cut short has cost its tokens and says nothing. Leave the option out. A review that
+hangs ends by itself, when nothing has come from Claude Code for 15 minutes; one that goes on saying something is left alone
+until the limit.
 
 ## What the reviewer can do
 
@@ -54,15 +59,18 @@ read.
 | 20 | `pre_disclosure_secret` | see [Secrets](#secrets) |
 | 69 | `backend_missing` | install Claude Code, or put it into an absolute entry of `PATH` |
 | 69 | `rate_limited`, `api_error` | wait, or look into the log; it may be tried again |
+| 69 | `state_unwritable` | the message names the directory. When `AHOO_SWARM_STATE_DIR` is set but empty, unset it |
 | 70 | `unread_files`, `no_result`, `schema_invalid`, `token_mismatch` | run it once more. For a large change split it, or give it more budget |
 | 70 | `budget_exhausted` | raise `--max-usd` with the user's word, or split the change |
 | 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model; look at the settings |
 | 70 | `isolation_violation` | it had a tool that it must not have, or got an answer to a path or a pattern that leads out of the snapshot. Report it, do not repeat it |
 | 78 | `auth_required`, `consent_required`, `attended_required` | the user has to do something; the message says what |
-| 124 | `timeout` | raise `--timeout`, or split the change |
+| 124 | `timeout` | it was still at work at the limit: raise `--timeout`, or split the change |
+| 124 | `idle_timeout` | nothing came from it for 15 minutes: run it once more. A higher `--timeout` does not help |
 
-A run that was started counts, also when it failed. `retryable` in the DONE line says whether the same command may be
-tried again.
+A run of the CLI that was started counts for `review.run_cap`, also when it failed. Only one that `rate_limited` or
+`api_error` ended does not, and neither does an export for the host. All of them together have a ceiling of three times the
+cap. `retryable` in the DONE line says whether the same command may be tried again.
 
 ## Secrets
 
@@ -82,5 +90,10 @@ whether a text may be published.
 
 Receipts, and the events of every run, lie in `~/.local/state/ahoo-swarm/`, readable by the user alone. The events hold the
 parts of the code that the reviewer has read. `AHOO_SWARM_STATE_DIR` puts them elsewhere; the older plugin
-`ahoo-claude-swarm` uses the same variable. The snapshot itself is deleted when the run ends. One that was exported for the
-host is deleted when its report is imported, or by the next export or import once its 30 minutes are over.
+`ahoo-claude-swarm` uses the same variable. Set but empty it is an error, and never the directory in the home. The snapshot
+itself is deleted when the run ends. One that was exported for the host is deleted when its report is imported, or by the
+next export or import once its 30 minutes are over.
+
+The receipt of a run has its limit in `timeout_sec`, and in `usage` the tokens and turns that Claude Code reported. When a run
+was ended before its result, they are added up from its messages, `cost_estimated_from_partial` is true, and what it wrote
+itself may be more than that. `usage` is `null` when nothing was reported, and for the host.

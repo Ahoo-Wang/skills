@@ -16,6 +16,7 @@ from ahoo_swarm import cli, gate, proc
 GATES = {
     "unit": {"argv": ["sh", "gate.sh"]},
     "slow": {"argv": ["./gate.sh"], "required_for": "high", "timeout_sec": 5},
+    "cached": {"argv": ["sh", "gate.sh"], "merged_argv": ["sh", "merged.sh"], "required_for": "high"},
 }
 
 
@@ -190,6 +191,36 @@ class OnTheMerge(GateCase):
         self.assertEqual((body["scope"], body["outcome"]), ("merged", "passed"))
         self.assertNotEqual(body["tested_tree"], self.git("rev-parse", "HEAD^{tree}"))
         self.assertEqual(os.listdir(os.environ["TMPDIR"]), [])
+
+    def test_what_git_ignores_can_be_had_from_the_worktree(self):
+        """In the clone there are no dependencies. A command of its own for the merge may take those that are installed already."""
+        self.put(os.path.join(self.repo, "ignored", "dep.txt"), "a dependency\n")
+        self.commit("merged", {"merged.sh": 'ln -s "$AHOO_SWARM_SOURCE_ROOT/ignored" ignored && cat ignored/dep.txt && echo "from $AHOO_SWARM_SOURCE_ROOT"\n'})
+        body = self.gate(None, "--id", "cached", "--merged")
+        self.assertEqual((body["argv"], body["authority"], body["scope"], body["outcome"]), (["sh", "merged.sh"], "base_config", "merged", "passed"))
+        self.assertIn("| a dependency\n", self.ran.err)
+        self.assertIn("| from %s\n" % self.repo, self.ran.err)
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "ignored", "dep.txt")), "the clone is deleted, and not where its links lead")
+
+    def test_each_tree_has_its_own_command(self):
+        self.commit("both", {"merged.sh": "echo merged\n"})
+        for args, argv, authority in (
+            (("--merged",), ["sh", "merged.sh"], "base_config"), ((), ["sh", "gate.sh"], "base_config"),
+            (("--merged", "--", "sh", "merged.sh"), ["sh", "merged.sh"], "base_config"), (("--", "sh", "gate.sh"), ["sh", "gate.sh"], "base_config"),
+            (("--merged", "--", "sh", "gate.sh"), ["sh", "gate.sh"], "ad_hoc"), (("--", "sh", "merged.sh"), ["sh", "merged.sh"], "ad_hoc"),
+        ):
+            body = self.gate(None, "--id", "cached", *args)
+            self.assertEqual((body["argv"], body["authority"]), (argv, authority), args)
+        # What the change declares for the merge counts as little as the rest of its file.
+        weak = {"schema_version": 1, "gates": {"cached": {"argv": ["true"], "merged_argv": ["true"]}}}
+        self.commit("weaken", {".ahoo-swarm.json": json.dumps(weak)})
+        self.assertEqual(self.gate(None, "--id", "cached", "--merged")["argv"], ["sh", "merged.sh"])
+
+    def test_only_a_gate_on_the_merge_is_told_of_another_worktree(self):
+        self.gate("echo \"root=${AHOO_SWARM_SOURCE_ROOT-none}\"", AHOO_SWARM_SOURCE_ROOT="/of/a/gate/around/this/one")
+        self.assertIn("| root=none\n", self.ran.err)
+        self.gate(None, "--id", "unit", "--merged", AHOO_SWARM_SOURCE_ROOT="/of/a/gate/around/this/one")
+        self.assertIn("| root=%s\n" % self.repo, self.ran.err)
 
     def test_a_program_of_the_repository(self):
         os.chmod(os.path.join(self.repo, "gate.sh"), 0o755)

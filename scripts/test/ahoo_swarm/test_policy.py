@@ -3,7 +3,7 @@ import unittest
 
 from _support import REASON, History, TempCase, finding, gap, oid, subject, uid_of
 
-from ahoo_swarm import policy
+from ahoo_swarm import config, policy
 from ahoo_swarm.policy import Situation, evaluate, prelaunch, relates
 from ahoo_swarm.receipts import with_earlier_states
 
@@ -452,6 +452,23 @@ class Gates(unittest.TestCase):
         self.check([], {"scope": "merged", "about": moved}, dict(slow, scope="merged", about=moved), about=moved, floor=HIGH)
         self.check([], {}, about=moved)
 
+    def test_the_merge_may_have_a_command_of_its_own(self):
+        """Each command counts on the tree that it is declared for, and on no other."""
+        gates, moved = {"unit": dict(UNIT, merged_argv=["sh", "merged.sh"])}, subject(1, tip=150)
+        own, plain = {"argv": ("sh", "merged.sh"), "about": moved}, {"about": moved}
+        check = lambda expected, *runs, **more: self.check(expected, *map(dict, runs), about=moved, gates=gates, **more)  # noqa: E731
+        check([], dict(own, scope="merged"), floor=HIGH)
+        check(["unit"], dict(plain, scope="merged"), floor=HIGH, text="did not run")
+        check(["unit"], dict(plain, scope="merged"), dict(plain), floor=HIGH, text="run it with --merged")
+        check(["unit"], dict(own), text="did not run")
+        check([], dict(plain))
+        check([], dict(own, scope="merged"), dict(plain, outcome="failed"))
+        check(["unit"], dict(own, scope="merged", outcome="failed"), dict(plain), text="merged tree ended with failed")
+        check(["unit"], dict(own, scope="merged", authority="ad_hoc"), floor=HIGH)
+        check(["unit"], dict(own, scope="merged", argv=("sh", "merged.sh", "--quick")), floor=HIGH)
+        check(["unit"], dict(own, scope="merged", config=oid(78)), floor=HIGH)
+        self.check(["unit"], dict(own, scope="merged"), about=moved, floor=HIGH, gates={"unit": UNIT}, text="did not run")
+
     def test_none_is_declared(self):
         self.check([], gates={})
         self.check(["*"], gates={}, floor=HIGH, text="no_base_gates")
@@ -622,6 +639,67 @@ class Prelaunch(TempCase):
         for tree in (1, 2, 3, 4):
             history.review(amended(tree), outcome="changes_requested", findings=[finding()])
         self.assertRaisesCode("rework_cap", prelaunch, situation(history, amended(9)), "cli")
+
+    def test_a_healthy_change_of_high_risk_gets_all_its_rounds(self):
+        """In each round a delta run, one of the host, and a blind one after a failure of the API. What stops it are four states
+        with findings, and no count of runs, even with half of the cap that the settings have."""
+        for cap in (config.REVIEW["run_cap"], 8):
+            history, uids = History(), []
+
+            def launch(source, tree, **more):
+                self.assertEqual(prelaunch(situation(history, subject(tree), floor=HIGH, run_cap=cap), source), "high", (cap, source, tree))
+                return history.review(subject(tree), source=source, risk="high", **more)
+
+            for tree in (1, 2, 3, 4):
+                if uids:
+                    launch("cli", tree, mode="delta", dispositions=dict.fromkeys(uids, "fixed"))
+                launch("host", tree)
+                launch("cli", tree, outcome="backend_failed", reasons=("rate_limited",))
+                found = launch("cli", tree, outcome="changes_requested", findings=[finding()])
+                uids = [found["body"]["finding_index"][0]["uid"]]
+            self.assertEqual(sum(1 for r in history.receipts if r["kind"] == "started"), 15)
+            self.assertRaisesCode("rework_cap", prelaunch, situation(history, subject(5), floor=HIGH, run_cap=cap), "cli")
+
+    def capped(self, history, cap, source="cli"):
+        """What the cap says to one more run, or None."""
+        now = situation(history, subject(1), run_cap=cap)
+        self.assertEqual("run_cap" in policy.waivable(now), bool(list(policy._run_cap(policy.Lineage(now)))))
+        try:
+            prelaunch(now, source)
+        except policy.SwarmError as error:
+            self.assertEqual((error.code, error.exit), ("run_cap", 21))
+            return str(error)
+        return None
+
+    def test_which_runs_use_up_the_cap(self):
+        history = History()
+        history.review(subject(1), outcome="backend_failed", reasons=("api_error",))
+        history.review(subject(1), source="host")
+        self.assertIsNone(self.capped(history, 1), "neither has cost a run with a result")
+        for more in ({}, {"mode": "delta"}, {"outcome": "timeout", "reasons": ("timeout", "no_result")}, {"outcome": "timeout", "reasons": ("idle_timeout",)},
+                     {"outcome": "invalid", "reasons": ("isolation_violation", "api_error")}, {"outcome": "backend_failed", "reasons": ("backend_missing",)},
+                     {"outcome": "interrupted", "reasons": ("interrupted",)}):
+            history = History()
+            history.review(subject(1), **more)
+            for source in ("cli", "host"):
+                self.assertIn("1 runs of the CLI", self.capped(history, 1, source), more)
+        history = History()
+        history.start(subject(1), state="abandoned")
+        self.assertIn("1 runs of the CLI", self.capped(history, 1), "nobody knows what it has cost")
+
+    def test_no_kind_of_run_goes_on_for_ever(self):
+        for more in ({"source": "host"}, {"outcome": "backend_failed", "reasons": ("rate_limited",)}):
+            history = History()
+            for _ in range(5):
+                history.review(subject(1), **more)
+            self.assertIsNone(self.capped(history, 2), more)
+            history.review(subject(1), **more)
+            for source in ("cli", "host"):
+                self.assertIn("6 runs of every kind", self.capped(history, 2, source), more)
+            history.waive(subject(1), "run_cap")
+            self.assertIsNone(self.capped(history, 2), "the user allows one more")
+            history.review(subject(1), **more)
+            self.assertIn("7 runs of every kind", self.capped(history, 2), more)
 
     def test_high_risk_needs_somebody_who_can_give_the_second_vote(self):
         for family, code in ((None, 1), ("claude", 1), ("gemini", 0)):

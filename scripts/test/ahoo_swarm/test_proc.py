@@ -77,6 +77,25 @@ class Streams(TempCase):
         self.assertFalse(alive(int(out)))
         self.assertLess(done.duration_ms, 10000)
 
+    def test_a_child_that_says_nothing_any_more_is_ended_long_before_its_limit(self):
+        code = "import subprocess, time; print(subprocess.Popen(['sleep', '60']).pid, flush=True); time.sleep(60)"
+        done, out = self.run_it(code, timeout=50.0, idle_sec=2.0)
+        self.assertEqual((done.exit, done.ended, done.cleanup), (None, "idle", "confirmed"))
+        self.assertFalse(alive(int(out)))
+        self.assertTrue(2000 <= done.duration_ms < 20000, done.duration_ms)
+
+    def test_a_child_that_goes_on_is_left_alone_however_little_it_says(self):
+        """On either pipe, and for longer than it may be silent."""
+        for pipe in ("stdout", "stderr"):
+            code = "import sys, time\nfor _ in range(12): print('.', file=sys.%s, flush=True); time.sleep(0.25)" % pipe
+            done, _ = self.run_it(code, idle_sec=2.0)
+            self.assertEqual((done.exit, done.ended), (0, "exit"), pipe)
+            self.assertGreater(done.duration_ms, 2900, pipe)
+
+    def test_silence_is_no_matter_unless_somebody_asks(self):
+        done, _ = self.run_it("import time; time.sleep(60)", timeout=1.0)
+        self.assertEqual(done.ended, "timeout")
+
     def test_a_child_that_does_not_listen_is_killed(self):
         code = "import signal, time\nfor s in (2, 15): signal.signal(s, signal.SIG_IGN)\nprint('up', flush=True); time.sleep(60)"
         done, out = self.run_it(code, timeout=1.0)

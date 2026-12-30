@@ -114,7 +114,32 @@ class Files(TempCase):
         self.settings()
         found = config.load_user_config()
         self.assertEqual((found["claude"]["mode"], found["claude"]["max_budget_usd"], found["host"], found["review"]["run_cap"]),
-                         ("signed-in", 30, {"enabled": True, "family": "gemini"}, 8))
+                         ("signed-in", 30, {"enabled": True, "family": "gemini"}, 16))
+
+    def test_the_cap_that_the_user_sets(self):
+        for cap, fits in ((1, True), (100, True), (0, False), (101, False)):
+            self.settings(dict(CONFIG, review={"run_cap": cap}))
+            if fits:
+                self.assertEqual(config.load_user_config()["review"]["run_cap"], cap)
+            else:
+                self.assertRaisesCode("config_invalid", config.load_user_config)
+
+    def test_the_limits_of_a_review(self):
+        """A caller may give it more time than the settings, and never less. Only a test may."""
+        claude = dict(config.CLAUDE, timeout_sec=600)
+        self.assertEqual(config.review_limits(config.CLAUDE, None, {}), (2700, 900))
+        for asked, expected in ((None, 600), (600, 600), (601, 601), (14400, 14400)):
+            self.assertEqual(config.review_limits(claude, asked, {}), (expected, 900), asked)
+        for asked in (0, 1, 599):
+            error = self.assertRaisesCode("usage", config.review_limits, claude, asked, {})
+            self.assertIn("600 seconds", str(error))
+        env = {"AHOO_SWARM_TEST_TIMEOUT": "2", "AHOO_SWARM_TEST_IDLE_TIMEOUT": "1"}
+        self.assertEqual(config.review_limits(claude, None, env), (2, 1))
+        self.assertEqual(config.review_limits(claude, 700, env), (2, 1))
+        self.assertRaisesCode("usage", config.review_limits, claude, 599, env)
+        for name in env:
+            for value in ("", "0", "-1", "1.5", " 2", "2\n", "x", "\u0662"):
+                self.assertIn(name, str(self.assertRaisesCode("usage", config.review_limits, claude, None, {name: value})), repr(value))
 
     def test_without_any(self):
         error = self.assertRaisesCode("config_missing", config.load_user_config)
@@ -145,6 +170,8 @@ class Files(TempCase):
         self.assertEqual(config.load_repo_config(None), (None, {}, []))
         found = config.load_repo_config(("oid", b'{"schema_version":1,"gates":{"unit":{"argv":["make","test"]}},"high_risk_paths":["db/**"]}'))
         self.assertEqual(found, ("oid", {"unit": {"argv": ["make", "test"], "required_for": "all", "timeout_sec": 1800}}, ["db/**"]))
+        found = config.load_repo_config(("oid", b'{"schema_version":1,"gates":{"unit":{"argv":["make","test"],"merged_argv":["make","merged"]}}}'))
+        self.assertEqual(found.gates["unit"]["merged_argv"], ["make", "merged"])
         for text in (b"{", b'{"schema_version":1,"gates":{"unit":{"argv":"make test"}}}', b'{"schema_version":1,"gates":{"A b":{"argv":["x"]}}}', b"{}"):
             self.assertRaisesCode("repo_config_invalid", config.load_repo_config, ("oid", text))
 

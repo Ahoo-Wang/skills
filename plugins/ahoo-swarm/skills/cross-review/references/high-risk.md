@@ -42,13 +42,16 @@ the user waives `second_family_missing` for this tree, the CLI reviews it all th
   read, so its receipt says `self_report`, and it can never be the first approval.
 - Take its answer as it is. When the import says `schema_invalid` or `token_mismatch`, nothing was recorded: ask the same
   critic for an answer of the right form, or export again. Do not mend the answer yourself.
-- An export counts as a run, whether a report comes back or not. `active_review_in_flight` holds until its report is
-  imported, or until its 30 minutes are over. The next export or import then deletes what is left of the snapshot.
+- An export does not use up `run_cap`, but counts for the ceiling of all runs, whether a report comes back or not.
+  `active_review_in_flight` holds until its report is imported, or until its 30 minutes are over. The next export or import
+  then deletes what is left of the snapshot.
 - The import binds the report to the commit that was exported, wherever `HEAD` is by then.
 
 ## How often
 
-- Eight runs for one piece of work, then `review` exits 21 with `run_cap`. `review.run_cap` in the settings changes it.
+- Sixteen runs of the CLI for one piece of work, then `review` exits 21 with `run_cap`, also for an export. Runs that
+  `rate_limited` or `api_error` ended do not count there, and exports for the critic neither. All runs together, of every
+  kind, are at most three times as many. `review.run_cap` in the settings changes both.
 - Four trees with blocking findings, then `rework_cap` holds. It lets go of a tree that has every approval it needs and no
   open finding. Before that no review starts and no snapshot is exported: look at the diff with git and think about the
   approach, by the questions of [architect.md](../prompts/architect.md), which are a guide in prose and nothing to import.

@@ -101,6 +101,18 @@ class Hook(TempCase):
         blocked = self.put("file", "")
         self.assertEqual(self.ask(self.call("python3 %s waive" % CLI), AHOO_SWARM_STATE_DIR=blocked)["decision"], "force_ask")
 
+    def test_without_a_state_directory_it_is_the_home_and_with_an_empty_one_it_is_none(self):
+        """The CLI takes an empty one for an error. Then no ticket goes elsewhere, and nothing is cleared elsewhere either."""
+        code = "import os, pwd, sys, types; pwd.getpwuid = lambda _: types.SimpleNamespace(pw_dir=sys.argv[1]); exec(open(sys.argv[2]).read())"
+        work = os.path.dirname(self.put("work/kept.json", "{}"))
+        folder = os.path.join(self.home, ".local", "state", "ahoo-swarm", "hook-tickets")
+        for value, count in (("", 0), (" \t", 0), (None, 1), ("", 1)):
+            env = clean_env(**({} if value is None else {"AHOO_SWARM_STATE_DIR": value}))
+            done = subprocess.run(["python3", "-B", "-I", "-S", "-c", code, self.home, HOOK], input=self.call("python3 %s waive" % CLI), cwd=work,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            self.assertEqual((done.returncode, done.stderr, json.loads(done.stdout)["decision"]), (0, b"", "force_ask"), repr(value))
+            self.assertEqual((os.listdir(work), len(os.listdir(folder)) if os.path.isdir(folder) else 0), (["kept.json"], count), repr(value))
+
 
 if __name__ == "__main__":
     unittest.main()

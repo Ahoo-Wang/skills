@@ -15,6 +15,9 @@ AUTH = {
     "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "person@example.com",
     "orgId": "org-1", "orgName": "Secret Org", "subscriptionType": "max",
 }
+# What each message has used, and the whole run by its result: more, because the last message is only in there.
+SPENT = {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20, "service_tier": "standard"}
+IN_ALL = {"input_tokens": 50, "output_tokens": 60, "cache_read_input_tokens": 700, "cache_creation_input_tokens": 80, "service_tier": "standard"}
 
 
 def emit(event):
@@ -35,14 +38,20 @@ def answer_controls():
         emit({"type": "control_response", "response": {"subtype": "success", "request_id": request["request_id"], "response": response}})
 
 
+def speak(name, block):
+    """One block of a message. Each comes as an event of its own, and every one of them has the tokens of the whole message."""
+    emit({"type": "assistant", "parent_tool_use_id": None, "message": {
+        "id": name, "role": "assistant", "model": MODEL, "content": [block], "usage": SPENT}})
+
+
 def read_file(number, path):
-    """The two events of one Read of a whole file."""
+    """The events of one Read of a whole file."""
     with open(path, encoding="utf-8", errors="replace") as handle:
         text = handle.read()
     lines = text.split("\n")[:-1] if text.endswith("\n") else text.split("\n")
     use = "toolu_%d" % number
-    emit({"type": "assistant", "parent_tool_use_id": None, "message": {
-        "role": "assistant", "model": MODEL, "content": [{"type": "tool_use", "id": use, "name": "Read", "input": {"file_path": path}}]}})
+    speak("msg_%d" % number, {"type": "text", "text": "I read."})
+    speak("msg_%d" % number, {"type": "tool_use", "id": use, "name": "Read", "input": {"file_path": path}})
     shown = "\n".join("%6d\t%s" % (n, line) for n, line in enumerate(lines, 1))
     emit({"type": "user", "parent_tool_use_id": None, "message": {
         "role": "user", "content": [{"type": "tool_result", "tool_use_id": use, "content": shown}]},
@@ -70,7 +79,7 @@ def review():
     if SAID.get("stderr_bytes"):
         sys.stderr.write("e" * SAID["stderr_bytes"])
     emit({"type": "system", "subtype": "init", "cwd": os.getcwd(), "tools": ["Glob", "Grep", "Read", "StructuredOutput"], "mcp_servers": [], "model": MODEL})
-    emit({"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "model": MODEL, "content": [{"type": "text", "text": "I look."}]}})
+    speak("msg_first", {"type": "text", "text": "I look."})
     with open("index.json", encoding="utf-8") as handle:
         index = json.load(handle)
     for number, change in enumerate(index["changed"]):
@@ -82,7 +91,8 @@ def review():
         with open(os.path.join(HERE, "asleep"), "w", encoding="utf-8") as handle:
             handle.write(str(os.getpid()))
         time.sleep(SAID["sleep"])
-    result = {"type": "result", "subtype": "success", "is_error": False, "result": "done", "structured_output": report(index), "total_cost_usd": 0.25}
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": "done", "structured_output": report(index), "total_cost_usd": 0.25,
+              "num_turns": 3, "usage": IN_ALL}
     result.update(SAID.get("result", {}))
     emit(result)
     sys.exit(SAID.get("exit", 0))

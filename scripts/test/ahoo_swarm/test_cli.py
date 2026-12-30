@@ -1,5 +1,6 @@
 import sys; sys.dont_write_bytecode = True
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -9,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, CONFIG, REASON, RepoCase, clean_env, finding, tree_hash
+from _support import CLI, CONFIG, REASON, RepoCase, clean_env, finding, gap, tree_hash
 
 from ahoo_swarm import cli, doctor, view
 from ahoo_swarm.receipts import Store
@@ -63,7 +64,10 @@ class Review(RepoCase):
             "source": "cli", "mode": "blind", "outcome": "approved", "family": "claude", "observed_model": "claude-opus-5-6", "observed_effort": None,
             "read_evidence": "tool_exact", "reasons": [], "cleanup": "confirmed", "cost_usd": 0.25})
         self.assertEqual(body["coverage"], {"changed": 1, "covered": 1, "unread": [], "not_checkable": []})
+        self.assertEqual(body["usage"], {
+            "input_tokens": 50, "output_tokens": 60, "cache_read_tokens": 700, "cache_creation_tokens": 80, "num_turns": 3, "cost_estimated_from_partial": False})
         started = self.receipts().of("started")[0]["body"]
+        self.assertEqual(started["timeout_sec"], 60)
         self.assertEqual((started["authors"], started["effective_risk"], started["requested_model"], started["destination"]), (["claude", "human"], "routine", "opus", "anthropic:signed-in"))
         self.assertFalse(os.path.exists(started["view_path"]), "the snapshot is gone")
         self.assertEqual(self.receipts().states, {body["run_id"]: "finished"})
@@ -92,6 +96,27 @@ class Review(RepoCase):
         self.assertEqual(ran.done["outcome"], "recorded")
         self.assertIn("Look at the numbers.", self.calls()[0]["prompt"])
         self.assertIn("review_missing", self.ok("verify", code=20).out)
+
+    def test_an_approval_with_gaps_says_so_at_once(self):
+        """Not first when `verify` holds the change. The last line stays as it is, for whoever parses it."""
+        self.trust()
+        ran = self.ok(*REVIEW, "--json")
+        self.assertEqual(ran.result()["coverage_gaps"], 0)
+        self.assertNotIn("warning", ran.err)
+        self.commit("logo", {"logo.png": b"\x89PNG\0\0".decode("latin-1")})
+        self.fake_claude(not_checked=[gap("the build"), gap("the tone", material=False)])
+        ran = self.ok(*REVIEW, "--json")
+        self.assertEqual((ran.done["outcome"], ran.done["exit"], ran.result()["coverage_gaps"]), ("approved", 0, 2))
+        self.assertIn("ahoo-swarm: warning: approved with 2 material coverage gap(s); verify will hold until resolved or waived\n", ran.err)
+        self.assertIn("coverage_gap", self.ok("verify", code=20).out)
+        # Whoever does not approve needs no warning, and a guided run approves nothing.
+        self.fake_claude(not_checked=[gap("the build")], verdict="changes_requested", findings=[finding(file="src/app.py")])
+        ran = self.ok(*REVIEW, "--json", code=10)
+        self.assertEqual((ran.result()["coverage_gaps"], "warning" in ran.err), (2, False))
+        self.put("ask.md", "Look at the numbers.\n")
+        self.fake_claude(not_checked=[gap("the build")])
+        ran = self.ok(*REVIEW, "--json", "--prompt", "../ask.md")
+        self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"], "warning" in ran.err), ("recorded", 2, False))
 
     def test_a_worktree_with_other_things_in_it_only_warns(self):
         self.trust()
@@ -233,10 +258,43 @@ class Endings(RepoCase):
     def test_the_limit(self):
         self.trust()
         self.fake_claude(sleep=60)
-        ran = self.ok(*REVIEW, "--timeout", "4", code=124)
+        ran = self.ok(*REVIEW, code=124, AHOO_SWARM_TEST_TIMEOUT=4)
         self.assertEqual((ran.error, ran.done["outcome"], ran.done["retryable"]), ("timeout", "timeout", True))
         self.assertEqual((self.receipts().of("review")[0]["body"]["outcome"], list(self.receipts().states.values())), ("timeout", ["finished"]))
         self.gone()
+        started, body = (self.receipts().of(kind)[0]["body"] for kind in ("started", "review"))
+        self.assertEqual((started["timeout_sec"], body["cost_usd"]), (4, None))
+        self.assertEqual(body["usage"], {  # two messages, of which one came in two events
+            "input_tokens": 20, "output_tokens": 6, "cache_read_tokens": 200, "cache_creation_tokens": 40, "num_turns": 2, "cost_estimated_from_partial": True})
+
+    def test_one_that_hangs(self):
+        """It is ended long before the limit, and may be tried again."""
+        self.trust()
+        self.fake_claude(sleep=60)
+        ran = self.ok(*REVIEW, code=124, AHOO_SWARM_TEST_IDLE_TIMEOUT=3)
+        self.assertEqual((ran.error, ran.done["outcome"], ran.done["retryable"]), ("idle_timeout", "timeout", True))
+        self.assertIn("nothing came from the reviewer for 3 seconds", ran.err)
+        self.gone()
+        started, body = (self.receipts().of(kind)[0]["body"] for kind in ("started", "review"))
+        self.assertEqual((body["outcome"], body["reasons"], body["cleanup"], started["timeout_sec"]), ("timeout", ["idle_timeout", "no_result"], "confirmed", 60))
+        self.assertTrue(body["usage"]["cost_estimated_from_partial"])
+        self.assertLess(body["duration_ms"], 40000)
+
+    def test_a_caller_can_only_give_it_more_time(self):
+        self.fake_claude()
+        for settings, asked in (({}, 59), ({}, 1), ({"timeout_sec": 2700}, 2699)):
+            self.trust(**settings)
+            ran = self.ok(*REVIEW, "--timeout", str(asked), code=64)
+            self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("usage", "refused", None), asked)
+            self.assertIn("can only raise the limit", ran.err)
+        self.assertEqual(self.ok(*REVIEW, code=64, AHOO_SWARM_TEST_TIMEOUT="soon").error, "usage")
+        self.assertEqual((self.calls(), self.receipts().receipts), ([], []))
+        self.trust()
+        for args, expected in (((), 60), (("--timeout", "60"), 60), (("--timeout", "61"), 61), (("--timeout", "14400"), 14400)):
+            self.ok(*REVIEW, *args)
+            started = self.receipts().of("started")[-1]
+            self.assertEqual(started["body"]["timeout_sec"], expected)
+            self.assertGreater(started["body"]["deadline_ns"] - started["created_ns"], expected * 10**9)
 
     def test_a_signal(self):
         self.trust()
@@ -310,6 +368,21 @@ class Refused(RepoCase):
         self.assertEqual(self.ok(*REVIEW, code=69).error, "state_unwritable")
         self.assertEqual(self.calls(), [])
 
+    def test_a_state_directory_that_is_set_and_empty(self):
+        """It must not become the one below the home, where the receipts of real work are."""
+        self.trust()
+        for value in ("", "  "):
+            for args in (REVIEW, ("verify",), ("doctor",), ("gate", "--id", "unit"), ("consent", "grant"), ("waive", "--hold", "run_cap", "--reason", REASON),
+                         ("main-broken", "arm", "--reason", REASON)):
+                ran = self.ok(*args, code=69, AHOO_SWARM_STATE_DIR=value)
+                self.assertEqual((ran.error, ran.done["receipt"]), ("state_unwritable", None), args)
+                self.assertIn("AHOO_SWARM_STATE_DIR is set but empty", ran.err)
+        facts = self.ok("doctor", "--json", code=69, AHOO_SWARM_STATE_DIR="").result()
+        for name in ("state", "active_runs_all_repos", "receipts"):
+            self.assertIn("set but empty", facts[name], "the rest of what it knows is said all the same")
+        self.assertIn("claude", facts)
+        self.assertEqual(self.calls(), [])
+
     def test_the_directory_around_a_bare_repository_is_not_named_with_it(self):
         bare, tree = os.path.join(self.tmp, "all", "app.git"), os.path.join(self.tmp, "tree")
         self.git("clone", "-q", "--bare", self.repo, bare)
@@ -327,6 +400,17 @@ class Refused(RepoCase):
         self.refuse("run_cap", 21, count=1)
         self.confirmed("waive", "--hold", "run_cap", "--reason", REASON)
         self.ok(*REVIEW)
+
+    def test_a_passing_failure_does_not_use_up_the_cap(self):
+        self.trust(review={"run_cap": 1})
+        self.fake_claude(result={"is_error": True, "result": "usage limit reached"}, exit=1)
+        for _ in range(2):
+            self.assertEqual(self.ok(*REVIEW, code=69).done["retryable"], True)
+        self.fake_claude()
+        self.ok(*REVIEW)
+        self.ok("verify")
+        self.assertEqual(self.ok(*REVIEW, code=21).error, "run_cap")
+        self.assertEqual(len(self.receipts().of("started")), 3)
 
     def test_high_risk_with_nobody_for_the_second_vote(self):
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
@@ -423,6 +507,20 @@ class ReadOnly(RepoCase):
         for hidden in ("person@example.com", "Secret Org", "org-1"):
             self.assertNotIn(hidden, ran.out + ran.err)
         self.assertIn("quota:      five_hour 12, seven_day 38", ran.out)
+
+    def test_the_doctor_counts_the_runs_of_every_repository(self):
+        self.fake_claude()
+        self.trust()
+        self.assertEqual(self.ok("doctor", "--json").result()["active_runs_all_repos"], 0)
+        for repo in ("one", "two"):
+            path = self.put(os.path.join(self.state, "repos", repo, "runs", "s-1.lock"), "")
+            handle = open(path, "rb")
+            self.addCleanup(handle.close)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        ran = self.ok("doctor", "--json")
+        self.assertEqual((ran.result()["active_runs_all_repos"], ran.result()["receipts"]), (2, "0 receipts, 0 runs going on"))
+        self.assertIn("\nactive_runs_all_repos: 2\n", self.ok("doctor").out)
+        self.assertIn("\nactive_runs_all_repos: 2\n", self.ok("doctor", cwd=self.home, code=64).out, "also outside of a repository")
 
     def test_the_doctor_wants_the_state_as_the_first_receipt_will(self):
         """What it calls fine takes a receipt, and what it does not takes none. It mends nothing itself."""

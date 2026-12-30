@@ -29,6 +29,11 @@ OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference prof
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 30.0, 10.0, 4 * 1024 * 1024
 WINDOWS = ("five_hour", "seven_day")
+# The names of a receipt, and those of the API.
+TOKENS = {
+    "input_tokens": "input_tokens", "output_tokens": "output_tokens",
+    "cache_read_tokens": "cache_read_input_tokens", "cache_creation_tokens": "cache_creation_input_tokens",
+}
 
 
 def child_env(routing) -> dict:
@@ -87,6 +92,13 @@ def _is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _tokens(usage) -> dict:
+    """The tokens that a message or a result names, or nothing when it names none."""
+    given = usage if isinstance(usage, dict) else {}
+    found = {name: given[key] for name, key in TOKENS.items() if _is_count(given.get(key)) and given[key] >= 0}
+    return dict(dict.fromkeys(TOKENS, 0), **found) if found else {}
+
+
 def _lines_in(content: str) -> int:
     """How many lines a text has. The line end of the last one begins no other."""
     return content.count("\n") + (not content.endswith("\n") and content != "")
@@ -137,6 +149,7 @@ class _Stream:
         self.escaped: list = []  # those of them that were not refused
         self.read: set = set()  # the paths of which something came back, also of a file without a line
         self.ranges: dict = {}
+        self.turns: dict = {}  # id of a message, or a number for one without: its tokens
 
     def add(self, raw: bytes) -> None:
         try:
@@ -160,6 +173,8 @@ class _Stream:
         # Claude Code itself speaks as <synthetic>, for example about an error. A blank name is kept as "": it names nobody.
         if event.get("parent_tool_use_id") is None and isinstance(model, str) and model != "<synthetic>":
             self.models.add(model.strip())
+        if model != "<synthetic>":
+            self._count(event["message"])
         for block in blocks:
             if block.get("type") != "tool_use":
                 continue
@@ -171,6 +186,24 @@ class _Stream:
                 self.outside[block.get("id")] = "%s %s" % (name, stray)
             elif name == "Read" and path:
                 self.asked[block.get("id")] = path
+
+    def _count(self, message: dict) -> None:
+        """Each block of a message comes as an event of its own, with the tokens of the whole message as far as it was."""
+        name, tokens = message.get("id"), _tokens(message.get("usage"))
+        before = self.turns.setdefault(name if isinstance(name, str) and name else len(self.turns), {})
+        before.update({key: max(count, before.get(key, 0)) for key, count in tokens.items()})
+
+    def usage(self) -> dict | None:
+        """What the run has used, by its result. A run that was ended has none, or an empty one: then the messages that came
+        until then say the least that it was, so that what it cost does not go unseen."""
+        result = self.results[0] if len(self.results) == 1 else {}
+        told, turns = _tokens(result.get("usage")), result.get("num_turns")
+        heard = [tokens for tokens in self.turns.values() if tokens]
+        if any(told.values()) or (told and not heard):
+            return dict(told, num_turns=turns if _is_count(turns) and turns >= 0 else len(self.turns), cost_estimated_from_partial=False)
+        if not heard:
+            return None
+        return dict({name: sum(tokens[name] for tokens in heard) for name in TOKENS}, num_turns=len(self.turns), cost_estimated_from_partial=True)
 
     def _user(self, event: dict, blocks: list) -> None:
         results = [block for block in blocks if block.get("type") == "tool_result"]
@@ -273,7 +306,7 @@ class ClaudeBackend:
         seen = _Stream(view)
         for line in lines:
             seen.add(line)
-        out = ReadResult(coverage=backends.coverage_of(view.changed, seen.is_read))
+        out = ReadResult(coverage=backends.coverage_of(view.changed, seen.is_read), usage=seen.usage())
         out.reads = [{"path": path, "ranges": merge(seen.ranges.get(path, []))} for path in sorted(seen.read)]
         out.model = (next(iter(seen.models)) or None) if len(seen.models) == 1 else None
         effort = (seen.init or {}).get("effort")

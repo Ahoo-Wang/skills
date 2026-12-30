@@ -66,6 +66,7 @@ class ReadResult:
     reads: list = field(default_factory=list)
     coverage: dict = field(default_factory=dict)
     cost_usd: float | None = None
+    usage: dict | None = None  # tokens and turns as the receipt has them; None when the stream names none
 
 
 class Backend(Protocol):

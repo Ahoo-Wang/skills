@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 
-from _support import PLUGIN, RepoCase, finding, report, tree_hash
+from _support import PLUGIN, RepoCase, finding, gap, report, tree_hash
 
 FAMILY = ("--host-family", "gemini", "--host-model", "a-model")
 
@@ -40,7 +40,17 @@ class Host(RepoCase):
         body = self.receipts().of("review")[0]["body"]
         self.assertEqual({key: body[key] for key in ("source", "family", "observed_model", "read_evidence", "cost_usd", "cleanup", "log_path")}, {
             "source": "host", "family": "gemini", "observed_model": "a-model", "read_evidence": "self_report", "cost_usd": None, "cleanup": "not_applicable", "log_path": None})
+        self.assertIsNone(body["usage"], "nobody here can see what the host has used")
+        self.assertEqual(self.receipts().of("started")[0]["body"]["timeout_sec"], 1800)
+        self.assertNotIn("coverage_gaps", ran.result(), "there is no report yet")
         self.ok("verify")
+
+    def test_what_the_critic_did_not_check_is_said_at_once(self):
+        self.export()
+        ran = self.ok("review", "--json", "--import-host-report", self.answer(not_checked=[gap("the build"), gap("the tone", material=False)]), "--run", self.run_id, *FAMILY)
+        self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"]), ("approved", 1))
+        self.assertIn("warning: approved with 1 material coverage gap(s); verify will hold until resolved or waived", ran.err)
+        self.assertIn("coverage_gap: the approval says nothing about: the build", self.ok("verify", code=20).out)
 
     def test_the_critic_finds_what_goes_along(self):
         """It can read files and list no directory, so index.json names them, and it is told to begin with them."""
@@ -207,9 +217,12 @@ class Host(RepoCase):
         self.assertEqual(self.export("--task", "../secret.txt", code=20).error, "pre_disclosure_secret")
         self.assertFalse(os.path.exists(self.view))
         self.assertEqual(self.receipts().receipts, [])
-        self.export()
-        self.commit("more", {"c.txt": "c\n"})
-        self.assertEqual(self.export(code=21).error, "run_cap")
+        for number in range(3):
+            self.export()
+            self.commit("more", {"c.txt": "%d\n" % number})
+        ran = self.export(code=21)
+        self.assertEqual(ran.error, "run_cap", "an export costs nothing, but three times the cap is the end for them as well")
+        self.assertIn("3 runs of every kind", ran.err)
         self.assertFalse(os.path.exists(self.view))
 
     def test_a_snapshot_that_somebody_has_replaced(self):

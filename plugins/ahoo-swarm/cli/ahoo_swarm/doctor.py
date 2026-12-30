@@ -10,7 +10,7 @@ import tempfile
 from ahoo_swarm import backends, base, config, gitio, policy
 from ahoo_swarm.backends import claude as _claude  # noqa: F401  (enters itself as a backend)
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError
-from ahoo_swarm.receipts import Store
+from ahoo_swarm.receipts import Store, active_runs
 
 
 class Report:
@@ -55,26 +55,27 @@ def _state() -> str:
         raise SwarmError("state_unwritable", "%s must be a directory of yours that nobody else can write, and no link" % root)
     if not os.access(root, os.W_OK | os.X_OK):
         raise SwarmError("state_unwritable", "%s cannot be written" % root)
-    return root + (" (from AHOO_SWARM_STATE_DIR)" if os.environ.get("AHOO_SWARM_STATE_DIR") else "")
-
-
-def _receipts(store: Store) -> str:
-    ledger = store.load()
-    if ledger.corrupt:
-        raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
-    running = sum(1 for state in ledger.states.values() if state == "running")
-    return "%d receipts, %d runs going on" % (len(ledger.receipts), running)
+    return root + (" (from AHOO_SWARM_STATE_DIR)" if "AHOO_SWARM_STATE_DIR" in os.environ else "")
 
 
 def _repository(report: Report, cwd: str, settings: dict | None) -> tuple:
-    """(repository, store), or Nones outside of one."""
+    """(repository, store), or Nones outside of one, or when nobody knows where the receipts are."""
+    stores: list = []
+
+    def receipts() -> str:
+        stores.append(Store(name))
+        ledger = stores[0].load()
+        if ledger.corrupt:
+            raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
+        running = sum(1 for state in ledger.states.values() if state == "running")
+        return "%d receipts, %d runs going on" % (len(ledger.receipts), running)
+
     repo = report.look("repository", lambda: gitio.open_repo(cwd))
     if not repo:
         return None, None
     name, warning = gitio.repo_id(repo, settings["host_aliases"] if settings else {})
     report.facts["repository"] = {"id": name, "root": repo.root, **({"warning": warning} if warning else {})}
-    store = Store(name)
-    report.look("receipts", lambda: _receipts(store))
+    report.look("receipts", receipts)
 
     def gates():
         ref, tip = gitio.resolve_target(repo, None)
@@ -82,7 +83,7 @@ def _repository(report: Report, cwd: str, settings: dict | None) -> tuple:
         return {"target": ref, "gates": {name: gate["required_for"] for name, gate in declared.gates.items()}}
 
     report.look("target", gates)
-    return repo, store
+    return repo, stores[0] if stores else None
 
 
 def _claude_code(report: Report, settings: dict, repo, store, has_terminal: bool, live: bool) -> None:
@@ -123,6 +124,7 @@ def examine(cwd: str, has_terminal: bool, live: bool) -> Report:
     report.facts.update(plugin=base.cli_version(), python=platform.python_version() + " " + sys.executable)
     report.look("git", lambda: "%s %s" % (gitio.binary(), ".".join(map(str, gitio.version()))))
     report.look("state", _state)
+    report.look("active_runs_all_repos", lambda: active_runs(base.state_root()))
     hook = os.path.join(PLUGIN_DIR, "hooks", "confirm-hook.py")
     report.facts["hook"] = "comes with the plugin" if os.path.isfile(hook) else "missing; waive and consent then need a terminal"
     settings = _settings(report)

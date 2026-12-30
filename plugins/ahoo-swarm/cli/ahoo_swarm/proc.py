@@ -28,7 +28,7 @@ MARKERS = frozenset(("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", 
 @dataclass
 class Result:
     exit: int | None  # None when we ended it
-    ended: str  # "exit", "timeout" or "interrupted"
+    ended: str  # "exit", "timeout", "idle" or "interrupted"
     cleanup: str  # "confirmed" or "unconfirmed"
     duration_ms: int
     stderr: bytes
@@ -128,9 +128,12 @@ class Log:
         """What is left to do below the lock, before the file is closed."""
 
 
-def _pump(pipe, sink) -> None:
+def _pump(pipe, sink, heard: list | None = None) -> None:
+    """Give a pipe to its sink. `heard` has one entry: when something came last, on whichever pipe of the child."""
     with pipe:
         for chunk in iter(lambda: os.read(pipe.fileno(), CHUNK), b""):
+            if heard:
+                heard[0] = time.monotonic()
             sink.feed(chunk)
     sink.close()
 
@@ -159,13 +162,14 @@ def _group_is_gone(group: int) -> bool:
     return False
 
 
-def _wait_for(done: Callable, seconds: float) -> bool:
+def _wait_for(done: Callable, seconds: float):
+    """What `done` gives as soon as that is something, or False when the time is over."""
     end = time.monotonic() + seconds
-    while not done():
-        if time.monotonic() >= end:
-            return False
+    while True:
+        found = done()
+        if found or time.monotonic() >= end:
+            return found or False
         time.sleep(0.02)
-    return True
 
 
 def stop_group(child: subprocess.Popen) -> bool:
@@ -206,28 +210,38 @@ class _Signals:
             signal.signal(number, handler)
 
 
-def stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None = None, merged: bool = False) -> Result:
-    """Run a child to its end, its stdout into `sink`. `merged` sends stderr the same way, else its end is kept. However this
-    ends, `sink` is closed then, also when somebody still holds the pipe."""
+def stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None = None, merged: bool = False,
+           idle_sec: float | None = None) -> Result:
+    """Run a child to its end, its stdout into `sink`. `merged` sends stderr the same way, else its end is kept. A child that
+    writes nothing at all for `idle_sec` is ended early. However this ends, `sink` is closed then, also when somebody still
+    holds the pipe."""
     try:
-        return _stream(argv, cwd, env, sink, timeout, data, merged)
+        return _stream(argv, cwd, env, sink, timeout, data, merged, idle_sec)
     finally:
         sink.close()
 
 
-def _stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None, merged: bool) -> Result:
+def _ending(child: subprocess.Popen, interrupted: threading.Event, heard: list, idle_sec: float | None) -> str | None:
+    """Why a run is over before its limit, or None while it goes on."""
+    if child.poll() is not None:
+        return "exit"
+    if interrupted.is_set():
+        return "interrupted"
+    return "idle" if idle_sec is not None and time.monotonic() - heard[0] >= idle_sec else None
+
+
+def _stream(argv: list, cwd: str, env: dict, sink, timeout: float, data: bytes | None, merged: bool, idle_sec: float | None) -> Result:
     begun = time.monotonic()
-    tail = Tail()
+    tail, heard = Tail(), [begun]
     with _Signals() as interrupted:
         child = spawn(
             argv, cwd, env, stdin=subprocess.DEVNULL if data is None else subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merged else subprocess.PIPE,
         )
-        readers = [_thread(_pump, child.stdout, sink)] + ([] if merged else [_thread(_pump, child.stderr, tail)])
+        readers = [_thread(_pump, child.stdout, sink, heard)] + ([] if merged else [_thread(_pump, child.stderr, tail, heard)])
         if data is not None:
             _thread(_feed, child.stdin, data)
-        _wait_for(lambda: child.poll() is not None or interrupted.is_set(), timeout)
-        ended = "exit" if child.poll() is not None else "interrupted" if interrupted.is_set() else "timeout"
+        ended = _wait_for(lambda: _ending(child, interrupted, heard, idle_sec), timeout) or "timeout"
         gone = (ended == "exit" and _wait_for(lambda: _group_is_gone(child.pid), SETTLE)) or stop_group(child)
         # A pipe that stays open is held by something that left the group.
         drained = _wait_for(lambda: not any(reader.is_alive() for reader in readers), DRAIN)

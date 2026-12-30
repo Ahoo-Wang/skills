@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from ahoo_swarm import base, gitio, proc
 from ahoo_swarm.base import SwarmError, say
-from ahoo_swarm.policy import Situation
+from ahoo_swarm.policy import Situation, declared_argv
 from ahoo_swarm.receipts import Store
 
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -20,10 +20,12 @@ NOBODY = {
     "GIT_AUTHOR_NAME": "ahoo-swarm", "GIT_AUTHOR_EMAIL": "ahoo-swarm@example.invalid",
     "GIT_COMMITTER_NAME": "ahoo-swarm", "GIT_COMMITTER_EMAIL": "ahoo-swarm@example.invalid",
 }
-# Set by git for its hooks: with these the commands of a gate would work on another repository.
+# Where the worktree lies that a merge was made of, with the dependencies and caches that git ignores. Only a gate on the merge has it.
+SOURCE_ROOT = "AHOO_SWARM_SOURCE_ROOT"
+# Set by git for its hooks, and by a gate around this one: with these the commands of a gate would work on another repository.
 PLACES = frozenset((
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_PREFIX", "GIT_NAMESPACE",
+    "GIT_PREFIX", "GIT_NAMESPACE", SOURCE_ROOT,
 ))
 # How a gate that did not pass ends: code of the error, and what to say.
 ENDS = {
@@ -87,10 +89,11 @@ def _choose(order: Order, situation: Situation) -> tuple:
     if order.command is None and declared is None:
         raise SwarmError("usage", "%s declares no gate %s; known: %s" % (
             situation.subject["target_ref"], order.gate_id, ", ".join(sorted(situation.gates)) or "none"))
-    argv = order.command or declared["argv"]
-    if declared and argv == declared["argv"]:
+    own = declared_argv(declared, "merged" if order.merged else "head") if declared else None
+    argv = order.command or own
+    if argv == own:
         return argv, "base_config", order.timeout or declared["timeout_sec"]
-    say("ahoo-swarm: note: this command is not the one that the target branch declares, so it satisfies no gate")
+    say("ahoo-swarm: note: this command is not the one that the target branch declares for this tree, so it satisfies no gate")
     return argv, "ad_hoc", order.timeout or 1800
 
 
@@ -119,11 +122,12 @@ def _refuse_other_state(root: str, commit: str, tree: str) -> None:
         raise SwarmError("gate_mutated_tree", "HEAD moved before the gate began; run it again")
 
 
-def _run(argv: list, root: str, commit: str, tree: str, seconds: int, log_path: str) -> Tested:
-    """Run a command on exactly this commit, with nothing beside it before and after."""
+def _run(argv: list, root: str, commit: str, tree: str, seconds: int, log_path: str, source: str | None = None) -> Tested:
+    """Run a command on exactly this commit, with nothing beside it before and after. `source` is the worktree behind a merge."""
     _refuse_other_state(root, commit, tree)
     log = Log(log_path)
     env = {key: value for key, value in proc.scrub(os.environ).items() if key not in PLACES}
+    env.update({SOURCE_ROOT: source} if source else {})
     try:
         done = proc.stream(_resolve(argv, root), root, env, log, seconds, merged=True)
     except SwarmError as error:
@@ -160,7 +164,7 @@ def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_p
         clone = os.path.join(folder, "merged")
         gitio.git(repo.root, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", repo.root, clone)
         merged = _merge(clone, subject)
-        return _run(argv, clone, *merged, seconds, log_path) if merged else Tested("conflict", None)
+        return _run(argv, clone, *merged, seconds, log_path, repo.root) if merged else Tested("conflict", None)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 

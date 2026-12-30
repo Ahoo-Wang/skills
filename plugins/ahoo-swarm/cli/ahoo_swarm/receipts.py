@@ -173,6 +173,37 @@ def _open_lock(path: str) -> int:
     return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
 
 
+def _is_held(path: str) -> bool:
+    """The kernel lets go of a lock when its owner dies, however that was. An id of a process may be another's by then."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def _listed(folder: str) -> list:
+    """The names in a directory, and none when it is not there."""
+    try:
+        return sorted(os.listdir(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        raise SwarmError("state_unwritable", "cannot read %s (%s)" % (folder, error.strerror))
+
+
+def active_runs(root: str) -> int:
+    """How many runs of the CLI go on in all repositories below a state directory. Writes nothing, and waits for nobody."""
+    folders = [os.path.join(root, "repos", name, "runs") for name in _listed(os.path.join(root, "repos"))]
+    return sum(_is_held(os.path.join(folder, name)) for folder in folders for name in _listed(folder) if name.endswith(".lock"))
+
+
 class Store:
     """What is known about one repository. Nothing is made on disk before something is written."""
 
@@ -217,12 +248,7 @@ class Store:
             os.close(descriptor)
 
     def _names(self) -> list:
-        try:
-            return sorted(name for name in os.listdir(self.receipts) if name.endswith(".json") and not name.startswith("."))
-        except FileNotFoundError:
-            return []
-        except OSError as error:
-            raise SwarmError("state_unwritable", "cannot read %s (%s)" % (self.receipts, error.strerror))
+        return [name for name in _listed(self.receipts) if name.endswith(".json") and not name.startswith(".")]
 
     def _read(self, name: str) -> dict:
         """A receipt; ValueError says what is wrong with it."""
@@ -268,22 +294,8 @@ class Store:
         if run["id"] in finished:
             return "finished"
         # A process that is there is there, whatever the clock says: a computer may have slept. The host has none to look at.
-        alive = now < run["body"]["deadline_ns"] if run["body"]["source"] == "host" else self._is_held(run["id"])
+        alive = now < run["body"]["deadline_ns"] if run["body"]["source"] == "host" else _is_held(os.path.join(self.runs, run["id"] + ".lock"))
         return "running" if alive else "abandoned"
-
-    def _is_held(self, run_id: str) -> bool:
-        """The kernel lets go of a lock when its owner dies, however that was. An id of a process may be another's by then."""
-        try:
-            descriptor = os.open(os.path.join(self.runs, run_id + ".lock"), os.O_RDONLY | os.O_NOFOLLOW)
-        except OSError:
-            return False
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return False
-        except BlockingIOError:
-            return True
-        finally:
-            os.close(descriptor)
 
     def _write(self, kind: str, subject: dict | None, body: dict, receipt_id: str | None) -> str:
         """Only below the lock. The time goes up even when the clock was set back."""
@@ -292,7 +304,7 @@ class Store:
             "schema_version": VERSION, "kind": kind, "id": receipt_id or base.new_id(PREFIXES[kind]),
             "created_ns": max([base.now_ns()] + [last + 1 for last in times[-1:]]),
             "repo_id": self.repo_id, "cli_version": base.cli_version(),
-            "state_overridden": bool(os.environ.get("AHOO_SWARM_STATE_DIR")), "subject": subject, "body": body,
+            "state_overridden": "AHOO_SWARM_STATE_DIR" in os.environ, "subject": subject, "body": body,
         }
         receipt["digest"] = digest_of(receipt)
         wrong = schema.check(receipt, "receipt.schema.json")
@@ -317,7 +329,7 @@ class Store:
             descriptor = None
             if body["source"] == "cli":
                 descriptor = _open_lock(os.path.join(self.runs, run_id + ".lock"))
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, fcntl.LOCK_EX)  # waits at most for the moment in which `active_runs` tries it
             try:
                 return Run(self._write("started", subject, body, run_id), descriptor)
             except BaseException:
