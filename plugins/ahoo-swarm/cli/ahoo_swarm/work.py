@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import shlex
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -18,24 +20,6 @@ IMPLEMENT_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
 IMPLEMENT_TIMEOUT = 3600
 MAX_CONTINUATIONS = 3
 SHOWN_HITS = 50
-BUILTIN_GUIDES = {
-    "upfront": (
-        "# Mode: upfront design\n\n"
-        "Produce an upfront design before writing code:\n"
-        "1. State invariants and constraints that must hold.\n"
-        "2. Define module boundaries, data flow, and interface contracts.\n"
-        "3. Compare 2-3 candidate approaches with trade-offs, recommendation, and flip conditions.\n"
-        "4. Provide a step-by-step test and verification matrix.\n"
-        "5. Optionally draft `contract.json` (`allowed_paths`/`forbidden_paths` using exact paths or `dir/` prefixes; never `*` or `?`).\n"
-    ),
-    "rework": (
-        "# Mode: rework diagnosis\n\n"
-        "Diagnose why prior rounds did not converge:\n"
-        "1. Classify the root cause and provide a concrete mechanism-failure counterexample.\n"
-        "2. Consider deleting or replacing the failing design before patching it.\n"
-        "3. Specify what to keep vs. change and the red-to-green verification plan.\n"
-    ),
-}
 
 
 @dataclass
@@ -87,7 +71,7 @@ class _WorkLog(proc.Log):
                     sid = ev.get("session_id") if isinstance(ev, dict) else None
                     if isinstance(sid, str) and sid.strip():
                         cb, self._on_session = self._on_session, None
-                        cb(sid.strip())
+                        cb(sid)
                         break
         if time.monotonic() - self.told > 60:
             self.told = time.monotonic()
@@ -114,9 +98,10 @@ def _check_write_target(target, root: str) -> tuple:
 
 class _WorkStream:
     """Parse Claude stream-json events for architect/implement with strict tool isolation and partial-usage fallback.
-    `ephemeral_spills` is for --no-session-persistence alone: only then does an announced spill lie below an id that is not the session's."""
+    `ephemeral_spills` is for --no-session-persistence alone: only then does an announced spill lie below an id that is not the session's.
+    `resumed` is the session that was asked for. It counts until an event names one, which replaces it: only that one can be resumed."""
 
-    def __init__(self, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False):
+    def __init__(self, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False, resumed: str | None = None):
         self.root = root
         self.allowed_tools = allowed_tools
         self.ephemeral_spills = ephemeral_spills
@@ -124,7 +109,7 @@ class _WorkStream:
         self.results: list = []
         self.models: set = set()
         self.tools: set = set()
-        self.session_id: str | None = None
+        self.session_id, self._is_named = resumed, False
         self.turns: dict = {}
         self.texts: list = []
         self.outside: dict = {}
@@ -142,8 +127,8 @@ class _WorkStream:
         if not isinstance(event, dict):
             return
         sid = event.get("session_id")
-        if self.session_id is None and isinstance(sid, str) and sid.strip():
-            self.session_id = sid  # the first that is named, to the letter; none that comes later replaces it
+        if not self._is_named and isinstance(sid, str) and sid.strip():
+            self.session_id, self._is_named = sid, True  # the first that is named, to the letter; none that comes later replaces it
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init" and self.init is None:
             self.init = event
@@ -300,6 +285,8 @@ def _judge_stream(seen: _WorkStream, done: proc.Result, limits: tuple, label: st
         problems.append(("no_result", "stream holds %d results instead of one" % len(seen.results)))
     if done.exit not in (0, None) and not problems:
         problems.append(("api_error", "claude exited with %d" % done.exit))
+    if done.cleanup != "confirmed":
+        problems.append(("cleanup_unconfirmed", "something that %s started may still be running" % label))
     return problems, model, effort, cost, seen.usage()
 
 
@@ -391,9 +378,9 @@ def _architect_snapshot(repo: gitio.Repo, order: ArchitectOrder, root: str, run_
 
 
 def _prioritize_problems(problems: list) -> list:
-    """Safety violations (isolation_violation, scope_violation) always decide outcome, exit code, and retryable:false."""
-    rank = {"isolation_violation": 0, "scope_violation": 1}
-    return sorted(problems, key=lambda item: rank.get(item[0], 2))
+    """What was not allowed, and then what may still be running, always decide outcome, exit code, and retryable:false."""
+    rank = {"isolation_violation": 0, "scope_violation": 1, "cleanup_unconfirmed": 2}
+    return sorted(problems, key=lambda item: rank.get(item[0], 3))
 
 
 def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
@@ -410,21 +397,19 @@ def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
 
 
 @contextlib.contextmanager
-def _run_lock(store: receipts.Store, run_id: str):
-    """Hold a runs/<run_id>.lock for the lifetime of an architect/implement run so active_runs() counts it."""
+def _held(store: receipts.Store, name: str, busy: str | None = None):
+    """Hold runs/<name>.lock: for a run, so that active_runs() counts it, or for a worktree, so that no two runs change it at once.
+    With `busy` nobody waits for the lock: that is what is said when another one has it."""
     store._make()
-    path = os.path.join(store.runs, run_id + ".lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(os.path.join(store.runs, name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if busy else 0))
+        except BlockingIOError:
+            raise SwarmError("state_locked", str(busy))
         yield
     finally:
         os.close(fd)
-
-
-def _load_mode_guide(mode: str) -> bytes:
-    path = os.path.join(base.PLUGIN_DIR, "skills", "architect-implement", "prompts", mode + ".md")
-    return work_ops.read_text_input(path) if os.path.isfile(path) else BUILTIN_GUIDES[mode].encode("utf-8")
 
 
 def _architect_prompt(inputs: dict, *, has_diff: bool = True, mode: str | None = None) -> str:
@@ -494,7 +479,8 @@ def _record_architect_design(store: receipts.Store, order: ArchitectOrder, place
 def _collect_architect_inputs(order: ArchitectOrder) -> dict:
     inputs = {"prompt.md": work_ops.read_text_input(order.prompt_path)}
     if order.mode:
-        inputs["guide/%s.md" % order.mode] = _load_mode_guide(order.mode)
+        guide = os.path.join(base.PLUGIN_DIR, "skills", "architect-implement", "prompts", order.mode + ".md")
+        inputs["guide/%s.md" % order.mode] = work_ops.read_text_input(guide)
     for idx, path in enumerate(order.attach, 1):
         inputs["attach-%d/%s" % (idx, os.path.basename(path))] = work_ops.read_text_input(path)
     return inputs
@@ -523,7 +509,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         argv = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, "architect", claude_cfg, req_model, req_effort, max_usd, read_only=True)
         _check_consent_again(repo, store, settings, routing)
         log = _WorkLog(store.log_path(run_id), "architect")
-        with _run_lock(store, run_id):
+        with _held(store, run_id):
             done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
                                data=prompt_text.encode("utf-8"), idle_sec=limits[1])
         seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
@@ -664,48 +650,39 @@ def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: w
     return sorted(dirty)
 
 
-@contextlib.contextmanager
-def _worktree_lock(store: receipts.Store, wt_id: str):
-    """Non-blocking exclusive flock per worktree so two implement runs never concurrently mutate one worktree."""
-    store._make()
-    path = os.path.join(store.runs, "wt-%s.lock" % wt_id)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SwarmError("state_locked", "another implement run is already active in this worktree")
-        yield
-    finally:
-        os.close(fd)
-
-
 def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
-    """The worktree as it was before a run that crashed. What that run did, by git and by its events, has to pass as that of any other."""
-    rid, pgid = str(orphan.get("run_id")), orphan.get("pgid")
+    """The worktree as it was before a run that did not end cleanly. What it did, by git and by its events, has to pass as that of any other."""
+    rid, pgid = orphan["run_id"], orphan.get("pgid")
     record = work_ops.work_run_path(store, rid)
     if claude_backend._is_count(pgid) and proc.group_alive(pgid):  # it still writes, so nothing that is looked at now would hold
         raise SwarmError("state_locked", "previous implement run %s child process group %d is still running; wait for it or end it, or delete %s when "
                          "that is another program by now" % (rid, pgid, record))
-    before = {path: tuple(mark) for path, mark in (orphan.get("pre_state") or {}).items()}
+    before = {path: tuple(mark) for path, mark in orphan["pre_state"].items()}
     log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
-    seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
+    seen = _read_work_stream(log, repo.root, tools, resumed=orphan.get("session_id")) if os.path.isfile(log) else _WorkStream(repo.root, tools)
     touched = sorted({*work_ops.diff_worktree_state(repo, before), *seen.written_paths})
     problems = _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
     if problems:
-        raise SwarmError(problems[0][0], "implement run %s crashed (%s); inspect the worktree, then delete %s to go on without that run" % (
+        raise SwarmError(problems[0][0], "implement run %s did not end cleanly (%s); inspect the worktree, then delete %s to go on without that run" % (
             rid, "; ".join(text for _, text in problems), record))
     return before
 
 
 def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool) -> tuple:
-    """(what to compare with afterwards, the records of the runs that crashed). With --recover-crashed that is the state before the
-    first of them, so that its edits count too. The records stay for now: until the new run has one, they alone hold that state."""
-    orphans = sorted((r for r in work_ops.load_work_runs(store) if r.get("worktree_id") == _worktree_id(repo.root)), key=lambda r: r.get("started_ns") or 0)
+    """(what to compare with afterwards, the records of the runs that did not end cleanly). With --recover-crashed that is the state before
+    the first of them, so that its edits count too. The records stay for now: until the new run has one, they alone hold that state. One
+    that nobody can read may be of any worktree, so it stops them all, and only who looks into it can tell whether that run has ended."""
+    corrupt: list = []
+    runs = work_ops.load_work_runs(store, corrupt)
+    if corrupt:
+        raise SwarmError("corrupt_receipt", "%s; make sure that this run has ended, inspect its worktree, and only then delete the file" % "; ".join(corrupt))
+    orphans = sorted((run for run in runs if run["worktree_id"] == _worktree_id(repo.root)), key=lambda run: run.get("started_ns", 0))
     states = [_state_before(repo, store, orphan, contract) for orphan in orphans]
-    if orphans and pre_state and not recover_crashed:
-        raise SwarmError("worktree_dirty", "previous implement run %s crashed without writing a receipt (session_id=%s); inspect/clean the worktree or "
-                         "rerun with --recover-crashed" % (orphans[-1].get("run_id", "unknown"), orphans[-1].get("session_id") or "unknown"))
+    loose = [run["run_id"] for run in orphans if run.get("cleanup", "confirmed") != "confirmed"]  # a run that crashed says nothing of it
+    if orphans and (pre_state or loose) and not recover_crashed:
+        raise SwarmError("worktree_dirty", "previous implement run %s did not end cleanly (session_id=%s)%s; inspect/clean the worktree or rerun with "
+                         "--recover-crashed" % (orphans[-1]["run_id"], orphans[-1].get("session_id") or "unknown", "".join(
+                             ", and what %s started may still be running, so end that first" % rid for rid in loose[-1:])))
     return (states[0] if states and recover_crashed else pre_state), orphans
 
 
@@ -727,16 +704,8 @@ def _load_design(ledger: receipts.Ledger, design_id: str | None) -> tuple:
     return arch, design_raw
 
 
-def _is_prod_rule(rule: str) -> bool:
-    if rule.endswith("/"):
-        if rule.split("/")[0].lower() in ("doc", "docs", "documentation"):
-            return False
-        return not risk.is_test(rule + "x.py")
-    return risk.is_production(rule)
-
-
-def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False) -> _WorkStream:
-    seen = _WorkStream(root, allowed_tools, ephemeral_spills)
+def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False, resumed: str | None = None) -> _WorkStream:
+    seen = _WorkStream(root, allowed_tools, ephemeral_spills, resumed)
     with open(log_path, "rb") as handle:
         for line in handle:
             seen.add(line)
@@ -744,15 +713,16 @@ def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, epheme
     return seen
 
 
-def _rule_matches_any_glob(rule: str, patterns: list, contract: work_ops.Contract) -> bool:
-    return any(work_ops.rule_meets_glob(rule, pattern, contract) for pattern in patterns)
+def _prod_paths(repo: gitio.Repo, commit: str) -> list:
+    return [entry.path for entry in gitio.list_tree(repo.root, commit) if risk.is_production(entry.path)] if commit else []
 
 
 def _contract_modules(repo: gitio.Repo, target_tip: str, contract: work_ops.Contract, prod_rules: list) -> tuple:
     """(the modules that a contract opens, the directories in which it lets a new one begin). A directory that only groups modules, as
-    packages/ does, stands for those that the target has in it and the contract does not forbid, and without any for itself."""
+    packages/ does, stands for those that the target or HEAD has in it and the contract does not forbid, and without any for itself."""
     groups = [r for r in prod_rules if r.endswith("/") and r[:-1].lower() in risk.GROUPS and work_ops.rule_meets_glob(r, r + "*/**", contract)]
-    there = [e.path for e in gitio.list_tree(repo.root, target_tip) if risk.is_production(e.path) and contract.allows(e.path)] if groups else []
+    tips = (target_tip, gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")) if groups else ()
+    there = [path for tip in tips for path in _prod_paths(repo, tip) if contract.allows(path)]
     units: set = set()
     for rule in prod_rules:
         below = {risk.unit_of(path) for path in there if path.startswith(rule)} if rule in groups else set()
@@ -761,11 +731,11 @@ def _contract_modules(repo: gitio.Repo, target_tip: str, contract: work_ops.Cont
 
 
 def _contract_architect_triggers(repo: gitio.Repo, target_tip: str, contract: work_ops.Contract, req: dict) -> list:
-    prod_rules = [r for r in contract.allowed_paths if _is_prod_rule(r)]
+    prod_rules = [r for r in contract.allowed_paths if risk.is_prod_rule(r) and work_ops.rule_meets_glob(r, "**", contract)]
     if not prod_rules:
         return []
     triggers = []
-    matched = [r for r in contract.allowed_paths if _rule_matches_any_glob(r, req.get("paths", ()), contract)]
+    matched = [r for r in contract.allowed_paths if any(work_ops.rule_meets_glob(r, glob, contract) for glob in req.get("paths", ()))]
     if matched:
         triggers.append("paths: %s" % ", ".join(matched[:3]))
     units, groups = _contract_modules(repo, target_tip, contract, prod_rules)
@@ -773,8 +743,7 @@ def _contract_architect_triggers(repo: gitio.Repo, target_tip: str, contract: wo
     if isinstance(min_mod, int) and len(units) >= min_mod:
         triggers.append("%d modules >= %d" % (len(units), min_mod))
     if req.get("new_module"):
-        fresh = [group + "*" for group in groups] or [
-            u for u in sorted(units) if not gitio.line(repo.root, "ls-tree", "--name-only", target_tip, "--", u)]
+        fresh = [group + "*" for group in groups] or sorted(units - {risk.unit_of(path) for path in _prod_paths(repo, target_tip)})
         if fresh:
             triggers.append("new_module: %s" % ", ".join(fresh[:3]))
     return triggers
@@ -845,6 +814,8 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
     if prior_dirty:
         raise SwarmError("scope_violation", "worktree still has uncleaned violating path(s) from prior implement run: %s"
                          % ", ".join(prior_dirty[:10]))
+    for text in [] if order.continue_run else risk.broad_contract(contract.allowed_paths):  # that contract was told of already
+        say("ahoo-swarm: warning: " + text)
     return limits, contract, prompt_raw, design_raw, arch_rec, backend, resume_session, cont_index, pre_state
 
 
@@ -883,8 +854,8 @@ def _start_work_run(store: receipts.Store, repo: gitio.Repo, wt_id: str, run_id:
 
     note()
     for orphan in orphans:
-        say("ahoo-swarm: clearing unfinished implement run %s (session_id=%s)" % (orphan.get("run_id", "?"), orphan.get("session_id") or "unknown"))
-        work_ops.delete_work_run(store, str(orphan.get("run_id")))
+        say("ahoo-swarm: clearing unfinished implement run %s (session_id=%s)" % (orphan["run_id"], orphan.get("session_id") or "unknown"))
+        work_ops.delete_work_run(store, orphan["run_id"])
     return note
 
 
@@ -909,6 +880,17 @@ def _violating_fps(root: str, left_behind: list) -> dict:
     return {p: fp for p in left_behind for fp in (_path_fingerprint(root, p),) if fp is not None}
 
 
+def _tell_continuation(repo: gitio.Repo, order: ImplementOrder, run_id: str, body: dict) -> None:
+    """How to go on with a run that only ran out of time. The first reason is the worst one, so then nothing else is wrong with it."""
+    if body["reasons"][0] not in ("timeout", "idle_timeout") or not body["session_id"] or body["continuation_index"] >= MAX_CONTINUATIONS:
+        return
+    given = {"--design": order.design, "--model": order.model, "--effort": order.effort, "--max-usd": order.max_usd, "--timeout": order.timeout}
+    say("ahoo-swarm: to go on with it: " + shlex.join([
+        os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(base.CLI_DIR, "swarm.py"), "implement",
+        "--contract", os.path.abspath(order.contract_path), "--prompt", os.path.abspath(order.prompt_path), "-C", repo.root,
+        "--continue-run", run_id, *(word for name, value in given.items() if value is not None for word in (name, str(value)))]))
+
+
 def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
                               routing: config.Routing, wt_id: str) -> tuple:
     claude_cfg = settings["claude"]
@@ -926,10 +908,11 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     _check_consent_again(repo, store, settings, routing)
     note = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session, orphans)
     log = _WorkLog(store.log_path(run_id), "implement", on_session=lambda sid: note(session_id=sid))
-    with _run_lock(store, run_id):
+    with _held(store, run_id):
         done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], idle_sec=limits[1],
                            data=_implement_prompt(contract, prompt_raw, design_raw), on_start=lambda pid: note(pgid=pid))
-    seen = _read_work_stream(log.path, repo.root, frozenset(IMPLEMENT_TOOLS))
+        note(cleanup=done.cleanup)  # at once: whatever fails from here on, the next run knows whether something may be left of this one
+    seen = _read_work_stream(log.path, repo.root, frozenset(IMPLEMENT_TOOLS), resumed=resume_session)
     problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
         seen, done, limits, "implement", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
     )
@@ -939,17 +922,19 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
         "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
         "reasons": list(dict.fromkeys(code for code, _ in problems)),
-        "session_id": seen.session_id or resume_session, "continued_from": order.continue_run, "continuation_index": cont_index,
+        "session_id": seen.session_id, "continued_from": order.continue_run, "continuation_index": cont_index,
         "contract_sha256": contract.digest, "worktree_id": wt_id,
         "scope_violated": bool(violating), "violating_paths": violating, "violating_fingerprints": _violating_fps(repo.root, left_behind),
         "changed_paths": changed_paths, "applied_operations": applied_ops, "cost_usd": cost_usd, "usage": usage,
         "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
     }
     receipt_path = store.append("implement", None, body, receipt_id=run_id)
-    work_ops.delete_work_run(store, run_id)
+    if done.cleanup == "confirmed":
+        work_ops.delete_work_run(store, run_id)
     if order.design and not violating and "isolation_violation" not in body["reasons"]:
         _record_implement_design_link(repo, store, order, arch_rec, wt_id, run_id)
     if problems:
+        _tell_continuation(repo, order, run_id, body)
         raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
     return receipt_path, body, seen.output_text()
 
@@ -959,5 +944,5 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     """Run contract-scoped Claude implement (acceptEdits, no Bash) with exclusive worktree lock & crash-safe start record."""
     claude_backend.check_settings_root(repo.root)
     wt_id = _worktree_id(repo.root)
-    with _worktree_lock(store, wt_id):
+    with _held(store, "wt-" + wt_id, "another implement run is already active in this worktree"):
         return _execute_implement_locked(repo, store, settings, order, routing, wt_id)

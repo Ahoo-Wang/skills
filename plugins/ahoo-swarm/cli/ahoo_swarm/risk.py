@@ -72,6 +72,7 @@ GROUPS = frozenset("packages apps services modules plugins libs crates cmd inter
 
 MAX_LINES, MAX_FILES = 400, 8
 MAX_UNITS, MAX_UNIT_LINES = 3, 100
+MAX_ALLOWED = 20  # path rules of a contract, before it hardly says any more where a run will work
 
 
 def glob_regex(pattern: str) -> re.Pattern:
@@ -112,6 +113,21 @@ def is_test(path: str) -> bool:
 
 def is_production(path: str) -> bool:
     return not is_document(path) and not is_test(path)
+
+
+def is_prod_rule(rule: str) -> bool:
+    """Whether a path rule of a contract, a file or a `dir/`, is for production code by its name."""
+    if rule.endswith("/"):
+        return rule.split("/")[0].lower() not in ("doc", "docs", "documentation") and not is_test(rule + "x.py")
+    return is_production(rule)
+
+
+def broad_contract(allowed_paths: Iterable[str]) -> list:
+    """Why the allowed_paths of a contract hardly bound a run, as texts for whoever wrote it. That is advice, and refuses nothing."""
+    rules = list(allowed_paths)
+    whole = [rule for rule in rules if rule.endswith("/") and rule.count("/") == 1 and is_prod_rule(rule)]
+    found = ["the contract has %d allowed_paths, more than %d; consider smaller slices" % (len(rules), MAX_ALLOWED)] if len(rules) > MAX_ALLOWED else []
+    return found + (["the contract opens all of %s; name what the task needs below it" % ", ".join(whole[:5])] if whole else [])
 
 
 def is_ruled(path: str) -> bool:

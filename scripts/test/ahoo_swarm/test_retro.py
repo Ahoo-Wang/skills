@@ -88,16 +88,16 @@ def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=
 
 
 def _impl_receipt(store, *, session_id="s1", cost=1.0, outcome_val="ok", scope_violated=False,
-                  violating=(), created_ns=None, cont_idx=0, cont_from=None, usage=None, cli_version="1.0.0+v1"):
+                  violating=(), created_ns=None, cont_idx=0, cont_from=None, usage=None, cli_version="1.0.0+v1", reasons=None, cleanup="confirmed"):
     ts = created_ns if created_ns is not None else base.now_ns()
     return _write_core(store, "implement", None, {
         "backend": "claude", "destination": "anthropic:signed-in", "requested_model": "opus", "requested_effort": "high",
         "observed_model": "claude-opus-5-6", "observed_effort": "high", "timeout_sec": 3600,
-        "outcome": outcome_val, "reasons": ["timeout"] if outcome_val == "timeout" else [],
+        "outcome": outcome_val, "reasons": list(reasons) if reasons is not None else ["timeout"] if outcome_val == "timeout" else [],
         "session_id": session_id, "continued_from": cont_from, "continuation_index": cont_idx,
         "contract_sha256": "b" * 64, "scope_violated": scope_violated, "violating_paths": list(violating),
         "changed_paths": ["src/a.py"] + list(violating), "applied_operations": [],
-        "cost_usd": cost, "usage": usage, "duration_ms": 5000, "cleanup": "confirmed", "log_path": None,
+        "cost_usd": cost, "usage": usage, "duration_ms": 5000, "cleanup": cleanup, "log_path": None,
     }, created_ns=ts, cli_version=cli_version)
 
 
@@ -162,6 +162,16 @@ class Failures(sup.RepoCase):
         self.assertIn("(rate_limited=2, api_error=1)", alerts["backend_failed"]["message"])
         self.assertEqual(len(report["recommendations"]), 1)
         self.strict("backend_failed")
+
+    def test_a_run_that_may_have_left_something_running(self):
+        """Whoever reads the alert has to know what comes first: the next run would work beside it."""
+        _impl_receipt(self.store, outcome_val="invalid", reasons=("cleanup_unconfirmed",), cleanup="unconfirmed", created_ns=self.now - 1000)
+        report, alerts = self.evaluate()
+        self.assertEqual((alerts["cleanup_unconfirmed"]["severity"], alerts["cleanup_unconfirmed"]["count"]), ("critical", 1))
+        self.assertIn("(cleanup_unconfirmed=1)", alerts["invalid_run"]["message"])
+        [tip] = [tip for tip in report["recommendations"] if "--recover-crashed" in tip]
+        self.assertLess(tip.index("end what"), tip.index("--recover-crashed"))
+        self.strict("cleanup_unconfirmed")
 
     def test_nobody_measures_how_long_a_host_takes(self):
         _review_pair(self.store, sup.subject(1), backend="host", cost=None, duration_ms=0, created_ns=self.now - 3000)

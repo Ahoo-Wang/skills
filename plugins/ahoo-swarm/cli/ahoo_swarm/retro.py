@@ -465,6 +465,7 @@ def _recommendations(anomalies: list) -> list:
     tips = {
         "scope_violated": "Tighten implement --contract allowed_paths/forbidden_paths and inspect violating_paths before continuing.",
         "isolation_violation": "Inspect run logs immediately and halt affected backend until tool/sandbox isolation is verified.",
+        "cleanup_unconfirmed": "Find and end what a run has left behind; only then inspect the worktree and pass `swarm.py implement --recover-crashed`.",
         "routing_conflict": "Run `swarm.py doctor --live` and align the provider/base_url settings of the backend with config.json.",
         "backend_failed": "Run `swarm.py doctor --live` for login and quota, and inspect the logs of the failed runs before retrying.",
         "invalid_run": "Settle the named reasons before running again: an invalid run approves nothing, however little it cost.",

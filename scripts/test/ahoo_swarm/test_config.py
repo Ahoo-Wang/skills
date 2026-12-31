@@ -118,6 +118,39 @@ class Route(TempCase):
             self.assertRaisesCode("routing_conflict", config.route, signed_in, {"HOME": self.home}, True)
             self.assertEqual(config.route(signed_in, {}, True).destination, "anthropic:signed-in")
 
+    def test_a_path_to_the_settings_has_to_be_absolute(self):
+        """Another one leads elsewhere from each directory: what is read here would not be what counts where Claude Code runs."""
+        account, folder = os.path.join(self.tmp, "account"), os.path.join(self.tmp, "cfg")
+        foundry = {"ANTHROPIC_FOUNDRY_RESOURCE": "f"}
+        cloud = dict(config.CLAUDE, mode="cloud", cloud_provider="foundry")
+        calls = (
+            (config.claude_dir, ()), (config.claude_settings, ()), (lambda env: config.route(dict(config.CLAUDE, mode="signed-in"), env, True), ()),
+            (lambda env: config.route(cloud, dict(env, **foundry), True), ()), (lambda env: config.destination(cloud, dict(env, **foundry)), ()),
+        )
+        for env, name in (
+            ({"CLAUDE_CONFIG_DIR": "cfg", "HOME": self.home}, "CLAUDE_CONFIG_DIR"), ({"CLAUDE_CONFIG_DIR": "./cfg"}, "CLAUDE_CONFIG_DIR"),
+            ({"CLAUDE_CONFIG_DIR": "~/cfg", "HOME": self.home}, "CLAUDE_CONFIG_DIR"), ({"CLAUDE_CONFIG_DIR": " "}, "CLAUDE_CONFIG_DIR"),
+            ({"HOME": "home"}, "HOME"), ({"HOME": "~"}, "HOME"), ({"CLAUDE_CONFIG_DIR": "", "HOME": "home"}, "HOME"),
+            ({"CLAUDE_CONFIG_DIR": folder, "HOME": "home"}, "HOME"),  # Claude Code keeps more there than its settings
+        ):
+            for call, given in calls:
+                error = self.assertRaisesCode("config_invalid", call, env, *given)
+                self.assertEqual(error.exit, 78)
+                self.assertIn(name + " has to be an absolute path", str(error), env)
+        with mock.patch.object(config, "account_home", return_value=account):
+            for env, expected in (
+                ({}, os.path.join(account, ".claude")), ({"CLAUDE_CONFIG_DIR": "", "HOME": ""}, os.path.join(account, ".claude")),
+                ({"HOME": self.home}, os.path.join(self.home, ".claude")), ({"CLAUDE_CONFIG_DIR": folder}, folder),
+                ({"CLAUDE_CONFIG_DIR": folder, "HOME": self.home}, folder),
+            ):
+                self.assertEqual(config.claude_dir(env), expected, env)
+
+    def test_it_is_refused_before_anything_else_is_asked(self):
+        """Not that nobody is there, nor that a key is missing: whoever settles that would only come upon this then."""
+        for env in ({"CLAUDE_CONFIG_DIR": "cfg", "CI": "true"}, {"HOME": "home", "ANTHROPIC_AUTH_TOKEN": "t"}):
+            for mode in ("signed-in", "api"):
+                self.assertRaisesCode("config_invalid", config.route, dict(config.CLAUDE, mode=mode), env, False)
+
     def test_a_subscription_is_for_somebody_who_is_there(self):
         self.assertRaisesCode("attended_required", self.route, "signed-in", {"CI": "true"}, attended=True)
         self.assertRaisesCode("attended_required", self.route, "signed-in", terminal=False)

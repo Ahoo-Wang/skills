@@ -191,12 +191,18 @@ def check_consent(config: dict, roots: tuple, word: str | None, destination: str
         raise SwarmError("consent_required", "the user %s to send this repository to %s; that is the command %s" % (said, destination, hint))
 
 
+def claude_dir(env) -> str:
+    """Where Claude Code itself keeps what is its own. A path that is not absolute is another place for each directory that it runs in."""
+    for name in ("CLAUDE_CONFIG_DIR", "HOME"):
+        if env.get(name) and not os.path.isabs(env[name]):
+            raise SwarmError("config_invalid", "%s has to be an absolute path, in which a ~ stands for nothing; set it to one, or unset it" % name)
+    return env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME") or account_home(), ".claude")
+
+
 def claude_settings(env) -> tuple:
-    """(variables, whether there is a key helper) of the user's own Claude Code settings, which a review does not load. They are
-    looked for where Claude Code does so itself, which goes by HOME."""
-    folder = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME") or account_home(), ".claude")
+    """(variables, whether there is a key helper) of the user's own Claude Code settings, which a review does not load."""
     try:
-        with open(os.path.join(folder, "settings.json"), "rb") as handle:
+        with open(os.path.join(claude_dir(env), "settings.json"), "rb") as handle:
             value = parse_json(handle.read())
     except FileNotFoundError:
         return {}, False
@@ -276,10 +282,9 @@ def is_ci(env) -> bool:
 
 
 def route(claude: dict, env, has_terminal: bool) -> Routing:
-    """Where this run sends code and with which keys. Refuses when anything around says otherwise."""
+    """Where this run sends code and with which keys. Refuses when anything around says otherwise, or claude_dir cannot tell where to look."""
     variables, helper = claude_settings(env)
-    # Claude Code itself puts its settings over the environment.
-    around = {**env, **variables}
+    around = {**env, **variables}  # Claude Code itself puts its settings over the environment
     found = _conflicts(claude, around, helper)
     if found:
         raise SwarmError("routing_conflict", "the mode is %s, but the environment or the settings of Claude Code have %s"

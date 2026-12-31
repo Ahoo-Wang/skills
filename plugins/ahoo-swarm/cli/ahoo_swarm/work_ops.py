@@ -393,18 +393,21 @@ def scan_inputs_and_repo(repo: gitio.Repo | None, named_inputs: dict) -> None:
 
 
 # External sidecar records stored outside receipts/ so v1.0 receipt schemas stay 100% compatible.
-
-
-def _load_json_dir(folder: str) -> list:
-    if not os.path.isdir(folder):
-        return []
-    found = []
-    for name in sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith(".")):
-        with contextlib.suppress(OSError, ValueError):
-            with open(os.path.join(folder, name), "rb") as handle:
+def _load_json_dir(folder: str, corrupt: list | None = None, check=lambda name, obj: None) -> list:
+    """The records in a folder. One that is there and of no use goes to `corrupt`, but not one that was deleted since the listing."""
+    found, names = [], os.listdir(folder) if os.path.isdir(folder) else []
+    for name in sorted(n for n in names if n.endswith(".json") and not n.startswith(".")):
+        path = os.path.join(folder, name)
+        try:
+            with open(path, "rb") as handle:
                 obj = parse_json(handle.read())
-            if isinstance(obj, dict):
-                found.append(obj)
+            if not isinstance(obj, dict):
+                raise ValueError("it holds no JSON object")
+            check(name, obj)
+            found.append(obj)
+        except (OSError, ValueError) as error:
+            if corrupt is not None and (os.path.lexists(path) or not isinstance(error, FileNotFoundError)):
+                corrupt.append("%s: %s" % (path, error))
     return found
 
 
@@ -433,17 +436,10 @@ def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tu
 
 def link_design_implement(store: receipts.Store, design_id: str, entry: dict, fallback: dict | None = None) -> str:
     """Add a run to the record of its design. Lanes in other worktrees share that, so it is read and written below one lock."""
-    path = os.path.join(store.folder, "design-links", design_id + ".json")
     with store.locked():
-        rec = None
-        with contextlib.suppress(OSError, ValueError):
-            with open(path, "rb") as handle:
-                obj = parse_json(handle.read())
-            if isinstance(obj, dict):
-                rec = obj
-        if rec is None:
-            rec = dict(fallback or {"schema_version": 1, "run_id": design_id, "branch": None, "target_ref": None,
-                                    "head_sha": "", "mode": None, "output_path": None, "created_ns": base.now_ns()})
+        rec = next((link for link in load_design_links(store) if link.get("run_id") == design_id), None) or dict(fallback or {
+            "schema_version": 1, "run_id": design_id, "branch": None, "target_ref": None, "head_sha": "", "mode": None,
+            "output_path": None, "created_ns": base.now_ns()})
         rec["implement_links"] = [*(rec.get("implement_links") or ()), entry]
         return save_design_link(store, design_id, rec)
 
@@ -486,5 +482,16 @@ def crashed_scope(record: dict, touched: list, now: Contract) -> list:
     return []
 
 
-def load_work_runs(store: receipts.Store) -> list:
-    return _load_json_dir(os.path.join(store.folder, "work-runs"))
+def _check_work_run(name: str, run: dict) -> None:
+    state = run.get("pre_state")
+    fit = {"run_id": run.get("run_id") == name[:-len(".json")], "worktree_id": isinstance(run.get("worktree_id"), str),
+           "session_id": isinstance(run.get("session_id"), (str, type(None))), "started_ns": type(run.get("started_ns", 0)) is int,
+           "pgid": type(run.get("pgid", 0)) is int,  # it is not there before the child is, but it is never there and empty
+           "pre_state": isinstance(state, dict) and all(isinstance(mark, list) for mark in state.values())}
+    if not all(fit.values()):
+        raise ValueError("it holds no usable " + ", ".join(key for key, fits in fit.items() if not fits))
+
+
+def load_work_runs(store: receipts.Store, corrupt: list | None = None) -> list:
+    """The runs that have not ended cleanly, as far as known. `corrupt` gets "path: error" for each record that nobody can go by."""
+    return _load_json_dir(os.path.join(store.folder, "work-runs"), corrupt, _check_work_run)
