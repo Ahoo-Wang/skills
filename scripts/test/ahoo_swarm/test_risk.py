@@ -59,6 +59,9 @@ class Rules(unittest.TestCase):
         # What is risky for another reason is no matter of a rule: its words, the name of its settings, or what the repository says.
         for path in ("docs/a.md", "README.md", "src/a.py", "test/a.py", "src/auth.ts", "config/security.yml", "logo.png", "skills/a/notes.md"):
             self.assertFalse(is_ruled(path), path)
+        # What the repository says counts only for whoever asks with its globs, in letters of either size.
+        for path, named in (("AGENTS.md", True), ("docs/API/a.md", True), ("docs/a.md", False), ("pkg/AGENTS.md", False), ("skills/a/SKILL.md", True)):
+            self.assertEqual(is_ruled(path, ("agents.md", "docs/api/**")), named, path)
 
     def test_what_only_people_read(self):
         for path in ("README.md", "docs/a.md", "docs/a.rst", "NOTES.TXT", "docs/a.adoc", "test/notes.md", "skills/a/notes.md"):

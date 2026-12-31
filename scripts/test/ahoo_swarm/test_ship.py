@@ -558,8 +558,10 @@ class ShipTests(ShipRepoCase):
         self.assertEqual(plan.code, 0, str(plan))
         self.assertEqual(plan.result()["effective_risk"], "routine")
 
+    GATE = "#!/bin/sh\n# ahoo-claude-swarm pre-push gate v1\nexit 1\n"
+
     def test_the_gate_of_the_plugin_before_this_one_holds_it_and_stays_where_it_is(self):
-        """The user gets the one line that takes it away. Whatever else is in a hook is no business of ours."""
+        """The user is told where it is and what to do about it, and gets no line that deletes it: it may have checks of their own."""
         self.approve_head()
         hooks = os.path.join(self.repo, ".git", "hooks")
         hook, chained = os.path.join(hooks, "pre-push"), os.path.join(hooks, "pre-push.ahoo-chained")
@@ -567,22 +569,46 @@ class ShipTests(ShipRepoCase):
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
         args = ("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file)
         more = {"forge_dir": fdir, "extra_env": {"AHOO_SWARM_FORGE": "github"}}
-        gate = "#!/bin/sh\n# ahoo-claude-swarm pre-push gate v1\nexit 1\n"
-        self.put(hook, gate, 0o755)
-        for has_chained, command in ((False, "rm -f %s" % hook), (True, "mv -f %s %s" % (chained, hook))):
+        self.put(hook, self.GATE, 0o755)
+        for has_chained, then in ((False, "remove that file"), (True, "put your own hook from before back in its place: " + chained)):
             if has_chained:
                 self.put(chained, "#!/bin/sh\nexit 0\n", 0o755)
             before = sup.tree_hash(hooks)
             for given in (args, tuple(word for word in args if word != "--plan")):
                 held = self.run_ship(*given, **more)
                 self.assertEqual((held.code, held.error, held.done["outcome"]), (20, "legacy_hook_active", "held"), str(held))
-                self.assertIn("\n%s\n" % command, held.err)
+                self.assertIn("\ncat %s\nKeep a copy elsewhere if it has checks of your own. Then %s, and ship again" % (hook, then), held.err)
+                self.assertNotRegex(held.err, r"\b(?:rm|mv) ")
             self.assertEqual(sup.tree_hash(hooks), before)
             self.assertEqual(self._git(self.remote, "for-each-ref", "refs/heads/feat/x"), "")
-        subprocess.run(["sh", "-c", command], check=True)  # what the user would paste
-        self.assertEqual(sorted(name for name in os.listdir(hooks) if name.startswith("pre-push") and not name.endswith(".sample")), ["pre-push"])
-        self.assertEqual(self.run_ship(*args, **more).code, 0)
+        os.replace(chained, hook)  # what the user does then
+        self.assertEqual(self.run_ship(*args, **more).code, 0, "whatever else is in a hook is no business of ours")
         self.assertEqual(self.run_ship("migrate").error, "usage", "nothing here changes a hook of git")
+
+    def test_only_the_hook_that_git_would_run_holds_it(self):
+        self.approve_head()
+        hook, elsewhere = os.path.join(self.repo, ".git", "hooks", "pre-push"), os.path.join(self.tmp, "my hooks")
+        fdir = install_fake_forge(self, self._gh_rules(self._git(self.repo, "rev-parse", "HEAD")), tools=("gh",))
+        settings = self.put("gitconfig", "[core]\n\thooksPath = %s\n" % elsewhere)
+
+        def plan(**env):
+            ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                                forge_dir=fdir, extra_env=dict(env, AHOO_SWARM_FORGE="github"))
+            self.assertIn((ran.code, ran.error), ((0, None), (20, "legacy_hook_active")), str(ran))
+            return ran
+
+        self.put(hook, self.GATE, 0o644)
+        self.assertEqual(plan().code, 0, "one that is not executable")
+        os.chmod(hook, 0o755)
+        self.assertEqual(plan().code, 20)
+        self.assertEqual(plan(GIT_CONFIG_GLOBAL=settings).code, 0, "the user has them in another folder")
+        self._git(self.repo, "config", "core.hooksPath", elsewhere)
+        self.assertEqual(plan().code, 0, "and so has the repository")
+        other = self.put(os.path.join(elsewhere, "pre-push"), self.GATE, 0o755)
+        self.assertIn("\ncat '%s'\n" % other, plan().err)
+        os.unlink(other)
+        os.mkdir(other)
+        self.assertEqual(plan().code, 0, "a folder is no hook")
 
     def ship_beside(self, view, **extra_env):
         """Ship PR 42 when PR 7 was shipped before, of which the forge says this now. (what came of it, what is known of PR 7 then)"""

@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import unittest
 from unittest import mock
@@ -67,7 +68,9 @@ def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="ap
 
 
 def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=0, cancelled=0, updates=0,
-                         created_ns=None, cli_version="1.0.0+v1", overlap_count=0, write_outcome=True, gates=()):
+                         created_ns=None, cli_version="1.0.0+v1", overlap_count=0, write_outcome=True, gates=(),
+                         merged_at="2026-12-30T05:00:00Z", final=None):
+    """`final` is the commit that was merged, when that is not the one that was shipped here."""
     ts = created_ns if created_ns is not None else base.now_ns()
     pid = _write_delivery(store, "shipped", subj, {
         "forge": "github", "forge_repo": "team/app", "pr_number": pr, "pr_url": "https://example.com/pr/%d" % pr,
@@ -82,9 +85,9 @@ def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=
         _write_delivery(store, "outcome", None, {
             "source": "forge", "enrichment": False, "forge": "github", "forge_repo": "team/app",
             "pr_number": pr, "shipped_receipt_ids": [pid], "terminal_state": "merged" if merged else "closed",
-            "merged_at": "2026-12-30T05:00:00Z" if merged else None,
-            "first_ship_sha": subj["head_sha"], "final_head_sha": subj["head_sha"] if green else sup.oid(9999),
-            "first_ship_sha_matched": green, "ship_update_count": updates, "post_open_commits": updates,
+            "merged_at": merged_at if merged else None,
+            "first_ship_sha": subj["head_sha"], "final_head_sha": final or subj["head_sha"],
+            "first_ship_sha_matched": final is None and not updates, "ship_update_count": updates, "post_open_commits": updates,
             "ci_real_failures": real_fail, "ci_cancelled": cancelled, "first_push_green": green,
             "escaped_defect": None, "root_cause": None, "note": None,
         }, created_ns=ts + 100, cli_version=cli_version)
@@ -669,6 +672,30 @@ class Honest(sup.RepoCase):
             self.ship(pr, gates=gates)
         self.assertNotIn("recurring_gate_escape", self.alerts(), "the first of them is not among the last 20 any more")
 
+    def test_the_last_merged_are_told_by_when_they_were_merged(self):
+        """A sync asks about the PRs in the order in which they were shipped, and about some of them late."""
+        gates = ["g-" + "1" * 16]
+        for pr in (1, 2):
+            self.ship(pr, green=False, real_fail=1, gates=gates, merged_at="2026-12-30T0%d:00:00+08:00" % pr)
+        for pr in range(3, 23):
+            self.ship(pr, gates=gates, merged_at="2026-12-29T01:%02d:00Z" % pr)
+        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2, "both were merged after all of the others, and asked about first")
+        for pr in range(23, 43):
+            self.ship(pr, ago=2 * retro.HOUR_NS, gates=gates, merged_at="2026-12-30T05:%02d:00.5Z" % pr)
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "20 came later, of which we have learnt before")
+
+    def test_a_gate_speaks_for_its_own_commit_alone(self):
+        gates = ["g-" + "1" * 16]
+        for pr in (1, 2, 3):
+            self.ship(pr, green=False, real_fail=1, gates=gates, final=sup.oid(9000 + pr))
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "what was merged is another commit, for which no gate has run here")
+        for pr in (1, 2):
+            about = sup.subject(8000 + pr, head=9000 + pr, branch="feat/p%d" % pr)
+            _shipped_and_outcome(self.store, about, pr, write_outcome=False, created_ns=self.now - 1000 + pr, gates=gates if pr == 1 else ())
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "one of the two was shipped once more without a gate")
+        self.ship(4, green=False, real_fail=1, gates=gates)
+        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
+
     def test_what_a_sync_from_here_does_not_reach(self):
         self.ship(1, ago=2 * retro.HOUR_NS, write_outcome=False)
         for repo_id in ("github.com/team/one", "github.com/team/two"):
@@ -705,19 +732,46 @@ class Canary(sup.RepoCase):
         super().setUp()
         self.store, self.count = receipts.Store(sup.REPO_ID), 0
 
-    def deliver(self, version, prs, red=0):
+    def deliver(self, version, prs, red=0, unknown=0):
+        """So many merged PRs of a version. The first `red` of them failed in CI, and of the last `unknown` nobody knows."""
         for number in range(prs):
             self.count += 1
-            _shipped_and_outcome(self.store, sup.subject(self.count, branch="feat/p%d" % self.count), self.count, green=number >= red,
+            _shipped_and_outcome(self.store, sup.subject(self.count, branch="feat/p%d" % self.count), self.count,
+                                 green=None if number >= prs - unknown else number >= red,
                                  real_fail=int(number < red), created_ns=self.now - 5000 + self.count, cli_version=version)
         return self.count
 
+    def compare(self, old="1.0.0", new="1.1.0", **options):
+        return retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(compare_versions=(old, new), **options), now_ns=self.now)
+
     def verdict(self):
-        opts = retro.RetroOptions(compare_versions=("1.0.0", "1.1.0"))
-        report = retro.evaluate(self.repo, {"host_aliases": {}}, opts, now_ns=self.now)
+        report = self.compare()
         found = report["version_comparison"]
         self.assertIn(" verdict=%s " % found["verdict"], retro.render(report))
         return found["verdict"]
+
+    def test_a_few_known_answers_say_nothing_about_ten(self):
+        """Ten were merged of each, and of one version it is hardly known whether they were green at once."""
+        for known, expected in ((4, "INSUFFICIENT_DATA"), (5, "ROLLBACK_RECOMMENDED")):
+            for few, many in (("1.0.0", "1.1.0"), ("1.1.0", "1.0.0")):
+                shutil.rmtree(self.store.folder, ignore_errors=True)
+                self.deliver(few, 10, unknown=10 - known, red=known if few == "1.1.0" else 0)
+                self.deliver(many, 10, red=10 if many == "1.1.0" else 0)
+                found = self.compare()["version_comparison"]
+                samples = {found[side]["version"]: found[side]["first_push_green_sample"] for side in ("old", "new")}
+                self.assertEqual((found["verdict"], samples), (expected, {few: known, many: 10}))
+        shutil.rmtree(self.store.folder)
+        _said(self.store, self.deliver("1.1.0", 1, unknown=1), escaped=True, created_ns=self.now - 200)
+        self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED", "a defect that got out is enough all the same")
+
+    def test_versions_that_share_their_prs(self):
+        """What begins with the one begins with the other too, so the same PRs would stand on both sides. Nobody is asked before that is said."""
+        self.deliver("1.0.0+hash", 10)
+        with mock.patch.object(outcome, "sync_outcomes", side_effect=AssertionError("a forge was asked")):
+            for old, new in (("1.0.0", "1.0.0+hash"), ("1.0.0+hash", "1.0.0"), ("1.0.0", "1.0.0"), ("", "1.0.0"), ("1.0.0", ""), ("", "")):
+                error = self.assertRaisesCode("usage", self.compare, old, new, sync=True)
+                self.assertIn("--compare-versions", str(error))
+        self.assertEqual(self.swarm("retro", "--compare-versions", "1.0.0", "1.0.0+hash").error, "usage")
 
     def test_too_few_to_tell(self):
         self.assertEqual(self.verdict(), "INSUFFICIENT_DATA")

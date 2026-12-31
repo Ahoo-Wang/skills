@@ -302,6 +302,18 @@ class Votes(unittest.TestCase):
         history.implement("src/a.py")
         self.assertEqual(holds(history, subject(1, base=200), worktree_id="w1", delivered_ids=landed), ["review_missing"], "it has written here again")
 
+    def test_what_implement_wrote_for_another_branch_of_this_checkout_ends_with_the_landing_of_that(self):
+        """None of the receipts of the other branch is about this one, so it is told by the file, and for each file by itself."""
+        history, now = History(), subject(1, base=200, branch="feat/b", files=("src/a.py", "src/b.py"))
+        history.implement("src/a.py", "src/z.py")
+        landed = history.review(subject(9, branch="feat/a"))["created_ns"]
+        history.review(now, authors=("gemini",))
+        self.assertEqual([r["created_ns"] for r in policy.Lineage(situation(history, now)).reviews], [landed + 2], "the other one is no part of this work")
+        for landed_ns, expected in (({}, ["review_missing"]), ({"src/a.py": landed}, []), ({"src/b.py": landed}, ["review_missing"])):
+            self.assertEqual(holds(history, now, worktree_id="w1", landed_ns=landed_ns), expected, landed_ns)
+        history.implement("src/b.py")
+        self.assertEqual(holds(history, now, worktree_id="w1", landed_ns={"src/a.py": landed}), ["review_missing"], "it has written here now")
+
     def test_claude_refuses_to_look(self):
         """A blind look of Codex and one of the host stand for it together, when they did not both write the change. No delta run does."""
         refused = {"outcome": "invalid", "reasons": ("refused_by_model",), "risk": "high"}

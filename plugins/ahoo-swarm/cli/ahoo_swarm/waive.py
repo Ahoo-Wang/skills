@@ -10,7 +10,7 @@ from typing import Callable
 
 from ahoo_swarm import base, receipts
 from ahoo_swarm.base import CLI_DIR, SwarmError, say
-from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, waivable, waived_gates
+from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, gaps_by_vote, waivable, waived_gates
 from ahoo_swarm.receipts import Store
 
 TTY_SECONDS = 120.0
@@ -36,12 +36,13 @@ def ask_terminal(summary: str) -> bool | None:
 
 
 def confirm(argv: list, summary: str, cwd: str) -> dict:
-    """The user's word for this call, or SwarmError with the command to type in `cwd`. At a terminal they are asked here. Without one the
-    hook of Antigravity has asked them before the call began, and what their word was about is shown now."""
-    answer = ask_terminal(summary)
-    if answer is None and os.environ.get(SESSION):
+    """The user's word for this call, or SwarmError with the command to type in `cwd`. In a conversation of Antigravity its hook has asked them
+    before the call began, and what their word was about is shown now. Nobody sits at a terminal that it may give us, so none is looked for.
+    Elsewhere they are asked at the terminal."""
+    if os.environ.get(SESSION):
         say(summary)
         return {"method": "hook", "at_ns": base.now_ns()}
+    answer = ask_terminal(summary)
     if answer:
         return {"method": "tty", "at_ns": base.now_ns()}
     command = [os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(CLI_DIR, "swarm.py"), *argv]
@@ -56,8 +57,36 @@ def _check_reason(reason: str | None) -> str:
     return reason.strip()
 
 
-def _named(holds: list, uids: list, gates: list) -> dict:
+def _on_a_line(gap: str) -> str:
+    """A gap as it is shown. A model wrote it, and what it says must not look like another line of ours."""
+    return " ".join(gap.split())
+
+
+def _refuse_news(news: list) -> None:
+    if news:
+        raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
+                         "Show them this one too, and ask again" % "; ".join(map(_on_a_line, news)))
+
+
+def _check_votes(situation: Situation, votes: list) -> None:
+    """Whether the call names every approval whose gaps it would let go. The hook asks before the call begins, so only these names tell which
+    gaps the user has seen: one that came while they were asked is not among them. At a terminal the gaps are shown here, and no name is needed."""
+    line = Lineage(situation)
+    now = gaps_by_vote(line, line.risk()[0])
+    if not votes:
+        if os.environ.get(SESSION):
+            raise SwarmError("usage", "coverage_gap takes --review with the id of each approval whose gaps the user was shown; now: %s" % ", ".join(now))
+        return
+    unknown = set(votes) - {r["id"] for r in line.reviews if line.same_tree(r) and r["body"]["outcome"] == "approved" and line.open_gaps(r)}
+    if unknown:
+        raise SwarmError("usage", "no approval of this very tree with an open gap: %s; now: %s" % (", ".join(sorted(unknown)), ", ".join(now)))
+    _refuse_news(["%s (%s)" % ("; ".join(gaps), name) for name, gaps in now.items() if name not in votes])
+
+
+def _named(holds: list, uids: list, gates: list, votes: list) -> dict:
     """{hold: the findings or gates that the call names for it}, when every one can be waived and has the names that it needs."""
+    if votes and "coverage_gap" not in holds:
+        raise SwarmError("usage", "--review applies only when waiving coverage_gap")
     if uids and "open_blocking" not in holds:
         raise SwarmError("usage", "--finding applies only when waiving open_blocking")
     if gates and "gates_missing" not in holds:
@@ -80,12 +109,12 @@ def _waived_before(situation: Situation, hold: str, names: set) -> dict | None:
     return next((w for w in reversed(line.waived(hold)) if names <= {*w["body"]["finding_uids"], *w["body"]["gate_ids"]}), None)
 
 
-def _check_holds(situation: Situation, holds: list, uids: list, gates: list) -> tuple:
-    """({hold to waive: its gaps, which nobody has to name}, {hold that was waived before: its waiver}, what is said of the others).
+def _check_holds(situation: Situation, holds: list, uids: list, gates: list, votes: list) -> tuple:
+    """({hold to waive: its gaps, of the approvals in `votes`}, {hold that was waived before: its waiver}, what is said of the others).
     A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it. Only a call
     for several holds may name some that were waived already, so that it can be made again when not all of them were written."""
     present, fresh, given, gone = waivable(situation), {}, {}, []
-    for hold, names in _named(holds, uids, gates).items():
+    for hold, names in _named(holds, uids, gates, votes).items():
         unknown = names - set(present.get(hold, ()))
         if hold in present and not unknown:
             fresh[hold] = list(present[hold]) if hold == "coverage_gap" else []
@@ -100,12 +129,9 @@ def _check_holds(situation: Situation, holds: list, uids: list, gates: list) -> 
             gone.append(text)
     if gone and not given:
         raise SwarmError("usage", gone[0])
+    if "coverage_gap" in fresh:
+        _check_votes(situation, votes)
     return fresh, given, gone  # without the hold that was let go first, as risk_floor, another one may be gone too
-
-
-def _on_a_line(gap: str) -> str:
-    """A gap as it is shown. A model wrote it, and what it says must not look like another line of ours."""
-    return " ".join(gap.split())
 
 
 def _waive_body(hold: str, uids: list, gates: list, gaps: list, reason: str, confirmation: dict, situation: Situation) -> dict:
@@ -135,26 +161,23 @@ def _write_all(store: Store, subject: dict, bodies: dict) -> dict:
     return written
 
 
-def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: str, hold, reason: str, uids: list, gates: list) -> str:
+def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: str, hold, reason: str, uids: list, gates: list, votes: list) -> str:
     """Let one or more holds go under a single user confirmation, writing one standard waiver receipt per hold. The paths of these in
     the order of the holds, one on a line, with those from before when the same call has ended halfway."""
     reason = _check_reason(reason)
     holds = [hold] if isinstance(hold, str) else list(dict.fromkeys(hold))
-    (fresh, given, _), subject = _check_holds(situation, holds, uids, gates), situation.subject
+    (fresh, given, _), subject = _check_holds(situation, holds, uids, gates, votes), situation.subject
     hold_label = ", ".join(holds)
     summary = "ahoo-swarm waive\n  repository: %s\n  tree:       %s\n  target:     %s\n  hold:       %s %s\n  reason:     %s" % (
-        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join(uids + gates), reason)
+        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join([*uids, *gates, *votes]), reason)
     summary += "".join("\n  before:     %s was waived already, and is not once more" % name for name in given)
     gaps = fresh.get("coverage_gap", [])
     summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in gaps)
     confirmation = confirm(argv, summary, cwd)
 
     with store.locked():
-        fresh, given, gone = _check_holds(learn(store._load_unlocked()), holds, uids, gates)
-        unseen = sorted(set(fresh.get("coverage_gap", [])) - set(gaps))
-        if unseen:
-            raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
-                             "Show them this one too, and ask again" % "; ".join(map(_on_a_line, unseen)))
+        fresh, given, gone = _check_holds(learn(store._load_unlocked()), holds, uids, gates, votes)
+        _refuse_news(sorted(set(fresh.get("coverage_gap", [])) - set(gaps)))
         for text in gone:
             say("ahoo-swarm: note: %s, so there is nothing to waive" % text)
         paths = {h: os.path.join(store.receipts, receipts._file_name(waiver)) for h, waiver in given.items()}

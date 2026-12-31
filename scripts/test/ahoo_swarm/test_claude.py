@@ -858,6 +858,19 @@ class Answers(Stream):
         self.assertFalse(is_same_model("prod-claude-critic-v1", "prod-claude-critic-v2"))
         self.assertFalse(is_same_model("my-claude-v1", "my-claude-v2"))
 
+    def test_a_version_with_a_dot(self):
+        """So a gateway writes what Anthropic writes with a hyphen. Whoever has pinned one of them means the other too."""
+        for asked, dotted in (("claude-opus-4-6", "claude-opus-4.6"), ("claude-sonnet-4-5", "claude-sonnet-4.5"), ("claude-opus-5-6", "claude-opus-5.6"),
+                              ("claude-3-7-sonnet", "claude-3.7-sonnet")):
+            for name in (dotted, "anthropic/" + dotted, "openrouter/anthropic/" + dotted, "anthropic/%s-20261001" % dotted):
+                self.assertEqual(normalize(name), asked, name)
+                self.assertTrue(is_same_model(asked, name) and is_same_model(name, asked), name)
+        self.assertFalse(is_same_model("claude-opus-4-6", "anthropic/claude-opus-4.5"))
+        self.assertFalse(is_same_model("claude-opus-4-6", "anthropic/claude-sonnet-4.6"))
+        for custom in ("claude-opus-4.6-prod", "claude-opus-prod.eu", "claude-opus-4.6.1", "team-claude-opus-4.6", "critic-4.6", "gemini-3.1-pro"):
+            self.assertEqual(normalize(custom), custom, "a name that somebody gave to a deployment")
+            self.assertFalse(is_same_model(custom.replace(".", "-"), custom), custom)
+
     def test_a_name_of_bedrock_that_says_nothing(self):
         for name in ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",
                      "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:provisioned-model/abc"):

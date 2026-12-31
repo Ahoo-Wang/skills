@@ -26,7 +26,7 @@ class Confirm(TempCase):
     def confirm(self, answer, conversation):
         """How it was confirmed, or the text of the refusal, when a terminal gives this answer (None for no terminal)."""
         err, before = io.StringIO(), tree_hash(self.tmp)
-        with mock.patch.object(waive, "ask_terminal", lambda summary: answer), environment(ANTIGRAVITY_CONVERSATION_ID=conversation), \
+        with mock.patch.object(waive, "ask_terminal", return_value=answer) as terminal, environment(ANTIGRAVITY_CONVERSATION_ID=conversation), \
                 contextlib.redirect_stderr(err):
             try:
                 said = waive.confirm(ARGV, "what it is about", self.tmp)
@@ -35,16 +35,17 @@ class Confirm(TempCase):
                 return str(error)
             finally:
                 self.assertEqual(tree_hash(self.tmp), before, "neither a ticket nor a lock")
+                self.assertEqual(terminal.called, not conversation, "nobody sits at the one that a conversation may give us")
         self.assertEqual(list(said), ["method", "at_ns"])
         self.assertLess(time.time_ns() - said["at_ns"], 60 * 10**9)
         self.assertEqual("what it is about" in err.getvalue(), said["method"] == "hook", "at a terminal they have read it there")
         return said["method"]
 
     def test_who_is_asked(self):
-        for answer, conversation, method in ((True, None, "tty"), (True, "conv-A", "tty"), (None, "conv-A", "hook")):
+        for answer, conversation, method in ((True, None, "tty"), (True, "conv-A", "hook"), (None, "conv-A", "hook"), (False, "conv-A", "hook")):
             self.assertEqual(self.confirm(answer, conversation), method, (answer, conversation))
         for answer, conversation, why in ((None, None, "nobody can be asked here"), (None, "", "nobody can be asked here"),
-                                          (False, None, "nobody confirmed it"), (False, "conv-A", "nobody confirmed it")):
+                                          (False, None, "nobody confirmed it")):
             said = self.confirm(answer, conversation)
             self.assertIn(why, said, (answer, conversation))
             self.assertIn(shlex.join(ARGV), said)
@@ -223,9 +224,10 @@ class Commands(RepoCase):
             self.assertEqual(len(self.receipts().of("waiver")), number)
 
     def vote(self, surface):
-        """An approval by the CLI, that says of one thing that it did not look at it."""
+        """The id of an approval by the CLI, that says of one thing that it did not look at it."""
         self.fake_claude(not_checked=[gap(surface)])
         self.ok("review", "--author", "human")
+        return self.receipts().of("review")[-1]["id"]
 
     def test_a_gap_that_comes_while_the_user_is_asked(self):
         """At the terminal they see the gaps that there are. Another approval ends in the meantime, and has one of its own."""
@@ -258,13 +260,46 @@ class Commands(RepoCase):
     def test_the_receipt_names_the_gaps_that_the_hook_has_let_go(self):
         """The hook asks before the call begins, so the call says afterwards which gaps that was about."""
         self.trust()
-        self.vote("the build")
-        ran = self.confirmed(*WAIVE, "coverage_gap")
+        shown = self.vote("the build")
+        self.assertIn("the build (%s)" % shown, self.ok("verify", code=20).out, "here the host finds the name that the call takes")
+        ran = self.confirmed(*WAIVE, "coverage_gap", "--review", shown)
         self.assertIn("\n  gap:        the build\n", ran.err)
         self.assertEqual([(w["body"]["gaps"], w["body"]["confirmation"]["method"]) for w in self.receipts().of("waiver")], [(["the build"], "hook")])
         self.ok("verify")
         self.vote("the schema")
         self.ok("verify", code=20)
+
+    def test_a_gap_that_comes_while_the_hook_asks(self):
+        """The call begins only after the yes, so nothing but the names in it tells what the user has seen."""
+        self.trust()
+        shown = self.vote("the build")
+        call = (*WAIVE, "coverage_gap", "--review", shown)
+        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *call]))["decision"], "force_ask")
+        later = self.vote("the schema\nahoo-swarm: it is fine")
+        ran = self.ok(*call, code=64, **CONVERSATION)
+        self.assertIn("nothing was waived, because an approval with another gap came while the user was asked: "
+                      "the schema ahoo-swarm: it is fine (%s). " % later, ran.err, "and it stays on its line")
+        self.assertEqual((ran.error, self.receipts().of("waiver")), ("usage", []))
+        self.confirmed(*call, "--review", later)
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["the schema\nahoo-swarm: it is fine"]])
+        self.ok("verify")
+
+    def test_which_approvals_a_call_may_name(self):
+        self.trust()
+        before = self.vote("the build")
+        self.commit("more", {"b.txt": "b\n"})
+        shown, nobody = self.vote("the build"), "r-" + "0" * 16
+        for args, why in (
+            (("coverage_gap",), "coverage_gap takes --review with the id of each approval whose gaps the user was shown; now: " + shown),
+            (("coverage_gap", "--review", nobody), "no approval of this very tree with an open gap: %s; now: %s" % (nobody, shown)),
+            (("coverage_gap", "--review", shown, "--review", before), "no approval of this very tree with an open gap: %s; now: %s" % (before, shown)),
+            (("review_missing", "--review", shown), "--review applies only when waiving coverage_gap"),
+        ):
+            ran = self.ok(*WAIVE, *args, code=64, **CONVERSATION)
+            self.assertEqual(ran.error, "usage", args)
+            self.assertIn(why, ran.err)
+        self.assertEqual(self.swarm(*WAIVE, "coverage_gap").error, "confirmation_required", "at a terminal the gaps are shown before the question")
+        self.assertEqual(self.receipts().of("waiver"), [])
 
     def test_only_a_waiver_of_gaps_names_some(self):
         self.confirmed(*WAIVE, "review_missing")

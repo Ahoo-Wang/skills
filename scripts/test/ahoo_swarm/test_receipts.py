@@ -584,6 +584,53 @@ class Closing(unittest.TestCase):
         self.say("other", "fixed")
         self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]))
 
+    def test_two_models_of_no_known_family_are_not_the_same_one(self):
+        """glm-5 has raised it and qwen calls it fixed. Both are "other", and that is all that they have in common."""
+        for severity in ("critical", "high", "medium"):
+            for status in ("fixed", "withdrawn"):
+                self.setUp()
+                self.found(severity, "other").say("other", status, model="qwen")
+                self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]), (severity, status))
+        self.setUp()
+        self.found("high", "other").say("other", "fixed")
+        self.say("openai", "fixed")
+        self.assertEqual(self.word(), "open", "nor is one of them the second beside a known one")
+        self.say("claude", "fixed")
+        self.assertEqual((self.word(), self.open_items()), ("fixed", []))
+        # What a run from before these rules has closed stays so.
+        self.setUp()
+        self.history.is_strict = False
+        self.found("high", "other").say("other", "fixed")
+        self.assertEqual((self.word(), self.open_items()), ("fixed", []))
+
+    def blobs(self, tree, a, b):
+        """A state in which these are the contents of the two files."""
+        return subject(tree, files=("src/a.py", "src/b.py"), blobs={"src/a.py": a, "src/b.py": b})
+
+    def test_two_that_closed_it_together_have_to_be_right_about_the_tree_of_now(self):
+        """One mended it in src/b.py, and the other in src/a.py. When src/b.py goes back, what the first one said is over, also when nobody
+        has looked again: what the second one said is still right, and is that of one family."""
+        self.raised = self.history.review(self.blobs(1, 11, 21), outcome="changes_requested", findings=[finding()])
+        self.uid = self.raised["body"]["finding_index"][0]["uid"]
+        said = {"mode": "delta", "dispositions": {self.uid: "fixed"}}
+
+        def held(about):
+            verdict = policy.evaluate(policy.Situation(about, self.history.receipts, self.history.states))
+            return [uid for hold in verdict.holds if hold.code == "open_blocking" for uid in hold.items]
+
+        def word(now):
+            return receipts.last_word(self.uid, self.raised, self.history.receipts, frozenset(), now)[0]
+
+        self.history.review(self.blobs(2, 11, 22), family="openai", **said)
+        third, fourth = self.blobs(3, 12, 22), self.blobs(4, 12, 21)
+        self.assertEqual(held(third), [self.uid], "one family is not enough")
+        self.history.review(third, family="gemini", source="host", **said)
+        self.assertEqual((word(None), word(third), held(third)), ("fixed", "fixed", []))
+        self.assertEqual((word(None), word(fourth), held(fourth)), ("fixed", "open", [self.uid]))
+        self.assertEqual(held(self.blobs(5, 13, 22)), [], "work goes on in the file with the finding")
+        self.history.review(fourth, family="openai", **said)
+        self.assertEqual((word(fourth), held(fourth)), ("fixed", []), "now both have seen it so")
+
     def test_one_of_medium_weight_takes_any_family_that_did_not_write_the_change(self):
         for status in ("fixed", "withdrawn"):
             self.setUp()
@@ -623,6 +670,19 @@ class Closing(unittest.TestCase):
             for tree in order:
                 self.say("claude", "open" if tree == 2 else "fixed", tree, run_id=runs[tree]["id"])
             self.assertEqual((self.word(), self.open_items(3)), ("fixed", []), order)
+
+    def test_before_these_rules_it_was_that_of_the_run_that_ended_last(self):
+        """An update of the plugin changes nothing about what was said until then. The first run of today brings the order of today."""
+        self.history.is_strict = False
+        self.found()
+        runs = {tree: self.history.start(subject(tree, files=self.files), mode="delta") for tree in (2, 3)}
+        self.say("claude", "fixed", 3, run_id=runs[3]["id"])
+        self.assertEqual((self.word(), self.open_items(3)), ("fixed", []))
+        self.say("claude", "open", 2, run_id=runs[2]["id"])
+        self.assertEqual((self.word(), self.open_items(3)), ("open", [self.uid]), "it began first, and was written last")
+        self.history.is_strict = True
+        self.say("claude", "fixed", 4)
+        self.assertEqual((self.word(), self.open_items(4)), ("fixed", []))
 
     def test_two_that_looked_at_different_trees(self):
         self.found().say("openai", "fixed")

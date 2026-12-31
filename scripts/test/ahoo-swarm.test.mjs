@@ -19,11 +19,11 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 const MODULES = {
   "base.py": [0, 172], "risk.py": [0, 220],
   "schema.py": [1, 150], "proc.py": [1, 310],
-  "gitio.py": [2, 440], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 370], "backends/__init__.py": [2, 135],
-  "view.py": [3, 510], "policy.py": [3, 670], "repos.py": [3, 100], "backends/claude.py": [3, 558], "backends/codex_app_server.py": [3, 700],
+  "gitio.py": [2, 440], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 374], "backends/__init__.py": [2, 135],
+  "view.py": [3, 510], "policy.py": [3, 681], "repos.py": [3, 100], "backends/claude.py": [3, 558], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 445],
-  "gate.py": [4, 300], "waive.py": [4, 175],"review.py": [4, 615], "doctor.py": [4, 230], "outcome.py": [4, 240], "work.py": [4, 940],
-  "ship.py": [5, 535], "retro.py": [5, 615], "status.py": [5, 280],
+  "gate.py": [4, 300], "waive.py": [4, 193], "review.py": [4, 628], "doctor.py": [4, 230], "outcome.py": [4, 262], "work.py": [4, 940],
+  "ship.py": [5, 537], "retro.py": [5, 615], "status.py": [5, 280],
   "ship_cli.py": [6, 200],
   "cli.py": [7, 345],
 };
@@ -123,7 +123,9 @@ describe("ahoo-swarm: its files", () => {
     for (const rel of pythonFiles.filter((name) => /pre-push|["']hooks["']/.test(read(name)))) {
       assert.ok(["cli/ahoo_swarm/ship.py", "cli/ahoo_swarm/doctor.py"].includes(rel), `${rel} names a hook`);
     }
-    assert.match(read("cli/ahoo_swarm/ship.py"), /hook = os\.path\.join\(repo\.common_dir, "hooks", "pre-push"\)\n.*open\(hook, "rb"\)/);
+    const ship = read("cli/ahoo_swarm/ship.py");
+    assert.match(ship, /hook = os\.path\.join\(repo\.root, gitio\.line\(repo\.root, "rev-parse", "--git-path", "hooks\/pre-push", user_config=True\)\)\n[^]{0,200}open\(hook, "rb"\)/);
+    assert.doesNotMatch(ship, /["' ](?:rm|mv) -f /, "somebody may have checks of their own in it");
     assert.doesNotMatch(read("hooks/confirm-hook.py"), /\bopen\(|\bos\b|unlink|mkdir|rename/);
   });
 
@@ -213,6 +215,10 @@ describe("ahoo-swarm: its files", () => {
     assert.match(read("agents/blind-critic.md"), /`reviewed_files` lists only entries of `changed` that you read whole/);
     // And it refuses an answer that leaves one out, which happens most with the tests.
     assert.match(read("agents/blind-critic.md"), /verify that `reviewed_files` covers every path in the `changed` list of `index\.json`, all\s+changed test files included/);
+    // A fix that has grown wants another design also when nothing else blocks, and that is said before what makes an approval.
+    for (const rel of ["agents/blind-critic.md", "skills/cross-review/prompts/review.md"]) {
+      assert.match(read(rel), /`redesign_required`, even when no other finding blocks[^]*\b[Ww]ith none it is `approved`/, rel);
+    }
     const skill = read("skills/cross-review/SKILL.md");
     assert.ok(linesOf(skill) <= 500);
     for (const name of ["high-risk", "workflow", "backends"]) assert.ok(skill.includes(`./references/${name}.md`), name);

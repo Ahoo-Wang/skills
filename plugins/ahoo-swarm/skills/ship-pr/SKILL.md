@@ -101,7 +101,7 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix
 
 ### What it checks before the push
 
-- Clean worktree (`worktree_dirty`), no pre-push gate of the older `ahoo-claude-swarm` in `.git/hooks/pre-push`
+- Clean worktree (`worktree_dirty`), no pre-push gate of the older `ahoo-claude-swarm` that git would run
   ([`legacy_hook_active`](#5-ci-triage-and-the-hook-of-the-older-plugin)), and non-detached, non-base branch
   (`detached_head`, `push_to_base_branch`).
 - Exactly one resolved push URL on `origin` (`multi_push_url` refuses multi-URL remotes).
@@ -150,9 +150,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py outcome sync --json
 - Records `first_ship_sha_matched`, `ship_update_count`, `post_open_commits`, `ci_real_failures`, and `first_push_green`.
 - **`first_push_green` is `true` only when a check has passed:** at least one did, none failed or is still pending, and
   nothing was pushed after the first `ship`. When every check was `CANCELLED`, or nobody can tell yet, it is `null`, which
-  no rate counts.
+  no rate counts. So is `ci_real_failures` of a merged PR for as long as its checks are pending or unknown.
 - Re-running `outcome sync` skips PRs that already have a terminal forge outcome. One that was merged while its checks were
-  still pending or unknown is asked about again for 24 hours after the merge.
+  still pending or unknown is asked about again for 24 hours after the merge, also when it was shipped more than once. What
+  is known by then is never taken back by a sync that has asked earlier and ends later.
 
 Attach optional human post-merge context without duplicating PR counts or spend:
 
@@ -182,8 +183,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py retro --global --sync --stric
   `gates_missing`/`coverage_gap` waiver rate `> 15%` for `n >= 5`, `global_active_runs >= 4`).
 - **`escaped_defect` has no window:** a defect that got out triggers, however old it is, until its cause is recorded with
   `outcome record --pr N --root-cause TEXT`, or it is taken back with `--no-escaped-defect`.
-- **`recurring_gate_escape`:** at least 2 of the last 20 merged PRs had real CI failures after their local gates had passed.
-  Propose to the user a local gate for the checks that the outcome receipts name.
+- **`recurring_gate_escape`:** at least 2 of the 20 PRs that were merged last had real CI failures although local gates had
+  passed on their final commit; a gate that ran on an earlier one says nothing of it. Propose to the user a local gate for the
+  checks that the outcome receipts name.
 
 ### Read the numbers for what they are
 
@@ -195,21 +197,25 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py retro --global --sync --stric
 
 ### Compare two versions of the plugin
 
-`--compare-versions OLD NEW` puts them side by side, and gives a `verdict`:
+`--compare-versions OLD NEW` puts them side by side. Each of the two is a version, or how it begins. When one begins with the
+other, as `1.0.0` and `1.0.0+abc` do, the same PRs would count for both, so that is refused, and an empty one too. The first
+line that fits gives the `verdict`:
 
 | `verdict` | When |
 |---|---|
-| `ROLLBACK_RECOMMENDED` | any escaped defect of the new version, however few PRs it has; or `first_push_green_rate` fell by more than 5 percentage points |
-| `INSUFFICIENT_DATA` | one of the two has fewer than 10 merged PRs, or its rate is not known |
+| `ROLLBACK_RECOMMENDED` | any escaped defect of the new version, however few PRs it has |
+| `INSUFFICIENT_DATA` | one of the two has fewer than 10 merged PRs, or `first_push_green` is known of fewer than 5 of them (`first_push_green_sample`) |
+| `ROLLBACK_RECOMMENDED` | `first_push_green_rate` fell by more than 5 percentage points |
 | `PROMOTE_ELIGIBLE` | none of these. The user decides; nothing is promoted or rolled back by itself |
 
 ## 5. CI triage and the hook of the older plugin
 
 - When CI turns red or a PR conflicts with the target branch, see [ci-triage.md](./references/ci-triage.md).
-- **`legacy_hook_active`:** the pre-push gate of `ahoo-claude-swarm` still stands in `.git/hooks/pre-push`, and refuses every
-  push but its own. `ship` only reads it, and prints the one command that takes it away: it deletes the hook, or puts
-  back the one of the user that was kept as `pre-push.ahoo-chained`. Show it to the user, run it only with their yes, and then
-  `ship` again. While that plugin still delivers this repository, leave the hook where it is.
+- **`legacy_hook_active`:** the pre-push gate of `ahoo-claude-swarm` still stands where git takes that hook from, in
+  `.git/hooks` or in `core.hooksPath`, and refuses every push but its own. `ship` only reads it, and names the file. Look into
+  it first, and show it to the user: when it has checks of their own, keep a copy. Only with their yes remove it, or put back
+  their hook from before when one was kept beside it as `pre-push.ahoo-chained`, and then `ship` again. While that plugin
+  still delivers this repository, leave the hook where it is.
 
 ## Never do
 

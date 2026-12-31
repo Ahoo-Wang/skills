@@ -88,13 +88,17 @@ def _remote_refs(repo: gitio.Repo, remote_url: str, branch: str, base_short: str
 
 
 def _check_no_legacy_hook(repo: gitio.Repo) -> None:
-    """The gate of ahoo-claude-swarm refuses every push but its own. It is only read here: whoever has put it there takes it away."""
-    hook = os.path.join(repo.common_dir, "hooks", "pre-push")
+    """The gate of ahoo-claude-swarm refuses every push but its own. It is looked for where git takes the hook of our push from, also by
+    core.hooksPath, and only read: somebody may have added checks of their own to it, so whoever has put it there takes it away."""
+    hook = os.path.join(repo.root, gitio.line(repo.root, "rev-parse", "--git-path", "hooks/pre-push", user_config=True))
+    if not (os.path.isfile(hook) and os.access(hook, os.X_OK)):
+        return  # git does not run it either
     with contextlib.suppress(OSError), open(hook, "rb") as handle:
         if LEGACY_HOOK in handle.read(1 << 20):
-            chained, path = shlex.quote(hook + ".ahoo-chained"), shlex.quote(hook)
-            raise DeliveryError("legacy_hook_active", "the pre-push gate of ahoo-claude-swarm is still active. Take it away with:\n%s" % (
-                "mv -f %s %s" % (chained, path) if os.path.lexists(hook + ".ahoo-chained") else "rm -f %s" % path))
+            chained = hook + ".ahoo-chained"
+            raise DeliveryError("legacy_hook_active", "the pre-push gate of ahoo-claude-swarm is still active. Look at it first:\ncat %s\n"
+                                "Keep a copy elsewhere if it has checks of your own. Then %s, and ship again" % (shlex.quote(hook), (
+                                    "put your own hook from before back in its place: %s" % shlex.quote(chained)) if os.path.lexists(chained) else "remove that file"))
 
 
 def _check_branch_safety(repo: gitio.Repo, subject: dict, base_short: str) -> str:

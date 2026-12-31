@@ -16,7 +16,8 @@ Both approvals are for exactly the tree of `HEAD`, and for the whole change sinc
 ### Who wrote it, and who may approve it
 
 An author is every family that `--author` ever named for this work, and `claude` as soon as `implement` wrote at a file of
-the change.
+the change in this worktree. The next review puts that into its receipt, so another worktree with the commit knows it too.
+What a run wrote for the branch before does not count once later work with that file is in the target.
 
 - **`high`, first approval:** Claude Code may be of the family of an author. What makes it independent is that its session is
   new and knows nothing.
@@ -71,9 +72,9 @@ spares a full blind review after every mended finding. All of this has to hold f
 - That family already has an eligible blind review of this work that read every changed file, began from the same merge base
   as the change does now, left nothing material unchecked, and did not say `redesign_required`. Its latest one counts, and no
   older one takes its place.
-- Since that family's latest blind review at most 400 lines of production or risk-ruled files (such as CI, manifests, or
-  `SKILL.md`) have changed, with no binary file among those counted paths and no submodule change. Ordinary docs and tests
-  not matched by risk rules are not counted.
+- Since that family's latest blind review at most 400 lines of production or risk-ruled files (such as CI, manifests,
+  `SKILL.md`, and whatever `high_risk_paths` of the target branch or of `repos.json` names) have changed, with no binary file
+  among those counted paths and no submodule change. Ordinary docs and tests that neither names are not counted.
 
 **Two delta runs, and no blind one of the final tree,** do only after a small rework: at most 10 of these lines since the blind
 review of each of the two. With more, one of the votes has to be a fresh blind review of the whole change. When a blind review
@@ -158,10 +159,13 @@ Whose word it is counts as well:
   status that the CLI does not know is taken for `open`.
 - **The latest tree that has a word decides,** by when its runs began. What was said before a state on which somebody still
   found it `open` does not count towards two families any more.
+- **Two families have to be right about the code of now, each of them.** When a later commit takes back what one of the two
+  called `fixed`, the finding is open again, also when the other one has looked since.
 - **An unsound run closes nothing serious.** That is one with a `material: true` in `not_checked`: the CLI warns with
   `REVIEW_UNSOUND`, and the run gives no approval to build on either. When a file is listed as not readable, that keeps only
   the `critical` and `high` findings in this very file open, and no others. What such a run finds itself counts.
-- A model that speaks for no named family (`other`) closes nothing that others found.
+- A model that speaks for no named family (`other`) closes nothing, not even what such a one has found: two of them need not
+  be the same model.
 - These rules are for delta runs since they came in. What an older run has closed stays closed, so a branch that was at work
   during an update of the plugin goes on as it was.
 
@@ -190,7 +194,10 @@ the server, with branch protection and required checks.
   target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and
   the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
   it.
-- A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names them. A gap that comes up
-  while the user is asked stops it, and an approval that comes later, and has a gap itself, holds again.
+- A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names them. The call names these
+  approvals, `waive --hold coverage_gap --review r-ID` with one `--review` for each that `verify` lists: the hook asks before
+  the call begins, and nothing else tells which gaps the user has seen. An approval with a gap that came while they were asked
+  is not among them, and stops the waiver. At a terminal the gaps stand above the question, so `--review` may be left out, and
+  a gap that comes up meanwhile stops it just as well. An approval that comes later, and has a gap itself, holds again.
 - `corrupt_receipt` and `active_review_in_flight` cannot be waived, and neither can a secret that would leave with the
   snapshot. A false alarm goes into the allowlist, see [backends.md](./backends.md#secrets).

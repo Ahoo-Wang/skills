@@ -404,11 +404,13 @@ def _failure_alerts(window: list) -> list:
 
 
 def _gate_escape_alerts(deliv: list) -> list:
-    """What CI has found although the gates had passed here. Once can happen; again, and that check belongs into a gate."""
+    """What CI has found in a commit although its gates had passed here. Once can happen; again, and that check belongs into a gate. The last
+    PRs are those that were merged last, in whatever order somebody has asked about them."""
     shipped_by_pr, forge_out, _ = _partition_delivery(deliv)
-    last = [key for key, b in forge_out.items() if b["terminal_state"] == "merged"][-ESCAPE_WINDOW:]
-    count = sum(1 for key in last if (forge_out[key]["ci_real_failures"] or 0) > 0
-                and any(r["body"]["gate_receipt_ids"] for r in shipped_by_pr.get(key, ())))
+    merged = [r for r in deliv if r["body"] is forge_out.get(_pr_key(r)) and r["body"]["terminal_state"] == "merged"]
+    last = sorted(merged, key=lambda r: (outcome._merged_ns(r), r["created_ns"]))[-ESCAPE_WINDOW:]
+    count = sum(1 for r in last if (r["body"]["ci_real_failures"] or 0) > 0 and any(
+        sent["body"]["gate_receipt_ids"] and sent["body"]["head_sha"] == r["body"]["final_head_sha"] for sent in shipped_by_pr.get(_pr_key(r), ())))
     text = "%d of the last %d merged PR(s) had real CI failures after their local gates had passed" % (count, len(last))
     return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []
 
@@ -492,21 +494,26 @@ def _version_snapshot(core: list, deliv: list, version: str, now_ns: int, cost_m
     return {
         "version": version, "runs": len(runs), "shipped_prs": d["shipped_prs"], "merged_prs": d["merged_prs"],
         "escaped_defects": d["escaped_defects"], "first_push_green_rate": d["first_push_green_rate"],
-        "blocking_trees_p50": trees["p50"], "blocking_trees_max": trees["max"],
+        "first_push_green_sample": d["first_push_green_sample"], "blocking_trees_p50": trees["p50"], "blocking_trees_max": trees["max"],
         "timeout_rate": _rate(sum(1 for r in runs if r["body"].get("outcome") == "timeout"), len(runs)),
         "usd_per_merged_pr": _spend_metrics(vc, d["merged_prs"], cost_map)["usd_per_merged_pr"],
     }
 
 
+def _check_versions(versions: tuple | None) -> None:
+    if versions and (versions[0].startswith(versions[1]) or versions[1].startswith(versions[0])):
+        raise SwarmError("usage", "--compare-versions needs the beginnings of two versions, of which neither begins with the other: the same PRs "
+                         "would count for both of %r and %r" % versions)
+
+
 def _verdict(old: dict, new: dict) -> str:
-    """Whether to go back to the old version. For that one defect that got out is enough, and nothing else is before both have been
-    used for CANARY_PRS that were merged. That nobody knows whether they were green at once is no sign that they were."""
+    """Whether to go back to the old version. For that one defect that got out is enough, and nothing else is before both have been used for
+    CANARY_PRS that were merged, and it is known of MIN_GREEN_SAMPLE of each whether they were green at once: that nobody knows is no sign."""
     if new["escaped_defects"] > 0:
         return "ROLLBACK_RECOMMENDED"
-    before, after = old["first_push_green_rate"], new["first_push_green_rate"]
-    if min(old["merged_prs"], new["merged_prs"]) < CANARY_PRS or before is None or after is None:
+    if min(old["merged_prs"], new["merged_prs"]) < CANARY_PRS or min(old["first_push_green_sample"], new["first_push_green_sample"]) < MIN_GREEN_SAMPLE:
         return "INSUFFICIENT_DATA"
-    return "ROLLBACK_RECOMMENDED" if round(before - after, 4) > GREEN_DROP else "PROMOTE_ELIGIBLE"
+    return "ROLLBACK_RECOMMENDED" if round(old["first_push_green_rate"] - new["first_push_green_rate"], 4) > GREEN_DROP else "PROMOTE_ELIGIBLE"
 
 
 def _compare_versions(core: list, deliv: list, old_ver: str, new_ver: str, now_ns: int, cost_map: dict | None = None) -> dict:
@@ -526,6 +533,7 @@ def _window_delivery_receipts(deliv_all: list, win_cutoff: int) -> list:
 def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None = None) -> dict:
     """Compute full retro telemetry, union-window anomaly alerts, optional version comparison, and recommendations."""
     now = base.now_ns() if now_ns is None else now_ns
+    _check_versions(opts.compare_versions)
     raw = _collect_data(cwd, opts, settings)
     core_all, deliv_all = raw["core"], raw["delivery"]
     cost_map = _dedup_cost_map(core_all)

@@ -42,6 +42,8 @@ class Situation:
     codex_enabled: bool = False  # False when the settings say that Codex does not review, or it is not here
     worktree_id: str = ""  # of the worktree with this change, as an `implement` run there names it
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
+    landed_ns: dict = field(default_factory=dict)  # path: when the last receipt was written about work of any branch with it that the target has
+    high_risk_paths: tuple = ()  # globs of the target's .ahoo-swarm.json and of repos.json
     require_architect_for: dict | None = None  # optional target-branch policy from .ahoo-swarm.json
     design_links: list = field(default_factory=list)  # external design-links/*.json records
     design_cutoff: int = 0  # when the last receipt was written about work of this branch that the target has by now
@@ -84,15 +86,21 @@ class Lineage:
         self.authors = {family for run in self.started for family in run["body"]["authors"]} | ({"claude"} if self._is_implemented() else set())
         self.is_codex_revoked = is_revoked(situation.receipts, "codex")
 
-    def _is_implemented(self) -> bool:
-        """Whether an `implement` run wrote at this change, whatever --author says. Its receipt has no subject, so it is told by a file of the change
-        that it wrote, since the last delivery, in this worktree or for this branch by the word of its design."""
-        now, own, known = self.situation, {change["path"] for change in self.now["changed"]}, {r["id"] for r in self.all}
+    def runs_here(self) -> list:
+        """[(an `implement` run, the files of this change that it wrote)] since the last delivery of this branch. The receipt of a run has no
+        subject, so it is told by these files, and by this worktree or by the word of its design that it was for this branch."""
+        now, own = self.situation, {change["path"] for change in self.now["changed"]}
         cutoff = max((r["created_ns"] for r in now.receipts if r["id"] in now.delivered_ids), default=now.design_cutoff)
         named = {run.get("implement_run_id") for link in now.design_links for run in link.get("implement_links") or () if run.get("branch") == self.now["branch"]}
-        return any(r["id"] in known or (r["created_ns"] > cutoff and own.intersection(r["body"].get("changed_paths", ()))
-                                        and (r["id"] in named or r["body"].get("worktree_id") == now.worktree_id))
-                   for r in now.receipts if r["kind"] == "implement")
+        found = [(r, own.intersection(r["body"].get("changed_paths", ()))) for r in now.receipts if r["kind"] == "implement" and r["created_ns"] > cutoff]
+        return [(r, wrote) for r, wrote in found if wrote and (r["id"] in named or r["body"].get("worktree_id") == now.worktree_id)]
+
+    def _is_implemented(self) -> bool:
+        """Whether Claude wrote at this change by `implement`, whatever --author says. What a run wrote in a file is over as soon as the target
+        has later work with that file, of whatever branch: a checkout goes on to the next one, and what the run wrote went out with the last."""
+        landed = self.situation.landed_ns
+        return (any(r["kind"] == "implement" for r in self.all)
+                or any(r["created_ns"] > landed.get(path, 0) for r, wrote in self.runs_here() for path in wrote))
 
     def same_tree(self, receipt: dict) -> bool:
         return receipt["subject"]["head_tree"] == self.now["head_tree"]
@@ -136,7 +144,7 @@ class Lineage:
         if uid in self._let_go():
             return True
         # Also a run whose work the target has by now: that one is about another change, and the finding may still be about this one.
-        said, by = last_word(uid, raised, self.situation.receipts, self.authors)
+        said, by = last_word(uid, raised, self.situation.receipts, self.authors, self.now)
         return by is not None and closes(said, finding["file"], raised["subject"], by["subject"], self.now)
 
     def open_findings(self) -> list:
@@ -315,6 +323,12 @@ def _best(votes: list):
     return min(reversed(votes), key=lambda review: len(gaps_of(review["body"]))) if votes else None
 
 
+def gaps_by_vote(line: Lineage, risk: str) -> dict:
+    """{id of a review that is relied on: what it leaves open and nobody let go}"""
+    found = {vote["id"]: line.open_gaps(vote) for vote in line.votes(risk) if vote}
+    return {name: gaps for name, gaps in found.items() if gaps}
+
+
 def _review_holds(line: Lineage, risk: str):
     """What is missing of the votes, but for what the user has waived."""
     first, second = line.votes(risk)
@@ -327,9 +341,10 @@ def _review_holds(line: Lineage, risk: str):
     if risk == "high" and not second and not line.waived("second_family_missing"):
         yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models, that did not write it "
                                             "as long as such a one can look")
-    gaps = sorted({gap for vote in (first, second) if vote for gap in line.open_gaps(vote)})
-    if gaps:
-        yield Hold("coverage_gap", "the approval says nothing about: %s" % "; ".join(gaps), tuple(gaps))
+    by_vote = gaps_by_vote(line, risk)
+    if by_vote:
+        gaps = sorted({gap for own in by_vote.values() for gap in own})
+        yield Hold("coverage_gap", "the approval says nothing about: %s (%s)" % ("; ".join(gaps), ", ".join(by_vote)), tuple(gaps))
 
 
 def _notes_on_votes(line: Lineage, risk: str):

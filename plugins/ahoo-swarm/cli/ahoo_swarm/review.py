@@ -51,6 +51,7 @@ class Place:
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
+        now.landed_ns = _landed_ns(self.repo, now)
         _compare(self.repo, now)  # another run may have become the one that counts since the first look
         return now
 
@@ -63,15 +64,27 @@ def _new_modules(repo: gitio.Repo, subject: gitio.Subject) -> frozenset:
     return frozenset({risk.unit_of(p) for p in added} - base_units)
 
 
+def _landed_ns(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{path: when the last receipt was written about work with it that the target has by now}, on whatever branch that was. Git is asked only
+    when an `implement` run of this checkout may have written the change, and only about what came after that and has such a file."""
+    runs = policy.Lineage(situation).runs_here()
+    wrote, since = {path for _, paths in runs for path in paths}, min((run["created_ns"] for run, _ in runs), default=0)
+    later = [(r, wrote.intersection(change["path"] for change in r["subject"]["changed"]))
+             for r in situation.receipts if wrote and r["subject"] and r["created_ns"] > since]
+    landed = gitio.delivered(repo.root, situation.subject, [r for r, shared in later if shared])
+    return {path: r["created_ns"] for r, shared in later if r["id"] in landed for path in shared}  # they stand in the order of their writing
+
+
 def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> dict:
     """{family: (id of the blind review that its delta run may build on, lines changed since)}. Production counts, and whatever a rule of
-    risk.py names. A family without such a review is not there, nor one for which that cannot be counted in lines: a submodule is one line
-    wherever it lies. The two trees are compared: an amend may have left nothing else of the old state."""
+    risk.py or of the repository names. A family without such a review is not there, nor one for which that cannot be counted in lines: a
+    submodule is one line wherever it lies. The two trees are compared: an amend may have left nothing else of the old state."""
     line, found = policy.Lineage(situation), {}
     for family in policy.DELTA_EVIDENCE:
         anchor = line.blind_anchor(family)
         since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
-        counted = [c for c in since or () if risk.is_production(c.path) or risk.is_ruled(c.path) or SUBMODULE in (c.old_mode, c.new_mode)]
+        counted = [c for c in since or () if risk.is_production(c.path) or risk.is_ruled(c.path, situation.high_risk_paths)
+                   or SUBMODULE in (c.old_mode, c.new_mode)]
         if since is not None and not any(c.binary or SUBMODULE in (c.old_mode, c.new_mode) for c in counted):
             found[family] = anchor["id"], sum(c.added + c.deleted for c in counted)
     return found
@@ -109,11 +122,12 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
         codex_enabled=settings["codex"]["enabled"] and proc.find_binary("codex") is not None,
         worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16],
-        delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
+        delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
         change_stats=stats, new_modules=new_mods,
         non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
     )
+    now.landed_ns = _landed_ns(repo, now)
     _compare(repo, now)
     return now
 
@@ -204,10 +218,13 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
 
 
 def _admission(place: Place, body: dict):
-    """The same checks once more below the lock: another run may have raised the risk by now."""
+    """The same checks once more below the lock: another run may have raised the risk by now. That Claude wrote at the change by `implement` is
+    told by the worktree, so the receipt says it too: the commit may be looked at in another one next time."""
     def check(ledger):
         backend = body["backend"] if body["source"] == "cli" else None
         body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"])
+        if "claude" in policy.Lineage(place.situation).authors - set(body["authors"]):
+            body["authors"] = [*body["authors"], "claude"]
         if body["source"] == "cli":
             policy.check_not_revoked(ledger.receipts, body["backend"])
 

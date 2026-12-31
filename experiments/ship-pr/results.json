@@ -36,9 +36,9 @@
   },
   {
     "date": "2026-12-31",
-    "skill": "6237be92c9df",
+    "skill": "7f083c026375",
     "change": "owner",
-    "why": "Honest delivery metrics in ship-pr for ahoo-swarm v2: ship ends with an outcome sync of at most 15 seconds that never changes its result, first_push_green is true only when a check has passed and is asked about again for 24 hours after a merge with pending checks, failed checks are named, escaped defects alert however old they are until a root cause is recorded, unknown rates are null beside defect_label_coverage, recurring_gate_escape proposes a local gate, and --compare-versions gives a verdict from 10 merged PRs per version. Rules removed on purpose: the whole migrate command with migration.md, --apply and --force-remove-collab, because nothing of the plugin writes to .git/hooks any more; legacy_hook_active prints the one command that takes the old gate away.",
+    "why": "Honest delivery metrics in ship-pr for ahoo-swarm v2: ship ends with an outcome sync of at most 15 seconds that never changes its result, first_push_green is true only when a check has passed and is asked about again for 24 hours after a merge with pending checks, failed checks are named, escaped defects alert however old they are until a root cause is recorded, unknown rates are null beside defect_label_coverage, recurring_gate_escape looks at the gates of the final commit and proposes a local gate, and --compare-versions gives a verdict from 10 merged PRs and 5 known first_push_green per version and refuses two versions of which one begins with the other. Rules removed on purpose: the whole migrate command with migration.md, --apply and --force-remove-collab, because nothing of the plugin writes to .git/hooks any more; legacy_hook_active names the old gate that git would run, and has the user look into it before it is removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

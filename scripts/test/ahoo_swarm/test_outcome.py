@@ -233,10 +233,12 @@ class Later(OutcomeCase):
         self._write_shipped(self.shelf, self.place, pr_number=1, head_sha=self.sha)
         self.asked = 0
 
-    def sync(self, hours=1.0, state="MERGED", merged_at=merged_at, **checks):
-        """What a sync does so many hours after the merge, when the forge says this of the checks."""
+    def sync(self, hours=1.0, state="MERGED", merged_at=merged_at, meanwhile=None, **checks):
+        """What a sync does so many hours after the merge, when the forge says this of the checks, and takes its time until something is done."""
         def answer(number, _):
             self.asked += 1
+            if meanwhile:
+                meanwhile()
             facts = dict({"ci_real_failures": 0, "ci_cancelled": 0, "ci_pending": 0, "checks_known": True, "ci_passed": 1}, **checks)
             return forge.PrOutcomeInfo(number, state, self.sha, merged_at, 1, **facts)
 
@@ -245,6 +247,9 @@ class Later(OutcomeCase):
 
     def greens(self):
         return [r["body"]["first_push_green"] for r in outcome.load_delivery(self.shelf).of("outcome")]
+
+    def told(self):
+        return [(r["body"]["first_push_green"], r["body"]["ci_real_failures"]) for r in outcome.load_delivery(self.shelf).of("outcome")]
 
     def test_the_checks_were_not_done_yet(self):
         for unknown in ({"ci_pending": 2, "ci_passed": 0}, {"checks_known": False, "ci_real_failures": None, "ci_pending": None, "ci_passed": None}):
@@ -265,6 +270,32 @@ class Later(OutcomeCase):
         self.assertEqual((self.greens(), found["notes"]), ([None, False], ["PR #1 (github): failed checks: browsers, ci/other"]))
         last = outcome.load_delivery(self.shelf).of("outcome")[-1]["body"]
         self.assertEqual((last["ci_real_failures"], last["note"]), (2, "failed checks: browsers, ci/other"))
+
+    def test_a_pr_that_was_shipped_twice(self):
+        """That its first push did not do is known at once, but not yet how many checks fail in the end."""
+        self._write_shipped(self.shelf, self.place, pr_number=1, head_sha="f" * 40, first_ship=False)
+        for unknown in ({"ci_pending": 2}, {"ci_pending": 1, "ci_real_failures": 1}, {"checks_known": False, "ci_real_failures": None, "ci_pending": None, "ci_passed": None}):
+            self.sync(**unknown)
+            self.assertEqual(self.told(), [(False, None)], "said once, and not that none has failed")
+        found = self.sync(hours=2, ci_real_failures=2, failed_checks=("browsers", "ci/other"))
+        self.assertEqual((self.told(), found["notes"]), ([(False, None), (False, 2)], ["PR #1 (github): failed checks: browsers, ci/other"]))
+        self.assertEqual(outcome.load_delivery(self.shelf).of("outcome")[-1]["body"]["note"], "failed checks: browsers, ci/other")
+        self.asked = 0
+        self.assertEqual((self.sync(hours=3)["synced"], self.asked), (0, 0))
+
+    def test_a_slow_sync_takes_nothing_back(self):
+        """It has the word of the forge from when the checks still ran, and comes to write only when another one has written how they ended."""
+        failed = {"ci_real_failures": 1, "failed_checks": ("browsers",)}
+        found = self.sync(ci_pending=1, meanwhile=lambda: self.sync(**failed))
+        self.assertEqual((found["synced"], found["notes"], self.told()), (0, [], [(False, 1)]), "it knew of no outcome when it began")
+        self._write_shipped(self.shelf, self.place, pr_number=2, head_sha=self.sha)
+        self.sync(ci_pending=1)
+        self.assertEqual(self.sync(hours=2, ci_pending=1, meanwhile=lambda: self.sync(hours=2, **failed))["synced"], 0)
+        self.assertEqual(self.told()[1:], [(None, None), (False, 1)], "it knew of one that could still get better")
+        self._write_shipped(self.shelf, self.place, pr_number=3, head_sha=self.sha)
+        self.assertEqual(self.sync(meanwhile=self.sync)["synced"], 0)
+        self.assertEqual(self.told()[3:], [(True, 0)], "nor does it say the same twice")
+        self.assertEqual(outcome.load_delivery(self.shelf).corrupt, [])
 
     def test_a_day_later_nobody_asks_any_more(self):
         self.sync(ci_pending=1)

@@ -150,9 +150,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delt
    approves nothing. What is needed beside it may run at the same time:
    - **routine**: a blind `review` without `--delta`;
    - **high**: a second family (`blind-critic` or `--backend codex`). A clean CLI `--delta` run can stand in for a blind
-     review by its own family, Claude for the first vote or Codex for the second, when at most 400 lines of production or
-     risk-ruled code have changed since that family's last whole blind review. For both votes at once that goes only up to
-     10 lines: [all conditions](./references/high-risk.md#when-a-delta-run-is-enough). Otherwise run the blind `review` as
+     review by its own family, Claude for the first vote or Codex for the second, when at most 400 lines of production, or of
+     what a risk rule or `high_risk_paths` names, have changed since that family's last whole blind review. For both votes at
+     once that goes only up to 10 lines: [all conditions](./references/high-risk.md#when-a-delta-run-is-enough). Otherwise run the blind `review` as
      well, and always after `redesign_required` or a second round of findings.
 
 `verify` says whether that was enough. When it still says `review_missing` or `second_family_missing`, run a blind `review`
@@ -212,7 +212,7 @@ Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; dea
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
 | `review_missing` | Run a blind review of this very tree, on `routine` risk by a family that wrote none of it. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
 | `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
-| `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is |
+| `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is. At its end stand the ids of the approvals that leave it open, `r-…` |
 | `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared: show the user an entry for [`repos.json`](./references/workflow.md#gates-of-this-computer), or let them waive it with `--gate '*'` |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
 | `rework_cap` | Four states of this work had blocking findings. [When mending does not end](#when-mending-does-not-end) |
@@ -228,7 +228,7 @@ What nobody can mend, the user may let go. Say in the chat which hold it is and 
 Antigravity then asks the user about it, and that one answer counts: do not ask for a yes in the chat as well.
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --reason "the logo was looked at by hand"
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --review r-ID --reason "the logo was looked at by hand"
 ```
 
 Run it alone, with every word written out: no variable, and no `;`, `&&` or pipe around it. A hook of Antigravity knows the
@@ -241,9 +241,12 @@ other way.
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
 takes `--gate ID`, or `--gate '*'` for `no_base_gates`: with the quotes, or the shell puts the names of files there. A waiver
 of a gate survives target movement only when `merge_base` and gate config are unchanged and the new target commits touch none
-of this change's files; overlapping drift or a config change ends it. One of `coverage_gap` is for the gaps that `verify`
-names, and ends with a later approval that has a gap itself. When another gap comes up while the user is asked, nothing is
-waived: show it to them, and ask again.
+of this change's files; overlapping drift or a config change ends it.
+
+`coverage_gap` takes `--review r-ID`, once for each approval that `verify` names behind the gaps. Name only those whose gaps
+you have shown to the user: Antigravity asks before the command begins, so these names alone tell what the yes was about.
+When an approval with a gap that the call does not name has come in the meantime, nothing is waived: show the user that one
+too, and ask again. A later approval that has a gap itself ends the waiver.
 
 ## Never do
 

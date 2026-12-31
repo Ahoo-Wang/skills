@@ -41,7 +41,9 @@ delivery-quality pillars:
    skills: the CLI pins no model (`model` stays that of the program unless it is
    configured, `effort` defaults to `xhigh`).
    **Non-author review is enforced (`policy.py`):** `implement` receipts count
-   as `claude` authorship. `routine` risk needs one blind vote of a family that
+   as `claude` authorship, for each file until later work with it has landed on
+   the target, and a review writes that into its receipt for other worktrees.
+   `routine` risk needs one blind vote of a family that
    wrote nothing, or two distinct families when no such family can be reached.
    `high` risk needs Claude's blind CLI vote and a second family; one that wrote
    a part counts there only when no other can be reached, noted as
@@ -61,8 +63,9 @@ delivery-quality pillars:
    **Closing is enforced (`receipts.py`):** the strictest last word of any
    family on a tree wins (`open` > `withdrawn` > `fixed`, an unknown one is
    `open`), in whatever order parallel runs end. `critical`/`high` closes by the
-   family that raised it or by two others together, `withdrawn` only by the
-   former; `medium` by any non-author family. An unsound review
+   family that raised it or by two others together that are both right about the
+   current tree, `withdrawn` only by the former; `medium` by any non-author
+   family; `other` closes nothing. An unsound review
    (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's own file in
    `not_checkable`) closes no `critical`/`high` finding, approves nothing
    without a waiver of `coverage_gap`, and is no delta anchor; an unrelated
@@ -70,8 +73,9 @@ delivery-quality pillars:
    `policy/closing-v2` in `input_sha256`; receipts without it keep the older
    rules, so lanes survive an upgrade mid-flight.
    **High-risk rework:** two deltas do only up to 10 production or risk-ruled
-   lines since each anchor; otherwise one vote is a fresh whole blind one, and
-   after `redesign_required` or a second blocking round one by the CLI.
+   lines (`high_risk_paths` too) since each anchor; otherwise one vote is a
+   fresh whole blind one, and after `redesign_required` or a second blocking
+   round one by the CLI.
    Anti-churn rules, which the prompts and the critic ask of every reviewer: a
    blocker cites the invariant that it breaks; deliberate evasion of an advisory
    guard is `out_of_contract` (`minor`, no parser); from Round 2 on, a growing
@@ -114,17 +118,21 @@ delivery-quality pillars:
    serializes per target. Parallel lanes never wipe each other's confirmations or
    locks: `plugins/ahoo-swarm/hooks/confirm-hook.py` answers `swarm.py waive`
    with a pure `force_ask`, and writes and deletes no file. A waiver is recorded
-   as `method: tty` after a `[y/N]` at a terminal, else as `method: hook` within
-   an Antigravity conversation, and refused anywhere else.
+   as `method: hook` within an Antigravity conversation, where no terminal is
+   looked for, else as `method: tty` after a `[y/N]` at a terminal, and refused
+   anywhere else. In a conversation one of `coverage_gap` names with
+   `--review r-ID` each approval whose gaps the user was shown, and is refused
+   when another one with a gap has come since.
 5. **Clean atomic delivery:** Silent pre-push secret, private-data (live CLI
    relies on a user-configured private denylist file and warns while continuing
    with built-in secret and AI-attribution detectors when no denylist is
    present; zero-config private-data scanning is `target v2`), and
    AI-attribution scan, `merge-tree` conflict check, open-PR overlap check, and
    atomic compare-and-swap push. Nothing ever writes or deletes a hook of git:
-   `ship` reads `.git/hooks/pre-push`, and while the gate of `ahoo-claude-swarm`
-   stands there it fails with `legacy_hook_active` and the one command that
-   takes it away. After the `shipped` receipt `ship` runs `outcome sync` for at
+   `ship` reads the pre-push hook that git would run (`core.hooksPath` too), and
+   while that is the gate of `ahoo-claude-swarm` it fails with
+   `legacy_hook_active` and tells the user to look into it before they remove
+   it. After the `shipped` receipt `ship` runs `outcome sync` for at
    most 15 seconds (`AHOO_SWARM_SKIP_POST_SHIP_SYNC=1` skips it); no failure of
    that changes its exit code or receipt.
 6. **Lexicographic empirical self-iteration:** Judge strictly in order
@@ -139,11 +147,13 @@ delivery-quality pillars:
    What nobody knows is `null` and never a good rate: `first_push_green` is
    `true` only when a check passed, and `escaped_defect_rate` stands beside its
    `defect_label_coverage`. When `>= 2` of the last 20 merged PRs failed in CI
-   after their local gates had passed, `recurring_gate_escape` proposes a local
-   gate (promoting it by itself is `target v2`). `retro --compare-versions OLD
-   NEW` says `ROLLBACK_RECOMMENDED` on any escaped defect of the new version,
-   `INSUFFICIENT_DATA` below 10 merged PRs of each, and then goes by a drop of
-   more than 5 points in the first-push green rate; it changes no version.
+   after local gates had passed on their final commit, `recurring_gate_escape`
+   proposes a local gate (promoting it by itself is `target v2`).
+   `retro --compare-versions OLD NEW` says `ROLLBACK_RECOMMENDED` on any escaped
+   defect of the new version, `INSUFFICIENT_DATA` below 10 merged PRs or 5 known
+   first-push results of each, and then goes by a drop of more than 5 points in
+   the first-push green rate; it refuses versions of which one begins with the
+   other, and changes no version.
 
 **When two things cannot both be had**, the upper one wins: (1) irreversible
 harm (published secrets/private names, silently overwriting unseen remote

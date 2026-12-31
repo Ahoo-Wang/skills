@@ -75,6 +75,7 @@ def _parsers() -> dict:
     add("--reason", required=True)
     add("--finding", action="append", default=[], metavar="UID")
     add("--gate", action="append", default=[], metavar="ID")
+    add("--review", action="append", default=[], metavar="r-ID", help="an approval whose gaps the user was shown, for coverage_gap")
     parsers["main-broken"].add_argument("action", choices=("arm", "clear", "status"))
     parsers["main-broken"].add_argument("--reason")
     ship_cli.configure_parsers(parsers)
@@ -237,7 +238,7 @@ def _verify(args) -> tuple:
 def _waive(args) -> tuple:
     place = _look(_place(args.worktree), args)
     return "recorded", waive.waive(
-        place.store, place.situation, place.learn, args.argv, os.getcwd(), args.hold, args.reason, args.finding, args.gate), None
+        place.store, place.situation, place.learn, args.argv, os.getcwd(), args.hold, args.reason, args.finding, args.gate, args.review), None
 
 
 def _main_broken(args) -> tuple:

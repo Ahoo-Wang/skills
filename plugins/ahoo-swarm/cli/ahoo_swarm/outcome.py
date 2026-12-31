@@ -3,10 +3,12 @@ from __future__ import annotations
 # `receipts/`, sharing its exclusive lock, canonical digest, and durable write guarantees.
 
 import fcntl
+import functools
 import os
 import re
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 from ahoo_swarm import base, forge, gitio, receipts, schema
 from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir
@@ -17,6 +19,7 @@ SCHEMAS = {"shipped": "shipped.schema.json", "outcome": "outcome.schema.json"}
 FILE_NAME = re.compile(r"(\d{20})-(shipped|outcome)-([po]-[0-9a-f]{16})\.json\Z")
 MERGED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-]\d\d):(\d\d))\Z")
 GRACE_NS = 24 * 3600 * 10**9  # how long after a merge its checks may still end
+BY_CHECKS = ("first_push_green", "ci_real_failures")  # what an outcome can say only when these are done, None until then
 
 
 @dataclass
@@ -96,11 +99,14 @@ def load_delivery(store: receipts.Store) -> DeliveryLedger:
         return _load_unlocked(store)
 
 
-def append_delivery(store: receipts.Store, kind: str, subject: dict | None, body: dict) -> str:
-    """Append an immutable `shipped` or `outcome` receipt under the repository lock."""
+def append_delivery(store: receipts.Store, kind: str, subject: dict | None, body: dict, is_wanted: Callable | None = None) -> str | None:
+    """Append an immutable `shipped` or `outcome` receipt under the repository lock. None, and nothing is written, when `is_wanted` says no
+    to the receipts that are there by then."""
     if kind not in SCHEMAS:
         raise SwarmError("internal", "unknown delivery receipt kind: %s" % kind)
     with store.locked(fcntl.LOCK_EX):
+        if is_wanted and not is_wanted(_load_unlocked(store)):
+            return None
         folder = private_dir(delivery_dir(store))
         names = [n for n in _listed(folder) if n.endswith(".json") and not n.startswith(".")]
         times = [int(m.group(1)) for m in map(FILE_NAME.match, names) if m]
@@ -144,13 +150,14 @@ def _build_forge_outcome(key: tuple, group: list, info: forge.PrOutcomeInfo) -> 
     updates = sum(1 for prev, curr in zip(group, group[1:]) if prev["body"]["head_sha"] != curr["body"]["head_sha"])
     first_commits = len((first.get("subject") or {}).get("commits") or ())
     post_open = max(0, info.commit_count - first_commits) if info.commit_count is not None else None
+    is_running = terminal == "merged" and (not info.checks_known or (info.ci_pending or 0) > 0)  # then nobody knows how many will fail
     return {
         "source": "forge", "enrichment": False, "forge": forge_name, "forge_repo": forge_repo,
         "pr_number": pr_number, "shipped_receipt_ids": [r["id"] for r in group],
         "terminal_state": terminal, "merged_at": info.merged_at, "first_ship_sha": first_sha,
         "final_head_sha": info.head_sha or None, "first_ship_sha_matched": matched,
         "ship_update_count": updates, "post_open_commits": post_open,
-        "ci_real_failures": info.ci_real_failures, "ci_cancelled": info.ci_cancelled,
+        "ci_real_failures": None if is_running else info.ci_real_failures, "ci_cancelled": info.ci_cancelled,
         "first_push_green": _first_push_green(terminal, matched, updates, post_open, info),
         "escaped_defect": None, "root_cause": None,
         "note": "failed checks: " + ", ".join(info.failed_checks[:20]) if info.failed_checks else None,
@@ -172,7 +179,23 @@ def _merged_ns(receipt: dict) -> int:
 def _is_final(receipt: dict) -> bool:
     """Whether nothing more is to be learnt of a PR that has ended. One that was merged before its checks were done gets their answer later."""
     body = receipt["body"]
-    return body["terminal_state"] != "merged" or body["first_push_green"] is not None or base.now_ns() - _merged_ns(receipt) > GRACE_NS
+    is_told = all(body[name] is not None for name in BY_CHECKS)
+    return body["terminal_state"] != "merged" or is_told or base.now_ns() - _merged_ns(receipt) > GRACE_NS
+
+
+def _ended(ledger: DeliveryLedger) -> dict:
+    """{PR: the last receipt of the forge about its end}"""
+    return {_pr_key(r): r for r in ledger.of("outcome") if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")}
+
+
+def _is_news(key: tuple, body: dict, ledger: DeliveryLedger) -> bool:
+    """Whether an outcome says more of a PR than its last receipt. Another sync may have written that while this one asked the forge, so what is
+    known by now is never taken back."""
+    known = _ended(ledger).get(key)
+    if known is None:
+        return True
+    is_new = {name: known["body"][name] is None for name in BY_CHECKS if (known["body"][name] is None) != (body[name] is None)}
+    return body["terminal_state"] == "merged" and bool(is_new) and all(is_new.values())
 
 
 def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge | None = None,
@@ -185,7 +208,7 @@ def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge 
     grouped: dict = {}
     for receipt in ledger.of("shipped"):
         grouped.setdefault(_pr_key(receipt), []).append(receipt)
-    ended = {_pr_key(r): r for r in ledger.of("outcome") if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")}
+    ended = _ended(ledger)
     adapters, written, errors, open_prs, notes = {}, [], [], [], []
     for key, group in ((key, group) for key, group in grouped.items() if key not in ended or not _is_final(ended[key])):
         forge_name, forge_repo, pr_number = key
@@ -196,12 +219,13 @@ def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge 
             errors.append("PR #%d (%s): %s" % (pr_number, forge_name, error))
             continue
         body = _build_forge_outcome(key, group, info)
-        if key in ended and (info.state != "MERGED" or body["first_push_green"] is None):
-            continue  # nothing new
-        if info.state == "OPEN":
+        if info.state == "OPEN" and key not in ended:
             open_prs.append((store.repo_id, *key))
             continue
-        written.append(append_delivery(store, "outcome", None, body))
+        path = append_delivery(store, "outcome", None, body, functools.partial(_is_news, key, body))
+        if path is None:
+            continue
+        written.append(path)
         notes += ["PR #%d (%s): %s" % (pr_number, forge_name, body["note"])] if body["note"] else []
     return {"synced": len(written), "already_terminal": len(ended), "still_open": len(open_prs),
             "open_prs": open_prs, "receipts": written, "errors": errors, "notes": notes}

@@ -60,8 +60,11 @@ One JSON object of this form:
   concurrency corrupts are at least `high`, whether `traced` or `suspected`.
 - `critical` and `high` always block the change. `medium` blocks only when it is `traced`; one that is `suspected` is
   advice. `minor` never blocks.
-- With a finding that blocks the verdict is `changes_requested`, or `redesign_required` when mending single findings cannot
-  save the approach. With none it is `approved`, and what you found still goes into `findings`.
+- **First look at how a fix has grown:** when the change shows that it was mended before (round 2 or later), and that added
+  more than 100 net lines of production code, or a parser, a grammar or a table of options, the verdict is
+  `redesign_required`, even when no other finding blocks. This goes before the next rule.
+- Else, with a finding that blocks the verdict is `changes_requested`, or `redesign_required` when mending single findings
+  cannot save the approach. With none it is `approved`, and what you found still goes into `findings`.
 - `counterexample` is the case that fails. `fix_guidance` says what would have to hold, not only which line to change.
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.
 - `not_checked` names what you could not judge, with `material: true` when a defect there could block.

@@ -14,7 +14,7 @@ from unittest import mock
 
 from _support import CLI, CONFIG, CONVERSATION, PLUGIN, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
 
-from ahoo_swarm import backends, base, cli, config, doctor, gitio, proc, review, view
+from ahoo_swarm import backends, base, cli, config, doctor, gitio, policy, proc, review, view
 from ahoo_swarm.backends import claude as claude_code, codex_app_server
 from ahoo_swarm.receipts import CLOSING_RULES, Store
 
@@ -458,6 +458,23 @@ class Delta(RepoCase):
         self.commit("picture", {"schemas/shape.png": b"\x89PNG\0"})
         self.assertIsNone(self.span(), "a picture has no lines, and here it would have to be counted")
 
+    def test_what_the_repository_names_is_counted_too(self):
+        """A document or a test in high_risk_paths, those of the target and those of this computer. Two delta runs do without a blind one
+        up to policy.SMALL_REWORK lines, so what is left out here would go unseen."""
+        anchor = self.blind()
+        self.commit("words", {"AGENTS.md": "w\n" * 4, "tests/Shape/test_a.py": "x = 1\n" * 6, "docs/b.md": "w\n" * 900})
+        self.assertEqual(self.span(), (anchor, 0), "nobody has named them")
+        self.on_target({".ahoo-swarm.json": json.dumps(dict(json.loads(GATES[".ahoo-swarm.json"]), high_risk_paths=["AGENTS.md"]))})
+        self.assertEqual(self.span(), (anchor, 4))
+        self.local_settings(high_risk_paths=["tests/shape/**"])
+        self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK))
+        self.commit("one more", {"AGENTS.md": "w\n" * 5})
+        self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK + 1))
+        self.commit("elsewhere", {"docs/logo.png": b"\x89PNG\0"})
+        self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK + 1), "a picture that nobody has named")
+        self.commit("picture", {"tests/Shape/logo.png": b"\x89PNG\0"})
+        self.assertIsNone(self.span(), "it has no lines, so this is no small rework, and none of 400 lines either")
+
     def test_what_nobody_can_count_in_lines(self):
         self.assertIsNone(self.span(), "there is no blind review yet")
         anchor, reviewed = self.blind(), self.git("rev-parse", "HEAD")
@@ -488,6 +505,81 @@ class Delta(RepoCase):
         self.assertEqual(place.situation.delta_spans, {"claude": (anchor, 10)})
         later = self.blind()
         self.assertEqual(place.learn(place.store.load()).delta_spans, {"claude": (later, 0)})
+
+
+class Implemented(RepoCase):
+    """What `implement` wrote in a checkout is of Claude, in the change that it was written for and in no other."""
+
+    NEXT = {"GIT_AUTHOR_DATE": "2026-02-03T04:05:06Z"}  # another date, or git could not tell this commit from the one of the setup
+
+    def setUp(self):
+        super().setUp()
+        self.trust()
+        self.fake_claude()
+
+    def wrote(self, *paths):
+        """The receipt of a run in the checkout of the test."""
+        Store(REPO_ID).append("implement", None, {
+            "backend": "claude", "destination": "anthropic:signed-in", "requested_model": "opus", "requested_effort": "high",
+            "observed_model": "claude-opus-5-6", "observed_effort": "high", "timeout_sec": 60, "outcome": "ok", "reasons": [], "session_id": None,
+            "continued_from": None, "continuation_index": 0, "contract_sha256": "b" * 64, "worktree_id": base.sha256(os.path.realpath(self.repo).encode())[:16],
+            "scope_violated": False, "violating_paths": [], "changed_paths": list(paths), "applied_operations": [], "cost_usd": 1.0, "usage": None,
+            "duration_ms": 1, "cleanup": "confirmed", "log_path": None})
+
+    def situation(self, cwd=None):
+        repo = gitio.open_repo(cwd or self.repo)
+        return review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
+
+    def authors(self, cwd=None):
+        return policy.Lineage(self.situation(cwd)).authors
+
+    def test_the_next_branch_of_the_same_checkout(self):
+        """The first one goes to the target by a squash. What was written there is no part of what somebody else writes in the same file later."""
+        self.wrote("src/app.py", "src/z.py")
+        self.assertEqual(self.authors(), {"claude"})
+        self.ok("review", "--author", "gemini")
+        self.assertIn("(claude, gemini did)", self.ok("verify", code=20).out)
+        self.git("checkout", "-q", "-b", "feat/y", "origin/main")
+        self.commit("next", {"src/app.py": "def one():\n    return 3\n"}, **self.NEXT)
+        self.assertEqual(self.authors(), {"claude"}, "nobody knows yet for which of the two that was")
+        self.on_target(self.change)
+        found = self.situation()
+        self.assertEqual((found.delivered_ids, list(found.landed_ns)), (frozenset(), ["src/app.py"]), "nothing of that is about this branch")
+        self.assertEqual(self.authors(), set())
+        self.ok("review", "--author", "gemini")
+        self.assertEqual(self.receipts().of("started")[-1]["body"]["authors"], ["gemini"])
+        self.ok("verify")
+        self.commit("more", {"src/z.py": "z = 1\n"}, **self.NEXT)
+        self.assertIn("claude", self.authors(), "of this file nothing has landed")
+        self.commit("back", {"src/z.py": None}, **self.NEXT)
+        self.assertEqual(self.authors(), {"gemini"})
+        self.wrote("src/app.py")
+        self.assertEqual(self.authors(), {"claude", "gemini"}, "now it has written here too")
+
+    def test_what_a_sibling_has_delivered_ends_nothing(self):
+        """It has another file, and its work has nothing to do with what was written here."""
+        self.wrote("src/app.py")
+        lane = os.path.join(self.tmp, "lane")
+        self.git("worktree", "add", "-q", "-b", "feat/y", lane, "origin/main")
+        self.put(os.path.join(lane, "src/b.py"), "b = 1\n")
+        self.git("add", "-A", cwd=lane)
+        self.git("commit", "-q", "-m", "lane", cwd=lane, **self.NEXT)
+        self.ok("review", "--author", "gemini", cwd=lane)
+        self.on_target({"src/b.py": "b = 1\n"})
+        self.assertEqual((self.authors(), self.situation().landed_ns), ({"claude"}, {}))
+
+    def test_the_same_commit_in_another_worktree(self):
+        """A run tells no more than where it was. The review that comes after it says for the commit who wrote that."""
+        self.wrote("src/app.py")
+        lane = os.path.join(self.tmp, "lane")
+        self.git("worktree", "add", "-q", "--detach", lane, "feat/x")
+        self.assertEqual(self.authors(lane), set())
+        for number, how in enumerate(((), ("--export-view",)), 1):
+            self.ok("review", "--author", "gemini", *how)
+            started = self.receipts().of("started")
+            self.assertEqual([run["body"]["authors"] for run in started], [["gemini", "claude"]] * number, "said once, by the CLI and the host alike")
+        self.assertEqual(self.authors(lane), {"claude", "gemini"})
+        self.assertIn("review_missing", self.ok("verify", code=20, cwd=lane).out)
 
 
 class Endings(RepoCase):
