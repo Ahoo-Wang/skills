@@ -1146,6 +1146,29 @@ class WorkTests(sup.RepoCase):
                 ran = self.swarm(*command)
                 self.assertEqual((ran.code, ran.error), (70 if error else 0, error), (command[0], scenario, str(ran)))
 
+    def test_settings_that_lie_where_claude_would_run_stop_it_before_it_begins(self):
+        from ahoo_swarm import config, gitio, proc, receipts, work, work_ops
+        self.trust()
+        self.fake_work_claude(text="ok")
+        implement, inside = self.implement("src/"), os.path.join(self.repo, "cfg")
+        architect = ("architect", "--prompt", implement[4])
+        store = receipts.Store(sup.REPO_ID)
+        call = (gitio.open_repo(self.repo), store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]),
+                config.Routing("anthropic:signed-in", {}))
+        for folder in (inside, self.repo, "cfg"):
+            with sup.environment(CLAUDE_CONFIG_DIR=folder), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
+                self.assertRaisesCode("config_invalid", work.run_implement, *call)
+            self.assertEqual((stream.mock_calls, capture.mock_calls), ([], []), "not even its version was asked for")
+        # The snapshot of architect lies elsewhere, so that only a relative path leads into it.
+        for command, folder in ((implement, inside), (implement, "cfg"), (architect, "cfg")):
+            ran = self.swarm(*command, CLAUDE_CONFIG_DIR=folder)
+            self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (command[0], folder, str(ran)))
+            self.assertDone(ran)
+        self.assertEqual((self.calls(), work_ops.load_work_runs(store)), ([], []), "nothing was spent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.ok(*architect, CLAUDE_CONFIG_DIR=inside)
+        self.ok(*implement)
+
 
 class SpilledTests(sup.TempCase):
     """What Claude Code laid aside for a session that works: its own files may be opened with Read, and nothing else."""
@@ -1162,7 +1185,7 @@ class SpilledTests(sup.TempCase):
         self.own = os.path.join(self.project, "sess-1", "tool-results")
         self.place = self.put(os.path.join(self.own, "toolu_abc123.txt"), "x\n")
 
-    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1", said=None, by=("Grep", {"pattern": "x"})):
+    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1", said=None, by=("Grep", {"pattern": "x", "path": "src"})):
         """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it, and `said` is
         what a call before that one gave back, which was made `by` this."""
         found = self.problems(place, name, key, session, later, said, by)
@@ -1270,6 +1293,18 @@ class SpilledTests(sup.TempCase):
                     self.assertEqual(work._check_write_target(place, self.root), (False, ()), place)
                 for place in ("src/a.py", "cfg/projects2/new.txt", "projects/new.txt"):
                     self.assertEqual(self.isolation(place, name=name), [], place)
+
+    def test_a_search_that_has_the_settings_below_it(self):
+        """It would bring back what other sessions were given, whatever its pattern says."""
+        for folder in (os.path.join(self.root, "cfg"), "cfg"):
+            for self.ephemeral in (False, True):
+                with sup.environment(CLAUDE_CONFIG_DIR=folder):
+                    for name, given, shown in (
+                        ("Grep", {"path": "cfg", "pattern": "."}, "cfg"), ("Grep", {"pattern": "."}, self.root),
+                        ("Glob", {"pattern": "{cfg/projects,src}/**"}, "{cfg/projects,src}/**"), ("Glob", {"pattern": "cfg/p*/**"}, "cfg/p*/**"),
+                    ):
+                        self.assertEqual(self.isolation("src/a.py", by=(name, given)), ["read escaped workspace: %s %s" % (name, shown)], (folder, given))
+                    self.assertEqual(self.isolation("src/a.py", by=("Grep", {"path": "src", "pattern": "."})), [], folder)
 
     def test_what_belongs_to_nobody_or_to_another_session(self):
         self.assertEscapes(self.place, session=None, later=None)

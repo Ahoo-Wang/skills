@@ -515,6 +515,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     view.sweep()
     lease = view.Lease(run_id)
     try:
+        claude_backend.check_settings_root(lease.path)
         subject, index = _architect_snapshot(repo, order, lease.path, run_id, settings, inputs, place["head_sha"])
         if subject is not None:
             place = {key: subject.data[key] for key in place}  # the state that is in the snapshot
@@ -956,6 +957,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
 def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
                   routing: config.Routing) -> tuple:
     """Run contract-scoped Claude implement (acceptEdits, no Bash) with exclusive worktree lock & crash-safe start record."""
+    claude_backend.check_settings_root(repo.root)
     wt_id = _worktree_id(repo.root)
     with _worktree_lock(store, wt_id):
         return _execute_implement_locked(repo, store, settings, order, routing, wt_id)

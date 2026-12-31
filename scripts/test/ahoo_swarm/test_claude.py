@@ -320,7 +320,7 @@ class Spilled(Stream):
     def says(self, text, use=None, error=False, **event):
         """Something to do before a look: a call gives this back, in an event that has these keys."""
         def act():
-            self.give(use or self.use("Grep", pattern="x"), text, error=error)
+            self.give(use or self.use("Grep", pattern="x", path="files"), text, error=error)
             self.events[-1].update(event)
         return act
 
@@ -463,15 +463,52 @@ class Spilled(Stream):
                                      ("Glob", "path", folder), ("Glob", "path", self.projects), ("Glob", "pattern", below + "/*"),
                                      ("Glob", "pattern", "cfg/projects/**"), ("Glob", "pattern", "cfg/pro\\jects/*/s/tool-results/*")):
                 self.assertEqual(self.look(place, tool, key), ["isolation_violation"], (tool, key, place))
-        self.assertEqual(self.call_glob("projects/**", "cfg"), ["isolation_violation"])
-        self.assertEqual(self.call_glob("projects/**", "files"), [])
-        self.assertEqual(self.look("**/*.py", "Glob", "pattern"), [])
+        self.assertEqual(self.search("Glob", pattern="projects/**", path="cfg"), ["isolation_violation"])
+        self.assertEqual(self.search("Glob", pattern="projects/**", path="files"), [])
 
-    def call_glob(self, pattern, place):
-        """The problems of a run that has looked for a pattern below a place."""
-        self.look("*", "Glob", "pattern")
-        self.events[-3]["message"]["content"][1]["input"] = {"pattern": pattern, "path": place}
+    def search(self, name, **given):
+        """The problems of a run that has read everything, and has searched once besides."""
+        self.events = []
+        self.start()
+        self.read("diffs/0001.patch")
+        self.give(self.use(name, **given), "1\tx")
+        self.end()
         return self.codes()
+
+    def test_a_search_that_has_what_sessions_were_given_below_it(self):
+        """Where it begins decides, and not its pattern: what {a,b} or p* brings back is not worked out here."""
+        self.settle("cfg")
+        searches = (
+            ("Grep", {"path": "cfg", "pattern": "."}, "cfg"), ("Grep", {"path": "CFG/", "pattern": "."}, "CFG/"),
+            ("Grep", {"path": "src/../cfg", "pattern": "."}, "src/../cfg"), ("Grep", {"path": self.folder, "pattern": "."}, self.folder),
+            ("Grep", {"path": ".", "pattern": "."}, "."), ("Grep", {"path": self.view, "pattern": "."}, self.view),
+            ("Grep", {"pattern": "."}, self.view), ("Grep", {"path": "", "pattern": "."}, self.view),
+            ("Grep", {"pattern": ".", "glob": "src/**"}, "src/**"), ("Glob", {"pattern": "**/*.py"}, "**/*.py"),
+            ("Glob", {"pattern": "{cfg/projects,src}/**"}, "{cfg/projects,src}/**"), ("Glob", {"pattern": "cfg/p*/**"}, "cfg/p*/**"),
+            ("Glob", {"path": "cfg", "pattern": "p*/**"}, "cfg"),
+        )
+        for folder in (self.folder, "cfg", "./cfg/"):
+            with environment(CLAUDE_CONFIG_DIR=folder):
+                for name, given, shown in searches:
+                    self.assertEqual(claude._stray(name, given, self.view), shown, (folder, name, given))
+                    self.assertEqual(self.search(name, **given), ["isolation_violation"], (folder, name, given))
+                    self.assertEqual(self.result().problems[0][1], "it looked outside of the snapshot: %s %s" % (name, shown))
+                for name, given in (("Grep", {"path": "src", "pattern": "."}), ("Grep", {"path": "cfg/projects2", "pattern": "."}),
+                                    ("Grep", {"path": "projects", "pattern": "."}), ("Glob", {"path": "src", "pattern": "{a,b}/p*/**"})):
+                    self.assertIsNone(claude._stray(name, given, self.view), (folder, name, given))
+                    self.assertEqual(self.search(name, **given), [], (folder, name, given))
+        with environment(CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "else")):
+            for name, given, _ in searches:
+                self.assertEqual(self.search(name, **given), [], (name, given))
+
+    def test_a_search_behind_a_link_that_leads_above_what_sessions_were_given(self):
+        os.makedirs(os.path.join(self.view, "files"))
+        for link, target, codes in (("settings", self.folder, ["isolation_violation"]), ("home", self.home, ["isolation_violation"]),
+                                    ("top", "/", ["isolation_violation"]), ("near", os.path.join(self.view, "files"), [])):
+            os.symlink(target, os.path.join(self.view, link))
+            for name, given in (("Grep", {"pattern": "x", "path": link}), ("Grep", {"pattern": "x", "glob": link + "/p*"}),
+                                ("Glob", {"pattern": "*", "path": link}), ("Glob", {"pattern": link + "/**"})):
+                self.assertEqual(self.search(name, **given), codes, (link, name, given))
 
     def test_a_link_in_the_snapshot_that_leads_to_what_sessions_were_given(self):
         os.makedirs(self.view)
@@ -870,6 +907,21 @@ class Launch(TempCase):
     def test_what_was_asked_for(self):
         _, spec = self.spec("signed-in", model="opus", effort="high", max_usd=2.5)
         self.assertEqual(spec.argv[-6:], ["--model", "opus", "--effort", "high", "--max-budget-usd", "2.5"])
+
+    def test_settings_that_lie_where_it_would_run(self):
+        """Every search of the whole would be a violation there, so nothing is begun that would only be thrown away."""
+        binary, view, link = self.put("bin/claude", "#!/bin/sh\n", 0o755), os.path.join(self.tmp, "view"), os.path.join(self.tmp, "link")
+        os.mkdir(view)
+        os.symlink(view, link)
+        settings, routing = self.routed("signed-in")
+        request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
+        for folder in (os.path.join(view, "cfg"), os.path.join(view, "a/b/"), view, os.path.join(link, "cfg"), "cfg", "./cfg/", "."):
+            with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
+                error = self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                self.assertIn("move CLAUDE_CONFIG_DIR outside the repository", str(error), folder)
+        for folder in (os.path.join(self.tmp, "cfg"), view + "2", "../cfg"):
+            with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
+                self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, folder)
 
     def test_what_the_process_gets_to_see(self):
         _, spec = self.spec("api", env={"ANTHROPIC_API_KEY": "k"})
