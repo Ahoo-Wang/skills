@@ -191,6 +191,10 @@ class Lineage:
 
         return [review for review in self.approvals() if fits(review)]
 
+    def _whole_first_votes(self) -> list:
+        """Those of Claude Code on high risk that saw all of the change, beside which a delta run of Codex can stand."""
+        return [vote for vote in self.first_votes("high") if vote["body"]["family"] == "claude" and self._approves(vote, partial=False)]
+
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""
         return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._codex_allowed(r)]
@@ -207,9 +211,10 @@ class Lineage:
         return last if last and self._is_whole(last) and last["body"]["outcome"] != "redesign_required" else None
 
     def _is_near(self, family: str | None) -> bool:
-        """Whether so little has changed since the blind review of a family that its delta run can be a vote."""
+        """Whether so little has changed since the blind review of a family that its delta run can be a vote. Who may not go where that
+        review was made has none to build on."""
         anchor, (counted_from, lines) = self.blind_anchor(family), self.situation.delta_spans.get(family, (None, 0))
-        return anchor is not None and anchor["id"] == counted_from and lines <= risk_mod.MAX_LINES
+        return anchor is not None and anchor["id"] == counted_from and lines <= risk_mod.MAX_LINES and self._codex_allowed(anchor)
 
     def _settles(self, review: dict, family: str) -> bool:
         """Whether a delta run of a family approves this very tree, and all of the change, without a gap. No waiver stands in for that, and
@@ -220,27 +225,26 @@ class Lineage:
         return is_clean and is_full and self._started_ns(review) > self._rework_ns() and self._codex_allowed(review)
 
     def settling_votes(self, family: str | None) -> list:
-        """The delta runs of a family that can be a vote on high risk, each beside one of another family. Who may not go where the blind
-        review was made has none to build on."""
-        if not self._is_near(family) or not self._codex_allowed(self.blind_anchor(family)):
-            return []
-        return [review for review in self.reviews if self._settles(review, family)]
+        """The delta runs of a family that can be a vote on high risk, each beside one of another family."""
+        return [review for review in self.reviews if self._settles(review, family)] if self._is_near(family) else []
 
     def awaits_delta(self, family: str | None) -> bool:
-        """Whether a delta run of a family could give a vote that this tree does not have yet, also when nothing is open any more."""
-        return self.risk()[0] == "high" and self._is_near(family) and not self.settling_votes(family)
+        """Whether a delta run of a family could give a vote that this tree does not have yet, also when nothing is open any more. Where a
+        blind one of the whole change has the place already, votes() would not ask for it."""
+        has_blind = self._whole_first_votes() if family == "claude" else self._whole_second_votes("claude")
+        return self.risk()[0] == "high" and self._is_near(family) and not (has_blind or self.settling_votes(family) or self.is_settled("high"))
 
     def _is_redesigned(self) -> bool:
-        """Whether anybody who looked blindly, the host too, has wanted another approach since the older of the reviews that delta runs
-        build on. Two of these runs would then be all that has seen the new one."""
+        """Whether anybody who looked blindly, the host too, has said since the older of the reviews that delta runs build on began that it
+        wants another approach. When it began to look itself does not matter: that review did not know of it. Two of these runs would
+        then be all that has seen the new one."""
         since = min((self._started_ns(anchor) for anchor in map(self.blind_anchor, DELTA_EVIDENCE) if anchor), default=0)
-        return any((r["body"]["mode"], r["body"]["outcome"]) == ("blind", "redesign_required") and self._started_ns(r) > since for r in self.reviews)
+        return any((r["body"]["mode"], r["body"]["outcome"]) == ("blind", "redesign_required") and r["created_ns"] > since for r in self.reviews)
 
     def _pair_with_delta(self) -> tuple | None:
         """The votes when a delta run has to stand for one or for both, or None. One of Codex can only be the second: what it read is told
         by its commands, and not known for certain. Each of the two has seen all of the change, also when the user has let a part go."""
-        first = [vote for vote in self.first_votes("high") if vote["body"]["family"] == "claude" and self._approves(vote, partial=False)]
-        second = self.settling_votes("openai")
+        first, second = self._whole_first_votes(), self.settling_votes("openai")
         if not first:
             first = self.settling_votes("claude")
             second = self._whole_second_votes("claude") or ([] if self._is_redesigned() else second)

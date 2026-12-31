@@ -403,8 +403,8 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
     for note in policy.oversized_notes(place.situation):
         say("ahoo-swarm: warning: " + note)
     risk = policy.prelaunch(place.situation, "cli", backend=order.backend, mode=order.mode)
-    prior = policy.to_recheck(place.situation, "cli", order.backend) if order.mode == "delta" else []
     place.check_consent(order.backend, routing.destination)
+    prior = policy.to_recheck(place.situation, "cli", order.backend) if order.mode == "delta" else []
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
         backend.probe(backend_cfg, routing, folder)
     if gitio.dirt(place.repo.root):

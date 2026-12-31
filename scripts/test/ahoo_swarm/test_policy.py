@@ -579,6 +579,38 @@ class SecondDelta(unittest.TestCase):
             history, anchors, _ = self.reworked(besides=dict(wanted, **more))
             self.assertEqual(self.held(history, anchors), [], more)
 
+    def overlapping(self, at):
+        """The host begins to look at tree 1 before Claude Code and Codex do, and wants another approach after so many steps of these two:
+        each of them begins, and then each of them ends. In tree 2 a delta run of each settles it all. (history, both reviews of tree 1)"""
+        history, runs, made = History(), {}, {}
+        looks = {"host": {"source": "host", "outcome": "redesign_required", "findings": [finding("R1")]},
+                 "claude": {"outcome": "changes_requested", "findings": [finding()]}, "codex": self.CODEX}
+
+        def begin(name):
+            place = "openai:signed-in" if name == "codex" else "anthropic:signed-in"
+            runs[name] = history.start(subject(1), looks[name].get("source", "cli"), backend=name, destination=place)
+
+        def end(name):
+            made[name] = history.review(subject(1), run_id=runs[name]["id"], **looks[name])
+
+        steps = [(begin, "claude"), (begin, "codex"), (end, "claude"), (end, "codex")]
+        steps.insert(at, (end, "host"))
+        for step, name in [(begin, "host"), *steps]:
+            step(name)
+        settled = {entry["uid"]: "fixed" for review in made.values() for entry in review["body"]["finding_index"]}
+        history.review(subject(2), mode="delta", dispositions=settled)
+        self.codex(history, subject(2), mode="delta", dispositions=settled)
+        history.gate(subject(2))
+        return history, (made["claude"], made["codex"])
+
+    def test_another_approach_that_was_wanted_while_the_others_looked(self):
+        """The host has begun before both of them, so what counts is when it said so: neither of the two knew of that."""
+        for at, expected in ((0, []), (1, self.BOTH), (2, self.BOTH), (3, self.BOTH), (4, self.BOTH)):
+            history, anchors = self.overlapping(at)
+            self.assertEqual(self.held(history, anchors), expected, at)
+        history.review(subject(2), source="host")
+        self.assertEqual(self.held(history, anchors), [], "now the host has seen the new one")
+
     def test_no_waiver_makes_the_pair_complete(self):
         for alone in ({"theirs": {"mode": "guided"}}, {"ours": {"mode": "guided"}}):
             history, anchors, _ = self.reworked(**alone)
@@ -679,6 +711,42 @@ class SecondDelta(unittest.TestCase):
         self.assertEqual([self.asked(history, anchors, backend) for backend in ("claude", "codex")], [[uid], [uid]])
         self.codex(history, subject(2), mode="delta", dispositions={uid: "fixed"})
         self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "codex")), ([], None))
+
+    def test_no_run_is_paid_for_where_the_blind_review_may_not_be_built_on(self):
+        """Codex may be asked where it signs in, and its blind review was made with a key. The run would be let in, and give no vote."""
+        history, anchors, _ = self.reworked(theirs={"mode": "guided"})
+        uid = anchors[0]["body"]["finding_index"][0]["uid"]
+        next(run for run in history.receipts if run["id"] == anchors[1]["body"]["run_id"])["body"]["destination"] = "openai:api"
+        self.assertEqual(self.asked(history, anchors, "codex"), [uid])
+        for action, place, expected in (("revoked", "openai:api", None), ("granted", "openai:signed-in", None), ("granted", "openai:api", [uid]),
+                                        ("revoked", "openai:signed-in", [uid]), ("revoked", "openai:api", None)):
+            history.consent(action, backend="codex", destination=place)
+            self.assertEqual(self.asked(history, anchors, "codex"), expected, (action, place))
+
+    def test_no_run_is_paid_for_where_a_blind_one_has_the_place(self):
+        with_gap = {"not_checked": (gap("the schema"),)}  # such a delta run settles what was found, and is no vote
+        for ours, theirs, host, held, claude, codex in (
+            (self.BLIND, {}, False, [], False, False), ({}, {"mode": "guided"}, True, [], False, False), ({}, {}, False, [], False, False),
+            (self.BLIND, with_gap, False, ["second_family_missing"], False, True), ({"mode": "guided"}, with_gap, True, ["review_missing"], True, False),
+        ):
+            history, anchors, _ = self.reworked(ours, theirs)
+            if host:
+                history.review(subject(2), source="host")
+            uid = anchors[0]["body"]["finding_index"][0]["uid"]
+            self.assertEqual(self.held(history, anchors), held, (ours, theirs, host))
+            for backend, is_asked in (("claude", claude), ("codex", codex)):
+                self.assertEqual(self.asked(history, anchors, backend), [uid] if is_asked else None, (ours, theirs, host, backend))
+
+    def test_a_part_that_the_user_let_go_does_not_have_the_place(self):
+        """Claude Code has seen a part of tree 2, and then all of tree 3, from which the work went back. Beside the delta run of Codex that
+        part does not do, so a delta run of Claude Code can still complete the pair."""
+        history, (first, theirs), _ = self.reworked({"mode": "guided"})
+        history.review(subject(2), reviewed_from=oid(900))
+        anchors, uid = (history.review(subject(3)), theirs), first["body"]["finding_index"][0]["uid"]
+        history.waive(subject(2), "partial_review")
+        self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "claude")), (["second_family_missing"], [uid]))
+        history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
+        self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "claude")), ([], None))
 
     def test_where_nothing_was_ever_found_or_the_user_let_it_go(self):
         history = History()
