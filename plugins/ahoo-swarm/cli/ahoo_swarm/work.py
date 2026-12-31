@@ -3,7 +3,6 @@ from __future__ import annotations
 # requested_operations, unconditional post-run scope verification, and bounded --continue-run).
 
 import contextlib
-import fcntl
 import os
 import shlex
 import sys
@@ -397,19 +396,14 @@ def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
 
 
 @contextlib.contextmanager
-def _held(store: receipts.Store, name: str, busy: str | None = None):
-    """Hold runs/<name>.lock: for a run, so that active_runs() counts it, or for a worktree, so that no two runs change it at once.
-    With `busy` nobody waits for the lock: that is what is said when another one has it."""
-    store._make()
-    fd = os.open(os.path.join(store.runs, name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def _running(store: receipts.Store, run_id: str):
+    """For as long as this goes on active_runs() counts the run. The receipts are locked only while it begins."""
+    with store.locked():
+        run = store.begin(run_id)
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if busy else 0))
-        except BlockingIOError:
-            raise SwarmError("state_locked", str(busy))
         yield
     finally:
-        os.close(fd)
+        run.release()
 
 
 def _architect_prompt(inputs: dict, *, has_diff: bool = True, mode: str | None = None) -> str:
@@ -509,7 +503,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         argv = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, "architect", claude_cfg, req_model, req_effort, max_usd, read_only=True)
         _check_consent_again(repo, store, settings, routing)
         log = _WorkLog(store.log_path(run_id), "architect")
-        with _held(store, run_id):
+        with _running(store, run_id):
             done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
                                data=prompt_text.encode("utf-8"), idle_sec=limits[1])
         seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
@@ -675,7 +669,8 @@ def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state:
     corrupt: list = []
     runs = work_ops.load_work_runs(store, corrupt)
     if corrupt:
-        raise SwarmError("corrupt_receipt", "%s; make sure that this run has ended, inspect its worktree, and only then delete the file" % "; ".join(corrupt))
+        raise SwarmError("corrupt_receipt", "%s; make sure that no implement run goes on, and inspect the worktrees. Then make readable what may not be "
+                         "read, or delete a single record that is broken, but never the whole folder" % "; ".join(corrupt))
     orphans = sorted((run for run in runs if run["worktree_id"] == _worktree_id(repo.root)), key=lambda run: run.get("started_ns", 0))
     states = [_state_before(repo, store, orphan, contract) for orphan in orphans]
     loose = [run["run_id"] for run in orphans if run.get("cleanup", "confirmed") != "confirmed"]  # a run that crashed says nothing of it
@@ -906,9 +901,9 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, "implement", claude_cfg, req_model, req_effort, max_usd,
                               resume_session=resume_session, read_only=False)
     _check_consent_again(repo, store, settings, routing)
-    note = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session, orphans)
-    log = _WorkLog(store.log_path(run_id), "implement", on_session=lambda sid: note(session_id=sid))
-    with _held(store, run_id):
+    with _running(store, run_id):  # first, for a run that is not let in must not leave a start record as if it had crashed
+        note = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session, orphans)
+        log = _WorkLog(store.log_path(run_id), "implement", on_session=lambda sid: note(session_id=sid))
         done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], idle_sec=limits[1],
                            data=_implement_prompt(contract, prompt_raw, design_raw), on_start=lambda pid: note(pgid=pid))
         note(cleanup=done.cleanup)  # at once: whatever fails from here on, the next run knows whether something may be left of this one
@@ -944,5 +939,6 @@ def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order
     """Run contract-scoped Claude implement (acceptEdits, no Bash) with exclusive worktree lock & crash-safe start record."""
     claude_backend.check_settings_root(repo.root)
     wt_id = _worktree_id(repo.root)
-    with _held(store, "wt-" + wt_id, "another implement run is already active in this worktree"):
+    # This lock is used again by the next run here, so its file is never deleted: else two runs could each hold one of the same name.
+    with store.locked(path=os.path.join(store.runs, "wt-" + wt_id + ".lock"), busy="another implement run is already active in this worktree"):
         return _execute_implement_locked(repo, store, settings, order, routing, wt_id)

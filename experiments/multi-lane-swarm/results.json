@@ -19,5 +19,12 @@
     "change": "owner",
     "why": "Document dual-family high-risk CLI delta convergence (Claude first vote, Codex second vote, or both together with risk-ruled paths counted in the 400-line span) in multi-lane-swarm/SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "b25deaec9445",
+    "change": "owner",
+    "why": "Document in multi-lane-swarm/SKILL.md that active gate runs count toward global_active_runs, status separates idle wt-* locks from stale run locks, and missing/bare worktrees report holds: null (holds=unknown).",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

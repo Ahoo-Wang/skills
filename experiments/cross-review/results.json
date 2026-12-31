@@ -47,5 +47,12 @@
     "change": "owner",
     "why": "Document dual-family high-risk CLI delta convergence (Claude first vote, Codex second vote, or both together with risk-ruled paths counted in the 400-line span) and disjoint target-branch gate waiver survival in cross-review SKILL.md and references/high-risk.md.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "9ab05f02a4ea",
+    "change": "owner",
+    "why": "Clarify in cross-review/references/workflow.md that doctor active_runs_all_repos counts active review, architect, implement, and gate CLI runs across all repositories.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

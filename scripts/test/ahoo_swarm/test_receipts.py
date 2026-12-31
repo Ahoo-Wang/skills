@@ -30,6 +30,25 @@ run = Store(sys.argv[4]).admit(sys.argv[2], about, body, check)
 print("in", flush=True)
 time.sleep(60)
 """
+# Begins and ends many runs beside others that do the same, and says how often the file of its run was not the one that it held.
+CHURN = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from ahoo_swarm import base
+from ahoo_swarm.receipts import Store
+import os, time
+store, wrong = Store("a/b"), 0
+for _ in range(int(sys.argv[2])):
+    with store.locked():
+        run = store.begin(base.new_id("g"))
+    time.sleep(0.01)
+    try:
+        wrong += not os.path.samestat(os.stat(run.lock), os.fstat(run.descriptor))
+    except FileNotFoundError:
+        wrong += 1
+    run.release()
+print(wrong)
+"""
 
 
 def started(source="cli", seconds=600):
@@ -172,7 +191,7 @@ class Files(TempCase):
         self.assertEqual([receipt["cli_version"] for receipt in self.store.load().receipts], ["1.0.0+old"] * 2)
 
 
-class Runs(TempCase):
+class RunCase(TempCase):
     def own(self, number, cap=8, seconds=600, repo="a/b"):
         """Another process that starts a run and keeps it."""
         run_id = "s-%016x" % number
@@ -187,6 +206,8 @@ class Runs(TempCase):
     def state_of(self, run_id):
         return Store("a/b").load().states[run_id]
 
+
+class Runs(RunCase):
     def test_a_run_that_was_killed_holds_nothing_and_still_counts(self):
         run_id, child = self.own(1)
         self.assertEqual(child.stdout.readline(), b"in\n")
@@ -257,7 +278,148 @@ class Runs(TempCase):
 
         store = Store("a/b")
         self.assertRaisesCode("run_cap", store.admit, "s-" + "1" * 16, subject(), started(), refuse)
-        self.assertEqual(store.load().receipts, [])
+        self.assertEqual((store.load().receipts, os.listdir(store.runs)), ([], []))
+
+
+class Locks(RunCase):
+    """The lock of a run is there for as long as the run, and that of a worktree for good."""
+
+    def begin(self, store, run_id):
+        with store.locked():
+            return store.begin(run_id)
+
+    def is_closed(self, descriptor):
+        try:
+            os.fstat(descriptor)
+        except OSError:
+            return True
+        return False
+
+    def test_the_lock_of_a_run_goes_with_it(self):
+        store, run_id = Store("a/b"), "s-" + "1" * 16
+        run = store.admit(run_id, subject(), started(), lambda ledger: None)
+        descriptor = run.descriptor
+        self.assertEqual(os.listdir(store.runs), [run_id + ".lock"])
+        self.assertTrue(receipts._is_held(os.path.join(store.runs, run_id + ".lock")))
+        self.assertTrue(os.path.isfile(run.receipt))
+        run.release()
+        self.assertTrue(self.is_closed(descriptor))
+        self.assertEqual((run.descriptor, os.listdir(store.runs)), (None, []))
+        self.assertEqual(self.state_of(run_id), "abandoned", "a lock that is not there is one that nobody holds")
+        run.release()  # once more is no error, and closes nothing that is somebody else's by now
+
+    def test_what_a_killed_run_has_left_goes_with_the_next_one_and_nothing_else_does(self):
+        (killed, first), (alive, second) = self.own(1), self.own(2)
+        for child in (first, second):
+            self.assertEqual(child.stdout.readline(), b"in\n")
+        first.kill()
+        first.wait()
+        store, own = Store("a/b"), "g-" + "5" * 16
+        kept = ["wt-%s.lock" % ("0" * 16), "s-1.lock", "x-%s.lock" % ("0" * 16), "s-%s.lock.old" % ("0" * 16), "s-%s.json" % ("0" * 16), alive + ".lock"]
+        left = [killed + ".lock"] + ["%s-%s.lock" % (kind, "7" * 16) for kind in "aig"]
+        for name in {*kept, *left} - {alive + ".lock", killed + ".lock"}:
+            self.put(os.path.join(store.runs, name), "")
+        store.load()
+        receipts.active_runs(self.state)
+        self.assertEqual(set(os.listdir(store.runs)), {*kept, *left}, "who only looks deletes nothing")
+
+        run = self.begin(store, own)
+        self.assertEqual(set(os.listdir(store.runs)), {*kept, own + ".lock"})
+        self.assertEqual((self.state_of(killed), self.state_of(alive)), ("abandoned", "running"))
+        self.assertEqual(receipts.active_runs(self.state), 2)
+        run.release()
+        self.assertEqual(set(os.listdir(store.runs)), set(kept))
+
+    def test_many_that_begin_and_end_at_once_each_keep_their_own_file(self):
+        children = [subprocess.Popen([sys.executable, "-B", "-c", CHURN, os.path.dirname(CLI), "15"], stdout=subprocess.PIPE,
+                                     env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1")) for _ in range(5)]
+        for child in children:
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+        self.assertEqual([child.communicate(timeout=60)[0] for child in children], [b"0\n"] * len(children))
+        self.assertEqual(os.listdir(Store("a/b").runs), [])
+
+    def test_who_sweeps_is_not_taken_for_a_run(self):
+        """It holds what it deletes for a moment, and somebody may count the runs just then."""
+        store, seen, unlink = Store("a/b"), [], os.unlink
+        store.append("main_broken", None, BROKEN)
+        for digit in "12":
+            self.put(os.path.join(store.runs, "s-%s.lock" % (digit * 16)), "")
+
+        def look(path):
+            seen.append((os.path.basename(path)[:3], receipts.active_runs(self.state)))
+            unlink(path)
+
+        with mock.patch.object(os, "unlink", look):
+            run = self.begin(store, "g-" + "3" * 16)
+        self.assertEqual(seen, [("s-1", 1), ("s-2", 1)], "only the one that begins")
+        run.release()
+        self.assertEqual(os.listdir(store.runs), [])
+
+    def test_a_run_whose_start_cannot_be_written_leaves_nothing(self):
+        store, begun, begin = Store("a/b"), [], Store.begin
+
+        def watched(where, run_id):
+            run = begin(where, run_id)
+            begun.append((run, run.descriptor))
+            return run
+
+        full = base.SwarmError("state_unwritable", "the disk is full")
+        with mock.patch.object(Store, "_write", side_effect=full), mock.patch.object(Store, "begin", watched):
+            self.assertRaisesCode("state_unwritable", store.admit, "s-" + "1" * 16, subject(), started(), lambda ledger: None)
+        [(run, descriptor)] = begun
+        self.assertTrue(self.is_closed(descriptor))
+        self.assertEqual((run.descriptor, os.listdir(store.runs)), (None, []))
+
+    def test_a_lock_that_cannot_be_deleted_is_let_go_all_the_same(self):
+        store = Store("a/b")
+        run = self.begin(store, "i-" + "1" * 16)
+        descriptor = run.descriptor
+        with mock.patch.object(os, "unlink", side_effect=PermissionError):
+            run.release()
+        self.assertTrue(self.is_closed(descriptor))
+        self.assertEqual((os.listdir(store.runs), receipts.active_runs(self.state)), (["i-%s.lock" % ("1" * 16)], 0))
+        self.begin(store, "i-" + "2" * 16).release()
+        self.assertEqual(os.listdir(store.runs), [], "a later run deletes it")
+
+    def test_a_lock_that_cannot_be_made_lets_no_run_in(self):
+        if not os.geteuid():
+            self.skipTest("root may write everywhere")
+        store = Store("a/b")
+        store.append("main_broken", None, BROKEN)
+        os.chmod(store.runs, 0o500)
+        self.addCleanup(os.chmod, store.runs, 0o700)
+        self.assertRaisesCode("state_unwritable", store.admit, "s-" + "1" * 16, subject(), started(), lambda ledger: None)
+        self.assertEqual(store.load().of("started"), [])
+
+    def test_the_lock_of_a_worktree_is_given_up_soon_and_stays(self):
+        store = Store("a/b")
+        path = os.path.join(store.runs, "wt-%s.lock" % ("1" * 16))
+        about = {"path": path, "busy": "somebody works here"}
+        with store.locked(**about):
+            made = os.stat(path).st_ino
+            begun = time.monotonic()
+            error = self.assertRaisesCode("state_locked", store.locked(**about).__enter__)
+            self.assertLess(time.monotonic() - begun, receipts.LOCK_SECONDS / 2)
+            self.assertEqual((str(error), error.retryable), ("somebody works here", True))
+            self.begin(store, "i-" + "2" * 16).release()  # the receipts are free all the while
+            self.assertEqual(receipts.active_runs(self.state), 0, "it is no run")
+        self.begin(store, "i-" + "3" * 16).release()
+        self.assertEqual(os.listdir(store.runs), [os.path.basename(path)])
+        with store.locked(**about):
+            self.assertEqual(os.stat(path).st_ino, made, "the same file for every run, or two could hold one each")
+
+    def test_a_look_at_the_lock_of_a_worktree_is_waited_for(self):
+        store = Store("a/b")
+        store.append("main_broken", None, BROKEN)
+        path = os.path.join(store.runs, "wt-%s.lock" % ("1" * 16))
+        descriptor = receipts._open_lock(path)
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        timer = threading.Timer(0.2, os.close, (descriptor,))
+        timer.start()
+        with store.locked(path=path, busy="somebody works here"):
+            self.assertTrue(receipts._is_held(path))
+        timer.join()
 
 
 if __name__ == "__main__":

@@ -316,9 +316,7 @@ def diff_worktree_state(repo: gitio.Repo, before: dict) -> list:
     return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
 
 
-SKIP_IGNORED_DIRS = frozenset((
-    "node_modules", ".venv", "venv", "target", "build", "dist", ".gradle", ".cache", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache",
-))
+SKIP_IGNORED_DIRS = frozenset("node_modules .venv venv target build dist .gradle .cache __pycache__ .tox .mypy_cache .pytest_cache".split())
 
 
 def _ignored_files(repo_root: str) -> list:
@@ -367,10 +365,8 @@ def _collect_worktree_scan(repo: gitio.Repo, files: list, names: list) -> None:
         names.append(rel)
         full = os.path.join(repo.root, rel)
         if os.path.islink(full):
-            try:
+            with contextlib.suppress(OSError):
                 files.append((rel, os.fsencode(os.readlink(full))))
-            except OSError:
-                pass
             continue
         data = _read_scan_file(repo.root, rel)
         if data is not None:
@@ -394,8 +390,15 @@ def scan_inputs_and_repo(repo: gitio.Repo | None, named_inputs: dict) -> None:
 
 # External sidecar records stored outside receipts/ so v1.0 receipt schemas stay 100% compatible.
 def _load_json_dir(folder: str, corrupt: list | None = None, check=lambda name, obj: None) -> list:
-    """The records in a folder. One that is there and of no use goes to `corrupt`, but not one that was deleted since the listing."""
-    found, names = [], os.listdir(folder) if os.path.isdir(folder) else []
+    """The records in a folder. One that is there and of no use goes to `corrupt`, but not one that was deleted since the listing. So does
+    a folder that nobody can list. Without `corrupt` that is raised: whoever took it for empty could write over what is in it."""
+    found, names = [], []
+    try:
+        names = receipts._listed(folder)
+    except SwarmError as error:
+        if corrupt is None:
+            raise
+        corrupt.append("%s: %s" % (folder, error))
     for name in sorted(n for n in names if n.endswith(".json") and not n.startswith(".")):
         path = os.path.join(folder, name)
         try:
@@ -486,12 +489,12 @@ def _check_work_run(name: str, run: dict) -> None:
     state = run.get("pre_state")
     fit = {"run_id": run.get("run_id") == name[:-len(".json")], "worktree_id": isinstance(run.get("worktree_id"), str),
            "session_id": isinstance(run.get("session_id"), (str, type(None))), "started_ns": type(run.get("started_ns", 0)) is int,
-           "pgid": type(run.get("pgid", 0)) is int,  # it is not there before the child is, but it is never there and empty
+           "pgid": type(run.get("pgid", 1)) is int and 1 <= run.get("pgid", 1) <= 2**31 - 1,  # not there before the child is, but never empty
            "pre_state": isinstance(state, dict) and all(isinstance(mark, list) for mark in state.values())}
     if not all(fit.values()):
         raise ValueError("it holds no usable " + ", ".join(key for key, fits in fit.items() if not fits))
 
 
 def load_work_runs(store: receipts.Store, corrupt: list | None = None) -> list:
-    """The runs that have not ended cleanly, as far as known. `corrupt` gets "path: error" for each record that nobody can go by."""
+    """The runs that have not ended cleanly, as far as known. `corrupt` gets "path: error" for each record, or folder, that nobody can go by."""
     return _load_json_dir(os.path.join(store.folder, "work-runs"), corrupt, _check_work_run)
