@@ -149,8 +149,8 @@ class Lineage:
         return [gap for gap in gaps_of(vote["body"]) if not any(_lets_go(waiver["body"].get("gaps"), vote["id"], gap) for waiver in waivers)]
 
     def raises(self, hold: str) -> int:
-        """By how much a cap was lifted. That holds for all of the work, or the next commit would run into it again."""
-        return sum(1 for w in self.waivers if w["body"]["hold"] == hold)
+        """By how much a cap was lifted for this branch itself. That holds across commits, not from a merged lane."""
+        return sum(1 for w in self.waivers if w["body"]["hold"] == hold and not self._is_merged_sublane(w))
 
     def floor(self) -> str:
         """The least risk by the diff and by what was said before. Only this can be waived, and not what is asked for now."""
@@ -203,8 +203,14 @@ class Lineage:
         then, merged = receipt["subject"], self.situation.merged_commits
         if not merged or then["branch"] in (None, self.now["branch"]):
             return False
+        if then["head_sha"] in merged:
+            return True
+        own = [commit for commit in self.now["commits"] if commit["sha"] not in merged]
         keys = {commit["key"] for commit in self.now["commits"] if commit["sha"] in merged}
-        return then["head_sha"] in merged or any(commit["sha"] in merged or commit["key"] in keys for commit in then["commits"])
+        own_shas, own_keys = {c["sha"] for c in own}, {c["key"] for c in own} - keys
+        if then["head_sha"] in own_shas or any(c["sha"] in own_shas or c["key"] in own_keys for c in then["commits"]):
+            return False
+        return any(c["sha"] in merged or c["key"] in keys for c in then["commits"])
 
     def _blocks(self) -> list:
         """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding. The rounds

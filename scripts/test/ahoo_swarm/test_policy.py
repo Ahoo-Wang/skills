@@ -2030,6 +2030,50 @@ class Integration(unittest.TestCase):
         now, more = self.merged()
         self.assertEqual(policy.Lineage(situation(self.history, now, **more)).rework_limit(), 4)
 
+    def test_renaming_or_detaching_integration_branch_keeps_its_own_caps(self):
+        """A branch that has merged a lane does not reset its own rounds or runs when renamed or viewed detached."""
+        lane = subject(1, branch="feat/l1", target="refs/heads/ahoo-swarm")
+        self.commits, self.blobs = lane["commits"], {"src/a.py": 1}
+        merged_now, more = self.merged()
+        self.history.review(lane, outcome="changes_requested", findings=[finding()])
+        for step in (50, 51, 52, 53):
+            own = subject(step, branch="ahoo-swarm", files=tuple(self.blobs), blobs=self.blobs, commits=self.commits + subject(step)["commits"])
+            self.history.review(own, outcome="changes_requested", findings=[finding()])
+        own_commits = [commit for step in (50, 51, 52, 53, 54) for commit in subject(step)["commits"]]
+        views = [subject(54, branch=b, files=tuple(self.blobs), blobs=self.blobs, commits=self.commits + own_commits) for b in ("release", None)]
+        for later in views:
+            about = situation(self.history, later, run_cap=4, **more)
+            self.assertEqual(len(policy.Lineage(about).blocking_trees()), 4, repr(later["branch"]))
+            with self.assertRaises(policy.SwarmError) as caught:
+                prelaunch(about, "cli")
+            self.assertEqual(caught.exception.code, "rework_cap", repr(later["branch"]))
+        self.history.waive(views[0], "rework_cap")
+        for later in views:
+            with self.assertRaises(policy.SwarmError) as caught:
+                prelaunch(situation(self.history, later, run_cap=4, **more), "cli")
+            self.assertEqual((caught.exception.code, caught.exception.args[0].startswith("4 runs of the CLI")), ("run_cap", True), repr(later["branch"]))
+
+    def test_merged_sublane_cap_waivers_do_not_lift_integration_caps(self):
+        """Cap waivers spent in a merged lane do not carry over; waivers on the integration branch itself do, even across commits and renames."""
+        lane = subject(1, branch="feat/l1", target="refs/heads/ahoo-swarm")
+        self.commits, self.blobs = lane["commits"], {"src/a.py": 1}
+        self.history.waive(lane, "run_cap")
+        self.history.waive(lane, "rework_cap")
+        now, more = self.merged()
+        self.history.start(now, source="cli", state="finished")
+        about = situation(self.history, now, run_cap=1, **more)
+        self.assertEqual(policy.Lineage(about).rework_limit(), 4)
+        with self.assertRaises(policy.SwarmError) as caught:
+            prelaunch(about, "cli")
+        self.assertEqual(caught.exception.code, "run_cap")
+        # A waiver on the integration branch itself survives later commits and branch renames.
+        self.history.waive(now, "run_cap")
+        self.history.waive(now, "rework_cap")
+        later = subject(51, branch="release", files=tuple(self.blobs), blobs=self.blobs, commits=now["commits"] + subject(51)["commits"])
+        later_about = situation(self.history, later, run_cap=1, **more)
+        self.assertEqual(policy.Lineage(later_about).rework_limit(), 5)
+        self.assertEqual(prelaunch(later_about, "cli"), "routine")
+
 
 class Repair(unittest.TestCase):
     """A change that mends the broken target. Its gates tell that, when they pass on the merge of both."""

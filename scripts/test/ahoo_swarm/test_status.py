@@ -503,6 +503,12 @@ class Lanes(sup.RepoCase):
         self.assertEqual((found["blocking_trees"], [hold["code"] for hold in found["holds"]]), (0, ["open_blocking", "review_missing"]))
         self.assertIn(uids[0], found["holds"][0]["text"], "what is open in a lane is open here")
         self.assertEqual([hold["code"] for hold in self.verify(place=place)["holds"]], ["open_blocking", "review_missing"])
+        # A blocking review on the integration branch itself still counts after renaming that branch and committing a follow-up.
+        self.review(place, found=[sup.finding(file="src/five.py")])
+        self.assertEqual(self.look(branch="ahoo-swarm")["blocking_trees"], 1)
+        self.git("branch", "-m", "ahoo-swarm", "release", cwd=place)
+        self.add(place, "src/five.py", "x = 3\n")
+        self.assertEqual(self.look(branch="release")["blocking_trees"], 1)
 
     def test_the_next_steps_of_a_worktree(self):
         def steps(**options):
