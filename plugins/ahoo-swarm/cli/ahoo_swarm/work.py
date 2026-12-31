@@ -99,9 +99,9 @@ def _has_git_component(rel: str) -> bool:
 
 
 def _check_write_target(target, root: str) -> tuple:
-    """Verify both lexical path and realpath stay inside root and never touch .git (case-insensitive)."""
+    """Verify both lexical path and realpath stay inside root and never touch .git or Claude's projects/ (case-insensitive)."""
     lex = claude_backend._inside(target, root)
-    if lex is None or _has_git_component(lex):
+    if lex is None or _has_git_component(lex) or claude_backend._in_settings_projects(target, root):
         return False, ()
     real_root = os.path.realpath(root)
     raw_abs = os.path.expanduser(target) if isinstance(target, str) and target.split("/")[0] == "~" else target
@@ -113,11 +113,13 @@ def _check_write_target(target, root: str) -> tuple:
 
 
 class _WorkStream:
-    """Parse Claude stream-json events for architect/implement with strict tool isolation and partial-usage fallback."""
+    """Parse Claude stream-json events for architect/implement with strict tool isolation and partial-usage fallback.
+    `ephemeral_spills` is for --no-session-persistence alone: only then does an announced spill lie below an id that is not the session's."""
 
-    def __init__(self, root: str, allowed_tools: frozenset):
+    def __init__(self, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False):
         self.root = root
         self.allowed_tools = allowed_tools
+        self.ephemeral_spills = ephemeral_spills
         self.init: dict | None = None
         self.results: list = []
         self.models: set = set()
@@ -141,7 +143,7 @@ class _WorkStream:
             return
         sid = event.get("session_id")
         if self.session_id is None and isinstance(sid, str) and sid.strip():
-            self.session_id = sid.strip()  # the first that is named; none that comes later replaces it
+            self.session_id = sid  # the first that is named, to the letter; none that comes later replaces it
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init" and self.init is None:
             self.init = event
@@ -195,7 +197,8 @@ class _WorkStream:
             else:
                 self._record_write(ok, payload)
         else:
-            stray = claude_backend._stray(name, given, self.root, session_id=self.session_id, announced=self.spills.paths)
+            stray = claude_backend._stray(name, given, self.root, session_id=self.session_id, announced=self.spills.paths,
+                                          any_session=self.ephemeral_spills)
             if stray:
                 self.outside[block.get("id")] = "%s %s" % (name, stray)
 
@@ -203,7 +206,7 @@ class _WorkStream:
         blocks = event["message"].get("content")
         for block in blocks if isinstance(blocks, list) else ():
             if isinstance(block, dict) and block.get("type") == "tool_result":
-                self.spills.told(self.session_id, event, block, self.root)
+                self.spills.told(self.session_id, event, block, self.root, any_session=self.ephemeral_spills)
                 tid = block.get("tool_use_id")
                 outside = self.outside.pop(tid, None)
                 if outside and not block.get("is_error"):
@@ -522,7 +525,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         with _run_lock(store, run_id):
             done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
                                data=prompt_text.encode("utf-8"), idle_sec=limits[1])
-        seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS))
+        seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
         problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
             seen, done, limits, "architect", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
         )
@@ -731,8 +734,8 @@ def _is_prod_rule(rule: str) -> bool:
     return risk.is_production(rule)
 
 
-def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset) -> _WorkStream:
-    seen = _WorkStream(root, allowed_tools)
+def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False) -> _WorkStream:
+    seen = _WorkStream(root, allowed_tools, ephemeral_spills)
     with open(log_path, "rb") as handle:
         for line in handle:
             seen.add(line)

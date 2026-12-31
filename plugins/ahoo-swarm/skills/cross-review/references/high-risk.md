@@ -128,10 +128,13 @@ by mistake. It is no protection against somebody who wants to get around it: a p
 write such a ticket, a terminal, a receipt or `repos.json` itself. What must not get into a branch without a review has to
 be held by the server, with branch protection and required checks.
 
-- What the user confirmed through the hook is good for one minute, for the very command that they saw, and in the repository
+- What the user confirmed through the hook is good for one hour, for the very command that they saw, and in the repository
   that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent or in
   another conversation or repository. So run the confirmed command alone, with no command beside it, and ask again when it
   ends with `confirmation_required`. A command that takes its words from a variable is never confirmed.
+- The hook writes its ticket before the user answers, and does not learn of a no. A prompt that was refused or abandoned
+  leaves the ticket until Antigravity runs any other command, or the hour is over. Until then the same command, run in the
+  same repository outside of Antigravity, would pass: after a no, run it in no other way.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
 - A waiver of `gates_missing` is for the target and the gates as they are now. When the target moves they hold again, whether
   its `.ahoo-swarm.json` has changed or not, and also when `gates` or `gates_policy` in `repos.json` change.

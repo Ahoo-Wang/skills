@@ -63,9 +63,10 @@ raises it; nothing but a waiver of the user lowers it.
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py consent grant
 ```
 
-The yes of the user is good for this one command, in this repository, and for one minute. Any other command that Antigravity
+The yes of the user is good for this one command, in this repository, and for one hour. Any other command that Antigravity
 runs on this computer ends it, also one of another agent or conversation. So run `consent` and `waive` alone, with nothing
-beside them, and ask again when the CLI says `confirmation_required`.
+beside them, and ask again when the CLI says `confirmation_required`. A prompt that the user refused or abandoned leaves its
+ticket until then as well: after a no, never run that command in any other way.
 
 A user with many repositories below one directory can trust them all for Claude in the settings, with an entry such as
 `/work/**`, and `consent revoke` takes a single one out again:

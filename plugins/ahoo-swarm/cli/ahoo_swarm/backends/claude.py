@@ -70,13 +70,44 @@ def _plain(path: str) -> str:
     return path[len("/private"):] if path.startswith(("/private/var/", "/private/tmp/")) else path
 
 
+def _expanded(path: str) -> str:
+    """A path as a tool takes it. No snapshot has a ~ at its top."""
+    return os.path.expanduser(path) if path.split("/")[0] == "~" else path
+
+
 def _inside(path, root: str) -> str | None:
     """The path below the snapshot that a tool was given, "" for the snapshot itself, or None when it leads elsewhere."""
     if not isinstance(path, str) or not path:
         return None
-    path = os.path.expanduser(path) if path.split("/")[0] == "~" else path  # so does the tool, and no snapshot has a ~ at its top
-    full, top = _plain(os.path.join(root, path)), _plain(root)
+    full, top = _plain(os.path.join(root, _expanded(path))), _plain(root)
     return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
+
+
+def _settings_dir() -> str | None:
+    """Where Claude Code keeps what is its own, or None when that depends on where it runs. Without a slash at the end, behind which a
+    link would not show as one."""
+    folder = os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(account_home(), ".claude"))
+    return folder if os.path.isabs(folder) else None
+
+
+def _names(path: str) -> set:
+    """What a path is called: as it is given, and where its links lead. In one form for all that a Mac takes for the same name."""
+    names = [path]
+    try:
+        names += [os.path.realpath(path), os.path.realpath(os.path.normpath(path))]  # a tool may take a/link/.. for a
+    except ValueError:
+        pass  # with a NUL in it, it is the name of nothing
+    return {unicodedata.normalize("NFC", _plain(name)).casefold() + "/" for name in names}
+
+
+def _in_settings_projects(place, root: str) -> bool:
+    """Whether a place is projects/ of Claude Code, where the files of all sessions are, or lies in it. That is never a part of the
+    snapshot or the worktree, also when the settings lie there."""
+    if not isinstance(place, str) or not place:
+        return False
+    folder = _settings_dir() or os.path.join(root, os.environ.get("CLAUDE_CONFIG_DIR") or ".claude")  # it runs in root
+    tops = _names(os.path.join(folder, "projects"))
+    return any(name.startswith(top) for name in _names(os.path.join(root, _expanded(place))) for top in tops)
 
 
 def _slug(root: str) -> str:
@@ -87,10 +118,8 @@ def _slug(root: str) -> str:
 def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: bool = False) -> list | None:
     """Every step down to a spilled tool result of a session that ran in `root`, or None when the place is not one. It has to lie below
     this very session, or with `any_session` below whatever id: then something else has to show whose it is."""
-    place = os.path.expanduser(place) if place.split("/")[0] == "~" else place
-    # Without a slash at the end, behind which a link would not show as one.
-    folder = os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(account_home(), ".claude"))
-    if not os.path.isabs(folder) or not os.path.isabs(place) or ".." in place.split("/"):
+    place, folder = _expanded(place), _settings_dir()
+    if folder is None or not os.path.isabs(place) or ".." in place.split("/"):
         return None
     top, full = _plain(os.path.join(folder, "projects")), _plain(place)
     parts = full[len(top) + 1:].split("/") if full.startswith(top + "/") else []
@@ -104,10 +133,11 @@ def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: 
     return chain
 
 
-def _own_output(place: str, session_id: str | None, root: str, announced=frozenset()) -> bool:
+def _own_output(place: str, session_id: str | None, root: str, announced=frozenset(), *, any_session: bool = True) -> bool:
     """Whether a place is a file in which Claude Code itself put a result of this session, with no link on the way to it. One that it
-    has announced may be gone by now, as without persistence it is when the process ends; then what is left of the way still counts."""
-    chain = _spill_chain(place, session_id, root, any_session=True)
+    has announced may be gone by now, as without persistence it is when the process ends; then what is left of the way still counts.
+    With `any_session` that one may also lie below another id, which is so only without persistence."""
+    chain = _spill_chain(place, session_id, root, any_session=any_session)
     is_announced = chain is not None and chain[-1] in announced
     if not is_announced and _spill_chain(place, session_id, root) is None:
         return False
@@ -125,13 +155,17 @@ def _own_output(place: str, session_id: str | None, root: str, announced=frozens
     return True
 
 
-def _stray(name: str, given: dict, root: str, session_id: str | None = None, announced=frozenset()) -> str | None:
+def _stray(name: str, given: dict, root: str, session_id: str | None = None, announced=frozenset(), *, any_session: bool = True) -> str | None:
     """What a tool was given that leads out of the snapshot, its place or its pattern, or None. Read, and no other tool, may
     open again what the session itself was given."""
     place, pattern = (given.get(key) for key in PLACES.get(name, (None, None)))
-    if isinstance(place, str) and place and _inside(place, root) is None:
-        return None if name == "Read" and _own_output(place, session_id, root, announced) else place
-    return pattern if isinstance(pattern, str) and ESCAPING.search(pattern.replace("\\", "")) else None
+    if isinstance(place, str) and place and (_in_settings_projects(place, root) or _inside(place, root) is None):
+        return None if name == "Read" and _own_output(place, session_id, root, announced, any_session=any_session) else place
+    if not isinstance(pattern, str):
+        return None
+    plain = pattern.replace("\\", "")
+    named = os.path.join(place if isinstance(place, str) else "", re.split(r"[*?\[{(]", plain, maxsplit=1)[0])  # before any wildcard
+    return pattern if ESCAPING.search(plain) or _in_settings_projects(named, root) else None
 
 
 def _text_of(content) -> str:
@@ -153,14 +187,15 @@ class _Spills:
         if isinstance(tool_use_id, str) and tool_use_id:
             self.calls.add(tool_use_id)
 
-    def told(self, session_id: str | None, event: dict, block: dict, root: str) -> None:
-        """Take note of a file, when the result of a call of this very session names it in its head."""
+    def told(self, session_id: str | None, event: dict, block: dict, root: str, *, any_session: bool = True) -> None:
+        """Take note of a file, when the result of a call of this very session names it in its head. A file of the worktree can come back
+        in the same words: where sessions are kept, `any_session` has to be off, or it would open what another session was given."""
         if not session_id or event.get("session_id") != session_id:  # to the letter: one with a blank around it is another one
             return
         if block.get("type") != "tool_result" or block.get("is_error") or block.get("tool_use_id") not in self.calls:
             return
         head = PERSISTED.match(_text_of(block.get("content")))
-        chain = _spill_chain(head.group(1), session_id, root, any_session=True) if head else None
+        chain = _spill_chain(head.group(1), session_id, root, any_session=any_session) if head else None
         if chain:
             self.paths.add(chain[-1])
 
@@ -239,7 +274,7 @@ class _Stream:
             return
         kind, session = event.get("type"), event.get("session_id")
         if self.session_id is None and isinstance(session, str) and session.strip():
-            self.session_id = session.strip()
+            self.session_id = session  # to the letter: one with a blank around it is another one
         if kind == "system" and event.get("subtype") == "init" and self.init is None:
             self.init = event
         elif kind == "result":
@@ -267,7 +302,7 @@ class _Stream:
             path = _inside(given.get("file_path"), self.view.root)
             if stray:
                 self.outside[block.get("id")] = "%s %s" % (name, stray)
-            elif name == "Read" and path:
+            elif name == "Read" and path and not _in_settings_projects(given["file_path"], self.view.root):
                 self.asked[block.get("id")] = path
 
     def _count(self, message: dict) -> None:

@@ -402,6 +402,97 @@ class Spilled(Stream):
         self.assertEqual(self.look(place, before=[self.announced(place, session_id="s")]), [])
         self.assertEqual(self.seen().spills.paths, {place})
 
+    def test_nor_is_one_without_it_that_of_a_session_whose_id_has_a_blank(self):
+        place = self.laid()
+        for padded in (" s ", " s", "s ", "s\n", "\ts"):
+            self.session = padded
+            self.assertEqual(self.look(place, before=[self.announced(place, session_id="s")]), ["isolation_violation"], repr(padded))
+            seen = self.seen()
+            self.assertEqual((seen.session_id, seen.spills.paths), (padded, set()))
+            self.assertEqual(self.look(self.place), ["isolation_violation"], "that is there, and lies below the id without it")
+            self.assertEqual(self.look(place, before=[self.announced(place)]), [], "the same to the letter")
+
+    def test_where_sessions_are_kept_no_other_id_counts(self):
+        """A file of the worktree can say the very words of an announcement, and what another session was given is still there."""
+        for folder, is_own in (("s", True), (LAID, False)):
+            place = self.spill(self.projects, self.slug, folder, "tool-results", "toolu_big.txt")
+            block = {"type": "tool_result", "tool_use_id": "t1", "content": PERSISTED % (place, "x")}
+            for any_session in (True, False):
+                is_open, spills = is_own or any_session, claude._Spills()
+                spills.asked("t1")
+                spills.told("s", {"session_id": "s"}, block, self.view, any_session=any_session)
+                self.assertEqual(spills.paths, {place} if is_open else set(), (folder, any_session))
+                self.assertEqual(claude._own_output(place, "s", self.view, {place}, any_session=any_session), is_open, (folder, any_session))
+                self.assertEqual(claude._stray("Read", {"file_path": place}, self.view, "s", {place}, any_session=any_session),
+                                 None if is_open else place, (folder, any_session))
+
+    def settle(self, folder):
+        """Let the settings lie in a directory of the snapshot from now on, with a result of this session in them."""
+        self.folder = os.path.join(self.view, folder)
+        self.projects = os.path.join(self.folder, "projects")
+        scope = environment(CLAUDE_CONFIG_DIR=self.folder)
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+        return self.spill(self.projects, self.slug, "s", "tool-results", "toolu_abc123.txt")
+
+    def test_its_own_is_no_evidence_either_when_the_settings_lie_in_the_snapshot(self):
+        own, laid = self.settle("cfg"), self.laid()
+        for place, before in ((own, ()), (laid, (self.announced(laid),))):
+            self.assertEqual(self.look(place, before=before), [], place)
+            self.assertEqual(self.result().reads, [{"path": "diffs/0001.patch", "ranges": [[1, 10]]}], place)
+            self.use("Read", file_path=place)
+            seen = self.seen()
+            self.assertEqual((seen.asked, seen.outside, seen.escaped), ({}, {}, []), place)
+        self.assertEqual(self.look(laid), ["isolation_violation"], "nobody has said whose it is")
+
+    def test_what_else_lies_there_stays_outside_when_the_settings_lie_in_the_snapshot(self):
+        own, name = self.settle("cfg"), "toolu_abc123.txt"
+        foreign = self.spill(self.projects, "-other-project", "s", "tool-results", name)
+        other = self.spill(self.projects, self.slug, "other", "tool-results", name)
+        log = self.spill(self.projects, self.slug, "s.jsonl")
+        for place in (foreign, other, log, self.projects, os.path.relpath(foreign, self.view), foreign.replace("/cfg/projects/", "/CFG/Projects/"),
+                      os.path.join(self.view, "files/../cfg/projects/x.txt")):
+            self.assertEqual(self.look(place), ["isolation_violation"], place)
+        self.assertEqual(self.look(foreign, before=[self.announced(foreign)]), ["isolation_violation"], "of another project it opens nothing")
+        for place in ("cfg/settings.json", "cfg/projects2/x.txt", "projects/x.txt", "files/a\0b", "files/\ud800"):
+            self.assertEqual(self.look(place), [], repr(place))
+        for file in (own, foreign):
+            folder = os.path.dirname(file)
+            below = os.path.relpath(folder, self.view)
+            for tool, key, place in (("Grep", "path", file), ("Grep", "path", folder), ("Grep", "path", below), ("Grep", "glob", below + "/*.txt"),
+                                     ("Glob", "path", folder), ("Glob", "path", self.projects), ("Glob", "pattern", below + "/*"),
+                                     ("Glob", "pattern", "cfg/projects/**"), ("Glob", "pattern", "cfg/pro\\jects/*/s/tool-results/*")):
+                self.assertEqual(self.look(place, tool, key), ["isolation_violation"], (tool, key, place))
+        self.assertEqual(self.call_glob("projects/**", "cfg"), ["isolation_violation"])
+        self.assertEqual(self.call_glob("projects/**", "files"), [])
+        self.assertEqual(self.look("**/*.py", "Glob", "pattern"), [])
+
+    def call_glob(self, pattern, place):
+        """The problems of a run that has looked for a pattern below a place."""
+        self.look("*", "Glob", "pattern")
+        self.events[-3]["message"]["content"][1]["input"] = {"pattern": pattern, "path": place}
+        return self.codes()
+
+    def test_a_link_in_the_snapshot_that_leads_to_what_sessions_were_given(self):
+        os.makedirs(self.view)
+        os.symlink(self.projects, os.path.join(self.view, "away"))
+        for place in ("away", "away/%s/s/tool-results/toolu_abc123.txt" % self.slug):
+            for name, key in (("Read", "file_path"), ("Grep", "path"), ("Glob", "path")):
+                self.assertEqual(self.look(os.path.join(self.view, place), name, key), ["isolation_violation"], (name, place))
+        own = self.settle("cfg")
+        os.symlink(self.folder, os.path.join(self.view, "link"))
+        with environment(CLAUDE_CONFIG_DIR=os.path.join(self.view, "link")):
+            for place in (own, own.replace("/cfg/", "/link/")):
+                self.assertEqual(self.look(place), ["isolation_violation"], place)
+
+    def test_settings_from_a_relative_path_lie_in_the_snapshot_too(self):
+        own = self.settle("cfg")
+        with environment(CLAUDE_CONFIG_DIR="cfg"):
+            self.assertIsNone(claude._settings_dir())
+            for place in (own, os.path.relpath(own, self.view)):
+                self.assertEqual(self.look(place), ["isolation_violation"], place)
+            self.assertEqual(self.look("files/projects/x.txt"), [])
+
     def test_what_is_no_announcement(self):
         place, other, head = self.laid(), self.laid("toolu_other.txt"), "<persisted-output>\nOutput too large (20.6KB)."
         acts = {
