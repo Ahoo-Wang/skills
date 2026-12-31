@@ -56,12 +56,8 @@ def regressed(prev: dict, cur: dict) -> str | None:
     if len(c) >= len(p):
         return "round2_no_progress"
     files = {b["file"] for _, b in p if b["file"]}  # two findings that name no file are not in the same one
-
-    def introduced(sid: str, b: dict) -> bool:
-        old = prev["reviews"].get(sid)
-        return old is None or b["id"] not in {x["id"] for x in old["blockers"]}
-
-    if 2 * len(c) > len(p) and any(b["file"] in files and introduced(sid, b) for sid, b in c):
+    known = {(sid, b["id"]) for sid, b in p}
+    if 2 * len(c) > len(p) and any(b["file"] in files and (sid, b["id"]) not in known for sid, b in c):
         return "round2_same_file"
     return None
 
@@ -96,12 +92,9 @@ def trip(
         new["opened_at"] = old.get("opened_at") or new["opened_at"]
         if not new["head_sha"]:
             new.update({field: old.get(field) for field in ("head_sha", "head_tree", "head_patch_id")})
-        if LEVEL_RANK[old["level"]] > LEVEL_RANK[level]:
-            new["level"] = old["level"]
-        if ACTION_RANK[old["required_action"]] > ACTION_RANK[action]:
-            # The rule has to explain the action that is still required.
-            for field in ("required_action", "rule", "reason", "receipt"):
-                new[field] = old.get(field)
+        new["level"] = max(level, old["level"], key=LEVEL_RANK.__getitem__)
+        if ACTION_RANK[old["required_action"]] > ACTION_RANK[action]:  # the rule has to explain what is still required
+            new.update({field: old.get(field) for field in ("required_action", "rule", "reason", "receipt")})
     st["breaker"] = new
     return new
 
@@ -240,8 +233,7 @@ def _apply_ledger(
     else:
         findings = [dict(b, status="open", severity=None) for b in review["blockers"]]
 
-    named = set()
-    seen_open: dict[str, int] = {}
+    named, seen_open = set(), {}
     for f in findings:
         if f.get("status") != "open" or f.get("severity") == "minor":
             continue
@@ -335,8 +327,7 @@ def _new_severe(before: dict, st: dict) -> list[str]:
     known = [b for b in before.values() if b.get("severity") in SEVERE]
     return sorted(
         k for k, e in st["findings_ledger"].items()
-        if e["status"] == "open"
-        and e.get("severity") in SEVERE
+        if e["status"] == "open" and e.get("severity") in SEVERE
         and not (k in before and before[k].get("severity") in SEVERE)
         and not any(
             b["id"] == e["id"] and (b["sid"] == e["sid"] or (b.get("file") and b.get("file") == e.get("file"))) for b in known
@@ -367,6 +358,14 @@ def _adverse_round_rule(st: dict, judged: list[dict], severe_new) -> str | None:
     if rule is None and len(judged) >= 2 and severe_new:
         return "new_severe_blocker"  # fewer blockers, but the last fix has brought or uncovered one that weighs
     return rule
+
+
+def _has_tripped(st: dict, rule: str) -> bool:
+    """Whether a review of this very round has opened the breaker already, for `rule` or for no less than it asks for."""
+    old, receipts = st["breaker"], [r.get("receipt") for r in st["rounds"][-1]["reviews"].values()]
+    is_ours, asked = _is_blocking(old) and old.get("receipt") in receipts, ACTION_RANK[route(st, rule)]
+    is_less = is_ours and rule != "escalate_architecture" and asked <= ACTION_RANK[old["required_action"]]
+    return is_less or (is_ours and old.get("rule") == rule)
 
 
 def _judge_round(
@@ -402,8 +401,8 @@ def _judge_round(
     if is_incomplete(rounds[-1]):
         # Neither an approval nor a word against the code: whatever was open or closed before stays so.
         _warn("REVIEW_UNSOUND: approved review left material surfaces unchecked; nothing settled")
-        if len(rounds) >= MAX_ROUNDS and all(is_incomplete(r) for r in rounds[-MAX_ROUNDS:]):
-            rule = "round3_non_convergence"
+        rule = "round3_non_convergence"
+        if len(rounds) >= MAX_ROUNDS and all(map(is_incomplete, rounds[-MAX_ROUNDS:])) and not _has_tripped(st, rule):
             reason = "%d consecutive incomplete reviews with unchecked material surfaces" % MAX_ROUNDS
             log("trip", "", trip(st, rule, route(st, rule), "block", reason, review["receipt"], head_sha, where))
             return True
@@ -424,8 +423,8 @@ def _judge_round(
 
     judged = [r for r in rounds if not is_incomplete(r)]  # an incomplete one has no blockers to compare with
     rule = _adverse_round_rule(st, judged, severe_new)
-    if rule is None:
-        return False
+    if rule is None or _is_approving({"reviews": {"": review}}) or _has_tripped(st, rule):
+        return False  # a round trips once, and never for a review that has nothing to say against the code
     reason = "open blockers per round: " + " -> ".join(str(len(open_blockers(r))) for r in judged)
     if rule == "new_severe_blocker":
         reason += ", new critical or high: " + ", ".join(list(severe_new)[:5])

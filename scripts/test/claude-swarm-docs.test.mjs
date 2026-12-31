@@ -76,6 +76,16 @@ describe("W3-R22-01: ahoo-claude-swarm docs alignment", () => {
     assert.deepEqual(violations, []);
   });
 
+  test("no document has the fresh final review run in parallel with the rereview", () => {
+    const parallel = /in parallel with the `rereview`|`rereview`[^.\n]*`review`[^.\n]*\bin parallel\b/i;
+    for (const wrong of [
+      "After rework, this fresh `review` may run in parallel with the `rereview` that settles the old findings.",
+      "`rereview` and the fresh final `review` go in parallel then, each in a review tree of its own.",
+    ]) assert.match(wrong, parallel);
+    const found = mdFiles.map((file) => [path.relative(ROOT, file), fs.readFileSync(file, "utf8").match(parallel)?.[0]]);
+    assert.deepEqual(found.filter(([, match]) => match), [], "after rework the fresh `review` waits for the `rereview`, the critic, and the gates");
+  });
+
   test("documented role caps and limits match claude-run.sh", () => {
     const runnerRoles = parseRunnerRoleLimits(fs.readFileSync(CLAUDE_RUN, "utf8"));
     assert.deepEqual(Object.fromEntries(runnerRoles), {

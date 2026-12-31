@@ -133,6 +133,27 @@ describe("record-outcome.sh: omitted metrics come from runs.jsonl", () => {
     }
   });
 
+  test("review_rounds counts the trees that finished reviews have judged, and not the runs", () => {
+    const [A, B] = ["a", "b"].map((digit) => digit.repeat(40));
+    const minute = { session_cost_usd: 1, duration_ms: 60000 };
+    /** The metrics of reviews of these trees, or with these other fields, each in a session of its own. */
+    const reviewed = (...rows) => metrics(withRuns(rows.map((row, i) => run({
+      ...minute, role: i ? "rereview" : "review", session_id: `rev-${i}`, ...(Object(row) === row ? row : { tree: row }),
+    }))));
+    for (const [trees, rounds] of [
+      [[A, A], 1], [[A, B, B], 2], [[A, B, A], 2], [["c".repeat(64), "c".repeat(64)], 1],
+      [["", "t5", 7], 3], [["t5", "t5"], 2], [[A.slice(1), A.slice(1)], 2], [[A, "", A, ""], 3], // no full SHA: each by itself
+    ]) {
+      assert.deepEqual(reviewed(...trees), { ...DEFAULTS, total_claude_usd: trees.length, wall_clock_min: trees.length, review_rounds: rounds }, `${trees}`);
+    }
+    // Neither the tree of a run that only builds counts, nor that of a review which failed. What they cost does.
+    const others = ["architect", "implement"].map((role) => ({ role, tree: B }));
+    assert.deepEqual(reviewed({ tree: A }, ...others), { ...DEFAULTS, total_claude_usd: 3, wall_clock_min: 3, review_rounds: 1 });
+    const failed = ["timeout", "api_error", "wrong_model", "tree_modified"].map((status, i) => ({ status, tree: `${i}`.repeat(40) }));
+    assert.deepEqual(reviewed({ tree: A }, { tree: B }, ...failed), { ...DEFAULTS, total_claude_usd: 6, wall_clock_min: 6, review_rounds: 2 });
+    assert.deepEqual(reviewed(...failed), { ...DEFAULTS, total_claude_usd: 4, wall_clock_min: 4 }, "no review finished: the default of 1");
+  });
+
   test("a passed flag always wins, also with 0, and the others are still filled", () => {
     const repo = withRuns(SLICE);
     assert.deepEqual(metrics(repo, ["-u", "0", "-m", "5", "-n", "2", "-f", "3"]), {
