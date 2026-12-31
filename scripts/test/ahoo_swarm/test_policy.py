@@ -2074,6 +2074,58 @@ class Integration(unittest.TestCase):
         self.assertEqual(policy.Lineage(later_about).rework_limit(), 5)
         self.assertEqual(prelaunch(later_about, "cli"), "routine")
 
+    def test_amended_lane_stacked_on_integration_branch_still_excluded(self):
+        """A lane cut from the integration branch and reviewed against the default target lists the integration commit too."""
+        prior = subject(40, branch="ahoo-swarm")["commits"][0]
+        lane_old = subject(1, branch="feat/b", commits=[prior, {"sha": oid(101), "patch_id": oid(5101), "key": "b" * 16}], head=101)
+        lane_new = {"sha": oid(102), "patch_id": oid(5102), "key": "b" * 16}
+        uid = self.history.review(lane_old, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        self.commits, self.blobs = [lane_new], {"src/a.py": 2}
+        now = subject(50, branch="ahoo-swarm", files=("src/a.py",), blobs=self.blobs, commits=[prior, lane_new, subject(50)["commits"][0]])
+        about = situation(self.history, now, run_cap=1, merged_commits=frozenset([oid(102)]))
+        self.assertEqual(len(policy.Lineage(about).blocking_trees()), 0)
+        self.assertEqual(prelaunch(about, "cli", "claude", "delta"), "routine")
+        self.assertEqual([(h.code, h.items) for h in evaluate(about).holds], [("open_blocking", (uid,)), ("review_missing", ())])
+
+    def test_detached_sublane_excluded_while_detached_integration_counts(self):
+        """A detached review of a merged commit is a lane's; a detached review on the first-parent line is the integration branch's own."""
+        lane = subject(1, branch=None, target="refs/heads/ahoo-swarm")
+        self.commits, self.blobs = lane["commits"], {"src/a.py": 1}
+        self.history.review(lane, outcome="changes_requested", findings=[finding()])
+        now, more = self.merged()
+        about = situation(self.history, now, run_cap=1, **more)
+        self.assertEqual(len(policy.Lineage(about).blocking_trees()), 0)
+        self.assertEqual(prelaunch(about, "cli", "claude", "delta"), "routine")
+        # Now a detached review on the integration branch's own merge commit must count toward both caps.
+        detached_own = dict(now, branch=None)
+        self.history.review(detached_own, outcome="changes_requested", findings=[finding()])
+        self.assertEqual(len(policy.Lineage(situation(self.history, now, run_cap=1, **more)).blocking_trees()), 1)
+        with self.assertRaises(policy.SwarmError) as caught:
+            prelaunch(situation(self.history, now, run_cap=1, **more), "cli")
+        self.assertEqual(caught.exception.code, "run_cap")
+
+    def test_same_second_key_collision_and_rebuilt_integration_keep_own_caps(self):
+        """Renaming + amending a merge commit whose key collides with a lane commit, or rebuilding the branch, never drops its own caps."""
+        shared_key = "c" * 16
+        lane_commit = {"sha": oid(201), "patch_id": oid(5201), "key": shared_key}
+        self.blobs = {"src/a.py": 1}
+        cases = (
+            ("same-second amend", shared_key, shared_key),
+            ("rebuilt branch", "e" * 16, "d" * 16),
+        )
+        for label, old_key, new_key in cases:
+            self.history = History(is_strict=True)
+            merge_old = {"sha": oid(301), "patch_id": oid(5301), "key": old_key}
+            merge_new = {"sha": oid(302), "patch_id": oid(5302), "key": new_key}
+            old_int = subject(50, head=301, branch="ahoo-swarm", files=("src/a.py",), blobs=self.blobs, commits=[lane_commit, merge_old])
+            self.history.review(old_int, outcome="changes_requested", findings=[finding()])
+            renamed = subject(51, head=302, branch="release", files=("src/a.py",), blobs=self.blobs, commits=[lane_commit, merge_new])
+            about = situation(self.history, renamed, run_cap=1, merged_commits=frozenset([oid(201)]))
+            self.assertEqual(len(policy.Lineage(about).blocking_trees()), 1, label)
+            with self.assertRaises(policy.SwarmError) as caught:
+                prelaunch(about, "cli")
+            self.assertEqual(caught.exception.code, "run_cap", label)
+
 
 class Repair(unittest.TestCase):
     """A change that mends the broken target. Its gates tell that, when they pass on the merge of both."""

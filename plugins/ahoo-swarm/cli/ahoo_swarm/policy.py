@@ -201,16 +201,16 @@ class Lineage:
     def _is_merged_sublane(self, receipt: dict) -> bool:
         """Whether a receipt belongs to a distinct sub-lane branch whose work reached this branch through a merge."""
         then, merged = receipt["subject"], self.situation.merged_commits
-        if not merged or then["branch"] in (None, self.now["branch"]):
+        if not merged or (then["branch"] is not None and then["branch"] == self.now["branch"]):
             return False
         if then["head_sha"] in merged:
             return True
-        own = [commit for commit in self.now["commits"] if commit["sha"] not in merged]
-        keys = {commit["key"] for commit in self.now["commits"] if commit["sha"] in merged}
-        own_shas, own_keys = {c["sha"] for c in own}, {c["key"] for c in own} - keys
-        if then["head_sha"] in own_shas or any(c["sha"] in own_shas or c["key"] in own_keys for c in then["commits"]):
+        if then["branch"] is None:
             return False
-        return any(c["sha"] in merged or c["key"] in keys for c in then["commits"])
+        keys = {c["sha"]: c["key"] for c in then["commits"]}
+        own_keys = {c["key"] for c in self.now["commits"] if c["sha"] not in merged}
+        merged_keys = {c["key"] for c in self.now["commits"] if c["sha"] in merged} - own_keys
+        return keys.get(then["head_sha"]) in merged_keys
 
     def _blocks(self) -> list:
         """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding. The rounds

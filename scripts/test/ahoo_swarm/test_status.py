@@ -509,6 +509,12 @@ class Lanes(sup.RepoCase):
         self.git("branch", "-m", "ahoo-swarm", "release", cwd=place)
         self.add(place, "src/five.py", "x = 3\n")
         self.assertEqual(self.look(branch="release")["blocking_trees"], 1)
+        # A sub-lane reviewed on a detached HEAD still stays out of the integration branch's blocking_trees after --no-ff merge.
+        detached = self.begin("six", "refs/remotes/origin/main")
+        self.git("checkout", "-q", "--detach", "HEAD", cwd=detached)
+        self.review(detached, found=[sup.finding(file="src/six.py")])
+        self.git("merge", "-q", "--no-ff", "-m", "merge six", "feat/six", cwd=place)
+        self.assertEqual(self.look(branch="release")["blocking_trees"], 1)
 
     def test_the_next_steps_of_a_worktree(self):
         def steps(**options):
