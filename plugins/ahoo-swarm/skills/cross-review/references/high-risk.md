@@ -16,8 +16,16 @@ Both approvals are for exactly the tree of `HEAD`, and for the whole change sinc
 ### Who wrote it, and who may approve it
 
 An author is every family that `--author` ever named for this work, and `claude` as soon as `implement` wrote at a file of
-the change in this worktree. The next review puts that into its receipt, so another worktree with the commit knows it too.
-What a run wrote for the branch before does not count once later work with that file is in the target.
+the change on this branch. Such a run counts for the branch that it ran on and for no other, in whatever worktree that branch
+is by now, until the branch itself is delivered. What other branches bring to the target changes nothing about it. The next
+review puts `claude` into its receipt, so from then on the commits tell it too.
+
+- Name `--author claude` yourself when no review has seen the commits yet, and they are on another branch than the run was: a
+  renamed one, one that took them over, or none (a detached `HEAD`).
+- Of a run from before its branch was recorded, or on a detached `HEAD`, only the worktree is known. It counts there, until
+  later work with that file is in the target.
+
+What follows from that:
 
 - **`high`, first approval:** Claude Code may be of the family of an author. What makes it independent is that its session is
   new and knows nothing.
@@ -156,9 +164,11 @@ Whose word it is counts as well:
 
 - **Every family has one word for a tree, its last.** When they do not agree, the strictest counts: `open` before `withdrawn`
   before `fixed`. Which run ended first plays no part, so two that go on side by side give the same result in either order. A
-  status that the CLI does not know is taken for `open`.
+  status that the CLI does not know is taken for `open`. Of the models of no named family (`other`) each has a word of its own.
 - **The latest tree that has a word decides,** by when its runs began. What was said before a state on which somebody still
   found it `open` does not count towards two families any more.
+- **What is `open` on the tree of `HEAD` stays so,** also when another tree was looked at later and found `fixed`. Only a new
+  word on this very tree, of the family that said `open`, takes that back.
 - **Two families have to be right about the code of now, each of them.** When a later commit takes back what one of the two
   called `fixed`, the finding is open again, also when the other one has looked since.
 - **An unsound run closes nothing serious.** That is one with a `material: true` in `not_checked`: the CLI warns with
@@ -166,8 +176,8 @@ Whose word it is counts as well:
   the `critical` and `high` findings in this very file open, and no others. What such a run finds itself counts.
 - A model that speaks for no named family (`other`) closes nothing, not even what such a one has found: two of them need not
   be the same model.
-- These rules are for delta runs since they came in. What an older run has closed stays closed, so a branch that was at work
-  during an update of the plugin goes on as it was.
+- These rules are for delta runs since they came in. What an older run has closed stays closed, and the older ones go on
+  counting in the order in which their reports came, so a branch that was at work during an update of the plugin goes on as it was.
 
 A file that goes back to the code in which something was found opens the finding again, also when the rest of the change
 stays as it is now.
@@ -194,7 +204,8 @@ the server, with branch protection and required checks.
   target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and
   the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
   it.
-- A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names them. The call names these
+- A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names each gap with the id of its
+  approval. When another approval counts later, as after the risk has risen, its gaps hold, also the same ones. The call names these
   approvals, `waive --hold coverage_gap --review r-ID` with one `--review` for each that `verify` lists: the hook asks before
   the call begins, and nothing else tells which gaps the user has seen. An approval with a gap that came while they were asked
   is not among them, and stops the waiver. At a terminal the gaps stand above the question, so `--review` may be left out, and

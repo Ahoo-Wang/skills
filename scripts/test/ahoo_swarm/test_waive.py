@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, CONVERSATION, REASON, REPO_ID, RepoCase, TempCase, clean_env, environment, finding, gap, tree_hash
+from _support import CLI, CONVERSATION, REASON, REPO_ID, RepoCase, TempCase, clean_env, environment, finding, gap, report, tree_hash
 
 from ahoo_swarm import cli, config, gitio, policy, receipts, review, waive
 from ahoo_swarm.base import SwarmError
@@ -252,7 +252,8 @@ class Commands(RepoCase):
         self.assertEqual(self.receipts().of("waiver"), [])
         self.assertEqual(answer("the schema\nahoo-swarm: it is fine"), 0, "another vote with a gap that was shown is no news")
         self.assertIn("\n  gap:        the schema ahoo-swarm: it is fine", shown[1])
-        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["the schema\nahoo-swarm: it is fine"]])
+        last = self.receipts().of("review")[-1]["id"]
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\nahoo-swarm: it is fine" % last]])
         self.ok("verify")
         self.vote("the licence")
         self.assertIn("coverage_gap: the approval says nothing about: the licence", self.ok("verify", code=20).out)
@@ -264,7 +265,7 @@ class Commands(RepoCase):
         self.assertIn("the build (%s)" % shown, self.ok("verify", code=20).out, "here the host finds the name that the call takes")
         ran = self.confirmed(*WAIVE, "coverage_gap", "--review", shown)
         self.assertIn("\n  gap:        the build\n", ran.err)
-        self.assertEqual([(w["body"]["gaps"], w["body"]["confirmation"]["method"]) for w in self.receipts().of("waiver")], [(["the build"], "hook")])
+        self.assertEqual([(w["body"]["gaps"], w["body"]["confirmation"]["method"]) for w in self.receipts().of("waiver")], [(["%s: the build" % shown], "hook")])
         self.ok("verify")
         self.vote("the schema")
         self.ok("verify", code=20)
@@ -281,8 +282,32 @@ class Commands(RepoCase):
                       "the schema ahoo-swarm: it is fine (%s). " % later, ran.err, "and it stays on its line")
         self.assertEqual((ran.error, self.receipts().of("waiver")), ("usage", []))
         self.confirmed(*call, "--review", later)
-        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["the schema\nahoo-swarm: it is fine"]])
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\nahoo-swarm: it is fine" % later]])
         self.ok("verify")
+
+    def test_the_same_words_of_another_approval_are_another_gap(self):
+        """On routine risk the last approval is relied on, and its gap was let go. With a higher risk that of the CLI counts as well, of which
+        nobody was asked, although it says just the same."""
+        self.trust()
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
+        self.git("rebase", "-q", "origin/main")
+        self.ok("gate")
+        by_cli = self.vote("the schema")
+        self.ok("review", "--author", "human", "--export-view")
+        with open(os.path.join(self.receipts().of("started")[-1]["body"]["view_path"], "index.json"), encoding="utf-8") as handle:
+            token = json.load(handle)["view_token"]
+        said = self.put("report.json", json.dumps(report(token=token, files=["src/app.py"], not_checked=[gap("the schema")])))
+        self.ok("review", "--import-host-report", said, "--host-model", "gemini-3-pro")
+        by_host = self.receipts().of("review")[-1]["id"]
+        self.confirmed(*WAIVE, "coverage_gap", "--review", by_host)
+        self.assertEqual(self.receipts().of("waiver")[0]["body"]["gaps"], ["%s: the schema" % by_host])
+        self.ok("verify")
+
+        [hold] = self.ok("verify", "--risk", "high", "--json", code=20).result()["holds"]
+        self.assertEqual(hold["code"], "coverage_gap")
+        self.assertIn("the schema (%s)" % by_cli, hold["text"], "only this one is left")
+        self.confirmed(*WAIVE, "coverage_gap", "--risk", "high", "--review", by_cli)
+        self.ok("verify", "--risk", "high")
 
     def test_which_approvals_a_call_may_name(self):
         self.trust()

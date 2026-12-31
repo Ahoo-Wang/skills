@@ -45,6 +45,18 @@ class Settle(TempCase):
                 self.assertEqual(self.settle(verdict, advice, prior={uid: said}), ("approved", [False]))
         self.assertEqual(self.settle("changes_requested", prior={uid: "fixed"}), ("changes_requested", []))
 
+    def test_the_file_of_a_finding_is_spelled_as_git_has_it(self):
+        """What has been mended, and what nobody could read, is told by that name."""
+        composed, apart = (unicodedata.normalize(form, "src/caf\u00e9.py") for form in ("NFC", "NFD"))
+        ring, angstrom, either = "src/\u00c5.py", "src/\u212b.py", "src/A\u030a.py"
+        for name, paths, expected in (
+            (composed, {apart}, apart), (apart, {composed}, composed), ("files/" + composed, {apart}, apart), ("./base/" + composed, {apart}, apart),
+            (composed, {composed, apart}, composed), (ring, {ring, angstrom}, ring), (either, {ring, angstrom}, either), ("files/src/a.py", {"src/a.py"}, "src/a.py"),
+            ("src/z.py", {"src/a.py"}, "src/z.py"), ("", {"src/a.py"}, ""),
+        ):
+            _, settled, _ = review.settle(report("changes_requested", [finding(file=name)]), "s-" + "0" * 16, (), paths)
+            self.assertEqual(settled["findings"][0]["file"], expected, (ascii(name), sorted(map(ascii, paths))))
+
     def test_a_redesign_is_no_advice(self):
         advice = finding("F1", "medium", evidence="suspected")
         self.assertEqual(self.settle("redesign_required", advice), ("redesign_required", [False, True]), "one that blocks is added")
@@ -351,6 +363,14 @@ class Host(RepoCase):
         self.export()
         self.assertEqual(self.bring(files=["files/" + composed, "files/" + apart]).done["outcome"], "approved")
         self.assertEqual(self.receipts().of("review")[0]["body"]["coverage"], {"changed": 2, "covered": 2, "unread": [], "not_checkable": []})
+
+    def test_a_finding_in_a_file_that_git_spells_in_another_way(self):
+        composed, apart = "src/caf\u00e9.py", "src/cafe\u0301.py"
+        self.publish()
+        self.commit_names(add=[apart])
+        self.export()
+        self.bring(code=10, verdict="changes_requested", files=[composed], findings=[finding(file="files/" + composed)])
+        self.assertEqual([one["file"] for one in self.receipts().of("review")[0]["body"]["report"]["findings"]], [apart])
 
     def test_a_report_about_another_snapshot_is_told_so_first(self):
         """What such a one names says nothing about this change."""

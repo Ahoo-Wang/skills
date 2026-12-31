@@ -1125,6 +1125,33 @@ class WorkTests(sup.RepoCase):
         with mock.patch.object(receipts.Store, "begin", side_effect=SwarmError("state_locked", "somebody else writes")):
             error, _ = self.run_here(work.run_implement, work.ImplementOrder(implement[2], implement[4]))
         self.assertEqual((error.code, work_ops.load_work_runs(store), self.calls()), ("state_locked", [], []))
+        self.assertEqual(work_ops.load_impl_links(store), [], "nor a word about its branch")
+
+    def test_the_branch_of_a_run_is_on_record_beside_its_receipt(self):
+        """With a design and without one, also when the run came to nothing: it may have written by then."""
+        from ahoo_swarm import receipts, work_ops
+        self.trust()
+        self.fake_work_claude(text="## Design\n\nKeep state isolated.\n")
+        self.ok("architect", "--prompt", self.put("p.md", "Work."), "--mode", "upfront")
+        design, implement = self.receipts().of("architect")[-1]["id"], self.implement("src/")
+        for args, writes, code in (((), "src/app.py", 0), (("--design", design), "src/app.py", 0), ((), "other.py", 20)):
+            self.fake_work_claude(writes={writes: "after = 1\n"})
+            ran = self.swarm(*implement, *args)
+            self.assertEqual(ran.code, code, str(ran))
+            self.git("checkout", "-q", "--", "src/app.py")
+        os.unlink(os.path.join(self.repo, "other.py"))
+        self.git("checkout", "-q", "--detach")
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        self.ok(*implement)
+
+        runs = self.receipts().of("implement")
+        self.assertEqual([run["body"]["outcome"] == "ok" for run in runs], [True, True, False, True])
+        links = {link["run_id"]: link for link in work_ops.load_impl_links(receipts.Store(sup.REPO_ID))}
+        self.assertEqual(links, {run["id"]: {
+            "schema_version": 1, "run_id": run["id"], "branch": branch, "worktree_id": run["body"]["worktree_id"], "created_ns": links[run["id"]]["created_ns"],
+        } for run, branch in zip(runs, ("feat/x", "feat/x", "feat/x", None))}, "a checkout on no branch has none to tell")
+        for run in runs:
+            self.assertLess(links[run["id"]]["created_ns"], run["created_ns"], "it is there before the receipt")
 
     def test_the_session_of_a_run_is_the_one_that_its_events_name(self):
         """Until one does, it is the session that was asked for. The one that is on record is the one that can be resumed."""

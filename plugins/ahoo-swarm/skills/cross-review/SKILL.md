@@ -73,7 +73,8 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --task
 ```
 
 - `--author` is `claude`, `gemini`, `openai`, `human` or `other`, once for each. Name a family also when it wrote only the
-  tests. When you do not know, ask. What `implement` wrote counts as `claude`, whether you name it or not.
+  tests. When you do not know, ask. What `implement` wrote on a branch counts as `claude` for that branch, in any worktree and
+  whether you name it or not, until the branch is delivered. [When you have to name it](./references/high-risk.md#who-wrote-it-and-who-may-approve-it).
 - The approval has to come from a family that wrote no part of the change. When Claude did, take `--backend codex` or the
   [critic of the host](#high-risk-review) for it. Only when no other family can be asked on this computer, the blind
   approvals of two different families do.
@@ -246,7 +247,7 @@ of this change's files; overlapping drift or a config change ends it.
 `coverage_gap` takes `--review r-ID`, once for each approval that `verify` names behind the gaps. Name only those whose gaps
 you have shown to the user: Antigravity asks before the command begins, so these names alone tell what the yes was about.
 When an approval with a gap that the call does not name has come in the meantime, nothing is waived: show the user that one
-too, and ask again. A later approval that has a gap itself ends the waiver.
+too, and ask again. The waiver is for the gaps of these approvals alone: another one that leaves out the same holds again.
 
 ## Never do
 

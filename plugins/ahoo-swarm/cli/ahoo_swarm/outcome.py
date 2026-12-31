@@ -188,14 +188,20 @@ def _ended(ledger: DeliveryLedger) -> dict:
     return {_pr_key(r): r for r in ledger.of("outcome") if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")}
 
 
+def _forgets_a_failure(was: dict, body: dict) -> bool:
+    """Whether an outcome knows nothing of a check that has failed by the last receipt. Then it is the older word of the two, whenever it came."""
+    is_wiped = was["note"] and (not body["note"] or body["ci_real_failures"] == 0)
+    return bool(is_wiped) or (was["first_push_green"] is False and body["first_push_green"] is True)
+
+
 def _is_news(key: tuple, body: dict, ledger: DeliveryLedger) -> bool:
     """Whether an outcome says more of a PR than its last receipt. Another sync may have written that while this one asked the forge, so what is
-    known by now is never taken back."""
+    known by now is never taken back, and neither is a failure when not all of its answer was there yet."""
     known = _ended(ledger).get(key)
     if known is None:
         return True
     is_new = {name: known["body"][name] is None for name in BY_CHECKS if (known["body"][name] is None) != (body[name] is None)}
-    return body["terminal_state"] == "merged" and bool(is_new) and all(is_new.values())
+    return body["terminal_state"] == "merged" and bool(is_new) and all(is_new.values()) and not _forgets_a_failure(known["body"], body)
 
 
 def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge | None = None,

@@ -2,6 +2,7 @@ from __future__ import annotations
 # Whether a change may be delivered, by its receipts alone. Pure: no clock, no disk and no git, so every rule is a table in
 # a test. The holds stand in the order in which somebody has to deal with them.
 
+import re
 from dataclasses import dataclass, field
 
 from ahoo_swarm import risk as risk_mod
@@ -23,6 +24,7 @@ NAMED = frozenset(("claude", "gemini", "openai"))
 DELTA_EVIDENCE = {"claude": "tool_exact", "openai": "shell_heuristic"}  # the families whose delta run can be a vote, and how it shows its reads
 BACKEND_FAMILY = {"claude": "claude", "codex": "openai"}
 DELTA_PROMPT = "prompt/delta.md"  # in input_sha256 of a delta run that was asked to read the whole change, as none was before v1.1
+BOUND_GAP = re.compile(r"r-[0-9a-f]{16}: ")  # how a gap begins in a waiver that says of which approval it is
 
 
 @dataclass
@@ -42,7 +44,8 @@ class Situation:
     codex_enabled: bool = False  # False when the settings say that Codex does not review, or it is not here
     worktree_id: str = ""  # of the worktree with this change, as an `implement` run there names it
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
-    landed_ns: dict = field(default_factory=dict)  # path: when the last receipt was written about work of any branch with it that the target has
+    landed_ns: dict = field(default_factory=dict)  # path: when the last receipt was written about landed work with it, for runs without a link
+    impl_links: list = field(default_factory=list)  # external impl-links/*.json records: for which branch an `implement` run wrote
     high_risk_paths: tuple = ()  # globs of the target's .ahoo-swarm.json and of repos.json
     require_architect_for: dict | None = None  # optional target-branch policy from .ahoo-swarm.json
     design_links: list = field(default_factory=list)  # external design-links/*.json records
@@ -86,21 +89,38 @@ class Lineage:
         self.authors = {family for run in self.started for family in run["body"]["authors"]} | ({"claude"} if self._is_implemented() else set())
         self.is_codex_revoked = is_revoked(situation.receipts, "codex")
 
+    def _branches_of_runs(self) -> dict:
+        """{id of an `implement` run: the branches that it wrote for}, by its own link and by that of its design, for each that names one."""
+        found: dict = {}
+        links = [(link.get("run_id"), link.get("branch")) for link in self.situation.impl_links]
+        links += [(run.get("implement_run_id"), run.get("branch")) for link in self.situation.design_links for run in link.get("implement_links") or ()]
+        for run_id, branch in links:
+            if branch:
+                found.setdefault(run_id, set()).add(branch)
+        return found
+
     def runs_here(self) -> list:
-        """[(an `implement` run, the files of this change that it wrote)] since the last delivery of this branch. The receipt of a run has no
-        subject, so it is told by these files, and by this worktree or by the word of its design that it was for this branch."""
-        now, own = self.situation, {change["path"] for change in self.now["changed"]}
-        cutoff = max((r["created_ns"] for r in now.receipts if r["id"] in now.delivered_ids), default=now.design_cutoff)
-        named = {run.get("implement_run_id") for link in now.design_links for run in link.get("implement_links") or () if run.get("branch") == self.now["branch"]}
-        found = [(r, own.intersection(r["body"].get("changed_paths", ()))) for r in now.receipts if r["kind"] == "implement" and r["created_ns"] > cutoff]
-        return [(r, wrote) for r, wrote in found if wrote and (r["id"] in named or r["body"].get("worktree_id") == now.worktree_id)]
+        """[(an `implement` run, the files of this change that it wrote, whether its branch is known)]. Its receipt has no subject, so these files
+        and its links tie it to a change: it is of the branch that it ran on, in whatever worktree that is by now, until that branch itself was
+        delivered. Of one from before there were links only its worktree is known, and any delivery of this work ends it."""
+        now, branches, found = self.situation, self._branches_of_runs(), []
+        own, ended = {change["path"] for change in self.now["changed"]}, [r for r in now.receipts if r["id"] in now.delivered_ids]
+        own_end = max([now.design_cutoff, *(r["created_ns"] for r in ended if r["subject"]["branch"] == self.now["branch"])])
+        any_end = max([own_end, *(r["created_ns"] for r in ended)])
+        for run in (r for r in now.receipts if r["kind"] == "implement"):
+            wrote, is_linked = own.intersection(run["body"].get("changed_paths", ())), run["id"] in branches
+            is_here = self.now["branch"] in branches[run["id"]] if is_linked else run["body"].get("worktree_id") == now.worktree_id
+            if wrote and is_here and run["created_ns"] > (own_end if is_linked else any_end):
+                found.append((run, wrote, is_linked))
+        return found
 
     def _is_implemented(self) -> bool:
-        """Whether Claude wrote at this change by `implement`, whatever --author says. What a run wrote in a file is over as soon as the target
-        has later work with that file, of whatever branch: a checkout goes on to the next one, and what the run wrote went out with the last."""
+        """Whether Claude wrote at this change by `implement`, whatever --author says. Later work of others with the same file that the target has
+        changes nothing about a run whose branch is known. For one of which only the worktree is known it does: a checkout goes on to the next
+        branch, and what the run wrote there may have gone out with the last one."""
         landed = self.situation.landed_ns
         return (any(r["kind"] == "implement" for r in self.all)
-                or any(r["created_ns"] > landed.get(path, 0) for r, wrote in self.runs_here() for path in wrote))
+                or any(is_linked or r["created_ns"] > landed.get(path, 0) for r, wrote, is_linked in self.runs_here() for path in wrote))
 
     def same_tree(self, receipt: dict) -> bool:
         return receipt["subject"]["head_tree"] == self.now["head_tree"]
@@ -113,10 +133,9 @@ class Lineage:
         ]
 
     def open_gaps(self, vote: dict) -> list:
-        """What a vote leaves open. A waiver is about the gaps that the user was shown, and not about those of an approval that came after it.
-        One from before waivers named them is about all that there were."""
+        """What a vote leaves open. A waiver is about the gaps that the user was shown, and not about those of an approval that came after it."""
         waivers = self.waived("coverage_gap", vote["created_ns"])
-        return [gap for gap in gaps_of(vote["body"]) if not any(gap in (waiver["body"].get("gaps") or [gap]) for waiver in waivers)]
+        return [gap for gap in gaps_of(vote["body"]) if not any(_lets_go(waiver["body"].get("gaps"), vote["id"], gap) for waiver in waivers)]
 
     def raises(self, hold: str) -> int:
         """By how much a cap was lifted. That holds for all of the work, or the next commit would run into it again."""
@@ -309,6 +328,19 @@ def gaps_of(body: dict) -> list:
     """What a review says nothing about, and what could hide a defect that blocks."""
     said = [gap["surface"] for gap in (body["report"] or {}).get("not_checked", []) if gap["material"]]
     return ["%s (%s)" % (gap["path"], gap["reason"]) for gap in body["coverage"]["not_checkable"]] + said
+
+
+def bound_gap(vote_id: str, gap: str) -> str:
+    """A gap as a waiver names it: of the approval that leaves it open, and of no other one that says the same."""
+    return "%s: %s" % (vote_id, gap)
+
+
+def _lets_go(named: list | None, vote_id: str, gap: str) -> bool:
+    """Whether a waiver with these gaps is about this one of an approval. One from before they were bound to approvals is about the same words
+    of each that was there, and one from before they were named at all is about whatever there was."""
+    if any(BOUND_GAP.match(name) for name in named or ()):
+        return bound_gap(vote_id, gap) in named
+    return not named or gap in named
 
 
 def _has_read(review: dict, mode: str, family: str | None) -> bool:

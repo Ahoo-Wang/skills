@@ -764,6 +764,21 @@ class Canary(sup.RepoCase):
         _said(self.store, self.deliver("1.1.0", 1, unknown=1), escaped=True, created_ns=self.now - 200)
         self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED", "a defect that got out is enough all the same")
 
+    def test_a_pr_that_was_closed_is_no_sample_of_a_release(self):
+        """Its first push may have been known to fail, but nothing of it went out. So it neither fills up the sample nor counts in the rate."""
+        self.deliver("1.0.0", 10)
+        self.deliver("1.1.0", 10, unknown=6)
+        for green in (False, True):
+            self.count += 1
+            _shipped_and_outcome(self.store, sup.subject(self.count, branch="feat/p%d" % self.count), self.count, merged=False, green=green,
+                                 created_ns=self.now - 1000 + self.count, cli_version="1.1.0")
+            found = self.compare()["version_comparison"]
+            self.assertEqual((found["verdict"], found["new"]["merged_prs"], found["new"]["first_push_green_sample"], found["new"]["first_push_green_rate"]),
+                             ("INSUFFICIENT_DATA", 10, 4, 1.0), green)
+        self.deliver("1.1.0", 1)
+        found = self.compare()["version_comparison"]
+        self.assertEqual((found["verdict"], found["new"]["first_push_green_sample"]), ("PROMOTE_ELIGIBLE", 5), "a merged one does")
+
     def test_versions_that_share_their_prs(self):
         """What begins with the one begins with the other too, so the same PRs would stand on both sides. Nobody is asked before that is said."""
         self.deliver("1.0.0+hash", 10)

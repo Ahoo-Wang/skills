@@ -10,9 +10,9 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, History, TempCase, finding, gap, subject, tree_hash
+from _support import CLI, REASON, History, TempCase, finding, gap, report, subject, tree_hash
 
-from ahoo_swarm import base, policy, receipts
+from ahoo_swarm import base, policy, receipts, review
 from ahoo_swarm.receipts import Store
 
 BROKEN = {"action": "armed", "target_ref": "refs/heads/main", "reason": REASON}
@@ -672,17 +672,43 @@ class Closing(unittest.TestCase):
             self.assertEqual((self.word(), self.open_items(3)), ("fixed", []), order)
 
     def test_before_these_rules_it_was_that_of_the_run_that_ended_last(self):
-        """An update of the plugin changes nothing about what was said until then. The first run of today brings the order of today."""
-        self.history.is_strict = False
-        self.found()
-        runs = {tree: self.history.start(subject(tree, files=self.files), mode="delta") for tree in (2, 3)}
-        self.say("claude", "fixed", 3, run_id=runs[3]["id"])
-        self.assertEqual((self.word(), self.open_items(3)), ("fixed", []))
-        self.say("claude", "open", 2, run_id=runs[2]["id"])
-        self.assertEqual((self.word(), self.open_items(3)), ("open", [self.uid]), "it began first, and was written last")
-        self.history.is_strict = True
-        self.say("claude", "fixed", 4)
-        self.assertEqual((self.word(), self.open_items(4)), ("fixed", []))
+        """An update of the plugin changes nothing about what was said until then, and neither does the first run of today."""
+        for family, expected in (("claude", "fixed"), ("gemini", "open")):
+            self.setUp()
+            self.history.is_strict = False
+            self.found()
+            runs = {tree: self.history.start(subject(tree, files=self.files), mode="delta") for tree in (2, 3)}
+            self.say("claude", "fixed", 3, run_id=runs[3]["id"])
+            self.assertEqual((self.word(), self.open_items(3)), ("fixed", []))
+            self.say("claude", "open", 2, run_id=runs[2]["id"])
+            self.assertEqual((self.word(), self.open_items(3)), ("open", [self.uid]), "it began first, and was written last")
+            self.history.is_strict = True
+            self.say(family, "fixed", 4)
+            self.assertEqual((self.word(), self.open_items(4)), (expected, [self.uid] if expected == "open" else []),
+                             "%s alone, for what was fixed on tree 3 was found wanting on tree 2 after that" % family)
+        self.say("openai", "fixed", 4)
+        self.assertEqual((self.word(), self.open_items(4)), ("fixed", []), "two others that have seen it since")
+
+    def test_what_is_open_on_the_tree_of_now_is_not_closed_by_what_was_said_of_another(self):
+        """The work goes back to tree 2, where somebody has looked and found it as bad as before. That tree 3 was better helps nobody."""
+        for family in ("claude", "gemini"):
+            self.setUp()
+            self.found().say(family, "open")
+            self.say("claude", "fixed", 3)
+            self.assertEqual((self.word(), self.open_items(3), self.open_items(2)), ("fixed", [], [self.uid]), family)
+            self.say(family, "fixed")
+            self.assertEqual(self.open_items(2), [], "each family's last word on that tree counts, and not its first")
+
+    def test_a_model_of_no_known_family_does_not_speak_for_another_one(self):
+        """What glm-5 leaves open is not settled by qwen, only because nobody knows the family of either."""
+        self.found().say("other", "open", model="glm-5")
+        self.say("claude", "fixed")
+        self.say("other", "fixed", model="qwen")
+        self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]))
+        self.say("other", "fixed", model=None)
+        self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]), "nor by one that says no name")
+        self.say("other", "fixed", model="glm-5")
+        self.assertEqual((self.word(), self.open_items()), ("fixed", []), "it may change its own mind")
 
     def test_two_that_looked_at_different_trees(self):
         self.found().say("openai", "fixed")
@@ -710,6 +736,17 @@ class Closing(unittest.TestCase):
             self.setUp()
             self.found("critical", file="src/auth.py").say("claude", "fixed", not_checkable=(path,))
             self.assertEqual((self.word(), self.open_items() == [self.uid]), expected, path)
+
+    def test_what_nobody_could_read_is_told_by_the_name_that_git_has(self):
+        """A report spells the file in the usual form, and git has it in the other one, as a Mac may write it. It is one file all the same."""
+        composed, apart = "src/caf\u00e9.py", "src/cafe\u0301.py"
+        _, settled, _ = review.settle(report("changes_requested", [finding(severity="critical", file=composed)]), "s-" + "0" * 16, (), {apart})
+        self.raised = self.history.review(subject(1, files=(apart,)), outcome="changes_requested", findings=settled["findings"])
+        self.uid, self.files = self.raised["body"]["finding_index"][0]["uid"], (apart,)
+        self.say("claude", "fixed", not_checkable=(apart,))
+        self.assertEqual((self.word(), self.open_items()), (None, [self.uid]), "whoever could not read it closes nothing there")
+        self.say("claude", "fixed")
+        self.assertEqual((self.word(), self.open_items()), ("fixed", []), "and whoever could does")
 
     def test_an_unsound_run_still_finds_something(self):
         self.found()

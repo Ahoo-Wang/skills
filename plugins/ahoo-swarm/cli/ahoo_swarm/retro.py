@@ -486,15 +486,18 @@ def _pr_version_map(deliv: list) -> dict:
 
 
 def _version_snapshot(core: list, deliv: list, version: str, now_ns: int, cost_map: dict | None = None) -> dict:
+    """The numbers of a version. Whether PRs were green at once is asked of the merged ones alone: one that was closed tells nothing of a release."""
     vc = [r for r in core if str(r.get("cli_version") or "").startswith(version)]
     pr_ver = _pr_version_map(deliv)
-    d = _delivery_metrics([r for r in deliv if pr_ver[_pr_key(r)].startswith(version)], now_ns)
+    own = [r for r in deliv if pr_ver[_pr_key(r)].startswith(version)]
+    d, ended = _delivery_metrics(own, now_ns), _partition_delivery(own)[1].values()
+    green = [b["first_push_green"] for b in ended if b["terminal_state"] == "merged" and b["first_push_green"] is not None]
     trees = _convergence_metrics(vc, d)["blocking_trees_per_pr"]
     runs = [r for r in vc if r["kind"] in RUN_KINDS]
     return {
         "version": version, "runs": len(runs), "shipped_prs": d["shipped_prs"], "merged_prs": d["merged_prs"],
-        "escaped_defects": d["escaped_defects"], "first_push_green_rate": d["first_push_green_rate"],
-        "first_push_green_sample": d["first_push_green_sample"], "blocking_trees_p50": trees["p50"], "blocking_trees_max": trees["max"],
+        "escaped_defects": d["escaped_defects"], "first_push_green_rate": _rate(sum(green), len(green)),
+        "first_push_green_sample": len(green), "blocking_trees_p50": trees["p50"], "blocking_trees_max": trees["max"],
         "timeout_rate": _rate(sum(1 for r in runs if r["body"].get("outcome") == "timeout"), len(runs)),
         "usd_per_merged_pr": _spend_metrics(vc, d["merged_prs"], cost_map)["usd_per_merged_pr"],
     }

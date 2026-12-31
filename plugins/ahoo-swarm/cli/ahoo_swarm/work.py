@@ -891,6 +891,8 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, wanted, resume_session=resume_session)
     _checked_ledger(store)  # while all was made ready, the user may have said no
     with _running(store, run_id):  # first, for a run that is not let in must not leave a start record as if it had crashed
+        # Then its branch, with a design or without, so that no receipt is ever there without it. Should this fail, nothing was spent.
+        work_ops.save_impl_link(store, run_id, gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None, wt_id, base.now_ns())
         note = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session, orphans)
         log = _WorkLog(store.log_path(run_id), "implement", on_session=lambda sid: note(session_id=sid))
         done = proc.stream(argv, repo.root, env, log, limits[0], idle_sec=limits[1],

@@ -132,23 +132,32 @@ def _may_close(finding: dict, raised: dict, words: list, now: dict, authors) -> 
     return own in closers or (len(others) > 1 if is_serious else bool(others - set(authors)))
 
 
+def _on_tree(words: list, tree: str) -> list:
+    """[(status, receipt)]: the last word of each family on a tree. Of "other" nobody knows whether two are one, so each model there has its own."""
+    found: dict = {}
+    for _, said, receipt, _ in reversed(words):
+        family, model = (receipt["body"].get(name) or receipt["id"] for name in ("family", "observed_model"))
+        if receipt["subject"]["head_tree"] == tree:
+            found[(family, model) if family == "other" else family] = said, receipt
+    return list(found.values())
+
+
 def last_word(uid: str, raised: dict, receipts: list, authors=frozenset(), now: dict | None = None) -> tuple:
     """(status, the delta run that gave it) of a finding, or (None, None), also of a state that has landed: `closes` tells its worth for others.
-    On the latest tree that has a word on it, by when the runs began, each family's last one counts in whatever order they ended, and the
-    strictest of these wins. One that closes is "open" all the same as long as they who said so may not close it, for the state `now` or else
-    for that tree. Where all are from before CLOSING_RULES, the latest tree is still the one that was written about last."""
+    On the latest tree that has a word on it, each family's last one counts, and the strictest of these wins. Which is the latest goes by when
+    the runs began, in whatever order they ended, and for one from before CLOSING_RULES by when it was written, as it always did. One that
+    closes is "open" all the same as long as they who said so may not close it, for the state `now` or else for that tree. And what is still
+    "open" on the very tree of `now` is so whatever was said of another one since."""
     finding, later = dict(blocking(raised))[uid], [r for r in receipts if r["created_ns"] > raised["created_ns"]]
     runs, words = {r["id"]: r for r in later if r["kind"] == "started"}, []
     for receipt in reversed(later):
         run = runs.get(receipt["body"].get("run_id"), receipt)
         is_strict = CLOSING_RULES in run["body"].get("input_sha256", ())
-        words.append((run["created_ns"], _word_on(uid, finding, raised, receipt, is_strict), receipt, is_strict))
-    words = [word for word in words if word[1]]
-    if any(is_strict for *_, is_strict in words):
-        words.sort(key=lambda word: word[0], reverse=True)
-    here = {receipt["body"].get("family") or receipt["id"]: (said, receipt) for _, said, receipt, _ in reversed(words)
-            if receipt["subject"]["head_tree"] == words[0][2]["subject"]["head_tree"]}
-    said, by = min(here.values(), key=lambda word: (WORD_RANK[word[0]], -word[1]["created_ns"]), default=(None, None))
+        words.append(((run if is_strict else receipt)["created_ns"], _word_on(uid, finding, raised, receipt, is_strict), receipt, is_strict))
+    words = sorted((word for word in words if word[1]), key=lambda word: word[0], reverse=True)
+    here = _on_tree(words, words[0][2]["subject"]["head_tree"]) if words else []
+    held = [word for word in _on_tree(words, now["head_tree"]) if word[0] == "open"] if now else []
+    said, by = min(held or here, key=lambda word: (WORD_RANK[word[0]], -word[1]["created_ns"]), default=(None, None))
     is_refused = said in CLOSING and not _may_close(finding, raised, words, now or by["subject"], authors)
     return "open" if is_refused else said, by
 

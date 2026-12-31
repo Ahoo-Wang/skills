@@ -10,7 +10,7 @@ from typing import Callable
 
 from ahoo_swarm import base, receipts
 from ahoo_swarm.base import CLI_DIR, SwarmError, say
-from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, gaps_by_vote, waivable, waived_gates
+from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, bound_gap, gaps_by_vote, waivable, waived_gates
 from ahoo_swarm.receipts import Store
 
 TTY_SECONDS = 120.0
@@ -134,12 +134,19 @@ def _check_holds(situation: Situation, holds: list, uids: list, gates: list, vot
     return fresh, given, gone  # without the hold that was let go first, as risk_floor, another one may be gone too
 
 
-def _waive_body(hold: str, uids: list, gates: list, gaps: list, reason: str, confirmation: dict, situation: Situation) -> dict:
+def _bound_gaps(situation: Situation) -> list:
+    """The gaps that hold the change now, each with the approval that leaves it open. When another one is relied on later, as with a higher
+    risk, what that leaves open is for the user again, also when it says the same."""
+    line = Lineage(situation)
+    return [bound_gap(vote_id, gap) for vote_id, gaps in gaps_by_vote(line, line.risk()[0]).items() for gap in gaps]
+
+
+def _waive_body(hold: str, uids: list, gates: list, reason: str, confirmation: dict, situation: Situation) -> dict:
     body = {
         "hold": hold, "finding_uids": uids if hold == "open_blocking" else [],
         "gate_ids": gates if hold == "gates_missing" else [], "reason": reason, "confirmation": confirmation,
         "config_oid": situation.config_oid if hold == "gates_missing" and gates else None,
-        "gaps": (gaps or None) if hold == "coverage_gap" else None,
+        "gaps": _bound_gaps(situation) if hold == "coverage_gap" else None,
     }
     if situation.declared == "high":
         body["declared_risk"] = "high"
@@ -176,12 +183,13 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: 
     confirmation = confirm(argv, summary, cwd)
 
     with store.locked():
-        fresh, given, gone = _check_holds(learn(store._load_unlocked()), holds, uids, gates, votes)
+        known = learn(store._load_unlocked())
+        fresh, given, gone = _check_holds(known, holds, uids, gates, votes)
         _refuse_news(sorted(set(fresh.get("coverage_gap", [])) - set(gaps)))
         for text in gone:
             say("ahoo-swarm: note: %s, so there is nothing to waive" % text)
         paths = {h: os.path.join(store.receipts, receipts._file_name(waiver)) for h, waiver in given.items()}
-        paths.update(_write_all(store, subject, {h: _waive_body(h, uids, gates, gaps, reason, confirmation, situation) for h in fresh}))
+        paths.update(_write_all(store, subject, {h: _waive_body(h, uids, gates, reason, confirmation, known) for h in fresh}))
         return "\n".join(paths[h] for h in holds if h in paths)
 
 

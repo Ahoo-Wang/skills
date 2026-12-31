@@ -40,11 +40,16 @@ delivery-quality pillars:
    (`blind-critic`, strictly off-board). The routing is a discipline of the
    skills: the CLI pins no model (`model` stays that of the program unless it is
    configured, `effort` defaults to `xhigh`).
-   **Non-author review is enforced (`policy.py`):** `implement` receipts count
-   as `claude` authorship, for each file until later work with it has landed on
-   the target, and a review writes that into its receipt for other worktrees.
-   `routine` risk needs one blind vote of a family that
-   wrote nothing, or two distinct families when no such family can be reached.
+   **Non-author review is enforced (`policy.py`):** an `implement` run counts as
+   `claude` authorship of the files it wrote for the branch that it ran on
+   (`impl-links/`, `design-links/` beside the receipts) and for no other, in any
+   worktree, until that branch itself is delivered; what a sibling lands ends
+   nothing. Only a run without a known branch (from before the links, or on a
+   detached `HEAD`) goes by its worktree, for each file until later work with it
+   has landed. The next review writes `claude` into its receipt, so that the
+   commits tell it from then on. `routine` risk needs one blind vote of a family
+   that wrote nothing, or two distinct families when no such family can be
+   reached.
    `high` risk needs Claude's blind CLI vote and a second family; one that wrote
    a part counts there only when no other can be reached, noted as
    `independence: session_only`. When Claude refused the tree
@@ -62,16 +67,17 @@ delivery-quality pillars:
    restricts blockers to `executed` or `traced` evidence.
    **Closing is enforced (`receipts.py`):** the strictest last word of any
    family on a tree wins (`open` > `withdrawn` > `fixed`, an unknown one is
-   `open`), in whatever order parallel runs end. `critical`/`high` closes by the
-   family that raised it or by two others together that are both right about the
-   current tree, `withdrawn` only by the former; `medium` by any non-author
-   family; `other` closes nothing. An unsound review
-   (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's own file in
-   `not_checkable`) closes no `critical`/`high` finding, approves nothing
-   without a waiver of `coverage_gap`, and is no delta anchor; an unrelated
-   `not_checkable` file blocks nothing. Delta runs carry the marker
+   `open`), in whatever order parallel runs end; each `other` model has a word
+   of its own, and `open` on the current tree outlasts a later `fixed` on
+   another one. `critical`/`high` closes by the family that raised it or by two
+   others together that are both right about the current tree, `withdrawn` only
+   by the former; `medium` by any non-author family; `other` closes nothing. An
+   unsound review (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's
+   own file in `not_checkable`) closes no `critical`/`high` finding, approves
+   nothing without a waiver of `coverage_gap`, and is no delta anchor; an
+   unrelated `not_checkable` file blocks nothing. Delta runs carry the marker
    `policy/closing-v2` in `input_sha256`; receipts without it keep the older
-   rules, so lanes survive an upgrade mid-flight.
+   rules and their order of writing, so lanes survive an upgrade mid-flight.
    **High-risk rework:** two deltas do only up to 10 production or risk-ruled
    lines (`high_risk_paths` too) since each anchor; otherwise one vote is a
    fresh whole blind one, and after `redesign_required` or a second blocking
@@ -122,7 +128,8 @@ delivery-quality pillars:
    looked for, else as `method: tty` after a `[y/N]` at a terminal, and refused
    anywhere else. In a conversation one of `coverage_gap` names with
    `--review r-ID` each approval whose gaps the user was shown, and is refused
-   when another one with a gap has come since.
+   when another one with a gap has come since. Its receipt binds each gap to the
+   id of its approval, so it never clears the same gap of another one.
 5. **Clean atomic delivery:** Silent pre-push secret, private-data (live CLI
    relies on a user-configured private denylist file and warns while continuing
    with built-in secret and AI-attribution detectors when no denylist is
@@ -130,7 +137,8 @@ delivery-quality pillars:
    AI-attribution scan, `merge-tree` conflict check, open-PR overlap check, and
    atomic compare-and-swap push. Nothing ever writes or deletes a hook of git:
    `ship` reads the pre-push hook that git would run (`core.hooksPath` too), and
-   while that is the gate of `ahoo-claude-swarm` it fails with
+   while that is the gate of `ahoo-claude-swarm`, or has the line by which that
+   plugin hands over to the gate in the common `hooks/pre-push`, it fails with
    `legacy_hook_active` and tells the user to look into it before they remove
    it. After the `shipped` receipt `ship` runs `outcome sync` for at
    most 15 seconds (`AHOO_SWARM_SKIP_POST_SHIP_SYNC=1` skips it); no failure of
@@ -150,10 +158,10 @@ delivery-quality pillars:
    after local gates had passed on their final commit, `recurring_gate_escape`
    proposes a local gate (promoting it by itself is `target v2`).
    `retro --compare-versions OLD NEW` says `ROLLBACK_RECOMMENDED` on any escaped
-   defect of the new version, `INSUFFICIENT_DATA` below 10 merged PRs or 5 known
-   first-push results of each, and then goes by a drop of more than 5 points in
-   the first-push green rate; it refuses versions of which one begins with the
-   other, and changes no version.
+   defect of the new version, `INSUFFICIENT_DATA` below 10 merged PRs or 5 of
+   them with a known first-push result for each, and then goes by a drop of more
+   than 5 points in the first-push green rate; it refuses versions of which one
+   begins with the other, and changes no version.
 
 **When two things cannot both be had**, the upper one wins: (1) irreversible
 harm (published secrets/private names, silently overwriting unseen remote

@@ -14,7 +14,7 @@ from unittest import mock
 
 from _support import CLI, CONFIG, CONVERSATION, PLUGIN, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
 
-from ahoo_swarm import backends, base, cli, config, doctor, gitio, policy, proc, review, view
+from ahoo_swarm import backends, base, cli, config, doctor, gitio, policy, proc, review, view, work_ops
 from ahoo_swarm.backends import claude as claude_code, codex_app_server
 from ahoo_swarm.receipts import CLOSING_RULES, Store
 
@@ -511,20 +511,28 @@ class Implemented(RepoCase):
     """What `implement` wrote in a checkout is of Claude, in the change that it was written for and in no other."""
 
     NEXT = {"GIT_AUTHOR_DATE": "2026-02-03T04:05:06Z"}  # another date, or git could not tell this commit from the one of the setup
+    BODY = {
+        "backend": "claude", "destination": "anthropic:signed-in", "requested_model": "opus", "requested_effort": "high",
+        "observed_model": "claude-opus-5-6", "observed_effort": "high", "timeout_sec": 60, "outcome": "ok", "reasons": [], "session_id": None,
+        "continued_from": None, "continuation_index": 0, "contract_sha256": "b" * 64, "scope_violated": False, "violating_paths": [],
+        "applied_operations": [], "cost_usd": 1.0, "usage": None, "duration_ms": 1, "cleanup": "confirmed", "log_path": None,
+    }
 
     def setUp(self):
         super().setUp()
         self.trust()
         self.fake_claude()
 
-    def wrote(self, *paths):
-        """The receipt of a run in the checkout of the test."""
-        Store(REPO_ID).append("implement", None, {
-            "backend": "claude", "destination": "anthropic:signed-in", "requested_model": "opus", "requested_effort": "high",
-            "observed_model": "claude-opus-5-6", "observed_effort": "high", "timeout_sec": 60, "outcome": "ok", "reasons": [], "session_id": None,
-            "continued_from": None, "continuation_index": 0, "contract_sha256": "b" * 64, "worktree_id": base.sha256(os.path.realpath(self.repo).encode())[:16],
-            "scope_violated": False, "violating_paths": [], "changed_paths": list(paths), "applied_operations": [], "cost_usd": 1.0, "usage": None,
-            "duration_ms": 1, "cleanup": "confirmed", "log_path": None})
+    def wrote(self, *paths, cwd=None):
+        """The receipt of a run in a checkout, as before there were links: nobody knows for which branch it was."""
+        worktree_id = base.sha256(os.path.realpath(cwd or self.repo).encode())[:16]
+        Store(REPO_ID).append("implement", None, dict(self.BODY, worktree_id=worktree_id, changed_paths=list(paths)))
+
+    def ran(self, *paths, cwd=None):
+        """What a run of today leaves: the same, and beside it the branch that the checkout was on."""
+        self.wrote(*paths, cwd=cwd)
+        run, branch = self.receipts().of("implement")[-1], self.git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
+        work_ops.save_impl_link(Store(REPO_ID), run["id"], branch, run["body"]["worktree_id"], run["created_ns"])
 
     def situation(self, cwd=None):
         repo = gitio.open_repo(cwd or self.repo)
@@ -580,6 +588,67 @@ class Implemented(RepoCase):
             self.assertEqual([run["body"]["authors"] for run in started], [["gemini", "claude"]] * number, "said once, by the CLI and the host alike")
         self.assertEqual(self.authors(lane), {"claude", "gemini"})
         self.assertIn("review_missing", self.ok("verify", code=20, cwd=lane).out)
+
+    def test_a_sibling_that_lands_the_same_file_first(self):
+        """What it has brought to the target takes nothing from what Claude wrote here, before the rebase and after it."""
+        lane, two = os.path.join(self.tmp, "lane"), "\n\ndef two():\n    return 2\n"
+        self.git("worktree", "add", "-q", "-b", "feat/b", lane, "origin/main")
+        self.ran("src/app.py", cwd=lane)
+        self.put(os.path.join(lane, "src/app.py"), self.base_files["src/app.py"] + two)
+        self.git("commit", "-q", "-a", "-m", "lane", cwd=lane, **self.NEXT)
+        self.assertEqual((self.authors(), self.authors(lane)), (set(), {"claude"}), "each has its own")
+
+        self.ok("review", "--author", "gemini")
+        self.ok("verify")
+        self.on_target(self.change)
+        self.assertEqual(self.authors(lane), {"claude"}, "the target has later work with this file, which is not of this branch")
+        self.git("reset", "-q", "--hard", "origin/main", cwd=lane)  # as a rebase that somebody has to help would end
+        self.put(os.path.join(lane, "src/app.py"), self.change["src/app.py"] + two)
+        self.git("commit", "-q", "-a", "-m", "lane", cwd=lane, **self.NEXT)
+        self.assertEqual((self.authors(lane), self.situation(lane).landed_ns), ({"claude"}, {}))
+        self.ok("review", "--author", "gemini", cwd=lane)
+        self.assertEqual(self.receipts().of("started")[-1]["body"]["authors"], ["gemini", "claude"])
+        self.assertIn("(claude, gemini did)", self.ok("verify", code=20, cwd=lane).out, "so an approval by Claude does not do")
+
+    def test_a_run_for_one_branch_is_not_of_the_next_one_in_the_same_checkout(self):
+        """Whether the first of them has landed by then or not."""
+        self.ran("src/app.py")
+        self.assertEqual(self.authors(), {"claude"})
+        self.git("checkout", "-q", "-b", "feat/y", "origin/main")
+        self.commit("next", {"src/app.py": "def one():\n    return 3\n"}, **self.NEXT)
+        self.assertEqual(self.authors(), set(), "the first one is not even there yet")
+        self.ok("review", "--author", "gemini")
+        self.assertEqual(self.receipts().of("started")[-1]["body"]["authors"], ["gemini"])
+        self.ok("verify")
+
+        self.git("checkout", "-q", "feat/x")
+        self.assertEqual(self.authors(), {"claude"}, "and it is still of the first one")
+        self.ok("review", "--author", "gemini")
+        self.on_target(self.change)
+        self.git("checkout", "-q", "-b", "feat/z", "origin/main")
+        self.commit("after that", {"src/app.py": "def one():\n    return 4\n"}, GIT_AUTHOR_DATE="2026-03-04T05:06:07Z")
+        self.assertEqual(self.authors(), set())
+        self.ran("src/app.py")
+        self.assertEqual(self.authors(), {"claude"}, "now it has written here too")
+
+    def test_the_branch_itself_goes_on_after_its_delivery(self):
+        self.ran("src/app.py")
+        self.ok("review", "--author", "gemini")
+        self.on_target(self.change)
+        self.git("reset", "-q", "--hard", "origin/main")
+        self.commit("next", {"src/app.py": "def one():\n    return 3\n"}, **self.NEXT)
+        self.assertEqual(self.authors(), set(), "what the run wrote is delivered, and this is the next change")
+
+    def test_a_branch_that_is_moved_to_another_worktree_before_anybody_looks(self):
+        """Nothing but the link of the run tells it there: no review has said yet who wrote the commit, and there was no design."""
+        self.ran("src/app.py")
+        self.git("checkout", "-q", "--detach")
+        lane = os.path.join(self.tmp, "lane")
+        self.git("worktree", "add", "-q", lane, "feat/x")
+        self.assertEqual((self.receipts().of("started"), self.authors(lane)), ([], {"claude"}))
+        self.ok("review", "--author", "gemini", cwd=lane)
+        self.assertEqual(self.receipts().of("started")[-1]["body"]["authors"], ["gemini", "claude"])
+        self.assertIn("(claude, gemini did)", self.ok("verify", code=20, cwd=lane).out)
 
 
 class Endings(RepoCase):

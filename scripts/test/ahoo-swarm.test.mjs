@@ -19,11 +19,11 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 const MODULES = {
   "base.py": [0, 172], "risk.py": [0, 220],
   "schema.py": [1, 150], "proc.py": [1, 310],
-  "gitio.py": [2, 440], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 374], "backends/__init__.py": [2, 135],
-  "view.py": [3, 510], "policy.py": [3, 681], "repos.py": [3, 100], "backends/claude.py": [3, 558], "backends/codex_app_server.py": [3, 700],
-  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 445],
-  "gate.py": [4, 300], "waive.py": [4, 193], "review.py": [4, 628], "doctor.py": [4, 230], "outcome.py": [4, 262], "work.py": [4, 940],
-  "ship.py": [5, 537], "retro.py": [5, 615], "status.py": [5, 280],
+  "gitio.py": [2, 440], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 383], "backends/__init__.py": [2, 135],
+  "view.py": [3, 510], "policy.py": [3, 713], "repos.py": [3, 100], "backends/claude.py": [3, 558], "backends/codex_app_server.py": [3, 700],
+  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 448],
+  "gate.py": [4, 300], "waive.py": [4, 201], "review.py": [4, 639], "doctor.py": [4, 230], "outcome.py": [4, 268], "work.py": [4, 940],
+  "ship.py": [5, 551], "retro.py": [5, 615], "status.py": [5, 280],
   "ship_cli.py": [6, 200],
   "cli.py": [7, 345],
 };
@@ -124,7 +124,10 @@ describe("ahoo-swarm: its files", () => {
       assert.ok(["cli/ahoo_swarm/ship.py", "cli/ahoo_swarm/doctor.py"].includes(rel), `${rel} names a hook`);
     }
     const ship = read("cli/ahoo_swarm/ship.py");
-    assert.match(ship, /hook = os\.path\.join\(repo\.root, gitio\.line\(repo\.root, "rev-parse", "--git-path", "hooks\/pre-push", user_config=True\)\)\n[^]{0,200}open\(hook, "rb"\)/);
+    assert.match(ship, /def _hook_text\(hook: str\) -> bytes:\n[^]{0,250}open\(hook, "rb"\)/);
+    assert.match(ship, /hook = os\.path\.join\(repo\.root, gitio\.line\(repo\.root, "rev-parse", "--git-path", "hooks\/pre-push", user_config=True\)\)\n[^]{0,40}_hook_text\(hook\)/);
+    assert.match(ship, /LEGACY_HOOK in _hook_text\(shared\)/, "the one of the repository is read in the same way");
+    assert.doesNotMatch(ship, /open\((?:hook|shared|gate|chained)\b(?!, "rb"\))/);
     assert.doesNotMatch(ship, /["' ](?:rm|mv) -f /, "somebody may have checks of their own in it");
     assert.doesNotMatch(read("hooks/confirm-hook.py"), /\bopen\(|\bos\b|unlink|mkdir|rename/);
   });

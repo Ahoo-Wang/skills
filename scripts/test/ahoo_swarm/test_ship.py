@@ -610,6 +610,51 @@ class ShipTests(ShipRepoCase):
         os.mkdir(other)
         self.assertEqual(plan().code, 0, "a folder is no hook")
 
+    # The line that the plugin before this one gave for a hook that git takes from elsewhere: it runs the one of the repository.
+    DELEGATE = '#!/bin/sh\nh=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?\nexit 0\n'
+
+    def test_a_shared_hook_that_runs_the_gate_of_the_repository_holds_it_too(self):
+        """Git runs the shared one, and that runs the gate, so the push would be refused all the same. Both are named, and both stay."""
+        self.approve_head()
+        hooks, elsewhere = os.path.join(self.repo, ".git", "hooks"), os.path.join(self.tmp, "my hooks")
+        gate, active = os.path.join(hooks, "pre-push"), os.path.join(elsewhere, "pre-push")
+        fdir = install_fake_forge(self, self._gh_rules(self._git(self.repo, "rev-parse", "HEAD")), tools=("gh",))
+        self._git(self.repo, "config", "core.hooksPath", elsewhere)
+
+        def plan():
+            before = sup.tree_hash(hooks, elsewhere)
+            ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                                forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+            self.assertIn((ran.code, ran.error), ((0, None), (20, "legacy_hook_active")), str(ran))
+            self.assertEqual(sup.tree_hash(hooks, elsewhere), before, "nothing here changes a hook")
+            return ran
+
+        self.put(active, self.DELEGATE, 0o755)
+        self.put(gate, self.GATE, 0o755)
+        held = plan()
+        self.assertEqual(held.code, 20)
+        self.assertIn("is still active, because '%s' calls it. Look at it first:\ncat %s\n" % (active, gate), held.err)
+        self.assertIn("Then remove that file, and ship again", held.err)
+        self.assertNotRegex(held.err, r"\b(?:rm|mv) ")
+        chained = self.put(gate + ".ahoo-chained", "#!/bin/sh\nexit 0\n", 0o755)
+        self.assertIn("put your own hook from before back in its place: %s, and ship again" % chained, plan().err)
+
+        os.chmod(gate, 0o644)
+        self.assertEqual(plan().code, 0, "the line does not run one that is not executable")
+        self.put(gate, "#!/bin/sh\nexit 0\n", 0o755)
+        self.assertEqual(plan().code, 0, "one of the user")
+        os.unlink(gate)
+        os.mkdir(gate)
+        self.assertEqual(plan().code, 0, "a folder is no hook")
+        os.rmdir(gate)
+        self.assertEqual(plan().code, 0, "the line does nothing where the gate is not")
+
+        self.put(gate, self.GATE, 0o755)
+        self.put(active, "#!/bin/sh\necho checked\n", 0o755)
+        self.assertEqual(plan().code, 0, "a shared hook that has nothing to do with it, so nobody runs the gate")
+        self.put(active, self.DELEGATE, 0o644)
+        self.assertEqual(plan().code, 0, "git does not run this one")
+
     def ship_beside(self, view, **extra_env):
         """Ship PR 42 when PR 7 was shipped before, of which the forge says this now. (what came of it, what is known of PR 7 then)"""
         self.approve_head()

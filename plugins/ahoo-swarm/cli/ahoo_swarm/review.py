@@ -51,6 +51,7 @@ class Place:
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
+        now.impl_links = work_ops.load_impl_links(self.store)
         now.landed_ns = _landed_ns(self.repo, now)
         _compare(self.repo, now)  # another run may have become the one that counts since the first look
         return now
@@ -66,13 +67,11 @@ def _new_modules(repo: gitio.Repo, subject: gitio.Subject) -> frozenset:
 
 def _landed_ns(repo: gitio.Repo, situation: policy.Situation) -> dict:
     """{path: when the last receipt was written about work with it that the target has by now}, on whatever branch that was. Git is asked only
-    when an `implement` run of this checkout may have written the change, and only about what came after that and has such a file."""
-    runs = policy.Lineage(situation).runs_here()
-    wrote, since = {path for _, paths in runs for path in paths}, min((run["created_ns"] for run, _ in runs), default=0)
-    later = [(r, wrote.intersection(change["path"] for change in r["subject"]["changed"]))
-             for r in situation.receipts if wrote and r["subject"] and r["created_ns"] > since]
-    landed = gitio.delivered(repo.root, situation.subject, [r for r, shared in later if shared])
-    return {path: r["created_ns"] for r, shared in later if r["id"] in landed for path in shared}  # they stand in the order of their writing
+    for the files of `implement` runs of this checkout from before there were links: of any other one the branch is known."""
+    wrote = {path for _, paths, is_linked in policy.Lineage(situation).runs_here() if not is_linked for path in paths}
+    about = [(r, wrote.intersection(change["path"] for change in r["subject"]["changed"])) for r in situation.receipts if wrote and r["subject"]]
+    landed = gitio.delivered(repo.root, situation.subject, [r for r, shared in about if shared])
+    return {path: r["created_ns"] for r, shared in about if r["id"] in landed for path in shared}  # they stand in the order of their writing
 
 
 def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> dict:
@@ -123,7 +122,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         codex_enabled=settings["codex"]["enabled"] and proc.find_binary("codex") is not None,
         worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16],
         delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
-        change_stats=stats, new_modules=new_mods,
+        impl_links=work_ops.load_impl_links(store), change_stats=stats, new_modules=new_mods,
         non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
     )
@@ -219,7 +218,7 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
 
 def _admission(place: Place, body: dict):
     """The same checks once more below the lock: another run may have raised the risk by now. That Claude wrote at the change by `implement` is
-    told by the worktree, so the receipt says it too: the commit may be looked at in another one next time."""
+    told by the branch, so the receipt says it too: the commit may be looked at under another name, or without one, next time."""
     def check(ledger):
         backend = body["backend"] if body["source"] == "cli" else None
         body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"])
@@ -248,6 +247,30 @@ def _repository_path(path: str, known: set) -> str:
     return inner if path not in known and inner in known else path
 
 
+def _by_nfc(known: set) -> dict:
+    """{the usual spelling: the changed files that have it in any normalization}"""
+    found: dict = {}
+    for path in known:
+        found.setdefault(unicodedata.normalize("NFC", path), []).append(path)
+    return found
+
+
+def _meant(name: str, known: set, by_nfc: dict) -> set:
+    """The changed files that a name may stand for: the one that is spelled just so, or else each that differs from it in normalization
+    alone. Then nothing says either whether a files/ in front is that of the snapshot, so both readings count."""
+    path = _repository_path(name, known)
+    if path in known:
+        return {path}
+    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
+    return {match for spelling in (path, inner) for match in by_nfc.get(unicodedata.normalize("NFC", spelling), ())}
+
+
+def _file_of(name: str, known: set, by_nfc: dict) -> str:
+    """The file of a finding as git spells it, or as it was given when it is none of the changed ones, or could be several."""
+    meant = _meant(name, known, by_nfc)
+    return meant.pop() if len(meant) == 1 else _repository_path(name, known)
+
+
 def _blocks(finding: dict) -> bool:
     """Whether a finding holds the change. One of medium weight does when the reviewer has traced it; a mere suspicion is advice."""
     return finding["severity"] in ("critical", "high") or (finding["severity"] == "medium" and finding["evidence"] == "traced")
@@ -272,7 +295,8 @@ def _settle_outcome(verdict: str, findings: list, holds: bool) -> str:
 
 def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
     """(outcome, report, finding_index): what a report of the right form comes to. SwarmError when it contradicts itself."""
-    findings = [dict(finding, file=_repository_path(finding["file"], paths)) for finding in report["findings"]]
+    by_nfc = _by_nfc(paths)
+    findings = [dict(finding, file=_file_of(finding["file"], paths, by_nfc)) for finding in report["findings"]]
     if len({finding["id"] for finding in findings}) != len(findings):
         raise SwarmError("schema_invalid", "two findings have the same id")
     said = [entry["uid"] for entry in report["prior_dispositions"]]
@@ -560,24 +584,11 @@ def host_family(given: str | None, usual: str, model: str | None) -> str:
     return given or usual
 
 
-def _meant(name: str, known: set, by_nfc: dict) -> set:
-    """The changed files that a name may stand for: the one that is spelled just so, or else each that differs from it in normalization
-    alone. Then nothing says either whether a files/ in front is that of the snapshot, so both readings count."""
-    path = _repository_path(name, known)
-    if path in known:
-        return {path}
-    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
-    return {match for spelling in (path, inner) for match in by_nfc.get(unicodedata.normalize("NFC", spelling), ())}
-
-
 def _named_files(report: dict, known: set) -> set:
     """The changed files that a report names, as git spells them: two that only look the same are two. A name that fits none of them, or
     more than one, is refused before anything is recorded, so that a slip does not use up the run. Only such names are told: whoever hears
     what else is missing could add it without having read it."""
-    by_nfc: dict = {}
-    for path in known:
-        by_nfc.setdefault(unicodedata.normalize("NFC", path), []).append(path)
-    resolved, unknown, ambiguous, wrong = set(), set(), set(), []
+    by_nfc, resolved, unknown, ambiguous, wrong = _by_nfc(known), set(), set(), set(), []
     for name in report["reviewed_files"]:
         meant = _meant(name, known, by_nfc)
         if len(meant) == 1:

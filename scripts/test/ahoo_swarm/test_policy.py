@@ -291,6 +291,48 @@ class Votes(unittest.TestCase):
             self.assertEqual(policy.Lineage(now).authors, {"gemini", "claude"} if is_author else {"gemini"}, name)
             self.assertEqual([hold.code for hold in evaluate(now).holds], ["review_missing"] if is_author else [], name)
 
+    def test_a_run_whose_branch_is_known_is_of_that_branch_alone(self):
+        """Its link says so, whatever the worktree is by now, and also when the target has got later work with the same file from others."""
+        run = "i-" + "1" * 16
+
+        def link(branch):
+            return [{"schema_version": 1, "run_id": run, "branch": branch, "worktree_id": "w1", "created_ns": 1}]
+
+        design = [{"run_id": "a-" + "1" * 16, "branch": "plan", "implement_links": [{"branch": "feat/x", "implement_run_id": run}]}]
+        for name, wrote_in, more, is_author in (
+            ("here", "w1", {"impl_links": link("feat/x")}, True),
+            ("the branch was moved to another worktree", "w2", {"impl_links": link("feat/x")}, True),
+            ("another branch of the same worktree", "w1", {"impl_links": link("feat/y")}, False),
+            ("that one, and it has landed", "w1", {"impl_links": link("feat/y"), "landed_ns": {"src/a.py": 9}}, False),
+            ("a sibling has landed the same file", "w1", {"impl_links": link("feat/x"), "landed_ns": {"src/a.py": 9}}, True),
+            ("the same by the word of a design", "w2", {"design_links": design, "landed_ns": {"src/a.py": 9}}, True),
+            ("the branch was switched while it ran", "w2", {"impl_links": link("feat/y"), "design_links": design}, True),
+            ("this branch was delivered since", "w1", {"impl_links": link("feat/x"), "design_cutoff": 9}, False),
+            ("without a branch nobody knows more than the worktree", "w1", {"impl_links": link(None)}, True),
+            ("and that is another one", "w2", {"impl_links": link(None)}, False),
+            ("nor then what became of the file", "w1", {"impl_links": link(None), "landed_ns": {"src/a.py": 9}}, False),
+        ):
+            history = History()
+            history.implement("src/a.py", worktree_id=wrote_in, run_id=run)
+            self.assertEqual(policy.Lineage(situation(history, subject(1), worktree_id="w1", **more)).authors, {"claude"} if is_author else set(), name)
+        self.assertEqual(policy.Lineage(situation(history, subject(1, branch=None), worktree_id="w1", impl_links=link("feat/x"))).authors, set(),
+                         "a detached HEAD is of no branch, and --author or the review of the branch says who wrote that")
+
+    def test_only_the_delivery_of_its_own_branch_ends_a_run(self):
+        """The branch stands on that of a sibling, so the receipts of both are about this work. What the sibling has delivered was not this run's."""
+        history, below = History(), subject(9, branch="feat/a")
+        now = subject(1, base=200, commits=below["commits"] + subject(1)["commits"])
+        run = history.implement("src/a.py")
+        links = [{"run_id": run["id"], "branch": "feat/x"}]
+        for branch, is_author in (("feat/a", True), ("feat/x", False)):
+            history.review(dict(below, branch=branch), authors=("gemini",))
+            landed = frozenset(r["id"] for r in history.receipts if r["subject"])
+            found = policy.Lineage(situation(history, now, worktree_id="w1", impl_links=links, delivered_ids=landed))
+            self.assertEqual(("claude" in found.authors, len(found.reviews)), (is_author, 1 if is_author else 2), branch)
+        again = history.implement("src/a.py")
+        found = situation(history, now, worktree_id="w1", impl_links=[*links, {"run_id": again["id"], "branch": "feat/x"}], delivered_ids=landed)
+        self.assertIn("claude", policy.Lineage(found).authors, "it has written here again")
+
     def test_what_implement_wrote_for_the_change_before_is_no_part_of_this_one(self):
         history = History()
         history.implement("src/a.py")
@@ -388,6 +430,23 @@ class Votes(unittest.TestCase):
         for named, left in ((["logo.png (binary)"], ["the schema"]), (["something else"], ["the schema"]), (["the schema"], [])):
             history.waive(subject(1), "coverage_gap", gaps=named)
             self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", (one,)) for one in left], named)
+
+    def test_a_waiver_of_a_gap_is_for_the_approval_that_it_names(self):
+        """On routine risk the last approval is relied on. With a higher risk that of the CLI is as well, which leaves open the same and was
+        never shown to the user. A waiver from before they named the approvals goes by the words alone."""
+        cli, host = "r-%016x" % 2, "r-%016x" % 4
+        for named, left in ((["%s: the schema" % host], [cli]), (["%s: the schema" % cli, "%s: the schema" % host], []), (["the schema"], []), (None, []),
+                            (["%s: the build" % host], [cli, host]), (["r-%016x: the schema" % 9], [cli, host])):
+            history = History()
+            made = [history.review(subject(1), source=source, not_checked=(gap("the schema"),))["id"] for source in ("cli", "host")]
+            self.assertEqual(made, [cli, host])
+            history.gate(subject(1))
+            routine, high = (situation(history, subject(1), gates={"unit": UNIT}, **more) for more in ({}, {"floor": HIGH}))
+            self.assertEqual([list(policy.gaps_by_vote(policy.Lineage(now), risk)) for now, risk in ((routine, "routine"), (high, "high"))], [[host], [cli, host]])
+            history.waive(subject(1), "coverage_gap", gaps=named)
+            self.assertEqual(holds(history, subject(1), gates={"unit": UNIT}), ["coverage_gap"] if host in left else [], named)
+            self.assertEqual(list(policy.gaps_by_vote(policy.Lineage(high), "high")), left, named)
+            self.assertEqual([hold.code for hold in evaluate(high).holds], ["coverage_gap"] if left else [], named)
 
     def test_the_risk_is_the_highest_that_anybody_said(self):
         history = History()

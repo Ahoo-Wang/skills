@@ -297,6 +297,34 @@ class Later(OutcomeCase):
         self.assertEqual(self.told()[3:], [(True, 0)], "nor does it say the same twice")
         self.assertEqual(outcome.load_delivery(self.shelf).corrupt, [])
 
+    def test_a_slow_sync_does_not_make_a_failure_good(self):
+        """One check has failed while another still runs. A sync that asked before that saw all of them green, and comes to write last."""
+        lint = {"ci_real_failures": 1, "failed_checks": ("lint",)}
+
+        def last():
+            body = outcome.load_delivery(self.shelf).of("outcome")[-1]["body"]
+            return body["first_push_green"], body["ci_real_failures"], body["note"]
+
+        found = self.sync(meanwhile=lambda: self.sync(ci_pending=1, **lint))
+        self.assertEqual((found["synced"], found["notes"], self.told()), (0, [], [(False, None)]))
+        self.assertEqual(last(), (False, None, "failed checks: lint"))
+        self.assertEqual((self.sync(hours=2)["synced"], self.told()), (0, [(False, None)]), "nor does one that began later and says the same")
+        self.assertEqual(self.sync(hours=3, **lint)["synced"], 1, "how many have failed in the end is news")
+        self.assertEqual((self.told(), last()), ([(False, None), (False, 1)], (False, 1, "failed checks: lint")))
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.merged + 5 * retro.HOUR_NS)["delivery"]
+        self.assertEqual((report["first_push_green_rate"], report["first_push_green_sample"]), (0.0, 1))
+
+    def test_a_failure_of_a_pr_that_was_shipped_twice_is_not_forgotten(self):
+        """Its first push did not do in either case. That a check has failed is known all the same."""
+        self._write_shipped(self.shelf, self.place, pr_number=1, head_sha="f" * 40, first_ship=False)
+        self.sync(meanwhile=lambda: self.sync(ci_pending=1, ci_real_failures=1, failed_checks=("lint",)))
+        self.assertEqual(self.told(), [(False, None)])
+        self._write_shipped(self.shelf, self.place, pr_number=2, head_sha=self.sha)
+        self._write_shipped(self.shelf, self.place, pr_number=2, head_sha="f" * 40, first_ship=False)
+        self.sync(ci_pending=1)
+        self.sync(hours=2)
+        self.assertEqual(self.told()[1:], [(False, None), (False, 0)], "of this one no check has failed")
+
     def test_a_day_later_nobody_asks_any_more(self):
         self.sync(ci_pending=1)
         self.asked = 0
