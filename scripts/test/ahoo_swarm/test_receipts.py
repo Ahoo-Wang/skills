@@ -12,7 +12,7 @@ from unittest import mock
 
 from _support import CLI, REASON, History, TempCase, finding, subject, tree_hash
 
-from ahoo_swarm import base, receipts
+from ahoo_swarm import base, policy, receipts
 from ahoo_swarm.receipts import Store
 
 BROKEN = {"action": "armed", "target_ref": "refs/heads/main", "reason": REASON}
@@ -487,6 +487,48 @@ class FindingResolution(unittest.TestCase):
         self.assertEqual(receipts.last_word(uid, raised, history.receipts), ("fixed", fixed), "the later tree alone")
         history.review(t2, mode="delta", family="openai", dispositions={uid: "fixed"})
         self.assertEqual(receipts.last_word(uid, raised, history.receipts), ("open", still_open), "back on the tree where a family left it open")
+
+    def _say(self, history, about, uid, family, status):
+        return history.review(about, mode="delta", family=family, outcome="changes_requested" if status == "open" else "approved",
+                              dispositions={uid: status})
+
+    def _open_blocking(self, history, about):
+        verdict = policy.evaluate(policy.Situation(about, history.receipts, history.states))
+        return [hold.items for hold in verdict.holds if hold.code == "open_blocking"]
+
+    def _assert_stays_open(self, history, raised, uid, expected, note):
+        """The word is "open" and never the unknown one, it closes nothing although the file changed, and the change is held."""
+        t2 = subject(2)
+        said, by = receipts.last_word(uid, raised, history.receipts)
+        self.assertEqual((said, by["id"]), ("open", expected["id"]), note)
+        self.assertFalse(receipts.closes(said, "src/a.py", raised["subject"], by["subject"], t2), note)
+        self.assertEqual(self._open_blocking(history, t2), [(uid,)], note)
+
+    def test_an_unknown_word_alone_is_open(self):
+        for unknown in ("deferred", "FIXED", ""):
+            history, raised, uid = self._raise_cli()
+            made = self._say(history, subject(2), uid, "claude", unknown)
+            self._assert_stays_open(history, raised, uid, made, repr(unknown))
+
+    def test_an_unknown_word_beats_fixed_independent_of_completion_order(self):
+        for order in ((("claude", "deferred"), ("openai", "fixed")), (("openai", "fixed"), ("claude", "deferred"))):
+            history, raised, uid = self._raise_cli()
+            made = {status: self._say(history, subject(2), uid, family, status) for family, status in order}
+            self._assert_stays_open(history, raised, uid, made["deferred"], order)
+
+    def test_an_unknown_word_beside_open_is_open_independent_of_completion_order(self):
+        for order in ((("claude", "deferred"), ("openai", "open")), (("openai", "open"), ("claude", "deferred"))):
+            history, raised, uid = self._raise_cli()
+            made = [self._say(history, subject(2), uid, family, status) for family, status in order]
+            self._assert_stays_open(history, raised, uid, made[-1], order)  # both count as "open", and of equals the latest is given
+
+    def test_only_fixed_and_withdrawn_close_a_finding_whose_file_changed(self):
+        t1, t2 = subject(1), subject(2)
+        for said, expected in (("fixed", True), ("withdrawn", True), ("open", False), ("deferred", False), ("", False), (None, False)):
+            self.assertIs(receipts.closes(said, "src/a.py", t1, t2, t2), expected, repr(said))
+        history, raised, uid = self._raise_cli()
+        self._say(history, t2, uid, "claude", "fixed")
+        self.assertEqual(self._open_blocking(history, t2), [], "the same history with a known word is let go")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ PREFIXES = {"started": "s", "review": "r", "gate": "g", "waiver": "w", "consent"
 LOCK_SECONDS, BUSY_SECONDS = 30.0, 0.5
 CLI_SLACK_NS = 120 * 10**9
 FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))
-WORD_RANK = {"open": 0, "withdrawn": 1, "fixed": 2}  # which word of several families on one tree wins; an unknown one ranks as "open"
+WORD_RANK = {"open": 0, "withdrawn": 1, "fixed": 2}  # which word of several families on one tree wins; an unknown one is taken for "open"
 FILE_NAME = re.compile(r"(\d{20})-([a-z_]+)-([a-z]-[0-9a-f]{16})\.json\Z")
 SINGLE_USE = re.compile(r"[sagi]-[0-9a-f]{16}\.lock\Z")  # the lock of a run. That of a worktree is used again, and never deleted
 
@@ -128,16 +128,16 @@ def last_word(uid: str, raised: dict, receipts: list) -> tuple:
         if receipt["created_ns"] <= raised["created_ns"]:
             break
         said = _word_on(uid, raised, receipt)
-        if said:
+        if said is not None:
             tree = tree or receipt["subject"]["head_tree"]
             if receipt["subject"]["head_tree"] == tree:
-                by_family.setdefault(receipt["body"].get("family") or receipt["id"], (said, receipt))
-    return min(by_family.values(), key=lambda word: WORD_RANK.get(word[0], 0), default=(None, None))  # of equals the latest
+                by_family.setdefault(receipt["body"].get("family") or receipt["id"], (said if said in WORD_RANK else "open", receipt))
+    return min(by_family.values(), key=lambda word: WORD_RANK[word[0]], default=(None, None))  # of equals the latest
 
 
 def closes(said: str | None, file: str, then: dict, by: dict, now: dict) -> bool:
     """Whether what was `said` about the state `by` closes for the state `now` a finding in a file of the state `then`."""
-    if said in (None, "open") or not changed(then, by) or not changed(then, now):
+    if said not in ("fixed", "withdrawn") or not changed(then, by) or not changed(then, now):
         return False
     # Whatever else is different by now: code or mode that went back to what it was brings back what was found in it.
     mended, modes = _differ(then, by), _differ_modes(then, by)
