@@ -1969,7 +1969,43 @@ class Integration(unittest.TestCase):
         for number in (1, 2, 3):
             self.lane(number)
         uid = self.lane(4, is_settled=False)
-        self.assertEqual(self.state(), (1, [("open_blocking", (uid,)), ("review_missing", ())]))
+        self.assertEqual(self.state(), (0, [("open_blocking", (uid,)), ("review_missing", ())]))
+
+    def test_what_lanes_left_open_can_be_closed_here_however_much_it_is(self):
+        """As rounds of this branch they would reach `rework_cap`, and that refuses the very run that closes them."""
+        uids = [self.lane(number, is_settled=False) for number in (1, 2, 3, 4)]
+        self.assertEqual(self.state(), (0, [("open_blocking", tuple(uids)), ("review_missing", ())]))
+        now, more = self.merged()
+        about = situation(self.history, now, **more)
+        self.assertEqual(prelaunch(about, "cli", "claude", "delta"), "routine")
+        self.assertEqual([row["uid"] for row in policy.to_recheck(about, "cli", "claude")], uids)
+        step = policy.next_actions(about)[0]
+        self.assertEqual((step["action"], step["reviewer"], step["findings"]), ("run_delta", "claude", uids))
+        self.history.review(now, mode="delta", dispositions=dict.fromkeys(uids, "fixed"))
+        self.assertEqual(self.state(), (0, [("review_missing", ())]))
+
+    def test_the_runs_of_lanes_are_not_its_own(self):
+        """Neither those of the CLI nor those of every kind together. What is started on the branch itself counts."""
+        lane = subject(1, branch="feat/l1", target="refs/heads/ahoo-swarm")
+        self.commits, self.blobs = lane["commits"], {"src/a.py": 1}
+        now, more = self.merged()
+
+        def refused(**known):
+            with self.assertRaises(policy.SwarmError) as caught:
+                prelaunch(situation(self.history, now, run_cap=1, **known), "cli")
+            return caught.exception.code, str(caught.exception)
+
+        for source, runs, said in (("cli", 1, "1 runs of the CLI"), ("host", 3, "3 runs of every kind")):  # as many as a cap of one allows
+            self.history = History(is_strict=True)
+            for _ in range(runs):
+                self.history.start(lane, source=source, state="finished")
+            self.assertEqual(prelaunch(situation(self.history, now, run_cap=1, **more), "cli"), "routine", source)
+            code, text = refused()
+            self.assertEqual((code, text.startswith(said)), ("run_cap", True), "commits that came in without a merge are its own")
+            for _ in range(runs):
+                self.history.start(now, source=source, state="finished")
+            code, text = refused(**more)
+            self.assertEqual((code, text.startswith(said)), ("run_cap", True), "and only those of the branch are told: " + text)
 
     def test_what_was_found_on_the_branch_itself_counts(self):
         for number in (1, 2, 3, 4):
@@ -1981,7 +2017,7 @@ class Integration(unittest.TestCase):
         commit = {"sha": oid(999), "patch_id": oid(999), "key": first["commits"][0]["key"]}
         uid = self.history.review(first, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
         self.commits, self.blobs = [commit], {"src/a.py": 2}
-        self.assertEqual(self.state(), (1, [("open_blocking", (uid,)), ("review_missing", ())]), "unclosed finding survives amend across targets")
+        self.assertEqual(self.state(), (0, [("open_blocking", (uid,)), ("review_missing", ())]), "unclosed finding survives amend across targets")
         self.history.review(subject(2, head=999, branch="feat/a", target="refs/heads/ahoo-swarm", commits=[commit]), mode="delta", dispositions={uid: "fixed"})
         self.assertEqual(self.state(), (0, [("review_missing", ())]))
 

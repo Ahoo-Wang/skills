@@ -87,7 +87,7 @@ delivery-quality pillars:
    guard is `out_of_contract` (`minor`, no parser); from Round 2 on, a growing
    fix (>100 net production lines or new parser/option table) is
    `redesign_required`; not having run tests is `material: false`. At the 3rd
-   fix for the same root cause, remove the premise (`target v2`).
+   fix for the same root cause, remove the premise.
    Gates run before speed (`target v2` unified workflow; live
    `multi-lane-swarm` runs blind reviews and gates in parallel, while other live skills allow different gate/review
    orders and local gates depend on target-branch and repo gate config, with
@@ -98,27 +98,25 @@ delivery-quality pillars:
    Verify after `implement` before another `implement` (workflow discipline);
    live CLI enforces `rework_cap` at 4 distinct trees with blocking findings
    and emits advisory `stop_the_line` notes on `verify` at 2/4 (stalled) and
-   3/4 (on which live skills switch to `architect --mode rework`), while
-   `target v2` makes stalled-round triggers binding and adds the >15%
-   refactored-file rebound trigger for Stop-the-Line `architect --mode rework`
-   (first evaluating deleting or replacing the failing mechanism). In
-   `target v2`, false positives and disagreements are settled internally via
-   tests or 3-party evidence review (live CLI keeps open blocking findings
-   until closed by an eligible `--delta` review on a changed tree or waived by
-   the user). **Ask the user only when** (`target v2`; live CLI still requires
-   confirmation for waivers such as `rework_cap`, and live skills also ask the
-   user to choose an `architect` design, configure local gates, and approve
-   low-quota model switches) the 3-model team still disagrees after examining
-   evidence, when product/goal/contract trade-offs require owner judgment, or
-   when an irreversible redline cannot be auto-fixed.
+   3/4, on which live skills switch to `architect --mode rework`, as they do on
+   a >15% refactored-file rebound (first evaluating deleting or replacing the
+   failing mechanism); `target v2` makes stalled-round triggers binding. False
+   positives and disagreements are settled internally via tests or 3-party
+   evidence review: a blocking finding stays open until an eligible `--delta`
+   review closes it on a changed tree, a `--delta --dispute` round withdraws it
+   on the same tree, or the user waives it. **Ask the user only when**
+   (`target v2`; live CLI still requires confirmation for waivers such as
+   `rework_cap`, and live skills also ask the user to choose an `architect`
+   design, configure local gates, and approve low-quota model switches) the
+   3-model team still disagrees after examining evidence, when
+   product/goal/contract trade-offs require owner judgment, or when an
+   irreversible redline cannot be auto-fixed.
 4. **Stateless Coordinator & vertical one-lane-per-PR `/swarm` factory:** The
-   Coordinator never does heavy inline work; in `target v2`, for `>= 2`
-   parallel lanes, upfront Opus `architect` produces the frozen lane/hotspot
-   split table (live skills have the coordinator bucket hotspots from open PRs
-   and `status --json`, trigger upfront `architect` by change complexity while
-   allowing simple tasks to skip upfront `architect`, and already ask for a
-   write-set/parallel-group table in multi-PR upfront designs — `target v2`
-   makes that frozen split table mandatory for `>= 2` lanes). One lane
+   Coordinator never does heavy inline work; for `>= 2` parallel lanes, upfront
+   Opus `architect` produces the frozen lane/hotspot split table (a rule of the
+   skills, which the CLI does not check). The coordinator also buckets hotspots
+   from open PRs and `status --json`; for a single lane the complexity of the
+   change triggers upfront `architect`, and simple tasks skip it. One lane
    (`workspace: "share"`) owns its branch, worktree, and PR from first commit to
    `merged`; design/implement/test/review run in parallel while only `ship`
    serializes per target. Parallel lanes never wipe each other's confirmations or

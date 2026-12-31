@@ -206,14 +206,10 @@ class Lineage:
         keys = {commit["key"] for commit in self.now["commits"] if commit["sha"] in merged}
         return then["head_sha"] in merged or any(commit["sha"] in merged or commit["key"] in keys for commit in then["commits"])
 
-    def _is_of_lane(self, review: dict) -> bool:
-        """Whether a review looked at another branch that this one has merged, and all that it found is settled. The rounds that a lane
-        took are none of the branch that puts the lanes together. A finding that is still open is one here too, and counts."""
-        return self._is_merged_sublane(review) and all(self._closed(uid, review) for uid, _ in blocking(review))
-
     def _blocks(self) -> list:
-        """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding."""
-        own = [review for review in self.reviews if blocking(review) and not self._is_of_lane(review)]
+        """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding. The rounds
+        of a merged lane are none of this branch. What is open there holds by `open_blocking`, and must not refuse the run that closes it."""
+        own = [review for review in self.reviews if not self._is_merged_sublane(review)]
         return [(review["subject"]["head_tree"], finding, review["created_ns"])
                 for review in own for uid, finding in blocking(review) if not self.is_none(uid, review)]
 
@@ -711,15 +707,17 @@ def rework_hold(line: Lineage, risk: str):
 
 def _run_cap(line: Lineage):
     """What the host reviews costs nothing here, and what a passing failure of the backend ended, or a model refused, has no result. None of
-    these uses up the cap, or the work would run into it before it had its rounds. All runs together have a ceiling of their own."""
+    these uses up the cap, or the work would run into it before it had its rounds. All runs together have a ceiling of their own. The runs of
+    a merged lane count for neither: that lane had a cap itself."""
+    own = [run for run in line.started if not line._is_merged_sublane(run)]
     failed = {r["body"]["run_id"] for r in line.situation.receipts if r["kind"] == "review" and ("refused_by_model" in r["body"]["reasons"] or (
               r["body"]["outcome"] == "backend_failed" and TRANSIENT.intersection(r["body"]["reasons"])))}
-    billable = sum(1 for run in line.started if run["body"]["source"] == "cli" and run["id"] not in failed)
+    billable = sum(1 for run in own if run["body"]["source"] == "cli" and run["id"] not in failed)
     cap, more = line.situation.run_cap, line.raises("run_cap")
     if billable >= cap + more:
         yield Hold("run_cap", "%d runs of the CLI were started for this work, which is the cap" % billable)
-    elif len(line.started) >= TOTAL_RUNS * cap + more:
-        yield Hold("run_cap", "%d runs of every kind were started for this work, which is the ceiling for all together" % len(line.started))
+    elif len(own) >= TOTAL_RUNS * cap + more:
+        yield Hold("run_cap", "%d runs of every kind were started for this work, which is the ceiling for all together" % len(own))
 
 
 def _corrupt(situation: Situation):
@@ -761,7 +759,7 @@ def evaluate(situation: Situation) -> Verdict:
     notes += ["disputed: every finding of review %s was withdrawn on this very tree, so it counts as an approval" % r["id"]
               for r in line.reviews if line.same_tree(r) and r["body"]["mode"] == "blind" and line.is_cleared(r)]
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
-              if situation.states.get(r["id"]) == "abandoned"]
+              if situation.states.get(r["id"]) == "abandoned" and not line._is_merged_sublane(r)]
     notes += ["waived by the user: %s (%s)" % (w["body"]["hold"], w["body"]["reason"]) for w in line.waivers if line.same_tree(w)]
     notes += _model_notes(line, risk) + arch_notes + _stop_the_line_notes(line, risk) + oversized_notes(situation)
     if situation.non_default_target:

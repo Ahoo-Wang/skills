@@ -500,7 +500,7 @@ class Lanes(sup.RepoCase):
                 self.assertEqual(self.look(branch="feat/" + name)["holds"], [])
             self.git("merge", "-q", "--no-ff", "-m", "merge " + name, "feat/" + name, cwd=place)
         found = self.look(branch="ahoo-swarm")
-        self.assertEqual((found["blocking_trees"], [hold["code"] for hold in found["holds"]]), (1, ["open_blocking", "review_missing"]))
+        self.assertEqual((found["blocking_trees"], [hold["code"] for hold in found["holds"]]), (0, ["open_blocking", "review_missing"]))
         self.assertIn(uids[0], found["holds"][0]["text"], "what is open in a lane is open here")
         self.assertEqual([hold["code"] for hold in self.verify(place=place)["holds"]], ["open_blocking", "review_missing"])
 
