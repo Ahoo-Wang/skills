@@ -3,7 +3,7 @@ import unittest
 
 from _support import REASON, History, TempCase, finding, gap, oid, subject, uid_of
 
-from ahoo_swarm import config, policy
+from ahoo_swarm import config, policy, ship
 from ahoo_swarm.policy import Situation, evaluate, prelaunch, relates
 from ahoo_swarm.receipts import with_earlier_states
 
@@ -288,6 +288,254 @@ class Votes(unittest.TestCase):
         self.assertEqual(evaluate(situation(history, amended(2), floor=HIGH)).risk, "routine")
         self.assertEqual(evaluate(situation(history, amended(2), floor=HIGH, declared="high")).risk, "high")
         self.assertEqual(evaluate(situation(history, amended(3), floor=HIGH)).risk, "high", "the waiver ends with its tree")
+
+
+class Delta(unittest.TestCase):
+    """A delta run in the place of the first vote on high risk: little was reworked since a blind run, and the host has looked blindly."""
+
+    def reworked(self, anchor=None, delta=None, host=None):
+        """What a blind run has found in tree 1 is settled in tree 2, by a delta run beside the host. (history, blind review, delta review)"""
+        history = History()
+        first = history.review(subject(1), **dict({"outcome": "changes_requested", "findings": [finding()], "risk": "high"}, **(anchor or {})))
+        settled = {entry["uid"]: "fixed" for entry in first["body"]["finding_index"]}
+        run = history.review(subject(2), **dict({"mode": "delta", "dispositions": settled}, **(delta or {})))
+        history.review(subject(2), **dict({"source": "host"}, **(host or {})))
+        history.gate(subject(2))
+        return history, first, run
+
+    def known(self, anchor, lines=12, **more):
+        return dict({"floor": HIGH, "gates": {"unit": UNIT}, "delta_span": (anchor["id"], lines)}, **more)
+
+    def held(self, history, anchor, lines=12, about=None, **more):
+        return holds(history, about or subject(2), **self.known(anchor, lines, **more))
+
+    def without_host(self, **more):
+        """The same, and nobody of a second family has looked."""
+        history, first, run = self.reworked(**more)
+        history.receipts[:] = [r for r in history.receipts if r["kind"] not in ("started", "review") or r["body"]["source"] == "cli"]
+        return history, first, run
+
+    def test_with_a_blind_approval_of_the_host_it_is_enough(self):
+        history, first, run = self.reworked()
+        found = evaluate(situation(history, subject(2), **self.known(first)))
+        self.assertEqual((found.risk, found.holds), ("high", []))
+        self.assertIn("first_vote: delta run %s, 12 production lines after the blind review %s" % (run["body"]["run_id"], first["id"]), found.notes)
+        line = policy.Lineage(situation(history, subject(2), **self.known(first)))
+        self.assertEqual((line.first_votes("high"), line.settling_votes()), ([run], [run]))
+        self.assertNotIn(run, line.approvals(), "it approves nothing by itself")
+        self.assertNotIn(run, line.second_votes("gemini"))
+        self.assertTrue(line.is_settled("high"))
+
+    def test_how_much_may_have_changed(self):
+        history, first, _ = self.reworked()
+        for lines, expected in ((0, []), (400, []), (401, ["review_missing"])):
+            self.assertEqual(self.held(history, first, lines), expected, lines)
+        self.assertEqual(self.held(history, first, delta_span=None), ["review_missing"], "nobody can count it")
+        self.assertEqual(self.held(history, first, delta_span=("r-" + "f" * 16, 1)), ["review_missing"], "it was counted from another review")
+
+    def test_what_the_delta_run_has_to_be(self):
+        for delta, fits in (
+            ({}, True), ({"not_checked": (gap("the tone", material=False),)}, True), ({"not_checked": (gap("the schema"),)}, False),
+            ({"not_checkable": ("logo.png",)}, False), ({"unread": ("src/a.py",)}, False), ({"model": None}, False), ({"source": "host"}, False),
+            ({"read_evidence": "shell_heuristic"}, False), ({"read_evidence": "none"}, False), ({"reviewed_from": oid(900)}, False),
+            ({"outcome": "changes_requested"}, False), ({"outcome": "invalid"}, False), ({"mode": "guided"}, False),
+        ):
+            history, first, _ = self.reworked(delta=delta)
+            self.assertEqual("review_missing" not in self.held(history, first), fits, delta)
+        history, first, _ = self.reworked()
+        self.assertIn("review_missing", self.held(history, first, about=subject(3)), "it is about the tree that it saw")
+
+    def test_what_it_builds_on(self):
+        for anchor, fits in (
+            ({}, True), ({"outcome": "approved", "findings": []}, True), ({"not_checkable": ("logo.png",)}, True), ({"outcome": "redesign_required"}, False),
+            ({"outcome": "invalid"}, False), ({"outcome": "timeout"}, False), ({"unread": ("src/a.py",)}, False), ({"mode": "delta"}, False),
+            ({"mode": "guided"}, False), ({"source": "host"}, False), ({"read_evidence": "shell_heuristic"}, False), ({"reviewed_from": oid(900)}, False),
+        ):
+            history, first, _ = self.reworked(anchor=anchor)
+            self.assertEqual(policy.Lineage(situation(history, subject(2))).blind_anchor(), first if fits else None, anchor)
+            self.assertEqual(self.held(history, first), [] if fits else ["review_missing"], anchor)
+
+    def test_a_redesign_leaves_nothing_to_build_on(self):
+        """Also when an older review is there: what that one has seen was given up."""
+        def settled(*runs):
+            """These blind reviews, all their findings settled in tree 2, and the host beside that."""
+            history, started = History(), {}
+            for tree, outcome in runs:
+                started[tree] = history.start(subject(tree)), outcome
+            uids, made = [], {}
+            for tree in sorted(started, reverse=True):  # the order in which they come back is not that in which they began
+                run, outcome = started[tree]
+                made[tree] = history.review(subject(tree), run_id=run["id"], outcome=outcome, findings=[finding()])
+                uids.append(made[tree]["body"]["finding_index"][0]["uid"])
+            history.review(subject(2), mode="delta", dispositions=dict.fromkeys(uids, "fixed"))
+            history.review(subject(2), source="host")
+            history.gate(subject(2))
+            return history, made
+
+        history, made = settled((1, "changes_requested"), (3, "redesign_required"))
+        self.assertEqual(self.held(history, made[1]), ["review_missing"])
+        self.assertEqual(self.held(history, made[3]), ["review_missing"])
+        history, made = settled((3, "redesign_required"), (1, "changes_requested"))
+        self.assertEqual(self.held(history, made[1]), [], "the later one, by when it began, has looked at the new approach")
+
+    def test_an_older_blind_run_does_not_stand_in_for_the_latest(self):
+        """That one began from another merge base or wants a redesign. The one before it would fit, and does not know what it has seen."""
+        for more in ({"about": subject(3, base=200)}, {"about": subject(3, base=200), "outcome": "redesign_required"},
+                     {"about": subject(3), "outcome": "redesign_required"}):
+            history, first, _ = self.reworked()
+            self.assertEqual(self.held(history, first), [])
+            history.review(**more)
+            self.assertIsNone(policy.Lineage(situation(history, subject(2))).blind_anchor(), more)
+            self.assertEqual(self.held(history, first), ["review_missing"], more)
+
+    def test_a_delta_run_that_was_only_asked_about_the_old_findings(self):
+        """As all were before v1.1. It settles these, and nobody has asked it for a word on the rest."""
+        for given in ({}, {"index.json": "0" * 64}, None):
+            history, first, run = self.reworked()
+            [started] = [r for r in history.receipts if r["id"] == run["body"]["run_id"]]
+            started["body"].pop("input_sha256")
+            started["body"].update({} if given is None else {"input_sha256": given})
+            self.assertEqual(self.held(history, first), ["review_missing"], given)
+            line = policy.Lineage(situation(history, subject(2), **self.known(first)))
+            self.assertEqual((line.open_findings(), line.settling_votes()), ([], []), given)
+
+    def test_a_merge_base_that_has_moved(self):
+        history, first, _ = self.reworked()
+        self.assertIn("review_missing", self.held(history, first, about=subject(2, base=200)))
+        self.assertIsNone(policy.Lineage(situation(history, subject(2, base=200))).blind_anchor())
+        self.assertEqual(self.held(history, first, about=subject(2, tip=150)), ["gates_missing"], "a target that has moved alone is for the gates")
+
+    def test_a_second_family_has_to_be_there(self):
+        history, first, _ = self.without_host()
+        self.assertEqual(self.held(history, first), ["review_missing", "second_family_missing"])
+        history.waive(subject(2), "second_family_missing")
+        self.assertEqual(self.held(history, first), ["review_missing"], "the user let the second vote go, and not both")
+        for host, expected in (
+            ({"mode": "delta"}, ["review_missing", "second_family_missing"]), ({"family": "claude"}, ["review_missing", "second_family_missing"]),
+            ({"outcome": "invalid"}, ["review_missing", "second_family_missing"]), ({"family": "openai"}, []),
+            ({"not_checked": (gap("the schema"),)}, ["coverage_gap"]),
+        ):
+            history, first, _ = self.reworked(host=host)
+            self.assertEqual(self.held(history, first), expected, host)
+        history, first, _ = self.reworked(host={"reviewed_from": oid(900)})
+        history.waive(subject(2), "partial_review")
+        self.assertEqual(self.held(history, first), ["review_missing"], "a part of the change is not enough here, whatever was waived")
+
+    def test_it_hides_no_gap_of_a_blind_approval(self):
+        history, _, run = self.reworked()
+        blind = history.review(subject(2), not_checkable=("logo.png",))
+        found = evaluate(situation(history, subject(2), **self.known(blind, 0)))
+        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("coverage_gap", ("logo.png (binary)",))])
+        self.assertFalse([note for note in found.notes if note.startswith("first_vote: ")])
+        line = policy.Lineage(situation(history, subject(2), **self.known(blind, 0)))
+        self.assertEqual((line.first_votes("high"), line.settling_votes()), ([blind], [run]))
+
+    def test_a_part_that_the_user_let_go_hides_no_gap_of_the_whole(self):
+        """The host has looked twice: at all of the change, but for the schema, and at a part of it without a gap. The delta run counts
+        beside the first one alone, so that is the vote whose gaps hold, and the one that a delivery names."""
+        history, first, run = self.without_host()
+        whole = history.review(subject(2), source="host", not_checked=(gap("the schema"),))
+        history.review(subject(2), source="host", reviewed_from=oid(900))
+        history.waive(subject(2), "partial_review")
+        now = situation(history, subject(2), **self.known(first))
+        self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("the schema",))])
+        history.waive(subject(2), "coverage_gap", gaps=["the schema"])
+        self.assertEqual(evaluate(now).holds, [])
+        self.assertEqual(policy.Lineage(now).votes("high"), (run, whole))
+        self.assertEqual(ship._evidence_ids(now, "high")[0], sorted([run["id"], whole["id"]]))
+
+    def test_it_ends_with_the_next_finding_elsewhere(self):
+        """Work went on to tree 3, where something was found, and back to tree 2. What was said there before is worth nothing now."""
+        history, _, _ = self.reworked()
+        later = history.review(subject(3), outcome="changes_requested", findings=[finding("F2")])
+        uid = later["body"]["finding_index"][0]["uid"]
+        self.assertEqual(self.held(history, later), ["open_blocking", "review_missing", "second_family_missing"])
+        history.review(subject(2), source="host")
+        self.assertEqual(self.held(history, later), ["open_blocking", "review_missing"])
+        history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
+        self.assertEqual(self.held(history, later), [])
+
+    def test_a_routine_change_wants_a_blind_one_as_before(self):
+        history, first, _ = self.without_host()
+        self.assertEqual(self.held(history, first, floor=("routine", []), about=subject(2)), ["review_missing", "second_family_missing"], "high was said")
+        history, first, _ = self.without_host(anchor={"risk": "routine"})
+        self.assertEqual(self.held(history, first, floor=("routine", [])), ["review_missing"])
+
+    def test_it_ends_the_hold_for_rework_too(self):
+        history = History()
+        found = [history.review(subject(tree), outcome="changes_requested", findings=[finding()]) for tree in (1, 2, 3, 4)]
+        settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
+        history.review(subject(9), mode="delta", dispositions=settled)
+        history.gate(subject(9))
+        self.assertIn("rework_cap", self.held(history, found[-1], about=subject(9)))
+        history.review(subject(9), source="host")
+        self.assertEqual(self.held(history, found[-1], about=subject(9)), [])
+
+
+class Advice(unittest.TestCase):
+    """What a reviewer of medium weight only suspects holds nothing, and is said for as long as it can be true."""
+
+    SAID = "advisory: medium, suspected: src/a.py:1 It breaks"
+
+    def notes(self, history, about, **more):
+        return [note for note in evaluate(situation(history, about, **more)).notes if note.startswith("advisory: ")]
+
+    def suspected(self, **more):
+        history = History()
+        return history, history.review(subject(1), findings=[finding("F1", "medium", evidence="suspected", **more), finding("F2", "minor")])
+
+    def test_it_is_said_once_and_holds_nothing(self):
+        history, _ = self.suspected()
+        self.assertEqual((holds(history, subject(1)), self.notes(history, subject(1))), ([], [self.SAID]))
+        history.review(subject(1), source="host", findings=[finding("G7", "medium", evidence="suspected")])
+        self.assertEqual(self.notes(history, subject(1)), [self.SAID], "two reviewers of one mind")
+        found = evaluate(situation(history, subject(1))).notes
+        self.assertEqual(found[-2:], [self.SAID, "no_gates_declared"])
+        self.assertTrue(found[0].startswith("observed_model: "), found)
+
+    def test_what_blocks_is_no_advice(self):
+        for severity, evidence, blocks in (("medium", "traced", True), ("high", "suspected", True), ("critical", "suspected", True), ("minor", "traced", False)):
+            history = History()
+            history.review(subject(1), outcome="changes_requested" if blocks else "approved", findings=[finding("F1", severity, evidence=evidence)])
+            self.assertEqual(("open_blocking" in holds(history, subject(1)), self.notes(history, subject(1))), (blocks, []), (severity, evidence))
+
+    def test_it_ends_with_the_code_that_it_is_about(self):
+        two = ("src/a.py", "src/b.py")
+        history, _ = self.suspected()
+        self.assertEqual(self.notes(history, subject(3, files=two, blobs={"src/a.py": 1})), [self.SAID], "only the other file has changed")
+        self.assertEqual(self.notes(history, subject(3, files=two, blobs={"src/a.py": 2})), [])
+        history = History()
+        history.review(subject(1, files=two), findings=[finding("F1", "medium", evidence="suspected")])
+        self.assertEqual(self.notes(history, subject(4, files=("src/b.py",))), [], "the change does not touch it any more")
+
+    def test_about_a_file_that_the_change_does_not_touch_or_about_none(self):
+        history, _ = self.suspected(file="src/z.py")
+        self.assertEqual(len(self.notes(history, subject(2))), 1, "it is that of the merge base, which is the same")
+        self.assertEqual(self.notes(history, subject(2, base=200)), [])
+        history, _ = self.suspected(file="")
+        self.assertEqual(self.notes(history, subject(1)), ["advisory: medium, suspected: -:1 It breaks"])
+        self.assertEqual(self.notes(history, subject(2)), [])
+
+    def test_a_delta_run_is_not_asked_about_it(self):
+        history, _ = self.suspected()
+        with self.assertRaises(policy.SwarmError) as caught:
+            policy.to_recheck(situation(history, amended(2)), "cli")
+        self.assertEqual(caught.exception.code, "nothing_to_recheck")
+        both = [finding("F1", "medium", evidence="suspected"), finding("F2")]
+        uid = history.review(subject(1), outcome="changes_requested", findings=both)["body"]["finding_index"][1]["uid"]
+        self.assertEqual([row["uid"] for row in policy.to_recheck(situation(history, amended(2)), "cli")], [uid])
+
+    def test_a_receipt_from_before_keeps_its_word(self):
+        """It says itself what blocks. What held a change yesterday does not let go with an update of the plugin."""
+        history, review = self.suspected()
+        review["body"]["finding_index"][0]["blocking"] = True
+        self.assertEqual((holds(history, subject(1)), self.notes(history, subject(1))), (["open_blocking"], []))
+        self.assertEqual(len(policy.to_recheck(situation(history, amended(2)), "cli")), 1)
+
+    def test_what_was_found_in_another_snapshot_is_not_said(self):
+        history, review = self.suspected()
+        review["body"].update(finding_index=[], outcome="invalid")
+        self.assertEqual(self.notes(history, subject(1)), [])
 
 
 class Findings(unittest.TestCase):
@@ -593,6 +841,145 @@ class Gates(unittest.TestCase):
         self.assertEqual(holds(history, subject(1, tip=150), gates={"unit": UNIT}), [])
         self.assertEqual(holds(history, subject(1, tip=160), gates={"unit": UNIT}), ["gates_missing"])
 
+    def test_the_names_of_those_that_are_missing(self):
+        """What `gate` runs when nobody names one."""
+        history, both = History(), {"unit": UNIT, "slow": SLOW}
+
+        def missing(about=None, **more):
+            return policy.missing_gates(situation(history, about or subject(1), **more))
+
+        self.assertEqual((missing(gates=both), missing(gates=both, floor=HIGH)), (("unit",), ("unit", "slow")))
+        history.gate(subject(1), outcome="failed")
+        self.assertEqual(missing(gates=both, floor=HIGH), ("unit", "slow"))
+        history.gate(subject(1))
+        self.assertEqual((missing(gates=both), missing(gates=both, floor=HIGH)), ((), ("slow",)))
+        self.assertEqual(missing(subject(1, tip=150), gates=both, floor=HIGH), ("unit", "slow"), "it did not run on the merge")
+        history.waive(subject(1), "gates_missing", gates=["slow"])
+        self.assertEqual(missing(gates=both, floor=HIGH), ())
+        self.assertEqual((missing(), missing(floor=HIGH), missing(floor=HIGH, gates_policy="ci_only")), ((), ("*",), ()))
+        history.waive(subject(1), "gates_missing", gates=["*"])
+        self.assertEqual(missing(floor=HIGH), ())
+
+
+class LocalGates(unittest.TestCase):
+    """What repos.json of this computer adds to the gates of the target, and what may be left to CI."""
+
+    OWN = "user:" + "a" * 64
+
+    def found(self, *runs, about=None, **more):
+        """The verdict on a change of high risk that has both approvals, after these runs of a gate that the user has declared."""
+        history = History()
+        history.review(subject(1))
+        history.review(subject(1), source="host")
+        for run in runs:
+            history.gate(**dict({"about": subject(1), "authority": "ad_hoc", "config": self.OWN}, **run))
+        known = {"floor": HIGH, "gates": {"unit": UNIT}, "local_gates": frozenset(("unit",)), "config_oid": self.OWN, "repo_id": "git.example.com/team/app"}
+        return evaluate(situation(history, about or subject(1), **dict(known, **more)))
+
+    def check(self, expected, *runs, **more):
+        found = self.found(*runs, **more)
+        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(expected))] if expected else [], runs)
+
+    def test_a_run_of_it_counts_as_it_is_declared_now(self):
+        self.check(["unit"])
+        self.check([], {})
+        self.check(["unit"], {"outcome": "failed"})
+        self.check(["unit"], {"argv": ("true",)})
+        self.check(["unit"], {"name": "x"})
+        self.check(["unit"], {"about": amended(5)})
+        for other in ("user:" + "b" * 64, oid(77), None):
+            self.check(["unit"], {"config": other})
+        self.check(["unit"], {"authority": "base_config"})
+
+    def test_an_ad_hoc_run_counts_for_no_other_gate(self):
+        """Also with the very same settings and the very same command, when the target declares the gate."""
+        gates, slow = {"unit": UNIT, "slow": SLOW}, {"name": "slow", "argv": ("npm", "run", "e2e")}
+        self.check(["slow"], {}, slow, gates=gates)
+        self.check([], {}, dict(slow, authority="base_config"), gates=gates)
+        self.check(["unit"], {}, local_gates=frozenset())
+        self.check(["unit"], {"config": oid(77)}, config_oid=oid(77))
+
+    def test_a_target_that_has_moved_wants_the_merge_here_too(self):
+        gates, moved = {"unit": dict(UNIT, merged_argv=["sh", "merged.sh"])}, subject(1, tip=150)
+        merged = {"about": moved, "scope": "merged", "argv": ("sh", "merged.sh")}
+        self.check(["unit"], {}, about=moved, gates=gates)
+        self.check([], merged, about=moved, gates=gates)
+        self.check(["unit"], dict(merged, argv=("npm", "test")), about=moved, gates=gates)
+
+    def test_where_to_declare_one_when_there_is_none(self):
+        nothing = {"gates": {}, "local_gates": frozenset(), "config_oid": None}
+        self.check(["*"], **nothing)
+        text = self.found(**nothing).holds[0].text
+        for part in ("no_base_gates", "~/.config/ahoo-swarm/repos.json", '"git.example.com/team/app"', "--gate '*'"):
+            self.assertIn(part, text)
+        self.assertLess(text.index("repos.json"), text.index("waive"), "to test something comes before letting it go")
+
+    def test_what_is_left_to_ci(self):
+        nothing = {"gates": {}, "local_gates": frozenset(), "gates_policy": "ci_only"}
+        self.check([], **nothing)
+        self.assertNotIn("gates_missing", policy.waivable(situation(History(), subject(1), floor=HIGH, **nothing)))
+        self.check(["unit"], gates_policy="ci_only")
+        self.check([], {}, gates_policy="ci_only")
+        self.check([], {"authority": "base_config"}, gates_policy="ci_only", local_gates=frozenset())
+
+    def test_whose_word_counts_is_said_last(self):
+        def notes(**more):
+            history = History()
+            history.review(subject(1))
+            history.start(amended(2), state="abandoned")
+            return evaluate(situation(history, subject(1), non_default_target="refs/remotes/origin/dev", **more)).notes
+
+        nothing = notes()
+        self.assertEqual(nothing[-1], "no_gates_declared")
+        self.assertIn("ended without a result", nothing[0])
+        self.assertEqual(notes(gates_policy="ci_only"), nothing[:-1] + ["gates_policy: ci_only"])
+        self.assertEqual(notes(gates={"unit": UNIT}), nothing[:-1])
+        self.assertEqual(notes(gates={"unit": UNIT}, shadowed_gates=("e2e", "unit")), nothing[:-1] + ["local gate shadowed: e2e", "local gate shadowed: unit"])
+        self.assertEqual(notes(gates={"unit": UNIT}, shadowed_gates=("unit",), gates_policy="ci_only"),
+                         nothing[:-1] + ["gates_policy: ci_only", "local gate shadowed: unit"])
+
+
+class Evidence(unittest.TestCase):
+    """The runs that a delivery names: each decides for a gate that is declared."""
+
+    def check(self, expected, *runs, about=None, risk="routine", **more):
+        """`expected` are the places of the runs in the row."""
+        history = History()
+        made = [history.gate(**dict({"about": subject(1)}, **run))["id"] for run in runs]
+        found = policy.gate_evidence(situation(history, about or subject(1), **dict({"gates": {"unit": UNIT}}, **more)), risk)
+        self.assertEqual(found, [made[place] for place in expected])
+
+    def test_a_declared_gate_and_nothing_else(self):
+        self.check([])
+        self.check([0], {})
+        self.check([1], {"name": "x", "argv": ("true",), "authority": "ad_hoc"}, {}, {"argv": ("true",), "authority": "ad_hoc"})
+        self.check([], {}, gates={})
+        self.check([], {"about": amended(5)})
+        self.check([], {"config": oid(78)})
+
+    def test_the_last_run_decides(self):
+        self.check([2], {}, {"outcome": "failed"}, {})
+        self.check([], {}, {"outcome": "failed"})
+
+    def test_the_merge_with_the_target_as_it_is_goes_before_head(self):
+        moved = subject(1, tip=150)
+        merged = {"about": moved, "scope": "merged"}
+        for risk in ("routine", "high"):
+            self.check([1], {}, merged, about=moved, risk=risk)
+            self.check([0], merged, {}, about=moved, risk=risk)
+            self.check([], {}, dict(merged, outcome="failed"), about=moved, risk=risk)
+        self.check([0], {}, about=moved)
+        self.check([], {}, about=moved, risk="high")
+        self.check([1], merged, {}, about=subject(1, tip=160))
+
+    def test_each_gate_by_itself(self):
+        slow = {"name": "slow", "argv": ("npm", "run", "e2e")}
+        self.check([1, 0], slow, {}, gates={"unit": UNIT, "slow": SLOW}, risk="high")
+        self.check([0], {}, dict(slow, outcome="failed"), gates={"unit": UNIT, "slow": SLOW}, risk="high")
+        own = LocalGates.OWN
+        self.check([0, 1], {"config": own}, dict(slow, authority="ad_hoc", config=own), dict(slow, config=own), risk="high",
+                   gates={"unit": UNIT, "slow": SLOW}, local_gates=frozenset(("slow",)), config_oid=own)
+
 
 class Others(unittest.TestCase):
     def approved(self):
@@ -706,7 +1093,21 @@ class Others(unittest.TestCase):
         for action, expected in (("granted", True), ("revoked", False), ("granted", True)):
             history.add("consent", None, {"action": action, "backend": "claude", "destination": "anthropic:api"})
             self.assertEqual(policy.has_consent(history.receipts, "claude", "anthropic:api"), expected)
+            self.assertEqual(policy.consent_word(history.receipts, "claude", "anthropic:api"), action)
         self.assertFalse(policy.has_consent(history.receipts, "claude", "gateway:https://g.example"))
+        for backend, destination in (("claude", "gateway:https://g.example"), ("codex", "anthropic:api")):
+            self.assertIsNone(policy.consent_word(history.receipts, backend, destination))
+
+    def test_who_takes_back_the_consent_for_codex_overrules_the_settings(self):
+        history = History()
+        run = history.start(subject(1), backend="codex", destination="openai:signed-in")
+        history.review(subject(1), run_id=run["id"], family="openai", read_evidence="shell_heuristic")
+        self.assertEqual(holds(history, subject(1)), ["review_missing"])
+        self.assertEqual(holds(history, subject(1), codex_trusted=True), [])
+        for action, destination, expected in (("revoked", "openai:api", []), ("revoked", "openai:signed-in", ["review_missing"]),
+                                              ("granted", "openai:api", ["review_missing"]), ("granted", "openai:signed-in", [])):
+            history.consent(action, backend="codex", destination=destination)
+            self.assertEqual(holds(history, subject(1), codex_trusted=True), expected, (action, destination))
 
 
 class Prelaunch(TempCase):
@@ -725,6 +1126,25 @@ class Prelaunch(TempCase):
         for tree in (1, 2, 3, 4):
             history.review(amended(tree), outcome="changes_requested", findings=[finding()])
         self.assertRaisesCode("rework_cap", prelaunch, situation(history, amended(9)), "cli")
+
+    def test_a_delta_run_and_a_blind_one_go_side_by_side(self):
+        """They look for different things. Two of the same kind by the same reviewer would find the same."""
+        for source in ("cli", "host"):
+            for active, other in (("blind", "delta"), ("delta", "blind")):
+                history = History()
+                run = history.start(subject(1), source=source, mode=active)
+                now = situation(history, subject(1))
+                self.assertEqual(prelaunch(now, source, mode=other), "routine", (source, active))
+                error = self.assertRaisesCode("active_review_in_flight", prelaunch, now, source, mode=active)
+                self.assertIn(run["id"], str(error))
+        history = History()
+        run = history.start(subject(1), mode="delta", backend="codex")
+        now = situation(history, subject(1))
+        self.assertEqual(prelaunch(now, "cli", backend="claude", mode="delta"), "routine", "another backend is another reviewer")
+        self.assertEqual(prelaunch(now, "cli", backend="codex", mode="blind"), "routine")
+        self.assertRaisesCode("active_review_in_flight", prelaunch, now, "cli", backend="codex", mode="delta")
+        del run["body"]["mode"]
+        self.assertRaisesCode("active_review_in_flight", prelaunch, now, "cli", backend="codex")
 
     def test_a_healthy_change_of_high_risk_gets_all_its_rounds(self):
         """In each round a delta run, one of the host, and a blind one after a failure of the API. What stops it are four states
@@ -805,6 +1225,167 @@ class Prelaunch(TempCase):
             self.assertEqual(prelaunch(now, "cli"), "high")
             for other in (amended(2), subject(1, target="refs/remotes/origin/dev")):
                 self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, situation(history, other, floor=HIGH, host_family=family), "cli")
+
+
+class V11Policy(unittest.TestCase):
+    def test_design_advised_linked_design_and_require_architect_for(self):
+        from ahoo_swarm.risk import Change
+        history = History()
+        multi = subject(1, files=("packages/a/x.py", "packages/b/y.py", "packages/c/z.py"))
+        history.review(multi)
+        # 3 production modules without design link -> non-blocking design_advised note, no hold when unconfigured.
+        verdict = evaluate(situation(history, multi))
+        self.assertEqual(verdict.holds, [])
+        self.assertTrue(any("design_advised:" in n for n in verdict.notes), verdict.notes)
+
+        # With require_architect_for configured -> waivable architect_missing hold.
+        req = {"paths": ["core/**"], "min_modules": 3, "new_module": True}
+        held = evaluate(situation(history, multi, require_architect_for=req))
+        self.assertEqual([h.code for h in held.holds], ["architect_missing"])
+        self.assertIn("architect_missing", policy.waivable(situation(history, multi, require_architect_for=req)))
+
+        # Upfront linked design clears hold and emits non-retroactive design note.
+        history.architect(run_id="a-1111111111111111")
+        upfront = [{"run_id": "a-1111111111111111", "branch": "feat/x", "target_ref": "refs/remotes/origin/main",
+                    "head_sha": multi["merge_base"], "mode": "upfront", "had_diff": False, "output_path": "/tmp/d.md",
+                    "created_ns": 10, "implement_links": []}]
+        ok_up = evaluate(situation(history, multi, require_architect_for=req, design_links=upfront))
+        self.assertEqual(ok_up.holds, [])
+        self.assertTrue(any("design: a-1111111111111111 (/tmp/d.md)" in n and "retroactive" not in n for n in ok_up.notes))
+
+        # Retroactive design (had_diff=True) marks retroactive in note.
+        retro_link = [dict(upfront[0], head_sha=multi["head_sha"], had_diff=True)]
+        ok_ret = evaluate(situation(history, multi, require_architect_for=req, design_links=retro_link))
+        self.assertTrue(any("retroactive" in n for n in ok_ret.notes))
+
+        # Exemptions: pure docs, pure tests, and single-file <= 10 lines are exempt from require_architect_for!
+        for exempt_subj, stats in (
+            (subject(2, files=("core/README.md",)), []),
+            (subject(3, files=("core/test_a.py",)), []),
+            (subject(4, files=("core/tiny.py",)), [Change("core/tiny.py", "M", "100644", "100644", 6, 4, False)]),
+        ):
+            h = History()
+            h.review(exempt_subj)
+            self.assertEqual(holds(h, exempt_subj, require_architect_for=req, change_stats=stats), [], exempt_subj["changed"])
+        # Single-file 11 lines matching paths IS held!
+        sub_big = subject(5, files=("core/big.py",))
+        h2 = History()
+        h2.review(sub_big)
+        self.assertEqual(
+            holds(h2, sub_big, require_architect_for=req, change_stats=[Change("core/big.py", "M", "100644", "100644", 11, 0, False)]),
+            ["architect_missing"],
+        )
+        # new_module trigger
+        sub_new = subject(6, files=("packages/newmod/a.py",))
+        h3 = History()
+        h3.review(sub_new)
+        self.assertEqual(
+            holds(h3, sub_new, require_architect_for={"new_module": True}, new_modules=frozenset(("packages/newmod",))),
+            ["architect_missing"],
+        )
+
+    def test_a_design_counts_until_its_work_is_delivered(self):
+        """One that was made on the branch counts from then on, and one that a run was linked to from the time of that: a design for
+        many lanes is older than what most of them have delivered."""
+        now, main, dev = subject(1, files=("src/a.py", "src/b.py")), "refs/remotes/origin/main", "refs/remotes/origin/dev"
+        history, run = History(), {"branch": "feat/x", "target_ref": main, "linked_ns": 300}
+        history.review(now)
+        history.architect(run_id="a-1111111111111111")
+        away = {"branch": "feat/campaign", "created_ns": 100}  # made elsewhere, and before the delivery at 200
+        for name, more, expected in (
+            ("made before the delivery", {"created_ns": 100}, False),
+            ("made at the time of it", {"created_ns": 200}, False),
+            ("made after it", {"created_ns": 300}, True),
+            ("made after it for another target", {"created_ns": 300, "target_ref": dev}, False),
+            ("made after it, and nobody knows for which target", {"created_ns": 300, "target_ref": None}, True),
+            ("made on a commit of this change", dict(away, created_ns=300, head_sha=now["head_sha"]), True),
+            ("made on such a commit before the delivery", dict(away, head_sha=now["head_sha"]), False),
+            ("made after it on another branch", dict(away, created_ns=300), False),
+            ("linked after it", dict(away, implement_links=[run]), True),
+            ("linked before it", dict(away, implement_links=[dict(run, linked_ns=150)]), False),
+            ("linked before it, and made after it elsewhere", dict(away, created_ns=300, implement_links=[dict(run, linked_ns=150)]), False),
+            ("linked before it and once more after it", dict(away, implement_links=[dict(run, linked_ns=150), run]), True),
+            ("linked on another branch", dict(away, implement_links=[dict(run, branch="feat/y")]), False),
+            ("linked for another target", dict(away, implement_links=[dict(run, target_ref=dev)]), False),
+            ("linked for this target, and made for another", dict(away, target_ref=dev, implement_links=[run]), True),
+            ("linked when no run named a target", dict(away, implement_links=[dict(run, target_ref=None)]), True),
+            ("linked when no run named a target, and made for another", dict(away, target_ref=dev, implement_links=[dict(run, target_ref=None)]), False),
+        ):
+            link = dict({"run_id": "a-1111111111111111", "branch": "feat/x", "target_ref": main, "head_sha": now["merge_base"], "mode": "upfront",
+                         "had_diff": False, "output_path": None, "created_ns": 100, "implement_links": []}, **more)
+            about = situation(history, now, require_architect_for={"paths": ["src/**"]}, design_links=[link], design_cutoff=200)
+            self.assertEqual([hold.code for hold in evaluate(about).holds], [] if expected else ["architect_missing"], name)
+            before = {key: now[key] for key in ("branch", "target_ref", "commits")}  # all that `implement` knows
+            self.assertIs(policy.covers(link, before, 200), expected, name)
+
+    def designed(self, about=None, outcome="ok", links=(), cutoff=0):
+        """What is said of a change that needs a design, after a run of the architect about some state, or about none. Its receipt is
+        written at 3."""
+        now, history = subject(1, files=("src/a.py", "src/b.py")), History()
+        history.review(now)
+        if outcome:
+            history.architect(about, outcome, run_id="a-1111111111111111")
+        found = evaluate(situation(history, now, require_architect_for={"paths": ["src/**"]}, design_links=list(links), design_cutoff=cutoff))
+        return [hold.code for hold in found.holds], [note for note in found.notes if note.startswith("design: ")]
+
+    LINK = {"run_id": "a-1111111111111111", "branch": "feat/x", "target_ref": "refs/remotes/origin/main", "head_sha": oid(100), "mode": "upfront",
+            "had_diff": False, "output_path": None, "created_ns": 100, "implement_links": []}
+
+    def test_a_link_alone_is_no_design(self):
+        """It is a file beside the receipts. Only the receipt tells that there was a run, and that it came to something."""
+        held = ["architect_missing"], []
+        self.assertEqual(self.designed(outcome=None, links=[self.LINK]), held)
+        for outcome in ("backend_failed", "timeout", "interrupted", "invalid"):
+            self.assertEqual(self.designed(outcome=outcome, links=[self.LINK]), held, outcome)
+        self.assertEqual(self.designed(links=[dict(self.LINK, run_id="a-2222222222222222")]), held, "that is the design of another link")
+        self.assertEqual(self.designed(links=[self.LINK]), ([], ["design: a-1111111111111111 (upfront)"]))
+
+    def test_a_design_from_before_there_were_links(self):
+        """Its receipt has to do by itself, and is held to the same: this target, and after the last delivery."""
+        held, files = (["architect_missing"], []), ("src/a.py", "src/b.py")
+        now, dev = subject(1, files=files), "refs/remotes/origin/dev"
+        for cutoff in (0, 2):
+            self.assertEqual(self.designed(now, cutoff=cutoff), ([], ["design: a-1111111111111111 (architect, retroactive)"]))
+        self.assertEqual(self.designed(now, cutoff=3), held)
+        self.assertEqual(self.designed(now, outcome="timeout"), held)
+        self.assertEqual(self.designed(subject(1, files=files, target=dev)), held)
+        self.assertEqual(self.designed(now, links=[dict(self.LINK, target_ref=dev)]), held, "it has a link, and that says for what it was made")
+
+    def test_early_stop_the_line_observed_model_non_default_target_and_oversized_pr(self):
+        from ahoo_swarm.risk import Change
+        # 2nd blocking tree with stall signals (no progress, same file, new critical/high) -> stop_the_line 2/4.
+        history = History()
+        history.review(amended(1), outcome="changes_requested", findings=[finding("F1", "high", "src/a.py")])
+        history.review(amended(2), outcome="changes_requested", findings=[finding("F2", "high", "src/a.py")])
+        v2 = evaluate(situation(history, amended(2), non_default_target="refs/remotes/origin/main"))
+        self.assertTrue(any("stop_the_line: 2/4" in n and "same file" in n for n in v2.notes), v2.notes)
+        self.assertTrue(any("observed_model: claude-opus-5-6" in n for n in v2.notes), v2.notes)
+        self.assertTrue(any("not origin default branch" in n for n in v2.notes), v2.notes)
+
+        # 3rd blocking tree -> stop_the_line 3/4 advising architect --mode rework.
+        history.review(amended(3), outcome="changes_requested", findings=[finding("F3", "medium", "src/b.py")])
+        v3 = evaluate(situation(history, amended(3)))
+        self.assertTrue(any("stop_the_line: 3/4" in n and "architect --mode rework" in n for n in v3.notes), v3.notes)
+
+        # oversized_pr_warning: > 2000 non-test production lines OR > 25 changed files (non-blocking).
+        big_lines = [Change("src/a.py", "M", "100644", "100644", 1500, 501, False)]
+        h_big = History()
+        h_big.review(subject(1))
+        vb = evaluate(situation(h_big, subject(1), change_stats=big_lines))
+        self.assertEqual(vb.holds, [])
+        self.assertTrue(any("oversized_pr_warning:" in n for n in vb.notes), vb.notes)
+
+        # > 2000 lines in docs/tests alone does NOT trigger oversized_pr_warning.
+        doc_lines = [Change("docs/guide.md", "M", "100644", "100644", 3000, 0, False)]
+        vd = evaluate(situation(h_big, subject(1, files=("docs/guide.md",)), change_stats=doc_lines))
+        self.assertFalse(any("oversized_pr_warning:" in n for n in vd.notes), vd.notes)
+
+        # > 25 changed files triggers oversized_pr_warning even with small line counts.
+        many = subject(2, files=tuple("src/f%d.py" % i for i in range(26)))
+        h_many = History()
+        h_many.review(many)
+        vm = evaluate(situation(h_many, many, change_stats=[Change("src/f%d.py" % i, "M", "100644", "100644", 2, 0, False) for i in range(26)]))
+        self.assertTrue(any("oversized_pr_warning:" in n for n in vm.notes), vm.notes)
 
 
 if __name__ == "__main__":

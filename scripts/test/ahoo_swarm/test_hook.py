@@ -4,8 +4,11 @@ import os
 import stat
 import subprocess
 import unittest
+from unittest import mock
 
 from _support import HOOK, TempCase, clean_env
+
+from ahoo_swarm import waive
 
 CLI = "/opt/plugins/ahoo-swarm/cli/swarm.py"
 
@@ -114,6 +117,24 @@ class Hook(TempCase):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
             self.assertEqual((done.returncode, done.stderr, json.loads(done.stdout)["decision"]), (0, b"", "force_ask"), repr(value))
             self.assertEqual((os.listdir(work), len(os.listdir(folder)) if os.path.isdir(folder) else 0), (["kept.json"], count), repr(value))
+
+    def test_a_refused_question_is_no_yes_for_another_conversation(self):
+        """The CLI cannot tell which conversation calls it. A ticket that outlived the no of the user in conversation A would let a
+        call of conversation B through whose words the hook cannot see."""
+        grant = ["consent", "grant"]
+        asked = self.call("python3 %s consent grant" % CLI, conversationId="conv-A")
+        self.assertEqual(self.ask(asked)["decision"], "force_ask")
+        self.assertGreater(waive.use_ticket(grant), 0, "with nothing in between it is good")
+        for line, left in (
+            ('S=%s; python3 "$S" consent grant' % CLI, []), ("ls", []), ("python3 %s verify" % CLI, []),
+            ("python3 %s waive --hold run_cap" % CLI, ["waive"]),
+        ):
+            for key in ("conversationId", "conversation_id"):
+                self.assertEqual(self.ask(asked)["decision"], "force_ask")
+                self.ask(self.call(line, **{key: "conv-B"}))
+                self.assertEqual([self.ticket()["subcommand"]] if self.tickets() else [], left, line)
+                with mock.patch.object(waive, "TTY", os.path.join(self.tmp, "no-terminal")):
+                    self.assertRaisesCode("confirmation_required", waive.confirm, grant, "s", "")
 
 
 if __name__ == "__main__":

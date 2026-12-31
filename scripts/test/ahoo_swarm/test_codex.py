@@ -113,10 +113,34 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual(replies["mcpServer/elicitation/request"]["result"], {"action": "decline", "content": None})
         self.assertEqual(replies["item/tool/call"]["result"]["success"], False)
 
+    def test_doctor_live_sees_the_routing_conflict_that_a_review_would_run_into(self):
+        proxy = "https://proxy.example.com/v1"
+        for scenario, said in (
+            ({"config_provider": "corp-proxy"}, "codex model_provider is corp-proxy, not openai"),
+            ({"openai_base_url": proxy}, "codex openai_base_url overrides the OpenAI endpoint"),
+            ({"empty_config_read": True}, "config/read did not return a config object"),
+            ({"config_read_error": True}, "codex app-server did not answer config/read"),
+        ):
+            folder = self.fake_codex(**scenario)
+            ran = self.ok("doctor", "--live", "--json")
+            codex = ran.result()["codex"]
+            self.assertEqual((codex["available"], codex["reason_code"], codex["status"], codex["routing_error"]),
+                             (False, "routing_conflict", "routing_conflict: " + said, said))
+            self.assertEqual((codex["rate_limits"]["primary"]["usedPercent"], codex["models"]), (24, ["gpt-6.3-astra", "gpt-6.3-mini"]))
+            self.assertNotIn(proxy, ran.out + ran.err)
+        # It asks as a review does, and in a directory of its own.
+        asked = [c["msg"] for c in self.codex_calls(folder) if c["event"] == "recv"][-6:]
+        self.assertEqual([(m.get("id"), m["method"]) for m in asked], [
+            (1, "initialize"), (None, "initialized"), (2, "config/read"), (3, "model/list"), (4, "account/read"), (5, "account/rateLimits/read")])
+        self.assertIn("ahoo-swarm-doctor-codex-", asked[2]["params"]["cwd"])
+        # Without --live nobody asks the server, so nothing is said about it.
+        self.assertNotIn("reason_code", self.ok("doctor", "--json").result()["codex"])
+
     def test_doctor_live_probes_models_limits_and_redacts_pii(self):
         self.fake_codex()
         ran = self.ok("doctor", "--live", "--json")
         codex = ran.result()["codex"]
+        self.assertFalse({"routing_error", "reason_code", "status"} & set(codex))
         self.assertEqual((codex["version"], codex["available"], codex["sandbox"], codex["read_boundary"]), ("0.180.0", True, "works", "machine"))
         self.assertEqual(codex["models"], ["gpt-6.3-astra", "gpt-6.3-mini"])
         self.assertEqual(codex["account"], {"type": "chatgpt", "planType": "plus", "requiresOpenaiAuth": True})
@@ -217,9 +241,32 @@ class CodexEndToEnd(CodexCase):
         cfg["backends"]["codex"] = {"enabled": True, "mode": "signed-in", "attended": True, "trusted_repo_roots": [self.repo]}
         self.settings(cfg)
         self.fake_codex()
-        self.assertEqual(self.ok("doctor", "--json").result()["codex"]["consent"], "given")
+        facts = self.ok("doctor", "--json").result()
+        self.assertEqual((facts["codex"]["consent"], facts["codex"]["consent_status"]), (
+            "given", {"allowed": True, "state": "trusted", "source": "config", "destination": "openai:signed-in"}))
+        self.assertEqual(facts["consent_status"], {"allowed": False, "state": "missing", "source": "none", "destination": "anthropic:signed-in"})
         self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
         self.ok("verify", code=0)
+        # A revocation overrules the settings, also for the approval that is there already, until the next grant.
+        self.confirmed("consent", "revoke", "--backend", "codex")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "consent_required")
+        self.assertEqual(self.ok("verify", code=20).error, "review_missing")
+        codex = self.ok("doctor", "--json").result()["codex"]
+        self.assertIn("not given", codex["consent"])
+        self.assertEqual(codex["consent_status"], {"allowed": False, "state": "revoked", "source": "none", "destination": "openai:signed-in"})
+        self.grant_codex()
+        self.ok("verify", code=0)
+
+    def test_codex_is_trusted_for_single_repositories_only(self):
+        """It can read outside of the snapshot, so a directory full of repositories is no answer to where it may go."""
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["trusted_repo_roots"] = [self.tmp + "/**"]
+        cfg["backends"]["codex"] = {"enabled": True, "mode": "signed-in", "attended": True, "trusted_repo_roots": [self.tmp + "/**"]}
+        self.settings(cfg)
+        self.fake_codex()
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "consent_required")
+        self.assertIn("not granted", self.ok("consent", "status", "--backend", "codex").out)
+        self.assertEqual(self.ok("review", "--author", "gemini").done["outcome"], "approved")
 
     def test_structured_codex_error_info_and_lone_surrogate(self):
         self.grant_codex()
@@ -255,6 +302,53 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
         self.fake_codex(model_provider=None)
         self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+
+    # OpenAI under another name, as Codex Desktop writes it into the settings.
+    OFFICIAL = {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "wire_api": "responses", "requires_openai_auth": True}
+
+    def test_openai_under_another_name_will_do_for_the_doctor_and_for_a_review(self):
+        self.grant_codex()
+        own = {"custom": dict(self.OFFICIAL, env_key=None, http_headers={}), "corp": {"base_url": "https://proxy.example.com/v1"}}
+        self.fake_codex(config_provider="custom", model_providers=own)
+        codex = self.ok("doctor", "--live", "--json").result()["codex"]
+        self.assertTrue(codex["available"])
+        self.assertNotIn("routing_error", codex)
+        self.assertEqual(self.ok(*CODEX_REVIEW).done["outcome"], "approved")
+
+        # What the settings were found to be says nothing about a thread that goes by another provider after all.
+        self.fake_codex(config_provider="custom", model_providers=own, model_provider="corp")
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+        # Both refuse the same settings.
+        self.fake_codex(config_provider="corp", model_providers=own)
+        codex = self.ok("doctor", "--live", "--json").result()["codex"]
+        self.assertEqual((codex["available"], codex["routing_error"]), (False, "codex model_provider is corp, not openai"))
+        self.assertEqual(self.ok(*CODEX_REVIEW, code=78).error, "routing_conflict")
+
+    def test_which_provider_is_openai_itself(self):
+        from ahoo_swarm.backends import codex_app_server
+        detours = ("model_catalog_url", "usage_url", "env_key", "experimental_bearer_token", "auth", "gateway_oauth", "aws", "project_id",
+                   "location", "credential_file", "query_params", "http_headers", "env_http_headers")
+        refused = "codex model_provider is custom, not openai"
+
+        def wrong(providers, **more):
+            return codex_app_server._config_routing_error({"config": dict({"model_provider": " custom ", "model_providers": providers}, **more)})
+
+        for change in ({}, {"base_url": None}, {"base_url": "https://api.openai.com/v1/"}, dict.fromkeys(detours), dict.fromkeys(detours, "")):
+            self.assertIsNone(wrong({"custom": dict(self.OFFICIAL, **change)}), change)
+        for change in (*({key: "x"} for key in detours), {"http_headers": {"x-a": "b"}}, {"base_url": "https://proxy.example.com/v1"},
+                       {"requires_openai_auth": False}, {"requires_openai_auth": None}, {"requires_openai_auth": "true"}):
+            self.assertEqual(wrong({"custom": dict(self.OFFICIAL, **change)}), refused, change)
+        for providers in (None, [], {}, {"custom": None}, {"custom": "openai"}, {"other": self.OFFICIAL}):
+            self.assertEqual(wrong(providers), refused, providers)
+        self.assertIn("chatgpt_base_url", wrong({"custom": self.OFFICIAL}, chatgpt_base_url="https://proxy.example.com/backend-api"))
+
+    def test_a_provider_that_changes_during_the_run(self):
+        from ahoo_swarm.backends import codex_app_server
+        stream = codex_app_server._CodexStream(codex_app_server.ViewIndex(root=self.tmp, token="tok", changed=(), prior_uids=()))
+        stream.add(json.dumps({"id": 2, "result": {"config": {"model_provider": "custom", "model_providers": {"custom": self.OFFICIAL}}}}).encode())
+        for name, expected in (("custom", []), ("openai", []), ("corp", ["codex modelProvider changed to corp"])):
+            stream.add(json.dumps({"method": "thread/settings/updated", "params": {"threadSettings": {"modelProvider": name}}}).encode())
+            self.assertEqual(stream.routing_errors, expected, name)
 
     def test_coverage_requires_successful_read_not_unrelated_or_failed_command(self):
         self.grant_codex()
@@ -390,6 +484,46 @@ class CodexEndToEnd(CodexCase):
             codex_app_server._shell_reads("batcat -r 1:50 diffs/0001.patch", self.tmp, self.tmp, known2),
             set(),
         )
+
+    def test_v11_bat_removed_command_actions_allowlisted_and_hash_comments_fixed(self):
+        from ahoo_swarm import review
+        from ahoo_swarm.backends import codex_app_server
+        known2 = ("diffs/0001.patch", "diffs/0002.patch")
+        # bat/batcat are no longer allowlisted whole-read commands, even without -r.
+        self.assertEqual(codex_app_server._shell_reads("bat diffs/0001.patch", self.tmp, self.tmp, known2), set())
+        self.assertEqual(codex_app_server._shell_reads("batcat diffs/0001.patch", self.tmp, self.tmp, known2), set())
+        self.assertNotIn("bat", review._prompt(review.Order(authors=["gemini"], backend="codex")))
+
+        # Hash comments must not swallow newlines or hide unsafe shell operators.
+        self.assertEqual(
+            codex_app_server._shell_reads("# read patch\ncat diffs/0001.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch # whole read\ncat diffs/0002.patch", self.tmp, self.tmp, known2),
+            {"diffs/0001.patch", "diffs/0002.patch"},
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch # | head -5\ncat diffs/0002.patch", self.tmp, self.tmp, known2),
+            set(),
+        )
+        self.assertEqual(
+            codex_app_server._shell_reads("cat diffs/0001.patch # comment\n| head -n 1", self.tmp, self.tmp, known2),
+            set(),
+        )
+
+        # commandActions read allowlist: only cat/nl (after unwrapping shell) are accepted.
+        idx = codex_app_server.ViewIndex(
+            root=self.tmp, token="tok",
+            changed=(codex_app_server.backends.ViewChange(path="a.py", status="M", patch="diffs/0001.patch", patch_lines=5, head_lines=1, base_lines=1, reason=None, mode_changed=False),),
+            prior_uids=(),
+        )
+        stream = codex_app_server._CodexStream(idx)
+        target = os.path.join(self.tmp, "diffs/0001.patch")
+        for bad_cmd in ("bat diffs/0001.patch", "python3 -c 'print(1)'", "cut -c 1-10 diffs/0001.patch", "bash -lc 'head -n 5 diffs/0001.patch'", ""):
+            self.assertIsNone(stream._action_read_path({"type": "read", "command": bad_cmd, "path": target}), bad_cmd)
+        for good_cmd in ("cat diffs/0001.patch", "nl -ba diffs/0001.patch", "bash -lc 'cat diffs/0001.patch'"):
+            self.assertEqual(stream._action_read_path({"type": "read", "command": good_cmd, "path": target}), "diffs/0001.patch", good_cmd)
 
 
 if __name__ == "__main__":

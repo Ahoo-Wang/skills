@@ -1,11 +1,93 @@
 import sys; sys.dont_write_bytecode = True
 import json
 import os
+import shlex
+import stat
 import unittest
 
-from _support import PLUGIN, RepoCase, finding, gap, report, tree_hash
+from _support import CLI, PLUGIN, RepoCase, TempCase, finding, gap, report, tree_hash
+
+from ahoo_swarm import review, view
 
 FAMILY = ("--host-family", "gemini", "--host-model", "a-model")
+IMPORT = ("review", "--import-host-report")
+
+
+class Settle(TempCase):
+    """What a report comes to: its findings decide, and not the word of the reviewer."""
+
+    def settle(self, verdict, *findings, prior=None):
+        found = report(verdict, findings, prior)
+        outcome, _, index = review.settle(found, "s-" + "0" * 16, tuple(prior or {}), {"src/a.py"})
+        return outcome, [entry["blocking"] for entry in index]
+
+    def test_what_blocks(self):
+        for severity, evidence, expected in (
+            ("critical", "traced", True), ("critical", "suspected", True), ("high", "traced", True), ("high", "suspected", True),
+            ("medium", "traced", True), ("medium", "suspected", False), ("minor", "traced", False), ("minor", "suspected", False),
+        ):
+            one = finding("F1", severity, evidence=evidence)
+            self.assertIs(review._blocks(one), expected, (severity, evidence))
+            for verdict in ("approved", "changes_requested"):
+                self.assertEqual(self.settle(verdict, one), ("changes_requested" if expected else "approved", [expected]), (verdict, severity, evidence))
+
+    def test_without_a_finding_a_wish_for_changes_stays_one(self):
+        self.assertEqual(self.settle("changes_requested"), ("changes_requested", []))
+        self.assertEqual(self.settle("approved"), ("approved", []))
+
+    def test_what_is_open_from_before_stays_open(self):
+        advice, uid = finding("F1", "medium", evidence="suspected"), "f-" + "a" * 12
+        for verdict in ("approved", "changes_requested"):
+            self.assertEqual(self.settle(verdict, advice, prior={uid: "open"}), ("changes_requested", [False]))
+            for said in ("fixed", "withdrawn"):
+                self.assertEqual(self.settle(verdict, advice, prior={uid: said}), ("approved", [False]))
+        self.assertEqual(self.settle("changes_requested", prior={uid: "fixed"}), ("changes_requested", []))
+
+    def test_a_redesign_is_no_advice(self):
+        advice = finding("F1", "medium", evidence="suspected")
+        self.assertEqual(self.settle("redesign_required", advice), ("redesign_required", [False, True]), "one that blocks is added")
+        self.assertEqual(self.settle("redesign_required", finding()), ("redesign_required", [True]))
+
+
+class Family(TempCase):
+    def test_the_name_of_a_model_has_to_speak_for_the_usual_one(self):
+        """One that speaks for another family, for two of them or for none at all may be of any."""
+        others = ("claude-opus-5-6", "us.anthropic.claude-x", "Opus", "sonnet", "gpt-6.3-astra", "GPT", "codex-mini", "o3", "o4-mini", "openai/o1", "gemini-or-claude")
+        unknown = ("a-model", "my-custom-critic", "solo3", "proto4", "o", "<model>")
+        for model in others + unknown:
+            error = self.assertRaisesCode("usage", review.host_family, None, "gemini", model)
+            self.assertEqual(str(error), "cannot tell from %s that it is of family gemini; pass --host-family" % model)
+        for model in unknown:
+            self.assertEqual(review.host_family("gemini", "gemini", model), "gemini", "who says it is believed")
+        for model in others:
+            self.assertRaisesCode("usage", review.host_family, "gemini", "gemini", model)
+        for model in ("Gemini Carbon (High)", "gemini-3-pro"):
+            for given in (None, "gemini"):
+                self.assertEqual(review.host_family(given, "gemini", model), "gemini", model)
+
+    def test_a_family_that_the_model_contradicts_is_refused(self):
+        """Whatever the usual one is: a model of the first family would pass as a second one by a word alone."""
+        for given, model, others in (
+            ("gemini", "claude-opus-5-6", "claude"), ("gemini", "o3", "openai"), ("claude", "Gemini Carbon (High)", "gemini"), ("openai", "sonnet", "claude"),
+            ("gemini", "gemini-or-claude", "claude"), ("openai", "claude-or-gemini", "claude, gemini"),
+        ):
+            for usual in ("gemini", "claude", "openai"):
+                error = self.assertRaisesCode("usage", review.host_family, given, usual, model)
+                self.assertEqual(str(error), "--host-family %s contradicts --host-model %s (%s)" % (given, model, others))
+        for given, model in (("claude", "claude-opus-5-6"), ("openai", "gpt-6.3-astra"), ("claude", "a-model"), ("openai", None)):
+            self.assertEqual(review.host_family(given, "gemini", model), given)
+
+    def test_the_usual_one_is_that_of_the_settings(self):
+        for usual, model in (("claude", "claude-opus-5-6"), ("openai", "gpt-6.3-astra")):
+            self.assertEqual(review.host_family(None, usual, model), usual)
+            for other in ("gemini-3-pro", "a-model"):
+                self.assertRaisesCode("usage", review.host_family, None, usual, other)
+        self.assertEqual(review.host_family("openai", "claude", None), "openai")
+
+    def test_nobody_is_taken_for_the_usual_one_without_a_word(self):
+        for usual in ("gemini", "claude", "openai"):
+            error = self.assertRaisesCode("usage", review.host_family, None, usual, None)
+            self.assertIn("pass --host-family or --host-model when importing a host report", str(error))
 
 
 class Host(RepoCase):
@@ -234,11 +316,157 @@ class Host(RepoCase):
     def test_calls_that_are_wrong(self):
         self.export()
         path = self.answer()
-        for args in (("--run", self.run_id), FAMILY, ("--run", self.run_id, *FAMILY, "--author", "human"), ("--run", self.run_id, *FAMILY, "--delta"),
+        for args in (("--run", self.run_id, *FAMILY, "--author", "human"), ("--run", self.run_id, *FAMILY, "--delta"),
                      ("--run", self.run_id, "--host-family", "human"), ("--run", self.run_id, *FAMILY, "--timeout", "60"),
-                     ("--run", self.run_id, *FAMILY, "--max-usd", "5"), ("--run", self.run_id, *FAMILY, "--max-usd", "0")):
-            self.assertEqual(self.ok("review", "--import-host-report", path, *args, code=64).error, "usage", args)
+                     ("--run", self.run_id, *FAMILY, "--max-usd", "5"), ("--run", self.run_id, *FAMILY, "--max-usd", "0"),
+                     ("--export-view", *FAMILY), ("--export-view", "", *FAMILY), ("--run", "", *FAMILY), ("--author", "human", *FAMILY)):
+            self.assertEqual(self.ok(*IMPORT, path, *args, code=64).error, "usage", args)
+        for args in ((), ("--run", self.run_id), ("--host-model", " ")):
+            ran = self.ok(*IMPORT, path, *args, code=64)
+            self.assertEqual(ran.error, "usage", args)
+            self.assertIn("pass --host-family or --host-model", ran.err)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"})
         self.assertEqual(self.export("--model", "opus", code=64).error, "usage")
+        self.assertEqual(self.ok("review", "--author", "human", "--export-view", "--model", "opus", code=64).error, "usage")
+
+    def test_the_run_can_be_left_out_and_either_the_family_or_the_model(self):
+        carbon = ("--host-model", "Gemini Carbon (High)")
+        for args, model in ((carbon, carbon[1]), (("--host-family", "gemini"), None), (FAMILY, "a-model"), ((*carbon, "--run"), carbon[1])):
+            self.export()
+            self.ok(*IMPORT, self.answer(), *args, *((self.run_id,) if args[-1] == "--run" else ()))
+            body = self.receipts().of("review")[-1]["body"]
+            self.assertEqual((body["run_id"], body["family"], body["observed_model"], body["outcome"]), (self.run_id, "gemini", model, "approved"), args)
+        self.ok("verify")
+
+    def test_a_snapshot_with_a_place_of_its_own(self):
+        """Nobody has to name a directory, and the command for the way back wants nothing but who the critic is."""
+        for named in ((), (os.path.join(self.tmp, "the critic's view"),)):
+            ran = self.ok("review", "--author", "claude", "--export-view", *named)
+            self.assertEqual(ran.done["outcome"], "exported")
+            self.run_id = self.receipts().of("started")[-1]["id"]
+            self.view = named[0] if named else os.path.join(view.views_dir(), "host-" + self.run_id)
+            self.assertIn("\nview:     %s\n" % self.view, ran.out)
+            self.assertEqual(stat.S_IMODE(os.stat(self.view).st_mode), 0o700)
+            line = next(row for row in ran.out.splitlines() if row.startswith("import: "))
+            words = shlex.split(line.partition(":")[2])
+            self.assertTrue(os.path.samefile(words[3], CLI), line)
+            self.assertEqual(words[4:], [*IMPORT, os.path.join(self.view, "report.json"), "--run", self.run_id,
+                                         "--host-family", "<claude|gemini|openai>", "--host-model", "<model>"])
+            os.rename(self.answer(), words[6])
+            for left in (words[4:], [*words[4:9], "--host-model", "<model>"], [*words[4:9], "--host-model", "claude-opus-5-6"]):
+                self.assertEqual(self.ok(*left, code=64).error, "usage", "the hint takes no family for granted")
+            self.assertEqual(self.ok(*words[4:10], "gemini", *words[11:]).done["outcome"], "approved")
+            self.assertFalse(os.path.exists(self.view), "the report has gone with it, and stands in the receipt")
+        self.assertEqual(os.listdir(view.views_dir()), [])
+        self.assertEqual([run["body"]["source"] for run in self.receipts().of("started")], ["host", "host"])
+
+    def test_an_empty_name_starts_no_run(self):
+        """As when a variable of a script is not set. What was meant to be free must not become a run that is paid for."""
+        self.trust()
+        self.fake_claude()
+        for args in (("--export-view", ""), ("--export-view=",), ("--export-view", "  "), ("--import-host-report", ""), ("--run", ""), ("--host-model", "")):
+            self.assertEqual(self.ok("review", "--author", "claude", *args, code=64).error, "usage", args)
+        self.assertEqual(self.ok(*IMPORT, "", *FAMILY, code=64).error, "usage")
+        self.ok("review", "--author", "claude", "--export-view")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([run["body"]["source"] for run in self.receipts().of("started")], ["host"])
+
+    def test_a_report_finds_its_run_by_its_token(self):
+        exported = []
+        for name in ("one", "two"):
+            self.commit(name, {name: "x\n"})
+            self.export()
+            exported.append((self.view, self.run_id))
+        self.assertEqual(set(self.receipts().states.values()), {"running"})
+        for self.view, run_id in exported:
+            path = self.answer()
+            self.ok(*IMPORT, path, "--host-model", "gemini-3-pro")
+            body = self.receipts().of("review")[-1]["body"]
+            self.assertEqual((body["run_id"], body["family"], body["observed_model"]), (run_id, "gemini", "gemini-3-pro"))
+        count = len(self.receipts().receipts)
+        self.assertIn("run %s has a report already" % run_id, self.ok(*IMPORT, path, *FAMILY, code=64).err)
+        self.assertEqual(len(self.receipts().receipts), count)
+
+    def test_a_report_that_belongs_to_no_run(self):
+        self.export()
+        before = tree_hash(self.state)
+        ran = self.ok(*IMPORT, self.answer(token="1" * 32), *FAMILY, code=70)
+        self.assertEqual((ran.error, ran.done["receipt"]), ("token_mismatch", None))
+        self.assertEqual(tree_hash(self.state), before)
+        self.assertTrue(os.path.isdir(self.view))
+        self.assertEqual(self.ok(*IMPORT, self.answer(text="no json"), *FAMILY, code=70).error, "schema_invalid")
+        self.ok(*IMPORT, self.answer(), *FAMILY)
+
+    def test_a_report_that_came_too_late_also_when_it_lies_in_the_view(self):
+        self.ok("review", "--author", "claude", "--export-view")
+        self.run_id = self.receipts().of("started")[0]["id"]
+        self.view = os.path.join(view.views_dir(), "host-" + self.run_id)
+        path = os.path.join(self.view, "report.json")
+        os.rename(self.answer(), path)
+        self.expire(self.run_id)
+        ran = self.ok(*IMPORT, path, *FAMILY, code=64)
+        self.assertIn("the time of run %s is over; export again" % self.run_id, ran.err)
+        self.assertFalse(os.path.exists(self.view))
+        self.assertEqual(self.receipts().of("review"), [])
+
+    def test_a_critic_of_the_first_family_does_not_pass_as_a_second_one(self):
+        self.export()
+        path = self.answer()
+        ran = self.ok(*IMPORT, path, "--host-model", "claude-opus-5-6", code=64)
+        self.assertEqual(ran.error, "usage")
+        self.assertIn("--host-family", ran.err)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"}, "it can be brought once more")
+        self.ok(*IMPORT, path, "--host-model", "claude-opus-5-6", "--host-family", "claude")
+        self.assertEqual(self.receipts().of("review")[0]["body"]["family"], "claude")
+        self.trust(host={"family": "openai"})
+        self.export()
+        path = self.answer()
+        self.assertIn("cannot tell from a-model", self.ok(*IMPORT, path, "--host-model", "a-model", code=64).err)
+        self.assertEqual(self.receipts().states[self.run_id], "running")
+        self.ok(*IMPORT, path, "--host-model", "gpt-6.3-astra")
+        self.assertEqual(self.receipts().of("review")[1]["body"]["family"], "openai", "the settings say who the host is")
+
+    def test_a_critic_is_not_of_a_family_that_its_model_contradicts(self):
+        self.export()
+        path = self.answer()
+        ran = self.ok(*IMPORT, path, "--host-family", "gemini", "--host-model", "claude-opus-5-6", code=64)
+        self.assertEqual(ran.error, "usage")
+        self.assertIn("--host-family gemini contradicts --host-model claude-opus-5-6 (claude)", ran.err)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"}, "it can be brought once more")
+        self.ok(*IMPORT, path, "--host-family", "gemini", "--host-model", "my-custom-critic")
+        body = self.receipts().of("review")[0]["body"]
+        self.assertEqual((body["family"], body["observed_model"], body["outcome"]), ("gemini", "my-custom-critic", "approved"))
+
+    def test_a_mere_suspicion_is_advice(self):
+        self.export()
+        found = [finding("F1", "medium", "src/b.py", "suspected"), finding("F2", "minor", "src/b.py")]
+        self.assertEqual(self.bring(verdict="changes_requested", findings=found).done["outcome"], "approved")
+        body = self.receipts().of("review")[0]["body"]
+        self.assertEqual((body["outcome"], body["report"]["verdict"], [entry["blocking"] for entry in body["finding_index"]]), ("approved", "changes_requested", [False, False]))
+        self.assertIn("\nnote:   advisory: medium, suspected: src/b.py:1 It breaks\n", self.ok("verify").out)
+        self.export()
+        found[0]["evidence"] = "traced"
+        self.assertEqual(self.bring(code=10, verdict="changes_requested", findings=found).done["outcome"], "changes_requested")
+        self.assertIn("open_blocking", self.ok("verify", code=20).out)
+
+    def test_a_look_at_what_was_mended_beside_a_blind_one(self):
+        self.export()
+        self.bring(code=10, verdict="changes_requested", findings=[finding("F1", "medium", "src/b.py", "suspected"), finding("F2", "high", "src/b.py")])
+        uid = self.receipts().of("review")[0]["body"]["finding_index"][1]["uid"]
+        self.commit("fix", {"src/b.py": "better\n"})
+        self.export("--delta")
+        delta = self.view, self.run_id
+        with open(os.path.join(self.view, "prior.json"), encoding="utf-8") as handle:
+            self.assertEqual([row["uid"] for row in json.load(handle)], [uid], "nobody is asked to settle what was only advice")
+        self.export()
+        blind = self.view, self.run_id
+        for args in ((), ("--delta",)):
+            self.assertEqual(self.export(*args, code=20).error, "active_review_in_flight", args)
+        self.view, self.run_id = blind
+        self.bring()
+        self.view, self.run_id = delta
+        self.bring(dispositions={uid: "fixed"})
+        self.ok("verify")
 
 
 if __name__ == "__main__":

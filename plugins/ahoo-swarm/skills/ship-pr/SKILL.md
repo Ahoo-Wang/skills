@@ -10,15 +10,14 @@ description: >-
 
 # Safe PR delivery (`ship-pr`)
 
-`ship` replaces fragile pre-push shell hooks with a two-step plan-and-execute command in pure Python:
+`ship` replaces fragile pre-push shell hooks with **one command** in pure Python. It checks clean worktree, non-base
+branch, single push URL, `git merge-tree` conflicts, `verify` policy holds, a full per-commit and PR-metadata leak scan,
+remote target stability, and open-PR file overlaps, and fails closed on any of them. Then it pushes
+`<SHA>:refs/heads/<branch>` once, confirms the remote ref matches `<SHA>`, creates or reuses the PR without AI attribution,
+configures GitHub auto-merge only when requested and backed by confirmed required checks, and writes an immutable `shipped`
+receipt.
 
-1. **Plan** (`ship` without `--expect-plan`): checks clean worktree, non-base branch, single push URL, `git merge-tree`
-   conflict check, `verify` policy holds, full per-commit and PR-metadata leak scan, remote target stability, and
-   open-PR file overlaps, then prints a canonical JSON plan with `plan_digest`.
-2. **Execute** (`ship --expect-head <SHA> --expect-plan <DIGEST>`): re-validates every plan input, fails closed on any
-   drift or `base_moved`, pushes `<SHA>:refs/heads/<branch>` once, confirms the remote ref matches `<SHA>`, creates or
-   updates the PR without AI attribution, configures GitHub auto-merge only when requested and backed by confirmed
-   required checks, and writes an immutable `shipped` receipt.
+**`ship` publishes.** `ship --plan` runs the same checks, prints the plan, and pushes nothing.
 
 Nothing in `.git/hooks/` is installed or modified, and no `git push --dry-run` probe is run.
 
@@ -38,10 +37,11 @@ Why a command stopped stands on stderr as `ahoo-swarm: error[CODE]: …`.
 ## 1. Per-commit and PR leak scan (`scan`)
 
 Run `scan` at any time before shipping to check every commit in `base..HEAD` (including merge commits via `--cc`),
-commit messages and identities, changed paths, branch name, PR title, and PR body file:
+commit messages and identities, changed paths, branch name, PR title, and PR body (`--body` or `--body-file`, as for `ship`).
+`ship` runs the same scan by itself:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan --base main --title "Add feature" --body-file pr-body.md
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan --base main --title 'Add feature' --body-file pr-body.md
 ```
 
 - Uses the 16 built-in secret detectors, secret-bearing filename checks, AI-attribution checks, and the user's private
@@ -50,18 +50,57 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan --base main --title "Add
 - Never prints secret values or denylist patterns; redacts paths when a denylist rule or secret matches.
 - Rejects shallow history boundaries intersecting the scanned range (`repo_shallow`).
 
-## 2. Plan and execute delivery (`ship`)
+## 2. Deliver (`ship`)
 
 Fetch `origin` first (`git fetch origin`) and ensure `verify` passes on the current `HEAD` tree. Keep concurrent heavy
 write branches to 2–3 per repository to minimize `pr_overlap` holds and rebase regressions.
 
-### Step A: create the plan
-
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title "Fix parser" --body-file pr-body.md --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix parser' --body-file pr-body.md --json
 ```
 
-What the plan step checks before printing `plan_digest`:
+That is the whole delivery, and nothing asks again before the push: run it when the user wants the branch out.
+
+### Title and body
+
+- **One commit:** leave both out, and a new PR takes the subject and the body of the commit message, also when that body is
+  empty. With several commits a new PR needs `--title` and either `--body` or `--body-file`.
+- **`--body 'text'`** takes the text itself. Use **single quotes**: within double quotes the shell runs what stands in
+  backticks or `$(…)`. For a text that holds a `'` take a file or stdin.
+- **`--body-file -`** reads stdin, up to 1 MB. Nothing on stdin is an error, and never an empty body:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix parser' --body-file - --json <<'EOF'
+## Summary
+
+Keep the last token when the input ends without a newline.
+EOF
+```
+
+- **The branch has an open PR already:** `ship` pushes to it and reuses it. Its title, body and labels stay as they are, with
+  a warning when you gave some. `--update <PR>` says which PR you mean, adds a comment there, and refuses `--title`,
+  `--body`, `--body-file` and `--label`.
+
+### Preview, and conditions for the push
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --plan --base main --title 'Fix parser' --body-file pr-body.md --json
+```
+
+`--plan` changes nothing on the remote or the forge. It prints `head_sha`, `pr_action`, `overlaps`, `warnings` and
+`plan_digest`. Take it when the user wants to look first, or when a rewrite [drops commits](#updates-rewrites-and-auto-merge).
+Two options hold the real command to what was seen. Each works alone, and neither goes with `--plan`:
+
+- `--expect-head <SHA>` refuses with `plan_drift` when `HEAD` is another commit.
+- `--expect-plan <DIGEST>` refuses with `plan_drift` when anything differs from that plan, and with `plan_expired` after 5
+  minutes. Repeat every other option of the plan:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix parser' --body-file pr-body.md --expect-plan <DIGEST> --json
+```
+
+### What it checks before the push
+
 - Clean worktree (`worktree_dirty`), no active legacy `ahoo-claude-swarm` pre-push gate (`legacy_hook_active` — run
   `migrate` / `migrate --apply` first; a repository cannot be delivered by both plugins simultaneously), and non-detached,
   non-base branch (`detached_head`, `push_to_base_branch`).
@@ -75,23 +114,37 @@ What the plan step checks before printing `plan_digest`:
 - Open-PR file overlaps across up to 500 open PRs targeting the base branch:
   - Stacked ancestor PRs (`other.head_sha` is an ancestor of `HEAD`) are allowed with a note.
   - On **routine** risk, overlaps emit a warning and stay in `plan["warnings"]`.
-  - On **high** risk, overlaps hold with `pr_overlap` unless the user confirms `--waive-overlap "<reason>"`.
+  - On **high** risk, overlaps hold with `pr_overlap` and name each PR, until the user waives them as below.
 
-### Step B: execute the verified plan
+### Waive an overlap on high risk
 
-Pass the exact `head_sha` and `plan_digest` printed by Step A (plans expire after 5 minutes):
+Only the user lets an overlap go. Show them the PRs and the files that the hold names, and then:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title "Fix parser" --body-file pr-body.md --expect-head <SHA> --expect-plan <DIGEST> --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --waive-overlap 'agreed with the author of PR 55' --overlap-pr 55 --base main --title 'Fix parser' --body-file pr-body.md --json
 ```
+
+- `--waive-overlap` and `--overlap-pr` need each other, and the reason at least 10 characters. Repeat `--overlap-pr` for each
+  PR; one that nobody named, such as a PR opened in the meantime, holds again.
+- **Put `--waive-overlap` before `--title` and `--body`.** The hook asks the user only when no `;`, `&`, `|` or line break
+  stands between `ship` and `--waive-overlap`. Otherwise the command ends with `confirmation_required`.
+- Put no redirection behind such a command, such as `<<'EOF'` or `> file`: the confirmation then does not fit it. Give the
+  body with `--body-file pr-body.md`.
+- When a plan was made with a waiver, pass both options again together with `--expect-plan`.
+
+### Updates, rewrites and auto-merge
 
 - Pass `--auto-merge` only when you want SHA-pinned squash auto-merge on **GitHub** (`gh pr merge --auto --squash --match-head-commit <SHA>`).
   GitHub auto-merge is enabled only when required status checks are confirmed on the base branch.
 - On **Gitea** (`gt --no-input`), SHA-pinned `--auto` merge is not supported: passing `--auto-merge` prints a clear note
   and leaves the PR open for manual or post-CI immediate merge.
-- Pass `--update <PR>` when updating an existing open PR. On GitHub, active auto-merge is disabled before pushing.
-- Pass `--force-rewrite` only after rebasing or amending commits; `ship` enforces compare-and-swap
-  `--force-with-lease=refs/heads/<branch>:<expected_old_remote_sha>` and refuses to overwrite unseen remote commits.
+- On GitHub, active auto-merge of an existing PR is disabled before pushing.
+- Every push is a compare-and-swap, `--force-with-lease=refs/heads/<branch>:<expected_old_remote_sha>`: when somebody pushes
+  to the branch in the meantime, it fails with `push_failed`.
+- Pass `--force-rewrite` only after rebasing or amending commits; `ship` refuses to overwrite unseen remote commits. When the
+  rewrite would drop commits of the remote branch that neither `HEAD` nor the target has, it ends with `non_fast_forward`
+  and lists them. Show the user that list. When they want them gone, run `ship --plan --force-rewrite`, which has the list
+  under `warnings`, and pass its digest with `--expect-plan`.
 - Every successful execution writes an immutable `kind: "shipped"` receipt for outcome tracking.
 
 ## 3. Sync and enrich PR outcomes (`outcome`)
@@ -144,6 +197,7 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate
 - Never bypass `ship` with a raw `git push` on a branch governed by `ahoo-swarm` review receipts.
 - Never add AI or tool attribution to commit messages, PR titles, PR bodies, or update comments.
 - Never pass `--force-rewrite` without first fetching `origin` and verifying no unseen remote commits exist.
+- Never use `--expect-plan` to get past dropped commits, or name a PR with `--overlap-pr`, before the user has seen them.
 - Never schedule `--auto` auto-merge on Gitea.
 - Never pass `--apply` or `--force-remove-collab` on `migrate` without showing the preview to the user first.
 

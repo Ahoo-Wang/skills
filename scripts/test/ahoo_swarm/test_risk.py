@@ -38,8 +38,10 @@ class Rules(unittest.TestCase):
             "security": (["CODEOWNERS", ".github/CODEOWNERS", "policy.rego", "a.cedar", "config/security.yml", "app-auth.json", "rbac.prod.toml"],
                          ["author.json", "retry-policy.yaml", "locales/auth.json"]),
             "surface": (["src/auth.ts", "src/UserAuthService.java", "lib/oauth2/client.go", "db/migrations/1.sql", "src/lock.rs", "src/JWTVerifier.kt",
-                         "src/password-reset.ts"],
-                        ["src/author.ts", "src/blocked.ts", "docs/auth.md", "test/auth.test.ts", "src/blockchain.go"]),
+                         "src/password-reset.ts", "src/concurrency/pool.py", "src/consensus/raft.go", "src/replication_log.rs",
+                         "src/protocol/frame.ts", "src/codec/varint.kt", "api/events.proto", "events/order.avsc"],
+                        ["src/author.ts", "src/blocked.ts", "docs/auth.md", "test/auth.test.ts", "src/blockchain.go",
+                         "docs/events.proto.md", "test/events.proto", "src/prototype.py"]),
         }
         for reason, (hits, misses) in table.items():
             for path in hits:

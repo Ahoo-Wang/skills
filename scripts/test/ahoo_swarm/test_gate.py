@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import DONE, RepoCase, tree_hash
+from _support import DONE, REASON, REPO_ID, RepoCase, tree_hash
 
 from ahoo_swarm import cli, gate, proc
 
@@ -172,9 +172,102 @@ class OnHead(GateCase):
         self.assertIn("| %s\n" % self.repo, self.ran.err)
 
     def test_wrong_calls(self):
-        for args in (("--id", "unit", "--"), ("--id", "A B", "--", "true"), ("--id", "none"), ("--id", "unit", "--timeout", "0"), ()):
-            self.assertEqual(self.swarm("gate", *args).error, "usage", args)
+        for args in (("--id", "unit", "--"), ("--id", "A B", "--", "true"), ("--id", "none"), ("--id", "unit", "--timeout", "0"), ("--id", ""),
+                     ("--",), ("--", "true"), ("--merged", "--", "true"), ("--timeout", "0")):
+            ran = self.ok("gate", *args, code=64)
+            self.assertEqual((ran.error, ran.done["receipt"]), ("usage", None), args)
         self.assertEqual(self.receipts().receipts, [])
+
+
+class Missing(GateCase):
+    """`gate` without a name: whatever is declared and still holds the change, and nothing else."""
+
+    def ran_gates(self, *args, code=0, **options):
+        """The gates that a bare call has run, in their order: (id, scope, outcome)."""
+        before = len(self.receipts().of("gate"))
+        self.ran = self.ok("gate", *args, code=code, **options)
+        return [(r["body"]["gate_id"], r["body"]["scope"], r["body"]["outcome"]) for r in self.receipts().of("gate")[before:]]
+
+    def high(self, script="exit 0"):
+        """A change of high risk, for which all three gates are wanted."""
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n", "merged.sh": "exit 0\n"})
+        self.put(os.path.join(self.repo, "gate.sh"), "#!/bin/sh\n" + script + "\n", 0o755)
+        self.commit("gate")
+
+    def test_the_one_that_is_missing_and_then_nothing(self):
+        self.assertEqual(self.ran_gates(), [("unit", "head", "passed")], "the other two are for high risk")
+        self.assertEqual(self.ran.done["outcome"], "passed")
+        self.assertTrue(os.path.isfile(self.ran.done["receipt"]))
+        self.assertIn("gate unit runs on HEAD", self.ran.err)
+        self.assertEqual(self.receipts().of("gate")[0]["body"]["authority"], "base_config")
+        for args in ((), ("--merged",)):
+            self.assertEqual(self.ran_gates(*args), [], args)
+            self.assertEqual((self.ran.done["outcome"], self.ran.done["receipt"]), ("ok", None))
+
+    def test_all_that_high_risk_wants(self):
+        self.high()
+        self.gate(None, "--id", "slow")
+        self.assertEqual(self.ran_gates(), [("unit", "head", "passed"), ("cached", "head", "passed")], "one has passed on this tree already")
+        self.assertNotIn("gates_missing", self.ok("verify", code=20).out)
+
+    def test_one_that_was_waived_is_not_run(self):
+        self.high()
+        self.confirmed("waive", "--hold", "gates_missing", "--gate", "slow", "--reason", REASON)
+        self.assertEqual([name for name, _, _ in self.ran_gates()], ["unit", "cached"])
+        self.assertEqual(self.ran_gates(), [])
+
+    def test_a_target_that_has_moved_wants_the_merge(self):
+        self.high()
+        self.on_target({"target.txt": "from the target\n"})
+        self.assertEqual(self.ran_gates(), [(name, "merged", "passed") for name in ("unit", "slow", "cached")])
+        self.assertIn("gate cached runs on the merge with the target", self.ran.err)
+        self.assertEqual(self.receipts().of("gate")[-1]["body"]["argv"], ["sh", "merged.sh"])
+        self.assertNotIn("gates_missing", self.ok("verify", code=20).out)
+        self.assertEqual(self.ran_gates(), [])
+
+    def test_the_merge_when_it_is_asked_for(self):
+        self.assertEqual(self.ran_gates("--merged"), [("unit", "merged", "passed")])
+
+    def test_one_that_ran_on_the_merge_is_run_there_again(self):
+        """The merge decides once a gate ran on it, also where the target has not moved. A pass on HEAD would end with 0, and
+        `verify` would hold the change as before."""
+        ready = os.path.join(self.tmp, "ready")
+        self.high('test -z "$AHOO_SWARM_SOURCE_ROOT" || test -e "%s"' % ready)  # only the merge is told of another worktree
+        self.assertEqual(self.gate(None, "--id", "unit", "--merged", code=20)["scope"], "merged")
+        self.assertEqual(self.ran_gates(code=20), [("unit", "merged", "failed"), ("slow", "head", "passed"), ("cached", "head", "passed")])
+        self.assertEqual(self.ran.error, "gate_failed")
+        self.assertIn("gate unit runs on the merge with the target", self.ran.err)
+        self.assertIn("gates_missing: unit: its last run on the merged tree", self.ok("verify", code=20).out)
+        self.put(ready, "")
+        self.assertEqual(self.ran_gates(), [("unit", "merged", "passed")])
+        self.assertNotIn("gates_missing", self.ok("verify", code=20).out)
+        self.assertEqual((self.ran_gates(), self.ran.done["outcome"]), ([], "ok"))
+
+    def test_one_that_fails_keeps_no_other_from_running(self):
+        self.high("test \"$0\" != gate.sh")  # it fails as `sh gate.sh`, and not as ./gate.sh
+        self.assertEqual(self.ran_gates(code=20), [("unit", "head", "failed"), ("slow", "head", "passed"), ("cached", "head", "failed")])
+        self.assertEqual((self.ran.error, self.ran.done["outcome"], self.ran.done["retryable"]), ("gate_failed", "failed", False))
+        first = self.receipts().of("gate")[0]
+        self.assertIn(first["id"], self.ran.done["receipt"], "the first one is told")
+        self.assertIn("gate cached", self.ran.err)
+        self.assertEqual([name for name, _, _ in self.ran_gates(code=20)], ["unit", "cached"], "what has passed is not run again")
+
+    def test_one_that_does_not_end_keeps_no_other_from_running(self):
+        self.high("case \"$0\" in gate.sh) exec sleep 30;; esac")
+        found = self.ran_gates("--timeout", "2", code=124)
+        self.assertEqual(found, [("unit", "head", "timeout"), ("slow", "head", "passed"), ("cached", "head", "timeout")])
+        self.assertEqual((self.ran.error, self.ran.done["retryable"]), ("timeout", True))
+
+    def test_anything_else_ends_it(self):
+        self.high("echo x > written.txt")
+        self.assertEqual(self.ran_gates(code=70), [("unit", "head", "mutated")])
+        self.assertEqual(self.ran.error, "gate_mutated_tree")
+        self.assertEqual(self.ran_gates(code=20), [], "the worktree is not clean any more")
+        self.assertEqual((self.ran.error, self.ran.done["receipt"]), ("worktree_dirty", None))
+        os.unlink(os.path.join(self.repo, "written.txt"))
+        self.on_target({"gate.sh": "echo of the target\n"})
+        self.assertEqual(self.ran_gates(code=20), [("unit", "merged", "conflict")])
+        self.assertEqual(self.ran.error, "merge_conflict")
 
 
 class OnTheMerge(GateCase):
@@ -237,6 +330,133 @@ class OnTheMerge(GateCase):
         body = self.gate(None, "--id", "unit", "--merged", code=20)
         self.assertEqual((self.ran.error, body["outcome"], body["tested_tree"], body["log_path"]), ("merge_conflict", "conflict", None, None))
         self.assertIn("src/app.py", self.ran.err)
+
+
+class OfTheUser(RepoCase):
+    """Gates of repos.json, on a change of high risk onto a target that declares none."""
+
+    base_files = dict(RepoCase.base_files, **{"gate.sh": "echo at head\n", "merged.sh": "echo merged\n"})
+    change = {".github/workflows/ci.yml": "on: push\n"}
+    unit = {"argv": ["sh", "gate.sh"], "merged_argv": ["sh", "merged.sh"]}
+
+    def held(self):
+        """What `verify` says about the gates, or None when they hold nothing."""
+        found = self.ok("verify", "--json", code=20).result()
+        return next((hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"), None)
+
+    def last(self):
+        return self.receipts().of("gate")[-1]["body"]
+
+    def test_from_no_gate_at_all_to_one_that_passed(self):
+        text = self.held()
+        self.assertIn("no_base_gates", text)
+        self.assertIn('~/.config/ahoo-swarm/repos.json under "%s"' % REPO_ID, text)
+        self.local_settings(gates={"unit": self.unit})
+        self.assertEqual(self.held(), "unit: it did not run on this tree")
+        ran = self.ok("gate", "--id", "unit")
+        self.assertNotIn("satisfies no gate", ran.err)
+        body = self.last()
+        self.assertEqual((body["authority"], body["argv"], body["timeout_sec"], body["outcome"]), ("ad_hoc", ["sh", "gate.sh"], 1800, "passed"))
+        self.assertRegex(body["config_oid"], r"\Auser:[0-9a-f]{64}\Z")
+        self.assertIsNone(self.held())
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual((found["gate_sources"], found["shadowed_gates"], found["gates_policy"]), ({"unit": "local"}, [], None))
+        self.assertIn("\ngates:  unit (local)\n", self.ok("verify", code=20).out)
+        holds = self.ok("status", "--json").result()["worktrees"][0]["holds"]
+        self.assertNotIn("gates_missing", [hold["code"] for hold in holds], "whoever asks gets the same answer")
+
+    def test_another_command_under_its_name_proves_nothing(self):
+        self.local_settings(gates={"unit": self.unit})
+        self.assertIn("satisfies no gate", self.ok("gate", "--id", "unit", "--", "true").err)
+        self.assertEqual(self.held(), "unit: it did not run on this tree")
+        self.assertNotIn("satisfies no gate", self.ok("gate", "--id", "unit", "--", "sh", "gate.sh").err)
+        self.assertIsNone(self.held())
+        self.assertEqual(self.ok("gate", "--id", "none", code=64).error, "usage")
+
+    def test_whoever_edits_the_file_has_to_run_them_again(self):
+        self.local_settings(gates={"unit": self.unit})
+        self.ok("gate", "--id", "unit")
+        for gates in ({"unit": dict(self.unit, timeout_sec=60)}, {"unit": self.unit, "more": dict(self.unit, required_for="high")}):
+            self.local_settings(gates=gates)
+            self.assertIn("unit: it did not run on this tree", self.held())
+        self.local_settings(gates={"unit": self.unit}, high_risk_paths=["src/**"])
+        self.assertIsNone(self.held(), "with the same gates as before it counts again")
+
+    def test_on_the_merge(self):
+        self.on_target({"target.txt": "from the target\n"})
+        self.local_settings(gates={"unit": self.unit})
+        self.ok("gate", "--id", "unit")
+        self.assertIn("run it with --merged", self.held())
+        self.ok("gate", "--id", "unit", "--merged")
+        self.assertEqual((self.last()["authority"], self.last()["argv"], self.last()["scope"]), ("ad_hoc", ["sh", "merged.sh"], "merged"))
+        self.assertIsNone(self.held())
+
+    def test_the_target_comes_first(self):
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["sh", "gate.sh"]}}})})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", self.change)
+        self.ok("gate", "--id", "unit")
+        self.local_settings(gates={"unit": {"argv": ["true"]}})
+        self.assertIsNone(self.held(), "a gate that does not count voids nothing")
+        self.ok("gate", "--id", "unit")
+        self.assertEqual((self.last()["authority"], self.last()["argv"]), ("base_config", ["sh", "gate.sh"]))
+        self.assertEqual(self.last()["config_oid"], self.git("rev-parse", "refs/remotes/origin/main:.ahoo-swarm.json"))
+        ran = self.ok("verify", code=20)
+        self.assertIn("\ngates:  unit (repo)\n", ran.out)
+        self.assertIn("\nnote:   local gate shadowed: unit\n", ran.out)
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual((found["gate_sources"], found["shadowed_gates"]), ({"unit": "repo"}, ["unit"]))
+        self.assertEqual(found["notes"][-1], "local gate shadowed: unit")
+
+    def test_what_is_left_to_ci(self):
+        self.local_settings(gates_policy="ci_only")
+        self.assertIsNone(self.held())
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual((found["risk"], found["gates_policy"], found["notes"][-1]), ("high", "ci_only", "gates_policy: ci_only"))
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
+        self.assertIn("unit: it did not run", self.held(), "what the target wants is still wanted")
+        self.ok("gate", "--id", "unit", "--merged")
+        self.assertEqual(self.last()["authority"], "base_config")
+        self.assertIsNone(self.held())
+
+    def test_without_a_name(self):
+        """What the user declares is run as well. When nobody declares any there is nothing to run, and that is no pass."""
+        ran = self.ok("gate", code=20)
+        self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("gates_missing", "held", None))
+        self.assertEqual(self.receipts().receipts, [])
+        self.local_settings(gates={"unit": self.unit})
+        self.assertEqual(self.ok("gate").done["outcome"], "passed")
+        self.assertEqual([self.last()[key] for key in ("gate_id", "authority", "scope", "argv")], ["unit", "ad_hoc", "head", ["sh", "gate.sh"]])
+        self.assertIsNone(self.held())
+        self.on_target({"target.txt": "from the target\n"})
+        self.assertIn("run it with --merged", self.held())
+        self.assertEqual(self.ok("gate").done["outcome"], "passed")
+        self.assertEqual([self.last()[key] for key in ("scope", "argv")], ["merged", ["sh", "merged.sh"]])
+        self.assertIsNone(self.held())
+        self.assertEqual(self.ok("gate").done["outcome"], "ok")
+        self.assertEqual(len(self.receipts().of("gate")), 2)
+
+    def test_without_a_name_where_nothing_is_wanted(self):
+        def nothing(why):
+            done = self.ok("gate").done
+            self.assertEqual((done["outcome"], done["receipt"], self.receipts().of("gate")), ("ok", None, []), why)
+
+        self.local_settings(gates_policy="ci_only")
+        nothing("it is left to CI")
+        self.local_settings()
+        self.confirmed("waive", "--hold", "gates_missing", "--gate", "*", "--reason", REASON)
+        nothing("the user has let it go")
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("routine", {"src/app.py": "def one():\n    return 2\n"})
+        nothing("no gate is declared, and the risk wants none")
+
+    def test_a_path_that_the_user_calls_risky(self):
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("routine", {"src/app.py": "def one():\n    return 2\n"})
+        self.assertIn("\nnote:   no_gates_declared\n", self.ok("verify", code=20).out)
+        self.assertIsNone(self.held())
+        self.local_settings(high_risk_paths=["src/**"])
+        self.assertIn("no_base_gates", self.held())
 
 
 if __name__ == "__main__":

@@ -64,6 +64,9 @@ def app_server():
         elif method == "initialized":
             continue
         elif method == "config/read":
+            if SAID.get("config_read_error"):
+                emit({"id": req_id, "error": {"code": -32601, "message": "unknown method"}})
+                continue
             if SAID.get("empty_config_read"):
                 emit({"id": req_id, "result": {}})
                 continue
@@ -71,6 +74,8 @@ def app_server():
             cfg = {"model": MODEL, "model_provider": SAID.get("config_provider", "openai"), "mcp_servers": servers}
             if SAID.get("openai_base_url"):
                 cfg["openai_base_url"] = SAID["openai_base_url"]
+            if SAID.get("model_providers"):
+                cfg["model_providers"] = SAID["model_providers"]
             emit({"id": req_id, "result": {"config": cfg}})
         elif method == "model/list":
             data = SAID.get("models", [{"id": "gpt-6.3-astra", "hidden": False}, {"id": "gpt-6.3-mini", "hidden": False}, {"id": "gpt-secret-hidden", "hidden": True}])
@@ -86,7 +91,7 @@ def app_server():
                 thread_effort = params["config"]["model_reasoning_effort"]
             res_body = {
                 "thread": {"id": THREAD_ID, "model": thread_model, "reasoningEffort": thread_effort, "ephemeral": True},
-                "model": SAID.get("observed_model", thread_model), "modelProvider": SAID.get("model_provider", "openai"),
+                "model": SAID.get("observed_model", thread_model), "modelProvider": SAID.get("model_provider", SAID.get("config_provider", "openai")),
                 "reasoningEffort": SAID.get("observed_effort", thread_effort),
                 "approvalPolicy": SAID.get("returned_approval", "never"), "approvalsReviewer": "user", "cwd": params.get("cwd", os.getcwd()),
             }

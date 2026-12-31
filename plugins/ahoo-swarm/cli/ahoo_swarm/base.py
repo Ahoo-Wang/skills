@@ -21,7 +21,7 @@ OK, CHANGES, HELD, CAPPED, NO_REVIEWER, USAGE, BACKEND, INVALID, CONFIG, TIMEOUT
 CODES: dict = {}
 for _exit, _outcome, _again, _names in (
     (HELD, "held", False, "corrupt_receipt active_review_in_flight main_broken open_blocking partial_review review_missing "
-     "second_family_missing coverage_gap gates_missing rework_cap pre_disclosure_secret confirmation_required worktree_dirty retro_anomaly"),
+     "second_family_missing coverage_gap gates_missing rework_cap architect_missing pre_disclosure_secret confirmation_required worktree_dirty retro_anomaly"),
     (HELD, "scope_violation", False, "scope_violation"),
     (HELD, "failed", False, "gate_failed merge_conflict gate_spawn_failed"),
     (CAPPED, "refused", False, "run_cap continuation_cap"),
@@ -141,18 +141,27 @@ def _sync(descriptor: int) -> None:
         os.fsync(descriptor)
 
 
-def durable_write(folder: str, name: str, data: bytes) -> str:
-    """A new file that is there whole or not at all, also after a crash. A link never takes the place of another file."""
+def durable_write(folder: str, name: str, data: bytes, replace: bool = False) -> str:
+    """A new file that is there whole or not at all, also after a crash. Default link never overwrites; replace=True atomically replaces."""
     temporary, final = os.path.join(folder, ".tmp-" + secrets.token_hex(8)), os.path.join(folder, name)
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    replaced = False
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
             handle.flush()
             _sync(handle.fileno())
-        os.link(temporary, final)
+        if replace:
+            os.replace(temporary, final)
+            replaced = True
+        else:
+            os.link(temporary, final)
     finally:
-        os.unlink(temporary)
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
     directory = os.open(folder, os.O_RDONLY)
     try:
         _sync(directory)

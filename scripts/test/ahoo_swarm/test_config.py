@@ -5,7 +5,7 @@ import unittest
 
 from _support import CONFIG, TempCase
 
-from ahoo_swarm import config, schema
+from ahoo_swarm import base, config, schema
 
 GATEWAY = "https://Gate.example.com:8443/v1"
 # One mode each: what it is set to, and an environment that is enough for it.
@@ -167,12 +167,21 @@ class Files(TempCase):
         self.assertRaisesCode("config_invalid", config.load_user_config)
 
     def test_what_the_target_declares(self):
-        self.assertEqual(config.load_repo_config(None), (None, {}, []))
+        self.assertEqual(config.load_repo_config(None), (None, {}, [], None))
         found = config.load_repo_config(("oid", b'{"schema_version":1,"gates":{"unit":{"argv":["make","test"]}},"high_risk_paths":["db/**"]}'))
-        self.assertEqual(found, ("oid", {"unit": {"argv": ["make", "test"], "required_for": "all", "timeout_sec": 1800}}, ["db/**"]))
+        self.assertEqual(found, ("oid", {"unit": {"argv": ["make", "test"], "required_for": "all", "timeout_sec": 1800}}, ["db/**"], None))
         found = config.load_repo_config(("oid", b'{"schema_version":1,"gates":{"unit":{"argv":["make","test"],"merged_argv":["make","merged"]}}}'))
         self.assertEqual(found.gates["unit"]["merged_argv"], ["make", "merged"])
-        for text in (b"{", b'{"schema_version":1,"gates":{"unit":{"argv":"make test"}}}', b'{"schema_version":1,"gates":{"A b":{"argv":["x"]}}}', b"{}"):
+        req = config.load_repo_config((
+            "oid", b'{"schema_version":1,"require_architect_for":{"paths":["core/**"],"min_modules":3,"new_module":true}}',
+        ))
+        self.assertEqual(req.require_architect_for, {"paths": ["core/**"], "min_modules": 3, "new_module": True})
+        for text in (
+            b"{", b'{"schema_version":1,"gates":{"unit":{"argv":"make test"}}}', b'{"schema_version":1,"gates":{"A b":{"argv":["x"]}}}', b"{}",
+            b'{"schema_version":1,"require_architect_for":{"min_modules":1}}',
+            b'{"schema_version":1,"require_architect_for":{"extra":true}}',
+            b'{"schema_version":1,"require_architect_for":{"paths":"core/**"}}',
+        ):
             self.assertRaisesCode("repo_config_invalid", config.load_repo_config, ("oid", text))
 
     def test_a_trusted_root_is_compared_as_it_really_is(self):
@@ -181,6 +190,79 @@ class Files(TempCase):
         os.symlink(root, os.path.join(self.tmp, "link"))
         self.assertTrue(config.is_trusted({"trusted_repo_roots": [os.path.join(self.tmp, "link")]}, root))
         self.assertFalse(config.is_trusted({"trusted_repo_roots": [self.tmp]}, root))
+
+    def test_a_directory_in_the_place_of_the_settings(self):
+        os.mkdir(os.path.join(self.config, "config.json"))
+        self.assertRaisesCode("config_invalid", config.load_user_config)
+
+
+class Prefixes(TempCase):
+    """An entry of trusted_repo_roots like /work/**, which names every repository below a directory."""
+
+    def at(self, *names):
+        return os.path.join(self.tmp, *names)
+
+    def trusts(self, entry, *roots, backend="claude"):
+        """Whether an entry names a worktree and its repository, given by their places below the directory of the test."""
+        settings = {"trusted_repo_roots": [entry], "codex": {"trusted_repo_roots": [entry]}}
+        return config.is_trusted(settings, *map(self.at, roots), backend=backend)
+
+    def test_what_lies_below(self):
+        for root, expected in (("work/app", True), ("work/team/deep/app", True), ("work", True), ("work2", False), ("work2/app", False), ("else/app", False)):
+            self.assertIs(self.trusts(self.at("work", "**"), root, root), expected, root)
+
+    def test_only_two_stars_at_the_end_make_one(self):
+        for entry in ("work/", "work", "work/*", "work/**/", "work/**/app", "work**"):
+            self.assertFalse(self.trusts(self.at(entry), "work/app", "work/app"), entry)
+        self.assertTrue(self.trusts(self.at("work/"), "work", "work"), "that names the one place, as before")
+
+    def test_the_repository_counts_and_not_the_worktree(self):
+        below = self.at("work", "**")
+        self.assertTrue(self.trusts(below, "else/tree", "work/app"), "a worktree of a repository there")
+        self.assertFalse(self.trusts(below, "work/tree", "else/app"), "somebody else's repository with a worktree there")
+        self.assertTrue(self.trusts(self.at("work/tree"), "work/tree", "else/app"), "but a worktree can be named by itself")
+
+    def test_links_are_followed(self):
+        os.makedirs(self.at("work", "app"))
+        os.symlink(self.at("work"), self.at("link"))
+        os.makedirs(self.at("else", "app"))
+        os.symlink(self.at("else", "app"), self.at("work", "way-out"))
+        self.assertTrue(self.trusts(self.at("link", "**"), "work/app", "work/app"))
+        self.assertTrue(self.trusts(self.at("work", "**"), "link/app", "link/app"))
+        self.assertFalse(self.trusts(self.at("work", "**"), "work/way-out", "work/way-out"))
+
+    def test_codex_takes_none(self):
+        self.assertFalse(self.trusts(self.at("work", "**"), "work/app", "work/app", backend="codex"))
+        self.assertTrue(self.trusts(self.at("work/app"), "work/app", "work/app", backend="codex"))
+
+    def test_one_that_is_too_wide(self):
+        home = base.account_home()
+        os.symlink(home, self.at("home-link"))
+        os.symlink("/", self.at("root-link"))
+        for wide in ("/**", "//**", home + "/**", home + "//**", os.path.join(home, "x", "..") + "/**", os.path.dirname(home) + "/**",
+                     self.at("home-link", "**"), self.at("root-link", "**")):
+            for entries in ([wide], [self.at("work", "**"), wide]):
+                self.settings(dict(CONFIG, trusted_repo_roots=entries))
+                for needed in (True, False):
+                    self.assertIn(wide, str(self.assertRaisesCode("config_invalid", config.load_user_config, needed)))
+            self.assertRaisesCode("config_invalid", config.is_trusted, {"trusted_repo_roots": [wide]}, self.at("work/app"))
+        fine = [os.path.join(home, "no-such-place", "**"), self.at("work", "**"), home]
+        self.settings(dict(CONFIG, trusted_repo_roots=fine))
+        self.assertEqual(config.load_user_config()["trusted_repo_roots"], fine)
+
+    def test_the_last_word_of_the_user_counts_for_more(self):
+        app = self.at("work/app")
+        named, unnamed = {"trusted_repo_roots": [self.at("work", "**")]}, {"trusted_repo_roots": []}
+        for word, settings, expected in (("granted", unnamed, True), (None, unnamed, False), ("revoked", unnamed, False),
+                                         ("granted", named, True), (None, named, True), ("revoked", named, False)):
+            self.assertIs(config.is_allowed(settings, (app, app), word), expected, (word, settings))
+            if expected:
+                config.check_consent(settings, (app, app), word, "anthropic:api")
+            else:
+                error = self.assertRaisesCode("consent_required", config.check_consent, settings, (app, app), word, "anthropic:api")
+                self.assertEqual("taken back" in str(error), word == "revoked")
+        for word, expected in ((None, True), ("revoked", False)):
+            self.assertIs(config.is_allowed({"codex": {"trusted_repo_roots": [app]}}, (app, app), word, "codex"), expected)
 
 
 if __name__ == "__main__":

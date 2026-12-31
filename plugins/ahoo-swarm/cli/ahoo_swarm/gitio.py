@@ -54,6 +54,15 @@ class TreeEntry(NamedTuple):
     path: str
 
 
+class Worktree(NamedTuple):
+    path: str
+    head: str
+    branch: str | None
+    bare: bool
+    detached: bool
+    missing: bool
+
+
 @dataclass(frozen=True)
 class Subject:
     """What a receipt is about, as receipt.schema.json has it. `raw` stays here: it holds the modes too."""
@@ -257,19 +266,31 @@ def delivered(root: str, now: dict, receipts: list) -> frozenset:
     return frozenset(name for name, then in about if (then["head_sha"], then["merge_base"]) in taken)
 
 
-def risk_changes(repo: Repo, subject: Subject) -> list:
-    """The change as risk.py looks at it."""
+def _counted(root: str, raw: tuple, base: str, head: str) -> list:
+    """These changes between two states as risk.py looks at them, with the lines of each."""
     counts = {}
-    out = git(repo.root, "diff-tree", "-r", "-z", "--numstat", "--no-renames", subject.base, subject.head)
-    for row in out.split(b"\0")[:-1]:
+    for row in git(root, "diff-tree", "-r", "-z", "--numstat", "--no-renames", base, head).split(b"\0")[:-1]:
         added, deleted, path = row.split(b"\t", 2)
         counts[text(path)] = (added, deleted)
     found = []
-    for change in subject.raw:
+    for change in raw:
         added, deleted = counts.get(change.path, (b"0", b"0"))
         lines = (0, 0) if added == b"-" else (int(added), int(deleted))
         found.append(Change(change.path, change.status, change.old_mode, change.new_mode, *lines, added == b"-"))
     return found
+
+
+def risk_changes(repo: Repo, subject: Subject) -> list:
+    """The change as risk.py looks at it."""
+    return _counted(repo.root, subject.raw, subject.base, subject.head)
+
+
+def changes_between(root: str, base: str, head: str) -> list | None:
+    """What differs between two commits or trees, as risk.py looks at it, or None when git cannot tell, as without their objects."""
+    try:
+        return _counted(root, _parse_raw(_raw(root, base, head)), base, head)
+    except SwarmError:
+        return None
 
 
 def _host_and_path(url: str) -> tuple | None:
@@ -317,6 +338,12 @@ def dirt(root: str) -> str:
     return ""
 
 
+def dirty_paths(root: str) -> list:
+    """The paths that `dirt` counts as changed or untracked. A rename gives both of its names, as two paths of their own."""
+    status = git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none", user_config=True)
+    return sorted({text(row[3:]) for row in status.split(b"\0")[:-1]})
+
+
 def list_tree(root: str, commit: str) -> list:
     found = []
     for row in git(root, "ls-tree", "-rlz", "--full-tree", commit).split(b"\0")[:-1]:
@@ -352,6 +379,36 @@ class Blobs:
         data = self.child.stdout.read(int(head[2]))
         self.child.stdout.read(1)
         return data
+
+
+def default_target_ref(root: str) -> str | None:
+    """The remote HEAD symbolic ref of origin, or None when unset."""
+    return line(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD") or None
+
+
+def list_worktrees(root: str) -> list:
+    """All worktrees of a repository from `git worktree list --porcelain`."""
+    raw = git(root, "worktree", "list", "--porcelain")
+    found, cur = [], {}
+    for row in text(raw).splitlines() + [""]:
+        if not row:
+            if "path" in cur:
+                path = cur["path"]
+                real = os.path.realpath(path) if os.path.exists(path) else path
+                found.append(Worktree(real, cur.get("head", ""), cur.get("branch"), cur.get("bare", False),
+                                      cur.get("detached", False), cur.get("missing", False) or not os.path.isdir(path)))
+                cur = {}
+            continue
+        key, _, val = row.partition(" ")
+        if key == "worktree":
+            cur["path"] = val
+        elif key == "HEAD":
+            cur["head"] = val
+        elif key == "branch":
+            cur["branch"] = val[len("refs/heads/"):] if val.startswith("refs/heads/") else val
+        elif key in ("bare", "detached", "prunable"):
+            cur["missing" if key == "prunable" else key] = True
+    return found
 
 
 def base_file(root: str, commit: str, path: str) -> tuple | None:

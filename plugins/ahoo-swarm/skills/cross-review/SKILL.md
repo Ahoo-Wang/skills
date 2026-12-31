@@ -31,9 +31,10 @@ its `exit` and `outcome`, not by the prose above it. Why something was refused s
 `ahoo-swarm: error[CODE]: …`.
 
 This plugin has the unified CLI commands `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`,
-`consent`, `main-broken`, `scan`, `ship`, `outcome`, `migrate`, and `retro`, with Claude Code as the primary backend and
-an optional review-only Codex (`--backend codex`) second-family backend. Use the `ship-pr` skill for `scan`, `ship`,
-`outcome`, `migrate`, and `retro`.
+`consent`, `main-broken`, `status`, `scan`, `ship`, `outcome`, `migrate`, and `retro`, with Claude Code as the primary
+backend and an optional review-only Codex (`--backend codex`) second-family backend. Use `architect-implement` for
+upfront design and contract-scoped implementation, `multi-lane-swarm` for parallel `/swarm` lanes, and `ship-pr` for
+`scan`, `ship`, `outcome`, `migrate`, and `retro`.
 
 ## Pick the mode
 
@@ -62,8 +63,13 @@ raises it; nothing but a waiver of the user lowers it.
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py consent grant
 ```
 
-The yes of the user is good for this one command, in this repository, and for one minute. Whatever command is run next
-ends it. So run `consent` and `waive` by themselves, and nothing beside them.
+The yes of the user is good for this one command, in this repository, and for one minute. Any other command that Antigravity
+runs on this computer ends it, also one of another agent or conversation. So run `consent` and `waive` alone, with nothing
+beside them, and ask again when the CLI says `confirmation_required`.
+
+A user with many repositories below one directory can trust them all for Claude in the settings, with an entry such as
+`/work/**`, and `consent revoke` takes a single one out again:
+[backends.md](./references/backends.md#repositories-that-are-trusted). Codex is asked about for each repository.
 
 ## Routine review
 
@@ -88,31 +94,40 @@ Exit 0 is an approval only after a blind review: the call had no `--delta`, no `
 `outcome` is `approved`. The import of a report counts as the export that it belongs to. After any other call exit 0 says that
 the call did its work, and `verify` says what holds the change. Exit 10 means findings, and anything else is no verdict at all.
 
+`critical` and `high` findings always block, and `medium` ones when the reviewer has `traced` them. A `medium` one that is
+only `suspected` is advice, and `minor` holds nothing: a review with nothing else ends as `approved`. `verify` goes on
+listing the advice as `advisory: medium, suspected: …`. Look at all of them, and say which you left, and why.
+
 An approval may still have gaps: files that nobody could read, or something that the reviewer could not judge. Then stderr
 warns of `material coverage gap(s)`, `coverage_gaps` in the output of `--json` is their number, and `verify` holds the change
 with `coverage_gap`. Tell the user at once, before the change is taken for done.
 
 ## High-risk review
 
-It takes two blind approvals of the same tree, from two families of models, and gates that ran. The order is up to you,
-and [high-risk.md](./references/high-risk.md) has the whole way with its exceptions:
+It takes two approvals of the same tree, from two families of models, and gates that ran. Both are blind, but for one
+exception [after findings](#after-findings). The order is up to you, and [high-risk.md](./references/high-risk.md) has the
+whole way:
 
 1. The CLI review, as above.
 2. Antigravity's own blind critic, on a snapshot of its own:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --export-view /abs/new-directory
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --export-view
 ```
 
-   Start the subagent `blind-critic` with the absolute path that this prints, and with nothing else: no summary, no hint,
-   no finding. Save its answer unchanged, then:
+   This prints the directory of the snapshot, and the whole command for the way back. Start the subagent `blind-critic`
+   with that absolute path, and with nothing else: no summary, no hint, no finding. Save its answer unchanged as
+   `report.json` in that directory, then:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --import-host-report report.json --run s-0123456789abcdef --host-family gemini --host-model NAME
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --import-host-report /abs/view/report.json --host-model "NAME"
 ```
 
-   `--host-family` is the family of the model that the critic ran on. The report has to come within 30 minutes.
-3. The gates of the target branch, see [Gates](#gates).
+   `NAME` is the model that the critic really ran on, and it runs on yours: write what you run on, and never guess it. When
+   that is no Gemini model, add its family, such as `--host-family claude`. Without either of the two flags the import is
+   refused. The token in the report says which export it belongs to, so `--run` can be left out. The report has to come
+   within 30 minutes.
+3. The gates, see [Gates](#gates).
 
 ## After findings
 
@@ -128,66 +143,49 @@ A finding is open until something closes it. A new review that does not mention 
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delta
 ```
 
-4. Then have the same tree reviewed blind once more, whatever its risk: `review` without `--delta`, and for a change of
-   high risk a fresh critic as well. A delta run was told what to look for. It settles findings, and approves nothing.
+4. Have the same tree approved. A delta run was told what to look for, so for the most part it settles findings and
+   approves nothing. What is needed beside it may run at the same time:
+   - **routine**: a blind `review` without `--delta`;
+   - **high**: a fresh critic. Together with its blind approval a delta run that approves without a gap can stand in for the
+     CLI review, when at most 400 lines of production code have changed since the last whole blind review by the CLI:
+     [all conditions](./references/high-risk.md#when-a-delta-run-is-enough). Otherwise run the blind `review` as well.
 
-`minor` findings hold nothing. Say which of them you left, and why.
+`verify` says whether that was enough. When it still says `review_missing`, run the blind `review`.
 
 ### When mending does not end
 
-After `redesign_required`, or when `rework_cap` holds, the next small fix is not the answer. While `rework_cap` holds, the
-CLI starts no review and exports no snapshot either.
+After `redesign_required`, when `rework_cap` holds, or when `verify` warns of stalled blocking rounds (`2/4` or `3/4`),
+the next small fix is not the answer. While `rework_cap` holds, the CLI starts no review and exports no snapshot either.
 
-1. Run `architect` on a read-only `.git`-free snapshot with a prompt file (using [architect.md](./prompts/architect.md) as
-   a guide):
-
-```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --prompt design-question.md --base main --json
-```
-
-   `architect` runs Claude Code strictly read-only (`Read`, `Grep`, `Glob`, `--restricted`, `--safe-mode`,
-   `--no-session-persistence`) after a pre-disclosure secret scan, saves the markdown output, and writes an immutable
-   `architect` receipt. It never mutates the worktree and approves nothing.
-2. Show the user the answer, and let them choose the approach.
-3. For contract-scoped implementation or high-risk rework (instead of unassisted hand-patching), run `implement`:
-
-```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract.json --prompt task.md -C /abs/repo --json
-```
-
-   - `--contract` is JSON declaring `allowed_paths` (and optional `forbidden_paths` as exact paths or `dir/` prefixes, plus
-     optional data-only `requested_operations`: `delete`, `rename`, `chmod` `"0644"`/`"0755"` only — never shell commands).
-   - The CLI automatically prepends the contract's `allowed_paths`, `forbidden_paths`, and the fenced ```` ```ahoo-swarm-ops ````
-     JSON block format to the prompt sent to Claude Code so the model always knows its exact boundaries and how to request
-     file deletions, renames, or mode changes without Bash.
-   - Claude Code runs with `--permission-mode acceptEdits` and `--tools Read,Grep,Glob,Edit,Write` (no Bash), default
-     timeout 3600s with a 15m idle watchdog. Post-run scope verification always runs, even on timeout, recording
-     `scope_violated` and `violating_paths` independently; any scope or isolation violation forces `retryable: false` and
-     blocks subsequent runs until violating dirty paths are cleaned.
-   - For legitimate 60m+ tasks, continue a clean timed-out run up to 3 times with `--continue-run <run_id>` (never for
-     blind `review`).
-4. Commit the redesign. When `rework_cap` holds it too, the user may allow one more round with this command:
+1. Switch to [architect-implement](../architect-implement/SKILL.md) and follow its rework workflow (guided by
+   [rework.md](../architect-implement/prompts/rework.md)) to diagnose root causes on a read-only `.git`-free snapshot,
+   present options to the user, and apply the chosen redesign within a verified path contract.
+2. Commit the redesign. When `rework_cap` holds it too, the user may allow one more round with this command:
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold rework_cap --reason "redesigned: one writer instead of two"
 ```
 
-5. Go on as [after findings](#after-findings): the old findings are still open.
+3. Go on as [after findings](#after-findings): the old findings are still open.
 
 ## Gates
 
 A gate is a command that the **target branch** declares in `.ahoo-swarm.json`. What the change itself writes into that file
-counts only once it is merged.
+counts only once it is merged. Besides, the user can declare gates for this computer alone, in
+`~/.config/ahoo-swarm/repos.json`: [how, and what you must not do there](./references/workflow.md#gates-of-this-computer).
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py gate --id unit
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py gate --id unit --merged
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py gate
 ```
 
-The first tests the tree of `HEAD` where it lies, and wants a clean worktree. The second tests the merge with the target in
-a temporary clone, where ignored files such as `node_modules` are missing. A target may declare a command of its own for that,
-[`merged_argv`](./references/workflow.md#on-the-merge). Take `--merged` when the target has moved. When both ran, the merged
-one decides. A command of your own behind `--` is recorded, but satisfies no gate.
+This runs every declared gate that still holds the change, one after the other, and ends with `ok` when there is none. It
+wants a clean worktree, and tests the tree of `HEAD` where it lies. Once the target has moved, or the gate ran on the merge
+before, it tests the merge with the target instead, in a temporary clone, where ignored files such as `node_modules` are
+missing. A gate may have a command of its own for that, [`merged_argv`](./references/workflow.md#on-the-merge).
+
+`--merged` takes the merge at once. `--id unit` runs one gate, also one that has passed, and on `HEAD` unless you add
+`--merged`. When a gate ran on both, the merge decides. A command of your own behind `--` needs `--id`, and is recorded, but
+satisfies no gate.
 
 [workflow.md](./references/workflow.md) shows how to declare gates, and how to run reviews and gates side by side.
 
@@ -206,11 +204,16 @@ Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; dea
 | `main_broken` | The target is marked as broken. Mend it there first |
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
-| `review_missing` | Run a blind review of this very tree, also after a delta run |
+| `review_missing` | Run a blind review of this very tree. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
 | `second_family_missing` | Export a snapshot for the blind critic, or run `review --backend codex` |
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is |
-| `gates_missing` | Run the gates that it names. With `no_base_gates` the target declares none: ask the user, who can waive that with `--gate '*'` |
+| `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared: show the user an entry for [`repos.json`](./references/workflow.md#gates-of-this-computer), or let them waive it with `--gate '*'` |
+| `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
 | `rework_cap` | Four states of this work had blocking findings. [When mending does not end](#when-mending-does-not-end) |
+
+Behind each gate stands whose it is, `repo` or `local`. A note holds nothing. But when no gate is listed, and the notes say
+`no_gates_declared` or `gates_policy: ci_only`, nothing was tested on this computer: say so when you report that the change
+is ready.
 
 `main-broken arm --reason "…"` tells everybody who works in this repository on this computer that the target is broken,
 and `main-broken clear --reason "…"` takes it back.
@@ -232,9 +235,12 @@ ask again.
 - Never run `waive` or `consent grant` on your own account, and never word the reason so that it hides something.
 - Never work around `confirmation_required`. Give the user the command that it prints.
 - Never edit, delete or write a receipt, a ticket or the report of a critic.
+- Never write or change `~/.config/ahoo-swarm/repos.json` without showing the user the exact entry or command first, and
+  having their yes. A gate `true` or `ci_only` in it lets a change through that nothing has tested.
 - Never tell a reviewer who wrote the change, what you think of it, or that it "only needs a quick look".
 - Never repeat a review of the same tree until one approves. Open findings stay, and the runs are counted.
-- Never call an exit other than 0 an approval, nor the exit 0 of anything but a blind review. Say what was not reviewed.
+- Never call an exit other than 0 an approval, nor the exit 0 of anything but a blind review; whether a delta run was enough
+  only `verify` says. Say what was not reviewed.
 
 ## When this skill is wrong
 

@@ -13,9 +13,9 @@ import time
 from dataclasses import replace
 from typing import Callable
 
-from ahoo_swarm import base
+from ahoo_swarm import base, receipts
 from ahoo_swarm.base import CLI_DIR, SwarmError, parse_json, say
-from ahoo_swarm.policy import WAIVABLE, Situation, waivable
+from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, waivable, waived_gates
 from ahoo_swarm.receipts import Store
 
 TICKET_NS = 60 * 10**9
@@ -163,19 +163,51 @@ def _check_reason(reason: str | None) -> str:
     return reason.strip()
 
 
-def _check_hold(situation: Situation, hold: str, uids: list, gates: list) -> list:
-    """A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it. The
-    gaps that hold when it is about these, which nobody has to name."""
-    if hold not in WAIVABLE:
-        raise SwarmError("usage", "%s cannot be waived; known: %s" % (hold, ", ".join(sorted(WAIVABLE))))
-    if (hold == "open_blocking") != bool(uids) or (hold == "gates_missing") != bool(gates):
-        raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate (--gate '*' when the target declares none), "
-                         "and nothing else takes either")
-    present = waivable(situation)
-    unknown = set(uids + gates) - set(present.get(hold, ()))
-    if hold not in present or unknown:
-        raise SwarmError("usage", "%s does not hold this change now%s" % (hold, ": " + ", ".join(sorted(unknown)) if unknown else ""))
-    return list(present[hold]) if hold == "coverage_gap" else []
+def _named(holds: list, uids: list, gates: list) -> dict:
+    """{hold: the findings or gates that the call names for it}, when every one can be waived and has the names that it needs."""
+    if uids and "open_blocking" not in holds:
+        raise SwarmError("usage", "--finding applies only when waiving open_blocking")
+    if gates and "gates_missing" not in holds:
+        raise SwarmError("usage", "--gate applies only when waiving gates_missing")
+    found = {hold: set({"open_blocking": uids, "gates_missing": gates}.get(hold, ())) for hold in holds}
+    for hold, names in found.items():
+        if hold not in WAIVABLE:
+            raise SwarmError("usage", "%s cannot be waived; known: %s" % (hold, ", ".join(sorted(WAIVABLE))))
+        if hold in ("open_blocking", "gates_missing") and not names:
+            raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate (--gate '*' when the target declares none), "
+                             "and nothing else takes either")
+    return found
+
+
+def _waived_before(situation: Situation, hold: str, names: set) -> dict | None:
+    """The last waiver for this very tree that lets all of this go, as a call has left it that ended halfway."""
+    line = Lineage(situation)
+    if hold == "gates_missing" and not names <= waived_gates(line):
+        return None  # they are declared otherwise by now, or the target has moved
+    return next((w for w in reversed(line.waived(hold)) if names <= {*w["body"]["finding_uids"], *w["body"]["gate_ids"]}), None)
+
+
+def _check_holds(situation: Situation, holds: list, uids: list, gates: list) -> tuple:
+    """({hold to waive: its gaps, which nobody has to name}, {hold that was waived before: its waiver}, what is said of the others).
+    A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it. Only a call
+    for several holds may name some that were waived already, so that it can be made again when not all of them were written."""
+    present, fresh, given, gone = waivable(situation), {}, {}, []
+    for hold, names in _named(holds, uids, gates).items():
+        unknown = names - set(present.get(hold, ()))
+        if hold in present and not unknown:
+            fresh[hold] = list(present[hold]) if hold == "coverage_gap" else []
+            continue
+        before = _waived_before(situation, hold, names) if len(holds) > 1 else None
+        text = "%s does not hold this change now%s" % (hold, ": " + ", ".join(sorted(unknown)) if unknown else "")
+        if before:
+            given[hold] = before
+        elif hold in present:
+            raise SwarmError("usage", text)  # others of its kind do, so this is a wrong name
+        else:
+            gone.append(text)
+    if gone and not given:
+        raise SwarmError("usage", gone[0])
+    return fresh, given, gone  # without the hold that was let go first, as risk_floor, another one may be gone too
 
 
 def _on_a_line(gap: str) -> str:
@@ -191,32 +223,60 @@ def _gaps_when(situation: Situation, confirmation: dict, gaps: list) -> list:
     return [gap for gap in waivable(then).get("coverage_gap", ()) if gap in gaps]
 
 
-def waive(store: Store, situation: Situation, learn: Callable, argv: list, root: str, hold: str, reason: str, uids: list, gates: list) -> str:
-    """Let one hold go, for exactly this tree. While the user is asked, another command may do the same: `learn` gives the
-    situation by the ledger as it is when the receipt is written. A gap that nobody has seen by then is not let go along with the
-    others. The path of the receipt."""
+def _waive_body(hold: str, uids: list, gates: list, gaps: list, reason: str, confirmation: dict, situation: Situation) -> dict:
+    body = {
+        "hold": hold, "finding_uids": uids if hold == "open_blocking" else [],
+        "gate_ids": gates if hold == "gates_missing" else [], "reason": reason, "confirmation": confirmation,
+        "config_oid": situation.config_oid if hold == "gates_missing" and gates else None,
+        "gaps": (gaps or None) if hold == "coverage_gap" else None,
+    }
+    if situation.declared == "high":
+        body["declared_risk"] = "high"
+    return body
+
+
+def _write_all(store: Store, subject: dict, bodies: dict) -> dict:
+    """{hold: path of its waiver}. When one cannot be written those before it count all the same, so the error says which these are."""
+    written = {}
+    for hold, body in bodies.items():
+        try:
+            written[hold] = store._write("waiver", subject, body, None)
+        except SwarmError as error:
+            if not written:
+                raise
+            done = "; ".join("%s in %s" % pair for pair in written.items())
+            raise SwarmError(error.code, "%s, so %s is not waived. Already written: %s. The same call again does the rest" % (error, hold, done),
+                             receipt="\n".join(written.values()))
+    return written
+
+
+def waive(store: Store, situation: Situation, learn: Callable, argv: list, root: str, hold, reason: str, uids: list, gates: list) -> str:
+    """Let one or more holds go under a single user confirmation, writing one standard waiver receipt per hold. The paths of these in
+    the order of the holds, one on a line, with those from before when the same call has ended halfway."""
     reason = _check_reason(reason)
-    gaps, subject = _check_hold(situation, hold, uids, gates), situation.subject
+    holds = [hold] if isinstance(hold, str) else list(dict.fromkeys(hold))
+    (fresh, given, _), subject = _check_holds(situation, holds, uids, gates), situation.subject
+    hold_label = ", ".join(holds)
     summary = "ahoo-swarm waive\n  repository: %s\n  tree:       %s\n  target:     %s\n  hold:       %s %s\n  reason:     %s" % (
-        store.repo_id, subject["head_tree"], subject["target_ref"], hold, " ".join(uids + gates), reason)
+        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join(uids + gates), reason)
+    summary += "".join("\n  before:     %s was waived already, and is not once more" % name for name in given)
+    gaps = fresh.get("coverage_gap", [])
     summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in gaps)
     confirmation = confirm(argv, summary, root)
     if gaps:
         gaps = _gaps_when(situation, confirmation, gaps)
 
-    def check(ledger):
-        unseen = sorted(set(_check_hold(learn(ledger), hold, uids, gates)) - set(gaps))
+    with store.locked():
+        fresh, given, gone = _check_holds(learn(store._load_unlocked()), holds, uids, gates)
+        unseen = sorted(set(fresh.get("coverage_gap", [])) - set(gaps))
         if unseen:
             raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
                              "Show them this one too, and ask again" % "; ".join(map(_on_a_line, unseen)))
-
-    body = {
-        "hold": hold, "finding_uids": uids, "gate_ids": gates, "reason": reason, "confirmation": confirmation,
-        "config_oid": situation.config_oid if gates else None, "gaps": gaps or None,
-    }
-    if situation.declared == "high":
-        body["declared_risk"] = "high"
-    return store.append("waiver", subject, body, check=check)
+        for text in gone:
+            say("ahoo-swarm: note: %s, so there is nothing to waive" % text)
+        paths = {h: os.path.join(store.receipts, receipts._file_name(waiver)) for h, waiver in given.items()}
+        paths.update(_write_all(store, subject, {h: _waive_body(h, uids, gates, gaps, reason, confirmation, situation) for h in fresh}))
+        return "\n".join(paths[h] for h in holds if h in paths)
 
 
 def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str, read_boundary: str = "snapshot") -> str:

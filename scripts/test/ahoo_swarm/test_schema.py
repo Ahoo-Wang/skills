@@ -84,8 +84,14 @@ class Schemas(unittest.TestCase):
             for one in form.get("oneOf", []):
                 visit(one)
 
-        for name in ("report", "receipt", "config", "repo-config", "contract", "outcome", "plan", "shipped"):
+        for name in ("report", "receipt", "config", "repo-config", "repos", "contract", "outcome", "plan", "shipped"):
             visit(schema.load(name + ".schema.json"))
+
+    def test_a_gate_looks_the_same_wherever_it_is_declared(self):
+        target, own = schema.load("repo-config.schema.json")["properties"]["gates"], schema.load("repos.schema.json")
+        entry = own["properties"]["repos"]["additionalProperties"]["properties"]
+        self.assertEqual(own["$defs"]["gate"], target["additionalProperties"])
+        self.assertEqual(entry["gates"]["propertyNames"], target["propertyNames"])
 
     def test_an_error_is_about_the_kind_that_was_meant(self):
         self.assertEqual(schema.check(self.receipt(), "receipt.schema.json"), [])

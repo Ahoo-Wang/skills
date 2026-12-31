@@ -84,6 +84,21 @@ class Roots(RepoCase):
         for named, expected in ((os.path.dirname(bare), False), (bare, True), (tree, True)):
             self.assertIs(config.is_trusted({"trusted_repo_roots": [named]}, *self.roots(tree)), expected, named)
 
+    def test_a_directory_with_repositories_in_it(self):
+        """With /work/** the repository has to lie there. Where its worktrees are says nothing about whose it is."""
+        work, away = os.path.join(self.tmp, "work"), os.path.join(self.tmp, "away")
+        app, bare = os.path.join(work, "team", "app"), os.path.join(work, "bare.git")
+        self.git("clone", "-q", self.repo, app)
+        self.git("clone", "-q", "--bare", self.repo, bare)
+        self.git("worktree", "add", "-q", "-b", "one", os.path.join(away, "of-app"), cwd=app)
+        self.git("worktree", "add", "-q", "-b", "two", os.path.join(away, "of-bare"), cwd=bare)
+        self.git("worktree", "add", "-q", "-b", "three", os.path.join(work, "of-another"))
+        settings = {"trusted_repo_roots": [work + "/**"]}
+        for place, expected in ((app, True), (os.path.join(app, "docs"), True), (os.path.join(away, "of-app"), True), (os.path.join(away, "of-bare"), True),
+                                (os.path.join(work, "of-another"), False), (self.repo, False)):
+            self.assertIs(config.is_trusted(settings, *self.roots(place)), expected, place)
+        self.assertIs(config.is_trusted({"trusted_repo_roots": [work + "/"]}, *self.roots(app)), False)
+
 
 class Refused(RepoCase):
     def test_a_shallow_clone(self):
@@ -175,6 +190,22 @@ class Change(RepoCase):
                          GIT_EXTERNAL_DIFF="false", GIT_DIFF_OPTS="-u0", GIT_OBJECT_DIRECTORY="/nowhere", GIT_CONFIG_COUNT="1",
                          GIT_CONFIG_KEY_0="diff.context", GIT_CONFIG_VALUE_0="1"):
             self.assertEqual(self.subject(), right)
+
+    def test_what_lies_between_two_states(self):
+        """The same as for the whole change, and also between trees: after an amend nothing else may be left of a state."""
+        repo = gitio.open_repo(self.repo)
+        found = gitio.load_subject(repo, None)
+        whole, tree = gitio.risk_changes(repo, found), found.data["head_tree"]
+        self.assertEqual([(c.path, c.status, c.added, c.deleted, c.binary) for c in whole], [
+            ("README.md", "D", 0, 1, False), ("new.txt", "A", 1, 0, False), ("src/app.py", "M", 1, 1, False)])
+        for head in (found.head, tree):
+            self.assertEqual(gitio.changes_between(self.repo, found.base, head), whole)
+        self.assertEqual(gitio.changes_between(self.repo, tree, tree), [])
+        later = self.commit("binary", {"a.bin": b"\0"})
+        self.assertEqual([(c.path, c.added, c.binary) for c in gitio.changes_between(self.repo, tree, later)], [("a.bin", 0, True)])
+        gone = "0" * 39 + "1"
+        for pair in ((gone, tree), (tree, gone)):
+            self.assertIsNone(gitio.changes_between(self.repo, *pair), "nobody can tell without the objects")
 
     def test_no_patch_id_stands_for_a_diff_with_a_nul(self):
         self.commit("nul", {".gitattributes": "*.dat diff\n", "a.dat": b"a\0b\n"})
@@ -350,6 +381,20 @@ class Clean(RepoCase):
         config = self.put("gitconfig", "[core]\n\texcludesFile = %s\n" % self.put("ignore", "*.swp\n"))
         with environment(GIT_CONFIG_GLOBAL=config):
             self.assertEqual(self.dirt(), "")
+
+    def test_the_paths_that_are_not_committed(self):
+        self.assertEqual(gitio.dirty_paths(self.repo), [])
+        self.put(os.path.join(self.repo, "src/app.py"), "changed\n")
+        for name in ("new/a b.txt", "new/deeper/\u00fc -> x.txt"):
+            self.put(os.path.join(self.repo, name), "x")
+        new = ["new/a b.txt", "new/deeper/\u00fc -> x.txt", "src/app.py"]
+        self.assertEqual(gitio.dirty_paths(self.repo), new)
+        # A rename is of interest to who works on the old name, and to who works on the new one.
+        self.git("mv", "docs/a.md", "docs/b.md")
+        for renames in ("true", "copies", "false"):
+            self.git("config", "status.renames", renames)
+            self.assertEqual(gitio.dirty_paths(self.repo), ["docs/a.md", "docs/b.md", *new])
+        self.assertEqual(gitio.dirty_paths(os.path.join(self.repo, "docs")), ["docs/a.md", "docs/b.md", *new], "from the root, wherever one stands")
 
 
 class Objects(RepoCase):

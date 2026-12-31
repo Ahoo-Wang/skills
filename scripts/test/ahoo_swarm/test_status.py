@@ -1,0 +1,307 @@
+import sys; sys.dont_write_bytecode = True
+import copy
+import fcntl
+import json
+import os
+import shutil
+import unittest
+
+import _support as sup
+from ahoo_swarm import base, gitio, outcome, receipts, status, work, work_ops
+
+
+class StatusTests(sup.RepoCase):
+    def test_status_is_readonly_and_summarizes_worktrees_locks_holds_broken_shipped_and_overlaps(self):
+        # 1) Completely empty state dir: status is strictly read-only and leaves nothing behind.
+        before = sup.tree_hash(self.tmp)
+        ran_empty = self.ok("status", "--json")
+        self.assertEqual(sup.tree_hash(self.tmp), before, "status must never write to repo or state dir")
+        data0 = ran_empty.result()
+        self.assertEqual(data0["repo_id"], sup.REPO_ID)
+        self.assertEqual(len(data0["worktrees"]), 1)
+        self.assertEqual(data0["worktrees"][0]["branch"], "feat/x")
+        self.assertEqual(data0["worktrees"][0]["ahead"], 1)
+        self.assertIn("review_missing", [h["code"] for h in data0["worktrees"][0]["holds"]])
+
+        # 2) Linked worktrees: overlapping branch feat/overlap, stacked branch feat/stacked, and missing worktree!
+        wt_overlap = os.path.join(self.tmp, "wt-overlap")
+        wt_stacked = os.path.join(self.tmp, "wt-stacked")
+        wt_missing = os.path.join(self.tmp, "wt-missing")
+        self.git("worktree", "add", "-q", "-b", "feat/overlap", wt_overlap, "refs/remotes/origin/main")
+        self.put(os.path.join(wt_overlap, "src/app.py"), "def one():\n    return 99\n")
+        self.git("add", "-A", cwd=wt_overlap)
+        self.git("commit", "-q", "-m", "overlap change", cwd=wt_overlap)
+        self.put(os.path.join(wt_overlap, "untracked.txt"), "dirty\n")
+
+        self.git("worktree", "add", "-q", "-b", "feat/stacked", wt_stacked, "feat/x")
+        self.put(os.path.join(wt_stacked, "src/extra.py"), "extra = 1\n")
+        self.git("add", "-A", cwd=wt_stacked)
+        self.git("commit", "-q", "-m", "stacked change", cwd=wt_stacked)
+
+        self.git("worktree", "add", "-q", "-b", "feat/gone", wt_missing, "refs/remotes/origin/main")
+        shutil.rmtree(wt_missing)
+
+        # 3) Blocking review on feat/x (1/4), armed main-broken, active & stale locks, crashed work-run, unmerged shipped PR!
+        store = receipts.Store(sup.REPO_ID)
+        store._make()
+        real_subj = gitio.load_subject(gitio.open_repo(self.repo), None).data
+        run_id = base.new_id("s")
+        store.append("started", real_subj, {
+            "source": "cli", "mode": "blind", "backend": "claude", "destination": "anthropic:signed-in",
+            "authors": ["gemini"], "declared_risk": "routine", "effective_risk": "routine",
+            "requested_model": None, "requested_effort": None, "timeout_sec": 60,
+            "deadline_ns": base.now_ns() + 60 * 10**9, "view_path": "/tmp/v",
+            "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
+        }, receipt_id=run_id)
+        store.append("review", real_subj, {
+            "run_id": run_id, "source": "cli", "mode": "blind", "reviewed_from": real_subj["merge_base"],
+            "outcome": "changes_requested", "reasons": [], "family": "claude", "observed_model": "claude-opus-5-6",
+            "observed_effort": "high", "read_evidence": "tool_exact", "observed_reads": [],
+            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []},
+            "report": sup.report("changes_requested", findings=[sup.finding("F1", "high", "src/app.py")]),
+            "finding_index": [{"uid": "f-000000000001", "id": "F1", "blocking": True}],
+            "cost_usd": 0.5, "usage": None, "duration_ms": 100, "cleanup": "confirmed", "log_path": None,
+        })
+        self.ok("main-broken", "arm", "--reason", sup.REASON)
+
+        active_lock = os.path.join(store.runs, "s-1111111111111111.lock")
+        stale_lock = os.path.join(store.runs, "s-2222222222222222.lock")
+        self.put(active_lock, "")
+        self.put(stale_lock, "")
+        lk = open(active_lock, "rb")
+        self.addCleanup(lk.close)
+        fcntl.flock(lk, fcntl.LOCK_EX)
+
+        wt_ov_id = work._worktree_id(wt_overlap)
+        work_ops.save_work_run(store, "i-crashed000000001", {
+            "schema_version": 1, "run_id": "i-crashed000000001", "worktree_id": wt_ov_id,
+            "worktree_path": os.path.realpath(wt_overlap), "contract_sha256": "0" * 64,
+            "pre_state": {}, "session_id": "sess-lost", "started_ns": 100,
+        })
+
+        outcome.append_delivery(store, "shipped", real_subj, {
+            "forge": "github", "forge_repo": "team/app", "pr_number": 42, "pr_url": "https://example.com/pr/42",
+            "pr_action": "create", "branch": "feat/x", "target_ref": real_subj["target_ref"],
+            "target_tip": real_subj["target_tip"], "head_sha": real_subj["head_sha"], "head_tree": real_subj["head_tree"],
+            "prev_remote_sha": "", "force_rewrite": False, "merge_mode": "open_manual",
+            "required_checks": [], "effective_risk": "routine", "review_receipt_ids": [],
+            "gate_receipt_ids": [], "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True,
+            "overlap_count": 0, "overlap_waived": False,
+        })
+
+        snap_before = sup.tree_hash(self.tmp)
+        res = self.ok("status", "--json").result()
+        human = self.ok("status").out
+        self.assertEqual(sup.tree_hash(self.tmp), snap_before, "status must remain read-only")
+
+        by_branch = {w["branch"]: w for w in res["worktrees"]}
+        self.assertEqual(by_branch["feat/x"]["blocking_trees"], 1)
+        self.assertEqual(by_branch["feat/x"]["rework_limit"], 4)
+        self.assertIn("open_blocking", [h["code"] for h in by_branch["feat/x"]["holds"]])
+        self.assertTrue(by_branch["feat/overlap"]["dirty"])
+        self.assertEqual(by_branch["feat/overlap"]["crashed_work_run"]["run_id"], "i-crashed000000001")
+        self.assertTrue(by_branch["feat/gone"]["missing"])
+
+        self.assertEqual(res["locks"]["active"], ["s-1111111111111111.lock"])
+        self.assertEqual(res["locks"]["stale"], ["s-2222222222222222.lock"])
+        self.assertEqual([r["run_id"] for r in res["work_runs"]["crashed"]], ["i-crashed000000001"])
+        self.assertEqual([m["target_ref"] for m in res["main_broken"]], ["refs/remotes/origin/main"])
+        self.assertEqual([p["pr_number"] for p in res["unmerged_shipped"]], [42])
+
+        overlaps = {(tuple(sorted(o["worktrees"])), tuple(o["paths"])): o["stacked"] for o in res["overlaps"]}
+        self.assertIs(overlaps[(("feat/overlap", "feat/x"), ("src/app.py",))], False)
+        self.assertIs(overlaps[(("feat/stacked", "feat/x"), ("src/app.py",))], True)
+
+        # Human output mentions key summaries cleanly.
+        for expected in ("blocking=1/4", "CRASHED(i-crashed000000001)", "MISSING", "PR #42", "overlap:", "broken:"):
+            self.assertIn(expected, human)
+
+        self.check_redacted(res)
+        self.assertEqual(sup.tree_hash(self.tmp), snap_before, "status must remain read-only")
+        self.assertEqual(self.ok("status", "--json").result(), res, "nothing else has changed")
+        self.assertFalse({"changed_paths_count", "path_count"} & {key for one in res["worktrees"] + res["overlaps"] for key in one})
+
+    def check_redacted(self, plain):
+        """--redact says as much about the state of the work, and nothing about what the work is."""
+        res, human = self.ok("status", "--json", "--redact").result(), self.ok("status", "--redact").out
+        for hidden in (self.tmp, sup.REPO_ID, "feat/", "wt-overlap", "src/app.py", "extra.py", "changed or untracked", "team/app", "example.com",
+                       "sess-lost", sup.REASON):
+            self.assertIn(hidden, json.dumps(plain))
+            self.assertNotIn(hidden, json.dumps(res) + human)
+        self.assertEqual(res["repo_id"], "repo:" + base.sha256(sup.REPO_ID.encode())[:12])
+        for key in ("target_ref", "target_tip", "locks"):
+            self.assertEqual(res[key], plain[key], key)
+
+        branch = {name: "branch:" + base.sha256(name.encode())[:8] for name in ("feat/x", "feat/overlap", "feat/stacked", "feat/gone")}
+        self.assertEqual([w["branch"] for w in res["worktrees"]], [branch[w["branch"]] for w in plain["worktrees"]])
+        for was, now in zip(plain["worktrees"], res["worktrees"]):
+            self.assertEqual((now["path"], now["worktree_id"]), ("wt:" + was["worktree_id"], was["worktree_id"]))
+            self.assertEqual((now["changed_paths"], now["changed_paths_count"]), ([], len(was["changed_paths"])))
+            self.assertEqual(now["dirty"], "dirty" if was["dirty"] else "")
+            self.assertEqual(now["holds"], [{"code": h["code"], "text": "<redacted>"} for h in was["holds"]])
+            for key in ("ahead", "missing", "blocking_trees", "rework_limit", "active_implement_lock", "error", "head_sha"):
+                self.assertEqual(now[key], was[key], key)
+
+        [lost] = plain["work_runs"]["crashed"]
+        lost = dict(lost, worktree_path="wt:" + lost["worktree_id"], session_id="<redacted>")
+        self.assertEqual(res["work_runs"], {"active": [], "crashed": [lost]})
+        self.assertIn(lost, [w["crashed_work_run"] for w in res["worktrees"]])
+        self.assertEqual(res["main_broken"], [dict(plain["main_broken"][0], reason="<redacted>")])
+        self.assertEqual(res["unmerged_shipped"], [dict(
+            plain["unmerged_shipped"][0], branch=branch["feat/x"], pr_url=None, forge_repo="forge_repo:" + base.sha256(b"team/app")[:12])])
+        self.assertTrue(plain["overlaps"])
+        self.assertEqual(res["overlaps"], [
+            {"worktrees": [branch[name] for name in o["worktrees"]], "paths": [], "path_count": len(o["paths"]), "stacked": o["stacked"]}
+            for o in plain["overlaps"]])
+        for expected in ("blocking=1/4", "CRASHED(i-crashed000000001)", "MISSING", "PR #42", "[stacked]: 1 paths", "session=<redacted>"):
+            self.assertIn(expected, human)
+
+    def test_redacted_names_of_every_kind(self):
+        def worktree(branch, holds):
+            return {"path": "/srv/secret", "branch": branch, "worktree_id": "ab12", "dirty": "", "changed_paths": [], "holds": holds, "crashed_work_run": None}
+
+        plain = {
+            "repo_id": "", "target_ref": "refs/remotes/origin/release/secret", "locks": {},
+            "worktrees": [worktree(None, None), worktree("main", []), worktree("master", []), worktree("feat/secret\udcff", [])],
+            "work_runs": {"active": [{"run_id": "i-1", "worktree_id": "ab12", "worktree_path": "/srv/secret", "session_id": None}], "crashed": []},
+            "main_broken": [{"target_ref": ref, "reason": "secret"} for ref in ("refs/heads/main", "refs/heads/secret/main", "refs/remotes/secret/main")],
+            "unmerged_shipped": [], "overlaps": [{"worktrees": ["/srv/secret", "HEAD"], "paths": ["secret.py", "b.py"], "stacked": False}],
+            "uncompared": [{"worktree": "/srv/secret", "error": "usage"}, {"worktree": "secret", "error": "internal"}, {"worktree": "/srv/secret-2", "error": "usage"}],
+            "corrupt_receipts": ["/srv/secret/1.json: its digest does not fit", "/srv/secret/2.json: its digest does not fit"],
+        }
+        before = copy.deepcopy(plain)
+        found = status.redact_report(plain)
+        self.assertEqual(plain, before, "it leaves alone what it was given")
+        self.assertNotIn("secret", json.dumps(found))
+        self.assertEqual((found["repo_id"], found["target_ref"][:7]), ("", "branch:"))
+        self.assertEqual([w["branch"] for w in found["worktrees"]][:3], [None, "main", "master"])
+        self.assertEqual([w["holds"] for w in found["worktrees"]], [None, [], [], []], "that nobody knows is still told from nothing")
+        self.assertEqual(found["work_runs"]["active"], [{"run_id": "i-1", "worktree_id": "ab12", "worktree_path": "wt:ab12", "session_id": None}])
+        self.assertEqual([m["target_ref"].split(":")[0] for m in found["main_broken"]], ["refs/heads/main", "branch", "branch"])
+        self.assertEqual(found["overlaps"], [{"worktrees": ["wt:ab12", "HEAD"], "paths": [], "path_count": 2, "stacked": False}])
+        self.assertEqual(found["uncompared"], [
+            {"worktree": "wt:ab12", "error": "usage"}, {"worktree": "branch:" + base.sha256(b"secret")[:8], "error": "internal"},
+            {"worktree": "wt:" + work._worktree_id("/srv/secret-2"), "error": "usage"}])
+        self.assertEqual(found["corrupt_receipts"], ["<redacted:1>", "<redacted:2>"])
+
+    def test_a_worktree_without_a_branch_has_one_redacted_name(self):
+        """Its id, wherever it is named: also when the path is given as a link leads to it."""
+        place = os.path.join(self.tmp, "wt-detached")
+        self.git("worktree", "add", "-q", "--detach", place, "feat/x")
+        plain, found = (self.ok("status", "--json", *args).result() for args in ((), ("--redact",)))
+        self.assertEqual([o["worktrees"] for o in plain["overlaps"]], [["feat/x", place]])
+        name = "wt:" + work._worktree_id(place)
+        self.assertRegex(name, r"\Awt:[0-9a-f]{16}\Z")
+        self.assertEqual([w["path"] for w in found["worktrees"] if w["detached"]], [name])
+        self.assertEqual([o["worktrees"][1] for o in found["overlaps"]], [name])
+
+        link = os.path.join(self.tmp, "wt-link")
+        os.symlink(place, link)
+        linked = dict(plain, worktrees=[dict(w, path=link if w["detached"] else w["path"]) for w in plain["worktrees"]])
+        for label in (link, place):
+            self.assertEqual(status.redact_report(dict(linked, uncompared=[{"worktree": label, "error": "usage"}]))["uncompared"], [{"worktree": name, "error": "usage"}])
+
+        self.put("wt-detached/.git", "this leads nowhere\n")
+        found = self.ok("status", "--json", "--redact").result()
+        self.assertEqual(found["uncompared"], [{"worktree": name, "error": "internal"}])
+        self.assertIn("overlap:  unknown for %s, " % name, self.ok("status", "--redact").out)
+
+    def test_a_worktree_that_nobody_could_look_at_is_not_clean_and_stops_no_other(self):
+        base_sha, files = self.git("rev-parse", "refs/remotes/origin/main"), self.git("rev-parse", "refs/remotes/origin/main^{tree}")
+        # The target and feat/criss have merged the same two commits, so there are two merge bases.
+        one, two = (self.git("commit-tree", files, "-p", base_sha, "-m", name) for name in ("one", "two"))
+        self.publish(self.git("commit-tree", files, "-p", one, "-p", two, "-m", "target"))
+        criss = self.git("commit-tree", files, "-p", two, "-p", one, "-m", "criss")
+        self.git("worktree", "add", "-q", "-b", "feat/criss", os.path.join(self.tmp, "wt-criss"), criss)
+        self.git("worktree", "add", "-q", "-b", "feat/broken", os.path.join(self.tmp, "wt-broken"), "feat/x")
+        self.put("wt-broken/.git", "this leads nowhere\n")
+
+        res = self.ok("status", "--json").result()
+        by_branch = {w["branch"]: w for w in res["worktrees"]}
+        self.assertEqual({name: w["error"] for name, w in by_branch.items()},
+                         {"feat/x": None, "feat/criss": "ambiguous_merge_base", "feat/broken": "internal"})
+        self.assertIn("review_missing", [h["code"] for h in by_branch["feat/x"]["holds"]])
+        self.assertEqual(by_branch["feat/x"]["changed_paths"], ["src/app.py"])
+        human = self.ok("status").out
+        self.assertEqual(len(res["uncompared"]), 2)
+        for name in ("feat/criss", "feat/broken"):
+            error = by_branch[name]["error"]
+            self.assertIsNone(by_branch[name]["holds"], "nobody knows, which is not the same as none")
+            self.assertIn({"worktree": name, "error": error}, res["uncompared"])
+            [row] = [line for line in human.splitlines() if line.startswith("worktree: %s " % name)]
+            self.assertIn(" error=%s " % error, row)
+            self.assertNotIn("holds=", row)
+            self.assertIn("overlap:  unknown for %s, which was not compared (error=%s)" % (name, error), human)
+
+    def test_without_a_target_nothing_is_said_to_be_clean(self):
+        self.git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        res = self.ok("status", "--json").result()
+        [found] = res["worktrees"]
+        self.assertEqual((res["target_ref"], found["error"], found["holds"]), (None, "usage", None))
+        self.assertEqual(res["uncompared"], [{"worktree": "feat/x", "error": "usage"}])
+        human = self.ok("status").out
+        self.assertIn(" error=usage ", human)
+        self.assertNotIn("holds=clean", human)
+
+        # With a target it is looked at again, and a branch that changes nothing is clean indeed.
+        res = self.ok("status", "--json", "--base", "main").result()
+        self.assertEqual((res["worktrees"][0]["error"], res["uncompared"]), (None, []))
+        self.assertIn("review_missing", [h["code"] for h in res["worktrees"][0]["holds"]])
+        self.git("checkout", "-q", "main")
+        res = self.ok("status", "--json", "--base", "main").result()
+        self.assertEqual((res["worktrees"][0]["error"], res["worktrees"][0]["holds"], res["uncompared"]), (None, [], []))
+        self.assertIn(" holds=clean ", self.ok("status", "--base", "main").out)
+
+    def test_work_that_is_not_committed_overlaps_too(self):
+        """Two lanes begin on branches of their own, and both edit the same file before the first commit."""
+        for name in ("one", "two"):
+            place = os.path.join(self.tmp, "wt-" + name)
+            self.git("worktree", "add", "-q", "-b", "feat/" + name, place, "refs/remotes/origin/main")
+            self.put(os.path.join(place, "docs/a.md"), name + "\n")
+
+        def look():
+            res = self.ok("status", "--json").result()
+            self.assertNotIn("uncommitted", json.dumps(res))
+            return ({w["branch"]: w for w in res["worktrees"]},
+                    {tuple(sorted(o["worktrees"])): (o["paths"], o["stacked"]) for o in res["overlaps"]})
+
+        worktrees, overlaps = look()
+        for name in ("feat/one", "feat/two"):
+            found = worktrees[name]
+            self.assertEqual((found["changed_paths"], found["ahead"], found["error"], found["holds"]), (["docs/a.md"], 0, None, []))
+        self.assertEqual(worktrees["feat/x"]["changed_paths"], ["src/app.py"])
+        # Both stand on the same commit, and all the same neither has what the other one has done.
+        self.assertEqual(overlaps, {("feat/one", "feat/two"): (["docs/a.md"], False)})
+        self.assertIn("overlap:  feat/", self.ok("status").out)
+
+        # What is committed counts together with what is not.
+        self.put(os.path.join(self.repo, "docs/a.md"), "x\n")
+        worktrees, overlaps = look()
+        self.assertEqual(worktrees["feat/x"]["changed_paths"], ["docs/a.md", "src/app.py"])
+        self.assertEqual(overlaps, dict.fromkeys((("feat/one", "feat/two"), ("feat/one", "feat/x"), ("feat/two", "feat/x")), (["docs/a.md"], False)))
+
+    def test_a_shipped_pr_is_looked_for_in_its_own_target(self):
+        """That the default branch has the work says nothing about a PR for another one, and neither does the reverse."""
+        store, subject = receipts.Store(sup.REPO_ID), gitio.load_subject(gitio.open_repo(self.repo), None).data
+        store._make()
+        start, head = subject["merge_base"], subject["head_sha"]
+        for number, target in enumerate(("main", "dev", "gone"), 1):
+            outcome.append_delivery(store, "shipped", subject, {
+                "forge": "github", "forge_repo": "team/app", "pr_number": number, "pr_url": "https://example.com/pr/%d" % number,
+                "pr_action": "create", "branch": "feat/x", "target_ref": "refs/remotes/origin/" + target,
+                "target_tip": subject["target_tip"], "head_sha": head, "head_tree": subject["head_tree"],
+                "prev_remote_sha": "", "force_rewrite": False, "merge_mode": "open_manual",
+                "required_checks": [], "effective_risk": "routine", "review_receipt_ids": [],
+                "gate_receipt_ids": [], "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True,
+                "overlap_count": 0, "overlap_waived": False,
+            })
+        for main, dev, expected in ((start, start, [1, 2, 3]), (start, head, [1, 3]), (head, start, [2, 3]), (head, head, [3])):
+            self.publish(main)
+            self.git("update-ref", "refs/remotes/origin/dev", dev)
+            found = self.ok("status", "--json").result()["unmerged_shipped"]
+            self.assertEqual([pr["pr_number"] for pr in found], expected, "nobody can tell of the third, whose target is not here")
+
+
+if __name__ == "__main__":
+    unittest.main()

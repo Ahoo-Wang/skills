@@ -1,6 +1,6 @@
 from __future__ import annotations
-# Runs a gate that the target branch declares, on exactly the tree of HEAD or on the merge with the target, and writes down
-# what came of it. The change decides neither what is run nor what the output says.
+# Runs a gate that the target branch or the user declares, on exactly the tree of HEAD or on the merge with the target, and
+# writes down what came of it. The change decides neither what is run nor what the output says.
 
 import os
 import re
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from ahoo_swarm import base, gitio, proc
 from ahoo_swarm.base import SwarmError, say
-from ahoo_swarm.policy import Situation, declared_argv
+from ahoo_swarm.policy import Situation, declared_argv, gate_authority, is_judged_on_merge, missing_gates
 from ahoo_swarm.receipts import Store
 
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -36,6 +36,8 @@ ENDS = {
     "interrupted": ("interrupted", "the gate was interrupted"),
     "mutated": ("gate_mutated_tree", "the gate changed what it was testing"),
 }
+# After these the other gates can still say something. After anything else they would run into the same, or on another tree.
+GOES_ON = frozenset(("gate_failed", "timeout"))
 
 
 @dataclass
@@ -82,18 +84,18 @@ class Log(proc.Log):
 
 
 def _choose(order: Order, situation: Situation) -> tuple:
-    """(argv, authority, seconds): what the target declares, or a command that proves nothing about it."""
+    """(argv, authority, seconds): what the target or repos.json declares, or a command that proves nothing about a gate."""
     if not NAME.match(order.gate_id):
         raise SwarmError("usage", "a gate is named with small letters, digits, dots and dashes")
     declared = situation.gates.get(order.gate_id)
     if order.command is None and declared is None:
-        raise SwarmError("usage", "%s declares no gate %s; known: %s" % (
+        raise SwarmError("usage", "neither %s nor repos.json declares a gate %s; known: %s" % (
             situation.subject["target_ref"], order.gate_id, ", ".join(sorted(situation.gates)) or "none"))
     own = declared_argv(declared, "merged" if order.merged else "head") if declared else None
     argv = order.command or own
     if argv == own:
-        return argv, "base_config", order.timeout or declared["timeout_sec"]
-    say("ahoo-swarm: note: this command is not the one that the target branch declares for this tree, so it satisfies no gate")
+        return argv, gate_authority(situation, order.gate_id), order.timeout or declared["timeout_sec"]
+    say("ahoo-swarm: note: this command is not the one that is declared for this tree, so it satisfies no gate")
     return argv, "ad_hoc", order.timeout or 1800
 
 
@@ -192,3 +194,28 @@ def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> t
         code, text = ENDS[done.outcome]
         raise SwarmError(code, "%s (gate %s, log %s)" % (text, order.gate_id, done.log or "none"), receipt=path)
     return "passed", path
+
+
+def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: int | None = None, merged: bool = False) -> tuple:
+    """Run each declared gate that still holds the change, on the merge once the target has moved or the gate ran there before: what is
+    run is what `verify` goes by. ("passed", receipt of the last one), or ("ok", None) when none was missing. One that fails keeps no
+    other from running, and the first of these is raised at the end."""
+    missing, subject = missing_gates(situation), situation.subject
+    if "*" in missing:
+        raise SwarmError("gates_missing", "no gate is declared for this change of high risk, so there is nothing that could be run and it "
+                         "stays untested; verify says what the user can do")
+    merged = merged or subject["target_tip"] != subject["merge_base"]
+    outcome, path, first = "ok", None, None
+    for name in missing:
+        on_merge = merged or is_judged_on_merge(situation, name)
+        say("ahoo-swarm: gate %s runs on %s" % (name, "the merge with the target" if on_merge else "HEAD"))
+        try:
+            outcome, path = run(repo, store, situation, Order(name, None, on_merge, timeout))
+        except SwarmError as error:
+            if error.code not in GOES_ON:
+                raise
+            say("ahoo-swarm: %s" % error)
+            first = first or error
+    if first:
+        raise first
+    return outcome, path

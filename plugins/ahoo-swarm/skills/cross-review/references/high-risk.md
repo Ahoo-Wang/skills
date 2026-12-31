@@ -1,15 +1,15 @@
 # A change of high risk
 
 `verify` prints why the risk is high. The reasons come from the paths and the size of the diff, from `high_risk_paths` of
-the target branch, and from every `--risk high` that was ever said about this work.
+the target branch and of `repos.json`, and from every `--risk high` that was ever said about this work.
 
 ## What it needs
 
 | | Who | What counts |
 |---|---|---|
-| First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was |
+| First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
 | Second approval | the critic of the host, or `--backend codex`, of another family of models | a blind run that covers every changed file |
-| Gates | the target branch declares them | every gate passed on this tree; when the target has moved, on the merge with it |
+| Gates | the target branch declares them, or [the user for this computer](./workflow.md#gates-of-this-computer) | every gate passed on this tree; when the target has moved, on the merge with it |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
 
@@ -22,27 +22,55 @@ nothing. `verify` notes `independence: session_only` when both families wrote pa
 1. Commit, and fetch the target.
 2. Run the CLI review and the critic of the host. They may run side by side, because neither sees the other.
 3. Mend what either has found, all at once, and commit.
-4. Now, on the new tree: one `--delta` run for the old findings, one fresh blind run, one fresh export for the critic. A
-   finding of the CLI can only be closed by a delta run of the CLI; one of the critic by either. The delta run approves
-   nothing, here as for a change of `routine` risk, which needs the fresh blind run too.
-5. Run the gates.
-6. `verify`.
+4. Now, on the new tree and side by side: one `--delta` run for the old findings, and one fresh export for the critic. A
+   finding of the CLI can only be closed by a delta run of the CLI; one of the critic by either. When you know already that
+   the delta run [will not be enough](#when-a-delta-run-is-enough), start the fresh blind run of the CLI beside it as well.
+5. Run `gate`, which takes every gate that is missing.
+6. `verify`. When it says `review_missing`, run the blind review by the CLI after all.
 
 All of this goes with `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`, `consent` and
 `main-broken`, using Claude Code as the first reviewer and either Antigravity's blind critic or optional `--backend codex`
 (`openai` family, `read_boundary: machine`, requiring explicit `consent grant --backend codex`) as the second family. Once
-`verify` exits 0, deliver the branch with `scan` and `ship` (see the `ship-pr` skill).
+`verify` exits 0, deliver the branch with `ship` (see the `ship-pr` skill).
 
 Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off (or
 set to the family `claude`) and Codex is not enabled in settings (and no second-family vote or waiver exists yet), it exits
 22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk. When the user waives
 `second_family_missing` for this tree, or enables Codex, the CLI reviews it all the same.
 
+## When a delta run is enough
+
+A delta run was told what to look for. Still it reads the whole change, so on `high` risk it can be the first approval, and
+the change need not be reviewed blind by the CLI after every mended finding. All of this has to hold:
+
+- The delta run is one of the CLI with Claude Code. It approves exactly the tree of `HEAD`: every old finding is settled,
+  nothing new blocks, every changed file was read whole, and it names no material gap.
+- A second family has approved this very tree in a blind run. A waiver of `second_family_missing` does not do here.
+- There was a blind review by the CLI of this work that read every changed file. The latest of them counts: it began from
+  the same merge base as the change does now, and did not say `redesign_required`.
+- Since that review at most 400 lines of production code have changed, and among them no binary file and no submodule.
+  Documents and tests are not counted.
+
+`verify` then notes `first_vote: delta run …, N production lines after the blind review …`. When one of these is missing it
+goes on saying `review_missing`, and only a blind review by the CLI helps. So start that one right away after a rebase or a
+merge of the target, which move the merge base, and after a large rework. When a blind run of the CLI has approved the tree
+too, that one counts, with the gaps that it names.
+
+A delta run and a blind one may go on at the same time for one tree. A second one of the same kind is refused with
+`active_review_in_flight`. For a change of `routine` risk a delta run approves nothing, whatever it says.
+
 ## The critic of the host
 
-- Every review begins with a new `--export-view` into a directory that is not there yet, outside of the repository.
+- Every review begins with a new export. `--export-view` alone puts it into a directory of the CLI, and prints that. When the
+  critic cannot read there, name a directory behind it, that is not there yet and lies outside of the repository.
 - It gets the absolute path and nothing more. What it may read is a matter of Antigravity. The CLI cannot see what it did
   read, so its receipt says `self_report`, and it can never be the first approval.
+- `--import-host-report FILE` finds the export by the token in the report. `--run` names it all the same, and is refused when
+  the token says otherwise. A report whose token belongs to no export of this repository ends with `token_mismatch`.
+- An import needs `--host-model`, `--host-family` or both, and is refused without: nobody but you knows what the critic ran on.
+  With the model alone the family is `host.family` of the settings, `gemini` by default. When the name of the model speaks for
+  another one, the import is refused until you say which it is. A critic on a Claude model is no second family beside
+  Claude Code: say `claude`, and get the second approval elsewhere.
 - Take its answer as it is. When the import says `schema_invalid` or `token_mismatch`, nothing was recorded: ask the same
   critic for an answer of the right form, or export again. Do not mend the answer yourself.
 - An export does not use up `run_cap`, but counts for the ceiling of all runs, whether a report comes back or not.
@@ -56,14 +84,29 @@ set to the family `claude`) and Codex is not enabled in settings (and no second-
   `rate_limited` or `api_error` ended do not count there, and exports for the critic neither. All runs together, of every
   kind, are at most three times as many. `review.run_cap` in the settings changes both.
 - Four trees with blocking findings, then `rework_cap` holds. It lets go of a tree that has every approval it needs and no
-  open finding. Before that no review starts and no snapshot is exported: run `swarm.py architect --prompt ...` (guided by
-  [architect.md](../prompts/architect.md)) on a read-only `.git`-free snapshot to rethink the approach, then show the
-  answer to the user.
+  open finding. Before that no review starts and no snapshot is exported: switch to
+  [architect-implement](../../architect-implement/SKILL.md) (guided by
+  [rework.md](../../architect-implement/prompts/rework.md)) to rethink the approach on a read-only `.git`-free snapshot,
+  then show the answer to the user.
 - A new branch or an amended commit does not start anew: the runs are found again by tree, patch, branch, and the authors
   and dates of the commits. What the target has already does: once the work is merged, rebased or squashed into it, the
   next change on the same branch has its own count and its own findings. That holds as well for a finding from before the
   branch itself was squashed, when a delta run on what landed has closed it. The same code once more brings the old ones back.
 - A waiver of the user for either cap allows one more. It is taken only when the cap is reached.
+
+## What blocks
+
+| Severity | `traced` | `suspected` |
+|---|---|---|
+| `critical`, `high` | blocks | blocks |
+| `medium` | blocks | is advice |
+| `minor` | holds nothing | holds nothing |
+
+The severity follows the impact: lost data, holes in authorization, leaked secrets, a way around isolation and corruption by
+concurrency are at least `high`, also when they are only suspected.
+
+`verify` lists advice as `advisory: medium, suspected: …`, for as long as the tree or the file is as it was. No delta run is
+asked about it. Look at each one yourself, and tell the user which you left, and why.
 
 ## Findings that stay open
 
@@ -82,15 +125,16 @@ What a run with `token_mismatch` found is kept in its receipt, and holds nothing
 
 `waive` asks the user in Antigravity through a hook, or at a terminal with a short code. That keeps an agent from waiving
 by mistake. It is no protection against somebody who wants to get around it: a process that runs as the same user can
-write such a ticket, a terminal or a receipt itself. What must not get into a branch without a review has to be held by
-the server, with branch protection and required checks.
+write such a ticket, a terminal, a receipt or `repos.json` itself. What must not get into a branch without a review has to
+be held by the server, with branch protection and required checks.
 
 - What the user confirmed through the hook is good for one minute, for the very command that they saw, and in the repository
-  that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent: then
-  ask again. A command that takes its words from a variable is never confirmed.
+  that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent or in
+  another conversation or repository. So run the confirmed command alone, with no command beside it, and ask again when it
+  ends with `confirmation_required`. A command that takes its words from a variable is never confirmed.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
-- A waiver of `gates_missing` is for the target as it is now. When that moves they hold again, whether its
-  `.ahoo-swarm.json` has changed or not.
+- A waiver of `gates_missing` is for the target and the gates as they are now. When the target moves they hold again, whether
+  its `.ahoo-swarm.json` has changed or not, and also when `gates` or `gates_policy` in `repos.json` change.
 - A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names them. A gap that comes up
   while the user is asked stops it, and an approval that comes later, and has a gap itself, holds again.
 - `corrupt_receipt` and `active_review_in_flight` cannot be waived, and neither can a secret that would leave with the

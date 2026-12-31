@@ -7,4 +7,8 @@
    "merged_argv":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},
    "required_for":{"type":"string","enum":["all","high"]},
    "timeout_sec":{"type":"integer","minimum":1,"maximum":14400}}}},
- "high_risk_paths":{"type":"array","items":{"type":"string","minLength":1}}}}
+ "high_risk_paths":{"type":"array","items":{"type":"string","minLength":1}},
+ "require_architect_for":{"type":"object","additionalProperties":false,"properties":{
+  "paths":{"type":"array","items":{"type":"string","minLength":1}},
+  "min_modules":{"type":"integer","minimum":2},
+  "new_module":{"type":"boolean"}}}}}

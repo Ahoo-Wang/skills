@@ -2,14 +2,15 @@ from __future__ import annotations
 # Contract scope enforcement, worktree state snapshotting, pre-disclosure secret scanning, and atomic data-only
 # requested_operations (delete, rename, chmod — strictly no shell/derive execution) for `implement` and `architect`.
 
+import contextlib
 import os
 import re
 import stat
 import unicodedata
 from dataclasses import dataclass
 
-from ahoo_swarm import base, gitio, leak, schema
-from ahoo_swarm.base import SwarmError, canonical, parse_json, say, sha256
+from ahoo_swarm import base, gitio, leak, receipts, schema
+from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 MAX_INPUT = 1024 * 1024
 MAX_SCAN_FILE = 5 * 1024 * 1024
@@ -42,6 +43,52 @@ def _norm_key(path: str) -> str:
 
 def _rule_matches(rel_path: str, rule: str) -> bool:
     return rel_path.startswith(rule) if rule.endswith("/") else rel_path == rule
+
+
+def _passed(tokens: list, at: int) -> set:
+    """Where one can be in a glob on coming to a token: there, or behind it when it may stand for nothing."""
+    found = {at}
+    while at < len(tokens) and tokens[at] in ("**/", "**", "*"):
+        at += 1
+        found.add(at)
+    return found
+
+
+def _step(tokens: list, places: set, char: str) -> set:
+    """Where one can be in a glob after one more character, by the rules of risk.glob_regex."""
+    found: set = set()
+    for at in places - {len(tokens)}:
+        token = tokens[at]
+        if token == "**/":
+            found |= {at} | (_passed(tokens, at + 1) if char == "/" else set())
+        elif token == "**" or (token == "*" and char != "/"):
+            found |= _passed(tokens, at)
+        elif token == char or (token == "?" and char != "/"):
+            found |= _passed(tokens, at + 1)
+    return found
+
+
+def rule_meets_glob(rule: str, pattern: str, contract: Contract) -> bool:
+    """Whether a rule of a contract lets in any path that a glob matches, also one that is not there yet. Below a directory the paths
+    are followed character by character for as long as something forbidden lies ahead: past all of that nothing holds one back."""
+    low, glob, *walls = (unicodedata.normalize("NFC", _norm_key(one)) for one in (rule, pattern, *contract.forbidden_paths))
+    tokens, closed = re.findall(r"\*\*/|\*\*|.", glob, re.DOTALL), tuple(wall for wall in walls if wall.endswith("/"))
+    places = _passed(tokens, 0)
+    for char in low:
+        places = _step(tokens, places, char)
+    todo = [(low, places)]
+    while todo:
+        path, places = todo.pop()
+        if not places or path.startswith(closed):
+            continue
+        if len(tokens) in places and not path.endswith("/") and path not in walls:
+            return True
+        if low.endswith("/"):
+            if not any(wall.startswith(path) for wall in walls):
+                return True
+            # NUL is in no path and in no rule, so it stands for every character that is not named here.
+            todo += [(path + char, _step(tokens, places, char)) for char in {"\0", *glob} - set("*?") if (path + char)[-2:] != "//"]
+    return False
 
 
 def is_safe_relpath(path: str, allow_dir_prefix: bool = False) -> bool:
@@ -96,6 +143,8 @@ def load_contract(path: str) -> tuple:
         raise SwarmError("usage", "contract %s invalid: %s" % (path, "; ".join(wrong[:5])))
     for label in ("allowed_paths", "forbidden_paths"):
         for rule in data.get(label, ()):
+            if "*" in rule or "?" in rule:
+                raise SwarmError("usage", "contract %s rule %r cannot use '*' or '?'; use a `dir/` prefix" % (label, rule))
             if not is_safe_relpath(rule, allow_dir_prefix=True):
                 raise SwarmError("usage", "contract %s has invalid path rule %r" % (label, rule))
     contract = Contract(
@@ -341,3 +390,101 @@ def scan_inputs_and_repo(repo: gitio.Repo | None, named_inputs: dict) -> None:
         for hit in hits[:SHOWN_HITS]:
             say("ahoo-swarm: secret: " + hit.shown(secrets_found))
         raise SwarmError("pre_disclosure_secret", "%d secrets detected before sending to model; nothing was sent" % len(hits))
+
+
+# External sidecar records stored outside receipts/ so v1.0 receipt schemas stay 100% compatible.
+
+
+def _load_json_dir(folder: str) -> list:
+    if not os.path.isdir(folder):
+        return []
+    found = []
+    for name in sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith(".")):
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(folder, name), "rb") as handle:
+                obj = parse_json(handle.read())
+            if isinstance(obj, dict):
+                found.append(obj)
+    return found
+
+
+def _write_sidecar(store: receipts.Store, subdir: str, name: str, data: dict) -> str:
+    store._make()
+    folder = private_dir(os.path.join(store.folder, subdir))
+    return base.durable_write(folder, name, canonical(data) + b"\n", replace=True)
+
+
+def save_design_link(store: receipts.Store, run_id: str, record: dict) -> str:
+    return _write_sidecar(store, "design-links", run_id + ".json", record)
+
+
+def load_design_links(store: receipts.Store) -> list:
+    return _load_json_dir(os.path.join(store.folder, "design-links"))
+
+
+def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tuple:
+    """(design links, when the last receipt was written about work of this branch that the target has by now): a design from before
+    that moment was for that work. Of `now` only branch and target_tip count, so a change that is not made yet is told the same."""
+    links = load_design_links(store)
+    own = [r for r in known if r["subject"] and r["subject"]["branch"] == now["branch"]] if links and now["branch"] else []
+    landed = gitio.delivered(root, now, own)
+    return links, max((r["created_ns"] for r in own if r["id"] in landed), default=0)
+
+
+def link_design_implement(store: receipts.Store, design_id: str, entry: dict, fallback: dict | None = None) -> str:
+    """Add a run to the record of its design. Lanes in other worktrees share that, so it is read and written below one lock."""
+    path = os.path.join(store.folder, "design-links", design_id + ".json")
+    with store.locked():
+        rec = None
+        with contextlib.suppress(OSError, ValueError):
+            with open(path, "rb") as handle:
+                obj = parse_json(handle.read())
+            if isinstance(obj, dict):
+                rec = obj
+        if rec is None:
+            rec = dict(fallback or {"schema_version": 1, "run_id": design_id, "branch": None, "target_ref": None,
+                                    "head_sha": "", "mode": None, "output_path": None, "created_ns": base.now_ns()})
+        rec["implement_links"] = [*(rec.get("implement_links") or ()), entry]
+        return save_design_link(store, design_id, rec)
+
+
+def work_run_path(store: receipts.Store, run_id: str) -> str:
+    return os.path.join(store.folder, "work-runs", run_id + ".json")
+
+
+def save_work_run(store: receipts.Store, run_id: str, record: dict) -> str:
+    return _write_sidecar(store, "work-runs", run_id + ".json", record)
+
+
+def delete_work_run(store: receipts.Store, run_id: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(work_run_path(store, run_id))
+
+
+def contract_of_run(record: dict, now: Contract) -> Contract | None:
+    """The contract that a run was started under, by its own record. An older record holds no more than the digest: then it is the
+    contract of `now` when that has the same, and else one that nobody knows any more."""
+    if "contract" not in record:
+        return now if record.get("contract_sha256") == now.digest else None
+    given = record["contract"] if isinstance(record["contract"], dict) else {}
+    allowed, forbidden = given.get("allowed_paths"), given.get("forbidden_paths")
+    if not all(isinstance(rules, list) and all(isinstance(rule, str) for rule in rules) for rules in (allowed, forbidden)):
+        return None
+    return Contract(tuple(allowed), tuple(forbidden), (), str(record.get("contract_sha256")))
+
+
+def crashed_scope(record: dict, touched: list, now: Contract) -> list:
+    """[(code, text)] when a run that crashed went beyond its own contract, or else beyond the one of the run that takes over from
+    it: a wider one must not make good afterwards what that run was not allowed."""
+    own = contract_of_run(record, now)
+    if own is None:
+        return [("scope_violation", "it ran under another contract, and its record does not say what that allowed")]
+    for whose, rules in (("its own contract", own), ("the contract of this run", now)):
+        violating = [path for path in touched if not rules.allows(path)]
+        if violating:
+            return [("scope_violation", "out-of-scope paths: %s (by %s)" % (", ".join(violating[:10]), whose))]
+    return []
+
+
+def load_work_runs(store: receipts.Store) -> list:
+    return _load_json_dir(os.path.join(store.folder, "work-runs"))

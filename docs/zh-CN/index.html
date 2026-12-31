@@ -67,7 +67,7 @@
             <p class="eyebrow"><span class="live-dot"></span>适用于 Claude Code 与 Codex 的插件</p>
             <h1><span class="nowrap">Ahoo-Wang</span> 开源项目的 <span class="accent">Agent Skills</span></h1>
             <p class="lead">由各项目维护者编写的 skills，教会编码 Agent 正确使用对应的库。安装某个项目的插件后，你的 Agent 就能查阅它的 API、约定与迁移方法。</p>
-            <ul class="stats" aria-label="目录规模"><li><strong data-count="12">12</strong> 个插件</li><li><strong data-count="39">39</strong> 个 skills</li><li><strong data-count="9">9</strong> 个源项目</li></ul>
+            <ul class="stats" aria-label="目录规模"><li><strong data-count="12">12</strong> 个插件</li><li><strong data-count="41">41</strong> 个 skills</li><li><strong data-count="9">9</strong> 个源项目</li></ul>
             <div class="actions">
               <a class="button primary" href="#install">开始安装</a>
               <a class="button ghost" href="#plugins">浏览插件</a>
@@ -487,25 +487,31 @@ guide for testing code built on simba 5 (leader election and distributed locks).
         </article>
 
         <article class="plugin reveal" id="ahoo-swarm" data-search="ahoo-swarm
-cross-model blind review, contract-scoped implementation, safe pr delivery, and receipt-backed retro observability for antigravity. exports immutable snapshots for fresh claude code sessions, antigravity&#39;s blind critic, and an optional review-only codex app-server backend, enforces target-branch gates and safe plan-and-execute pr shipping, and evaluates delivery quality and safety anomalies via immutable receipts.
+upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe pr delivery, and receipt-backed retro observability for antigravity. exports immutable snapshots for fresh claude code sessions, antigravity&#39;s blind critic, and an optional review-only codex app-server backend, enforces target-branch gates and safe plan-and-execute pr shipping, and evaluates delivery quality and safety anomalies via immutable receipts.
 antigravity
 swarm
 claude-code
 code-review
 blind-review
+architect-implement
+design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.
 cross-review
 have a committed change reviewed blind by a fresh claude code session and by antigravity&#39;s own critic, and see what still holds it before it is pushed.
+multi-lane-swarm
+coordinate multiple parallel pr lanes in antigravity /swarm with native ahoo-swarm gates, air-gapped blind critics, and ground-truth status recovery.
 ship-pr
 deliver a reviewed branch cleanly to github or gitea without mutating git hooks: run a full per-commit leak scan, build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with…">
           <header class="plugin-head">
             <div>
               <h3><a href="#ahoo-swarm">ahoo-swarm</a></h3>
-              <p class="plugin-meta"><span class="source local">本仓库维护</span><span>2 个 skills</span></p>
+              <p class="plugin-meta"><span class="source local">本仓库维护</span><span>4 个 skills</span></p>
             </div>
-            <p class="plugin-desc" lang="en">Cross-model blind review, contract-scoped implementation, safe PR delivery, and receipt-backed retro observability for Antigravity. Exports immutable snapshots for fresh Claude Code sessions, Antigravity&#39;s blind critic, and an optional review-only Codex app-server backend, enforces target-branch gates and safe plan-and-execute PR shipping, and evaluates delivery quality and safety anomalies via immutable receipts.</p>
+            <p class="plugin-desc" lang="en">Upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe PR delivery, and receipt-backed retro observability for Antigravity. Exports immutable snapshots for fresh Claude Code sessions, Antigravity&#39;s blind critic, and an optional review-only Codex app-server backend, enforces target-branch gates and safe plan-and-execute PR shipping, and evaluates delivery quality and safety anomalies via immutable receipts.</p>
           </header>
           <ul class="skills">
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/architect-implement/SKILL.md"><code>architect-implement</code></a><p lang="en">Design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.</p></li>
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/cross-review/SKILL.md"><code>cross-review</code></a><p lang="en">Have a committed change reviewed blind by a fresh Claude Code session and by Antigravity&#39;s own critic, and see what still holds it before it is pushed.</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/multi-lane-swarm/SKILL.md"><code>multi-lane-swarm</code></a><p lang="en">Coordinate multiple parallel PR lanes in Antigravity /swarm with native ahoo-swarm gates, air-gapped blind critics, and ground-truth status recovery.</p></li>
             <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/ship-pr/SKILL.md"><code>ship-pr</code></a><p lang="en">Deliver a reviewed branch cleanly to GitHub or Gitea without mutating git hooks: run a full per-commit leak scan, build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with…</p></li>
           </ul>
           <div class="plugin-install" role="group" aria-label="安装 ahoo-swarm">

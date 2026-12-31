@@ -15,6 +15,7 @@ from ahoo_swarm.receipts import Store
 COMMANDS = ("doctor", "review", "architect", "implement", "gate", "verify", "waive", "consent", "main-broken", *ship_cli.COMMANDS)
 EXITS = {"changes_requested": base.CHANGES, "redesign_required": base.CHANGES}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AUTO_VIEW = "__AUTO__"  # what --export-view stands for without a directory; an empty name is a mistake of the caller
 
 
 class Parser(argparse.ArgumentParser):
@@ -44,12 +45,12 @@ def _parsers() -> dict:
     add("--prompt", metavar="FILE", help="ask for something besides; such a run cannot approve")
     add("--delta", action="store_true", help="check whether open findings are settled")
     add("--max-usd", type=float, metavar="N")
-    add("--export-view", metavar="DIR")
+    add("--export-view", nargs="?", const=AUTO_VIEW, metavar="DIR", help="write a snapshot for the critic of the host, and start no run")
     add("--import-host-report", metavar="FILE")
-    add("--run", metavar="s-ID")
-    add("--host-family", choices=("claude", "gemini", "openai"))
-    add("--host-model", metavar="NAME")
-    parsers["gate"].add_argument("--id", required=True)
+    add("--run", metavar="s-ID", help="the exported run; without it the token of the report says which")
+    add("--host-family", choices=("claude", "gemini", "openai"), help="that of the critic; without it that of the settings, if --host-model fits it")
+    add("--host-model", metavar="NAME", help="what the critic ran on; an import needs this or --host-family")
+    parsers["gate"].add_argument("--id", help="one gate; without it every declared one that is missing")
     parsers["gate"].add_argument("--merged", action="store_true", help="test the merge with the target")
     for name in ("review", "architect", "implement", "gate"):
         parsers[name].add_argument("--timeout", type=int, metavar="SEC")
@@ -61,12 +62,15 @@ def _parsers() -> dict:
         add("--effort", choices=EFFORTS)
         add("--max-usd", type=float, metavar="N")
     parsers["architect"].add_argument("--attach", metavar="FILE", action="append", default=[])
+    parsers["architect"].add_argument("--mode", choices=("upfront", "rework"))
     add = parsers["implement"].add_argument
     add("--contract", required=True, metavar="FILE")
     add("-C", dest="worktree", metavar="WORKTREE")
     add("--continue-run", metavar="RUN_ID")
+    add("--design", metavar="a-ID")
+    add("--recover-crashed", action="store_true")
     add = parsers["waive"].add_argument
-    add("--hold", required=True, metavar="CODE")
+    add("--hold", required=True, action="append", metavar="CODE")
     add("--reason", required=True)
     add("--finding", action="append", default=[], metavar="UID")
     add("--gate", action="append", default=[], metavar="ID")
@@ -106,18 +110,7 @@ def _place(settings_needed: bool = False) -> review.Place:
 def _look(place: review.Place, args) -> review.Place:
     """Add the change and all that is known about it."""
     place.subject = gitio.load_subject(place.repo, args.base)
-    subject, host = place.subject.data, place.config["host"]
-    declared = config.load_repo_config(gitio.base_file(place.repo.root, subject["target_tip"], config.REPO_CONFIG))
-    codex = place.config.get("codex") or {}
-    place.situation = policy.Situation(
-        subject=subject, receipts=[],
-        floor=risk.diff_risk_floor(gitio.risk_changes(place.repo, place.subject), declared.high_risk_paths),
-        declared=getattr(args, "risk", None), gates=declared.gates, config_oid=declared.oid,
-        run_cap=place.config["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
-        codex_enabled=bool(codex.get("configured") and codex.get("enabled")),
-        codex_trusted=config.is_trusted(place.config, *place.repo.trust_roots(), backend="codex"),
-    )
-    place.learn(place.store.load())
+    place.situation = review.load_situation(place.repo, place.store, place.config, place.subject, getattr(args, "risk", None))
     return place
 
 
@@ -164,27 +157,34 @@ def _order(args, place: review.Place) -> review.Order:
 
 
 def _import(args) -> review.Done:
-    if not args.run or not args.host_family:
-        raise SwarmError("usage", "--import-host-report needs --run and --host-family")
     others = (args.author, args.base, args.risk, args.model, args.effort, args.task, args.contract, args.attach, args.prompt, args.delta,
-              args.export_view, args.timeout, args.max_usd is not None)
+              args.export_view is not None, args.timeout, args.max_usd is not None)
     if any(others):
         raise SwarmError("usage", "--import-host-report goes with --run, --host-family and --host-model, and nothing else")
-    return review.import_report(_place(), args.import_host_report, args.run, args.host_family, (args.host_model or "").strip() or None)
+    place, model = _place(), (args.host_model or "").strip() or None
+    family = review.host_family(args.host_family, place.config["host"]["family"], model)
+    return review.import_report(place, args.import_host_report, args.run, family, model)
+
+
+def _export(args) -> review.Done:
+    if not args.export_view.strip():
+        raise SwarmError("usage", "--export-view takes a new directory, or nothing at all for one of its own; it was given an empty name")
+    if args.prompt or args.model or args.effort:
+        raise SwarmError("usage", "--prompt, --model and --effort are not for a snapshot of the host")
+    place = _place()
+    order = _order(args, place)
+    order.model = order.effort = None
+    return review.export(_look(place, args), order, None if args.export_view == AUTO_VIEW else args.export_view)
 
 
 def _review(args) -> tuple:
-    if args.import_host_report:
+    # An option that was given empty, as by a variable that is not set, must not become a run that costs something.
+    if args.import_host_report is not None:
         done = _import(args)
-    elif args.run or args.host_family or args.host_model:
+    elif any(given is not None for given in (args.run, args.host_family, args.host_model)):
         raise SwarmError("usage", "--run, --host-family and --host-model go with --import-host-report")
-    elif args.export_view:
-        if args.prompt or args.model or args.effort:
-            raise SwarmError("usage", "--prompt, --model and --effort are not for a snapshot of the host")
-        place = _place()
-        order = _order(args, place)
-        order.model = order.effort = None
-        done = review.export(_look(place, args), order, args.export_view)
+    elif args.export_view is not None:
+        done = _export(args)
     else:
         place = _place(settings_needed=True)
         order = _order(args, place)
@@ -198,17 +198,23 @@ def _review(args) -> tuple:
 
 
 def _gate(args) -> tuple:
+    if args.id is None and args.rest is not None:
+        raise SwarmError("usage", "a command behind -- needs --id, which says what gate it is run as")
     place = _look(_place(), args)
-    outcome, path = gate.run(place.repo, place.store, place.situation, gate.Order(args.id, args.rest, args.merged, args.timeout))
-    return outcome, path, None
+    about = (place.repo, place.store, place.situation)
+    if args.id is None:
+        return (*gate.run_missing(*about, timeout=args.timeout, merged=args.merged), None)
+    return (*gate.run(*about, gate.Order(args.id, args.rest, args.merged, args.timeout)), None)
 
 
 def _verify(args) -> tuple:
     place = _look(_place(), args)
-    found, subject = policy.evaluate(place.situation), place.subject.data
+    now, found, subject = place.situation, policy.evaluate(place.situation), place.subject.data
+    sources = {name: "local" if name in now.local_gates else "repo" for name in now.gates}
     result = {
         "head_sha": subject["head_sha"], "head_tree": subject["head_tree"], "target_ref": subject["target_ref"],
         "target_tip": subject["target_tip"], "risk": found.risk, "reasons": found.reasons, "notes": found.notes,
+        "gate_sources": sources, "shadowed_gates": list(now.shadowed_gates), "gates_policy": now.gates_policy,
         "holds": [{"code": hold.code, "text": hold.text, "items": list(hold.items), "waivable": hold.code in policy.WAIVABLE} for hold in found.holds],
     }
     if args.json:
@@ -216,6 +222,7 @@ def _verify(args) -> tuple:
     else:
         rows = ["change: %s onto %s (%s, as it was fetched last)" % (subject["head_sha"][:12], subject["target_ref"], subject["target_tip"][:12]),
                 "risk:   %s" % "; ".join([found.risk] + found.reasons[:8])]
+        rows += ["gates:  " + ", ".join("%s (%s)" % pair for pair in sources.items())] if sources else []
         rows += ["note:   " + note for note in found.notes]
         rows += ["hold:   %s: %s" % (hold.code, hold.text) for hold in found.holds]
         _show("\n".join(rows))
@@ -235,14 +242,17 @@ def _consent(args) -> tuple:
     destination = config.destination_for(place.config, args.backend, os.environ)
     trusted = config.is_trusted(place.config, *place.repo.trust_roots(), backend=args.backend)
     if args.action == "status":
-        given = policy.has_consent(place.store.load().receipts, args.backend, destination)
-        state = "granted (receipt and trusted_repo_roots in config)" if given and trusted else (
-            "granted (via trusted_repo_roots in config)" if trusted else ("granted" if given else "not granted"))
-        print("%s: %s" % (destination, state))
+        word = policy.consent_word(place.store.load().receipts, args.backend, destination)
+        allowed = config.is_allowed(place.config, place.repo.trust_roots(), word, args.backend)
+        why = {
+            ("granted", True): " (receipt and trusted_repo_roots in config)", (None, True): " (via trusted_repo_roots in config)",
+            ("revoked", True): " (revoked, which counts for more than trusted_repo_roots in config)", ("revoked", False): " (revoked)",
+        }.get((word, trusted), "")
+        print("%s: %s%s" % (destination, "granted" if allowed else "not granted", why))
         return "ok", None, None
     boundary = backends.get(args.backend).read_boundary
     if args.action == "revoke" and trusted:
-        say("ahoo-swarm: note: this repository is also listed in trusted_repo_roots in config.json")
+        say("ahoo-swarm: note: trusted_repo_roots in config.json names this repository too; the revocation counts for more, until the next grant")
     return "recorded", waive.consent(place.store, args.argv, place.repo.root, args.action, args.backend, destination, read_boundary=boundary), None
 
 
@@ -262,7 +272,7 @@ def _architect(args) -> tuple:
     max_usd = _max_usd(args, place.config["claude"])
     order = work.ArchitectOrder(
         prompt_path=args.prompt, base_ref=args.base, attach=list(args.attach), backend=args.backend,
-        model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout,
+        model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout, mode=args.mode,
     )
     receipt_path, body, text = work.run_architect(place.repo, place.store, place.config, order, routing)
     if not args.json and text:
@@ -281,6 +291,7 @@ def _implement(args) -> tuple:
     order = work.ImplementOrder(
         contract_path=args.contract, prompt_path=args.prompt, worktree=args.worktree, backend=args.backend,
         model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout, continue_run=args.continue_run,
+        design=args.design, recover_crashed=args.recover_crashed,
     )
     receipt_path, body, text = work.run_implement(repo, Store(name), settings, order, routing)
     if not args.json:

@@ -29,9 +29,8 @@ The smallest one names the way that Claude Code is paid for:
 - Everything else may be left out: `model` and `effort` (what Claude Code takes by itself), `max_budget_usd` (30),
   `timeout_sec` (2700); `backends.codex` (optional review-only Codex backend: `enabled`, `mode` of `signed-in` or `api`,
   `attended`, `model`, `effort`, `timeout_sec`); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (16),
-  `review.view_max_files` (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, absolute paths of repositories
-  or worktrees that need no consent for Claude (never bypasses Codex per-repo consent), where a bare repository is named by
-  its own directory; `host_aliases`, names of ssh hosts and what they stand for.
+  `review.view_max_files` (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, see
+  [below](#repositories-that-are-trusted); `host_aliases`, names of ssh hosts and what they stand for.
 - `view_max_total_mb` counts what is written into a snapshot: the files, the changed ones as they were before, the patches,
   and what goes along. A binary file, or one of more than 5 MB, is named and not copied, so it does not count. With more the
   CLI exits 64 with `snapshot_too_large`, before a model has seen anything.
@@ -45,6 +44,25 @@ nothing is started: a review that is cut short has cost its tokens and says noth
 hangs ends by itself, when nothing has come from Claude Code for 15 minutes; one that goes on saying something is left alone
 until the limit.
 
+## Repositories that are trusted
+
+`trusted_repo_roots` holds what may go to Claude without `consent grant`:
+
+```json
+{ "schema_version": 1, "backends": { "claude": { "mode": "api" } }, "trusted_repo_roots": ["/work/one-repository", "/open-source/**"] }
+```
+
+- An absolute path names one repository or one worktree, and nothing below it. A bare repository is named by its own directory.
+- A path that ends in `/**` names every repository below that directory, also one that is cloned there later. What counts is
+  where the repository itself lies, and not where a linked worktree of it was put.
+- `/**`, the home of the user and whatever holds that home are too wide: the CLI exits 78 with `config_invalid`.
+- `/**` is for Claude alone. Codex stays exact: it takes only the single paths in `backends.codex.trusted_repo_roots`, and the
+  list for Claude never counts for it.
+- `consent revoke` counts for more than either list, until the next `consent grant`. So it takes one repository out of
+  `/open-source/**`. It is about the destination of the present mode; for Codex add `--backend codex`.
+- Whatever is named here leaves the computer without another question, the whole tree of each reviewed commit. So the user
+  decides on every entry: show it to them first, and never widen one by yourself.
+
 ## What the reviewer can do
 
 Claude Code is started anew for each run, with `Read`, `Grep` and `Glob` and no other tool, without MCP servers, settings,
@@ -53,6 +71,9 @@ variables: no token of a forge is among them. The CLI takes from its events whic
 read every changed file whole exits 70 with `unread_files`; its findings count all the same. A file without a line has to
 be opened too. That a file became executable, or came or went as one, shows only in its patch, so there the patch has to be
 read.
+
+A result that is too long Claude Code puts into a file of that session, below `tool-results/` in its own directory. The
+reviewer may open this one with `Read`. With `Grep` or `Glob`, or in another session, it is a look outside of the snapshot.
 
 ## Optional Codex backend (`--backend codex`, review-only)
 
@@ -63,11 +84,14 @@ fresh stdio JSON-RPC v2 session and tears down its process group on exit (`clean
 - **Pre-launch isolation:** Before starting the review thread, the CLI calls `config/read` on the snapshot directory and
   overrides `features.plugins: false`, `features.apps: false`, `web_search: "disabled"`, and
   `mcp_servers.<name>.enabled: false` for every configured MCP server, while preserving the user's configured OpenAI model
-  and verifying `modelProvider == "openai"` (non-OpenAI providers are refused with `routing_conflict` so consent for
-  `openai:*` never sends code elsewhere; `--forced-login-method` pins `chatgpt` in `signed-in` mode and `api` in `api`
-  mode). `thread/start` runs with `sandbox: "read-only"`, `approvalPolicy: "never"`, `approvalsReviewer: "user"`,
-  `ephemeral: true`, and `threadSource: "user"`. Any server-initiated approval, elicitation, or tool-call request is
-  declined, and any `mcp_tool_call`, `fileChange`, or `webSearch` item fails the run with `isolation_violation`.
+  and verifying the provider: `modelProvider == "openai"`, or one that is OpenAI under another name, as the official
+  `custom` provider that Codex Desktop sets up. Such a one needs `requires_openai_auth: true`, a `base_url` that is empty or
+  OpenAI's own, and no field that sets a proxy, a header, a key or another route. All other providers are refused with
+  `routing_conflict`, so consent for `openai:*` never sends code elsewhere. `--forced-login-method` pins `chatgpt` in
+  `signed-in` mode and `api` in `api` mode. `thread/start` runs with `sandbox: "read-only"`, `approvalPolicy: "never"`,
+  `approvalsReviewer: "user"`, `ephemeral: true`, and `threadSource: "user"`. Any server-initiated approval, elicitation,
+  or tool-call request is declined, and any `mcp_tool_call`, `fileChange`, or `webSearch` item fails the run with
+  `isolation_violation`.
 - **Explicit read boundary (`read_boundary: machine`):** Codex's `read-only` sandbox blocks writes and network access, not
   reads outside the snapshot directory. Its read tracking is `read_evidence: shell_heuristic` (derived from completed
   successful `commandExecution` `commandActions` and read-command snapshot paths). Because of this boundary:
@@ -75,7 +99,7 @@ fresh stdio JSON-RPC v2 session and tears down its process group on exit (`clean
     Claude's `tool_exact` first vote, and never satisfies the first `tool_exact` vote by itself.
   - Explicit per-repo consent (`swarm.py consent grant --backend codex`, or an explicit entry in
     `backends.codex.trusted_repo_roots`) is always required before sending a repository to Codex; top-level
-    `trusted_repo_roots` never bypasses Codex consent.
+    `trusted_repo_roots` never bypasses Codex consent, and `consent revoke --backend codex` counts for more than the entry.
   - Codex output is scanned for secrets before the receipt is written; if a secret is detected, the report is discarded
     and the run fails with `isolation_violation`.
 - **Unsupported budget & rate limits:** `--max-usd` is refused upfront with exit 64 (`usage`) on `--backend codex`.

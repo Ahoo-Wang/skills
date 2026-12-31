@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 
 from ahoo_swarm import base, gitio, leak
 from ahoo_swarm.base import SwarmError, account_home, config_dir
 
+MAX_BODY = 1024 * 1024
 # Written in fragments so this file never matches itself.
 ATTRIBUTION_ERE = (
     "(Co-Authored-" "By:.*(Clau" "de|Anthro" "pic|Gem" "ini|Antigrav" "ity|Open" "AI|Copi" "lot)"
@@ -323,14 +325,32 @@ def _format_secret_hits(raw_hits: list, added_names: list, file_streams: dict, d
     return findings, warnings, notes
 
 
+def read_body(body: str | None, body_file: str | None) -> bytes | None:
+    """The PR body from its text, from a file or from stdin ("-"), or None when nobody gives one. What is scanned is what is sent."""
+    if body is not None and body_file is not None:
+        raise SwarmError("usage", "pass only one of --body and --body-file")
+    if body is not None or body_file is None:
+        data = None if body is None else os.fsencode(body)
+    elif body_file == "-":
+        if sys.stdin is None or sys.stdin.isatty():
+            raise SwarmError("usage", "--body-file - reads the PR body from stdin, so something has to be piped into it")
+        data = sys.stdin.buffer.read(MAX_BODY + 1)
+        if not data.strip():
+            raise SwarmError("usage", "--body-file - found nothing on stdin")
+    elif os.path.isfile(body_file):
+        with open(body_file, "rb") as handle:
+            data = handle.read(MAX_BODY + 1)
+    else:
+        raise SwarmError("usage", "PR body file not found: %s" % body_file)
+    if data is not None and len(data) > MAX_BODY:
+        raise SwarmError("usage", "a PR body has at most 1 MB")
+    return data
+
+
 def scan_range(repo: gitio.Repo, base_rev: str, head_rev: str, *, branch: str = "", title: str = "",
                body_file: str | None = None, body_bytes: bytes | None = None, labels: tuple = ()) -> ScanReport:
     """Scan every commit in base_rev..head_rev plus branch, PR title, labels and PR body."""
-    if body_bytes is None and body_file is not None:
-        if not os.path.isfile(body_file):
-            raise SwarmError("usage", "PR body file not found: %s" % body_file)
-        with open(body_file, "rb") as handle:
-            body_bytes = handle.read()
+    body_bytes = read_body(None, body_file) if body_bytes is None else body_bytes
     span = "%s..%s" % (base_rev, head_rev)
     _check_shallow_range(repo, span)
     patch = gitio.git(repo.root, *PIN, "log", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "-p", "--cc",

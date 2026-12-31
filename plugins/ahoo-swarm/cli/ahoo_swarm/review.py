@@ -2,17 +2,20 @@ from __future__ import annotations
 # One review from the first check to its receipt: by a backend that is started here, or by the host, which takes a snapshot
 # with it and brings back a report. Everything before the admission costs nothing and leaves nothing behind.
 
+import functools
 import os
 import re
+import shlex
 import shutil
+import sys
 import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass, field
 
-from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, schema, view
+from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, repos, risk, schema, view, work_ops
 from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
-from ahoo_swarm.base import PLUGIN_DIR, SwarmError, parse_json, say, sha256
+from ahoo_swarm.base import CLI_DIR, PLUGIN_DIR, SwarmError, parse_json, say, sha256
 from ahoo_swarm.receipts import CLI_SLACK_NS, Store, with_earlier_states
 
 HOST_SECONDS = 30 * 60
@@ -21,6 +24,12 @@ MAX_REPORT = 4 * 1024 * 1024
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 PROMPTS = os.path.join(PLUGIN_DIR, "skills", "cross-review", "prompts")
 SHOWN_HITS = 50
+SUBMODULE = "160000"
+# What in the name of a model says of which family it is.
+MODEL_NAMES = {
+    "claude": re.compile(r"claude|opus|sonnet|haiku|fable"), "gemini": re.compile(r"gemini"),
+    "openai": re.compile(r"openai|gpt|codex|(?<![a-z0-9])o[1-9](?![a-z0-9])"),
+}
 
 
 @dataclass
@@ -39,11 +48,61 @@ class Place:
         now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
+        now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
+        now.delta_span = _delta_span(self.repo, now)  # another run may have become the one that counts since the first look
         return now
 
     def check_consent(self, backend: str, destination: str) -> None:
-        given = policy.has_consent(self.situation.receipts, backend, destination)
-        config.check_consent(self.config, self.repo.trust_roots(), given, destination, backend=backend)
+        word = policy.consent_word(self.situation.receipts, backend, destination)
+        config.check_consent(self.config, self.repo.trust_roots(), word, destination, backend=backend)
+
+
+def _new_modules(repo: gitio.Repo, subject: gitio.Subject) -> frozenset:
+    added = [c.path for c in subject.raw if c.status == "A" and risk.is_production(c.path)]
+    if not added:
+        return frozenset()
+    base_units = {risk.unit_of(e.path) for e in gitio.list_tree(repo.root, subject.base) if risk.is_production(e.path)}
+    return frozenset({risk.unit_of(p) for p in added} - base_units)
+
+
+def _delta_span(repo: gitio.Repo, situation: policy.Situation) -> tuple | None:
+    """(id of the blind review that a delta run may build on, production lines changed since), or None when there is none, or when
+    what has changed cannot be counted in lines. The two trees are compared: an amend may have left nothing else of the old state."""
+    anchor = policy.Lineage(situation).blind_anchor()
+    since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
+    if since is None or any(SUBMODULE in (c.old_mode, c.new_mode) or (c.binary and risk.is_production(c.path)) for c in since):
+        return None
+    return anchor["id"], sum(c.added + c.deleted for c in since if risk.is_production(c.path))
+
+
+def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: gitio.Subject,
+                   declared_risk: str | None = None, *, ledger=None) -> policy.Situation:
+    """Build a complete policy.Situation from target config, repos.json, receipts, design links, and diff stats."""
+    data = subject.data
+    declared = repos.load(repo.root, data["target_tip"], store.repo_id)
+    loaded = ledger if ledger is not None else store.load()
+    related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data)]
+    landed = with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
+    designs, cutoff = work_ops.load_designs(store, repo.root, loaded.receipts, data)
+    stats = gitio.risk_changes(repo, subject)
+    host, codex = settings["host"], settings.get("codex") or {}
+    req_arch = declared.require_architect_for
+    new_mods = _new_modules(repo, subject) if req_arch and req_arch.get("new_module") else frozenset()
+    default_ref = gitio.default_target_ref(repo.root)
+    now = policy.Situation(
+        subject=data, receipts=loaded.receipts, states=loaded.states, corrupt=loaded.corrupt,
+        floor=risk.diff_risk_floor(stats, declared.high_risk_paths),
+        declared=declared_risk, gates=declared.gates, config_oid=declared.oid,
+        run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
+        codex_enabled=bool(codex.get("configured") and codex.get("enabled")),
+        codex_trusted=config.is_trusted(settings, *repo.trust_roots(), backend="codex"),
+        delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
+        change_stats=stats, new_modules=new_mods,
+        non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
+        local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
+    )
+    now.delta_span = _delta_span(repo, now)
+    return now
 
 
 @dataclass
@@ -85,14 +144,19 @@ def read_inputs(task: str | None, contract: str | None, attached: list, prompt: 
     return found
 
 
+@functools.lru_cache(maxsize=None)  # an update of the plugin during a run must not part the words from what the receipt says of them
+def _template(name: str) -> bytes:
+    with open(os.path.join(PROMPTS, name), "rb") as handle:
+        return handle.read()
+
+
 def _prompt(order: Order) -> str:
     """The words of the skill, and after them only what the caller has added."""
-    with open(os.path.join(PROMPTS, "delta.md" if order.mode == "delta" else "review.md"), encoding="utf-8") as handle:
-        text = handle.read().rstrip("\n") + "\n"
+    text = _template("delta.md" if order.mode == "delta" else "review.md").decode("utf-8").rstrip("\n") + "\n"
     if order.backend == "codex":
         text += (
             "\n## Reading files with shell commands\n\n"
-            "Read each changed patch whole with an unpiped `cat`, `nl`, or `bat` command; piped or redirected commands "
+            "Read each changed patch whole with an unpiped `cat` or `nl` command; piped or redirected commands "
             "(such as `| head` or `| sed`) do not count as whole reads.\n"
         )
     others = [name for name in order.inputs if name != "prompt.md"]
@@ -119,19 +183,23 @@ def _snapshot(place: Place, order: Order, root: str, run_id: str, prior: list) -
 
 def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, source: str, destination: str, seconds: int) -> dict:
     deadline = base.now_ns() + seconds * 10**9 + (CLI_SLACK_NS if source == "cli" else 0)
+    digests = {name: sha256(data) for name, data in order.inputs.items()}
+    if order.mode == "delta":
+        digests[policy.DELTA_PROMPT] = sha256(_template("delta.md"))
     return {
         "source": source, "mode": order.mode, "backend": "host" if source == "host" else order.backend,
         "destination": destination, "authors": order.authors, "declared_risk": place.situation.declared or "routine",
         "effective_risk": risk, "requested_model": order.model, "requested_effort": order.effort, "timeout_sec": seconds,
         "deadline_ns": deadline, "view_path": index.root, "view_token_sha256": sha256(index.token.encode("ascii")),
-        "input_sha256": {name: sha256(data) for name, data in order.inputs.items()}, "prior_uids": list(index.prior_uids),
+        "input_sha256": digests, "prior_uids": list(index.prior_uids),
     }
 
 
 def _admission(place: Place, body: dict):
     """The same checks once more below the lock: another run may have raised the risk by now, or the user taken back the consent."""
     def check(ledger):
-        body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=body["backend"] if body["source"] == "cli" else None)
+        backend = body["backend"] if body["source"] == "cli" else None
+        body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"])
         if body["source"] == "cli":
             place.check_consent(body["backend"], body["destination"])
 
@@ -155,14 +223,26 @@ def _repository_path(path: str, known: set) -> str:
     return inner if path not in known and inner in known else path
 
 
+def _blocks(finding: dict) -> bool:
+    """Whether a finding holds the change. One of medium weight does when the reviewer has traced it; a mere suspicion is advice."""
+    return finding["severity"] in ("critical", "high") or (finding["severity"] == "medium" and finding["evidence"] == "traced")
+
+
 def _add_redesign(findings: list, run_id: str, summary: str) -> None:
-    """Without a finding nothing would remember it. All others are minor here, so the last one makes room when no more fit."""
+    """Without a finding nothing would remember it. None of the others blocks, so the last one makes room when no more fit."""
     taken, names = {finding["id"] for finding in findings}, ("redesign-%s-%d" % (run_id[2:10], n) for n in range(1, len(findings) + 2))
     del findings[schema.load("report.schema.json")["properties"]["findings"]["maxItems"] - 1:]
     findings.append({
         "id": next(name for name in names if name not in taken), "severity": "high", "evidence": "suspected", "file": "", "line": 0,
         "title": "The approach has to change", "counterexample": summary, "fix_guidance": "",
     })
+
+
+def _settle_outcome(verdict: str, findings: list, holds: bool) -> str:
+    """What is left to settle decides, and not the word of the reviewer. Without any finding nobody knows what they want, so it stays."""
+    if verdict == "approved" and holds:
+        return "changes_requested"
+    return "approved" if verdict == "changes_requested" and findings and not holds else verdict
 
 
 def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
@@ -173,15 +253,13 @@ def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
     said = [entry["uid"] for entry in report["prior_dispositions"]]
     if sorted(said) != sorted(prior_uids):
         raise SwarmError("schema_invalid", "prior_dispositions has to name each finding of prior.json once, and no other")
-    outcome = report["verdict"]
-    blocking = [finding for finding in findings if finding["severity"] != "minor"]
-    if outcome == "redesign_required" and not blocking:
+    outcome, holds = report["verdict"], any(map(_blocks, findings))
+    if outcome == "redesign_required" and not holds:
         _add_redesign(findings, run_id, report["summary"])
-    if outcome == "approved" and (blocking or any(entry["status"] == "open" for entry in report["prior_dispositions"])):
-        outcome = "changes_requested"
+    outcome = _settle_outcome(outcome, findings, holds or any(entry["status"] == "open" for entry in report["prior_dispositions"]))
     index = [{
         "uid": "f-" + sha256((run_id + "\0" + finding["id"]).encode("utf-8", "surrogatepass"))[:12], "id": finding["id"],
-        "blocking": finding["severity"] != "minor",
+        "blocking": _blocks(finding),
     } for finding in findings]
     return outcome, dict(report, findings=findings), index
 
@@ -221,11 +299,20 @@ def _finish(store: Store, subject: dict, body: dict, problems: list, check=None)
     return done
 
 
+def _import_call(body: dict) -> str:
+    """The command that brings the report back, ready for a shell but for who the critic is: as it stands it is refused, so that no
+    family is taken for granted. The file lies in the view, and so goes away with that."""
+    return shlex.join([
+        os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(CLI_DIR, "swarm.py"), "review", "--import-host-report",
+        os.path.join(body["view_path"], "report.json"), "--run", body["run_id"], "--host-family", "<claude|gemini|openai>", "--host-model", "<model>",
+    ])
+
+
 def describe(done: Done) -> str:
     """A review for people."""
     body = done.body
     if done.outcome == "exported":
-        return "run:      %s\nview:     %s\ndeadline: 30 minutes from now" % (body["run_id"], body["view_path"])
+        return "run:      %s\nview:     %s\ndeadline: 30 minutes from now\nimport:   %s" % (body["run_id"], body["view_path"], _import_call(body))
     report, uids = body["report"], {entry["id"]: entry["uid"] for entry in body["finding_index"]}
     rows = ["%s by %s (%s, %s)" % (body["outcome"], body["observed_model"] or body["family"], body["mode"], body["source"]), report["summary"]]
     for finding in report["findings"]:
@@ -298,7 +385,7 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
     """Have a backend review the change."""
     backend = backends.get(order.backend)
     backend_cfg = place.config[order.backend]
-    risk = policy.prelaunch(place.situation, "cli", backend=order.backend)
+    risk = policy.prelaunch(place.situation, "cli", backend=order.backend, mode=order.mode)
     prior = policy.to_recheck(place.situation, "cli") if order.mode == "delta" else []
     place.check_consent(order.backend, routing.destination)
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
@@ -341,14 +428,15 @@ def _new_folder(path: str, repo: gitio.Repo) -> str:
     return full
 
 
-def export(place: Place, order: Order, folder: str) -> Done:
-    """Write a snapshot for the blind critic of the host, and begin its run."""
+def export(place: Place, order: Order, folder: str | None) -> Done:
+    """Write a snapshot for the blind critic of the host, and begin its run. Without a folder it goes to where the views are."""
     if not place.config["host"]["enabled"]:
         raise SwarmError("independent_reviewer_unavailable", "the settings say that the host does not review")
     _sweep_exports(place.situation)
-    risk = policy.prelaunch(place.situation, "host")
+    risk = policy.prelaunch(place.situation, "host", mode=order.mode)
     prior = policy.to_recheck(place.situation, "host") if order.mode == "delta" else []
-    root, run_id = _new_folder(folder, place.repo), base.new_id("s")
+    run_id = base.new_id("s")
+    root = _new_folder(os.path.join(view.views_dir(), "host-" + run_id) if folder is None else folder, place.repo)
     try:
         index = _snapshot(place, order, root, run_id, prior)
         body = _started(place, order, index, risk, "host", "host", HOST_SECONDS)
@@ -388,14 +476,37 @@ def _host_run(ledger, run_id: str) -> dict:
     return found
 
 
-def import_report(place: Place, path: str, run_id: str, family: str, model: str | None) -> Done:
-    """Take the report of the host for the change that was exported, wherever HEAD is by now."""
-    ledger = place.store.load()
+def _run_of(ledger, token_sha256: str) -> str:
+    """The exported run whose snapshot has this token, also one that is over."""
+    found = next((run["id"] for run in ledger.of("started") if run["body"]["source"] == "host" and run["body"]["view_token_sha256"] == token_sha256), None)
+    if found is None:
+        raise SwarmError("token_mismatch", "the report is about no snapshot that was exported from this repository")
+    return found
+
+
+def host_family(given: str | None, usual: str, model: str | None) -> str:
+    """The family of the models of the host: as it was given, unless the name of the model speaks for another, or the usual one when that
+    name speaks for it and no other. A critic of the family that has reviewed already must not pass as a second one, so a name that
+    nobody knows stands for none by itself."""
+    if not given and not model:
+        raise SwarmError("usage", "pass --host-family or --host-model when importing a host report")
+    named = {family for family, names in MODEL_NAMES.items() if names.search((model or "").lower())}
+    others = sorted(named - {given})
+    if given and others:
+        raise SwarmError("usage", "--host-family %s contradicts --host-model %s (%s)" % (given, model, ", ".join(others)))
+    if given is None and named != {usual}:
+        raise SwarmError("usage", "cannot tell from %s that it is of family %s; pass --host-family" % (model, usual))
+    return given or usual
+
+
+def import_report(place: Place, path: str, run_id: str | None, family: str, model: str | None) -> Done:
+    """Take the report of the host for the change that was exported, wherever HEAD is by now. Without a run its token names that."""
+    report, ledger = _parse_report(path), place.store.load()  # in this order: the file may lie in a view that is swept now
     _sweep_exports(ledger)
-    started = _host_run(ledger, run_id)
-    subject, body = started["subject"], started["body"]
-    report = _parse_report(path)
-    if sha256(report["view_token"].encode("ascii")) != body["view_token_sha256"]:
+    token = sha256(report["view_token"].encode("ascii"))
+    started = _host_run(ledger, _run_of(ledger, token) if run_id is None else run_id)
+    run_id, subject, body = started["id"], started["subject"], started["body"]
+    if token != body["view_token_sha256"]:
         raise SwarmError("token_mismatch", "the report is not about the snapshot of run %s" % run_id)
     index, known = view.load_index(body["view_path"]), _paths(subject)
     if index.token != report["view_token"] or {change.path for change in index.changed} != known:

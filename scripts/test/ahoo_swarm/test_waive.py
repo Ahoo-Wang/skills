@@ -12,9 +12,10 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, RepoCase, TempCase, clean_env, finding, gap
+from _support import CLI, REASON, REPO_ID, RepoCase, TempCase, clean_env, finding, gap
 
-from ahoo_swarm import cli, waive
+from ahoo_swarm import cli, receipts, waive
+from ahoo_swarm.base import SwarmError
 
 ARGV = ["waive", "--hold", "review_missing", "--reason", REASON]
 WAIVE = ("waive", "--reason", REASON, "--hold")
@@ -372,6 +373,90 @@ class Commands(RepoCase):
         self.assertIn("main_broken", self.ok("verify", code=20).out)
         self.ok("main-broken", "clear", "--reason", REASON)
         self.assertNotIn("main_broken", self.ok("verify", code=20).out)
+
+    def test_repeatable_hold_waives_multiple_under_single_confirmation(self):
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.confirmed("waive", "--hold", "review_missing", "--hold", "second_family_missing", "--hold", "gates_missing",
+                       "--gate", "*", "--reason", REASON)
+        waivers = self.receipts().of("waiver")
+        self.assertEqual([w["body"]["hold"] for w in waivers], ["review_missing", "second_family_missing", "gates_missing"])
+        self.assertEqual(len({w["body"]["confirmation"]["at_ns"] for w in waivers}), 1)
+        self.assertEqual(waivers[0]["body"]["gate_ids"], [])
+        self.assertEqual(waivers[2]["body"]["gate_ids"], ["*"])
+        self.ok("verify")
+
+    def waived(self):
+        """(hold, path) of every waiver that was written, in their order."""
+        folder = receipts.Store(REPO_ID).receipts
+        return [(w["body"]["hold"], os.path.join(folder, receipts._file_name(w))) for w in self.receipts().of("waiver")]
+
+    def test_a_call_that_ended_halfway_can_be_made_again(self):
+        """The disk is full after the second of three. Who asks again for the same gets the rest, and nothing twice."""
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        three = ["review_missing", "second_family_missing", "gates_missing"]
+        argv = ["waive", *(word for hold in three for word in ("--hold", hold)), "--gate", "*", "--reason", REASON]
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        write, err = receipts.Store._write, io.StringIO()
+
+        def until_it_is_full(store, kind, subject, body, receipt_id):
+            if body["hold"] == "gates_missing":
+                raise SwarmError("state_unwritable", "cannot write the receipt (No space left on device)")
+            return write(store, kind, subject, body, receipt_id)
+
+        with mock.patch.object(waive, "confirm", lambda *_: {"method": "tty", "at_ns": time.time_ns()}), \
+                mock.patch.object(receipts.Store, "_write", until_it_is_full), contextlib.redirect_stderr(err):
+            outcome, _, code, receipt = cli._dispatch(argv)
+        self.assertEqual((outcome, code), (SwarmError("state_unwritable", "").outcome, SwarmError("state_unwritable", "").exit))
+        written = self.waived()
+        self.assertEqual([hold for hold, _ in written], three[:2])
+        self.assertEqual(receipt.split("\n"), [path for _, path in written])
+        for text in ("error[state_unwritable]", "No space left on device", "gates_missing is not waived", *(path for _, path in written)):
+            self.assertIn(text, err.getvalue())
+
+        ran = self.confirmed(*argv)
+        self.assertIn("review_missing was waived already", ran.err)
+        done = self.waived()
+        self.assertEqual((done[:2], [hold for hold, _ in done]), (written, three))
+        self.assertEqual(ran.done["receipt"].split("\n"), [path for _, path in done], "those from before too, in the order of the call")
+        self.ok("verify")
+        self.assertEqual(self.confirmed(*argv).done["receipt"], ran.done["receipt"])
+        self.assertEqual(self.waived(), done, "there was nothing left to write")
+        self.assertEqual(self.swarm(*WAIVE, "review_missing").error, "usage", "who names one alone means one that holds")
+
+    def test_the_first_that_cannot_be_written_is_an_error_as_before(self):
+        def full(*_):
+            raise SwarmError("state_unwritable", "cannot write the receipt")
+
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        err = io.StringIO()
+        with mock.patch.object(waive, "confirm", lambda *_: {"method": "tty", "at_ns": time.time_ns()}), \
+                mock.patch.object(receipts.Store, "_write", full), contextlib.redirect_stderr(err):
+            self.assertIsNone(cli._dispatch([*WAIVE, "review_missing"])[3])
+        self.assertNotIn("Already written", err.getvalue())
+
+    def test_several_holds_of_which_one_holds_nothing(self):
+        both = ("waive", "--hold", "review_missing", "--hold", "second_family_missing", "--reason", REASON)
+        ran = self.ok(*both, code=64)
+        self.assertIn("second_family_missing does not hold this change now", ran.err)
+        self.assertEqual(self.waived(), [], "nothing was waived before, so this is a mistake and not a second try")
+        self.confirmed(*WAIVE, "review_missing")
+        done = self.waived()
+        ran = self.confirmed(*both)
+        self.assertIn("note: second_family_missing does not hold this change now", ran.err)
+        self.assertEqual((self.waived(), ran.done["receipt"]), (done, done[0][1]))
+        self.commit("more", {"b.txt": "b\n"})
+        self.assertEqual(self.swarm(*both).error, "usage", "that was for another tree")
+
+    def test_a_second_try_does_not_lift_a_cap_by_two(self):
+        self.trust(review={"run_cap": 1})
+        self.fake_claude()
+        self.ok("review", "--author", "human")
+        self.commit("more", {"b.txt": "b\n"})
+        for _ in range(2):
+            self.confirmed("waive", "--hold", "run_cap", "--hold", "review_missing", "--reason", REASON)
+            self.assertEqual([hold for hold, _ in self.waived()], ["run_cap", "review_missing"])
 
 
 if __name__ == "__main__":

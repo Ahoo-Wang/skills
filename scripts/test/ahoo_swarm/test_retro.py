@@ -101,6 +101,114 @@ def _impl_receipt(store, *, session_id="s1", cost=1.0, outcome_val="ok", scope_v
     }, created_ns=ts, cli_version=cli_version)
 
 
+def _gate_receipt(store, subj, outcome_val="passed", *, duration_ms=1000, created_ns=None):
+    return _write_core(store, "gate", subj, {
+        "gate_id": "unit", "scope": "head", "authority": "base_config", "config_oid": None, "argv": ["true"], "tested_tree": subj["head_tree"],
+        "outcome": outcome_val, "child_exit": None, "timeout_sec": 1800, "duration_ms": duration_ms, "cleanup": "confirmed",
+        "log_path": None, "log_sha256": None,
+    }, created_ns=created_ns)
+
+
+class Failures(sup.RepoCase):
+    """Runs that gave no answer: they spoil no number, and are not passed over."""
+
+    now = 1_800_000_000 * 10**9
+
+    def setUp(self):
+        super().setUp()
+        self.store = receipts.Store(sup.REPO_ID)
+
+    def evaluate(self):
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=self.now)
+        return report, {alert["code"]: alert for alert in report["anomalies"]}
+
+    def strict(self, *codes):
+        """What whoever calls it with --strict gets to see."""
+        ran = self.swarm("retro", "--strict", "--json")
+        self.assertEqual((ran.code, ran.error), (20, "retro_anomaly"))
+        for code in codes:
+            self.assertIn(code, ran.err)
+
+    def test_a_run_that_was_refused_at_once(self):
+        _review_pair(self.store, sup.subject(1), backend="codex", outcome_val="invalid", reasons=("routing_conflict", "no_result"), cost=None,
+                     duration_ms=596, created_ns=self.now - 3000)
+        codex = self.evaluate()[0]["backends"]["codex"]
+        self.assertEqual((codex["runs"], codex["ok_runs"], codex["blockers_per_r1"], codex["duration_ms_p50"]), (1, 0, None, None))
+
+        _review_pair(self.store, sup.subject(1), backend="codex", outcome_val="changes_requested", findings=[sup.finding("F1"), sup.finding("F2")],
+                     cost=None, duration_ms=240000, created_ns=self.now - 2000)
+        report, alerts = self.evaluate()
+        codex = report["backends"]["codex"]
+        self.assertEqual({key: codex[key] for key in ("runs", "ok_runs", "non_ok_runs", "invalid_runs", "timeout_runs", "timeout_rate")},
+                         {"runs": 2, "ok_runs": 1, "non_ok_runs": 1, "invalid_runs": 1, "timeout_runs": 0, "timeout_rate": 0.0})
+        self.assertEqual((codex["blockers_per_r1"], codex["blocking_findings"]), (2.0, 2))
+        self.assertEqual((codex["duration_ms_p50"], codex["duration_ms_p95"]), (240000, 240000))
+        self.assertEqual((report["stages"]["review"]["non_ok_runs"], report["stages"]["review"]["duration_ms_p50"]), (1, 240000))
+
+        self.assertEqual(sorted(alerts), ["invalid_run", "routing_conflict"])
+        self.assertEqual((alerts["routing_conflict"]["severity"], alerts["routing_conflict"]["count"]), ("critical", 1))
+        self.assertEqual((alerts["invalid_run"]["severity"], alerts["invalid_run"]["count"]), ("warning", 1))
+        self.assertIn("(no_result=1, routing_conflict=1)", alerts["invalid_run"]["message"])
+        self.assertEqual(len(report["recommendations"]), 2)
+        self.assertIn("doctor --live", report["recommendations"][0])
+        self.strict("routing_conflict", "invalid_run")
+
+    def test_a_backend_that_failed(self):
+        for n, reason in enumerate(("rate_limited", "api_error", "rate_limited")):
+            _review_pair(self.store, sup.subject(1), outcome_val="backend_failed", reasons=(reason,), cost=None, created_ns=self.now - 3000 + n * 10)
+        report, alerts = self.evaluate()
+        self.assertEqual(list(alerts), ["backend_failed"])
+        self.assertEqual((alerts["backend_failed"]["severity"], alerts["backend_failed"]["count"]), ("warning", 3))
+        self.assertIn("(rate_limited=2, api_error=1)", alerts["backend_failed"]["message"])
+        self.assertEqual(len(report["recommendations"]), 1)
+        self.strict("backend_failed")
+
+    def test_nobody_measures_how_long_a_host_takes(self):
+        _review_pair(self.store, sup.subject(1), backend="host", cost=None, duration_ms=0, created_ns=self.now - 3000)
+        report, alerts = self.evaluate()
+        self.assertEqual((report["backends"]["host"]["duration_ms_p50"], report["backends"]["host"]["duration_ms_p95"]), (None, None))
+        self.assertEqual((report["stages"]["review"]["ok_runs"], report["stages"]["review"]["duration_ms_p50"]), (1, None))
+        self.assertEqual(alerts, {})
+        _review_pair(self.store, sup.subject(1), duration_ms=1200, created_ns=self.now - 2000)
+        stage = self.evaluate()[0]["stages"]["review"]
+        self.assertEqual((stage["runs"], stage["duration_ms_p50"]), (2, 1200))
+
+    def test_which_stage_ran_out_of_time(self):
+        for n in range(8):
+            _review_pair(self.store, sup.subject(1), cost=0.1, created_ns=self.now - 9000 + n * 10)
+        _gate_receipt(self.store, sup.subject(1), "failed", duration_ms=700, created_ns=self.now - 3000)
+        _gate_receipt(self.store, sup.subject(1), "timeout", duration_ms=1800000, created_ns=self.now - 2000)
+        report, alerts = self.evaluate()
+        self.assertEqual((report["timeout_rate"], report["stages"]["review"]["timeout_rate"]), (0.1, 0.0))
+        self.assertEqual(report["stages"]["gate"], {
+            "runs": 2, "ok_runs": 1, "non_ok_runs": 1, "timeout_runs": 1, "timeout_rate": 0.5, "duration_ms_p50": 700, "duration_ms_p95": 700})
+        self.assertEqual((report["stages"]["architect"]["runs"], report["stages"]["architect"]["timeout_rate"]), (0, None))
+        self.assertEqual(list(alerts), ["timeout_rate"])
+        self.assertEqual((alerts["timeout_rate"]["by_kind"], alerts["timeout_rate"]["message"]),
+                         ({"gate": 1}, "timeout_rate 10.0% exceeds 5% (1/10; gate=1)"))
+        [tip] = report["recommendations"]
+        self.assertIn("gate timeout_sec", tip)
+        self.assertNotIn("--continue-run", tip)
+        human = retro.render(report)
+        self.assertIn("\nstages:     timeout_rate=0.1\n", human)
+        self.assertIn("\nstage[gate]: runs=2 non_ok=1 timeouts=1 timeout_rate=0.5 p50=700ms p95=700ms\n", human)
+        self.assertNotIn("stage[architect]", human)
+
+        _impl_receipt(self.store, cost=None, outcome_val="timeout", created_ns=self.now - 1000)
+        _review_pair(self.store, sup.subject(1), outcome_val="timeout", cost=None, created_ns=self.now - 500)
+        report, alerts = self.evaluate()
+        self.assertEqual(alerts["timeout_rate"]["by_kind"], {"gate": 1, "implement": 1, "review": 1})
+        for tip, word in zip(report["recommendations"], ("gate --timeout", "--continue-run", "review/architect --timeout")):
+            self.assertIn(word, tip)
+        self.assertEqual(len(retro._recommendations([{"code": "timeout_rate"}])), 1, "also when nobody says which")
+
+    def test_a_gate_that_never_got_to_an_answer(self):
+        for n, ending in enumerate(("passed", "failed", "spawn_failed", "conflict", "mutated", "interrupted")):
+            _gate_receipt(self.store, sup.subject(1), ending, created_ns=self.now - 3000 + n * 10)
+        gate = self.evaluate()[0]["stages"]["gate"]
+        self.assertEqual((gate["runs"], gate["ok_runs"], gate["non_ok_runs"]), (6, 2, 4))
+
+
 class RetroTests(sup.RepoCase):
     def test_metrics_cancelled_exclusion_dedup_cost_and_multi_backend_roi(self):
         now = 1_800_000_000 * 10**9
@@ -248,6 +356,16 @@ class RetroTests(sup.RepoCase):
         self.assertEqual(rep["delivery"]["unsynced_shipped_prs"], 0)
         self.assertNotIn("unsynced_shipped_prs", [a["code"] for a in rep["anomalies"]])
 
+    def test_a_run_that_names_no_cost_does_not_begin_its_session_anew(self):
+        """The cost of a session is told as the sum so far. A run that failed without one says nothing about that sum."""
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+        i1 = _impl_receipt(store, session_id="sess-gap", cost=5.0, created_ns=now - 3000)
+        i2 = _impl_receipt(store, session_id="sess-gap", cost=None, outcome_val="backend_failed", cont_idx=1, cont_from=i1, created_ns=now - 2000)
+        _impl_receipt(store, session_id="sess-gap", cost=6.0, cont_idx=2, cont_from=i2, created_ns=now - 1000)
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=now)
+        self.assertAlmostEqual(report["spend"]["total_usd"], 6.0, places=2)  # and not 11.0
+
     def test_strict_invariant_to_since_and_remote_repo_with_local_slug_not_excluded(self):
         now = 1_800_000_000 * 10**9
         store = receipts.Store(sup.REPO_ID)
@@ -318,6 +436,83 @@ class RetroTests(sup.RepoCase):
         rate = rep["convergence"]["waiver_rate_by_hold"]["gates_missing"]
         self.assertLessEqual(rate, 1.0)
         self.assertEqual(rate, 1.0)
+
+    def test_v11_prededup_session_reset_since_delivery_first_ship_version_and_escaped_defect_alert(self):
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+
+        # 1) Continuation across --since cutoff AND session reset (usd < prev):
+        # 3 days ago: $5.0 -> 2 days ago reset: $2.0 (delta $2.0, by_session=2.0) -> 1 hour ago: $3.5 (delta $1.5!).
+        i1 = _impl_receipt(store, session_id="sess-rst", cost=5.0, created_ns=now - 3 * retro.DAY_NS, cli_version="1.0.0")
+        i2 = _impl_receipt(store, session_id="sess-rst", cost=2.0, cont_idx=1, cont_from=i1, created_ns=now - 2 * retro.DAY_NS, cli_version="1.0.0")
+        _impl_receipt(store, session_id="sess-rst", cost=3.5, cont_idx=2, cont_from=i2, created_ns=now - retro.HOUR_NS, cli_version="1.1.0")
+
+        # 2) PR 10 shipped 4 days ago on v1.0.0, merged 1 hour ago with outcome recorded on v1.1.0:
+        #    --since 1 must preserve its linked shipped receipt (shipped_prs=1, merged_prs=1),
+        #    and --compare-versions 1.0.0 1.1.0 must credit PR 10 to 1.0.0 (its FIRST shipped receipt!).
+        subj10 = sup.subject(410, branch="feat/old-ship-new-merge")
+        pid10 = _write_delivery(store, "shipped", subj10, {
+            "forge": "github", "forge_repo": "team/app", "pr_number": 10, "pr_url": "https://example.com/pr/10",
+            "pr_action": "create", "branch": subj10["branch"], "target_ref": subj10["target_ref"],
+            "target_tip": subj10["target_tip"], "head_sha": subj10["head_sha"], "head_tree": subj10["head_tree"],
+            "prev_remote_sha": "", "force_rewrite": False, "merge_mode": "auto_merge_pinned",
+            "required_checks": ["ci"], "effective_risk": "routine", "review_receipt_ids": [],
+            "gate_receipt_ids": [], "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True,
+            "overlap_count": 0, "overlap_waived": False,
+        }, created_ns=now - 4 * retro.DAY_NS, cli_version="1.0.0")
+        _write_delivery(store, "outcome", None, {
+            "source": "forge", "enrichment": False, "forge": "github", "forge_repo": "team/app",
+            "pr_number": 10, "shipped_receipt_ids": [pid10], "terminal_state": "merged",
+            "merged_at": "2026-12-30T05:00:00Z", "first_ship_sha": subj10["head_sha"],
+            "final_head_sha": subj10["head_sha"], "first_ship_sha_matched": True,
+            "ship_update_count": 0, "post_open_commits": 0, "ci_real_failures": 0, "ci_cancelled": 0,
+            "first_push_green": True, "escaped_defect": None, "root_cause": None, "note": None,
+        }, created_ns=now - retro.HOUR_NS, cli_version="1.1.0")
+
+        rep = retro.evaluate(
+            self.repo, {"host_aliases": {}},
+            retro.RetroOptions(since_days=1, compare_versions=("1.0.0", "1.1.0")), now_ns=now,
+        )
+        # Pre-deduped spend in last 1 day is ONLY the $1.50 delta (not $3.50)!
+        self.assertAlmostEqual(rep["spend"]["total_usd"], 1.5, places=4)
+        # --since 1 keeps linked shipped receipt for PR 10!
+        self.assertEqual((rep["delivery"]["shipped_prs"], rep["delivery"]["merged_prs"]), (1, 1))
+        # --compare-versions credits PR 10 to its first shipped version (1.0.0), not outcome version (1.1.0)!
+        vc = rep["version_comparison"]
+        self.assertEqual((vc["old"]["shipped_prs"], vc["old"]["merged_prs"]), (1, 1))
+        self.assertEqual((vc["new"]["shipped_prs"], vc["new"]["merged_prs"]), (0, 0))
+        # Full all-time spend: 5.0 + 2.0 (reset) + 1.5 (3.5 - 2.0) = 8.50.
+        rep_all = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=now)
+        self.assertAlmostEqual(rep_all["spend"]["total_usd"], 8.5, places=4)
+
+        # 3) Critical escaped_defect alert in --strict, cleared when resolved with escaped_defect=False.
+        _write_delivery(store, "outcome", None, {
+            "source": "human", "enrichment": True, "forge": "github", "forge_repo": "team/app", "pr_number": 10,
+            "shipped_receipt_ids": [pid10], "terminal_state": None, "merged_at": None, "first_ship_sha": None,
+            "final_head_sha": None, "first_ship_sha_matched": None, "ship_update_count": None, "post_open_commits": None,
+            "ci_real_failures": None, "ci_cancelled": None, "first_push_green": None,
+            "escaped_defect": True, "root_cause": "missed edge", "note": "escaped",
+        }, created_ns=now - 100, cli_version="1.1.0")
+        rep_esc = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=now)
+        esc_alerts = [a for a in rep_esc["anomalies"] if a["code"] == "escaped_defect"]
+        self.assertEqual(len(esc_alerts), 1)
+        self.assertEqual(esc_alerts[0]["severity"], "critical")
+        self.assertEqual(self.swarm("retro", "--strict").code, 20)
+
+        _write_delivery(store, "outcome", None, {
+            "source": "human", "enrichment": True, "forge": "github", "forge_repo": "team/app", "pr_number": 10,
+            "shipped_receipt_ids": [pid10], "terminal_state": None, "merged_at": None, "first_ship_sha": None,
+            "final_head_sha": None, "first_ship_sha_matched": None, "ship_update_count": None, "post_open_commits": None,
+            "ci_real_failures": None, "ci_cancelled": None, "first_push_green": None,
+            "escaped_defect": False, "root_cause": None, "note": "retracted",
+        }, created_ns=now - 50, cli_version="1.1.0")
+        rep_clr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=now)
+        self.assertFalse([a for a in rep_clr["anomalies"] if a["code"] == "escaped_defect"])
+
+        # 4) ship_cli rejects non-finite / out-of-range --since values with exit 64.
+        for bad in ("nan", "inf", "-inf", "0", "-5", "36501"):
+            ran = self.swarm("retro", "--since", bad)
+            self.assertEqual((ran.code, ran.error), (64, "usage"), bad)
 
 
 if __name__ == "__main__":
