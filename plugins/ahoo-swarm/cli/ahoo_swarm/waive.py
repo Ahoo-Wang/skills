@@ -67,21 +67,26 @@ def _claim_own(folder: str, own: str) -> int:
     return min(times) if times else 0
 
 
+def _conv_tag() -> str:
+    conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    return sha256(conv.encode("utf-8", "surrogateescape"))[:12] if conv else "none"
+
+
 def use_ticket(argv: list) -> int:
-    """When the hook has asked the user about these very words in this very directory, or 0 when it has not. A per-digest lock ensures
-    concurrent callers for the same command cannot split its batch of tickets and widen a coverage_gap window, while different calls stay
-    completely independent."""
+    """When the hook has asked the user about these very words in this very directory for this conversation, or 0 when it has not.
+    A per-(digest, conversation) lock ensures concurrent callers cannot split a batch or steal another conversation's refused ticket."""
     root = base.state_root()
     folder = os.path.join(root, "hook-asks")
     if not os.path.isdir(folder):
         return 0
     digest = sha256("\0".join((os.path.realpath(os.getcwd()), *argv)).encode("utf-8", "surrogateescape"))
+    key = "%s-%s" % (digest, _conv_tag())
     locks = os.path.join(root, "hook-locks")
     os.makedirs(locks, mode=0o700, exist_ok=True)
-    fd = os.open(os.path.join(locks, digest + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(os.path.join(locks, key + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _claim_own(folder, digest + "-")
+        return _claim_own(folder, key + "-")
     finally:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)

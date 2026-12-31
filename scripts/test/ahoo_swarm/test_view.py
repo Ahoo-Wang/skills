@@ -387,6 +387,22 @@ class NotCheckable(ViewCase):
         self.assertEqual(self.gaps(material=False), {"assets/photo.jpg": "binary"})
         self.assertEqual(view.load_index(self.root).changed, found.changed)
 
+    def test_unchanged_large_media_is_not_read_from_git(self):
+        big_png = PICTURE + b"\0" * 128
+        self.on_target({"assets/unchanged.png": big_png})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("doc", {"README.md": "# Updated\n"})
+        read_oids = []
+        orig = gitio.Blobs.read
+
+        def spy(blob_self, oid, limit=None):
+            read_oids.append((oid, limit))
+            return orig(blob_self, oid, limit)
+
+        with mock.patch.object(view, "MAX_FILE", 64), mock.patch.object(gitio.Blobs, "read", spy):
+            self.export()
+        self.assertEqual([oid for oid, lim in read_oids if lim is not None], [])
+
 
 class Screened(ViewCase):
     """What looks like a secret stays here. It stops a run where the change or the caller brings it; what lay there before is left out."""
@@ -464,6 +480,31 @@ class Screened(ViewCase):
             self.assertRaisesCode("pre_disclosure_secret", view.screen, self.root, names, {c.path for c in found.changed})
         self.assertNotIn(secret, said2.getvalue())
         self.assertIn("<redacted>", said2.getvalue())
+        self.assertIn("fingerprint=", said2.getvalue())
+
+    def test_specific_secret_in_attachment_name_blocks_with_fingerprint(self):
+        secret = "s9K2pQ7mX4vR8nW1"
+        self.on_target({"config/app.properties": "db.password=%s\n" % secret})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", RepoCase.change)
+        said, found = io.StringIO(), self.export(inputs={"attach-1/%s.txt" % secret: b"notes\n"})
+        names = [entry.path for entry in gitio.list_tree(self.repo, "HEAD")]
+        with contextlib.redirect_stderr(said):
+            self.assertRaisesCode("pre_disclosure_secret", view.screen, self.root, names, {c.path for c in found.changed})
+        self.assertNotIn(secret, said.getvalue())
+        self.assertIn("fingerprint=", said.getvalue())
+
+    def test_weak_password_in_unchanged_compose_does_not_poison_other_files(self):
+        self.on_target({
+            "docker-compose.yml": "DATABASE_URL: postgres://" + "postgres:" + "postgres@db:5432/app\n",
+            "docker/postgres/init.sql": "SELECT 1;\n",
+        })
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("db", {"src/db.py": "# connect to postgres\n"})
+        said = self.screen(inputs={"task.md": b"update postgres helper\n"})
+        self.assertEqual(self.gaps(material=False), {"docker-compose.yml": "withheld"})
+        self.assertIn("docker/postgres/init.sql", self.files())
+        self.assertIn("docker-compose.yml", said)
 
 
 class Paths(ViewCase):

@@ -313,15 +313,15 @@ def _one_backend_stats(bodies: list) -> dict:
     )
 
 
-def _backend_metrics(core: list) -> dict:
-    started_backend = {r["id"]: r["body"]["backend"] for r in core if r["kind"] == "started"}
+def _backend_metrics(core: list, all_core: list | None = None) -> dict:
+    started_backend = {r["id"]: r["body"]["backend"] for r in (all_core if all_core is not None else core) if r["kind"] == "started"}
     grouped: dict = {}
     for r in core:
         if r["kind"] != "review":
             continue
         b = r["body"]
-        name = started_backend.get(b["run_id"]) or ("host" if b["source"] == "host" else ("codex" if b["family"] == "openai" else "claude"))
-        grouped.setdefault(name, []).append(b)
+        fallback = "host" if b["source"] == "host" else ("codex" if b["family"] == "openai" or b.get("read_evidence") == "shell_heuristic" else "claude")
+        grouped.setdefault(started_backend.get(b["run_id"]) or fallback, []).append(b)
     return {name: _one_backend_stats(bodies) for name, bodies in sorted(grouped.items())}
 
 
@@ -547,7 +547,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     synced_only = ({raw["synced_repo_id"]} if opts.all_repos and opts.sync and raw.get("synced_repo_id") else None)
     delivery = _delivery_metrics(deliv, now, known_open=known_open, synced_only=synced_only)
     spend = _spend_metrics(core, delivery["merged_prs"], cost_map)
-    backends_stats = _backend_metrics(core)
+    backends_stats = _backend_metrics(core, core_all)
     timeout_rate, stages = _stage_metrics(core)
     convergence = _convergence_metrics(core, deliv, delivery["open_pr_overlap_rate"])
     window = _union_window(core_all, now)

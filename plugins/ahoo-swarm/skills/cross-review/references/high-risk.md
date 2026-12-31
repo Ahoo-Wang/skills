@@ -134,12 +134,12 @@ by mistake. It is no protection against somebody who wants to get around it: a p
 write such a ticket, a terminal, a receipt or `repos.json` itself. What must not get into a branch without a review has to
 be held by the server, with branch protection and required checks.
 
-- What the user confirmed through the hook is good once, for one hour, for the very command that they saw, and in the
-  directory that it was to run in. Commands of other lanes, agents and conversations do not touch it, and each of them can
-  have a question open of its own. A command with a variable, or with anything behind it, is never confirmed.
-- The hook writes its ticket before the user answers, and does not learn of a no. A prompt that was refused or abandoned
-  leaves the ticket until the hour is over. Until then the same command, run in the same directory in a way that the hook does
-  not see, would pass: after a no, run it in no other way.
+- What the user confirmed through the hook is good once, for one hour, for the very command that they saw, in the
+  directory and conversation that it was to run in. Commands of other lanes, agents and conversations do not touch it, and each
+  of them can have a question open of its own. A command with a variable, or with anything behind it, is never confirmed.
+- The hook writes its ticket before the user answers, and does not learn of a no directly; any further command in the same
+  conversation clears its own lingering ticket immediately (so do not start another command in that conversation while a
+  question is open), and another conversation cannot claim it. After a no, run it in no other way.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
 - A waiver of `gates_missing` (including `--gate '*'`) is for the target and the gates as they are now. It survives
   target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and

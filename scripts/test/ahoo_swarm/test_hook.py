@@ -33,19 +33,29 @@ class Hook(TempCase):
         folder = os.path.join(self.state, "hook-asks")
         return sorted(os.path.join(folder, name) for name in os.listdir(folder)) if os.path.isdir(folder) else []
 
-    def is_confirmed(self, *argv, cwd=None):
-        """Whether the CLI finds a yes for a call that runs in a directory, which it then uses up."""
+    def is_confirmed(self, *argv, cwd=None, conv=None):
+        """Whether the CLI finds a yes for a call that runs in a directory (and conversation), which it then uses up."""
         before = os.getcwd()
         os.chdir(cwd or self.tmp)
+        old_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
         try:
+            if conv is None:
+                os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            else:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = conv
             return waive.use_ticket(list(argv)) > 0
         finally:
+            if old_conv is None:
+                os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            else:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = old_conv
             os.chdir(before)
 
     def test_asks_for_every_decision_of_the_user(self):
         for line, argv in (
             ("python3 -B -I %s waive --hold run_cap --reason 'x y z'", ["waive", "--hold", "run_cap", "--reason", "x y z"]),
-            ("python3 %s migrate --apply", ["migrate", "--apply"]), ("python3 %s migrate --verbose --apply", ["migrate", "--verbose", "--apply"]),
+            ("python3 %s migrate --apply", ["migrate", "--apply"]), ("python3 %s migrate '--apply'", ["migrate", "--apply"]),
+            ('python3 %s migrate "--apply"', ["migrate", "--apply"]), ("python3 %s migrate --verbose --apply", ["migrate", "--verbose", "--apply"]),
             ("python3 '%s' waive --hold x", ["waive", "--hold", "x"]), ('python3 "%s"   waive   --hold x ', ["waive", "--hold", "x"]),
             ("python3 %s \\\n  waive --hold x \\\n  --gate '*'", ["waive", "--hold", "x", "--gate", "*"]),
             ("python3 %s waive --hold x --reason \"it's fine; go on && on\"", ["waive", "--hold", "x", "--reason", "it's fine; go on && on"]),
@@ -75,7 +85,7 @@ class Hook(TempCase):
             self.assertIn(REFUSED, answer["reason"], rest)
             self.assertEqual(self.tickets(), [], rest)
         for bad in (
-            "echo %s migrate --apply" % CLI, "true; python3 %s waive" % CLI,
+            "true; python3 %s waive" % CLI,
             "AHOO_SWARM_STATE_DIR=/tmp/x python3 %s waive --hold x" % CLI,
             "python3 -c 'print(1)' %s waive" % CLI,
         ):
@@ -106,7 +116,8 @@ class Hook(TempCase):
         self.assertFalse(self.is_confirmed(*argv, cwd=there), "nobody follows a cd: the directory is said beside the command")
 
     def test_conversations_leave_each_other_alone(self):
-        """Two that work at the same time ask at the same time, and each finds its own yes, while a refused conversation loses its own."""
+        """Two that work at the same time ask at the same time, and each finds its own yes, while a refused conversation loses its own
+        and another conversation cannot steal it even with identical cwd and argv."""
         first, second = ["waive", "--hold", "run_cap"], ["waive", "--hold", "review_missing"]
         self.asked("python3 %s %s" % (CLI, " ".join(first)), conversationId="conv-A")
         self.asked("python3 %s %s" % (CLI, " ".join(second)), conversationId="conv-B")
@@ -115,16 +126,20 @@ class Hook(TempCase):
             self.assertEqual(self.asked(line, conversationId="conv-C"), {})
         self.assertEqual(self.ask(b""), {})
         self.assertEqual(len(self.tickets()), 2, "sibling conversations never wipe pending tickets")
+        # conv-B cannot steal conv-A's ticket even with identical cwd and argv.
+        self.assertFalse(self.is_confirmed(*first, conv="conv-B"), "conv-B must not steal conv-A's ticket")
+        self.assertFalse(self.is_confirmed(*first, conv=None), "untagged caller must not steal conv-A's ticket")
         # If conv-B was refused and runs another command (even an obfuscated waive), conv-B's ticket is wiped while conv-A's stays.
         self.assertEqual(self.asked('S=%s; python3 "$S" waive --hold review_missing' % CLI, conversationId="conv-B"), {})
         self.assertEqual(len(self.tickets()), 1)
-        self.assertFalse(self.is_confirmed(*second), "conv-B refused ticket was wiped")
-        self.assertTrue(self.is_confirmed(*first), "conv-A sibling ticket stayed intact")
-        self.assertFalse(self.is_confirmed(*first))
+        self.assertFalse(self.is_confirmed(*second, conv="conv-B"), "conv-B refused ticket was wiped")
+        self.assertTrue(self.is_confirmed(*first, conv="conv-A"), "conv-A sibling ticket stayed intact")
+        self.assertFalse(self.is_confirmed(*first, conv="conv-A"))
 
     def test_lets_everything_else_pass_without_a_word(self):
         quiet = ["verify", "migrate", "migrate --apply-later", "migrate; echo --apply", "review --author human", "ship --base main", "retro --global", "waiver", "waive-all", "gate --id waive", "doctor --live"]
-        others = ["ls", "grep waive notes.md", "echo swarm.py", "python3 other-swarm.py waive --hold x", "python3 my_swarm.py waive --hold x",
+        others = ["ls", "grep waive notes.md", "echo swarm.py", 'echo "swarm.py waive --help"', "echo %s migrate --apply" % CLI,
+                  "python3 other-swarm.py waive --hold x", "python3 my_swarm.py waive --hold x",
                   "python3 swarm.pyc waive", 'S=%s; python3 "$S" waive --hold x' % CLI]
         for line in ["python3 %s %s" % (CLI, rest) for rest in quiet] + others:
             self.assertEqual(self.asked(line), {}, line)

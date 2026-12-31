@@ -126,7 +126,9 @@ files as they were before the change, in the names of files, in the targets of s
   never what. A real secret has to go: out of the commit, and to be replaced where it was in use, because it stands in the
   history.
 - **A file that did not change is only left out.** The run goes on without it, and a note on stderr names it. Tell the user,
-  because a real one there was committed long ago. Only when the name of the file holds the secret itself, the run stops.
+  because a real one there was committed long ago. Only when the name of the file holds the secret itself, or a specific
+  high-entropy/structured secret from a withheld file also stands in another exported name, changed file, or input, does the
+  run stop (printing the originating fingerprint so a false alarm can be allowlisted).
 - **A false alarm:** the user puts its fingerprint into `~/.config/ahoo-swarm/leak-allowlist.txt`, one in a line. That of
   `~/.gemini/config/leak-allowlist.txt` counts as well.
 

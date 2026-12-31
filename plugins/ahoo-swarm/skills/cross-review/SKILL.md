@@ -220,8 +220,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --r
 ```
 
 Run it alone, with every word written out: no variable, and no `;`, `&&`, pipe, redirection or comment behind it. The yes is
-for this very command in this very directory, once, and for one hour; whatever else runs on this computer meanwhile does not
-end it. With `confirmation_required` nobody was asked: mend the command, or give the user the one that it prints, for a
+for this very command in this very directory and conversation, once, and for one hour; commands of other conversations do not
+end it, while another command in the same conversation clears its own pending question (so wait for the answer before running
+anything else there). With `confirmation_required` nobody was asked: mend the command, or give the user the one that it prints, for a
 terminal of their own. After a no, leave it, and never run it in any other way.
 
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`

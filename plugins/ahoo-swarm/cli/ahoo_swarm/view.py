@@ -86,7 +86,7 @@ def _path_reason(path: str, collisions: set, root: str) -> str | None:
     return None
 
 
-def _content(entry: gitio.TreeEntry, blobs: gitio.Blobs) -> Side:
+def _content(entry: gitio.TreeEntry, blobs: gitio.Blobs, check_picture: bool = True) -> Side:
     mode, oid, size = entry.mode, entry.oid, entry.size
     if mode == MODULE:
         return Side(None, "submodule")
@@ -94,7 +94,7 @@ def _content(entry: gitio.TreeEntry, blobs: gitio.Blobs) -> Side:
         # The first part of a longer one could end within a secret, and no rule finds a half.
         return Side(None, "symlink", size if size is None or size > MAX_TARGET else gitio.text(blobs.read(oid)))
     if size is None or size > MAX_FILE:
-        is_pic = size is not None and mode == REGULAR and risk.is_picture_path(entry.path) and risk.is_picture(entry.path, blobs.read(oid, 16))
+        is_pic = check_picture and size is not None and mode == REGULAR and risk.is_picture_path(entry.path) and risk.is_picture(entry.path, blobs.read(oid, 16))
         return Side(None, "too_large", None, is_pic)
     data = blobs.read(oid)
     if mode == REGULAR and risk.is_picture(entry.path, data[:16]):
@@ -240,7 +240,7 @@ class Exporter:
 
     def _put(self, folder: str, entry: gitio.TreeEntry, blobs, collisions: set) -> Side:
         """Write one side of a file, unless its path or its content stand against it."""
-        side = _content(entry, blobs)
+        side = _content(entry, blobs, check_picture=entry.path in self.changed)
         reason = _path_reason(entry.path, collisions, os.path.join(self.root, folder))
         if reason:
             return Side(None, reason, side.target)
@@ -392,24 +392,48 @@ def _report_leaks(left: list, extra_paths: list, values: set) -> None:
                      "fingerprint of a false alarm into %s" % (total, os.path.join(base.config_dir(), "leak-allowlist.txt")))
 
 
+SPECIFIC_RULES = frozenset((
+    "aws_access_key_id", "aws_secret_key", "github_token", "gitlab_token", "gitea_token",
+    "anthropic_key", "openai_key", "stripe_key", "slack_token", "jwt", "pem_private_key", "gcp_service_account",
+))
+CHAR_CLASSES = (re.compile(r"[a-z]"), re.compile(r"[A-Z]"), re.compile(r"[0-9]"), re.compile(r"[^A-Za-z0-9]"))
+
+
+def _is_specific_secret(hit) -> bool:
+    """Whether a recognized secret value is specific enough to cross-check across unrelated files and paths."""
+    if hit.rule == "sensitive_filename":
+        return False
+    return hit.rule in SPECIFIC_RULES or (len(hit.value) >= 12 and sum(bool(p.search(hit.value)) for p in CHAR_CLASSES) >= 2)
+
+
 def _extra_secret_paths(root: str, names: list, values: set) -> tuple:
-    """(names carrying a recognized secret, scannable paths whose bytes carry a recognized secret)."""
+    """(all exported/repo paths carrying a specific secret, scannable paths whose bytes carry a specific secret)."""
     raw_values = [v.encode("utf-8", "surrogateescape") for v in values if v]
     if not raw_values:
         return set(), set()
     leaked_names = {p for p in names if any(v in p for v in values)}
-    extra = {p for p, data in scannable(root) if any(rv in data for rv in raw_values)}
+    extra = set()
+    for p, data in scannable(root):
+        if any(v in p for v in values):
+            leaked_names.add(p)
+        if any(rv in data for rv in raw_values):
+            extra.add(p)
     return leaked_names, extra
+
+
+def _telling_paths(hits: list, values: set, leaked_names: set) -> set:
+    return {hit.path for hit in hits if (not hit.line and hit.rule != "sensitive_filename") or any(v in hit.path for v in values)} | leaked_names
 
 
 def screen(root: str, names: list, changed: set) -> None:
     """Refuse a snapshot with which a secret would leave, by its files, by the names of the tree, and by all that goes along. A file that
-    did not change is only left out: a review does not have to wait until a repository is clean. Any recognized secret value that still
-    appears in a filename, a changed file, or an input stops the run; unchanged files that also carry that value are withheld too."""
+    did not change is only left out: a review does not have to wait until a repository is clean. Any specific recognized secret value that
+    still appears in a filename (including attachments), changed file, or input stops the run and prints the originating fingerprint."""
     hits = leak.scan(scannable(root), names)
     values = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
-    leaked_names, extra = _extra_secret_paths(root, names, values)
-    telling = {hit.path for hit in hits if not hit.line and hit.rule != "sensitive_filename"} | leaked_names
+    specific = {hit.value for hit in hits if _is_specific_secret(hit)}
+    leaked_names, extra = _extra_secret_paths(root, names, specific)
+    telling = _telling_paths(hits, values, leaked_names)
     held = sorted(p for p in (({hit.path for hit in hits} | extra) & set(names)) - changed - telling
                   if not os.path.lexists(os.path.join(root, p)))
     if held:
@@ -419,6 +443,9 @@ def screen(root: str, names: list, changed: set) -> None:
     held_set = set(held)
     left = [hit for hit in hits if hit.path not in held_set]
     extra_paths = sorted(((extra - held_set) | leaked_names) - {hit.path for hit in left})
+    if extra_paths:
+        seen = set(left)
+        left += [hit for hit in hits if hit not in seen and hit.value in specific]
     if left or extra_paths:
         _report_leaks(left, extra_paths, values)
 

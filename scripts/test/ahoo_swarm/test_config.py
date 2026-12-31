@@ -84,8 +84,10 @@ class Claude(TempCase):
             ("claude", {"ANTHROPIC_BASE_URL": "https://gate.example.com"}, "gateway:gate.example.com"),
             ("claude", {"ANTHROPIC_BASE_URL": "https://user:secret@gate.example.com:8443/v1"}, "gateway:gate.example.com:8443"),
             ("claude", {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}, "anthropic:signed-in"),
-            ("claude", {"ANTHROPIC_BASE_URL": "http://[::1]:badport"}, "anthropic:signed-in"),
+            ("claude", {"ANTHROPIC_BASE_URL": "http://llm_gateway:4000"}, "gateway:llm-gateway:4000"),
+            ("claude", {"ANTHROPIC_BASE_URL": "http://[::1]:badport"}, "gateway:unknown"),
             ("claude", {"CLAUDE_CODE_USE_BEDROCK": "1"}, "cloud:bedrock"),
+            ("claude", {"CLAUDE_CODE_USE_BEDROCK": "on"}, "cloud:bedrock"),
             ("claude", {"CLAUDE_CODE_USE_VERTEX": "true"}, "cloud:vertex"),
             ("claude", {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "my-res"}, "cloud:foundry:my-res"),
             ("claude", {"CLAUDE_CODE_USE_FOUNDRY": "1"}, "cloud:foundry"),
@@ -196,11 +198,11 @@ class Files(TempCase):
         from ahoo_swarm import proc
         mixed = os.path.join(self.tmp, "sysbin")
         os.mkdir(mixed)
-        for name in ("git", "sh", "claude", "codex"):
+        for name in ("git", "sh", "sleep", "cat", "claude", "codex"):
             self.put(os.path.join(mixed, name), "#!/bin/sh\n", 0o755)
         out = _safe_path(mixed, self.tmp)
-        self.assertIsNotNone(proc.find_binary("git", {"PATH": out}))
-        self.assertIsNotNone(proc.find_binary("sh", {"PATH": out}))
+        for kept in ("git", "sh", "sleep", "cat"):
+            self.assertIsNotNone(proc.find_binary(kept, {"PATH": out}), kept)
         self.assertIsNone(proc.find_binary("claude", {"PATH": out}))
         self.assertIsNone(proc.find_binary("codex", {"PATH": out}))
 

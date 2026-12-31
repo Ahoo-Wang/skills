@@ -79,7 +79,7 @@ def _safe_path(path, tmp):
             continue
         if any(os.path.isfile(os.path.join(folder, agent)) for agent in ("claude", "codex")):
             has_tool = False
-            for tool in ("git", "python3", "grep", "sh", "env", "true", "false"):
+            for tool in ("git", "python3", "grep", "sh", "env", "true", "false", "sleep", "cat", "echo", "sed", "awk", "tr", "head", "tail", "wc", "chmod", "rm", "cp", "mv", "mkdir", "ls", "uname", "touch", "date"):
                 target, link = os.path.join(folder, tool), os.path.join(shims, tool)
                 if os.path.isfile(target) and os.access(target, os.X_OK):
                     if not os.path.lexists(link):

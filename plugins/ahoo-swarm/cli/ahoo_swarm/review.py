@@ -29,7 +29,9 @@ MODEL_NAMES = {
     "claude": re.compile(r"claude|opus|sonnet|haiku|fable"), "gemini": re.compile(r"gemini"),
     "openai": re.compile(r"openai|gpt|codex|(?<![a-z0-9])o[1-9](?![a-z0-9])"),
 }
-OTHER_NAMES = re.compile(r"(?<![a-z])(?:glm|deepseek|qwen|kimi|moonshot|minimax|grok|llama|mistral|gemma)")  # what a gateway may put in their place
+OTHER_NAMES = re.compile(
+    r"(?<![a-z])(?:glm|deepseek|qwen|kimi|moonshot|minimax|grok|llama|mistral|gemma|doubao|cohere|command-a|ernie|baichuan|internlm|hunyuan)"
+)  # what a gateway may put in their place
 
 
 @dataclass
@@ -356,17 +358,19 @@ def _ended(done: proc.Result, limits: tuple) -> list:
     }.get(done.ended, [])
 
 
-def family_of(usual: str, model: str | None) -> str:
-    """The family that a run counts for: that of its backend, unless the name of the model that answered clearly speaks for another. What
-    that one has found counts, but it must not pass as the vote of a family that has not looked."""
-    name = (model or "").lower()
-    if OTHER_NAMES.search(name):
-        return "other"
+def _named_families(name: str) -> set:
     tail = name.rsplit("/", 1)[-1]
     named = {family for family, names in MODEL_NAMES.items() if names.search(tail)}
     if not named and "/" in name:
         named = {family for family, names in MODEL_NAMES.items() if names.search(name.rsplit("/", 1)[0])}
-    return "other" if (named - {usual}) else usual
+    return named
+
+
+def family_of(usual: str, model: str | None) -> str:
+    """The family that a run counts for: that of its backend, unless the name of the model that answered clearly speaks for another. What
+    that one has found counts, but it must not pass as the vote of a family that has not looked."""
+    name = (model or "").lower()
+    return "other" if OTHER_NAMES.search(name) or (_named_families(name) - {usual}) else usual
 
 
 def _note_replacements(order: Order, backend, seen: backends.ReadResult, family: str) -> None:
@@ -518,10 +522,13 @@ def _run_of(ledger, token_sha256: str) -> str:
 def host_family(given: str | None, usual: str, model: str | None) -> str:
     """The family of the models of the host: as it was given, unless the name of the model speaks for another, or the usual one when that
     name speaks for it and no other. A critic of the family that has reviewed already must not pass as a second one, so a name that
-    nobody knows stands for none by itself."""
+    nobody knows stands for none by itself; a clearly foreign third-party model records `other` (findings count, no family vote)."""
     if not given and not model:
         raise SwarmError("usage", "pass --host-family or --host-model when importing a host report")
-    named = {family for family, names in MODEL_NAMES.items() if names.search((model or "").lower())}
+    low = (model or "").lower()
+    if OTHER_NAMES.search(low):
+        return "other"
+    named = _named_families(low)
     others = sorted(named - {given})
     if given and others:
         raise SwarmError("usage", "--host-family %s contradicts --host-model %s (%s)" % (given, model, ", ".join(others)))

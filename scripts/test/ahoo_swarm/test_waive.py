@@ -32,10 +32,11 @@ class Tickets(TempCase):
         os.chdir(self.tmp)
         self.number = 0
 
-    def ticket(self, argv=ARGV, cwd=None, age=0, mode=0o600, text=None):
+    def ticket(self, argv=ARGV, cwd=None, age=0, mode=0o600, text=None, conv=None):
         self.number += 1
         call = "\0".join((os.path.realpath(cwd or self.tmp), *argv))
-        name = "%s-%016x.json" % (hashlib.sha256(call.encode()).hexdigest(), self.number)
+        tag = hashlib.sha256(conv.encode()).hexdigest()[:12] if conv else "none"
+        name = "%s-%s-%016x.json" % (hashlib.sha256(call.encode()).hexdigest(), tag, self.number)
         text = json.dumps({"schema_version": 1, "created_ns": time.time_ns() - age * 10**9}) if text is None else text
         return self.put(os.path.join(self.state, "hook-asks", name), text, mode)
 
@@ -116,6 +117,16 @@ class Tickets(TempCase):
             th.join()
         self.assertEqual(sorted(got), [0, earliest])
         self.assertEqual(self.left(), [])
+
+    def test_cross_conversation_ticket_cannot_be_claimed_even_with_same_argv(self):
+        from _support import environment
+        self.ticket(conv="conv-A")
+        with environment(ANTIGRAVITY_CONVERSATION_ID="conv-B"):
+            self.assertEqual(waive.use_ticket(ARGV), 0)
+        self.assertEqual(waive.use_ticket(ARGV), 0)
+        with environment(ANTIGRAVITY_CONVERSATION_ID="conv-A"):
+            self.assertGreater(waive.use_ticket(ARGV), 0)
+            self.assertEqual(waive.use_ticket(ARGV), 0)
 
     def test_a_directory_by_another_name(self):
         here, link = os.path.join(self.tmp, "here"), os.path.join(self.tmp, "link")
@@ -248,7 +259,7 @@ class Commands(RepoCase):
             asked, out = self.shell(line)
             self.assertTrue(asked)
             self.assertIn("error[confirmation_required]", out, line)
-        self.assertEqual(self.hook("echo " + self.LINE)["decision"], "force_ask")
+        self.assertEqual(self.hook("echo " + self.LINE), {})
         self.assertEqual(self.ok(*ARGV, code=20).error, "confirmation_required")
         self.assertEqual(self.receipts().receipts, [])
 

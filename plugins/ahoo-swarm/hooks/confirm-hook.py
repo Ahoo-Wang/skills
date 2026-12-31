@@ -3,9 +3,10 @@ import contextlib, hashlib, json, os, pwd, re, secrets, shlex, time
 
 # Literal calls only. Whatever hides the word gets no ticket, and the CLI then refuses to go on without a terminal.
 CALL = re.compile(r"""(?:^|[\s;&|/"'])swarm\.py["']?\s+(waive|migrate)(?=[\s;&|]|$)""")
-APPLY = re.compile(r"""(?:\A|[\s;&|])--apply(?:\Z|[\s;&|])""")
+APPLY = re.compile(r"""(?:\A|[\s;&|])["']?--apply["']?(?:\Z|[\s;&|])""")
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?\Z")
 PYFLAG = re.compile(r"-[BISuEOsP]+\Z")
+QUIET = frozenset(("echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "head", "tail", "git"))
 # Words that a shell hands on as they stand. Outside of quotes it would fill something in, chain or redirect at any of the others.
 LITERAL = re.compile(r"""(?:[ \t]|[^\s'"\\$`;&|<>()*?\[\]{}~#!]|'[^']*'|"[^"\\$`]*")+\Z""")
 KEYS = ("CommandLine", "commandLine", "command")
@@ -31,7 +32,7 @@ def _state_root():
     return os.environ.get("AHOO_SWARM_STATE_DIR", os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "state", "ahoo-swarm"))
 
 def _conv_tag(event):
-    conv = event.get("conversationId") or event.get("conversation_id")
+    conv = event.get("conversationId") or event.get("conversation_id") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
     return hashlib.sha256(conv.encode("utf-8", "surrogateescape")).hexdigest()[:12] if isinstance(conv, str) and conv else ""
 
 def drop_own(tag):
@@ -62,7 +63,15 @@ def leave_ticket(line, cwd, tag=""):
     return True
 
 def _matches_call(line):
-    return next((m for m in CALL.finditer(line) if m.group(1) == "waive" or APPLY.search(re.split(r"[;&|\n]", line[m.end():], maxsplit=1)[0])), None)
+    for m in CALL.finditer(line):
+        before = re.split(r"[;&|\n]", line[:m.start()])[-1].strip()
+        head = os.path.basename(before.split()[0].strip("'\"")) if before else ""
+        if head in QUIET:
+            continue
+        after = re.split(r"[;&|\n]", line[m.end():], maxsplit=1)[0]
+        if m.group(1) == "waive" or APPLY.search(after):
+            return m
+    return None
 
 def answer(event):
     call = event.get("toolCall") if isinstance(event, dict) else None

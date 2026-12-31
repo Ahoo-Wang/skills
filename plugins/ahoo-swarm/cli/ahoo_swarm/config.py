@@ -142,27 +142,29 @@ def claude_env(env) -> dict:
 
 
 def _host_label(raw: str | None) -> str | None:
-    """Safe host[:port] from a URL (without credentials), or None when malformed or outside the receipt schema pattern."""
+    """Safe host[:port] from a URL (without credentials), sanitized for the frozen receipt destination pattern."""
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
         parsed = urlsplit(raw.strip())
         host, port = (parsed.hostname or "").lower(), parsed.port
     except ValueError:
-        return None
-    label = "%s:%d" % (host, port) if host and port else host
-    return label if label and re.match(r"\A[a-z0-9.:-]+\Z", label) else None
+        return "unknown"
+    if not host:
+        return "unknown"
+    label = "%s:%d" % (host, port) if port else host
+    return re.sub(r"[^a-z0-9.:-]+", "-", label).strip("-") or "unknown"
 
 
 def _is_on(env, key: str) -> bool:
-    return str(env.get(key, "")).strip().lower() in ("1", "true", "yes")
+    return str(env.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
 def destination_for(backend: str, env) -> str:
     """Observational v1 receipt destination label from the child environment; never blocks or leaks credentials."""
     if backend == "codex":
         host = _host_label(env.get("OPENAI_BASE_URL"))
-        if host and host not in ("api.openai.com", "chatgpt.com"):
+        if host and host.split(":")[0] not in ("api.openai.com", "chatgpt.com"):
             return "gateway:" + host
         return "openai:api" if env.get("OPENAI_API_KEY") else "openai:signed-in"
     for key, label in (("CLAUDE_CODE_USE_BEDROCK", "cloud:bedrock"), ("CLAUDE_CODE_USE_VERTEX", "cloud:vertex")):
@@ -170,9 +172,9 @@ def destination_for(backend: str, env) -> str:
             return label
     if _is_on(env, "CLAUDE_CODE_USE_FOUNDRY"):
         res = str(env.get("ANTHROPIC_FOUNDRY_RESOURCE", "")).strip().lower()
-        tag = res if res and re.match(r"\A[a-z0-9.:-]+\Z", res) else _host_label(env.get("ANTHROPIC_FOUNDRY_BASE_URL"))
-        return ("cloud:foundry:" + tag) if tag else "cloud:foundry"
+        tag = re.sub(r"[^a-z0-9.:-]+", "-", res).strip("-") if res else _host_label(env.get("ANTHROPIC_FOUNDRY_BASE_URL"))
+        return ("cloud:foundry:" + tag) if tag and tag != "unknown" else "cloud:foundry"
     host = _host_label(env.get("ANTHROPIC_BASE_URL"))
-    if host and host != "api.anthropic.com":
+    if host and host.split(":")[0] != "api.anthropic.com":
         return "gateway:" + host
     return "anthropic:api" if env.get("ANTHROPIC_API_KEY") else "anthropic:signed-in"

@@ -395,6 +395,36 @@ class RetroTests(sup.RepoCase):
         self.assertEqual(glob["repos_excluded"], 0)
         self.assertGreaterEqual(glob["repos_scanned"], 3)
 
+    def test_cross_window_other_family_codex_review_attributed_to_codex(self):
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+        subj = sup.subject(95, branch="feat/codex-other")
+        # started predates --since 1, review finishes inside --since 1 with family="other"
+        s_body = {
+            "source": "cli", "mode": "blind", "backend": "codex", "destination": "gateway:gate.example.com",
+            "authors": ["claude"], "declared_risk": "high", "effective_risk": "high",
+            "requested_model": None, "requested_effort": "xhigh", "timeout_sec": 2700, "deadline_ns": now,
+            "view_path": "/tmp/v", "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
+        }
+        r_body = {
+            "run_id": "", "source": "cli", "mode": "blind", "reviewed_from": subj["merge_base"], "outcome": "approved",
+            "reasons": [], "family": "other", "observed_model": "openai/deepseek-v4", "observed_effort": "xhigh",
+            "read_evidence": "shell_heuristic", "observed_reads": [],
+            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []},
+            "report": sup.report(), "finding_index": [], "cost_usd": None, "usage": None,
+            "duration_ms": 1000, "cleanup": "confirmed", "log_path": None,
+        }
+        with mock.patch("ahoo_swarm.base.now_ns", return_value=now - 3 * retro.DAY_NS):
+            s_path = store.append("started", subj, s_body)
+        run_id = os.path.basename(s_path).split("-started-")[1].rsplit(".", 1)[0]
+        r_body["run_id"] = run_id
+        with mock.patch("ahoo_swarm.base.now_ns", return_value=now - 1000):
+            store.append("review", subj, r_body)
+        rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(since_days=1), now_ns=now)
+        self.assertIn("codex", rep["backends"])
+        self.assertNotIn("claude", rep["backends"])
+        self.assertEqual(rep["backends"]["codex"]["runs"], 1)
+
     def test_union_window_24h_cutoff_tampered_repo_id_and_global_sync_other_repo(self):
         now = 1_800_000_000 * 10**9
         store = receipts.Store(sup.REPO_ID)

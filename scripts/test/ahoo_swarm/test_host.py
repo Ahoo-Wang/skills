@@ -148,6 +148,9 @@ class Family(TempCase):
             ("openai", "Qwen/QwQ-32B", "other"), ("claude", "Qwen/QwQ-32B", "other"), ("openai", "mistralai/codestral-2508", "other"),
         ):
             self.assertEqual(review.family_of(usual, model), family, (usual, model))
+        self.assertEqual(review.host_family("openai", "gemini", "openai/deepseek-v4"), "other")
+        self.assertEqual(review.host_family(None, "gemini", "Qwen/QwQ-32B"), "other")
+        self.assertRaisesCode("usage", review.host_family, "openai", "gemini", "openai/claude-sonnet-4-5")
 
     def test_nobody_is_taken_for_the_usual_one_without_a_word(self):
         for usual in ("gemini", "claude", "openai"):

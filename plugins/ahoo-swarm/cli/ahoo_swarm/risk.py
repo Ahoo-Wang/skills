@@ -69,7 +69,8 @@ MAGIC = {
     "gif": re.compile(rb"GIF8[79]a"), "webp": re.compile(rb"RIFF.{4}WEBP", re.DOTALL), "ico": re.compile(rb"\x00\x00\x01\x00"),
     "woff": re.compile(rb"wOFF"), "woff2": re.compile(rb"wOF2"),
 }
-SNAPSHOT_DIR = re.compile(r"(?:\A|/)(?:__fixtures__|(?:[^/]*[-_])?(?:snapshots|screenshots)_*)/", re.IGNORECASE)
+SNAPSHOT_DIR = re.compile(r"(?:\A|/)(?:__fixtures__|goldens?|baselines?|referenceimages[^/]*|(?:[^/]*[-_])?(?:snapshots|screenshots)_*)/", re.IGNORECASE)
+PICTURE_TEST_DIR = re.compile(r"(?:\A|/)[^/]*[a-z]Tests?/")
 JVM_LAYOUT = re.compile(r"(?:\A|/)src/([^/]+)/(?:java|kotlin|scala|groovy|resources)/")
 TEST_DIRS = frozenset("test tests __tests__ __mocks__ e2e spec specs fixtures testdata test_data testing".split())
 TEST_DIR_ENDS = (".tests", ".test", "-test", "-tests", "_test", "_tests")
@@ -152,7 +153,7 @@ def is_prose(path: str) -> bool:
 
 def is_picture_path(path: str) -> bool:
     """Whether a path has a known media extension and is neither ruled nor under a test/snapshot path."""
-    return _extension(path) in MAGIC and not (is_ruled(path) or is_test(path) or SNAPSHOT_DIR.search(path.lower()))
+    return _extension(path) in MAGIC and not (is_ruled(path) or is_test(path) or SNAPSHOT_DIR.search(path.lower()) or PICTURE_TEST_DIR.search(path))
 
 
 def is_picture(path: str, data: bytes) -> bool:

@@ -78,6 +78,7 @@ class Rules(unittest.TestCase):
         png = begins["png"]
         for path in ("a", "a.svg", "a.jpg", "a.py", "src/__snapshots__/a.png", "src/__image_snapshots__/login-1-snap.png", "__screenshots__/a.png",
                      "e.spec.ts-snapshots/a.png", "e.spec.ts-screenshots/a.png", "snapshots/login.png", "screenshots/login.png", "__fixtures__/login.png",
+                     "MyAppTests/ReferenceImages_64/LoginTests/testLogin@2x.png", "app/src/androidTest/assets/golden/login.png", "ui/baselines/home.png",
                      "tests/a.png", "fixtures/a.png", "k8s/a.png", ".claude-plugin/logo.png"):
             self.assertFalse(is_picture(path, png), path)
 
