@@ -18,7 +18,7 @@ from ahoo_swarm.base import CLI_DIR, SwarmError, parse_json, say
 from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, waivable, waived_gates
 from ahoo_swarm.receipts import Store
 
-TICKET_NS = 60 * 10**9
+TICKET_NS = 3600 * 10**9
 TTY_SECONDS, TRIES = 120.0, 3
 TTY = "/dev/tty"
 LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"

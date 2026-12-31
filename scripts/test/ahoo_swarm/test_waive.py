@@ -40,11 +40,14 @@ class Tickets(TempCase):
         return os.listdir(os.path.join(self.state, "hook-tickets"))
 
     def test_how_old_it_may_be(self):
-        self.ticket(age=55)
-        self.assertTrue(waive.use_ticket(ARGV))
-        for age in (61, 599, -60):
+        for age in (0, 55, 61, 599, 3590):
             self.ticket(age=age)
-            self.assertFalse(waive.use_ticket(ARGV))
+            self.assertTrue(waive.use_ticket(ARGV), age)
+            self.assertFalse(waive.use_ticket(ARGV), "it is good for one call, however long it would have lasted")
+            self.assertEqual(self.left(), [], age)
+        for age in (3605, 2 * 3600, -60):
+            self.ticket(age=age)
+            self.assertFalse(waive.use_ticket(ARGV), age)
             self.assertEqual(self.left(), [], "what is of no use any more is gone")
 
     def test_the_older_ones_for_the_same_call_go_with_it(self):

@@ -1,6 +1,8 @@
 import sys; sys.dont_write_bytecode = True
 import json
 import os
+import shutil
+import subprocess
 import unittest
 from unittest import mock
 
@@ -12,6 +14,10 @@ from ahoo_swarm.backends.claude import ClaudeBackend, is_same_model, merge, norm
 
 TOKEN = "0" * 32
 MODEL = "claude-opus-5-6"
+# From a run of Claude Code 2.1.358 with --no-session-persistence. Every event names the first of these ids, and the results that were
+# too long lay below the second, which nothing else names. The path here is a made-up one; the words around it are as they came.
+NAMED, LAID = "4593fe4a-e61f-4af8-a052-2d40d5b2648b", "53e6c321-a576-45d1-b041-87500c8388d6"
+PERSISTED = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\n%s\n...\n</persisted-output>"
 
 
 def change(path="src/a.py", status="M", patch="diffs/0001.patch", patch_lines=10, head=30, base=20, reason=None, mode=False):
@@ -21,13 +27,15 @@ def change(path="src/a.py", status="M", patch="diffs/0001.patch", patch_lines=10
 class Stream(TempCase):
     """Events as Claude Code writes them, and what they come to."""
 
+    session = "s"
+
     def setUp(self):
         super().setUp()
         self.view = os.path.join(self.tmp, "view")
         self.events, self.count = [], 0
 
     def add(self, kind, message=None, **more):
-        self.events.append(dict({"type": kind, "session_id": "s"}, **({"message": message} if message else {}), **more))
+        self.events.append(dict({"type": kind, "session_id": self.session},**({"message": message} if message else {}), **more))
 
     def start(self, **more):
         self.add("system", subtype="init", **dict({"tools": ["Read", "Grep", "Glob", "StructuredOutput"], "mcp_servers": [], "model": MODEL}, **more))
@@ -291,17 +299,41 @@ class Spilled(Stream):
         super().setUp()
         self.folder = os.environ["CLAUDE_CONFIG_DIR"]
         self.projects = os.path.join(self.folder, "projects")
-        self.own = os.path.join(self.projects, "-view", "s", "tool-results")
+        self.slug = claude._slug(self.view)
+        self.own = os.path.join(self.projects, self.slug, "s", "tool-results")
         self.place = self.spill(self.own, "toolu_abc123.txt")
 
     def spill(self, *parts):
         return self.put(os.path.join(*parts), "1\tx\n")
 
-    def look(self, place, name="Read", key="file_path"):
-        """The problems of a run that has read everything, and has used one tool besides."""
+    def laid(self, name="toolu_big.txt"):
+        """Where a session without persistence puts a result: below an id that no event names."""
+        return os.path.join(self.projects, self.slug, LAID, "tool-results", name)
+
+    def steps(self, place):
+        """Every directory from that of Claude Code down to a place, and the place."""
+        found = [self.folder]
+        for part in os.path.relpath(place, self.folder).split("/"):
+            found.append(os.path.join(found[-1], part))
+        return found
+
+    def says(self, text, use=None, error=False, **event):
+        """Something to do before a look: a call gives this back, in an event that has these keys."""
+        def act():
+            self.give(use or self.use("Grep", pattern="x"), text, error=error)
+            self.events[-1].update(event)
+        return act
+
+    def announced(self, place, **more):
+        return self.says(PERSISTED % (place, "x"), **more)
+
+    def look(self, place, name="Read", key="file_path", before=()):
+        """The problems of a run that has read everything, and has used one tool besides, after what was done `before`."""
         self.events = []
         self.start()
         self.read("diffs/0001.patch")
+        for act in before:
+            act()
         self.give(self.use(name, **{key: place}), "1\tx")
         self.end()
         return self.codes()
@@ -322,8 +354,113 @@ class Spilled(Stream):
             self.assertEqual((seen.asked, seen.outside, seen.escaped), ({}, {}, []), name)
             self.assertEqual((seen.read, list(seen.ranges)), ({"diffs/0001.patch"}, ["diffs/0001.patch"]), name)
 
+    def test_the_name_that_a_directory_gets(self):
+        for root, name in (("/private/var/folders/1x/T/ahoo-swarm-view-a_b.c", "-private-var-folders-1x-T-ahoo-swarm-view-a-b-c"),
+                           ("/none/\u00fc x/", "-none---x")):
+            self.assertEqual(claude._slug(root), name)
+        os.symlink(self.view, os.path.join(self.tmp, "link"))
+        self.assertEqual(claude._slug(os.path.join(self.tmp, "link")), self.slug, "Claude Code sees where it really is")
+
+    def test_a_run_without_persistence(self):
+        """The events name one id and the directory another, and what was laid aside is gone by the time that anybody looks."""
+        self.session, place = NAMED, self.spill(self.laid())
+        said = [self.announced(place)]
+        self.assertEqual(self.look(place, before=said), [], "it is still there")
+        self.assertEqual(self.look(place), ["isolation_violation"], "it is there, and nobody has said whose it is")
+        for step in reversed(self.steps(place)[1:]):
+            (os.unlink if os.path.isfile(step) else shutil.rmtree)(step)
+            self.assertEqual(self.look(place, before=said), [], step)
+            self.assertEqual(self.result().reads, [{"path": "diffs/0001.patch", "ranges": [[1, 10]]}], "it is no evidence")
+            self.assertEqual(self.look(place), ["isolation_violation"], step)
+        shutil.rmtree(self.folder)
+        self.assertEqual(self.look(place, before=said), ["isolation_violation"], "there is no Claude Code here")
+
+    def test_one_below_its_own_id_that_is_gone(self):
+        gone = os.path.join(self.own, "toolu_gone.txt")
+        self.assertEqual(self.look(gone), ["isolation_violation"])
+        self.assertEqual(self.look(gone, before=[self.announced(self.place)]), ["isolation_violation"], "that was another one")
+        self.assertEqual(self.look(gone, before=[self.announced(gone)]), [])
+
+    def test_an_announcement_in_other_words(self):
+        place = self.laid()
+        names = (place, claude._plain(place), place.replace("/tool-results/", "//tool-results/./"))
+        for said in names:
+            for asked in (*names, "~/.claude/projects/%s/%s/tool-results/toolu_big.txt" % (self.slug, LAID)):
+                self.assertEqual(self.look(asked, before=[self.announced(said)]), [], (said, asked))
+        blocks = [{"type": "text", "text": PERSISTED % (place, "x")}]
+        self.assertEqual(self.look(place, before=[self.says(blocks)]), [])
+        self.assertEqual(self.look(place, before=[self.announced(place, session_id=" s ")]), [])
+        self.assertEqual(self.look(place, before=[self.announced(place), self.announced(self.laid("toolu_next.txt"))]), [], "both count")
+
+    def test_what_is_no_announcement(self):
+        place, other, head = self.laid(), self.laid("toolu_other.txt"), "<persisted-output>\nOutput too large (20.6KB)."
+        acts = {
+            "an error": self.announced(place, error=True),
+            "a call that nobody made": self.announced(place, use="toolu_nobody"),
+            "another session": self.announced(place, session_id="other"),
+            "the id of the directory": self.announced(place, session_id=LAID),
+            "no session": self.announced(place, session_id=None),
+            "another file": self.announced(other),
+            "one within the preview of another file": self.says(PERSISTED % (other, PERSISTED % (place, "x"))),
+            "words in the preview": self.says(head + "\n\nPreview (first 2KB):\nFull output saved to: %s\n" % place),
+            "words behind an empty line": self.says("<persisted-output>\n\nOutput too large (20.6KB). Full output saved to: %s\n" % place),
+            "a line of a file": self.says("     1\t" + PERSISTED % (place, "x")),
+            "behind other text": self.says("x\n" + PERSISTED % (place, "x")),
+            "without the mark": self.says("Output too large (20.6KB). Full output saved to: %s\n" % place),
+            "a path with more behind it": self.announced(place + " or so"),
+            "a path from here": self.announced(os.path.relpath(place, self.view)),
+            "a path that goes up": self.announced(self.laid("../tool-results/toolu_big.txt")),
+            "nothing": self.says(""),
+        }
+        for is_there in (False, True):
+            if is_there:
+                self.spill(place)
+            for why, act in acts.items():
+                self.assertEqual(self.look(place, before=[act]), ["isolation_violation"], (why, is_there))
+            self.look(place)
+            self.events.pop()
+            self.announced(place)()
+            self.end()
+            self.assertEqual(self.codes(), ["isolation_violation"], "it was said only after the look")
+            self.assertEqual(self.look(place, before=[self.announced(place)]), [], is_there)
+
+    def test_a_link_on_what_is_left_of_the_way_is_refused(self):
+        place, away = self.spill(self.laid()), os.path.join(self.tmp, "away")
+        said, steps = [self.announced(place)], self.steps(place)
+        for is_there in (True, False):
+            if not is_there:
+                os.unlink(place)
+            for step in steps[:-1]:
+                os.rename(step, away)
+                os.symlink(away, step)
+                self.assertEqual(self.look(place, before=said), ["isolation_violation"], (step, is_there))
+                os.unlink(step)
+                os.rename(away, step)
+            self.assertEqual(self.look(place, before=said), [], is_there)
+        os.symlink(os.path.join(self.tmp, "nowhere"), place)
+        self.assertEqual(self.look(place, before=said), ["isolation_violation"], "a link that leads nowhere is one too")
+        os.unlink(place)
+        os.mkdir(place)
+        self.assertEqual(self.look(place, before=said), ["isolation_violation"], "a directory")
+        os.rmdir(place)
+        os.rmdir(steps[-2])
+        self.put(steps[-2], "x")
+        self.assertEqual(self.look(place, before=said), ["isolation_violation"], "a file on the way")
+
+    def test_what_cannot_be_looked_at_does_not_count_as_gone(self):
+        place, real = self.spill(self.laid()), os.lstat
+
+        def refuse(path, **more):
+            if path == place:
+                raise PermissionError(13, "Permission denied", path)
+            return real(path, **more)
+
+        with mock.patch.object(os, "lstat", refuse):
+            self.assertEqual(self.look(place, before=[self.announced(place)]), ["isolation_violation"])
+        self.assertEqual(self.look(place, before=[self.announced(place)]), [])
+
     def test_the_same_place_in_other_words(self):
-        self.assertEqual(self.look("~/.claude/projects/-view/s/tool-results/toolu_abc123.txt"), [])
+        self.assertEqual(self.look("~/.claude/projects/%s/s/tool-results/toolu_abc123.txt" % self.slug), [])
         for folder in (self.folder, self.folder + "/", claude._plain(self.folder)):  # a Mac has two names for a temporary directory
             with environment(CLAUDE_CONFIG_DIR=folder):
                 for place in (self.place, claude._plain(self.place)):
@@ -337,7 +474,7 @@ class Spilled(Stream):
                 self.assertEqual(self.look(self.place), ["isolation_violation"], folder)
 
     def test_the_session_is_the_first_that_is_named(self):
-        other = self.spill(self.projects, "-view", "other", "tool-results", "toolu_abc123.txt")
+        other = self.spill(self.projects, self.slug, "other", "tool-results", "toolu_abc123.txt")
         for later in (None, "other"):
             for place, codes in ((self.place, []), (other, ["isolation_violation"])):
                 self.look(place)
@@ -355,21 +492,27 @@ class Spilled(Stream):
             del event["session_id"]
         self.assertEqual(self.codes(), ["isolation_violation"])
         for name in (None, "", ".", "..", "s/", "../s", "s\n", "[s]"):
-            self.assertFalse(claude._own_output(self.place, name), repr(name))
-        self.assertTrue(claude._own_output(self.place, "s"))
+            self.assertFalse(claude._own_output(self.place, name, self.view), repr(name))
+        self.assertTrue(claude._own_output(self.place, "s", self.view))
 
     def test_what_else_lies_there_stays_outside(self):
-        name = "toolu_abc123.txt"
+        """Nor does it help to announce it."""
+        name, slug = "toolu_abc123.txt", self.slug
         for parts in (
-            ("projects", "-view", "other", "tool-results", name), ("projects", "-view", "s.jsonl"), ("settings.json",),
-            ("projects", "s", "tool-results", name), ("projects", "-view", "s", name), ("projects", "-view", "tool-results", name),
-            ("projects", "-view", "s", "tool-results", "more", name), ("projects", "a", "-view", "s", "tool-results", name),
-            ("projects", "-view", "s", "tool-results2", name), ("projects2", "-view", "s", "tool-results", name),
-            ("projects", "-view", "s", "tool-results", "s.jsonl"), ("projects", "-view", "s", "tool-results", "toolu_abc123"),
-            ("projects", "-view", "s", "tool-results", ".txt"), ("projects", "-view", "s", "tool-results", "a.b.txt"),
-            ("projects", "-view", "s", "tool-results", "a.txt.sh"), ("projects", "-view", "s", "tool-results", "a b.txt"),
+            ("projects", "-other-project", "s", "tool-results", name), ("projects", slug + "-", "s", "tool-results", name),
+            ("projects", slug[1:], "s", "tool-results", name), ("projects", "-other-project", LAID, "tool-results", name),
+            ("projects", slug, "s.jsonl"), ("settings.json",),
+            ("projects", "s", "tool-results", name), ("projects", slug, "s", name), ("projects", slug, "tool-results", name),
+            ("projects", slug, "s", "tool-results", "more", name), ("projects", "a", slug, "s", "tool-results", name),
+            ("projects", slug, "s", "tool-results2", name), ("projects2", slug, "s", "tool-results", name),
+            ("projects", slug, "s", "tool-results", "s.jsonl"), ("projects", slug, "s", "tool-results", "toolu_abc123"),
+            ("projects", slug, "s", "tool-results", ".txt"), ("projects", slug, "s", "tool-results", "a.b.txt"),
+            ("projects", slug, "s", "tool-results", "a.txt.sh"), ("projects", slug, "s", "tool-results", "a b.txt"),
+            ("projects", slug, "a b", "tool-results", name),
         ):
-            self.assertEqual(self.look(self.spill(self.folder, *parts)), ["isolation_violation"], parts)
+            place = self.spill(self.folder, *parts)
+            for before in ((), (self.announced(place),)):
+                self.assertEqual(self.look(place, before=before), ["isolation_violation"], (parts, len(before)))
 
     def test_what_is_no_file(self):
         os.mkdir(os.path.join(self.own, "toolu_folder.txt"))
@@ -379,13 +522,12 @@ class Spilled(Stream):
     def test_a_way_that_goes_up_is_refused_wherever_it_ends(self):
         self.spill(self.folder, "settings.json")
         for place in (self.own + "/../../settings.json", self.own + "/../../../../settings.json", self.own + "/../tool-results/toolu_abc123.txt",
-                      "~/.claude/projects/../projects/-view/s/tool-results/toolu_abc123.txt", os.path.relpath(self.place, self.view)):
-            self.assertEqual(self.look(place), ["isolation_violation"], place)
+                      "~/.claude/projects/../projects/%s/s/tool-results/toolu_abc123.txt" % self.slug, os.path.relpath(self.place, self.view)):
+            for before in ((), (self.announced(place), self.announced(self.place))):
+                self.assertEqual(self.look(place, before=before), ["isolation_violation"], (place, len(before)))
 
     def test_a_link_at_any_step_is_refused(self):
-        steps = [self.folder]
-        for part in os.path.relpath(self.place, self.folder).split("/"):
-            steps.append(os.path.join(steps[-1], part))
+        steps = self.steps(self.place)
         self.assertEqual((len(steps), steps[-1]), (6, self.place))
         away = os.path.join(self.tmp, "away")
         for step in steps:
@@ -405,10 +547,12 @@ class Spilled(Stream):
             os.unlink(evil)
 
     def test_no_other_tool_may_look_there(self):
-        for name, key, place in (("Grep", "path", self.place), ("Grep", "path", self.own), ("Grep", "glob", self.place),
-                                 ("Glob", "path", self.own), ("Glob", "path", self.place), ("Glob", "pattern", self.own + "/*"),
-                                 ("Edit", "file_path", self.place), ("Write", "file_path", self.place)):
-            self.assertEqual(self.look(place, name, key), ["isolation_violation"], (name, key))
+        for file, before in ((self.place, ()), (self.place, (self.announced(self.place),)), (self.laid(), (self.announced(self.laid()),))):
+            folder = os.path.dirname(file)
+            for name, key, place in (("Grep", "path", file), ("Grep", "path", folder), ("Grep", "glob", file),
+                                     ("Glob", "path", folder), ("Glob", "path", file), ("Glob", "pattern", folder + "/*"),
+                                     ("Edit", "file_path", file), ("Write", "file_path", file)):
+                self.assertEqual(self.look(place, name, key, before), ["isolation_violation"], (name, key, file, len(before)))
 
 
 class Answers(Stream):
@@ -642,6 +786,21 @@ class Fake(Launch):
         found = ClaudeBackend().probe(settings, routing, self.tmp)
         self.assertEqual((found.version, found.facts), ("2.1.358", {
             "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}))
+
+    def test_a_spilled_result_that_is_gone_when_its_run_has_ended(self):
+        """The events are looked at only then. What was read back is known to be the run's own by what the run was told, or not at all."""
+        view = os.path.join(self.tmp, "view")
+        self.put("view/index.json", json.dumps({"view_token": TOKEN, "changed": [{"path": "src/a.py", "patch": "diffs/0001.patch"}]}))
+        self.put("view/diffs/0001.patch", "x\n" * 10)
+        request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
+        for is_announced, codes in ((True, []), (False, ["isolation_violation"])):
+            settings, routing = self.fake(session_id=NAMED, spill={"folder": LAID, "announced": is_announced})
+            spec = ClaudeBackend().launch(request, settings, routing)
+            done = subprocess.run(spec.argv, cwd=spec.cwd, env=spec.env, input=spec.stdin, stdout=subprocess.PIPE, check=True)
+            self.assertEqual(os.listdir(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", claude._slug(view))), [], "it is gone")
+            found = ClaudeBackend().read(done.stdout.splitlines(True), ViewIndex(view, TOKEN, (change(),)), request)
+            self.assertEqual([code for code, _ in found.problems], codes, is_announced)
+            self.assertEqual(found.reads, [{"path": "diffs/0001.patch", "ranges": [[1, 10]]}])
 
     def test_who_is_not_signed_in_with_anthropic(self):
         for auth in ({"loggedIn": False}, {"apiProvider": "bedrock"}, {"loggedIn": "yes"}):

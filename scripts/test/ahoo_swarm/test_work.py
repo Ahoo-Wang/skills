@@ -2,6 +2,7 @@ import sys; sys.dont_write_bytecode = True
 import contextlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -12,7 +13,7 @@ from unittest import mock
 import _support as sup
 
 FAKE_WORK_CLAUDE = """#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
@@ -53,6 +54,22 @@ for place in SCEN.get("reads", []):
     emit({"type": "user", "session_id": sid, "message": {
         "role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_" + place, "is_error": False, "content": "x"}],
     }})
+
+spill = SCEN.get("spill")  # a result that is too long lies in a file, and is read back from there
+if spill:
+    own = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub("[^A-Za-z0-9]", "-", os.getcwd()), spill["folder"])
+    place = os.path.join(own, "tool-results", "toolu_big.txt")
+    os.makedirs(os.path.dirname(place), exist_ok=True)
+    open(place, "w").close()
+    said = "<persisted-output>\\nOutput too large (20.6KB). Full output saved to: %s\\n\\nPreview (first 2KB):\\nx" % place
+    for tid, name, given, text in (("tu_big", "Grep", {"pattern": "x"}, said if spill["announced"] else "x"), ("tu_back", "Read", {"file_path": place}, "x")):
+        emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+            "id": "msg_" + tid, "role": "assistant", "model": MODEL, "usage": SPENT,
+            "content": [{"type": "tool_use", "id": tid, "name": name, "input": given}],
+        }})
+        emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]}})
+    if not spill["stays"]:
+        shutil.rmtree(own)
 
 for rel, content in SCEN.get("writes", {}).items():
     full = os.path.join(os.getcwd(), rel)
@@ -1108,15 +1125,23 @@ class WorkTests(sup.RepoCase):
 
     def test_a_spilled_result_of_the_own_session_may_be_read_back_in_both_kinds_of_work(self):
         self.trust()
-        projects = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x")
         contract = self.put("c-spill.json", json.dumps({"allowed_paths": ["src/"]}))
         prompt = self.put("p-spill.md", "Work.")
-        for session, error in (("sess-impl-001", None), ("sess-other", "isolation_violation")):
-            place = self.put(os.path.join(projects, session, "tool-results", "toolu_abc123.txt"), "x\n")
-            self.fake_work_claude(reads=[place])
+        place = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x", "sess-impl-001", "tool-results", "toolu_abc123.txt")
+        own, unnamed, wrong = "sess-impl-001", "53e6c321-a576-45d1-b041-87500c8388d6", "isolation_violation"
+        for scenario, error in (
+            ({"spill": {"folder": own, "announced": False, "stays": True}}, None),
+            ({"spill": {"folder": own, "announced": True, "stays": False}}, None),
+            ({"spill": {"folder": unnamed, "announced": True, "stays": True}}, None),
+            ({"spill": {"folder": unnamed, "announced": True, "stays": False}}, None),  # as architect has it, without persistence
+            ({"spill": {"folder": own, "announced": False, "stays": False}}, wrong),
+            ({"spill": {"folder": unnamed, "announced": False, "stays": True}}, wrong),
+            ({"reads": [self.put(place, "x\n")]}, wrong),  # of another project, whose session has the same name
+        ):
+            self.fake_work_claude(**scenario)
             for command in (("architect", "--prompt", prompt, "--base", "main"), ("implement", "--contract", contract, "--prompt", prompt)):
                 ran = self.swarm(*command)
-                self.assertEqual((ran.code, ran.error), (70 if error else 0, error), (command[0], str(ran)))
+                self.assertEqual((ran.code, ran.error), (70 if error else 0, error), (command[0], scenario, str(ran)))
 
 
 class SpilledTests(sup.TempCase):
@@ -1127,23 +1152,26 @@ class SpilledTests(sup.TempCase):
         self.root = os.path.join(self.tmp, "root")
         os.mkdir(self.root)
         self.folder = os.environ["CLAUDE_CONFIG_DIR"]
-        self.own = os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results")
+        from ahoo_swarm.backends import claude
+        self.project = os.path.join(self.folder, "projects", claude._slug(self.root))
+        self.own = os.path.join(self.project, "sess-1", "tool-results")
         self.place = self.put(os.path.join(self.own, "toolu_abc123.txt"), "x\n")
 
-    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1"):
-        """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it."""
-        found = self.problems(place, name, key, session, later)
+    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1", said=None):
+        """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it, and `said` is
+        what a call before that one gave back."""
+        found = self.problems(place, name, key, session, later, said)
         self.assertLessEqual({code for code, _ in found}, {"isolation_violation"})
         return [text for _, text in found]
 
-    def problems(self, place, name, key, session, later):
+    def problems(self, place, name, key, session, later, said):
         from ahoo_swarm import work
         seen = work._WorkStream(self.root, frozenset(work.IMPLEMENT_TOOLS))
-        for sid, event in (
-            (session, {"type": "system", "subtype": "init", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []}),
-            (later, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": {key: place}}]}}),
-            (later, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}),
-        ):
+        events = [(session, {"type": "system", "subtype": "init", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []})]
+        for use, tool, given, text in (("t0", "Grep", {"pattern": "x"}, said or "x"), ("t1", name, {key: place}, "x")):
+            events += [(later, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": use, "name": tool, "input": given}]}}),
+                       (later, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use, "content": text}]}})]
+        for sid, event in events:
             seen.add(json.dumps(dict(event, **({"session_id": sid} if sid else {}))).encode())
         seen.finalize_pending_writes()
         return work._isolation_problems(seen, True)
@@ -1155,19 +1183,41 @@ class SpilledTests(sup.TempCase):
     def test_its_own_may_be_read(self):
         for name in ("toolu_abc123.txt", "b07y2j12.txt", "out_1.json"):
             self.assertEqual(self.isolation(self.put(os.path.join(self.own, name), "x\n")), [], name)
-        self.assertEqual(self.isolation("~/.claude/projects/-root/sess-1/tool-results/toolu_abc123.txt"), [])
+        self.assertEqual(self.isolation("~/.claude/projects/%s/sess-1/tool-results/toolu_abc123.txt" % os.path.basename(self.project)), [])
         self.assertEqual(self.isolation(self.place, later=None), [], "only the init event names the session")
+
+    def test_one_that_was_announced_may_lie_elsewhere_and_be_gone(self):
+        """Without persistence it is below an id that no event names, and goes with the process. The events are read only after that."""
+        folder = os.path.join(self.project, "53e6c321-a576-45d1-b041-87500c8388d6")
+        place = self.put(os.path.join(folder, "tool-results", "toolu_big.txt"), "x\n")
+        said = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\nx" % place
+        for is_there in (True, False):
+            if not is_there:
+                shutil.rmtree(folder)
+            self.assertEqual(self.isolation(place, said=said), [], is_there)
+            self.assertEscapes(place)
+            for text in ("x\n" + said, said.replace(".txt\n", ".json\n"), said.replace(".txt\n", ".json\n") + "\n" + said):
+                self.assertEscapes(place, said=text)
+            for later in ("sess-2", None):
+                self.assertEscapes(place, said=said, later=later)
+            for name, key, where in (("Grep", "path", place), ("Glob", "path", folder), ("Glob", "pattern", folder + "/**")):
+                self.assertEscapes(where, name=name, key=key, said=said)
+            for name in ("Edit", "Write"):
+                self.assertEscapes(place, kind="write", name=name, said=said)
+        os.symlink(self.tmp, folder)
+        self.assertEscapes(place, said=said)
 
     def test_what_belongs_to_nobody_or_to_another_session(self):
         self.assertEscapes(self.place, session=None, later=None)
         self.assertEscapes(self.place, session="sess-2", later="sess-2")
         for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-1.jsonl",), ("sess-1", "toolu_abc123.txt"),
                       ("sess-1", "tool-results", "more", "toolu_abc123.txt"), ("sess-1", "tool-results", "sess-1.jsonl")):
-            self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", *parts), "x\n"))
+            self.assertEscapes(self.put(os.path.join(self.project, *parts), "x\n"))
+        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results", "toolu_abc123.txt"), "x\n"))
 
     def test_a_later_event_does_not_make_it_another_session(self):
         """The first event says whose files these are. One that names another session opens nothing of that one."""
-        other = self.put(os.path.join(self.folder, "projects", "-root", "sess-2", "tool-results", "toolu_abc123.txt"), "x\n")
+        other = self.put(os.path.join(self.project, "sess-2", "tool-results", "toolu_abc123.txt"), "x\n")
         self.assertEscapes(other, later="sess-2")
         self.assertEqual(self.isolation(self.place, later="sess-2"), [])
 

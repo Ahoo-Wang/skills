@@ -127,6 +127,7 @@ class _WorkStream:
         self.texts: list = []
         self.outside: dict = {}
         self.escaped: list = []
+        self.spills = claude_backend._Spills()
         self.pending_writes: dict = {}
         self.written_outside: list = []
         self.written_paths: set = set()
@@ -182,6 +183,7 @@ class _WorkStream:
     def _tool_use(self, block: dict) -> None:
         name = str(block.get("name"))
         self.tools.add(name)
+        self.spills.asked(block.get("id"))
         given = block["input"] if isinstance(block.get("input"), dict) else {}
         if name in ("Edit", "Write"):
             target = given.get("file_path")
@@ -193,7 +195,7 @@ class _WorkStream:
             else:
                 self._record_write(ok, payload)
         else:
-            stray = claude_backend._stray(name, given, self.root, session_id=self.session_id)
+            stray = claude_backend._stray(name, given, self.root, session_id=self.session_id, announced=self.spills.paths)
             if stray:
                 self.outside[block.get("id")] = "%s %s" % (name, stray)
 
@@ -201,6 +203,7 @@ class _WorkStream:
         blocks = event["message"].get("content")
         for block in blocks if isinstance(blocks, list) else ():
             if isinstance(block, dict) and block.get("type") == "tool_result":
+                self.spills.told(self.session_id, event, block, self.root)
                 tid = block.get("tool_use_id")
                 outside = self.outside.pop(tid, None)
                 if outside and not block.get("is_error"):
