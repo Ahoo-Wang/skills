@@ -333,9 +333,9 @@ def _build_claude_argv(binary: str, tools: tuple, wanted: _Wanted, *, resume_ses
     return argv
 
 
-def _checked_ledger(store: receipts.Store) -> receipts.Ledger:
+def _checked_ledger(store: receipts.Store, is_locked: bool = False) -> receipts.Ledger:
     """The receipts, unless some of them cannot be read or the user has said that nothing of this repository may go to Claude Code."""
-    ledger = store.load()
+    ledger = store._load_unlocked() if is_locked else store.load()
     if ledger.corrupt:
         raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
     policy.check_not_revoked(ledger.receipts, "claude")
@@ -402,6 +402,7 @@ def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
 def _running(store: receipts.Store, run_id: str):
     """For as long as this goes on active_runs() counts the run. The receipts are locked only while it begins."""
     with store.locked():
+        _checked_ledger(store, is_locked=True)  # while all was made ready, the user may have said no, and below the lock nobody can any more
         run = store.begin(run_id)
     try:
         yield
@@ -503,9 +504,8 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
             place = {key: subject.data[key] for key in place}  # the state that is in the snapshot
         prompt_text = _architect_prompt(inputs, has_diff=subject is not None, mode=order.mode)
         argv, env = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, wanted, read_only=True), claude_backend.child_env()
-        _checked_ledger(store)  # while all was made ready, the user may have said no
-        log = _WorkLog(store.log_path(run_id), "architect")
-        with _running(store, run_id):
+        with _running(store, run_id):  # first, for a run that is not let in must not leave an empty log
+            log = _WorkLog(store.log_path(run_id), "architect")
             done = proc.stream(argv, index.root, env, log, limits[0], data=prompt_text.encode("utf-8"), idle_sec=limits[1])
         seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
         problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(seen, done, limits, "architect", wanted)
@@ -920,7 +920,6 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     pre_state = _prove_red(repo, contract, order, pre_state, bool(order.continue_run or (orphans and order.recover_crashed)))
     wanted, run_id, env = _wanted(order, settings["claude"]), base.new_id("i"), claude_backend.child_env()
     argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, wanted, resume_session=resume_session)
-    _checked_ledger(store)  # while all was made ready, the user may have said no
     with _running(store, run_id):  # first, for a run that is not let in must not leave a start record as if it had crashed
         # Then its branch, with a design or without, so that no receipt is ever there without it. Should this fail, nothing was spent.
         work_ops.save_impl_link(store, run_id, gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None, wt_id, base.now_ns())

@@ -5,7 +5,7 @@ from _support import History, RepoCase, subject
 
 from ahoo_swarm.policy import Lineage, Situation
 from ahoo_swarm.risk import (
-    MAX_ALLOWED, Change, broad_contract, diff_risk_floor, glob_regex, is_picture, is_prod_rule, is_production, is_prose, is_ruled,
+    MAX_ALLOWED, Change, broad_contract, diff_risk_floor, glob_regex, is_picture, is_picture_path, is_prod_rule, is_production, is_prose, is_ruled,
 )
 
 
@@ -85,6 +85,13 @@ class Rules(unittest.TestCase):
                      "MyAppTests/ReferenceImages_64/LoginTests/testLogin@2x.png", "app/src/androidTest/assets/golden/login.png", "ui/baselines/home.png",
                      "tests/a.png", "fixtures/a.png", "k8s/a.png", ".claude-plugin/logo.png"):
             self.assertFalse(is_picture(path, png), path)
+
+    def test_a_picture_in_the_tests_of_an_app(self):
+        """Xcode names them AppTests and AppUITests, so before the word there may be a small letter or an abbreviation."""
+        for path in ("MyAppUITests/Resources/expected.png", "UITests/expected.png", "ios/MyAppUITests/expected.png", "AppTests/expected.png", "AppTest/a.png"):
+            self.assertFalse(is_picture_path(path), path)
+        for path in ("contests/banner.png", "assets/latests/banner.png", "assets/UITests.png"):
+            self.assertTrue(is_picture_path(path), path)
 
     def test_modes_and_what_is_no_text(self):
         self.assertEqual(reasons(change("a", old="100644", new="120000", status="T")), {"special_mode"})

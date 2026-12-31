@@ -12,7 +12,7 @@ from unittest import mock
 
 from _support import RepoCase, clean_env
 
-from ahoo_swarm import gitio, view
+from ahoo_swarm import gitio, leak, view
 
 LIMITS = {"view_max_files": 20000, "view_max_total_mb": 200}
 PICTURE = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
@@ -505,6 +505,35 @@ class Screened(ViewCase):
         self.assertEqual(self.gaps(material=False), {"docker-compose.yml": "withheld"})
         self.assertIn("docker/postgres/init.sql", self.files())
         self.assertIn("docker-compose.yml", said)
+
+    def test_short_password_copied_out_of_a_withheld_file_blocks_with_its_fingerprint(self):
+        short, weak = "Ab12" + "Cd34", "postgres"
+        self.on_target({"conf/app.properties": "# db\ndb.password=%s\n" % short, "conf/dev.properties": "db.password = %s\n" % weak})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", {"src/db.py": "# connect to postgres\n"})
+        said = self.screen(inputs={"prompt.md": b"Which password does postgres have?\n"})
+        self.assertEqual(self.gaps(material=False), {"conf/app.properties": "withheld", "conf/dev.properties": "withheld"})
+        self.assertNotIn(short, said)
+
+        def check(value, origin, place, inputs=None):
+            told, found = io.StringIO(), self.export(inputs=inputs)
+            names = [entry.path for entry in gitio.list_tree(self.repo, "HEAD")]
+            with contextlib.redirect_stderr(told):
+                self.assertRaisesCode("pre_disclosure_secret", view.screen, self.root, names, {c.path for c in found.changed})
+            fingerprint = leak.Hit("gradle_credential", origin, 0, value).fingerprint
+            self.assertRegex(told.getvalue(), r"gradle_credential %s:\d value=\S+ fingerprint=%s\n" % (origin, fingerprint))
+            self.assertIn("recognized_secret %s:0" % place, told.getvalue())
+            self.assertNotIn(value, told.getvalue())
+
+        app, dev = "conf/app.properties", "conf/dev.properties"
+        check(short, app, "inputs/prompt.md", {"prompt.md": b"It signs in with Ab12Cd34, does it not?\n"})
+        check(short, app, "inputs/prompt.md", {"prompt.md": b"The settings:\ndb.password=Ab12Cd34\n"})
+        check(short, app, "<redacted>", {"attach-1/%s.txt" % short: b"notes\n"})
+        check(weak, dev, "inputs/prompt.md", {"prompt.md": b"It has `db.password = postgres` in it.\n"})
+        for path, data, place in (("src/conn.py", "connect('%s')\n" % short, "src/conn.py"), ("src/%s.bin" % short, b"\0\1", "<redacted>")):
+            self.commit("copy", {path: data})
+            check(short, app, place)
+            self.commit("away", {path: None})
 
 
 class Paths(ViewCase):

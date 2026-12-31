@@ -304,6 +304,20 @@ class AlignTests(sup.RepoCase):
             self.refused("config_invalid")
         self.assertEqual(self.calls(), [])
 
+    def test_a_state_directory_in_the_repository_stops_it(self):
+        """Its own lock and log would count as a change of the worktree, after the turn was paid for. What git does not show is no change."""
+        self.fake()
+        state = os.path.join(self.repo, "state")
+        with sup.environment(AHOO_SWARM_STATE_DIR=state):
+            error, _ = self.refused("config_invalid")
+            self.assertIn("place AHOO_SWARM_STATE_DIR outside the repository", str(error))
+            self.assertEqual((self.calls(), os.path.exists(state)), ([], False), "nothing was sent, and nothing was made")
+            self.put(os.path.join(self.repo, ".git", "info", "exclude"), "state/\n")
+            self.assertEqual(self.align().outcome, "ok")
+        with sup.environment(AHOO_SWARM_STATE_DIR=os.path.join(self.repo, ".git", "swarm")):
+            self.assertEqual(self.align().outcome, "ok")
+        self.assertEqual(len(self.calls()), 2)
+
     # What stays
 
     def test_a_turn_leaves_a_log_and_no_receipt(self):

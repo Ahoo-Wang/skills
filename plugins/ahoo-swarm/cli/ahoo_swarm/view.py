@@ -399,11 +399,31 @@ SPECIFIC_RULES = frozenset((
 CHAR_CLASSES = (re.compile(r"[a-z]"), re.compile(r"[A-Z]"), re.compile(r"[0-9]"), re.compile(r"[^A-Za-z0-9]"))
 
 
-def _is_specific_secret(hit) -> bool:
-    """Whether a recognized secret value is specific enough to cross-check across unrelated files and paths."""
+def _is_specific_secret(hit, least: int = 12) -> bool:
+    """Whether a recognized secret value, of `least` characters, is specific enough to cross-check across unrelated files and paths."""
     if hit.rule == "sensitive_filename":
         return False
-    return hit.rule in SPECIFIC_RULES or (len(hit.value) >= 12 and sum(bool(p.search(hit.value)) for p in CHAR_CLASSES) >= 2)
+    return hit.rule in SPECIFIC_RULES or (len(hit.value) >= least and sum(bool(p.search(hit.value)) for p in CHAR_CLASSES) >= 2)
+
+
+def _marks_of(root: str, hit) -> set:
+    """By what a shorter value is known again: itself when it is no mere word, and its line of a .properties, which no rule finds elsewhere."""
+    marks = {hit.value} if _is_specific_secret(hit, 8) else set()
+    if hit.rule == "gradle_credential" and hit.line:
+        with contextlib.suppress(OSError), open(os.path.join(root, "files", hit.path), "rb") as handle:
+            marks.update(re.findall(r"\A\s*([^=:]*[=:]\s*\S+)", gitio.text(handle.read().split(b"\n")[hit.line - 1])))
+    return marks
+
+
+def _copied(root: str, hits: list, loose: set, changed: set) -> tuple:
+    """(hits in `loose` files whose value is not specific and leaves all the same, the inputs and changed files that have a mark of one in
+    their text or name). Elsewhere nobody looks for these, and a mere word such as postgres is no mark."""
+    marks = [(hit, mark, mark.encode("utf-8", "surrogateescape")) for hit in hits
+             if hit.path in loose and not _is_specific_secret(hit) for mark in _marks_of(root, hit)]
+    found = {(hit, path) for path in changed for hit, mark, _ in marks if mark in path}
+    for path, data in scannable(root) if marks else ():
+        found.update((hit, path) for hit, mark, raw in marks if path not in loose and (mark in path or raw in data))
+    return {hit for hit, _ in found}, {path for _, path in found}
 
 
 def _extra_secret_paths(root: str, names: list, values: set) -> tuple:
@@ -428,21 +448,23 @@ def _telling_paths(hits: list, values: set, leaked_names: set) -> set:
 def screen(root: str, names: list, changed: set) -> None:
     """Refuse a snapshot with which a secret would leave, by its files, by the names of the tree, and by all that goes along. A file that
     did not change is only left out: a review does not have to wait until a repository is clean. Any specific recognized secret value that
-    still appears in a filename (including attachments), changed file, or input stops the run and prints the originating fingerprint."""
+    still appears in a filename (including attachments), changed file, or input stops the run and prints the originating fingerprint. So does
+    a shorter one that was copied into an input or a changed file."""
     hits = leak.scan(scannable(root), names)
     values = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
     specific = {hit.value for hit in hits if _is_specific_secret(hit)}
+    loose = set(names) - changed - {name for name in names if os.path.lexists(os.path.join(root, name))}  # what can be left out
     leaked_names, extra = _extra_secret_paths(root, names, specific)
+    copied, places = _copied(root, hits, loose, changed)
     telling = _telling_paths(hits, values, leaked_names)
-    held = sorted(p for p in (({hit.path for hit in hits} | extra) & set(names)) - changed - telling
-                  if not os.path.lexists(os.path.join(root, p)))
+    held = sorted((({hit.path for hit in hits} | extra) & loose) - telling)
     if held:
         _withhold(root, held)
         say("ahoo-swarm: note: %d file(s) that did not change look like a secret and stay out of the snapshot: %s%s" % (
             len(held), ", ".join(held[:5]), ", ..." if len(held) > 5 else ""))
     held_set = set(held)
-    left = [hit for hit in hits if hit.path not in held_set]
-    extra_paths = sorted(((extra - held_set) | leaked_names) - {hit.path for hit in left})
+    left = [hit for hit in hits if hit.path not in held_set or hit in copied]
+    extra_paths = sorted(((extra - held_set) | leaked_names | places) - {hit.path for hit in left})
     if extra_paths:
         seen = set(left)
         left += [hit for hit in hits if hit not in seen and hit.value in specific]

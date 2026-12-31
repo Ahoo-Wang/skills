@@ -191,6 +191,17 @@ def _head(repo: gitio.Repo) -> str | None:
     return out.decode("ascii", "replace").strip() if code == 0 else None
 
 
+def _check_state_dir(repo: gitio.Repo, store: receipts.Store) -> None:
+    """Stop before a turn whose own lock and log would count as a change of the worktree, which would show only after it was paid for. Git is
+    asked as for that change, so without the user's settings, and it never looks into .git."""
+    place = os.path.relpath(os.path.realpath(store.folder), os.path.realpath(repo.root))
+    if place.split("/")[0] in ("..", ".git"):
+        return
+    if gitio.attempt(repo.root, "check-ignore", "-q", "--", place)[0] != 0:
+        raise SwarmError("config_invalid", "the state directory %s lies in the repository, which does not ignore it, so a turn would change the "
+                         "worktree by itself; place AHOO_SWARM_STATE_DIR outside the repository" % store.root)
+
+
 def run_align(repo: gitio.Repo, store: receipts.Store, settings: dict, order: AlignOrder) -> Turn:
     """Ask Opus one thing, in a new session or in one that goes on. SwarmError when the answer does not count; its log is the `receipt`."""
     resumed, limits = order.resume_session is not None, config.review_limits(settings["claude"], order.timeout, os.environ)
@@ -200,6 +211,7 @@ def run_align(repo: gitio.Repo, store: receipts.Store, settings: dict, order: Al
     raw = {name: text.encode("utf-8") for name, text in inputs.items()}
     work_ops.scan_inputs(raw)
     claude.check_settings_root(repo.root)
+    _check_state_dir(repo, store)
     request, argv = _launch(repo, settings["claude"], order, _prompt(inputs, not resumed))
     env, run_id, before, head = claude.child_env(), base.new_id("a"), work_ops.capture_worktree_state(repo), _head(repo)
     done, seen = _talk(store, run_id, argv, env, request, limits)

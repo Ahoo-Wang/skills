@@ -858,6 +858,22 @@ class Answers(Stream):
         self.assertFalse(is_same_model("prod-claude-critic-v1", "prod-claude-critic-v2"))
         self.assertFalse(is_same_model("my-claude-v1", "my-claude-v2"))
 
+    def test_a_provider_before_the_name(self):
+        """A gateway says with it from where it has a published model. Before any other name it says nothing."""
+        for name in ("bedrock/us.anthropic.claude-opus-4-6-v1:0", "bedrock/converse/anthropic.claude-opus-4-6-v1:0", "vertex_ai/claude-opus-4-6",
+                     "bedrock/arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-4-6-v1:0", "litellm/vertex_ai/claude-opus-4-6@20260101"):
+            self.assertEqual(normalize(name), "claude-opus-4-6", name)
+            self.assertTrue(is_same_model("opus", name) and is_same_model("claude-opus-4-6", name) and is_same_model(name, "claude-opus-4-6"), name)
+            self.assertFalse(is_same_model("sonnet", name) or is_same_model("claude-opus-4-5", name), name)
+        for custom in ("vertex_ai/claude-critic-v1", "bedrock/anthropic.claude-critic-v1", "bedrock/prod-claude-critic-v1", "azure/claude-opus-4-6"):
+            self.assertEqual(normalize(custom), custom)
+
+    def test_only_an_alias_stands_for_a_family(self):
+        self.assertFalse(is_same_model("critic", "claude-critic-v2"), "a deployment that somebody has named so")
+        self.assertFalse(is_same_model("opus-4", "claude-opus-4-6"))
+        for alias in ("opus", "sonnet", "haiku", "fable"):
+            self.assertTrue(is_same_model(alias, "claude-%s-5-6" % alias), alias)
+
     def test_a_version_with_a_dot(self):
         """So a gateway writes what Anthropic writes with a hyphen. Whoever has pinned one of them means the other too."""
         for asked, dotted in (("claude-opus-4-6", "claude-opus-4.6"), ("claude-sonnet-4-5", "claude-sonnet-4.5"), ("claude-opus-5-6", "claude-opus-5.6"),

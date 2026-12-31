@@ -1342,6 +1342,29 @@ class WorkTests(sup.RepoCase):
         self.past_consent("granted")
         self.ok(*implement, "--recover-crashed")
 
+    def test_a_no_that_comes_right_before_a_run_is_let_in_stops_it(self):
+        """Until the run has the lock anybody may still write, so it has to be asked there, whatever was found before."""
+        from ahoo_swarm import config, gitio, receipts, work, work_ops
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement, store, let_in = self.implement("src/"), receipts.Store(sup.REPO_ID), work._running
+        about = (gitio.open_repo(self.repo), store, config.load_user_config())
+
+        @contextlib.contextmanager
+        def revoked_before(*given):
+            self.past_consent("revoked")
+            with let_in(*given):
+                yield
+
+        for run, order in (
+            (work.run_architect, work.ArchitectOrder(implement[4])), (work.run_implement, work.ImplementOrder(implement[2], implement[4])),
+        ):
+            self.past_consent("granted")
+            with mock.patch.object(work, "_running", revoked_before):
+                self.assertRaisesCode("consent_revoked", run, *about, order)
+            self.assertEqual((self.calls(), os.listdir(store.logs), receipts.active_runs(self.state)), ([], [], 0), "nothing was sent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.assertEqual((work_ops.load_work_runs(store), work_ops.load_impl_links(store)), ([], []), "and nothing looks like a run that crashed")
+
     def test_a_wider_contract_makes_nothing_good_that_a_crashed_run_was_not_allowed(self):
         from ahoo_swarm import work_ops
         self.trust()

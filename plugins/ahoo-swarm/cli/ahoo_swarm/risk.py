@@ -70,7 +70,7 @@ MAGIC = {
     "woff": re.compile(rb"wOFF"), "woff2": re.compile(rb"wOF2"),
 }
 SNAPSHOT_DIR = re.compile(r"(?:\A|/)(?:__fixtures__|goldens?|baselines?|referenceimages[^/]*|(?:[^/]*[-_])?(?:snapshots|screenshots)_*)/", re.IGNORECASE)
-PICTURE_TEST_DIR = re.compile(r"(?:\A|/)[^/]*[a-z]Tests?/")
+PICTURE_TEST_DIR = re.compile(r"(?:\A|/)[^/]*(?:[a-z]|[A-Z]{2})Tests?/")
 JVM_LAYOUT = re.compile(r"(?:\A|/)src/([^/]+)/(?:java|kotlin|scala|groovy|resources)/")
 TEST_DIRS = frozenset("test tests __tests__ __mocks__ e2e spec specs fixtures testdata test_data testing".split())
 TEST_DIR_ENDS = (".tests", ".test", "-test", "-tests", "_test", "_tests")

@@ -172,7 +172,7 @@ def destination_for(backend: str, env) -> str:
             return label
     if _is_on(env, "CLAUDE_CODE_USE_FOUNDRY"):
         res = str(env.get("ANTHROPIC_FOUNDRY_RESOURCE", "")).strip().lower()
-        tag = re.sub(r"[^a-z0-9.:-]+", "-", res).strip("-") if res else _host_label(env.get("ANTHROPIC_FOUNDRY_BASE_URL"))
+        tag = res if re.match(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z", res) else _host_label(res if "://" in res else env.get("ANTHROPIC_FOUNDRY_BASE_URL"))
         return ("cloud:foundry:" + tag) if tag and tag != "unknown" else "cloud:foundry"
     host = _host_label(env.get("ANTHROPIC_BASE_URL"))
     if host and host.split(":")[0] != "api.anthropic.com":

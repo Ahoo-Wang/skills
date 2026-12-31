@@ -37,8 +37,8 @@ NUMBERED = re.compile(r"\s*(\d+)(?:\u2192|\t)")
 OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference profile, whose name does not say what it runs
 # Published Anthropic/Bedrock/Vertex Claude model IDs (custom Foundry/gateway deployments stay exact).
 ALIAS = re.compile(r"\A(opus|sonnet|haiku|fable)(?:\[1m\])?\Z")
-BEDROCK = re.compile(r"\A(?:arn:aws[\w-]*:bedrock:[^/]+/)?(?:[a-z]{2,6}(?:-[a-z0-9]+)?\.)?anthropic\.(claude-[a-z0-9.-]+?)(?:-v\d+(?::\d+)?)?(?:\[1m\])?\Z")
-GATEWAY = re.compile(r"\A(?:[a-z0-9_.-]+/)*anthropic/(?=claude-)")  # how a gateway names whose model it passes on
+BEDROCK = re.compile(r"\A(?:[a-z0-9_.-]+/)*(?:arn:aws[\w-]*:bedrock:[^/]+/)?(?:[a-z]{2,6}(?:-[a-z0-9]+)?\.)?anthropic\.(claude-[a-z0-9.-]+?)(?:-v\d+(?::\d+)?)?(?:\[1m\])?\Z")
+GATEWAY = re.compile(r"\A(?:[a-z0-9_.-]+/)*(?:anthropic|vertex_ai)/(?=claude-)")  # how a gateway names whose model it passes on, or from where
 CLAUDE_ID = re.compile(r"\A(claude-(?:opus|sonnet|haiku|fable|[0-9])[a-z0-9.-]*?)(?:-\d{8}|@(?:default|\d{8}))?(?:\[1m\])?\Z")
 DOTTED = re.compile(r"\Aclaude-(?:(?:opus|sonnet|haiku|fable)-\d+\.\d+|\d+\.\d+-(?:opus|sonnet|haiku))\Z")  # the version of a published one, as gateways write it
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
@@ -68,13 +68,13 @@ def normalize(model: str) -> str:
 
 
 def is_same_model(asked: str, seen: str) -> bool:
-    """Whether the model that answered is the one that was asked for. An alias such as opus stands for its family."""
+    """Whether the model that answered is the one that was asked for. An alias such as opus stands for its family, and no other name does."""
     if asked == seen:  # a deployment of Foundry has whatever name the user gave it
         return True
     wanted, got = normalize(asked), normalize(seen)
     if OPAQUE.match(asked):  # the receipt has both names, and more than that nobody can compare
         return got.startswith("claude-")
-    return wanted == got or ("claude-" not in wanted and got.startswith("claude-%s-" % wanted))
+    return wanted == got or (bool(ALIAS.match(asked)) and got.startswith("claude-%s-" % wanted))
 
 
 def _plain(path: str) -> str:
