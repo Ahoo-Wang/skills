@@ -181,6 +181,8 @@ def run_red_test(argv: tuple, root: str) -> tuple:
         return "spawn_failed", None
     for line in said.kept.decode("utf-8", "replace").splitlines()[-RED_LINES:]:
         say("| " + line)
+    if done.cleanup == "unconfirmed":
+        return "cleanup_unconfirmed", done.exit
     return (done.ended if done.ended != "exit" else "passed" if done.exit == 0 else "failed"), done.exit
 
 

@@ -56,7 +56,13 @@ def _of(rows: list, key: str) -> set:
     return {row[key] for row in rows} - {None}
 
 
-def relates(then: dict, now: dict, delivered: bool = False) -> bool:
+def _has_merged_key(then: dict, now: dict, merged) -> bool:
+    """Whether `then` shares a commit identity with a commit that reached `now` through a merge (e.g. an amended sub-lane)."""
+    keys = {c["key"] for c in now["commits"] if c["sha"] in merged} if merged else set()
+    return bool(keys and _of(then["commits"], "key") & keys)
+
+
+def relates(then: dict, now: dict, delivered: bool = False, merged=frozenset()) -> bool:
     """Whether a receipt is about an earlier or another state of the same work. What was `delivered` is so only when this change
     holds the very same code once more: a branch that lives on takes neither the findings nor the runs of its last change along."""
     def share(rows: str, key: str) -> bool:
@@ -68,7 +74,8 @@ def relates(then: dict, now: dict, delivered: bool = False) -> bool:
         return is_same_code
     # An amend with a rebase leaves none of these, and a branch may get a new name. The author and date of a commit stay.
     same_line = (then["branch"] is not None and then["branch"] == now["branch"]) or share("commits", "key")
-    return same_line and then["target_ref"] == now["target_ref"] and share("changed", "path")
+    same_work = _has_merged_key(then, now, merged) or (same_line and then["target_ref"] == now["target_ref"])
+    return same_work and share("changed", "path")
 
 
 def changed(a: dict, b: dict) -> bool:
@@ -182,11 +189,16 @@ def _may_close(finding: dict, raised: dict, words: list, now: dict, authors) -> 
     return own in closers or (len(others) > 1 if is_serious else bool(others - set(authors)))
 
 
-def _is_same_spot(file: str, a: dict, b: dict) -> bool:
-    """Whether what a finding is about is the same code in two states. Of a file that a change leaves alone only its merge base tells."""
+def _is_same_spot(file: str, a: dict, b: dict, blobs: dict | None = None) -> bool:
+    """Whether what a finding is about is the same code in two states. Of a file that neither change touches, compare its blob when known,
+    else its merge base."""
     if not file or not changed(a, b):
         return not changed(a, b)
-    one, other = (next(((c["new_oid"], c.get("new_mode")) for c in s["changed"] if c["path"] == file), s["merge_base"]) for s in (a, b))
+    one, other = (next(((c["new_oid"], c.get("new_mode")) for c in s["changed"] if c["path"] == file), None) for s in (a, b))
+    if one is None and other is None:
+        if blobs and (a["head_tree"], file) in blobs and (b["head_tree"], file) in blobs:
+            return blobs[(a["head_tree"], file)] == blobs[(b["head_tree"], file)]
+        return a["merge_base"] == b["merge_base"]
     return one == other
 
 
@@ -202,15 +214,25 @@ def _is_none(finding: dict, said: list, own: str, authors, reachable) -> bool:
     return all(word.said != "open" for word in said) and len(others) > (1 if is_away and own not in closers else 0) and (is_away or own in closers)
 
 
-def _taken_back(uid: str, raised: dict, words: list, now: dict, authors, reachable) -> Word | None:
-    """The latest word by which a finding is none in the very code that it is about, or None. Once that code is another one, somebody has to
-    look again. An "open" that came after the dispute counts, of whatever state it was said."""
-    finding, said = dict(blocking(raised))[uid], {}
-    near = [(word, _is_same_spot(finding["file"], word.subject, now)) for word in words]
+def _dispute_words(file: str, words: list, now: dict, blobs: dict | None) -> dict:
+    """Latest dispute or standing-open word per speaker for the same code (plus any later open)."""
+    near = [(word, _is_same_spot(file, word.subject, now, blobs)) for word in words]
     since = next((word.at for word, is_near in near if is_near and word.is_dispute), None)
+    said: dict = {}
     for word, is_near in near if since is not None else ():
-        if is_near or (word.said == "open" and word.at > since):
+        if (is_near and (word.is_dispute or word.said == "open")) or (word.said == "open" and word.at > since):
             said.setdefault(word.speaker, word)
+    return said
+
+
+def _taken_back(uid: str, raised: dict, words: list, now: dict, authors, reachable, blobs: dict | None = None) -> Word | None:
+    """The latest word by which a finding is none in the very code that it is about, or None. Once that code is another one, somebody has to
+    look again. A serious "open" on the current tree or any "open" after the dispute counts; a later plain delta confirmation never takes a
+    dispute vote away."""
+    finding = dict(blocking(raised))[uid]
+    if finding["severity"] in SERIOUS and any(word.said == "open" for word in _on_tree(words, now["head_tree"])):
+        return None
+    said = _dispute_words(finding["file"], words, now, blobs)
     if not _is_none(finding, list(said.values()), raised["body"]["family"], authors, reachable):
         return None
     return next(word for word in said.values() if word.is_dispute and word.said == "withdrawn")
@@ -248,12 +270,12 @@ def _verdict(uid: str, raised: dict, words: list, now: dict | None, authors) -> 
     return ("open", left) if left else (by.said, by)
 
 
-def _decide(uid: str, raised: dict, receipts: list, authors=frozenset(), now: dict | None = None, reachable=None) -> tuple:
+def _decide(uid: str, raised: dict, receipts: list, authors=frozenset(), now: dict | None = None, reachable=None, blobs: dict | None = None) -> tuple:
     """(status, the word that it goes by, whether that closes the finding for the state `now`, or else for that of the word)."""
     words = _words(uid, raised, receipts)
     if not words:
         return None, None, False
-    back = _taken_back(uid, raised, words, now or words[0].subject, authors, reachable)
+    back = _taken_back(uid, raised, words, now or words[0].subject, authors, reachable, blobs)
     if back:
         return "withdrawn", back, True
     said, by = _verdict(uid, raised, words, now, authors)
@@ -261,23 +283,23 @@ def _decide(uid: str, raised: dict, receipts: list, authors=frozenset(), now: di
     return said, by, closes(said, file, raised["subject"], by.subject, now or by.subject, by.is_own)
 
 
-def last_word(uid: str, raised: dict, receipts: list, authors=frozenset(), now: dict | None = None, reachable=None) -> tuple:
+def last_word(uid: str, raised: dict, receipts: list, authors=frozenset(), now: dict | None = None, reachable=None, blobs: dict | None = None) -> tuple:
     """(status, the delta run that gave it) of a finding, or (None, None), also of a state that has landed. Which word is the last goes by when
     the runs began, in whatever order they ended."""
-    said, by, _ = _decide(uid, raised, receipts, authors, now, reachable)
+    said, by, _ = _decide(uid, raised, receipts, authors, now, reachable, blobs)
     return said, by.receipt if by else None
 
 
-def is_closed(uid: str, raised: dict, receipts: list, authors, now: dict, reachable=None) -> bool:
+def is_closed(uid: str, raised: dict, receipts: list, authors, now: dict, reachable=None, blobs: dict | None = None) -> bool:
     """Whether a finding is settled for the state `now`. `reachable` are the families that can be asked here."""
-    return _decide(uid, raised, receipts, authors, now, reachable)[2]
+    return _decide(uid, raised, receipts, authors, now, reachable, blobs)[2]
 
 
-def is_taken_back(uid: str, raised: dict, receipts: list, authors, reachable=None) -> bool:
+def is_taken_back(uid: str, raised: dict, receipts: list, authors, reachable=None, blobs: dict | None = None) -> bool:
     """Whether a finding turned out to be none by a dispute on the very state in which it was raised. One on a later state may go by what was
     added there, so it says nothing about this one."""
     here = [word for word in _words(uid, raised, receipts) if word.said == "open" or not changed(word.subject, raised["subject"])]
-    return _taken_back(uid, raised, here, raised["subject"], authors, reachable) is not None
+    return _taken_back(uid, raised, here, raised["subject"], authors, reachable, blobs) is not None
 
 
 def said_here(uid: str, raised: dict, receipts: list, now: dict) -> dict:

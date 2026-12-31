@@ -1848,6 +1848,7 @@ class Disputed(TempCase):
         self.assertEqual(asked("cli", "claude"), uids, "a run that failed was none")
         self.ask(uids, "claude", said="open")
         self.assertRaisesCode("nothing_to_recheck", asked, "cli", "claude")
+        self.history.review(subject(2), mode="delta", outcome="changes_requested", dispositions={uids[0]: "open"})
         self.assertEqual((asked("cli", "codex"), asked("host", None), asked("cli", "claude", 2)), (uids, uids, uids), "others, and on another tree")
         more = self.found(names=("F2",))
         self.assertEqual(asked("cli", "claude"), more, "what came to it since")
@@ -1976,12 +1977,22 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.state()[0], 4)
 
     def test_a_lane_that_was_amended_before_its_merge(self):
-        first = subject(1, branch="feat/a")
+        first = subject(1, branch="feat/a", target="refs/heads/ahoo-swarm")
         commit = {"sha": oid(999), "patch_id": oid(999), "key": first["commits"][0]["key"]}
         uid = self.history.review(first, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
-        self.history.review(subject(2, head=999, branch="feat/a", commits=[commit]), mode="delta", dispositions={uid: "fixed"})
         self.commits, self.blobs = [commit], {"src/a.py": 2}
+        self.assertEqual(self.state(), (1, [("open_blocking", (uid,)), ("review_missing", ())]), "unclosed finding survives amend across targets")
+        self.history.review(subject(2, head=999, branch="feat/a", target="refs/heads/ahoo-swarm", commits=[commit]), mode="delta", dispositions={uid: "fixed"})
         self.assertEqual(self.state(), (0, [("review_missing", ())]))
+
+    def test_merged_sublane_rework_does_not_lift_integration_cap(self):
+        for tree in (1, 2, 3, 4):
+            self.history.review(subject(tree, branch="ahoo-swarm"), outcome="changes_requested", findings=[finding()])
+        sub = subject(20, branch="feat/sub", files=("src/sub.py",), target="refs/heads/ahoo-swarm")
+        self.history.architect(sub, mode="rework")
+        self.commits, self.blobs = sub["commits"], {"src/a.py": 4, "src/sub.py": 20}
+        now, more = self.merged()
+        self.assertEqual(policy.Lineage(situation(self.history, now, **more)).rework_limit(), 4)
 
 
 class Repair(unittest.TestCase):
@@ -2124,6 +2135,28 @@ class NextActions(TempCase):
         found = self.plan(subject(2))
         self.assertEqual(self.names(subject(2)), ["run_delta claude delta", "run_dispute_round host delta", "fix_findings", "stop_the_line_rework?"])
         self.assertEqual([one.get("findings") for one in found[:3]], [[first], [second], [second]])
+        rows = policy.to_recheck(situation(self.history, subject(2)), "host", None, is_dispute=True)
+        self.assertEqual([row["uid"] for row in rows], [second], "dispute excludes changed finding awaiting normal delta")
+
+    def test_redesign_required_emits_stop_the_line_rework_until_redesigned(self):
+        uid = self.found(outcome="redesign_required")
+        found = self.plan()
+        self.assertEqual([one["action"] for one in found], ["stop_the_line_rework"])
+        self.assertEqual(found[0]["findings"], [uid])
+        self.history.architect(subject(1), mode="rework")
+        self.assertEqual([one["action"] for one in self.plan()], ["fix_findings"])
+
+    def test_gate_conflict_failure_and_explicit_high_risk(self):
+        self.history.review(subject(1))
+        self.history.gate(subject(1), scope="merged", outcome="conflict")
+        self.assertEqual([one["action"] for one in self.plan()], ["resolve_conflict"])
+        self.history.gate(subject(1), scope="merged", outcome="failed")
+        self.assertEqual([one["action"] for one in self.plan()], ["fix_gate"])
+        self.history = History(is_strict=True)
+        self.history.review(subject(1))
+        self.history.review(subject(1), source="host")
+        found = self.plan(declared="high", gates={"slow": SLOW})
+        self.assertEqual(found[-1]["command"], "gate --id slow")
 
     def test_who_does_not_agree_is_for_the_user(self):
         uid = self.found()

@@ -49,10 +49,11 @@ def merge(declared: config.RepoConfig, own: dict) -> Effective:
 
 
 def _makes_test(text: bytes) -> bool:
-    """Whether a Makefile has a target `test`. A recipe begins with a tab, and `:=` sets a variable."""
+    """Whether a Makefile has a target `test`. A recipe begins with a tab, `#` begins a comment, and `:=` sets a variable."""
     for row in text.decode("utf-8", "replace").splitlines():
-        head, colon, rest = row.partition(":")
-        if colon and not row.startswith(("\t", "#")) and not rest.lstrip(":").startswith("=") and "=" not in head and "test" in head.split():
+        clean = row.partition("#")[0]
+        head, colon, rest = clean.partition(":")
+        if colon and not row.startswith("\t") and not rest.lstrip(":").startswith("=") and "=" not in head and "test" in head.split():
             return True
     return False
 

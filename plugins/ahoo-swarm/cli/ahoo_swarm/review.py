@@ -95,9 +95,37 @@ def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
     return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
 
 
+def _outside_paths(reviews: list, now_paths: set) -> set:
+    outside: set = set()
+    for r in reviews:
+        paths = {c["path"] for c in r["subject"]["changed"]}
+        for _, finding in policy.blocking(r):
+            if finding["file"] and (finding["file"] not in paths or finding["file"] not in now_paths):
+                outside.add(finding["file"])
+    return outside
+
+
+def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{(head_tree, path): (oid, mode) | None} for blocking findings whose file is outside a change, so unchanged code stays settled across bases."""
+    now = situation.subject
+    reviews = [r for r in situation.receipts if r["kind"] == "review" and r["subject"]]
+    outside = _outside_paths(reviews, {c["path"] for c in now["changed"]})
+    if not outside:
+        return {}
+    trees = {now["head_tree"], *(r["subject"]["head_tree"] for r in reviews)}
+    found: dict = {}
+    for tree in trees:
+        for path in outside:
+            parts = (gitio.line(repo.root, "ls-tree", tree, "--", path) or "").split()
+            found[(tree, path)] = (parts[2], parts[0]) if len(parts) >= 3 else None
+    return found
+
+
 def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
     """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
-    situation.delta_spans, situation.target_moves = _delta_spans(repo, situation), _target_moves(repo, situation)
+    situation.delta_spans = _delta_spans(repo, situation)
+    situation.target_moves = _target_moves(repo, situation)
+    situation.file_blobs = _file_blobs(repo, situation)
 
 
 def usual_target(repo: gitio.Repo) -> str | None:
@@ -127,14 +155,15 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     data = subject.data
     declared = repos.load(repo.root, data["target_tip"], store.repo_id)
     loaded = ledger if ledger is not None else store.load()
-    related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data)]
+    merged = gitio.merged_in(repo.root, data["merge_base"], data["head_sha"])
+    related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data, False, merged)]
     landed = with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
     designs, cutoff = work_ops.load_designs(store, repo.root, loaded.receipts, data)
     stats = gitio.risk_changes(repo, subject)
     host = settings["host"]
     req_arch = declared.require_architect_for
     new_mods = _new_modules(repo, subject) if req_arch and req_arch.get("new_module") else frozenset()
-    default_ref = gitio.default_target_ref(repo.root)
+    default_ref = usual_target(repo)
     now = policy.Situation(
         subject=data, receipts=loaded.receipts, states=loaded.states, corrupt=loaded.corrupt,
         floor=risk.diff_risk_floor(stats, declared.high_risk_paths),
@@ -144,10 +173,10 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16],
         delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
         impl_links=work_ops.load_impl_links(store), change_stats=stats, new_modules=new_mods,
-        non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
+        non_default_target=(default_ref or "") if default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
         recorded_target=recorded_target(repo, data["branch"], loaded.receipts) if data["target_ref"] == usual_target(repo) else None,
-        merged_commits=gitio.merged_in(repo.root, data["merge_base"], data["head_sha"]),
+        merged_commits=merged,
     )
     now.landed_ns = _landed_ns(repo, now)
     _compare(repo, now)

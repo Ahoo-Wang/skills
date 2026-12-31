@@ -908,6 +908,22 @@ class Dispute(TempCase):
         ledger = store.load()
         self.assertEqual((ledger.corrupt, [run["body"]["mode"] for run in ledger.of("started")]), ([], ["delta"]))
 
+    def test_plain_delta_confirmation_does_not_reopen_dispute_and_current_tree_open_holds(self):
+        self.found().say("claude", "openai")
+        elsewhere = subject(2, files=("src/a.py", "src/b.py"), blobs={"src/a.py": 1})
+        self.history.review(elsewhere, mode="delta", family="openai", dispositions={self.uid: "withdrawn"})
+        self.assertTrue(self.is_over(now=elsewhere), "a plain delta confirmation must not overwrite a dispute withdrawal")
+        self.found().say("claude").say("gemini", said="open").say("gemini", about=elsewhere)
+        self.assertFalse(self.is_over(now=subject(1)), "current-tree open on serious finding is never overridden by another tree")
+
+    def test_out_of_scope_dispute_stays_settled_across_bases_when_blob_matches(self):
+        self.found(file="src/other.py").say("claude", "gemini")
+        merged = subject(2, base=200, files=("src/b.py",))
+        same = {(subject(1)["head_tree"], "src/other.py"): ("a" * 40, "100644"), (merged["head_tree"], "src/other.py"): ("a" * 40, "100644")}
+        diff = {(subject(1)["head_tree"], "src/other.py"): ("a" * 40, "100644"), (merged["head_tree"], "src/other.py"): ("b" * 40, "100644")}
+        self.assertTrue(receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(), merged, self.ALL, same))
+        self.assertFalse(receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(), merged, self.ALL, diff))
+
 
 if __name__ == "__main__":
     unittest.main()

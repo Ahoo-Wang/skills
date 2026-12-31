@@ -43,7 +43,7 @@
   },
   {
     "date": "2026-12-31",
-    "skill": "000000000000",
+    "skill": "05c619daceab",
     "change": "owner",
     "why": "Stacked and integration branches in ship-pr for ahoo-swarm v2: one --base for review, gate, verify and ship, what base_ref_mismatch and check_base_ref mean, how to go on once the branch below is merged, and a local integration branch that ships once. The steps before ship come from next_actions of verify --json. references/ci-triage.md: a repair of a broken target goes out when its gates pass on the merge with it. The old hook is also found in .husky/pre-push, and a failed check counts for recurring_gate_escape while another one is still pending. Rules removed on purpose: that the surgical unblock PR always needs a waiver of main_broken by the user.",
     "shown": "https://github.com/Ahoo-Wang/skills"

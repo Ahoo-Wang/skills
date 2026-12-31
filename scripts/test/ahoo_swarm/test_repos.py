@@ -120,7 +120,9 @@ class Found(RepoCase):
         self.assertEqual(self.load(), found, "what the change says of it counts for nothing")
         self.on_target({"Makefile": None, "go.mod": "module x\n"})
         self.assertEqual((sorted(self.load().gates), self.load().oid == found.oid), (["go-test"], False), "what ran under another one is over")
-        self.on_target({"go.mod": None})
+        self.on_target({"Makefile": "  # test: npm test\nall:\n\techo ok\n", "package.json": '{"scripts":{"test":"node --test"}}', "go.mod": None})
+        self.assertEqual(sorted(self.load().gates), ["node-test"], "indented Makefile comment does not hide real tests")
+        self.on_target({"Makefile": None, "package.json": None})
         self.assertEqual(self.load(), (None, {}, frozenset(), (), [], None, None))
 
     def test_only_when_nobody_declares_any(self):

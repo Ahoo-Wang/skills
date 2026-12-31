@@ -71,7 +71,7 @@
   },
   {
     "date": "2026-12-31",
-    "skill": "000000000000",
+    "skill": "23345a6916bc",
     "change": "owner",
     "why": "Convergence without a dummy commit in cross-review for ahoo-swarm v2. New: a finding that is no defect or out of scope is disputed once on the unchanged tree with review --delta --dispute --attach and prompts/dispute.md, where critical and high take the family that raised it and one independent family, an open is never outvoted, and fixed closes nothing; a blind review whose findings were all withdrawn on its own tree counts as an approval and its tree not for rework_cap; out_of_contract also covers what only the same user could do to their own local files; stop early at the edge of the scope instead of three rounds of patches; three rules against going in circles (the third fix takes the premise away, more than 100 net lines or a new parser from round 2 on is a redesign, four states or 15% rebound stop the line); a design by architect --mode rework lifts rework_cap by two states, at most twice; next_actions of verify --json names every step that can be taken now; base_ref_mismatch for a branch that stands on another one; gates found in the files of the target where nobody declares any; a repair of a broken target needs no waiver when its gates pass on the merge. Rules removed on purpose: that a wrong finding is left to the delta run or the user, that the user confirms waive --hold rework_cap after each redesign, and that a broken target is mended elsewhere first.",
     "shown": "https://github.com/Ahoo-Wang/skills"
