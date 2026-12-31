@@ -12,5 +12,12 @@
     "change": "owner",
     "why": "Align hook confirmation ticket lifetime documentation in multi-lane-swarm/SKILL.md with TICKET_NS = 3600s (one hour, single-use, cleared on the next Antigravity run_command, including after a refused or abandoned prompt).",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "ead2c903d8be",
+    "change": "owner",
+    "why": "Document dual-family high-risk CLI delta convergence (Claude first vote, Codex second vote, or both together with risk-ruled paths counted in the 400-line span) in multi-lane-swarm/SKILL.md.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

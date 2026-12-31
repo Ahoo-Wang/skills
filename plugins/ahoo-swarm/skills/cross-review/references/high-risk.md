@@ -8,7 +8,7 @@ the target branch and of `repos.json`, and from every `--risk high` that was eve
 | | Who | What counts |
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
-| Second approval | the critic of the host, or `--backend codex`, of another family of models | a blind run that covers every changed file |
+| Second approval | the critic of the host, or `--backend codex`, of another family of models | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
 | Gates | the target branch declares them, or [the user for this computer](./workflow.md#gates-of-this-computer) | every gate passed on this tree; when the target has moved, on the merge with it |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
@@ -40,21 +40,27 @@ set to the family `claude`) and Codex is not enabled in settings (and no second-
 
 ## When a delta run is enough
 
-A delta run was told what to look for. Still it reads the whole change, so on `high` risk it can be the first approval, and
-the change need not be reviewed blind by the CLI after every mended finding. All of this has to hold:
+A delta run was told what to look for. Still it reads the whole change, so on `high` risk a clean CLI delta run can stand in
+for a blind review by its own family—Claude for the first approval, Codex (`--backend codex --delta`) for the second, or both
+together—without a full blind re-review after every mended finding. All of this has to hold for each delta vote:
 
-- The delta run is one of the CLI with Claude Code. It approves exactly the tree of `HEAD`: every old finding is settled,
-  nothing new blocks, every changed file was read whole, and it names no material gap.
-- A second family has approved this very tree in a blind run. A waiver of `second_family_missing` does not do here.
-- There was a blind review by the CLI of this work that read every changed file. The latest of them counts: it began from
-  the same merge base as the change does now, and did not say `redesign_required`.
-- Since that review at most 400 lines of production code have changed, and among them no binary file and no submodule.
-  Documents and tests are not counted.
+- The delta run is one of the CLI (Claude Code with `tool_exact` for the first vote; Codex with `shell_heuristic` and active
+  Codex consent for the second vote—Codex never fills the first slot). It approves exactly the tree of `HEAD`: every open
+  finding is settled, nothing new blocks, every changed file was read whole, and it names no material gap.
+- The other approval is also present on this very tree (whole blind approval, or the other CLI family's eligible delta vote).
+  A waiver of `second_family_missing` or `partial_review` does not complete a delta pair. When both votes are deltas, no blind
+  review from any source may have returned `redesign_required` since the older anchor.
+- That family already has an eligible blind review of this work that read every changed file, began from the same merge base
+  as the change does now, and did not say `redesign_required`.
+- Since that family's latest blind review at most 400 lines of production or risk-ruled files (such as CI, manifests, or
+  `SKILL.md`) have changed, with no binary file among those counted paths and no submodule change. Ordinary docs and tests
+  not matched by risk rules are not counted.
 
-`verify` then notes `first_vote: delta run …, N production lines after the blind review …`. When one of these is missing it
-goes on saying `review_missing`, and only a blind review by the CLI helps. So start that one right away after a rebase or a
-merge of the target, which move the merge base, and after a large rework. When a blind run of the CLI has approved the tree
-too, that one counts, with the gaps that it names.
+`verify` then notes `first_vote: delta run …, N production lines after the blind review …` and/or `second_vote: delta run …`,
+and `ship` records both receipts. Once one family's delta has closed open findings, the second CLI family may still run
+`--delta` to recheck those findings when it has an eligible span and no settling vote on this tree yet. When any condition is
+missing, `verify` keeps holding with `review_missing` or `second_family_missing`, and a fresh blind review is required. When a
+blind run of a family has approved the tree too, that ordinary blind vote counts ahead of a delta.
 
 A delta run and a blind one may go on at the same time for one tree. A second one of the same kind is refused with
 `active_review_in_flight`. For a change of `routine` risk a delta run approves nothing, whatever it says.
@@ -136,8 +142,10 @@ be held by the server, with branch protection and required checks.
   leaves the ticket until Antigravity runs any other command, or the hour is over. Until then the same command, run in the
   same repository outside of Antigravity, would pass: after a no, run it in no other way.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
-- A waiver of `gates_missing` is for the target and the gates as they are now. When the target moves they hold again, whether
-  its `.ahoo-swarm.json` has changed or not, and also when `gates` or `gates_policy` in `repos.json` change.
+- A waiver of `gates_missing` (including `--gate '*'`) is for the target and the gates as they are now. It survives
+  target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and
+  the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
+  it.
 - A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names them. A gap that comes up
   while the user is asked stops it, and an approval that comes later, and has a gap itself, holds again.
 - `corrupt_receipt` and `active_review_in_flight` cannot be waived, and neither can a secret that would leave with the

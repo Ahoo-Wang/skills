@@ -49,7 +49,7 @@ class Place:
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
-        now.delta_span = _delta_span(self.repo, now)  # another run may have become the one that counts since the first look
+        _compare(self.repo, now)  # another run may have become the one that counts since the first look
         return now
 
     def check_consent(self, backend: str, destination: str) -> None:
@@ -65,14 +65,29 @@ def _new_modules(repo: gitio.Repo, subject: gitio.Subject) -> frozenset:
     return frozenset({risk.unit_of(p) for p in added} - base_units)
 
 
-def _delta_span(repo: gitio.Repo, situation: policy.Situation) -> tuple | None:
-    """(id of the blind review that a delta run may build on, production lines changed since), or None when there is none, or when
-    what has changed cannot be counted in lines. The two trees are compared: an amend may have left nothing else of the old state."""
-    anchor = policy.Lineage(situation).blind_anchor()
-    since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
-    if since is None or any(SUBMODULE in (c.old_mode, c.new_mode) or (c.binary and risk.is_production(c.path)) for c in since):
-        return None
-    return anchor["id"], sum(c.added + c.deleted for c in since if risk.is_production(c.path))
+def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{family: (id of the blind review that its delta run may build on, lines changed since)}. Production counts, and whatever a rule of
+    risk.py names. A family without such a review is not there, nor one for which that cannot be counted in lines: a submodule is one line
+    wherever it lies. The two trees are compared: an amend may have left nothing else of the old state."""
+    line, found = policy.Lineage(situation), {}
+    for family in policy.DELTA_EVIDENCE:
+        anchor = line.blind_anchor(family)
+        since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
+        counted = [c for c in since or () if risk.is_production(c.path) or risk.is_ruled(c.path) or SUBMODULE in (c.old_mode, c.new_mode)]
+        if since is not None and not any(c.binary or SUBMODULE in (c.old_mode, c.new_mode) for c in counted):
+            found[family] = anchor["id"], sum(c.added + c.deleted for c in counted)
+    return found
+
+
+def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{tip of the target when the user let a gate of this tree go: the paths that have changed there since, None when nobody can tell}"""
+    tips = {waiver["subject"]["target_tip"] for waiver in policy.Lineage(situation).waived("gates_missing")}
+    return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
+
+
+def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
+    """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
+    situation.delta_spans, situation.target_moves = _delta_spans(repo, situation), _target_moves(repo, situation)
 
 
 def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: gitio.Subject,
@@ -101,7 +116,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
     )
-    now.delta_span = _delta_span(repo, now)
+    _compare(repo, now)
     return now
 
 
@@ -388,8 +403,8 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
     for note in policy.oversized_notes(place.situation):
         say("ahoo-swarm: warning: " + note)
     risk = policy.prelaunch(place.situation, "cli", backend=order.backend, mode=order.mode)
-    prior = policy.to_recheck(place.situation, "cli") if order.mode == "delta" else []
     place.check_consent(order.backend, routing.destination)
+    prior = policy.to_recheck(place.situation, "cli", order.backend) if order.mode == "delta" else []
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
         backend.probe(backend_cfg, routing, folder)
     if gitio.dirt(place.repo.root):

@@ -14,7 +14,7 @@ from unittest import mock
 
 from _support import CLI, REASON, REPO_ID, RepoCase, TempCase, clean_env, finding, gap
 
-from ahoo_swarm import cli, receipts, waive
+from ahoo_swarm import cli, config, gitio, policy, receipts, review, waive
 from ahoo_swarm.base import SwarmError
 
 ARGV = ["waive", "--hold", "review_missing", "--reason", REASON]
@@ -314,6 +314,14 @@ class Commands(RepoCase):
         self.assertIn("--gate '*'", self.ok(*WAIVE, "gates_missing", code=64).err)
         self.confirmed(*WAIVE, "gates_missing", "--gate", "*")
         self.assertNotIn("gates_missing", self.ok("verify", code=20).out.replace("waived by the user: gates_missing", ""))
+        self.on_target({"other.txt": "o\n"})
+        self.assertFalse(self.is_held(), "the target went on, and touches no file of the change")
+        self.on_target({"src/app.py": "def one():\n    return 4\n"})
+        self.assertTrue(self.is_held())
+
+    def is_held(self):
+        """Whether `verify` misses a gate."""
+        return "hold:   gates_missing" in self.ok("verify", code=20).out
 
     def test_a_gate_that_the_target_declares_anew_is_not_waived(self):
         def declare(*argv):
@@ -326,8 +334,44 @@ class Commands(RepoCase):
         self.assertIn("hold:   gates_missing", self.ok("verify", code=20).out)
         self.confirmed(*WAIVE, "gates_missing", "--gate", "unit")
         self.assertNotIn("hold:   gates_missing", self.ok("verify", code=20).out)
-        self.on_target({"other.txt": "o\n"})  # its gates are the same, and what the change will be merged with is not
-        self.assertIn("hold:   gates_missing", self.ok("verify", code=20).out)
+
+    def test_a_waiver_of_a_gate_when_the_target_goes_on(self):
+        """The gates are the same as before all the way. What counts is whether the target has changed a file of the change, however many
+        commits it took for that."""
+        unit = {".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})}
+        self.on_target(unit)
+        self.confirmed(*WAIVE, "gates_missing", "--gate", "unit")
+        for number in range(2):
+            self.on_target({"other.txt": "%d\n" % number})
+            self.assertFalse(self.is_held(), number)
+        self.assertEqual(self.ok("gate").done["outcome"], "ok", "`gate` has nothing to run either")
+        apart = self.git("rev-parse", "origin/main")
+        self.on_target({"src/app.py": "def one():\n    return 4\n"})
+        self.assertTrue(self.is_held(), "both have changed that file")
+        self.on_target({"other.txt": "more\n"})
+        self.assertTrue(self.is_held(), "and that it was not the last commit changes nothing")
+        self.publish(apart)
+        self.assertFalse(self.is_held())
+        # The same gates on a target that was rewritten: nobody can tell what the user has looked at.
+        self.publish("main")
+        self.on_target(dict(unit, **{"else.txt": "e\n"}))
+        self.assertTrue(self.is_held())
+
+    def test_a_target_that_goes_on_while_the_user_is_asked(self):
+        """What it has changed is looked up once more below the lock, for the waivers that are there by then."""
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
+        repo, store = gitio.open_repo(self.repo), receipts.Store(REPO_ID)
+        place = review.Place(repo, store, config.load_user_config(needed=False), gitio.load_subject(repo, None))
+        tip = place.subject.data["target_tip"]
+        self.on_target({"other.txt": "o\n"})
+        place.subject = gitio.load_subject(repo, None)
+        place.situation = review.load_situation(repo, store, place.config, place.subject)
+        self.assertEqual((place.situation.target_moves, policy.missing_gates(place.situation)), ({}, ("unit",)), "nothing was waived yet")
+        store.append("waiver", dict(place.subject.data, target_tip=tip), {
+            "hold": "gates_missing", "finding_uids": [], "gate_ids": ["unit"], "gaps": None, "config_oid": place.situation.config_oid,
+            "reason": REASON, "confirmation": {"method": "tty", "at_ns": 1}})
+        self.assertEqual(place.learn(store.load()).target_moves, {tip: {"other.txt"}})
+        self.assertEqual(policy.missing_gates(place.situation), ())
 
     def test_what_cannot_be_waived_is_refused_before_anybody_is_asked(self):
         for args in (("corrupt_receipt",), ("run_cap",), ("rework_cap",), ("risk_floor",), ("active_review_in_flight",), ("pre_disclosure_secret",), ("nonsense",), ("open_blocking",), ("gates_missing",),

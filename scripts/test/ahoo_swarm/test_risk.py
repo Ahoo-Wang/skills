@@ -4,7 +4,7 @@ import unittest
 from _support import History, RepoCase, subject
 
 from ahoo_swarm.policy import Lineage, Situation
-from ahoo_swarm.risk import Change, diff_risk_floor, glob_regex
+from ahoo_swarm.risk import Change, diff_risk_floor, glob_regex, is_production, is_ruled
 
 
 def change(path, added=1, deleted=0, status="M", old="100644", new="100644", binary=False):
@@ -48,6 +48,15 @@ class Rules(unittest.TestCase):
                 self.assertIn(reason, reasons(change(path)), path)
             for path in misses:
                 self.assertNotIn(reason, reasons(change(path)), path)
+
+    def test_what_a_rule_names_whatever_kind_of_file_it_is(self):
+        """A delta run counts the lines of these too, also where they are no production: a skill is a document, and tells an agent what to do."""
+        for path, production in (("skills/a/SKILL.md", False), ("Agents/Critic.md", False), ("skills/a/prompts/x.md", False), ("tests/hooks/pre.py", False),
+                                 (".github/workflows/ci.yml", True), ("Package.json", True), ("yarn.lock", True), ("env/prod.TF", True), ("CODEOWNERS", True)):
+            self.assertEqual((is_ruled(path), is_production(path)), (True, production), path)
+        # What is risky for another reason is no matter of a rule: its words, the name of its settings, or what the repository says.
+        for path in ("docs/a.md", "README.md", "src/a.py", "test/a.py", "src/auth.ts", "config/security.yml", "logo.png", "skills/a/notes.md"):
+            self.assertFalse(is_ruled(path), path)
 
     def test_modes_and_what_is_no_text(self):
         self.assertEqual(reasons(change("a", old="100644", new="120000", status="T")), {"special_mode"})

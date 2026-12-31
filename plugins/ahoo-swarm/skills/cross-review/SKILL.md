@@ -147,8 +147,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delt
 4. Have the same tree approved. A delta run was told what to look for, so for the most part it settles findings and
    approves nothing. What is needed beside it may run at the same time:
    - **routine**: a blind `review` without `--delta`;
-   - **high**: a fresh critic. Together with its blind approval a delta run that approves without a gap can stand in for the
-     CLI review, when at most 400 lines of production code have changed since the last whole blind review by the CLI:
+   - **high**: a second family (`blind-critic` or `--backend codex`). On high risk a clean CLI `--delta` run can stand in
+     for a blind review by its own family—Claude for the first vote, Codex for the second, or both together—when at most
+     400 lines of production or risk-ruled code have changed since that family's last whole blind review:
      [all conditions](./references/high-risk.md#when-a-delta-run-is-enough). Otherwise run the blind `review` as well.
 
 `verify` says whether that was enough. When it still says `review_missing`, run the blind `review`.
@@ -227,9 +228,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --r
 
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
 takes `--gate ID`, or `--gate '*'` for `no_base_gates`: with the quotes, or the shell puts the names of files there. A waiver
-of a gate ends when the target moves. One of `coverage_gap` is for the gaps that `verify` names, and ends with a later
-approval that has a gap itself. When another gap comes up while the user is asked, nothing is waived: show it to them, and
-ask again.
+of a gate survives target movement only when `merge_base` and gate config are unchanged and the new target commits touch none
+of this change's files; overlapping drift or a config change ends it. One of `coverage_gap` is for the gaps that `verify`
+names, and ends with a later approval that has a gap itself. When another gap comes up while the user is asked, nothing is
+waived: show it to them, and ask again.
 
 ## Never do
 
