@@ -40,5 +40,12 @@
     "change": "owner",
     "why": "Honest delivery metrics in ship-pr for ahoo-swarm v2: ship ends with an outcome sync of at most 15 seconds that never changes its result, first_push_green is true only when a check has passed and is asked about again for 24 hours after a merge with pending checks, failed checks are named, escaped defects alert however old they are until a root cause is recorded, unknown rates are null beside defect_label_coverage, recurring_gate_escape looks at the gates of the final commit and proposes a local gate, and --compare-versions gives a verdict from 10 merged PRs and 5 known first_push_green per version and refuses two versions of which one begins with the other. Rules removed on purpose: the whole migrate command with migration.md, --apply and --force-remove-collab, because nothing of the plugin writes to .git/hooks any more; legacy_hook_active names the old gate that git would run, and has the user look into it before it is removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "05c619daceab",
+    "change": "owner",
+    "why": "Stacked and integration branches in ship-pr for ahoo-swarm v2: one --base for review, gate, verify and ship, what base_ref_mismatch and check_base_ref mean, how to go on once the branch below is merged, and a local integration branch that ships once. The steps before ship come from next_actions of verify --json. references/ci-triage.md: a repair of a broken target goes out when its gates pass on the merge with it. The old hook is also found in .husky/pre-push, and a failed check counts for recurring_gate_escape while another one is still pending. Rules removed on purpose: that the surgical unblock PR always needs a waiver of main_broken by the user.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

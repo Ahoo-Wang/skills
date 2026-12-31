@@ -69,7 +69,7 @@ def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="ap
 
 def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=0, cancelled=0, updates=0,
                          created_ns=None, cli_version="1.0.0+v1", overlap_count=0, write_outcome=True, gates=(),
-                         merged_at="2026-12-30T05:00:00Z", final=None):
+                         merged_at="2026-12-30T05:00:00Z", final=None, note=None):
     """`final` is the commit that was merged, when that is not the one that was shipped here."""
     ts = created_ns if created_ns is not None else base.now_ns()
     pid = _write_delivery(store, "shipped", subj, {
@@ -89,7 +89,7 @@ def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=
             "first_ship_sha": subj["head_sha"], "final_head_sha": final or subj["head_sha"],
             "first_ship_sha_matched": final is None and not updates, "ship_update_count": updates, "post_open_commits": updates,
             "ci_real_failures": real_fail, "ci_cancelled": cancelled, "first_push_green": green,
-            "escaped_defect": None, "root_cause": None, "note": None,
+            "escaped_defect": None, "root_cause": None, "note": note,
         }, created_ns=ts + 100, cli_version=cli_version)
 
 
@@ -671,6 +671,17 @@ class Honest(sup.RepoCase):
         for pr in range(4, 23):
             self.ship(pr, gates=gates)
         self.assertNotIn("recurring_gate_escape", self.alerts(), "the first of them is not among the last 20 any more")
+
+    def test_a_check_that_has_failed_counts_while_others_go_on(self):
+        """Nobody knows yet how many failures there will be, but one that has a name is one already."""
+        gates = ["g-" + "1" * 16]
+        self.ship(1, green=None, real_fail=None, gates=gates, note="failed checks: browsers")
+        for pr, note in ((2, None), (3, "checks are pending")):
+            self.ship(pr, green=None, real_fail=None, gates=gates, note=note)
+        self.ship(4, gates=gates, note="failed checks: flaky")
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "of the others nothing says that anything has failed, or the count says that nothing has")
+        self.ship(5, green=None, real_fail=None, gates=gates, note="failed checks: lint, unit")
+        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
 
     def test_the_last_merged_are_told_by_when_they_were_merged(self):
         """A sync asks about the PRs in the order in which they were shipped, and about some of them late."""

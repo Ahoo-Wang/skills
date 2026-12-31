@@ -97,16 +97,30 @@ def _hook_text(hook: str) -> bytes:
     return b""
 
 
+def _behind_husky(hook: str) -> tuple:
+    """(the hook that a wrapper of Husky runs, what is in it). Husky leads git to .husky/_, and what lies there runs the file of the same name
+    one directory up by `sh`, also when that one may not be executed."""
+    folder, name = os.path.split(hook)
+    own = os.path.join(os.path.dirname(folder), name)
+    if os.path.basename(folder) == "_" and _hook_text(hook) and os.path.isfile(own):
+        with contextlib.suppress(OSError), open(own, "rb") as handle:
+            return own, handle.read(1 << 20)
+    return own, b""
+
+
 def _check_no_legacy_hook(repo: gitio.Repo) -> None:
     """The gate of ahoo-claude-swarm refuses every push but its own. It is looked for where git takes the hook of our push from, also by
-    core.hooksPath, and in the hooks of the repository when the hook there runs them by the line that this plugin gave for that. Both are only
-    read: somebody may have added checks of their own to them, so whoever has put the gate there takes it away."""
+    core.hooksPath and behind Husky, and in the hooks of the repository when the hook there runs them by the line that this plugin gave for that.
+    All are only read: somebody may have added checks of their own to them, so whoever has put the gate there takes it away."""
     hook = os.path.join(repo.root, gitio.line(repo.root, "rev-parse", "--git-path", "hooks/pre-push", user_config=True))
     text, shared, by = _hook_text(hook), os.path.join(repo.common_dir, "hooks", "pre-push"), ""
+    own, behind = _behind_husky(hook)
     if LEGACY_HOOK in text:
         gate = hook
-    elif LEGACY_DELEGATE in text and LEGACY_HOOK in _hook_text(shared):
-        gate, by = shared, ", because %s calls it" % shlex.quote(hook)
+    elif LEGACY_HOOK in behind:
+        gate, by = own, ", because %s calls it" % shlex.quote(hook)
+    elif LEGACY_DELEGATE in text + behind and LEGACY_HOOK in _hook_text(shared):
+        gate, by = shared, ", because %s calls it" % shlex.quote(hook if LEGACY_DELEGATE in text else own)
     else:
         return
     chained = gate + ".ahoo-chained"

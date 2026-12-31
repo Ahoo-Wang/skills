@@ -9,11 +9,12 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 
-from ahoo_swarm import base, gitio, leak, receipts, schema
+from ahoo_swarm import base, gitio, leak, proc, receipts, schema
 from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 MAX_INPUT = 1024 * 1024
 SHOWN_HITS = 50
+RED_SECONDS, RED_LINES = 1800, 20  # how long the red_test of a contract may take, and how much of the end of its output is shown
 ALLOWED_OPS = frozenset(("delete", "rename", "chmod"))
 ALLOWED_MODES = frozenset(("0644", "0755"))
 OP_KEYS = {"delete": frozenset(("op", "path")), "rename": frozenset(("op", "src", "dst")), "chmod": frozenset(("op", "path", "mode"))}
@@ -26,6 +27,7 @@ class Contract:
     forbidden_paths: tuple
     requested_operations: tuple
     digest: str
+    red_test: tuple = ()  # a command that has to fail before the change, and is run once more after it
 
     def allows(self, rel_path: str) -> bool:
         if not is_safe_relpath(rel_path):
@@ -151,8 +153,37 @@ def load_contract(path: str) -> tuple:
         forbidden_paths=tuple(data.get("forbidden_paths", ())),
         requested_operations=tuple(data.get("requested_operations", ())),
         digest=sha256(canonical(data)),
+        red_test=tuple(data.get("red_test", ())),
     )
     return contract, raw
+
+
+def resolve_program(argv: list, root: str) -> list:
+    """The command with the program that it means: a path goes from the root of the repository, a name by PATH."""
+    if os.sep in argv[0]:
+        return [os.path.normpath(os.path.join(root, argv[0])), *argv[1:]]
+    found = proc.find_binary(argv[0])
+    if not found:
+        raise SwarmError("backend_missing", "there is no %s in an absolute entry of PATH" % argv[0])
+    return [found, *argv[1:]]
+
+
+def run_red_test(argv: tuple, root: str) -> tuple:
+    """(outcome, exit code or None) of the red_test of a contract in a worktree: "passed", "failed", "timeout", "interrupted" or "spawn_failed".
+    It is run as it stands there, without a shell. The end of what it says is shown with a sign before each line, so that it says nothing in
+    our name."""
+    said = proc.Tail()
+    env = {key: value for key, value in proc.scrub(os.environ).items() if not key.startswith("GIT_")}  # those of a hook name another repository
+    try:
+        done = proc.stream(resolve_program(list(argv), root), root, env, said, RED_SECONDS, merged=True)
+    except SwarmError as error:
+        say("ahoo-swarm: red_test: %s" % error)
+        return "spawn_failed", None
+    for line in said.kept.decode("utf-8", "replace").splitlines()[-RED_LINES:]:
+        say("| " + line)
+    if done.cleanup == "unconfirmed":
+        return "cleanup_unconfirmed", done.exit
+    return (done.ended if done.ended != "exit" else "passed" if done.exit == 0 else "failed"), done.exit
 
 
 def extract_model_operations(text: str) -> list:

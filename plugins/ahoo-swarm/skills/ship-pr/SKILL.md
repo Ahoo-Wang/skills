@@ -52,14 +52,27 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan --base main --title 'Add
 
 ## 2. Deliver (`ship`)
 
-Fetch `origin` first (`git fetch origin`) and ensure `verify` passes on the current `HEAD` tree. Keep concurrent heavy
-write branches to 2–3 per repository to minimize overlaps and rebase regressions.
+Fetch `origin` first (`git fetch origin`) and run `verify` on the current `HEAD` tree. Only its exit 0 releases a change. When it
+holds one, `next_actions` of `verify --json` names every step that is left; take them from there and not from memory. Keep
+concurrent heavy write branches to 2–3 per repository to minimize overlaps and rebase regressions.
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix parser' --body-file pr-body.md --json
 ```
 
-That is the whole delivery, and nothing asks again before the push: run it when the user wants the branch out.
+That is the whole delivery, and nothing asks again before the push: run it when the user wants the branch out. Of several lanes
+for one target only one ships at a time.
+
+### A branch that stands on another one
+
+- **`--base` is the branch that the PR goes to,** the same for `review`, `gate`, `verify` and `ship`. A stacked PR names the branch
+  below it, for as long as that is not merged. When the calls differ, `verify` notes `base_ref_mismatch` with the ref that the
+  last receipt was for, and `next_actions` has `check_base_ref`.
+- **After the branch below is merged,** rebase with `git rebase --onto origin/main <old-tip-of-the-branch-below> <branch>`, then
+  review, gate and ship against `main`. What was approved against the old base does not count for the new one.
+- **A local integration branch** collects lanes that only make sense together. Each lane is verified with
+  `--base <integration-branch>` and merged into it with a merge commit; nothing of it is pushed. The whole is then reviewed, gated
+  and shipped once onto `main`. What a lane has settled is not counted again there, and what it has left open holds the whole.
 
 ### Title and body
 
@@ -184,8 +197,8 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py retro --global --sync --stric
 - **`escaped_defect` has no window:** a defect that got out triggers, however old it is, until its cause is recorded with
   `outcome record --pr N --root-cause TEXT`, or it is taken back with `--no-escaped-defect`.
 - **`recurring_gate_escape`:** at least 2 of the 20 PRs that were merged last had real CI failures although local gates had
-  passed on their final commit; a gate that ran on an earlier one says nothing of it. Propose to the user a local gate for the
-  checks that the outcome receipts name.
+  passed on their final commit; a gate that ran on an earlier one says nothing of it. A check that has failed counts also while
+  another one is still pending. Propose to the user a local gate for the checks that the outcome receipts name.
 
 ### Read the numbers for what they are
 
@@ -212,10 +225,10 @@ line that fits gives the `verdict`:
 
 - When CI turns red or a PR conflicts with the target branch, see [ci-triage.md](./references/ci-triage.md).
 - **`legacy_hook_active`:** the pre-push gate of `ahoo-claude-swarm` still stands where git takes that hook from, in
-  `.git/hooks` or in `core.hooksPath`, and refuses every push but its own. `ship` only reads it, and names the file. Look into
-  it first, and show it to the user: when it has checks of their own, keep a copy. Only with their yes remove it, or put back
-  their hook from before when one was kept beside it as `pre-push.ahoo-chained`, and then `ship` again. While that plugin
-  still delivers this repository, leave the hook where it is.
+  `.git/hooks`, in `core.hooksPath`, or with Husky in `.husky/pre-push`, and refuses every push but its own. `ship` only reads
+  it, and names the file. Look into it first, and show it to the user: when it has checks of their own, keep a copy. Only with
+  their yes remove it, or put back their hook from before when one was kept beside it as `pre-push.ahoo-chained`, and then
+  `ship` again. While that plugin still delivers this repository, leave the hook where it is.
 
 ## Never do
 

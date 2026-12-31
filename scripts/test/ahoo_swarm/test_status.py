@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 import _support as sup
-from ahoo_swarm import base, config, gitio, outcome, receipts, status, work, work_ops
+from ahoo_swarm import base, config, gitio, outcome, policy, receipts, status, work, work_ops
 
 
 class StatusTests(sup.RepoCase):
@@ -378,6 +378,167 @@ class StatusTests(sup.RepoCase):
             self.git("update-ref", "refs/remotes/origin/dev", dev)
             found = self.ok("status", "--json").result()["unmerged_shipped"]
             self.assertEqual([pr["pr_number"] for pr in found], expected, "nobody can tell of the third, whose target is not here")
+
+
+class Lanes(sup.RepoCase):
+    """Lanes that stand on a branch of this repository, and that branch itself. Where a lane goes is told by its own receipts."""
+
+    ONTO = "refs/heads/ahoo-swarm"
+
+    def setUp(self):
+        super().setUp()
+        self.git("branch", "ahoo-swarm", "feat/x")  # it has the change of src/app.py already
+        self.lane = self.begin("lane")
+
+    def begin(self, name, onto="ahoo-swarm"):
+        """A worktree with a branch from another one, and a commit of its own there."""
+        place = os.path.join(self.tmp, "wt-" + name)
+        self.git("worktree", "add", "-q", "-b", "feat/" + name, place, onto)
+        self.add(place, "src/%s.py" % name, "x = 1\n")
+        return place
+
+    def add(self, place, path, text):
+        self.put(os.path.join(place, path), text)
+        self.git("add", "-A", cwd=place)
+        self.git("commit", "-q", "-m", path, cwd=place)
+
+    def look(self, *args, branch="feat/lane"):
+        """What `status` says of the worktree with a branch."""
+        return next(w for w in self.ok("status", "--json", *args).result()["worktrees"] if w["branch"] == branch)
+
+    def gate(self, *args, place=None):
+        self.ok("gate", "--id", "look", *args, "--", "true", cwd=place or self.lane)
+
+    def verify(self, *args, place=None):
+        return self.ok("verify", "--json", *args, code=20, cwd=place or self.lane).result()
+
+    def review(self, place, dispositions=None, found=()):
+        """A review of what a worktree has now, onto the usual target, as the CLI writes it down. The uids of what it has found."""
+        store, subject = receipts.Store(sup.REPO_ID), gitio.load_subject(gitio.open_repo(place), None).data
+        mode, run_id = "delta" if dispositions else "blind", base.new_id("s")
+        uids = ["f-" + base.sha256((run_id + "\0" + one["id"]).encode())[:12] for one in found]
+        store.append("started", subject, {
+            "source": "cli", "mode": mode, "backend": "claude", "destination": "anthropic:signed-in", "authors": ["human"],
+            "declared_risk": "routine", "effective_risk": "routine", "requested_model": None, "requested_effort": None, "timeout_sec": 60,
+            "deadline_ns": 1, "view_path": "/tmp/v", "view_token_sha256": "0" * 64, "prior_uids": list(dispositions or ()),
+            "input_sha256": {receipts.CLOSING_RULES: "0" * 64, policy.DELTA_PROMPT: "0" * 64} if dispositions else {},
+        }, receipt_id=run_id)
+        store.append("review", subject, {
+            "run_id": run_id, "source": "cli", "mode": mode, "reviewed_from": subject["merge_base"],
+            "outcome": "changes_requested" if found else "approved", "reasons": [], "family": "claude", "observed_model": "claude-opus-5-6",
+            "observed_effort": "high", "read_evidence": "tool_exact", "observed_reads": [],
+            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []},
+            "report": sup.report("changes_requested" if found else "approved", found, dispositions),
+            "finding_index": [{"uid": uid, "id": one["id"], "blocking": True} for uid, one in zip(uids, found)],
+            "cost_usd": None, "usage": None, "duration_ms": 1, "cleanup": "confirmed", "log_path": None,
+        })
+        return uids
+
+    def test_the_base_that_the_caller_names(self):
+        found = self.look("--base", "ahoo-swarm")
+        self.assertEqual((found["target_ref"], found["inferred_base"], found["changed_paths"], found["ahead"]), (self.ONTO, None, ["src/lane.py"], 1))
+        found = self.look()
+        self.assertEqual((found["target_ref"], found["inferred_base"], found["changed_paths"], found["ahead"]),
+                         ("refs/remotes/origin/main", None, ["src/app.py", "src/lane.py"], 2), "nobody has said that it goes elsewhere")
+
+    def test_the_base_that_its_last_receipt_names(self):
+        self.gate("--base", "ahoo-swarm")
+        before = sup.tree_hash(self.tmp)
+        found = self.look()
+        self.assertEqual((found["target_ref"], found["inferred_base"], found["changed_paths"], found["ahead"]), (self.ONTO, self.ONTO, ["src/lane.py"], 1))
+        self.assertIn("\nnext:     feat/lane (onto %s, by its last receipt): run_review (claude, blind) -> swarm.py review " % self.ONTO, self.ok("status").out)
+        self.assertIn(" --base " + self.ONTO, found["next_actions"][0]["command"])
+        self.assertIsNone(self.look(branch="feat/x")["inferred_base"], "that is told of this lane alone")
+        self.assertEqual(sup.tree_hash(self.tmp), before, "it is remembered by the receipts, and nothing is written for it")
+        named = self.look("--base", "main")
+        self.assertEqual((named["target_ref"], named["inferred_base"]), ("refs/remotes/origin/main", None), "whoever names one means it")
+        found = self.look("--redact", branch="branch:" + base.sha256(b"feat/lane")[:8])
+        self.assertNotIn("ahoo-swarm", json.dumps(found))
+        self.assertEqual([one["action"] for one in found["next_actions"]], ["run_review"])
+
+        self.add(self.lane, "src/lane.py", "x = 2\n")
+        self.assertEqual(self.look()["inferred_base"], self.ONTO, "it stays so for the commits after that")
+        self.gate()
+        self.assertIsNone(self.look()["inferred_base"], "the last receipt counts")
+
+    def test_a_base_that_is_gone_or_has_the_lane_already(self):
+        self.gate("--base", "ahoo-swarm")
+        self.git("update-ref", self.ONTO, self.git("rev-parse", "HEAD", cwd=self.lane))
+        found = self.look()
+        self.assertEqual((found["inferred_base"], found["holds"], found["next_actions"]), (self.ONTO, [], []), "it is done there, and no change for the usual target")
+        self.git("update-ref", "-d", self.ONTO)
+        found = self.look()
+        self.assertEqual((found["target_ref"], found["inferred_base"], found["changed_paths"]), ("refs/remotes/origin/main", None, ["src/app.py", "src/lane.py"]))
+
+    def test_verify_against_another_base_than_the_last_receipt(self):
+        self.gate("--base", "ahoo-swarm")
+        found = self.verify()
+        self.assertEqual(found["target_ref"], "refs/remotes/origin/main", "it does as it was told")
+        self.assertTrue(found["notes"][0].startswith("base_ref_mismatch: "), found["notes"])
+        self.assertIn("--base " + self.ONTO, found["notes"][0])
+        step = found["next_actions"][0]
+        self.assertEqual((step["action"], step["base"], step["command"]), ("check_base_ref", self.ONTO, "verify --base " + self.ONTO))
+        self.assertIn("\nnext:   check_base_ref (%s) -> swarm.py verify --base %s\n" % (self.ONTO, self.ONTO), self.ok("verify", code=20, cwd=self.lane).out)
+        found = self.verify("--base", "ahoo-swarm")
+        self.assertFalse([note for note in found["notes"] if note.startswith("base_ref_mismatch")])
+        self.assertNotIn("check_base_ref", [one["action"] for one in found["next_actions"]])
+        ran = self.ok("gate", "--id", "look", "--", "true", cwd=self.lane)
+        self.assertIn("warning: base_ref_mismatch: ", ran.err, "a gate says it too, before its receipt names the other one")
+
+    def test_a_branch_with_the_lanes_has_none_of_their_rounds(self):
+        """Four lanes, and in each of them something was found and mended. One more has left something open."""
+        self.git("worktree", "remove", "--force", self.lane)
+        place = os.path.join(self.tmp, "wt-all")
+        self.git("worktree", "add", "-q", place, "ahoo-swarm")
+        for name in ("one", "two", "three", "four", "five"):
+            lane = self.begin(name, "refs/remotes/origin/main")
+            uids = self.review(lane, found=[sup.finding(file="src/%s.py" % name)])
+            self.add(lane, "src/%s.py" % name, "x = 2\n")
+            if name != "five":
+                self.review(lane, dict.fromkeys(uids, "fixed"))
+                self.review(lane)
+                self.assertEqual(self.look(branch="feat/" + name)["holds"], [])
+            self.git("merge", "-q", "--no-ff", "-m", "merge " + name, "feat/" + name, cwd=place)
+        found = self.look(branch="ahoo-swarm")
+        self.assertEqual((found["blocking_trees"], [hold["code"] for hold in found["holds"]]), (1, ["open_blocking", "review_missing"]))
+        self.assertIn(uids[0], found["holds"][0]["text"], "what is open in a lane is open here")
+        self.assertEqual([hold["code"] for hold in self.verify(place=place)["holds"]], ["open_blocking", "review_missing"])
+
+    def test_the_next_steps_of_a_worktree(self):
+        def steps(**options):
+            return [(one["action"], one.get("reason")) for one in self.look(**options)["next_actions"]]
+
+        self.assertEqual(steps(), [("run_review", None)])
+        self.put(os.path.join(self.lane, "left.txt"), "x\n")
+        self.assertEqual(steps(), [("inspect_worktree", "dirty"), ("run_review", None)])
+        os.unlink(os.path.join(self.lane, "left.txt"))
+        self.review(self.lane)
+        self.assertEqual((steps(), self.look()["holds"]), ([("ready_to_ship", None)], []))
+        self.put(os.path.join(self.lane, "left.txt"), "x\n")
+        self.assertEqual(steps(), [("inspect_worktree", "dirty")], "it is not ready with something that nobody has committed")
+        self.assertIn("\nnext:     feat/lane: inspect_worktree (dirty)\n", self.ok("status").out)
+        os.unlink(os.path.join(self.lane, "left.txt"))
+
+        store, name = receipts.Store(sup.REPO_ID), work._worktree_id(self.lane)
+        handle = open(self.put(os.path.join(store.runs, "wt-%s.lock" % name), ""), "rb")
+        self.addCleanup(handle.close)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        self.assertEqual(steps(), [("wait_active_run", "implement")], "what is written there now is another change")
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        work_ops.save_work_run(store, "i-1111111111111111", {
+            "schema_version": 1, "run_id": "i-1111111111111111", "worktree_id": name, "worktree_path": self.lane, "contract_sha256": "0" * 64,
+            "pre_state": {}, "session_id": "sess-lost", "started_ns": 100})
+        self.assertEqual(steps(), [("inspect_worktree", "crashed_work_run")])
+
+        shutil.rmtree(self.lane)
+        self.assertEqual((self.look()["holds"], self.look()["next_actions"]), (None, [{"action": "inspect_worktree"}]), "nobody knows, so it is not ready")
+
+    def test_it_says_the_same_as_verify(self):
+        uids = self.review(self.lane, found=[sup.finding(file="src/lane.py")])
+        found = self.look()
+        self.assertEqual(found["next_actions"], self.verify()["next_actions"])
+        self.assertEqual([one["action"] for one in found["next_actions"]], ["fix_findings", "run_dispute_round", "run_dispute_round"])
+        self.assertEqual(found["next_actions"][0]["findings"], uids)
 
 
 if __name__ == "__main__":

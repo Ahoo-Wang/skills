@@ -77,7 +77,8 @@ def _check_votes(situation: Situation, votes: list) -> None:
         if os.environ.get(SESSION):
             raise SwarmError("usage", "coverage_gap takes --review with the id of each approval whose gaps the user was shown; now: %s" % ", ".join(now))
         return
-    unknown = set(votes) - {r["id"] for r in line.reviews if line.same_tree(r) and r["body"]["outcome"] == "approved" and line.open_gaps(r)}
+    unknown = set(votes) - {r["id"] for r in line.reviews if line.same_tree(r)
+                            and (r["body"]["outcome"] == "approved" or line.is_cleared(r)) and line.open_gaps(r)}
     if unknown:
         raise SwarmError("usage", "no approval of this very tree with an open gap: %s; now: %s" % (", ".join(sorted(unknown)), ", ".join(now)))
     _refuse_news(["%s (%s)" % ("; ".join(gaps), name) for name, gaps in now.items() if name not in votes])

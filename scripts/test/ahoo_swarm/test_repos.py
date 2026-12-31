@@ -65,6 +65,79 @@ class Merge(unittest.TestCase):
         self.assertEqual((found.high_risk_paths, found.oid), (["db/**", "core/**", "pay/**"], BLOB))
 
 
+class Discover(unittest.TestCase):
+    """How a repository is tested by the usual signs, when nobody has said so."""
+
+    TEST = b'{"scripts":{"test":"vitest run"}}'
+
+    def found(self, files):
+        return repos.discover(set(files), lambda name: files[name])
+
+    def test_a_makefile_stands_for_the_rest(self):
+        others = {"package.json": self.TEST, "go.mod": b"module x\n"}
+        for text in (b"build:\n\tgo build\ntest: build\n\tgo test\n", b"all test: x\n", b"test:: x\n", b"test:\n"):
+            self.assertEqual(self.found(dict(others, Makefile=text)), {"make-test": ["make", "test"]}, text)
+        for text in (b"", b"build:\n\ttest: x\n", b"test := 1\n", b"test ::= 1\n", b"# test: x\n", b".PHONY: test\n", b"tests:\n", b"a = b test: c\n"):
+            self.assertEqual(sorted(self.found(dict(others, Makefile=text))), ["go-test", "node-test"], text)
+        self.assertEqual(self.found({"GNUmakefile": b"build:\n", "Makefile": b"test:\n"}), {}, "GNU make reads the first one alone")
+
+    def test_a_package_json(self):
+        for files, runner in (
+            ({}, ["npm", "test"]), ({"package-lock.json": b""}, ["npm", "test"]), ({"pnpm-lock.yaml": b""}, ["pnpm", "test"]), ({"yarn.lock": b""}, ["yarn", "test"]),
+            ({"bun.lock": b""}, ["bun", "run", "test"]), ({"bun.lockb": b""}, ["bun", "run", "test"]),
+            ({"yarn.lock": b"", "package.json": b'{"packageManager":"pnpm@9.1.0","scripts":{"test":"x"}}'}, ["pnpm", "test"]),
+        ):
+            self.assertEqual(self.found(dict({"package.json": self.TEST}, **files)), {"node-test": runner}, files)
+        for text in (b"", b"{", b"[]", b"{}", b'{"scripts":[]}', b'{"scripts":{"build":"x"}}', b'{"scripts":{"test":1}}', b'{"scripts":{"test":" "}}',
+                     b'{"scripts":{"test":"echo \\"Error: no test specified\\" && exit 1"}}'):
+            self.assertEqual(self.found({"package.json": text}), {}, text)
+
+    def test_the_others(self):
+        for files, expected in (
+            ({"pytest.ini": b""}, {"pytest": repos.PYTEST}), ({"pyproject.toml": b"[project]\n[tool.pytest.ini_options]\n"}, {"pytest": repos.PYTEST}),
+            ({"tox.ini": b"[tox]\n[pytest]\n"}, {"pytest": repos.PYTEST}), ({"setup.cfg": b"[tool:pytest]\n"}, {"pytest": repos.PYTEST}),
+            ({"pyproject.toml": b"[project]\n", "tox.ini": b"[testenv]\n", "setup.cfg": b"[metadata]\n"}, {}),
+            ({"go.mod": b"module x\n"}, {"go-test": ["go", "test", "./..."]}), ({"Cargo.toml": b""}, {"cargo-test": ["cargo", "test"]}),
+            ({"Cargo.toml": b"", "Cargo.lock": b""}, {"cargo-test": ["cargo", "test", "--locked"]}), ({"README.md": b"test:\n"}, {}),
+        ):
+            self.assertEqual(self.found(files), expected, files)
+
+
+class Found(RepoCase):
+    """The same by the files of the target, as they are there and nowhere else."""
+
+    base_files = dict(RepoCase.base_files, Makefile="test:\n\tsh check.sh\n")
+
+    def load(self):
+        return repos.load(self.repo, self.git("rev-parse", "refs/remotes/origin/main"), REPO_ID)
+
+    def test_the_target_alone_is_asked(self):
+        found = self.load()
+        self.assertEqual((found.gates, found.local, found.shadowed, found.policy),
+                         ({"make-test": whole({"argv": ["make", "test"]})}, frozenset(("make-test",)), (), None))
+        self.assertRegex(found.oid, r"\Aauto:[0-9a-f]{64}\Z")
+        self.commit("mine", {"Makefile": None, "package.json": '{"scripts":{"test":"true"}}', "go.mod": "module x\n"})
+        self.assertEqual(self.load(), found, "what the change says of it counts for nothing")
+        self.on_target({"Makefile": None, "go.mod": "module x\n"})
+        self.assertEqual((sorted(self.load().gates), self.load().oid == found.oid), (["go-test"], False), "what ran under another one is over")
+        self.on_target({"Makefile": "  # test: npm test\nall:\n\techo ok\n", "package.json": '{"scripts":{"test":"node --test"}}', "go.mod": None})
+        self.assertEqual(sorted(self.load().gates), ["node-test"], "indented Makefile comment does not hide real tests")
+        self.on_target({"Makefile": None, "package.json": None})
+        self.assertEqual(self.load(), (None, {}, frozenset(), (), [], None, None))
+
+    def test_only_when_nobody_declares_any(self):
+        self.local_settings(gates={"unit": UNIT})
+        self.assertEqual(sorted(self.load().gates), ["unit"])
+        self.local_settings(gates_policy="ci_only")
+        self.assertEqual((self.load().gates, self.load().policy), ({}, "ci_only"))
+        self.local_settings(high_risk_paths=["src/**"])
+        self.assertEqual((sorted(self.load().gates), self.load().high_risk_paths), (["make-test"], ["src/**"]))
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "high_risk_paths": ["db/**"]})})
+        self.assertEqual((sorted(self.load().gates), self.load().high_risk_paths), (["make-test"], ["db/**", "src/**"]))
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": UNIT}})})
+        self.assertEqual((sorted(self.load().gates), self.load().local), (["unit"], frozenset()))
+
+
 class Load(RepoCase):
     base_files = dict(RepoCase.base_files, **{".ahoo-swarm.json": json.dumps({
         "schema_version": 1, "gates": {"unit": UNIT}, "high_risk_paths": ["db/**"], "require_architect_for": {"min_modules": 3}})})

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, repos, risk, schema, view, work_ops
 from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from ahoo_swarm.base import CLI_DIR, PLUGIN_DIR, SwarmError, parse_json, say, sha256
-from ahoo_swarm.receipts import CLI_SLACK_NS, CLOSING_RULES, Store, is_unsound, with_earlier_states
+from ahoo_swarm.receipts import CLI_SLACK_NS, CLOSING_RULES, DISPUTE_PROMPT, Store, is_unsound, with_earlier_states
 
 HOST_SECONDS = 30 * 60
 MAX_INPUT = 1024 * 1024
@@ -48,7 +48,7 @@ class Place:
         """What is known about the change by these receipts."""
         now = self.situation
         now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
-        about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
+        about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject, False, now.merged_commits)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
         now.impl_links = work_ops.load_impl_links(self.store)
@@ -95,9 +95,73 @@ def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
     return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
 
 
+def _outside_paths(reviews: list, now_paths: set) -> set:
+    outside: set = set()
+    for r in reviews:
+        paths = {c["path"] for c in r["subject"]["changed"]}
+        for _, finding in policy.blocking(r):
+            if finding["file"] and (finding["file"] not in paths or finding["file"] not in now_paths):
+                outside.add(finding["file"])
+    return outside
+
+
+def _tree_blobs(root: str, tree: str, paths: list) -> dict:
+    """One `git ls-tree -z` lookup for `paths` in `tree`; empty when `tree` is gone."""
+    code, out, _ = gitio.attempt(root, "ls-tree", "-z", tree, "--", *paths)
+    if code != 0:
+        return {}
+    seen = {}
+    for row in out.split(b"\0")[:-1]:
+        head, _, rel = row.partition(b"\t")
+        parts = head.decode("ascii", "replace").split()
+        if len(parts) >= 3:
+            seen[gitio.text(rel)] = (parts[2], parts[0])
+    return {(tree, path): seen.get(path) for path in paths}
+
+
+def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{(head_tree, path): (oid, mode) | None} for disputed findings of this change on files outside a state; reuses prior lookups."""
+    line = policy.Lineage(situation)
+    if not any(policy.DISPUTE_PROMPT in (r["body"].get("input_sha256") or ()) for r in line.started):
+        return situation.file_blobs
+    now = situation.subject
+    outside = _outside_paths(line.reviews, {c["path"] for c in now["changed"]})
+    if not outside:
+        return situation.file_blobs
+    found = dict(situation.file_blobs)
+    for tree in {now["head_tree"], *(r["subject"]["head_tree"] for r in line.reviews)}:
+        need = sorted(path for path in outside if (tree, path) not in found)
+        if need:
+            found.update(_tree_blobs(repo.root, tree, need))
+    return found
+
+
 def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
     """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
-    situation.delta_spans, situation.target_moves = _delta_spans(repo, situation), _target_moves(repo, situation)
+    situation.delta_spans = _delta_spans(repo, situation)
+    situation.target_moves = _target_moves(repo, situation)
+    situation.file_blobs = _file_blobs(repo, situation)
+
+
+def usual_target(repo: gitio.Repo) -> str | None:
+    """The branch that a change goes to when nobody names another one."""
+    try:
+        return gitio.resolve_target(repo, None)[0]
+    except SwarmError:
+        return None
+
+
+def recorded_target(repo: gitio.Repo, branch: str | None, receipts: list) -> str | None:
+    """Where a branch goes by its last receipt, when that is not the usual target and is still there. A lane that stands on another branch is so
+    told by what was done for it, and nobody has to set anything. Once the target has that work, what comes next may go elsewhere, but a
+    branch that has nothing beyond it is done there, and is no change for the usual target."""
+    last = next((r for r in reversed(receipts) if branch and r["subject"] and r["subject"]["branch"] == branch), None)
+    ref = last["subject"]["target_ref"] if last else None
+    if ref in (None, usual_target(repo)):
+        return None
+    tip = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
+    is_open = bool(tip) and not gitio.delivered(repo.root, {"target_tip": tip}, [last])
+    return ref if is_open or (tip and gitio.attempt(repo.root, "merge-base", "--is-ancestor", "HEAD", tip)[0] == 0) else None
 
 
 def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: gitio.Subject,
@@ -106,14 +170,15 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     data = subject.data
     declared = repos.load(repo.root, data["target_tip"], store.repo_id)
     loaded = ledger if ledger is not None else store.load()
-    related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data)]
+    merged = gitio.merged_in(repo.root, data["merge_base"], data["head_sha"])
+    related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data, False, merged)]
     landed = with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
     designs, cutoff = work_ops.load_designs(store, repo.root, loaded.receipts, data)
     stats = gitio.risk_changes(repo, subject)
     host = settings["host"]
     req_arch = declared.require_architect_for
     new_mods = _new_modules(repo, subject) if req_arch and req_arch.get("new_module") else frozenset()
-    default_ref = gitio.default_target_ref(repo.root)
+    default_ref = usual_target(repo)
     now = policy.Situation(
         subject=data, receipts=loaded.receipts, states=loaded.states, corrupt=loaded.corrupt,
         floor=risk.diff_risk_floor(stats, declared.high_risk_paths),
@@ -123,8 +188,10 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16],
         delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
         impl_links=work_ops.load_impl_links(store), change_stats=stats, new_modules=new_mods,
-        non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
+        non_default_target=(default_ref or "") if default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
+        recorded_target=recorded_target(repo, data["branch"], loaded.receipts) if data["target_ref"] == usual_target(repo) else None,
+        merged_commits=merged,
     )
     now.landed_ns = _landed_ns(repo, now)
     _compare(repo, now)
@@ -144,6 +211,12 @@ class Order:
     max_usd: float | None = None
     limits: tuple = (2700, config.IDLE_SECONDS)  # seconds in all, and without a word
     inputs: dict = field(default_factory=dict)  # name below inputs/: bytes
+    is_dispute: bool = False  # a delta run that is asked whether the open findings are findings at all
+
+    @property
+    def template(self) -> str:
+        """The prompt of the skill for this run, by its file."""
+        return "dispute.md" if self.is_dispute else "delta.md" if self.mode == "delta" else "review.md"
 
 
 @dataclass
@@ -179,7 +252,7 @@ def _template(name: str) -> bytes:
 
 def _prompt(order: Order) -> str:
     """The words of the skill, and after them only what the caller has added."""
-    text = _template("delta.md" if order.mode == "delta" else "review.md").decode("utf-8").rstrip("\n") + "\n"
+    text = _template(order.template).decode("utf-8").rstrip("\n") + "\n"
     if order.backend == "codex":
         text += (
             "\n## Reading files with shell commands\n\n"
@@ -205,8 +278,9 @@ def _snapshot(place: Place, order: Order, root: str, run_id: str, prior: list) -
 def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, source: str, destination: str, seconds: int) -> dict:
     deadline = base.now_ns() + seconds * 10**9 + (CLI_SLACK_NS if source == "cli" else 0)
     digests = {name: sha256(data) for name, data in order.inputs.items()}
-    if order.mode == "delta":
-        digests.update({policy.DELTA_PROMPT: sha256(_template("delta.md")), CLOSING_RULES: sha256(CLOSING_RULES.encode("ascii"))})
+    if order.mode == "delta":  # the name of its prompt tells for good what it was asked, and so what its words are worth
+        asked = DISPUTE_PROMPT if order.is_dispute else policy.DELTA_PROMPT
+        digests.update({asked: sha256(_template(order.template)), CLOSING_RULES: sha256(CLOSING_RULES.encode("ascii"))})
     return {
         "source": source, "mode": order.mode, "backend": "host" if source == "host" else order.backend,
         "destination": destination, "authors": order.authors, "declared_risk": place.situation.declared or "routine",
@@ -220,8 +294,10 @@ def _admission(place: Place, body: dict):
     """The same checks once more below the lock: another run may have raised the risk by now. That Claude wrote at the change by `implement` is
     told by the branch, so the receipt says it too: the commit may be looked at under another name, or without one, next time."""
     def check(ledger):
-        backend = body["backend"] if body["source"] == "cli" else None
-        body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"])
+        backend, is_dispute = body["backend"] if body["source"] == "cli" else None, DISPUTE_PROMPT in body["input_sha256"]
+        body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"], is_dispute=is_dispute)
+        if is_dispute and policy.Lineage(place.situation).disputed(body["backend"]).intersection(body["prior_uids"]):
+            raise SwarmError("nothing_to_recheck", "another run has asked this reviewer about these findings on this very tree meanwhile")
         if "claude" in policy.Lineage(place.situation).authors - set(body["authors"]):
             body["authors"] = [*body["authors"], "claude"]
         if body["source"] == "cli":
@@ -293,8 +369,9 @@ def _settle_outcome(verdict: str, findings: list, holds: bool) -> str:
     return "approved" if verdict == "changes_requested" and findings and not holds else verdict
 
 
-def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
-    """(outcome, report, finding_index): what a report of the right form comes to. SwarmError when it contradicts itself."""
+def settle(report: dict, run_id: str, prior_uids: tuple, paths: set, is_dispute: bool = False) -> tuple:
+    """(outcome, report, finding_index): what a report of the right form comes to. SwarmError when it contradicts itself. In a dispute only a
+    finding that was withdrawn is settled: nobody has changed the code, so nothing can be fixed."""
     by_nfc = _by_nfc(paths)
     findings = [dict(finding, file=_file_of(finding["file"], paths, by_nfc)) for finding in report["findings"]]
     if len({finding["id"] for finding in findings}) != len(findings):
@@ -305,7 +382,8 @@ def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
     outcome, holds = report["verdict"], any(map(_blocks, findings))
     if outcome == "redesign_required" and not holds:
         _add_redesign(findings, run_id, report["summary"])
-    outcome = _settle_outcome(outcome, findings, holds or any(entry["status"] == "open" for entry in report["prior_dispositions"]))
+    unsettled = ("open", "fixed") if is_dispute else ("open",)
+    outcome = _settle_outcome(outcome, findings, holds or any(entry["status"] in unsettled for entry in report["prior_dispositions"]))
     index = [{
         "uid": "f-" + sha256((run_id + "\0" + finding["id"]).encode("utf-8", "surrogatepass"))[:12], "id": finding["id"],
         "blocking": _blocks(finding),
@@ -313,14 +391,14 @@ def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
     return outcome, dict(report, findings=findings), index
 
 
-def _judge(problems: list, report: dict | None, run_id: str, prior_uids: tuple, paths: set) -> tuple:
+def _judge(problems: list, report: dict | None, run_id: str, prior_uids: tuple, paths: set, is_dispute: bool) -> tuple:
     """(outcome, report, finding_index) for the receipt. What was found counts, also when the run itself does not. What was
     found in another snapshot is only kept: nobody knows which code it is about."""
     index: list = []
     outcome = "invalid"
     if report is not None:
         try:
-            outcome, report, index = settle(report, run_id, prior_uids, paths)
+            outcome, report, index = settle(report, run_id, prior_uids, paths, is_dispute)
         except SwarmError as error:
             problems.append((error.code, str(error)))
             report = None
@@ -448,7 +526,7 @@ def _launch(place: Place, order: Order, backend, request: backends.RunRequest, s
         say("ahoo-swarm: stderr: " + err_text)
     family = family_of(backend.family, seen.model)
     _note_replacements(order, backend, seen, family)
-    outcome, report, findings = _judge(problems, seen.report, run_id, index.prior_uids, _paths(place.subject.data))
+    outcome, report, findings = _judge(problems, seen.report, run_id, index.prior_uids, _paths(place.subject.data), order.is_dispute)
     return _finish(place.store, place.subject.data, {
         "run_id": run_id, "source": "cli", "mode": order.mode, "reviewed_from": place.subject.base, "outcome": outcome,
         "reasons": list(dict.fromkeys(code for code, _ in problems)), "family": family, "observed_model": seen.model,
@@ -458,16 +536,21 @@ def _launch(place: Place, order: Order, backend, request: backends.RunRequest, s
     }, problems)
 
 
+def _advise(situation: policy.Situation) -> None:
+    """What the caller should hear before a run begins, although it refuses none."""
+    for note in filter(None, [*policy.oversized_notes(situation), policy.base_warning(situation)]):
+        say("ahoo-swarm: warning: " + note)
+
+
 def run(place: Place, order: Order) -> Done:
     """Have a backend review the change."""
     backend = backends.get(order.backend)
     if not place.config[order.backend].get("enabled", True):
         raise SwarmError("independent_reviewer_unavailable", "the settings say that %s does not review" % order.backend)
-    for note in policy.oversized_notes(place.situation):
-        say("ahoo-swarm: warning: " + note)
-    risk = policy.prelaunch(place.situation, "cli", backend=order.backend, mode=order.mode)
+    _advise(place.situation)
+    risk = policy.prelaunch(place.situation, "cli", backend=order.backend, mode=order.mode, is_dispute=order.is_dispute)
     policy.check_not_revoked(place.situation.receipts, order.backend)
-    prior = policy.to_recheck(place.situation, "cli", order.backend) if order.mode == "delta" else []
+    prior = policy.to_recheck(place.situation, "cli", order.backend, order.is_dispute) if order.mode == "delta" else []
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
         backend.probe(folder)
     if gitio.dirt(place.repo.root):
@@ -513,10 +596,11 @@ def export(place: Place, order: Order, folder: str | None) -> Done:
     if not place.config["host"]["enabled"]:
         raise SwarmError("independent_reviewer_unavailable", "the settings say that the host does not review")
     _sweep_exports(place.situation)
-    for note in policy.oversized_notes(place.situation):
-        say("ahoo-swarm: warning: " + note)
-    risk = policy.prelaunch(place.situation, "host", mode=order.mode)
-    prior = policy.to_recheck(place.situation, "host") if order.mode == "delta" else []
+    _advise(place.situation)
+    risk = policy.prelaunch(place.situation, "host", mode=order.mode, is_dispute=order.is_dispute)
+    prior = policy.to_recheck(place.situation, "host", is_dispute=order.is_dispute) if order.mode == "delta" else []
+    if order.is_dispute:  # the critic knows only its own file, so what a dispute asks has to lie in the snapshot
+        order.inputs = {**order.inputs, order.template: _template(order.template)}
     run_id = base.new_id("s")
     root = _new_folder(os.path.join(view.views_dir(), "host-" + run_id) if folder is None else folder, place.repo)
     try:
@@ -620,7 +704,7 @@ def import_report(place: Place, path: str, run_id: str | None, family: str, mode
     coverage = backends.coverage_of(index.changed, lambda change: change.path in named)
     unread = coverage["unread"]
     problems = [("unread_files", "the report does not name: %s" % ", ".join(unread))] if unread else []
-    outcome, report, findings = _judge(problems, report, run_id, tuple(body["prior_uids"]), known)
+    outcome, report, findings = _judge(problems, report, run_id, tuple(body["prior_uids"]), known, DISPUTE_PROMPT in body["input_sha256"])
     if report is None:
         raise SwarmError(problems[-1][0], problems[-1][1])  # it can be asked for again
     try:

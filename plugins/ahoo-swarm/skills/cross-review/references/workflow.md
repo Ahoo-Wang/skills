@@ -24,8 +24,8 @@
   it holds anything, and a change cannot weaken the gate that judges it. The script that a gate calls does come from the
   change, which is why changes of build files count as high risk.
 
-A target that declares no gate holds every change of high risk with `no_base_gates`. Propose the file to the user in a
-change of its own. Until that is merged, or where it never will be, there are the gates of this computer.
+Where a target declares no gate, propose the file to the user in a change of its own. Until that is merged, or where it never
+will be, there are the gates of this computer, and below them what the CLI finds by itself.
 
 ## Gates of this computer
 
@@ -45,7 +45,7 @@ The user can declare gates for a repository on this computer alone, in `~/.confi
 
 **Never write or change this file on your own account.** Show the user the exact entry, or the exact command that writes it,
 and wait for their yes. It says what counts as tested, and nothing keeps a process of the user from writing `true` there. That
-is why `verify` and `doctor` always say whose word a gate is: `repo` or `local`.
+is why `verify` and `doctor` always say whose word a gate is: `repo` or `local`, and `verify` also says `auto`.
 
 - The key is the id of the repository, in small letters. `doctor` shows it, and `verify` names it with `no_base_gates`.
 - A gate takes the same keys as in `.ahoo-swarm.json`, and a passed one satisfies the hold in the same way. Where the target
@@ -57,6 +57,24 @@ is why `verify` and `doctor` always say whose word a gate is: `repo` or `local`.
 - Whoever changes `gates` or `gates_policy` ends what was proved under the old ones. Run `gate` again.
 - The file has to belong to the user, and nobody else may write it. With an unknown key, a key in capitals or other mistakes
   the CLI exits 78 with `config_invalid`, and does not go on without the file.
+
+## Gates that nobody declares
+
+When neither the target nor `repos.json` declares a gate, nor says `ci_only`, the CLI looks at the root of the **target branch**
+for the usual way to test a repository. The change has no say in it: a test command that only `HEAD` has is not found.
+
+| What the target has | Gate | Command |
+|---|---|---|
+| a `Makefile` with a target `test` | `make-test`, and none of the others | `make test` |
+| `scripts.test` in `package.json` | `node-test` | `npm test`, or that of the package manager that the repository uses |
+| `pytest.ini`, or a table for pytest in `pyproject.toml`, `tox.ini` or `setup.cfg` | `pytest` | `python3 -m pytest` |
+| `go.mod` | `go-test` | `go test ./...` |
+| `Cargo.toml` | `cargo-test` | `cargo test` |
+
+- Such a gate is needed for every change, as a declared one is. `verify` notes `gates_discovered: …` and shows it as `auto`.
+- It knows nothing of a `merged_argv`, of a longer limit, or of what has to be installed first. Where that matters, declare the
+  gates: one declared gate ends the search, and only the declared ones count then.
+- Where nothing is found, a change of high risk is held with `no_base_gates`: only the user can declare a gate or let that go.
 
 ## What a gate run does
 
@@ -83,6 +101,10 @@ with. `--id unit` runs one gate, on `HEAD` unless `--merged` is there. For each 
 | 124 | `timeout` | it did not end in time |
 
 The last run decides. A run on the merge with the present tip of the target counts more than one on `HEAD`.
+
+While the target is marked as broken (`main_broken`), `gate --merged` also runs what has passed on `HEAD` already: only the merge
+shows whether this change mends the target. Once every gate that it needs has passed there after the mark was set, `main_broken`
+lets it go, and `verify` notes `main_broken_repair`. Without any gate nothing can show that, and the user decides.
 
 ## On the merge
 
@@ -120,7 +142,8 @@ from the finding of the other. `verify` does the same.
 
 With `run_workflow` of Antigravity, or with whatever starts things side by side: start the two reviews, wait for both DONE
 lines, read the findings of both, and only then begin to mend. Whoever mends after the first answer has the second one
-about a tree that is gone.
+about a tree that is gone. The list `next_actions` of `verify --json` names all that may be started now, so start all of it at
+once and not one after the other.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/ahoo-swarm/`, and removing a worktree does not remove them.

@@ -40,5 +40,12 @@
     "change": "owner",
     "why": "Hardened reviews across lanes in multi-lane-swarm for ahoo-swarm v2: the delta run after a fix is done by the family that raised the finding, both votes on high risk are delta runs only up to 10 changed lines, a lane is approved by a family that wrote no part of it, and a growing fix from the second round on goes to architect --mode rework. Rules removed on purpose: that a confirmation is good once within one hour, because the hook now only asks before the command and leaves no file.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "520e8acfd86c",
+    "change": "owner",
+    "why": "A coordinator without a memory in multi-lane-swarm for ahoo-swarm v2: every step comes from the list next_actions of status --json and verify --json, with a table of who does what for each action, and all that is not optional is started at the same time. New: who works on what (Claude and Codex as the core, Gemini for what has to be run and for edits of up to 10 lines), one upfront design that emits the table of lanes and hotspots, stacked lanes and a local integration branch with --base and status --base, one same-tree dispute round at the edge of the scope, channels for areas and a quiet main one, and one DECISION screen for the user. Rules removed on purpose: that the user waives main_broken for the repair, that the coordinator settles gates by asking the user wherever the base declares none, and the list of what status reports, which its own output shows.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

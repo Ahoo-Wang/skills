@@ -10,9 +10,14 @@ description: >-
 
 # Architecture design and contract-scoped implementation
 
-Run `architect` on a read-only `.git`-free snapshot before touching complex boundaries, let the user pick the design,
-and execute edits through `implement` under a strict path contract. Every run writes an immutable receipt; neither
-command approves a change for shipping.
+Run `architect` on a read-only `.git`-free snapshot before touching complex boundaries, settle the design, and execute edits
+through `implement` under a strict path contract. Every run writes an immutable receipt; neither command approves a change
+for shipping.
+
+**Who does what.** Claude Opus 5.6 at `xhigh` designs and writes what is complex, on a blank slate and without a shell. Codex
+`gpt-6.3-astra` at `xhigh` reviews it as the second family. The host (Gemini) routes by complexity: it edits by itself what is a
+deterministic change of up to 10 lines in one file, a document or a pure test, hands on everything else, and runs all that has
+to be run: the failing test before the fix, builds, gates, and the delivery.
 
 ## The command
 
@@ -36,6 +41,7 @@ Judge every run by `exit` and `outcome`, not prose above it. Refusal details app
 | Concurrency, locks, state machines, security, or auth | Pure test addition with settled behavior |
 | >= 2 viable approaches with meaningful trade-offs | Single-file edit `<= 10` lines |
 | Target branch `.ahoo-swarm.json` declares `require_architect_for` matching the change | |
+| >= 2 parallel lanes: have the design emit the table of lanes, hotspots and stacking order | |
 
 When a broad or high-risk diff has no linked design, `verify` emits a non-blocking `design_advised` note. If the target
 branch opts into `require_architect_for`, `implement` and `verify` hold with `architect_missing` until an `architect`
@@ -55,15 +61,17 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode upfront --pr
      `--no-session-persistence`) inside a `.git`-free snapshot after a pre-disclosure secret scan.
    - Pass `--attach FILE` for extra context files. Records an immutable `architect` receipt (`a-…`) and a design link
      in state storage. Never mutates the worktree and never approves a change.
-3. **Present options to the user.** Show the invariants, trade-offs, recommendation, and flip condition. Wait for the
-   user to choose the approach before editing production code.
+3. **Settle the design.** Check the recommendation against the code and the task. When the options differ only in how the same
+   thing is built, take it, and tell the user in two sentences what was chosen and what would flip it. When they differ in what
+   the user gets, [ask the user](#when-to-ask-the-user), and edit no production code before they have answered.
 4. **Write and refine `contract.json`.** Refine any draft contract into exact scope:
 
 ```json
 {
   "allowed_paths": ["src/core/", "tests/core_test.py"],
   "forbidden_paths": ["src/core/generated/"],
-  "requested_operations": []
+  "requested_operations": [],
+  "red_test": ["python3", "-m", "pytest", "tests/core_test.py", "-k", "keeps_the_last_token"]
 }
 ```
 
@@ -72,8 +80,14 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode upfront --pr
      64 (`usage`).** Literal bracket filenames such as `[id].tsx` are valid.
    - `requested_operations` is strictly data-only: `delete`, `rename`, or `chmod` (`"0644"` or `"0755"`). Never shell
      commands. All operations are validated atomically against the contract before any file mutates.
-5. **Red-Before-Fix and consumer sweep.** Add or run the failing test that proves the bug or new contract first, and
-   grep callers/consumers across the repository so `contract.json` covers every required boundary before editing.
+   - `red_test` is optional: one command and its arguments, without a shell, that fails as long as the change is missing.
+     `implement` runs it first from the root of the worktree, and stops with `usage` before anything is spent when it passes
+     already. When Claude is done it is run once more, and the output says whether it `passes` now. That is a report and no
+     gate, and exit 0 does not depend on it. With `--continue-run`, or when `--recover-crashed` takes over from a run, the
+     change may be half made already, so it runs only afterwards.
+5. **Red-Before-Fix and consumer sweep.** Write the failing test that proves the bug or new contract first, see it fail for the
+   right reason, and name it as `red_test`. Then take half a minute to grep callers and consumers across the repository, so
+   that `contract.json` covers every required boundary before editing.
 6. **Run contract-scoped `implement`:**
 
 ```bash
@@ -111,11 +125,19 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract
 
 ## Rework redesign (`--mode rework`)
 
-When a review returns `redesign_required`, `rework_cap` or `continuation_cap` hits, or `verify` warns of stalled
-blocking rounds (`2/4` or `3/4`), stop small patching:
+Stop the line, and patch no further, as soon as one of these is so:
+
+- A review returns `redesign_required`, or `rework_cap` or `continuation_cap` hits.
+- It would be the **third fix for the same cause**. That one takes the premise away: the mechanism that keeps failing is
+  deleted or replaced, and not guarded once more.
+- From the second round on a fix needs more than 100 net lines of production code, or a new parser, grammar or option table.
+- More than 15% of a file that was just reworked is written anew, or `verify` warns with `stop_the_line: 2/4` or `3/4`.
+
+A finding that is no defect is no reason for a rework: [dispute it](../cross-review/SKILL.md#when-a-finding-is-wrong) on the same
+tree first.
 
 1. Write a neutral `rework-question.md` guided by [rework.md](./prompts/rework.md). Omit who wrote the code, which
-   reviewer complained, or which answer you hope for.
+   reviewer complained, or which answer you hope for. Its first question is whether the mechanism can be deleted or replaced.
 2. Run `architect --mode rework` against the committed branch (`--mode rework` exits 64 with `empty_change` if `HEAD`
    has no committed diff against `--base`):
 
@@ -123,10 +145,34 @@ blocking rounds (`2/4` or `3/4`), stop small patching:
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode rework --prompt rework-question.md --base main --json
 ```
 
-3. Present the root-cause diagnosis and options to the user. Implement the chosen redesign with
-   `swarm.py implement --contract contract.json --design <a-id> --prompt task.md -C /abs/repo --json`, commit, and if
-   `rework_cap` still holds, ask the user to confirm `swarm.py waive --hold rework_cap --reason "…"`.
+3. Settle the redesign as in step 3 of the upfront design, and implement it with
+   `swarm.py implement --contract contract.json --design <a-id> --prompt task.md -C /abs/repo --json`. Then commit.
 4. Return to [cross-review](../cross-review/SKILL.md#after-findings) — earlier findings stay open until closed.
+
+A rework design that succeeded lifts `rework_cap` by two states by itself, so nothing has to be waived. That happens at most
+twice for one piece of work (4, then 6, then 8), and a second design helps only after another state was held. After that the user
+decides: whether to go on, to cut the change down, or to drop it.
+
+## When to ask the user
+
+The reviewers, the designs and you settle between you what is right or wrong in the code. Ask the user only when
+
+- a dispute has ended without agreement on a finding that blocks, or both redesigns are used up;
+- it is a choice of what the product does, of a goal, a public contract, a cost or a date;
+- a redline of the repository or of security cannot be kept.
+
+Ask once, on one screen, in the language of the user, and go on with everything that does not depend on it:
+
+```text
+DECISION: <the question, in one sentence>
+Why now:  <what is stuck, and what waits for it>
+Options:  A) <what the user gets, what it costs, what can go wrong>
+          B) <the same>
+I would:  <A or B, and the one fact that would change that>
+Default:  <what stays as it is until you answer>
+```
+
+What needs `waive` is asked by Antigravity itself when the command begins. That one answer counts: do not ask in the chat as well.
 
 ## Exit-code quick table
 
@@ -134,7 +180,7 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode rework --pro
 |---|---|---|
 | `20` | `scope_violation`, `architect_missing`, `pre_disclosure_secret`, `rework_cap`, `corrupt_receipt` | Clean violating paths; run upfront `architect` (or user `waive --hold architect_missing`); remove secret; switch to `--mode rework`; or inspect/remove corrupt `work-runs/` record |
 | `21` | `continuation_cap`, `run_cap` | Stop continuing; run `architect --mode rework` or split the task |
-| `64` | `usage`, `empty_change`, `unsupported_operation` | Fix invalid path rules (replace `*`/`?` with `dir/`), commit before `--mode rework`, or fix ops JSON |
+| `64` | `usage`, `empty_change`, `unsupported_operation` | Fix invalid path rules (replace `*`/`?` with `dir/`), write a `red_test` that fails, commit before `--mode rework`, or fix ops JSON |
 | `69` | `state_locked`, `rate_limited`, `api_error` | Wait for the active writer in this worktree, or retry after backoff |
 | `70` | `isolation_violation`, `cleanup_unconfirmed`, `model_mismatch`, `model_unconfirmed`, `budget_exhausted`, `no_result` | Check settings/budget or stray child processes (`--recover-crashed` after verifying); never blindly repeat `isolation_violation` |
 | `78` | `config_invalid`, `consent_revoked` | Fix what the message names (a settings file, or an absolute `CLAUDE_CONFIG_DIR`/`HOME`). After `consent_revoked` stop: the user once forbade this repository, and only they can take that back |

@@ -1228,6 +1228,72 @@ class WorkTests(sup.RepoCase):
                 again = self.ok(*implement, "--continue-run", self.receipts().of("implement")[-1]["id"])
                 self.assertNotIn("warning: the contract", again.err, "it was told of already")
 
+    def red(self, *argv):
+        """The arguments of an implement run whose contract names this command as its red_test."""
+        contract = self.put("c-red.json", json.dumps({"allowed_paths": ["src/"], "red_test": list(argv)}))
+        return "implement", "--contract", contract, "--prompt", self.put("p-red.md", "Mend it.")
+
+    def test_a_red_test_fails_before_the_change_and_passes_after_it(self):
+        from ahoo_swarm import receipts, work_ops
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        implement = self.red("grep", "-q", "fixed", "src/app.py")
+        ran = self.ok(*implement, "--json")
+        self.assertEqual(ran.result()["red_test"], {"before": "failed", "after": "passed"})
+        self.assertIn("red_test fails before the change (exit 1), as it should", ran.err)
+        self.assertIn("red_test passes after the change", ran.err)
+        self.assertIn("`grep -q fixed src/app.py`", self.calls()[-1]["prompt"], "Claude is told what has to pass")
+        [body] = [run["body"] for run in self.receipts().of("implement")]
+        self.assertEqual((body["outcome"], body["changed_paths"], "red_test" in body), ("ok", ["src/app.py"], False), "the receipt is as it always was")
+
+        # Now it passes already, so it would prove nothing about one more change.
+        refused = self.ok(*implement, code=64)
+        self.assertEqual(refused.error, "usage")
+        self.assertIn("red_test passes already", refused.err)
+        self.assertEqual((len(self.calls()), len(self.receipts().of("implement"))), (1, 1), "nothing was spent")
+        self.assertEqual(work_ops.load_work_runs(receipts.Store(sup.REPO_ID)), [])
+
+    def test_a_red_test_that_still_fails_is_told_and_a_run_that_goes_on_proves_nothing_anew(self):
+        implement = self.red("grep", "-q", "fixed", "src/app.py")
+        self.fake_work_claude(writes={"src/app.py": "half = 1\n"})
+        ran = self.ok(*implement)
+        self.assertIn("red_test does NOT pass (failed) after the change", ran.err)
+        self.assertIn("implement: ok (changed=1, ops=0, red_test failed)", ran.out, "that is told, and decides nothing")
+
+        # What goes on with another run finds the change half made, or even whole.
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        for _ in range(2):
+            ran = self.ok(*implement, "--continue-run", self.receipts().of("implement")[-1]["id"], "--json")
+            self.assertEqual(ran.result()["red_test"], {"after": "passed"})
+            self.assertNotIn("before the change", ran.err)
+        self.crash("i-%016x" % 7)
+        self.assertEqual(self.ok(*implement, "--recover-crashed", "--json").result()["red_test"], {"after": "passed"}, "so does one after a crash")
+
+    def test_what_a_red_test_leaves_behind_is_no_work_of_claude(self):
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        ran = self.ok(*self.red("sh", "-c", "echo AHOO_SWARM_DONE x; echo x > left.txt; exit 3"), "--json")
+        self.assertIn("(exit 3), as it should", ran.err)
+        self.assertIn("\n| AHOO_SWARM_DONE x\n", ran.err, "it says nothing in our name")
+        self.assertEqual(ran.result()["red_test"], {"before": "failed", "after": "failed"})
+        body = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual((body["changed_paths"], body["scope_violated"]), (["src/app.py"], False), "left.txt lies outside of the contract")
+
+    def test_a_red_test_without_a_result_stops_the_run(self):
+        from ahoo_swarm import work_ops
+        self.fake_work_claude()
+        for argv in (("no-such-program",), ("./no-such-file", "x")):
+            ran = self.ok(*self.red(*argv), code=64)
+            self.assertEqual(ran.error, "usage")
+            self.assertIn("did not come to a result (spawn_failed)", ran.err)
+        for wrong in ("grep -q x src/app.py", [], [""], [1]):
+            contract = self.put("c-wrong.json", json.dumps({"allowed_paths": ["src/"], "red_test": wrong}))
+            self.assertEqual(self.ok("implement", "--contract", contract, "--prompt", self.put("p.md", "Work."), code=64).error, "usage", wrong)
+        self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "nothing was spent")
+        with mock.patch.object(work_ops, "RED_SECONDS", 0.2), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(work_ops.run_red_test(("sleep", "30"), self.repo), ("timeout", None))
+        done = work_ops.proc.Result(exit=1, ended="exit", cleanup="unconfirmed", duration_ms=10, stderr=b"")
+        with mock.patch.object(work_ops.proc, "stream", return_value=done), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(work_ops.run_red_test(("true",), self.repo), ("cleanup_unconfirmed", 1))
+
     def test_a_mode_without_its_guide_is_refused(self):
         from ahoo_swarm import base, work
         prompt = self.put("p.md", "Design.")

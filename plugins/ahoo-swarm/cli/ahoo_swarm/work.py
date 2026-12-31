@@ -47,6 +47,7 @@ class ImplementOrder:
     continue_run: str | None = None
     design: str | None = None
     recover_crashed: bool = False
+    red_test: dict = field(default_factory=dict)  # what the red_test of the contract came to "before" and "after". Its receipt has no place for it
 
 
 class _WorkLog(proc.Log):
@@ -445,6 +446,8 @@ def _implement_prompt(contract: work_ops.Contract, prompt_raw: bytes, design_raw
         '  `{"op":"delete","path":"..."}`, `{"op":"rename","src":"...","dst":"..."}`, '
         '`{"op":"chmod","path":"...","mode":"0644"|"0755"}`.\n\n'
     ) % (allowed, forbidden)
+    if contract.red_test:
+        header += "This command failed before the change, and has to pass after it. You need not run it: `%s`\n\n" % shlex.join(contract.red_test)
     design_part = ("# Linked architect design\n\n" + design_raw.decode("utf-8", "replace").rstrip("\n") + "\n\n") if design_raw else ""
     return (header + design_part + prompt_raw.decode("utf-8", "replace")).encode("utf-8", "replace")
 
@@ -880,6 +883,33 @@ def _tell_continuation(repo: gitio.Repo, order: ImplementOrder, run_id: str, bod
         "--continue-run", run_id, *(word for name, value in given.items() if value is not None for word in (name, str(value)))]))
 
 
+def _prove_red(repo: gitio.Repo, contract: work_ops.Contract, order: ImplementOrder, pre_state: dict, goes_on: bool) -> dict:
+    """Refuse a change whose red_test does not fail yet, before anything is spent: a test that passes already will prove nothing about it. Gives
+    the state to compare with afterwards, in which what the test itself has left behind is no work of Claude. A run that goes on with another
+    one, also with one that crashed, finds the change half made, so there it is only looked at afterwards."""
+    if not contract.red_test or goes_on:
+        return pre_state
+    before = work_ops.capture_worktree_state(repo)
+    outcome, code = work_ops.run_red_test(contract.red_test, repo.root)
+    if outcome != "failed":
+        why = "passes already, so it proves nothing about the change" if outcome == "passed" else "did not come to a result (%s)" % outcome
+        raise SwarmError(outcome if outcome in ("timeout", "interrupted") else "usage",
+                         "red_test %s; it has to fail before the change. Nothing was sent" % why)
+    say("ahoo-swarm: red_test fails before the change (exit %d), as it should" % code)
+    order.red_test["before"] = outcome
+    after = work_ops.capture_worktree_state(repo)
+    left = {path: after.get(path) for path in {*before, *after} if before.get(path) != after.get(path)}
+    return {path: mark for path, mark in {**pre_state, **left}.items() if mark is not None}
+
+
+def _tell_red(repo: gitio.Repo, contract: work_ops.Contract, order: ImplementOrder) -> None:
+    """Whether the red_test passes now. That is told and decides nothing: `gate` and `verify` do, for what is committed."""
+    if contract.red_test:
+        order.red_test["after"] = work_ops.run_red_test(contract.red_test, repo.root)[0]
+        say("ahoo-swarm: red_test %s after the change" % (
+            "passes" if order.red_test["after"] == "passed" else "does NOT pass (%s)" % order.red_test["after"]))
+
+
 def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder, wt_id: str) -> tuple:
     limits, contract, prompt_raw, design_raw, arch_rec, backend, resume_session, cont_index, pre_state = _prepare_implement(
         repo, store, settings, order,
@@ -887,6 +917,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     pre_state, orphans = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed)
     if pre_state and not order.continue_run:
         say("ahoo-swarm: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
+    pre_state = _prove_red(repo, contract, order, pre_state, bool(order.continue_run or (orphans and order.recover_crashed)))
     wanted, run_id, env = _wanted(order, settings["claude"]), base.new_id("i"), claude_backend.child_env()
     argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, wanted, resume_session=resume_session)
     _checked_ledger(store)  # while all was made ready, the user may have said no
@@ -921,6 +952,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     if problems:
         _tell_continuation(repo, order, run_id, body)
         raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
+    _tell_red(repo, contract, order)  # last: its receipt is there by now, and what the test leaves behind is not taken for a part of the change
     return receipt_path, body, seen.output_text()
 
 

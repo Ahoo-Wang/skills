@@ -297,6 +297,13 @@ def advanced(root: str, old: str, new: str) -> frozenset | None:
     return None if since is None else frozenset(change.path for change in since)
 
 
+def merged_in(root: str, base: str, head: str) -> frozenset:
+    """The commits of a change that came in by a merge, as those of a lane do on the branch that puts the lanes together."""
+    span = base + ".." + head
+    every, own = (line(root, "rev-list", *how, "--end-of-options", span).split() for how in ((), ("--first-parent",)))
+    return frozenset(every) - frozenset(own)
+
+
 def _host_and_path(url: str) -> tuple | None:
     """(host, path) of a URL of a remote, or None when it is a place on this computer."""
     if "://" in url:

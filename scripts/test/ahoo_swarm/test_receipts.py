@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, History, TempCase, finding, gap, report, subject, tree_hash
+from _support import CLI, REASON, History, TempCase, finding, gap, oid, report, subject, tree_hash
 
 from ahoo_swarm import base, policy, receipts, review
 from ahoo_swarm.receipts import Store
@@ -771,6 +771,158 @@ class Closing(unittest.TestCase):
         self.say("openai", "open", 4)
         self.say("openai", "fixed", 5)
         self.assertEqual((self.word(), self.open_items(5)), ("open", [self.uid]), "from here on the rules of today hold")
+
+    def is_closed(self, now):
+        return receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(), now)
+
+    def test_what_somebody_left_open_comes_back_with_its_code(self):
+        """Tree 2 was found wanting, and tree 3 was not. A rebase of tree 2 and one more commit on it are other trees, with the code of tree 2."""
+        self.raised = self.history.review(self.blobs(1, 11, 21), outcome="changes_requested", findings=[finding()])
+        self.uid, second = self.raised["body"]["finding_index"][0]["uid"], self.blobs(2, 12, 21)
+        self.history.review(second, mode="delta", outcome="changes_requested", dispositions={self.uid: "open"})
+        self.history.review(self.blobs(3, 13, 21), mode="delta", dispositions={self.uid: "fixed"})
+        rebased = dict(self.blobs(4, 12, 21), patch_id=second["patch_id"], merge_base=oid(200))
+        for name, now, expected in (
+            ("as it was mended", self.blobs(3, 13, 21), True), ("work goes on from there", self.blobs(6, 16, 21), True), ("reverted", second, False),
+            ("reverted and rebased", rebased, False), ("reverted, and work elsewhere", self.blobs(5, 12, 25), False),
+        ):
+            self.assertIs(self.is_closed(now), expected, name)
+        self.history.review(rebased, mode="delta", dispositions={self.uid: "fixed"})
+        self.assertTrue(self.is_closed(rebased), "they who left it open have looked at this code once more")
+
+    def test_who_raised_it_takes_it_back_when_only_a_test_came_to_it(self):
+        """The test shows that there is no defect. To take back what somebody else has found, that is not enough."""
+        for severity, family, expected in (("high", "claude", True), ("medium", "claude", True), ("high", "openai", False), ("medium", "openai", False)):
+            self.setUp()
+            self.raised = self.history.review(self.blobs(1, 11, 21), outcome="changes_requested", findings=[finding(severity=severity)])
+            self.uid, tested = self.raised["body"]["finding_index"][0]["uid"], self.blobs(2, 11, 22)
+            self.history.review(tested, mode="delta", family=family, dispositions={self.uid: "withdrawn"})
+            self.assertIs(self.is_closed(tested), expected, (severity, family))
+            self.assertFalse(self.is_closed(self.blobs(3, 11, 21)), "without the test it is what it was")
+
+
+class Dispute(TempCase):
+    """What is said of a finding by a run that was asked whether it is one at all, on code that nobody has changed."""
+
+    ALL = frozenset(("claude", "gemini", "openai"))
+
+    def found(self, severity="high", family="claude", file="src/a.py"):
+        """What a blind run has found in tree 1."""
+        self.history = History(is_strict=True)
+        self.raised = self.history.review(subject(1), outcome="changes_requested", family=family, source="host" if family == "gemini" else "cli",
+                                          findings=[finding(severity=severity, file=file)])
+        self.uid = self.raised["body"]["finding_index"][0]["uid"]
+        return self
+
+    def say(self, *families, said="withdrawn", about=None, **more):
+        for family in families:
+            self.history.dispute(about or subject(1), [self.uid], family, said, **more)
+        return self
+
+    def is_over(self, *authors, now=None, reachable=ALL):
+        return receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(authors), now or subject(1), reachable)
+
+    def test_a_serious_one_takes_who_raised_it_and_one_that_did_not_write_the_change(self):
+        for severity in ("critical", "high"):
+            for order in (("claude", "gemini"), ("gemini", "claude")):
+                self.found(severity).say(order[0])
+                self.assertFalse(self.is_over(), "%s alone does not do" % order[0])
+                self.say(order[1])
+                self.assertEqual((self.is_over(), self.is_over("claude"), self.is_over("gemini")), (True, True, False), (severity, order))
+                self.assertEqual(receipts.last_word(self.uid, self.raised, self.history.receipts, frozenset(), subject(1), self.ALL)[0], "withdrawn")
+        self.found().say("claude", "other")
+        self.assertFalse(self.is_over(), "nobody knows of which family the second one is")
+
+    def test_two_others_do_only_when_who_raised_it_cannot_be_asked(self):
+        away = frozenset(("gemini", "openai"))
+        self.found().say("openai")
+        self.assertFalse(self.is_over(reachable=away))
+        self.say("gemini")
+        self.assertEqual((self.is_over(reachable=away), self.is_over("openai", reachable=away), self.is_over()), (True, False, False))
+        self.assertTrue(self.found().say("claude", "gemini").is_over(reachable=away), "it had said so while it could be asked")
+
+    def test_one_of_medium_weight_takes_who_raised_it_or_two_others(self):
+        self.assertTrue(self.found("medium").say("claude").is_over("claude"))
+        self.found("medium").say("openai")
+        self.assertFalse(self.is_over())
+        self.say("gemini")
+        self.assertEqual((self.is_over(), self.is_over("gemini")), (True, False))
+        self.say("claude", said="open")
+        self.assertTrue(self.is_over(), "here two of them outvote it")
+
+    def test_nobody_outvotes_who_still_sees_a_serious_one(self):
+        for family in ("claude", "openai", "other"):
+            for severity in ("critical", "high"):
+                self.found(severity).say(family, said="open").say(*sorted({"claude", "gemini", "openai"} - {family}))
+                self.assertEqual((self.is_over(), self.is_over(reachable=frozenset(("gemini", "openai")))), (False, False), (family, severity))
+
+    def test_nothing_is_fixed_in_code_that_nobody_has_changed(self):
+        for severity in ("high", "medium"):
+            self.found(severity).say("claude", "gemini", "openai", said="fixed")
+            self.assertFalse(self.is_over(), severity)
+            self.assertEqual(receipts.said_here(self.uid, self.raised, self.history.receipts, subject(1)), dict.fromkeys(("claude", "gemini", "openai"), ("open", True)))
+        for said in ("fixed", "withdrawn"):  # by delta runs that were asked for something else
+            self.found("medium")
+            for family in ("claude", "openai"):
+                self.history.review(subject(1), mode="delta", family=family, dispositions={self.uid: said})
+            self.assertFalse(self.is_over(), said)
+
+    def test_who_takes_it_back_has_to_say_why(self):
+        self.found().say("gemini")
+        for rationale, expected in (("no", False), ("x" * 19, False), ("  " + "x" * 19 + "  ", False), ("x" * 20, True)):
+            self.say("claude", rationale=rationale)
+            self.assertIs(self.is_over(), expected, rationale)
+
+    def test_a_run_that_left_out_what_matters_or_failed_has_no_say(self):
+        for more, expected in (({"not_checked": (gap("the schema"),)}, False), ({"not_checkable": ("src/a.py",)}, False), ({"outcome": "timeout"}, False),
+                               ({"outcome": "invalid"}, False), ({"not_checked": (gap("the tests", material=False),)}, True)):
+            self.found().say("gemini").say("claude", **more)
+            self.assertIs(self.is_over(), expected, more)
+
+    def test_it_counts_for_as_long_as_the_code_is_the_same(self):
+        self.found().say("claude", "gemini")
+        both = ("src/a.py", "src/b.py")
+        elsewhere = subject(2, files=both, blobs={"src/a.py": 1})
+        self.assertTrue(self.is_over(now=elsewhere), "work goes on in another file")
+        self.assertTrue(self.is_over(now=subject(3, base=200, patch=subject(1)["patch_id"])), "it was rebased")
+        self.assertFalse(self.is_over(now=subject(4)), "the file with it is another one now, so somebody has to look again")
+        self.history.review(elsewhere, mode="delta", outcome="changes_requested", dispositions={self.uid: "open"})
+        self.assertEqual((self.is_over(now=elsewhere), self.is_over()), (False, False), "who looked later still sees it")
+        self.found(file="").say("claude", "gemini")
+        self.assertEqual((self.is_over(), self.is_over(now=elsewhere)), (True, False), "one that names no file goes with the whole")
+
+    def test_only_a_dispute_on_its_own_state_says_that_it_never_was_one(self):
+        def never(*authors):
+            return receipts.is_taken_back(self.uid, self.raised, self.history.receipts, frozenset(authors), self.ALL)
+
+        self.found().say("claude", "gemini")
+        self.assertEqual((never(), never("gemini")), (True, False))
+        later = subject(2, files=("src/a.py", "src/b.py"), blobs={"src/a.py": 1})
+        self.found().say("claude", "gemini", about=later)
+        self.assertEqual((self.is_over(now=later), never()), (True, False), "they may have gone by what was added in the other file")
+
+    def test_its_receipt_is_as_the_schema_of_v1_has_it(self):
+        rules = {"input_sha256": {receipts.DISPUTE_PROMPT: "0" * 64, receipts.CLOSING_RULES: "0" * 64}, "prior_uids": ["f-" + "0" * 12]}
+        store = Store("a/b")
+        store.append("started", subject(1), dict(started(), mode="delta", **rules))
+        ledger = store.load()
+        self.assertEqual((ledger.corrupt, [run["body"]["mode"] for run in ledger.of("started")]), ([], ["delta"]))
+
+    def test_plain_delta_confirmation_does_not_reopen_dispute_and_current_tree_open_holds(self):
+        self.found().say("claude", "openai")
+        elsewhere = subject(2, files=("src/a.py", "src/b.py"), blobs={"src/a.py": 1})
+        self.history.review(elsewhere, mode="delta", family="openai", dispositions={self.uid: "withdrawn"})
+        self.assertTrue(self.is_over(now=elsewhere), "a plain delta confirmation must not overwrite a dispute withdrawal")
+        self.found().say("claude").say("gemini", said="open").say("gemini", about=elsewhere)
+        self.assertFalse(self.is_over(now=subject(1)), "current-tree open on serious finding is never overridden by another tree")
+
+    def test_out_of_scope_dispute_stays_settled_across_bases_when_blob_matches(self):
+        self.found(file="src/other.py").say("claude", "gemini")
+        merged = subject(2, base=200, files=("src/b.py",))
+        same = {(subject(1)["head_tree"], "src/other.py"): ("a" * 40, "100644"), (merged["head_tree"], "src/other.py"): ("a" * 40, "100644")}
+        diff = {(subject(1)["head_tree"], "src/other.py"): ("a" * 40, "100644"), (merged["head_tree"], "src/other.py"): ("b" * 40, "100644")}
+        self.assertTrue(receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(), merged, self.ALL, same))
+        self.assertFalse(receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(), merged, self.ALL, diff))
 
 
 if __name__ == "__main__":

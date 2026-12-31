@@ -319,8 +319,8 @@ def gap(surface="the build", material=True):
     return {"surface": surface, "material": material, "reason": "absent"}
 
 
-def report(verdict="approved", findings=(), dispositions=None, not_checked=(), token="0" * 32, files=("src/a.py",)):
-    said = [{"uid": uid, "status": status, "rationale": "This is long enough to be one."} for uid, status in (dispositions or {}).items()]
+def report(verdict="approved", findings=(), dispositions=None, not_checked=(), token="0" * 32, files=("src/a.py",), rationale="This is long enough to be one."):
+    said = [{"uid": uid, "status": status, "rationale": rationale} for uid, status in (dispositions or {}).items()]
     return {"view_token": token, "verdict": verdict, "summary": "s", "reviewed_files": list(files), "findings": list(findings),
             "prior_dispositions": said, "checked_sound": [], "not_checked": list(not_checked)}
 
@@ -339,29 +339,33 @@ class History:
         self.receipts.append(receipt)
         return receipt
 
-    def architect(self, about=None, outcome="ok", run_id=None, output_path=None):
-        """The receipt of a design, under a given id when a link has to name it."""
-        made = self.add("architect", about, {"outcome": outcome, "output_path": output_path})
+    def architect(self, about=None, outcome="ok", run_id=None, output_path=None, mode="upfront"):
+        """The receipt of a design, under a given id when a link has to name it. That it is for a rework shows in what it was given to read."""
+        made = self.add("architect", about, {"outcome": outcome, "output_path": output_path, "input_sha256": {"guide/%s.md" % mode: "0" * 64}})
         made["id"] = run_id or made["id"]
         return made
 
-    def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in"):
+    def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in",
+              is_dispute=False, prior_uids=()):
         from ahoo_swarm.receipts import CLOSING_RULES
         words = {"prompt/delta.md": "0" * 64, **({CLOSING_RULES: "0" * 64} if self.is_strict else {})}  # the first as since v1.1
+        if is_dispute:
+            words = {"prompt/dispute.md": "0" * 64, CLOSING_RULES: "0" * 64}
         run = self.add("started", about, {
             "source": source, "mode": mode, "backend": "host" if source == "host" else backend,
             "destination": "host" if source == "host" else destination, "authors": list(authors), "declared_risk": risk, "deadline_ns": 1,
-            "input_sha256": words if mode == "delta" else {},
+            "input_sha256": words if mode == "delta" else {}, "prior_uids": list(prior_uids),
         })
         self.states[run["id"]] = state
         return run
 
     def review(self, about, outcome="approved", source="cli", mode="blind", authors=("human",), family=None, findings=(), dispositions=None,
                not_checked=(), not_checkable=(), unread=(), reviewed_from=None, model="claude-opus-5-6", risk="routine", said=None, reasons=(),
-               run_id=None, read_evidence=None):
+               run_id=None, read_evidence=None, is_dispute=False, rationale="This is long enough to be one."):
         from ahoo_swarm.review import _blocks
         if run_id is None:
-            run = self.start(about, source, mode, authors, risk, "finished")
+            run = self.start(about, source, mode, authors, risk, "finished", backend="codex" if family == "openai" else "claude",
+                             is_dispute=is_dispute, prior_uids=dispositions or ())
             rid = run["id"]
         else:
             rid = run_id
@@ -373,10 +377,18 @@ class History:
             "outcome": outcome, "family": family or ("claude" if source == "cli" else "gemini"), "observed_model": model,
             "read_evidence": read_evidence or ("tool_exact" if source == "cli" else "self_report"), "reasons": list(reasons),
             "coverage": {"changed": 1, "covered": 1, "unread": list(unread), "not_checkable": [{"path": p, "reason": "binary"} for p in not_checkable]},
-            "report": report(said or (outcome if outcome in ("approved", "changes_requested", "redesign_required") else "approved"), own, dispositions, not_checked),
+            "report": report(said or (outcome if outcome in ("approved", "changes_requested", "redesign_required") else "approved"), own, dispositions, not_checked,
+                             rationale=rationale),
             "finding_index": [{"uid": uid_of(run, f["id"]), "id": f["id"], "blocking": _blocks(f)} for f in own],
         }
         return self.add("review", about, body)
+
+    def dispute(self, about, uids, family="claude", said="withdrawn", **more):
+        """What a family says of findings when it is asked on code that nobody has changed. `gemini` is the host, and `openai` is Codex."""
+        source = "host" if family == "gemini" else "cli"
+        return self.review(about, **dict({
+            "mode": "delta", "is_dispute": True, "family": family, "source": source, "outcome": "changes_requested" if said == "open" else "approved",
+            "dispositions": dict.fromkeys(uids, said)}, **more))
 
     def implement(self, *changed, worktree_id="w1", run_id=None, outcome="ok"):
         """What Claude has written in a worktree. It is about no subject, because nothing was committed yet."""

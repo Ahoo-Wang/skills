@@ -37,8 +37,8 @@ tests that cannot fail. Leave out taste, and what a formatter does.
 
 - **A finding that blocks cites the invariant that it breaks:** a line of the task or the contract, a redline of the
   repository, or what the code or its documentation promises. Going on purpose around a guard that is documented as advisory,
-  or as no fence, is `out_of_contract`: write that word into the finding, make it `minor`, never let it block, and ask for no
-  parser against it.
+  or as no fence, is `out_of_contract`, and so is what only the same user could do to their own local files: write that word
+  into the finding, make it `minor`, never let it block, and ask for no parser against it.
 - **A growing fix is a question of design.** Nobody tells you whether this change was mended before. When it shows that it
   was, and what was added to settle a defect is a parser, a grammar or a table of options, or more than 100 net lines of
   production code, the verdict is `redesign_required`, and not one more round of patches.
