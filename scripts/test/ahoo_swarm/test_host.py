@@ -3,6 +3,8 @@ import json
 import os
 import shlex
 import stat
+import time
+import unicodedata
 import unittest
 
 from _support import CLI, PLUGIN, RepoCase, TempCase, finding, gap, report, tree_hash
@@ -47,6 +49,57 @@ class Settle(TempCase):
         advice = finding("F1", "medium", evidence="suspected")
         self.assertEqual(self.settle("redesign_required", advice), ("redesign_required", [False, True]), "one that blocks is added")
         self.assertEqual(self.settle("redesign_required", finding()), ("redesign_required", [True]))
+
+
+class NamedFiles(TempCase):
+    """Which changed files a report names, however it spells them."""
+
+    def test_each_spelling_of_a_changed_file(self):
+        composed, apart = (unicodedata.normalize(form, "src/caf\u00e9.py") for form in ("NFC", "NFD"))
+        self.assertNotEqual(composed, apart)
+        for known in (composed, apart):
+            for name in (composed, apart):
+                for before in ("", "./", "files/", "base/", "./files/"):
+                    self.assertEqual(review._named_files({"reviewed_files": [before + name, "src/a.py"]}, {known, "src/a.py"}), {known, "src/a.py"}, (known, before + name))
+        self.assertEqual(review._named_files({"reviewed_files": ["files/a.py"]}, {"files/a.py", "a.py"}), {"files/a.py"}, "the repository may have such a directory")
+        self.assertEqual(review._named_files({"reviewed_files": []}, {"src/a.py"}), set(), "what is missing is not for here")
+
+    def test_only_what_is_unknown_is_told(self):
+        given = {"reviewed_files": ["src/a.py", "files/z.py", "src/A.py", "diffs/0001.patch", "x\nahoo-swarm: approved"]}
+        said = str(self.assertRaisesCode("usage", review._named_files, given, {"src/a.py", "src/b.py"}))
+        self.assertIn("does not have: 'diffs/0001.patch', 'files/z.py', 'src/A.py', 'x\\nahoo-swarm: approved'; nothing was recorded", said)
+        for path in ("src/a.py", "src/b.py"):
+            self.assertNotIn(path, said)
+
+    def test_each_spelling_of_what_is_unknown_is_told(self):
+        given = {"reviewed_files": ["src/a.py", "README.md", "./README.md", "files/README.md", "README.md"]}
+        said = str(self.assertRaisesCode("usage", review._named_files, given, {"src/a.py"}))
+        self.assertIn("does not have: './README.md', 'README.md', 'files/README.md'; nothing was recorded", said)
+
+    def test_two_files_that_look_the_same_are_two(self):
+        """Git keeps both, so what a report says of one says nothing of the other, and a name that fits both says nothing at all."""
+        ring, angstrom, apart = "src/\u00c5.py", "src/\u212b.py", "src/A\u030a.py"
+        self.assertEqual({unicodedata.normalize("NFC", path) for path in (ring, angstrom, apart)}, {ring})
+        for before in ("", "./", "files/", "base/", "./files/"):
+            for name in (ring, angstrom):
+                self.assertEqual(review._named_files({"reviewed_files": [before + name]}, {ring, angstrom}), {name}, before)
+            for others in ([], [ring], [ring, angstrom]):
+                said = str(self.assertRaisesCode("usage", review._named_files, {"reviewed_files": [*others, before + apart]}, {ring, angstrom}))
+                self.assertIn("reviewed_files leaves open which of several changed files is meant by: %s; nothing was recorded" % ascii(before + apart), said)
+                self.assertNotIn(ring, said)
+                self.assertNotIn(angstrom, said)
+        said = str(self.assertRaisesCode("usage", review._named_files, {"reviewed_files": [apart, "none.py"]}, {ring, angstrom, "src/b.py"}))
+        self.assertIn("names what the change does not have: 'none.py' and leaves open which of several changed files is meant by: 'src/A\\u030a.py'; ", said)
+        self.assertNotIn("src/b.py", said)
+
+    def test_a_directory_with_the_name_of_one_in_the_snapshot(self):
+        """What is spelled as git has it counts first. Only a name that is spelled in another way can be either of two."""
+        composed, apart = "src/caf\u00e9.py", "src/cafe\u0301.py"
+        known = {composed, "files/" + apart}
+        for name, meant in (("files/" + composed, composed), ("files/files/" + apart, "files/" + apart), ("files/" + apart, "files/" + apart),
+                            ("files/files/" + composed, "files/" + apart), (apart, composed)):
+            self.assertEqual(review._named_files({"reviewed_files": [name]}, known), {meant}, ascii(name))
+        self.assertRaisesCode("usage", review._named_files, {"reviewed_files": ["files/" + composed]}, {apart, "files/" + apart})
 
 
 class Family(TempCase):
@@ -208,8 +261,100 @@ class Host(RepoCase):
         self.assertEqual((ran.error, self.receipts().of("review")[0]["body"]["outcome"]), ("unread_files", "invalid"))
         self.assertIn("src/b.py", ran.err)
         self.assertFalse(os.path.exists(self.view))
+        self.assertEqual(self.receipts().states, {self.run_id: "finished"}, "it has used up its run")
         self.export()
         self.bring(files=["files/src/app.py", "./src/b.py"])
+
+    def test_a_file_that_the_change_does_not_have(self):
+        """A slip in a path costs no run: the same report is taken once it is mended."""
+        self.export()
+        before = tree_hash(self.state, self.view)
+        for files, unknown in (
+            (["src/app.py", "src/bb.py"], "'src/bb.py'"), (["src/app.py", "src/b.py", "README.md"], "'README.md'"),
+            (["src/app.py", "src/b.py", "files/docs/a.md", "none.py"], "'files/docs/a.md', 'none.py'"),
+            (["src/app.py", "src/b.py", "README.md", "./README.md"], "'./README.md', 'README.md'"),
+        ):
+            ran = self.bring(code=64, files=files)
+            self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("usage", "refused", None), files)
+            self.assertIn("reviewed_files names what the change does not have: %s; " % unknown, ran.err)
+            for path in self.change:
+                self.assertNotIn(path, ran.err, "nobody is told what to add")
+            self.assertEqual(tree_hash(self.state, self.view), before, files)
+            self.assertEqual(self.receipts().states, {self.run_id: "running"})
+        self.assertEqual(self.bring().done["outcome"], "approved")
+        self.assertFalse(os.path.exists(self.view))
+        self.assertEqual(len(self.receipts().of("review")), 1)
+        self.ok("verify")
+
+    def commit_names(self, add, remove=()):
+        """A commit that adds and removes files, with their names just as they are spelled here. It goes past the worktree, because git on
+        a Mac may spell there in its own way."""
+        blob = self.git("hash-object", "-w", "--stdin", data=b"x\n")
+        rows = ["100644 %s\t%s\0" % (blob, path) for path in add] + ["0 %s\t%s\0" % ("0" * 40, path) for path in remove]
+        self.git("update-index", "-z", "--index-info", data="".join(rows).encode("utf-8"))
+        self.git("commit", "-q", "-m", "names")
+
+    def test_two_changed_files_that_look_the_same(self):
+        """One goes and the other comes, so that the snapshot can hold both. One name that fits either is no word about the two."""
+        ring, angstrom = "src/\u00c5.py", "src/\u212b.py"
+        self.commit_names(add=[ring])
+        self.publish()
+        self.commit_names(add=[angstrom], remove=[ring])
+        self.export()
+        before = tree_hash(self.state, self.view)
+        ran = self.bring(code=64, files=["files/src/A\u030a.py"])
+        self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("usage", "refused", None))
+        self.assertIn("leaves open which of several changed files is meant by: 'files/src/A\\u030a.py'; nothing was recorded", ran.err)
+        self.assertEqual(tree_hash(self.state, self.view), before)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"})
+        self.assertEqual(self.bring(files=["base/" + ring, "files/" + angstrom]).done["outcome"], "approved")
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["coverage"], {"changed": 2, "covered": 2, "unread": [], "not_checkable": []})
+        self.export()
+        self.assertEqual(self.bring(code=70, files=[ring]).error, "unread_files")
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["coverage"]["unread"], [angstrom], "to name one is not to name the other")
+
+    def test_a_changed_file_below_a_directory_named_files(self):
+        """With files/ in front the first one looks like the second, and is not taken for it."""
+        composed, apart = "src/caf\u00e9.py", "files/src/cafe\u0301.py"
+        self.publish()
+        self.commit_names(add=[composed, apart])
+        self.export()
+        self.assertEqual(self.bring(files=["files/" + composed, "files/" + apart]).done["outcome"], "approved")
+        self.assertEqual(self.receipts().of("review")[0]["body"]["coverage"], {"changed": 2, "covered": 2, "unread": [], "not_checkable": []})
+
+    def test_a_report_about_another_snapshot_is_told_so_first(self):
+        """What such a one names says nothing about this change."""
+        self.export()
+        path = self.answer(token="1" * 32, files=["none.py"])
+        for run in (("--run", self.run_id), ()):
+            ran = self.ok(*IMPORT, path, *run, *FAMILY, code=70)
+            self.assertEqual((ran.error, ran.done["receipt"]), ("token_mismatch", None), run)
+            self.assertNotIn("none.py", ran.err)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"})
+
+    def test_how_long_the_host_took(self):
+        """From the export to the import: nobody here sees more of it."""
+        self.export()
+        time.sleep(0.05)
+        self.bring()
+        [started], [done] = self.receipts().of("started"), self.receipts().of("review")
+        between = (done["created_ns"] - started["created_ns"]) // 1_000_000
+        self.assertTrue(50 <= done["body"]["duration_ms"] <= between, (done["body"]["duration_ms"], between))
+
+    def test_a_change_that_is_too_large_is_told_before_a_run_begins(self):
+        """On stderr, so that --json still gives one line before the last one. It holds nothing."""
+        said = "ahoo-swarm: warning: oversized_pr_warning: "
+        self.trust()
+        self.fake_claude()
+        for more, is_large in ((23, False), (1, True)):  # with the two of the change these are 25 files, and then 26
+            self.commit("more", {"src/more-%d-%d.py" % (more, number): "x\n" for number in range(more)})
+            for ran, outcome in ((self.export(), "exported"), (self.ok("review", "--author", "claude", "--json"), "approved")):
+                self.assertEqual(said in ran.err, is_large, str(ran))
+                self.assertEqual((ran.done["outcome"], len(ran.out.splitlines())), (outcome, 2), str(ran))
+                self.assertIn("run_id", ran.result())
+        self.assertIn("across 26 changed files (threshold >1500 lines or >25 files); split into smaller single-topic PRs", ran.err)
+        ran = self.export(code=20)
+        self.assertEqual((ran.error, said in ran.err), ("active_review_in_flight", True), "it comes before anything that refuses the run")
 
     def expire(self, run_id):
         """The time of an exported run is over."""

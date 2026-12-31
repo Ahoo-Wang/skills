@@ -385,6 +385,8 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
     """Have a backend review the change."""
     backend = backends.get(order.backend)
     backend_cfg = place.config[order.backend]
+    for note in policy.oversized_notes(place.situation):
+        say("ahoo-swarm: warning: " + note)
     risk = policy.prelaunch(place.situation, "cli", backend=order.backend, mode=order.mode)
     prior = policy.to_recheck(place.situation, "cli") if order.mode == "delta" else []
     place.check_consent(order.backend, routing.destination)
@@ -433,6 +435,8 @@ def export(place: Place, order: Order, folder: str | None) -> Done:
     if not place.config["host"]["enabled"]:
         raise SwarmError("independent_reviewer_unavailable", "the settings say that the host does not review")
     _sweep_exports(place.situation)
+    for note in policy.oversized_notes(place.situation):
+        say("ahoo-swarm: warning: " + note)
     risk = policy.prelaunch(place.situation, "host", mode=order.mode)
     prior = policy.to_recheck(place.situation, "host") if order.mode == "delta" else []
     run_id = base.new_id("s")
@@ -499,6 +503,39 @@ def host_family(given: str | None, usual: str, model: str | None) -> str:
     return given or usual
 
 
+def _meant(name: str, known: set, by_nfc: dict) -> set:
+    """The changed files that a name may stand for: the one that is spelled just so, or else each that differs from it in normalization
+    alone. Then nothing says either whether a files/ in front is that of the snapshot, so both readings count."""
+    path = _repository_path(name, known)
+    if path in known:
+        return {path}
+    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
+    return {match for spelling in (path, inner) for match in by_nfc.get(unicodedata.normalize("NFC", spelling), ())}
+
+
+def _named_files(report: dict, known: set) -> set:
+    """The changed files that a report names, as git spells them: two that only look the same are two. A name that fits none of them, or
+    more than one, is refused before anything is recorded, so that a slip does not use up the run. Only such names are told: whoever hears
+    what else is missing could add it without having read it."""
+    by_nfc: dict = {}
+    for path in known:
+        by_nfc.setdefault(unicodedata.normalize("NFC", path), []).append(path)
+    resolved, unknown, ambiguous, wrong = set(), set(), set(), []
+    for name in report["reviewed_files"]:
+        meant = _meant(name, known, by_nfc)
+        if len(meant) == 1:
+            resolved |= meant
+        else:
+            (ambiguous if meant else unknown).add(name)
+    if unknown:
+        wrong.append("names what the change does not have: " + ", ".join(map(repr, sorted(unknown))))
+    if ambiguous:  # in ASCII, because on a screen it looks like each of them
+        wrong.append("leaves open which of several changed files is meant by: " + ", ".join(map(ascii, sorted(ambiguous))))
+    if wrong:
+        raise SwarmError("usage", "reviewed_files %s; nothing was recorded, so correct the report and import it again" % " and ".join(wrong))
+    return resolved
+
+
 def import_report(place: Place, path: str, run_id: str | None, family: str, model: str | None) -> Done:
     """Take the report of the host for the change that was exported, wherever HEAD is by now. Without a run its token names that."""
     report, ledger = _parse_report(path), place.store.load()  # in this order: the file may lie in a view that is swept now
@@ -511,8 +548,8 @@ def import_report(place: Place, path: str, run_id: str | None, family: str, mode
     index, known = view.load_index(body["view_path"]), _paths(subject)
     if index.token != report["view_token"] or {change.path for change in index.changed} != known:
         raise SwarmError("usage", "the snapshot in %s is not the one of run %s any more" % (index.root, run_id))
-    named = {unicodedata.normalize("NFC", _repository_path(name, known)) for name in report["reviewed_files"]}
-    coverage = backends.coverage_of(index.changed, lambda change: unicodedata.normalize("NFC", change.path) in named)
+    named = _named_files(report, known)
+    coverage = backends.coverage_of(index.changed, lambda change: change.path in named)
     unread = coverage["unread"]
     problems = [("unread_files", "the report does not name: %s" % ", ".join(unread))] if unread else []
     outcome, report, findings = _judge(problems, report, run_id, tuple(body["prior_uids"]), known)
@@ -523,7 +560,8 @@ def import_report(place: Place, path: str, run_id: str | None, family: str, mode
             "run_id": run_id, "source": "host", "mode": body["mode"], "reviewed_from": subject["merge_base"], "outcome": outcome,
             "reasons": [code for code, _ in problems], "family": family, "observed_model": model, "observed_effort": None,
             "read_evidence": "self_report", "observed_reads": [], "coverage": coverage, "report": report,
-            "finding_index": findings, "cost_usd": None, "usage": None, "duration_ms": 0, "cleanup": "not_applicable", "log_path": None,
+            "finding_index": findings, "cost_usd": None, "usage": None, "cleanup": "not_applicable", "log_path": None,
+            "duration_ms": max(1, (base.now_ns() - started["created_ns"]) // 1_000_000),  # since the export; a clock may be set back
         }, problems, check=lambda ledger: _host_run(ledger, run_id))
     except SwarmError as error:
         if error.receipt:

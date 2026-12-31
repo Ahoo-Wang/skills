@@ -1367,15 +1367,15 @@ class V11Policy(unittest.TestCase):
         v3 = evaluate(situation(history, amended(3)))
         self.assertTrue(any("stop_the_line: 3/4" in n and "architect --mode rework" in n for n in v3.notes), v3.notes)
 
-        # oversized_pr_warning: > 2000 non-test production lines OR > 25 changed files (non-blocking).
-        big_lines = [Change("src/a.py", "M", "100644", "100644", 1500, 501, False)]
+        # oversized_pr_warning: > 1500 non-test production lines OR > 25 changed files (non-blocking).
+        big_lines = [Change("src/a.py", "M", "100644", "100644", 1000, 501, False)]
         h_big = History()
         h_big.review(subject(1))
         vb = evaluate(situation(h_big, subject(1), change_stats=big_lines))
         self.assertEqual(vb.holds, [])
         self.assertTrue(any("oversized_pr_warning:" in n for n in vb.notes), vb.notes)
 
-        # > 2000 lines in docs/tests alone does NOT trigger oversized_pr_warning.
+        # > 1500 lines in docs/tests alone does NOT trigger oversized_pr_warning.
         doc_lines = [Change("docs/guide.md", "M", "100644", "100644", 3000, 0, False)]
         vd = evaluate(situation(h_big, subject(1, files=("docs/guide.md",)), change_stats=doc_lines))
         self.assertFalse(any("oversized_pr_warning:" in n for n in vd.notes), vd.notes)
@@ -1386,6 +1386,26 @@ class V11Policy(unittest.TestCase):
         h_many.review(many)
         vm = evaluate(situation(h_many, many, change_stats=[Change("src/f%d.py" % i, "M", "100644", "100644", 2, 0, False) for i in range(26)]))
         self.assertTrue(any("oversized_pr_warning:" in n for n in vm.notes), vm.notes)
+
+    def test_where_a_change_begins_to_be_too_large(self):
+        """`review` asks `oversized_notes` before a run, and `verify` says the same. Neither holds anything by it."""
+        from ahoo_swarm.risk import Change
+        for files, counted, expected in (
+            (1, [("src/a.py", 1500, 0)], None), (1, [("src/a.py", 1000, 500)], None), (1, [("src/a.py", 1501, 0)], "1501 production lines across 1 changed files"),
+            (2, [("src/a.py", 1000, 500), ("src/b.py", 0, 1)], "1501 production lines across 2 changed files"),
+            (25, [], None), (26, [], "0 production lines across 26 changed files"),
+            (1, [("docs/guide.md", 3000, 0)], None), (1, [("tests/test_a.py", 3000, 0)], None), (2, [("src/a.py", 1500, 0), ("docs/guide.md", 3000, 0)], None),
+        ):
+            about, history = subject(1, files=tuple("src/f%d.py" % number for number in range(files))), History()
+            history.review(about)
+            now = situation(history, about, change_stats=[Change(path, "M", "100644", "100644", added, deleted, False) for path, added, deleted in counted])
+            found = policy.oversized_notes(now)
+            self.assertEqual(found, [] if expected is None else [
+                "oversized_pr_warning: %s (threshold >1500 lines or >25 files); split into smaller single-topic PRs before paying O(N^2) "
+                "blind-review cost and risking rework_cap" % expected], (files, counted))
+            verdict = evaluate(now)
+            self.assertEqual((verdict.holds, [note for note in verdict.notes if note.startswith("oversized_pr_warning: ")]), ([], found))
+            self.assertEqual(prelaunch(now, "cli"), "routine")
 
 
 if __name__ == "__main__":
