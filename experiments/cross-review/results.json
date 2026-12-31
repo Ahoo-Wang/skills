@@ -82,5 +82,12 @@
     "change": "owner",
     "why": "End the deadlock of a branch that merges lanes in references/high-risk.md: the rounds and the runs of a lane that came in by a merge count for neither rework_cap nor run_cap of the merging branch, whether its findings are settled or not. An open finding of a lane still holds that branch as open_blocking, and is closed there with a delta run, which rework_cap refused before. Rule removed on purpose: that an open finding of a merged lane counts for rework_cap too.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "80e2e60e6845",
+    "change": "owner",
+    "why": "Name fix_gate and resolve_conflict alongside fix_findings as tree-replacing next_actions in cross-review SKILL.md so callers know none of them runs side by side with other steps. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

@@ -41,15 +41,16 @@ def _write_delivery(store, kind, subject, body, *, created_ns=None, cli_version=
 
 
 def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="approved", findings=(), cost=1.0,
-                 duration_ms=1000, usage=None, created_ns=None, cli_version="1.0.0+v1", reasons=(), not_checked=()):
-    ts = created_ns if created_ns is not None else base.now_ns()
+                 duration_ms=1000, usage=None, created_ns=None, cli_version="1.0.0+v1", reasons=(), not_checked=(), withdrawn=()):
+    """`withdrawn` are the findings that it takes back, in a dispute on this very tree."""
+    ts, mode = created_ns if created_ns is not None else base.now_ns(), "delta" if withdrawn else mode
     run_id = _write_core(store, "started", subj, {
         "source": "host" if backend == "host" else "cli", "mode": mode, "backend": backend,
         "destination": "host" if backend == "host" else ("openai:signed-in" if backend == "codex" else "anthropic:signed-in"),
         "authors": ["gemini"], "declared_risk": "routine", "effective_risk": "routine",
         "requested_model": None, "requested_effort": None, "timeout_sec": 2700,
         "deadline_ns": ts + 2700 * 10**9, "view_path": "/tmp/v", "view_token_sha256": "0" * 64,
-        "input_sha256": {}, "prior_uids": [],
+        "input_sha256": dict.fromkeys((receipts.DISPUTE_PROMPT, receipts.CLOSING_RULES) if withdrawn else (), "0" * 64), "prior_uids": list(withdrawn),
     }, created_ns=ts, cli_version=cli_version)
     f_index = [{"uid": "f-%012x" % (i + 1), "id": f["id"], "blocking": f["severity"] != "minor"} for i, f in enumerate(findings)]
     family = {"claude": "claude", "codex": "openai", "host": "gemini"}[backend]
@@ -60,7 +61,8 @@ def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="ap
         "family": family, "observed_model": "m-" + backend, "observed_effort": "high" if backend != "host" else None,
         "read_evidence": read_ev, "observed_reads": [],
         "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []},
-        "report": sup.report("approved" if not findings else "changes_requested", findings=findings, not_checked=not_checked),
+        "report": sup.report("approved" if not findings else "changes_requested", findings=findings, not_checked=not_checked,
+                             dispositions=dict.fromkeys(withdrawn, "withdrawn")),
         "finding_index": f_index, "cost_usd": cost, "usage": usage, "duration_ms": duration_ms,
         "cleanup": "confirmed" if backend != "host" else "not_applicable", "log_path": None,
     }, created_ns=ts + 1, cli_version=cli_version)
@@ -106,6 +108,15 @@ def _waiver(store, subj, hold, *, method="hook", created_ns):
     _write_core(store, "waiver", subj, {
         "hold": hold, "finding_uids": [], "gate_ids": ["*"] if hold == "gates_missing" else [], "gaps": None, "config_oid": None,
         "reason": sup.REASON, "confirmation": {"method": method, "at_ns": created_ns}}, created_ns=created_ns)
+
+
+def _design(store, subj, *, created_ns, mode="rework", outcome_val="ok"):
+    """A run of `architect`. That it is for a rework shows in the guide that it was given."""
+    _write_core(store, "architect", subj, {
+        "backend": "claude", "destination": "anthropic:signed-in", "requested_model": "opus", "requested_effort": "xhigh",
+        "observed_model": "claude-opus-5-6", "observed_effort": "xhigh", "timeout_sec": 2700, "outcome": outcome_val, "reasons": [],
+        "input_sha256": {"guide/%s.md" % mode: "0" * 64}, "output_path": None, "output_sha256": None, "cost_usd": 1.0, "usage": None,
+        "duration_ms": 1000, "cleanup": "confirmed", "log_path": None}, created_ns=created_ns)
 
 
 def _impl_receipt(store, *, session_id="s1", cost=1.0, outcome_val="ok", scope_violated=False,
@@ -657,6 +668,72 @@ class Honest(sup.RepoCase):
         self.assertEqual(sorted(code for code in found if code.startswith("waiver_rate")), ["waiver_rate_coverage_gap", "waiver_rate_gates_missing"])
         self.assertEqual(found["waiver_rate_gates_missing"]["message"], "gates_missing waiver rate 20.0% exceeds 15% (n=5)")
 
+    def test_what_was_waived_and_never_reviewed_is_one_more_piece_of_work(self):
+        for n in range(4):
+            _review_pair(self.store, sup.subject(10 + n, branch="feat/c%d" % n), cost=0.1, created_ns=self.now - 2000 + n * 10)
+        _waiver(self.store, sup.subject(20, branch="feat/w"), "gates_missing", created_ns=self.now - 1000)
+        friction = self.evaluate()["convergence"]
+        self.assertEqual((friction["waiver_sample"], friction["waiver_rate_by_hold"]), (5, {"gates_missing": 0.2}))
+        self.assertEqual(self.alerts()["waiver_rate_gates_missing"]["message"], "gates_missing waiver rate 20.0% exceeds 15% (n=5)")
+        _waiver(self.store, sup.subject(10, branch="feat/c0"), "gates_missing", created_ns=self.now - 900)
+        self.assertEqual(self.evaluate()["convergence"]["waiver_sample"], 5, "that one was reviewed too, and is counted once")
+
+    def hold(self, *trees, ago=9000, outcome_val="changes_requested"):
+        """Have a blind review find something that blocks in each of these states of one piece of work."""
+        for tree in trees:
+            _review_pair(self.store, sup.subject(tree, branch="feat/held"), outcome_val=outcome_val, findings=[sup.finding()],
+                         created_ns=self.now - ago + tree * 100)
+
+    def design(self, after, ago=9000, branch="feat/held", **facts):
+        """A design that is made after the review of one of these states."""
+        _design(self.store, sup.subject(after or 99, branch=branch), created_ns=self.now - ago + after * 100 + 50, **facts)
+
+    def rounds(self, **options):
+        """(how many states were held, how many pieces of work ran into their limit, whether there is an alert for churn)"""
+        report = self.evaluate(strict=True, **options)
+        found = report["convergence"]
+        return found["blocking_trees_per_pr"]["max"], found["rework_cap_hits"], "churn_rounds" in [alert["code"] for alert in report["anomalies"]]
+
+    def test_a_state_that_a_dispute_has_cleared_is_no_round(self):
+        """As for the `rework_cap` itself: it takes who raised the finding, and one more that did not write the change, as Gemini did here."""
+        self.hold(1, 2, 3, 4)
+        self.assertEqual(self.rounds(), (4, 1, True))
+        for n, (backend, expected) in enumerate((("host", (4, 1, True)), ("claude", (4, 1, True)), ("codex", (3, 0, False)))):
+            _review_pair(self.store, sup.subject(4, branch="feat/held"), backend=backend, withdrawn=["f-%012x" % 1], created_ns=self.now - 5000 + n * 10)
+            self.assertEqual(self.rounds(), expected, backend)
+        self.hold(5, outcome_val="redesign_required")
+        for n, backend in enumerate(("claude", "codex")):
+            _review_pair(self.store, sup.subject(5, branch="feat/held"), backend=backend, withdrawn=["f-%012x" % 1], created_ns=self.now - 4000 + n * 10)
+        self.assertEqual(self.rounds(), (4, 1, True), "whoever wants another approach is not answered by that")
+
+    def test_a_design_for_a_rework_lifts_the_limit(self):
+        """By two states each time that one came after another state was held, and that twice. The alert for churn goes by a fixed number."""
+        self.design(0)
+        self.hold(1, 2, 3, 4)
+        self.design(2, mode="upfront")
+        self.design(3, outcome_val="timeout")
+        self.design(3, branch="feat/other")
+        self.assertEqual(self.rounds(), (4, 1, True), "none of these is a design for a rework of what was held here")
+        self.design(4)
+        self.design(4)
+        self.assertEqual(self.rounds(), (4, 0, True))
+        self.hold(5, 6)
+        self.assertEqual(self.rounds(), (6, 1, True), "two after the same state have lifted it once")
+        self.design(6)
+        self.assertEqual(self.rounds(), (6, 0, True))
+        self.hold(7, 8)
+        self.assertEqual(self.rounds(), (8, 1, True))
+        self.design(8)
+        self.assertEqual(self.rounds(), (8, 1, True), "a third one lifts nothing")
+
+    def test_a_short_window_knows_what_came_before_it(self):
+        self.hold(1, 2, 3, 4, ago=3 * retro.DAY_NS)
+        self.design(4, ago=3 * retro.DAY_NS)
+        self.hold(5)
+        self.assertEqual(self.rounds(since_days=1)[:2], (1, 0))
+        self.hold(6)
+        self.assertEqual(self.rounds(since_days=1)[:2], (2, 1), "it is the sixth one that ends this work, and not the fourth")
+
     def test_ci_finds_again_what_the_gates_here_let_pass(self):
         gates = ["g-" + "1" * 16]
         self.ship(1, green=False, real_fail=1, gates=gates)
@@ -830,6 +907,12 @@ class Canary(sup.RepoCase):
         self.deliver("1.1.0", 20, red=1)
         self.assertEqual(self.verdict(), "PROMOTE_ELIGIBLE")
         self.deliver("1.1.0", 1, red=1)
+        self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED")
+
+    def test_exact_green_drop_is_not_masked_by_four_decimal_rounding(self):
+        """27/29 (0.931034...) -> 37/42 (0.880952...) drops by 0.050082 > 0.05."""
+        self.deliver("1.0.0", 29, red=2)
+        self.deliver("1.1.0", 42, red=5)
         self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED")
 
     def test_nobody_knows_whether_they_were_green(self):

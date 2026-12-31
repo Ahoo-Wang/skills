@@ -20,6 +20,8 @@ FILE_NAME = re.compile(r"(\d{20})-(shipped|outcome)-([po]-[0-9a-f]{16})\.json\Z"
 MERGED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-]\d\d):(\d\d))\Z")
 GRACE_NS = 24 * 3600 * 10**9  # how long after a merge its checks may still end
 BY_CHECKS = ("first_push_green", "ci_real_failures")  # what an outcome can say only when these are done, None until then
+FAILED_CHECKS = "failed checks: "  # how a note begins that names them
+NEXT_NAME = re.compile(r", (?![^()]*\))")  # between two names, and not in one as that of a job of a matrix: "unit (ubuntu, 3.9)"
 
 
 @dataclass
@@ -160,7 +162,7 @@ def _build_forge_outcome(key: tuple, group: list, info: forge.PrOutcomeInfo) -> 
         "ci_real_failures": None if is_running else info.ci_real_failures, "ci_cancelled": info.ci_cancelled,
         "first_push_green": _first_push_green(terminal, matched, updates, post_open, info),
         "escaped_defect": None, "root_cause": None,
-        "note": "failed checks: " + ", ".join(info.failed_checks[:20]) if info.failed_checks else None,
+        "note": FAILED_CHECKS + ", ".join(info.failed_checks[:20]) if info.failed_checks else None,
     }
 
 
@@ -188,20 +190,28 @@ def _ended(ledger: DeliveryLedger) -> dict:
     return {_pr_key(r): r for r in ledger.of("outcome") if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")}
 
 
-def _forgets_a_failure(was: dict, body: dict) -> bool:
-    """Whether an outcome knows nothing of a check that has failed by the last receipt. Then it is the older word of the two, whenever it came."""
-    is_wiped = was["note"] and (not body["note"] or body["ci_real_failures"] == 0)
-    return bool(is_wiped) or (was["first_push_green"] is False and body["first_push_green"] is True)
+def _failures(body: dict) -> tuple:
+    """(names of the checks that have failed by an outcome, how many these are at least). A name with a comma of its own may count for two, which
+    does no harm, because only what was read in the same way is compared with it."""
+    note = body["note"] or ""
+    names = NEXT_NAME.split(note[len(FAILED_CHECKS):]) if note.startswith(FAILED_CHECKS) else []
+    return set(names), max(len(names), body["ci_real_failures"] or 0)
 
 
 def _is_news(key: tuple, body: dict, ledger: DeliveryLedger) -> bool:
-    """Whether an outcome says more of a PR than its last receipt. Another sync may have written that while this one asked the forge, so what is
-    known by now is never taken back, and neither is a failure when not all of its answer was there yet."""
+    """Whether an outcome says more of a PR than its last receipt. Another sync may have written that while this one asked the forge, so whichever
+    comes last, no failure is forgotten: one that nobody knew of is always news, also after a green one, and an answer that lacks one that is
+    known is the older word of the two. Of the rest, what is known by now is never taken back."""
     known = _ended(ledger).get(key)
     if known is None:
         return True
-    is_new = {name: known["body"][name] is None for name in BY_CHECKS if (known["body"][name] is None) != (body[name] is None)}
-    return body["terminal_state"] == "merged" and bool(is_new) and all(is_new.values()) and not _forgets_a_failure(known["body"], body)
+    was = known["body"]
+    (names, count), (names_now, count_now) = _failures(was), _failures(body)
+    is_forgetful = not names <= names_now or count_now < count or (was["first_push_green"] is False and body["first_push_green"] is True)
+    if body["terminal_state"] != "merged" or is_forgetful:
+        return False
+    is_new = {name: was[name] is None for name in BY_CHECKS if (was[name] is None) != (body[name] is None)}
+    return names < names_now or count_now > count or (bool(is_new) and all(is_new.values()))
 
 
 def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge | None = None,

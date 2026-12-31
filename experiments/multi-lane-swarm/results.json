@@ -54,5 +54,12 @@
     "change": "owner",
     "why": "Stage A before Stage B in multi-lane-swarm for ahoo-swarm v2: no lane starts while its boundaries are open. The coordinator settles them with Opus through architect --mode align and --resume, only translates between the user and Opus, and keeps leases, CI polling and ship slots out of that session. A design has at most three rounds; what is disputed after that goes to the user with the raw arguments of all three models, and only the lanes that depend on it pause. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "63e79bf5b11b",
+    "change": "owner",
+    "why": "Add fix_gate and resolve_conflict to the next_actions table in multi-lane-swarm SKILL.md so every action emitted by policy is documented. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

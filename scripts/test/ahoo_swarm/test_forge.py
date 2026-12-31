@@ -5,7 +5,7 @@ import shutil
 import unittest
 
 import _support as sup
-from ahoo_swarm import forge
+from ahoo_swarm import forge, outcome
 
 
 def install_fake_forge(case, rules, tools=("gh", "gt")):
@@ -156,6 +156,18 @@ class GitHubForgeTests(sup.RepoCase):
         info = forge.GitHubForge(self.repo, binary=os.path.join(folder, "gh")).query_pr_outcome(30, "org/app")
         self.assertEqual(info.failed_checks, ("browsers (all)", "ci/other", "n" * 100, "unnamed"))
         self.assertEqual((info.ci_real_failures, info.ci_cancelled, info.ci_passed), (4, 1, 1))
+
+    def test_a_required_status_that_nobody_has_reported_yet_is_pending(self):
+        """GitHub calls it EXPECTED. As long as it is so, that the others have passed does not make a first push green."""
+        sha = "d" * 40
+        for number, state in ((40, "EXPECTED"), (41, "PENDING")):
+            folder = install_fake_forge(self, [{"tool": "gh", "prefix": ["pr", "view", str(number)], "stdout": {
+                "number": number, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T01:00:00Z", "commits": [{"oid": sha}],
+                "statusCheckRollup": [{"context": "ci/unit", "state": "SUCCESS"}, {"context": "ci/deploy", "state": state}],
+            }}], tools=("gh",))
+            info = forge.GitHubForge(self.repo, binary=os.path.join(folder, "gh")).query_pr_outcome(number, "org/app")
+            self.assertEqual((info.ci_real_failures, info.ci_cancelled, info.ci_pending, info.ci_passed), (0, 0, 1, 1), state)
+            self.assertIsNone(outcome._first_push_green("merged", True, 0, 0, info), state)
 
 
 class GiteaForgeTests(sup.RepoCase):

@@ -24,6 +24,7 @@ PASSED_CONCLUSIONS = frozenset(("SUCCESS",))
 PENDING_STATUSES = frozenset(("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"))
 REAL_FAILURE_STATES = frozenset(("FAILURE", "ERROR"))
 PASSED_STATES = frozenset(("SUCCESS",))
+PENDING_STATES = frozenset(("PENDING", "EXPECTED"))  # the second is of a required status that nobody has reported yet
 GITEA_WILD = {"**": ".*", "*": "[^/]*", "?": "[^/]"}
 
 
@@ -403,7 +404,7 @@ class GitHubForge(Forge):
                 failed.append(_check_name(item))
             elif conclusion in CANCELLED_CONCLUSIONS:
                 cancelled += 1
-            elif status in PENDING_STATUSES or state in ("PENDING",):
+            elif status in PENDING_STATUSES or state in PENDING_STATES:
                 pending += 1
             elif conclusion in PASSED_CONCLUSIONS or state in PASSED_STATES:
                 passed += 1

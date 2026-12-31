@@ -251,6 +251,11 @@ class Later(OutcomeCase):
     def told(self):
         return [(r["body"]["first_push_green"], r["body"]["ci_real_failures"]) for r in outcome.load_delivery(self.shelf).of("outcome")]
 
+    def last(self):
+        """What the outcome says that was written last."""
+        body = outcome.load_delivery(self.shelf).of("outcome")[-1]["body"]
+        return body["first_push_green"], body["ci_real_failures"], body["note"]
+
     def test_the_checks_were_not_done_yet(self):
         for unknown in ({"ci_pending": 2, "ci_passed": 0}, {"checks_known": False, "ci_real_failures": None, "ci_pending": None, "ci_passed": None}):
             found = self.sync(**unknown)
@@ -300,17 +305,12 @@ class Later(OutcomeCase):
     def test_a_slow_sync_does_not_make_a_failure_good(self):
         """One check has failed while another still runs. A sync that asked before that saw all of them green, and comes to write last."""
         lint = {"ci_real_failures": 1, "failed_checks": ("lint",)}
-
-        def last():
-            body = outcome.load_delivery(self.shelf).of("outcome")[-1]["body"]
-            return body["first_push_green"], body["ci_real_failures"], body["note"]
-
         found = self.sync(meanwhile=lambda: self.sync(ci_pending=1, **lint))
         self.assertEqual((found["synced"], found["notes"], self.told()), (0, [], [(False, None)]))
-        self.assertEqual(last(), (False, None, "failed checks: lint"))
+        self.assertEqual(self.last(), (False, None, "failed checks: lint"))
         self.assertEqual((self.sync(hours=2)["synced"], self.told()), (0, [(False, None)]), "nor does one that began later and says the same")
         self.assertEqual(self.sync(hours=3, **lint)["synced"], 1, "how many have failed in the end is news")
-        self.assertEqual((self.told(), last()), ([(False, None), (False, 1)], (False, 1, "failed checks: lint")))
+        self.assertEqual((self.told(), self.last()), ([(False, None), (False, 1)], (False, 1, "failed checks: lint")))
         report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.merged + 5 * retro.HOUR_NS)["delivery"]
         self.assertEqual((report["first_push_green_rate"], report["first_push_green_sample"]), (0.0, 1))
 
@@ -324,6 +324,55 @@ class Later(OutcomeCase):
         self.sync(ci_pending=1)
         self.sync(hours=2)
         self.assertEqual(self.told()[1:], [(False, None), (False, 0)], "of this one no check has failed")
+
+    def test_a_slow_sync_drops_no_check_that_has_failed(self):
+        """It saw one failure and all else done. By the time that it writes, somebody knows of a second one, whose word would be lost for good."""
+        one, both = {"ci_real_failures": 1, "failed_checks": ("lint",)}, {"ci_real_failures": 2, "failed_checks": ("lint", "e2e")}
+        found = self.sync(meanwhile=lambda: self.sync(ci_pending=1, **both), **one)
+        self.assertEqual((found["synced"], self.told(), self.last()), (0, [(False, None)], (False, None, "failed checks: lint, e2e")))
+        self.assertEqual(self.sync(hours=2, ci_real_failures=2, failed_checks=("e2e", "lint"))["synced"], 1, "in whatever order they are named")
+        self.assertEqual(self.last(), (False, 2, "failed checks: e2e, lint"))
+
+    def test_the_names_of_checks_may_have_commas(self):
+        """A job of a matrix has them between parentheses, and is one check all the same."""
+        self.sync(ci_pending=1, ci_real_failures=1, failed_checks=("unit (ubuntu, 3.9)",))
+        others = ("unit (ubuntu, 3.10)", "unit (macos, 3.9)")
+        self.assertEqual(self.sync(hours=2, ci_real_failures=2, failed_checks=others)["synced"], 0, "the first one is not among them")
+        self.assertEqual(self.sync(hours=2, ci_real_failures=3, failed_checks=(*others, "unit (ubuntu, 3.9)"))["synced"], 1)
+        self.assertEqual(self.told(), [(False, None), (False, 3)])
+        self._write_shipped(self.shelf, self.place, pr_number=2, head_sha=self.sha)
+        for hours, pending in ((1, 1), (2, 0)):
+            self.assertEqual(self.sync(hours=hours, ci_pending=pending, ci_real_failures=1, failed_checks=("build, lint and test",))["synced"], 1, hours)
+        self.assertEqual(self.last(), (False, 1, "failed checks: build, lint and test"))
+
+    def test_the_first_failure_of_a_pr_that_was_shipped_twice_is_news(self):
+        """That its first push did not do is known, and how many checks fail is not. A name that comes in between changes neither."""
+        self._write_shipped(self.shelf, self.place, pr_number=1, head_sha="f" * 40, first_ship=False)
+        self.sync(ci_pending=2)
+        self.assertEqual(self.last(), (False, None, None))
+        for names in (("lint",), ("lint", "e2e")):
+            for synced in (1, 0):
+                self.assertEqual(self.sync(ci_pending=1, ci_real_failures=len(names), failed_checks=names)["synced"], synced, "said once")
+            self.assertEqual(self.last(), (False, None, "failed checks: " + ", ".join(names)))
+        self.assertEqual(self.sync(ci_pending=1, ci_real_failures=1, failed_checks=("lint",))["synced"], 0)
+        self.assertEqual(self.sync(hours=2, ci_real_failures=2, failed_checks=("lint", "e2e"))["synced"], 1)
+        self.assertEqual(self.told(), [(False, None)] * 3 + [(False, 2)])
+
+    def test_a_failure_wins_over_green_whichever_comes_last(self):
+        """Two syncs at once, one of which saw all green before a check failed, or before that check was there at all."""
+        lint, end = {"ci_real_failures": 1, "failed_checks": ("lint",)}, (False, 1, "failed checks: lint")
+        for number, (first, second, synced) in enumerate((({}, lint, 1), (lint, {}, 0)), 1):
+            if number > 1:
+                self._write_shipped(self.shelf, self.place, pr_number=number, head_sha=self.sha)
+            found = self.sync(meanwhile=lambda: self.sync(**first), **second)
+            self.assertEqual((found["synced"], self.last()), (synced, end), number)
+        self.assertEqual(self.told(), [(True, 0), (False, 1), (False, 1)])
+
+        self._write_shipped(self.shelf, self.place, pr_number=3, head_sha=self.sha)
+        self.sync(meanwhile=self.sync, ci_pending=1, **lint)
+        self.assertEqual(self.last(), (False, None, "failed checks: lint"), "also while others go on")
+        self.assertEqual((self.sync(hours=2)["synced"], self.sync(hours=2, **lint)["synced"], self.last()), (0, 1, end), "and then it is asked about again")
+        self.assertEqual(outcome.load_delivery(self.shelf).corrupt, [])
 
     def test_a_day_later_nobody_asks_any_more(self):
         self.sync(ci_pending=1)

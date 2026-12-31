@@ -8,7 +8,7 @@ import math
 import os
 from dataclasses import dataclass
 
-from ahoo_swarm import base, gitio, outcome, receipts
+from ahoo_swarm import base, gitio, outcome, policy, receipts
 from ahoo_swarm.base import SwarmError, parse_json
 
 HOUR_NS = 3600 * 10**9
@@ -22,7 +22,7 @@ MIN_GREEN_SAMPLE = 5
 MIN_WAIVER_SAMPLE = 5
 WAIVER_ALERT_HOLDS = ("gates_missing", "coverage_gap")
 CANARY_PRS = 10  # merged PRs of each version, below which a comparison says nothing
-GREEN_DROP = 0.05
+GREEN_DROP = 5  # percentage points, whole so that nothing is rounded
 ESCAPE_WINDOW, ESCAPE_LIMIT = 20, 2  # of so many merged PRs, so many that CI has failed although the gates had passed here
 # A run with one of these gave no answer. The last three are of gates; one that "failed" did say something about the change.
 NON_OK_OUTCOMES = frozenset(("timeout", "invalid", "backend_failed", "interrupted", "scope_violation", "conflict", "mutated", "spawn_failed"))
@@ -324,7 +324,7 @@ def _waiver_metrics(waivers: list, lines_seen: set, shipped_prs: int, merged_prs
     for w in waivers:
         waived_lines.setdefault(w["body"]["hold"], set()).add(_work_line_key(w))
     holds, methods = ([w["body"]["hold"] for w in waivers], [w["body"]["confirmation"]["method"] for w in waivers])
-    sample = max(shipped_prs, len(lines_seen), len(set().union(*waived_lines.values())))
+    sample = max(shipped_prs, len(lines_seen.union(*waived_lines.values())))
     return {
         "waivers_per_merged_pr": _rate(len(waivers), merged_prs), "waiver_sample": sample,
         "waiver_counts_by_hold": {hold: holds.count(hold) for hold in sorted(waived_lines)},
@@ -333,18 +333,52 @@ def _waiver_metrics(waivers: list, lines_seen: set, shipped_prs: int, merged_prs
     }
 
 
-def _convergence_metrics(core: list, delivery: dict) -> dict:
-    trees_by_line: dict = {}
+def _holding_reviews(core_all: list) -> set:
+    """The ids of the reviews that held their tree, as `policy` counts them for the `rework_cap`. A finding that a dispute on that very tree has
+    shown to be none holds nothing, but whoever wanted another approach is not answered by that."""
+    by_repo, authors, found = {}, {}, set()
+    for r in core_all:
+        by_repo.setdefault(r["repo_id"], []).append(r)
+        if r["kind"] == "started":
+            authors.setdefault(_work_line_key(r), set()).update(r["body"]["authors"])
+    for r in (r for r in core_all if r["kind"] == "review" and r.get("subject")):
+        is_asked, wrote = r["body"]["outcome"] != "redesign_required", authors.get(_work_line_key(r), set())
+        if any(not (is_asked and receipts.is_taken_back(uid, r, by_repo[r["repo_id"]], wrote)) for uid, _ in receipts.blocking(r)):
+            found.add(r["id"])
+    return found
+
+
+def _held_trees(core: list, holding: set) -> dict:
+    """{line of work that was reviewed: {tree: when a review first held it}}, the trees in the order of these reviews."""
+    found: dict = {}
     for r in (r for r in core if r["kind"] == "review" and r.get("subject")):
-        trees = trees_by_line.setdefault(_work_line_key(r), set())
-        if any(f["blocking"] for f in r["body"]["finding_index"]):
-            trees.add(r["subject"]["head_tree"])
-    counts = [len(trees) for trees in trees_by_line.values()]
+        trees = found.setdefault(_work_line_key(r), {})
+        if r["id"] in holding:
+            trees.setdefault(r["subject"]["head_tree"], r["created_ns"])
+    return found
+
+
+def _rework_limits(core_all: list, held: dict) -> dict:
+    """{line of work: how many held trees end it}, as by `policy.Lineage.rework_limit`: a design for a rework lifts that by itself, once for each
+    time that one came after another tree was held. A waiver of the user does not count here, because it says that the limit was reached."""
+    after: dict = {}
+    for r in (r for r in core_all if r["kind"] == "architect" and r["body"]["outcome"] == "ok" and policy.REWORK_GUIDE in r["body"]["input_sha256"]):
+        key = _work_line_key(r)
+        after.setdefault(key, set()).add(sum(1 for at in held.get(key, {}).values() if at < r["created_ns"]))
+    return {key: policy.REWORK_LIMIT + policy.LIFT * min(policy.MAX_LIFTS, len(after.get(key, set()) - {0})) for key in held}
+
+
+def _convergence_metrics(core: list, delivery: dict, core_all: list) -> dict:
+    """The friction in `core`. What was disputed or designed anew, and how many trees were held before, is told by all receipts: the limit was hit
+    here when a tree in `core` is the one that reached it, or a later one."""
+    holding = _holding_reviews(core_all)
+    trees_by_line, held = _held_trees(core, holding), _held_trees(core_all, holding)
+    counts, limits = [len(trees) for trees in trees_by_line.values()], _rework_limits(core_all, held)
+    capped = sum(1 for key, trees in trees_by_line.items() if not trees.keys().isdisjoint(list(held[key])[limits[key] - 1:]))
     waived = _waiver_metrics([r for r in core if r["kind"] == "waiver"], set(trees_by_line), delivery["shipped_prs"], delivery["merged_prs"])
     return dict(
         waived, blocking_trees_per_pr={"p50": _percentile(counts, 50), "p95": _percentile(counts, 95), "max": max(counts, default=0)},
-        rework_cap_hits=max(waived["waiver_counts_by_hold"].get("rework_cap", 0), sum(1 for n in counts if n >= CHURN_ROUNDS)),
-        open_pr_overlap_rate=delivery["open_pr_overlap_rate"],
+        rework_cap_hits=max(waived["waiver_counts_by_hold"].get("rework_cap", 0), capped), open_pr_overlap_rate=delivery["open_pr_overlap_rate"],
     )
 
 
@@ -499,12 +533,13 @@ def _version_snapshot(core: list, deliv: list, version: str, now_ns: int, cost_m
     own = [r for r in deliv if pr_ver[_pr_key(r)].startswith(version)]
     d, ended = _delivery_metrics(own, now_ns), _partition_delivery(own)[1].values()
     green = [b["first_push_green"] for b in ended if b["terminal_state"] == "merged" and b["first_push_green"] is not None]
-    trees = _convergence_metrics(vc, d)["blocking_trees_per_pr"]
+    trees = _convergence_metrics(vc, d, core)["blocking_trees_per_pr"]
     runs = [r for r in vc if r["kind"] in RUN_KINDS]
     return {
         "version": version, "runs": len(runs), "shipped_prs": d["shipped_prs"], "merged_prs": d["merged_prs"],
         "escaped_defects": d["escaped_defects"], "first_push_green_rate": _rate(sum(green), len(green)),
-        "first_push_green_sample": len(green), "blocking_trees_p50": trees["p50"], "blocking_trees_max": trees["max"],
+        "first_push_green_count": sum(green), "first_push_green_sample": len(green),
+        "blocking_trees_p50": trees["p50"], "blocking_trees_max": trees["max"],
         "timeout_rate": _rate(sum(1 for r in runs if r["body"].get("outcome") == "timeout"), len(runs)),
         "usd_per_merged_pr": _spend_metrics(vc, d["merged_prs"], cost_map)["usd_per_merged_pr"],
     }
@@ -521,9 +556,11 @@ def _verdict(old: dict, new: dict) -> str:
     CANARY_PRS that were merged, and it is known of MIN_GREEN_SAMPLE of each whether they were green at once: that nobody knows is no sign."""
     if new["escaped_defects"] > 0:
         return "ROLLBACK_RECOMMENDED"
-    if min(old["merged_prs"], new["merged_prs"]) < CANARY_PRS or min(old["first_push_green_sample"], new["first_push_green_sample"]) < MIN_GREEN_SAMPLE:
+    old_n, new_n = old["first_push_green_sample"], new["first_push_green_sample"]
+    if min(old["merged_prs"], new["merged_prs"]) < CANARY_PRS or min(old_n, new_n) < MIN_GREEN_SAMPLE:
         return "INSUFFICIENT_DATA"
-    return "ROLLBACK_RECOMMENDED" if round(old["first_push_green_rate"] - new["first_push_green_rate"], 4) > GREEN_DROP else "PROMOTE_ELIGIBLE"
+    drop = old["first_push_green_count"] * new_n - new["first_push_green_count"] * old_n  # of old_n * new_n: the rates are rounded, and this is not
+    return "ROLLBACK_RECOMMENDED" if 100 * drop > GREEN_DROP * old_n * new_n else "PROMOTE_ELIGIBLE"
 
 
 def _compare_versions(core: list, deliv: list, old_ver: str, new_ver: str, now_ns: int, cost_map: dict | None = None) -> dict:
@@ -561,7 +598,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     win_delivery = _delivery_metrics(_window_delivery_receipts(deliv_all, win_cutoff), now, known_open=known_open, synced_only=synced_only)
     anomalies = (
         _safety_alerts(window, len(raw["corrupt"]), _open_escapes(deliv_all))
-        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery), raw["global_active_runs"], cost_map)
+        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), raw["global_active_runs"], cost_map)
         + _gate_escape_alerts(deliv_all)
     )
     elsewhere = [rid for rid in _unsynced(*_partition_delivery(deliv_all)[:2], now, known_open) if rid != raw["here"]]
@@ -574,7 +611,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
         "sync": raw["sync"], "sync_scope": "cwd_only", "cross_repo_unsynced_prs": len(elsewhere) if opts.all_repos else None,
         "delivery": delivery, "spend": _spend_metrics(core, delivery["merged_prs"], cost_map), "backends": _backend_metrics(core, core_all),
         "timeout_rate": timeout_rate, "stages": stages,
-        "convergence": _convergence_metrics(core, delivery), "anomalies": anomalies, "recommendations": _recommendations(anomalies),
+        "convergence": _convergence_metrics(core, delivery, core_all), "anomalies": anomalies, "recommendations": _recommendations(anomalies),
     }
     if opts.compare_versions:
         result["version_comparison"] = _compare_versions(core_all, deliv_all, *opts.compare_versions, now, cost_map)

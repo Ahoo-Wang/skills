@@ -135,11 +135,11 @@ def _check_holds(situation: Situation, holds: list, uids: list, gates: list, vot
     return fresh, given, gone  # without the hold that was let go first, as risk_floor, another one may be gone too
 
 
-def _bound_gaps(situation: Situation) -> list:
-    """The gaps that hold the change now, each with the approval that leaves it open. When another one is relied on later, as with a higher
+def _open_gaps(situation: Situation) -> list:
+    """[(id of the approval that leaves it open, gap)] of what holds the change now. When another one is relied on later, as with a higher
     risk, what that leaves open is for the user again, also when it says the same."""
     line = Lineage(situation)
-    return [bound_gap(vote_id, gap) for vote_id, gaps in gaps_by_vote(line, line.risk()[0]).items() for gap in gaps]
+    return [(vote_id, gap) for vote_id, gaps in gaps_by_vote(line, line.risk()[0]).items() for gap in gaps]
 
 
 def _waive_body(hold: str, uids: list, gates: list, reason: str, confirmation: dict, situation: Situation) -> dict:
@@ -147,7 +147,7 @@ def _waive_body(hold: str, uids: list, gates: list, reason: str, confirmation: d
         "hold": hold, "finding_uids": uids if hold == "open_blocking" else [],
         "gate_ids": gates if hold == "gates_missing" else [], "reason": reason, "confirmation": confirmation,
         "config_oid": situation.config_oid if hold == "gates_missing" and gates else None,
-        "gaps": _bound_gaps(situation) if hold == "coverage_gap" else None,
+        "gaps": [bound_gap(*pair) for pair in _open_gaps(situation)] if hold == "coverage_gap" else None,
     }
     if situation.declared == "high":
         body["declared_risk"] = "high"
@@ -179,14 +179,15 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: 
     summary = "ahoo-swarm waive\n  repository: %s\n  tree:       %s\n  target:     %s\n  hold:       %s %s\n  reason:     %s" % (
         store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join([*uids, *gates, *votes]), reason)
     summary += "".join("\n  before:     %s was waived already, and is not once more" % name for name in given)
-    gaps = fresh.get("coverage_gap", [])
-    summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in gaps)
+    summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in fresh.get("coverage_gap", []))
+    shown = _open_gaps(situation)
     confirmation = confirm(argv, summary, cwd)
 
     with store.locked():
         known = learn(store._load_unlocked())
         fresh, given, gone = _check_holds(known, holds, uids, gates, votes)
-        _refuse_news(sorted(set(fresh.get("coverage_gap", [])) - set(gaps)))
+        if "coverage_gap" in fresh:  # by the approval and not by its words: another one that says the same was not shown either
+            _refuse_news(sorted({pair[1] for pair in _open_gaps(known) if pair not in shown}))
         for text in gone:
             say("ahoo-swarm: note: %s, so there is nothing to waive" % text)
         paths = {h: os.path.join(store.receipts, receipts._file_name(waiver)) for h, waiver in given.items()}

@@ -240,7 +240,8 @@ class Commands(RepoCase):
         def answer(surface):
             def confirm(argv, summary, root):
                 shown.append(summary)
-                self.vote(surface)
+                if surface:
+                    self.vote(surface)
                 return {"method": "tty", "at_ns": time.time_ns()}
 
             with mock.patch.object(waive, "confirm", confirm), contextlib.redirect_stderr(err):
@@ -250,9 +251,13 @@ class Commands(RepoCase):
         self.assertIn("\n  gap:        the build", shown[0])
         self.assertIn("another gap came while the user was asked: the schema ahoo-swarm: it is fine. ", err.getvalue(), "and it stays on its line")
         self.assertEqual(self.receipts().of("waiver"), [])
-        self.assertEqual(answer("the schema\nahoo-swarm: it is fine"), 0, "another vote with a gap that was shown is no news")
+        err.truncate(err.seek(0))
+        self.assertEqual(answer("the schema\nahoo-swarm: it is fine"), 64, "another vote that says the same is one that nobody was shown")
         self.assertIn("\n  gap:        the schema ahoo-swarm: it is fine", shown[1])
+        self.assertIn("another gap came while the user was asked: the schema ahoo-swarm: it is fine. ", err.getvalue())
+        self.assertEqual(self.receipts().of("waiver"), [], "so nothing is waived for it")
         last = self.receipts().of("review")[-1]["id"]
+        self.assertEqual(answer(None), 0, "and nothing came this time")
         self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\nahoo-swarm: it is fine" % last]])
         self.ok("verify")
         self.vote("the licence")

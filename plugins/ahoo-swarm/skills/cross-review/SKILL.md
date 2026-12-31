@@ -258,8 +258,9 @@ Exit 0 means that nothing holds the change, and nothing else means that. Exit 20
 
 `verify --json` also has `next_actions`: every step that can be taken now, by the same receipts and rules. Take them from there,
 also after a break or when you have lost the thread, and not from memory. Those that stand side by side may run side by side, but
-for `fix_findings`, which makes another tree. `command` holds the words after `swarm.py`; fill in what stands in `<…>`. A step
-that is `optional` can be left out. `ready_to_ship` only repeats what exit 0 says: ask `verify` once more right before `ship`.
+for `fix_findings`, `fix_gate` and `resolve_conflict`: each of these makes another tree, so nothing else may run beside it.
+`command` holds the words after `swarm.py`; fill in what stands in `<…>`. A step that is `optional` can be left out.
+`ready_to_ship` only repeats what exit 0 says: ask `verify` once more right before `ship`.
 
 | Hold | What to do |
 |---|---|

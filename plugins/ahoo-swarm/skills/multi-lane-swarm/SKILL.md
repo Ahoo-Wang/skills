@@ -23,13 +23,16 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 ```
 
 Each worktree has `next_actions`, a **list**: start everything in it that is not `optional` at the same time, never one after
-the other. A lane reads the same list for itself from `swarm.py verify --json`. `command` is what stands after `swarm.py`.
+the other, but for `fix_findings`, `fix_gate` and `resolve_conflict`: each makes another tree, so nothing runs beside it.
+A lane reads the same list for itself from `swarm.py verify --json`. `command` is what stands after `swarm.py`.
 
 | `action` | Who does what |
 |---|---|
 | `run_review`, `run_delta`, `run_gate` | The lane runs them side by side on one frozen commit. `reviewer: host` goes [off-board](#5-critic-disputes-and-waivers). |
 | `wait_active_run` | Nobody starts another one. Wait for the DONE line, or import the report of the critic. |
 | `fix_findings` | The lane mends all of them in one commit, once every run on this commit has ended. |
+| `fix_gate` | A gate failed on this very tree. Once every run on it has ended, the lane mends the cause in a new commit, and only then runs the gate again. |
+| `resolve_conflict` | A gate could not merge the change with its target. Once every run on this commit has ended, the lane rebases onto the target or merges it. |
 | `run_dispute_round` | The lane [disputes](#5-critic-disputes-and-waivers) on the same tree. With `early_stop` this comes before any patch. |
 | `stop_the_line_rework` | The lane stops patching and runs `architect --mode rework`. |
 | `run_architect` | A design is missing that the target wants. |
