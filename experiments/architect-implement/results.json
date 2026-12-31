@@ -33,5 +33,12 @@
     "change": "owner",
     "why": "Autonomous convergence in architect-implement for ahoo-swarm v2. New: who does what by complexity, the optional red_test of a contract that has to fail before implement and is run once more after it, when to stop the line (the third fix for one cause removes the mechanism, more than 100 net lines or a new parser from round 2 on, 15% rebound of a reworked file), a rework design that lifts rework_cap by two states by itself at most twice, one DECISION screen for the user, and in prompts/upfront.md a table of lanes for parallel work; prompts/rework.md asks first whether a cluster of findings breaks any invariant. Rules removed on purpose: that the user picks every design before production code is edited, which now holds only for choices of product, goal or public contract, and that the user confirms waive --hold rework_cap after a redesign.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "03e7046217db",
+    "change": "owner",
+    "why": "Stage A and Stage B in architect-implement for ahoo-swarm v2. New: architect --mode align with --resume and its guide prompts/align.md, a read-only talk with Opus in the repository itself that settles the boundaries before any design; the host only translates between the user and Opus, who gets and writes English, passes output of git with --attach, and keeps leases, CI polling and ship slots out of the session; upfront design, contract and blind review by three models begin only when the boundaries are frozen; a design has at most three rounds, no third patch of fields on one mechanism, and what is disputed after that goes to the user with the raw arguments of all three models, while only what blocks waits. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from _support import CLI, CONFIG, CONVERSATION, PLUGIN, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
+from test_align import FAKE_ALIGN_CLAUDE, SESSION
 
 from ahoo_swarm import backends, base, cli, config, doctor, gitio, policy, proc, review, view, work_ops
 from ahoo_swarm.backends import claude as claude_code, codex_app_server
@@ -581,6 +582,45 @@ class Dispute(RepoCase):
             self.assertEqual(self.ok(*REVIEW, *args, code=64).error, "usage", args)
         self.assertEqual(self.ok("review", "--import-host-report", "x", "--host-model", "gemini", "--dispute", code=64).error, "usage")
         self.assertEqual(len(self.receipts().of("started")), 1)
+
+
+class Align(RepoCase):
+    """`architect --mode align`: what goes to it and what is told of it. test_align.py has the turn itself."""
+
+    ASK = ("architect", "--mode", "align", "--prompt", "../ask.md")
+
+    def setUp(self):
+        super().setUp()
+        self.trust()
+        self.fake_claude()
+        self.put("bin/claude", FAKE_ALIGN_CLAUDE, 0o755)
+        self.put("ask.md", "Do we need the cache?\n")
+
+    def test_a_turn_tells_its_answer_and_the_session_to_go_on_with(self):
+        ran = self.ok(*self.ASK, "--json")
+        said = ran.result()
+        self.assertEqual((said["session_id"], said["reply"], said["outcome"], said["resumed"]), (SESSION, "Cut the second store.", "ok", False))
+        self.assertEqual((ran.done["command"], ran.done["outcome"], ran.done["receipt"]), ("architect", "ok", said["record_path"]))
+        self.assertTrue(os.path.isfile(said["record_path"]))
+        self.assertEqual(self.receipts().receipts, [], "a talk is no design, and approves nothing")
+        self.assertEqual(self.ok(*self.ASK).out, "Cut the second store.\n\nSession: %s\n%s\n" % (SESSION, ran.last))
+
+    def test_a_later_turn_goes_on_with_its_session_as_it_was_asked(self):
+        self.put("bin/scenario.json", json.dumps({"effort": "high"}))
+        self.put("log.txt", "abc123 add the cache\n")
+        ran = self.ok(*self.ASK, "--resume", SESSION, "--attach", "../log.txt", "--model", "opus", "--effort", "high", "--max-usd", "2", "--timeout", "61", "--json")
+        self.assertEqual((ran.result()["session_id"], ran.result()["resumed"]), (SESSION, True))
+        [call] = self.calls()
+        for flag, value in (("--resume", SESSION), ("--model", "opus"), ("--effort", "high"), ("--max-budget-usd", "2")):
+            self.assertEqual(call["argv"][call["argv"].index(flag) + 1], value)
+        self.assertEqual(call["prompt"], "Do we need the cache?\n\n## Attached: attach-1/log.txt\n\n```\nabc123 add the cache\n```\n")
+
+    def test_a_session_is_for_this_mode_and_a_base_for_the_others(self):
+        for args in (("--mode", "upfront", "--resume", SESSION), ("--mode", "rework", "--resume", SESSION), ("--resume", SESSION),
+                     ("--mode", "upfront", "--resume", ""), ("--mode", "align", "--resume", ""), ("--mode", "align", "--base", "main")):
+            ran = self.ok("architect", "--prompt", "../ask.md", *args, code=64)
+            self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("usage", "refused", None), args)
+        self.assertEqual(self.calls(), [])
 
 
 class Implemented(RepoCase):

@@ -8,7 +8,7 @@ import os
 import signal
 import sys
 
-from ahoo_swarm import base, config, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
+from ahoo_swarm import align, base, config, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
 from ahoo_swarm.base import FAMILIES, OK, SwarmError, printable, say
 from ahoo_swarm.receipts import Store
 
@@ -66,7 +66,8 @@ def _parsers() -> dict:
         add("--effort", choices=EFFORTS)
         add("--max-usd", type=float, metavar="N")
     parsers["architect"].add_argument("--attach", metavar="FILE", action="append", default=[])
-    parsers["architect"].add_argument("--mode", choices=("upfront", "rework"))
+    parsers["architect"].add_argument("--mode", choices=("upfront", "rework", "align"), help="align: one turn of a talk with Claude before any design")
+    parsers["architect"].add_argument("--resume", metavar="SESSION_ID", help="with --mode align: go on with the session of an earlier turn")
     add = parsers["implement"].add_argument
     add("--contract", required=True, metavar="FILE")
     add("--continue-run", metavar="RUN_ID")
@@ -259,12 +260,17 @@ def _main_broken(args) -> tuple:
 
 
 def _architect(args) -> tuple:
+    if (args.base if args.mode == "align" else args.resume) is not None:
+        raise SwarmError("usage", "--resume goes with --mode align alone, and --base only with the other modes")
     place = _place()
-    max_usd = _max_usd(args, place.config["claude"])
-    order = work.ArchitectOrder(
-        prompt_path=args.prompt, base_ref=args.base, attach=list(args.attach), backend=args.backend,
-        model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout, mode=args.mode,
-    )
+    given = dict(prompt_path=args.prompt, attach=list(args.attach), model=args.model, effort=args.effort,
+                 max_usd=_max_usd(args, place.config["claude"]), timeout=args.timeout)
+    if args.mode == "align":
+        turn = align.run_align(place.repo, place.store, place.config, align.AlignOrder(resume_session=args.resume, **given))
+        if not args.json:
+            _show(align.describe(turn))
+        return turn.outcome, turn.record_path, vars(turn)
+    order = work.ArchitectOrder(base_ref=args.base, backend=args.backend, mode=args.mode, **given)
     receipt_path, body, text = work.run_architect(place.repo, place.store, place.config, order)
     if not args.json and text:
         _show(text)

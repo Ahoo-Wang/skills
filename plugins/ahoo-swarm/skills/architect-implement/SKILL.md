@@ -2,17 +2,18 @@
 name: architect-implement
 description: >-
   Design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.
-  Use for upfront architecture design, comparing design options, contract-scoped implementation, and root-cause
-  redesign after review findings stall (redesign_required, rework_cap, or continuation_cap). Not for blind code
-  review (use cross-review), pushing or opening pull requests (use ship-pr), multi-PR /swarm orchestration (use
-  multi-lane-swarm), or auditing repository rule files (use project-spec).
+  Use for settling the boundaries of a change with Opus before any design, upfront architecture design, comparing
+  design options, contract-scoped implementation, and root-cause redesign after review findings stall
+  (redesign_required, rework_cap, or continuation_cap). Not for blind code review (use cross-review), pushing or
+  opening pull requests (use ship-pr), multi-PR /swarm orchestration (use multi-lane-swarm), or auditing repository
+  rule files (use project-spec).
 ---
 
 # Architecture design and contract-scoped implementation
 
 Run `architect` on a read-only `.git`-free snapshot before touching complex boundaries, settle the design, and execute edits
 through `implement` under a strict path contract. Every run writes an immutable receipt; neither command approves a change
-for shipping.
+for shipping. Only [`--mode align`](#stage-a-settle-the-boundaries-with-opus) is a talk in the repository itself, and writes none.
 
 **Who does what.** Claude Opus 5.6 at `xhigh` designs and writes what is complex, on a blank slate and without a shell. Codex
 `gpt-6.3-astra` at `xhigh` reviews it as the second family. The host (Gemini) routes by complexity: it edits by itself what is a
@@ -31,6 +32,49 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode upfront --pr
 The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,"retryable":…,"exit":…,"receipt":…}`.
 Judge every run by `exit` and `outcome`, not prose above it. Refusal details appear on stderr as
 `ahoo-swarm: error[CODE]: …`.
+
+## Stage A: settle the boundaries with Opus
+
+While the goal, the scope or the cuts are open, talk before you design. Opus is the brain that decides, and the host (Gemini
+Neon) is its translator and not a second author:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode align --prompt turn.md --json
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode align --resume SESSION_ID --prompt next-turn.md --json
+```
+
+- **Each turn gives `reply` and `session_id`,** or without `--json` the reply and `Session: <session_id>`. Take the id of the last
+  turn for the next one, and call from the same worktree, or Claude Code does not find the session. `receipt` in the last line is
+  here only the log of the session. `--base` is refused.
+- **It reads the repository itself,** no snapshot, with `Read`, `Grep` and `Glob` and without Bash. The secret scan covers the prompt
+  and what is attached, and not what Claude opens. Change nothing in the worktree until the turn ends, or it is an
+  `isolation_violation`.
+- **It has no `git`.** When Opus needs history as evidence, run the read-only command yourself (`git log`, `git blame`) and pass
+  what it printed with `--attach`.
+- **Translate, and do nothing else.** Never send Opus Chinese or any other text that is not English. Put what the user said into
+  English with every negation and every hard constraint, and as short as it was: add, soften and draft nothing. Put the answer
+  back into the language of the user in the same way, with its sharp judgments, what it takes back, its citations and its one or two
+  questions, and do not blow it up into a table.
+- **Keep noise out of the session:** no `[run]` leases, no polling of CI, no routine `ship` slots.
+
+## Stage B: build it, and have it reviewed blind
+
+Only when the boundaries are frozen, go on with the formal `architect --mode upfront`, or with `contract.json` when the design is
+obvious, and with `/swarm` for more than one lane. From there on the work is mechanical, and three models review it blind: Claude,
+Codex, and off the board the `blind-critic` on Gemini Neon ([whose vote counts](../cross-review/SKILL.md)).
+
+### At most three rounds for one design
+
+A design goes through `v1`, `v2` and `v3`. Never open a `v4`.
+
+- **From the second round on** a review asks only whether the last fixes closed what was open, and whether they brought in a new
+  contradiction in the architecture. What could have been said in the first round is not brought up one by one.
+- **After two rounds in a row that patched fields or special cases of one mechanism** there is no third such patch: state one
+  invariant for the whole set, or leave the question to a spike.
+- **What is still disputed after the third round is shelved at once.** Give the user the exact points to decide and the raw arguments
+  of all three (Opus, Codex, Gemini), translated but neither summed up nor softened by the host:
+  - *It blocks:* stop only the part that depends on it, and ask. What the user gets, a goal or a public contract always blocks.
+  - *It does not block:* begin to implement at once, and tell the user at the same time. Their word, a spike or a test settles it.
 
 ## When to run upfront design
 
@@ -158,6 +202,7 @@ decides: whether to go on, to cut the change down, or to drop it.
 The reviewers, the designs and you settle between you what is right or wrong in the code. Ask the user only when
 
 - a dispute has ended without agreement on a finding that blocks, or both redesigns are used up;
+- a design is still disputed [after three rounds](#at-most-three-rounds-for-one-design): then the raw arguments stand below the screen;
 - it is a choice of what the product does, of a goal, a public contract, a cost or a date;
 - a redline of the repository or of security cannot be kept.
 
