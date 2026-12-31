@@ -361,10 +361,10 @@ def _adverse_round_rule(st: dict, judged: list[dict], severe_new) -> str | None:
 
 
 def _has_tripped(st: dict, rule: str) -> bool:
-    """Whether a review of this very round has opened the breaker already, for `rule` or for no less than it asks for."""
+    """Whether a review of this very round has tripped the breaker already, for `rule` or for no less than it asks for."""
     old, receipts = st["breaker"], [r.get("receipt") for r in st["rounds"][-1]["reviews"].values()]
-    is_ours, asked = _is_blocking(old) and old.get("receipt") in receipts, ACTION_RANK[route(st, rule)]
-    is_less = is_ours and rule != "escalate_architecture" and asked <= ACTION_RANK[old["required_action"]]
+    is_ours = _is_blocking(old) and (old.get("receipt") in receipts or old["trip_seq"] == st["rounds"][-1].get("trip_seq"))
+    is_less = is_ours and rule != "escalate_architecture" and ACTION_RANK[route(st, rule)] <= ACTION_RANK[old["required_action"]]
     return is_less or (is_ours and old.get("rule") == rule)
 
 
@@ -401,10 +401,11 @@ def _judge_round(
     if is_incomplete(rounds[-1]):
         # Neither an approval nor a word against the code: whatever was open or closed before stays so.
         _warn("REVIEW_UNSOUND: approved review left material surfaces unchecked; nothing settled")
-        rule = "round3_non_convergence"
-        if len(rounds) >= MAX_ROUNDS and all(map(is_incomplete, rounds[-MAX_ROUNDS:])) and not _has_tripped(st, rule):
+        rule, last = "round3_non_convergence", rounds[-MAX_ROUNDS:]
+        if _has_unchecked(review) and len(last) == MAX_ROUNDS and all(map(is_incomplete, last)) and not _has_tripped(st, rule):
             reason = "%d consecutive incomplete reviews with unchecked material surfaces" % MAX_ROUNDS
             log("trip", "", trip(st, rule, route(st, rule), "block", reason, review["receipt"], head_sha, where))
+            rounds[-1]["trip_seq"] = st["breaker"]["trip_seq"]
             return True
         return False
 
@@ -425,10 +426,10 @@ def _judge_round(
     rule = _adverse_round_rule(st, judged, severe_new)
     if rule is None or _is_approving({"reviews": {"": review}}) or _has_tripped(st, rule):
         return False  # a round trips once, and never for a review that has nothing to say against the code
-    reason = "open blockers per round: " + " -> ".join(str(len(open_blockers(r))) for r in judged)
-    if rule == "new_severe_blocker":
-        reason += ", new critical or high: " + ", ".join(list(severe_new)[:5])
+    severe = ", new critical or high: " + ", ".join(list(severe_new)[:5]) if rule == "new_severe_blocker" else ""
+    reason = "open blockers per round: " + " -> ".join(str(len(open_blockers(r))) for r in judged) + severe
     log("trip", "", trip(st, rule, route(st, rule), "block", reason, review["receipt"], head_sha, where))
+    rounds[-1]["trip_seq"] = st["breaker"]["trip_seq"]  # a stronger breaker from elsewhere has kept its own receipt
     return True
 
 

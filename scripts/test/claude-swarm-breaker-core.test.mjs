@@ -499,7 +499,90 @@ describe("circuit breaker: one trip per round", () => {
     }
   });
 
-  test("after an override only a review that blocks trips again, also when it was running before", () => {
+  test("a round trips once also under a stronger breaker from elsewhere, which keeps its rule and its receipt", () => {
+    const arm = (repo) => {
+      const args = ["arm", "--scope", "branch:feat/sample", "--action", "architect", "--reason", "by hand"];
+      assert.equal(repo.cb(args).status, 0);
+    };
+    // Either somebody arms it while the reviews are running, or a review of an earlier tree comes back late.
+    const byHand = () => {
+      const repo = secondRound();
+      const runs = [0, 1, 2].map(() => repo.preflight("review"));
+      arm(repo);
+      return { repo, runs, rule: "manual" };
+    };
+    const byReview = () => {
+      const repo = new Repo();
+      const [late, ...runs] = [0, 1, 2, 3].map(() => repo.preflight("review"));
+      assert.equal(repo.record(late, { ...ESCALATE, subject: "tree-1" }).code, 76);
+      return { repo, runs, rule: "escalate_architecture" };
+    };
+    const record = (repo, run, result) => {
+      repo.record(run, { ...result, subject: "tree-2" });
+      return [run.code, run.cb.tripped];
+    };
+    for (const setUp of [byHand, byReview]) {
+      const { repo, runs, rule } = setUp();
+      const outside = repo.state().breaker;
+      const before = trips(repo).length;
+      assert.deepEqual([outside.rule, outside.required_action], [rule, "architect"]);
+
+      assert.deepEqual(record(repo, runs[0], block("C")), [76, true], rule);
+      const { breaker, rounds } = repo.state();
+      assert.deepEqual([breaker.rule, breaker.required_action, breaker.receipt], [rule, "architect", outside.receipt]);
+      assert.ok(breaker.trip_seq > outside.trip_seq);
+      assert.equal(rounds.at(-1).trip_seq, breaker.trip_seq);
+
+      assert.deepEqual(record(repo, runs[1], block("D")), [76, false], rule);
+      assert.deepEqual(repo.state().breaker, breaker, `${rule}: trip_seq and all else`);
+      assert.equal(trips(repo).length, before + 1, rule);
+
+      // Only the demand for another design still gets through, unless that is what the breaker says already.
+      const isNews = rule === "manual";
+      assert.deepEqual(record(repo, runs[2], ESCALATE), [76, isNews], rule);
+      assert.equal(repo.state().breaker.rule, "escalate_architecture");
+      assert.equal(trips(repo).length, before + (isNews ? 2 : 1), rule);
+    }
+
+    // The same for rounds that nobody has looked at whole.
+    const repo = new Repo();
+    for (let i = 0; i < 2; i++) assert.equal(repo.review([], UNSOUND).code, 0);
+    const runs = [0, 1].map(() => repo.preflight("review"));
+    arm(repo);
+    assert.deepEqual(runs.map((run) => record(repo, run, UNSOUND)), [[76, true], [76, false]]);
+    assert.equal(trips(repo).length, 1);
+  });
+
+  test("after an override of three incomplete rounds a sound approval never trips, and another incomplete review does", () => {
+    const overridden = () => {
+      const repo = new Repo();
+      const reviews = ["tree-1", "tree-2", "tree-3"].map((subject) => repo.review([], { ...UNSOUND, subject }));
+      assert.deepEqual(codes(reviews.map((r) => ({ code: r.code, tripped: r.cb.tripped }))), [[0, false], [0, false], [76, true]]);
+      assert.equal(repo.override().status, 0);
+      assert.equal(repo.state().breaker, null);
+      return { repo, sid: reviews[2].sid };
+    };
+    const SOUND = { findings: [], receipt: { not_checked_material: 0 }, subject: "tree-3" };
+
+    // Another reviewer does not make the round whole, and the one that left something out does.
+    for (const isResumed of [false, true]) {
+      const { repo, sid } = overridden();
+      const r = isResumed ? repo.run("rereview", { ...SOUND, resume: sid }) : repo.run("review", SOUND);
+      assert.deepEqual([r.code, r.cb.tripped, r.cb.state, repo.state().breaker], [0, false, "CLOSED", null], r.stderr);
+      assert.equal(repo.state().rounds.length, 3);
+      assert.equal(/^REVIEW_UNSOUND/m.test(r.stderr), !isResumed);
+      assert.deepEqual(trips(repo), ["round3_non_convergence"]);
+    }
+
+    for (const subject of ["tree-3", "tree-4"]) {
+      const { repo } = overridden();
+      const r = repo.review([], { ...UNSOUND, subject });
+      assert.deepEqual([r.code, r.cb.tripped, r.cb.rule], [76, true, "round3_non_convergence"], subject);
+      assert.deepEqual(trips(repo), Array(2).fill("round3_non_convergence"), subject);
+    }
+  });
+
+  test("after an override of a round with blockers only a review that blocks trips again, also when it was running before", () => {
     for (const [name, late, isTripped] of [["APPROVE", APPROVE, false], ["UNSOUND", UNSOUND, false], ["block", block("D"), true]]) {
       const repo = secondRound();
       const runs = [repo.preflight("review"), repo.preflight("review")];
