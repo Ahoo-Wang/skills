@@ -236,8 +236,10 @@ def _blocking_signature(overlaps: list) -> list:
 
 
 def _confirm_overlap(repo: gitio.Repo, store: receipts.Store, req: ShipRequest, saved: dict | None) -> None:
-    """Take the user's word on --waive-overlap before anything slow: what the hook has asked counts for a minute only. A saved plan
-    that has their word needs no other one, because _resolve_overlap_hold compares what overlaps with that plan."""
+    """Take the user's word on --waive-overlap before anything slow: what the hook has asked counts for one hour only, and any other
+    command that Antigravity runs ends it before that. The hook does not learn of a no, so a prompt that was refused or abandoned leaves
+    its ticket until then. A saved plan that has their word needs no other one, because _resolve_overlap_hold compares what overlaps
+    with that plan."""
     if req.waive_overlap is None and not req.overlap_prs:
         return
     if req.waive_overlap is None or not req.overlap_prs:

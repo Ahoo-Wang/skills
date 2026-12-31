@@ -2,6 +2,7 @@ import sys; sys.dont_write_bytecode = True
 import contextlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -12,7 +13,7 @@ from unittest import mock
 import _support as sup
 
 FAKE_WORK_CLAUDE = """#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
@@ -54,6 +55,22 @@ for place in SCEN.get("reads", []):
         "role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_" + place, "is_error": False, "content": "x"}],
     }})
 
+spill = SCEN.get("spill")  # a result that is too long lies in a file, and is read back from there
+if spill:
+    own = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub("[^A-Za-z0-9]", "-", os.getcwd()), spill["folder"])
+    place = os.path.join(own, "tool-results", "toolu_big.txt")
+    os.makedirs(os.path.dirname(place), exist_ok=True)
+    open(place, "w").close()
+    said = "<persisted-output>\\nOutput too large (20.6KB). Full output saved to: %s\\n\\nPreview (first 2KB):\\nx" % place
+    for tid, name, given, text in (("tu_big", "Grep", {"pattern": "x"}, said if spill["announced"] else "x"), ("tu_back", "Read", {"file_path": place}, "x")):
+        emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+            "id": "msg_" + tid, "role": "assistant", "model": MODEL, "usage": SPENT,
+            "content": [{"type": "tool_use", "id": tid, "name": name, "input": given}],
+        }})
+        emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]}})
+    if not spill["stays"]:
+        shutil.rmtree(own)
+
 for rel, content in SCEN.get("writes", {}).items():
     full = os.path.join(os.getcwd(), rel)
     tid = "tu_" + rel
@@ -84,6 +101,8 @@ emit({"type": "result", "subtype": "success", "is_error": False, "session_id": s
       "result": SCEN.get("result_text", SCEN.get("text", "Done.")),
       "total_cost_usd": SCEN.get("cost_usd", 0.42), "num_turns": 2, "usage": IN_ALL})
 """
+LAID = "53e6c321-a576-45d1-b041-87500c8388d6"  # an id that no event names, below which a run without persistence has its results
+SAID = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\nx"
 
 
 class WorkTests(sup.RepoCase):
@@ -1108,42 +1127,109 @@ class WorkTests(sup.RepoCase):
 
     def test_a_spilled_result_of_the_own_session_may_be_read_back_in_both_kinds_of_work(self):
         self.trust()
-        projects = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x")
         contract = self.put("c-spill.json", json.dumps({"allowed_paths": ["src/"]}))
         prompt = self.put("p-spill.md", "Work.")
-        for session, error in (("sess-impl-001", None), ("sess-other", "isolation_violation")):
-            place = self.put(os.path.join(projects, session, "tool-results", "toolu_abc123.txt"), "x\n")
-            self.fake_work_claude(reads=[place])
-            for command in (("architect", "--prompt", prompt, "--base", "main"), ("implement", "--contract", contract, "--prompt", prompt)):
+        place = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x", "sess-impl-001", "tool-results", "toolu_abc123.txt")
+        own, unnamed, wrong = "sess-impl-001", LAID, "isolation_violation"
+        commands = (("architect", "--prompt", prompt, "--base", "main"), ("implement", "--contract", contract, "--prompt", prompt))
+        for scenario, errors in (  # of architect, which keeps no session, and of implement, which keeps its own below the id that it names
+            ({"spill": {"folder": own, "announced": False, "stays": True}}, (None, None)),
+            ({"spill": {"folder": own, "announced": True, "stays": False}}, (None, None)),
+            ({"spill": {"folder": unnamed, "announced": True, "stays": True}}, (None, wrong)),
+            ({"spill": {"folder": unnamed, "announced": True, "stays": False}}, (None, wrong)),
+            ({"spill": {"folder": own, "announced": False, "stays": False}}, (wrong, wrong)),
+            ({"spill": {"folder": unnamed, "announced": False, "stays": True}}, (wrong, wrong)),
+            ({"reads": [self.put(place, "x\n")]}, (wrong, wrong)),  # of another project, whose session has the same name
+        ):
+            self.fake_work_claude(**scenario)
+            for command, error in zip(commands, errors):
                 ran = self.swarm(*command)
-                self.assertEqual((ran.code, ran.error), (70 if error else 0, error), (command[0], str(ran)))
+                self.assertEqual((ran.code, ran.error), (70 if error else 0, error), (command[0], scenario, str(ran)))
+
+    def test_settings_that_lie_where_claude_would_run_stop_it_before_it_begins(self):
+        from ahoo_swarm import config, gitio, proc, receipts, work, work_ops
+        self.trust()
+        self.fake_work_claude(text="ok")
+        implement, inside = self.implement("src/"), os.path.join(self.repo, "cfg")
+        architect = ("architect", "--prompt", implement[4])
+        store = receipts.Store(sup.REPO_ID)
+        call = (gitio.open_repo(self.repo), store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]),
+                config.Routing("anthropic:signed-in", {}))
+        for folder in (inside, self.repo, "cfg"):
+            with sup.environment(CLAUDE_CONFIG_DIR=folder), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
+                self.assertRaisesCode("config_invalid", work.run_implement, *call)
+            self.assertEqual((stream.mock_calls, capture.mock_calls), ([], []), "not even its version was asked for")
+        # The snapshot of architect lies elsewhere, so that only a relative path leads into it.
+        for command, folder in ((implement, inside), (implement, "cfg"), (architect, "cfg")):
+            ran = self.swarm(*command, CLAUDE_CONFIG_DIR=folder)
+            self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (command[0], folder, str(ran)))
+            self.assertDone(ran)
+        self.assertEqual((self.calls(), work_ops.load_work_runs(store)), ([], []), "nothing was spent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.ok(*architect, CLAUDE_CONFIG_DIR=inside)
+        self.ok(*implement)
+
+    def test_a_home_in_the_worktree_and_a_worktree_in_projects_stop_it_too(self):
+        """Claude Code goes by the HOME that it is given when CLAUDE_CONFIG_DIR does not say where its settings lie."""
+        from ahoo_swarm import config, gitio, proc, receipts, work, work_ops
+        self.trust()
+        self.fake_work_claude(text="ok")
+        implement, inside, away = self.implement("src/"), os.path.join(self.repo, "home"), os.path.join(self.tmp, "away")
+        architect, store = ("architect", "--prompt", implement[4]), receipts.Store(sup.REPO_ID)
+        tree = os.path.join(away, ".claude", "projects", "-x", "tree")
+        os.makedirs(os.path.dirname(tree))
+        self.git("worktree", "add", "-q", "-b", "feat/tree", tree, "main")
+        call = (store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]), config.Routing("anthropic:signed-in", {}))
+        for root, env in (
+            (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": inside}), (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": self.repo}),
+            (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": "home"}), (tree, {"CLAUDE_CONFIG_DIR": None, "HOME": away}),
+            (tree, {"CLAUDE_CONFIG_DIR": os.path.join(away, ".claude")}),
+        ):
+            repo = gitio.open_repo(root)
+            with sup.environment(**env), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
+                self.assertRaisesCode("config_invalid", work.run_implement, repo, *call)
+            self.assertEqual((stream.mock_calls, capture.mock_calls), ([], []), "not even its version was asked for")
+            ran = self.swarm(*implement, "-C", root, **env)
+            self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (root, env, str(ran)))
+            self.assertDone(ran)
+        ran = self.swarm(*architect, CLAUDE_CONFIG_DIR=None, HOME="home")
+        self.assertEqual((ran.code, ran.error), (78, "config_invalid"), str(ran))
+        self.assertEqual((self.calls(), work_ops.load_work_runs(store)), ([], []), "nothing was spent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.ok(*implement, CLAUDE_CONFIG_DIR=None)
+        self.ok(*architect, CLAUDE_CONFIG_DIR=None, HOME=inside)
 
 
 class SpilledTests(sup.TempCase):
     """What Claude Code laid aside for a session that works: its own files may be opened with Read, and nothing else."""
+
+    ephemeral = False  # as for implement; architect runs without persistence
 
     def setUp(self):
         super().setUp()
         self.root = os.path.join(self.tmp, "root")
         os.mkdir(self.root)
         self.folder = os.environ["CLAUDE_CONFIG_DIR"]
-        self.own = os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results")
+        from ahoo_swarm.backends import claude
+        self.project = os.path.join(self.folder, "projects", claude._slug(self.root))
+        self.own = os.path.join(self.project, "sess-1", "tool-results")
         self.place = self.put(os.path.join(self.own, "toolu_abc123.txt"), "x\n")
 
-    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1"):
-        """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it."""
-        found = self.problems(place, name, key, session, later)
+    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1", said=None, by=("Grep", {"pattern": "x", "path": "src"})):
+        """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it, and `said` is
+        what a call before that one gave back, which was made `by` this."""
+        found = self.problems(place, name, key, session, later, said, by)
         self.assertLessEqual({code for code, _ in found}, {"isolation_violation"})
         return [text for _, text in found]
 
-    def problems(self, place, name, key, session, later):
+    def problems(self, place, name, key, session, later, said, by):
         from ahoo_swarm import work
-        seen = work._WorkStream(self.root, frozenset(work.IMPLEMENT_TOOLS))
-        for sid, event in (
-            (session, {"type": "system", "subtype": "init", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []}),
-            (later, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": {key: place}}]}}),
-            (later, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}),
-        ):
+        seen = work._WorkStream(self.root, frozenset(work.IMPLEMENT_TOOLS), ephemeral_spills=self.ephemeral)
+        events = [(session, {"type": "system", "subtype": "init", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []})]
+        for use, tool, given, text in (("t0", *by, said or "x"), ("t1", name, {key: place}, "x")):
+            events += [(later, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": use, "name": tool, "input": given}]}}),
+                       (later, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use, "content": text}]}})]
+        for sid, event in events:
             seen.add(json.dumps(dict(event, **({"session_id": sid} if sid else {}))).encode())
         seen.finalize_pending_writes()
         return work._isolation_problems(seen, True)
@@ -1155,19 +1241,112 @@ class SpilledTests(sup.TempCase):
     def test_its_own_may_be_read(self):
         for name in ("toolu_abc123.txt", "b07y2j12.txt", "out_1.json"):
             self.assertEqual(self.isolation(self.put(os.path.join(self.own, name), "x\n")), [], name)
-        self.assertEqual(self.isolation("~/.claude/projects/-root/sess-1/tool-results/toolu_abc123.txt"), [])
+        self.assertEqual(self.isolation("~/.claude/projects/%s/sess-1/tool-results/toolu_abc123.txt" % os.path.basename(self.project)), [])
         self.assertEqual(self.isolation(self.place, later=None), [], "only the init event names the session")
+
+    def test_one_that_was_announced_may_lie_elsewhere_and_be_gone(self):
+        """Without persistence it is below an id that no event names, and goes with the process. The events are read only after that."""
+        self.ephemeral, folder = True, os.path.join(self.project, LAID)
+        place = self.put(os.path.join(folder, "tool-results", "toolu_big.txt"), "x\n")
+        said = SAID % place
+        for is_there in (True, False):
+            if not is_there:
+                shutil.rmtree(folder)
+            self.assertEqual(self.isolation(place, said=said), [], is_there)
+            self.assertEscapes(place)
+            for text in ("x\n" + said, said.replace(".txt\n", ".json\n"), said.replace(".txt\n", ".json\n") + "\n" + said,
+                         said.replace("Output too large (20.6KB).", "Preview:"), said.replace("(20.6KB).", "(20.6KB). Full output saved to: /x")):
+                self.assertEscapes(place, said=text)
+            for later in ("sess-2", " sess-1 ", "sess-1\n", None):
+                self.assertEscapes(place, said=said, later=later)
+            for name, key, where in (("Grep", "path", place), ("Glob", "path", folder), ("Glob", "pattern", folder + "/**")):
+                self.assertEscapes(where, name=name, key=key, said=said)
+            for name in ("Edit", "Write"):
+                self.assertEscapes(place, kind="write", name=name, said=said)
+        os.symlink(self.tmp, folder)
+        self.assertEscapes(place, said=said)
+
+    def test_a_session_that_is_kept_opens_nothing_of_another_one(self):
+        """A file of the worktree can say the very words of an announcement, and what the other session was given is still there."""
+        other = self.put(os.path.join(self.project, "sess-2", "tool-results", "toolu_big.txt"), "x\n")
+        gone = os.path.join(self.own, "toolu_gone.txt")
+        for by in (("Grep", {"pattern": "saved to"}), ("Read", {"file_path": "notes.md"})):
+            self.ephemeral = False
+            for place in (other, os.path.join(self.project, LAID, "tool-results", "toolu_big.txt")):
+                self.assertEscapes(place, said=SAID % place, by=by)
+            for place in (self.place, gone):
+                self.assertEqual(self.isolation(place, said=SAID % place, by=by), [], place)
+            self.assertEqual(self.isolation(self.place, by=by), [])
+            self.assertEscapes(gone, by=by)
+            self.ephemeral = True
+            self.assertEqual(self.isolation(other, said=SAID % other, by=by), [], "without persistence nothing else shows whose it is")
+
+    def test_an_id_counts_with_the_blanks_around_it(self):
+        place = os.path.join(self.project, LAID, "tool-results", "toolu_big.txt")
+        for padded in (" sess-1 ", " sess-1", "sess-1\n", "\tsess-1"):
+            self.ephemeral = True
+            self.assertEscapes(place, said=SAID % place, session=padded)
+            self.assertEqual(self.isolation(place, said=SAID % place, session=padded, later=padded), [], "the same to the letter")
+            for self.ephemeral in (True, False):
+                self.assertEscapes(self.place, session=padded)
+
+    def test_settings_that_lie_in_the_worktree(self):
+        """They make nothing of what sessions were given a part of it."""
+        from ahoo_swarm import work
+        folder, slug = os.path.join(self.root, "cfg"), os.path.basename(self.project)
+        projects = os.path.join(folder, "projects")
+        own, other, foreign, laid = (os.path.join(projects, *parts, "tool-results", "toolu_abc123.txt") for parts in (
+            (slug, "sess-1"), (slug, "sess-2"), ("-other-project", "sess-1"), (slug, LAID)))
+        for place in (own, other, foreign):
+            self.put(place, "x\n")
+        os.symlink(projects, os.path.join(self.root, "link"))
+        gone = own.replace("abc123", "gone")
+        with sup.environment(CLAUDE_CONFIG_DIR=folder):
+            for self.ephemeral in (False, True):
+                self.assertEqual(self.isolation(own), [])
+                self.assertEqual(self.isolation(gone, said=SAID % gone), [])
+                for place in (other, foreign, gone, laid, projects, os.path.relpath(foreign, self.root), foreign.replace("/cfg/", "/CFG/"),
+                              os.path.join(self.root, "link", "-other-project")):
+                    self.assertEscapes(place)
+                self.assertEscapes(foreign, said=SAID % foreign)
+                for file in (own, foreign):
+                    below = os.path.dirname(file)
+                    for name, key, place in (("Grep", "path", file), ("Grep", "path", below), ("Glob", "path", below), ("Glob", "path", projects),
+                                             ("Glob", "pattern", os.path.relpath(below, self.root) + "/*"), ("Grep", "glob", "cfg/projects/**")):
+                        self.assertEscapes(place, name=name, key=key)
+            self.assertEqual(self.isolation(laid, said=SAID % laid), [], "as architect has it")
+            self.ephemeral = False
+            self.assertEscapes(laid, said=SAID % laid)
+            for name in ("Edit", "Write"):
+                for place in (own, foreign, os.path.join(projects, "new.txt"), "cfg/projects/new.txt", "CFG/Projects/new.txt", "link/new.txt"):
+                    self.assertEscapes(place, kind="write", name=name)
+                    self.assertEqual(work._check_write_target(place, self.root), (False, ()), place)
+                for place in ("src/a.py", "cfg/projects2/new.txt", "projects/new.txt"):
+                    self.assertEqual(self.isolation(place, name=name), [], place)
+
+    def test_a_search_that_has_the_settings_below_it(self):
+        """It would bring back what other sessions were given, whatever its pattern says."""
+        for folder in (os.path.join(self.root, "cfg"), "cfg"):
+            for self.ephemeral in (False, True):
+                with sup.environment(CLAUDE_CONFIG_DIR=folder):
+                    for name, given, shown in (
+                        ("Grep", {"path": "cfg", "pattern": "."}, "cfg"), ("Grep", {"pattern": "."}, self.root),
+                        ("Glob", {"pattern": "{cfg/projects,src}/**"}, "{cfg/projects,src}/**"), ("Glob", {"pattern": "cfg/p*/**"}, "cfg/p*/**"),
+                    ):
+                        self.assertEqual(self.isolation("src/a.py", by=(name, given)), ["read escaped workspace: %s %s" % (name, shown)], (folder, given))
+                    self.assertEqual(self.isolation("src/a.py", by=("Grep", {"path": "src", "pattern": "."})), [], folder)
 
     def test_what_belongs_to_nobody_or_to_another_session(self):
         self.assertEscapes(self.place, session=None, later=None)
         self.assertEscapes(self.place, session="sess-2", later="sess-2")
         for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-1.jsonl",), ("sess-1", "toolu_abc123.txt"),
                       ("sess-1", "tool-results", "more", "toolu_abc123.txt"), ("sess-1", "tool-results", "sess-1.jsonl")):
-            self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", *parts), "x\n"))
+            self.assertEscapes(self.put(os.path.join(self.project, *parts), "x\n"))
+        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results", "toolu_abc123.txt"), "x\n"))
 
     def test_a_later_event_does_not_make_it_another_session(self):
         """The first event says whose files these are. One that names another session opens nothing of that one."""
-        other = self.put(os.path.join(self.folder, "projects", "-root", "sess-2", "tool-results", "toolu_abc123.txt"), "x\n")
+        other = self.put(os.path.join(self.project, "sess-2", "tool-results", "toolu_abc123.txt"), "x\n")
         self.assertEscapes(other, later="sess-2")
         self.assertEqual(self.isolation(self.place, later="sess-2"), [])
 

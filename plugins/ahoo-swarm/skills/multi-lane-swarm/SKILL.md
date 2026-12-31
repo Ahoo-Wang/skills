@@ -91,9 +91,10 @@ Before dispatching any lane:
   ([conditions](../cross-review/references/high-risk.md#when-a-delta-run-is-enough)); on routine risk run the blind
   `review` too. `medium` findings that are only `suspected` are advice, and do not hold a lane.
 - **Confirmation tickets across lanes:** the user's yes to `waive`, `consent`, `migrate --apply` or
-  `ship --waive-overlap` lasts one minute, and **any other `run_command` on this computer, from any lane or agent, drops
-  every pending confirmation**. Run a confirmed command alone: hold the commands of all lanes until it has ended, and
-  never have two confirmations open at once. On `confirmation_required`, ask the user again.
+  `ship --waive-overlap` lasts one hour, and **any other `run_command` on this computer, from any lane or agent, drops
+  every pending confirmation**. A refused or abandoned prompt leaves its ticket until then too: after a no, no lane may
+  run that command in any other way. Run a confirmed command alone: hold the commands of all lanes until it has ended,
+  and never have two confirmations open at once. On `confirmation_required`, ask the user again.
 
 ## 5. Cross-swarm protocol (exactly 3 signals)
 

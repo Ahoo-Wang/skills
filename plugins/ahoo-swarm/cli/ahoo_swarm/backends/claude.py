@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import unicodedata
 
 from ahoo_swarm import backends, proc, schema
@@ -18,6 +19,9 @@ PLACES = {"Read": ("file_path", None), "Grep": ("path", "glob"), "Glob": ("path"
 ESCAPING = re.compile(r"(?:\A|[{(,|])[/~]|(?:\A|[/{(,|])\.\.(?:[/}),|]|\Z)")
 SESSION = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 SPILLED = re.compile(r"\A[A-Za-z0-9_-]+\.(?:txt|json)\Z")  # a result that was too long for the model, as Claude Code names its file
+# What the model gets in place of such a result. The path is in the second line, which has these very words and no others; behind the
+# empty one after it comes the result itself, where a file of the snapshot may say whatever it likes.
+PERSISTED = re.compile(r"\A<persisted-output>\r?\nOutput too large \([^)\r\n]+\)\. Full output saved to: ([^\r\n]+)")
 ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
 AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
 # Nothing else of the environment reaches a model process, above all no token of a forge.
@@ -66,26 +70,90 @@ def _plain(path: str) -> str:
     return path[len("/private"):] if path.startswith(("/private/var/", "/private/tmp/")) else path
 
 
+def _expanded(path: str) -> str:
+    """A path as a tool takes it. No snapshot has a ~ at its top."""
+    return os.path.expanduser(path) if path.split("/")[0] == "~" else path
+
+
 def _inside(path, root: str) -> str | None:
     """The path below the snapshot that a tool was given, "" for the snapshot itself, or None when it leads elsewhere."""
     if not isinstance(path, str) or not path:
         return None
-    path = os.path.expanduser(path) if path.split("/")[0] == "~" else path  # so does the tool, and no snapshot has a ~ at its top
-    full, top = _plain(os.path.join(root, path)), _plain(root)
+    full, top = _plain(os.path.join(root, _expanded(path))), _plain(root)
     return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
 
 
-def _spill_chain(place: str, session_id: str | None) -> list | None:
-    """Every step down to a spilled tool result of this very session, or None when the place is not one."""
-    place = os.path.expanduser(place) if place.split("/")[0] == "~" else place
-    # Without a slash at the end, behind which a link would not show as one.
-    folder = os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(account_home(), ".claude"))
-    if (not session_id or not SESSION.match(session_id) or not os.path.isabs(folder) or not os.path.isabs(place)
-            or ".." in place.split("/")):
+def _raw_settings_dir() -> str:
+    """Where Claude Code keeps what is its own, by the environment that it is given: HOME counts there, and the home of the account
+    only without one. As config.claude_settings has it. It may be relative."""
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ.get("HOME") or account_home(), ".claude")
+
+
+def _settings_dir() -> str | None:
+    """The same directory, or None when it depends on where Claude Code runs. Without a slash at the end, behind which a link would
+    not show as one."""
+    folder = os.path.normpath(_raw_settings_dir())
+    return folder if os.path.isabs(folder) else None
+
+
+def _names(path: str) -> set:
+    """What a path is called, with one slash behind it, also for /: as it is given, and where its links lead. In one form for all that
+    a Mac takes for the same name."""
+    names = [path]
+    try:
+        names += [os.path.realpath(path), os.path.realpath(os.path.normpath(path))]  # a tool may take a/link/.. for a
+    except ValueError:
+        pass  # with a NUL in it, it is the name of nothing
+    return {unicodedata.normalize("NFC", _plain(name)).casefold().rstrip("/") + "/" for name in names}
+
+
+def _projects_names(root: str) -> set:
+    """What projects/ of Claude Code is called, where the files of all sessions are, for one that runs in `root`."""
+    folder = _settings_dir() or os.path.join(root, _raw_settings_dir())
+    return _names(os.path.join(folder, "projects"))
+
+
+def _in_settings_projects(place, root: str) -> bool:
+    """Whether a place is projects/ of Claude Code or lies in it. That is never a part of the snapshot or the worktree, also when the
+    settings lie there."""
+    if not isinstance(place, str) or not place:
+        return False
+    tops = _projects_names(root)
+    return any(name.startswith(top) for name in _names(os.path.join(root, _expanded(place))) for top in tops)
+
+
+def _holds_settings_projects(place, root: str) -> bool:
+    """Whether projects/ of Claude Code is a place or lies below it, so that a search there comes upon what any session was given.
+    Without a place that is `root`, where a search begins when it names none."""
+    target = root if not isinstance(place, str) or not place else os.path.join(root, _expanded(place))
+    tops = _projects_names(root)
+    return any(top.startswith(name) for name in _names(target) for top in tops)
+
+
+def check_settings_root(root: str) -> None:
+    """Stop before Claude Code runs in a directory that has its projects/ in it, or that lies in there itself: every search of the whole
+    would be a violation, or whatever it looks at, and that would show only after the run was paid for."""
+    if _holds_settings_projects(None, root) or _in_settings_projects(root, root):
+        raise SwarmError("config_invalid", "projects/ of Claude Code (in CLAUDE_CONFIG_DIR, or else in HOME/.claude) and the working directory "
+                         "lie one inside the other; move CLAUDE_CONFIG_DIR outside the repository, or the repository out of projects/")
+
+
+def _slug(root: str) -> str:
+    """The name below projects/ that Claude Code gives to the directory in which it runs."""
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(root))
+
+
+def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: bool = False) -> list | None:
+    """Every step down to a spilled tool result of a session that ran in `root`, or None when the place is not one. It has to lie below
+    this very session, or with `any_session` below whatever id: then something else has to show whose it is."""
+    place, folder = _expanded(place), _settings_dir()
+    if folder is None or not os.path.isabs(place) or ".." in place.split("/"):
         return None
     top, full = _plain(os.path.join(folder, "projects")), _plain(place)
     parts = full[len(top) + 1:].split("/") if full.startswith(top + "/") else []
-    if len(parts) != 4 or parts[0] in ("", ".", "..") or parts[1:3] != [session_id, "tool-results"] or not SPILLED.match(parts[3]):
+    if len(parts) != 4 or parts[::2] != [_slug(root), "tool-results"] or not SPILLED.match(parts[3]):
+        return None
+    if not SESSION.match(parts[1]) or not (any_session or parts[1] == session_id):
         return None
     chain = [folder, os.path.join(folder, "projects")]  # from the settings, and never from the path that the model gave
     for part in parts:
@@ -93,21 +161,44 @@ def _spill_chain(place: str, session_id: str | None) -> list | None:
     return chain
 
 
-def _own_output(place: str, session_id: str | None) -> bool:
-    """Whether a place is a file in which Claude Code itself put a result of this session, with no link on the way to it."""
-    chain = _spill_chain(place, session_id)
-    if chain is None or any(os.path.islink(step) for step in chain) or not os.path.isfile(chain[-1]):
+def _own_output(place: str, session_id: str | None, root: str, announced=frozenset(), *, any_session: bool = True) -> bool:
+    """Whether a place is a file in which Claude Code itself put a result of this session, with no link on the way to it. One that it
+    has announced may be gone by now, as without persistence it is when the process ends; then what is left of the way still counts.
+    With `any_session` that one may also lie below another id, which is so only without persistence."""
+    chain = _spill_chain(place, session_id, root, any_session=any_session)
+    is_announced = chain is not None and chain[-1] in announced
+    if not is_announced and _spill_chain(place, session_id, root) is None:
         return False
-    return os.path.realpath(chain[-1]) == os.path.join(os.path.realpath(chain[-2]), os.path.basename(chain[-1]))
+    for depth, step in enumerate(chain):
+        try:
+            mode = os.lstat(step).st_mode
+        except FileNotFoundError:
+            return is_announced and depth > 0
+        except OSError:
+            return False
+        if not (stat.S_ISREG(mode) if step == chain[-1] else stat.S_ISDIR(mode)):
+            return False
+        if depth and os.path.realpath(step) != os.path.join(os.path.realpath(chain[depth - 1]), os.path.basename(step)):
+            return False
+    return True
 
 
-def _stray(name: str, given: dict, root: str, session_id: str | None = None) -> str | None:
+def _leads_out(pattern: str, place: str, root: str) -> bool:
+    """Whether a pattern may bring back what lies outside of the snapshot, by its own words or by a link that it names."""
+    plain = pattern.replace("\\", "")
+    named = os.path.join(place, re.split(r"[*?\[{(]", plain, maxsplit=1)[0])  # before any wildcard
+    return bool(ESCAPING.search(plain)) or _in_settings_projects(named, root) or _holds_settings_projects(os.path.dirname(named), root)
+
+
+def _stray(name: str, given: dict, root: str, session_id: str | None = None, announced=frozenset(), *, any_session: bool = True) -> str | None:
     """What a tool was given that leads out of the snapshot, its place or its pattern, or None. Read, and no other tool, may
-    open again what the session itself was given."""
-    place, pattern = (given.get(key) for key in PLACES.get(name, (None, None)))
-    if isinstance(place, str) and place and _inside(place, root) is None:
-        return None if name == "Read" and _own_output(place, session_id) else place
-    return pattern if isinstance(pattern, str) and ESCAPING.search(pattern.replace("\\", "")) else None
+    open again what the session itself was given. A search with projects/ below its place counts whatever its pattern is."""
+    place, pattern = (value if isinstance(value, str) else "" for value in map(given.get, PLACES.get(name, (None, None))))
+    if name in ("Grep", "Glob") and _holds_settings_projects(place, root):
+        return place or pattern or root
+    if place and (_in_settings_projects(place, root) or _inside(place, root) is None):
+        return None if name == "Read" and _own_output(place, session_id, root, announced, any_session=any_session) else place
+    return pattern if pattern and _leads_out(pattern, place, root) else None
 
 
 def _text_of(content) -> str:
@@ -115,6 +206,31 @@ def _text_of(content) -> str:
         return content
     blocks = content if isinstance(content, list) else []
     return "\n".join(b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str))
+
+
+class _Spills:
+    """The files in which Claude Code says that it put results of this session. Without persistence they lie below an id that no event
+    names, and are gone when the process ends, so that what it said at the time is all that shows whose they were."""
+
+    def __init__(self):
+        self.paths: set = set()
+        self.calls: set = set()  # the ids of what the session itself has asked for
+
+    def asked(self, tool_use_id) -> None:
+        if isinstance(tool_use_id, str) and tool_use_id:
+            self.calls.add(tool_use_id)
+
+    def told(self, session_id: str | None, event: dict, block: dict, root: str, *, any_session: bool = True) -> None:
+        """Take note of a file, when the result of a call of this very session names it in its head. A file of the worktree can come back
+        in the same words: where sessions are kept, `any_session` has to be off, or it would open what another session was given."""
+        if not session_id or event.get("session_id") != session_id:  # to the letter: one with a blank around it is another one
+            return
+        if block.get("type") != "tool_result" or block.get("is_error") or block.get("tool_use_id") not in self.calls:
+            return
+        head = PERSISTED.match(_text_of(block.get("content")))
+        chain = _spill_chain(head.group(1), session_id, root, any_session=any_session) if head else None
+        if chain:
+            self.paths.add(chain[-1])
 
 
 def _is_count(value) -> bool:
@@ -177,6 +293,7 @@ class _Stream:
         self.asked: dict = {}  # tool_use id: path below the snapshot
         self.outside: dict = {}  # tool_use id: tool and path or pattern, when that leads out of the snapshot
         self.escaped: list = []  # those of them that were not refused
+        self.spills = _Spills()
         self.read: set = set()  # the paths of which something came back, also of a file without a line
         self.ranges: dict = {}
         self.turns: dict = {}  # id of a message, or a number for one without: its tokens
@@ -190,7 +307,7 @@ class _Stream:
             return
         kind, session = event.get("type"), event.get("session_id")
         if self.session_id is None and isinstance(session, str) and session.strip():
-            self.session_id = session.strip()
+            self.session_id = session  # to the letter: one with a blank around it is another one
         if kind == "system" and event.get("subtype") == "init" and self.init is None:
             self.init = event
         elif kind == "result":
@@ -212,12 +329,13 @@ class _Stream:
                 continue
             name = str(block.get("name"))
             self.tools.add(name)
+            self.spills.asked(block.get("id"))
             given = block["input"] if isinstance(block.get("input"), dict) else {}
-            stray = _stray(name, given, self.view.root, session_id=self.session_id)
+            stray = _stray(name, given, self.view.root, session_id=self.session_id, announced=self.spills.paths)
             path = _inside(given.get("file_path"), self.view.root)
             if stray:
                 self.outside[block.get("id")] = "%s %s" % (name, stray)
-            elif name == "Read" and path:
+            elif name == "Read" and path and not _in_settings_projects(given["file_path"], self.view.root):
                 self.asked[block.get("id")] = path
 
     def _count(self, message: dict) -> None:
@@ -241,7 +359,8 @@ class _Stream:
     def _user(self, event: dict, blocks: list) -> None:
         results = [block for block in blocks if block.get("type") == "tool_result"]
         for block in results:
-            path, outside = (asked.pop(block.get("tool_use_id"), None) for asked in (self.asked, self.outside))
+            self.spills.told(self.session_id, event, block, self.view.root)
+            path, outside =(asked.pop(block.get("tool_use_id"), None) for asked in (self.asked, self.outside))
             if outside and not block.get("is_error"):
                 self.escaped.append(outside)
             if path is None or block.get("is_error"):
@@ -323,6 +442,7 @@ class ClaudeBackend:
 
     def launch(self, request: RunRequest, claude: dict, routing) -> LaunchSpec:
         """Never --resume: a review that remembers is not blind. The prompt goes to stdin, so ps does not show it."""
+        check_settings_root(request.view)
         form = {key: value for key, value in request.report_schema.items() if key != "$schema"}
         argv = [
             self._binary(), "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",

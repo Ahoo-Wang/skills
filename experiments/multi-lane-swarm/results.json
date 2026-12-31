@@ -5,5 +5,12 @@
     "change": "first",
     "why": "First release of multi-lane-swarm in ahoo-swarm v1.1: lightweight native /swarm coordination runbook preserving one-lane-per-PR vertical ownership, parallel-by-default disjoint write-sets, stacked PRs with bare gate / gate --merged, single-command ship with --overlap-pr, pre-dispatch claim checks and hotspot buckets, [run] leases with the verbatim monitor rule, resource caps aligned with retro alerts, air-gapped off-board blind-critic dispatch with bare --export-view and auto --import-host-report, 3 structured cross-swarm signals, and offline swarm.py status ground-truth recovery.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "2b3d66231f98",
+    "change": "owner",
+    "why": "Align hook confirmation ticket lifetime documentation in multi-lane-swarm/SKILL.md with TICKET_NS = 3600s (one hour, single-use, cleared on the next Antigravity run_command, including after a refused or abandoned prompt).",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

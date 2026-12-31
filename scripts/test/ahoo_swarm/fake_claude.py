@@ -3,6 +3,8 @@
 variable of the environment would not get here."""
 import json
 import os
+import re
+import shutil
 import signal
 import sys
 import time
@@ -21,6 +23,7 @@ IN_ALL = {"input_tokens": 50, "output_tokens": 60, "cache_read_input_tokens": 70
 
 
 def emit(event):
+    event = dict(event, session_id=SAID["session_id"]) if "session_id" in SAID else event
     sys.stdout.write(json.dumps(event) + "\n")
     sys.stdout.flush()
 
@@ -59,6 +62,22 @@ def read_file(number, path):
             "filePath": path, "content": text, "numLines": len(lines), "startLine": 1, "totalLines": len(lines)}}})
 
 
+def spill(folder, announced=True):
+    """A result that is too long, as with --no-session-persistence: it is put into a file below an id that no event names, the session
+    reads it back from there, and all of it is gone when the process ends."""
+    own = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub("[^A-Za-z0-9]", "-", os.getcwd()), folder)
+    place = os.path.join(own, "tool-results", "toolu_big.txt")
+    os.makedirs(os.path.dirname(place))
+    with open(place, "w", encoding="utf-8") as handle:
+        handle.write("x\n")
+    said = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\nx\n...\n</persisted-output>" % place
+    speak("msg_big", {"type": "tool_use", "id": "toolu_big", "name": "Grep", "input": {"pattern": "x"}})
+    emit({"type": "user", "parent_tool_use_id": None, "message": {
+        "role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_big", "content": said if announced else "x"}]}})
+    read_file(1000, place)
+    shutil.rmtree(own)
+
+
 def report(index):
     verdict = SAID.get("verdict", "approved")
     said = []
@@ -85,6 +104,8 @@ def review():
     for number, change in enumerate(index["changed"]):
         if change["patch"] and change["path"] not in SAID.get("unread", []):
             read_file(number, os.path.join(os.getcwd(), change["patch"]))
+    if SAID.get("spill"):
+        spill(**SAID["spill"])
     if SAID.get("sleep"):
         if SAID.get("ignore_sigint"):
             signal.signal(signal.SIGINT, signal.SIG_IGN)
