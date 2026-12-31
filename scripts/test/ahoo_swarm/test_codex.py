@@ -4,14 +4,16 @@ import os
 import shutil
 import unittest
 
-from _support import CONFIG, HERE, REASON, RepoCase, environment, finding
+from _support import CONFIG, HERE, REASON, REPO_ID, RepoCase, environment, finding
 
-from ahoo_swarm import backends, config, policy
+from ahoo_swarm import backends, config, gitio, policy, review
 from ahoo_swarm.backends import RunRequest, ViewChange, ViewIndex, claude as _claude  # noqa: F401
 from ahoo_swarm.backends.codex_app_server import CodexAppServerBackend, child_env
+from ahoo_swarm.receipts import Store
 
 FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
 CODEX_REVIEW = ("review", "--author", "gemini", "--backend", "codex")
+CLAUDE_REVIEW = ("review", "--author", "gemini", "--backend", "claude")
 
 
 class CodexCase(RepoCase):
@@ -43,6 +45,13 @@ class CodexBackendUnit(unittest.TestCase):
         self.assertEqual((backend.read_evidence, backend.read_boundary), ("shell_heuristic", "machine"))
         claude = backends.get("claude")
         self.assertEqual((claude.roles, claude.read_boundary), (("review",), "snapshot"))
+
+    def test_what_the_rules_say_of_each_backend(self):
+        """policy.py is pure and cannot ask them, so this is written down there once more."""
+        self.assertEqual(sorted(policy.BACKEND_FAMILY), sorted(backends._backends))
+        for name, family in policy.BACKEND_FAMILY.items():
+            backend = backends.get(name)
+            self.assertEqual((backend.family, backend.read_evidence), (family, policy.DELTA_EVIDENCE[family]), name)
 
     def test_child_env_scrubs_markers_and_forge_tokens(self):
         with environment(
@@ -524,6 +533,120 @@ class CodexEndToEnd(CodexCase):
             self.assertIsNone(stream._action_read_path({"type": "read", "command": bad_cmd, "path": target}), bad_cmd)
         for good_cmd in ("cat diffs/0001.patch", "nl -ba diffs/0001.patch", "bash -lc 'cat diffs/0001.patch'"):
             self.assertEqual(stream._action_read_path({"type": "read", "command": good_cmd, "path": target}), "diffs/0001.patch", good_cmd)
+
+
+class CodexDelta(CodexCase):
+    """On high risk a delta run of Codex does for its next blind one, as long as little has changed since the last of these."""
+
+    base_files = dict(RepoCase.base_files, **{".ahoo-swarm.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'})
+    change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": "def one():\n    return 2\n"}
+    fix = {"src/app.py": "def one():\n    return 3\n"}  # two production lines
+    FOUND = {"verdict": "changes_requested", "findings": [finding(file="src/app.py")]}
+
+    def setUp(self):
+        super().setUp()
+        self.trust()
+        self.fake_claude()
+        self.fake_codex()
+        self.grant_codex()
+
+    def last(self):
+        return self.receipts().of("review")[-1]
+
+    def note(self, slot, delta, anchor):
+        return "\nnote:   %s: delta run %s, 2 production lines after the blind review %s\n" % (slot, delta["body"]["run_id"], anchor["id"])
+
+    def settled_by_claude(self):
+        """Claude Code finds something and Codex nothing. After the fix a delta run of Claude Code says that it is gone."""
+        self.fake_claude(**self.FOUND)
+        self.ok(*CLAUDE_REVIEW, code=10)
+        self.fake_claude()
+        self.ok(*CODEX_REVIEW)
+        self.commit("fix", self.fix)
+        self.assertEqual(self.ok(*CLAUDE_REVIEW, "--delta").done["outcome"], "approved")
+        self.ok("gate")
+        return self.receipts().of("review")
+
+    def test_a_delta_run_of_each(self):
+        ours, theirs, first = self.settled_by_claude()
+        uid = ours["body"]["finding_index"][0]["uid"]
+        out = self.ok("verify", code=20).out
+        for hold in ("review_missing", "second_family_missing"):
+            self.assertIn("\nhold:   %s: " % hold, out)
+        self.assertNotIn("open_blocking", out)
+        self.assertEqual(self.ok(*CLAUDE_REVIEW, "--delta", code=64).error, "nothing_to_recheck", "that one has given its vote")
+
+        # Nothing is open any more, and Codex is asked about the same finding all the same.
+        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta").done["outcome"], "approved")
+        second = self.last()
+        self.assertEqual((second["body"]["family"], second["body"]["mode"], second["body"]["read_evidence"]), ("openai", "delta", "shell_heuristic"))
+        self.assertEqual(self.receipts().of("started")[-1]["body"]["prior_uids"], [uid])
+        out = self.ok("verify").out
+        self.assertIn("risk:   high", out)
+        self.assertIn(self.note("first_vote", first, ours), out)
+        self.assertIn(self.note("second_vote", second, theirs), out)
+        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=64).error, "nothing_to_recheck")
+
+        # Who takes back the consent takes back this vote as well.
+        self.confirmed("consent", "revoke", "--backend", "codex")
+        self.assertIn("\nhold:   second_family_missing: ", self.ok("verify", code=20).out)
+        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=78).error, "consent_required")
+
+    def test_beside_a_blind_run_of_claude_code(self):
+        self.fake_codex(**self.FOUND)
+        self.ok(*CODEX_REVIEW, code=10)
+        anchor = self.last()
+        self.commit("fix", self.fix)
+        self.fake_codex()
+        self.ok(*CLAUDE_REVIEW)
+        self.ok(*CODEX_REVIEW, "--delta")
+        delta = self.last()
+        self.ok("gate")
+        out = self.ok("verify").out
+        self.assertIn(self.note("second_vote", delta, anchor), out)
+        self.assertNotIn("first_vote: ", out)
+
+    def test_the_second_one_finds_it_open(self):
+        """The last word counts, so the work goes on, and both have to say so of the next state."""
+        uid = self.settled_by_claude()[0]["body"]["finding_index"][0]["uid"]
+        self.fake_codex(settled="open")
+        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=10).done["outcome"], "changes_requested")
+        self.assertIn("open_blocking: %s" % uid, self.ok("verify", code=20).out)
+        self.commit("again", {"src/app.py": "def one():\n    return 4\n"})
+        self.fake_codex()
+        for review_by in (CLAUDE_REVIEW, CODEX_REVIEW):
+            self.assertEqual(self.ok(*review_by, "--delta").done["outcome"], "approved")
+        self.ok("gate")
+        out = self.ok("verify").out
+        for slot in ("first_vote", "second_vote"):
+            self.assertIn("\nnote:   %s: delta run " % slot, out)
+
+    def test_one_that_has_not_looked_blindly_has_nothing_to_build_on(self):
+        self.fake_claude(**self.FOUND)
+        self.ok(*CLAUDE_REVIEW, code=10)
+        self.fake_claude()
+        self.commit("fix", self.fix)
+        self.ok(*CLAUDE_REVIEW, "--delta")
+        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=64).error, "nothing_to_recheck")
+        self.ok("gate")
+        self.ok(*CODEX_REVIEW)
+        out = self.ok("verify").out
+        self.assertIn("\nnote:   first_vote: delta run ", out, "its blind run is the second vote")
+        self.assertNotIn("second_vote: ", out)
+
+    def test_the_lines_are_counted_for_each_of_them(self):
+        """And once more when a run is let in: another one may have become the one that counts since the first look."""
+        ids = []
+        for review_by in (CLAUDE_REVIEW, CODEX_REVIEW):
+            self.ok(*review_by)
+            ids.append(self.last()["id"])
+        self.commit("code", {"src/b.py": "b = 1\n" * 10})
+        repo = gitio.open_repo(self.repo)
+        place = review.Place(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
+        place.situation = review.load_situation(place.repo, place.store, place.config, place.subject)
+        self.assertEqual(place.situation.delta_spans, {"claude": (ids[0], 10), "openai": (ids[1], 10)})
+        self.ok(*CODEX_REVIEW)
+        self.assertEqual(place.learn(place.store.load()).delta_spans, {"claude": (ids[0], 10), "openai": (self.last()["id"], 0)})
 
 
 if __name__ == "__main__":

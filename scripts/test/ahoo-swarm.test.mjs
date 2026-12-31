@@ -20,9 +20,9 @@ const MODULES = {
   "base.py": [0, 175], "risk.py": [0, 210],
   "schema.py": [1, 150], "proc.py": [1, 310],
   "gitio.py": [2, 430], "leak.py": [2, 330], "config.py": [2, 320], "receipts.py": [2, 370], "backends/__init__.py": [2, 110],
-  "view.py": [3, 410], "policy.py": [3, 620], "repos.py": [3, 100], "backends/claude.py": [3, 547], "backends/codex_app_server.py": [3, 765],
+  "view.py": [3, 410], "policy.py": [3, 670], "repos.py": [3, 100], "backends/claude.py": [3, 547], "backends/codex_app_server.py": [3, 765],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 500],
-  "gate.py": [4, 300], "waive.py": [4, 305], "review.py": [4, 575], "doctor.py": [4, 260], "outcome.py": [4, 240], "work.py": [4, 965],
+  "gate.py": [4, 300], "waive.py": [4, 305], "review.py": [4, 590], "doctor.py": [4, 260], "outcome.py": [4, 240], "work.py": [4, 965],
   "ship.py": [5, 580], "migrate.py": [5, 360], "retro.py": [5, 640], "status.py": [5, 280],
   "ship_cli.py": [6, 220],
   "cli.py": [7, 385],
@@ -204,6 +204,8 @@ describe("ahoo-swarm: its files", () => {
     assert.match(read("agents/blind-critic.md"), /\n\d\. Read every file that its `inputs` lists, before you judge any patch\.[^]*\n\d\. For every entry in `changed`/);
     // An import refuses any other path, so the critic has to know which ones belong there.
     assert.match(read("agents/blind-critic.md"), /`reviewed_files` lists only entries of `changed` that you read whole/);
+    // And it refuses an answer that leaves one out, which happens most with the tests.
+    assert.match(read("agents/blind-critic.md"), /verify that `reviewed_files` covers every path in the `changed` list of `index\.json`, all\s+changed test files included/);
     const skill = read("skills/cross-review/SKILL.md");
     assert.ok(linesOf(skill) <= 500);
     for (const name of ["high-risk", "workflow", "backends"]) assert.ok(skill.includes(`./references/${name}.md`), name);

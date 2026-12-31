@@ -207,6 +207,27 @@ class Change(RepoCase):
         for pair in ((gone, tree), (tree, gone)):
             self.assertIsNone(gitio.changes_between(self.repo, *pair), "nobody can tell without the objects")
 
+    def test_what_a_branch_changed_while_it_went_on(self):
+        start, own = self.git("rev-parse", "main"), self.git("rev-parse", "feat/x")
+        self.on_target({"other.txt": "o\n", "docs/a.md": None})
+        first = self.git("rev-parse", "origin/main")
+        self.on_target({"other.txt": None, "src/app.py": "def one():\n    return 4\n"})
+        second = self.git("rev-parse", "origin/main")
+        self.assertEqual(gitio.advanced(self.repo, start, first), {"other.txt", "docs/a.md"})
+        self.assertEqual(gitio.advanced(self.repo, start, second), {"docs/a.md", "src/app.py"}, "the two states count, and not the way between them")
+        self.assertEqual(gitio.advanced(self.repo, first, second), {"other.txt", "src/app.py"})
+        nothing = gitio.advanced(self.repo, first, first)
+        self.assertEqual((nothing, type(nothing)), (frozenset(), frozenset), "that nothing has changed is known, unlike None")
+        self.git("checkout", "-q", "--detach", start)
+        self.git("mv", "README.md", "ABOUT.md")
+        self.assertEqual(gitio.advanced(self.repo, start, self.commit("rename")), {"README.md", "ABOUT.md"}, "a rename is of interest under both names")
+        gone = "0" * 39 + "1"
+        for name, old, new in (("a target that was set back", second, first), ("one that was rewritten", first, own),
+                               ("an old tip that is gone", gone, second), ("a new one that is not here", first, gone)):
+            self.assertIsNone(gitio.advanced(self.repo, old, new), name)
+        with mock.patch.object(gitio, "changes_between", lambda *_: None):
+            self.assertIsNone(gitio.advanced(self.repo, first, second), "an ancestor whose files nobody can read")
+
     def test_no_patch_id_stands_for_a_diff_with_a_nul(self):
         self.commit("nul", {".gitattributes": "*.dat diff\n", "a.dat": b"a\0b\n"})
         found = self.subject()

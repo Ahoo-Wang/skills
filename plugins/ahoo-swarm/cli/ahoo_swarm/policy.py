@@ -19,6 +19,8 @@ WAIVABLE = frozenset((
     "gates_missing", "rework_cap", "run_cap", "risk_floor", "architect_missing",
 ))
 NAMED = frozenset(("claude", "gemini", "openai"))
+DELTA_EVIDENCE = {"claude": "tool_exact", "openai": "shell_heuristic"}  # the families whose delta run can be a vote, and how it shows its reads
+BACKEND_FAMILY = {"claude": "claude", "codex": "openai"}
 DELTA_PROMPT = "prompt/delta.md"  # in input_sha256 of a delta run that was asked to read the whole change, as none was before v1.1
 
 
@@ -49,7 +51,8 @@ class Situation:
     shadowed_gates: tuple = ()  # gates of repos.json that do not count, because the target declares them too
     gates_policy: str | None = None  # "ci_only" when the user leaves the gates to CI
     repo_id: str = ""  # the key of this repository in repos.json
-    delta_span: tuple | None = None  # (id of the blind review that a delta run builds on, production lines since), None when nobody can tell
+    delta_spans: dict = field(default_factory=dict)  # family: (id of the blind review that its delta run builds on, lines since), if anybody can tell
+    target_moves: dict = field(default_factory=dict)  # earlier tip of the target: the paths changed there since, None when nobody can tell
 
 
 @dataclass(frozen=True)
@@ -115,8 +118,12 @@ class Lineage:
 
     # Findings
 
+    def _let_go(self) -> set:
+        """The findings that the user has waived for this very tree."""
+        return {uid for waiver in self.waived("open_blocking") for uid in waiver["body"]["finding_uids"]}
+
     def _closed(self, uid: str, finding: dict, raised: dict) -> bool:
-        if any(uid in waiver["body"]["finding_uids"] for waiver in self.waived("open_blocking")):
+        if uid in self._let_go():
             return True
         # Also a run whose work the target has by now: that one is about another change, and the finding may still be about this one.
         said, by = last_word(uid, raised, self.situation.receipts)
@@ -125,6 +132,12 @@ class Lineage:
     def open_findings(self) -> list:
         """[(uid, finding, the review that raised it)] of what blocks and is still open."""
         return [(uid, finding, review) for review in self.reviews for uid, finding in blocking(review) if not self._closed(uid, finding, review)]
+
+    def closed_findings(self) -> list:
+        """The same of what blocked until a run closed it. What the user has let go is not among them: nobody has to settle that."""
+        let_go = self._let_go()
+        return [(uid, finding, review) for review in self.reviews for uid, finding in blocking(review)
+                if uid not in let_go and self._closed(uid, finding, review)]
 
     # Approvals
 
@@ -167,6 +180,7 @@ class Lineage:
         return word == "granted" or (word != "revoked" and self.situation.codex_trusted)
 
     def first_votes(self, risk: str) -> list:
+        """The blind approvals that do for a first vote."""
         def fits(review: dict) -> bool:
             body = review["body"]
             if risk == "high":
@@ -175,8 +189,7 @@ class Lineage:
                 return self._codex_allowed(review)
             return body["source"] == "cli" or body["family"] not in self.authors
 
-        votes = [review for review in self.approvals() if fits(review)]
-        return votes if votes or risk != "high" else self.settling_votes()  # which never hide what an ordinary one has left open
+        return [review for review in self.approvals() if fits(review)]
 
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""
@@ -186,41 +199,67 @@ class Lineage:
         """Those of them that saw all of the change. Beside a delta run a part does not do, also when the user has let it go."""
         return [vote for vote in self.second_votes(family) if self._approves(vote, partial=False)]
 
-    def blind_anchor(self) -> dict | None:
-        """The latest blind review by the CLI, of whatever state of this work, when a delta run may build on it. There is none when that
-        one began from another merge base or wants a redesign: an older one that would fit does not know what it has seen."""
-        last = max((r for r in self.reviews if _is_exact(r, "blind")), key=self._started_ns, default=None)
+    def blind_anchor(self, family: str | None) -> dict | None:
+        """The latest blind review by the CLI with a family, of whatever state of this work, when a delta run of that family may build on
+        it. There is none when that one began from another merge base or wants a redesign: an older one that would fit does not know what
+        it has seen."""
+        last = max((r for r in self.reviews if _has_read(r, "blind", family)), key=self._started_ns, default=None)
         return last if last and self._is_whole(last) and last["body"]["outcome"] != "redesign_required" else None
 
-    def _settles(self, review: dict) -> bool:
-        """Whether a delta run approves this very tree without a gap, and a second family does so blindly. No waiver stands in for that,
-        and neither does a run that was only asked about the old findings."""
-        body = review["body"]
-        fits = _is_exact(review, "delta") and body["outcome"] == "approved" and body["observed_model"] is not None and not gaps_of(body)
-        is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
-        return fits and is_full and self._started_ns(review) > self._rework_ns() and bool(self._whole_second_votes(body["family"]))
+    def _is_near(self, family: str | None) -> bool:
+        """Whether so little has changed since the blind review of a family that its delta run can be a vote."""
+        anchor, (counted_from, lines) = self.blind_anchor(family), self.situation.delta_spans.get(family, (None, 0))
+        return anchor is not None and anchor["id"] == counted_from and lines <= risk_mod.MAX_LINES
 
-    def settling_votes(self) -> list:
-        """The delta runs that do for a first vote on high risk, when little has changed since the blind review that they build on."""
-        anchor, span = self.blind_anchor(), self.situation.delta_span
-        if not anchor or not span or span[0] != anchor["id"] or span[1] > risk_mod.MAX_LINES:
+    def _settles(self, review: dict, family: str) -> bool:
+        """Whether a delta run of a family approves this very tree, and all of the change, without a gap. No waiver stands in for that, and
+        neither does a run that was only asked about the old findings."""
+        body = review["body"]
+        is_clean = _has_read(review, "delta", family) and body["outcome"] == "approved" and body["observed_model"] is not None and not gaps_of(body)
+        is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
+        return is_clean and is_full and self._started_ns(review) > self._rework_ns() and self._codex_allowed(review)
+
+    def settling_votes(self, family: str | None) -> list:
+        """The delta runs of a family that can be a vote on high risk, each beside one of another family. Who may not go where the blind
+        review was made has none to build on."""
+        if not self._is_near(family) or not self._codex_allowed(self.blind_anchor(family)):
             return []
-        return [review for review in self.reviews if self._settles(review)]
+        return [review for review in self.reviews if self._settles(review, family)]
+
+    def awaits_delta(self, family: str | None) -> bool:
+        """Whether a delta run of a family could give a vote that this tree does not have yet, also when nothing is open any more."""
+        return self.risk()[0] == "high" and self._is_near(family) and not self.settling_votes(family)
+
+    def _is_redesigned(self) -> bool:
+        """Whether anybody who looked blindly, the host too, has wanted another approach since the older of the reviews that delta runs
+        build on. Two of these runs would then be all that has seen the new one."""
+        since = min((self._started_ns(anchor) for anchor in map(self.blind_anchor, DELTA_EVIDENCE) if anchor), default=0)
+        return any((r["body"]["mode"], r["body"]["outcome"]) == ("blind", "redesign_required") and self._started_ns(r) > since for r in self.reviews)
+
+    def _pair_with_delta(self) -> tuple | None:
+        """The votes when a delta run has to stand for one or for both, or None. One of Codex can only be the second: what it read is told
+        by its commands, and not known for certain. Each of the two has seen all of the change, also when the user has let a part go."""
+        first = [vote for vote in self.first_votes("high") if vote["body"]["family"] == "claude" and self._approves(vote, partial=False)]
+        second = self.settling_votes("openai")
+        if not first:
+            first = self.settling_votes("claude")
+            second = self._whole_second_votes("claude") or ([] if self._is_redesigned() else second)
+        return (_best(first), _best(second)) if first and second else None
 
     def votes(self, risk: str) -> tuple:
         """(first, second): the votes that are relied on, None for one that is missing or that the risk does not ask for. Whatever is
-        said of a vote, its gaps as well as its name, is said of these."""
+        said of a vote, its gaps as well as its name, is said of these. A delta run stands only where no blind one of the whole change
+        does, so that it never hides what such a one has left open."""
         first = _best(self.first_votes(risk))
         if risk != "high":
             return first, None
-        if first and first["body"]["mode"] == "delta":
-            return first, _best(self._whole_second_votes(first["body"]["family"]))
-        return first, _best(self.second_votes(first["body"]["family"] if first else "claude"))
+        second = _best(self.second_votes(first["body"]["family"] if first else "claude"))
+        return (first, second) if first and second else self._pair_with_delta() or (first, second)
 
     def is_settled(self, risk: str) -> bool:
         """Whether this very tree has every vote that its risk needs, and no finding is open."""
-        voted = any(risk != "high" or self.second_votes(vote["body"]["family"]) for vote in self.first_votes(risk))
-        return voted and not self.open_findings()
+        first, second = self.votes(risk)
+        return bool(first and (second or risk != "high")) and not self.open_findings()
 
 
 def gaps_of(body: dict) -> list:
@@ -229,11 +268,11 @@ def gaps_of(body: dict) -> list:
     return ["%s (%s)" % (gap["path"], gap["reason"]) for gap in body["coverage"]["not_checkable"]] + said
 
 
-def _is_exact(review: dict, mode: str) -> bool:
-    """Whether a run of the CLI has read every changed file for certain, and came to a verdict."""
+def _has_read(review: dict, mode: str, family: str | None) -> bool:
+    """Whether a run of the CLI with a family has read every changed file, as its backend can show that, and came to a verdict."""
     body = review["body"]
-    is_read = (body["source"], body["mode"], body["read_evidence"]) == ("cli", mode, "tool_exact") and not body["coverage"]["unread"]
-    return is_read and body["outcome"] not in FAILED
+    is_one = family in DELTA_EVIDENCE and (body["source"], body["mode"], body["family"]) == ("cli", mode, family)
+    return is_one and body["read_evidence"] == DELTA_EVIDENCE[family] and not body["coverage"]["unread"] and body["outcome"] not in FAILED
 
 
 def _best(votes: list):
@@ -260,9 +299,10 @@ def _notes_on_votes(line: Lineage, risk: str):
     first, second = line.votes(risk)
     if first and second and {first["body"]["family"], second["body"]["family"]} <= line.authors:
         yield "independence: session_only (both families wrote parts of the change, in other sessions)"
-    if first and first["body"]["mode"] == "delta":
-        anchor, lines = line.situation.delta_span
-        yield "first_vote: delta run %s, %d production lines after the blind review %s" % (first["body"]["run_id"], lines, anchor)
+    for slot, vote in (("first_vote", first), ("second_vote", second)):
+        if vote and vote["body"]["mode"] == "delta":
+            anchor, lines = line.situation.delta_spans[vote["body"]["family"]]
+            yield "%s: delta run %s, %d production lines after the blind review %s" % (slot, vote["body"]["run_id"], lines, anchor)
 
 
 def _model_notes(line: Lineage, risk: str) -> list:
@@ -471,9 +511,16 @@ def gate_evidence(situation: Situation, risk: str) -> list:
 
 
 def waived_gates(line: Lineage) -> set:
-    """The user let a gate go as it was declared then, and for a merge with the target as it was then."""
-    then = (line.situation.config_oid, line.now["target_tip"])
-    waivers = [w for w in line.waived("gates_missing") if (w["body"].get("config_oid"), w["subject"]["target_tip"]) == then]
+    """The user let a gate go as it was declared then, and for a merge with the target as it was then. That may have gone on since, as
+    long as it has changed no file of this change."""
+    now, own = line.now, {change["path"] for change in line.now["changed"]}
+
+    def is_same_merge(then: dict) -> bool:
+        moved = line.situation.target_moves.get(then["target_tip"])
+        is_apart = moved is not None and then["merge_base"] == now["merge_base"] and own.isdisjoint(moved)
+        return then["target_tip"] == now["target_tip"] or is_apart
+
+    waivers = [w for w in line.waived("gates_missing") if w["body"].get("config_oid") == line.situation.config_oid and is_same_merge(w["subject"])]
     return {name for w in waivers for name in w["body"]["gate_ids"]}
 
 
@@ -570,9 +617,13 @@ def waivable(situation: Situation) -> dict:
     return dict(found, risk_floor=()) if line.floor() == "high" else found
 
 
-def to_recheck(situation: Situation, source: str) -> list:
-    """What a delta run of a source has to settle. Raises when it could settle nothing."""
-    found = [(uid, f, r) for uid, f, r in Lineage(situation).open_findings() if source == "cli" or r["body"]["source"] == "host"]
+def to_recheck(situation: Situation, source: str, backend: str | None = None) -> list:
+    """What a delta run of a source has to settle. Raises when it could settle nothing. On high risk two families may each need such a run
+    for a vote, and the first of them closes all that was open: the other one is then asked about the same findings."""
+    line = Lineage(situation)
+    found = [(uid, f, r) for uid, f, r in line.open_findings() if source == "cli" or r["body"]["source"] == "host"]
+    if not found and source == "cli" and line.awaits_delta(BACKEND_FAMILY.get(backend)):
+        found = line.closed_findings()
     if not any(changed(review["subject"], situation.subject) for _, _, review in found):
         raise SwarmError("nothing_to_recheck", "no finding is open that a %s run could close: %s"
                          % (source, "the code is the same as when it was found" if found else "there is none"))
@@ -594,7 +645,7 @@ def prelaunch(situation: Situation, source: str, backend: str | None = None, mod
         raise SwarmError("active_review_in_flight", "%s reviews this very tree already" % ", ".join(sorted(active)))
     for hold in (*rework_hold(line, risk), *_run_cap(line)):
         raise SwarmError(hold.code, hold.text)
-    settled = line.second_votes("claude") or line.waived("second_family_missing")
+    settled = [*line.second_votes("claude"), *line.settling_votes("openai"), *line.waived("second_family_missing")]
     has_second = situation.host_family not in (None, "claude") or situation.codex_enabled or backend == "codex"
     if risk == "high" and source == "cli" and not settled and not has_second:
         raise SwarmError("independent_reviewer_unavailable", "this change of high risk needs a second family of models, and the host "

@@ -114,6 +114,11 @@ def is_production(path: str) -> bool:
     return not is_document(path) and not is_test(path)
 
 
+def is_ruled(path: str) -> bool:
+    """Whether a rule names this path, also of a document or a test: a skill is Markdown, and an agent does what it says."""
+    return any(rule.search(path.lower()) for _, rule in RULES)
+
+
 def unit_of(path: str) -> str:
     parts = path.split("/")
     return "/".join(parts[:2] if parts[0].lower() in GROUPS and len(parts) > 2 else parts[:1])

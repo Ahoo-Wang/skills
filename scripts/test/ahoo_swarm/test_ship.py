@@ -56,13 +56,16 @@ class ShipRepoCase(sup.TempCase):
         rid, _ = gitio.repo_id(repo, {})
         return repo, receipts.Store(rid)
 
-    def vote(self, source="cli", *, mode="blind", risk="routine", author="human", **said):
+    CODEX = {"family": "openai", "observed_model": "gpt-6.3-astra", "read_evidence": "shell_heuristic", "read_boundary": "machine", "cost_usd": None}
+
+    def vote(self, source="cli", *, mode="blind", risk="routine", author="human", codex=False, **said):
         """A run that looked at HEAD, and the id of its review. `said` is where that differs from an approval without a finding."""
         repo, store = self.store()
         subject, by_cli, run_id = gitio.load_subject(repo, "main").data, source == "cli", base.new_id("s")
+        said = dict(self.CODEX if codex else {}, **said)
+        backend, destination = ("codex", "openai:signed-in") if codex else ("claude", "anthropic:signed-in") if by_cli else ("host", "host")
         store.append("started", subject, {
-            "source": source, "mode": mode, "backend": "claude" if by_cli else "host",
-            "destination": "anthropic:signed-in" if by_cli else "host",
+            "source": source, "mode": mode, "backend": backend, "destination": destination,
             "authors": [author], "declared_risk": risk, "effective_risk": risk,
             "requested_model": "claude-opus-5-6" if by_cli else None, "requested_effort": "xhigh" if by_cli else None, "timeout_sec": 60,
             "deadline_ns": base.now_ns() + 60 * 10**9, "view_path": "/tmp/" + run_id,
@@ -257,6 +260,32 @@ class ShipTests(ShipRepoCase):
         self.assertEqual((ran.result()["effective_risk"], ran.result()["review_receipt_ids"]), ("high", sorted([delta, host])))
         blind = self.vote(risk="high")
         self.assertEqual(ship().result()["review_receipt_ids"], sorted([blind, host]), "an ordinary vote needs no help")
+
+    def test_a_delivery_names_the_delta_run_of_codex(self):
+        """Beside the delta run of Claude Code, and beside a blind one. No approval is there in the first case, and one in the second."""
+        uid, broken = "f-" + "a" * 12, sup.finding(file="src/app.py")
+        self.vote(risk="high", outcome="changes_requested", report=sup.report("changes_requested", [broken]),
+                  finding_index=[{"uid": uid, "id": broken["id"], "blocking": True}])
+        self.vote(risk="high", codex=True)
+        head, settled = self.commit("fix", {"src/app.py": "def one():\n    return 3\n"}), sup.report(dispositions={uid: "fixed"})
+        ours, theirs = (self.vote(risk="high", mode="delta", codex=codex, report=settled) for codex in (False, True))
+        _, store = self.store()
+        self.local_settings(store.repo_id, gates={"unit": {"argv": ["true"]}})
+        self.assertEqual(self.run_ship("gate", "--base", "main").code, 0)
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+
+        def ship():
+            return self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json",
+                                 forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+
+        self.assertEqual(ship().error, "review_missing", "nobody has said that the repository may go to OpenAI")
+        store.append("consent", None, {"action": "granted", "backend": "codex", "destination": "openai:signed-in",
+                                       "confirmation": {"method": "tty", "at_ns": base.now_ns()}})
+        ran = ship()
+        self.assertEqual(ran.code, 0, str(ran))
+        self.assertEqual((ran.result()["effective_risk"], ran.result()["review_receipt_ids"]), ("high", sorted([ours, theirs])))
+        blind = self.vote(risk="high")
+        self.assertEqual(ship().result()["review_receipt_ids"], sorted([blind, theirs]))
 
     def test_gitea_auto_merge_leaves_open_manual_and_never_calls_auto(self):
         self.approve_head()

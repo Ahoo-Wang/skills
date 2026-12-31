@@ -86,8 +86,9 @@ Before dispatching any lane:
      the report finds the export, so reports of several lanes cannot be mixed up.
 - **Parallel verification on one frozen commit:** run CLI `review`, `gate`, and the air-gapped `blind-critic`
   simultaneously. Merge findings by union before committing any fix.
-- **After a fix:** run `swarm.py review --author <family> --delta` and a fresh `blind-critic` side by side. On high risk
-  both together can be enough without another blind CLI `review`, up to 400 changed production lines
+- **After a fix:** run `swarm.py review --author <family> --delta` alongside a fresh `blind-critic` or
+  `--backend codex --delta`. On high risk clean CLI delta runs can settle Claude's first vote, Codex's second vote, or
+  both together up to 400 changed production or risk-ruled lines per family
   ([conditions](../cross-review/references/high-risk.md#when-a-delta-run-is-enough)); on routine risk run the blind
   `review` too. `medium` findings that are only `suspected` are advice, and do not hold a lane.
 - **Confirmation tickets across lanes:** the user's yes to `waive`, `consent`, `migrate --apply` or

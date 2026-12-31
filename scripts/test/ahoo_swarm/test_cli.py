@@ -336,18 +336,20 @@ class Delta(RepoCase):
         said = report(token=index["view_token"], files=[change["path"] for change in index["changed"]])
         self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)), "--host-model", "Gemini Carbon (High)")
 
-    def mend(self, lines):
-        """A finding, the fix of so many production lines, and what everybody says to that."""
+    def mend(self, lines, path="src/b.py"):
+        """A finding, the fix of so many lines that count, all but two of them in one file, and what everybody says to that."""
         self.finds()
-        self.commit("fix", dict(self.fix, **{"src/b.py": "b = 1\n" * (lines - 2)}))
+        self.commit("fix", dict(self.fix, **{path: "b = 1\n" * (lines - 2)}))
         self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
         self.host()
         self.ok("gate")
 
     def span(self, ledger=None):
-        """What is known about the lines since the blind review that a delta run would build on."""
+        """What is known about the lines since the blind review that a delta run of Claude Code would build on."""
         repo = gitio.open_repo(self.repo)
-        return review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None), ledger=ledger).delta_span
+        spans = review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None), ledger=ledger).delta_spans
+        self.assertLessEqual(set(spans), {"claude"}, "nobody else has looked")
+        return spans.get("claude")
 
     def blind(self):
         """A blind run of the CLI, and the id of its review."""
@@ -384,6 +386,15 @@ class Delta(RepoCase):
         self.blind()
         self.assertNotIn("first_vote", self.ok("verify").out)
 
+    def test_as_many_lines_of_a_skill(self):
+        """It is Markdown, and an agent does what it says."""
+        self.mend(400, "skills/x/SKILL.md")
+        self.assertIn(", 400 production lines after the blind review", self.ok("verify").out)
+
+    def test_and_one_more_line_of_a_skill(self):
+        self.mend(401, "skills/x/SKILL.md")
+        self.assertIn("1 holds: review_missing", self.ok("verify", code=20).err)
+
     def test_a_delta_run_and_a_blind_one_side_by_side(self):
         """They ask for different things. Two of a kind would be the same run twice."""
         self.finds()
@@ -410,6 +421,16 @@ class Delta(RepoCase):
         self.assertEqual(self.span(), (anchor, 12), "what was added and what was deleted")
         self.commit("back", {"src/b.py": None, "src/app.py": self.change["src/app.py"]})
         self.assertEqual(self.span(), (anchor, 0), "the two states are compared, and not the way between them")
+
+    def test_what_a_rule_names_is_counted_too(self):
+        """Whatever kind of file it is: such a file alone makes a change one of high risk."""
+        anchor = self.blind()
+        self.commit("skill", {"skills/x/SKILL.md": "w\n" * 10, "docs/b.md": "w\n" * 900})
+        self.assertEqual(self.span(), (anchor, 10))
+        self.commit("agent", {"tests/agents/critic.md": "w\n" * 5, "tests/critic.md": "w\n" * 900})
+        self.assertEqual(self.span(), (anchor, 15), "also below tests/")
+        self.commit("picture", {"schemas/shape.png": b"\x89PNG\0"})
+        self.assertIsNone(self.span(), "a picture has no lines, and here it would have to be counted")
 
     def test_what_nobody_can_count_in_lines(self):
         self.assertIsNone(self.span(), "there is no blind review yet")
@@ -438,9 +459,9 @@ class Delta(RepoCase):
         self.commit("code", {"src/b.py": "b = 1\n" * 10})
         place = review.Place(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
         place.situation = review.load_situation(place.repo, place.store, place.config, place.subject)
-        self.assertEqual(place.situation.delta_span, (anchor, 10))
+        self.assertEqual(place.situation.delta_spans, {"claude": (anchor, 10)})
         later = self.blind()
-        self.assertEqual(place.learn(place.store.load()).delta_span, (later, 0))
+        self.assertEqual(place.learn(place.store.load()).delta_spans, {"claude": (later, 0)})
 
 
 class Endings(RepoCase):

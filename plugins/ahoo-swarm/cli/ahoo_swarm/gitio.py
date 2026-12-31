@@ -293,6 +293,13 @@ def changes_between(root: str, base: str, head: str) -> list | None:
         return None
 
 
+def advanced(root: str, old: str, new: str) -> frozenset | None:
+    """The paths that a branch has changed on its way between two commits, or None when it did not go on from the old one or git cannot tell."""
+    went_on = attempt(root, "merge-base", "--is-ancestor", old, new)[0] == 0
+    since = changes_between(root, old, new) if went_on else None
+    return None if since is None else frozenset(change.path for change in since)
+
+
 def _host_and_path(url: str) -> tuple | None:
     """(host, path) of a URL of a remote, or None when it is a place on this computer."""
     if "://" in url:
