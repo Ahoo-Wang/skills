@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import time
 import unittest
@@ -171,6 +172,17 @@ class OnHead(GateCase):
         self.gate("git rev-parse --show-toplevel", GIT_DIR=os.path.join(self.tmp, "none"), GIT_WORK_TREE=self.tmp)
         self.assertIn("| %s\n" % self.repo, self.ran.err)
 
+    def test_its_temporary_files_go_where_those_of_the_caller_go(self):
+        """Only a gate on the merge gets a place of its own for them."""
+        own = {name: os.path.join(self.tmp, "of-" + name) for name in ("TMPDIR", "TEMP", "TMP")}
+        for folder in own.values():
+            os.mkdir(folder)
+        self.gate('echo "${TMPDIR-none} ${TEMP-none} ${TMP-none}"; echo x > "$TMPDIR/left.txt"', **own)
+        self.assertIn("| %s\n" % " ".join(own.values()), self.ran.err)
+        self.assertTrue(os.path.isfile(os.path.join(own["TMPDIR"], "left.txt")), "it is not ours to clean up")
+        self.gate(None, "--id", "unit", TEMP=None, TMP=None)
+        self.assertIn("| %s none none\n" % os.environ["TMPDIR"], self.ran.err)
+
     def test_wrong_calls(self):
         for args in (("--id", "unit", "--"), ("--id", "A B", "--", "true"), ("--id", "none"), ("--id", "unit", "--timeout", "0"), ("--id", ""),
                      ("--",), ("--", "true"), ("--merged", "--", "true"), ("--timeout", "0")):
@@ -315,6 +327,25 @@ class OnTheMerge(GateCase):
         self.gate(None, "--id", "unit", "--merged", AHOO_SWARM_SOURCE_ROOT="/of/a/gate/around/this/one")
         self.assertIn("| root=%s\n" % self.repo, self.ran.err)
 
+    # Says where it is and where its temporary files go, and leaves a file and a repository there.
+    LEAVES = "\n".join((
+        'for place in "${TMPDIR-none}" "${TEMP-none}" "${TMP-none}"; do echo "scratch=$place"; done', 'echo "clone=$(pwd)"',
+        'echo x > "$TMPDIR/left.txt" && git init -q "$TMPDIR/inner" && test -d "$TMPDIR/inner/.git" || exit 9'))
+
+    def test_it_has_a_place_of_its_own_for_temporary_files(self):
+        """One for all three names, beside the clone and not in it, and gone with it however the gate ends."""
+        outer = os.environ["TMPDIR"]
+        for ending, limit, code, outcome in (
+            ("exit 0", "60", 0, "passed"), ("exit 3", "60", 20, "failed"), ("exec sleep 60", "5", 124, "timeout"), ("echo x > written.txt", "60", 70, "mutated"),
+        ):
+            body = self.gate(self.LEAVES + "\n" + ending, "--id", "unit", "--merged", "--timeout", limit, code=code, TEMP="/of/the/caller", TMP="/of/the/caller")
+            self.assertEqual((body["scope"], body["outcome"]), ("merged", outcome), str(self.ran))
+            places, [clone] = (re.findall(r"^\| %s=(.*)$" % name, self.ran.err, re.MULTILINE) for name in ("scratch", "clone"))
+            self.assertEqual((len(places), len(set(places))), (3, 1), places)
+            self.assertEqual((os.path.dirname(places[0]), os.path.dirname(os.path.dirname(clone))), (outer, outer), "they lie side by side")
+            self.assertNotEqual(places[0], os.path.dirname(clone))
+            self.assertEqual(os.listdir(outer), [], ending)
+
     def test_a_program_of_the_repository(self):
         os.chmod(os.path.join(self.repo, "gate.sh"), 0o755)
         self.commit("run")
@@ -330,6 +361,7 @@ class OnTheMerge(GateCase):
         body = self.gate(None, "--id", "unit", "--merged", code=20)
         self.assertEqual((self.ran.error, body["outcome"], body["tested_tree"], body["log_path"]), ("merge_conflict", "conflict", None, None))
         self.assertIn("src/app.py", self.ran.err)
+        self.assertEqual(os.listdir(os.environ["TMPDIR"]), [], "nothing is left of what was made for it")
 
 
 class OfTheUser(RepoCase):

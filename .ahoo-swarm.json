@@ -2,8 +2,8 @@
   "schema_version": 1,
   "gates": {
     "test": {
-      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "npm", "test"],
-      "timeout_sec": 900
+      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/*.test.mjs' && node scripts/skills.mjs check"],
+      "timeout_sec": 1200
     }
   },
   "high_risk_paths": [

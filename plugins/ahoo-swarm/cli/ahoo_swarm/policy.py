@@ -11,7 +11,7 @@ from ahoo_swarm.risk import highest
 
 REWORK_LIMIT = 4
 TOTAL_RUNS = 3  # times the cap, for runs of every kind: also what costs nothing must not go on for ever
-OVERSIZED_LINES, OVERSIZED_FILES = 2000, 25
+OVERSIZED_LINES, OVERSIZED_FILES = 1500, 25
 ARCH_SURFACES = frozenset(("surface", "security", "cross_module", "plugin", "infra"))
 TRANSIENT = frozenset(("api_error", "rate_limited"))
 WAIVABLE = frozenset((
@@ -407,12 +407,13 @@ def _stop_the_line_notes(line: Lineage, risk: str) -> list:
     return []
 
 
-def _oversized_notes(line: Lineage) -> list:
-    total_files = len(line.now["changed"])
-    prod_lines = sum(c.added + c.deleted for c in line.situation.change_stats if risk_mod.is_production(c.path))
+def oversized_notes(situation: Situation) -> list:
+    """The advice to split a change, or nothing. It holds nothing; `verify` gives it, and `review` before a run begins."""
+    total_files = len(situation.subject["changed"])
+    prod_lines = sum(c.added + c.deleted for c in situation.change_stats if risk_mod.is_production(c.path))
     if prod_lines > OVERSIZED_LINES or total_files > OVERSIZED_FILES:
         return ["oversized_pr_warning: %d production lines across %d changed files (threshold >%d lines or >%d files); "
-                "split into smaller vertical PRs before paying O(N^2) blind-review cost and risking rework_cap"
+                "split into smaller single-topic PRs before paying O(N^2) blind-review cost and risking rework_cap"
                 % (prod_lines, total_files, OVERSIZED_LINES, OVERSIZED_FILES)]
     return []
 
@@ -551,7 +552,7 @@ def evaluate(situation: Situation) -> Verdict:
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
               if situation.states.get(r["id"]) == "abandoned"]
     notes += ["waived by the user: %s (%s)" % (w["body"]["hold"], w["body"]["reason"]) for w in line.waivers if line.same_tree(w)]
-    notes += _model_notes(line, risk) + arch_notes + _stop_the_line_notes(line, risk) + _oversized_notes(line)
+    notes += _model_notes(line, risk) + arch_notes + _stop_the_line_notes(line, risk) + oversized_notes(situation)
     if situation.non_default_target:
         notes.append("target_ref %s is not origin default branch (%s)" % (line.now["target_ref"], situation.non_default_target))
     return Verdict(risk, reasons, holds, notes + _advisory_notes(line) + _source_notes(situation))

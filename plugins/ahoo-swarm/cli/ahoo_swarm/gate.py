@@ -22,6 +22,8 @@ NOBODY = {
 }
 # Where the worktree lies that a merge was made of, with the dependencies and caches that git ignores. Only a gate on the merge has it.
 SOURCE_ROOT = "AHOO_SWARM_SOURCE_ROOT"
+# By these a program finds where to put its temporary files.
+TEMPORARY = ("TMPDIR", "TEMP", "TMP")
 # Set by git for its hooks, and by a gate around this one: with these the commands of a gate would work on another repository.
 PLACES = frozenset((
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -124,12 +126,12 @@ def _refuse_other_state(root: str, commit: str, tree: str) -> None:
         raise SwarmError("gate_mutated_tree", "HEAD moved before the gate began; run it again")
 
 
-def _run(argv: list, root: str, commit: str, tree: str, seconds: int, log_path: str, source: str | None = None) -> Tested:
-    """Run a command on exactly this commit, with nothing beside it before and after. `source` is the worktree behind a merge."""
+def _run(argv: list, root: str, commit: str, tree: str, seconds: int, log_path: str, extra: dict | None = None) -> Tested:
+    """Run a command on exactly this commit, with nothing beside it before and after. `extra` are variables that it gets besides."""
     _refuse_other_state(root, commit, tree)
     log = Log(log_path)
     env = {key: value for key, value in proc.scrub(os.environ).items() if key not in PLACES}
-    env.update({SOURCE_ROOT: source} if source else {})
+    env.update(extra or {})
     try:
         done = proc.stream(_resolve(argv, root), root, env, log, seconds, merged=True)
     except SwarmError as error:
@@ -160,15 +162,20 @@ def _merge(clone: str, subject: dict) -> tuple | None:
 
 
 def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_path: str) -> Tested:
-    """In a clone that borrows the objects of the repository, so that nothing is written there."""
-    folder = os.path.realpath(tempfile.mkdtemp(prefix="ahoo-swarm-gate-"))
+    """In a clone that borrows the objects of the repository, so that nothing is written there. Temporary files of the gate get a
+    directory of their own beside it: in the clone they would count as a change, and in that of the user other runs would meet them."""
+    folders: list = []
     try:
-        clone = os.path.join(folder, "merged")
+        for prefix in ("ahoo-swarm-gate-", "ahoo-swarm-tmp-"):
+            folders.append(os.path.realpath(tempfile.mkdtemp(prefix=prefix)))
+        clone, scratch = os.path.join(folders[0], "merged"), folders[1]
         gitio.git(repo.root, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", repo.root, clone)
         merged = _merge(clone, subject)
-        return _run(argv, clone, *merged, seconds, log_path, repo.root) if merged else Tested("conflict", None)
+        extra = {SOURCE_ROOT: repo.root, **dict.fromkeys(TEMPORARY, scratch)}
+        return _run(argv, clone, *merged, seconds, log_path, extra) if merged else Tested("conflict", None)
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> tuple:
