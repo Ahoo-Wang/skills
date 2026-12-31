@@ -47,5 +47,12 @@
     "change": "owner",
     "why": "A coordinator without a memory in multi-lane-swarm for ahoo-swarm v2: every step comes from the list next_actions of status --json and verify --json, with a table of who does what for each action, and all that is not optional is started at the same time. New: who works on what (Claude and Codex as the core, Gemini for what has to be run and for edits of up to 10 lines), one upfront design that emits the table of lanes and hotspots, stacked lanes and a local integration branch with --base and status --base, one same-tree dispute round at the edge of the scope, channels for areas and a quiet main one, and one DECISION screen for the user. Rules removed on purpose: that the user waives main_broken for the repair, that the coordinator settles gates by asking the user wherever the base declares none, and the list of what status reports, which its own output shows.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "c9386cbd815f",
+    "change": "owner",
+    "why": "Stage A before Stage B in multi-lane-swarm for ahoo-swarm v2: no lane starts while its boundaries are open. The coordinator settles them with Opus through architect --mode align and --resume, only translates between the user and Opus, and keeps leases, CI polling and ship slots out of that session. A design has at most three rounds; what is disputed after that goes to the user with the raw arguments of all three models, and only the lanes that depend on it pause. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

@@ -49,6 +49,19 @@ builds, gates, `ship`, CI, `retro`) and take docs, pure tests and single-file ed
 Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gates, review, `ship`, CI triage until
 `merged`). Split vertically by PR — never by phase ("code", "test", "review").
 
+**Stage A before Stage B.** No lane starts on something whose boundaries are still open:
+
+- **Stage A, judgment:** the coordinator settles them with Opus by `swarm.py architect --mode align`, and goes on with
+  `--resume <session_id>` ([how](../architect-implement/SKILL.md#stage-a-settle-the-boundaries-with-opus)). It only translates:
+  English to Opus and never Chinese or another language, the answer back into that of the user, and nothing added, softened or
+  summed up on either way. Opus reads the repository without Bash; output of `git log` goes along with `--attach`.
+- **Only decisions go into that session,** never `[run]` leases, polling of CI or routine `ship` slots.
+- **Stage B, execution:** with frozen boundaries, `architect --mode upfront` or `contract.json`, then the lanes, and blind reviews
+  by Claude, Codex and the off-board `blind-critic`.
+- **A design has at most three rounds, and never a `v4`**
+  ([rules](../architect-implement/SKILL.md#at-most-three-rounds-for-one-design)). What is disputed then goes to the user with the raw
+  arguments of all three models. When it blocks, only the lanes that depend on it pause; else they start at once.
+
 **Split first, for two or more lanes or work across modules:** run `swarm.py architect --mode upfront` once and have it emit a
 table of lanes: files that each lane writes, hotspots, frozen contracts, and what stacks on what. Freeze that table and
 dispatch from it. Split anew only when hotspots collide.

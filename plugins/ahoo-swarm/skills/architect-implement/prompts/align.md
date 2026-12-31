@@ -34,8 +34,8 @@ back your answer. Your job is to find the right boundary with them in a few shor
    wrong.
 3. **Decide:** the one or two questions that only the user can answer, each with the answer you recommend.
 
-Write short, free prose in the language of the user. No numbered blueprint, no wide tables, no full draft of a design,
-no file-by-file plan, no recap of the conversation. If a sentence changes no decision, cut it.
+Write short, free prose in English; the host translates it for the user. No numbered blueprint, no wide tables, no full
+draft of a design, no file-by-file plan, no recap of the conversation. If a sentence changes no decision, cut it.
 
 ## When the boundaries are frozen
 
