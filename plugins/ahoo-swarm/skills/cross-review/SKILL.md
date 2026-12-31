@@ -22,17 +22,17 @@ and write the **literal path** into every command:
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py doctor
 ```
 
-No variable, no alias and no wrapper script: `waive` and `consent` are confirmed by a hook that compares the text of the
-command with what runs. The subcommand comes right after `swarm.py`. Python 3.9 and git 2.39 are enough. Run it from
-within the repository.
+No variable, no alias and no wrapper script: a hook reads `waive` as it is written, and asks the user about that. The
+subcommand comes right after `swarm.py`. Python 3.9 and git 2.39 are enough. Run it from within the repository; `verify` and
+`waive` also take `-C /abs/worktree` for another one.
 
 The last line on stdout is always `AHOO_SWARM_DONE {"command":…,"outcome":…,"retryable":…,"exit":…,"receipt":…}`. Go by
 its `exit` and `outcome`, not by the prose above it. Why something was refused stands on stderr as
 `ahoo-swarm: error[CODE]: …`.
 
 This plugin has the unified CLI commands `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`,
-`consent`, `main-broken`, `status`, `scan`, `ship`, `outcome`, `migrate`, and `retro`, with Claude Code as the primary
-backend and an optional review-only Codex (`--backend codex`) second-family backend. Use `architect-implement` for
+`main-broken`, `status`, `scan`, `ship`, `outcome`, `migrate`, and `retro`, with Claude Code as the primary backend and an
+optional review-only Codex (`--backend codex`) second-family backend. Use `architect-implement` for
 upfront design and contract-scoped implementation, `multi-lane-swarm` for parallel `/swarm` lanes, and `ship-pr` for
 `scan`, `ship`, `outcome`, `migrate`, and `retro`.
 
@@ -52,25 +52,15 @@ raises it; nothing but a waiver of the user lowers it.
 
 ## Before the first run
 
-1. `doctor` says what is missing. It writes nothing and sends no code. `doctor --live` also asks for the quota.
-2. Without `~/.config/ahoo-swarm/config.json` a review exits 78. Ask the user which way Claude Code is paid for on this
-   computer, and write the file with that `mode`. Never guess it: it decides where the code goes.
-   [backends.md](./references/backends.md) has the four modes.
-3. The first review of a repository exits 78 with `consent_required`: the whole tree of the commit goes to the provider,
-   not only the diff. Tell the user so, and run this only when they agree. Antigravity then asks them once more:
+Nothing has to be set up. Claude Code and Codex sign in, are paid for and find their server as they do when the user starts
+them. That is between the user and these programs: ask nothing about it, and write no settings for it.
 
-```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py consent grant
-```
+- `doctor` says what is missing. It writes nothing and sends no code. `doctor --live` also asks for the quota.
+- When a program is not signed in, its own message says so. Hand that on: only the user can sign in.
+- A review sends the whole tree of the commit to the model, and not only the diff. Files that look like a secret stay here:
+  [Secrets](./references/backends.md#secrets).
 
-The yes of the user is good for this one command, in this repository, and for one hour. Any other command that Antigravity
-runs on this computer ends it, also one of another agent or conversation. So run `consent` and `waive` alone, with nothing
-beside them, and ask again when the CLI says `confirmation_required`. A prompt that the user refused or abandoned leaves its
-ticket until then as well: after a no, never run that command in any other way.
-
-A user with many repositories below one directory can trust them all for Claude in the settings, with an entry such as
-`/work/**`, and `consent revoke` takes a single one out again:
-[backends.md](./references/backends.md#repositories-that-are-trusted). Codex is asked about for each repository.
+[backends.md](./references/backends.md) has the few settings that there are, and none of them is needed.
 
 ## Routine review
 
@@ -101,7 +91,9 @@ listing the advice as `advisory: medium, suspected: …`. Look at all of them, a
 
 An approval may still have gaps: files that nobody could read, or something that the reviewer could not judge. Then stderr
 warns of `material coverage gap(s)`, `coverage_gaps` in the output of `--json` is their number, and `verify` holds the change
-with `coverage_gap`. Tell the user at once, before the change is taken for done.
+with `coverage_gap`. Tell the user at once, before the change is taken for done. A picture or a font that is what its name
+says, a file that the change deletes, and a long line in a document are no gap. A snapshot of a test, an SVG, a minified file
+and a long line in `AGENTS.md` or a skill still are when nobody could read them.
 
 ## High-risk review
 
@@ -220,11 +212,18 @@ is ready.
 `main-broken arm --reason "…"` tells everybody who works in this repository on this computer that the target is broken,
 and `main-broken clear --reason "…"` takes it back.
 
-What the user wants to let go all the same, the user waives. Show them the hold and what it means first:
+What nobody can mend, the user may let go. Say in the chat which hold it is and what it means, and run the command.
+Antigravity then asks the user about it, and that one answer counts: do not ask for a yes in the chat as well.
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --reason "the logo was looked at by hand"
 ```
+
+Run it alone, with every word written out: no variable, and no `;`, `&&`, pipe, redirection or comment behind it. The yes is
+for this very command in this very directory and conversation, once, and for one hour; commands of other conversations do not
+end it, while another command in the same conversation clears its own pending question (so wait for the answer before running
+anything else there). With `confirmation_required` nobody was asked: mend the command, or give the user the one that it prints, for a
+terminal of their own. After a no, leave it, and never run it in any other way.
 
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
 takes `--gate ID`, or `--gate '*'` for `no_base_gates`: with the quotes, or the shell puts the names of files there. A waiver
@@ -235,8 +234,8 @@ waived: show it to them, and ask again.
 
 ## Never do
 
-- Never run `waive` or `consent grant` on your own account, and never word the reason so that it hides something.
-- Never work around `confirmation_required`. Give the user the command that it prints.
+- Never run `waive` for a hold that you can mend, and never word the reason so that it hides something.
+- Never work around `confirmation_required`, and never type the answer of the user.
 - Never edit, delete or write a receipt, a ticket or the report of a critic.
 - Never write or change `~/.config/ahoo-swarm/repos.json` without showing the user the exact entry or command first, and
   having their yes. A gate `true` or `ci_only` in it lets a change through that nothing has tested.

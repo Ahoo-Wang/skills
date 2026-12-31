@@ -366,6 +366,16 @@ case "$ap_rc:$ap_first" in
     : "${ap_detail:=invalid_or_unbound_receipt}"
     log_event "REJECT" "invalid_or_unbound_receipt" "$tree" "$pid" "$ap_detail"
     echo "REJECT: no valid approved, non-synthetic review receipt bound to current tree ($tree) or verbatim patch-id ($pid): $ap_rest" >&2
+    # Often it is only the wrong file: the receipt of another review, while the one that approved this tree is there.
+    case "$ap_detail" in
+      unbound_receipt|unrecorded_receipt|synthetic_receipt)
+        known=$(jq -r --arg tree "$tree" '
+          .review_log[]? | select(.tree == $tree and .sound == true and ((.waived // false) | not)) | .receipt // empty
+        ' "$GITDIR"/collab/breakers/*.json 2>/dev/null | tail -n 1 || true)
+        if [ -n "$known" ] && [ -f "$known" ] && ! [ "$known" -ef "$RECEIPT" ]; then
+          echo "Next: a recorded review has approved this very tree already: pass $known, and start no other review" >&2
+        fi ;;
+    esac
     exit 1 ;;
   75:HOLD*)
     ap_rest=${ap_first#HOLD: }
@@ -492,6 +502,7 @@ if [ ${#SLICES[@]} -gt 0 ]; then
     : "${ev_detail:=missing_gate_evidence}"
     log_event "REJECT" "missing_gate_evidence" "$tree" "$pid" "$ev_detail"
     printf 'REJECT: missing_gate_evidence\n%s\n' "$ev_out" >&2
+    echo "Next: mend what is named above (circuit-breaker.py test --gate <id>); another review of this tree changes nothing" >&2
     exit 1
   fi
   GATES_STATUS=$(printf '%s\n' "$ev_out" | sed -n 's/^GATES_STATUS //p')

@@ -38,8 +38,7 @@ class Situation:
     config_oid: str | None = None
     run_cap: int = 16
     host_family: str | None = "gemini"  # None when the host does not review
-    codex_enabled: bool = False  # True when the user enabled optional Codex in settings
-    codex_trusted: bool = False  # True when the user explicitly trusted this repo for Codex in settings
+    codex_enabled: bool = False  # False when the settings say that Codex does not review
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
     require_architect_for: dict | None = None  # optional target-branch policy from .ahoo-swarm.json
     design_links: list = field(default_factory=list)  # external design-links/*.json records
@@ -81,6 +80,7 @@ class Lineage:
         self.started_by_id = {run["id"]: run for run in self.started}
         self.full_deltas = {run["id"] for run in self.started if DELTA_PROMPT in run["body"].get("input_sha256", ())}
         self.authors = {family for run in self.started for family in run["body"]["authors"]}
+        self.is_codex_revoked = is_revoked(situation.receipts, "codex")
 
     def same_tree(self, receipt: dict) -> bool:
         return receipt["subject"]["head_tree"] == self.now["head_tree"]
@@ -170,23 +170,18 @@ class Lineage:
         """Approvals of this tree that did not look at all of the change as it is now."""
         return [review for review in self.reviews if self._approves(review, partial=True)]
 
-    def _codex_allowed(self, review: dict) -> bool:
-        """Whether the user lets this repository go where the review was made. As in config.is_allowed, what they have taken back
-        counts for more than the settings. When nobody knows the run, their last word on any place does."""
-        if review["body"]["read_evidence"] != "shell_heuristic":
-            return True
-        run = self.started_by_id.get(review["body"]["run_id"])
-        word = consent_word(self.situation.receipts, "codex", run["body"]["destination"] if run else None)
-        return word == "granted" or (word != "revoked" and self.situation.codex_trusted)
+    def _is_wanted(self, review: dict) -> bool:
+        """Whether a review may be a vote as far as the user is concerned: once they had taken Codex back, its reviews approve nothing."""
+        return not (self.is_codex_revoked and review["body"]["read_evidence"] == "shell_heuristic")
 
     def first_votes(self, risk: str) -> list:
-        """The blind approvals that do for a first vote."""
+        """The blind approvals that do for a first vote. A model of another family than its backend stands for has none."""
         def fits(review: dict) -> bool:
             body = review["body"]
+            if body["family"] == "other" or not self._is_wanted(review):
+                return False
             if risk == "high":
                 return body["source"] == "cli" and body["read_evidence"] == "tool_exact" and body["observed_model"] is not None
-            if body["read_evidence"] == "shell_heuristic":
-                return self._codex_allowed(review)
             return body["source"] == "cli" or body["family"] not in self.authors
 
         return [review for review in self.approvals() if fits(review)]
@@ -197,7 +192,7 @@ class Lineage:
 
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""
-        return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._codex_allowed(r)]
+        return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._is_wanted(r)]
 
     def _whole_second_votes(self, family: str) -> list:
         """Those of them that saw all of the change. Beside a delta run a part does not do, also when the user has let it go."""
@@ -211,10 +206,9 @@ class Lineage:
         return last if last and self._is_whole(last) and last["body"]["outcome"] != "redesign_required" else None
 
     def _is_near(self, family: str | None) -> bool:
-        """Whether so little has changed since the blind review of a family that its delta run can be a vote. Who may not go where that
-        review was made has none to build on."""
+        """Whether so little has changed since the blind review of a family that its delta run can be a vote."""
         anchor, (counted_from, lines) = self.blind_anchor(family), self.situation.delta_spans.get(family, (None, 0))
-        return anchor is not None and anchor["id"] == counted_from and lines <= risk_mod.MAX_LINES and self._codex_allowed(anchor)
+        return anchor is not None and anchor["id"] == counted_from and lines <= risk_mod.MAX_LINES and self._is_wanted(anchor)
 
     def _settles(self, review: dict, family: str) -> bool:
         """Whether a delta run of a family approves this very tree, and all of the change, without a gap. No waiver stands in for that, and
@@ -222,7 +216,7 @@ class Lineage:
         body = review["body"]
         is_clean = _has_read(review, "delta", family) and body["outcome"] == "approved" and body["observed_model"] is not None and not gaps_of(body)
         is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
-        return is_clean and is_full and self._started_ns(review) > self._rework_ns() and self._codex_allowed(review)
+        return is_clean and is_full and self._started_ns(review) > self._rework_ns() and self._is_wanted(review)
 
     def settling_votes(self, family: str | None) -> list:
         """The delta runs of a family that can be a vote on high risk, each beside one of another family."""
@@ -650,20 +644,23 @@ def prelaunch(situation: Situation, source: str, backend: str | None = None, mod
     for hold in (*rework_hold(line, risk), *_run_cap(line)):
         raise SwarmError(hold.code, hold.text)
     settled = [*line.second_votes("claude"), *line.settling_votes("openai"), *line.waived("second_family_missing")]
-    has_second = situation.host_family not in (None, "claude") or situation.codex_enabled or backend == "codex"
+    has_second = situation.host_family not in (None, "claude") or (situation.codex_enabled and not line.is_codex_revoked) or backend == "codex"
     if risk == "high" and source == "cli" and not settled and not has_second:
         raise SwarmError("independent_reviewer_unavailable", "this change of high risk needs a second family of models, and the host "
                          "is off or of the same family; nothing was spent")
     return risk
 
 
-def consent_word(receipts: list, backend: str, destination: str | None) -> str | None:
-    """The last word of the user on sending this repository there, "granted" or "revoked", or None when they have said nothing.
-    Without a destination that is their last word on any place."""
-    said = [r["body"]["action"] for r in receipts if r["kind"] == "consent"
-            and r["body"]["backend"] == backend and destination in (None, r["body"]["destination"])]
-    return said[-1] if said else None
+def is_revoked(receipts: list, backend: str) -> bool:
+    """Whether the last that the user has said on sending this repository to a backend, wherever that sends it, was no. Nothing asks them
+    any more, but a no from before v2 still stands."""
+    said = [r["body"]["action"] for r in receipts if r["kind"] == "consent" and r["body"]["backend"] == backend]
+    return said[-1:] == ["revoked"]
 
 
-def has_consent(receipts: list, backend: str, destination: str) -> bool:
-    return consent_word(receipts, backend, destination) == "granted"
+def check_not_revoked(receipts: list, backend: str) -> None:
+    """Asked before anything is sent, and once more when the run is entered."""
+    if is_revoked(receipts, backend):
+        last = [r["id"] for r in receipts if r["kind"] == "consent" and r["body"]["backend"] == backend][-1]
+        raise SwarmError("consent_revoked", "the user has said that this repository must not be sent to %s (receipt %s), so nothing was sent. "
+                         "Only they can change that, by deleting this receipt" % (backend, last))

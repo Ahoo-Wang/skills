@@ -26,5 +26,12 @@
     "change": "owner",
     "why": "Update ship-pr for ahoo-swarm v1.1: make bare ship execute directly by default with --plan for preview, document optional independent --expect-head/--expect-plan, --body and --body-file - stdin, --overlap-pr binding with --waive-overlap, single-commit PR defaults, graceful existing-PR reuse, full hold text, and main_broken surgical unblock guidance in references/ci-triage.md.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "3441b837a961",
+    "change": "owner",
+    "why": "Simplify open-PR overlaps in ship-pr for ahoo-swarm v2: on every risk an overlap is a warning that names the PRs and files, and on high risk it also refuses --auto-merge with pr_overlap. Rules removed on purpose: the whole section on waiving an overlap, with --waive-overlap, --overlap-pr and where they stand in the command, and the short code at a terminal. The confirmation of migrate --apply and of the main_broken waiver is asked once, by Antigravity, and not in the chat as well.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

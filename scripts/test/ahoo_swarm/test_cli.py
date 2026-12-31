@@ -4,6 +4,7 @@ import fcntl
 import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import threading
@@ -11,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, CONFIG, PLUGIN, REASON, REPO_ID, History, RepoCase, clean_env, finding, gap, report, tree_hash
+from _support import CLI, CONFIG, PLUGIN, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
 
 from ahoo_swarm import backends, base, cli, config, doctor, gitio, proc, review, view
 from ahoo_swarm.backends import claude as claude_code, codex_app_server
@@ -35,7 +36,7 @@ def begin(case, *args):
 
 
 class Review(RepoCase):
-    """A run of a backend, from the consent to the verdict on the whole change."""
+    """A run of a backend, from the first look to the verdict on the whole change."""
 
     def setUp(self):
         super().setUp()
@@ -45,10 +46,8 @@ class Review(RepoCase):
         return self.receipts().of("review")[-1]["body"]
 
     def test_the_whole_way_with_rework(self):
-        self.settings()
-        ran = self.ok(*REVIEW, code=78)
-        self.assertEqual((ran.error, ran.done["receipt"], self.calls()), ("consent_required", None, []))
-        self.confirmed("consent", "grant")
+        """On a computer where nobody has set anything, and without a question to anybody."""
+        self.assertEqual(os.listdir(self.config), [])
         self.fake_claude(verdict="changes_requested", findings=[finding(file="files/src/app.py"), finding("F2", "minor", "src/app.py")])
         ran = self.ok(*REVIEW, code=10)
         self.assertEqual((ran.done["outcome"], ran.done["retryable"]), ("changes_requested", False))
@@ -253,46 +252,72 @@ class Review(RepoCase):
         self.ok(*REVIEW)
         self.ok("verify")
 
-    def test_a_consent_that_is_taken_back_before_the_run_is_let_in(self):
-        self.settings()
-        self.confirmed("consent", "grant")
-        self.taken_back_meanwhile()
+    def test_how_claude_code_signs_in_is_its_own_affair(self):
+        """Nothing about it has to be set here, and nothing about it stops a run: a gateway, a key, a cloud, or a server for builds."""
+        gate = {"ANTHROPIC_BASE_URL": "https://gate.example.com", "ANTHROPIC_AUTH_TOKEN": "t"}
+        for env, dest in ((gate, "gateway:gate.example.com"), ({"ANTHROPIC_API_KEY": "k"}, "anthropic:api"),
+                          ({"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r"}, "cloud:bedrock"), ({}, "anthropic:signed-in")):
+            self.fake_claude(auth={"loggedIn": False})
+            self.ok(*REVIEW, **env, CI="true", GITHUB_ACTIONS="true", GITHUB_TOKEN="forge", MAX_THINKING_TOKENS="1")
+            seen = self.calls()[-1]["env"]
+            self.assertEqual({name: seen.get(name) for name in env}, env)
+            self.assertFalse({"GITHUB_TOKEN", "MAX_THINKING_TOKENS"} & set(seen))
+            self.assertEqual(self.receipts().of("started")[-1]["body"]["destination"], dest)
+        self.put(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "settings.json"), json.dumps({"env": dict(gate, GH_TOKEN="forge"), "model": "opus"}))
+        self.ok(*REVIEW)
+        seen = self.calls()[-1]["env"]
+        self.assertEqual(({name: seen.get(name) for name in gate}, "GH_TOKEN" in seen), (gate, False), "as in the user's own sessions")
 
-    def test_and_one_that_the_settings_have_given(self):
-        self.trust()
-        self.taken_back_meanwhile()
+    def test_a_model_of_another_family_gives_no_vote(self):
+        """A gateway may answer with whatever it likes. What that finds is worth knowing, and it is not the look of Claude."""
+        self.fake_claude(model="glm-5")
+        ran = self.ok(*REVIEW)
+        self.assertEqual((ran.done["outcome"], self.last()["family"], self.last()["observed_model"]), ("approved", "other", "glm-5"))
+        self.assertIn("glm-5 answered in place of a claude model", ran.err)
+        self.assertEqual(self.ok("verify", code=20).error, "review_missing")
+        self.fake_claude(model="glm-5", verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        self.assertIn("open_blocking", self.ok("verify", code=20).out)
 
-    def test_who_takes_back_the_consent_overrules_the_settings(self):
-        """Until they give it again, whatever trusted_repo_roots says: by the path of the repository, or by one above it."""
+    def test_an_effort_that_the_model_does_not_have(self):
+        """Nobody has asked for the default, so a lower one is a note. Who asks for one gets it, or an error."""
+        self.fake_claude(effort="high")
+        self.assertIn("ran with effort high, not with the default xhigh", self.ok(*REVIEW).err)
+        self.assertEqual(self.last()["observed_effort"], "high")
+        self.assertEqual(self.ok(*REVIEW, "--effort", "xhigh", code=70).error, "effort_mismatch")
+        self.settings(effort="max")
+        self.assertEqual(self.ok(*REVIEW, code=70).error, "effort_mismatch", "the settings ask too")
+
+    def test_a_no_from_before_still_stands(self):
+        """Nobody is asked for a consent any more, and one that was given says nothing. Who has taken theirs back meant it."""
         self.put("prompt.md", "Look at the modules.\n")
-        for named in (self.repo, self.tmp + "/**"):
-            self.settings(dict(CONFIG, trusted_repo_roots=[named]))
-            self.ok(*REVIEW)
-            self.assertIn("anthropic:signed-in: granted (", self.ok("consent", "status").out)
-            self.assertEqual(self.ok("doctor", "--json").result()["consent"], "given")
-            calls = len(self.calls())
-            self.assertIn("the revocation counts for more", self.confirmed("consent", "revoke").err)
-            self.assertEqual(self.ok(*REVIEW, code=78).error, "consent_required")
-            self.assertEqual(self.ok("architect", "--prompt", "../prompt.md", code=78).error, "consent_required")
-            self.assertEqual(len(self.calls()), calls, named)
-            self.assertIn("anthropic:signed-in: not granted (revoked", self.ok("consent", "status").out)
-            self.assertIn("not given for anthropic:signed-in", self.ok("doctor", "--json").result()["consent"])
-            self.confirmed("consent", "grant")
-            self.ok(*REVIEW)
+        self.put("contract.json", '{"allowed_paths":["src/"]}')
+        self.past_consent("granted")
+        self.past_consent("revoked", "codex", "openai:signed-in")
+        self.ok(*REVIEW)
+        self.past_consent("revoked", destination="anthropic:api")
+        for args in (REVIEW, ("architect", "--prompt", "../prompt.md"), ("implement", "--contract", "../contract.json", "--prompt", "../prompt.md")):
+            ran = self.ok(*args, code=78)
+            self.assertEqual((ran.error, ran.done["outcome"]), ("consent_revoked", "refused"), args)
+            self.assertIn("Only they can change that", ran.err)
+        self.assertEqual(len(self.calls()), 1)
+        self.ok("verify")
+        self.past_consent("granted")
+        self.ok(*REVIEW)
 
-    def taken_back_meanwhile(self):
-        """After the first look at the consent, and before the run is let in."""
+    def test_a_no_that_comes_before_the_run_is_let_in(self):
+        """From another conversation with an older version of this plugin, after the first look."""
         sweep, err = view.sweep, io.StringIO()
 
         def meanwhile():
             sweep()
-            self.confirmed("consent", "revoke")
+            self.past_consent("revoked")
 
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
         with mock.patch.object(view, "sweep", meanwhile), contextlib.redirect_stderr(err):
             self.assertEqual(cli._dispatch(list(REVIEW)), ("refused", False, 78, None), err.getvalue())
-        self.assertIn("error[consent_required]", err.getvalue())
+        self.assertIn("error[consent_revoked]", err.getvalue())
         self.assertEqual((self.calls(), self.receipts().of("started"), os.listdir(view.views_dir())), ([], [], []))
 
     def test_how_a_backend_can_fail(self):
@@ -540,6 +565,7 @@ class Refused(RepoCase):
         self.trust()
         self.assertEqual(self.ok(code=64).done["command"], None)
         self.assertEqual(self.ok("--json", "review", code=64).done["command"], None)
+        self.refuse("usage", 64, "consent", "grant")  # there was one before v2
         self.refuse("author_missing", 64, "review")
         for args in (("--author", "gpt"), ("--author", "human", "--delt"), ("--author", "human", "--prompt", "a", "--delta"), ("--author", "human", "--max-usd", "0"),
                      ("--author", "human", "--timeout", "99999"), ("--author", "human", "--risk", "low"), ("--author", "human", "--run", "s-1"), ("--author", "human", "rest")):
@@ -548,19 +574,12 @@ class Refused(RepoCase):
         self.refuse("empty_change", 64, *REVIEW, "--base", "feat/x")
 
     def test_settings(self):
-        self.refuse("config_missing", 78)
         self.put(os.path.join(self.config, "config.json"), "{", 0o600)
         self.refuse("config_invalid", 78)
         self.trust()
-        self.refuse("routing_conflict", 78, ANTHROPIC_BASE_URL="https://else.example.com")
-        self.refuse("attended_required", 78, CI="true")
-        self.trust(attended=False)
-        self.refuse("attended_required", 78)
-        self.trust(mode="api")
-        self.refuse("auth_required", 78)
-        self.trust()
-        self.fake_claude(auth={"loggedIn": False})
-        self.refuse("auth_required", 78)
+        own = self.put(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "settings.json"), "{")
+        self.refuse("config_invalid", 78)
+        os.unlink(own)
         self.commit("broken", {".ahoo-swarm.json": "{"})
         self.publish("HEAD")
         self.commit("more", {"b.txt": "b\n"})
@@ -577,28 +596,9 @@ class Refused(RepoCase):
         self.local_settings(gates={"unit": {"argv": ["true"]}})
         self.ok("gate", "--id", "unit")
 
-    def test_a_trusted_root_that_is_too_wide(self):
-        home = base.account_home()
-        for wide in ("/**", home + "/**", os.path.dirname(home) + "/**"):
-            self.settings(dict(CONFIG, trusted_repo_roots=[wide]))
-            for args in (REVIEW, ("verify",), ("consent", "status"), ("doctor",)):
-                self.assertIn("is too wide", self.refuse("config_invalid", 78, *args).err, args)
-
-    def test_a_directory_is_trusted_for_the_repositories_in_it(self):
-        work, away = os.path.join(self.tmp, "work"), os.path.join(self.tmp, "away")
-        app, tree = os.path.join(work, "app"), os.path.join(work, "tree")
-        self.git("clone", "-q", self.repo, app)
-        self.git("worktree", "add", "-q", "-b", "one", away, cwd=app)
-        self.git("worktree", "add", "-q", "-b", "two", tree)  # of a repository that lies elsewhere
-        self.settings(dict(CONFIG, trusted_repo_roots=[work + "/**"]))
-        for cwd, code in ((app, 0), (away, 0), (tree, 78)):
-            self.assertEqual(self.ok(*REVIEW, "--base", "main", cwd=cwd, code=code).error, "consent_required" if code else None, cwd)
-            said = "not granted" if code else "granted (via trusted_repo_roots in config)"
-            self.assertIn("anthropic:signed-in: " + said, self.ok("consent", "status", cwd=cwd).out)
-
     def test_no_claude(self):
         self.trust()
-        self.refuse("backend_missing", 69, PATH="/usr/bin:/bin")
+        self.refuse("backend_missing", 69, PATH=self.no_agents_path())
 
     def test_state_that_others_can_write(self):
         self.trust()
@@ -610,7 +610,7 @@ class Refused(RepoCase):
         """It must not become the one below the home, where the receipts of real work are."""
         self.trust()
         for value in ("", "  "):
-            for args in (REVIEW, ("verify",), ("doctor",), ("gate", "--id", "unit"), ("consent", "grant"), ("waive", "--hold", "run_cap", "--reason", REASON),
+            for args in (REVIEW, ("verify",), ("doctor",), ("gate", "--id", "unit"), ("waive", "--hold", "run_cap", "--reason", REASON),
                          ("main-broken", "arm", "--reason", REASON)):
                 ran = self.ok(*args, code=69, AHOO_SWARM_STATE_DIR=value)
                 self.assertEqual((ran.error, ran.done["receipt"]), ("state_unwritable", None), args)
@@ -620,15 +620,6 @@ class Refused(RepoCase):
             self.assertIn("set but empty", facts[name], "the rest of what it knows is said all the same")
         self.assertIn("claude", facts)
         self.assertEqual(self.calls(), [])
-
-    def test_the_directory_around_a_bare_repository_is_not_named_with_it(self):
-        bare, tree = os.path.join(self.tmp, "all", "app.git"), os.path.join(self.tmp, "tree")
-        self.git("clone", "-q", "--bare", self.repo, bare)
-        self.git("worktree", "add", "-q", tree, "feat/x", cwd=bare)
-        for root, code in ((os.path.dirname(bare), 78), (bare, 0), (tree, 0)):
-            self.settings(dict(CONFIG, trusted_repo_roots=[root]))
-            self.assertEqual(self.ok(*REVIEW, "--base", "main", cwd=tree, code=code).error, "consent_required" if code else None, root)
-            self.assertIn('"consent":"%s' % ("not given" if code else "given"), self.ok("doctor", "--json", cwd=tree, code=64).out)
 
     def test_the_caps(self):
         self.trust(review={"run_cap": 1})
@@ -650,10 +641,14 @@ class Refused(RepoCase):
         self.assertEqual(self.ok(*REVIEW, code=21).error, "run_cap")
         self.assertEqual(len(self.receipts().of("started")), 3)
 
+    def without_codex(self, **host):
+        """Settings by which only the host is left for a second vote."""
+        self.settings(dict(CONFIG, host=host, backends=dict(CONFIG["backends"], codex={"enabled": False})))
+
     def test_high_risk_with_nobody_for_the_second_vote(self):
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
         for host in ({"enabled": False}, {"family": "claude"}):
-            self.trust(host=host)
+            self.without_codex(**host)
             self.refuse("independent_reviewer_unavailable", 22)
         self.trust()
         self.ok(*REVIEW)
@@ -663,7 +658,7 @@ class Refused(RepoCase):
 
     def test_the_user_can_do_without_the_second_vote(self):
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
-        self.trust(host={"enabled": False})
+        self.without_codex(enabled=False)
         self.refuse("independent_reviewer_unavailable", 22)
         self.confirmed("waive", "--hold", "second_family_missing", "--reason", REASON)
         self.ok(*REVIEW)
@@ -696,19 +691,42 @@ class Refused(RepoCase):
         self.assertIn("<redacted>:0", ran.err)
 
     def test_a_secret_in_where_a_link_leads(self):
-        """The link itself does not go along, but index.json says where it leads, also when nobody changed it."""
+        """The link itself does not go along, but index.json says where it leads. When nobody changed it, it says no more than its name."""
         self.trust()
         os.symlink("/srv/%s/data" % TOKEN, os.path.join(self.repo, "docs/link"))
         self.commit("link")
         place = os.path.join(self.tmp, "view")
-        for _ in ("changed", "unchanged"):
-            for args in (REVIEW, (*REVIEW, "--export-view", place)):
-                ran = self.refuse("pre_disclosure_secret", 20, *args)
-                self.assertIn("github_token docs/link:1", ran.err)
-                self.assertNotIn(TOKEN, ran.err + ran.out)
-                self.assertFalse(os.path.exists(place))
-            self.publish()
-            self.commit("more", {"b.txt": "b\n"})
+        for args in (REVIEW, (*REVIEW, "--export-view", place)):
+            ran = self.refuse("pre_disclosure_secret", 20, *args)
+            self.assertIn("github_token docs/link:1", ran.err)
+            self.assertNotIn(TOKEN, ran.err + ran.out)
+            self.assertFalse(os.path.exists(place))
+        self.publish()
+        self.commit("more", {"b.txt": "b\n"})
+        for args in (REVIEW, (*REVIEW, "--export-view", place)):
+            ran = self.ok(*args)
+            self.assertIn("stay out of the snapshot: docs/link\n", ran.err)
+            self.assertNotIn(TOKEN, ran.err + ran.out)
+        with open(os.path.join(place, "index.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["not_checkable"], [{"path": "docs/link", "reason": "withheld", "material": False}])
+
+    def test_a_secret_in_a_file_that_nobody_changed(self):
+        """It stays out of the snapshot. The change has nothing to do with it, so it has not to wait until the repository is clean."""
+        self.on_target({"old/key.txt": "KEY = '%s'\n" % TOKEN, "old/.env": "A=1\n"})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", self.change)
+        ran = self.ok(*REVIEW)
+        self.assertRegex(ran.err, r"note: \d file\(s\) that did not change look like a secret and stay out of the snapshot: .*old/key\.txt")
+        self.assertNotIn(TOKEN, ran.err + ran.out + json.dumps(self.calls()))
+        self.ok("verify")
+        place = os.path.join(self.tmp, "view")
+        self.ok(*REVIEW, "--export-view", place)
+        self.assertEqual((os.path.exists(os.path.join(place, "files/old/key.txt")), os.path.exists(os.path.join(place, "files/README.md"))), (False, True))
+        for name in ("index.json", "diffs/0001.patch"):
+            with open(os.path.join(place, name), encoding="utf-8") as handle:
+                self.assertNotIn(TOKEN, handle.read())
+        self.commit("touch it", {"old/key.txt": "KEY = '%s'  # old\n" % TOKEN})
+        self.assertEqual(self.ok(*REVIEW, code=20).error, "pre_disclosure_secret", "now it is part of what has to be read")
 
 
 class ReadOnly(RepoCase):
@@ -718,7 +736,7 @@ class ReadOnly(RepoCase):
         self.ok("main-broken", "arm", "--reason", REASON)
         self.ok("main-broken", "clear", "--reason", REASON)
         before = tree_hash(self.tmp)
-        for args, code in ((("doctor",), 0), (("doctor", "--live", "--json"), 0), (("verify",), 20), (("verify", "--json"), 20), (("consent", "status"), 0),
+        for args, code in ((("doctor",), 0), (("doctor", "--live", "--json"), 0), (("verify",), 20), (("verify", "--json"), 20),
                            (("main-broken", "status"), 0), (("review", "--help"), 0), (("--help",), 0)):
             ran = self.ok(*args, code=code)
             self.assertIsNone(ran.done["receipt"])
@@ -728,21 +746,20 @@ class ReadOnly(RepoCase):
         self.trust()
         before = tree_hash(self.tmp)
         self.ok("verify", code=20)
-        self.ok("doctor", code=69, PATH="/usr/bin:/bin")
+        self.ok("doctor", code=69, PATH=self.no_agents_path())
         self.assertEqual(tree_hash(self.tmp), before)
 
     def test_what_the_doctor_says(self):
+        """Nobody has set anything on this computer, and nothing is missing."""
         self.fake_claude()
-        self.settings()
         self.on_target(GATES)
         ran = self.ok("doctor", "--live", "--json")
         facts = ran.result()
-        self.assertEqual(facts["claude"], {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max", "version": "2.1.358"})
-        self.assertEqual((facts["quota"], facts["routing"]), ({"five_hour": 12, "seven_day": 38}, {"destination": "anthropic:signed-in", "variables": []}))
+        self.assertEqual(facts["claude"], {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max", "version": "2.1.358",
+                                           "destination": "anthropic:signed-in"})
+        self.assertEqual((facts["quota"], facts["config"]["effort"]), ({"five_hour": 12, "seven_day": 38}, "xhigh"))
         self.assertEqual((facts["repository"]["id"], facts["target"]["gates"]), ("git.example.com/team/app", {"unit": "all"}))
-        self.assertIn("not given for anthropic:signed-in", facts["consent"])
-        self.assertEqual(facts["consent_status"], {"allowed": False, "state": "missing", "source": "none", "destination": "anthropic:signed-in"})
-        self.assertNotIn("quota_error", facts)
+        self.assertFalse({"quota_error", "consent", "routing"} & set(facts))
         ran = self.ok("doctor", "--live")
         for hidden in ("person@example.com", "Secret Org", "org-1"):
             self.assertNotIn(hidden, ran.out + ran.err)
@@ -818,20 +835,22 @@ class ReadOnly(RepoCase):
         facts = self.ok("doctor", "--live", "--json").result()
         self.assertEqual((facts["quota"], facts["quota_error"]), ("unavailable", "api_error"))
 
-    def test_the_doctor_outside_of_a_repository_and_without_settings(self):
-        ran = self.ok("doctor", "--json", cwd=self.home, code=78)
-        self.assertEqual(ran.error, "config_missing")
+    def test_the_doctor_outside_of_a_repository(self):
+        self.fake_claude()
+        ran = self.ok("doctor", "--json", cwd=self.home, code=64)
+        self.assertEqual(ran.error, "usage")
         self.assertIn("usage", ran.result()["repository"])
+        self.assertEqual(ran.result()["claude"]["version"], "2.1.358")
 
 
 class Doctor(RepoCase):
     """It asks Claude Code and Codex side by side, and waits for neither beyond the limit."""
 
-    ORDER = ["routing", "consent", "consent_status", "claude", "quota", "codex"]
+    ORDER = ["claude", "quota", "codex"]
+    SEEN = {"version": "2.1.0", "destination": "anthropic:signed-in"}
 
     def setUp(self):
         super().setUp()
-        self.trust()
         self.released = threading.Event()
         self.addCleanup(self.released.set)
 
@@ -842,12 +861,12 @@ class Doctor(RepoCase):
     def look(self, live=True, **said):
         """What the doctor finds when the backends act like this: claude, quota, codex and server are called instead of them."""
         claude, codex = type(backends.get("claude")), type(backends.get("codex"))
-        facts = {"login_compatible": True, "sandbox": "works"}
+        facts = {"logged_in": True, "read_boundary": "machine"}
         with mock.patch.object(claude, "probe", said.get("claude", lambda *_: backends.Probe("2.1.0"))), \
                 mock.patch.object(claude, "usage", said.get("quota", lambda *_: {"five_hour": 12})), \
                 mock.patch.object(codex, "probe", said.get("codex", lambda *_, **__: backends.Probe("0.1.0", facts))), \
                 mock.patch.object(codex, "live_probe", said.get("server", lambda *_: {"models": []})):
-            return doctor.examine(self.repo, False, live)
+            return doctor.examine(self.repo, live)
 
     def names(self, report):
         return [name for name in report.facts if name in (*self.ORDER, "quota_error")]
@@ -864,7 +883,7 @@ class Doctor(RepoCase):
         report = self.look(claude=after_codex, server=lambda *_: asked.set() or {"models": []})
         self.assertIsNone(report.problem)
         self.assertEqual(self.names(report), self.ORDER)
-        self.assertEqual((report.facts["claude"], report.facts["quota"], report.facts["codex"]["available"]), ({"version": "2.1.0"}, {"five_hour": 12}, True))
+        self.assertEqual((report.facts["claude"], report.facts["quota"], report.facts["codex"]["available"]), (self.SEEN, {"five_hour": 12}, True))
         self.assertEqual(self.names(self.look(live=False)), [name for name in self.ORDER if name != "quota"])
 
     def test_one_that_does_not_answer_in_time(self):
@@ -872,24 +891,24 @@ class Doctor(RepoCase):
             with mock.patch.object(doctor, limit, 2.0):
                 report = self.look(live=live, claude=self.hang)
                 self.assertEqual((report.facts["claude"], report.problem.code), ("timeout: probe timed out", "timeout"))
-                self.assertEqual(self.names(report), ["routing", "consent", "consent_status", "claude", "codex"])
+                self.assertEqual(self.names(report), ["claude", "codex"])
                 self.assertTrue(report.facts["codex"]["available"], "the other one has nothing to do with it")
 
                 report = self.look(live=live, codex=self.hang)
                 self.assertEqual(report.facts["codex"], {
                     "available": False, "reason_code": "timeout", "status": "timeout: codex probe timed out", "read_boundary": "machine"})
-                self.assertEqual((report.facts["claude"], report.problem), ({"version": "2.1.0"}, None), "nobody needs codex")
+                self.assertEqual((report.facts["claude"], report.problem), (self.SEEN, None), "nobody needs codex")
 
     def test_a_quota_that_does_not_come_in_time_says_nothing_against_claude(self):
         with mock.patch.object(doctor, "LIVE_LIMIT", 2.0):
             report = self.look(quota=self.hang)
-        self.assertEqual((report.facts["claude"], report.facts["quota"], report.facts["quota_error"]), ({"version": "2.1.0"}, "unavailable", "timeout"))
+        self.assertEqual((report.facts["claude"], report.facts["quota"], report.facts["quota_error"]), (self.SEEN, "unavailable", "timeout"))
         self.assertIsNone(report.problem)
 
     def test_the_limits_are_longer_than_all_that_a_backend_can_take(self):
         """Whoever hangs is stopped by its own limit, also when it obeys only the last signal, and so before the doctor goes on without it."""
         stopping = sum(seconds for _, seconds in proc.GRACE)
-        claude, codex = 2 * claude_code.PROBE_SECONDS, 3 * codex_app_server.PROBE_SECONDS
+        claude, codex = 2 * claude_code.PROBE_SECONDS, 2 * codex_app_server.PROBE_SECONDS
         self.assertGreater(doctor.LIMIT, max(claude, codex))
         self.assertGreater(doctor.LIVE_LIMIT, claude + claude_code.USAGE_SECONDS + proc.SETTLE + stopping)
         self.assertGreater(doctor.LIVE_LIMIT, codex + codex_app_server.LIVE_SECONDS + codex_app_server.EOF_SETTLE + stopping + proc.DRAIN)
@@ -900,7 +919,7 @@ class Doctor(RepoCase):
         os.environ["PATH"] = os.path.join(self.tmp, "hung") + os.pathsep + os.environ["PATH"]
         before = set(threading.enumerate())
         with mock.patch.object(claude_code, "PROBE_SECONDS", 1.0), mock.patch.object(codex_app_server, "PROBE_SECONDS", 1.0):
-            report = doctor.examine(self.repo, False, True)
+            report = doctor.examine(self.repo, True)
         self.assertEqual((report.problem.code, report.facts["codex"]["available"]), ("backend_missing", False))
         self.assertEqual(set(threading.enumerate()) - before, set(), "no thread outlives it")
         self.assertEqual([name for name in os.listdir(os.environ["TMPDIR"]) if name.startswith("ahoo-swarm-doctor-")], [])
@@ -926,12 +945,6 @@ class Doctor(RepoCase):
         reader.join(30)
         self.assertFalse(reader.is_alive())
 
-    def test_why_nobody_knows_of_the_consent_is_said_where_people_look(self):
-        with mock.patch.object(doctor, "_consent_status", side_effect=base.SwarmError("corrupt_receipt", "r-1")):
-            report = self.look()
-        self.assertEqual((report.facts["consent"], report.problem.code), ("corrupt_receipt: r-1", "corrupt_receipt"))
-        self.assertNotIn("consent_status", report.facts)
-
     def test_a_mistake_of_our_own_is_not_passed_over(self):
         def broken(*_, **__):
             raise ValueError("a mistake")
@@ -939,25 +952,14 @@ class Doctor(RepoCase):
         for name in ("claude", "codex"):
             self.assertRaises(ValueError, self.look, **{name: broken})
 
-    def test_whose_word_the_consent_goes_by(self):
-        repo, place = gitio.open_repo(self.repo), "anthropic:signed-in"
-        for trusted, said, expected in (
-            (False, (), (False, "missing", "none")),
-            (True, (), (True, "trusted", "config")),
-            (False, ("granted",), (True, "granted", "receipt")),
-            (True, ("granted",), (True, "granted", "both")),
-            (False, ("granted", "revoked"), (False, "revoked", "none")),
-            (True, ("granted", "revoked"), (False, "revoked", "none")),
-            (True, ("revoked", "granted"), (True, "granted", "both")),
-        ):
-            for backend, there in (("claude", place), ("codex", "openai:signed-in")):
-                history, roots = History(), [self.repo] if trusted else []
-                for action in said:
-                    history.consent(action, backend, there)
-                settings = {"trusted_repo_roots": roots, "codex": {"trusted_repo_roots": roots}}
-                store = mock.Mock(**{"load.return_value": history})
-                self.assertEqual(doctor._consent_status(settings, repo, store, backend, there),
-                                 dict(zip(("allowed", "state", "source"), expected), destination=there), (backend, trusted, said))
+    def test_a_no_from_before_is_said_beside_what_it_is_about(self):
+        for name, other in (("claude", "codex"), ("codex", "claude")):
+            self.past_consent("granted", other)
+            self.past_consent("revoked", name)
+            report = self.look()
+            self.assertIs(report.facts[name]["revoked"], True)
+            self.assertNotIn("revoked", report.facts[other])
+            self.assertIsNone(report.problem, "it is what the user wants")
 
 
 class Itself(RepoCase):
@@ -983,10 +985,10 @@ class Itself(RepoCase):
         for args in (("doctor", "--live"), REVIEW, ("gate",), ("gate", "--id", "unit"), ("gate", "--id", "unit", "--merged"), ("verify",),
                      ("review", "--author", "human", "--export-view", os.path.join(self.tmp, "view"))):
             self.ok(*args, python=python)
-        # How shlex cuts a line has changed over the versions of Python.
-        for after in ("; echo done", "&& echo ok", " 2>&1|cat", ""):
-            self.hook("%s %s consent grant%s" % (" ".join(python), CLI, after))
-            self.ok("consent", "grant", python=python)
+        self.commit("more", {"b.txt": "b\n"})
+        words = ("waive", "--hold", "review_missing", "--reason", REASON)
+        self.hook("%s %s %s" % (" ".join(python), CLI, shlex.join(words)))
+        self.ok(*words, python=python)
 
     def test_a_relative_path_to_it(self):
         relative = os.path.relpath(CLI, self.repo)

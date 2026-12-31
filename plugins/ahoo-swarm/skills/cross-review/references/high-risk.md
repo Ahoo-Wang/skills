@@ -28,15 +28,15 @@ nothing. `verify` notes `independence: session_only` when both families wrote pa
 5. Run `gate`, which takes every gate that is missing.
 6. `verify`. When it says `review_missing`, run the blind review by the CLI after all.
 
-All of this goes with `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`, `consent` and
-`main-broken`, using Claude Code as the first reviewer and either Antigravity's blind critic or optional `--backend codex`
-(`openai` family, `read_boundary: machine`, requiring explicit `consent grant --backend codex`) as the second family. Once
-`verify` exits 0, deliver the branch with `ship` (see the `ship-pr` skill).
+All of this goes with `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive` and `main-broken`, using
+Claude Code as the first reviewer and either Antigravity's blind critic or optional `--backend codex` (`openai` family,
+`read_boundary: machine`) as the second family. Once `verify` exits 0, deliver the branch with `ship` (see the `ship-pr`
+skill).
 
-Before the CLI spends anything, it looks whether a second approval is possible at all. When the host is switched off (or
-set to the family `claude`) and Codex is not enabled in settings (and no second-family vote or waiver exists yet), it exits
-22 with `independent_reviewer_unavailable`. Tell the user; do not lower the risk. When the user waives
-`second_family_missing` for this tree, or enables Codex, the CLI reviews it all the same.
+Before the CLI spends anything, it looks whether a second approval is possible at all. When the settings switch both the host
+(or set it to the family `claude`) and Codex off (and no second-family vote or waiver exists yet), it exits 22 with
+`independent_reviewer_unavailable`. Tell the user; do not lower the risk. When the user waives `second_family_missing` for
+this tree, or lets one of the two review again, the CLI reviews it all the same.
 
 ## When a delta run is enough
 
@@ -44,9 +44,9 @@ A delta run was told what to look for. Still it reads the whole change, so on `h
 for a blind review by its own family—Claude for the first approval, Codex (`--backend codex --delta`) for the second, or both
 together—without a full blind re-review after every mended finding. All of this has to hold for each delta vote:
 
-- The delta run is one of the CLI (Claude Code with `tool_exact` for the first vote; Codex with `shell_heuristic` and active
-  Codex consent for the second vote—Codex never fills the first slot). It approves exactly the tree of `HEAD`: every open
-  finding is settled, nothing new blocks, every changed file was read whole, and it names no material gap.
+- The delta run is one of the CLI (Claude Code with `tool_exact` for the first vote; Codex with `shell_heuristic` for the
+  second vote—Codex never fills the first slot). It approves exactly the tree of `HEAD`: every open finding is settled, nothing
+  new blocks, every changed file was read whole, and it names no material gap.
 - The other approval is also present on this very tree (whole blind approval, or the other CLI family's eligible delta vote).
   A waiver of `second_family_missing` or `partial_review` does not complete a delta pair. When both votes are deltas, no blind
   review from any source may have returned `redesign_required` since the older anchor.
@@ -129,18 +129,17 @@ What a run with `token_mismatch` found is kept in its receipt, and holds nothing
 
 ## What a waiver is, and what it is not
 
-`waive` asks the user in Antigravity through a hook, or at a terminal with a short code. That keeps an agent from waiving
+`waive` asks the user in Antigravity through a hook, or at a terminal, where a `y` is enough. That keeps an agent from waiving
 by mistake. It is no protection against somebody who wants to get around it: a process that runs as the same user can
 write such a ticket, a terminal, a receipt or `repos.json` itself. What must not get into a branch without a review has to
 be held by the server, with branch protection and required checks.
 
-- What the user confirmed through the hook is good for one hour, for the very command that they saw, and in the repository
-  that it was to run in. Any other command that Antigravity runs in the meantime ends it, also one of another agent or in
-  another conversation or repository. So run the confirmed command alone, with no command beside it, and ask again when it
-  ends with `confirmation_required`. A command that takes its words from a variable is never confirmed.
-- The hook writes its ticket before the user answers, and does not learn of a no. A prompt that was refused or abandoned
-  leaves the ticket until Antigravity runs any other command, or the hour is over. Until then the same command, run in the
-  same repository outside of Antigravity, would pass: after a no, run it in no other way.
+- What the user confirmed through the hook is good once, for one hour, for the very command that they saw, in the
+  directory and conversation that it was to run in. Commands of other lanes, agents and conversations do not touch it, and each
+  of them can have a question open of its own. A command with a variable, or with anything behind it, is never confirmed.
+- The hook writes its ticket before the user answers, and does not learn of a no directly; any further command in the same
+  conversation clears its own lingering ticket immediately (so do not start another command in that conversation while a
+  question is open), and another conversation cannot claim it. After a no, run it in no other way.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
 - A waiver of `gates_missing` (including `--gate '*'`) is for the target and the gates as they are now. It survives
   target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and

@@ -17,19 +17,18 @@ CLI = os.path.join(PLUGIN, "cli", "swarm.py")
 HOOK = os.path.join(PLUGIN, "hooks", "confirm-hook.py")
 sys.path.insert(0, os.path.dirname(CLI))
 
-from ahoo_swarm.config import CI_MARKERS  # noqa: E402
-
+CI_MARKERS = ("CI", "GITHUB_ACTIONS", "BUILDKITE", "CIRCLECI", "GITLAB_CI", "JENKINS_URL", "TF_BUILD", "TRAVIS")
 DONE = "AHOO_SWARM_DONE "
 DONE_KEYS = ["command", "outcome", "retryable", "exit", "receipt"]
 URL = "https://git.example.com/team/app.git"
 REPO_ID = "git.example.com/team/app"
 REASON = "the user has looked at it"
-CONFIG = {"schema_version": 1, "backends": {"claude": {"mode": "signed-in", "attended": True, "timeout_sec": 60}}}
+CONFIG = {"schema_version": 1, "backends": {"claude": {"timeout_sec": 60}}}
 
 
 def clean_env(**more):
     """The environment without what could reach a user's own state, session or keys."""
-    away = ("ANTHROPIC_", "CLAUDE", "AHOO_SWARM_", "ANTIGRAVITY_", "GIT_", "AWS_", "CODEX_", *CI_MARKERS)
+    away = ("ANTHROPIC_", "OPENAI_", "CLAUDE", "AHOO_SWARM_", "ANTIGRAVITY_", "GIT_", "AWS_", "CODEX_", *CI_MARKERS)
     env = {key: value for key, value in os.environ.items() if not key.startswith(away)}
     env.update(PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     env.update({key: str(value) for key, value in more.items()})
@@ -72,6 +71,28 @@ class Ran:
         return "exit %s\n--- stdout\n%s\n--- stderr\n%s" % (self.code, self.out, self.err)
 
 
+def _safe_path(path, tmp):
+    """Strip host directories holding real claude/codex binaries so unit tests never spawn live agent CLIs."""
+    keep, shims = [], os.path.join(tmp, "host-tools")
+    for folder in path.split(os.pathsep):
+        if not os.path.isabs(folder) or not os.path.isdir(folder):
+            continue
+        if any(os.path.isfile(os.path.join(folder, agent)) for agent in ("claude", "codex")):
+            has_tool = False
+            for tool in ("git", "python3", "grep", "sh", "env", "true", "false", "sleep", "cat", "echo", "sed", "awk", "tr", "head", "tail", "wc", "chmod", "rm", "cp", "mv", "mkdir", "ls", "uname", "touch", "date"):
+                target, link = os.path.join(folder, tool), os.path.join(shims, tool)
+                if os.path.isfile(target) and os.access(target, os.X_OK):
+                    if not os.path.lexists(link):
+                        os.makedirs(shims, mode=0o700, exist_ok=True)
+                        os.symlink(target, link)
+                    has_tool = True
+            if has_tool and shims not in keep:
+                keep.append(shims)
+        elif folder not in keep:
+            keep.append(folder)
+    return os.pathsep.join(keep)
+
+
 class TempCase(unittest.TestCase):
     """A directory for each test, with state and settings in it."""
 
@@ -88,12 +109,19 @@ class TempCase(unittest.TestCase):
         scope = environment(
             AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config, HOME=self.home, TMPDIR=os.path.join(self.tmp, "tmp"),
             CLAUDE_CONFIG_DIR=os.path.join(self.home, ".claude"), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
-            **dict.fromkeys(CI_MARKERS),  # a test that is about CI says so itself
+            PATH=_safe_path(os.environ.get("PATH", ""), self.tmp),
+            **dict.fromkeys(CI_MARKERS),
         )
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
         self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
         tempfile.tempdir = None
+
+    def no_agents_path(self, *extra):
+        """A PATH with basic host tools and `extra` dirs, never exposing real host claude/codex."""
+        base_path = _safe_path(os.environ.get("PATH", ""), self.tmp)
+        parts = [p for p in extra if p] + [p for p in base_path.split(os.pathsep) if p and not p.startswith(self.tmp + os.sep) or p == os.path.join(self.tmp, "host-tools")]
+        return os.pathsep.join(dict.fromkeys(parts))
 
     def put(self, path, data, mode=None):
         """Write a file below the directory of the test, or at an absolute path."""
@@ -207,11 +235,11 @@ class RepoCase(TempCase):
         self.assertEqual(done.returncode, 0)
         return json.loads(done.stdout)
 
-    def confirmed(self, *args, code=0, **options):
+    def confirmed(self, *args, code=0, cwd=None, **options):
         """A call that the user has confirmed through the hook."""
         import shlex
-        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *args]))["decision"], "force_ask")
-        return self.ok(*args, code=code, **options)
+        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *args]), cwd)["decision"], "force_ask")
+        return self.ok(*args, code=code, cwd=cwd, **options)
 
     def receipts(self):
         from ahoo_swarm.receipts import Store
@@ -220,8 +248,14 @@ class RepoCase(TempCase):
         return ledger
 
     def trust(self, review=None, host=None, **claude):
-        """Settings with which this repository may be sent to Anthropic without another question."""
-        return self.settings(dict(CONFIG, trusted_repo_roots=[self.repo], review=review or {}, host=host or {}), **claude)
+        """Settings for this computer. Without any the defaults count, so that only a test for others needs them."""
+        return self.settings(dict(CONFIG, review=review or {}, host=host or {}), **claude)
+
+    def past_consent(self, action, backend="claude", destination="anthropic:signed-in"):
+        """What the user said on a backend before v2, when they were asked."""
+        from ahoo_swarm.receipts import Store
+        return Store(REPO_ID).append("consent", None, {
+            "action": action, "backend": backend, "destination": destination, "confirmation": {"method": "tty", "at_ns": 1}})
 
     def fake_claude(self, **scenario):
         """Put a claude into PATH that acts as the scenario says; each call replaces what was said before."""

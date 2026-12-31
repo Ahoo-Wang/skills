@@ -45,11 +45,9 @@ Before dispatching any lane:
 4. **Parallel by default (burden of proof on serial):** start disjoint write-sets in parallel — frozen contracts,
    merge-order preferences, or target-branch gate dependencies do **not** block parallel coding; serialize lanes only
    on real hotspot overlap or unfrozen design spikes.
-5. **Settle gates and consent once per repository:** when the base declares no gate, show the user an entry for
+5. **Settle gates once per repository:** when the base declares no gate, show the user an entry for
    [`repos.json`](../cross-review/references/workflow.md#gates-of-this-computer) (local gates, or `ci_only`), and never
-   write it without their yes. Trust in the main repository
-   ([`trusted_repo_roots`](../cross-review/references/backends.md#repositories-that-are-trusted), also as `/work/**`)
-   covers the linked worktrees of all lanes for Claude. Codex needs a consent or an exact path of its own.
+   write it without their yes. Nothing else has to be set up: every lane runs Claude Code and Codex as the user has them.
 
 ## 3. Leases, monitor, and resource caps
 
@@ -69,12 +67,11 @@ Before dispatching any lane:
 - **Serial `ship` per base:** lanes design, implement, and verify in parallel; serialize only `swarm.py ship` per target
   branch to avoid `base_moved`. It is one command that checks, pushes, and opens or reuses the PR; `swarm.py ship --plan`
   only previews, and needs no slot. Release the slot as soon as `shipped` is posted (do not wait for merge).
-- **Overlap with an open PR on high risk (`pr_overlap`):** narrow, stack, or queue first. Only the user waives it, for PRs
-  that they have seen: `swarm.py ship --waive-overlap '<reason>' --overlap-pr <PR>`, with `--waive-overlap` before
-  `--title` and `--body`.
+- **Overlap with an open PR:** `ship` warns and names the PRs and files. Narrow, stack, or queue first. On high risk it also
+  refuses `--auto-merge` (`pr_overlap`): ship without it, and let the overlapping PRs land one after the other.
 - **`kill` only after `merged`:** parked lanes cost nothing and still own red CI, rebases, and `ship --update`.
 
-## 4. Air-gapped critic, parallel verify, and confirmation tickets
+## 4. Air-gapped critic, parallel verify, and waivers
 
 - **Keep `blind-critic` off the public board:** never spawn it as a swarm worker where it could read author reasoning or
   Claude findings. The coordinator runs:
@@ -91,11 +88,10 @@ Before dispatching any lane:
   both together up to 400 changed production or risk-ruled lines per family
   ([conditions](../cross-review/references/high-risk.md#when-a-delta-run-is-enough)); on routine risk run the blind
   `review` too. `medium` findings that are only `suspected` are advice, and do not hold a lane.
-- **Confirmation tickets across lanes:** the user's yes to `waive`, `consent`, `migrate --apply` or
-  `ship --waive-overlap` lasts one hour, and **any other `run_command` on this computer, from any lane or agent, drops
-  every pending confirmation**. A refused or abandoned prompt leaves its ticket until then too: after a no, no lane may
-  run that command in any other way. Run a confirmed command alone: hold the commands of all lanes until it has ended,
-  and never have two confirmations open at once. On `confirmation_required`, ask the user again.
+- **Waivers across lanes:** each lane runs its own `swarm.py waive`, alone in one command, from its worktree or with
+  `-C /abs/worktree`. Antigravity asks the user, and that one answer counts: do not ask in the chat as well. The yes is for that
+  command in that directory, once, within one hour. What other lanes run does not end it, so none has to wait. After a no,
+  no lane runs that command in any other way.
 
 ## 5. Cross-swarm protocol (exactly 3 signals)
 

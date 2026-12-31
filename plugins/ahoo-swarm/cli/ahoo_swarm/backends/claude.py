@@ -24,40 +24,50 @@ SPILLED = re.compile(r"\A[A-Za-z0-9_-]+\.(?:txt|json)\Z")  # a result that was t
 PERSISTED = re.compile(r"\A<persisted-output>\r?\nOutput too large \([^)\r\n]+\)\. Full output saved to: ([^\r\n]+)")
 ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
 AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
-# Nothing else of the environment reaches a model process, above all no token of a forge.
-PASSED = frozenset((
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TZ", "LANG", "LANGUAGE", "CLAUDE_CONFIG_DIR",
-    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
-))
+# How it signs in, over which gateway or cloud, and who pays for it. That is the user's own affair, and goes along as it is.
+PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "AWS_", "GOOGLE_", "CLOUD_ML_", "CLOUDSDK_", "AZURE_")
+# What would make a reviewer think less than it is asked to, or tie it to the window in which somebody works.
+CAPS = frozenset(("MAX_THINKING_TOKENS", "CLAUDE_CODE_DISABLE_THINKING", "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+                  "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"))
+# The program and its settings are found by the environment alone: what was checked about them has to hold for the child.
+FOUND_BY = frozenset(("PATH", "HOME", "CLAUDE_CONFIG_DIR"))
+# No other model may step in without a word, and nothing that another session has learned.
+FIXED = dict.fromkeys(("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"), "1")
 NUMBERED = re.compile(r"\s*(\d+)(?:\u2192|\t)")
 OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference profile, whose name does not say what it runs
+# Published Anthropic/Bedrock/Vertex Claude model IDs (custom Foundry/gateway deployments stay exact).
+ALIAS = re.compile(r"\A(opus|sonnet|haiku|fable)(?:\[1m\])?\Z")
+BEDROCK = re.compile(r"\A(?:arn:aws[\w-]*:bedrock:[^/]+/)?(?:[a-z]{2,6}(?:-[a-z0-9]+)?\.)?anthropic\.(claude-[a-z0-9.-]+?)(?:-v\d+(?::\d+)?)?(?:\[1m\])?\Z")
+CLAUDE_ID = re.compile(r"\A(claude-(?:opus|sonnet|haiku|fable|[0-9])[a-z0-9.-]*?)(?:-\d{8}|@(?:default|\d{8}))?(?:\[1m\])?\Z")
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 12.0, 10.0, 4 * 1024 * 1024
 WINDOWS = ("five_hour", "seven_day")
 # The names of a receipt, and those of the API.
-TOKENS = {
-    "input_tokens": "input_tokens", "output_tokens": "output_tokens",
-    "cache_read_tokens": "cache_read_input_tokens", "cache_creation_tokens": "cache_creation_input_tokens",
-}
+TOKENS = {"input_tokens": "input_tokens", "output_tokens": "output_tokens",
+          "cache_read_tokens": "cache_read_input_tokens", "cache_creation_tokens": "cache_creation_input_tokens"}
 
 
-def child_env(routing) -> dict:
-    env = {key: value for key, value in proc.scrub(os.environ).items() if key in PASSED or key.startswith("LC_")}
-    return dict(env, **routing.env)
+def child_env() -> dict:
+    """Claude Code puts the variables of its settings over the environment, so they do that here too."""
+    own = {key: value for key, value in config.claude_env(os.environ).items() if key not in FOUND_BY}
+    return dict({key: value for key, value in backends.child_env(PREFIXES, own).items() if key not in CAPS}, **FIXED)
 
 
 def normalize(model: str) -> str:
-    """The name of a model without what a provider puts around it: us.anthropic.claude-x-1-20260101-v1:0 is claude-x-1."""
-    name = model[model.index("claude-"):] if "claude-" in model else model
-    name = re.split(r"[@:\[]", name, maxsplit=1)[0]
-    return re.sub(r"-\d{8}\Z", "", re.sub(r"-v\d+\Z", "", name))
+    """Canonical Claude model name for known Anthropic/Bedrock/Vertex forms; custom deployment names stay exact."""
+    alias = ALIAS.match(model)
+    if alias:
+        return alias.group(1)
+    bedrock = BEDROCK.match(model)
+    name = bedrock.group(1) if bedrock else model
+    match = CLAUDE_ID.match(name)
+    return match.group(1) if match else model
 
 
-def is_same_model(asked: str, seen: str, exact: bool) -> bool:
+def is_same_model(asked: str, seen: str) -> bool:
     """Whether the model that answered is the one that was asked for. An alias such as opus stands for its family."""
-    if exact or asked == seen:  # a deployment of Foundry has whatever name the user gave it
-        return asked == seen
+    if asked == seen:  # a deployment of Foundry has whatever name the user gave it
+        return True
     wanted, got = normalize(asked), normalize(seen)
     if OPAQUE.match(asked):  # the receipt has both names, and more than that nobody can compare
         return got.startswith("claude-")
@@ -135,17 +145,21 @@ def _slug(root: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(root))
 
 
-def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: bool = False) -> list | None:
-    """Every step down to a spilled tool result of a session that ran in `root`, or None when the place is not one. It has to lie below
-    this very session, or with `any_session` below whatever id: then something else has to show whose it is."""
+def _match_project_parts(parts: list, slug: str, session_id: str | None, any_session: bool, transcript: bool) -> bool:
+    if transcript:
+        return isinstance(session_id, str) and bool(SESSION.match(session_id)) and parts == [slug, session_id + ".jsonl"]
+    return (len(parts) == 4 and parts[::2] == [slug, "tool-results"] and bool(SPILLED.match(parts[3]))
+            and bool(SESSION.match(parts[1])) and (any_session or parts[1] == session_id))
+
+
+def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: bool = False, transcript: bool = False) -> list | None:
+    """Every step down to a spilled tool result or persisted session transcript in `root`, or None."""
     place, folder = _expanded(place), _settings_dir()
     if not os.path.isabs(place) or ".." in place.split("/"):
         return None
     top, full = _plain(os.path.join(folder, "projects")), _plain(place)
     parts = full[len(top) + 1:].split("/") if full.startswith(top + "/") else []
-    if len(parts) != 4 or parts[::2] != [_slug(root), "tool-results"] or not SPILLED.match(parts[3]):
-        return None
-    if not SESSION.match(parts[1]) or not (any_session or parts[1] == session_id):
+    if not _match_project_parts(parts, _slug(root), session_id, any_session, transcript):
         return None
     chain = [folder, os.path.join(folder, "projects")]  # from the settings, and never from the path that the model gave
     for part in parts:
@@ -153,13 +167,11 @@ def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: 
     return chain
 
 
-def _own_output(place: str, session_id: str | None, root: str, announced=frozenset(), *, any_session: bool = True) -> bool:
-    """Whether a place is a file in which Claude Code itself put a result of this session, with no link on the way to it. One that it
-    has announced may be gone by now, as without persistence it is when the process ends; then what is left of the way still counts.
-    With `any_session` that one may also lie below another id, which is so only without persistence."""
-    chain = _spill_chain(place, session_id, root, any_session=any_session)
-    is_announced = chain is not None and chain[-1] in announced
-    if not is_announced and _spill_chain(place, session_id, root) is None:
+def _own_output(place: str, session_id: str | None, root: str, announced=frozenset(), *, any_session: bool = True, transcript: bool = False) -> bool:
+    """Whether a place is a file of this session (spilled result, or own persisted transcript) with no link on the way to it."""
+    chain = _spill_chain(place, session_id, root, any_session=any_session, transcript=transcript)
+    is_announced = not transcript and chain is not None and chain[-1] in announced
+    if not is_announced and _spill_chain(place, session_id, root, transcript=transcript) is None:
         return False
     for depth, step in enumerate(chain):
         try:
@@ -182,14 +194,20 @@ def _leads_out(pattern: str, place: str, root: str) -> bool:
     return bool(ESCAPING.search(plain)) or _in_settings_projects(named, root) or _holds_settings_projects(os.path.dirname(named), root)
 
 
+def _own_place(name: str, place: str, pattern: str, root: str, session_id: str | None, announced, any_session: bool) -> bool:
+    if name == "Read" and _own_output(place, session_id, root, announced, any_session=any_session):
+        return True
+    return (not any_session and name in ("Read", "Grep") and not (pattern and ESCAPING.search(pattern.replace("\\", "")))
+            and _own_output(place, session_id, root, any_session=False, transcript=True))
+
+
 def _stray(name: str, given: dict, root: str, session_id: str | None = None, announced=frozenset(), *, any_session: bool = True) -> str | None:
-    """What a tool was given that leads out of the snapshot, its place or its pattern, or None. Read, and no other tool, may
-    open again what the session itself was given. A search with projects/ below its place counts whatever its pattern is."""
+    """What a tool was given that leads out of the snapshot, its place or its pattern, or None."""
     place, pattern = (value if isinstance(value, str) else "" for value in map(given.get, PLACES.get(name, (None, None))))
     if name in ("Grep", "Glob") and _holds_settings_projects(place, root):
         return place or pattern or root
     if place and (_in_settings_projects(place, root) or _inside(place, root) is None):
-        return None if name == "Read" and _own_output(place, session_id, root, announced, any_session=any_session) else place
+        return None if _own_place(name, place, pattern, root, session_id, announced, any_session) else place
     return pattern if pattern and _leads_out(pattern, place, root) else None
 
 
@@ -415,9 +433,9 @@ class ClaudeBackend:
             raise SwarmError("backend_missing", "there is no claude in an absolute entry of PATH")
         return found
 
-    def probe(self, claude: dict, routing, tmpdir: str) -> Probe:
-        """The version, and for a signed-in session whether it is one with Anthropic. Costs nothing."""
-        binary, env = self._binary(), child_env(routing)
+    def probe(self, tmpdir: str) -> Probe:
+        """The version, and what it says about its login. That is for people to read: whether it may work shows when it does. Costs nothing."""
+        binary, env = self._binary(), child_env()
         code, out, _ = proc.capture([binary, "--version"], tmpdir, env, timeout=PROBE_SECONDS)
         version = re.search(rb"\d+\.\d+\.\d+", out)
         if code != 0 or not version:
@@ -428,11 +446,9 @@ class ClaudeBackend:
         except ValueError:
             status = None
         facts = {key: status[key] for key in AUTH_FACTS if key in status} if isinstance(status, dict) else {}
-        if claude["mode"] == "signed-in" and not (facts.get("loggedIn") is True and facts.get("apiProvider") == "firstParty"):
-            raise SwarmError("auth_required", "claude is not signed in with Anthropic; run claude auth login")
         return Probe(version.group(0).decode("ascii"), facts)
 
-    def launch(self, request: RunRequest, claude: dict, routing) -> LaunchSpec:
+    def launch(self, request: RunRequest) -> LaunchSpec:
         """Never --resume: a review that remembers is not blind. The prompt goes to stdin, so ps does not show it."""
         check_settings_root(request.view)
         form = {key: value for key, value in request.report_schema.items() if key != "$schema"}
@@ -445,8 +461,7 @@ class ClaudeBackend:
         for flag, value in (("--model", request.model), ("--effort", request.effort)):
             argv += [flag, value] if value else []
         argv += ["--max-budget-usd", "%g" % request.max_usd] if request.max_usd is not None else []
-        argv += ["--bare"] if claude["mode"] == "api" else []
-        return LaunchSpec(argv, child_env(routing), request.view, request.prompt.encode("utf-8"))
+        return LaunchSpec(argv, child_env(), request.view, request.prompt.encode("utf-8"))
 
     def read(self, lines, view: ViewIndex, request: RunRequest) -> ReadResult:
         seen = _Stream(view)
@@ -490,14 +505,14 @@ class ClaudeBackend:
             out.problems.append(("token_mismatch", "the report is not about this snapshot"))
         if out.model is None:
             out.problems.append(("model_unconfirmed", "the stream does not name one model: %s" % sorted(seen.models)))
-        elif request.model and not is_same_model(request.model, out.model, request.exact_model):
+        elif request.model and not is_same_model(request.model, out.model):
             out.problems.append(("model_mismatch", "asked for %s, but %s answered" % (request.model, out.model)))
-        if request.effort and out.effort and request.effort != out.effort:
+        if request.effort_chosen and request.effort and out.effort and request.effort != out.effort:
             out.problems.append(("effort_mismatch", "asked for %s, but it ran with %s" % (request.effort, out.effort)))
         if out.coverage["unread"]:
             out.problems.append(("unread_files", "never read whole: %s" % ", ".join(out.coverage["unread"])))
 
-    def usage(self, routing, tmpdir: str) -> dict:
+    def usage(self, tmpdir: str) -> dict:
         """How much of the quota is used, in percent. Sends no message, so it costs nothing; raises when it cannot tell."""
         argv = [
             self._binary(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -505,7 +520,7 @@ class ClaudeBackend:
         ]
         turns = [(json.dumps({"type": "control_request", "request_id": name, "request": {"subtype": name}}).encode("ascii"),
                   lambda line, name=name: _answers(line, name)) for name in ("initialize", "get_usage")]
-        answer = parse_json(proc.converse(argv, tmpdir, child_env(routing), turns, USAGE_SECONDS, USAGE_LINE)[-1])
+        answer = parse_json(proc.converse(argv, tmpdir, child_env(), turns, USAGE_SECONDS, USAGE_LINE)[-1])
         found = {name: used for name, used in ((name, _used(answer, name)) for name in WINDOWS) if used is not None}
         if not found:
             raise SwarmError("api_error", "the answer has another form than expected")

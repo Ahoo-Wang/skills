@@ -31,8 +31,6 @@ def configure_parsers(parsers: dict) -> None:
     add("--update", type=int, metavar="PR", help="update an existing open PR number")
     add("--force-rewrite", action="store_true", help="allow CAS --force-with-lease push when history was rewritten")
     add("--auto-merge", action="store_true", help="enable SHA-pinned squash auto-merge (GitHub only)")
-    add("--waive-overlap", metavar="REASON", help="confirm waiving a high-risk overlap with the open PRs that --overlap-pr names")
-    add("--overlap-pr", type=int, action="append", default=[], metavar="PR", help="open PR that --waive-overlap is about (repeatable)")
     add("--expect-head", metavar="SHA", help="refuse when HEAD is another commit")
     add("--expect-plan", metavar="DIGEST", help="refuse when anything differs from the plan with this plan_digest")
     out = parsers["outcome"].add_argument
@@ -56,7 +54,7 @@ def configure_parsers(parsers: dict) -> None:
 
 
 def _place() -> tuple:
-    settings = config.load_user_config(needed=False)
+    settings = config.load_user_config()
     repo = gitio.open_repo(os.getcwd())
     name, warning = gitio.repo_id(repo, settings["host_aliases"])
     if warning:
@@ -104,8 +102,7 @@ def _cmd_ship(args) -> tuple:
     req = ship.ShipRequest(
         base=args.base, risk=args.risk, title=args.title, body=args.body, body_file=args.body_file, labels=tuple(args.label),
         update_pr=args.update, force_rewrite=args.force_rewrite, auto_merge=args.auto_merge,
-        waive_overlap=args.waive_overlap, overlap_prs=tuple(args.overlap_pr),
-        expect_head=args.expect_head, expect_plan=args.expect_plan, argv=tuple(args.argv),
+        expect_head=args.expect_head, expect_plan=args.expect_plan,
     )
     if not args.plan:
         body, receipt_path = ship.execute_plan(repo, store, settings, req)
@@ -178,7 +175,7 @@ def _cmd_status(args) -> tuple:
 def _cmd_retro(args) -> tuple:
     if args.since is not None and (not math.isfinite(args.since) or not 0 < args.since <= 36500):
         raise SwarmError("usage", "--since must be a finite number of days between 0 and 36500")
-    settings = config.load_user_config(needed=False)
+    settings = config.load_user_config()
     opts = retro.RetroOptions(
         all_repos=args.all_repos, since_days=args.since, sync=args.sync, strict=args.strict,
         compare_versions=tuple(args.compare_versions) if args.compare_versions else None,

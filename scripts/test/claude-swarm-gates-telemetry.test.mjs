@@ -1196,6 +1196,26 @@ describe("sync-outcomes.sh: what belongs to which PR", () => {
     assert.deepEqual(sync(repo, prs, ["--refresh", "main"]), rows);
   });
 
+  test("a PR has as many review rounds as trees were reviewed, and only from four on is that churn", () => {
+    const TREES = ["a", "b", "c", "d"].map((digit) => digit.repeat(40));
+    const reviewsOf = (...trees) => trees.map((tree, i) => run({ branch: "feat/old", tree, role: i ? "rereview" : "review" }));
+    const [A, B, C, D] = TREES;
+    for (const [trees, rounds] of [[[A, A, B, B, C, C, A], 3], [[A, B, C, D], 4]]) {
+      const failed = run({ branch: "feat/old", tree: "e".repeat(40), status: "timeout" });
+      const repo = withTelemetry([shippedEvent({ slice_id: "s-1" })], reviewsOf(...trees));
+      const row = sync(repo, [merged(5, "feat/old")])[5];
+      assert.deepEqual([row.claude_runs, row.review_rounds], [trees.length, rounds]);
+      const r = repo.run(SCRIPTS.retro);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      const found = section(r.stdout, "0. ANOMALY");
+      assert.match(found, new RegExp(`"rework_churn_alert": ${rounds >= 4}`));
+      assert.match(found, new RegExp(`"high_review_rounds_count": ${rounds >= 4 ? 1 : 0}`));
+
+      const withFailed = sync(withTelemetry([shippedEvent({ slice_id: "s-1" })], [...reviewsOf(...trees), failed]), [merged(5, "feat/old")])[5];
+      assert.deepEqual([withFailed.claude_runs, withFailed.review_rounds], [trees.length + 1, rounds], "a review that failed is a run and no round");
+    }
+  });
+
   test("a run goes to the PR of its slice that shipped first, also when another one merges first", () => {
     const ships = [
       shippedEvent({ pr: 5, branch: "feat/a", tree: "t5", slice_id: "s-1", ts: at("01:00") }),

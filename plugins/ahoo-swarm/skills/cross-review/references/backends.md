@@ -1,36 +1,42 @@
-# Settings, and where code goes
+# Backends, settings, and what leaves this computer
+
+## How the programs are started
+
+Claude Code and Codex run as the user has set them up. How they sign in, who pays, and whether a request goes to the maker,
+over a gateway or to a cloud, is between the user and these programs. The CLI does not ask about it, and refuses nothing for it.
+
+- Claude Code gets the variables that are its own (`ANTHROPIC_*`, `CLAUDE_CODE_*`, and those of AWS, Google and Azure), and
+  over them the `env` of its `settings.json`. Nothing else of these settings is loaded.
+- Codex gets `OPENAI_*` and `CODEX_*`, and reads its own `config.toml`. A provider there that takes its key from a variable of
+  another name does not get it.
+- Neither gets a token of a forge, nor a variable that would make it think less. Claude Code may not put another model in place
+  of the one that was asked for.
+- Whether it works shows in the run. When a program is not signed in, its own message stands on stderr: hand that on.
+- The receipt says which model answered. When its name speaks for another family than that of the backend, as over a gateway
+  that serves other models, what it found counts, but it gives no vote.
 
 ## `~/.config/ahoo-swarm/config.json`
 
-The smallest one names the way that Claude Code is paid for:
+Nobody needs this file. It changes a default, and may hold as little as this:
 
 ```json
-{ "schema_version": 1, "backends": { "claude": { "mode": "signed-in", "attended": true } } }
+{ "schema_version": 1, "review": { "run_cap": 8 } }
 ```
 
-| `mode` | Where the code goes | What it needs |
+| Key | Default | What it is |
 |---|---|---|
-| `api` | Anthropic, with a key | `ANTHROPIC_API_KEY` |
-| `signed-in` | Anthropic, with the account that `claude` is signed in with | `claude auth login` |
-| `gateway` | the server in `gateway_base_url` | that address, and `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` |
-| `cloud` | Bedrock, Vertex or Foundry, by `cloud_provider` | the variables of that provider |
+| `backends.claude.model`, `backends.codex.model` | that of the program | the model |
+| `backends.claude.effort`, `backends.codex.effort` | `xhigh` | the effort. A model that has no such may lower the default; one that is set here has to be met |
+| `backends.claude.timeout_sec`, `backends.codex.timeout_sec` | 2700 | seconds for one run |
+| `backends.claude.max_budget_usd` | no limit | the most that one run may cost |
+| `backends.codex.enabled` | `true` | `false` when Codex must not review here |
+| `host.enabled`, `host.family` | `true`, `gemini` | the critic of the host, and the usual family of its models |
+| `review.run_cap` | 16 | runs of the CLI for one piece of work |
+| `review.view_max_files`, `review.view_max_total_mb` | 20000, 200 | how large a snapshot may be |
+| `host_aliases` | | names of ssh hosts, and what they stand for |
 
-- There is no default. When the environment or the `settings.json` of Claude Code says something else than the mode, for
-  example another `ANTHROPIC_BASE_URL` or an `apiKeyHelper`, the CLI exits 78 with `routing_conflict` and names it. Do not
-  unset it on your own: ask the user which of the two is right.
-- Consent is for one destination: the server of a gateway, and for Foundry the server in `ANTHROPIC_FOUNDRY_BASE_URL`, or
-  the resource in `ANTHROPIC_FOUNDRY_RESOURCE` when no address is set. With another one the CLI asks anew. An address has
-  to begin with `https://` and must hold no user and no password. A consent that is taken back while a run is prepared
-  stops that run before anything leaves.
-- With `cloud` and Bedrock, `model` may be the ARN of an inference profile. When that does not name its model, the CLI can
-  only see that a model of the family `claude-` answered; the receipt has both names.
-- `signed-in` is for a person who is there. It never runs in CI. Without a terminal, which is how Antigravity runs
-  commands, it needs `"attended": true`. Whether the terms of an account allow a use is up to its owner.
-- Everything else may be left out: `model` and `effort` (what Claude Code takes by itself), `max_budget_usd` (30),
-  `timeout_sec` (2700); `backends.codex` (optional review-only Codex backend: `enabled`, `mode` of `signed-in` or `api`,
-  `attended`, `model`, `effort`, `timeout_sec`); `host.enabled` (true) and `host.family` (`gemini`); `review.run_cap` (16),
-  `review.view_max_files` (20000), `review.view_max_total_mb` (200); `trusted_repo_roots`, see
-  [below](#repositories-that-are-trusted); `host_aliases`, names of ssh hosts and what they stand for.
+- An older file may also hold `mode`, `attended`, `gateway_base_url`, `cloud_provider` and `trusted_repo_roots`. They are let
+  be, and say nothing any more.
 - `view_max_total_mb` counts what is written into a snapshot: the files, the changed ones as they were before, the patches,
   and what goes along. A binary file, or one of more than 5 MB, is named and not copied, so it does not count. With more the
   CLI exits 64 with `snapshot_too_large`, before a model has seen anything.
@@ -44,33 +50,19 @@ nothing is started: a review that is cut short has cost its tokens and says noth
 hangs ends by itself, when nothing has come from Claude Code for 15 minutes; one that goes on saying something is left alone
 until the limit.
 
-## Repositories that are trusted
+## A no from before
 
-`trusted_repo_roots` holds what may go to Claude without `consent grant`:
-
-```json
-{ "schema_version": 1, "backends": { "claude": { "mode": "api" } }, "trusted_repo_roots": ["/work/one-repository", "/open-source/**"] }
-```
-
-- An absolute path names one repository or one worktree, and nothing below it. A bare repository is named by its own directory.
-- A path that ends in `/**` names every repository below that directory, also one that is cloned there later. What counts is
-  where the repository itself lies, and not where a linked worktree of it was put.
-- `/**`, the home of the user and whatever holds that home are too wide: the CLI exits 78 with `config_invalid`.
-- `/**` is for Claude alone. Codex stays exact: it takes only the single paths in `backends.codex.trusted_repo_roots`, and the
-  list for Claude never counts for it.
-- `consent revoke` counts for more than either list, until the next `consent grant`. So it takes one repository out of
-  `/open-source/**`. It is about the destination of the present mode; for Codex add `--backend codex`.
-- Whatever is named here leaves the computer without another question, the whole tree of each reviewed commit. So the user
-  decides on every entry: show it to them first, and never widen one by yourself.
+An older version asked the user for each repository, and wrote down what they said. A yes means nothing any more. A no still
+stands: the run ends with `consent_revoked` and names the receipt, and `doctor` says `revoked`. Only the user can take it back,
+by deleting that receipt. Tell them so, and do not do it for them.
 
 ## What the reviewer can do
 
 Claude Code is started anew for each run, with `Read`, `Grep` and `Glob` and no other tool, without MCP servers, settings,
-hooks, memory or `CLAUDE.md`, and in a directory that holds the snapshot and no repository. It gets a short list of
-variables: no token of a forge is among them. The CLI takes from its events which lines it has read. A review that did not
-read every changed file whole exits 70 with `unread_files`; its findings count all the same. A file without a line has to
-be opened too. That a file became executable, or came or went as one, shows only in its patch, so there the patch has to be
-read.
+hooks, memory or `CLAUDE.md`, and in a directory that holds the snapshot and no repository. The CLI takes from its events which
+lines it has read. A review that did not read every changed file whole exits 70 with `unread_files`; its findings count all the
+same. A file without a line has to be opened too. That a file became executable, or came or went as one, shows only in its
+patch, so there the patch has to be read.
 
 A result that is too long Claude Code puts into a file of that session, below `tool-results/` in its own directory. The
 reviewer may open this one with `Read`. With `Grep` or `Glob`, or in another session, it is a look outside of the snapshot.
@@ -78,50 +70,45 @@ reviewer may open this one with `Read`. With `Grep` or `Glob`, or in another ses
 ## Optional Codex backend (`--backend codex`, review-only)
 
 Codex (`codex app-server --stdio`) is an optional, **strictly review-only** second-family backend (`family: openai`,
-`roles: ["review"]`). It is never used for writing code, and never starts a persistent HTTP daemon: each review spawns a
-fresh stdio JSON-RPC v2 session and tears down its process group on exit (`cleanup: confirmed|unconfirmed`).
+`roles: ["review"]`). It runs when a review names it, is never used for writing code, and never starts a persistent HTTP
+daemon: each review spawns a fresh stdio JSON-RPC v2 session and tears down its process group on exit
+(`cleanup: confirmed|unconfirmed`).
 
 - **Pre-launch isolation:** Before starting the review thread, the CLI calls `config/read` on the snapshot directory and
   overrides `features.plugins: false`, `features.apps: false`, `web_search: "disabled"`, and
-  `mcp_servers.<name>.enabled: false` for every configured MCP server, while preserving the user's configured OpenAI model
-  and verifying the provider: `modelProvider == "openai"`, or one that is OpenAI under another name, as the official
-  `custom` provider that Codex Desktop sets up. Such a one needs `requires_openai_auth: true`, a `base_url` that is empty or
-  OpenAI's own, and no field that sets a proxy, a header, a key or another route. All other providers are refused with
-  `routing_conflict`, so consent for `openai:*` never sends code elsewhere. `--forced-login-method` pins `chatgpt` in
-  `signed-in` mode and `api` in `api` mode. `thread/start` runs with `sandbox: "read-only"`, `approvalPolicy: "never"`,
-  `approvalsReviewer: "user"`, `ephemeral: true`, and `threadSource: "user"`. Any server-initiated approval, elicitation,
-  or tool-call request is declined, and any `mcp_tool_call`, `fileChange`, or `webSearch` item fails the run with
-  `isolation_violation`.
+  `mcp_servers.<name>.enabled: false` for every configured MCP server. The model and the provider stay those of the user.
+  `thread/start` runs with `sandbox: "read-only"`, `approvalPolicy: "never"`, `approvalsReviewer: "user"`,
+  `ephemeral: true`, and `threadSource: "user"`. Any server-initiated approval, elicitation, or tool-call request is
+  declined, and any `mcp_tool_call`, `fileChange`, or `webSearch` item fails the run with `isolation_violation`.
 - **Explicit read boundary (`read_boundary: machine`):** Codex's `read-only` sandbox blocks writes and network access, not
   reads outside the snapshot directory. Its read tracking is `read_evidence: shell_heuristic` (derived from completed
   successful `commandExecution` `commandActions` and read-command snapshot paths). Because of this boundary:
   - Codex is a supplementary / second-family reviewer: on `high` risk it can satisfy the second-family vote alongside
     Claude's `tool_exact` first vote, and never satisfies the first `tool_exact` vote by itself.
-  - Explicit per-repo consent (`swarm.py consent grant --backend codex`, or an explicit entry in
-    `backends.codex.trusted_repo_roots`) is always required before sending a repository to Codex; top-level
-    `trusted_repo_roots` never bypasses Codex consent, and `consent revoke --backend codex` counts for more than the entry.
   - Codex output is scanned for secrets before the receipt is written; if a secret is detected, the report is discarded
     and the run fails with `isolation_violation`.
 - **Unsupported budget & rate limits:** `--max-usd` is refused upfront with exit 64 (`usage`) on `--backend codex`.
   `usageLimitExceeded` ends cleanly as `rate_limited` (`retryable: true`) with no automatic fallback.
-- **Zero-token diagnostics:** `swarm.py doctor` probes `codex --version`, `codex login status`, and
-  `codex sandbox -- /usr/bin/true` (`sandbox: works|fails`) optionally without failing when `codex` is not installed.
-  `swarm.py doctor --live` also queries `model/list`, redacted `account/read`, and `account/rateLimits/read` at zero token
-  cost.
+- **Zero-token diagnostics:** `swarm.py doctor` asks `codex --version` and `codex login status`, and does not fail when
+  `codex` is not installed. `swarm.py doctor --live` also queries `model/list`, redacted `account/read`, and
+  `account/rateLimits/read` at zero token cost.
 
 ## What it says when it does not work
 
 | Exit | Code | What to do |
 |---|---|---|
 | 20 | `pre_disclosure_secret` | see [Secrets](#secrets) |
-| 69 | `backend_missing` | install Claude Code, or put it into an absolute entry of `PATH` |
-| 69 | `rate_limited`, `api_error` | wait, or look into the log; it may be tried again |
+| 69 | `backend_missing` | install the program, or put it into an absolute entry of `PATH` |
+| 69 | `rate_limited`, `api_error` | read what the program said: when it is not signed in, the user has to do that. Otherwise wait, and try it again |
 | 69 | `state_unwritable` | the message names the directory. When `AHOO_SWARM_STATE_DIR` is set but empty, unset it |
 | 70 | `unread_files`, `no_result`, `schema_invalid`, `token_mismatch` | run it once more. For a large change split it, or give it more budget |
 | 70 | `budget_exhausted` | raise `--max-usd` with the user's word, or split the change |
-| 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model; look at the settings |
+| 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model than the one that was asked for; look at `--model` and the settings |
+| 70 | `effort_mismatch` | the model does not have the effort that was asked for: name another one |
 | 70 | `isolation_violation` | it had a tool that it must not have, or got an answer to a path or a pattern that leads out of the snapshot. Report it, do not repeat it |
-| 78 | `auth_required`, `consent_required`, `attended_required` | the user has to do something; the message says what |
+| 78 | `auth_required` | Codex is not signed in: the user runs `codex login` |
+| 78 | `config_invalid` | the message names the file, and what is wrong in it |
+| 78 | `consent_revoked` | see [A no from before](#a-no-from-before) |
 | 124 | `timeout` | it was still at work at the limit: raise `--timeout`, or split the change |
 | 124 | `idle_timeout` | nothing came from it for 15 minutes: run it once more. A higher `--timeout` does not help |
 
@@ -131,14 +118,22 @@ cap. `retryable` in the DONE line says whether the same command may be tried aga
 
 ## Secrets
 
-Before anything leaves, the CLI looks for keys, tokens, passwords and files that hold them: in the whole tree, in the
+Before a snapshot leaves, the CLI looks for keys, tokens, passwords and files that hold them: in the whole tree, in the
 files as they were before the change, in the names of files, in the targets of symbolic links, and in everything that
-`--task`, `--contract`, `--attach` and `--prompt` take along. With one it exits 20 before a model has seen anything. It
-shows where, and never what.
+`--task`, `--contract`, `--attach` and `--prompt` take along.
 
-- A real secret has to go: out of the commit, and to be replaced where it was in use, because it stands in the history.
-- A false alarm: the user puts its fingerprint into `~/.config/ahoo-swarm/leak-allowlist.txt`, one in a line. That of
+- **What the change or the caller brings stops the run.** It exits 20 before a model has seen anything, and shows where, and
+  never what. A real secret has to go: out of the commit, and to be replaced where it was in use, because it stands in the
+  history.
+- **A file that did not change is only left out.** The run goes on without it, and a note on stderr names it. Tell the user,
+  because a real one there was committed long ago. Only when the name of the file holds the secret itself, or a specific
+  high-entropy/structured secret from a withheld file also stands in another exported name, changed file, or input, does the
+  run stop (printing the originating fingerprint so a false alarm can be allowlisted).
+- **A false alarm:** the user puts its fingerprint into `~/.config/ahoo-swarm/leak-allowlist.txt`, one in a line. That of
   `~/.gemini/config/leak-allowlist.txt` counts as well.
+
+`implement` works in the worktree itself, as the user's own Claude Code does there, so a local `.env` does not stop it. What
+it takes along is looked at all the same.
 
 It does not look for names of private projects, because a private repository is full of them. So it does not say
 whether a text may be published.

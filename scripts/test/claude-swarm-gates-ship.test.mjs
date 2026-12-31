@@ -700,6 +700,78 @@ describe("ship-gate.sh: what ship_events.jsonl says of a verdict", () => {
     }
   });
 
+  test("a receipt that is only the wrong one is told which one has approved HEAD, and no other is", () => {
+    const repo = new Repo();
+    const old = path.join(repo.out, "old/receipt.json");
+    const NEXT = /^Next: .*$/m;
+    /** The gate with a copy of the receipt of the first commit, which says nothing of what HEAD is now. */
+    const withOld = () => {
+      const r = repo.run(SCRIPTS.shipGate, [repo.base, old]);
+      repo.assertReject(r, "invalid_or_unbound_receipt", { detail: "unbound_receipt" });
+      return r.stderr.match(NEXT)?.[0] ?? null;
+    };
+    const change = (text) => {
+      write(path.join(repo.work, "src/app.py"), text);
+      repo.commit();
+    };
+    repo.approve();
+    write(old, fs.readFileSync(repo.receipt));
+    change("x = 2\n");
+    assert.equal(withOld(), null, "nobody has reviewed HEAD");
+
+    repo.approve({ verdict: "changes_requested", session_id: "rev-a" });
+    assert.equal(withOld(), null, "nobody has approved HEAD");
+
+    change("x = 3\n");
+    repo.approve();
+    const hint = `Next: a recorded review has approved this very tree already: pass ${repo.receipt}, and start no other review`;
+    assert.equal(withOld(), hint);
+
+    // A receipt that nobody has recorded, and one of a synthetic run.
+    const approved = readJson(repo.receipt);
+    for (const [detail, more] of [
+      ["unrecorded_receipt", { session_id: "nobody" }],
+      ["synthetic_receipt", { circuit_breaker: { ...approved.circuit_breaker, synthetic: true } }],
+    ]) {
+      const other = path.join(repo.out, detail, "receipt.json");
+      write(other, JSON.stringify({ ...approved, ...more }));
+      const r = repo.run(SCRIPTS.shipGate, [repo.base, other]);
+      repo.assertReject(r, "invalid_or_unbound_receipt", { detail });
+      assert.equal(r.stderr.match(NEXT)?.[0], hint, detail);
+    }
+
+    // A review that was waived approves nothing any more, one that is not sound never did, and a file can be gone.
+    const state = readJson(repo.scopeFile());
+    for (const more of [{ waived: true }, { sound: false }]) {
+      const review_log = state.review_log.map((row) => (row.tree === approved.tree ? { ...row, ...more } : row));
+      write(repo.scopeFile(), JSON.stringify({ ...state, review_log }));
+      assert.equal(withOld(), null, JSON.stringify(more));
+    }
+    write(repo.scopeFile(), JSON.stringify(state));
+    assert.equal(withOld(), hint);
+    fs.rmSync(repo.receipt);
+    assert.equal(withOld(), null, "its file was deleted");
+    fs.rmSync(repo.breakers, { recursive: true });
+    assert.equal(withOld(), null, "no state at all");
+  });
+
+  test("a receipt is not told to pass itself, and a missing gate is not mended by another review", () => {
+    const repo = new Repo();
+    repo.slice({ slice_id: "s-1", acceptance_gates: [{ id: "unit", argv: ["true"] }] });
+    repo.approve({}, { defaultSlice: false });
+    let r = repo.shipGate();
+    repo.assertReject(r, "missing_gate_evidence", { detail: "missing" });
+    assert.match(r.stderr, /^Next: mend what is named above \(circuit-breaker\.py test --gate <id>\); another review of this tree changes nothing$/m);
+    assert.deepEqual(r.stderr.match(/gate=\S+ reason=\S+/g), ["gate=unit reason=missing"]);
+    assert.equal(r.stderr.match(/gate=|reason=/g).length, 2, "the hint names no gate and no reason");
+
+    // The recorded receipt itself, after somebody has changed it.
+    write(repo.receipt, JSON.stringify({ ...readJson(repo.receipt), session_id: "nobody" }));
+    r = repo.shipGate();
+    repo.assertReject(r, "invalid_or_unbound_receipt", { detail: "unrecorded_receipt" });
+    assert.doesNotMatch(r.stderr, /^Next:/m);
+  });
+
   test("a veto and open findings hold, each under its own name", () => {
     const vetoed = new Repo();
     vetoed.approve({ verdict: "changes_requested", session_id: "rev-a" });

@@ -66,7 +66,7 @@ Every run, finished or refused, prints one line, `<status> <receipt.json>`, and 
    ```bash
    ./scripts/circuit-breaker.py record-critic --model gemini-4-neon-high --verdict approved --open-blocking 0 --report "$CRITIC_MD" --base origin/main --seen-tree "$(git -C "$CR/tree" rev-parse 'HEAD^{tree}')"
    ```
-   For effective tier `>= T3` or after any rework, run one final **fresh** blind `review` on the exact shipped tree (an R1 fresh approval with zero blockers satisfies this on every tier); after rework it may run in parallel with the `rereview`, in a review tree of its own. Details: [review.md](./references/review.md).
+   For effective tier `>= T3` or after any rework, run one final **fresh** blind `review` on the exact shipped tree (an R1 fresh approval with zero blockers satisfies this on every tier). After rework, start it only when the `rereview` has left zero blockers and neither the critic nor a gate objects, in a review tree of its own, and never review an approved tree again. Details: [review.md](./references/review.md).
    `-a <dir>` lets any role read one more directory, such as a sibling repository; it stays write-denied.
 5. **Label every run:** pass `-T <tier>`, `-S <slice-id>`, and `-B <branch>` to `claude-run.sh` whenever available (without `-S`, uses `slice_id` from `-l`; matching branch slice overrides tier with a warning on mismatch). `-T` takes only `T1-trivial`, `T2-localized`, `T3-cross-file`, or `T4-high-risk`; anything else, also `T1` or an empty value, exits `64` before launch. Without `-T` the receipt says `unspecified`, unless a slice sets the tier.
 

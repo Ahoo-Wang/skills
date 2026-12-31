@@ -12,5 +12,12 @@
     "change": "owner",
     "why": "Document cleanup_unconfirmed (exit 70, non-retryable, retains start record requiring --recover-crashed), corrupt work-runs/ fail-closed (corrupt_receipt exit 20), and config_invalid (exit 78) for non-absolute CLAUDE_CONFIG_DIR/HOME in architect-implement/SKILL.md.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "a72912da2b16",
+    "change": "owner",
+    "why": "Zero-config architect-implement for ahoo-swarm v2: implement signs in as the user's own Claude Code does, and a gitignored .env in the worktree no longer stops it, because the secret scan covers what goes along. Rules removed on purpose: config_missing, consent_required, auth_required and routing_conflict in the exit-code table together with the consent step; consent_revoked takes their place for an explicit no from before.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

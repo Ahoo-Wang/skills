@@ -76,6 +76,7 @@ STOP_PATIENCE = 1.0  # seconds that a command of the forge gets to end; ship.sh 
 
 COUNT = re.compile(r"\A(?:0|[1-9][0-9]{0,14})\Z")
 AMOUNT = re.compile(r"\A(?:0|[1-9][0-9]{0,14})(?:\.[0-9]+)?\Z")
+TREE = re.compile(r"\A[0-9a-f]{40,64}\Z")
 TIMESTAMP = re.compile(
     r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:Z|([+-])([0-9]{2}):([0-9]{2}))\Z"
 )
@@ -927,6 +928,13 @@ def unrecorded_slices(runs: list, recorded: list, is_global: bool) -> list:
     return found
 
 
+def count_review_rounds(runs: list) -> int:
+    """How many states of the code the finished reviews among these runs have judged. Those of one tree are one round, in
+    whatever order they came in, and one that names no tree stands for itself."""
+    judged = [row for row in runs if row.get("role") in REVIEW_ROLES and row.get("status") == "ok"]
+    return len({text(row.get("tree")) if TREE.match(text(row.get("tree"))) else idx for idx, row in enumerate(judged)})
+
+
 def by_implementer(outcomes: list) -> list:
     return [
         {
@@ -1358,7 +1366,7 @@ def join_prs(join: Join, prs: list, runs: list, seen: set, repo: str, slug: str,
             "ship_holds": sum(event.get("event") == "HOLD" for event in events),
             "ship_rejects": sum(event.get("event") == "REJECT" for event in events),
             "claude_runs": len(own),
-            "review_rounds": sum(run.get("role") in REVIEW_ROLES for run in own),
+            "review_rounds": count_review_rounds(own),
             "total_claude_usd": usd(sum(run["_delta_cost_usd"] for run in own)),
             "ci_failed_checks": failed,
             "first_ship_sha_matched": is_first,
@@ -1561,8 +1569,9 @@ def metrics_of(runs: list, slice_id: str, branch: str) -> dict:
         # The rounds of a resumed session repeat what it reported before: it counts with its maximum.
         "blockers_found": tidy(sum(by_session(reviews, lambda row: number(row.get("open_blocking")) or 0))),
     }
-    if reviews:
-        found["review_rounds"] = len(reviews)
+    rounds = count_review_rounds(reviews)
+    if rounds:
+        found["review_rounds"] = rounds
     return found
 
 

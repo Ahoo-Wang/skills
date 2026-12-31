@@ -11,8 +11,8 @@ When CI fails on an open PR, inspect the actual failure logs before pushing anot
 | PR `gate_escape` | Failure is caused by this branch's diff | Reproduce locally, add a regression test, re-run gates and review, then update the PR via `ship --update` |
 
 While `main-broken` is armed on a target branch, `verify` and `ship` hold **every** PR targeting that base with
-`main_broken` — including the surgical unblock PR itself. Show the fix to the user and ask them to explicitly confirm a
-tree-scoped waiver before shipping the fix PR:
+`main_broken` — including the surgical unblock PR itself. Show the fix to the user, and run the tree-scoped waiver for it.
+Antigravity then asks them, and that one answer counts:
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold main_broken --reason "surgical unblock PR for main"

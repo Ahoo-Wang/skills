@@ -12,7 +12,8 @@ description: >-
 
 `ship` replaces fragile pre-push shell hooks with **one command** in pure Python. It checks clean worktree, non-base
 branch, single push URL, `git merge-tree` conflicts, `verify` policy holds, a full per-commit and PR-metadata leak scan,
-remote target stability, and open-PR file overlaps, and fails closed on any of them. Then it pushes
+remote target stability, and open-PR file overlaps — failing closed on leaks, dirt, drift, and high-risk `--auto-merge`
+overlaps while reporting other overlaps as warnings. Then it pushes
 `<SHA>:refs/heads/<branch>` once, confirms the remote ref matches `<SHA>`, creates or reuses the PR without AI attribution,
 configures GitHub auto-merge only when requested and backed by confirmed required checks, and writes an immutable `shipped`
 receipt.
@@ -24,8 +25,7 @@ Nothing in `.git/hooks/` is installed or modified, and no `git push --dry-run` p
 ## The command
 
 The unified CLI entrypoint lies two directories above this file: `../../cli/swarm.py`. Resolve it to an absolute path
-and write the **literal path** with `-B -I` (required so the confirmation hook recognizes `migrate --apply` and
-`ship ... --waive-overlap`):
+and write the **literal path** with `-B -I` (required so the confirmation hook recognizes `migrate --apply`):
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan
@@ -53,7 +53,7 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan --base main --title 'Add
 ## 2. Deliver (`ship`)
 
 Fetch `origin` first (`git fetch origin`) and ensure `verify` passes on the current `HEAD` tree. Keep concurrent heavy
-write branches to 2–3 per repository to minimize `pr_overlap` holds and rebase regressions.
+write branches to 2–3 per repository to minimize overlaps and rebase regressions.
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix parser' --body-file pr-body.md --json
@@ -113,24 +113,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix
   passed while local `refs/remotes/origin/<branch>` does not match the remote branch SHA).
 - Open-PR file overlaps across up to 500 open PRs targeting the base branch:
   - Stacked ancestor PRs (`other.head_sha` is an ancestor of `HEAD`) are allowed with a note.
-  - On **routine** risk, overlaps emit a warning and stay in `plan["warnings"]`.
-  - On **high** risk, overlaps hold with `pr_overlap` and name each PR, until the user waives them as below.
-
-### Waive an overlap on high risk
-
-Only the user lets an overlap go. Show them the PRs and the files that the hold names, and then:
-
-```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --waive-overlap 'agreed with the author of PR 55' --overlap-pr 55 --base main --title 'Fix parser' --body-file pr-body.md --json
-```
-
-- `--waive-overlap` and `--overlap-pr` need each other, and the reason at least 10 characters. Repeat `--overlap-pr` for each
-  PR; one that nobody named, such as a PR opened in the meantime, holds again.
-- **Put `--waive-overlap` before `--title` and `--body`.** The hook asks the user only when no `;`, `&`, `|` or line break
-  stands between `ship` and `--waive-overlap`. Otherwise the command ends with `confirmation_required`.
-- Put no redirection behind such a command, such as `<<'EOF'` or `> file`: the confirmation then does not fit it. Give the
-  body with `--body-file pr-body.md`.
-- When a plan was made with a waiver, pass both options again together with `--expect-plan`.
+  - Any other overlap is a warning on stderr and in `plan["warnings"]`, which names each PR and its files. Hand it on to the
+    user: whichever PR merges second may need a rebase.
+  - On **high** risk such an overlap also refuses `--auto-merge` with `pr_overlap`. Ship without it, so that somebody looks
+    before the PR lands, or wait until the others are closed. Nothing waives it.
 
 ### Updates, rewrites and auto-merge
 
@@ -197,7 +183,7 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate
 - Never bypass `ship` with a raw `git push` on a branch governed by `ahoo-swarm` review receipts.
 - Never add AI or tool attribution to commit messages, PR titles, PR bodies, or update comments.
 - Never pass `--force-rewrite` without first fetching `origin` and verifying no unseen remote commits exist.
-- Never use `--expect-plan` to get past dropped commits, or name a PR with `--overlap-pr`, before the user has seen them.
+- Never use `--expect-plan` to get past dropped commits before the user has seen them.
 - Never schedule `--auto` auto-merge on Gitea.
 - Never pass `--apply` or `--force-remove-collab` on `migrate` without showing the preview to the user first.
 

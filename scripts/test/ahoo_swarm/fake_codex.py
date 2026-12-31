@@ -164,9 +164,7 @@ if sys.argv[1:] == ["--version"]:
 elif sys.argv[1:] == ["login", "status"]:
     print(SAID.get("login_text", "Logged in using ChatGPT")) if SAID.get("logged_in", True) else print("Not logged in")
     sys.exit(0 if SAID.get("logged_in", True) else 1)
-elif sys.argv[1:3] == ["sandbox", "--"]:
-    sys.exit(1 if SAID.get("sandbox_fail") else 0)
-elif sys.argv[1:3] == ["app-server", "--stdio"]:
+elif sys.argv[1:] == ["app-server", "--stdio"]:
     app_server()
 else:
     sys.exit(2)

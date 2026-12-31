@@ -4,107 +4,48 @@ import os
 import unittest
 from unittest import mock
 
-from _support import CONFIG, TempCase
+from _support import CONFIG, TempCase, environment
 
-from ahoo_swarm import base, config, schema
+from ahoo_swarm import config, schema
 
-GATEWAY = "https://Gate.example.com:8443/v1"
-# One mode each: what it is set to, and an environment that is enough for it.
-MODES = {
-    "api": ({}, {"ANTHROPIC_API_KEY": "k-1"}),
-    "signed-in": ({}, {}),
-    "gateway": ({"gateway_base_url": GATEWAY}, {"ANTHROPIC_AUTH_TOKEN": "t-1"}),
-    "cloud": ({"cloud_provider": "bedrock"}, {"AWS_REGION": "r-1", "AWS_PROFILE": "p-1"}),
-}
-CONFLICTS = {
-    "api": ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "apiKeyHelper"),
-    "signed-in": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_FOUNDRY", "apiKeyHelper"),
-    "gateway": ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "apiKeyHelper"),
-    "cloud": ("CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "apiKeyHelper"),
+# What files from before v2 say of how a backend signs in, who is there, and where code may go.
+OLD = {
+    "schema_version": 1, "trusted_repo_roots": ["/work/**"],
+    "backends": {
+        "claude": {"mode": "gateway", "attended": True, "gateway_base_url": "https://gate.example.com:8443/v1", "max_budget_usd": 7},
+        "codex": {"enabled": True, "mode": "signed-in", "attended": True, "trusted_repo_roots": ["/work/app"], "timeout_sec": 3000},
+    },
 }
 
 
-class Route(TempCase):
-    def route(self, mode, env=None, terminal=True, settings=None, **claude):
-        more, enough = MODES[mode]
-        folder = os.path.join(self.home, ".claude")
-        if settings is not None:
-            self.put(os.path.join(folder, "settings.json"), settings if isinstance(settings, str) else json.dumps(settings))
-        env = dict(enough if env is None else env, CLAUDE_CONFIG_DIR=folder)
-        return config.route(dict(config.CLAUDE, mode=mode, **dict(more, **claude)), env, terminal)
+class Claude(TempCase):
+    """What Claude Code has set for itself, and where it keeps that."""
 
-    def test_where_each_mode_sends_code_and_with_what(self):
-        self.assertEqual(self.route("api"), ("anthropic:api", {"ANTHROPIC_API_KEY": "k-1"}))
-        self.assertEqual(self.route("signed-in"), ("anthropic:signed-in", {}))
-        self.assertEqual(self.route("gateway"), ("gateway:gate.example.com:8443", {"ANTHROPIC_BASE_URL": GATEWAY, "ANTHROPIC_AUTH_TOKEN": "t-1"}))
-        self.assertEqual(self.route("cloud"), ("cloud:bedrock", {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r-1", "AWS_PROFILE": "p-1"}))
-        self.assertEqual(self.route("cloud", {"ANTHROPIC_VERTEX_PROJECT_ID": "p", "CLOUD_ML_REGION": "r"}, cloud_provider="vertex").destination, "cloud:vertex")
-        self.assertEqual(self.route("cloud", {"ANTHROPIC_FOUNDRY_RESOURCE": "f"}, cloud_provider="foundry").destination, "cloud:foundry:f")
-
-    def foundry(self, settings=None, **env):
-        return self.route("cloud", {"ANTHROPIC_FOUNDRY_" + key: value for key, value in env.items()}, cloud_provider="foundry", settings=settings)
-
-    def test_consent_for_a_foundry_is_for_one_server(self):
-        """Whoever changes the address changes where the code goes, so the old consent must not do."""
-        places = [
-            ({"RESOURCE": "Team-One"}, "cloud:foundry:team-one"), ({"RESOURCE": "team-two"}, "cloud:foundry:team-two"),
-            ({"BASE_URL": "https://One.example.com/anthropic"}, "cloud:foundry:one.example.com"),
-            ({"BASE_URL": "https://one.example.com:8443/"}, "cloud:foundry:one.example.com:8443"),
-            ({"BASE_URL": "https://team-one/"}, "cloud:foundry:team-one:443"),
-            ({"BASE_URL": "https://else.example.com", "RESOURCE": "team-one"}, "cloud:foundry:else.example.com"),
-        ]
-        for env, expected in places:
-            self.assertEqual(self.foundry(**env).destination, expected)
-        self.assertRegex(self.foundry(RESOURCE="t\u00e9am one").destination, r"\Acloud:foundry:[0-9a-f]{16}\Z")
-        found = self.foundry(BASE_URL="https://else.example.com", RESOURCE="team-one", API_KEY="k")
-        self.assertEqual(found.env, {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_BASE_URL": "https://else.example.com", "ANTHROPIC_FOUNDRY_API_KEY": "k"})
-        found = self.foundry(settings={"env": {"ANTHROPIC_FOUNDRY_BASE_URL": "https://set.example.com"}}, RESOURCE="team-one")
-        self.assertEqual(found.destination, "cloud:foundry:set.example.com", "the settings of Claude Code count too")
-
-    def test_an_address_of_a_foundry_that_is_refused(self):
-        for url in ("https://me:hunter2@one.example.com", "https://me@one.example.com", "http://one.example.com/hunter2", "https://?hunter2", "https://one:hunter2/", "hunter2"):
-            error = self.assertRaisesCode("routing_conflict", self.foundry, BASE_URL=url)
-            self.assertIn("ANTHROPIC_FOUNDRY_BASE_URL", str(error))
-            self.assertNotIn("hunter2", str(error))
-        self.assertRaisesCode("auth_required", self.foundry)
-
-    def test_every_destination_goes_into_a_receipt(self):
-        wanted = schema.load("receipt.schema.json")["$defs"]["destination"]["pattern"]
-        for found in (self.route("api"), self.route("signed-in"), self.route("gateway"), self.route("cloud"), self.foundry(RESOURCE="f"),
-                      self.foundry(RESOURCE="t\u00e9am one"), self.foundry(BASE_URL="https://[::1]:8443/"), self.foundry(BASE_URL="https://a_b.example.com")):
-            self.assertRegex(found.destination, wanted)
-
-    def test_what_a_mode_cannot_do_without(self):
-        for mode, env in (("api", {}), ("gateway", {}), ("cloud", {"AWS_PROFILE": "p"})):
-            self.assertRaisesCode("auth_required", self.route, mode, env)
-
-    def test_each_conflict_from_the_environment_and_from_the_settings(self):
-        for mode, names in CONFLICTS.items():
-            for name in names:
-                value = "https://else.example.com/hidden" if "URL" in name else "1"
-                cases = [{"settings": {"env": {name: value}}}, {"settings": {}, "env": dict(MODES[mode][1], **{name: value})}]
-                if name == "apiKeyHelper":
-                    cases = [{"settings": {name: "/bin/hidden"}}]
-                for case in cases:
-                    error = self.assertRaisesCode("routing_conflict", self.route, mode, **case)
-                    self.assertIn(name, str(error))
-                    self.assertNotIn("hidden", str(error))
-
-    def test_what_is_no_conflict(self):
-        self.route("gateway", dict(MODES["gateway"][1], ANTHROPIC_BASE_URL=GATEWAY + "/"))
-        self.route("signed-in", {"CLAUDE_CODE_USE_BEDROCK": "0", "ANTHROPIC_API_KEY": ""})
-        self.route("cloud", dict(MODES["cloud"][1], CLAUDE_CODE_USE_BEDROCK="1"))
-
-    def test_the_keys_may_be_in_the_settings(self):
-        found = self.route("cloud", {}, settings={"env": {"AWS_REGION": "r-2", "AWS_BEARER_TOKEN_BEDROCK": "b", "OTHER": "x"}})
-        self.assertEqual(found.env, {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r-2", "AWS_BEARER_TOKEN_BEDROCK": "b"})
+    def test_the_variables_of_its_settings(self):
+        folder = os.path.join(self.tmp, "cfg")
+        env = {"CLAUDE_CONFIG_DIR": folder}
+        self.assertEqual(config.claude_env(env), {}, "there are none")
+        for text, expected in (
+            ('{"env": {"ANTHROPIC_BASE_URL": "https://gate.example.com", "ANTHROPIC_AUTH_TOKEN": "t"}}',
+             {"ANTHROPIC_BASE_URL": "https://gate.example.com", "ANTHROPIC_AUTH_TOKEN": "t"}),
+            ('{"env": {"API_TIMEOUT_MS": 3000, "NONE": null, "LIST": []}, "model": "opus"}', {"API_TIMEOUT_MS": "3000"}),
+            ('{"model": "opus"}', {}), ('{"env": []}', {}), ("[]", {}),
+        ):
+            self.put(os.path.join(folder, "settings.json"), text)
+            self.assertEqual(config.claude_env(env), expected, text)
 
     def test_settings_that_nobody_can_read_are_no_empty_ones(self):
-        self.assertRaisesCode("routing_conflict", self.route, "signed-in", settings="{")
+        """They may name a gateway. Without it the code would go to somebody else."""
+        path = self.put(os.path.join(self.tmp, "cfg", "settings.json"), "{")
+        env = {"CLAUDE_CONFIG_DIR": os.path.dirname(path)}
+        self.assertIn(path, str(self.assertRaisesCode("config_invalid", config.claude_env, env)))
+        os.unlink(path)
+        os.mkdir(path)
+        self.assertRaisesCode("config_invalid", config.claude_env, env)
 
     def test_the_settings_are_those_that_claude_code_itself_finds(self):
         """It goes by CLAUDE_CONFIG_DIR, then by the HOME that it is given, and by the home of the account only without both."""
-        account, folder, signed_in = os.path.join(self.tmp, "account"), os.path.join(self.tmp, "cfg"), dict(config.CLAUDE, mode="signed-in")
+        account, folder = os.path.join(self.tmp, "account"), os.path.join(self.tmp, "cfg")
         for name, place in (("cfg", folder), ("home", os.path.join(self.home, ".claude")), ("account", os.path.join(account, ".claude"))):
             self.put(os.path.join(place, "settings.json"), json.dumps({"env": {"WHERE": name}}))
         with mock.patch.object(config, "account_home", return_value=account):
@@ -112,29 +53,20 @@ class Route(TempCase):
                 ({"CLAUDE_CONFIG_DIR": folder, "HOME": self.home}, "cfg"), ({"HOME": self.home}, "home"),
                 ({"CLAUDE_CONFIG_DIR": "", "HOME": self.home}, "home"), ({}, "account"), ({"HOME": ""}, "account"),
             ):
-                self.assertEqual(config.claude_settings(env), ({"WHERE": expected}, False), env)
-            self.assertEqual(config.claude_settings({"HOME": os.path.join(self.tmp, "else")}), ({}, False), "there are none, and no others count")
-            self.put(os.path.join(self.home, ".claude", "settings.json"), json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://else.example.com"}}))
-            self.assertRaisesCode("routing_conflict", config.route, signed_in, {"HOME": self.home}, True)
-            self.assertEqual(config.route(signed_in, {}, True).destination, "anthropic:signed-in")
+                self.assertEqual(config.claude_env(env), {"WHERE": expected}, env)
+            self.assertEqual(config.claude_env({"HOME": os.path.join(self.tmp, "else")}), {}, "there are none, and no others count")
 
     def test_a_path_to_the_settings_has_to_be_absolute(self):
         """Another one leads elsewhere from each directory: what is read here would not be what counts where Claude Code runs."""
         account, folder = os.path.join(self.tmp, "account"), os.path.join(self.tmp, "cfg")
-        foundry = {"ANTHROPIC_FOUNDRY_RESOURCE": "f"}
-        cloud = dict(config.CLAUDE, mode="cloud", cloud_provider="foundry")
-        calls = (
-            (config.claude_dir, ()), (config.claude_settings, ()), (lambda env: config.route(dict(config.CLAUDE, mode="signed-in"), env, True), ()),
-            (lambda env: config.route(cloud, dict(env, **foundry), True), ()), (lambda env: config.destination(cloud, dict(env, **foundry)), ()),
-        )
         for env, name in (
             ({"CLAUDE_CONFIG_DIR": "cfg", "HOME": self.home}, "CLAUDE_CONFIG_DIR"), ({"CLAUDE_CONFIG_DIR": "./cfg"}, "CLAUDE_CONFIG_DIR"),
             ({"CLAUDE_CONFIG_DIR": "~/cfg", "HOME": self.home}, "CLAUDE_CONFIG_DIR"), ({"CLAUDE_CONFIG_DIR": " "}, "CLAUDE_CONFIG_DIR"),
             ({"HOME": "home"}, "HOME"), ({"HOME": "~"}, "HOME"), ({"CLAUDE_CONFIG_DIR": "", "HOME": "home"}, "HOME"),
             ({"CLAUDE_CONFIG_DIR": folder, "HOME": "home"}, "HOME"),  # Claude Code keeps more there than its settings
         ):
-            for call, given in calls:
-                error = self.assertRaisesCode("config_invalid", call, env, *given)
+            for call in (config.claude_dir, config.claude_env):
+                error = self.assertRaisesCode("config_invalid", call, env)
                 self.assertEqual(error.exit, 78)
                 self.assertIn(name + " has to be an absolute path", str(error), env)
         with mock.patch.object(config, "account_home", return_value=account):
@@ -145,26 +77,56 @@ class Route(TempCase):
             ):
                 self.assertEqual(config.claude_dir(env), expected, env)
 
-    def test_it_is_refused_before_anything_else_is_asked(self):
-        """Not that nobody is there, nor that a key is missing: whoever settles that would only come upon this then."""
-        for env in ({"CLAUDE_CONFIG_DIR": "cfg", "CI": "true"}, {"HOME": "home", "ANTHROPIC_AUTH_TOKEN": "t"}):
-            for mode in ("signed-in", "api"):
-                self.assertRaisesCode("config_invalid", config.route, dict(config.CLAUDE, mode=mode), env, False)
-
-    def test_a_subscription_is_for_somebody_who_is_there(self):
-        self.assertRaisesCode("attended_required", self.route, "signed-in", {"CI": "true"}, attended=True)
-        self.assertRaisesCode("attended_required", self.route, "signed-in", terminal=False)
-        self.route("signed-in", terminal=False, attended=True)
-        self.route("signed-in", {"CI": "false"})
-        self.route("api", {"ANTHROPIC_API_KEY": "k", "GITHUB_ACTIONS": "true"}, terminal=False)
+    def test_what_a_receipt_calls_the_place(self):
+        wanted = schema.load("receipt.schema.json")["$defs"]["destination"]["pattern"]
+        for backend, env, expected in (
+            ("claude", {"ANTHROPIC_API_KEY": "k"}, "anthropic:api"), ("claude", {}, "anthropic:signed-in"), ("claude", {"ANTHROPIC_API_KEY": ""}, "anthropic:signed-in"),
+            ("claude", {"ANTHROPIC_BASE_URL": "https://gate.example.com"}, "gateway:gate.example.com"),
+            ("claude", {"ANTHROPIC_BASE_URL": "https://user:secret@gate.example.com:8443/v1"}, "gateway:gate.example.com:8443"),
+            ("claude", {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}, "anthropic:signed-in"),
+            ("claude", {"ANTHROPIC_BASE_URL": "http://llm_gateway:4000"}, "gateway:llm-gateway:4000"),
+            ("claude", {"ANTHROPIC_BASE_URL": "http://[::1]:badport"}, "gateway:unknown"),
+            ("claude", {"CLAUDE_CODE_USE_BEDROCK": "1"}, "cloud:bedrock"),
+            ("claude", {"CLAUDE_CODE_USE_BEDROCK": "on"}, "cloud:bedrock"),
+            ("claude", {"CLAUDE_CODE_USE_VERTEX": "true"}, "cloud:vertex"),
+            ("claude", {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "my-res"}, "cloud:foundry:my-res"),
+            ("claude", {"CLAUDE_CODE_USE_FOUNDRY": "1"}, "cloud:foundry"),
+            ("claude", {"OPENAI_API_KEY": "k"}, "anthropic:signed-in"),
+            ("codex", {"OPENAI_API_KEY": "k"}, "openai:api"), ("codex", {}, "openai:signed-in"),
+            ("codex", {"OPENAI_BASE_URL": "https://proxy.example.com/v1"}, "gateway:proxy.example.com"),
+            ("codex", {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "k"}, "openai:api"),
+        ):
+            self.assertEqual(config.destination_for(backend, env), expected, (backend, env))
+            self.assertRegex(expected, wanted)
 
 
 class Files(TempCase):
-    def test_the_settings_with_their_defaults(self):
-        self.settings()
+    def test_nobody_has_to_set_anything(self):
         found = config.load_user_config()
-        self.assertEqual((found["claude"]["mode"], found["claude"]["max_budget_usd"], found["host"], found["review"]["run_cap"]),
-                         ("signed-in", 30, {"enabled": True, "family": "gemini"}, 16))
+        self.assertEqual(found["claude"], {"model": None, "effort": "xhigh", "max_budget_usd": None, "timeout_sec": 2700, "effort_chosen": False})
+        self.assertEqual(found["codex"], {"enabled": True, "model": None, "effort": "xhigh", "timeout_sec": 2700, "effort_chosen": False})
+        self.assertEqual((found["host"], found["review"]["run_cap"], found["host_aliases"]), ({"enabled": True, "family": "gemini"}, 16, {}))
+        for nearly_none in ({"schema_version": 1}, {"schema_version": 1, "backends": {}}, {"schema_version": 1, "backends": {"claude": {}}}):
+            self.put(os.path.join(self.config, "config.json"), json.dumps(nearly_none), 0o600)
+            self.assertEqual(config.load_user_config(), found, nearly_none)
+
+    def test_what_is_set_counts(self):
+        self.settings(dict(CONFIG, host={"enabled": False}, host_aliases={"git-work": "git.example.com"}), model="opus", effort="high", max_budget_usd=5)
+        found = config.load_user_config()
+        self.assertEqual(found["claude"], {"model": "opus", "effort": "high", "max_budget_usd": 5, "timeout_sec": 60, "effort_chosen": True})
+        self.assertEqual((found["host"], found["host_aliases"]), ({"enabled": False, "family": "gemini"}, {"git-work": "git.example.com"}))
+
+    def test_a_file_from_before_v2_is_still_one(self):
+        """What it says of signing in, of who is there and of where code may go is let be; the rest of it counts as before."""
+        self.put(os.path.join(self.config, "config.json"), json.dumps(OLD), 0o600)
+        found = config.load_user_config()
+        self.assertEqual((found["claude"]["max_budget_usd"], found["codex"]["timeout_sec"]), (7, 3000))
+        self.assertEqual(set(found), {"claude", "codex", "host", "review", "host_aliases"})
+        for backend in ("claude", "codex"):
+            self.assertFalse({"mode", "attended", "gateway_base_url", "cloud_provider", "trusted_repo_roots"} & set(found[backend]), backend)
+        for claude in ({"mode": "api"}, {"mode": "signed-in", "attended": False}, {"mode": "cloud", "cloud_provider": "bedrock"}):
+            self.settings(**claude)
+            self.assertEqual(config.load_user_config()["claude"]["timeout_sec"], 60, claude)
 
     def test_the_cap_that_the_user_sets(self):
         for cap, fits in ((1, True), (100, True), (0, False), (101, False)):
@@ -191,28 +153,11 @@ class Files(TempCase):
             for value in ("", "0", "-1", "1.5", " 2", "2\n", "x", "\u0662"):
                 self.assertIn(name, str(self.assertRaisesCode("usage", config.review_limits, claude, None, {name: value})), repr(value))
 
-    def test_without_any(self):
-        error = self.assertRaisesCode("config_missing", config.load_user_config)
-        example = json.loads(str(error).partition("for example: ")[2])
-        self.settings(example)
-        self.assertEqual(config.load_user_config()["claude"]["mode"], "signed-in")
-        os.unlink(os.path.join(self.config, "config.json"))
-        self.assertIsNone(config.load_user_config(needed=False)["claude"])
-
     def test_wrong_ones(self):
-        for value in ("{", "[]", json.dumps(dict(CONFIG, more=1)), json.dumps(dict(CONFIG, schema_version=2)), '{"schema_version":1,"schema_version":1}'):
+        for value in ("{", "[]", json.dumps(dict(CONFIG, more=1)), json.dumps(dict(CONFIG, schema_version=2)), '{"schema_version":1,"schema_version":1}',
+                      '{"schema_version":1,"backends":{"claude":{"more":1}}}'):
             self.put(os.path.join(self.config, "config.json"), value, 0o600)
             self.assertRaisesCode("config_invalid", config.load_user_config)
-        for claude in ({"mode": "gateway"}, {"gateway_base_url": GATEWAY}, {"mode": "cloud"}, {"cloud_provider": "vertex"},
-                       {"mode": "gateway", "gateway_base_url": "http://g.example"}, {"mode": "gateway", "gateway_base_url": "https://u:p@g.example"}):
-            self.settings(**claude)
-            self.assertRaisesCode("config_invalid", config.load_user_config)
-        for url in ("https://?v=1", "https://#x", "https://", "https:///v1", "https://:8443/", "https://g.example:port/", "https://g.example:0", "https://@g.example",
-                    "https://[::1", "HTTPS://g.example"):
-            self.settings(mode="gateway", gateway_base_url=url)
-            self.assertEqual(self.assertRaisesCode("config_invalid", config.load_user_config).exit, 78, url)
-        self.settings(mode="gateway", gateway_base_url="https://g.example/v1?x=a@b")
-        config.load_user_config()
         os.chmod(self.settings(), 0o666)
         self.assertRaisesCode("config_invalid", config.load_user_config)
 
@@ -234,85 +179,32 @@ class Files(TempCase):
         ):
             self.assertRaisesCode("repo_config_invalid", config.load_repo_config, ("oid", text))
 
-    def test_a_trusted_root_is_compared_as_it_really_is(self):
-        root = os.path.join(self.tmp, "real")
-        os.mkdir(root)
-        os.symlink(root, os.path.join(self.tmp, "link"))
-        self.assertTrue(config.is_trusted({"trusted_repo_roots": [os.path.join(self.tmp, "link")]}, root))
-        self.assertFalse(config.is_trusted({"trusted_repo_roots": [self.tmp]}, root))
-
     def test_a_directory_in_the_place_of_the_settings(self):
         os.mkdir(os.path.join(self.config, "config.json"))
         self.assertRaisesCode("config_invalid", config.load_user_config)
 
+    def test_broken_symlink_config_fails_closed(self):
+        os.symlink(os.path.join(self.tmp, "missing-config.json"), os.path.join(self.config, "config.json"))
+        self.assertRaisesCode("config_invalid", config.load_user_config)
 
-class Prefixes(TempCase):
-    """An entry of trusted_repo_roots like /work/**, which names every repository below a directory."""
+    def test_broken_symlink_config_dir_fails_closed(self):
+        dangling_dir = os.path.join(self.tmp, "dangling-cfg")
+        os.symlink(os.path.join(self.tmp, "nonexistent-dotfiles"), dangling_dir)
+        with environment(AHOO_SWARM_CONFIG_DIR=dangling_dir):
+            self.assertRaisesCode("config_invalid", config.load_user_config)
 
-    def at(self, *names):
-        return os.path.join(self.tmp, *names)
-
-    def trusts(self, entry, *roots, backend="claude"):
-        """Whether an entry names a worktree and its repository, given by their places below the directory of the test."""
-        settings = {"trusted_repo_roots": [entry], "codex": {"trusted_repo_roots": [entry]}}
-        return config.is_trusted(settings, *map(self.at, roots), backend=backend)
-
-    def test_what_lies_below(self):
-        for root, expected in (("work/app", True), ("work/team/deep/app", True), ("work", True), ("work2", False), ("work2/app", False), ("else/app", False)):
-            self.assertIs(self.trusts(self.at("work", "**"), root, root), expected, root)
-
-    def test_only_two_stars_at_the_end_make_one(self):
-        for entry in ("work/", "work", "work/*", "work/**/", "work/**/app", "work**"):
-            self.assertFalse(self.trusts(self.at(entry), "work/app", "work/app"), entry)
-        self.assertTrue(self.trusts(self.at("work/"), "work", "work"), "that names the one place, as before")
-
-    def test_the_repository_counts_and_not_the_worktree(self):
-        below = self.at("work", "**")
-        self.assertTrue(self.trusts(below, "else/tree", "work/app"), "a worktree of a repository there")
-        self.assertFalse(self.trusts(below, "work/tree", "else/app"), "somebody else's repository with a worktree there")
-        self.assertTrue(self.trusts(self.at("work/tree"), "work/tree", "else/app"), "but a worktree can be named by itself")
-
-    def test_links_are_followed(self):
-        os.makedirs(self.at("work", "app"))
-        os.symlink(self.at("work"), self.at("link"))
-        os.makedirs(self.at("else", "app"))
-        os.symlink(self.at("else", "app"), self.at("work", "way-out"))
-        self.assertTrue(self.trusts(self.at("link", "**"), "work/app", "work/app"))
-        self.assertTrue(self.trusts(self.at("work", "**"), "link/app", "link/app"))
-        self.assertFalse(self.trusts(self.at("work", "**"), "work/way-out", "work/way-out"))
-
-    def test_codex_takes_none(self):
-        self.assertFalse(self.trusts(self.at("work", "**"), "work/app", "work/app", backend="codex"))
-        self.assertTrue(self.trusts(self.at("work/app"), "work/app", "work/app", backend="codex"))
-
-    def test_one_that_is_too_wide(self):
-        home = base.account_home()
-        os.symlink(home, self.at("home-link"))
-        os.symlink("/", self.at("root-link"))
-        for wide in ("/**", "//**", home + "/**", home + "//**", os.path.join(home, "x", "..") + "/**", os.path.dirname(home) + "/**",
-                     self.at("home-link", "**"), self.at("root-link", "**")):
-            for entries in ([wide], [self.at("work", "**"), wide]):
-                self.settings(dict(CONFIG, trusted_repo_roots=entries))
-                for needed in (True, False):
-                    self.assertIn(wide, str(self.assertRaisesCode("config_invalid", config.load_user_config, needed)))
-            self.assertRaisesCode("config_invalid", config.is_trusted, {"trusted_repo_roots": [wide]}, self.at("work/app"))
-        fine = [os.path.join(home, "no-such-place", "**"), self.at("work", "**"), home]
-        self.settings(dict(CONFIG, trusted_repo_roots=fine))
-        self.assertEqual(config.load_user_config()["trusted_repo_roots"], fine)
-
-    def test_the_last_word_of_the_user_counts_for_more(self):
-        app = self.at("work/app")
-        named, unnamed = {"trusted_repo_roots": [self.at("work", "**")]}, {"trusted_repo_roots": []}
-        for word, settings, expected in (("granted", unnamed, True), (None, unnamed, False), ("revoked", unnamed, False),
-                                         ("granted", named, True), (None, named, True), ("revoked", named, False)):
-            self.assertIs(config.is_allowed(settings, (app, app), word), expected, (word, settings))
-            if expected:
-                config.check_consent(settings, (app, app), word, "anthropic:api")
-            else:
-                error = self.assertRaisesCode("consent_required", config.check_consent, settings, (app, app), word, "anthropic:api")
-                self.assertEqual("taken back" in str(error), word == "revoked")
-        for word, expected in ((None, True), ("revoked", False)):
-            self.assertIs(config.is_allowed({"codex": {"trusted_repo_roots": [app]}}, (app, app), word, "codex"), expected)
+    def test_safe_path_strips_agents_from_shared_system_dir(self):
+        from _support import _safe_path
+        from ahoo_swarm import proc
+        mixed = os.path.join(self.tmp, "sysbin")
+        os.mkdir(mixed)
+        for name in ("git", "sh", "sleep", "cat", "claude", "codex"):
+            self.put(os.path.join(mixed, name), "#!/bin/sh\n", 0o755)
+        out = _safe_path(mixed, self.tmp)
+        for kept in ("git", "sh", "sleep", "cat"):
+            self.assertIsNotNone(proc.find_binary(kept, {"PATH": out}), kept)
+        self.assertIsNone(proc.find_binary("claude", {"PATH": out}))
+        self.assertIsNone(proc.find_binary("codex", {"PATH": out}))
 
 
 if __name__ == "__main__":

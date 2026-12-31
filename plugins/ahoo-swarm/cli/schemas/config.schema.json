@@ -1,8 +1,8 @@
 {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"AhooSwarmConfig","type":"object","additionalProperties":false,
-"required":["schema_version","backends"],"properties":{
+"required":["schema_version"],"properties":{
  "schema_version":{"const":1},
- "backends":{"type":"object","additionalProperties":false,"required":["claude"],"properties":{
-  "claude":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{
+ "backends":{"type":"object","additionalProperties":false,"properties":{
+  "claude":{"type":"object","additionalProperties":false,"properties":{
    "mode":{"type":"string","enum":["api","signed-in","gateway","cloud"]},
    "attended":{"type":"boolean"},
    "gateway_base_url":{"type":"string","pattern":"^https://[^/@\\s?#]+"},

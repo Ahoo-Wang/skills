@@ -97,7 +97,8 @@ def review():
         handle.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ), "prompt": prompt, "cwd": os.getcwd()}) + "\n")
     if SAID.get("stderr_bytes"):
         sys.stderr.write("e" * SAID["stderr_bytes"])
-    emit({"type": "system", "subtype": "init", "cwd": os.getcwd(), "tools": ["Glob", "Grep", "Read", "StructuredOutput"], "mcp_servers": [], "model": MODEL})
+    emit(dict({"type": "system", "subtype": "init", "cwd": os.getcwd(), "tools": ["Glob", "Grep", "Read", "StructuredOutput"], "mcp_servers": [], "model": MODEL},
+              **({"effort": SAID["effort"]} if "effort" in SAID else {})))
     speak("msg_first", {"type": "text", "text": "I look."})
     with open("index.json", encoding="utf-8") as handle:
         index = json.load(handle)

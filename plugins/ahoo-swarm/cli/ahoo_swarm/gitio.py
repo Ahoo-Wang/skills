@@ -33,9 +33,6 @@ class Repo(NamedTuple):
     git_dir: str
     common_dir: str
 
-    def trust_roots(self) -> tuple:  # a bare repository is a place of its own, and what lies around it is not
-        return self.root, os.path.dirname(self.common_dir) if os.path.basename(self.common_dir) == ".git" else self.common_dir
-
 
 class RawChange(NamedTuple):
     path: str
@@ -377,14 +374,21 @@ class Blobs:
         self.child.stdout.close()
         self.child.wait()
 
-    def read(self, oid: str) -> bytes:
+    def read(self, oid: str, limit: int | None = None) -> bytes:
         self.child.stdin.write(oid.encode("ascii") + b"\n")
         self.child.stdin.flush()
         head = self.child.stdout.readline().split()
         if len(head) != 3:
             raise SwarmError("object_missing", "object %s is not here; this may be a partial clone" % oid)
-        data = self.child.stdout.read(int(head[2]))
-        self.child.stdout.read(1)
+        total = int(head[2])
+        take = total if limit is None else min(total, limit)
+        data = self.child.stdout.read(take)
+        left = total - take + 1
+        while left > 0:
+            chunk = self.child.stdout.read(min(left, 65536))
+            if not chunk:
+                break
+            left -= len(chunk)
         return data
 
 

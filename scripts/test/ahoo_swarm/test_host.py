@@ -137,6 +137,21 @@ class Family(TempCase):
                 self.assertRaisesCode("usage", review.host_family, None, usual, other)
         self.assertEqual(review.host_family("openai", "claude", None), "openai")
 
+    def test_a_run_counts_for_its_backend_unless_its_model_is_known_to_be_another(self):
+        """A gateway may name its models as it likes, so an unknown name says nothing. A known one of others gives no vote for either."""
+        for usual, model, family in (
+            ("claude", "claude-opus-5-6", "claude"), ("claude", "us.anthropic.claude-x", "claude"), ("claude", "my-custom-critic", "claude"), ("claude", None, "claude"),
+            ("claude", "openrouter/anthropic/claude-opus-5-6", "claude"),
+            ("claude", "gpt-6.3-astra", "other"), ("claude", "anthropic/gpt-5", "other"), ("claude", "gemini-3-pro", "other"),
+            ("openai", "gpt-6.3-astra", "openai"), ("openai", "openai/gpt-6.3-astra", "openai"), ("openai", "claude-opus-5-6", "other"),
+            ("openai", "openai/claude-sonnet-4-5", "other"), ("openai", "openai/deepseek-v4", "other"), ("openai", "openai.claude-sonnet-4-5", "other"),
+            ("openai", "Qwen/QwQ-32B", "other"), ("claude", "Qwen/QwQ-32B", "other"), ("openai", "mistralai/codestral-2508", "other"),
+        ):
+            self.assertEqual(review.family_of(usual, model), family, (usual, model))
+        self.assertEqual(review.host_family("openai", "gemini", "openai/deepseek-v4"), "other")
+        self.assertEqual(review.host_family(None, "gemini", "Qwen/QwQ-32B"), "other")
+        self.assertRaisesCode("usage", review.host_family, "openai", "gemini", "openai/claude-sonnet-4-5")
+
     def test_nobody_is_taken_for_the_usual_one_without_a_word(self):
         for usual in ("gemini", "claude", "openai"):
             error = self.assertRaisesCode("usage", review.host_family, None, usual, None)
@@ -186,6 +201,21 @@ class Host(RepoCase):
         self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"]), ("approved", 1))
         self.assertIn("warning: approved with 1 material coverage gap(s); verify will hold until resolved or waived", ran.err)
         self.assertIn("coverage_gap: the approval says nothing about: the build", self.ok("verify", code=20).out)
+
+    def test_a_picture_and_a_long_line_of_prose_hold_nobody_up(self):
+        """Nobody has to name the picture, which nobody can read. The prose is there, so that is another matter."""
+        self.commit("more", {"assets/logo.png": b"\x89PNG\r\n\x1a\n" + b"\0" * 32, "docs/guide.md": "word " * 600 + "\n", "src/cjk.py": "# %s\n" % ("\u5b57" * 700)})
+        read = ["docs/guide.md", "src/app.py", "src/b.py", "src/cjk.py"]
+        self.export()
+        self.assertEqual(self.bring(code=70, files=read[1:]).error, "unread_files")
+        self.export()
+        self.assertEqual(self.bring(files=read).done["outcome"], "approved")
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["coverage"], {"changed": 5, "covered": 4, "unread": [], "not_checkable": []})
+        self.ok("verify")
+        self.commit("tool", {"assets/tool.png": b"\x7fELF" + b"\0" * 32})
+        self.export()
+        self.bring()
+        self.assertIn("coverage_gap: the approval says nothing about: assets/tool.png (binary)", self.ok("verify", code=20).out)
 
     def test_the_critic_finds_what_goes_along(self):
         """It can read files and list no directory, so index.json names them, and it is told to begin with them."""

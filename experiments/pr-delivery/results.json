@@ -96,5 +96,12 @@
     "change": "owner",
     "why": "Follow the end of local claims: step 9 of ship-gate.sh is only the queue of open PRs that touch the same files, skipped under --local-only, and claim-check.py with its answers claim_conflict and claim_unreadable is gone. SKILL.md says so, and that a slice contract stays with the branch that it names, so that missing_contract is about a contract of this branch that was deleted or given to another one and a renamed branch needs its own slice-init; it names material_unchecked where the receipt is checked, and runway.md keeps overlapping lanes parked with their work committed instead of asking for a claim.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/59"
+  },
+  {
+    "date": "2026-12-30",
+    "skill": "b21c61a0425d",
+    "change": "owner",
+    "why": "Have ship-gate.sh say what to do instead of starting another review. When it rejects a receipt as unbound, unrecorded, or synthetic although a recorded, sound review that nobody has waived has approved the tree of HEAD, a Next line on stderr names the receipt of that review, as long as its file is there and is not the one that was passed. After missing_gate_evidence a Next line says to mend the gates that are named above it, because another review of the tree changes nothing. Verdicts, exit codes, and events stay as they were. SKILL.md describes both lines, and has the fresh review after rework follow the rereview.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/70"
   }
 ]

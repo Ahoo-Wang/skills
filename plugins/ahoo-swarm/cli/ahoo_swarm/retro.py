@@ -313,15 +313,15 @@ def _one_backend_stats(bodies: list) -> dict:
     )
 
 
-def _backend_metrics(core: list) -> dict:
-    started_backend = {r["id"]: r["body"]["backend"] for r in core if r["kind"] == "started"}
+def _backend_metrics(core: list, all_core: list | None = None) -> dict:
+    started_backend = {r["id"]: r["body"]["backend"] for r in (all_core if all_core is not None else core) if r["kind"] == "started"}
     grouped: dict = {}
     for r in core:
         if r["kind"] != "review":
             continue
         b = r["body"]
-        name = started_backend.get(b["run_id"]) or ("host" if b["source"] == "host" else ("codex" if b["family"] == "openai" else "claude"))
-        grouped.setdefault(name, []).append(b)
+        fallback = "host" if b["source"] == "host" else ("codex" if b["family"] == "openai" or b.get("read_evidence") == "shell_heuristic" else "claude")
+        grouped.setdefault(started_backend.get(b["run_id"]) or fallback, []).append(b)
     return {name: _one_backend_stats(bodies) for name, bodies in sorted(grouped.items())}
 
 
@@ -382,7 +382,6 @@ def _safety_alerts(window: list, corrupt_count: int, escaped_defects: int = 0) -
         ("model_mismatch", sum(1 for r in window if "model_mismatch" in r["body"].get("reasons", ()))),
         ("model_unconfirmed", sum(1 for r in window if "model_unconfirmed" in r["body"].get("reasons", ()))),
         ("effort_mismatch", sum(1 for r in window if "effort_mismatch" in r["body"].get("reasons", ()))),
-        ("routing_conflict", sum(1 for r in window if "routing_conflict" in r["body"].get("reasons", ()))),
         ("corrupt_receipt", corrupt_count),
         ("gate_mutated_tree", sum(1 for r in window if r["kind"] == "gate" and r["body"].get("outcome") == "mutated")),
         ("scope_violated", sum(1 for r in window if r["kind"] == "implement" and r["body"].get("scope_violated") is True)),
@@ -466,7 +465,6 @@ def _recommendations(anomalies: list) -> list:
         "scope_violated": "Tighten implement --contract allowed_paths/forbidden_paths and inspect violating_paths before continuing.",
         "isolation_violation": "Inspect run logs immediately and halt affected backend until tool/sandbox isolation is verified.",
         "cleanup_unconfirmed": "Find and end what a run has left behind; only then inspect the worktree and pass `swarm.py implement --recover-crashed`.",
-        "routing_conflict": "Run `swarm.py doctor --live` and align the provider/base_url settings of the backend with config.json.",
         "backend_failed": "Run `swarm.py doctor --live` for login and quota, and inspect the logs of the failed runs before retrying.",
         "invalid_run": "Settle the named reasons before running again: an invalid run approves nothing, however little it cost.",
         "timeout_waste_pct": "Investigate timed-out runs in logs and avoid undersized tasks/timeouts that burn tokens without a result.",
@@ -549,7 +547,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     synced_only = ({raw["synced_repo_id"]} if opts.all_repos and opts.sync and raw.get("synced_repo_id") else None)
     delivery = _delivery_metrics(deliv, now, known_open=known_open, synced_only=synced_only)
     spend = _spend_metrics(core, delivery["merged_prs"], cost_map)
-    backends_stats = _backend_metrics(core)
+    backends_stats = _backend_metrics(core, core_all)
     timeout_rate, stages = _stage_metrics(core)
     convergence = _convergence_metrics(core, deliv, delivery["open_pr_overlap_rate"])
     window = _union_window(core_all, now)
