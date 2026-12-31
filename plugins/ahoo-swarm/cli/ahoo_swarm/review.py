@@ -503,16 +503,37 @@ def host_family(given: str | None, usual: str, model: str | None) -> str:
     return given or usual
 
 
+def _meant(name: str, known: set, by_nfc: dict) -> set:
+    """The changed files that a name may stand for: the one that is spelled just so, or else each that differs from it in normalization
+    alone. Then nothing says either whether a files/ in front is that of the snapshot, so both readings count."""
+    path = _repository_path(name, known)
+    if path in known:
+        return {path}
+    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
+    return {match for spelling in (path, inner) for match in by_nfc.get(unicodedata.normalize("NFC", spelling), ())}
+
+
 def _named_files(report: dict, known: set) -> set:
-    """The changed files that a report names, in NFC. A path that the change does not have is refused before anything is recorded, so that
-    a slip does not use up the run. Only such paths are told: whoever hears what else is missing could add it without having read it."""
-    usual = {unicodedata.normalize("NFC", path) for path in known}
-    named = {_repository_path(unicodedata.normalize("NFC", name), usual): name for name in report["reviewed_files"]}
-    unknown = sorted(name for path, name in named.items() if path not in usual)
+    """The changed files that a report names, as git spells them: two that only look the same are two. A name that fits none of them, or
+    more than one, is refused before anything is recorded, so that a slip does not use up the run. Only such names are told: whoever hears
+    what else is missing could add it without having read it."""
+    by_nfc: dict = {}
+    for path in known:
+        by_nfc.setdefault(unicodedata.normalize("NFC", path), []).append(path)
+    resolved, unknown, ambiguous, wrong = set(), set(), set(), []
+    for name in report["reviewed_files"]:
+        meant = _meant(name, known, by_nfc)
+        if len(meant) == 1:
+            resolved |= meant
+        else:
+            (ambiguous if meant else unknown).add(name)
     if unknown:
-        raise SwarmError("usage", "reviewed_files names what the change does not have: %s; nothing was recorded, so correct the report "
-                         "and import it again" % ", ".join(map(repr, unknown)))
-    return set(named)
+        wrong.append("names what the change does not have: " + ", ".join(map(repr, sorted(unknown))))
+    if ambiguous:  # in ASCII, because on a screen it looks like each of them
+        wrong.append("leaves open which of several changed files is meant by: " + ", ".join(map(ascii, sorted(ambiguous))))
+    if wrong:
+        raise SwarmError("usage", "reviewed_files %s; nothing was recorded, so correct the report and import it again" % " and ".join(wrong))
+    return resolved
 
 
 def import_report(place: Place, path: str, run_id: str | None, family: str, model: str | None) -> Done:
@@ -528,7 +549,7 @@ def import_report(place: Place, path: str, run_id: str | None, family: str, mode
     if index.token != report["view_token"] or {change.path for change in index.changed} != known:
         raise SwarmError("usage", "the snapshot in %s is not the one of run %s any more" % (index.root, run_id))
     named = _named_files(report, known)
-    coverage = backends.coverage_of(index.changed, lambda change: unicodedata.normalize("NFC", change.path) in named)
+    coverage = backends.coverage_of(index.changed, lambda change: change.path in named)
     unread = coverage["unread"]
     problems = [("unread_files", "the report does not name: %s" % ", ".join(unread))] if unread else []
     outcome, report, findings = _judge(problems, report, run_id, tuple(body["prior_uids"]), known)

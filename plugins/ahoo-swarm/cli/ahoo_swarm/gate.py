@@ -2,9 +2,11 @@ from __future__ import annotations
 # Runs a gate that the target branch or the user declares, on exactly the tree of HEAD or on the merge with the target, and
 # writes down what came of it. The change decides neither what is run nor what the output says.
 
+import contextlib
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -161,6 +163,33 @@ def _merge(clone: str, subject: dict) -> tuple | None:
     return commit, tree
 
 
+def _unlock(place: str) -> bool:
+    """Give the user all rights over a directory of theirs, and say whether they lacked any. A link is not followed, and a file stays as it
+    is: its own rights keep nobody from deleting it, and under another name it may lie elsewhere as well."""
+    info = os.lstat(place)
+    is_shut = stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and (info.st_mode & 0o700) != 0o700
+    if is_shut:
+        os.chmod(place, 0o700)
+    return is_shut
+
+
+def _wipe(folder: str) -> None:
+    """Delete a directory that was made here, also where a gate has left parts of it read-only. What stays all the same is told and
+    raises nothing, so that neither the result of the gate nor the next directory is lost over it."""
+    def again(func, path, _) -> None:
+        """Once more, when a directory was in the way: this one, or the one that it lies in."""
+        with contextlib.suppress(OSError):
+            places = [path] if path == folder else [os.path.dirname(path), path]
+            if any([_unlock(place) for place in places]):  # a list, so that both are looked at
+                # What could not even be opened still has all that lies in it. That ends: each round has unlocked another directory.
+                func(path) if func in (os.unlink, os.rmdir) else shutil.rmtree(path, onerror=again)
+
+    with contextlib.suppress(OSError, RecursionError):
+        shutil.rmtree(folder, onerror=again)
+    if os.path.lexists(folder):
+        say("ahoo-swarm: warning: could not remove temporary directory %s" % folder)
+
+
 def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_path: str) -> Tested:
     """In a clone that borrows the objects of the repository, so that nothing is written there. Temporary files of the gate get a
     directory of their own beside it: in the clone they would count as a change, and in that of the user other runs would meet them."""
@@ -175,7 +204,7 @@ def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_p
         return _run(argv, clone, *merged, seconds, log_path, extra) if merged else Tested("conflict", None)
     finally:
         for folder in folders:
-            shutil.rmtree(folder, ignore_errors=True)
+            _wipe(folder)
 
 
 def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> tuple:

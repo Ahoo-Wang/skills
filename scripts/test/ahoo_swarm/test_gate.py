@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import DONE, REASON, REPO_ID, RepoCase, tree_hash
+from _support import DONE, REASON, REPO_ID, RepoCase, TempCase, tree_hash
 
 from ahoo_swarm import cli, gate, proc
 
@@ -346,6 +346,19 @@ class OnTheMerge(GateCase):
             self.assertNotEqual(places[0], os.path.dirname(clone))
             self.assertEqual(os.listdir(outer), [], ending)
 
+    def test_what_it_leaves_read_only_goes_as_well(self):
+        """As the caches of some tools are. In the clone only what git ignores may be left at all."""
+        body = self.gate("\n".join((
+            'echo "scratch=$TMPDIR"; echo "clone=$(pwd)"', 'for place in "$TMPDIR/cache" ignored; do',
+            '  mkdir -p "$place/deep/down" && echo x > "$place/file.txt" && echo x > "$place/deep/down/file.txt" || exit 9',
+            '  chmod 0555 "$place/deep/down" "$place/deep" "$place" || exit 9', "done", "exit 0")), "--id", "unit", "--merged")
+        self.assertEqual((body["scope"], body["outcome"]), ("merged", "passed"), str(self.ran))
+        for name in ("scratch", "clone"):
+            [place] = re.findall(r"^\| %s=(.*)$" % name, self.ran.err, re.MULTILINE)
+            self.assertFalse(os.path.lexists(place), place)
+        self.assertEqual(os.listdir(os.environ["TMPDIR"]), [])
+        self.assertNotIn("could not remove", self.ran.err)
+
     def test_a_program_of_the_repository(self):
         os.chmod(os.path.join(self.repo, "gate.sh"), 0o755)
         self.commit("run")
@@ -362,6 +375,37 @@ class OnTheMerge(GateCase):
         self.assertEqual((self.ran.error, body["outcome"], body["tested_tree"], body["log_path"]), ("merge_conflict", "conflict", None, None))
         self.assertIn("src/app.py", self.ran.err)
         self.assertEqual(os.listdir(os.environ["TMPDIR"]), [], "nothing is left of what was made for it")
+
+
+class Wipe(TempCase):
+    """How a directory goes that a gate has worked in."""
+
+    def test_what_cannot_be_opened_goes_and_what_lies_elsewhere_stays_as_it_is(self):
+        """A link leads away, and a file may have another name in a cache of the user: the rights of neither are touched."""
+        folder, outside = os.path.join(self.tmp, "folder"), os.path.join(self.tmp, "outside")
+        kept, shut = self.put("outside/kept.txt", "x\n", 0o444), os.path.join(folder, "shut")
+        inner = os.path.join(shut, "inner")
+        os.makedirs(inner)
+        os.symlink(outside, os.path.join(inner, "link"))
+        os.link(kept, os.path.join(inner, "kept.txt"))
+        for place, mode in ((outside, 0o555), (inner, 0o555), (shut, 0), (folder, 0)):
+            os.chmod(place, mode)
+        self.addCleanup(os.chmod, outside, 0o700)
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            gate._wipe(folder)
+        self.assertEqual((os.path.lexists(folder), out.getvalue()), (False, ""))
+        self.assertEqual([stat.S_IMODE(os.stat(path).st_mode) for path in (outside, kept)], [0o555, 0o444])
+        self.assertEqual(os.listdir(outside), ["kept.txt"])
+
+    def test_what_stays_is_told_and_raises_nothing(self):
+        """So the next directory has its turn, and the gate keeps its result."""
+        folder, out = os.path.join(self.tmp, "folder"), io.StringIO()
+        os.mkdir(folder)
+        for error in (PermissionError, RecursionError):
+            with mock.patch.object(gate.shutil, "rmtree", side_effect=error), contextlib.redirect_stderr(out):
+                gate._wipe(folder)
+        self.assertEqual(out.getvalue(), ("ahoo-swarm: warning: could not remove temporary directory %s\n" % folder) * 2)
 
 
 class OfTheUser(RepoCase):

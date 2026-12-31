@@ -60,7 +60,7 @@ class NamedFiles(TempCase):
         for known in (composed, apart):
             for name in (composed, apart):
                 for before in ("", "./", "files/", "base/", "./files/"):
-                    self.assertEqual(review._named_files({"reviewed_files": [before + name, "src/a.py"]}, {known, "src/a.py"}), {composed, "src/a.py"}, (known, before + name))
+                    self.assertEqual(review._named_files({"reviewed_files": [before + name, "src/a.py"]}, {known, "src/a.py"}), {known, "src/a.py"}, (known, before + name))
         self.assertEqual(review._named_files({"reviewed_files": ["files/a.py"]}, {"files/a.py", "a.py"}), {"files/a.py"}, "the repository may have such a directory")
         self.assertEqual(review._named_files({"reviewed_files": []}, {"src/a.py"}), set(), "what is missing is not for here")
 
@@ -70,6 +70,36 @@ class NamedFiles(TempCase):
         self.assertIn("does not have: 'diffs/0001.patch', 'files/z.py', 'src/A.py', 'x\\nahoo-swarm: approved'; nothing was recorded", said)
         for path in ("src/a.py", "src/b.py"):
             self.assertNotIn(path, said)
+
+    def test_each_spelling_of_what_is_unknown_is_told(self):
+        given = {"reviewed_files": ["src/a.py", "README.md", "./README.md", "files/README.md", "README.md"]}
+        said = str(self.assertRaisesCode("usage", review._named_files, given, {"src/a.py"}))
+        self.assertIn("does not have: './README.md', 'README.md', 'files/README.md'; nothing was recorded", said)
+
+    def test_two_files_that_look_the_same_are_two(self):
+        """Git keeps both, so what a report says of one says nothing of the other, and a name that fits both says nothing at all."""
+        ring, angstrom, apart = "src/\u00c5.py", "src/\u212b.py", "src/A\u030a.py"
+        self.assertEqual({unicodedata.normalize("NFC", path) for path in (ring, angstrom, apart)}, {ring})
+        for before in ("", "./", "files/", "base/", "./files/"):
+            for name in (ring, angstrom):
+                self.assertEqual(review._named_files({"reviewed_files": [before + name]}, {ring, angstrom}), {name}, before)
+            for others in ([], [ring], [ring, angstrom]):
+                said = str(self.assertRaisesCode("usage", review._named_files, {"reviewed_files": [*others, before + apart]}, {ring, angstrom}))
+                self.assertIn("reviewed_files leaves open which of several changed files is meant by: %s; nothing was recorded" % ascii(before + apart), said)
+                self.assertNotIn(ring, said)
+                self.assertNotIn(angstrom, said)
+        said = str(self.assertRaisesCode("usage", review._named_files, {"reviewed_files": [apart, "none.py"]}, {ring, angstrom, "src/b.py"}))
+        self.assertIn("names what the change does not have: 'none.py' and leaves open which of several changed files is meant by: 'src/A\\u030a.py'; ", said)
+        self.assertNotIn("src/b.py", said)
+
+    def test_a_directory_with_the_name_of_one_in_the_snapshot(self):
+        """What is spelled as git has it counts first. Only a name that is spelled in another way can be either of two."""
+        composed, apart = "src/caf\u00e9.py", "src/cafe\u0301.py"
+        known = {composed, "files/" + apart}
+        for name, meant in (("files/" + composed, composed), ("files/files/" + apart, "files/" + apart), ("files/" + apart, "files/" + apart),
+                            ("files/files/" + composed, "files/" + apart), (apart, composed)):
+            self.assertEqual(review._named_files({"reviewed_files": [name]}, known), {meant}, ascii(name))
+        self.assertRaisesCode("usage", review._named_files, {"reviewed_files": ["files/" + composed]}, {apart, "files/" + apart})
 
 
 class Family(TempCase):
@@ -242,6 +272,7 @@ class Host(RepoCase):
         for files, unknown in (
             (["src/app.py", "src/bb.py"], "'src/bb.py'"), (["src/app.py", "src/b.py", "README.md"], "'README.md'"),
             (["src/app.py", "src/b.py", "files/docs/a.md", "none.py"], "'files/docs/a.md', 'none.py'"),
+            (["src/app.py", "src/b.py", "README.md", "./README.md"], "'./README.md', 'README.md'"),
         ):
             ran = self.bring(code=64, files=files)
             self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("usage", "refused", None), files)
@@ -254,6 +285,42 @@ class Host(RepoCase):
         self.assertFalse(os.path.exists(self.view))
         self.assertEqual(len(self.receipts().of("review")), 1)
         self.ok("verify")
+
+    def commit_names(self, add, remove=()):
+        """A commit that adds and removes files, with their names just as they are spelled here. It goes past the worktree, because git on
+        a Mac may spell there in its own way."""
+        blob = self.git("hash-object", "-w", "--stdin", data=b"x\n")
+        rows = ["100644 %s\t%s\0" % (blob, path) for path in add] + ["0 %s\t%s\0" % ("0" * 40, path) for path in remove]
+        self.git("update-index", "-z", "--index-info", data="".join(rows).encode("utf-8"))
+        self.git("commit", "-q", "-m", "names")
+
+    def test_two_changed_files_that_look_the_same(self):
+        """One goes and the other comes, so that the snapshot can hold both. One name that fits either is no word about the two."""
+        ring, angstrom = "src/\u00c5.py", "src/\u212b.py"
+        self.commit_names(add=[ring])
+        self.publish()
+        self.commit_names(add=[angstrom], remove=[ring])
+        self.export()
+        before = tree_hash(self.state, self.view)
+        ran = self.bring(code=64, files=["files/src/A\u030a.py"])
+        self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("usage", "refused", None))
+        self.assertIn("leaves open which of several changed files is meant by: 'files/src/A\\u030a.py'; nothing was recorded", ran.err)
+        self.assertEqual(tree_hash(self.state, self.view), before)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"})
+        self.assertEqual(self.bring(files=["base/" + ring, "files/" + angstrom]).done["outcome"], "approved")
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["coverage"], {"changed": 2, "covered": 2, "unread": [], "not_checkable": []})
+        self.export()
+        self.assertEqual(self.bring(code=70, files=[ring]).error, "unread_files")
+        self.assertEqual(self.receipts().of("review")[-1]["body"]["coverage"]["unread"], [angstrom], "to name one is not to name the other")
+
+    def test_a_changed_file_below_a_directory_named_files(self):
+        """With files/ in front the first one looks like the second, and is not taken for it."""
+        composed, apart = "src/caf\u00e9.py", "files/src/cafe\u0301.py"
+        self.publish()
+        self.commit_names(add=[composed, apart])
+        self.export()
+        self.assertEqual(self.bring(files=["files/" + composed, "files/" + apart]).done["outcome"], "approved")
+        self.assertEqual(self.receipts().of("review")[0]["body"]["coverage"], {"changed": 2, "covered": 2, "unread": [], "not_checkable": []})
 
     def test_a_report_about_another_snapshot_is_told_so_first(self):
         """What such a one names says nothing about this change."""
