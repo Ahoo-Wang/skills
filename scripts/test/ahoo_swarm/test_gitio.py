@@ -63,26 +63,6 @@ class Identity(RepoCase):
         self.assertIn("empty_change:", ran.result()["repository"])
 
 
-class Roots(RepoCase):
-    """Where a repository lies, from wherever somebody looks at it."""
-
-    def roots(self, cwd):
-        return gitio.open_repo(cwd).trust_roots()
-
-    def test_a_repository_and_a_worktree_of_it(self):
-        tree = os.path.join(self.tmp, "tree")
-        self.git("worktree", "add", "-q", tree, "main")
-        self.assertEqual(self.roots(os.path.join(self.repo, "docs")), (self.repo, self.repo))
-        self.assertEqual(self.roots(tree), (tree, self.repo))
-
-    def test_a_worktree_of_a_bare_one(self):
-        """What lies around it is any directory of the user, with other repositories in it."""
-        bare, tree = os.path.join(self.tmp, "all", "app.git"), os.path.join(self.tmp, "tree")
-        self.git("clone", "-q", "--bare", self.repo, bare)
-        self.git("worktree", "add", "-q", tree, "main", cwd=bare)
-        self.assertEqual(self.roots(tree), (tree, bare))
-
-
 class Refused(RepoCase):
     def test_a_shallow_clone(self):
         shallow = os.path.join(self.tmp, "shallow")

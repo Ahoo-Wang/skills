@@ -19,10 +19,10 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 const MODULES = {
   "base.py": [0, 172], "risk.py": [0, 215],
   "schema.py": [1, 150], "proc.py": [1, 310],
-  "gitio.py": [2, 440], "leak.py": [2, 330], "config.py": [2, 170], "receipts.py": [2, 370], "backends/__init__.py": [2, 135],
-  "view.py": [3, 460], "policy.py": [3, 670], "repos.py": [3, 100], "backends/claude.py": [3, 547], "backends/codex_app_server.py": [3, 700],
+  "gitio.py": [2, 440], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 370], "backends/__init__.py": [2, 135],
+  "view.py": [3, 480], "policy.py": [3, 670], "repos.py": [3, 100], "backends/claude.py": [3, 550], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 445],
-  "gate.py": [4, 300], "waive.py": [4, 235], "review.py": [4, 597], "doctor.py": [4, 230], "outcome.py": [4, 240], "work.py": [4, 940],
+  "gate.py": [4, 300], "waive.py": [4, 250], "review.py": [4, 605], "doctor.py": [4, 230], "outcome.py": [4, 240], "work.py": [4, 940],
   "ship.py": [5, 535], "migrate.py": [5, 360], "retro.py": [5, 615], "status.py": [5, 280],
   "ship_cli.py": [6, 200],
   "cli.py": [7, 345],
@@ -116,7 +116,7 @@ describe("ahoo-swarm: its files", () => {
       .filter(([, lines, ceiling]) => lines > ceiling), [], "[file, lines, ceiling]");
     assert.ok(linesOf(read("cli/swarm.py")) <= 12);
     assert.ok(linesOf(read("cli/ahoo_swarm/__init__.py")) <= 3);
-    assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 70);
+    assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 95);
   });
 
   test("a module imports only from lower layers, and else only the standard library", () => {

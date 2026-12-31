@@ -308,7 +308,9 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual((spawn["argv"], spawn["env"]["OPENAI_API_KEY"], spawn["env"]["OPENAI_BASE_URL"]),
                          (["app-server", "--stdio"], "sk-test-key", "https://gate.example.com/v1"))
         self.assertNotIn("GITHUB_TOKEN", spawn["env"])
-        self.assertEqual([run["body"]["destination"] for run in self.receipts().of("started")][-2:], ["openai:signed-in", "openai:api"])
+        self.ok(*CODEX_REVIEW, OPENAI_API_KEY="sk-test-key")
+        self.assertEqual([run["body"]["destination"] for run in self.receipts().of("started")][-3:],
+                         ["openai:signed-in", "gateway:gate.example.com", "openai:api"])
 
     def test_foreign_thread_notification_and_startup_crash_and_stalled_write(self):
         self.fake_codex(verdict="changes_requested", findings=[finding(file="src/app.py")], foreign_thread_approved=True)

@@ -78,14 +78,15 @@ def _safe_path(path, tmp):
         if not os.path.isabs(folder) or not os.path.isdir(folder):
             continue
         if any(os.path.isfile(os.path.join(folder, agent)) for agent in ("claude", "codex")):
-            added = False
+            has_tool = False
             for tool in ("git", "python3", "grep", "sh", "env", "true", "false"):
                 target, link = os.path.join(folder, tool), os.path.join(shims, tool)
-                if os.path.isfile(target) and os.access(target, os.X_OK) and not os.path.lexists(link):
-                    os.makedirs(shims, mode=0o700, exist_ok=True)
-                    os.symlink(target, link)
-                    added = True
-            if added and shims not in keep:
+                if os.path.isfile(target) and os.access(target, os.X_OK):
+                    if not os.path.lexists(link):
+                        os.makedirs(shims, mode=0o700, exist_ok=True)
+                        os.symlink(target, link)
+                    has_tool = True
+            if has_tool and shims not in keep:
                 keep.append(shims)
         elif folder not in keep:
             keep.append(folder)

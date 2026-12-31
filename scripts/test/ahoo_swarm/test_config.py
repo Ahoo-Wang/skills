@@ -4,7 +4,7 @@ import os
 import unittest
 from unittest import mock
 
-from _support import CONFIG, TempCase
+from _support import CONFIG, TempCase, environment
 
 from ahoo_swarm import config, schema
 
@@ -184,6 +184,12 @@ class Files(TempCase):
     def test_broken_symlink_config_fails_closed(self):
         os.symlink(os.path.join(self.tmp, "missing-config.json"), os.path.join(self.config, "config.json"))
         self.assertRaisesCode("config_invalid", config.load_user_config)
+
+    def test_broken_symlink_config_dir_fails_closed(self):
+        dangling_dir = os.path.join(self.tmp, "dangling-cfg")
+        os.symlink(os.path.join(self.tmp, "nonexistent-dotfiles"), dangling_dir)
+        with environment(AHOO_SWARM_CONFIG_DIR=dangling_dir):
+            self.assertRaisesCode("config_invalid", config.load_user_config)
 
     def test_safe_path_strips_agents_from_shared_system_dir(self):
         from _support import _safe_path

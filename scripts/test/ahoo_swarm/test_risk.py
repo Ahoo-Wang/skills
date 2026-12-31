@@ -76,8 +76,8 @@ class Rules(unittest.TestCase):
             self.assertFalse(is_picture("assets/a." + extension, b"\x7fELF\2\1\1\0" + data), extension)
             self.assertFalse(is_picture("assets/a." + extension, data[:2]), extension)
         png = begins["png"]
-        for path in ("a", "a.svg", "a.jpg", "a.py", "src/__snapshots__/a.png", "__screenshots__/a.png", "e.spec.ts-snapshots/a.png",
-                     "e.spec.ts-screenshots/a.png", "snapshots/login.png", "screenshots/login.png", "__fixtures__/login.png",
+        for path in ("a", "a.svg", "a.jpg", "a.py", "src/__snapshots__/a.png", "src/__image_snapshots__/login-1-snap.png", "__screenshots__/a.png",
+                     "e.spec.ts-snapshots/a.png", "e.spec.ts-screenshots/a.png", "snapshots/login.png", "screenshots/login.png", "__fixtures__/login.png",
                      "tests/a.png", "fixtures/a.png", "k8s/a.png", ".claude-plugin/logo.png"):
             self.assertFalse(is_picture(path, png), path)
 

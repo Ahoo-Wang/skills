@@ -97,6 +97,26 @@ class Tickets(TempCase):
         self.assertEqual(waive.use_ticket(ARGV), earliest)
         self.assertEqual(self.left(), [])
 
+    def test_concurrent_consumers_on_same_digest_cannot_split_batch(self):
+        import threading
+        t1 = self.ticket(age=500)
+        with open(t1, encoding="utf-8") as handle:
+            earliest = json.load(handle)["created_ns"]
+        self.ticket(age=0)
+        barrier, got = threading.Barrier(2), []
+
+        def run():
+            barrier.wait()
+            got.append(waive.use_ticket(ARGV))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(sorted(got), [0, earliest])
+        self.assertEqual(self.left(), [])
+
     def test_a_directory_by_another_name(self):
         here, link = os.path.join(self.tmp, "here"), os.path.join(self.tmp, "link")
         os.mkdir(here)

@@ -37,12 +37,25 @@ def _checked(data: bytes, name: str, code: str, where: str) -> dict:
     return value
 
 
+def _dangling_link(path: str) -> str | None:
+    """First component of `path` that exists as a symlink whose target is missing, or None."""
+    cur = os.path.abspath(path)
+    while True:
+        if os.path.lexists(cur) and not os.path.exists(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
 def _own_file(path: str) -> bytes | None:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
-        if os.path.lexists(path):
-            raise SwarmError("config_invalid", "cannot read %s (broken symlink)" % path)
+        broken = _dangling_link(path)
+        if broken:
+            raise SwarmError("config_invalid", "cannot read %s (broken symlink at %s)" % (path, broken))
         return None
     except OSError as error:
         raise SwarmError("config_invalid", "cannot read %s (%s)" % (path, error.strerror))

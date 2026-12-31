@@ -359,9 +359,14 @@ def _ended(done: proc.Result, limits: tuple) -> list:
 def family_of(usual: str, model: str | None) -> str:
     """The family that a run counts for: that of its backend, unless the name of the model that answered clearly speaks for another. What
     that one has found counts, but it must not pass as the vote of a family that has not looked."""
-    tail = (model or "").lower().rsplit("/", 1)[-1]
+    name = (model or "").lower()
+    if OTHER_NAMES.search(name):
+        return "other"
+    tail = name.rsplit("/", 1)[-1]
     named = {family for family, names in MODEL_NAMES.items() if names.search(tail)}
-    return "other" if (named - {usual}) or OTHER_NAMES.search(tail) else usual
+    if not named and "/" in name:
+        named = {family for family, names in MODEL_NAMES.items() if names.search(name.rsplit("/", 1)[0])}
+    return "other" if (named - {usual}) else usual
 
 
 def _note_replacements(order: Order, backend, seen: backends.ReadResult, family: str) -> None:

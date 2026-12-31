@@ -35,6 +35,9 @@ FOUND_BY = frozenset(("PATH", "HOME", "CLAUDE_CONFIG_DIR"))
 FIXED = dict.fromkeys(("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"), "1")
 NUMBERED = re.compile(r"\s*(\d+)(?:\u2192|\t)")
 OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference profile, whose name does not say what it runs
+# Published Anthropic/Bedrock/Vertex Claude model IDs (custom Foundry/gateway deployments stay exact).
+BEDROCK = re.compile(r"\A(?:arn:aws[\w-]*:bedrock:[^/]+/)?(?:[a-z]{2,6}\.)?anthropic\.(claude-[a-z0-9.-]+?)(?:-v\d+(?::\d+)?)?(?:\[1m\])?\Z")
+CLAUDE_ID = re.compile(r"\A(claude-(?:opus|sonnet|haiku|fable|[0-9])[a-z0-9.-]*?)(?:-\d{8}|@\d{8})?(?:\[1m\])?\Z")
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 12.0, 10.0, 4 * 1024 * 1024
 WINDOWS = ("five_hour", "seven_day")
@@ -50,11 +53,11 @@ def child_env() -> dict:
 
 
 def normalize(model: str) -> str:
-    """The name of a model without what a provider puts around it: us.anthropic.claude-x-1-20260101-v1:0 is claude-x-1."""
-    if "claude-" not in model:
-        return model
-    name = re.split(r"[@:\[]", model[model.index("claude-"):], maxsplit=1)[0]
-    return re.sub(r"-\d{8}\Z", "", re.sub(r"-v\d+\Z", "", name))
+    """Canonical Claude model name for known Anthropic/Bedrock/Vertex forms; custom deployment names stay exact."""
+    bedrock = BEDROCK.match(model)
+    name = bedrock.group(1) if bedrock else model
+    match = CLAUDE_ID.match(name)
+    return match.group(1) if match else model
 
 
 def is_same_model(asked: str, seen: str) -> bool:

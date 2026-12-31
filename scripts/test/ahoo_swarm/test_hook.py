@@ -106,22 +106,24 @@ class Hook(TempCase):
         self.assertFalse(self.is_confirmed(*argv, cwd=there), "nobody follows a cd: the directory is said beside the command")
 
     def test_conversations_leave_each_other_alone(self):
-        """Two that work at the same time ask at the same time, and each finds its own yes, whatever else runs in between."""
+        """Two that work at the same time ask at the same time, and each finds its own yes, while a refused conversation loses its own."""
         first, second = ["waive", "--hold", "run_cap"], ["waive", "--hold", "review_missing"]
         self.asked("python3 %s %s" % (CLI, " ".join(first)), conversationId="conv-A")
         self.asked("python3 %s %s" % (CLI, " ".join(second)), conversationId="conv-B")
         self.assertEqual(len(self.tickets()), 2)
-        for line in ("ls", "python3 %s verify" % CLI, 'S=%s; python3 "$S" waive --hold gates_missing' % CLI):
-            self.assertEqual(self.asked(line, conversationId="conv-B"), {})
+        for line in ("ls", "python3 %s verify" % CLI):
+            self.assertEqual(self.asked(line, conversationId="conv-C"), {})
         self.assertEqual(self.ask(b""), {})
-        self.assertEqual(len(self.tickets()), 2)
-        self.assertFalse(self.is_confirmed("waive", "--hold", "gates_missing"), "nobody was asked about that one")
-        for argv in (second, first):
-            self.assertTrue(self.is_confirmed(*argv))
-            self.assertFalse(self.is_confirmed(*argv))
+        self.assertEqual(len(self.tickets()), 2, "sibling conversations never wipe pending tickets")
+        # If conv-B was refused and runs another command (even an obfuscated waive), conv-B's ticket is wiped while conv-A's stays.
+        self.assertEqual(self.asked('S=%s; python3 "$S" waive --hold review_missing' % CLI, conversationId="conv-B"), {})
+        self.assertEqual(len(self.tickets()), 1)
+        self.assertFalse(self.is_confirmed(*second), "conv-B refused ticket was wiped")
+        self.assertTrue(self.is_confirmed(*first), "conv-A sibling ticket stayed intact")
+        self.assertFalse(self.is_confirmed(*first))
 
     def test_lets_everything_else_pass_without_a_word(self):
-        quiet = ["verify", "migrate", "migrate --apply-later", "review --author human", "ship --base main", "retro --global", "waiver", "waive-all", "gate --id waive", "doctor --live"]
+        quiet = ["verify", "migrate", "migrate --apply-later", "migrate; echo --apply", "review --author human", "ship --base main", "retro --global", "waiver", "waive-all", "gate --id waive", "doctor --live"]
         others = ["ls", "grep waive notes.md", "echo swarm.py", "python3 other-swarm.py waive --hold x", "python3 my_swarm.py waive --hold x",
                   "python3 swarm.pyc waive", 'S=%s; python3 "$S" waive --hold x' % CLI]
         for line in ["python3 %s %s" % (CLI, rest) for rest in quiet] + others:

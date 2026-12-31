@@ -69,7 +69,7 @@ MAGIC = {
     "gif": re.compile(rb"GIF8[79]a"), "webp": re.compile(rb"RIFF.{4}WEBP", re.DOTALL), "ico": re.compile(rb"\x00\x00\x01\x00"),
     "woff": re.compile(rb"wOFF"), "woff2": re.compile(rb"wOF2"),
 }
-SNAPSHOT_DIR = re.compile(r"(?:\A|/)(?:__snapshots__|__screenshots__|__fixtures__|snapshots|screenshots|[^/]*-(?:snapshots|screenshots))/", re.IGNORECASE)
+SNAPSHOT_DIR = re.compile(r"(?:\A|/)(?:__fixtures__|(?:[^/]*[-_])?(?:snapshots|screenshots)_*)/", re.IGNORECASE)
 JVM_LAYOUT = re.compile(r"(?:\A|/)src/([^/]+)/(?:java|kotlin|scala|groovy|resources)/")
 TEST_DIRS = frozenset("test tests __tests__ __mocks__ e2e spec specs fixtures testdata test_data testing".split())
 TEST_DIR_ENDS = (".tests", ".test", "-test", "-tests", "_test", "_tests")

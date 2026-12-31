@@ -3,6 +3,7 @@ from __future__ import annotations
 # get around it, so the last word is with the server that takes the push.
 
 import contextlib
+import fcntl
 import os
 import secrets
 import select
@@ -50,16 +51,13 @@ def _take(path: str) -> bool:
     return True
 
 
-def use_ticket(argv: list) -> int:
-    """When the hook has asked the user about these very words in this very directory, or 0 when it has not. A ticket is good for one
-    call, and all for the same call go with it, keeping the earliest timestamp so a later concurrent prompt never widens a coverage_gap
-    waiver. Tickets for other calls stay where they are until they are too old, because another conversation may be about to use them."""
-    folder, times = os.path.join(base.state_root(), "hook-asks"), []
-    own = sha256("\0".join((os.path.realpath(os.getcwd()), *argv)).encode("utf-8", "surrogateescape")) + "-"
+def _claim_own(folder: str, own: str) -> int:
+    """Claim all tickets for `own` digest atomically under a per-digest lock, returning earliest valid timestamp."""
     try:
         names = [name for name in os.listdir(folder) if name.endswith(".json")]
     except OSError:
         return 0
+    times = []
     for name in names:
         path = os.path.join(folder, name)
         at = _asked_at(path)
@@ -67,6 +65,27 @@ def use_ticket(argv: list) -> int:
         if at is not None and (name.startswith(own) or not is_valid) and _take(path) and is_valid:
             times.append(at)
     return min(times) if times else 0
+
+
+def use_ticket(argv: list) -> int:
+    """When the hook has asked the user about these very words in this very directory, or 0 when it has not. A per-digest lock ensures
+    concurrent callers for the same command cannot split its batch of tickets and widen a coverage_gap window, while different calls stay
+    completely independent."""
+    root = base.state_root()
+    folder = os.path.join(root, "hook-asks")
+    if not os.path.isdir(folder):
+        return 0
+    digest = sha256("\0".join((os.path.realpath(os.getcwd()), *argv)).encode("utf-8", "surrogateescape"))
+    locks = os.path.join(root, "hook-locks")
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(locks, digest + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _claim_own(folder, digest + "-")
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def ask_terminal(summary: str) -> bool | None:

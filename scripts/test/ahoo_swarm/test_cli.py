@@ -255,13 +255,14 @@ class Review(RepoCase):
     def test_how_claude_code_signs_in_is_its_own_affair(self):
         """Nothing about it has to be set here, and nothing about it stops a run: a gateway, a key, a cloud, or a server for builds."""
         gate = {"ANTHROPIC_BASE_URL": "https://gate.example.com", "ANTHROPIC_AUTH_TOKEN": "t"}
-        for env, place in ((gate, "signed-in"), ({"ANTHROPIC_API_KEY": "k"}, "api"), ({"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r"}, "signed-in")):
+        for env, dest in ((gate, "gateway:gate.example.com"), ({"ANTHROPIC_API_KEY": "k"}, "anthropic:api"),
+                          ({"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r"}, "cloud:bedrock"), ({}, "anthropic:signed-in")):
             self.fake_claude(auth={"loggedIn": False})
             self.ok(*REVIEW, **env, CI="true", GITHUB_ACTIONS="true", GITHUB_TOKEN="forge", MAX_THINKING_TOKENS="1")
             seen = self.calls()[-1]["env"]
             self.assertEqual({name: seen.get(name) for name in env}, env)
             self.assertFalse({"GITHUB_TOKEN", "MAX_THINKING_TOKENS"} & set(seen))
-            self.assertEqual(self.receipts().of("started")[-1]["body"]["destination"], "anthropic:" + place)
+            self.assertEqual(self.receipts().of("started")[-1]["body"]["destination"], dest)
         self.put(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "settings.json"), json.dumps({"env": dict(gate, GH_TOKEN="forge"), "model": "opus"}))
         self.ok(*REVIEW)
         seen = self.calls()[-1]["env"]

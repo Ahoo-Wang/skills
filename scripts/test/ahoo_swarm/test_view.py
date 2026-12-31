@@ -379,6 +379,14 @@ class NotCheckable(ViewCase):
         self.assertEqual(self.gaps(), {"assets/fake-big.png": "too_large", "assets/exec-big.png": "too_large", "snapshots/banner.png": "too_large"})
         self.assertEqual(view.load_index(self.root).changed, found.changed)
 
+    def test_valid_jpeg_without_early_nul_bytes_is_no_material_gap(self):
+        jpeg = b"\xff\xd8\xff\xfe" + b"A" * 9000 + b"\xff\xd9"
+        self.commit("jpeg", {"assets/photo.jpg": jpeg})
+        found = self.export()
+        self.assertEqual(self.gaps(), {})
+        self.assertEqual(self.gaps(material=False), {"assets/photo.jpg": "binary"})
+        self.assertEqual(view.load_index(self.root).changed, found.changed)
+
 
 class Screened(ViewCase):
     """What looks like a secret stays here. It stops a run where the change or the caller brings it; what lay there before is left out."""
@@ -436,6 +444,26 @@ class Screened(ViewCase):
             self.assertRaisesCode("pre_disclosure_secret", view.screen, self.root, names, {c.path for c in found.changed})
         self.assertNotIn(secret, said.getvalue())
         self.assertIn("<redacted>", said.getvalue())
+
+    def test_secret_from_withheld_file_in_other_file_or_filename(self):
+        secret = "s9K2pQ7mX4vR8nW1"
+        self.on_target({"config/app.properties": "db.password=%s\n" % secret, "docker-compose.yml": "MYSQL_PASSWORD: %s\n" % secret})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", RepoCase.change)
+        said = self.screen()
+        self.assertEqual(self.gaps(material=False), {"config/app.properties": "withheld", "docker-compose.yml": "withheld"})
+        self.assertNotIn("docker-compose.yml", self.files())
+        self.assertNotIn(secret, said)
+        # If the recognized secret also appears in an unchanged filename, screening must block and redact.
+        self.on_target({"legacy/%s.txt" % secret: "plain\n"})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", RepoCase.change)
+        said2, found = io.StringIO(), self.export()
+        names = [entry.path for entry in gitio.list_tree(self.repo, "HEAD")]
+        with contextlib.redirect_stderr(said2):
+            self.assertRaisesCode("pre_disclosure_secret", view.screen, self.root, names, {c.path for c in found.changed})
+        self.assertNotIn(secret, said2.getvalue())
+        self.assertIn("<redacted>", said2.getvalue())
 
 
 class Paths(ViewCase):

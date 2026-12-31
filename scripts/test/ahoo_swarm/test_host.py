@@ -145,6 +145,7 @@ class Family(TempCase):
             ("claude", "gpt-6.3-astra", "other"), ("claude", "anthropic/gpt-5", "other"), ("claude", "gemini-3-pro", "other"),
             ("openai", "gpt-6.3-astra", "openai"), ("openai", "openai/gpt-6.3-astra", "openai"), ("openai", "claude-opus-5-6", "other"),
             ("openai", "openai/claude-sonnet-4-5", "other"), ("openai", "openai/deepseek-v4", "other"), ("openai", "openai.claude-sonnet-4-5", "other"),
+            ("openai", "Qwen/QwQ-32B", "other"), ("claude", "Qwen/QwQ-32B", "other"), ("openai", "mistralai/codestral-2508", "other"),
         ):
             self.assertEqual(review.family_of(usual, model), family, (usual, model))
 

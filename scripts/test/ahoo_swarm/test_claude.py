@@ -846,6 +846,8 @@ class Answers(Stream):
         self.assertTrue(is_same_model("critic-v1", "critic-v1"))
         self.assertFalse(is_same_model("critic-v1", "critic-v2"))
         self.assertFalse(is_same_model("critic-20260101", "critic-20260202"))
+        self.assertFalse(is_same_model("prod-claude-critic-v1", "prod-claude-critic-v2"))
+        self.assertFalse(is_same_model("my-claude-v1", "my-claude-v2"))
 
     def test_a_name_of_bedrock_that_says_nothing(self):
         for name in ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",

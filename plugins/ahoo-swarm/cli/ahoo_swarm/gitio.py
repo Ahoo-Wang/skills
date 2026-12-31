@@ -33,9 +33,6 @@ class Repo(NamedTuple):
     git_dir: str
     common_dir: str
 
-    def trust_roots(self) -> tuple:  # a bare repository is a place of its own, and what lies around it is not
-        return self.root, os.path.dirname(self.common_dir) if os.path.basename(self.common_dir) == ".git" else self.common_dir
-
 
 class RawChange(NamedTuple):
     path: str

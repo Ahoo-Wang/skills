@@ -97,8 +97,10 @@ def _content(entry: gitio.TreeEntry, blobs: gitio.Blobs) -> Side:
         is_pic = size is not None and mode == REGULAR and risk.is_picture_path(entry.path) and risk.is_picture(entry.path, blobs.read(oid, 16))
         return Side(None, "too_large", None, is_pic)
     data = blobs.read(oid)
+    if mode == REGULAR and risk.is_picture(entry.path, data[:16]):
+        return Side(None, "binary", None, True)
     if b"\0" in data[:8000]:
-        return Side(None, "binary", None, mode == REGULAR and risk.is_picture(entry.path, data[:16]))
+        return Side(None, "binary")
     return Side(data, "lfs" if data.startswith(LFS) else None)
 
 
@@ -379,24 +381,46 @@ def _withhold(root: str, paths: list) -> None:
         handle.write(text)
 
 
+def _report_leaks(left: list, extra_paths: list, values: set) -> None:
+    for hit in left[:SHOWN_HITS]:
+        say("ahoo-swarm: secret: " + hit.shown(values))
+    for path in extra_paths[:max(0, SHOWN_HITS - len(left))]:
+        shown = "<redacted>" if any(v in path for v in values) else path
+        say("ahoo-swarm: secret: recognized_secret %s:0 (matches a secret detected elsewhere in the snapshot)" % shown)
+    total = len(left) + len(extra_paths)
+    raise SwarmError("pre_disclosure_secret", "%d secrets are in the snapshot, so nothing was sent. Take them out, or put the "
+                     "fingerprint of a false alarm into %s" % (total, os.path.join(base.config_dir(), "leak-allowlist.txt")))
+
+
+def _extra_secret_paths(root: str, names: list, values: set) -> tuple:
+    """(names carrying a recognized secret, scannable paths whose bytes carry a recognized secret)."""
+    raw_values = [v.encode("utf-8", "surrogateescape") for v in values if v]
+    if not raw_values:
+        return set(), set()
+    leaked_names = {p for p in names if any(v in p for v in values)}
+    extra = {p for p, data in scannable(root) if any(rv in data for rv in raw_values)}
+    return leaked_names, extra
+
+
 def screen(root: str, names: list, changed: set) -> None:
     """Refuse a snapshot with which a secret would leave, by its files, by the names of the tree, and by all that goes along. A file that
-    did not change is only left out: a review does not have to wait until a repository is clean. The name of one that holds a secret
-    itself would still leave, and one that is spelled as something that goes along could stand for that, so neither is left out."""
+    did not change is only left out: a review does not have to wait until a repository is clean. Any recognized secret value that still
+    appears in a filename, a changed file, or an input stops the run; unchanged files that also carry that value are withheld too."""
     hits = leak.scan(scannable(root), names)
     values = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
-    telling = {hit.path for hit in hits if (not hit.line and hit.rule != "sensitive_filename") or any(v in hit.path for v in values)}
-    held = sorted(path for path in ({hit.path for hit in hits} & set(names)) - changed - telling if not os.path.lexists(os.path.join(root, path)))
+    leaked_names, extra = _extra_secret_paths(root, names, values)
+    telling = {hit.path for hit in hits if not hit.line and hit.rule != "sensitive_filename"} | leaked_names
+    held = sorted(p for p in (({hit.path for hit in hits} | extra) & set(names)) - changed - telling
+                  if not os.path.lexists(os.path.join(root, p)))
     if held:
         _withhold(root, held)
         say("ahoo-swarm: note: %d file(s) that did not change look like a secret and stay out of the snapshot: %s%s" % (
             len(held), ", ".join(held[:5]), ", ..." if len(held) > 5 else ""))
-    left = [hit for hit in hits if hit.path not in set(held)]
-    if left:
-        for hit in left[:SHOWN_HITS]:
-            say("ahoo-swarm: secret: " + hit.shown(values))
-        raise SwarmError("pre_disclosure_secret", "%d secrets are in the snapshot, so nothing was sent. Take them out, or put the "
-                         "fingerprint of a false alarm into %s" % (len(left), os.path.join(base.config_dir(), "leak-allowlist.txt")))
+    held_set = set(held)
+    left = [hit for hit in hits if hit.path not in held_set]
+    extra_paths = sorted(((extra - held_set) | leaked_names) - {hit.path for hit in left})
+    if left or extra_paths:
+        _report_leaks(left, extra_paths, values)
 
 
 def views_dir() -> str:
