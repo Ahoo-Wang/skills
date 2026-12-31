@@ -38,6 +38,7 @@ OPAQUE = re.compile(r"arn:aws[\w-]*:bedrock:(?!.*claude-)")  # an inference prof
 # Published Anthropic/Bedrock/Vertex Claude model IDs (custom Foundry/gateway deployments stay exact).
 ALIAS = re.compile(r"\A(opus|sonnet|haiku|fable)(?:\[1m\])?\Z")
 BEDROCK = re.compile(r"\A(?:arn:aws[\w-]*:bedrock:[^/]+/)?(?:[a-z]{2,6}(?:-[a-z0-9]+)?\.)?anthropic\.(claude-[a-z0-9.-]+?)(?:-v\d+(?::\d+)?)?(?:\[1m\])?\Z")
+GATEWAY = re.compile(r"\A(?:[a-z0-9_.-]+/)*anthropic/(?=claude-)")  # how a gateway names whose model it passes on
 CLAUDE_ID = re.compile(r"\A(claude-(?:opus|sonnet|haiku|fable|[0-9])[a-z0-9.-]*?)(?:-\d{8}|@(?:default|\d{8}))?(?:\[1m\])?\Z")
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 12.0, 10.0, 4 * 1024 * 1024
@@ -54,12 +55,12 @@ def child_env() -> dict:
 
 
 def normalize(model: str) -> str:
-    """Canonical Claude model name for known Anthropic/Bedrock/Vertex forms; custom deployment names stay exact."""
+    """Canonical Claude model name for known Anthropic/Bedrock/Vertex/gateway forms; custom deployment names stay exact."""
     alias = ALIAS.match(model)
     if alias:
         return alias.group(1)
     bedrock = BEDROCK.match(model)
-    name = bedrock.group(1) if bedrock else model
+    name = bedrock.group(1) if bedrock else GATEWAY.sub("", model)
     match = CLAUDE_ID.match(name)
     return match.group(1) if match else model
 

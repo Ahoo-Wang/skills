@@ -61,5 +61,12 @@
     "change": "owner",
     "why": "Zero-config cross-review for ahoo-swarm v2: Claude Code and Codex own their sign-in, billing and routing, so the skill no longer names a mandatory config.json, modes, attended, trusted_repo_roots or a consent step. Rules removed on purpose: ask how Claude Code is paid for, run consent before the first review, consent for Codex in each repository, hold every other command while a confirmation is open, and ask in the chat before the prompt of Antigravity. New: a waiver is asked once, for one command in one directory, and other lanes do not end it; verified pictures and fonts, deleted files and long lines in documents are no coverage_gap; an unchanged file that looks like a secret is left out instead of stopping the run; an explicit no from before still ends a run with consent_revoked.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "97e13a1b64ea",
+    "change": "owner",
+    "why": "Hardened quality engine in cross-review for ahoo-swarm v2. New: approvals come from a family that wrote no part of the change, and an author's only when no other can be asked; a critical or high finding is closed by the family that raised it or by two others together, the strictest last word on a tree wins in whatever order parallel runs end, and a run with a material gap (REVIEW_UNSOUND) closes nothing serious; two delta runs do for high risk only up to 10 lines, and after redesign_required or a second blocking round one blind review by the CLI is needed; refused_by_model uses up no run_cap, and Codex and the host can stand in for Claude blindly; quota windows of Codex by their length. Both prompts restore three guardrails: a blocker cites the invariant that it breaks and evasion of an advisory guard is out_of_contract, a growing fix gets redesign_required, and not having run tests is material: false. Rules removed on purpose: the migrate command, and the lifetime of a confirmation of one hour with its ticket, because the hook now only asks and touches no file; that a finding of the CLI can only be closed by a delta run of the CLI.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

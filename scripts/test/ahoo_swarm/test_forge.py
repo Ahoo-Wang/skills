@@ -140,6 +140,22 @@ class GitHubForgeTests(sup.RepoCase):
                          (0, 1, 0, 1, True))
         empty = client.query_pr_outcome(22, "org/app")
         self.assertEqual((empty.ci_passed, empty.checks_known), (None, False))
+        self.assertEqual([info.failed_checks for info in (cancelled_only, status_ctx, empty)], [(), (), ()])
+
+    def test_which_checks_failed(self):
+        """By the name that the forge has for each, a run of GitHub Actions or a status by somebody else. Whoever writes a workflow chooses it."""
+        sha = "c" * 40
+        folder = install_fake_forge(self, [{"tool": "gh", "prefix": ["pr", "view", "30"], "stdout": {
+            "number": 30, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T01:00:00Z", "commits": [{"oid": sha}],
+            "statusCheckRollup": [
+                {"name": "unit", "conclusion": "SUCCESS", "status": "COMPLETED"}, {"name": "lint", "conclusion": "CANCELLED", "status": "COMPLETED"},
+                {"name": "browsers\n  (all)", "conclusion": "FAILURE", "status": "COMPLETED"}, {"context": "ci/other", "state": "ERROR"},
+                {"name": "n" * 300, "conclusion": "TIMED_OUT", "status": "COMPLETED"}, {"conclusion": "FAILURE", "status": "COMPLETED"},
+            ],
+        }}], tools=("gh",))
+        info = forge.GitHubForge(self.repo, binary=os.path.join(folder, "gh")).query_pr_outcome(30, "org/app")
+        self.assertEqual(info.failed_checks, ("browsers (all)", "ci/other", "n" * 100, "unnamed"))
+        self.assertEqual((info.ci_real_failures, info.ci_cancelled, info.ci_passed), (4, 1, 1))
 
 
 class GiteaForgeTests(sup.RepoCase):
@@ -155,7 +171,7 @@ class GiteaForgeTests(sup.RepoCase):
             {"tool": "gt", "prefix": ["--no-input", "pr", "merge", "7", "--squash", "--match-head-commit", sha, "--yes"], "stdout": ""},
             {"tool": "gt", "prefix": ["--no-input", "api", "--paginate", "repos/org/app/pulls/7/commits"], "stdout": [{"sha": sha}]},
             {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/commits/%s/status" % sha],
-             "stdout": {"statuses": [{"status": "success"}, {"status": "failure"}]}},
+             "stdout": {"statuses": [{"context": "ci/unit", "status": "success"}, {"context": "ci/browsers", "status": "failure"}]}},
         ], tools=("gt",))
         client = forge.GiteaForge(self.repo, binary=os.path.join(folder, "gt"))
         self.assertFalse(client.capabilities.supports_sha_pinned_auto_merge)
@@ -169,6 +185,7 @@ class GiteaForgeTests(sup.RepoCase):
         self.assertEqual(info.commit_count, 1)
         self.assertEqual(info.ci_real_failures, 1)
         self.assertEqual(info.ci_passed, 1)
+        self.assertEqual(info.failed_checks, ("ci/browsers",))
         calls = read_calls(folder)
         self.assertTrue(all(call["argv"][0] == "--no-input" for call in calls))
         self.assertFalse(any("--auto" in call["argv"] for call in calls))

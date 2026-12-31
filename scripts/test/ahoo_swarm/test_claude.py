@@ -838,9 +838,14 @@ class Answers(Stream):
 
     def test_names_of_models(self):
         for name in ("claude-opus-5-6-20261001", "us.anthropic.claude-opus-5-6-20261001-v1:0", "claude-opus-5-6@20261001", "claude-opus-5-6[1m]",
-                     "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v2:0"):
+                     "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v2:0", "anthropic/claude-opus-5-6",
+                     "anthropic/claude-opus-5-6-20261001", "openrouter/anthropic/claude-opus-5-6"):
             self.assertEqual(normalize(name), MODEL, name)
             self.assertTrue(is_same_model(MODEL, name) and is_same_model("opus", name))
+        self.assertTrue(is_same_model("opus", "anthropic/claude-opus-4.6"), "a gateway puts a dot into the version")
+        self.assertFalse(is_same_model("sonnet", "anthropic/claude-opus-5-6"))
+        self.assertFalse(is_same_model("opus", "someone/claude-opus-5-6"), "nobody but anthropic/ says whose model it is")
+        self.assertFalse(is_same_model("opus", "anthropic/other-model"))
         self.assertFalse(is_same_model("claude-opus-5", MODEL))
         self.assertFalse(is_same_model("op", MODEL))
         self.assertTrue(is_same_model("opus[1m]", MODEL))

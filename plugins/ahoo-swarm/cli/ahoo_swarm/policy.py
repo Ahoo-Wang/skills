@@ -6,10 +6,11 @@ from dataclasses import dataclass, field
 
 from ahoo_swarm import risk as risk_mod
 from ahoo_swarm.base import SwarmError
-from ahoo_swarm.receipts import FAILED, blocking, changed, closes, last_word, relates
+from ahoo_swarm.receipts import FAILED, SERIOUS, blocking, changed, closes, is_unsound, last_word, relates
 from ahoo_swarm.risk import highest
 
 REWORK_LIMIT = 4
+SMALL_REWORK = 10  # lines since each of the blind reviews, up to which two delta runs do without a blind one of the final tree
 TOTAL_RUNS = 3  # times the cap, for runs of every kind: also what costs nothing must not go on for ever
 OVERSIZED_LINES, OVERSIZED_FILES = 1500, 25
 ARCH_SURFACES = frozenset(("surface", "security", "cross_module", "plugin", "infra"))
@@ -38,7 +39,8 @@ class Situation:
     config_oid: str | None = None
     run_cap: int = 16
     host_family: str | None = "gemini"  # None when the host does not review
-    codex_enabled: bool = False  # False when the settings say that Codex does not review
+    codex_enabled: bool = False  # False when the settings say that Codex does not review, or it is not here
+    worktree_id: str = ""  # of the worktree with this change, as an `implement` run there names it
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
     require_architect_for: dict | None = None  # optional target-branch policy from .ahoo-swarm.json
     design_links: list = field(default_factory=list)  # external design-links/*.json records
@@ -79,8 +81,18 @@ class Lineage:
         self.started, self.reviews, self.waivers = ([r for r in self.all if r["kind"] == kind] for kind in ("started", "review", "waiver"))
         self.started_by_id = {run["id"]: run for run in self.started}
         self.full_deltas = {run["id"] for run in self.started if DELTA_PROMPT in run["body"].get("input_sha256", ())}
-        self.authors = {family for run in self.started for family in run["body"]["authors"]}
+        self.authors = {family for run in self.started for family in run["body"]["authors"]} | ({"claude"} if self._is_implemented() else set())
         self.is_codex_revoked = is_revoked(situation.receipts, "codex")
+
+    def _is_implemented(self) -> bool:
+        """Whether an `implement` run wrote at this change, whatever --author says. Its receipt has no subject, so it is told by a file of the change
+        that it wrote, since the last delivery, in this worktree or for this branch by the word of its design."""
+        now, own, known = self.situation, {change["path"] for change in self.now["changed"]}, {r["id"] for r in self.all}
+        cutoff = max((r["created_ns"] for r in now.receipts if r["id"] in now.delivered_ids), default=now.design_cutoff)
+        named = {run.get("implement_run_id") for link in now.design_links for run in link.get("implement_links") or () if run.get("branch") == self.now["branch"]}
+        return any(r["id"] in known or (r["created_ns"] > cutoff and own.intersection(r["body"].get("changed_paths", ()))
+                                        and (r["id"] in named or r["body"].get("worktree_id") == now.worktree_id))
+                   for r in now.receipts if r["kind"] == "implement")
 
     def same_tree(self, receipt: dict) -> bool:
         return receipt["subject"]["head_tree"] == self.now["head_tree"]
@@ -92,11 +104,11 @@ class Lineage:
             and w["subject"]["target_ref"] == self.now["target_ref"] and w["created_ns"] > after
         ]
 
-    def is_gap_waived(self, gap: str, vote: dict) -> bool:
-        """A waiver is about the gaps that the user was shown, and not about those of an approval that came after it. One from
-        before waivers named them is about all that there were."""
+    def open_gaps(self, vote: dict) -> list:
+        """What a vote leaves open. A waiver is about the gaps that the user was shown, and not about those of an approval that came after it.
+        One from before waivers named them is about all that there were."""
         waivers = self.waived("coverage_gap", vote["created_ns"])
-        return any(gap in (waiver["body"].get("gaps") or [gap]) for waiver in waivers)
+        return [gap for gap in gaps_of(vote["body"]) if not any(gap in (waiver["body"].get("gaps") or [gap]) for waiver in waivers)]
 
     def raises(self, hold: str) -> int:
         """By how much a cap was lifted. That holds for all of the work, or the next commit would run into it again."""
@@ -116,8 +128,6 @@ class Lineage:
         said = "high" in [declared] + [run["body"]["declared_risk"] for run in self.started] + [w["body"].get("declared_risk") for w in self.waivers]
         return highest([declared, self.floor()]), (["declared: --risk high"] if said else []) + list(self.situation.floor[1])
 
-    # Findings
-
     def _let_go(self) -> set:
         """The findings that the user has waived for this very tree."""
         return {uid for waiver in self.waived("open_blocking") for uid in waiver["body"]["finding_uids"]}
@@ -126,7 +136,7 @@ class Lineage:
         if uid in self._let_go():
             return True
         # Also a run whose work the target has by now: that one is about another change, and the finding may still be about this one.
-        said, by = last_word(uid, raised, self.situation.receipts)
+        said, by = last_word(uid, raised, self.situation.receipts, self.authors)
         return by is not None and closes(said, finding["file"], raised["subject"], by["subject"], self.now)
 
     def open_findings(self) -> list:
@@ -139,7 +149,12 @@ class Lineage:
         return [(uid, finding, review) for review in self.reviews for uid, finding in blocking(review)
                 if uid not in let_go and self._closed(uid, finding, review)]
 
-    # Approvals
+    def blocking_trees(self) -> dict:
+        """{tree: the findings that block there} for each state of this work that a review has held, in the order of the reviews."""
+        found: dict = {}
+        for review in (review for review in self.reviews if blocking(review)):
+            found.setdefault(review["subject"]["head_tree"], []).extend(finding for _, finding in blocking(review))
+        return found
 
     def _started_ns(self, review: dict) -> int:
         run = self.started_by_id.get(review["body"]["run_id"])
@@ -174,17 +189,19 @@ class Lineage:
         """Whether a review may be a vote as far as the user is concerned: once they had taken Codex back, its reviews approve nothing."""
         return not (self.is_codex_revoked and review["body"]["read_evidence"] == "shell_heuristic")
 
-    def first_votes(self, risk: str) -> list:
-        """The blind approvals that do for a first vote. A model of another family than its backend stands for has none."""
-        def fits(review: dict) -> bool:
-            body = review["body"]
-            if body["family"] == "other" or not self._is_wanted(review):
-                return False
-            if risk == "high":
-                return body["source"] == "cli" and body["read_evidence"] == "tool_exact" and body["observed_model"] is not None
-            return body["source"] == "cli" or body["family"] not in self.authors
+    def _apart(self, votes: list, besides: str | None = None) -> list:
+        """The votes of families that did not write the change. All of them count when no such family, but for the one `besides`, can be asked here."""
+        now, apart = self.situation, [vote for vote in votes if vote["body"]["family"] not in self.authors]
+        reachable = {"claude", now.host_family, "openai" if now.codex_enabled and not self.is_codex_revoked else None}
+        return apart if apart or reachable - self.authors - {None, besides} else votes
 
-        return [review for review in self.approvals() if fits(review)]
+    def first_votes(self, risk: str) -> list:
+        """The blind approvals that do for a first vote. A model of another family than its backend stands for has none. On high risk the CLI
+        has to show what was read, and else the family must not have written the change."""
+        votes = [r for r in self.approvals() if r["body"]["family"] != "other" and self._is_wanted(r)]
+        if risk != "high":
+            return self._apart(votes)
+        return [r for r in votes if (r["body"]["source"], r["body"]["read_evidence"]) == ("cli", "tool_exact") and r["body"]["observed_model"] is not None]
 
     def _whole_first_votes(self) -> list:
         """Those of Claude Code on high risk that saw all of the change, beside which a delta run of Codex can stand."""
@@ -192,7 +209,7 @@ class Lineage:
 
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""
-        return [r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._is_wanted(r)]
+        return self._apart([r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._is_wanted(r)], family)
 
     def _whole_second_votes(self, family: str) -> list:
         """Those of them that saw all of the change. Beside a delta run a part does not do, also when the user has let it go."""
@@ -200,10 +217,12 @@ class Lineage:
 
     def blind_anchor(self, family: str | None) -> dict | None:
         """The latest blind review by the CLI with a family, of whatever state of this work, when a delta run of that family may build on
-        it. There is none when that one began from another merge base or wants a redesign: an older one that would fit does not know what
-        it has seen."""
+        it. There is none when that one began from another merge base, wants a redesign or left out what matters: an older one that would fit
+        does not know what it has seen."""
         last = max((r for r in self.reviews if _has_read(r, "blind", family)), key=self._started_ns, default=None)
-        return last if last and self._is_whole(last) and last["body"]["outcome"] != "redesign_required" else None
+        if not last or not self._is_whole(last) or last["body"]["outcome"] == "redesign_required":
+            return None
+        return None if is_unsound(last["body"], *(finding["file"] for _, finding in blocking(last))) else last
 
     def _is_near(self, family: str | None) -> bool:
         """Whether so little has changed since the blind review of a family that its delta run can be a vote."""
@@ -237,27 +256,45 @@ class Lineage:
 
     def _pair_with_delta(self) -> tuple | None:
         """The votes when a delta run has to stand for one or for both, or None. One of Codex can only be the second: what it read is told
-        by its commands, and not known for certain. Each of the two has seen all of the change, also when the user has let a part go."""
-        first, second = self._whole_first_votes(), self.settling_votes("openai")
+        by its commands, and not known for certain. Each of the two has seen all of the change, also when the user has let a part go. Two of
+        them do only after a small rework, and after a redesign or a second round one of the CLI has to look at the final tree blindly."""
+        first, second = self._whole_first_votes(), self._apart(self.settling_votes("openai"), "claude")
         if not first:
-            first = self.settling_votes("claude")
-            second = self._whole_second_votes("claude") or ([] if self._is_redesigned() else second)
+            first, blind = self.settling_votes("claude"), self._whole_second_votes("claude")
+            is_small = all(lines <= SMALL_REWORK for _, lines in self.situation.delta_spans.values())
+            if self._is_redesigned() or len(self.blocking_trees()) > 1:
+                blind, is_small = [vote for vote in blind if vote["body"]["source"] == "cli"], False
+            second = blind or (second if is_small else [])
         return (_best(first), _best(second)) if first and second else None
+
+    def _pair_after_refusal(self) -> tuple | None:
+        """The votes when Claude refused to look at this very tree: a blind one of Codex and one of the host, both of the whole change, of two
+        families that did not both write it. A delta run stands for neither."""
+        if not any(self.same_tree(r) and r["body"]["family"] == "claude" and "refused_by_model" in r["body"]["reasons"] for r in self.reviews):
+            return None
+        blind = [r for r in self.reviews if self._approves(r, partial=False) and r["body"]["family"] in NAMED - {"claude"} and self._is_wanted(r)]
+        codex = _best([vote for vote in blind if (vote["body"]["source"], vote["body"]["family"]) == ("cli", "openai")])
+        host = _best([vote for vote in blind if vote["body"]["source"] == "host" and vote["body"]["family"] != "openai"])
+        return (codex, host) if codex and host and not {"openai", host["body"]["family"]} <= self.authors else None
 
     def votes(self, risk: str) -> tuple:
         """(first, second): the votes that are relied on, None for one that is missing or that the risk does not ask for. Whatever is
         said of a vote, its gaps as well as its name, is said of these. A delta run stands only where no blind one of the whole change
-        does, so that it never hides what such a one has left open."""
-        first = _best(self.first_votes(risk))
+        does, so that it never hides what such a one has left open. Where only authors can look, a routine change takes two families."""
+        found = self.first_votes(risk)
+        first = _best(found)
         if risk != "high":
-            return first, None
+            is_apart = not first or first["body"]["family"] not in self.authors
+            second = None if is_apart else _best([vote for vote in found if vote["body"]["family"] != first["body"]["family"]])
+            return (first, second) if is_apart or second else (None, None)
         second = _best(self.second_votes(first["body"]["family"] if first else "claude"))
-        return (first, second) if first and second else self._pair_with_delta() or (first, second)
+        return (first, second) if first and second else self._pair_with_delta() or self._pair_after_refusal() or (first, second)
 
     def is_settled(self, risk: str) -> bool:
-        """Whether this very tree has every vote that its risk needs, and no finding is open."""
+        """Whether this very tree has every vote that its risk needs, none of them leaves a gap that nobody let go, and no finding is open."""
         first, second = self.votes(risk)
-        return bool(first and (second or risk != "high")) and not self.open_findings()
+        is_voted = bool(first and (second or risk != "high")) and not any(map(self.open_gaps, filter(None, (first, second))))
+        return is_voted and not self.open_findings()
 
 
 def gaps_of(body: dict) -> list:
@@ -284,19 +321,23 @@ def _review_holds(line: Lineage, risk: str):
     if line.partial() and not line.waived("partial_review") and not first:
         yield Hold("partial_review", "this tree was approved, but for a change that began elsewhere; review the whole change")
     if not first and not line.waived("review_missing"):
-        wanted = "a fresh blind review by the CLI" + ("" if risk == "high" else ", or by a host of another family than the authors")
-        yield Hold("review_missing", "nothing approves this very tree yet; it needs %s" % wanted)
+        wanted = "" if risk == "high" else ", or by the host, of a family that did not write it (%s did), or of two families when no other can look" % (
+            ", ".join(sorted(line.authors)) or "nobody known")
+        yield Hold("review_missing", "nothing approves this very tree yet; it needs a fresh blind review by the CLI" + wanted)
     if risk == "high" and not second and not line.waived("second_family_missing"):
-        yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models")
-    gaps = sorted({gap for vote in (first, second) if vote for gap in gaps_of(vote["body"]) if not line.is_gap_waived(gap, vote)})
+        yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models, that did not write it "
+                                            "as long as such a one can look")
+    gaps = sorted({gap for vote in (first, second) if vote for gap in line.open_gaps(vote)})
     if gaps:
         yield Hold("coverage_gap", "the approval says nothing about: %s" % "; ".join(gaps), tuple(gaps))
 
 
 def _notes_on_votes(line: Lineage, risk: str):
     first, second = line.votes(risk)
-    if first and second and {first["body"]["family"], second["body"]["family"]} <= line.authors:
-        yield "independence: session_only (both families wrote parts of the change, in other sessions)"
+    if first and second and second["body"]["family"] in line.authors:
+        yield "independence: session_only (%s wrote parts of the change too, in other sessions)" % second["body"]["family"]
+    if first and risk == "high" and first["body"]["read_evidence"] != "tool_exact":
+        yield "claude_refused_degraded: Claude refused to review this tree, so a blind review by Codex and one by the host stand for it"
     for slot, vote in (("first_vote", first), ("second_vote", second)):
         if vote and vote["body"]["mode"] == "delta":
             anchor, lines = line.situation.delta_spans[vote["body"]["family"]]
@@ -306,15 +347,8 @@ def _notes_on_votes(line: Lineage, risk: str):
 def _model_notes(line: Lineage, risk: str) -> list:
     first, second = line.votes(risk)
     votes = [v for v in (first, second) if v] if first else [r for r in line.reviews if line.same_tree(r)][-2:]
-    seen, out = set(), []
-    for vote in votes:
-        body = vote["body"]
-        model = body.get("observed_model")
-        key = (model, body["family"], body["source"])
-        if model and key not in seen:
-            seen.add(key)
-            out.append("observed_model: %s (%s, %s)" % key)
-    return out
+    seen = dict.fromkeys((vote["body"].get("observed_model"), vote["body"]["family"], vote["body"]["source"]) for vote in votes)
+    return ["observed_model: %s (%s, %s)" % key for key in seen if key[0]]
 
 
 def _advisory_notes(line: Lineage) -> list:
@@ -332,29 +366,19 @@ def _advisory_notes(line: Lineage) -> list:
     return list(dict.fromkeys(found))
 
 
-def _design_exempt(subject: dict, stats: list) -> bool:
-    paths = [c["path"] for c in subject["changed"]]
-    if not paths or not any(risk_mod.is_production(p) for p in paths):
-        return True
-    if len(stats) == 1 and not stats[0].binary and (stats[0].added + stats[0].deleted) <= 10:
-        return True
-    return False
-
-
-def _architect_triggers(subject: dict, req: dict, new_modules: frozenset) -> list:
-    paths = [c["path"] for c in subject["changed"]]
-    prod = [p for p in paths if risk_mod.is_production(p)]
-    triggers = []
-    globs = [risk_mod.glob_regex(g.lower()) for g in req.get("paths", ())]
-    matched = [p for p in paths if any(g.search(p.lower()) for g in globs)]
-    if matched:
-        triggers.append("paths: %s" % ", ".join(matched[:3]))
-    min_mod = req.get("min_modules")
-    units = {risk_mod.unit_of(p) for p in prod}
-    if isinstance(min_mod, int) and len(units) >= min_mod:
-        triggers.append("%d modules >= %d" % (len(units), min_mod))
-    if req.get("new_module") and new_modules:
-        triggers.append("new_module: %s" % ", ".join(sorted(new_modules)[:3]))
+def _architect_triggers(line: Lineage, units: set) -> list:
+    """Why the target wants a design for this change. One without production, or of a few lines in a single file, needs none."""
+    now, req = line.situation, line.situation.require_architect_for
+    is_small = len(now.change_stats) == 1 and not now.change_stats[0].binary and now.change_stats[0].added + now.change_stats[0].deleted <= 10
+    if not req or not units or is_small:
+        return []
+    globs, least = [risk_mod.glob_regex(glob.lower()) for glob in req.get("paths", ())], req.get("min_modules")
+    matched = [change["path"] for change in line.now["changed"] if any(glob.search(change["path"].lower()) for glob in globs)]
+    triggers = ["paths: %s" % ", ".join(matched[:3])] if matched else []
+    if isinstance(least, int) and len(units) >= least:
+        triggers.append("%d modules >= %d" % (len(units), least))
+    if req.get("new_module") and now.new_modules:
+        triggers.append("new_module: %s" % ", ".join(sorted(now.new_modules)[:3]))
     return triggers
 
 
@@ -386,63 +410,38 @@ def _matched_design(line: Lineage) -> tuple | None:
         best = max(links, key=lambda l: l.get("created_ns", 0))
         retro = (best.get("mode") == "rework" or bool(best.get("had_diff"))) and best.get("head_sha") != now["merge_base"]
         return best["run_id"], best.get("output_path") or best.get("mode") or "architect", retro
-    archs = _unlinked_designs(line, made)
-    if archs:
-        best = archs[-1]
-        return best["id"], best["body"].get("output_path") or "architect", True
-    return None
+    last = _unlinked_designs(line, made)[-1:]
+    return (last[0]["id"], last[0]["body"].get("output_path") or "architect", True) if last else None
 
 
 def _architect_check(line: Lineage) -> tuple:
     """Return ([Hold], [note]) for require_architect_for and design_advised."""
-    design = _matched_design(line)
-    holds, notes = [], []
+    design, holds = _matched_design(line), []
     if design:
-        rid, label, retro = design
-        notes.append("design: %s (%s%s)" % (rid, label, ", retroactive" if retro else ""))
-        return holds, notes
-    req = line.situation.require_architect_for
-    if req and not _design_exempt(line.now, line.situation.change_stats):
-        triggers = _architect_triggers(line.now, req, line.situation.new_modules)
-        if triggers and not line.waived("architect_missing"):
-            holds.append(Hold(
-                "architect_missing",
-                "target branch requires an architect design (%s); run `swarm.py architect --mode upfront` or waive" % "; ".join(triggers),
-            ))
-    prod = [c["path"] for c in line.now["changed"] if risk_mod.is_production(c["path"])]
-    units = {risk_mod.unit_of(p) for p in prod}
-    arch_reasons = [r for r in line.situation.floor[1] if r.split(":")[0] in ARCH_SURFACES]
-    if len(units) >= 3 or arch_reasons:
-        why = "%d modules" % len(units) if len(units) >= 3 else arch_reasons[0]
-        notes.append("design_advised: change touches %s without a linked architect design; consider `swarm.py architect --mode upfront`" % why)
-    return holds, notes
+        return [], ["design: %s (%s%s)" % (design[0], design[1], ", retroactive" if design[2] else "")]
+    units = {risk_mod.unit_of(change["path"]) for change in line.now["changed"] if risk_mod.is_production(change["path"])}
+    triggers = _architect_triggers(line, units)
+    if triggers and not line.waived("architect_missing"):
+        holds = [Hold("architect_missing", "target branch requires an architect design (%s); run `swarm.py architect --mode upfront` or waive"
+                      % "; ".join(triggers))]
+    why = ["%d modules" % len(units)] if len(units) >= 3 else [r for r in line.situation.floor[1] if r.split(":")[0] in ARCH_SURFACES]
+    return holds, ["design_advised: change touches %s without a linked architect design; consider `swarm.py architect --mode upfront`" % one
+                   for one in why[:1]]
 
 
 def _stop_the_line_notes(line: Lineage, risk: str) -> list:
-    if line.is_settled(risk):
+    found, limit = list(line.blocking_trees().values()), REWORK_LIMIT + line.raises("rework_cap")
+    if len(found) < 2 or line.is_settled(risk):
         return []
-    ordered: dict = {}
-    for review in line.reviews:
-        found = blocking(review)
-        if found:
-            ordered.setdefault(review["subject"]["head_tree"], []).extend(found)
-    count, limit = len(ordered), REWORK_LIMIT + line.raises("rework_cap")
-    if count == limit - 1 and count >= 2:
-        return ["stop_the_line: %d/%d blocking trees; next reaches rework_cap — consider `swarm.py architect --mode rework`" % (count, limit)]
-    if count == 2 and limit > 3:
-        first_f, second_f = list(ordered.values())[:2]
-        signals = []
-        if len(second_f) >= len(first_f):
-            signals.append("no progress")
-        files1 = {f.get("file") for _, f in first_f if f.get("file")}
-        files2 = {f.get("file") for _, f in second_f if f.get("file")}
-        if files1 & files2:
-            signals.append("same file")
-        if any(f.get("severity") in ("critical", "high") for _, f in second_f):
-            signals.append("new critical/high")
-        if signals:
-            return ["stop_the_line: 2/%d blocking trees (%s); reconsider approach or run `swarm.py architect --mode rework`" % (limit, ", ".join(signals))]
-    return []
+    if len(found) == limit - 1:
+        return ["stop_the_line: %d/%d blocking trees; next reaches rework_cap — consider `swarm.py architect --mode rework`" % (len(found), limit)]
+    files = [{finding.get("file") for finding in of_tree} - {None, ""} for of_tree in found]
+    signals = [text for text, is_so in (
+        ("no progress", len(found[1]) >= len(found[0])), ("same file", files[0] & files[1]),
+        ("new critical/high", any(finding.get("severity") in SERIOUS for finding in found[1]))) if is_so]
+    if len(found) > 2 or not signals:
+        return []
+    return ["stop_the_line: 2/%d blocking trees (%s); reconsider approach or run `swarm.py architect --mode rework`" % (limit, ", ".join(signals))]
 
 
 def oversized_notes(situation: Situation) -> list:
@@ -552,16 +551,16 @@ def _main_broken(situation: Situation, line: Lineage):
 
 
 def rework_hold(line: Lineage, risk: str):
-    trees = {r["subject"]["head_tree"] for r in line.reviews if any(f["blocking"] for f in r["body"]["finding_index"])}
+    trees = line.blocking_trees()
     if len(trees) >= REWORK_LIMIT + line.raises("rework_cap") and not line.is_settled(risk):
         yield Hold("rework_cap", "%d states of this work ended with blocking findings; think about the approach, not the next fix" % len(trees))
 
 
 def _run_cap(line: Lineage):
-    """What the host reviews costs nothing here, and what a passing failure of the backend ended has no result. Neither uses up
-    the cap, or the work would run into it before it had its rounds. All runs together have a ceiling of their own."""
-    failed = {r["body"]["run_id"] for r in line.situation.receipts if r["kind"] == "review" and r["body"]["outcome"] == "backend_failed"
-              and TRANSIENT.intersection(r["body"]["reasons"])}
+    """What the host reviews costs nothing here, and what a passing failure of the backend ended, or a model refused, has no result. None of
+    these uses up the cap, or the work would run into it before it had its rounds. All runs together have a ceiling of their own."""
+    failed = {r["body"]["run_id"] for r in line.situation.receipts if r["kind"] == "review" and ("refused_by_model" in r["body"]["reasons"] or (
+              r["body"]["outcome"] == "backend_failed" and TRANSIENT.intersection(r["body"]["reasons"])))}
     billable = sum(1 for run in line.started if run["body"]["source"] == "cli" and run["id"] not in failed)
     cap, more = line.situation.run_cap, line.raises("run_cap")
     if billable >= cap + more:
@@ -616,10 +615,11 @@ def waivable(situation: Situation) -> dict:
 
 
 def to_recheck(situation: Situation, source: str, backend: str | None = None) -> list:
-    """What a delta run of a source has to settle. Raises when it could settle nothing. On high risk two families may each need such a run
-    for a vote, and the first of them closes all that was open: the other one is then asked about the same findings."""
+    """What a delta run of a source has to settle: all that is open, for one that may not close a finding by itself may do so with another. Raises
+    when it could settle nothing. On high risk two families may each need such a run for a vote, and the first of them closes all that was
+    open: the other one is then asked about the same findings."""
     line = Lineage(situation)
-    found = [(uid, f, r) for uid, f, r in line.open_findings() if source == "cli" or r["body"]["source"] == "host"]
+    found = line.open_findings()
     if not found and source == "cli" and line.awaits_delta(BACKEND_FAMILY.get(backend)):
         found = line.closed_findings()
     if not any(changed(review["subject"], situation.subject) for _, _, review in found):

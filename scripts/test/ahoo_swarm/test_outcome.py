@@ -1,16 +1,18 @@
 import sys; sys.dont_write_bytecode = True
 import os
 import subprocess
+import time
 import unittest
+from unittest import mock
 
 import _support as sup
 from test_forge import install_fake_forge
-from ahoo_swarm import gitio, outcome, receipts
+from ahoo_swarm import base, forge, gitio, outcome, receipts, retro
 
 SHIP_CLI = sup.CLI
 
 
-class OutcomeTests(sup.RepoCase):
+class OutcomeCase(sup.RepoCase):
     def _store(self):
         repo = gitio.open_repo(self.repo)
         rid, _ = gitio.repo_id(repo, {})
@@ -44,6 +46,8 @@ class OutcomeTests(sup.RepoCase):
         )
         return sup.Ran(done)
 
+
+class OutcomeTests(OutcomeCase):
     def test_outcome_sync_first_push_green_excludes_cancelled_and_is_idempotent(self):
         repo, store = self._store()
         sha = gitio.load_subject(repo, "main").head
@@ -215,6 +219,85 @@ class OutcomeTests(sup.RepoCase):
         self.assertTrue(outcomes[303]["first_push_green"])
         self.assertIsNone(outcomes[304]["first_push_green"])
         self.assertEqual(outcome.load_delivery(store).corrupt, [])
+
+
+class Later(OutcomeCase):
+    """A PR that was merged before its checks were done: their answer is asked for once more, for a day. The forge is one by hand."""
+
+    merged_at, merged = "2026-12-30T08:00:00Z", 1_798_617_600 * 10**9
+
+    def setUp(self):
+        super().setUp()
+        self.place, self.shelf = self._store()
+        self.sha = gitio.load_subject(self.place, "main").head
+        self._write_shipped(self.shelf, self.place, pr_number=1, head_sha=self.sha)
+        self.asked = 0
+
+    def sync(self, hours=1.0, state="MERGED", merged_at=merged_at, **checks):
+        """What a sync does so many hours after the merge, when the forge says this of the checks."""
+        def answer(number, _):
+            self.asked += 1
+            facts = dict({"ci_real_failures": 0, "ci_cancelled": 0, "ci_pending": 0, "checks_known": True, "ci_passed": 1}, **checks)
+            return forge.PrOutcomeInfo(number, state, self.sha, merged_at, 1, **facts)
+
+        with mock.patch.object(base, "now_ns", return_value=self.merged + int(hours * 3600) * 10**9):
+            return outcome.sync_outcomes(self.place, self.shelf, adapter=mock.Mock(query_pr_outcome=answer))
+
+    def greens(self):
+        return [r["body"]["first_push_green"] for r in outcome.load_delivery(self.shelf).of("outcome")]
+
+    def test_the_checks_were_not_done_yet(self):
+        for unknown in ({"ci_pending": 2, "ci_passed": 0}, {"checks_known": False, "ci_real_failures": None, "ci_pending": None, "ci_passed": None}):
+            found = self.sync(**unknown)
+            self.assertEqual(self.greens(), [None], "said once, however often somebody asks")
+        self.assertEqual((found["synced"], found["already_terminal"], found["errors"]), (0, 1, []))
+        found = self.sync(hours=3)
+        self.assertEqual((found["synced"], found["already_terminal"], self.greens()), (1, 1, [None, True]))
+        self.asked = 0
+        self.assertEqual((self.sync(hours=4)["synced"], self.asked), (0, 0), "now it is known")
+        self.assertEqual(outcome.load_delivery(self.shelf).corrupt, [])
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.merged + 5 * retro.HOUR_NS)["delivery"]
+        self.assertEqual((report["merged_prs"], report["first_push_green_rate"], report["first_push_green_sample"]), (1, 1.0, 1), "it is one PR, and the last word counts")
+
+    def test_they_failed_in_the_end(self):
+        self.sync(ci_pending=1)
+        found = self.sync(hours=2, ci_real_failures=2, failed_checks=("browsers", "ci/other"))
+        self.assertEqual((self.greens(), found["notes"]), ([None, False], ["PR #1 (github): failed checks: browsers, ci/other"]))
+        last = outcome.load_delivery(self.shelf).of("outcome")[-1]["body"]
+        self.assertEqual((last["ci_real_failures"], last["note"]), (2, "failed checks: browsers, ci/other"))
+
+    def test_a_day_later_nobody_asks_any_more(self):
+        self.sync(ci_pending=1)
+        self.asked = 0
+        self.assertEqual((self.sync(hours=24.5)["synced"], self.asked, self.greens()), (0, 0, [None]))
+        self.assertEqual((self.sync(hours=23.5)["synced"], self.asked, self.greens()), (1, 1, [None, True]))
+
+    def test_one_that_was_closed_is_not_asked_about_again(self):
+        self.sync(state="CLOSED", merged_at=None, ci_pending=1)
+        self.asked = 0
+        self.assertEqual((self.sync(hours=2)["synced"], self.asked), (0, 0))
+
+    def test_a_forge_that_does_not_answer_the_second_time(self):
+        self.sync(ci_pending=1)
+        silent = mock.Mock(query_pr_outcome=mock.Mock(side_effect=base.SwarmError("api_error", "no answer")))
+        with mock.patch.object(base, "now_ns", return_value=self.merged + 3600 * 10**9):
+            found = outcome.sync_outcomes(self.place, self.shelf, adapter=silent)
+        self.assertEqual((found["synced"], len(found["errors"]), self.greens()), (0, 1, [None]))
+
+    def test_when_it_was_merged(self):
+        """In whatever way the forge writes the time. When nobody can read that, it is when we have learnt of it."""
+        def merged(text):
+            return outcome._merged_ns({"created_ns": 7, "body": {"merged_at": text}})
+
+        for zone in (None, "Asia/Shanghai", "America/New_York"):
+            with sup.environment(TZ=zone):
+                time.tzset()
+                for text in ("2026-12-30T08:00:00Z", "2026-12-30T08:00:00.123Z", "2026-12-30T16:00:00+08:00", "2026-12-30T04:30:00-03:30"):
+                    self.assertEqual(merged(text), self.merged, (zone, text))
+                self.assertEqual(merged("2026-07-01T00:00:00Z"), 1_782_864_000 * 10**9, "also in summer")
+            time.tzset()
+        for text in (None, "", "yesterday", "2026-99-99T00:00:00Z"):
+            self.assertEqual(merged(text), 7, text)
 
 
 if __name__ == "__main__":

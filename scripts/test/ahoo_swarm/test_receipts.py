@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, History, TempCase, finding, subject, tree_hash
+from _support import CLI, REASON, History, TempCase, finding, gap, subject, tree_hash
 
 from ahoo_swarm import base, policy, receipts
 from ahoo_swarm.receipts import Store
@@ -529,6 +529,151 @@ class FindingResolution(unittest.TestCase):
         history, raised, uid = self._raise_cli()
         self._say(history, t2, uid, "claude", "fixed")
         self.assertEqual(self._open_blocking(history, t2), [], "the same history with a known word is let go")
+
+
+class Closing(unittest.TestCase):
+    """Who may close a finding, and by which run, since a delta run names CLOSING_RULES in its receipt."""
+
+    def setUp(self):
+        self.history = History(is_strict=True)
+
+    def found(self, severity="high", family="claude", file="src/a.py"):
+        """What a blind run has found in tree 1."""
+        self.raised = self.history.review(subject(1, files=(file, "logo.png")), outcome="changes_requested", family=family, source=self.source(family),
+                                          findings=[finding(severity=severity, file=file)])
+        self.uid, self.files = self.raised["body"]["finding_index"][0]["uid"], (file, "logo.png")
+        return self
+
+    def source(self, family):
+        return "host" if family == "gemini" else "cli"
+
+    def say(self, family, status, tree=2, **more):
+        return self.history.review(subject(tree, files=self.files), **dict({
+            "mode": "delta", "family": family, "source": self.source(family), "outcome": "changes_requested" if status == "open" else "approved",
+            "dispositions": {self.uid: status}}, **more))
+
+    def word(self, *authors):
+        return receipts.last_word(self.uid, self.raised, self.history.receipts, frozenset(authors))[0]
+
+    def open_items(self, tree=2):
+        """What `verify` holds the change for."""
+        verdict = policy.evaluate(policy.Situation(subject(tree, files=self.files), self.history.receipts, self.history.states))
+        return [uid for hold in verdict.holds if hold.code == "open_blocking" for uid in hold.items]
+
+    def test_the_family_that_raised_it_closes_it_alone(self):
+        for severity in ("critical", "high", "medium"):
+            for status in ("fixed", "withdrawn"):
+                for family in ("claude", "openai", "gemini"):
+                    self.setUp()
+                    self.found(severity, family).say(family, status)
+                    self.assertEqual((self.word("claude", "openai", "gemini"), self.open_items()), (status, []), (severity, status, family))
+
+    def test_another_family_alone_closes_nothing_serious_and_two_together_do(self):
+        for severity in ("critical", "high"):
+            for order in (("openai", "gemini"), ("gemini", "openai")):
+                self.setUp()
+                self.found(severity)
+                for _ in range(2):
+                    self.say(order[0], "fixed")
+                    self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]), "one family is one, however often it says so")
+                self.say(order[1], "fixed")
+                self.assertEqual((self.word(), self.open_items()), ("fixed", []), (severity, order))
+
+    def test_a_model_of_no_known_family_is_not_the_second_one(self):
+        self.found().say("openai", "fixed")
+        self.say("other", "fixed")
+        self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]))
+
+    def test_one_of_medium_weight_takes_any_family_that_did_not_write_the_change(self):
+        for status in ("fixed", "withdrawn"):
+            self.setUp()
+            self.found("medium").say("openai", status)
+            self.assertEqual((self.word("gemini"), self.word("gemini", "openai")), (status, "open"), status)
+        self.setUp()
+        self.found("medium").say("other", "fixed")
+        self.assertEqual(self.word(), "open")
+
+    def test_only_who_raised_a_serious_one_takes_it_back(self):
+        self.found().say("openai", "withdrawn")
+        self.say("gemini", "withdrawn")
+        self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]), "two others do not do for that")
+        self.say("gemini", "fixed")
+        self.assertEqual(self.word(), "open", "nor does one of them that calls it fixed")
+        self.say("claude", "withdrawn")
+        self.assertEqual((self.word(), self.open_items()), ("withdrawn", []))
+
+    def test_the_order_in_which_two_come_back_changes_nothing(self):
+        """Both look at the same tree at once. As long as one of them leaves it open, it is."""
+        for said in ({"claude": "open", "openai": "fixed"}, {"claude": "fixed", "openai": "open"}):
+            seen = []
+            for order in (("claude", "openai"), ("openai", "claude")):
+                self.setUp()
+                self.found()
+                runs = {family: self.history.start(subject(2, files=self.files), mode="delta") for family in ("claude", "openai")}
+                for family in order:
+                    self.say(family, said[family], run_id=runs[family]["id"])
+                seen.append((self.word(), self.open_items() == [self.uid]))
+            self.assertEqual(seen, [("open", True)] * 2, said)
+
+    def test_the_latest_tree_is_that_of_the_run_that_began_last(self):
+        for order in ((2, 3), (3, 2)):
+            self.setUp()
+            self.found()
+            runs = {tree: self.history.start(subject(tree, files=self.files), mode="delta") for tree in (2, 3)}
+            for tree in order:
+                self.say("claude", "open" if tree == 2 else "fixed", tree, run_id=runs[tree]["id"])
+            self.assertEqual((self.word(), self.open_items(3)), ("fixed", []), order)
+
+    def test_two_that_looked_at_different_trees(self):
+        self.found().say("openai", "fixed")
+        self.say("gemini", "fixed", 3)
+        self.assertEqual((self.word(), self.open_items(3)), ("fixed", []), "the file is still mended")
+        self.say("gemini", "open", 4)
+        self.say("gemini", "fixed", 5)
+        self.assertEqual((self.word(), self.open_items(5)), ("open", [self.uid]), "what was said before somebody found it wanting is over")
+        self.say("openai", "fixed", 5)
+        self.assertEqual((self.word(), self.open_items(5)), ("fixed", []))
+
+    def test_a_run_that_left_out_what_matters_closes_nothing_serious(self):
+        for severity, expected in (("critical", (None, True)), ("high", (None, True)), ("medium", ("fixed", False))):
+            self.setUp()
+            self.found(severity).say("claude", "fixed", not_checked=(gap("the schema"),))
+            self.assertEqual((self.word(), self.open_items() == [self.uid]), expected, severity)
+        self.setUp()
+        self.found("critical").say("claude", "fixed", not_checked=(gap("the tests, which nobody can run here", material=False),))
+        self.assertEqual((self.word(), self.open_items()), ("fixed", []), "that tests were not run is not material")
+        self.say("claude", "open", not_checked=(gap("the schema"),))
+        self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]), "what it leaves open is open")
+
+    def test_what_nobody_could_read_counts_for_that_file_alone(self):
+        for path, expected in (("logo.png", ("fixed", False)), ("src/auth.py", (None, True))):
+            self.setUp()
+            self.found("critical", file="src/auth.py").say("claude", "fixed", not_checkable=(path,))
+            self.assertEqual((self.word(), self.open_items() == [self.uid]), expected, path)
+
+    def test_an_unsound_run_still_finds_something(self):
+        self.found()
+        made = self.say("claude", "fixed", outcome="changes_requested", not_checked=(gap("the schema"),), findings=[finding("F2")])
+        self.assertEqual(self.open_items(), [self.uid, made["body"]["finding_index"][0]["uid"]])
+
+    def test_the_host_has_a_say_over_the_cli(self):
+        self.found().say("claude", "fixed")
+        self.say("gemini", "open")
+        self.assertEqual((self.word(), self.open_items()), ("open", [self.uid]))
+
+    def test_a_run_from_before_these_rules_counts_as_it_did(self):
+        """An update of the plugin in the middle of the work neither opens again what was closed nor closes what was open."""
+        self.history.is_strict = False
+        self.found("critical").say("openai", "fixed", not_checked=(gap("the schema"),))
+        self.assertEqual((self.word("openai"), self.open_items()), ("fixed", []))
+        self.say("gemini", "open")
+        self.assertEqual(self.word(), "fixed", "the host had no say over the CLI")
+        self.history.is_strict = True
+        self.say("gemini", "fixed", 3)
+        self.assertEqual((self.word(), self.open_items(3)), ("fixed", []), "beside a new one it is worth as much as before")
+        self.say("openai", "open", 4)
+        self.say("openai", "fixed", 5)
+        self.assertEqual((self.word(), self.open_items(5)), ("open", [self.uid]), "from here on the rules of today hold")
 
 
 if __name__ == "__main__":

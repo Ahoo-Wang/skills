@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from ahoo_swarm import backends, base, config, forge, gitio, policy, repos
+from ahoo_swarm import backends, base, config, gitio, policy, repos
 from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex
 from ahoo_swarm.base import PLUGIN_DIR, SwarmError
 from ahoo_swarm.receipts import Store, active_runs
@@ -18,6 +18,7 @@ from ahoo_swarm.receipts import Store, active_runs
 # Seconds for both backends, asked side by side: longer than either can take, also to stop its children, so that none is left behind.
 LIMIT, LIVE_LIMIT = 40.0, 95.0
 ORDER = ("claude", "quota", "quota_error", "codex")
+UNITS = ((1440, "d"), (60, "h"), (1, "m"))  # minutes
 
 
 class Report:
@@ -48,7 +49,6 @@ def _settings(report: Report) -> dict | None:
     def look():
         found.append(config.load_user_config())
         return {key: value for key, value in found[0]["claude"].items() if value is not None and key != "effort_chosen"}
-
     report.look("config", look)
     return found[0] if found else None
 
@@ -92,16 +92,11 @@ def _repository(report: Report, cwd: str, settings: dict | None) -> Store | None
     def gates():
         ref, tip = gitio.resolve_target(repo, None)
         found = repos.load(repo.root, tip, name)
-        return {
-            "target": ref, "gates": {gate_id: gate["required_for"] for gate_id, gate in found.gates.items()},
-            "sources": {gate_id: "local" if gate_id in found.local else "repo" for gate_id in found.gates},
-            "shadowed": list(found.shadowed), "gates_policy": found.policy,
-        }
+        return {"target": ref, "gates": {gate_id: gate["required_for"] for gate_id, gate in found.gates.items()},
+                "sources": {gate_id: "local" if gate_id in found.local else "repo" for gate_id in found.gates},
+                "shadowed": list(found.shadowed), "gates_policy": found.policy}
 
     report.look("target", gates)
-    legacy = forge.legacy_push_gate_paths(repo)
-    if legacy:
-        report.facts["legacy_hook"] = "active ahoo-claude-swarm pre-push gate (%s); run migrate before ship" % ", ".join(legacy)
     return stores[0] if stores else None
 
 
@@ -135,12 +130,22 @@ def _codex_cli(report: Report, settings: dict, store: Store | None, live: bool) 
         report.note(codex={"available": False, "status": label, "read_boundary": "machine"})
 
 
+def _windows(limits: dict) -> dict:
+    """{how long a window of the quota is, as 7d or 5h: percent used}. Which one comes first depends on the account, and prolite has only one."""
+    found = {}
+    for name in (name for name in ("primary", "secondary") if limits.get(name)):
+        minutes = limits[name].get("windowDurationMins") or 0
+        label = next(("%d%s" % (minutes // size, unit) for size, unit in UNITS if minutes >= size and minutes % size == 0), name)
+        found[label] = limits[name]["usedPercent"]
+    return found
+
+
 def _codex_live(backend, folder: str) -> dict:
     """What its server says of its models and of the quota."""
-    try:
-        return backend.live_probe(folder)
-    except Exception:
-        return {"live": "unavailable"}
+    with contextlib.suppress(Exception):
+        found = backend.live_probe(folder)
+        return dict(found, quota=_windows(found.get("rate_limits") or {}))
+    return {"live": "unavailable"}
 
 
 def _quota(backend, folder: str) -> dict:

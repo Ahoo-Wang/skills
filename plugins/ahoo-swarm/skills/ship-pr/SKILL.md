@@ -4,8 +4,8 @@ description: >-
   Deliver a reviewed branch cleanly to GitHub or Gitea without mutating git hooks: run a full per-commit leak scan,
   build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with fast-forward
   or compare-and-swap protection, open or update a pull request, optionally enable SHA-pinned GitHub auto-merge,
-  sync merged PR outcomes, and migrate safely from legacy ahoo-claude-swarm hooks. Use when pushing a reviewed branch,
-  opening or updating a PR, triaging red CI, syncing PR outcomes, or migrating legacy hooks. Do NOT use for code review.
+  and sync and evaluate merged PR outcomes. Use when pushing a reviewed branch, opening or updating a PR, triaging red
+  CI, syncing PR outcomes, or running a retro. Do NOT use for code review.
 ---
 
 # Safe PR delivery (`ship-pr`)
@@ -20,12 +20,12 @@ receipt.
 
 **`ship` publishes.** `ship --plan` runs the same checks, prints the plan, and pushes nothing.
 
-Nothing in `.git/hooks/` is installed or modified, and no `git push --dry-run` probe is run.
+Nothing in `.git/hooks/` is ever installed, changed or deleted, and no `git push --dry-run` probe is run.
 
 ## The command
 
 The unified CLI entrypoint lies two directories above this file: `../../cli/swarm.py`. Resolve it to an absolute path
-and write the **literal path** with `-B -I` (required so the confirmation hook recognizes `migrate --apply`):
+and write the **literal path** with `-B -I`:
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py scan
@@ -101,9 +101,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix
 
 ### What it checks before the push
 
-- Clean worktree (`worktree_dirty`), no active legacy `ahoo-claude-swarm` pre-push gate (`legacy_hook_active` — run
-  `migrate` / `migrate --apply` first; a repository cannot be delivered by both plugins simultaneously), and non-detached,
-  non-base branch (`detached_head`, `push_to_base_branch`).
+- Clean worktree (`worktree_dirty`), no pre-push gate of the older `ahoo-claude-swarm` in `.git/hooks/pre-push`
+  ([`legacy_hook_active`](#5-ci-triage-and-the-hook-of-the-older-plugin)), and non-detached, non-base branch
+  (`detached_head`, `push_to_base_branch`).
 - Exactly one resolved push URL on `origin` (`multi_push_url` refuses multi-URL remotes).
 - Clean merge with `target_tip` via `git merge-tree --write-tree` (`merge_conflict`).
 - All `verify` review, gate, and `main_broken` policy rules (`policy.evaluate`).
@@ -132,6 +132,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix
   and lists them. Show the user that list. When they want them gone, run `ship --plan --force-rewrite`, which has the list
   under `warnings`, and pass its digest with `--expect-plan`.
 - Every successful execution writes an immutable `kind: "shipped"` receipt for outcome tracking.
+- After that receipt `ship` runs one `outcome sync` for the PRs shipped before, for at most 15 seconds. When the forge does
+  not answer in time it prints a note. The delivery, its receipt and the exit code stay as they are, so do not ship again.
+  `AHOO_SWARM_SKIP_POST_SHIP_SYNC=1` leaves it out.
 
 ## 3. Sync and enrich PR outcomes (`outcome`)
 
@@ -142,9 +145,14 @@ outcome receipt:
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py outcome sync --json
 ```
 
-- Distinguishes real CI failures (`FAILURE`, `TIMED_OUT`, `ACTION_REQUIRED`, `STARTUP_FAILURE`) from `CANCELLED` runs.
+- Distinguishes real CI failures (`FAILURE`, `TIMED_OUT`, `ACTION_REQUIRED`, `STARTUP_FAILURE`) from `CANCELLED` runs, and
+  names the checks that failed in the `note` of the receipt and in its output.
 - Records `first_ship_sha_matched`, `ship_update_count`, `post_open_commits`, `ci_real_failures`, and `first_push_green`.
-- Re-running `outcome sync` skips PRs that already have a terminal forge outcome.
+- **`first_push_green` is `true` only when a check has passed:** at least one did, none failed or is still pending, and
+  nothing was pushed after the first `ship`. When every check was `CANCELLED`, or nobody can tell yet, it is `null`, which
+  no rate counts.
+- Re-running `outcome sync` skips PRs that already have a terminal forge outcome. One that was merged while its checks were
+  still pending or unknown is asked about again for 24 hours after the merge.
 
 Attach optional human post-merge context without duplicating PR counts or spend:
 
@@ -162,21 +170,46 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py retro --global --sync --stric
 ```
 
 - Excludes `originless/*` and `local/*` temporary stores by default; pass `--include-local` to inspect them.
-- Pass `--since DAYS` to narrow metrics, and `--compare-versions OLD NEW` to compare two plugin versions side-by-side.
-- `--strict` evaluates zero-tolerance safety alerts (`isolation_violation`, `model_mismatch`, `model_unconfirmed`,
-  `corrupt_receipt`, `gate_mutated_tree`, `scope_violated` regardless of outcome, `cleanup_unconfirmed`) and calibrated
-  operational thresholds (`timeout_rate > 5%`, `timeout_waste_pct > 10%`, `first_push_green_rate < 80%` for `n >= 5`,
-  `blocking_trees >= 4`, `unsynced_shipped_prs > 0`, `gates_missing`/`coverage_gap` waiver rate `> 15%`,
-  `global_active_runs >= 4`) over the union window `(last 50 runs) U (last 24h)` and exits 20 if any anomaly triggers.
+- `--sync` asks only the forge of the repository that you stand in, also with `--global` (`sync_scope: "cwd_only"`).
+  `cross_repo_unsynced_prs` counts what is left in the others: sync each of these from its own directory.
+- Pass `--redact` when the output of `--sync` is to leave this computer: the repositories in `sync.open_prs` become hashes,
+  and the texts and paths of `sync` are left out.
+- `--strict` exits 20 if any anomaly triggers. Over the union window `(last 50 runs) U (last 24h)` these are zero-tolerance
+  safety alerts (`isolation_violation`, `model_mismatch`, `model_unconfirmed`, `effort_mismatch`, `corrupt_receipt`,
+  `gate_mutated_tree`, `scope_violated` regardless of outcome, `cleanup_unconfirmed`), every run that ended as `invalid` or
+  `backend_failed`, and calibrated operational thresholds (`timeout_rate > 5%`, `timeout_waste_pct > 10%`,
+  `first_push_green_rate < 80%` for `n >= 5`, `blocking_trees >= 4`, `unsynced_shipped_prs > 0`,
+  `gates_missing`/`coverage_gap` waiver rate `> 15%` for `n >= 5`, `global_active_runs >= 4`).
+- **`escaped_defect` has no window:** a defect that got out triggers, however old it is, until its cause is recorded with
+  `outcome record --pr N --root-cause TEXT`, or it is taken back with `--no-escaped-defect`.
+- **`recurring_gate_escape`:** at least 2 of the last 20 merged PRs had real CI failures after their local gates had passed.
+  Propose to the user a local gate for the checks that the outcome receipts name.
 
-## 5. CI triage and legacy migration
+### Read the numbers for what they are
+
+- `null` is "nobody knows", and never zero. `escaped_defect_rate` counts only the merged PRs of which somebody said whether a
+  defect got out, and `defect_label_coverage` is their share: a rate of 0 at a low coverage proves little.
+- `convergence` shows what the user had to do by hand: `waivers_per_merged_pr`, `waiver_counts_by_hold`, and
+  `confirmation_methods` (`hook` or `tty`). `stages.gate` tells `passed_runs` from `failed_runs`.
+- `--since DAYS` narrows the metrics, and none of the alerts.
+
+### Compare two versions of the plugin
+
+`--compare-versions OLD NEW` puts them side by side, and gives a `verdict`:
+
+| `verdict` | When |
+|---|---|
+| `ROLLBACK_RECOMMENDED` | any escaped defect of the new version, however few PRs it has; or `first_push_green_rate` fell by more than 5 percentage points |
+| `INSUFFICIENT_DATA` | one of the two has fewer than 10 merged PRs, or its rate is not known |
+| `PROMOTE_ELIGIBLE` | none of these. The user decides; nothing is promoted or rolled back by itself |
+
+## 5. CI triage and the hook of the older plugin
 
 - When CI turns red or a PR conflicts with the target branch, see [ci-triage.md](./references/ci-triage.md).
-- When moving a repository off `ahoo-claude-swarm`, see [migration.md](./references/migration.md). Preview first:
-
-```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate
-```
+- **`legacy_hook_active`:** the pre-push gate of `ahoo-claude-swarm` still stands in `.git/hooks/pre-push`, and refuses every
+  push but its own. `ship` only reads it, and prints the one command that takes it away: it deletes the hook, or puts
+  back the one of the user that was kept as `pre-push.ahoo-chained`. Show it to the user, run it only with their yes, and then
+  `ship` again. While that plugin still delivers this repository, leave the hook where it is.
 
 ## Never do
 
@@ -185,11 +218,11 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate
 - Never pass `--force-rewrite` without first fetching `origin` and verifying no unseen remote commits exist.
 - Never use `--expect-plan` to get past dropped commits before the user has seen them.
 - Never schedule `--auto` auto-merge on Gitea.
-- Never pass `--apply` or `--force-remove-collab` on `migrate` without showing the preview to the user first.
+- Never delete or move a git hook without showing the user the command first.
 
 ## When this skill is wrong
 
-When `scan`, `ship`, `outcome`, or `migrate` rejects a valid change, misses an overlap or leak, or disagrees with your
+When `scan`, `ship`, `outcome`, or `retro` rejects a valid change, misses an overlap or leak, or disagrees with your
 forge's behavior, follow the repository's rules and say so. If the plugin `ahoo-swarm` is up to date, offer to report it
 for the user: an issue titled `[Skill] ship-pr: <the sentence, shortened>` at
 https://github.com/Ahoo-Wang/skills/issues/new?template=skill.yml, with what is right and what shows it, and nothing of

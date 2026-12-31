@@ -2,95 +2,21 @@ from __future__ import annotations
 # What only the user decides: to let a hold go. This keeps an agent from doing it by mistake. Whoever works as the same user can
 # get around it, so the last word is with the server that takes the push.
 
-import contextlib
-import fcntl
 import os
-import secrets
 import select
 import shlex
-import stat
 import sys
-from dataclasses import replace
 from typing import Callable
 
 from ahoo_swarm import base, receipts
-from ahoo_swarm.base import CLI_DIR, SwarmError, parse_json, say, sha256
+from ahoo_swarm.base import CLI_DIR, SwarmError, say
 from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, waivable, waived_gates
 from ahoo_swarm.receipts import Store
 
-TICKET_NS = 3600 * 10**9
 TTY_SECONDS = 120.0
 TTY = "/dev/tty"
+SESSION = "ANTIGRAVITY_CONVERSATION_ID"  # set where hooks/confirm-hook.py has asked before the call began. No child of ours gets it
 MIN_REASON = 10
-
-
-def _asked_at(path: str) -> int | None:
-    """When a question was asked, by its ticket, or None for anything else that lies there."""
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as handle:
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                return None
-            ticket = parse_json(handle.read(4096))
-    except (OSError, ValueError):
-        return None
-    asked = ticket.get("created_ns") if isinstance(ticket, dict) else None
-    return asked if isinstance(asked, int) else None
-
-
-def _take(path: str) -> bool:
-    """Whether a ticket was still there. A rename lets only one of two through that want it."""
-    taken = path + ".used-" + secrets.token_hex(4)
-    try:
-        os.rename(path, taken)
-    except OSError:
-        return False
-    with contextlib.suppress(OSError):
-        os.unlink(taken)
-    return True
-
-
-def _claim_own(folder: str, own: str) -> int:
-    """Claim all tickets for `own` digest atomically under a per-digest lock, returning earliest valid timestamp."""
-    try:
-        names = [name for name in os.listdir(folder) if name.endswith(".json")]
-    except OSError:
-        return 0
-    times = []
-    for name in names:
-        path = os.path.join(folder, name)
-        at = _asked_at(path)
-        is_valid = at is not None and 0 <= base.now_ns() - at <= TICKET_NS
-        if at is not None and (name.startswith(own) or not is_valid) and _take(path) and is_valid:
-            times.append(at)
-    return min(times) if times else 0
-
-
-def _conv_tag() -> str:
-    conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    return sha256(conv.encode("utf-8", "surrogateescape"))[:12] if conv else "none"
-
-
-def use_ticket(argv: list) -> int:
-    """When the hook has asked the user about these very words in this very directory for this conversation, or 0 when it has not.
-    A per-(digest, conversation) lock ensures concurrent callers cannot split a batch or steal another conversation's refused ticket."""
-    root = base.state_root()
-    folder = os.path.join(root, "hook-asks")
-    if not os.path.isdir(folder):
-        return 0
-    digest = sha256("\0".join((os.path.realpath(os.getcwd()), *argv)).encode("utf-8", "surrogateescape"))
-    key = "%s-%s" % (digest, _conv_tag())
-    locks = os.path.join(root, "hook-locks")
-    os.makedirs(locks, mode=0o700, exist_ok=True)
-    fd = os.open(os.path.join(locks, key + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return _claim_own(folder, key + "-")
-    finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def ask_terminal(summary: str) -> bool | None:
@@ -100,6 +26,8 @@ def ask_terminal(summary: str) -> bool | None:
     except OSError:
         return None
     try:
+        if not os.isatty(descriptor):
+            return None
         os.write(descriptor, ("%s\nGo on? [y/N] " % base.printable(summary)).encode("utf-8", "replace"))
         ready, _, _ = select.select([descriptor], [], [], TTY_SECONDS)
         return bool(ready) and os.read(descriptor, 256).decode("utf-8", "replace").strip().lower() in ("y", "yes")
@@ -108,13 +36,12 @@ def ask_terminal(summary: str) -> bool | None:
 
 
 def confirm(argv: list, summary: str, cwd: str) -> dict:
-    """The user's word for this call, from the hook or from the terminal, or SwarmError with the command to type in `cwd`. The hook has
-    asked before this call began: the time is that of the question, and what the word was about is shown now."""
-    asked = use_ticket(argv)
-    if asked:
-        say(summary)
-        return {"method": "hook", "at_ns": asked}
+    """The user's word for this call, or SwarmError with the command to type in `cwd`. At a terminal they are asked here. Without one the
+    hook of Antigravity has asked them before the call began, and what their word was about is shown now."""
     answer = ask_terminal(summary)
+    if answer is None and os.environ.get(SESSION):
+        say(summary)
+        return {"method": "hook", "at_ns": base.now_ns()}
     if answer:
         return {"method": "tty", "at_ns": base.now_ns()}
     command = [os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(CLI_DIR, "swarm.py"), *argv]
@@ -181,14 +108,6 @@ def _on_a_line(gap: str) -> str:
     return " ".join(gap.split())
 
 
-def _gaps_when(situation: Situation, confirmation: dict, gaps: list) -> list:
-    """Those of the gaps that the user can have known: what the hook asked about was asked before the gaps were looked up."""
-    if confirmation["method"] != "hook":
-        return gaps
-    then = replace(situation, receipts=[r for r in situation.receipts if r["created_ns"] <= confirmation["at_ns"]])
-    return [gap for gap in waivable(then).get("coverage_gap", ()) if gap in gaps]
-
-
 def _waive_body(hold: str, uids: list, gates: list, gaps: list, reason: str, confirmation: dict, situation: Situation) -> dict:
     body = {
         "hold": hold, "finding_uids": uids if hold == "open_blocking" else [],
@@ -229,8 +148,6 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: 
     gaps = fresh.get("coverage_gap", [])
     summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in gaps)
     confirmation = confirm(argv, summary, cwd)
-    if gaps:
-        gaps = _gaps_when(situation, confirmation, gaps)
 
     with store.locked():
         fresh, given, gone = _check_holds(learn(store._load_unlocked()), holds, uids, gates)

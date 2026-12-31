@@ -91,7 +91,8 @@ daemon: each review spawns a fresh stdio JSON-RPC v2 session and tears down its 
   `usageLimitExceeded` ends cleanly as `rate_limited` (`retryable: true`) with no automatic fallback.
 - **Zero-token diagnostics:** `swarm.py doctor` asks `codex --version` and `codex login status`, and does not fail when
   `codex` is not installed. `swarm.py doctor --live` also queries `model/list`, redacted `account/read`, and
-  `account/rateLimits/read` at zero token cost.
+  `account/rateLimits/read` at zero token cost. Its `codex.quota` has the percentage used for each window that the account
+  has, named by its length: `{"5h": 24, "7d": 15}`, or `{"7d": 3}` for an account with one window alone.
 
 ## What it says when it does not work
 
@@ -105,6 +106,7 @@ daemon: each review spawns a fresh stdio JSON-RPC v2 session and tears down its 
 | 70 | `budget_exhausted` | raise `--max-usd` with the user's word, or split the change |
 | 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model than the one that was asked for; look at `--model` and the settings |
 | 70 | `effort_mismatch` | the model does not have the effort that was asked for: name another one |
+| 70 | `refused_by_model` | the model did not want to look at it. Do not word it anew; see [When Claude refuses](./high-risk.md#when-claude-refuses) |
 | 70 | `isolation_violation` | it had a tool that it must not have, or got an answer to a path or a pattern that leads out of the snapshot. Report it, do not repeat it |
 | 78 | `auth_required` | Codex is not signed in: the user runs `codex login` |
 | 78 | `config_invalid` | the message names the file, and what is wrong in it |
@@ -112,9 +114,9 @@ daemon: each review spawns a fresh stdio JSON-RPC v2 session and tears down its 
 | 124 | `timeout` | it was still at work at the limit: raise `--timeout`, or split the change |
 | 124 | `idle_timeout` | nothing came from it for 15 minutes: run it once more. A higher `--timeout` does not help |
 
-A run of the CLI that was started counts for `review.run_cap`, also when it failed. Only one that `rate_limited` or
-`api_error` ended does not, and neither does an export for the host. All of them together have a ceiling of three times the
-cap. `retryable` in the DONE line says whether the same command may be tried again.
+A run of the CLI that was started counts for `review.run_cap`, also when it failed. Only one that `rate_limited`, `api_error`
+or `refused_by_model` ended does not, and neither does an export for the host. All of them together have a ceiling of three
+times the cap. `retryable` in the DONE line says whether the same command may be tried again.
 
 ## Secrets
 

@@ -23,6 +23,7 @@ DONE_KEYS = ["command", "outcome", "retryable", "exit", "receipt"]
 URL = "https://git.example.com/team/app.git"
 REPO_ID = "git.example.com/team/app"
 REASON = "the user has looked at it"
+CONVERSATION = {"ANTIGRAVITY_CONVERSATION_ID": "conv-A"}  # by this the CLI knows that the hook has asked before the call began
 CONFIG = {"schema_version": 1, "backends": {"claude": {"timeout_sec": 60}}}
 
 
@@ -228,7 +229,7 @@ class RepoCase(TempCase):
         self.assertEqual(ran.done["exit"], ran.code)
 
     def hook(self, line, cwd=None, **env):
-        """What the hook answers to a command that is to run in a directory, with the ticket that it leaves."""
+        """What the hook answers to a command that is to run in a directory."""
         call = {"cwd": cwd or self.repo, "toolCall": {"name": "run_command", "args": {"CommandLine": line}}}
         done = subprocess.run(["python3", "-B", "-I", "-S", HOOK], input=json.dumps(call).encode(), stdout=subprocess.PIPE,
                               env=clean_env(AHOO_SWARM_STATE_DIR=self.state, **env))
@@ -236,10 +237,10 @@ class RepoCase(TempCase):
         return json.loads(done.stdout)
 
     def confirmed(self, *args, code=0, cwd=None, **options):
-        """A call that the user has confirmed through the hook."""
+        """A call that the user has confirmed through the hook, in a conversation of Antigravity."""
         import shlex
         self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *args]), cwd)["decision"], "force_ask")
-        return self.ok(*args, code=code, cwd=cwd, **options)
+        return self.ok(*args, code=code, cwd=cwd, **dict(CONVERSATION, **options))
 
     def receipts(self):
         from ahoo_swarm.receipts import Store
@@ -325,14 +326,15 @@ def report(verdict="approved", findings=(), dispositions=None, not_checked=(), t
 
 
 class History:
-    """A ledger that grows by one receipt at a time."""
+    """A ledger that grows by one receipt at a time. Its delta runs close findings by the rules of today when it `is_strict`, and else by
+    those from before, as the receipts do that are there already when somebody updates the plugin."""
 
-    def __init__(self):
-        self.receipts, self.states, self.count = [], {}, 0
+    def __init__(self, is_strict=False):
+        self.receipts, self.states, self.count, self.is_strict = [], {}, 0, is_strict
 
     def add(self, kind, about, body):
         self.count += 1
-        prefix = {"main_broken": "m", "consent": "c", "waiver": "w", "gate": "g", "started": "s", "review": "r", "architect": "a"}[kind]
+        prefix = {"main_broken": "m", "consent": "c", "waiver": "w", "gate": "g", "started": "s", "review": "r", "architect": "a", "implement": "i"}[kind]
         receipt = {"kind": kind, "id": "%s-%016x" % (prefix, self.count), "created_ns": self.count, "subject": about, "body": body}
         self.receipts.append(receipt)
         return receipt
@@ -344,10 +346,12 @@ class History:
         return made
 
     def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in"):
+        from ahoo_swarm.receipts import CLOSING_RULES
+        words = {"prompt/delta.md": "0" * 64, **({CLOSING_RULES: "0" * 64} if self.is_strict else {})}  # the first as since v1.1
         run = self.add("started", about, {
             "source": source, "mode": mode, "backend": "host" if source == "host" else backend,
             "destination": "host" if source == "host" else destination, "authors": list(authors), "declared_risk": risk, "deadline_ns": 1,
-            "input_sha256": {"prompt/delta.md": "0" * 64} if mode == "delta" else {},  # as since v1.1
+            "input_sha256": words if mode == "delta" else {},
         })
         self.states[run["id"]] = state
         return run
@@ -373,6 +377,12 @@ class History:
             "finding_index": [{"uid": uid_of(run, f["id"]), "id": f["id"], "blocking": _blocks(f)} for f in own],
         }
         return self.add("review", about, body)
+
+    def implement(self, *changed, worktree_id="w1", run_id=None, outcome="ok"):
+        """What Claude has written in a worktree. It is about no subject, because nothing was committed yet."""
+        made = self.add("implement", None, {"backend": "claude", "outcome": outcome, "worktree_id": worktree_id, "changed_paths": list(changed)})
+        made["id"] = run_id or made["id"]
+        return made
 
     def consent(self, action, backend="claude", destination="anthropic:signed-in"):
         return self.add("consent", None, {"action": action, "backend": backend, "destination": destination})

@@ -3,11 +3,12 @@ from __future__ import annotations
 # multi-backend ROI, convergence friction, version comparisons, and calibrated `--strict` anomaly alerts purely from
 # immutable receipts (`receipts/` + `ship-receipts/`).
 
+import contextlib
 import math
 import os
 from dataclasses import dataclass
 
-from ahoo_swarm import base, config, gitio, outcome, receipts
+from ahoo_swarm import base, gitio, outcome, receipts
 from ahoo_swarm.base import SwarmError, parse_json
 
 HOUR_NS = 3600 * 10**9
@@ -18,11 +19,16 @@ LOCAL_PREFIXES = ("originless/", "local/")
 LOCAL_SLUGS = ("originless-", "local-")
 CHURN_ROUNDS = 4
 MIN_GREEN_SAMPLE = 5
+MIN_WAIVER_SAMPLE = 5
 WAIVER_ALERT_HOLDS = ("gates_missing", "coverage_gap")
+CANARY_PRS = 10  # merged PRs of each version, below which a comparison says nothing
+GREEN_DROP = 0.05
+ESCAPE_WINDOW, ESCAPE_LIMIT = 20, 2  # of so many merged PRs, so many that CI has failed although the gates had passed here
 # A run with one of these gave no answer. The last three are of gates; one that "failed" did say something about the change.
 NON_OK_OUTCOMES = frozenset(("timeout", "invalid", "backend_failed", "interrupted", "scope_violation", "conflict", "mutated", "spawn_failed"))
 STAGES = ("architect", "implement", "review", "gate")
 RUN_KINDS = frozenset(STAGES)
+PAID_KINDS = ("review", "architect", "implement")
 # Conservative per-million-token fallback rates when a timed-out run has partial usage but no final total_cost_usd.
 PARTIAL_RATES = {"input_tokens": 15.0, "output_tokens": 75.0, "cache_read_tokens": 1.5, "cache_creation_tokens": 18.75}
 
@@ -37,37 +43,22 @@ class RetroOptions:
     include_local: bool = False
 
 
-def _is_local_id(repo_id: str) -> bool:
-    return repo_id.startswith(LOCAL_PREFIXES)
+def _json_files(folder: str) -> list:
+    """The paths of all receipts below the folder of a repository."""
+    subs = [os.path.join(folder, sub) for sub in ("receipts", "ship-receipts")]
+    return [os.path.join(sub, name) for sub in subs if os.path.isdir(sub)
+            for name in sorted(os.listdir(sub)) if name.endswith(".json") and not name.startswith(".")]
 
 
-def _is_local_slug(slug: str) -> bool:
-    return slug.startswith(LOCAL_SLUGS)
-
-
-def _peek_repo_id(folder: str) -> str | None:
-    """Read repo_id from the first valid JSON receipt in receipts/ or ship-receipts/."""
-    for sub in ("receipts", "ship-receipts"):
-        sub_dir = os.path.join(folder, sub)
-        if not os.path.isdir(sub_dir):
-            continue
-        for name in sorted(n for n in os.listdir(sub_dir) if n.endswith(".json") and not n.startswith(".")):
-            try:
-                with open(os.path.join(sub_dir, name), "rb") as handle:
-                    obj = parse_json(handle.read())
-                if isinstance(obj, dict) and isinstance(obj.get("repo_id"), str) and obj["repo_id"]:
-                    return obj["repo_id"]
-            except (OSError, ValueError):
-                continue
+def _peek_repo_id(paths: list) -> str | None:
+    """Read repo_id from the first valid JSON receipt."""
+    for path in paths:
+        with contextlib.suppress(OSError, ValueError):
+            with open(path, "rb") as handle:
+                obj = parse_json(handle.read())
+            if isinstance(obj, dict) and isinstance(obj.get("repo_id"), str) and obj["repo_id"]:
+                return obj["repo_id"]
     return None
-
-
-def _has_json_files(folder: str) -> bool:
-    for sub in ("receipts", "ship-receipts"):
-        sub_dir = os.path.join(folder, sub)
-        if os.path.isdir(sub_dir) and any(n.endswith(".json") and not n.startswith(".") for n in os.listdir(sub_dir)):
-            return True
-    return False
 
 
 def _load_store(store: receipts.Store, include_local: bool) -> tuple:
@@ -78,68 +69,54 @@ def _load_store(store: receipts.Store, include_local: bool) -> tuple:
     return [r for r in core.receipts if keep(r)], [r for r in deliv.receipts if keep(r)], core.corrupt + deliv.corrupt
 
 
-def _collect_single(cwd: str, opts: RetroOptions, settings: dict, root: str) -> dict:
+def _here(cwd: str, settings: dict, root: str) -> tuple:
     repo = gitio.open_repo(cwd)
-    rid, _ = gitio.repo_id(repo, settings["host_aliases"])
-    store = receipts.Store(rid, root=root)
+    return repo, receipts.Store(gitio.repo_id(repo, settings["host_aliases"])[0], root=root)
+
+
+def _collect_single(cwd: str, opts: RetroOptions, settings: dict, root: str) -> dict:
+    repo, store = _here(cwd, settings, root)
     sync_res = outcome.sync_outcomes(repo, store, host_aliases=settings.get("host_aliases")) if opts.sync else None
-    if _is_local_id(rid) and not opts.include_local:
-        return {"core": [], "delivery": [], "corrupt": [], "repos_scanned": 0, "repos_excluded": 1, "sync": sync_res}
-    core, deliv, bad = _load_store(store, opts.include_local)
-    return {"core": core, "delivery": deliv, "corrupt": bad, "repos_scanned": 1, "repos_excluded": 0, "sync": sync_res}
-
-
-def _sync_cwd_if_repo(cwd: str, settings: dict, root: str) -> tuple:
-    try:
-        repo = gitio.open_repo(cwd)
-        rid, _ = gitio.repo_id(repo, settings["host_aliases"])
-        return rid, outcome.sync_outcomes(repo, receipts.Store(rid, root=root), host_aliases=settings.get("host_aliases"))
-    except SwarmError:
-        return None, None
+    is_left_out = store.repo_id.startswith(LOCAL_PREFIXES) and not opts.include_local
+    core, deliv, bad = ([], [], []) if is_left_out else _load_store(store, opts.include_local)
+    return {"core": core, "delivery": deliv, "corrupt": bad, "repos_scanned": int(not is_left_out), "repos_excluded": int(is_left_out),
+            "sync": sync_res, "here": store.repo_id}
 
 
 def _collect_global(cwd: str, opts: RetroOptions, settings: dict, root: str) -> dict:
-    synced_rid, sync_res = _sync_cwd_if_repo(cwd, settings, root) if opts.sync else (None, None)
+    data = {"core": [], "delivery": [], "corrupt": [], "repos_scanned": 0, "repos_excluded": 0, "sync": None, "here": None}
+    with contextlib.suppress(SwarmError):  # also outside of a repository, and when its forge does not answer
+        repo, store = _here(cwd, settings, root)
+        data["here"] = store.repo_id
+        data["sync"] = outcome.sync_outcomes(repo, store, host_aliases=settings.get("host_aliases")) if opts.sync else None
     repos_dir = os.path.join(root, "repos")
-    names = sorted(os.listdir(repos_dir)) if os.path.isdir(repos_dir) else []
-    core_all, deliv_all, corrupt_all, scanned, excluded = [], [], [], 0, 0
-    for slug in names:
+    for slug in sorted(os.listdir(repos_dir)) if os.path.isdir(repos_dir) else ():
         folder = os.path.join(repos_dir, slug)
-        if not os.path.isdir(folder) or not _has_json_files(folder):
+        paths = _json_files(folder)
+        if not paths:
             continue
-        rid = _peek_repo_id(folder)
-        if rid is None:
-            if not opts.include_local and _is_local_slug(slug):
-                excluded += 1
-                continue
-            scanned += 1
-            corrupt_all.append("%s: unreadable receipts" % folder)
+        rid = _peek_repo_id(paths)
+        # Nobody but the folder says where an unreadable receipt is from, and a receipt may lie about the folder that it is in.
+        is_wrong = rid is not None and os.path.realpath(receipts.Store(rid, root=root).folder) != os.path.realpath(folder)
+        is_local = slug.startswith(LOCAL_SLUGS) if rid is None else rid.startswith(LOCAL_PREFIXES) and not is_wrong
+        if is_local and not opts.include_local:
+            data["repos_excluded"] += 1
             continue
-        store = receipts.Store(rid, root=root)
-        if os.path.realpath(store.folder) != os.path.realpath(folder):
-            scanned += 1
-            corrupt_all.append("%s: repo_id mismatch (%s)" % (folder, rid))
+        data["repos_scanned"] += 1
+        if rid is None or is_wrong:
+            data["corrupt"].append("%s: %s" % (folder, "repo_id mismatch (%s)" % rid if is_wrong else "unreadable receipts"))
             continue
-        if not opts.include_local and _is_local_id(rid):
-            excluded += 1
-            continue
-        scanned += 1
-        c, d, bad = _load_store(store, opts.include_local)
-        core_all.extend(c)
-        deliv_all.extend(d)
-        corrupt_all.extend(bad)
-    return {
-        "core": core_all, "delivery": deliv_all, "corrupt": corrupt_all,
-        "repos_scanned": scanned, "repos_excluded": excluded, "sync": sync_res, "synced_repo_id": synced_rid,
-    }
+        for name, found in zip(("core", "delivery", "corrupt"), _load_store(receipts.Store(rid, root=root), opts.include_local)):
+            data[name].extend(found)
+    return data
 
 
 def _collect_data(cwd: str, opts: RetroOptions, settings: dict) -> dict:
     """Discover target stores, optionally run outcome sync, and load immutable receipts."""
     root = base.state_root()
-    data = _collect_global(cwd, opts, settings, root) if opts.all_repos else _collect_single(cwd, opts, settings, root)
-    data["core"].sort(key=lambda r: (r["created_ns"], r["id"]))
-    data["delivery"].sort(key=lambda r: (r["created_ns"], r["id"]))
+    data = (_collect_global if opts.all_repos else _collect_single)(cwd, opts, settings, root)
+    for name in ("core", "delivery"):
+        data[name].sort(key=lambda r: (r["created_ns"], r["id"]))
     data["global_active_runs"] = receipts.active_runs(root)
     return data
 
@@ -175,9 +152,7 @@ def _dedup_cost_map(core: list) -> dict:
     Partial-usage estimates come from a single run's own messages and are added in full without differencing."""
     by_session: dict = {}
     out = {}
-    for r in core:
-        if r["kind"] not in ("review", "architect", "implement"):
-            continue
+    for r in (r for r in core if r["kind"] in PAID_KINDS):
         usd, est = _estimate_usd(r["body"])
         told = r["body"].get("cost_usd")
         is_told = isinstance(told, (int, float)) and not isinstance(told, bool)  # a run that names no cost says nothing about its session
@@ -194,15 +169,18 @@ def _dedup_cost_map(core: list) -> dict:
 
 def _dedup_costs(core: list, cost_map: dict | None = None) -> list:
     costs = _dedup_cost_map(core) if cost_map is None else cost_map
-    return [(r, *costs[(r["repo_id"], r["id"])]) for r in core
-            if r["kind"] in ("review", "architect", "implement") and (r["repo_id"], r["id"]) in costs]
+    return [(r, *costs[(r["repo_id"], r["id"])]) for r in core if r["kind"] in PAID_KINDS and (r["repo_id"], r["id"]) in costs]
+
+
+def _pr_key(receipt: dict) -> tuple:
+    return (receipt["repo_id"], *outcome._pr_key(receipt))
 
 
 def _partition_delivery(deliv: list) -> tuple:
+    """({PR: its shipped receipts}, {PR: how it ended, by the last receipt}, {PR: whether a defect got out, by the last that says so})"""
     shipped_by_pr, forge_out, human_defect = {}, {}, {}
     for r in deliv:
-        b = r["body"]
-        key = (r["repo_id"], b["forge"], b["forge_repo"], b["pr_number"])
+        b, key = r["body"], _pr_key(r)
         if r["kind"] == "shipped":
             shipped_by_pr.setdefault(key, []).append(r)
         elif r["kind"] == "outcome" and b["source"] == "forge" and b["terminal_state"] in ("merged", "closed"):
@@ -212,40 +190,52 @@ def _partition_delivery(deliv: list) -> tuple:
     return shipped_by_pr, forge_out, human_defect
 
 
-def _shipped_flags(shipped_by_pr: dict, forge_out: dict, now_ns: int, known_open: set, synced_only: set | None = None) -> tuple:
+def _unsynced(shipped_by_pr: dict, forge_out: dict, now_ns: int, known_open: set) -> list:
+    """The repositories of the PRs that were shipped more than an hour ago, one for each PR of which nobody knows what became."""
+    return [k[0] for k, grp in shipped_by_pr.items() if k not in forge_out and k not in known_open and now_ns - grp[0]["created_ns"] > HOUR_NS]
+
+
+def _shipped_flags(shipped_by_pr: dict, forge_out: dict) -> tuple:
     updated = sum(1 for k, grp in shipped_by_pr.items()
                   if any(a["body"]["head_sha"] != b["body"]["head_sha"] for a, b in zip(grp, grp[1:]))
                   or (k in forge_out and (forge_out[k]["ship_update_count"] or 0) > 0))
-    unsynced = sum(1 for k, grp in shipped_by_pr.items()
-                   if k not in forge_out and k not in known_open
-                   and (synced_only is None or k[0] in synced_only)
-                   and now_ns - grp[0]["created_ns"] > HOUR_NS)
     overlaps = sum(1 for grp in shipped_by_pr.values()
                    if any((r["body"].get("overlap_count") or 0) > 0 or r["body"].get("overlap_waived") for r in grp))
-    return updated, unsynced, overlaps
+    return updated, overlaps
 
 
 def _delivery_metrics(deliv: list, now_ns: int, known_open: set | None = None, synced_only: set | None = None) -> dict:
+    """A rate counts only the PRs of which the answer is known, and is None when there are none: no answer is not a good one."""
     shipped_by_pr, forge_out, human_defect = _partition_delivery(deliv)
     merged_keys = [k for k, b in forge_out.items() if b["terminal_state"] == "merged"]
-    green_known = [b["first_push_green"] for b in forge_out.values() if b["first_push_green"] is not None]
-    ci_known = [b["ci_real_failures"] for b in forge_out.values() if b["ci_real_failures"] is not None]
-    matched_known = [b["first_ship_sha_matched"] for b in forge_out.values() if b["first_ship_sha_matched"] is not None]
-    updated_prs, unsynced, overlaps = _shipped_flags(shipped_by_pr, forge_out, now_ns, known_open or set(), synced_only=synced_only)
-    escaped = sum(1 for k in merged_keys if human_defect.get(k) is True)
+    green, ci, matched = ([b[name] for b in forge_out.values() if b[name] is not None]
+                          for name in ("first_push_green", "ci_real_failures", "first_ship_sha_matched"))
+    updated_prs, overlaps = _shipped_flags(shipped_by_pr, forge_out)
+    unsynced = [rid for rid in _unsynced(shipped_by_pr, forge_out, now_ns, known_open or set()) if synced_only is None or rid in synced_only]
+    labels = [human_defect[k] for k in merged_keys if k in human_defect]
     return {
         "shipped_prs": len(shipped_by_pr), "merged_prs": len(merged_keys),
         "closed_unmerged_prs": len(forge_out) - len(merged_keys),
-        "first_push_green_sample": len(green_known),
-        "first_push_green_rate": _rate(sum(1 for x in green_known if x), len(green_known)),
-        "real_ci_failure_rate": _rate(sum(1 for x in ci_known if x > 0), len(ci_known)),
-        "first_ship_sha_matched_rate": _rate(sum(1 for x in matched_known if x), len(matched_known)),
+        "first_push_green_sample": len(green), "first_push_green_rate": _rate(sum(1 for x in green if x), len(green)),
+        "real_ci_failure_rate": _rate(sum(1 for x in ci if x > 0), len(ci)),
+        "first_ship_sha_matched_rate": _rate(sum(1 for x in matched if x), len(matched)),
         "ship_update_rate": _rate(updated_prs, len(shipped_by_pr)),
-        "escaped_defects": escaped,
-        "escaped_defect_rate": _rate(escaped, len(merged_keys)),
-        "unsynced_shipped_prs": unsynced,
+        "escaped_defects": sum(1 for k, has_escaped in human_defect.items() if has_escaped and k in shipped_by_pr),
+        "escaped_defect_rate": _rate(sum(labels), len(labels)),
+        "defect_label_coverage": _rate(len(labels), len(merged_keys)),
+        "unsynced_shipped_prs": len(unsynced),
         "open_pr_overlap_rate": _rate(overlaps, len(shipped_by_pr)),
     }
+
+
+def _open_escapes(deliv: list) -> int:
+    """The PRs with a defect that got out, of which nobody has recorded a root cause since, or taken it back. That does not get better with
+    age, so it goes by all receipts that there are."""
+    is_open: dict = {}
+    for r in (r for r in deliv if r["kind"] == "outcome" and r["body"]["source"] == "human"):
+        if r["body"]["root_cause"] or r["body"]["escaped_defect"] is not None:
+            is_open[_pr_key(r)] = r["body"]["escaped_defect"] is True and not r["body"]["root_cause"]
+    return sum(is_open.values())
 
 
 def _spend_metrics(core: list, merged_prs: int, cost_map: dict | None = None) -> dict:
@@ -253,7 +243,6 @@ def _spend_metrics(core: list, merged_prs: int, cost_map: dict | None = None) ->
     total = round(sum(c for _, c, _ in costs), 6)
     timeout_usd = round(sum(c for r, c, _ in costs if r["body"].get("outcome") == "timeout"), 6)
     non_ok_usd = round(sum(c for r, c, _ in costs if r["body"].get("outcome") in NON_OK_OUTCOMES), 6)
-    est_usd = round(sum(c for _, c, est in costs if est), 6)
     return {
         "total_usd": total,
         "usd_per_merged_pr": round(total / merged_prs, 4) if merged_prs > 0 else None,
@@ -261,7 +250,7 @@ def _spend_metrics(core: list, merged_prs: int, cost_map: dict | None = None) ->
         "timeout_waste_pct": round(100.0 * timeout_usd / total, 2) if total > 0 else 0.0,
         "non_ok_waste_usd": non_ok_usd,
         "non_ok_waste_pct": round(100.0 * non_ok_usd / total, 2) if total > 0 else 0.0,
-        "estimated_partial_usd": est_usd,
+        "estimated_partial_usd": round(sum(c for _, c, est in costs if est), 6),
     }
 
 
@@ -292,8 +281,10 @@ def _run_stats(bodies: list) -> tuple:
 
 
 def _stage_metrics(core: list) -> tuple:
-    """(share of all runs that ran out of time, the numbers of each stage)"""
+    """(share of all runs that ran out of time, the numbers of each stage). A gate that failed gave an answer, and not the one that is wanted."""
     stages = {kind: _run_stats([r["body"] for r in core if r["kind"] == kind])[1] for kind in STAGES}
+    endings = [r["body"].get("outcome") for r in core if r["kind"] == "gate"]
+    stages["gate"].update(passed_runs=endings.count("passed"), failed_runs=endings.count("failed"))
     timeouts, runs = (sum(stage[key] for stage in stages.values()) for key in ("timeout_runs", "runs"))
     return _rate(timeouts, runs), stages
 
@@ -316,10 +307,7 @@ def _one_backend_stats(bodies: list) -> dict:
 def _backend_metrics(core: list, all_core: list | None = None) -> dict:
     started_backend = {r["id"]: r["body"]["backend"] for r in (all_core if all_core is not None else core) if r["kind"] == "started"}
     grouped: dict = {}
-    for r in core:
-        if r["kind"] != "review":
-            continue
-        b = r["body"]
+    for b in (r["body"] for r in core if r["kind"] == "review"):
         fallback = "host" if b["source"] == "host" else ("codex" if b["family"] == "openai" or b.get("read_evidence") == "shell_heuristic" else "claude")
         grouped.setdefault(started_backend.get(b["run_id"]) or fallback, []).append(b)
     return {name: _one_backend_stats(bodies) for name, bodies in sorted(grouped.items())}
@@ -330,67 +318,59 @@ def _work_line_key(receipt: dict) -> tuple:
     return (receipt["repo_id"], subj.get("branch") or subj.get("head_tree") or receipt["id"], subj.get("target_ref") or "")
 
 
-def _convergence_metrics(core: list, deliv: list, open_pr_overlap_rate: float | None) -> dict:
-    trees_by_line: dict = {}
-    lines_seen: set = set()
-    for r in core:
-        if r["kind"] != "review" or not r.get("subject"):
-            continue
-        key = _work_line_key(r)
-        lines_seen.add(key)
-        if any(f["blocking"] for f in r["body"]["finding_index"]):
-            trees_by_line.setdefault(key, set()).add(r["subject"]["head_tree"])
-    counts = [len(trees_by_line.get(k, ())) for k in lines_seen]
-    waivers = [r for r in core if r["kind"] == "waiver"]
-    hold_counts: dict = {}
+def _waiver_metrics(waivers: list, lines_seen: set, shipped_prs: int, merged_prs: int) -> dict:
+    """How often the user had to let something go. The sample of a rate is the pieces of work that there were, waived or not."""
     waived_lines: dict = {}
     for w in waivers:
-        h = w["body"]["hold"]
-        hold_counts[h] = hold_counts.get(h, 0) + 1
-        waived_lines.setdefault(h, set()).add(_work_line_key(w))
-    shipped_keys = {(r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
-                    for r in deliv if r["kind"] == "shipped"}
-    all_waived = {k for s in waived_lines.values() for k in s}
-    denom = max(len(shipped_keys), len(lines_seen), len(all_waived))
-    waiver_rates = {h: _rate(len(waived_lines[h]), denom) for h in sorted(hold_counts)}
-    rework_hits = max(hold_counts.get("rework_cap", 0), sum(1 for n in counts if n >= CHURN_ROUNDS))
+        waived_lines.setdefault(w["body"]["hold"], set()).add(_work_line_key(w))
+    holds, methods = ([w["body"]["hold"] for w in waivers], [w["body"]["confirmation"]["method"] for w in waivers])
+    sample = max(shipped_prs, len(lines_seen), len(set().union(*waived_lines.values())))
     return {
-        "blocking_trees_per_pr": {
-            "p50": _percentile(counts, 50), "p95": _percentile(counts, 95), "max": max(counts) if counts else 0,
-        },
-        "rework_cap_hits": rework_hits,
-        "waiver_counts_by_hold": dict(sorted(hold_counts.items())),
-        "waiver_rate_by_hold": waiver_rates,
-        "open_pr_overlap_rate": open_pr_overlap_rate,
+        "waivers_per_merged_pr": _rate(len(waivers), merged_prs), "waiver_sample": sample,
+        "waiver_counts_by_hold": {hold: holds.count(hold) for hold in sorted(waived_lines)},
+        "waiver_rate_by_hold": {hold: _rate(len(waived_lines[hold]), sample) for hold in sorted(waived_lines)},
+        "confirmation_methods": {method: methods.count(method) for method in ("hook", "tty")},
     }
+
+
+def _convergence_metrics(core: list, delivery: dict) -> dict:
+    trees_by_line: dict = {}
+    for r in (r for r in core if r["kind"] == "review" and r.get("subject")):
+        trees = trees_by_line.setdefault(_work_line_key(r), set())
+        if any(f["blocking"] for f in r["body"]["finding_index"]):
+            trees.add(r["subject"]["head_tree"])
+    counts = [len(trees) for trees in trees_by_line.values()]
+    waived = _waiver_metrics([r for r in core if r["kind"] == "waiver"], set(trees_by_line), delivery["shipped_prs"], delivery["merged_prs"])
+    return dict(
+        waived, blocking_trees_per_pr={"p50": _percentile(counts, 50), "p95": _percentile(counts, 95), "max": max(counts, default=0)},
+        rework_cap_hits=max(waived["waiver_counts_by_hold"].get("rework_cap", 0), sum(1 for n in counts if n >= CHURN_ROUNDS)),
+        open_pr_overlap_rate=delivery["open_pr_overlap_rate"],
+    )
 
 
 def _union_window(core: list, now_ns: int) -> list:
     """Union window `(last 50 runs) U (last 24h)` so high-volume activity cannot age out recent safety alerts."""
     runs = [r for r in core if r["kind"] in RUN_KINDS]
-    last_n = runs[-UNION_LAST_N:]
-    cutoff = now_ns - UNION_WINDOW_NS
-    recent = [r for r in runs if r["created_ns"] >= cutoff]
-    merged = {r["id"]: r for r in (*last_n, *recent)}
+    recent = [r for r in runs if r["created_ns"] >= now_ns - UNION_WINDOW_NS]
+    merged = {r["id"]: r for r in (*runs[-UNION_LAST_N:], *recent)}
     return sorted(merged.values(), key=lambda r: (r["created_ns"], r["id"]))
 
 
-def _safety_alerts(window: list, corrupt_count: int, escaped_defects: int = 0) -> list:
-    alerts = []
-    checks = (
-        ("isolation_violation", sum(1 for r in window if "isolation_violation" in r["body"].get("reasons", ()))),
-        ("model_mismatch", sum(1 for r in window if "model_mismatch" in r["body"].get("reasons", ()))),
-        ("model_unconfirmed", sum(1 for r in window if "model_unconfirmed" in r["body"].get("reasons", ()))),
-        ("effort_mismatch", sum(1 for r in window if "effort_mismatch" in r["body"].get("reasons", ()))),
+def _alert(code: str, message: str, severity: str = "warning", **facts) -> dict:
+    return {"code": code, "severity": severity, **facts, "message": message}
+
+
+def _safety_alerts(window: list, corrupt_count: int, open_escapes: int = 0) -> list:
+    reasons = [reason for r in window for reason in set(r["body"].get("reasons") or ())]
+    checks = [(code, reasons.count(code)) for code in ("isolation_violation", "model_mismatch", "model_unconfirmed", "effort_mismatch")] + [
         ("corrupt_receipt", corrupt_count),
         ("gate_mutated_tree", sum(1 for r in window if r["kind"] == "gate" and r["body"].get("outcome") == "mutated")),
         ("scope_violated", sum(1 for r in window if r["kind"] == "implement" and r["body"].get("scope_violated") is True)),
         ("cleanup_unconfirmed", sum(1 for r in window if r["body"].get("cleanup") == "unconfirmed")),
-        ("escaped_defect", escaped_defects),
-    )
-    for code, count in checks:
-        if count > 0:
-            alerts.append({"code": code, "severity": "critical", "count": count, "message": "%s=%d in safety window" % (code, count)})
+    ]
+    alerts = [_alert(code, "%s=%d in safety window" % (code, count), "critical", count=count) for code, count in checks if count > 0]
+    if open_escapes:
+        alerts.append(_alert("escaped_defect", "escaped_defect=%d without a recorded root cause, however old" % open_escapes, "critical", count=open_escapes))
     return alerts
 
 
@@ -401,12 +381,12 @@ def _timeout_alerts(window: list, cost_map: dict | None = None) -> list:
     timeout_rate = len(late) / run_count if run_count > 0 else 0.0
     if timeout_rate > 0.05:
         shares = ", ".join("%s=%d" % pair for pair in by_kind.items())
-        alerts.append({"code": "timeout_rate", "severity": "warning", "value": round(timeout_rate, 4), "by_kind": by_kind,
-                       "message": "timeout_rate %.1f%% exceeds 5%% (%d/%d; %s)" % (timeout_rate * 100, len(late), run_count, shares)})
-    win_spend = _spend_metrics(window, 0, cost_map)
-    if win_spend["timeout_waste_pct"] > 10.0:
-        alerts.append({"code": "timeout_waste_pct", "severity": "warning", "value": win_spend["timeout_waste_pct"],
-                       "message": "timeout_waste_pct %.1f%% exceeds 10%% ($%.2f)" % (win_spend["timeout_waste_pct"], win_spend["timeout_waste_usd"])})
+        alerts.append(_alert("timeout_rate", "timeout_rate %.1f%% exceeds 5%% (%d/%d; %s)" % (timeout_rate * 100, len(late), run_count, shares),
+                             value=round(timeout_rate, 4), by_kind=by_kind))
+    spend = _spend_metrics(window, 0, cost_map)
+    if spend["timeout_waste_pct"] > 10.0:
+        alerts.append(_alert("timeout_waste_pct", "timeout_waste_pct %.1f%% exceeds 10%% ($%.2f)" % (
+            spend["timeout_waste_pct"], spend["timeout_waste_usd"]), value=spend["timeout_waste_pct"]))
     return alerts
 
 
@@ -418,32 +398,39 @@ def _failure_alerts(window: list) -> list:
         if failed:
             named = [reason for reasons in failed for reason in reasons]
             top = sorted(set(named), key=lambda reason: (-named.count(reason), reason))[:3]
-            alerts.append({"code": code, "severity": "warning", "count": len(failed), "message": "%s=%d in safety window (%s)" % (
-                code, len(failed), ", ".join("%s=%d" % (reason, named.count(reason)) for reason in top))})
+            alerts.append(_alert(code, "%s=%d in safety window (%s)" % (
+                code, len(failed), ", ".join("%s=%d" % (reason, named.count(reason)) for reason in top)), count=len(failed)))
     return alerts
+
+
+def _gate_escape_alerts(deliv: list) -> list:
+    """What CI has found although the gates had passed here. Once can happen; again, and that check belongs into a gate."""
+    shipped_by_pr, forge_out, _ = _partition_delivery(deliv)
+    last = [key for key, b in forge_out.items() if b["terminal_state"] == "merged"][-ESCAPE_WINDOW:]
+    count = sum(1 for key in last if (forge_out[key]["ci_real_failures"] or 0) > 0
+                and any(r["body"]["gate_receipt_ids"] for r in shipped_by_pr.get(key, ())))
+    text = "%d of the last %d merged PR(s) had real CI failures after their local gates had passed" % (count, len(last))
+    return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []
 
 
 def _operational_alerts(window: list, delivery: dict, convergence: dict, global_active: int, cost_map: dict | None = None) -> list:
     alerts = _timeout_alerts(window, cost_map) + _failure_alerts(window)
     fpg, n_fpg = delivery["first_push_green_rate"], delivery["first_push_green_sample"]
     if n_fpg >= MIN_GREEN_SAMPLE and fpg is not None and fpg < 0.80:
-        alerts.append({"code": "first_push_green_rate", "severity": "warning", "value": fpg,
-                       "message": "first_push_green_rate %.1f%% below 80%% (n=%d)" % (fpg * 100, n_fpg)})
+        alerts.append(_alert("first_push_green_rate", "first_push_green_rate %.1f%% below 80%% (n=%d)" % (fpg * 100, n_fpg), value=fpg))
     max_trees = convergence["blocking_trees_per_pr"]["max"]
     if max_trees >= CHURN_ROUNDS:
-        alerts.append({"code": "churn_rounds", "severity": "warning", "value": max_trees,
-                       "message": "blocking_trees=%d reached churn threshold >=%d" % (max_trees, CHURN_ROUNDS)})
-    if delivery["unsynced_shipped_prs"] > 0:
-        alerts.append({"code": "unsynced_shipped_prs", "severity": "warning", "value": delivery["unsynced_shipped_prs"],
-                       "message": "%d shipped PR(s) older than 1h lack terminal outcome receipts" % delivery["unsynced_shipped_prs"]})
-    for hold in WAIVER_ALERT_HOLDS:
+        alerts.append(_alert("churn_rounds", "blocking_trees=%d reached churn threshold >=%d" % (max_trees, CHURN_ROUNDS), value=max_trees))
+    unsynced = delivery["unsynced_shipped_prs"]
+    if unsynced > 0:
+        alerts.append(_alert("unsynced_shipped_prs", "%d shipped PR(s) older than 1h lack terminal outcome receipts" % unsynced, value=unsynced))
+    for hold in WAIVER_ALERT_HOLDS if convergence["waiver_sample"] >= MIN_WAIVER_SAMPLE else ():
         rate = convergence["waiver_rate_by_hold"].get(hold)
         if rate is not None and rate > 0.15:
-            alerts.append({"code": "waiver_rate_" + hold, "severity": "warning", "value": rate,
-                           "message": "%s waiver rate %.1f%% exceeds 15%%" % (hold, rate * 100)})
+            alerts.append(_alert("waiver_rate_" + hold, "%s waiver rate %.1f%% exceeds 15%% (n=%d)" % (
+                hold, rate * 100, convergence["waiver_sample"]), value=rate))
     if global_active >= 4:
-        alerts.append({"code": "global_active_runs", "severity": "warning", "value": global_active,
-                       "message": "global_active_runs=%d (>=4 concurrent CLI runs across host)" % global_active})
+        alerts.append(_alert("global_active_runs", "global_active_runs=%d (>=4 concurrent CLI runs across host)" % global_active, value=global_active))
     return alerts
 
 
@@ -469,13 +456,15 @@ def _recommendations(anomalies: list) -> list:
         "invalid_run": "Settle the named reasons before running again: an invalid run approves nothing, however little it cost.",
         "timeout_waste_pct": "Investigate timed-out runs in logs and avoid undersized tasks/timeouts that burn tokens without a result.",
         "first_push_green_rate": "Align target-branch .ahoo-swarm.json gates (and merged_argv) with required CI checks.",
+        "recurring_gate_escape": "Promote the CI checks that failed (the note of each outcome receipt names them) to local gates in .ahoo-swarm.json.",
         "churn_rounds": "Invoke swarm.py architect before further rework and route high-risk fixes through swarm.py implement.",
         "unsynced_shipped_prs": "Run `swarm.py retro --sync` (or `swarm.py outcome sync`) so merged PR telemetry stays current.",
         "waiver_rate_gates_missing": "Fix or add target-branch .ahoo-swarm.json gates (or merged_argv) to stop recurring gate waivers.",
         "waiver_rate_coverage_gap": "Reduce oversized/binary changed files or refine prompts to eliminate recurring material coverage gaps.",
         "global_active_runs": "Limit concurrent heavy write branches to 2-3 per repo to avoid rate limits and PR overlaps.",
         "corrupt_receipt": "Inspect corrupt receipt files listed in doctor output; never edit receipts manually.",
-        "escaped_defect": "Run root-cause analysis on escaped defect PRs and strengthen regression tests and target-branch gates.",
+        "escaped_defect": "Find the root cause of each escaped defect, add a regression test or gate for it, and record it with "
+                          "`swarm.py outcome record --pr N --root-cause TEXT`.",
     }
     found = []
     for a in anomalies:
@@ -487,48 +476,51 @@ def _pr_version_map(deliv: list) -> dict:
     """Credit each PR to the cli_version of its first shipped receipt (fallback: earliest receipt for that PR)."""
     first_ship, first_any = {}, {}
     for r in deliv:
-        key = (r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
         ver = str(r.get("cli_version") or "")
-        first_any.setdefault(key, ver)
-        if r["kind"] == "shipped" and key not in first_ship:
-            first_ship[key] = ver
-    return {key: first_ship.get(key, ver) for key, ver in first_any.items()}
+        first_any.setdefault(_pr_key(r), ver)
+        if r["kind"] == "shipped":
+            first_ship.setdefault(_pr_key(r), ver)
+    return {**first_any, **first_ship}
 
 
 def _version_snapshot(core: list, deliv: list, version: str, now_ns: int, cost_map: dict | None = None) -> dict:
-    matches = lambda v: v == version or str(v or "").startswith(version)
-    vc = [r for r in core if matches(r.get("cli_version"))]
+    vc = [r for r in core if str(r.get("cli_version") or "").startswith(version)]
     pr_ver = _pr_version_map(deliv)
-    vd = [r for r in deliv if matches(pr_ver.get((r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])))]
-    d = _delivery_metrics(vd, now_ns)
-    s = _spend_metrics(vc, d["merged_prs"], cost_map)
-    c = _convergence_metrics(vc, vd, d["open_pr_overlap_rate"])
+    d = _delivery_metrics([r for r in deliv if pr_ver[_pr_key(r)].startswith(version)], now_ns)
+    trees = _convergence_metrics(vc, d)["blocking_trees_per_pr"]
     runs = [r for r in vc if r["kind"] in RUN_KINDS]
-    timeouts = sum(1 for r in runs if r["body"].get("outcome") == "timeout")
     return {
         "version": version, "runs": len(runs), "shipped_prs": d["shipped_prs"], "merged_prs": d["merged_prs"],
-        "first_push_green_rate": d["first_push_green_rate"],
-        "blocking_trees_p50": c["blocking_trees_per_pr"]["p50"], "blocking_trees_max": c["blocking_trees_per_pr"]["max"],
-        "timeout_rate": _rate(timeouts, len(runs)), "usd_per_merged_pr": s["usd_per_merged_pr"],
+        "escaped_defects": d["escaped_defects"], "first_push_green_rate": d["first_push_green_rate"],
+        "blocking_trees_p50": trees["p50"], "blocking_trees_max": trees["max"],
+        "timeout_rate": _rate(sum(1 for r in runs if r["body"].get("outcome") == "timeout"), len(runs)),
+        "usd_per_merged_pr": _spend_metrics(vc, d["merged_prs"], cost_map)["usd_per_merged_pr"],
     }
 
 
+def _verdict(old: dict, new: dict) -> str:
+    """Whether to go back to the old version. For that one defect that got out is enough, and nothing else is before both have been
+    used for CANARY_PRS that were merged. That nobody knows whether they were green at once is no sign that they were."""
+    if new["escaped_defects"] > 0:
+        return "ROLLBACK_RECOMMENDED"
+    before, after = old["first_push_green_rate"], new["first_push_green_rate"]
+    if min(old["merged_prs"], new["merged_prs"]) < CANARY_PRS or before is None or after is None:
+        return "INSUFFICIENT_DATA"
+    return "ROLLBACK_RECOMMENDED" if round(before - after, 4) > GREEN_DROP else "PROMOTE_ELIGIBLE"
+
+
 def _compare_versions(core: list, deliv: list, old_ver: str, new_ver: str, now_ns: int, cost_map: dict | None = None) -> dict:
-    old = _version_snapshot(core, deliv, old_ver, now_ns, cost_map)
-    new = _version_snapshot(core, deliv, new_ver, now_ns, cost_map)
+    old, new = (_version_snapshot(core, deliv, version, now_ns, cost_map) for version in (old_ver, new_ver))
     delta = {}
     for key in ("first_push_green_rate", "blocking_trees_p50", "blocking_trees_max", "timeout_rate", "usd_per_merged_pr"):
         delta[key] = round(new[key] - old[key], 4) if old[key] is not None and new[key] is not None else None
-    return {"old": old, "new": new, "delta": delta}
+    return {"old": old, "new": new, "delta": delta, "verdict": _verdict(old, new)}
 
 
 def _window_delivery_receipts(deliv_all: list, win_cutoff: int) -> list:
     """All delivery receipts for PRs with any shipped/outcome event at or after win_cutoff (preserving linked shipped receipts)."""
-    active_prs = {
-        (r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
-        for r in deliv_all if r["created_ns"] >= win_cutoff
-    }
-    return [r for r in deliv_all if (r["repo_id"], r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"]) in active_prs]
+    active_prs = {_pr_key(r) for r in deliv_all if r["created_ns"] >= win_cutoff}
+    return [r for r in deliv_all if _pr_key(r) in active_prs]
 
 
 def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None = None) -> dict:
@@ -537,63 +529,65 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     raw = _collect_data(cwd, opts, settings)
     core_all, deliv_all = raw["core"], raw["delivery"]
     cost_map = _dedup_cost_map(core_all)
+    core, deliv = core_all, deliv_all
     if opts.since_days is not None:
         cutoff = now - int(opts.since_days * DAY_NS)
-        core = [r for r in core_all if r["created_ns"] >= cutoff]
-        deliv = _window_delivery_receipts(deliv_all, cutoff)
-    else:
-        core, deliv = core_all, deliv_all
+        core, deliv = [r for r in core_all if r["created_ns"] >= cutoff], _window_delivery_receipts(deliv_all, cutoff)
     known_open = {tuple(item) for item in (raw["sync"] or {}).get("open_prs", ())}
-    synced_only = ({raw["synced_repo_id"]} if opts.all_repos and opts.sync and raw.get("synced_repo_id") else None)
+    synced_only = {raw["here"]} if opts.all_repos and raw["sync"] is not None else None
     delivery = _delivery_metrics(deliv, now, known_open=known_open, synced_only=synced_only)
-    spend = _spend_metrics(core, delivery["merged_prs"], cost_map)
-    backends_stats = _backend_metrics(core, core_all)
     timeout_rate, stages = _stage_metrics(core)
-    convergence = _convergence_metrics(core, deliv, delivery["open_pr_overlap_rate"])
     window = _union_window(core_all, now)
     win_cutoff = min([now - UNION_WINDOW_NS, *(r["created_ns"] for r in window)])
     win_waivers = [r for r in core_all if r["kind"] == "waiver" and r["created_ns"] >= win_cutoff]
-    win_deliv = _window_delivery_receipts(deliv_all, win_cutoff)
-    win_delivery = _delivery_metrics(win_deliv, now, known_open=known_open, synced_only=synced_only)
-    win_convergence = _convergence_metrics(window + win_waivers, win_deliv, win_delivery["open_pr_overlap_rate"])
+    win_delivery = _delivery_metrics(_window_delivery_receipts(deliv_all, win_cutoff), now, known_open=known_open, synced_only=synced_only)
     anomalies = (
-        _safety_alerts(window, len(raw["corrupt"]), win_delivery["escaped_defects"])
-        + _operational_alerts(window, win_delivery, win_convergence, raw["global_active_runs"], cost_map)
+        _safety_alerts(window, len(raw["corrupt"]), _open_escapes(deliv_all))
+        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery), raw["global_active_runs"], cost_map)
+        + _gate_escape_alerts(deliv_all)
     )
+    elsewhere = [rid for rid in _unsynced(*_partition_delivery(deliv_all)[:2], now, known_open) if rid != raw["here"]]
     result = {
         "scope": "global" if opts.all_repos else "repo",
         "repos_scanned": raw["repos_scanned"], "repos_excluded": raw["repos_excluded"],
         "corrupt_receipts": len(raw["corrupt"]), "global_active_runs": raw["global_active_runs"],
         "since_days": opts.since_days, "safety_window_runs": len(window),
-        "sync": raw["sync"], "delivery": delivery, "spend": spend, "backends": backends_stats,
+        # Only the repository that somebody stands in has a forge to ask, also with --global.
+        "sync": raw["sync"], "sync_scope": "cwd_only", "cross_repo_unsynced_prs": len(elsewhere) if opts.all_repos else None,
+        "delivery": delivery, "spend": _spend_metrics(core, delivery["merged_prs"], cost_map), "backends": _backend_metrics(core, core_all),
         "timeout_rate": timeout_rate, "stages": stages,
-        "convergence": convergence, "anomalies": anomalies, "recommendations": _recommendations(anomalies),
+        "convergence": _convergence_metrics(core, delivery), "anomalies": anomalies, "recommendations": _recommendations(anomalies),
     }
     if opts.compare_versions:
-        result["version_comparison"] = _compare_versions(
-            core_all, deliv_all, opts.compare_versions[0], opts.compare_versions[1], now, cost_map,
-        )
+        result["version_comparison"] = _compare_versions(core_all, deliv_all, *opts.compare_versions, now, cost_map)
     return result
 
 
 def render(report: dict) -> str:
     d, s, c = report["delivery"], report["spend"], report["convergence"]
+    counts = lambda found: ",".join("%s=%d" % pair for pair in found.items()) or "none"
     rows = [
         "retro (%s): repos=%d (excluded=%d) active_runs=%d safety_window=%d" % (
             report["scope"], report["repos_scanned"], report["repos_excluded"], report["global_active_runs"], report["safety_window_runs"]),
         "delivery:   shipped=%d merged=%d first_push_green=%s real_ci_fail=%s updates=%s unsynced=%d" % (
             d["shipped_prs"], d["merged_prs"], d["first_push_green_rate"], d["real_ci_failure_rate"],
             d["ship_update_rate"], d["unsynced_shipped_prs"]),
+        "defects:    escaped=%d rate=%s label_coverage=%s" % (d["escaped_defects"], d["escaped_defect_rate"], d["defect_label_coverage"]),
         "spend:      total=$%.2f usd_per_merged_pr=%s timeout_waste=$%.2f (%.1f%%) non_ok_waste=$%.2f (%.1f%%)" % (
             s["total_usd"], s["usd_per_merged_pr"], s["timeout_waste_usd"], s["timeout_waste_pct"],
             s["non_ok_waste_usd"], s["non_ok_waste_pct"]),
         "converge:   blocking_trees p50=%s p95=%s max=%d rework_cap_hits=%d overlap_rate=%s" % (
             c["blocking_trees_per_pr"]["p50"], c["blocking_trees_per_pr"]["p95"], c["blocking_trees_per_pr"]["max"],
             c["rework_cap_hits"], c["open_pr_overlap_rate"]),
+        "waivers:    per_merged_pr=%s by_hold=%s confirmed_by=%s" % (
+            c["waivers_per_merged_pr"], counts(c["waiver_counts_by_hold"]), counts(c["confirmation_methods"])),
         "stages:     timeout_rate=%s" % report["timeout_rate"],
     ]
-    rows += ["stage[%s]: runs=%d non_ok=%d timeouts=%d timeout_rate=%s p50=%sms p95=%sms" % (
-        name, one["runs"], one["non_ok_runs"], one["timeout_runs"], one["timeout_rate"], one["duration_ms_p50"], one["duration_ms_p95"])
+    if report["cross_repo_unsynced_prs"]:
+        rows.append("sync:       only this repository can be synced from here; %d shipped PR(s) of others are not" % report["cross_repo_unsynced_prs"])
+    rows += ["stage[%s]: runs=%d non_ok=%d timeouts=%d timeout_rate=%s p50=%sms p95=%sms%s" % (
+        name, one["runs"], one["non_ok_runs"], one["timeout_runs"], one["timeout_rate"], one["duration_ms_p50"], one["duration_ms_p95"],
+        " passed=%d failed=%d" % (one["passed_runs"], one["failed_runs"]) if name == "gate" else "")
         for name, one in report["stages"].items() if one["runs"]]
     for name, b in report["backends"].items():
         rows.append("backend[%s]: runs=%d non_ok=%d (invalid=%d timeouts=%d) blockers=%d blockers/r1=%s p50=%sms cache_hit=%s%% gap_rate=%s" % (
@@ -601,7 +595,7 @@ def render(report: dict) -> str:
             b["duration_ms_p50"], b["cache_hit_pct"], b["material_coverage_gap_rate"]))
     if "version_comparison" in report:
         vc = report["version_comparison"]
-        rows.append("compare:    %s -> %s delta=%s" % (vc["old"]["version"], vc["new"]["version"], vc["delta"]))
+        rows.append("compare:    %s -> %s verdict=%s delta=%s" % (vc["old"]["version"], vc["new"]["version"], vc["verdict"], vc["delta"]))
     rows += ["anomaly[%s]: %s" % (a["severity"], a["message"]) for a in report["anomalies"]]
     rows += ["recommend:  " + tip for tip in report["recommendations"]]
     return "\n".join(rows)

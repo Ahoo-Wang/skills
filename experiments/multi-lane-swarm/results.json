@@ -33,5 +33,12 @@
     "change": "owner",
     "why": "Sibling-safe confirmations in multi-lane-swarm for ahoo-swarm v2: each lane waives by itself, bound to one command in one directory, and no command of another lane ends that. Rules removed on purpose: hold the commands of all lanes while a confirmation is open, never have two of them open at once, settle consent and trusted_repo_roots once per repository, and waive an overlap with --waive-overlap and --overlap-pr. An overlap on high risk is now a warning, and refuses --auto-merge.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "e534a68ba594",
+    "change": "owner",
+    "why": "Hardened reviews across lanes in multi-lane-swarm for ahoo-swarm v2: the delta run after a fix is done by the family that raised the finding, both votes on high risk are delta runs only up to 10 changed lines, a lane is approved by a family that wrote no part of it, and a growing fix from the second round on goes to architect --mode rework. Rules removed on purpose: that a confirmation is good once within one hour, because the hook now only asks before the command and leaves no file.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

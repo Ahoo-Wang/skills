@@ -31,10 +31,10 @@ its `exit` and `outcome`, not by the prose above it. Why something was refused s
 `ahoo-swarm: error[CODE]: …`.
 
 This plugin has the unified CLI commands `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`,
-`main-broken`, `status`, `scan`, `ship`, `outcome`, `migrate`, and `retro`, with Claude Code as the primary backend and an
+`main-broken`, `status`, `scan`, `ship`, `outcome`, and `retro`, with Claude Code as the primary backend and an
 optional review-only Codex (`--backend codex`) second-family backend. Use `architect-implement` for
 upfront design and contract-scoped implementation, `multi-lane-swarm` for parallel `/swarm` lanes, and `ship-pr` for
-`scan`, `ship`, `outcome`, `migrate`, and `retro`.
+`scan`, `ship`, `outcome`, and `retro`.
 
 ## Pick the mode
 
@@ -73,7 +73,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --task
 ```
 
 - `--author` is `claude`, `gemini`, `openai`, `human` or `other`, once for each. Name a family also when it wrote only the
-  tests. When you do not know, ask.
+  tests. When you do not know, ask. What `implement` wrote counts as `claude`, whether you name it or not.
+- The approval has to come from a family that wrote no part of the change. When Claude did, take `--backend codex` or the
+  [critic of the host](#high-risk-review) for it. Only when no other family can be asked on this computer, the blind
+  approvals of two different families do.
 - `--task` and `--contract` take what the change should do, in the words of whoever wanted it. Leave out your own
   reasoning, your doubts, and what an earlier review found: with it the review is not blind.
 - `--base REF` when the change does not go to the default branch of `origin`.
@@ -93,13 +96,15 @@ An approval may still have gaps: files that nobody could read, or something that
 warns of `material coverage gap(s)`, `coverage_gaps` in the output of `--json` is their number, and `verify` holds the change
 with `coverage_gap`. Tell the user at once, before the change is taken for done. A picture or a font that is what its name
 says, a file that the change deletes, and a long line in a document are no gap. A snapshot of a test, an SVG, a minified file
-and a long line in `AGENTS.md` or a skill still are when nobody could read them.
+and a long line in `AGENTS.md` or a skill still are when nobody could read them. That a reviewer ran no test is none either:
+it can only read, and the gates do that.
 
 ## High-risk review
 
 It takes two approvals of the same tree, from two families of models, and gates that ran. Both are blind, but for one
-exception [after findings](#after-findings). The order is up to you, and [high-risk.md](./references/high-risk.md) has the
-whole way:
+exception [after findings](#after-findings). The second one comes from a family that wrote no part of the change, for as long
+as such a one can be asked: when Gemini wrote it, take `--backend codex` and not a critic on Gemini. The order is up to you,
+and [high-risk.md](./references/high-risk.md) has the whole way:
 
 1. The CLI review, as above.
 2. Antigravity's own blind critic, on a snapshot of its own:
@@ -136,15 +141,22 @@ A finding is open until something closes it. A new review that does not mention 
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delta
 ```
 
+   A `critical` or `high` finding is closed by the family that raised it, or by two others together, and only while nobody
+   says `open` of the same tree. So have the delta run done by the reviewer that found it, and see
+   [who closes what](./references/high-risk.md#findings-that-stay-open).
+   When the CLI prints `REVIEW_UNSOUND`, the run left something material unchecked, and closes no such finding.
+
 4. Have the same tree approved. A delta run was told what to look for, so for the most part it settles findings and
    approves nothing. What is needed beside it may run at the same time:
    - **routine**: a blind `review` without `--delta`;
-   - **high**: a second family (`blind-critic` or `--backend codex`). On high risk a clean CLI `--delta` run can stand in
-     for a blind review by its own family—Claude for the first vote, Codex for the second, or both together—when at most
-     400 lines of production or risk-ruled code have changed since that family's last whole blind review:
-     [all conditions](./references/high-risk.md#when-a-delta-run-is-enough). Otherwise run the blind `review` as well.
+   - **high**: a second family (`blind-critic` or `--backend codex`). A clean CLI `--delta` run can stand in for a blind
+     review by its own family, Claude for the first vote or Codex for the second, when at most 400 lines of production or
+     risk-ruled code have changed since that family's last whole blind review. For both votes at once that goes only up to
+     10 lines: [all conditions](./references/high-risk.md#when-a-delta-run-is-enough). Otherwise run the blind `review` as
+     well, and always after `redesign_required` or a second round of findings.
 
-`verify` says whether that was enough. When it still says `review_missing`, run the blind `review`.
+`verify` says whether that was enough. When it still says `review_missing` or `second_family_missing`, run a blind `review`
+of the family that is missing.
 
 ### When mending does not end
 
@@ -198,8 +210,8 @@ Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; dea
 | `main_broken` | The target is marked as broken. Mend it there first |
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
-| `review_missing` | Run a blind review of this very tree. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
-| `second_family_missing` | Export a snapshot for the blind critic, or run `review --backend codex` |
+| `review_missing` | Run a blind review of this very tree, on `routine` risk by a family that wrote none of it. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
+| `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is |
 | `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared: show the user an entry for [`repos.json`](./references/workflow.md#gates-of-this-computer), or let them waive it with `--gate '*'` |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
@@ -219,11 +231,12 @@ Antigravity then asks the user about it, and that one answer counts: do not ask 
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold coverage_gap --reason "the logo was looked at by hand"
 ```
 
-Run it alone, with every word written out: no variable, and no `;`, `&&`, pipe, redirection or comment behind it. The yes is
-for this very command in this very directory and conversation, once, and for one hour; commands of other conversations do not
-end it, while another command in the same conversation clears its own pending question (so wait for the answer before running
-anything else there). With `confirmation_required` nobody was asked: mend the command, or give the user the one that it prints, for a
-terminal of their own. After a no, leave it, and never run it in any other way.
+Run it alone, with every word written out: no variable, and no `;`, `&&` or pipe around it. A hook of Antigravity knows the
+command by its words, and asks before it begins, each time anew. Written in another way it would run without that question,
+and the user would have let go what nobody showed them: never do that. Nothing of the question is kept, so other lanes and
+conversations go on meanwhile. At a terminal the CLI asks by itself, with `[y/N]`. With `confirmation_required` nobody said
+yes: give the user the command that it prints, for a terminal of their own. After a no, leave it, and never run it in any
+other way.
 
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
 takes `--gate ID`, or `--gate '*'` for `no_base_gates`: with the quotes, or the shell puts the names of files there. A waiver
@@ -236,7 +249,7 @@ waived: show it to them, and ask again.
 
 - Never run `waive` for a hold that you can mend, and never word the reason so that it hides something.
 - Never work around `confirmation_required`, and never type the answer of the user.
-- Never edit, delete or write a receipt, a ticket or the report of a critic.
+- Never edit, delete or write a receipt or the report of a critic.
 - Never write or change `~/.config/ahoo-swarm/repos.json` without showing the user the exact entry or command first, and
   having their yes. A gate `true` or `ci_only` in it lets a change through that nothing has tested.
 - Never tell a reviewer who wrote the change, what you think of it, or that it "only needs a quick look".

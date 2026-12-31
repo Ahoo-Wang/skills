@@ -12,11 +12,11 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, CONFIG, PLUGIN, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
+from _support import CLI, CONFIG, CONVERSATION, PLUGIN, REASON, REPO_ID, RepoCase, clean_env, finding, gap, report, tree_hash
 
 from ahoo_swarm import backends, base, cli, config, doctor, gitio, proc, review, view
 from ahoo_swarm.backends import claude as claude_code, codex_app_server
-from ahoo_swarm.receipts import Store
+from ahoo_swarm.receipts import CLOSING_RULES, Store
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
 REVIEW = ("review", "--author", "human")
@@ -395,11 +395,12 @@ class Delta(RepoCase):
         self.assertIn("risk:   high", ran.out)
         self.assertIn("\nnote:   first_vote: delta run %s, 2 production lines after the blind review %s\n" % (delta["body"]["run_id"], anchor["id"]), ran.out)
         self.assertEqual(self.ok("status", "--json").result()["worktrees"][0]["holds"], [], "whoever asks gets the same answer")
-        # What the run was asked is told by its receipt, or it would settle the old findings and no more.
+        # What the run was asked is told by its receipt, or it would settle the old findings and no more. So are the rules it closes them by.
         asked = {run["id"]: run["body"]["input_sha256"] for run in self.receipts().of("started")}
         with open(os.path.join(PLUGIN, "skills", "cross-review", "prompts", "delta.md"), "rb") as handle:
             words = base.sha256(handle.read())
-        self.assertEqual([asked[one["body"]["run_id"]] for one in (anchor, delta)], [{}, {"prompt/delta.md": words}])
+        rules = {CLOSING_RULES: base.sha256(CLOSING_RULES.encode())}
+        self.assertEqual([asked[one["body"]["run_id"]] for one in (anchor, delta)], [{}, dict(rules, **{"prompt/delta.md": words})])
 
     def test_as_many_lines_as_may_have_changed(self):
         self.mend(400)
@@ -988,7 +989,7 @@ class Itself(RepoCase):
         self.commit("more", {"b.txt": "b\n"})
         words = ("waive", "--hold", "review_missing", "--reason", REASON)
         self.hook("%s %s %s" % (" ".join(python), CLI, shlex.join(words)))
-        self.ok(*words, python=python)
+        self.ok(*words, python=python, **CONVERSATION)
 
     def test_a_relative_path_to_it(self):
         relative = os.path.relpath(CLI, self.repo)

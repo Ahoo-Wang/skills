@@ -22,8 +22,8 @@ const MODULES = {
   "gitio.py": [2, 440], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 370], "backends/__init__.py": [2, 135],
   "view.py": [3, 510], "policy.py": [3, 670], "repos.py": [3, 100], "backends/claude.py": [3, 558], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 445],
-  "gate.py": [4, 300], "waive.py": [4, 260], "review.py": [4, 615], "doctor.py": [4, 230], "outcome.py": [4, 240], "work.py": [4, 940],
-  "ship.py": [5, 535], "migrate.py": [5, 360], "retro.py": [5, 615], "status.py": [5, 280],
+  "gate.py": [4, 300], "waive.py": [4, 175],"review.py": [4, 615], "doctor.py": [4, 230], "outcome.py": [4, 240], "work.py": [4, 940],
+  "ship.py": [5, 535], "retro.py": [5, 615], "status.py": [5, 280],
   "ship_cli.py": [6, 200],
   "cli.py": [7, 345],
 };
@@ -116,7 +116,15 @@ describe("ahoo-swarm: its files", () => {
       .filter(([, lines, ceiling]) => lines > ceiling), [], "[file, lines, ceiling]");
     assert.ok(linesOf(read("cli/swarm.py")) <= 12);
     assert.ok(linesOf(read("cli/ahoo_swarm/__init__.py")) <= 3);
-    assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 105);
+    assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 25);
+  });
+
+  test("nothing of it writes or deletes a hook of git, and the hook of the plugin touches no file", () => {
+    for (const rel of pythonFiles.filter((name) => /pre-push|["']hooks["']/.test(read(name)))) {
+      assert.ok(["cli/ahoo_swarm/ship.py", "cli/ahoo_swarm/doctor.py"].includes(rel), `${rel} names a hook`);
+    }
+    assert.match(read("cli/ahoo_swarm/ship.py"), /hook = os\.path\.join\(repo\.common_dir, "hooks", "pre-push"\)\n.*open\(hook, "rb"\)/);
+    assert.doesNotMatch(read("hooks/confirm-hook.py"), /\bopen\(|\bos\b|unlink|mkdir|rename/);
   });
 
   test("a module imports only from lower layers, and else only the standard library", () => {
@@ -210,7 +218,7 @@ describe("ahoo-swarm: its files", () => {
     for (const name of ["high-risk", "workflow", "backends"]) assert.ok(skill.includes(`./references/${name}.md`), name);
     const shipSkill = read("skills/ship-pr/SKILL.md");
     assert.ok(linesOf(shipSkill) <= 500);
-    for (const name of ["ci-triage", "migration"]) assert.ok(shipSkill.includes(`./references/${name}.md`), name);
+    for (const name of ["ci-triage"]) assert.ok(shipSkill.includes(`./references/${name}.md`), name);
     for (const name of SKILLS) assert.ok(skillFiles.includes(`skills/${name}/SKILL.md`), name);
     for (const rel of skillFiles) {
       // Every link but one within the page or to an address.
@@ -230,7 +238,6 @@ describe("ahoo-swarm: its files", () => {
   test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
     const lanes = read("skills/multi-lane-swarm/SKILL.md");
     assert.ok(linesOf(lanes) <= 200, `${linesOf(lanes)} lines`);
-    // Only there: ship-pr/references/migration.md is about the way from these, and has to name them.
     for (const legacy of ["slice-init", "circuit-breaker", "install-hooks", "collab/"]) assert.ok(!lanes.includes(legacy), legacy);
   });
 

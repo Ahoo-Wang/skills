@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
+import time
 from dataclasses import dataclass, field
 
 from ahoo_swarm import base, forge, gitio, receipts, schema
@@ -14,6 +15,8 @@ VERSION = 1
 PREFIXES = {"shipped": "p", "outcome": "o"}
 SCHEMAS = {"shipped": "shipped.schema.json", "outcome": "outcome.schema.json"}
 FILE_NAME = re.compile(r"(\d{20})-(shipped|outcome)-([po]-[0-9a-f]{16})\.json\Z")
+MERGED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-]\d\d):(\d\d))\Z")
+GRACE_NS = 24 * 3600 * 10**9  # how long after a merge its checks may still end
 
 
 @dataclass
@@ -117,6 +120,10 @@ def append_delivery(store: receipts.Store, kind: str, subject: dict | None, body
             raise SwarmError("state_unwritable", "cannot write delivery receipt (%s)" % error.strerror)
 
 
+def _pr_key(receipt: dict) -> tuple:
+    return tuple(receipt["body"][name] for name in ("forge", "forge_repo", "pr_number"))
+
+
 def _first_push_green(terminal: str, matched: bool, updates: int, post_open: int | None, info: forge.PrOutcomeInfo) -> bool | None:
     if not matched or updates > 0 or (post_open is not None and post_open > 0):
         return False
@@ -145,29 +152,42 @@ def _build_forge_outcome(key: tuple, group: list, info: forge.PrOutcomeInfo) -> 
         "ship_update_count": updates, "post_open_commits": post_open,
         "ci_real_failures": info.ci_real_failures, "ci_cancelled": info.ci_cancelled,
         "first_push_green": _first_push_green(terminal, matched, updates, post_open, info),
-        "escaped_defect": None, "root_cause": None, "note": None,
+        "escaped_defect": None, "root_cause": None,
+        "note": "failed checks: " + ", ".join(info.failed_checks[:20]) if info.failed_checks else None,
     }
+
+
+def _merged_ns(receipt: dict) -> int:
+    """When the PR was merged, by the forge, or when we have learnt of it if it does not say so in a way that we can read."""
+    found = MERGED_AT.match(receipt["body"]["merged_at"] or "")
+    try:
+        told = time.strptime(found.group(1), "%Y-%m-%dT%H:%M:%S")
+        local = time.mktime((*told[:8], 0)) - time.timezone  # the same clock time in UTC
+        hours, minutes = int(found.group(2) or 0), int(found.group(3) or 0)
+        return int(local - hours * 3600 - (-minutes if (found.group(2) or "").startswith("-") else minutes) * 60) * 10**9
+    except (AttributeError, ValueError, OverflowError):
+        return receipt["created_ns"]
+
+
+def _is_final(receipt: dict) -> bool:
+    """Whether nothing more is to be learnt of a PR that has ended. One that was merged before its checks were done gets their answer later."""
+    body = receipt["body"]
+    return body["terminal_state"] != "merged" or body["first_push_green"] is not None or base.now_ns() - _merged_ns(receipt) > GRACE_NS
 
 
 def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge | None = None,
                   host_aliases: dict | None = None) -> dict:
-    """Query forge for every shipped PR lacking a terminal outcome receipt and write immutable outcome receipts."""
+    """Query forge for every shipped PR lacking a terminal outcome receipt and write immutable outcome receipts. One whose checks were not
+    done when it was merged is asked about once more, for a day; the receipt with their answer then counts instead of the first."""
     ledger = load_delivery(store)
     if ledger.corrupt:
         raise SwarmError("corrupt_receipt", "corrupt delivery receipts: %s" % "; ".join(ledger.corrupt))
     grouped: dict = {}
     for receipt in ledger.of("shipped"):
-        body = receipt["body"]
-        grouped.setdefault((body["forge"], body["forge_repo"], body["pr_number"]), []).append(receipt)
-    terminal = {
-        (r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"])
-        for r in ledger.of("outcome")
-        if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")
-    }
-    adapters, written, errors, open_prs = {}, [], [], []
-    for key, group in grouped.items():
-        if key in terminal:
-            continue
+        grouped.setdefault(_pr_key(receipt), []).append(receipt)
+    ended = {_pr_key(r): r for r in ledger.of("outcome") if r["body"]["source"] == "forge" and r["body"]["terminal_state"] in ("merged", "closed")}
+    adapters, written, errors, open_prs, notes = {}, [], [], [], []
+    for key, group in ((key, group) for key, group in grouped.items() if key not in ended or not _is_final(ended[key])):
         forge_name, forge_repo, pr_number = key
         try:
             client = adapter or adapters.setdefault(forge_name, forge.open_forge(repo.root, name=forge_name, host_aliases=host_aliases))
@@ -175,12 +195,16 @@ def sync_outcomes(repo: gitio.Repo, store: receipts.Store, adapter: forge.Forge 
         except SwarmError as error:
             errors.append("PR #%d (%s): %s" % (pr_number, forge_name, error))
             continue
+        body = _build_forge_outcome(key, group, info)
+        if key in ended and (info.state != "MERGED" or body["first_push_green"] is None):
+            continue  # nothing new
         if info.state == "OPEN":
-            open_prs.append((store.repo_id, forge_name, forge_repo, pr_number))
+            open_prs.append((store.repo_id, *key))
             continue
-        written.append(append_delivery(store, "outcome", None, _build_forge_outcome(key, group, info)))
-    return {"synced": len(written), "already_terminal": len(terminal), "still_open": len(open_prs),
-            "open_prs": open_prs, "receipts": written, "errors": errors}
+        written.append(append_delivery(store, "outcome", None, body))
+        notes += ["PR #%d (%s): %s" % (pr_number, forge_name, body["note"])] if body["note"] else []
+    return {"synced": len(written), "already_terminal": len(ended), "still_open": len(open_prs),
+            "open_prs": open_prs, "receipts": written, "errors": errors, "notes": notes}
 
 
 def _clean_opt(value: str | None) -> str | None:

@@ -32,6 +32,14 @@ blocks. With a finding that blocks, the verdict is `changes_requested`, or `rede
 cannot save the approach; with none it is `approved`, and what you found still goes into `findings`. List what you could
 not check in `not_checked`, with `material: true` when a defect there could block. Use repository paths, not `files/...`.
 
+- A finding that blocks cites the invariant that it breaks: of the task, the contract, a repository rule, or what the code or
+  its documentation promises. Going on purpose around a guard that is documented as advisory, or as no fence, is
+  `out_of_contract`: write that word into the finding, make it `minor`, never let it block, and ask for no parser against it.
+- When the change shows that it was mended before (`prior.json` says so for certain), and what was added to settle a defect is
+  a parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
+  `redesign_required`, and not one more round of patches.
+- You can only read. That you ran no test and no build is `material: false`, if you name it at all: the gates do that.
+
 Answer with one JSON object and nothing else, no code fence:
 {"view_token":"","verdict":"approved|changes_requested|redesign_required","summary":"","reviewed_files":[],
 "findings":[{"id":"F1","severity":"critical|high|medium|minor","evidence":"traced|suspected","file":"","line":0,
