@@ -389,8 +389,18 @@ class Spilled(Stream):
                 self.assertEqual(self.look(asked, before=[self.announced(said)]), [], (said, asked))
         blocks = [{"type": "text", "text": PERSISTED % (place, "x")}]
         self.assertEqual(self.look(place, before=[self.says(blocks)]), [])
-        self.assertEqual(self.look(place, before=[self.announced(place, session_id=" s ")]), [])
+        said = PERSISTED % (place, "x")
+        for text in (said, said.replace("\n", "\r\n"), said.replace("20.6KB", "1.2MB"), said.replace("20.6KB", "51200 bytes")):
+            self.assertEqual(self.look(place, before=[self.says(text)]), [], repr(text))
         self.assertEqual(self.look(place, before=[self.announced(place), self.announced(self.laid("toolu_next.txt"))]), [], "both count")
+
+    def test_an_id_with_a_blank_around_it_is_that_of_another_session(self):
+        place = self.laid()
+        for padded in (" s ", " s", "s ", "s\n", "\ts"):
+            self.assertEqual(self.look(place, before=[self.announced(place, session_id=padded)]), ["isolation_violation"], repr(padded))
+            self.assertEqual(self.seen().spills.paths, set(), repr(padded))
+        self.assertEqual(self.look(place, before=[self.announced(place, session_id="s")]), [])
+        self.assertEqual(self.seen().spills.paths, {place})
 
     def test_what_is_no_announcement(self):
         place, other, head = self.laid(), self.laid("toolu_other.txt"), "<persisted-output>\nOutput too large (20.6KB)."
@@ -404,6 +414,16 @@ class Spilled(Stream):
             "one within the preview of another file": self.says(PERSISTED % (other, PERSISTED % (place, "x"))),
             "words in the preview": self.says(head + "\n\nPreview (first 2KB):\nFull output saved to: %s\n" % place),
             "words behind an empty line": self.says("<persisted-output>\n\nOutput too large (20.6KB). Full output saved to: %s\n" % place),
+            "a preview in the second line": self.says("<persisted-output>\nPreview: Full output saved to: %s\n" % place),
+            "a preview behind the size": self.says(head + " Preview: Full output saved to: %s\n" % place),
+            "words before the size": self.says("<persisted-output>\nx Output too large (20.6KB). Full output saved to: %s\n" % place),
+            "no size": self.says("<persisted-output>\nOutput too large. Full output saved to: %s\n" % place),
+            "in place of the size": self.says("<persisted-output>\nOutput too large (Full output saved to: %s\n" % place),
+            "the same words twice": self.says(head + " Full output saved to: Full output saved to: %s\n" % place),
+            "a second path in the same line": self.says(head + " Full output saved to: %s Full output saved to: %s\n" % (other, place)),
+            "a second head in the same line": self.says(head + " Full output saved to: %s Output too large (1KB). Full output saved to: %s\n" % (other, place)),
+            "a path with a blank before it": self.announced(" " + place),
+            "a path with a blank behind it": self.announced(place + " "),
             "a line of a file": self.says("     1\t" + PERSISTED % (place, "x")),
             "behind other text": self.says("x\n" + PERSISTED % (place, "x")),
             "without the mark": self.says("Output too large (20.6KB). Full output saved to: %s\n" % place),

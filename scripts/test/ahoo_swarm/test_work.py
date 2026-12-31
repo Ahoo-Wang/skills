@@ -1196,9 +1196,10 @@ class SpilledTests(sup.TempCase):
                 shutil.rmtree(folder)
             self.assertEqual(self.isolation(place, said=said), [], is_there)
             self.assertEscapes(place)
-            for text in ("x\n" + said, said.replace(".txt\n", ".json\n"), said.replace(".txt\n", ".json\n") + "\n" + said):
+            for text in ("x\n" + said, said.replace(".txt\n", ".json\n"), said.replace(".txt\n", ".json\n") + "\n" + said,
+                         said.replace("Output too large (20.6KB).", "Preview:"), said.replace("(20.6KB).", "(20.6KB). Full output saved to: /x")):
                 self.assertEscapes(place, said=text)
-            for later in ("sess-2", None):
+            for later in ("sess-2", " sess-1 ", "sess-1\n", None):
                 self.assertEscapes(place, said=said, later=later)
             for name, key, where in (("Grep", "path", place), ("Glob", "path", folder), ("Glob", "pattern", folder + "/**")):
                 self.assertEscapes(where, name=name, key=key, said=said)

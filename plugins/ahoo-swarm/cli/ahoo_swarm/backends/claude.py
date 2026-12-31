@@ -19,9 +19,9 @@ PLACES = {"Read": ("file_path", None), "Grep": ("path", "glob"), "Glob": ("path"
 ESCAPING = re.compile(r"(?:\A|[{(,|])[/~]|(?:\A|[/{(,|])\.\.(?:[/}),|]|\Z)")
 SESSION = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 SPILLED = re.compile(r"\A[A-Za-z0-9_-]+\.(?:txt|json)\Z")  # a result that was too long for the model, as Claude Code names its file
-# What the model gets in place of such a result. The path is in the second line; behind the empty one after it comes the result itself,
-# where a file of the snapshot may say whatever it likes.
-PERSISTED = re.compile(r"\A<persisted-output>\n[^\n]*\bFull output saved to: ([^\n]+)")
+# What the model gets in place of such a result. The path is in the second line, which has these very words and no others; behind the
+# empty one after it comes the result itself, where a file of the snapshot may say whatever it likes.
+PERSISTED = re.compile(r"\A<persisted-output>\r?\nOutput too large \([^)\r\n]+\)\. Full output saved to: ([^\r\n]+)")
 ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
 AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
 # Nothing else of the environment reaches a model process, above all no token of a forge.
@@ -155,13 +155,12 @@ class _Spills:
 
     def told(self, session_id: str | None, event: dict, block: dict, root: str) -> None:
         """Take note of a file, when the result of a call of this very session names it in its head."""
-        session = event.get("session_id")
-        if not session_id or not isinstance(session, str) or session.strip() != session_id:
+        if not session_id or event.get("session_id") != session_id:  # to the letter: one with a blank around it is another one
             return
         if block.get("type") != "tool_result" or block.get("is_error") or block.get("tool_use_id") not in self.calls:
             return
         head = PERSISTED.match(_text_of(block.get("content")))
-        chain = _spill_chain(head.group(1).strip(), session_id, root, any_session=True) if head else None
+        chain = _spill_chain(head.group(1), session_id, root, any_session=True) if head else None
         if chain:
             self.paths.add(chain[-1])
 
