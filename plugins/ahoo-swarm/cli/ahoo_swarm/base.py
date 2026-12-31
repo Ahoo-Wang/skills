@@ -33,8 +33,7 @@ for _exit, _outcome, _again, _names in (
     (INVALID, "failed", True, "schema_invalid token_mismatch unread_files no_result interrupted"),
     (INVALID, "failed", False, "model_mismatch model_unconfirmed effort_mismatch isolation_violation refused_by_model "
      "budget_exhausted unsafe_tree gate_mutated_tree cleanup_unconfirmed internal"),
-    (CONFIG, "refused", False, "config_missing config_invalid repo_config_invalid routing_conflict auth_required "
-     "attended_required consent_required"),
+    (CONFIG, "refused", False, "config_invalid repo_config_invalid auth_required consent_revoked"),
     (TIMEOUT, "timeout", True, "timeout idle_timeout"),
 ):
     CODES.update((_name, (_exit, _outcome, _again)) for _name in _names.split())

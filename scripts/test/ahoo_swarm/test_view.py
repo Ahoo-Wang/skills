@@ -1,5 +1,7 @@
 import sys; sys.dont_write_bytecode = True
+import contextlib
 import fcntl
+import io
 import json
 import os
 import stat
@@ -13,6 +15,7 @@ from _support import RepoCase, clean_env
 from ahoo_swarm import gitio, view
 
 LIMITS = {"view_max_files": 20000, "view_max_total_mb": 200}
+PICTURE = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
 
 
 class ViewCase(RepoCase):
@@ -305,7 +308,7 @@ class NotCheckable(ViewCase):
             calls = self.diffs_of_export()
             self.assertEqual(sorted(path for paths, _ in calls for path in paths), ["assets", "assets.md", "assets/a.txt"])
             self.assertLess(sum(len(out) for _, out in calls), 2048)
-            self.assertEqual(self.gaps(), {"assets/big.txt": "too_large", "assets/logo.png": "binary"})
+            self.assertEqual(self.gaps(material=below == "A"), {"assets/big.txt": "too_large", "assets/logo.png": "binary"}, "what is gone holds nobody up")
             rows = {row["path"]: row for row in self.index["changed"]}
             self.assertEqual({path: row["status"] for path, row in rows.items()}, {
                 "assets": status, "assets.md": below, "assets/a.txt": below, "assets/big.txt": below, "assets/logo.png": below})
@@ -332,6 +335,81 @@ class NotCheckable(ViewCase):
         self.git("commit", "-q", "-m", "moved")
         self.export()
         self.assertEqual(self.gaps(), {"sub": "submodule"})
+
+    def test_what_holds_nobody_up(self):
+        """What a reader can see after all, and what nobody has to read. Of the second kind the snapshot still says why it is not there."""
+        wide = "y" * 3000
+        self.on_target({"lib/wide.js": "var a = 1;\n%s\n" % wide, "lib/less.js": "a\n%s\n" % wide, "assets/gone.png": PICTURE, "old.bin": b"\0\1"})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", {
+            "src/cjk.py": "# %s\n" % ("\u5b57" * 700), "lib/edge.js": "y" * 2000 + "\r\n", "lib/wide.js": "var a = 2;\n%s\n" % wide, "lib/less.js": "a\n",
+            "docs/guide.md": "word " * 600 + "\n", "assets/logo.png": PICTURE, "assets/gone.png": None, "old.bin": None,
+        })
+        found = self.export()
+        self.assertEqual(self.gaps(), {})
+        self.assertEqual(self.gaps(material=False), {
+            "docs/guide.md": "overlong_line", "assets/logo.png": "binary", "assets/gone.png": "binary", "old.bin": "binary"})
+        patches = {row["path"]: row["patch"] for row in self.index["changed"]}
+        self.assertEqual([path for path, patch in patches.items() if not patch], ["assets/gone.png", "assets/logo.png", "old.bin"])
+        self.assertEqual(view.load_index(self.root).changed, found.changed, "an import counts as the export did")
+
+    def test_what_looks_harmless_and_holds_a_change_all_the_same(self):
+        """A picture that a test compares with, that could run or is none, and a long line of what a machine or an agent acts on."""
+        tool, wide = b"\x7fELF\2\1\1" + b"\0" * 32, "word " * 600 + "\n"
+        self.on_target({"assets/was.png": tool})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.put(os.path.join(self.repo, "assets/run.png"), PICTURE, 0o755)
+        pictures = {"src/__snapshots__/a.png": PICTURE, "tests/golden.png": PICTURE, "assets/tool.png": tool, "assets/was.png": PICTURE}
+        lines = dict.fromkeys(("assets/logo.svg", "dist/app.min.js", "AGENTS.md", "docs/page.mdx"), wide)
+        self.commit("change", dict(pictures, **lines))
+        self.export()
+        self.assertEqual(self.gaps(), dict(dict.fromkeys([*pictures, "assets/run.png"], "binary"), **dict.fromkeys(lines, "overlong_line")))
+        self.assertEqual(self.gaps(material=False), {})
+
+
+class Screened(ViewCase):
+    """What looks like a secret stays here. It stops a run where the change or the caller brings it; what lay there before is left out."""
+
+    TOKEN = "gl" + "pat-" + "aZ3kP9qL2mX7vB5nR8tY"
+
+    def screen(self, inputs=None):
+        """What index.json says after the look for secrets, and what the user is told."""
+        found, said = self.export(inputs=inputs), io.StringIO()
+        names = [entry.path for entry in gitio.list_tree(self.repo, "HEAD")]
+        with contextlib.redirect_stderr(said):
+            view.screen(self.root, names, {change.path for change in found.changed})
+        with open(os.path.join(self.root, "index.json"), encoding="utf-8") as handle:
+            self.index = json.load(handle)
+        self.assertEqual(view.load_index(self.root).changed, found.changed)
+        return said.getvalue()
+
+    def test_a_file_that_did_not_change_is_left_out(self):
+        os.symlink("../" + self.TOKEN, os.path.join(self.repo, "link"))
+        self.on_target({"ops/token.txt": self.TOKEN + "\n", "ops/.env": "x = 1\n"})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", RepoCase.change)
+        said = self.screen()
+        self.assertEqual(self.gaps(material=False), {"link": "withheld", "ops/.env": "withheld", "ops/token.txt": "withheld"})
+        self.assertEqual((self.gaps(), self.files()), ({}, ["README.md", "docs/a.md", "src/app.py"]))
+        self.assertIn("note: 3 file(s) that did not change look like a secret and stay out of the snapshot: link, ops/.env, ops/token.txt", said)
+        self.assertNotIn(self.TOKEN, said)
+        for name in self.files("."):
+            self.assertNotIn(self.TOKEN.encode(), self.read(name), name)
+
+    def test_what_the_change_or_the_caller_brings_stops_it(self):
+        self.assertEqual(self.screen(inputs={"task.md": b"do it\n"}), "")
+        self.assertRaisesCode("pre_disclosure_secret", self.screen, inputs={"task.md": self.TOKEN.encode()})
+        for path, data in (("src/token.py", "t = '%s'\n" % self.TOKEN), ("ops/.env", "x = 1\n"), ("src/%s.py" % self.TOKEN, "x\n")):
+            with self.subTest(path):
+                self.commit("secret", {path: data})
+                self.assertRaisesCode("pre_disclosure_secret", self.screen)
+                self.commit("away", {path: None})
+
+    def test_a_name_that_is_a_secret_itself_would_still_leave(self):
+        self.on_target({"src/%s.py" % self.TOKEN: "x\n"})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", RepoCase.change)
+        self.assertRaisesCode("pre_disclosure_secret", self.screen)
 
 
 class Paths(ViewCase):

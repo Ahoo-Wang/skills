@@ -8,11 +8,11 @@ import os
 import signal
 import sys
 
-from ahoo_swarm import backends, base, config, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
+from ahoo_swarm import base, config, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
 from ahoo_swarm.base import FAMILIES, OK, SwarmError, printable, say
 from ahoo_swarm.receipts import Store
 
-COMMANDS = ("doctor", "review", "architect", "implement", "gate", "verify", "waive", "consent", "main-broken", *ship_cli.COMMANDS)
+COMMANDS = ("doctor", "review", "architect", "implement", "gate", "verify", "waive", "main-broken", *ship_cli.COMMANDS)
 EXITS = {"changes_requested": base.CHANGES, "redesign_required": base.CHANGES}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AUTO_VIEW = "__AUTO__"  # what --export-view stands for without a directory; an empty name is a mistake of the caller
@@ -31,6 +31,8 @@ def _parsers() -> dict:
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the last line")
     for name in ("review", "architect", "gate", "verify", "waive", "main-broken"):
         parsers[name].add_argument("--base", metavar="REF", help="the branch that the change goes to")
+    for name in ("implement", "verify", "waive"):
+        parsers[name].add_argument("-C", dest="worktree", metavar="WORKTREE", help="the worktree that it is about, when that is not the current directory")
     parsers["doctor"].add_argument("--live", action="store_true", help="ask Claude Code and Codex for live quota/models, at no cost")
     for name in ("review", "verify", "waive"):
         parsers[name].add_argument("--risk", choices=risk.LEVELS, help="raises the risk, and never lowers it")
@@ -65,7 +67,6 @@ def _parsers() -> dict:
     parsers["architect"].add_argument("--mode", choices=("upfront", "rework"))
     add = parsers["implement"].add_argument
     add("--contract", required=True, metavar="FILE")
-    add("-C", dest="worktree", metavar="WORKTREE")
     add("--continue-run", metavar="RUN_ID")
     add("--design", metavar="a-ID")
     add("--recover-crashed", action="store_true")
@@ -74,8 +75,6 @@ def _parsers() -> dict:
     add("--reason", required=True)
     add("--finding", action="append", default=[], metavar="UID")
     add("--gate", action="append", default=[], metavar="ID")
-    parsers["consent"].add_argument("action", choices=("grant", "revoke", "status"))
-    parsers["consent"].add_argument("--backend", choices=("claude", "codex"), default="claude")
     parsers["main-broken"].add_argument("action", choices=("arm", "clear", "status"))
     parsers["main-broken"].add_argument("--reason")
     ship_cli.configure_parsers(parsers)
@@ -97,10 +96,18 @@ def _parse(argv: list) -> argparse.Namespace:
     return args
 
 
-def _place(settings_needed: bool = False) -> review.Place:
-    """This repository and its receipts, without looking at the change."""
-    settings = config.load_user_config(settings_needed)
-    repo = gitio.open_repo(os.getcwd())
+def _directory(given: str | None) -> str:
+    """Where the repository is: as -C names it, or else where the command was called. An empty name is most likely a variable that is
+    not set, and must not stand for another worktree."""
+    if given is not None and not os.path.isdir(given):
+        raise SwarmError("usage", "-C takes a directory that is there, and not %r" % given)
+    return os.getcwd() if given is None else os.path.realpath(given)
+
+
+def _place(worktree: str | None = None) -> review.Place:
+    """A repository and its receipts, without looking at the change."""
+    folder, settings = _directory(worktree), config.load_user_config()
+    repo = gitio.open_repo(folder)
     name, warning = gitio.repo_id(repo, settings["host_aliases"])
     if warning:
         say("ahoo-swarm: note: " + warning)
@@ -114,15 +121,11 @@ def _look(place: review.Place, args) -> review.Place:
     return place
 
 
-def _has_terminal() -> bool:
-    return sys.stdin is not None and sys.stdin.isatty()
-
-
 # Each command gives (outcome, path of its receipt or None, what --json shows or None).
 
 
 def _doctor(args) -> tuple:
-    report = doctor.examine(os.getcwd(), _has_terminal(), args.live)
+    report = doctor.examine(os.getcwd(), args.live)
     if args.json:
         _print_json(report.facts)
     else:
@@ -147,10 +150,11 @@ def _order(args, place: review.Place) -> review.Order:
         raise SwarmError("author_missing", "say with --author who wrote the change: %s" % ", ".join(FAMILIES))
     if args.prompt and args.delta:
         raise SwarmError("usage", "--prompt and --delta do not go together")
-    backend_cfg = place.config[args.backend] or (config.CODEX if args.backend == "codex" else config.CLAUDE)
+    backend_cfg = place.config[args.backend]
     return review.Order(
         authors=sorted(set(args.author)), mode="delta" if args.delta else "guided" if args.prompt else "blind", backend=args.backend,
-        model=args.model or backend_cfg["model"], effort=args.effort or backend_cfg["effort"], max_usd=_max_usd(args, backend_cfg),
+        model=args.model or backend_cfg["model"], effort=args.effort or backend_cfg["effort"],
+        effort_chosen=bool(args.effort or backend_cfg["effort_chosen"]), max_usd=_max_usd(args, backend_cfg),
         limits=config.review_limits(backend_cfg, args.timeout, os.environ),
         inputs=review.read_inputs(args.task, args.contract, args.attach, args.prompt),
     )
@@ -186,10 +190,9 @@ def _review(args) -> tuple:
     elif args.export_view is not None:
         done = _export(args)
     else:
-        place = _place(settings_needed=True)
+        place = _place()
         order = _order(args, place)
-        routing = config.route_for(place.config, args.backend, os.environ, _has_terminal())
-        done = review.run(_look(place, args), order, routing)
+        done = review.run(_look(place, args), order)
     if not args.json:
         _show(review.describe(done))
     keys = ("run_id", "outcome", "coverage", "finding_index", "report", "cost_usd", "observed_model", "deadline_ns", "view_path")
@@ -208,7 +211,7 @@ def _gate(args) -> tuple:
 
 
 def _verify(args) -> tuple:
-    place = _look(_place(), args)
+    place = _look(_place(args.worktree), args)
     now, found, subject = place.situation, policy.evaluate(place.situation), place.subject.data
     sources = {name: "local" if name in now.local_gates else "repo" for name in now.gates}
     result = {
@@ -232,28 +235,9 @@ def _verify(args) -> tuple:
 
 
 def _waive(args) -> tuple:
-    place = _look(_place(), args)
+    place = _look(_place(args.worktree), args)
     return "recorded", waive.waive(
-        place.store, place.situation, place.learn, args.argv, place.repo.root, args.hold, args.reason, args.finding, args.gate), None
-
-
-def _consent(args) -> tuple:
-    place = _place(settings_needed=True)
-    destination = config.destination_for(place.config, args.backend, os.environ)
-    trusted = config.is_trusted(place.config, *place.repo.trust_roots(), backend=args.backend)
-    if args.action == "status":
-        word = policy.consent_word(place.store.load().receipts, args.backend, destination)
-        allowed = config.is_allowed(place.config, place.repo.trust_roots(), word, args.backend)
-        why = {
-            ("granted", True): " (receipt and trusted_repo_roots in config)", (None, True): " (via trusted_repo_roots in config)",
-            ("revoked", True): " (revoked, which counts for more than trusted_repo_roots in config)", ("revoked", False): " (revoked)",
-        }.get((word, trusted), "")
-        print("%s: %s%s" % (destination, "granted" if allowed else "not granted", why))
-        return "ok", None, None
-    boundary = backends.get(args.backend).read_boundary
-    if args.action == "revoke" and trusted:
-        say("ahoo-swarm: note: trusted_repo_roots in config.json names this repository too; the revocation counts for more, until the next grant")
-    return "recorded", waive.consent(place.store, args.argv, place.repo.root, args.action, args.backend, destination, read_boundary=boundary), None
+        place.store, place.situation, place.learn, args.argv, os.getcwd(), args.hold, args.reason, args.finding, args.gate), None
 
 
 def _main_broken(args) -> tuple:
@@ -267,33 +251,27 @@ def _main_broken(args) -> tuple:
 
 
 def _architect(args) -> tuple:
-    place = _place(settings_needed=True)
-    routing = config.route_for(place.config, args.backend, os.environ, _has_terminal())
+    place = _place()
     max_usd = _max_usd(args, place.config["claude"])
     order = work.ArchitectOrder(
         prompt_path=args.prompt, base_ref=args.base, attach=list(args.attach), backend=args.backend,
         model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout, mode=args.mode,
     )
-    receipt_path, body, text = work.run_architect(place.repo, place.store, place.config, order, routing)
+    receipt_path, body, text = work.run_architect(place.repo, place.store, place.config, order)
     if not args.json and text:
         _show(text)
     return body["outcome"], receipt_path, dict(body, output=text)
 
 
 def _implement(args) -> tuple:
-    settings = config.load_user_config(needed=True)
-    repo = gitio.open_repo(args.worktree or os.getcwd())
-    name, warning = gitio.repo_id(repo, settings["host_aliases"])
-    if warning:
-        say("ahoo-swarm: note: " + warning)
-    routing = config.route_for(settings, args.backend, os.environ, _has_terminal())
-    max_usd = _max_usd(args, settings["claude"])
+    place = _place(args.worktree)
+    max_usd = _max_usd(args, place.config["claude"])
     order = work.ImplementOrder(
         contract_path=args.contract, prompt_path=args.prompt, worktree=args.worktree, backend=args.backend,
         model=args.model, effort=args.effort, max_usd=max_usd, timeout=args.timeout, continue_run=args.continue_run,
         design=args.design, recover_crashed=args.recover_crashed,
     )
-    receipt_path, body, text = work.run_implement(repo, Store(name), settings, order, routing)
+    receipt_path, body, text = work.run_implement(place.repo, place.store, place.config, order)
     if not args.json:
         _show("implement: %s (changed=%d, ops=%d)" % (body["outcome"], len(body["changed_paths"]), len(body["applied_operations"])))
     return body["outcome"], receipt_path, dict(body, output=text)
@@ -301,7 +279,7 @@ def _implement(args) -> tuple:
 
 RUN = {
     "doctor": _doctor, "review": _review, "architect": _architect, "implement": _implement, "gate": _gate,
-    "verify": _verify, "waive": _waive, "consent": _consent, "main-broken": _main_broken, **ship_cli.RUN,
+    "verify": _verify, "waive": _waive, "main-broken": _main_broken, **ship_cli.RUN,
 }
 
 

@@ -145,13 +145,11 @@ class Failures(sup.RepoCase):
         self.assertEqual((codex["duration_ms_p50"], codex["duration_ms_p95"]), (240000, 240000))
         self.assertEqual((report["stages"]["review"]["non_ok_runs"], report["stages"]["review"]["duration_ms_p50"]), (1, 240000))
 
-        self.assertEqual(sorted(alerts), ["invalid_run", "routing_conflict"])
-        self.assertEqual((alerts["routing_conflict"]["severity"], alerts["routing_conflict"]["count"]), ("critical", 1))
+        self.assertEqual(sorted(alerts), ["invalid_run"], "a receipt from before v2 may give a reason that no run has any more")
         self.assertEqual((alerts["invalid_run"]["severity"], alerts["invalid_run"]["count"]), ("warning", 1))
         self.assertIn("(no_result=1, routing_conflict=1)", alerts["invalid_run"]["message"])
-        self.assertEqual(len(report["recommendations"]), 2)
-        self.assertIn("doctor --live", report["recommendations"][0])
-        self.strict("routing_conflict", "invalid_run")
+        self.assertEqual(len(report["recommendations"]), 1)
+        self.strict("invalid_run")
 
     def test_a_backend_that_failed(self):
         for n, reason in enumerate(("rate_limited", "api_error", "rate_limited")):

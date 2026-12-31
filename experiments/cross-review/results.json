@@ -54,5 +54,12 @@
     "change": "owner",
     "why": "Clarify in cross-review/references/workflow.md that doctor active_runs_all_repos counts active review, architect, implement, and gate CLI runs across all repositories.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "5923ade3815e",
+    "change": "owner",
+    "why": "Zero-config cross-review for ahoo-swarm v2: Claude Code and Codex own their sign-in, billing and routing, so the skill no longer names a mandatory config.json, modes, attended, trusted_repo_roots or a consent step. Rules removed on purpose: ask how Claude Code is paid for, run consent before the first review, consent for Codex in each repository, hold every other command while a confirmation is open, and ask in the chat before the prompt of Antigravity. New: a waiver is asked once, for one command in one directory, and other lanes do not end it; verified pictures and fonts, deleted files and long lines in documents are no coverage_gap; an unchanged file that looks like a secret is left out instead of stopping the run; an explicit no from before still ends a run with consent_revoked.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

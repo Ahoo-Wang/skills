@@ -1,50 +1,48 @@
 import sys; sys.dont_write_bytecode = True
-import contextlib, json, os, pwd, re, secrets, time
+import contextlib, hashlib, json, os, pwd, re, secrets, shlex, time
 
 # Literal calls only. Whatever hides the word gets no ticket, and the CLI then refuses to go on without a terminal.
-CALL = re.compile(r"""(?:^|[\s;&|/"'])swarm\.py["']?\s+(waive(?=END)|consent(?=END)(?!\s+status(?=END))|migrate(?=END)(?=[^\n;&|]*\s--apply(?=END))|ship(?=END)(?=[^\n;&|]*\s--waive-overlap(?:[\s=;&|]|$)))"""
-                  .replace("END", r"[\s;&|]|$"))
+CALL = re.compile(r"""(?:^|[\s;&|/"'])swarm\.py["']?\s+(waive|migrate)(?=[\s;&|]|$)""")
+# Words that a shell hands on as they stand. Outside of quotes it would fill something in, chain or redirect at any of the others.
+LITERAL = re.compile(r"""(?:[ \t]|[^\s'"\\$`;&|<>()*?\[\]{}~#!]|'[^']*'|"[^"\\$`]*")+\Z""")
 KEYS = ("CommandLine", "commandLine", "command")
 
-def ticket_folder():
+def leave_ticket(words, cwd):
+    """One file for one question, named after the call and the directory that it runs in: the CLI finds its own by that, and those of
+    other conversations stay as they are."""
     root = os.environ.get("AHOO_SWARM_STATE_DIR", os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "state", "ahoo-swarm"))
-    return os.path.join(root, "hook-tickets") if root.strip() else ""
-
-def drop_tickets(folder):
-    """All of them, whoever they were for: nobody says when the user refuses, and the CLI cannot tell which conversation calls it.
-    One that stayed for another conversation would be a yes for a call here that hides its words."""
-    with contextlib.suppress(OSError):
-        for name in os.listdir(folder):
-            if name.endswith(".json"):
-                with contextlib.suppress(OSError):
-                    os.unlink(os.path.join(folder, name))
-
-def leave_ticket(folder, name, line, cwd):
-    for d in (os.path.dirname(folder), folder):
+    if not root.strip() or not os.path.isabs(cwd) or not LITERAL.match(words):
+        return False
+    call = "\0".join((os.path.realpath(cwd), *shlex.split(words))).encode("utf-8", "surrogateescape")
+    folder = os.path.join(root, "hook-asks")
+    for d in (root, folder):
         os.makedirs(d, mode=0o700, exist_ok=True)
-    now = time.time_ns()
-    fd = os.open(os.path.join(folder, "%d-%s.json" % (now, secrets.token_hex(8))), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    name = "%s-%s.json" % (hashlib.sha256(call).hexdigest(), secrets.token_hex(8))
+    fd = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as h:
-        json.dump({"schema_version": 1, "subcommand": name, "command_line": line, "cwd": cwd, "created_ns": now}, h)
+        json.dump({"schema_version": 1, "created_ns": time.time_ns()}, h)
+    return True
 
-def answer(event, folder):
+def answer(event):
     call = event.get("toolCall") if isinstance(event, dict) else None
-    args = call.get("args") if isinstance(call, dict) and isinstance(call.get("args"), dict) else {}
-    line = next((args[k] for k in KEYS if isinstance(args.get(k), str)), "")
-    found = CALL.search(line.replace("\\\n", " ")) if isinstance(call, dict) and call.get("name") == "run_command" else None
+    if not isinstance(call, dict) or call.get("name") != "run_command":
+        return {}
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    line = next((args[k] for k in KEYS if isinstance(args.get(k), str)), "").replace("\\\n", "").strip()
+    found = next((m for m in CALL.finditer(line) if m.group(1) == "waive" or "--apply" in line[m.end():]), None)
     if not found:
         return {}
+    has_ticket = False
     with contextlib.suppress(Exception):
         cwd = os.path.join(event.get("cwd") or (event.get("workspacePaths") or [""])[0], args.get("Cwd") or args.get("cwd") or "")
-        leave_ticket(folder, found.group(1), line, os.path.normpath(cwd) if os.path.isabs(cwd) else None)
-    return {"decision": "force_ask", "reason": "ahoo-swarm %s is a decision of the user. Read the command: "
-            "it overrides a safety hold or lets code leave this computer." % found.group(1)}
+        has_ticket = leave_ticket(line[found.start(1):], cwd)
+    return {"decision": "force_ask", "reason": "ahoo-swarm %s is a decision of the user. Read the command: it lets a hold go, or changes the "
+            "setup of this repository.%s" % (found.group(1), "" if has_ticket else " As it stands it will be refused: run it alone, in "
+                                             "the directory of Cwd, with every word written out and nothing behind it.")}
 
 try:
-    folder = ticket_folder()
-    drop_tickets(folder)
     raw = sys.stdin.buffer.read()
-    result = answer(json.loads(raw.decode("utf-8", "replace")), folder) if b"swarm.py" in raw else {}
+    result = answer(json.loads(raw.decode("utf-8", "replace"))) if b"swarm.py" in raw else {}
 except Exception:
     result = {}
 print(json.dumps(result))

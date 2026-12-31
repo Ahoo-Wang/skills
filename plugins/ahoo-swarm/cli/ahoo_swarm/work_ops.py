@@ -13,7 +13,6 @@ from ahoo_swarm import base, gitio, leak, receipts, schema
 from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 MAX_INPUT = 1024 * 1024
-MAX_SCAN_FILE = 5 * 1024 * 1024
 SHOWN_HITS = 50
 ALLOWED_OPS = frozenset(("delete", "rename", "chmod"))
 ALLOWED_MODES = frozenset(("0644", "0755"))
@@ -316,71 +315,10 @@ def diff_worktree_state(repo: gitio.Repo, before: dict) -> list:
     return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
 
 
-SKIP_IGNORED_DIRS = frozenset("node_modules .venv venv target build dist .gradle .cache __pycache__ .tox .mypy_cache .pytest_cache".split())
-
-
-def _ignored_files(repo_root: str) -> list:
-    """Gitignored files in the worktree (excluding large dependency/build directories) so .env/secrets are still scanned."""
-    code, raw, _ = gitio.attempt(repo_root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
-    if code != 0 or not raw:
-        return []
-    found = []
-    for entry in raw.split(b"\0"):
-        if not entry:
-            continue
-        rel = gitio.text(entry)
-        if not SKIP_IGNORED_DIRS.intersection(rel.split("/")[:-1]):
-            found.append(rel)
-    return found
-
-
-def _read_scan_file(root: str, rel: str):
-    full = os.path.join(root, rel)
-    if not os.path.lexists(full) or os.path.islink(full) or not os.path.isfile(full):
-        return None
-    if os.lstat(full).st_size > MAX_SCAN_FILE:
-        return None
-    with open(full, "rb") as handle:
-        data = handle.read(MAX_SCAN_FILE)
-    return None if b"\0" in data[:8000] else data
-
-
-def _collect_head_scan(repo: gitio.Repo, files: list, names: list) -> None:
-    head = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if not head:
-        return
-    with gitio.Blobs(repo.root) as blobs:
-        for entry in gitio.list_tree(repo.root, head):
-            names.append(entry.path)
-            if entry.mode == "120000" and entry.size is not None and entry.size <= 4096:
-                files.append((entry.path, blobs.read(entry.oid)))
-            elif entry.mode not in ("120000", "160000") and entry.size is not None and entry.size <= MAX_SCAN_FILE:
-                data = blobs.read(entry.oid)
-                if b"\0" not in data[:8000]:
-                    files.append((entry.path, data))
-
-
-def _collect_worktree_scan(repo: gitio.Repo, files: list, names: list) -> None:
-    for rel in sorted(set(_porcelain_paths(repo.root)) | set(_ignored_files(repo.root))):
-        names.append(rel)
-        full = os.path.join(repo.root, rel)
-        if os.path.islink(full):
-            with contextlib.suppress(OSError):
-                files.append((rel, os.fsencode(os.readlink(full))))
-            continue
-        data = _read_scan_file(repo.root, rel)
-        if data is not None:
-            files.append((rel, data))
-
-
-def scan_inputs_and_repo(repo: gitio.Repo | None, named_inputs: dict) -> None:
-    """Pre-disclosure leak scan across prompt/contract/attachments and (when present) all repository files & names."""
-    files = list(named_inputs.items())
-    names = list(named_inputs)
-    if repo is not None:
-        _collect_head_scan(repo, files, names)
-        _collect_worktree_scan(repo, files, names)
-    hits = leak.scan(files, names)
+def scan_inputs(named_inputs: dict) -> None:
+    """Refuse what is sent as the task when it holds a secret. What lies in the worktree is for Claude Code to read or not, as in any
+    session of the user, and `ship` scans what comes of it."""
+    hits = leak.scan(named_inputs.items())
     if hits:
         secrets_found = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
         for hit in hits[:SHOWN_HITS]:

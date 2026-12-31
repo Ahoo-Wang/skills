@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from ahoo_swarm import base, config, forge, gitio, outcome, policy, receipts, review, risk, schema, ship_scan, waive
+from ahoo_swarm import base, forge, gitio, outcome, policy, receipts, review, schema, ship_scan
 from ahoo_swarm.base import SwarmError, canonical, parse_json, say, sha256
 from ahoo_swarm.forge import DeliveryError
 
@@ -35,11 +35,8 @@ class ShipRequest:
     update_pr: int | None = None
     force_rewrite: bool = False
     auto_merge: bool = False
-    waive_overlap: str | None = None
-    overlap_prs: tuple = ()
     expect_head: str | None = None
     expect_plan: str | None = None
-    argv: tuple = ()
 
 
 def _short_branch(ref: str) -> str:
@@ -227,56 +224,13 @@ def _commit_defaults(repo: gitio.Repo, data: dict, req: ShipRequest, body: bytes
     return title if title.strip() else gitio.text(subject), rest.strip(b"\n") if body is None else body
 
 
-def _blocking_signature(overlaps: list) -> list:
-    return sorted(
-        ((o["pr"], tuple(sorted(o["files"])), bool(o["truncated"])) for o in overlaps if not o.get("stacked")),
-        key=lambda item: item[0],
-    )
-
-
-def _confirm_overlap(repo: gitio.Repo, store: receipts.Store, req: ShipRequest, saved: dict | None) -> None:
-    """Take the user's word on --waive-overlap before anything slow: what the hook has asked counts for one hour only, and any other
-    command that Antigravity runs ends it before that. The hook does not learn of a no, so a prompt that was refused or abandoned leaves
-    its ticket until then. A saved plan that has their word needs no other one, because _resolve_overlap_hold compares what overlaps
-    with that plan."""
-    if req.waive_overlap is None and not req.overlap_prs:
-        return
-    if req.waive_overlap is None or not req.overlap_prs:
-        raise SwarmError("usage", "--waive-overlap REASON and --overlap-pr N need each other: a waiver is about the PRs that it names")
-    reason = req.waive_overlap.strip()
-    if len(reason) < waive.MIN_REASON:
-        raise SwarmError("usage", "--waive-overlap needs at least %d characters that say why" % waive.MIN_REASON)
-    if saved is not None and saved["overlap_waived"]:
-        return
-    text = "ahoo-swarm ship --waive-overlap\n  repository: %s\n  branch:     %s\n  overlaps:   %s\n  reason:     %s" % (
-        store.repo_id, gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD"),
-        ", ".join("#%d" % number for number in sorted(set(req.overlap_prs))), reason,
-    )
-    waive.confirm(list(req.argv), text, repo.root)
-
-
 def _overlap_text(overlaps: list) -> str:
     return "; ".join("#%d (%s)" % (o["pr"], "truncated" if o["truncated"] else ", ".join(o["files"][:5])) for o in overlaps)
 
 
-def _resolve_overlap_hold(effective_risk: str, blocking: list, req: ShipRequest, saved: dict | None) -> tuple:
-    """Return (overlap_waived, warnings), unless the user has not let every one of these overlaps go."""
-    summary = _overlap_text(blocking)
-    if effective_risk != "high":
-        return False, ["routine change overlaps open PR(s): %s" % summary]
-    if saved and saved["overlap_waived"] and _blocking_signature(blocking) != _blocking_signature(saved["overlaps"]):
-        raise DeliveryError("plan_drift", "open-PR overlaps changed after plan confirmation (%s); re-plan first" % summary)
-    if req.waive_overlap is None:
-        raise DeliveryError("pr_overlap", "high-risk change overlaps open PR(s): %s; only the user can let that go, with --waive-overlap "
-                            "and --overlap-pr for each" % summary)
-    unnamed = [o for o in blocking if o["pr"] not in req.overlap_prs]
-    if unnamed:
-        raise DeliveryError("pr_overlap", "high-risk change overlaps open PR(s) that no --overlap-pr names: %s" % _overlap_text(unnamed))
-    return True, ["high-risk open-PR overlap waived by user: %s" % summary]
-
-
-def _check_overlaps(repo: gitio.Repo, adapter: forge.Forge, base_short: str, branch: str, subject: dict,
-                    effective_risk: str, req: ShipRequest, saved: dict | None) -> tuple:
+def _check_overlaps(repo: gitio.Repo, adapter: forge.Forge, base_short: str, branch: str, subject: dict, risk: str, auto_merge: bool) -> tuple:
+    """(open PRs that change the same files, warnings). The PR may be opened beside these, for a person or a rebase to settle. What must
+    not happen is that a change of high risk lands beside one of them with nobody looking."""
     changed = {item["path"] for item in subject["changed"]}
     overlaps = []
     for pr in adapter.list_open_prs_with_files(base_short, exclude_branch=branch, limit=500):
@@ -289,10 +243,10 @@ def _check_overlaps(repo: gitio.Repo, adapter: forge.Forge, base_short: str, bra
             say("ahoo-swarm: note: PR #%d is a stacked ancestor of HEAD; overlap allowed" % pr.number)
     overlaps.sort(key=lambda item: (item["pr"], item["files"], item["truncated"]))
     blocking = [item for item in overlaps if not item["stacked"]]
-    if not blocking:
-        return overlaps, [], False
-    overlap_waived, warnings = _resolve_overlap_hold(effective_risk, blocking, req, saved)
-    return overlaps, warnings, overlap_waived
+    if blocking and risk == "high" and auto_merge:
+        raise DeliveryError("pr_overlap", "high-risk change overlaps open PR(s): %s; ship it without --auto-merge, or once these are closed"
+                            % _overlap_text(blocking))
+    return overlaps, ["%s change overlaps open PR(s): %s" % (risk, _overlap_text(blocking))] if blocking else []
 
 
 def _plan_digest(plan: dict) -> str:
@@ -324,7 +278,6 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     """Validate everything and return (plan_dict, saved_plan, subject, client, existing_pr, base_short, raw_push_url, title, body_bytes)."""
     given = ship_scan.read_body(req.body, req.body_file)  # before all else: stdin can take for ever, and what was looked up before is old then
     saved = _load_saved_plan(store, req.expect_plan)
-    _confirm_overlap(repo, store, req, saved)
     _check_clean(repo)
     legacy = forge.legacy_push_gate_paths(repo)
     if legacy:
@@ -359,7 +312,7 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     _check_forge_repo_matches(push_url, forge_repo)
     pr_action, pr_number, existing, kept = _check_pr_target(client, base_short, branch, req, title, body_bytes)
     is_new = pr_action == "create"  # only then does the PR get what was scanned for it
-    overlaps, overlapping, overlap_waived = _check_overlaps(repo, client, base_short, branch, data, verdict.risk, req, saved)
+    overlaps, overlapping = _check_overlaps(repo, client, base_short, branch, data, verdict.risk, req.auto_merge)
     warnings += kept + overlapping
     for warn in warnings:
         say("ahoo-swarm: warning: " + warn)
@@ -375,7 +328,8 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
         "body_digest": sha256(body_bytes) if is_new else None,
         "labels": list(labels) if is_new else [],
         "effective_risk": verdict.risk, "review_receipt_ids": reviews, "gate_receipt_ids": gates, "waiver_ids": waivers,
-        "force_rewrite": req.force_rewrite, "auto_merge_requested": req.auto_merge, "overlap_waived": overlap_waived,
+        "force_rewrite": req.force_rewrite, "auto_merge_requested": req.auto_merge,
+        "overlap_waived": False,  # nobody is asked any more; the schema still has it
         "overlaps": overlaps, "warnings": warnings, "created_ns": now, "expires_ns": now + _plan_ttl_ns(),
     }
     plan["plan_digest"] = _plan_digest(plan)

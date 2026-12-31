@@ -82,7 +82,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract
 
    - `--design <a-id>` links the approved `architect` receipt (satisfying `require_architect_for` when configured).
    - Runs Claude Code with `--permission-mode acceptEdits` and `--tools Read,Grep,Glob,Edit,Write` (no Bash), 3600s
-     default timeout, and a 15m idle watchdog. The CLI automatically prepends contract bounds and the fenced
+     default timeout, and a 15m idle watchdog. It signs in as the user's own Claude Code does and needs no settings. The
+     secret scan covers the prompt and the contract, so a gitignored `.env` in the worktree does not stop it. The CLI
+     automatically prepends contract bounds and the fenced
      ```` ```ahoo-swarm-ops ```` JSON format so the model can request deletions, renames, or mode changes safely.
    - **One writer per worktree:** acquires an exclusive worktree lock and fails fast with exit 69 (`state_locked`) if
      another `implement` runs in the same worktree. Keep the worktree frozen until `implement` exits.
@@ -133,7 +135,7 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode rework --pro
 | `64` | `usage`, `empty_change`, `unsupported_operation` | Fix invalid path rules (replace `*`/`?` with `dir/`), commit before `--mode rework`, or fix ops JSON |
 | `69` | `state_locked`, `rate_limited`, `api_error` | Wait for the active writer in this worktree, or retry after backoff |
 | `70` | `isolation_violation`, `cleanup_unconfirmed`, `model_mismatch`, `model_unconfirmed`, `budget_exhausted`, `no_result` | Check settings/budget or stray child processes (`--recover-crashed` after verifying); never blindly repeat `isolation_violation` |
-| `78` | `config_missing`, `config_invalid`, `consent_required`, `auth_required`, `routing_conflict` | Fix settings/absolute `CLAUDE_CONFIG_DIR`/`HOME`, configure backend, or run `swarm.py consent grant` |
+| `78` | `config_invalid`, `consent_revoked` | Fix what the message names (a settings file, or an absolute `CLAUDE_CONFIG_DIR`/`HOME`). After `consent_revoked` stop: the user once forbade this repository, and only they can take that back |
 | `124` | `timeout`, `idle_timeout` | If `implement` exited within scope, resume with `--continue-run <i-id>` (max 3) or split the task |
 
 ## When this skill is wrong

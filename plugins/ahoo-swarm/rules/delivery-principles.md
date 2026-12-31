@@ -7,4 +7,4 @@ description: Load before starting cross-module or high-risk changes, committing,
 - Never use `git stash` in a shared worktree. Commit on your own branch instead.
 - For cross-module, contract, concurrency, security, or multi-option changes, start with `architect-implement`.
 - Review through the `cross-review` skill. Before a push, `swarm.py verify` must exit 0.
-- `waive` and `consent` are decisions of the user. Never work around their confirmation.
+- `waive` is a decision of the user. Never work around its confirmation, and after a no leave it.

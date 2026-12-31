@@ -23,13 +23,13 @@ MAX_INPUT = 1024 * 1024
 MAX_REPORT = 4 * 1024 * 1024
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 PROMPTS = os.path.join(PLUGIN_DIR, "skills", "cross-review", "prompts")
-SHOWN_HITS = 50
 SUBMODULE = "160000"
 # What in the name of a model says of which family it is.
 MODEL_NAMES = {
     "claude": re.compile(r"claude|opus|sonnet|haiku|fable"), "gemini": re.compile(r"gemini"),
     "openai": re.compile(r"openai|gpt|codex|(?<![a-z0-9])o[1-9](?![a-z0-9])"),
 }
+OTHER_NAMES = re.compile(r"(?<![a-z])(?:glm|deepseek|qwen|kimi|moonshot|minimax|grok|llama|mistral|gemma)")  # what a gateway may put in their place
 
 
 @dataclass
@@ -51,10 +51,6 @@ class Place:
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
         _compare(self.repo, now)  # another run may have become the one that counts since the first look
         return now
-
-    def check_consent(self, backend: str, destination: str) -> None:
-        word = policy.consent_word(self.situation.receipts, backend, destination)
-        config.check_consent(self.config, self.repo.trust_roots(), word, destination, backend=backend)
 
 
 def _new_modules(repo: gitio.Repo, subject: gitio.Subject) -> frozenset:
@@ -100,7 +96,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     landed = with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
     designs, cutoff = work_ops.load_designs(store, repo.root, loaded.receipts, data)
     stats = gitio.risk_changes(repo, subject)
-    host, codex = settings["host"], settings.get("codex") or {}
+    host = settings["host"]
     req_arch = declared.require_architect_for
     new_mods = _new_modules(repo, subject) if req_arch and req_arch.get("new_module") else frozenset()
     default_ref = gitio.default_target_ref(repo.root)
@@ -109,9 +105,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         floor=risk.diff_risk_floor(stats, declared.high_risk_paths),
         declared=declared_risk, gates=declared.gates, config_oid=declared.oid,
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
-        codex_enabled=bool(codex.get("configured") and codex.get("enabled")),
-        codex_trusted=config.is_trusted(settings, *repo.trust_roots(), backend="codex"),
-        delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
+        codex_enabled=settings["codex"]["enabled"], delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
         change_stats=stats, new_modules=new_mods,
         non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
@@ -129,6 +123,7 @@ class Order:
     backend: str = "claude"
     model: str | None = None
     effort: str | None = None
+    effort_chosen: bool = True  # by the caller or in the settings; a default may be lowered by a model that has no such effort
     max_usd: float | None = None
     limits: tuple = (2700, config.IDLE_SECONDS)  # seconds in all, and without a word
     inputs: dict = field(default_factory=dict)  # name below inputs/: bytes
@@ -186,13 +181,7 @@ def _snapshot(place: Place, order: Order, root: str, run_id: str, prior: list) -
     """Write the snapshot, and refuse it when a secret would leave with it."""
     exporter = view.Exporter(place.repo, place.subject, root)
     index = exporter.export(run_id, place.config["review"], order.inputs, prior)
-    hits = leak.scan(view.scannable(root), [entry.path for entry in exporter.entries] + sorted(exporter.changed))
-    if hits:
-        secrets = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
-        for hit in hits[:SHOWN_HITS]:
-            say("ahoo-swarm: secret: " + hit.shown(secrets))
-        raise SwarmError("pre_disclosure_secret", "%d secrets are in the snapshot, so nothing was sent. Take them out, or put the "
-                         "fingerprint of a false alarm into %s" % (len(hits), os.path.join(base.config_dir(), "leak-allowlist.txt")))
+    view.screen(root, [entry.path for entry in exporter.entries] + sorted(exporter.changed), exporter.changed)
     return index
 
 
@@ -211,12 +200,12 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
 
 
 def _admission(place: Place, body: dict):
-    """The same checks once more below the lock: another run may have raised the risk by now, or the user taken back the consent."""
+    """The same checks once more below the lock: another run may have raised the risk by now."""
     def check(ledger):
         backend = body["backend"] if body["source"] == "cli" else None
         body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"])
         if body["source"] == "cli":
-            place.check_consent(body["backend"], body["destination"])
+            policy.check_not_revoked(ledger.receipts, body["backend"])
 
     return check
 
@@ -367,6 +356,21 @@ def _ended(done: proc.Result, limits: tuple) -> list:
     }.get(done.ended, [])
 
 
+def family_of(usual: str, model: str | None) -> str:
+    """The family that a run counts for: that of its backend, unless the name of the model that answered clearly speaks for another. What
+    that one has found counts, but it must not pass as the vote of a family that has not looked."""
+    name = (model or "").lower()
+    named = {family for family, names in MODEL_NAMES.items() if names.search(name)}
+    return usual if usual in named or not (named or OTHER_NAMES.search(name)) else "other"
+
+
+def _note_replacements(order: Order, backend, seen: backends.ReadResult, family: str) -> None:
+    if family != backend.family:
+        say("ahoo-swarm: warning: %s answered in place of a %s model, so what it found counts, but it gives no vote" % (seen.model, backend.family))
+    if order.effort and seen.effort and seen.effort != order.effort and not order.effort_chosen:
+        say("ahoo-swarm: note: the reviewer ran with effort %s, not with the default %s" % (seen.effort, order.effort))
+
+
 def _launch(place: Place, order: Order, backend, request: backends.RunRequest, spec, index: backends.ViewIndex, run_id: str) -> Done:
     log = _Log(place.store.log_path(run_id))
     if hasattr(backend, "stream_run"):
@@ -386,27 +390,30 @@ def _launch(place: Place, order: Order, backend, request: backends.RunRequest, s
         if order.backend == "codex" and leak.scan([("codex-stderr.txt", err_text.encode("utf-8", "replace"))]):
             err_text = "<redacted: stderr contained a secret>"
         say("ahoo-swarm: stderr: " + err_text)
+    family = family_of(backend.family, seen.model)
+    _note_replacements(order, backend, seen, family)
     outcome, report, findings = _judge(problems, seen.report, run_id, index.prior_uids, _paths(place.subject.data))
     return _finish(place.store, place.subject.data, {
         "run_id": run_id, "source": "cli", "mode": order.mode, "reviewed_from": place.subject.base, "outcome": outcome,
-        "reasons": list(dict.fromkeys(code for code, _ in problems)), "family": backend.family, "observed_model": seen.model,
+        "reasons": list(dict.fromkeys(code for code, _ in problems)), "family": family, "observed_model": seen.model,
         "observed_effort": seen.effort, "read_evidence": backend.read_evidence, "read_boundary": backend.read_boundary,
         "observed_reads": seen.reads, "coverage": seen.coverage, "report": report, "finding_index": findings, "cost_usd": seen.cost_usd,
         "usage": seen.usage, "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
     }, problems)
 
 
-def run(place: Place, order: Order, routing: config.Routing) -> Done:
+def run(place: Place, order: Order) -> Done:
     """Have a backend review the change."""
     backend = backends.get(order.backend)
-    backend_cfg = place.config[order.backend]
+    if not place.config[order.backend].get("enabled", True):
+        raise SwarmError("independent_reviewer_unavailable", "the settings say that %s does not review" % order.backend)
     for note in policy.oversized_notes(place.situation):
         say("ahoo-swarm: warning: " + note)
     risk = policy.prelaunch(place.situation, "cli", backend=order.backend, mode=order.mode)
-    place.check_consent(order.backend, routing.destination)
+    policy.check_not_revoked(place.situation.receipts, order.backend)
     prior = policy.to_recheck(place.situation, "cli", order.backend) if order.mode == "delta" else []
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
-        backend.probe(backend_cfg, routing, folder)
+        backend.probe(folder)
     if gitio.dirt(place.repo.root):
         say("ahoo-swarm: note: the worktree is not clean; the review sees only what is committed")
     view.sweep()
@@ -416,10 +423,10 @@ def run(place: Place, order: Order, routing: config.Routing) -> Done:
         index = _snapshot(place, order, lease.path, run_id, prior)
         request = backends.RunRequest(
             _prompt(order), index.root, schema.load("report.schema.json"), order.model, order.effort, order.max_usd,
-            exact_model=order.backend == "claude" and backend_cfg["cloud_provider"] == "foundry",
+            effort_chosen=order.effort_chosen,
         )
-        spec = backend.launch(request, backend_cfg, routing)
-        body = _started(place, order, index, risk, "cli", routing.destination, order.limits[0])
+        spec = backend.launch(request)
+        body = _started(place, order, index, risk, "cli", config.destination_for(order.backend, spec.env), order.limits[0])
         admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, body))
         say("ahoo-swarm: run %s reviews %d files, risk %s" % (run_id, len(index.changed), body["effective_risk"]))
         try:

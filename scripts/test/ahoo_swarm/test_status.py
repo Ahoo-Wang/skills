@@ -187,7 +187,7 @@ class StatusTests(sup.RepoCase):
         bare = gitio.Worktree(os.path.join(self.tmp, "bare.git"), "", None, True, False, False)
         for redact in (False, True):
             with mock.patch.object(gitio, "list_worktrees", lambda root: [*listed(root), bare]):
-                report = status.examine(repo, receipts.Store(sup.REPO_ID), config.load_user_config(needed=False), redact=redact)
+                report = status.examine(repo, receipts.Store(sup.REPO_ID), config.load_user_config(), redact=redact)
             here, gone, without = report["worktrees"]
             self.assertEqual((gone["missing"], without["bare"], report["uncompared"]), (True, True, []))
             self.assertIn("review_missing", [h["code"] for h in here["holds"]])

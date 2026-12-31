@@ -6,7 +6,7 @@ from unittest import mock
 
 from _support import RepoCase, clean_env, environment
 
-from ahoo_swarm import config, gitio
+from ahoo_swarm import gitio
 
 
 class Identity(RepoCase):
@@ -64,7 +64,7 @@ class Identity(RepoCase):
 
 
 class Roots(RepoCase):
-    """What the user may name in trusted_repo_roots, from wherever they look at a repository."""
+    """Where a repository lies, from wherever somebody looks at it."""
 
     def roots(self, cwd):
         return gitio.open_repo(cwd).trust_roots()
@@ -81,23 +81,6 @@ class Roots(RepoCase):
         self.git("clone", "-q", "--bare", self.repo, bare)
         self.git("worktree", "add", "-q", tree, "main", cwd=bare)
         self.assertEqual(self.roots(tree), (tree, bare))
-        for named, expected in ((os.path.dirname(bare), False), (bare, True), (tree, True)):
-            self.assertIs(config.is_trusted({"trusted_repo_roots": [named]}, *self.roots(tree)), expected, named)
-
-    def test_a_directory_with_repositories_in_it(self):
-        """With /work/** the repository has to lie there. Where its worktrees are says nothing about whose it is."""
-        work, away = os.path.join(self.tmp, "work"), os.path.join(self.tmp, "away")
-        app, bare = os.path.join(work, "team", "app"), os.path.join(work, "bare.git")
-        self.git("clone", "-q", self.repo, app)
-        self.git("clone", "-q", "--bare", self.repo, bare)
-        self.git("worktree", "add", "-q", "-b", "one", os.path.join(away, "of-app"), cwd=app)
-        self.git("worktree", "add", "-q", "-b", "two", os.path.join(away, "of-bare"), cwd=bare)
-        self.git("worktree", "add", "-q", "-b", "three", os.path.join(work, "of-another"))
-        settings = {"trusted_repo_roots": [work + "/**"]}
-        for place, expected in ((app, True), (os.path.join(app, "docs"), True), (os.path.join(away, "of-app"), True), (os.path.join(away, "of-bare"), True),
-                                (os.path.join(work, "of-another"), False), (self.repo, False)):
-            self.assertIs(config.is_trusted(settings, *self.roots(place)), expected, place)
-        self.assertIs(config.is_trusted({"trusted_repo_roots": [work + "/"]}, *self.roots(app)), False)
 
 
 class Refused(RepoCase):

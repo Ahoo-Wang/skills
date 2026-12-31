@@ -61,6 +61,15 @@ DOCUMENTS = frozenset("md mdx markdown rst adoc txt png jpg jpeg gif svg webp".s
 MEDIA = frozenset(
     "png jpg jpeg gif svg webp ico bmp tiff avif heic woff woff2 ttf otf eot mp3 mp4 m4a webm wav ogg flac mov avi".split()
 )
+# What an agent does as it is told there, although it is Markdown. Of these a reader has to see each line whole.
+INSTRUCTIONS = _any(r"(?:\A|/)(?:agents|claude|gemini|skill)\.md\Z", r"(?:\A|/)(?:rules|agents|prompts)/(?:.+/)?[^/]+\.md\Z")
+# How a file of a kind that nobody has to read begins, by its extension. An SVG is code.
+MAGIC = {
+    "png": re.compile(rb"\x89PNG\r\n\x1a\n"), "jpg": re.compile(rb"\xff\xd8\xff"), "jpeg": re.compile(rb"\xff\xd8\xff"),
+    "gif": re.compile(rb"GIF8[79]a"), "webp": re.compile(rb"RIFF.{4}WEBP", re.DOTALL), "ico": re.compile(rb"\x00\x00\x01\x00"),
+    "woff": re.compile(rb"wOFF"), "woff2": re.compile(rb"wOF2"),
+}
+SNAPSHOT_DIR = re.compile(r"(?:\A|/)(?:__snapshots__|__screenshots__|[^/]*-snapshots)/")
 JVM_LAYOUT = re.compile(r"(?:\A|/)src/([^/]+)/(?:java|kotlin|scala|groovy|resources)/")
 TEST_DIRS = frozenset("test tests __tests__ __mocks__ e2e spec specs fixtures testdata test_data testing".split())
 TEST_DIR_ENDS = (".tests", ".test", "-test", "-tests", "_test", "_tests")
@@ -133,6 +142,19 @@ def broad_contract(allowed_paths: Iterable[str]) -> list:
 def is_ruled(path: str) -> bool:
     """Whether a rule names this path, also of a document or a test: a skill is Markdown, and an agent does what it says."""
     return any(rule.search(path.lower()) for _, rule in RULES)
+
+
+def is_prose(path: str) -> bool:
+    """Whether people read this and nothing else does what it says, so that a long line of it holds nobody up."""
+    is_text = _extension(path) in DOCUMENTS - MEDIA - {"mdx"} and is_document(path)
+    return is_text and not is_ruled(path) and not INSTRUCTIONS.search(path.lower())
+
+
+def is_picture(path: str, data: bytes) -> bool:
+    """Whether this is the image or the font that its name says, and nothing depends on it: neither a rule names it, nor does a test
+    compare with it."""
+    magic = MAGIC.get(_extension(path))
+    return bool(magic and magic.match(data)) and not (is_ruled(path) or is_test(path) or SNAPSHOT_DIR.search(path.lower()))
 
 
 def unit_of(path: str) -> str:

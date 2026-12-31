@@ -14,9 +14,9 @@ import time
 import unicodedata
 from typing import NamedTuple
 
-from ahoo_swarm import base, gitio
+from ahoo_swarm import base, gitio, leak, risk
 from ahoo_swarm.backends import ViewChange, ViewIndex
-from ahoo_swarm.base import SwarmError, parse_json, private_dir
+from ahoo_swarm.base import SwarmError, parse_json, private_dir, say
 
 MARKER = ".ahoo-swarm-view"
 MAX_CHANGED = 2000
@@ -27,8 +27,9 @@ MAX_NAMED = 200_000  # bytes of paths in one call of git
 SPARE = 256 * 1024 * 1024
 STALE_SECONDS = 3600
 LISTED = 200  # unchanged files that index.json names as not checkable
+SHOWN_HITS = 50
 LFS = b"version https://git-lfs.github.com/spec/"
-EXECUTABLE, LINK, MODULE = "100755", "120000", "160000"
+REGULAR, EXECUTABLE, LINK, MODULE = "100644", "100755", "120000", "160000"
 # What Git takes out of a name before it compares it with .git, because HFS+ does.
 IGNORABLE = frozenset(map(chr, (*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF)))
 FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -40,6 +41,7 @@ class Side(NamedTuple):
     data: bytes | None  # None when it is not in the snapshot
     reason: str | None  # why nobody can check it
     target: str | int | None = None  # where a link leads, or how many bytes that takes when it is too long to be shown
+    is_picture: bool = False  # an image or a font that nobody has to read
 
 
 ABSENT = Side(None, None)
@@ -84,7 +86,8 @@ def _path_reason(path: str, collisions: set, root: str) -> str | None:
     return None
 
 
-def _content(mode: str, oid: str, size: int | None, blobs: gitio.Blobs) -> Side:
+def _content(entry: gitio.TreeEntry, blobs: gitio.Blobs) -> Side:
+    mode, oid, size = entry.mode, entry.oid, entry.size
     if mode == MODULE:
         return Side(None, "submodule")
     if mode == LINK:
@@ -94,7 +97,7 @@ def _content(mode: str, oid: str, size: int | None, blobs: gitio.Blobs) -> Side:
         return Side(None, "too_large")
     data = blobs.read(oid)
     if b"\0" in data[:8000]:
-        return Side(None, "binary")
+        return Side(None, "binary", None, mode == REGULAR and risk.is_picture(entry.path, data[:16]))
     return Side(data, "lfs" if data.startswith(LFS) else None)
 
 
@@ -167,7 +170,36 @@ def _reason_of(new: Side, old: Side, patch: bytes) -> str | None:
         return new.reason or old.reason
     if len(patch) > MAX_PATCH:
         return "too_large"
-    return "overlong_line" if any(len(line) > MAX_LINE for line in patch.split(b"\n")) else None
+    return "overlong_line" if _adds_long_line(patch) else None
+
+
+def _adds_long_line(patch: bytes) -> bool:
+    """Whether the change adds a line of more characters than a reader gets to see. One that only stands around it, or that the change
+    takes away, was there before, and a header is no line of the file."""
+    is_in_hunk = False
+    for line in patch.split(b"\n"):
+        if line.startswith((b"@@", b"diff --git ")):  # a line of the file has a sign before it
+            is_in_hunk = line.startswith(b"@@")
+        elif is_in_hunk and line.startswith(b"+") and len(line) > MAX_LINE:  # no more characters than bytes
+            if len(line[1:].rstrip(b"\r").decode("utf-8", "replace")) > MAX_LINE:
+                return True
+    return False
+
+
+def _is_material(change: gitio.RawChange, reason: str | None, new: Side, old: Side) -> bool:
+    """Whether an approval says nothing about a change for this reason. It does all the same about a file that is gone, a long line of
+    prose, and an image or a font that is one on each side that there is."""
+    if reason and (change.status == "D" or (reason == "overlong_line" and risk.is_prose(change.path))):
+        return False
+    return reason != "binary" or not all(side.is_picture for side in (new, old) if side is not ABSENT)
+
+
+def _index_text(head: dict, changed: list, gaps: list) -> bytes:
+    """index.json with a line for every file, so that it can be read in parts."""
+    def lines(rows):
+        return "[" + ",".join("\n  " + json.dumps(row, ensure_ascii=True) for row in rows) + "]"
+
+    return (json.dumps(head)[:-1] + ',\n "changed": %s,\n "not_checkable": %s}\n' % (lines(changed), lines(gaps))).encode("ascii")
 
 
 class Exporter:
@@ -205,7 +237,7 @@ class Exporter:
 
     def _put(self, folder: str, entry: gitio.TreeEntry, blobs, collisions: set) -> Side:
         """Write one side of a file, unless its path or its content stand against it."""
-        side = _content(entry.mode, entry.oid, entry.size, blobs)
+        side = _content(entry, blobs)
         reason = _path_reason(entry.path, collisions, os.path.join(self.root, folder))
         if reason:
             return Side(None, reason, side.target)
@@ -260,27 +292,22 @@ class Exporter:
                 self._write(name, patch)
             found.append((ViewChange(
                 change.path, change.status, name if has_patch else None, _count(patch) if has_patch else 0,
-                _count(new.data), _count(old.data), reason, _has_mode_to_see(change),
+                _count(new.data), _count(old.data), reason, _has_mode_to_see(change), _is_material(change, reason, new, old),
             ), new.target or old.target))
         return found
 
     def _index(self, token: str, changes: list, inputs: list) -> bytes:
-        """index.json with a line for every file, so that it can be read in parts."""
-        def lines(rows):
-            return "[" + ",".join("\n  " + json.dumps(row, ensure_ascii=True) for row in rows) + "]"
-
         def gap(path, reason, material, target):
             shown = {"target_bytes" if isinstance(target, int) else "target": target} if target else {}
             return dict({"path": path, "reason": reason, "material": material}, **shown)
 
         keys = ("path", "status", "mode_changed", "patch", "patch_lines", "head_lines", "base_lines")
         rows = [{key: getattr(change, key) for key in keys} for change, _ in changes]
-        blocked = [gap(change.path, change.reason, True, target) for change, target in changes if change.reason]
+        blocked = [gap(change.path, change.reason, change.material, target) for change, target in changes if change.reason]
         blocked += [gap(path, side.reason, False, side.target) for path, side in self.unchanged[:LISTED]]
         head = {"view_token": token, "base": self.subject.base, "head": self.subject.head, "inputs": inputs,
                 "not_checkable_not_listed": max(0, len(self.unchanged) - LISTED)}
-        text = json.dumps(head)[:-1] + ',\n "changed": %s,\n "not_checkable": %s}\n' % (lines(rows), lines(blocked))
-        return text.encode("ascii")
+        return _index_text(head, rows, blocked)
 
     def export(self, run_id: str, limits: dict, inputs: dict, prior: list) -> ViewIndex:
         """`inputs` are {name: bytes} for inputs/, `prior` the findings that a delta run has to settle."""
@@ -313,9 +340,10 @@ def load_index(root: str) -> ViewIndex:
     try:
         with open(os.path.join(root, "index.json"), "rb") as handle:
             index = parse_json(handle.read())
-        reasons = {gap["path"]: gap["reason"] for gap in index["not_checkable"] if gap["material"]}
-        changed = tuple(ViewChange(reason=reasons.get(row["path"]), **row) for row in index["changed"])
-        return ViewIndex(root, index["view_token"], changed)
+        # What is not material keeps its reason too: else a picture that nobody can read would count as a file that was not read.
+        gaps = {gap["path"]: (gap["reason"], gap["material"]) for gap in index["not_checkable"]}
+        found = [(row, *gaps.get(row["path"], (None, True))) for row in index["changed"]]
+        return ViewIndex(root, index["view_token"], tuple(ViewChange(reason=reason, material=material, **row) for row, reason, material in found))
     except (OSError, ValueError, KeyError, TypeError):
         raise SwarmError("usage", "the snapshot in %s is gone or was changed; export it again" % root)
 
@@ -334,6 +362,40 @@ def scannable(root: str):
             if top != "diffs" and (top, rest) not in ((MARKER, ""), ("index.json", "")):
                 with open(path, "rb") as handle:
                     yield rest if top in ("files", "base") else os.path.join(top, rest).rstrip("/"), handle.read()
+
+
+def _withhold(root: str, paths: list) -> None:
+    """Take unchanged files out of a snapshot again. All that index.json still says of one is that it was there: not where a link leads."""
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(root, "files", path))
+    name = os.path.join(root, "index.json")
+    with open(name, "rb") as handle:
+        index = parse_json(handle.read())
+    gaps = [gap for gap in index.pop("not_checkable") if gap["path"] not in set(paths)]
+    text = _index_text(index, index.pop("changed"), gaps + [{"path": path, "reason": "withheld", "material": False} for path in paths])
+    with open(name, "wb") as handle:
+        handle.write(text)
+
+
+def screen(root: str, names: list, changed: set) -> None:
+    """Refuse a snapshot with which a secret would leave, by its files, by the names of the tree, and by all that goes along. A file that
+    did not change is only left out: a review does not have to wait until a repository is clean. The name of one that holds a secret
+    itself would still leave, and one that is spelled as something that goes along could stand for that, so neither is left out."""
+    hits = leak.scan(scannable(root), names)
+    telling = {hit.path for hit in hits if not hit.line and hit.rule != "sensitive_filename"}
+    held = sorted(path for path in ({hit.path for hit in hits} & set(names)) - changed - telling if not os.path.lexists(os.path.join(root, path)))
+    if held:
+        _withhold(root, held)
+        say("ahoo-swarm: note: %d file(s) that did not change look like a secret and stay out of the snapshot: %s%s" % (
+            len(held), ", ".join(held[:5]), ", ..." if len(held) > 5 else ""))
+    left = [hit for hit in hits if hit.path not in set(held)]
+    if left:
+        found = {hit.value for hit in left if hit.rule != "sensitive_filename"}
+        for hit in left[:SHOWN_HITS]:
+            say("ahoo-swarm: secret: " + hit.shown(found))
+        raise SwarmError("pre_disclosure_secret", "%d secrets are in the snapshot, so nothing was sent. Take them out, or put the "
+                         "fingerprint of a false alarm into %s" % (len(left), os.path.join(base.config_dir(), "leak-allowlist.txt")))
 
 
 def views_dir() -> str:

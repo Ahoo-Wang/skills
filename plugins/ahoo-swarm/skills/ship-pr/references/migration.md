@@ -28,7 +28,8 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py migrate --apply
 ```
 
 Safety guarantees of `--apply`:
-- Requires explicit user confirmation (`force_ask` hook ticket or interactive terminal code).
+- Asks the user, in Antigravity through the hook or at a terminal. Run it alone, with nothing behind it, and do not ask in the
+  chat as well.
 - Writes timestamped backups under `~/.local/state/ahoo-swarm/repos/<repo>/migration-backups/` before modifying hooks.
 - Restores `pre-push.ahoo-chained` to `pre-push` preserving its executable mode; removes `pre-push` if no chained hook
   exists.

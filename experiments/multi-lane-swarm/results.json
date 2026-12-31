@@ -26,5 +26,12 @@
     "change": "owner",
     "why": "Document in multi-lane-swarm/SKILL.md that active gate runs count toward global_active_runs, status separates idle wt-* locks from stale run locks, and missing/bare worktrees report holds: null (holds=unknown).",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "9f35651368a8",
+    "change": "owner",
+    "why": "Sibling-safe confirmations in multi-lane-swarm for ahoo-swarm v2: each lane waives by itself, bound to one command in one directory, and no command of another lane ends that. Rules removed on purpose: hold the commands of all lanes while a confirmation is open, never have two of them open at once, settle consent and trusted_repo_roots once per repository, and waive an overlap with --waive-overlap and --overlap-pr. An overlap on high risk is now a warning, and refuses --auto-merge.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

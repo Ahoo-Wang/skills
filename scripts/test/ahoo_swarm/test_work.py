@@ -334,20 +334,11 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(repeat_capped.code, 21)
         self.assertEqual(repeat_capped.error, "continuation_cap")
 
-    def test_implement_catches_gitignored_write_gitignored_env_secret_and_timeout_isolation(self):
+    def test_implement_catches_gitignored_write_and_timeout_isolation(self):
         self.trust()
         self.commit("add gitignore", {".gitignore": ".env\nlocal.secret\n"})
         contract = self.put("c-ign.json", json.dumps({"allowed_paths": ["src/"]}))
         prompt = self.put("p-ign.md", "Edit src/app.py")
-
-        # F2: gitignored .env holding a secret blocks pre-disclosure BEFORE calling Claude!
-        env_file = self.put(os.path.join(self.repo, ".env"), "API_KEY=sk-ant-api03-" + "B" * 48 + "\n")
-        self.fake_work_claude(writes={"src/app.py": "ok\n"})
-        blocked = self.swarm("implement", "--contract", contract, "--prompt", prompt)
-        self.assertEqual(blocked.code, 20)
-        self.assertEqual(blocked.error, "pre_disclosure_secret")
-        self.assertEqual(len(self.calls()), 0)
-        os.unlink(env_file)
 
         # F1: Write to gitignored path outside contract is caught via stream-json Write tool tracking,
         # AND retrying while that gitignored stray file remains on disk is also refused!
@@ -385,7 +376,7 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(arch_sur.result()["outcome"], "ok")
         self.assertTrue(os.path.isfile(arch_sur.result()["output_path"]))
 
-    def test_adversarial_symlink_chain_realpath_git_tainted_lineage_pre_op_scope_and_binary_secret_name(self):
+    def test_adversarial_symlink_chain_realpath_git_tainted_lineage_and_pre_op_scope(self):
         from ahoo_swarm import work_ops
         self.trust()
         # M4-01: Chained rename moving a symlink into a parent dir prefix then deleting through it MUST be refused!
@@ -434,14 +425,6 @@ class WorkTests(sup.RepoCase):
         # Attempting to continue the clean root MUST fail because its connected lineage is tainted!
         tainted = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", clean_root_id)
         self.assertEqual(tainted.error, "scope_violation")
-
-        # M4-05: Binary sensitive filename (.p12) in worktree is caught by pre-disclosure scan!
-        p12 = self.put(os.path.join(self.repo, "prod.p12"), b"\x00\x01\x02binary-keystore")
-        self.fake_work_claude(writes={"src/app.py": "v2\n"})
-        sec = self.swarm("implement", "--contract", contract, "--prompt", prompt)
-        self.assertEqual(sec.code, 20)
-        self.assertEqual(sec.error, "pre_disclosure_secret")
-        os.unlink(p12)
 
     def test_v11_architect_modes_prompt_layout_design_links_and_require_architect_for(self):
         self.trust()
@@ -835,11 +818,8 @@ class WorkTests(sup.RepoCase):
 
     def test_a_write_is_on_record_also_when_the_run_is_killed_right_after_it(self):
         """Nobody empties a buffer after a SIGKILL, and git says nothing of a file that it ignores: only the log on the disk does."""
-        from ahoo_swarm import leak
         self.trust()
         self.commit("ignore", {".gitignore": ".env\n"})
-        # The user has let this name pass, or the scan before a run would stop the next one first.
-        self.put(os.path.join(self.config, "leak-allowlist.txt"), leak.Hit("sensitive_filename", ".env", 0, ".env").fingerprint + "\n")
         self.fake_work_claude(writes={".env": "x = 1\n"}, sleep=60)
         implement = self.implement("src/")
         self.end_group(self.killed(implement)["pgid"])
@@ -886,7 +866,7 @@ class WorkTests(sup.RepoCase):
         call, said = (gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), config.load_user_config(), order), io.StringIO()
         with sup.environment(**env), mock.patch.object(proc, "DRAIN", 0.3), contextlib.redirect_stderr(said):
             try:
-                run(*call, config.Routing("anthropic:signed-in", {}))
+                run(*call)
             except SwarmError as error:
                 return error, said.getvalue()
         return None, said.getvalue()
@@ -1230,35 +1210,43 @@ class WorkTests(sup.RepoCase):
             with mock.patch.object(base, "PLUGIN_DIR", self.tmp):
                 self.assertIn(mode + ".md", str(self.assertRaisesCode("usage", work._collect_architect_inputs, order)))
 
-    def test_consent_that_is_taken_back_while_a_run_is_made_ready_stops_it(self):
+    def test_the_files_of_the_worktree_stop_no_run(self):
+        """Claude Code works there as it does for the user, whose own .env lies there too. What is scanned is what goes along."""
+        self.commit("ignore", {".gitignore": ".env\n"})
+        secret = "sk-ant-api03-" + "B" * 48
+        self.put(os.path.join(self.repo, ".env"), "API_KEY=%s\n" % secret)
+        self.fake_work_claude(writes={"src/app.py": "ok = 1\n"})
+        implement = self.implement("src/")
+        ran = self.ok(*implement, "--json")
+        self.assertEqual((ran.result()["changed_paths"], os.listdir(self.config)), (["src/app.py"], []), "and nobody has set anything")
+        self.assertNotIn(secret, ran.out + ran.err + self.calls()[0]["prompt"])
+        self.put(implement[4], "Use %s for it." % secret)
+        self.assertEqual(self.ok(*implement, code=20).error, "pre_disclosure_secret")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_no_that_comes_while_a_run_is_made_ready_stops_it(self):
         from ahoo_swarm import config, gitio, receipts, work, work_ops
-        self.trust()
         self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
         implement, store = self.implement("src/"), receipts.Store(sup.REPO_ID)
-        about, routing = (gitio.open_repo(self.repo), store, config.load_user_config()), config.Routing("anthropic:signed-in", {})
+        about = (gitio.open_repo(self.repo), store, config.load_user_config())
         self.crash("i-1111111111111111")
-
-        def user(action):
-            store.append("consent", None, {"action": action, "backend": "claude", "destination": routing.destination,
-                                           "confirmation": {"method": "tty", "at_ns": 1}})
-
         for run, order, last_step in (
             (work.run_architect, work.ArchitectOrder(implement[4]), "_architect_snapshot"),
             (work.run_implement, work.ImplementOrder(implement[2], implement[4], recover_crashed=True), "_check_crashed_work_runs"),
         ):
-            user("granted")
+            self.past_consent("granted")
 
             def and_then_revoked(*given, step=getattr(work, last_step)):
                 found = step(*given)
-                user("revoked")
+                self.past_consent("revoked")
                 return found
 
             with mock.patch.object(work, last_step, and_then_revoked):
-                self.assertRaisesCode("consent_required", run, *about, order, routing)
+                self.assertRaisesCode("consent_revoked", run, *about, order)
         self.assertEqual((self.calls(), self.receipts().of("architect"), self.receipts().of("implement")), ([], [], []), "nothing was sent")
         self.assertEqual([one["run_id"] for one in work_ops.load_work_runs(store)], ["i-1111111111111111"], "and nothing was forgotten")
 
-        user("granted")
+        self.past_consent("granted")
         self.ok(*implement, "--recover-crashed")
 
     def test_a_wider_contract_makes_nothing_good_that_a_crashed_run_was_not_allowed(self):
@@ -1300,7 +1288,7 @@ class WorkTests(sup.RepoCase):
         self.crash("i-1111111111111111", pre_state=before)
         kept = work_ops.load_work_runs(store)
         order = work.ImplementOrder(implement[2], implement[4], recover_crashed=True)
-        call = (repo, store, config.load_user_config(), order, config.Routing("anthropic:signed-in", {}))
+        call = (repo, store, config.load_user_config(), order)
 
         with mock.patch.object(work_ops, "save_work_run", side_effect=SwarmError("state_unwritable", "the disk is full")):
             self.assertRaisesCode("state_unwritable", work.run_implement, *call)
@@ -1535,8 +1523,7 @@ class WorkTests(sup.RepoCase):
         implement, inside = self.implement("src/"), os.path.join(self.repo, "cfg")
         architect = ("architect", "--prompt", implement[4])
         store = receipts.Store(sup.REPO_ID)
-        call = (gitio.open_repo(self.repo), store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]),
-                config.Routing("anthropic:signed-in", {}))
+        call = (gitio.open_repo(self.repo), store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]))
         for folder in (inside, self.repo, "cfg", "~/cfg"):
             with sup.environment(CLAUDE_CONFIG_DIR=folder), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
                 self.assertRaisesCode("config_invalid", work.run_implement, *call)
@@ -1552,8 +1539,7 @@ class WorkTests(sup.RepoCase):
         self.ok(*implement)
 
     def test_settings_by_a_path_that_is_not_absolute_are_refused_before_anything_is_asked(self):
-        """By every command that would start Claude Code. The user has allowed nothing yet, and hears of this first."""
-        self.settings()
+        """By every command that would start Claude Code."""
         self.fake_work_claude(text="ok")
         implement = self.implement("src/")
         commands = (implement, ("architect", "--prompt", implement[4]), ("review", "--author", "human"))
@@ -1566,7 +1552,7 @@ class WorkTests(sup.RepoCase):
                 self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (command[0], env, str(ran)))
                 self.assertIn(name + " has to be an absolute path", ran.err)
         self.assertEqual((self.calls(), self.receipts().receipts), ([], []))
-        self.assertEqual(self.swarm(*implement).error, "consent_required")
+        self.ok(*implement)
 
     def test_a_home_in_the_worktree_and_a_worktree_in_projects_stop_it_too(self):
         """Claude Code goes by the HOME that it is given when CLAUDE_CONFIG_DIR does not say where its settings lie."""
@@ -1578,7 +1564,7 @@ class WorkTests(sup.RepoCase):
         tree = os.path.join(away, ".claude", "projects", "-x", "tree")
         os.makedirs(os.path.dirname(tree))
         self.git("worktree", "add", "-q", "-b", "feat/tree", tree, "main")
-        call = (store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]), config.Routing("anthropic:signed-in", {}))
+        call = (store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]))
         for root, env in (
             (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": inside}), (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": self.repo}),
             (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": "home"}), (tree, {"CLAUDE_CONFIG_DIR": None, "HOME": away}),
@@ -1740,10 +1726,21 @@ class SpilledTests(sup.TempCase):
     def test_what_belongs_to_nobody_or_to_another_session(self):
         self.assertEscapes(self.place, session=None, later=None)
         self.assertEscapes(self.place, session="sess-2", later="sess-2")
-        for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-1.jsonl",), ("sess-1", "toolu_abc123.txt"),
+        own_log = self.put(os.path.join(self.project, "sess-1.jsonl"), "x\n")
+        self.assertEqual(self.isolation(own_log, name="Read", key="file_path"), [])
+        self.assertEqual(self.isolation(own_log, name="Grep", key="path"), [])
+        self.assertEscapes(own_log, name="Glob", key="path")
+        for name in ("Edit", "Write"):
+            self.assertEscapes(own_log, kind="write", name=name)
+        self.ephemeral = True
+        self.assertEscapes(own_log, name="Read", key="file_path")
+        self.assertEscapes(own_log, name="Grep", key="path")
+        self.ephemeral = False
+        for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-2.jsonl",), ("sess-1", "toolu_abc123.txt"),
                       ("sess-1", "tool-results", "more", "toolu_abc123.txt"), ("sess-1", "tool-results", "sess-1.jsonl")):
             self.assertEscapes(self.put(os.path.join(self.project, *parts), "x\n"))
         self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results", "toolu_abc123.txt"), "x\n"))
+        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1.jsonl"), "x\n"))
 
     def test_a_later_event_does_not_make_it_another_session(self):
         """The first event says whose files these are. One that names another session opens nothing of that one."""

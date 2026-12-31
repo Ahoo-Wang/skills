@@ -505,7 +505,7 @@ class SecondDelta(unittest.TestCase):
 
     def known(self, anchors, lines=(12, 7), **more):
         spans = {family: (anchor["id"], count) for family, anchor, count in zip(("claude", "openai"), anchors, lines)}
-        return dict({"floor": HIGH, "gates": {"unit": UNIT}, "delta_spans": spans, "codex_trusted": True}, **more)
+        return dict({"floor": HIGH, "gates": {"unit": UNIT}, "delta_spans": spans}, **more)
 
     def held(self, history, anchors, lines=(12, 7), about=None, **more):
         return holds(history, about or subject(2), **self.known(anchors, lines, **more))
@@ -650,18 +650,14 @@ class SecondDelta(unittest.TestCase):
         history.review(subject(2))
         self.assertEqual(self.held(history, anchors), [])
 
-    def test_who_takes_back_the_consent_takes_the_vote(self):
+    def test_who_has_taken_back_the_consent_has_taken_the_vote(self):
         for ours, missing in (({}, self.BOTH), (self.BLIND, ["second_family_missing"])):
             history, anchors, _ = self.reworked(ours)
-            self.assertEqual(self.held(history, anchors, codex_trusted=False), missing)
-            for action, expected in (("granted", []), ("revoked", missing), ("granted", [])):
-                history.consent(action, backend="codex", destination="openai:signed-in")
-                self.assertEqual(self.held(history, anchors, codex_trusted=action == "revoked"), expected, (ours, action))
-        history, anchors, _ = self.reworked()
-        next(run for run in history.receipts if run["id"] == anchors[1]["body"]["run_id"])["body"]["destination"] = "openai:api"
-        self.assertEqual(self.held(history, anchors), [])
-        history.consent("revoked", backend="codex", destination="openai:api")
-        self.assertEqual(self.held(history, anchors), self.BOTH, "also when only the blind review was made there")
+            self.assertEqual(self.held(history, anchors), [], "nobody has to give one")
+            for action, place, expected in (("granted", "openai:signed-in", []), ("revoked", "openai:signed-in", missing), ("granted", "openai:api", []),
+                                            ("revoked", "openai:api", missing)):
+                history.consent(action, backend="codex", destination=place)
+                self.assertEqual(self.held(history, anchors), expected, (ours, action, place))
 
     def test_it_ends_with_the_next_finding_elsewhere(self):
         history, anchors, _ = self.reworked(self.BLIND)
@@ -713,15 +709,13 @@ class SecondDelta(unittest.TestCase):
         self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "codex")), ([], None))
 
     def test_no_run_is_paid_for_where_the_blind_review_may_not_be_built_on(self):
-        """Codex may be asked where it signs in, and its blind review was made with a key. The run would be let in, and give no vote."""
+        """The user has taken Codex back since then."""
         history, anchors, _ = self.reworked(theirs={"mode": "guided"})
         uid = anchors[0]["body"]["finding_index"][0]["uid"]
-        next(run for run in history.receipts if run["id"] == anchors[1]["body"]["run_id"])["body"]["destination"] = "openai:api"
         self.assertEqual(self.asked(history, anchors, "codex"), [uid])
-        for action, place, expected in (("revoked", "openai:api", None), ("granted", "openai:signed-in", None), ("granted", "openai:api", [uid]),
-                                        ("revoked", "openai:signed-in", [uid]), ("revoked", "openai:api", None)):
-            history.consent(action, backend="codex", destination=place)
-            self.assertEqual(self.asked(history, anchors, "codex"), expected, (action, place))
+        for action, expected in (("revoked", None), ("granted", [uid])):
+            history.consent(action, backend="codex", destination="openai:signed-in")
+            self.assertEqual(self.asked(history, anchors, "codex"), expected, action)
 
     def test_no_run_is_paid_for_where_a_blind_one_has_the_place(self):
         with_gap = {"not_checked": (gap("the schema"),)}  # such a delta run settles what was found, and is no vote
@@ -985,15 +979,30 @@ class Findings(unittest.TestCase):
         h2.review(c2, mode="delta", dispositions={uid2: "fixed"})
         self.assertTrue(self.open(h2, c3))
 
-    def test_routine_codex_consent_is_destination_specific(self):
+    def test_a_consent_for_codex_that_was_taken_back(self):
+        """Nobody is asked for one any more, and the last word on it counts wherever Codex would have sent something."""
         history = History()
-        history.consent("granted", backend="codex", destination="openai:signed-in")
-        history.consent("revoked", backend="codex", destination="openai:api")
         run = history.start(subject(1), backend="codex", destination="openai:signed-in")
         history.review(subject(1), run_id=run["id"], family="openai", read_evidence="shell_heuristic")
         self.assertEqual(holds(history, subject(1)), [])
-        history.consent("revoked", backend="codex", destination="openai:signed-in")
-        self.assertEqual(holds(history, subject(1)), ["review_missing"])
+        for action, backend, destination, expected in (
+            ("revoked", "claude", "anthropic:signed-in", []), ("revoked", "codex", "openai:api", ["review_missing"]),
+            ("granted", "claude", "anthropic:signed-in", ["review_missing"]), ("granted", "codex", "openai:signed-in", []),
+        ):
+            history.consent(action, backend=backend, destination=destination)
+            self.assertEqual(holds(history, subject(1)), expected, (action, backend))
+
+    def test_a_model_of_another_family_than_its_backend_gives_no_vote(self):
+        """A gateway may answer with any. What it has found holds the change all the same."""
+        for floor in (("routine", []), HIGH):
+            history = History()
+            history.review(subject(1), family="other", model="glm-5")
+            self.assertIn("review_missing", holds(history, subject(1), floor=floor))
+            history.review(subject(1))
+            history.review(subject(1), source="host", family="other", model="glm-5")
+            self.assertEqual("second_family_missing" in holds(history, subject(1), floor=floor), floor is HIGH)
+        history.review(subject(1), family="other", model="glm-5", outcome="changes_requested", findings=[finding()])
+        self.assertIn("open_blocking", holds(history, subject(1)))
 
     def test_the_last_word_counts_and_that_of_a_failed_run_does_not(self):
         history, uid = self.raised()
@@ -1410,27 +1419,19 @@ class Others(unittest.TestCase):
         history.waive(amended(4), "rework_cap")
         self.assertNotIn("rework_cap", policy.waivable(situation(history, amended(4))))
 
-    def test_consent_is_the_last_word(self):
+    def test_the_last_word_on_a_backend(self):
         history = History()
-        self.assertFalse(policy.has_consent(history.receipts, "claude", "anthropic:api"))
-        for action, expected in (("granted", True), ("revoked", False), ("granted", True)):
-            history.add("consent", None, {"action": action, "backend": "claude", "destination": "anthropic:api"})
-            self.assertEqual(policy.has_consent(history.receipts, "claude", "anthropic:api"), expected)
-            self.assertEqual(policy.consent_word(history.receipts, "claude", "anthropic:api"), action)
-        self.assertFalse(policy.has_consent(history.receipts, "claude", "gateway:https://g.example"))
-        for backend, destination in (("claude", "gateway:https://g.example"), ("codex", "anthropic:api")):
-            self.assertIsNone(policy.consent_word(history.receipts, backend, destination))
-
-    def test_who_takes_back_the_consent_for_codex_overrules_the_settings(self):
-        history = History()
-        run = history.start(subject(1), backend="codex", destination="openai:signed-in")
-        history.review(subject(1), run_id=run["id"], family="openai", read_evidence="shell_heuristic")
-        self.assertEqual(holds(history, subject(1)), ["review_missing"])
-        self.assertEqual(holds(history, subject(1), codex_trusted=True), [])
-        for action, destination, expected in (("revoked", "openai:api", []), ("revoked", "openai:signed-in", ["review_missing"]),
-                                              ("granted", "openai:api", ["review_missing"]), ("granted", "openai:signed-in", [])):
-            history.consent(action, backend="codex", destination=destination)
-            self.assertEqual(holds(history, subject(1), codex_trusted=True), expected, (action, destination))
+        for backend in ("claude", "codex"):
+            policy.check_not_revoked(history.receipts, backend)
+        for action, destination, expected in (("granted", "anthropic:api", False), ("revoked", "gateway:g.example", True), ("granted", "anthropic:signed-in", False),
+                                              ("revoked", "anthropic:api", True)):
+            history.consent(action, destination=destination)
+            self.assertIs(policy.is_revoked(history.receipts, "claude"), expected, (action, destination))
+            self.assertFalse(policy.is_revoked(history.receipts, "codex"))
+        with self.assertRaises(policy.SwarmError) as caught:
+            policy.check_not_revoked(history.receipts, "claude")
+        self.assertEqual(caught.exception.code, "consent_revoked")
+        self.assertIn(history.receipts[-1]["id"], str(caught.exception), "they have to find it")
 
 
 class Prelaunch(TempCase):
