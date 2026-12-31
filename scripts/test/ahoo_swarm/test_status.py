@@ -412,9 +412,9 @@ class Lanes(sup.RepoCase):
     def verify(self, *args, place=None):
         return self.ok("verify", "--json", *args, code=20, cwd=place or self.lane).result()
 
-    def review(self, place, dispositions=None, found=()):
+    def review(self, place, dispositions=None, found=(), onto=None):
         """A review of what a worktree has now, onto the usual target, as the CLI writes it down. The uids of what it has found."""
-        store, subject = receipts.Store(sup.REPO_ID), gitio.load_subject(gitio.open_repo(place), None).data
+        store, subject = receipts.Store(sup.REPO_ID), gitio.load_subject(gitio.open_repo(place), onto).data
         mode, run_id = "delta" if dispositions else "blind", base.new_id("s")
         uids = ["f-" + base.sha256((run_id + "\0" + one["id"]).encode())[:12] for one in found]
         store.append("started", subject, {
@@ -514,6 +514,14 @@ class Lanes(sup.RepoCase):
         self.git("checkout", "-q", "--detach", "HEAD", cwd=detached)
         self.review(detached, found=[sup.finding(file="src/six.py")])
         self.git("merge", "-q", "--no-ff", "-m", "merge six", "feat/six", cwd=place)
+        self.assertEqual(self.look(branch="release")["blocking_trees"], 1)
+        # A sub-lane whose blocked rework commit is squashed into an earlier commit before --no-ff merge also stays out of blocking_trees.
+        squashed = self.begin("seven", "refs/heads/release")
+        self.add(squashed, "src/seven.py", "x = 2\n")
+        self.review(squashed, found=[sup.finding(file="src/seven.py")], onto="release")
+        self.git("reset", "--soft", "HEAD~1", cwd=squashed)
+        self.git("commit", "-q", "--amend", "-m", "squashed seven", cwd=squashed)
+        self.git("merge", "-q", "--no-ff", "-m", "merge seven", "feat/seven", cwd=place)
         self.assertEqual(self.look(branch="release")["blocking_trees"], 1)
 
     def test_the_next_steps_of_a_worktree(self):

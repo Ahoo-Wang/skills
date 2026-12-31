@@ -2112,6 +2112,7 @@ class Integration(unittest.TestCase):
         cases = (
             ("same-second amend", shared_key, shared_key),
             ("rebuilt branch", "e" * 16, "d" * 16),
+            ("same-second rebuilt branch", shared_key, "d" * 16),
         )
         for label, old_key, new_key in cases:
             self.history = History(is_strict=True)
@@ -2125,6 +2126,43 @@ class Integration(unittest.TestCase):
             with self.assertRaises(policy.SwarmError) as caught:
                 prelaunch(about, "cli")
             self.assertEqual(caught.exception.code, "run_cap", label)
+
+    def test_squashed_or_dropped_lane_commits_stay_excluded(self):
+        """Rounds on lane commits later squashed into an earlier commit or dropped before merge do not count on the integration branch."""
+        c1 = {"sha": oid(11), "patch_id": oid(5011), "key": "1" * 16}
+        c2 = {"sha": oid(12), "patch_id": oid(5012), "key": "2" * 16}
+        c3 = {"sha": oid(13), "patch_id": oid(5013), "key": "3" * 16}
+        for label, merged_commit in (
+            ("autosquashed into c1", {"sha": oid(19), "patch_id": oid(5019), "key": "1" * 16}),
+            ("c2 dropped, c1 kept", c1),
+        ):
+            self.history = History(is_strict=True)
+            r1 = subject(1, head=11, branch="feat/a", target="refs/heads/ahoo-swarm", commits=[c1])
+            r2 = subject(2, head=12, branch="feat/a", target="refs/heads/ahoo-swarm", commits=[c1, c2])
+            r3 = subject(3, head=13, branch="feat/a", target="refs/heads/ahoo-swarm", commits=[c1, c2, c3])
+            for rev in (r1, r2, r3):
+                self.history.review(rev, outcome="changes_requested", findings=[finding()])
+            self.commits, self.blobs = [merged_commit], {"src/a.py": 4}
+            now, more = self.merged()
+            about = situation(self.history, now, run_cap=1, **more)
+            self.assertEqual(len(policy.Lineage(about).blocking_trees()), 0, label)
+            self.assertEqual(prelaunch(about, "cli", "claude", "delta"), "routine", label)
+
+    def test_detached_amended_and_same_second_parent_sublanes_stay_excluded(self):
+        """A sub-lane reviewed against the integration branch stays excluded even when detached+amended or sharing a key with the parent."""
+        shared_key = "f" * 16
+        parent = {"sha": oid(401), "patch_id": oid(5401), "key": shared_key}
+        old_lane = {"sha": oid(402), "patch_id": oid(5402), "key": shared_key}
+        new_lane = {"sha": oid(403), "patch_id": oid(5403), "key": shared_key}
+        for label, branch in (("detached amended lane", None), ("same-second parent + amended lane", "feat/l1")):
+            self.history = History(is_strict=True)
+            rev = subject(1, head=402, branch=branch, target="refs/heads/ahoo-swarm", commits=[old_lane])
+            self.history.review(rev, outcome="changes_requested", findings=[finding()])
+            self.blobs = {"src/a.py": 2}
+            now = subject(50, branch="ahoo-swarm", files=("src/a.py",), blobs=self.blobs, commits=[parent, new_lane, subject(50)["commits"][0]])
+            about = situation(self.history, now, run_cap=1, merged_commits=frozenset([oid(403)]))
+            self.assertEqual(len(policy.Lineage(about).blocking_trees()), 0, label)
+            self.assertEqual(prelaunch(about, "cli", "claude", "delta"), "routine", label)
 
 
 class Repair(unittest.TestCase):

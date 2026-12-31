@@ -205,12 +205,18 @@ class Lineage:
             return False
         if then["head_sha"] in merged:
             return True
+        own = [c for c in self.now["commits"] if c["sha"] not in merged]
+        return then["head_sha"] not in {c["sha"] for c in own} and self._is_rewritten_sublane(then, merged, {c["key"] for c in own})
+
+    def _is_rewritten_sublane(self, then: dict, merged: frozenset, own_keys: set) -> bool:
+        merged_commits = [c for c in self.now["commits"] if c["sha"] in merged]
+        if then["target_ref"] != self.now["target_ref"]:
+            merged_keys = {c["key"] for c in merged_commits}
+            return any(c["sha"] in merged or c["key"] in merged_keys for c in then["commits"])
         if then["branch"] is None:
             return False
-        keys = {c["sha"]: c["key"] for c in then["commits"]}
-        own_keys = {c["key"] for c in self.now["commits"] if c["sha"] not in merged}
-        merged_keys = {c["key"] for c in self.now["commits"] if c["sha"] in merged} - own_keys
-        return keys.get(then["head_sha"]) in merged_keys
+        then_by_sha = {c["sha"]: c["key"] for c in then["commits"]}
+        return then_by_sha.get(then["head_sha"]) in ({c["key"] for c in merged_commits if c["sha"] not in then_by_sha} - own_keys)
 
     def _blocks(self) -> list:
         """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding. The rounds
