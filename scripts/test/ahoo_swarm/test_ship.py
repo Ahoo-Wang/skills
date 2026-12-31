@@ -834,6 +834,56 @@ class OneStepTests(ShipRepoCase):
         with mock.patch.object(gitio, "MAX_COMMITS", 1):
             self.assertEqual([commit["sha"] for commit in ship._dropped_commits(repo, data, theirs)], [theirs])
 
+    def test_what_landed_meanwhile_does_not_hide_what_a_rewrite_drops(self):
+        """Somebody has merged the target into the remote branch, and that brought more commits than are looked at one by one."""
+        self._git(self.repo, "checkout", "-q", "main")
+        landed = {self.commit("upstream %d" % number, {"other.txt": "%d\n" % number}) for number in range(5)}
+        self._git(self.repo, "push", "-q", "origin", "main")
+        self._git(self.repo, "checkout", "-q", "-b", "theirs", "feat/x")
+        theirs = self.commit("their file", {"theirs.txt": "t\n"})
+        self._git(self.repo, "merge", "-q", "--no-edit", "main")
+        merge = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "push", "-q", "origin", "theirs:feat/x")
+        self._git(self.repo, "checkout", "-q", "feat/x")
+        self.revise("change, said better", amend=True)
+
+        repo = self.store()[0]
+        data = gitio.load_subject(repo, "main").data
+        with mock.patch.object(gitio, "MAX_COMMITS", 4):
+            dropped = {commit["sha"] for commit in ship._dropped_commits(repo, data, merge)}
+            self.assertEqual((dropped, dropped & landed), ({theirs, merge}, set()), "our own is there with other words, and the merge has no patch")
+            plan = ship.create_plan(*self.call(title="T", body="b", force_rewrite=True))
+            self.assertIn("drops 2 commit(s) of remote feat/x", "\n".join(plan["warnings"]))
+        with mock.patch.object(gitio, "MAX_COMMITS", 3):  # as many as are left, so nobody knows whether these are all
+            plan = ship.create_plan(*self.call(title="T", body="b", force_rewrite=True))
+            self.assertIn("drops 3+ commit(s) of remote feat/x", "\n".join(plan["warnings"]))
+
+    def test_a_commit_that_landed_by_a_rebase_is_found_by_its_patch(self):
+        """Of two that the remote branch has, the first is in the target under another id, and ours is what is left on top of it."""
+        first, second = self.head, self.commit("second", {"second.txt": "2\n"})
+        self._git(self.repo, "push", "-q", "origin", "feat/x")
+        self.move_target()
+        self._git(self.repo, "checkout", "-q", "main")
+        self._git(self.repo, "cherry-pick", first)
+        self._git(self.repo, "push", "-q", "origin", "main")
+        self._git(self.repo, "checkout", "-q", "feat/x")
+        self._git(self.repo, "rebase", "-q", "main")
+        repo = self.store()[0]
+        data = gitio.load_subject(repo, "main").data
+        self.assertEqual([commit["sha"] for commit in data["commits"]], [data["head_sha"]], "only the second is left")
+        self.assertEqual(ship._dropped_commits(repo, data, second), [])
+
+    def test_ours_that_nobody_has_looked_at_stands_for_nothing(self):
+        self._git(self.repo, "push", "-q", "origin", "feat/x")
+        self.commit("change, said better", amend=True)
+        for number in range(3):
+            self.commit("more %d" % number, {"more.txt": "%d\n" % number})
+        repo = self.store()[0]
+        data = gitio.load_subject(repo, "main").data
+        self.assertEqual(ship._dropped_commits(repo, data, self.head), [])
+        with mock.patch.object(gitio, "MAX_COMMITS", 3):
+            self.assertEqual([commit["sha"] for commit in ship._dropped_commits(repo, data, self.head)], [self.head], "rather told once too often")
+
     # What changes while it works
 
     def meanwhile(self, module, name, cases):

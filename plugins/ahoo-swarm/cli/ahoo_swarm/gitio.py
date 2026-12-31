@@ -206,11 +206,11 @@ def patch_id(root: str, base: str, head: str) -> str:
     return ids[0][0] if len(ids) == 1 else "unbound"
 
 
-def _commits(root: str, base: str, head: str) -> list:
-    """The commits of a change. The key of one survives an amend and a rebase, because its author and date do."""
-    log = ("log", "--no-show-signature", "-n", str(MAX_COMMITS))
-    listed = git(root, *log, "--date=raw", "--format=%H%x00%an%x00%ae%x00%ad", base + ".." + head, "--")
-    patches = git(root, "-c", "log.showRoot=true", *log, "--no-merges", "--format=commit %H", "-p", *DIFF_FLAGS, base + ".." + head, "--")
+def _commits(root: str, base: str, head: str, *without: str) -> list:
+    """The commits of a change that none of `without` has. The key of one survives an amend and a rebase, because its author and date do."""
+    log, span = ("log", "--no-show-signature", "-n", str(MAX_COMMITS)), (base + ".." + head, *("^" + tip for tip in without), "--")
+    listed = git(root, *log, "--date=raw", "--format=%H%x00%an%x00%ae%x00%ad", *span)
+    patches = git(root, "-c", "log.showRoot=true", *log, "--no-merges", "--format=commit %H", "-p", *DIFF_FLAGS, *span)
     ids = {commit: patch for patch, commit in _patch_ids(root, patches)}
     found = []
     for row in listed.splitlines():

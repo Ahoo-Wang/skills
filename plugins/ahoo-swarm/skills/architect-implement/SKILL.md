@@ -96,9 +96,11 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract.json --prompt task.md --continue-run i-0123456789abcdef -C /abs/repo --json
 ```
 
-   - **Crash recovery:** `implement` writes a start record before launching Claude and removes it on clean exit. If a
-     prior process crashed without writing a receipt, the next run refuses with recovery guidance until you inspect or
-     clean the worktree and pass `--recover-crashed` explicitly.
+   - **Crash & unconfirmed-cleanup recovery:** `implement` writes a start record before launching Claude and removes it only
+     when child cleanup is confirmed. If a prior process did not end cleanly (crashed or left `cleanup_unconfirmed`), the
+     next run refuses until you inspect or clean the worktree and pass `--recover-crashed` explicitly. An unreadable or
+     corrupt `work-runs/` record fails closed with exit 20 (`corrupt_receipt`) across all worktrees until inspected and
+     removed.
 7. **Commit, run the gates, and hand off.** Commit cleanly on your branch, because a gate counts only for what is
    committed. Then run `swarm.py gate`: it runs every declared gate that is still missing, and takes the merge by itself
    once the target has moved. Continue with [cross-review](../cross-review/SKILL.md).
@@ -126,12 +128,12 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py architect --mode rework --pro
 
 | Exit | Codes | Action |
 |---|---|---|
-| `20` | `scope_violation`, `architect_missing`, `pre_disclosure_secret`, `rework_cap` | Clean violating paths; run upfront `architect` (or user `waive --hold architect_missing`); remove secret; or switch to `--mode rework` |
+| `20` | `scope_violation`, `architect_missing`, `pre_disclosure_secret`, `rework_cap`, `corrupt_receipt` | Clean violating paths; run upfront `architect` (or user `waive --hold architect_missing`); remove secret; switch to `--mode rework`; or inspect/remove corrupt `work-runs/` record |
 | `21` | `continuation_cap`, `run_cap` | Stop continuing; run `architect --mode rework` or split the task |
 | `64` | `usage`, `empty_change`, `unsupported_operation` | Fix invalid path rules (replace `*`/`?` with `dir/`), commit before `--mode rework`, or fix ops JSON |
 | `69` | `state_locked`, `rate_limited`, `api_error` | Wait for the active writer in this worktree, or retry after backoff |
-| `70` | `isolation_violation`, `model_mismatch`, `model_unconfirmed`, `budget_exhausted`, `no_result` | Check settings/budget; never blindly repeat `isolation_violation` |
-| `78` | `config_missing`, `consent_required`, `auth_required`, `routing_conflict` | Ask the user to configure the backend or run `swarm.py consent grant` |
+| `70` | `isolation_violation`, `cleanup_unconfirmed`, `model_mismatch`, `model_unconfirmed`, `budget_exhausted`, `no_result` | Check settings/budget or stray child processes (`--recover-crashed` after verifying); never blindly repeat `isolation_violation` |
+| `78` | `config_missing`, `config_invalid`, `consent_required`, `auth_required`, `routing_conflict` | Fix settings/absolute `CLAUDE_CONFIG_DIR`/`HOME`, configure backend, or run `swarm.py consent grant` |
 | `124` | `timeout`, `idle_timeout` | If `implement` exited within scope, resume with `--continue-run <i-id>` (max 3) or split the task |
 
 ## When this skill is wrong

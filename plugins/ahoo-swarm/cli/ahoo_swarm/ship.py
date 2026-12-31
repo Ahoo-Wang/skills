@@ -128,16 +128,14 @@ def _check_remote_history(repo: gitio.Repo, branch: str, head_sha: str, remote_s
 def _dropped_commits(repo: gitio.Repo, data: dict, remote_sha: str) -> list:
     """The commits that a rewrite takes from the remote branch: the target does not have them, and no commit of HEAD makes the same
     patch. An author can make two in one second, so who made one and when proves nothing. One without a patch of its own, as a merge
-    or an empty one, is told too, because nobody can say that it is still there."""
+    or an empty one, is told too, because nobody can say that it is still there. What the target has is left out before the limit counts,
+    or it would hide the others. Among ours it stays: a commit that landed by a rebase is found there, by its patch."""
     head = data["head_sha"]
-    left = gitio._commits(repo.root, head, remote_sha)
+    left = gitio._commits(repo.root, head, remote_sha, data["target_tip"])
     if len(left) >= gitio.MAX_COMMITS:
         return left  # there may be more than these, and nobody has looked at those
-    not_landed = gitio.git(repo.root, "rev-list", remote_sha, "^" + head, "^" + data["target_tip"], "--").decode("ascii").split()
     ours, dropped = [commit["patch_id"] for commit in gitio._commits(repo.root, remote_sha, head)], []
     for commit in left:
-        if commit["sha"] not in not_landed:
-            continue
         if commit["patch_id"] and commit["patch_id"] in ours:
             ours.remove(commit["patch_id"])  # each of ours stands for only one of theirs
         else:
@@ -159,7 +157,8 @@ def _remote_state(repo: gitio.Repo, data: dict, branch: str, base_short: str, ra
         return remote_sha, []
     shown = ["%s %s" % (commit["sha"][:12], gitio.line(repo.root, "log", "-1", "--no-show-signature", "--format=%s", commit["sha"], "--"))
              for commit in dropped[:SHOWN_COMMITS]] + ["..."] * (len(dropped) > SHOWN_COMMITS)
-    text = "the rewrite drops %d commit(s) of remote %s: %s" % (len(dropped), branch, "; ".join(shown))
+    count = "%d%s" % (len(dropped), "+" if len(dropped) >= gitio.MAX_COMMITS else "")  # then nobody has counted the rest
+    text = "the rewrite drops %s commit(s) of remote %s: %s" % (count, branch, "; ".join(shown))
     if direct:
         raise DeliveryError("non_fast_forward", text + ". To drop them, run ship --plan and pass its digest with --expect-plan")
     return remote_sha, [text]

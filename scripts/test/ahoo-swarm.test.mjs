@@ -22,7 +22,7 @@ const MODULES = {
   "gitio.py": [2, 430], "leak.py": [2, 330], "config.py": [2, 320], "receipts.py": [2, 370], "backends/__init__.py": [2, 110],
   "view.py": [3, 410], "policy.py": [3, 670], "repos.py": [3, 100], "backends/claude.py": [3, 547], "backends/codex_app_server.py": [3, 765],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 500],
-  "gate.py": [4, 300], "waive.py": [4, 305], "review.py": [4, 590], "doctor.py": [4, 260], "outcome.py": [4, 240], "work.py": [4, 965],
+  "gate.py": [4, 300], "waive.py": [4, 305], "review.py": [4, 590], "doctor.py": [4, 260], "outcome.py": [4, 240], "work.py": [4, 960],
   "ship.py": [5, 580], "migrate.py": [5, 360], "retro.py": [5, 640], "status.py": [5, 280],
   "ship_cli.py": [6, 220],
   "cli.py": [7, 385],

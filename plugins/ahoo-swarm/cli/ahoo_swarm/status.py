@@ -67,13 +67,14 @@ def _unmerged_shipped(repo: gitio.Repo, deliv: outcome.DeliveryLedger) -> list:
     return found
 
 
-def _classify_locks(store: receipts.Store) -> tuple:
+def _classify_locks(store: receipts.Store, corrupt: list) -> tuple:
+    """(run locks, work-runs, the names of the locks that are held). What nobody can read among the work-runs goes to `corrupt`."""
     locks = receipts.run_locks(store.runs)
     active = [entry["name"] for entry in locks if entry["active"]]
     stale = [entry["name"] for entry in locks if not entry["active"]]
     active_set = set(active)
     active_wr, crashed_wr = [], []
-    for rec in work_ops.load_work_runs(store):
+    for rec in work_ops.load_work_runs(store, corrupt):
         rid, wt_id = rec.get("run_id") or "", rec.get("worktree_id") or ""
         info = {"run_id": rid, "worktree_id": wt_id, "worktree_path": rec.get("worktree_path"),
                 "session_id": rec.get("session_id"), "started_ns": rec.get("started_ns")}
@@ -204,7 +205,8 @@ def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: s
         target_ref, target_tip = gitio.resolve_target(repo, base_ref)
     except SwarmError:
         target_ref, target_tip = None, ""
-    locks, work_runs, active_set = _classify_locks(store)
+    corrupt = ledger.corrupt + deliv.corrupt
+    locks, work_runs, active_set = _classify_locks(store, corrupt)
     crashed_by_wt = {rec["worktree_id"]: rec for rec in work_runs["crashed"] if rec.get("worktree_id")}
     wts = [
         _inspect_worktree(wt, store, settings, ledger, base_ref, active_set, crashed_by_wt)
@@ -220,7 +222,7 @@ def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: s
         "unmerged_shipped": _unmerged_shipped(repo, deliv),
         "overlaps": overlaps,
         "uncompared": [{"worktree": wt["branch"] or wt["path"], "error": wt["error"]} for wt in wts if wt["error"]],
-        "corrupt_receipts": ledger.corrupt + deliv.corrupt,
+        "corrupt_receipts": corrupt,
     }
     return redact_report(report) if redact else report
 

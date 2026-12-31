@@ -8,9 +8,9 @@ import re
 import stat
 import unicodedata
 
-from ahoo_swarm import backends, proc, schema
+from ahoo_swarm import backends, config, proc, schema
 from ahoo_swarm.backends import LaunchSpec, Probe, ReadResult, RunRequest, ViewIndex
-from ahoo_swarm.base import SwarmError, account_home, parse_json
+from ahoo_swarm.base import SwarmError, parse_json
 
 TOOLS = ("Read", "Grep", "Glob")
 # What says where each of them looks: a place, and a pattern for the names below it.
@@ -83,17 +83,10 @@ def _inside(path, root: str) -> str | None:
     return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
 
 
-def _raw_settings_dir() -> str:
-    """Where Claude Code keeps what is its own, by the environment that it is given: HOME counts there, and the home of the account
-    only without one. As config.claude_settings has it. It may be relative."""
-    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ.get("HOME") or account_home(), ".claude")
-
-
-def _settings_dir() -> str | None:
-    """The same directory, or None when it depends on where Claude Code runs. Without a slash at the end, behind which a link would
-    not show as one."""
-    folder = os.path.normpath(_raw_settings_dir())
-    return folder if os.path.isabs(folder) else None
+def _settings_dir() -> str:
+    """Where Claude Code keeps what is its own, by the environment that it is given. Without a slash at the end, behind which a link
+    would not show as one."""
+    return os.path.normpath(config.claude_dir(os.environ))
 
 
 def _names(path: str) -> set:
@@ -107,10 +100,9 @@ def _names(path: str) -> set:
     return {unicodedata.normalize("NFC", _plain(name)).casefold().rstrip("/") + "/" for name in names}
 
 
-def _projects_names(root: str) -> set:
-    """What projects/ of Claude Code is called, where the files of all sessions are, for one that runs in `root`."""
-    folder = _settings_dir() or os.path.join(root, _raw_settings_dir())
-    return _names(os.path.join(folder, "projects"))
+def _projects_names() -> set:
+    """What projects/ of Claude Code is called, where the files of all sessions are."""
+    return _names(os.path.join(_settings_dir(), "projects"))
 
 
 def _in_settings_projects(place, root: str) -> bool:
@@ -118,7 +110,7 @@ def _in_settings_projects(place, root: str) -> bool:
     settings lie there."""
     if not isinstance(place, str) or not place:
         return False
-    tops = _projects_names(root)
+    tops = _projects_names()
     return any(name.startswith(top) for name in _names(os.path.join(root, _expanded(place))) for top in tops)
 
 
@@ -126,7 +118,7 @@ def _holds_settings_projects(place, root: str) -> bool:
     """Whether projects/ of Claude Code is a place or lies below it, so that a search there comes upon what any session was given.
     Without a place that is `root`, where a search begins when it names none."""
     target = root if not isinstance(place, str) or not place else os.path.join(root, _expanded(place))
-    tops = _projects_names(root)
+    tops = _projects_names()
     return any(top.startswith(name) for name in _names(target) for top in tops)
 
 
@@ -147,7 +139,7 @@ def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: 
     """Every step down to a spilled tool result of a session that ran in `root`, or None when the place is not one. It has to lie below
     this very session, or with `any_session` below whatever id: then something else has to show whose it is."""
     place, folder = _expanded(place), _settings_dir()
-    if folder is None or not os.path.isabs(place) or ".." in place.split("/"):
+    if not os.path.isabs(place) or ".." in place.split("/"):
         return None
     top, full = _plain(os.path.join(folder, "projects")), _plain(place)
     parts = full[len(top) + 1:].split("/") if full.startswith(top + "/") else []

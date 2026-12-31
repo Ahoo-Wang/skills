@@ -121,6 +121,26 @@ class StatusTests(sup.RepoCase):
         self.assertEqual(self.ok("status", "--json").result(), res, "nothing else has changed")
         self.assertFalse({"changed_paths_count", "path_count"} & {key for one in res["worktrees"] + res["overlaps"] for key in one})
 
+    def test_a_start_record_that_nobody_can_read_is_listed_and_stops_nothing(self):
+        """`implement` refuses to begin beside one. Whoever wants to know why gets an answer here, with the file to look at."""
+        store, folder = receipts.Store(sup.REPO_ID), os.path.join(self.tmp, "elsewhere")
+        run = {"schema_version": 1, "run_id": "i-1111111111111111", "worktree_id": work._worktree_id(folder), "worktree_path": folder,
+               "contract_sha256": "0" * 64, "pre_state": {}, "session_id": "sess-lost", "started_ns": 100}
+        records = os.path.dirname(work_ops.save_work_run(store, run["run_id"], run))
+        cut = self.put(os.path.join(records, "i-2222222222222222.json"), "{", 0o600)
+        other = self.put(os.path.join(records, "i-3333333333333333.json"), json.dumps(run), 0o600)
+
+        before = sup.tree_hash(self.tmp)
+        found, human = self.ok("status", "--json").result(), self.ok("status").out
+        self.assertEqual([one["run_id"] for one in found["work_runs"]["crashed"]], ["i-1111111111111111"], "once, and not by another name")
+        self.assertEqual([line.split(": ")[0] for line in found["corrupt_receipts"]], [cut, other])
+        for path in (cut, other):
+            self.assertIn("\ncorrupt:  %s: " % path, human)
+        found, human = self.ok("status", "--json", "--redact").result(), self.ok("status", "--redact").out
+        self.assertEqual(found["corrupt_receipts"], ["<redacted:1>", "<redacted:2>"])
+        self.assertNotIn(self.tmp, json.dumps(found) + human)
+        self.assertEqual(sup.tree_hash(self.tmp), before, "status must remain read-only")
+
     def check_redacted(self, plain):
         """--redact says as much about the state of the work, and nothing about what the work is."""
         res, human = self.ok("status", "--json", "--redact").result(), self.ok("status", "--redact").out

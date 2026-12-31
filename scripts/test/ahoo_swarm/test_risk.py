@@ -4,7 +4,7 @@ import unittest
 from _support import History, RepoCase, subject
 
 from ahoo_swarm.policy import Lineage, Situation
-from ahoo_swarm.risk import Change, diff_risk_floor, glob_regex, is_production, is_ruled
+from ahoo_swarm.risk import MAX_ALLOWED, Change, broad_contract, diff_risk_floor, glob_regex, is_prod_rule, is_production, is_ruled
 
 
 def change(path, added=1, deleted=0, status="M", old="100644", new="100644", binary=False):
@@ -93,6 +93,29 @@ class Rules(unittest.TestCase):
         for glob, good, bad in (("**/x.py", ["x.py", "a/b/x.py"], ["xx.py"]), ("a/**", ["a/b", "a/b/c"], ["ab"]), ("a.?", ["a.b"], ["a.bc", "a./", "axb"])):
             self.assertTrue(all(glob_regex(glob).match(path) for path in good), glob)
             self.assertFalse(any(glob_regex(glob).match(path) for path in bad), glob)
+
+
+class Contracts(unittest.TestCase):
+    """The path rules of a contract, by their names alone."""
+
+    def test_which_rules_are_for_production(self):
+        for rule in ("src/", "src/app/", "packages/a/", "src/a.py", "package.json", "src/docs/", "tools/doc.py"):
+            self.assertTrue(is_prod_rule(rule), rule)
+        for rule in ("docs/", "Doc/", "documentation/a/", "tests/", "src/test/", "e2e/", "README.md", "src/notes.md", "src/a.test.ts", "tests/a.py"):
+            self.assertFalse(is_prod_rule(rule), rule)
+
+    def test_one_that_hardly_bounds_a_run(self):
+        files = ["src/%d.py" % number for number in range(MAX_ALLOWED + 1)]
+        self.assertEqual(MAX_ALLOWED, 20)
+        self.assertEqual(broad_contract(files[:-1]), [])
+        [text] = broad_contract(files)
+        self.assertIn("21 allowed_paths, more than 20", text)
+        for whole in ("src/", "lib/", "packages/"):
+            [text] = broad_contract(["docs/", whole, "src/app/"])
+            self.assertIn("opens all of %s;" % whole, text)
+        for narrow in ("src/app/", "docs/", "tests/", "src", "Makefile"):
+            self.assertEqual(broad_contract([narrow]), [], narrow)
+        self.assertEqual(len(broad_contract((*files, "src/", "lib/"))), 2, "each of them once, and of any iterable")
 
 
 class Effective(unittest.TestCase):

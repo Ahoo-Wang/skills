@@ -487,7 +487,7 @@ class Spilled(Stream):
             ("Glob", {"pattern": "{cfg/projects,src}/**"}, "{cfg/projects,src}/**"), ("Glob", {"pattern": "cfg/p*/**"}, "cfg/p*/**"),
             ("Glob", {"path": "cfg", "pattern": "p*/**"}, "cfg"),
         )
-        for folder in (self.folder, "cfg", "./cfg/"):
+        for folder in (self.folder, self.folder + "/", os.path.join(self.view, "src", "..", "cfg")):
             with environment(CLAUDE_CONFIG_DIR=folder):
                 for name, given, shown in searches:
                     self.assertEqual(claude._stray(name, given, self.view), shown, (folder, name, given))
@@ -522,13 +522,16 @@ class Spilled(Stream):
             for place in (own, own.replace("/cfg/", "/link/")):
                 self.assertEqual(self.look(place), ["isolation_violation"], place)
 
-    def test_settings_from_a_relative_path_lie_in_the_snapshot_too(self):
+    def test_a_path_that_is_not_absolute_does_not_say_where_the_settings_lie(self):
+        """Claude Code would find others in each directory that it runs in, so no place can be held against them. It takes ~ for a name."""
         own = self.settle("cfg")
-        with environment(CLAUDE_CONFIG_DIR="cfg"):
-            self.assertIsNone(claude._settings_dir())
-            for place in (own, os.path.relpath(own, self.view)):
-                self.assertEqual(self.look(place), ["isolation_violation"], place)
-            self.assertEqual(self.look("files/projects/x.txt"), [])
+        for env, name in (({"CLAUDE_CONFIG_DIR": "cfg"}, "CLAUDE_CONFIG_DIR"), ({"CLAUDE_CONFIG_DIR": "./cfg/"}, "CLAUDE_CONFIG_DIR"),
+                          ({"CLAUDE_CONFIG_DIR": "~/cfg"}, "CLAUDE_CONFIG_DIR"), ({"HOME": "home"}, "HOME"), ({"CLAUDE_CONFIG_DIR": None, "HOME": "home"}, "HOME")):
+            with environment(**env):
+                for call, *given in ((claude._settings_dir,), (claude.check_settings_root, self.view), (claude._in_settings_projects, own, self.view),
+                                     (self.look, own), (self.search, "Grep")):
+                    error = self.assertRaisesCode("config_invalid", call, *given)
+                    self.assertIn(name + " has to be an absolute path", str(error), env)
 
     def test_what_is_no_announcement(self):
         place, other, head = self.laid(), self.laid("toolu_other.txt"), "<persisted-output>\nOutput too large (20.6KB)."
@@ -615,9 +618,9 @@ class Spilled(Stream):
                     self.assertEqual(self.look(place), [], (folder, place))
 
     def test_the_settings_say_where_it_is(self):
-        with environment(CLAUDE_CONFIG_DIR=None, HOME=None), mock.patch.object(claude, "account_home", return_value=self.home):
+        with environment(CLAUDE_CONFIG_DIR=None, HOME=None), mock.patch.object(config, "account_home", return_value=self.home):
             self.assertEqual(self.look(self.place), [])
-        for folder in (os.path.join(self.tmp, "else"), "home/.claude", "/"):
+        for folder in (os.path.join(self.tmp, "else"), "/"):
             with environment(CLAUDE_CONFIG_DIR=folder):
                 self.assertEqual(self.look(self.place), ["isolation_violation"], folder)
 
@@ -625,7 +628,7 @@ class Spilled(Stream):
         """Claude Code goes by the HOME that it is given, and by the home of the account only when there is none."""
         account, laid = os.path.join(self.tmp, "account"), self.laid()
         there = self.spill(account, ".claude", "projects", self.slug, "s", "tool-results", "toolu_abc123.txt")
-        with mock.patch.object(claude, "account_home", return_value=account):
+        with mock.patch.object(config, "account_home", return_value=account):
             for home, own, other in ((self.home, self.place, there), (self.home + "/", self.place, there), (None, there, self.place), ("", there, self.place)):
                 with environment(CLAUDE_CONFIG_DIR=None, HOME=home):
                     claude.check_settings_root(self.view)
@@ -639,7 +642,7 @@ class Spilled(Stream):
     def test_a_home_in_the_snapshot_has_the_settings_in_it(self):
         projects = os.path.join(self.view, "home", ".claude", "projects")
         own, foreign = (self.spill(projects, slug, "s", "tool-results", "toolu_abc123.txt") for slug in (self.slug, "-other-project"))
-        for home in (os.path.join(self.view, "home"), "home", "./home/"):
+        for home in (os.path.join(self.view, "home"), os.path.join(self.view, "home") + "/", os.path.join(self.view, "src", "..", "home")):
             with environment(CLAUDE_CONFIG_DIR=None, HOME=home):
                 self.assertRaisesCode("config_invalid", claude.check_settings_root, self.view)
                 for place in (foreign, os.path.relpath(foreign, self.view), projects):
@@ -651,7 +654,7 @@ class Spilled(Stream):
                 self.assertEqual(claude._stray("Grep", {"pattern": "."}, self.view), self.view, home)
                 self.assertEqual(self.search("Grep", pattern="."), ["isolation_violation"], home)
                 self.assertEqual(self.search("Grep", pattern=".", path="src"), [], home)
-                self.assertEqual(self.look(own), [] if os.path.isabs(home) else ["isolation_violation"], home)
+                self.assertEqual(self.look(own), [], home)
 
     def test_the_session_is_the_first_that_is_named(self):
         other = self.spill(self.projects, self.slug, "other", "tool-results", "toolu_abc123.txt")
@@ -947,11 +950,15 @@ class Launch(TempCase):
         os.symlink(view, link)
         settings, routing = self.routed("signed-in")
         request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
-        for folder in (os.path.join(view, "cfg"), os.path.join(view, "a/b/"), view, os.path.join(link, "cfg"), "cfg", "./cfg/", "."):
+        for folder in (os.path.join(view, "cfg"), os.path.join(view, "a/b/"), view, os.path.join(link, "cfg")):
             with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
                 error = self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
                 self.assertIn("move CLAUDE_CONFIG_DIR outside the repository", str(error), folder)
-        for folder in (os.path.join(self.tmp, "cfg"), view + "2", "../cfg"):
+        for folder in ("cfg", "./cfg/", ".", "../cfg", "~/cfg"):  # also one that would lead out of there
+            with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
+                error = self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                self.assertIn("CLAUDE_CONFIG_DIR has to be an absolute path", str(error), folder)
+        for folder in (os.path.join(self.tmp, "cfg"), view + "2"):
             with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
                 self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, folder)
 
@@ -964,12 +971,12 @@ class Launch(TempCase):
         request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
         outside, inside = os.path.join(self.tmp, "account"), os.path.join(view, "home")
         for account, homes, is_refused in (
-            (outside, (inside, view, os.path.join(link, "home"), "home", "./home/", "."), True), (inside, (None, ""), True),
-            (outside, (self.home, view + "2", "../home", None, ""), False), (inside, (self.home,), False),
+            (outside, (inside, view, os.path.join(link, "home"), "home", "./home/", ".", "../home", "~"), True), (inside, (None, ""), True),
+            (outside, (self.home, view + "2", None, ""), False), (inside, (self.home,), False),
         ):
             for home in homes:
                 with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=None, HOME=home), \
-                        mock.patch.object(claude, "account_home", return_value=account):
+                        mock.patch.object(config, "account_home", return_value=account):
                     if is_refused:
                         self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
                     else:
