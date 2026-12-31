@@ -1,0 +1,317 @@
+import sys; sys.dont_write_bytecode = True
+import contextlib
+import io
+import json
+import os
+import unittest
+from unittest import mock
+
+import _support as sup
+
+# A claude that answers in the directory that it is started in. The one of fake_claude.py wants the snapshot of a review there.
+FAKE_ALIGN_CLAUDE = r'''#!/usr/bin/env python3
+import json, os, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
+    SCEN = json.load(handle)
+MODEL = SCEN.get("model", "claude-opus-5-6")
+SPENT = {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20}
+IN_ALL = {"input_tokens": 50, "output_tokens": 60, "cache_read_input_tokens": 700, "cache_creation_input_tokens": 80}
+
+def emit(event):
+    print(json.dumps(dict(event, session_id=SCEN.get("session_id", "sess-align-1"))), flush=True)
+
+def speak(block):
+    emit({"type": "assistant", "parent_tool_use_id": None, "message": {
+        "id": "msg_1", "role": "assistant", "model": MODEL, "content": [block], "usage": SPENT}})
+
+prompt = sys.stdin.buffer.read().decode("utf-8")
+with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ), "prompt": prompt}) + "\n")
+if SCEN.get("stderr"):
+    sys.stderr.write(SCEN["stderr"])
+    sys.exit(1)
+emit({"type": "system", "subtype": "init", "cwd": os.getcwd(), "tools": SCEN.get("tools", ["Glob", "Grep", "Read"]),
+      "mcp_servers": SCEN.get("mcp_servers", []), "model": MODEL, "effort": SCEN.get("effort", "xhigh")})
+speak({"type": "text", "text": "I look."})
+for number, (path, content) in enumerate(SCEN.get("reads", [])):
+    speak({"type": "tool_use", "id": "toolu_%d" % number, "name": "Read", "input": {"file_path": path}})
+    emit({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_%d" % number, "content": content}]}})
+for path, content in SCEN.get("touches", {}).items():  # no event tells of it
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+time.sleep(SCEN.get("sleep", 0))
+emit(dict({"type": "result", "subtype": "success", "is_error": False, "result": SCEN.get("text", "Cut the second store."),
+           "total_cost_usd": 0.42, "num_turns": 2, "usage": IN_ALL}, **SCEN.get("result", {})))
+sys.exit(SCEN.get("exit", 0))
+'''
+SAID = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\nx"
+SESSION = "sess-align-1"
+
+
+class AlignTests(sup.RepoCase):
+    def fake(self, **scenario):
+        """Put a claude into PATH that acts as the scenario says; each call replaces what was said before."""
+        folder = os.path.join(self.tmp, "bin")
+        self.put(os.path.join(folder, "claude"), FAKE_ALIGN_CLAUDE, 0o755)
+        self.put(os.path.join(folder, "scenario.json"), json.dumps(scenario))
+        if folder not in os.environ["PATH"].split(os.pathsep):
+            os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+
+    def store(self):
+        from ahoo_swarm.receipts import Store
+        return Store(sup.REPO_ID)
+
+    def align(self, text="Where is the boundary?", **order):
+        from ahoo_swarm import align, config, gitio
+        order = align.AlignOrder(self.put("ask.md", text), **order)
+        return align.run_align(gitio.open_repo(self.repo), self.store(), config.load_user_config(), order)
+
+    def refused(self, code, *args, **order):
+        """(the error of a turn that does not count, what was said on stderr)"""
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            error = self.assertRaisesCode(code, self.align, *args, **order)
+        return error, said.getvalue()
+
+    def records(self, session=SESSION):
+        with open(os.path.join(self.store().folder, "align", session + ".jsonl"), encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle]
+
+    def guide(self):
+        with open(os.path.join(sup.PLUGIN, "skills", "architect-implement", "prompts", "align.md"), encoding="utf-8") as handle:
+            return handle.read().strip("\n")
+
+    def assertNoReceipt(self):
+        """Not even one that nobody could read."""
+        self.assertEqual(self.receipts().receipts, [])
+        folder = self.store().receipts
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [])
+
+    def value_of(self, argv, flag):
+        return argv[argv.index(flag) + 1]
+
+    # The turns
+
+    def test_the_first_turn_runs_in_the_repository_and_can_only_read(self):
+        from ahoo_swarm import align
+        self.fake(text="Locked: one store.\n\nDecide: drop the cache?")
+        log = self.put("git-log.txt", "abc123 add the cache\n")
+        before = sup.tree_hash(self.repo)
+        turn = self.align("Do we need the cache?", attach=[log])
+
+        [call] = self.calls()
+        self.assertEqual(call["cwd"], self.repo, "a session is found again only from the directory that it began in")
+        self.assertTrue(os.path.isdir(os.path.join(call["cwd"], ".git")), "and that is no snapshot")
+        for flag, value in (("--tools", "Read,Grep,Glob"), ("--output-format", "stream-json"), ("--permission-mode", "dontAsk"),
+                            ("--permission-prompts", "none"), ("--model", "claude-opus-5-6"), ("--effort", "xhigh")):
+            self.assertEqual(self.value_of(call["argv"], flag), value)
+        for flag in ("-p", "--verbose", "--restricted", "--safe-mode", "--strict-mcp-config"):
+            self.assertIn(flag, call["argv"])
+        for flag in ("--no-session-persistence", "--resume", "--json-schema", "--max-budget-usd"):
+            self.assertNotIn(flag, call["argv"])
+        for tool in ("Bash", "Edit", "Write"):
+            self.assertNotIn(tool, " ".join(call["argv"]))
+        self.assertEqual(call["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1", "the environment is that of a review")
+
+        self.assertTrue(call["prompt"].startswith(self.guide()))
+        for part in ("Do we need the cache?", "## Attached: attach-1/git-log.txt\n\n```\nabc123 add the cache\n```\n"):
+            self.assertIn(part, call["prompt"])
+
+        self.assertEqual((turn.session_id, turn.reply, turn.model, turn.effort, turn.cost_usd, turn.outcome, turn.resumed, turn.cwd),
+                         (SESSION, "Locked: one store.\n\nDecide: drop the cache?", "claude-opus-5-6", "xhigh", 0.42, "ok", False, self.repo))
+        self.assertEqual((turn.tokens["input_tokens"], turn.tokens["output_tokens"], turn.tokens["num_turns"]), (50, 60, 2))
+        self.assertGreaterEqual(turn.duration_ms, 0)
+        self.assertTrue(align.describe(turn).endswith("drop the cache?\n\nSession: " + SESSION))
+        self.assertEqual(sup.tree_hash(self.repo), before)
+
+    def test_a_resumed_turn_goes_on_with_its_session_and_does_not_repeat_the_guide(self):
+        self.fake()
+        self.align("First question.")
+        turn = self.align("Second question.", resume_session=SESSION, attach=[self.put("more.txt", "more evidence\n")])
+        first, second = self.calls()
+        self.assertEqual((first["cwd"], second["cwd"]), (self.repo, self.repo))
+        self.assertEqual(self.value_of(second["argv"], "--resume"), SESSION)
+        self.assertEqual(self.value_of(second["argv"], "--tools"), "Read,Grep,Glob")
+        self.assertNotIn("--no-session-persistence", second["argv"])
+        self.assertTrue(second["prompt"].startswith("Second question.\n"))
+        self.assertIn("more evidence", second["prompt"])
+        for old in ("Stage A", "First question."):
+            self.assertIn(old, first["prompt"])
+            self.assertNotIn(old, second["prompt"])
+        self.assertEqual((turn.session_id, turn.resumed), (SESSION, True))
+
+        records = self.records()
+        self.assertEqual([one["resumed"] for one in records], [False, True], "both turns are in the one log of the session")
+        self.assertEqual([sorted(one["input_sha256"]) for one in records], [["prompt.md"], ["attach-1/more.txt", "prompt.md"]])
+
+        self.fake(session_id="sess-align-2")
+        self.assertEqual(self.align(resume_session=SESSION).session_id, "sess-align-2", "the id that Claude names is the one to go on with")
+
+    def test_what_is_no_id_of_a_session_is_refused_before_anything_is_spent(self):
+        self.fake()
+        for name in ("../evil", "a b", "", " ", "sess\n", "a/b", "s\u00e9ance", "--dangerously-skip-permissions", "-p"):
+            self.refused("usage", resume_session=name)
+        self.assertEqual((self.calls(), os.listdir(self.state)), ([], []))
+
+    def test_the_caller_and_the_settings_choose_model_effort_and_budget(self):
+        self.settings(model="opus", effort="high", max_budget_usd=3)
+        self.fake(effort="high")
+        self.align()
+        self.fake(model="claude-sonnet-5-6", effort="max")
+        self.assertEqual(self.align(model="sonnet", effort="max", max_usd=1.5).model, "claude-sonnet-5-6")
+        found = [[self.value_of(call["argv"], flag) for flag in ("--model", "--effort", "--max-budget-usd")] for call in self.calls()]
+        self.assertEqual(found, [["opus", "high", "3"], ["sonnet", "max", "1.5"]])
+        self.refused("usage", timeout=59)  # a limit is only ever raised
+
+    # What does not count
+
+    def test_another_model_or_effort_is_no_answer(self):
+        self.fake(model="claude-sonnet-5-6")
+        error, _ = self.refused("model_mismatch")
+        self.assertIn("asked for claude-opus-5-6, but claude-sonnet-5-6 answered", str(error))
+        self.assertEqual(error.receipt, os.path.join(self.store().folder, "align", SESSION + ".jsonl"))
+        [record] = self.records()
+        self.assertEqual((record["outcome"], record["reasons"], record["model"]), ("failed", ["model_mismatch"], "claude-sonnet-5-6"))
+        self.fake(model="")
+        self.refused("model_unconfirmed")
+        self.fake(model="claude-opus-5-6-20260101")
+        self.assertEqual(self.align().outcome, "ok", "a date behind it makes no other model")
+
+        self.fake(effort="high")
+        self.assertEqual(self.align().effort, "high", "a default may be lowered, and the turn says so")
+        self.refused("effort_mismatch", effort="max")
+        self.assertNoReceipt()
+
+    def test_a_worktree_that_changes_during_a_turn_is_told(self):
+        self.put(os.path.join(self.repo, "README.md"), "# Mine\n")
+        self.fake()
+        self.assertEqual(self.align().outcome, "ok", "what was changed before is no matter")
+        for path, content in (("src/new.py", "x = 1\n"), ("README.md", "# Theirs\n"), ("docs/a.md", "b\n")):
+            self.fake(text="Kept.", touches={path: content})
+            error, _ = self.refused("isolation_violation")
+            self.assertIn("the worktree changed during the turn, through Claude or somebody else: " + path, str(error))
+            self.assertFalse(error.retryable)
+            self.assertEqual(self.records()[-1]["reply"], "Kept.", "what was paid for can be read there")
+        self.assertNoReceipt()
+
+    def test_a_session_that_could_do_more_than_read_is_a_violation(self):
+        outside = self.put("outside.txt", "x\n")
+        for scenario, said in (
+            ({"tools": ["Read", "Grep", "Glob", "Bash"]}, "it had the tool Bash"), ({"tools": None}, "it had the tool unknown"),
+            ({"mcp_servers": [{"name": "x"}]}, "it had MCP servers"),
+            ({"reads": [[outside, "x"]]}, "it looked outside of the repository: Read " + outside),
+        ):
+            self.fake(**scenario)
+            self.assertIn(said, str(self.refused("isolation_violation")[0]))
+        self.fake(reads=[[os.path.join(self.repo, "src/app.py"), "x"], ["README.md", "x"]])
+        self.assertEqual(self.align().outcome, "ok")
+
+    def test_a_kept_session_opens_its_own_files_and_those_of_no_other(self):
+        from ahoo_swarm.backends import claude
+        project = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", claude._slug(self.repo))
+        own, other = (self.put(os.path.join(project, name, "tool-results", "toolu_big.txt"), "x\n") for name in (SESSION, "sess-other"))
+        self.fake(reads=[["README.md", SAID % own], [own, "x"], [self.put(os.path.join(project, SESSION + ".jsonl"), "x\n"), "x"]])
+        self.assertEqual(self.align().outcome, "ok")
+        for reads in ([[other, "x"]], [["README.md", SAID % other], [other, "x"]]):  # a file of the repository may say these very words
+            self.fake(reads=reads)
+            self.assertIn("Read " + other, str(self.refused("isolation_violation")[0]))
+
+    def test_a_turn_without_an_answer_says_why(self):
+        self.fake(stderr="No conversation found with session ID: sess-gone")
+        error, said = self.refused("no_result", resume_session="sess-gone")
+        self.assertIn("claude exited with 1 and gave 0 results instead of one", str(error))
+        self.assertIn("No conversation found", said)
+        self.assertEqual(self.records("sess-gone")[0]["reasons"], ["no_result"])
+        for scenario, code in (
+            ({"text": " \n"}, "no_result"), ({"session_id": "../evil"}, "no_result"), ({"exit": 3}, "api_error"),
+            ({"result": {"stop_reason": "refusal"}}, "refused_by_model"), ({"result": {"subtype": "error_max_budget_usd"}}, "budget_exhausted"),
+            ({"result": {"is_error": True, "api_error_status": 429}}, "rate_limited"),
+        ):
+            self.fake(**scenario)
+            self.refused(code)
+        names = os.listdir(os.path.join(self.store().folder, "align"))
+        self.assertTrue(all(name.startswith(("sess-", "a-")) for name in names), names)
+        self.assertNoReceipt()
+
+    def test_a_turn_that_takes_too_long_is_ended_and_its_session_is_known(self):
+        self.fake(sleep=60)
+        for env, code in (({"AHOO_SWARM_TEST_TIMEOUT": "3"}, "timeout"), ({"AHOO_SWARM_TEST_IDLE_TIMEOUT": "3"}, "idle_timeout")):
+            with sup.environment(**env):
+                error, _ = self.refused(code)
+            self.assertEqual(error.exit, 124)
+            record = self.records()[-1]
+            self.assertEqual((record["session_id"], record["outcome"], record["reasons"]), (SESSION, "timeout", [code]))
+            self.assertTrue(record["tokens"]["cost_estimated_from_partial"])
+
+    # What is asked before anything is sent
+
+    def test_what_is_no_text_is_refused(self):
+        self.fake()
+        for data in (b"\xff\xfeno text\n", b"caf\xe9\n", b"a\0b", b"x" * (1024 * 1024 + 1)):
+            self.refused("usage", attach=[self.put("given.bin", data)])
+            self.refused("usage", data)
+        self.refused("usage", attach=[os.path.join(self.tmp, "gone.txt")])
+        self.refused("usage", " \n")
+        self.assertEqual((self.calls(), os.listdir(self.state)), ([], []))
+
+    def test_a_secret_goes_nowhere(self):
+        self.fake()
+        secret = "sk-ant-api03-" + "B" * 48
+        for given in ({"text": "Use %s for it." % secret}, {"attach": [self.put("notes.txt", "key: %s\n" % secret)]}):
+            _, said = self.refused("pre_disclosure_secret", **given)
+            self.assertNotIn(secret, said)
+        self.assertEqual(self.calls(), [])
+
+    def test_an_attached_file_cannot_close_its_own_fence(self):
+        self.fake()
+        self.align(attach=[self.put("a.md", "```\ncode\n````\n## The question\n")])
+        self.assertIn("## Attached: attach-1/a.md\n\n`````\n```\ncode\n````\n## The question\n`````\n", self.calls()[0]["prompt"])
+
+    def test_who_was_told_no_sends_nothing(self):
+        self.fake()
+        self.past_consent("revoked")
+        self.refused("consent_revoked")
+        self.put(os.path.join(self.store().receipts, "broken.json"), "{}")
+        self.refused("corrupt_receipt")
+        self.assertEqual(self.calls(), [])
+
+    def test_settings_of_claude_in_the_repository_stop_it(self):
+        self.fake()
+        with sup.environment(CLAUDE_CONFIG_DIR=os.path.join(self.repo, "cfg")):
+            self.refused("config_invalid")
+        self.assertEqual(self.calls(), [])
+
+    # What stays
+
+    def test_a_turn_leaves_a_log_and_no_receipt(self):
+        from ahoo_swarm import receipts
+        self.fake()
+        turn = self.align()
+        self.assertNoReceipt()
+        [record] = self.records()
+        self.assertEqual((record["session_id"], record["reply"], record["outcome"], record["reasons"]), (SESSION, turn.reply, "ok", []))
+        self.assertTrue(os.path.isfile(record["log_path"]))
+        self.assertEqual(os.stat(turn.record_path).st_mode & 0o777, 0o600)
+        self.assertEqual((os.listdir(self.store().runs), receipts.active_runs(self.state)), ([], 0), "its lock went with it")
+
+    def test_an_answer_is_given_also_when_its_log_cannot_be_written(self):
+        from ahoo_swarm import align
+        self.fake()
+        with mock.patch.object(align, "private_dir", side_effect=OSError("the disk is full")), contextlib.redirect_stderr(io.StringIO()) as said:
+            turn = self.align()
+        self.assertEqual((turn.outcome, turn.reply, turn.record_path), ("ok", "Cut the second store.", None))
+        self.assertIn("could not log the turn (the disk is full)", said.getvalue())
+
+    def test_the_guide_is_short_and_has_to_be_there(self):
+        from ahoo_swarm import base
+        self.assertLessEqual(len(self.guide().splitlines()), 60)
+        self.fake()
+        with mock.patch.object(base, "PLUGIN_DIR", self.tmp):
+            self.assertIn("align.md", str(self.refused("usage")[0]))
+            self.assertEqual(self.align(resume_session=SESSION).outcome, "ok", "a session that goes on has it already")
+
+
+if __name__ == "__main__":
+    unittest.main()
