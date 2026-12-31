@@ -9,13 +9,17 @@ projects, often before a person has read them.
 - **It passes on** what other projects publish, byte for byte. They own their
   skills, and declare in their own `skills/plugins.json` how they split into
   plugins.
-- **It keeps one skill of its own, `project-spec`; that is the main work**, and
-  after it what this repository runs itself (sync, patrol, experiments).
-  Experiments of our own are to hold its bottom line, reports from real projects
-  to make it better, and that loop to run by itself, for the better. When rules
-  are slimmed, losing none counts more than being shorter.
+- **Its two main local works are the `project-spec` skill (in
+  `ahoo-agent-skills`) and the `ahoo-swarm` plugin** (alongside other local
+  plugins in `repos.json`), and after them what this repository runs itself
+  (sync, patrol, experiments). For `project-spec`: Experiments of our own are to
+  hold its bottom line, reports from real projects to make it better, and that
+  loop to run by itself, for the better. When rules are slimmed, losing none
+  counts more than being shorter. For `ahoo-swarm`, its top-level spec stands in
+  [scripts/AGENTS.md](scripts/AGENTS.md#ahoo-swarm).
 
-**The owner decides** this section and
+**The owner decides** this section, the `ahoo-swarm` section in
+[scripts/AGENTS.md](scripts/AGENTS.md#ahoo-swarm), and
 [When Something Is Reported](#when-something-is-reported), which sources are here
 and which skills are kept here, the line of the experiments and whether a change
 that missed it is taken all the same, and what is merged. Two things may reach
@@ -151,10 +155,11 @@ and `assets/logo.svg` of every plugin, both marketplaces, the table between the
 `docs/zh-CN/index.html`. The site's styles and behavior are written by hand in
 `docs/assets/`; its pages have to work without JavaScript, which no test holds.
 
-**Before you change `scripts/`, `docs/`, a workflow, or a skill or manifest kept
-here, read [scripts/AGENTS.md](scripts/AGENTS.md)**: how each file is derived,
-what of a skill the site shows, when the site is published, and what `check` wants
-of a skill and of a manifest.
+**Before you change `scripts/`, `docs/`, a workflow, `plugins/ahoo-swarm/`, or a
+skill or manifest kept here, read [scripts/AGENTS.md](scripts/AGENTS.md)**: it
+opens with `ahoo-swarm`'s top-level spec, followed by how each file is derived,
+what of a skill the site shows, when the site is published, and what `check`
+wants of a skill and of a manifest.
 
 A mirrored skill with `hooks`, `allowed-tools`, a command that runs on loading,
 more than `interface` and `policy` in `agents/openai.yaml`, a skill within it or a file name
