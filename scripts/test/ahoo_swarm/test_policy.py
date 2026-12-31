@@ -1539,6 +1539,12 @@ class Prelaunch(TempCase):
                 self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, now, "cli")
                 history.review(subject(1), source="host")
             self.assertEqual(prelaunch(now, "cli"), "high")
+        history = History()
+        history.consent("revoked", "codex", "openai:signed-in")
+        revoked = situation(history, subject(1), floor=HIGH, host_family=None, codex_enabled=True)
+        self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, revoked, "cli", backend="claude")
+        history.waive(subject(1), "second_family_missing")
+        self.assertEqual(prelaunch(revoked, "cli", backend="claude"), "high")
 
     def test_the_user_can_let_the_second_vote_go(self):
         for family in (None, "claude"):

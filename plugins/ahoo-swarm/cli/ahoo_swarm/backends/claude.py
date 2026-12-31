@@ -51,8 +51,9 @@ def child_env() -> dict:
 
 def normalize(model: str) -> str:
     """The name of a model without what a provider puts around it: us.anthropic.claude-x-1-20260101-v1:0 is claude-x-1."""
-    name = model[model.index("claude-"):] if "claude-" in model else model
-    name = re.split(r"[@:\[]", name, maxsplit=1)[0]
+    if "claude-" not in model:
+        return model
+    name = re.split(r"[@:\[]", model[model.index("claude-"):], maxsplit=1)[0]
     return re.sub(r"-\d{8}\Z", "", re.sub(r"-v\d+\Z", "", name))
 
 

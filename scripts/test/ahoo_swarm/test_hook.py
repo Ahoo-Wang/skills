@@ -50,7 +50,7 @@ class Hook(TempCase):
             ("python3 %s \\\n  waive --hold x \\\n  --gate '*'", ["waive", "--hold", "x", "--gate", "*"]),
             ("python3 %s waive --hold x --reason \"it's fine; go on && on\"", ["waive", "--hold", "x", "--reason", "it's fine; go on && on"]),
             ("python3 %s waive -C /else/where --reason '\u7528\u6237\u5df2\u7ecf\u770b\u8fc7\u4e86'", ["waive", "-C", "/else/where", "--reason", "\u7528\u6237\u5df2\u7ecf\u770b\u8fc7\u4e86"]),
-            ("true; python3 %s waive", ["waive"]),
+            ("%s waive --hold x", ["waive", "--hold", "x"]),
         ):
             answer = self.asked(line % CLI)
             self.assertEqual(answer["decision"], "force_ask", line)
@@ -74,6 +74,13 @@ class Hook(TempCase):
             self.assertEqual(answer["decision"], "force_ask", rest)
             self.assertIn(REFUSED, answer["reason"], rest)
             self.assertEqual(self.tickets(), [], rest)
+        for bad in (
+            "echo %s migrate --apply" % CLI, "true; python3 %s waive" % CLI,
+            "AHOO_SWARM_STATE_DIR=/tmp/x python3 %s waive --hold x" % CLI,
+            "python3 -c 'print(1)' %s waive" % CLI,
+        ):
+            answer = self.asked(bad)
+            self.assertEqual((answer["decision"], REFUSED in answer["reason"], self.tickets()), ("force_ask", True, []), bad)
 
     def test_a_ticket_is_for_the_directory_that_the_call_runs_in(self):
         here, sub, there = (os.path.join(self.tmp, name) for name in ("here", "here/sub", "there"))
@@ -93,7 +100,9 @@ class Hook(TempCase):
         for given in ({}, {"args": {"Cwd": "sub"}}, {"cwd": "here"}, {"cwd": 7}):
             answer = self.ask(self.call(line, **given))
             self.assertEqual((answer["decision"], REFUSED in answer["reason"], self.tickets()), ("force_ask", True, []), given)
-        self.assertNotIn(REFUSED, self.ask(self.call("cd %s && %s" % (there, line), cwd=here))["reason"])
+        cd_answer = self.ask(self.call("cd %s && %s" % (there, line), cwd=here))
+        self.assertEqual((cd_answer["decision"], REFUSED in cd_answer["reason"], self.tickets()), ("force_ask", True, []))
+        self.assertFalse(self.is_confirmed(*argv, cwd=here))
         self.assertFalse(self.is_confirmed(*argv, cwd=there), "nobody follows a cd: the directory is said beside the command")
 
     def test_conversations_leave_each_other_alone(self):
@@ -112,7 +121,7 @@ class Hook(TempCase):
             self.assertFalse(self.is_confirmed(*argv))
 
     def test_lets_everything_else_pass_without_a_word(self):
-        quiet = ["verify", "migrate", "review --author human", "ship --base main", "retro --global", "waiver", "waive-all", "gate --id waive", "doctor --live"]
+        quiet = ["verify", "migrate", "migrate --apply-later", "review --author human", "ship --base main", "retro --global", "waiver", "waive-all", "gate --id waive", "doctor --live"]
         others = ["ls", "grep waive notes.md", "echo swarm.py", "python3 other-swarm.py waive --hold x", "python3 my_swarm.py waive --hold x",
                   "python3 swarm.pyc waive", 'S=%s; python3 "$S" waive --hold x' % CLI]
         for line in ["python3 %s %s" % (CLI, rest) for rest in quiet] + others:

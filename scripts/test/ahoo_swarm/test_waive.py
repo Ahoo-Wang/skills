@@ -87,12 +87,15 @@ class Tickets(TempCase):
         os.chdir(self.home)
         self.assertTrue(waive.use_ticket(ARGV))
 
-    def test_the_time_is_that_of_the_last_question(self):
-        """The gaps that the user can have known depend on it."""
-        before = time.time_ns()
-        for age in (0, 500, 100):
+    def test_the_time_is_that_of_the_earliest_question(self):
+        """A later concurrent prompt for the same command must not widen the coverage_gap window of an earlier approval."""
+        t1 = self.ticket(age=500)
+        with open(t1, encoding="utf-8") as handle:
+            earliest = json.load(handle)["created_ns"]
+        for age in (100, 0):
             self.ticket(age=age)
-        self.assertGreaterEqual(waive.use_ticket(ARGV), before)
+        self.assertEqual(waive.use_ticket(ARGV), earliest)
+        self.assertEqual(self.left(), [])
 
     def test_a_directory_by_another_name(self):
         here, link = os.path.join(self.tmp, "here"), os.path.join(self.tmp, "link")
@@ -193,8 +196,12 @@ class Commands(RepoCase):
         self.assertEqual(words[:3] + words[4:6], ["cd", folder, "&&", "-B", "-I"])
         self.assertTrue(os.path.isabs(words[3]))
         self.assertEqual(words[6:], [CLI, *WAIVE, "review_missing"])
-        self.assertEqual(self.hook(line, cwd=folder)["decision"], "force_ask")
-        done = subprocess.run(["sh", "-c", line], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env=clean_env(
+        cd_answer = self.hook(line, cwd=folder)
+        self.assertEqual(cd_answer["decision"], "force_ask")
+        self.assertIn("As it stands it will be refused", cd_answer["reason"])
+        direct = shlex.join(words[3:])
+        self.assertEqual(self.hook(direct, cwd=folder)["decision"], "force_ask")
+        done = subprocess.run(["sh", "-c", direct], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env=clean_env(
             AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config))
         self.assertEqual(done.returncode, 0, done.stdout.decode())
         body = self.receipts().of("waiver")[0]["body"]
@@ -217,14 +224,13 @@ class Commands(RepoCase):
 
     def test_what_is_attached_to_the_call(self):
         """With anything behind it nobody knows what the shell makes of it, so it is refused, also when the user has said yes."""
-        for line in (self.LINE + "; echo done", self.LINE + "&& echo ok", self.LINE + " 2>&1", self.LINE + "|cat"):
+        for line in (self.LINE + "; echo done", self.LINE + "&& echo ok", self.LINE + " 2>&1", self.LINE + "|cat", "true;" + self.LINE):
             asked, out = self.shell(line)
             self.assertTrue(asked)
             self.assertIn("error[confirmation_required]", out, line)
+        self.assertEqual(self.hook("echo " + self.LINE)["decision"], "force_ask")
+        self.assertEqual(self.ok(*ARGV, code=20).error, "confirmation_required")
         self.assertEqual(self.receipts().receipts, [])
-        asked, out = self.shell("true;" + self.LINE)
-        self.assertTrue(asked)
-        self.assertIn('"outcome":"recorded"', out)
 
     def test_a_call_that_nobody_was_asked_about(self):
         """The hook does not see through a variable. So there is no ticket, and without one or a terminal nothing is waived."""
@@ -324,8 +330,11 @@ class Commands(RepoCase):
         """The hook asks before the call begins. So the call finds the gap there already, and the user has heard nothing of it."""
         self.trust()
         self.vote("the build")
-        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *WAIVE, "coverage_gap"]))["decision"], "force_ask")
+        ask_cmd = shlex.join(["python3", "-B", "-I", CLI, *WAIVE, "coverage_gap"])
+        self.assertEqual(self.hook(ask_cmd)["decision"], "force_ask")
         self.vote("the schema")
+        # A second concurrent prompt for the same command after the new gap must not widen the earlier approval's window.
+        self.assertEqual(self.hook(ask_cmd)["decision"], "force_ask")
         ran = self.ok(*WAIVE, "coverage_gap", code=64)
         self.assertIn("another gap came while the user was asked: the schema", ran.err)
         self.assertEqual(self.receipts().of("waiver"), [])

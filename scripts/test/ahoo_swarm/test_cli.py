@@ -597,7 +597,7 @@ class Refused(RepoCase):
 
     def test_no_claude(self):
         self.trust()
-        self.refuse("backend_missing", 69, PATH="/usr/bin:/bin")
+        self.refuse("backend_missing", 69, PATH=self.no_agents_path())
 
     def test_state_that_others_can_write(self):
         self.trust()
@@ -745,7 +745,7 @@ class ReadOnly(RepoCase):
         self.trust()
         before = tree_hash(self.tmp)
         self.ok("verify", code=20)
-        self.ok("doctor", code=69, PATH="/usr/bin:/bin")
+        self.ok("doctor", code=69, PATH=self.no_agents_path())
         self.assertEqual(tree_hash(self.tmp), before)
 
     def test_what_the_doctor_says(self):

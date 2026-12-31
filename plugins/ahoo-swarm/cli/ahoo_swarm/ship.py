@@ -428,7 +428,7 @@ def _create_pr_from_bytes(client: forge.Forge, base_short: str, branch: str, tit
     return pr
 
 
-def _configure_auto_merge(client: forge.Forge, pr_number: int, base_short: str, plan: dict) -> tuple:
+def _configure_auto_merge(repo: gitio.Repo, client: forge.Forge, pr_number: int, base_short: str, plan: dict, subject_data: dict) -> tuple:
     """Return (merge_mode, required_checks, error_message_or_none)."""
     if not plan["auto_merge_requested"]:
         return "open_manual", [], None
@@ -447,6 +447,11 @@ def _configure_auto_merge(client: forge.Forge, pr_number: int, base_short: str, 
         allowed_shas = {plan["head_sha"], plan["expected_old_remote_sha"]} - {""}
         if live.state != "OPEN" or live.cross_repo or live.head != plan["branch"] or live.base != base_short or live.head_sha not in allowed_shas:
             return "auto_merge_failed", check_names, "PR #%d changed before enabling auto-merge" % pr_number
+        if plan["effective_risk"] == "high":
+            overlaps, overlapping = _check_overlaps(repo, client, base_short, plan["branch"], subject_data, "high", False)
+            plan["overlaps"] = overlaps
+            if overlapping:
+                raise DeliveryError("pr_overlap", overlapping[0] + "; auto-merge refused")
         mode = client.enable_auto_merge(pr_number, plan["head_sha"])
         return mode, check_names, None
     except SwarmError as error:
@@ -504,7 +509,7 @@ def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: S
             say("ahoo-swarm: warning: auto-merge was disabled on PR #%d before push failed; re-enable it or retry ship" % existing.number)
         raise
     pr = _sync_pr_after_push(client, base_short, title, live_plan, body_bytes)
-    merge_mode, required_checks, auto_err = _configure_auto_merge(client, pr.number, base_short, live_plan)
+    merge_mode, required_checks, auto_err = _configure_auto_merge(repo, client, pr.number, base_short, live_plan, subject.data)
     key = (live_plan["forge"], live_plan["forge_repo"], pr.number)
     prior_ships = [r for r in outcome.load_delivery(store).of("shipped")
                    if (r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"]) == key]

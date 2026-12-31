@@ -29,7 +29,7 @@
   },
   {
     "date": "2026-12-31",
-    "skill": "4fb523478933",
+    "skill": "3441b837a961",
     "change": "owner",
     "why": "Simplify open-PR overlaps in ship-pr for ahoo-swarm v2: on every risk an overlap is a warning that names the PRs and files, and on high risk it also refuses --auto-merge with pr_overlap. Rules removed on purpose: the whole section on waiving an overlap, with --waive-overlap, --overlap-pr and where they stand in the command, and the short code at a terminal. The confirmation of migrate --apply and of the main_broken waiver is asked once, by Antigravity, and not in the chat as well.",
     "shown": "https://github.com/Ahoo-Wang/skills"

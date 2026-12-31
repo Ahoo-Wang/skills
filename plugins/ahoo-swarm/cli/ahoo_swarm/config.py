@@ -5,6 +5,7 @@ import os
 import re
 import stat
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from ahoo_swarm import schema
 from ahoo_swarm.base import SwarmError, account_home, config_dir, parse_json
@@ -40,6 +41,8 @@ def _own_file(path: str) -> bytes | None:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
+        if os.path.lexists(path):
+            raise SwarmError("config_invalid", "cannot read %s (broken symlink)" % path)
         return None
     except OSError as error:
         raise SwarmError("config_invalid", "cannot read %s (%s)" % (path, error.strerror))
@@ -47,8 +50,11 @@ def _own_file(path: str) -> bytes | None:
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         os.close(descriptor)  # before fdopen, which has an error of its own for a directory
         raise SwarmError("config_invalid", "%s must be a file of yours that nobody else can write" % path)
-    with os.fdopen(descriptor, "rb") as handle:
-        return handle.read()
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            return handle.read()
+    except OSError as error:
+        raise SwarmError("config_invalid", "cannot read %s (%s)" % (path, error.strerror))
 
 
 def _filled(defaults: dict, given: dict) -> dict:
@@ -122,7 +128,38 @@ def claude_env(env) -> dict:
     return {key: str(entry) for key, entry in variables.items() if isinstance(entry, (str, int, float))} if isinstance(variables, dict) else {}
 
 
+def _host_label(raw: str | None) -> str | None:
+    """Safe host[:port] from a URL (without credentials), or None when malformed or outside the receipt schema pattern."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = urlsplit(raw.strip())
+        host, port = (parsed.hostname or "").lower(), parsed.port
+    except ValueError:
+        return None
+    label = "%s:%d" % (host, port) if host and port else host
+    return label if label and re.match(r"\A[a-z0-9.:-]+\Z", label) else None
+
+
+def _is_on(env, key: str) -> bool:
+    return str(env.get(key, "")).strip().lower() in ("1", "true", "yes")
+
+
 def destination_for(backend: str, env) -> str:
-    """What a receipt calls the place that a backend talks to, by the key in its environment. It is a note, and decides nothing."""
-    place, key = ("openai", "OPENAI_API_KEY") if backend == "codex" else ("anthropic", "ANTHROPIC_API_KEY")
-    return place + (":api" if env.get(key) else ":signed-in")
+    """Observational v1 receipt destination label from the child environment; never blocks or leaks credentials."""
+    if backend == "codex":
+        host = _host_label(env.get("OPENAI_BASE_URL"))
+        if host and host not in ("api.openai.com", "chatgpt.com"):
+            return "gateway:" + host
+        return "openai:api" if env.get("OPENAI_API_KEY") else "openai:signed-in"
+    for key, label in (("CLAUDE_CODE_USE_BEDROCK", "cloud:bedrock"), ("CLAUDE_CODE_USE_VERTEX", "cloud:vertex")):
+        if _is_on(env, key):
+            return label
+    if _is_on(env, "CLAUDE_CODE_USE_FOUNDRY"):
+        res = str(env.get("ANTHROPIC_FOUNDRY_RESOURCE", "")).strip().lower()
+        tag = res if res and re.match(r"\A[a-z0-9.:-]+\Z", res) else _host_label(env.get("ANTHROPIC_FOUNDRY_BASE_URL"))
+        return ("cloud:foundry:" + tag) if tag else "cloud:foundry"
+    host = _host_label(env.get("ANTHROPIC_BASE_URL"))
+    if host and host != "api.anthropic.com":
+        return "gateway:" + host
+    return "anthropic:api" if env.get("ANTHROPIC_API_KEY") else "anthropic:signed-in"

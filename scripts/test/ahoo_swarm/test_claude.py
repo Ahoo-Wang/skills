@@ -843,6 +843,9 @@ class Answers(Stream):
             self.assertTrue(is_same_model(MODEL, name) and is_same_model("opus", name))
         self.assertFalse(is_same_model("claude-opus-5", MODEL))
         self.assertFalse(is_same_model("op", MODEL))
+        self.assertTrue(is_same_model("critic-v1", "critic-v1"))
+        self.assertFalse(is_same_model("critic-v1", "critic-v2"))
+        self.assertFalse(is_same_model("critic-20260101", "critic-20260202"))
 
     def test_a_name_of_bedrock_that_says_nothing(self):
         for name in ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",
@@ -1104,7 +1107,7 @@ class Fake(TempCase):
             self.assertEqual({key: found.facts[key] for key in auth}, auth)
 
     def test_no_claude(self):
-        with environment(PATH="/usr/bin:/bin"):
+        with environment(PATH=self.no_agents_path()):
             self.assertRaisesCode("backend_missing", ClaudeBackend().probe, self.tmp)
             self.put("bin/claude", "#!/bin/sh\nexit 1\n", 0o755)
         with environment(PATH=os.path.join(self.tmp, "bin")):

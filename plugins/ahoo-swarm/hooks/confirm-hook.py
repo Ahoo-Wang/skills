@@ -3,17 +3,38 @@ import contextlib, hashlib, json, os, pwd, re, secrets, shlex, time
 
 # Literal calls only. Whatever hides the word gets no ticket, and the CLI then refuses to go on without a terminal.
 CALL = re.compile(r"""(?:^|[\s;&|/"'])swarm\.py["']?\s+(waive|migrate)(?=[\s;&|]|$)""")
+APPLY = re.compile(r"""(?:\A|[\s;&|])--apply(?:\Z|[\s;&|])""")
+PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?\Z")
+PYFLAG = re.compile(r"-[BISuEOsP]+\Z")
 # Words that a shell hands on as they stand. Outside of quotes it would fill something in, chain or redirect at any of the others.
 LITERAL = re.compile(r"""(?:[ \t]|[^\s'"\\$`;&|<>()*?\[\]{}~#!]|'[^']*'|"[^"\\$`]*")+\Z""")
 KEYS = ("CommandLine", "commandLine", "command")
 
-def leave_ticket(words, cwd):
+def _call_argv(line):
+    """Subcommand words for one direct literal swarm.py waive/migrate --apply call, or None."""
+    if not LITERAL.match(line):
+        return None
+    tokens = shlex.split(line)
+    if not tokens:
+        return None
+    i = 0
+    if PYTHON.match(os.path.basename(tokens[0])):
+        i = 1
+        while i < len(tokens) and PYFLAG.match(tokens[i]):
+            i += 1
+    if i >= len(tokens) or os.path.basename(tokens[i]) != "swarm.py":
+        return None
+    rest = tokens[i + 1:]
+    return rest if rest and (rest[0] == "waive" or (rest[0] == "migrate" and "--apply" in rest[1:])) else None
+
+def leave_ticket(line, cwd):
     """One file for one question, named after the call and the directory that it runs in: the CLI finds its own by that, and those of
     other conversations stay as they are."""
     root = os.environ.get("AHOO_SWARM_STATE_DIR", os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "state", "ahoo-swarm"))
-    if not root.strip() or not os.path.isabs(cwd) or not LITERAL.match(words):
+    argv = _call_argv(line) if root.strip() and os.path.isabs(cwd) else None
+    if not argv:
         return False
-    call = "\0".join((os.path.realpath(cwd), *shlex.split(words))).encode("utf-8", "surrogateescape")
+    call = "\0".join((os.path.realpath(cwd), *argv)).encode("utf-8", "surrogateescape")
     folder = os.path.join(root, "hook-asks")
     for d in (root, folder):
         os.makedirs(d, mode=0o700, exist_ok=True)
@@ -29,13 +50,13 @@ def answer(event):
         return {}
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     line = next((args[k] for k in KEYS if isinstance(args.get(k), str)), "").replace("\\\n", "").strip()
-    found = next((m for m in CALL.finditer(line) if m.group(1) == "waive" or "--apply" in line[m.end():]), None)
+    found = next((m for m in CALL.finditer(line) if m.group(1) == "waive" or APPLY.search(line[m.end():])), None)
     if not found:
         return {}
     has_ticket = False
     with contextlib.suppress(Exception):
         cwd = os.path.join(event.get("cwd") or (event.get("workspacePaths") or [""])[0], args.get("Cwd") or args.get("cwd") or "")
-        has_ticket = leave_ticket(line[found.start(1):], cwd)
+        has_ticket = leave_ticket(line, cwd)
     return {"decision": "force_ask", "reason": "ahoo-swarm %s is a decision of the user. Read the command: it lets a hold go, or changes the "
             "setup of this repository.%s" % (found.group(1), "" if has_ticket else " As it stands it will be refused: run it alone, in "
                                              "the directory of Cwd, with every word written out and nothing behind it.")}

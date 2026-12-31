@@ -52,9 +52,9 @@ def _take(path: str) -> bool:
 
 def use_ticket(argv: list) -> int:
     """When the hook has asked the user about these very words in this very directory, or 0 when it has not. A ticket is good for one
-    call, and all for the same call go with it: what they asked for was refused, or is done now. Those for other calls stay where they
-    are until they are too old, because another conversation may be about to use them."""
-    folder, asked = os.path.join(base.state_root(), "hook-asks"), 0
+    call, and all for the same call go with it, keeping the earliest timestamp so a later concurrent prompt never widens a coverage_gap
+    waiver. Tickets for other calls stay where they are until they are too old, because another conversation may be about to use them."""
+    folder, times = os.path.join(base.state_root(), "hook-asks"), []
     own = sha256("\0".join((os.path.realpath(os.getcwd()), *argv)).encode("utf-8", "surrogateescape")) + "-"
     try:
         names = [name for name in os.listdir(folder) if name.endswith(".json")]
@@ -65,8 +65,8 @@ def use_ticket(argv: list) -> int:
         at = _asked_at(path)
         is_valid = at is not None and 0 <= base.now_ns() - at <= TICKET_NS
         if at is not None and (name.startswith(own) or not is_valid) and _take(path) and is_valid:
-            asked = max(asked, at)
-    return asked
+            times.append(at)
+    return min(times) if times else 0
 
 
 def ask_terminal(summary: str) -> bool | None:

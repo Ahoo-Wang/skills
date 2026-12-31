@@ -366,6 +366,19 @@ class NotCheckable(ViewCase):
         self.assertEqual(self.gaps(), dict(dict.fromkeys([*pictures, "assets/run.png"], "binary"), **dict.fromkeys(lines, "overlong_line")))
         self.assertEqual(self.gaps(material=False), {})
 
+    def test_a_large_verified_picture_is_no_material_gap_but_a_fake_or_executable_one_is(self):
+        big_png = PICTURE + b"\0" * 128
+        big_elf = b"\x7fELF\2\1\1" + b"\0" * 128
+        self.put(os.path.join(self.repo, "assets/exec-big.png"), big_png, 0o755)
+        self.commit("big media", {
+            "assets/banner.png": big_png, "assets/fake-big.png": big_elf, "snapshots/banner.png": big_png,
+        })
+        with mock.patch.object(view, "MAX_FILE", 64):
+            found = self.export()
+        self.assertEqual(self.gaps(material=False), {"assets/banner.png": "too_large"})
+        self.assertEqual(self.gaps(), {"assets/fake-big.png": "too_large", "assets/exec-big.png": "too_large", "snapshots/banner.png": "too_large"})
+        self.assertEqual(view.load_index(self.root).changed, found.changed)
+
 
 class Screened(ViewCase):
     """What looks like a secret stays here. It stops a run where the change or the caller brings it; what lay there before is left out."""
@@ -410,6 +423,19 @@ class Screened(ViewCase):
         self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
         self.commit("change", RepoCase.change)
         self.assertRaisesCode("pre_disclosure_secret", self.screen)
+
+    def test_unchanged_path_containing_context_detected_secret_blocks_and_redacts(self):
+        secret = "s9K2pQ7mX4vR8nW1"
+        self.on_target({"legacy/%s.properties" % secret: "db.password=%s\n" % secret})
+        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.commit("change", RepoCase.change)
+        said = io.StringIO()
+        found = self.export()
+        names = [entry.path for entry in gitio.list_tree(self.repo, "HEAD")]
+        with contextlib.redirect_stderr(said):
+            self.assertRaisesCode("pre_disclosure_secret", view.screen, self.root, names, {c.path for c in found.changed})
+        self.assertNotIn(secret, said.getvalue())
+        self.assertIn("<redacted>", said.getvalue())
 
 
 class Paths(ViewCase):

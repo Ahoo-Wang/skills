@@ -139,7 +139,7 @@ class CodexEndToEnd(CodexCase):
 
     def test_doctor_is_content_without_a_codex(self):
         claude_only = os.path.join(self.tmp, "bin")
-        ran = self.ok("doctor", "--json", PATH=claude_only + os.pathsep + "/usr/bin:/bin")
+        ran = self.ok("doctor", "--json", PATH=self.no_agents_path(claude_only))
         self.assertFalse(ran.result()["codex"]["available"])
         self.fake_codex(version_fail=True)
         self.assertFalse(self.ok("doctor", "--json").result()["codex"]["available"])

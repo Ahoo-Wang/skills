@@ -94,7 +94,8 @@ def _content(entry: gitio.TreeEntry, blobs: gitio.Blobs) -> Side:
         # The first part of a longer one could end within a secret, and no rule finds a half.
         return Side(None, "symlink", size if size is None or size > MAX_TARGET else gitio.text(blobs.read(oid)))
     if size is None or size > MAX_FILE:
-        return Side(None, "too_large")
+        is_pic = size is not None and mode == REGULAR and risk.is_picture_path(entry.path) and risk.is_picture(entry.path, blobs.read(oid, 16))
+        return Side(None, "too_large", None, is_pic)
     data = blobs.read(oid)
     if b"\0" in data[:8000]:
         return Side(None, "binary", None, mode == REGULAR and risk.is_picture(entry.path, data[:16]))
@@ -191,7 +192,7 @@ def _is_material(change: gitio.RawChange, reason: str | None, new: Side, old: Si
     prose, and an image or a font that is one on each side that there is."""
     if reason and (change.status == "D" or (reason == "overlong_line" and risk.is_prose(change.path))):
         return False
-    return reason != "binary" or not all(side.is_picture for side in (new, old) if side is not ABSENT)
+    return reason not in ("binary", "too_large") or not all(side.is_picture for side in (new, old) if side is not ABSENT)
 
 
 def _index_text(head: dict, changed: list, gaps: list) -> bytes:
@@ -383,7 +384,8 @@ def screen(root: str, names: list, changed: set) -> None:
     did not change is only left out: a review does not have to wait until a repository is clean. The name of one that holds a secret
     itself would still leave, and one that is spelled as something that goes along could stand for that, so neither is left out."""
     hits = leak.scan(scannable(root), names)
-    telling = {hit.path for hit in hits if not hit.line and hit.rule != "sensitive_filename"}
+    values = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
+    telling = {hit.path for hit in hits if (not hit.line and hit.rule != "sensitive_filename") or any(v in hit.path for v in values)}
     held = sorted(path for path in ({hit.path for hit in hits} & set(names)) - changed - telling if not os.path.lexists(os.path.join(root, path)))
     if held:
         _withhold(root, held)
@@ -391,9 +393,8 @@ def screen(root: str, names: list, changed: set) -> None:
             len(held), ", ".join(held[:5]), ", ..." if len(held) > 5 else ""))
     left = [hit for hit in hits if hit.path not in set(held)]
     if left:
-        found = {hit.value for hit in left if hit.rule != "sensitive_filename"}
         for hit in left[:SHOWN_HITS]:
-            say("ahoo-swarm: secret: " + hit.shown(found))
+            say("ahoo-swarm: secret: " + hit.shown(values))
         raise SwarmError("pre_disclosure_secret", "%d secrets are in the snapshot, so nothing was sent. Take them out, or put the "
                          "fingerprint of a false alarm into %s" % (len(left), os.path.join(base.config_dir(), "leak-allowlist.txt")))
 

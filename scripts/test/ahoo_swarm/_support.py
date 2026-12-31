@@ -116,6 +116,12 @@ class TempCase(unittest.TestCase):
         self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
         tempfile.tempdir = None
 
+    def no_agents_path(self, *extra):
+        """A PATH with basic host tools and `extra` dirs, never exposing real host claude/codex."""
+        base_path = _safe_path(os.environ.get("PATH", ""), self.tmp)
+        parts = [p for p in extra if p] + [p for p in base_path.split(os.pathsep) if p and not p.startswith(self.tmp + os.sep) or p == os.path.join(self.tmp, "host-tools")]
+        return os.pathsep.join(dict.fromkeys(parts))
+
     def put(self, path, data, mode=None):
         """Write a file below the directory of the test, or at an absolute path."""
         path = os.path.join(self.tmp, path)

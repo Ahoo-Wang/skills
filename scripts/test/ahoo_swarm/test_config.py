@@ -81,8 +81,18 @@ class Claude(TempCase):
         wanted = schema.load("receipt.schema.json")["$defs"]["destination"]["pattern"]
         for backend, env, expected in (
             ("claude", {"ANTHROPIC_API_KEY": "k"}, "anthropic:api"), ("claude", {}, "anthropic:signed-in"), ("claude", {"ANTHROPIC_API_KEY": ""}, "anthropic:signed-in"),
-            ("claude", {"ANTHROPIC_BASE_URL": "https://gate.example.com"}, "anthropic:signed-in"), ("claude", {"OPENAI_API_KEY": "k"}, "anthropic:signed-in"),
+            ("claude", {"ANTHROPIC_BASE_URL": "https://gate.example.com"}, "gateway:gate.example.com"),
+            ("claude", {"ANTHROPIC_BASE_URL": "https://user:secret@gate.example.com:8443/v1"}, "gateway:gate.example.com:8443"),
+            ("claude", {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}, "anthropic:signed-in"),
+            ("claude", {"ANTHROPIC_BASE_URL": "http://[::1]:badport"}, "anthropic:signed-in"),
+            ("claude", {"CLAUDE_CODE_USE_BEDROCK": "1"}, "cloud:bedrock"),
+            ("claude", {"CLAUDE_CODE_USE_VERTEX": "true"}, "cloud:vertex"),
+            ("claude", {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "my-res"}, "cloud:foundry:my-res"),
+            ("claude", {"CLAUDE_CODE_USE_FOUNDRY": "1"}, "cloud:foundry"),
+            ("claude", {"OPENAI_API_KEY": "k"}, "anthropic:signed-in"),
             ("codex", {"OPENAI_API_KEY": "k"}, "openai:api"), ("codex", {}, "openai:signed-in"),
+            ("codex", {"OPENAI_BASE_URL": "https://proxy.example.com/v1"}, "gateway:proxy.example.com"),
+            ("codex", {"OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "k"}, "openai:api"),
         ):
             self.assertEqual(config.destination_for(backend, env), expected, (backend, env))
             self.assertRegex(expected, wanted)
@@ -170,6 +180,23 @@ class Files(TempCase):
     def test_a_directory_in_the_place_of_the_settings(self):
         os.mkdir(os.path.join(self.config, "config.json"))
         self.assertRaisesCode("config_invalid", config.load_user_config)
+
+    def test_broken_symlink_config_fails_closed(self):
+        os.symlink(os.path.join(self.tmp, "missing-config.json"), os.path.join(self.config, "config.json"))
+        self.assertRaisesCode("config_invalid", config.load_user_config)
+
+    def test_safe_path_strips_agents_from_shared_system_dir(self):
+        from _support import _safe_path
+        from ahoo_swarm import proc
+        mixed = os.path.join(self.tmp, "sysbin")
+        os.mkdir(mixed)
+        for name in ("git", "sh", "claude", "codex"):
+            self.put(os.path.join(mixed, name), "#!/bin/sh\n", 0o755)
+        out = _safe_path(mixed, self.tmp)
+        self.assertIsNotNone(proc.find_binary("git", {"PATH": out}))
+        self.assertIsNotNone(proc.find_binary("sh", {"PATH": out}))
+        self.assertIsNone(proc.find_binary("claude", {"PATH": out}))
+        self.assertIsNone(proc.find_binary("codex", {"PATH": out}))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,8 @@ description: >-
 
 `ship` replaces fragile pre-push shell hooks with **one command** in pure Python. It checks clean worktree, non-base
 branch, single push URL, `git merge-tree` conflicts, `verify` policy holds, a full per-commit and PR-metadata leak scan,
-remote target stability, and open-PR file overlaps, and fails closed on any of them. Then it pushes
+remote target stability, and open-PR file overlaps — failing closed on leaks, dirt, drift, and high-risk `--auto-merge`
+overlaps while reporting other overlaps as warnings. Then it pushes
 `<SHA>:refs/heads/<branch>` once, confirms the remote ref matches `<SHA>`, creates or reuses the PR without AI attribution,
 configures GitHub auto-merge only when requested and backed by confirmed required checks, and writes an immutable `shipped`
 receipt.

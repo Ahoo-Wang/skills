@@ -141,7 +141,10 @@ class Family(TempCase):
         """A gateway may name its models as it likes, so an unknown name says nothing. A known one of others gives no vote for either."""
         for usual, model, family in (
             ("claude", "claude-opus-5-6", "claude"), ("claude", "us.anthropic.claude-x", "claude"), ("claude", "my-custom-critic", "claude"), ("claude", None, "claude"),
-            ("claude", "gpt-6.3-astra", "other"), ("claude", "gemini-3-pro", "other"), ("openai", "gpt-6.3-astra", "openai"), ("openai", "claude-opus-5-6", "other"),
+            ("claude", "openrouter/anthropic/claude-opus-5-6", "claude"),
+            ("claude", "gpt-6.3-astra", "other"), ("claude", "anthropic/gpt-5", "other"), ("claude", "gemini-3-pro", "other"),
+            ("openai", "gpt-6.3-astra", "openai"), ("openai", "openai/gpt-6.3-astra", "openai"), ("openai", "claude-opus-5-6", "other"),
+            ("openai", "openai/claude-sonnet-4-5", "other"), ("openai", "openai/deepseek-v4", "other"), ("openai", "openai.claude-sonnet-4-5", "other"),
         ):
             self.assertEqual(review.family_of(usual, model), family, (usual, model))
 

@@ -918,6 +918,41 @@ class OneStepTests(ShipRepoCase):
         self.assertIn("warning: high change overlaps open PR(s): #55 (src/app.py); #57 (src/app.py)", ran.err)
         self.assertEqual((ran.result()["overlap_waived"], ran.result()["overlap_count"]), (False, 2))
 
+    def test_high_risk_auto_merge_rechecks_overlaps_after_push(self):
+        self.approve_head(high_risk=True)
+        self.forge(open_prs=[])
+        repo, store, settings, req, inner = self.call(risk="high", title="T", body="b", auto_merge=True)
+        plan_calls = [0]
+
+        class RacingForge:
+            def __init__(self, wrapped):
+                self._inner = wrapped
+                self.capabilities = wrapped.capabilities
+                self.auto_enabled = False
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def list_open_prs_with_files(self, *args, **kwargs):
+                plan_calls[0] += 1
+                if plan_calls[0] == 1:
+                    return []
+                return [forge.OpenPrFiles(number=88, head="feat/other", head_sha="a" * 40, files=("src/app.py",), truncated=False)]
+
+            def enable_auto_merge(self, *args, **kwargs):
+                self.auto_enabled = True
+                return self._inner.enable_auto_merge(*args, **kwargs)
+
+        adapter = RacingForge(inner)
+        with self.assertRaises(ship.DeliveryError) as caught:
+            ship.execute_plan(repo, store, settings, req, adapter=adapter)
+        self.assertEqual(caught.exception.code, "pr_state_invalid")
+        self.assertIsNotNone(caught.exception.receipt)
+        self.assertFalse(adapter.auto_enabled)
+        self.assertEqual(plan_calls[0], 2)
+        shipped = outcome.load_delivery(store).of("shipped")[-1]["body"]
+        self.assertEqual((shipped["merge_mode"], shipped["overlap_count"]), ("auto_merge_failed", 1))
+
     # What a PR says
 
     def test_the_body_comes_inline_or_from_stdin(self):

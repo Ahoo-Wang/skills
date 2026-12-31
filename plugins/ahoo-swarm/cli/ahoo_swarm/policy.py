@@ -644,7 +644,7 @@ def prelaunch(situation: Situation, source: str, backend: str | None = None, mod
     for hold in (*rework_hold(line, risk), *_run_cap(line)):
         raise SwarmError(hold.code, hold.text)
     settled = [*line.second_votes("claude"), *line.settling_votes("openai"), *line.waived("second_family_missing")]
-    has_second = situation.host_family not in (None, "claude") or situation.codex_enabled or backend == "codex"
+    has_second = situation.host_family not in (None, "claude") or (situation.codex_enabled and not line.is_codex_revoked) or backend == "codex"
     if risk == "high" and source == "cli" and not settled and not has_second:
         raise SwarmError("independent_reviewer_unavailable", "this change of high risk needs a second family of models, and the host "
                          "is off or of the same family; nothing was spent")
