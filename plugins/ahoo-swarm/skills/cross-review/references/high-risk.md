@@ -131,8 +131,9 @@ A delta run and a blind one may go on at the same time for one tree. A second on
 - A design by `architect --mode rework` that succeeded lifts `rework_cap` by two trees, by itself. A second one does so again
   once another tree has been held since, and a third one does not: 4, then 6, then 8 trees, and then the user decides. The open
   findings stay open, and `run_cap` is not lifted by it.
-- Not counted are a tree whose findings were all withdrawn there in a dispute, and on a branch that merges lanes the settled
-  rounds of a lane that came in by a merge. A finding of a lane that is still open holds the merging branch as well.
+- Not counted for `rework_cap` is a tree whose findings were all withdrawn there in a dispute. On a branch that merges lanes, the
+  rounds and the runs of a lane that came in by a merge count for neither cap. A finding of a lane that is still open holds the
+  merging branch all the same, as `open_blocking`: close it there with a `--delta` run.
 - A new branch or an amended commit does not start anew: the runs are found again by tree, patch, branch, and the authors
   and dates of the commits. What the target has already does: once the work is merged, rebased or squashed into it, the
   next change on the same branch has its own count and its own findings. That holds as well for a finding from before the

@@ -190,9 +190,7 @@ class AlignTests(sup.RepoCase):
     def test_a_worktree_that_changes_during_a_turn_is_told(self):
         from ahoo_swarm import gitio
         gitio.git(self.repo, "checkout", "-b", "other")
-        self.put(os.path.join(self.repo, "src", "app.py"), "x = 2\n")
-        gitio.git(self.repo, "commit", "-am", "other")
-        other = gitio.git(self.repo, "rev-parse", "HEAD").decode("ascii").strip()
+        other = self.commit("other", {"src/app.py": "x = 2\n"})
         gitio.git(self.repo, "checkout", "-")
         self.fake(text="Kept.", run=[["git", "checkout", "--detach", other]])
         error, _ = self.refused("isolation_violation")

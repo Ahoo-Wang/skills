@@ -149,8 +149,8 @@ class Lineage:
         return [gap for gap in gaps_of(vote["body"]) if not any(_lets_go(waiver["body"].get("gaps"), vote["id"], gap) for waiver in waivers)]
 
     def raises(self, hold: str) -> int:
-        """By how much a cap was lifted. That holds for all of the work, or the next commit would run into it again."""
-        return sum(1 for w in self.waivers if w["body"]["hold"] == hold)
+        """By how much a cap was lifted for this branch itself. That holds across commits, not from a merged lane."""
+        return sum(1 for w in self.waivers if w["body"]["hold"] == hold and not self._is_merged_sublane(w))
 
     def floor(self) -> str:
         """The least risk by the diff and by what was said before. Only this can be waived, and not what is asked for now."""
@@ -201,19 +201,27 @@ class Lineage:
     def _is_merged_sublane(self, receipt: dict) -> bool:
         """Whether a receipt belongs to a distinct sub-lane branch whose work reached this branch through a merge."""
         then, merged = receipt["subject"], self.situation.merged_commits
-        if not merged or then["branch"] in (None, self.now["branch"]):
+        if not merged or (then["branch"] is not None and then["branch"] == self.now["branch"]):
             return False
-        keys = {commit["key"] for commit in self.now["commits"] if commit["sha"] in merged}
-        return then["head_sha"] in merged or any(commit["sha"] in merged or commit["key"] in keys for commit in then["commits"])
+        if then["head_sha"] in merged:
+            return True
+        own = [c for c in self.now["commits"] if c["sha"] not in merged]
+        return then["head_sha"] not in {c["sha"] for c in own} and self._is_rewritten_sublane(then, merged, {c["key"] for c in own})
 
-    def _is_of_lane(self, review: dict) -> bool:
-        """Whether a review looked at another branch that this one has merged, and all that it found is settled. The rounds that a lane
-        took are none of the branch that puts the lanes together. A finding that is still open is one here too, and counts."""
-        return self._is_merged_sublane(review) and all(self._closed(uid, review) for uid, _ in blocking(review))
+    def _is_rewritten_sublane(self, then: dict, merged: frozenset, own_keys: set) -> bool:
+        merged_commits = [c for c in self.now["commits"] if c["sha"] in merged]
+        if then["target_ref"] != self.now["target_ref"]:
+            merged_keys = {c["key"] for c in merged_commits}
+            return any(c["sha"] in merged or c["key"] in merged_keys for c in then["commits"])
+        if then["branch"] is None:
+            return False
+        then_by_sha = {c["sha"]: c["key"] for c in then["commits"]}
+        return then_by_sha.get(then["head_sha"]) in ({c["key"] for c in merged_commits if c["sha"] not in then_by_sha} - own_keys)
 
     def _blocks(self) -> list:
-        """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding."""
-        own = [review for review in self.reviews if blocking(review) and not self._is_of_lane(review)]
+        """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding. The rounds
+        of a merged lane are none of this branch. What is open there holds by `open_blocking`, and must not refuse the run that closes it."""
+        own = [review for review in self.reviews if not self._is_merged_sublane(review)]
         return [(review["subject"]["head_tree"], finding, review["created_ns"])
                 for review in own for uid, finding in blocking(review) if not self.is_none(uid, review)]
 
@@ -711,15 +719,17 @@ def rework_hold(line: Lineage, risk: str):
 
 def _run_cap(line: Lineage):
     """What the host reviews costs nothing here, and what a passing failure of the backend ended, or a model refused, has no result. None of
-    these uses up the cap, or the work would run into it before it had its rounds. All runs together have a ceiling of their own."""
+    these uses up the cap, or the work would run into it before it had its rounds. All runs together have a ceiling of their own. The runs of
+    a merged lane count for neither: that lane had a cap itself."""
+    own = [run for run in line.started if not line._is_merged_sublane(run)]
     failed = {r["body"]["run_id"] for r in line.situation.receipts if r["kind"] == "review" and ("refused_by_model" in r["body"]["reasons"] or (
               r["body"]["outcome"] == "backend_failed" and TRANSIENT.intersection(r["body"]["reasons"])))}
-    billable = sum(1 for run in line.started if run["body"]["source"] == "cli" and run["id"] not in failed)
+    billable = sum(1 for run in own if run["body"]["source"] == "cli" and run["id"] not in failed)
     cap, more = line.situation.run_cap, line.raises("run_cap")
     if billable >= cap + more:
         yield Hold("run_cap", "%d runs of the CLI were started for this work, which is the cap" % billable)
-    elif len(line.started) >= TOTAL_RUNS * cap + more:
-        yield Hold("run_cap", "%d runs of every kind were started for this work, which is the ceiling for all together" % len(line.started))
+    elif len(own) >= TOTAL_RUNS * cap + more:
+        yield Hold("run_cap", "%d runs of every kind were started for this work, which is the ceiling for all together" % len(own))
 
 
 def _corrupt(situation: Situation):
@@ -761,7 +771,7 @@ def evaluate(situation: Situation) -> Verdict:
     notes += ["disputed: every finding of review %s was withdrawn on this very tree, so it counts as an approval" % r["id"]
               for r in line.reviews if line.same_tree(r) and r["body"]["mode"] == "blind" and line.is_cleared(r)]
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
-              if situation.states.get(r["id"]) == "abandoned"]
+              if situation.states.get(r["id"]) == "abandoned" and not line._is_merged_sublane(r)]
     notes += ["waived by the user: %s (%s)" % (w["body"]["hold"], w["body"]["reason"]) for w in line.waivers if line.same_tree(w)]
     notes += _model_notes(line, risk) + arch_notes + _stop_the_line_notes(line, risk) + oversized_notes(situation)
     if situation.non_default_target:
