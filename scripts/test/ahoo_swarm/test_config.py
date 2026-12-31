@@ -2,6 +2,7 @@ import sys; sys.dont_write_bytecode = True
 import json
 import os
 import unittest
+from unittest import mock
 
 from _support import CONFIG, TempCase
 
@@ -100,6 +101,22 @@ class Route(TempCase):
 
     def test_settings_that_nobody_can_read_are_no_empty_ones(self):
         self.assertRaisesCode("routing_conflict", self.route, "signed-in", settings="{")
+
+    def test_the_settings_are_those_that_claude_code_itself_finds(self):
+        """It goes by CLAUDE_CONFIG_DIR, then by the HOME that it is given, and by the home of the account only without both."""
+        account, folder, signed_in = os.path.join(self.tmp, "account"), os.path.join(self.tmp, "cfg"), dict(config.CLAUDE, mode="signed-in")
+        for name, place in (("cfg", folder), ("home", os.path.join(self.home, ".claude")), ("account", os.path.join(account, ".claude"))):
+            self.put(os.path.join(place, "settings.json"), json.dumps({"env": {"WHERE": name}}))
+        with mock.patch.object(config, "account_home", return_value=account):
+            for env, expected in (
+                ({"CLAUDE_CONFIG_DIR": folder, "HOME": self.home}, "cfg"), ({"HOME": self.home}, "home"),
+                ({"CLAUDE_CONFIG_DIR": "", "HOME": self.home}, "home"), ({}, "account"), ({"HOME": ""}, "account"),
+            ):
+                self.assertEqual(config.claude_settings(env), ({"WHERE": expected}, False), env)
+            self.assertEqual(config.claude_settings({"HOME": os.path.join(self.tmp, "else")}), ({}, False), "there are none, and no others count")
+            self.put(os.path.join(self.home, ".claude", "settings.json"), json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://else.example.com"}}))
+            self.assertRaisesCode("routing_conflict", config.route, signed_in, {"HOME": self.home}, True)
+            self.assertEqual(config.route(signed_in, {}, True).destination, "anthropic:signed-in")
 
     def test_a_subscription_is_for_somebody_who_is_there(self):
         self.assertRaisesCode("attended_required", self.route, "signed-in", {"CI": "true"}, attended=True)

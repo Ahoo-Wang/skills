@@ -1169,6 +1169,36 @@ class WorkTests(sup.RepoCase):
         self.ok(*architect, CLAUDE_CONFIG_DIR=inside)
         self.ok(*implement)
 
+    def test_a_home_in_the_worktree_and_a_worktree_in_projects_stop_it_too(self):
+        """Claude Code goes by the HOME that it is given when CLAUDE_CONFIG_DIR does not say where its settings lie."""
+        from ahoo_swarm import config, gitio, proc, receipts, work, work_ops
+        self.trust()
+        self.fake_work_claude(text="ok")
+        implement, inside, away = self.implement("src/"), os.path.join(self.repo, "home"), os.path.join(self.tmp, "away")
+        architect, store = ("architect", "--prompt", implement[4]), receipts.Store(sup.REPO_ID)
+        tree = os.path.join(away, ".claude", "projects", "-x", "tree")
+        os.makedirs(os.path.dirname(tree))
+        self.git("worktree", "add", "-q", "-b", "feat/tree", tree, "main")
+        call = (store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]), config.Routing("anthropic:signed-in", {}))
+        for root, env in (
+            (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": inside}), (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": self.repo}),
+            (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": "home"}), (tree, {"CLAUDE_CONFIG_DIR": None, "HOME": away}),
+            (tree, {"CLAUDE_CONFIG_DIR": os.path.join(away, ".claude")}),
+        ):
+            repo = gitio.open_repo(root)
+            with sup.environment(**env), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
+                self.assertRaisesCode("config_invalid", work.run_implement, repo, *call)
+            self.assertEqual((stream.mock_calls, capture.mock_calls), ([], []), "not even its version was asked for")
+            ran = self.swarm(*implement, "-C", root, **env)
+            self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (root, env, str(ran)))
+            self.assertDone(ran)
+        ran = self.swarm(*architect, CLAUDE_CONFIG_DIR=None, HOME="home")
+        self.assertEqual((ran.code, ran.error), (78, "config_invalid"), str(ran))
+        self.assertEqual((self.calls(), work_ops.load_work_runs(store)), ([], []), "nothing was spent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.ok(*implement, CLAUDE_CONFIG_DIR=None)
+        self.ok(*architect, CLAUDE_CONFIG_DIR=None, HOME=inside)
+
 
 class SpilledTests(sup.TempCase):
     """What Claude Code laid aside for a session that works: its own files may be opened with Read, and nothing else."""

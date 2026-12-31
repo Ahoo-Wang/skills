@@ -192,8 +192,9 @@ def check_consent(config: dict, roots: tuple, word: str | None, destination: str
 
 
 def claude_settings(env) -> tuple:
-    """(variables, whether there is a key helper) of the user's own Claude Code settings, which a review does not load."""
-    folder = env.get("CLAUDE_CONFIG_DIR") or os.path.join(account_home(), ".claude")
+    """(variables, whether there is a key helper) of the user's own Claude Code settings, which a review does not load. They are
+    looked for where Claude Code does so itself, which goes by HOME."""
+    folder = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME") or account_home(), ".claude")
     try:
         with open(os.path.join(folder, "settings.json"), "rb") as handle:
             value = parse_json(handle.read())

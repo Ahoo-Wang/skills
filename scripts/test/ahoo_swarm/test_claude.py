@@ -615,11 +615,43 @@ class Spilled(Stream):
                     self.assertEqual(self.look(place), [], (folder, place))
 
     def test_the_settings_say_where_it_is(self):
-        with environment(CLAUDE_CONFIG_DIR=None), mock.patch.object(claude, "account_home", return_value=self.home):
+        with environment(CLAUDE_CONFIG_DIR=None, HOME=None), mock.patch.object(claude, "account_home", return_value=self.home):
             self.assertEqual(self.look(self.place), [])
         for folder in (os.path.join(self.tmp, "else"), "home/.claude", "/"):
             with environment(CLAUDE_CONFIG_DIR=folder):
                 self.assertEqual(self.look(self.place), ["isolation_violation"], folder)
+
+    def test_without_a_setting_home_says_where_it_is(self):
+        """Claude Code goes by the HOME that it is given, and by the home of the account only when there is none."""
+        account, laid = os.path.join(self.tmp, "account"), self.laid()
+        there = self.spill(account, ".claude", "projects", self.slug, "s", "tool-results", "toolu_abc123.txt")
+        with mock.patch.object(claude, "account_home", return_value=account):
+            for home, own, other in ((self.home, self.place, there), (self.home + "/", self.place, there), (None, there, self.place), ("", there, self.place)):
+                with environment(CLAUDE_CONFIG_DIR=None, HOME=home):
+                    claude.check_settings_root(self.view)
+                    self.assertEqual(self.look(own), [], home)
+                    for before in ((), (self.announced(other),)):
+                        self.assertEqual(self.look(other, before=before), ["isolation_violation"], (home, len(before)))
+            with environment(CLAUDE_CONFIG_DIR=None):
+                self.assertEqual(self.look(laid, before=[self.announced(laid)]), [])
+                self.assertEqual(self.look(laid), ["isolation_violation"], "nobody has said whose it is")
+
+    def test_a_home_in_the_snapshot_has_the_settings_in_it(self):
+        projects = os.path.join(self.view, "home", ".claude", "projects")
+        own, foreign = (self.spill(projects, slug, "s", "tool-results", "toolu_abc123.txt") for slug in (self.slug, "-other-project"))
+        for home in (os.path.join(self.view, "home"), "home", "./home/"):
+            with environment(CLAUDE_CONFIG_DIR=None, HOME=home):
+                self.assertRaisesCode("config_invalid", claude.check_settings_root, self.view)
+                for place in (foreign, os.path.relpath(foreign, self.view), projects):
+                    self.assertTrue(claude._in_settings_projects(place, self.view), (home, place))
+                    self.assertEqual(claude._stray("Read", {"file_path": place}, self.view, "s"), place, home)
+                    self.assertEqual(self.look(place), ["isolation_violation"], (home, place))
+                for place in (None, self.view, "home", "home/.claude"):
+                    self.assertTrue(claude._holds_settings_projects(place, self.view), (home, place))
+                self.assertEqual(claude._stray("Grep", {"pattern": "."}, self.view), self.view, home)
+                self.assertEqual(self.search("Grep", pattern="."), ["isolation_violation"], home)
+                self.assertEqual(self.search("Grep", pattern=".", path="src"), [], home)
+                self.assertEqual(self.look(own), [] if os.path.isabs(home) else ["isolation_violation"], home)
 
     def test_the_session_is_the_first_that_is_named(self):
         other = self.spill(self.projects, self.slug, "other", "tool-results", "toolu_abc123.txt")
@@ -922,6 +954,46 @@ class Launch(TempCase):
         for folder in (os.path.join(self.tmp, "cfg"), view + "2", "../cfg"):
             with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
                 self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, folder)
+
+    def test_a_home_that_lies_where_it_would_run(self):
+        """Without CLAUDE_CONFIG_DIR the settings lie below HOME, wherever the account has its own."""
+        binary, view, link = self.put("bin/claude", "#!/bin/sh\n", 0o755), os.path.join(self.tmp, "view"), os.path.join(self.tmp, "link")
+        os.mkdir(view)
+        os.symlink(view, link)
+        settings, routing = self.routed("signed-in")
+        request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
+        outside, inside = os.path.join(self.tmp, "account"), os.path.join(view, "home")
+        for account, homes, is_refused in (
+            (outside, (inside, view, os.path.join(link, "home"), "home", "./home/", "."), True), (inside, (None, ""), True),
+            (outside, (self.home, view + "2", "../home", None, ""), False), (inside, (self.home,), False),
+        ):
+            for home in homes:
+                with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=None, HOME=home), \
+                        mock.patch.object(claude, "account_home", return_value=account):
+                    if is_refused:
+                        self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                    else:
+                        self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, (account, home))
+
+    def test_a_place_to_run_that_lies_in_what_sessions_were_given(self):
+        """Whatever it looked at there would be a violation."""
+        binary, home, link = self.put("bin/claude", "#!/bin/sh\n", 0o755), os.path.join(self.tmp, "else"), os.path.join(self.tmp, "link")
+        folder = os.path.join(home, ".claude")
+        projects = os.path.join(folder, "projects")
+        inside = os.path.join(projects, "-a", "view")
+        os.makedirs(inside)
+        os.symlink(inside, link)
+        settings, routing = self.routed("signed-in")
+        for env in ({"CLAUDE_CONFIG_DIR": folder}, {"CLAUDE_CONFIG_DIR": None, "HOME": home}):
+            with environment(PATH=os.path.dirname(binary), **env):
+                for view, is_refused in ((projects, True), (os.path.join(projects, "new"), True), (inside, True), (link, True),
+                                         (projects + "2", False), (os.path.join(folder, "view"), False)):
+                    request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
+                    if is_refused:
+                        self.assertRaisesCode("config_invalid", claude.check_settings_root, view)
+                        self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                    else:
+                        self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, env)
 
     def test_what_the_process_gets_to_see(self):
         _, spec = self.spec("api", env={"ANTHROPIC_API_KEY": "k"})

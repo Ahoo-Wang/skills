@@ -83,10 +83,16 @@ def _inside(path, root: str) -> str | None:
     return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
 
 
+def _raw_settings_dir() -> str:
+    """Where Claude Code keeps what is its own, by the environment that it is given: HOME counts there, and the home of the account
+    only without one. As config.claude_settings has it. It may be relative."""
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ.get("HOME") or account_home(), ".claude")
+
+
 def _settings_dir() -> str | None:
-    """Where Claude Code keeps what is its own, or None when that depends on where it runs. Without a slash at the end, behind which a
-    link would not show as one."""
-    folder = os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(account_home(), ".claude"))
+    """The same directory, or None when it depends on where Claude Code runs. Without a slash at the end, behind which a link would
+    not show as one."""
+    folder = os.path.normpath(_raw_settings_dir())
     return folder if os.path.isabs(folder) else None
 
 
@@ -103,7 +109,7 @@ def _names(path: str) -> set:
 
 def _projects_names(root: str) -> set:
     """What projects/ of Claude Code is called, where the files of all sessions are, for one that runs in `root`."""
-    folder = _settings_dir() or os.path.join(root, os.environ.get("CLAUDE_CONFIG_DIR") or ".claude")
+    folder = _settings_dir() or os.path.join(root, _raw_settings_dir())
     return _names(os.path.join(folder, "projects"))
 
 
@@ -125,11 +131,11 @@ def _holds_settings_projects(place, root: str) -> bool:
 
 
 def check_settings_root(root: str) -> None:
-    """Stop before Claude Code runs in a directory that has its projects/ in it: there every search of the whole would be a violation,
-    and that would show only after the run was paid for."""
-    if _holds_settings_projects(None, root):
-        raise SwarmError("config_invalid", "CLAUDE_CONFIG_DIR projects/ lies inside the working directory; "
-                         "move CLAUDE_CONFIG_DIR outside the repository")
+    """Stop before Claude Code runs in a directory that has its projects/ in it, or that lies in there itself: every search of the whole
+    would be a violation, or whatever it looks at, and that would show only after the run was paid for."""
+    if _holds_settings_projects(None, root) or _in_settings_projects(root, root):
+        raise SwarmError("config_invalid", "projects/ of Claude Code (in CLAUDE_CONFIG_DIR, or else in HOME/.claude) and the working directory "
+                         "lie one inside the other; move CLAUDE_CONFIG_DIR outside the repository, or the repository out of projects/")
 
 
 def _slug(root: str) -> str:
