@@ -1290,7 +1290,7 @@ class WorkTests(sup.RepoCase):
         self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "nothing was spent")
         with mock.patch.object(work_ops, "RED_SECONDS", 0.2), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(work_ops.run_red_test(("sleep", "30"), self.repo), ("timeout", None))
-        done = work_ops.proc.Done(ended="exit", exit=1, duration_ms=10, cleanup="unconfirmed")
+        done = work_ops.proc.Result(exit=1, ended="exit", cleanup="unconfirmed", duration_ms=10, stderr=b"")
         with mock.patch.object(work_ops.proc, "stream", return_value=done), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(work_ops.run_red_test(("true",), self.repo), ("cleanup_unconfirmed", 1))
 

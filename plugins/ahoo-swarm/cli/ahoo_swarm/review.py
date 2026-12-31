@@ -48,7 +48,7 @@ class Place:
         """What is known about the change by these receipts."""
         now = self.situation
         now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
-        about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
+        about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject, False, now.merged_commits)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
         now.impl_links = work_ops.load_impl_links(self.store)
@@ -105,19 +105,34 @@ def _outside_paths(reviews: list, now_paths: set) -> set:
     return outside
 
 
-def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
-    """{(head_tree, path): (oid, mode) | None} for blocking findings whose file is outside a change, so unchanged code stays settled across bases."""
-    now = situation.subject
-    reviews = [r for r in situation.receipts if r["kind"] == "review" and r["subject"]]
-    outside = _outside_paths(reviews, {c["path"] for c in now["changed"]})
-    if not outside:
+def _tree_blobs(root: str, tree: str, paths: list) -> dict:
+    """One `git ls-tree -z` lookup for `paths` in `tree`; empty when `tree` is gone."""
+    code, out, _ = gitio.attempt(root, "ls-tree", "-z", tree, "--", *paths)
+    if code != 0:
         return {}
-    trees = {now["head_tree"], *(r["subject"]["head_tree"] for r in reviews)}
-    found: dict = {}
-    for tree in trees:
-        for path in outside:
-            parts = (gitio.line(repo.root, "ls-tree", tree, "--", path) or "").split()
-            found[(tree, path)] = (parts[2], parts[0]) if len(parts) >= 3 else None
+    seen = {}
+    for row in out.split(b"\0")[:-1]:
+        head, _, rel = row.partition(b"\t")
+        parts = head.decode("ascii", "replace").split()
+        if len(parts) >= 3:
+            seen[gitio.text(rel)] = (parts[2], parts[0])
+    return {(tree, path): seen.get(path) for path in paths}
+
+
+def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{(head_tree, path): (oid, mode) | None} for disputed findings of this change on files outside a state; reuses prior lookups."""
+    line = policy.Lineage(situation)
+    if not any(policy.DISPUTE_PROMPT in (r["body"].get("input_sha256") or ()) for r in line.started):
+        return situation.file_blobs
+    now = situation.subject
+    outside = _outside_paths(line.reviews, {c["path"] for c in now["changed"]})
+    if not outside:
+        return situation.file_blobs
+    found = dict(situation.file_blobs)
+    for tree in {now["head_tree"], *(r["subject"]["head_tree"] for r in line.reviews)}:
+        need = sorted(path for path in outside if (tree, path) not in found)
+        if need:
+            found.update(_tree_blobs(repo.root, tree, need))
     return found
 
 

@@ -189,17 +189,26 @@ def _may_close(finding: dict, raised: dict, words: list, now: dict, authors) -> 
     return own in closers or (len(others) > 1 if is_serious else bool(others - set(authors)))
 
 
-def _is_same_spot(file: str, a: dict, b: dict, blobs: dict | None = None) -> bool:
-    """Whether what a finding is about is the same code in two states. Of a file that neither change touches, compare its blob when known,
-    else its merge base."""
+def _spot(file: str, state: dict, blobs: dict | None):
+    """(oid, mode) of `file` in `state` from `changed` or `blobs`, or None if unavailable."""
+    found = next(((c["new_oid"], c.get("new_mode")) for c in state["changed"] if c["path"] == file), None)
+    if found is not None:
+        return found
+    return blobs[(state["head_tree"], file)] if blobs and (state["head_tree"], file) in blobs else None
+
+
+def is_same_spot(file: str, a: dict, b: dict, blobs: dict | None = None) -> bool:
+    """Whether what a finding is about is the same code in two states. Uses `changed` or `blobs` per side, falling back to `merge_base`."""
     if not file or not changed(a, b):
         return not changed(a, b)
-    one, other = (next(((c["new_oid"], c.get("new_mode")) for c in s["changed"] if c["path"] == file), None) for s in (a, b))
-    if one is None and other is None:
-        if blobs and (a["head_tree"], file) in blobs and (b["head_tree"], file) in blobs:
-            return blobs[(a["head_tree"], file)] == blobs[(b["head_tree"], file)]
-        return a["merge_base"] == b["merge_base"]
-    return one == other
+    in_a, in_b = (any(c["path"] == file for c in s["changed"]) for s in (a, b))
+    if not in_a and not in_b and a["merge_base"] == b["merge_base"]:
+        return True
+    one, other = _spot(file, a, blobs), _spot(file, b, blobs)
+    return one is not None and one == other
+
+
+_is_same_spot = is_same_spot
 
 
 def _is_none(finding: dict, said: list, own: str, authors, reachable) -> bool:

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from ahoo_swarm import risk as risk_mod
 from ahoo_swarm.base import SwarmError
 from ahoo_swarm.receipts import (
-    DISPUTE_PROMPT, FAILED, SERIOUS, blocking, changed, is_closed, is_taken_back, is_unsound, relates, said_here,
+    DISPUTE_PROMPT, FAILED, SERIOUS, blocking, changed, is_closed, is_same_spot, is_taken_back, is_unsound, relates, said_here,
 )
 from ahoo_swarm.risk import highest
 
@@ -204,7 +204,7 @@ class Lineage:
         if not merged or then["branch"] in (None, self.now["branch"]):
             return False
         keys = {commit["key"] for commit in self.now["commits"] if commit["sha"] in merged}
-        return then["head_sha"] in merged or any(commit["sha"] == then["head_sha"] and commit["key"] in keys for commit in then["commits"])
+        return then["head_sha"] in merged or any(commit["sha"] in merged or commit["key"] in keys for commit in then["commits"])
 
     def _is_of_lane(self, review: dict) -> bool:
         """Whether a review looked at another branch that this one has merged, and all that it found is settled. The rounds that a lane
@@ -788,21 +788,21 @@ def waivable(situation: Situation) -> dict:
     return dict(found, risk_floor=()) if line.floor() == "high" else found
 
 
-def _can_dispute(uid: str, review: dict, situation: Situation) -> bool:
-    """Whether an open finding is standing on this tree (unchanged since raised, or left open here) and not from redesign_required."""
+def _can_dispute(uid: str, finding: dict, review: dict, situation: Situation) -> bool:
+    """Whether an open finding is standing on this tree (same code as when raised, or left open here) and not from redesign_required."""
     if review["body"]["outcome"] == "redesign_required":
         return False
-    if not changed(review["subject"], situation.subject):
+    if is_same_spot(finding["file"], review["subject"], situation.subject, situation.file_blobs):
         return True
     return any(word == "open" for word, _ in said_here(uid, review, situation.receipts, situation.subject).values())
 
 
 def _dispute_targets(line: Lineage, situation: Situation, source: str, backend: str | None) -> list:
     asked = line.disputed("host" if source == "host" else backend or "")
-    found = [row for row in line.open_findings() if row[0] not in asked and _can_dispute(row[0], row[2], situation)]
+    found = [row for row in line.open_findings() if row[0] not in asked and _can_dispute(row[0], row[1], row[2], situation)]
     if not found:
-        raise SwarmError("nothing_to_recheck", "no finding is open that this reviewer was not asked about in a dispute on this very tree already; "
-                         "mend what is left, or leave it to the user")
+        raise SwarmError("nothing_to_recheck", "no finding is open that this reviewer can dispute on this tree; "
+                         "mend what is left, run a normal --delta, or leave it to the user")
     return found
 
 
@@ -912,7 +912,7 @@ class _Plan:
     def _disputers(self, uid: str, finding: dict, review: dict, said: dict) -> list:
         """Who to ask whether a finding is one at all: just as many as that takes, and nobody when it cannot be settled so any more."""
         own, votes = review["body"]["family"], {family: word for family, (word, is_dispute) in said.items() if is_dispute}
-        if review["body"]["outcome"] == "redesign_required" or (finding["severity"] in SERIOUS and "open" in votes.values()):
+        if not _can_dispute(uid, finding, review, self.now) or (finding["severity"] in SERIOUS and "open" in votes.values()):
             return []
         free = {name: family for name, family in self.reviewers.items() if family not in votes and uid not in self.line.disputed(name)}
         raiser = [name for name, family in free.items() if family == own][:1]
@@ -951,7 +951,7 @@ class _Plan:
     def _about_standing(self, standing: list) -> None:
         redesign = set(self._redesign_open())
         self.is_moving = bool(standing)
-        fix = [row[0] for row in standing if row[0] not in redesign] if "rework_cap" not in self.codes else []
+        fix = [] if redesign or "rework_cap" in self.codes else [row[0] for row in standing]
         disputes, doubts, split = {}, set(), []
         for uid, finding, review, said in standing:
             names = self._disputers(uid, finding, review, said)
@@ -1027,33 +1027,46 @@ class _Plan:
         own = merged or at_head
         return own[-1]["body"]["outcome"] if own else None
 
-    def _emit_gates(self, to_run: list, is_merged: bool, hold: Hold | None) -> None:
-        suffix = (" --merged" if is_merged else "") + self.base
-        why, merged = hold.text if hold else None, True if is_merged else None
-        if self.risk_flag:
-            for name in to_run:
-                self.add("run_gate", gates=[name], merged=merged, why=why, command="gate --id " + shlex.quote(name) + suffix)
-        elif to_run:
-            self.add("run_gate", gates=to_run, merged=merged, why=why, command="gate" + suffix)
-
-    def about_gates(self) -> None:
+    def _needed_gates(self) -> tuple:
         hold, is_broken = self.codes.get("gates_missing"), "main_broken" in self.codes
-        if hold and "*" in hold.items:
-            self.escalate("no_base_gates", hold.text)
+        names = list(dict.fromkeys([*(hold.items if hold and "*" not in hold.items else ()), *(gates_for_repair(self.now) if is_broken else ())]))
+        return hold, is_broken, names
+
+    def about_gate_stops(self) -> None:
+        """Check before votes/gates whether a gate conflicted or deterministically failed on this tree, since fixing it replaces the tree."""
+        hold, _, names = self._needed_gates()
+        if self.is_moving or not names:
             return
-        if self.is_moving:
-            return
-        names = list(dict.fromkeys([*(hold.items if hold else ()), *(gates_for_repair(self.now) if is_broken else ())]))
-        is_merged = is_broken or self.line.now["target_tip"] != self.line.now["merge_base"]
         by_state = {name: self._gate_outcome(name) for name in names}
         conflicts = [name for name, state in by_state.items() if state == "conflict"]
         failed = [name for name, state in by_state.items() if state in ("failed", "mutated", "spawn_failed")]
-        to_run = [name for name in names if name not in conflicts and name not in failed]
         if conflicts:
             self.add("resolve_conflict", gates=conflicts, why="gate merge conflict against target; rebase or merge before rerunning")
         if failed:
             self.add("fix_gate", gates=failed, why=hold.text if hold else "gate failed on this tree")
-        self._emit_gates(to_run, is_merged, hold)
+        if conflicts or failed:
+            self.is_moving = True
+
+    def _emit_gates(self, to_run: list, is_merged: bool, hold: Hold | None) -> None:
+        why = hold.text if hold else None
+        if self.risk_flag:
+            for name in to_run:
+                merged = is_merged or is_judged_on_merge(self.now, name)
+                self.add("run_gate", gates=[name], merged=True if merged else None, why=why,
+                         command="gate --id " + shlex.quote(name) + (" --merged" if merged else "") + self.base)
+        elif to_run:
+            self.add("run_gate", gates=to_run, merged=True if is_merged else None, why=why,
+                     command="gate" + (" --merged" if is_merged else "") + self.base)
+
+    def about_gates(self) -> None:
+        hold, is_broken, names = self._needed_gates()
+        if hold and "*" in hold.items:
+            self.escalate("no_base_gates", hold.text)
+            return
+        if self.is_moving or not names:
+            return
+        is_merged = is_broken or self.line.now["target_tip"] != self.line.now["merge_base"]
+        self._emit_gates(names, is_merged, hold)
 
     def about_design(self) -> None:
         design, gaps = self.codes.get("architect_missing"), self.codes.get("coverage_gap")
@@ -1077,7 +1090,7 @@ class _Plan:
             self.add("wait_active_run", runs=list(waits.items))
         if broken:
             self.add("resolve_main_broken", why=broken.text)
-        for about in (self.about_findings, self.about_rework, self.about_votes, self.about_gates, self.about_design):
+        for about in (self.about_findings, self.about_rework, self.about_gate_stops, self.about_votes, self.about_gates, self.about_design):
             about()
         if all(one["action"] == "check_base_ref" or one.get("optional") for one in self.actions):
             first = next(iter(self.codes.values()))
