@@ -13,8 +13,9 @@ from dataclasses import dataclass
 
 from ahoo_swarm import base, gitio, proc
 from ahoo_swarm.base import SwarmError, say
-from ahoo_swarm.policy import Situation, declared_argv, gate_authority, is_judged_on_merge, missing_gates
+from ahoo_swarm.policy import Situation, base_warning, declared_argv, gate_authority, gates_for_repair, is_judged_on_merge, missing_gates
 from ahoo_swarm.receipts import Store
+from ahoo_swarm.work_ops import resolve_program
 
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 MAX_LOG = 32 * 1024 * 1024
@@ -88,7 +89,8 @@ class Log(proc.Log):
 
 
 def _choose(order: Order, situation: Situation) -> tuple:
-    """(argv, authority, seconds): what the target or repos.json declares, or a command that proves nothing about a gate."""
+    """(argv, authority, seconds): what the target or repos.json declares or the files of the target speak for, or a command that proves
+    nothing about a gate."""
     if not NAME.match(order.gate_id):
         raise SwarmError("usage", "a gate is named with small letters, digits, dots and dashes")
     declared = situation.gates.get(order.gate_id)
@@ -109,16 +111,6 @@ def _state(root: str) -> tuple:
     return commit, gitio.line(root, "rev-parse", "--verify", "--quiet", commit + "^{tree}"), gitio.dirt(root)
 
 
-def _resolve(argv: list, root: str) -> list:
-    """The command with the program that it means: a path goes from the root of the repository, a name by PATH."""
-    if os.sep in argv[0]:
-        return [os.path.normpath(os.path.join(root, argv[0])), *argv[1:]]
-    found = proc.find_binary(argv[0])
-    if not found:
-        raise SwarmError("backend_missing", "there is no %s in an absolute entry of PATH" % argv[0])
-    return [found, *argv[1:]]
-
-
 def _refuse_other_state(root: str, commit: str, tree: str) -> None:
     """Right before a gate starts: what was checked earlier may have changed since, and a pass would then prove nothing."""
     now = _state(root)
@@ -135,7 +127,7 @@ def _run(argv: list, root: str, commit: str, tree: str, seconds: int, log_path: 
     env = {key: value for key, value in proc.scrub(os.environ).items() if key not in PLACES}
     env.update(extra or {})
     try:
-        done = proc.stream(_resolve(argv, root), root, env, log, seconds, merged=True)
+        done = proc.stream(resolve_program(argv, root), root, env, log, seconds, merged=True)
     except SwarmError as error:
         log.close()
         say("ahoo-swarm: %s" % error)
@@ -207,11 +199,19 @@ def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_p
             _wipe(folder)
 
 
+def _warn_of_base(situation: Situation) -> None:
+    """Its receipt is about the target of this call, so whoever meant another one should hear that before the gate begins."""
+    warning = base_warning(situation)
+    if warning:
+        say("ahoo-swarm: warning: " + warning)
+
+
 def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> tuple:
     """Run a gate and write its receipt. (outcome, path of the receipt), or SwarmError when it did not pass. From when it is let in
     until its receipt is there it counts as a run that goes on; a call that is refused never does."""
     subject = situation.subject
     argv, authority, seconds = _choose(order, situation)
+    _warn_of_base(situation)
     dirt = gitio.dirt(repo.root)
     if dirt:
         raise SwarmError("worktree_dirty", "%s; a gate counts only for what is committed" % dirt)
@@ -241,8 +241,11 @@ def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> t
 def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: int | None = None, merged: bool = False) -> tuple:
     """Run each declared gate that still holds the change, on the merge once the target has moved or the gate ran there before: what is
     run is what `verify` goes by. ("passed", receipt of the last one), or ("ok", None) when none was missing. One that fails keeps no
-    other from running, and the first of these is raised at the end."""
+    other from running, and the first of these is raised at the end. While the target is marked as broken only the merge tells whether this
+    change mends it, so with `merged` the gates run there also when they have passed on HEAD."""
     missing, subject = missing_gates(situation), situation.subject
+    if merged and "*" not in missing:
+        missing = tuple(dict.fromkeys([*missing, *gates_for_repair(situation)]))
     if "*" in missing:
         raise SwarmError("gates_missing", "no gate is declared for this change of high risk, so there is nothing that could be run and it "
                          "stays untested; verify says what the user can do")

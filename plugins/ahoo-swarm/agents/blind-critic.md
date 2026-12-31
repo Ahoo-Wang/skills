@@ -36,10 +36,14 @@ not `files/...`.
 
 - A finding that blocks cites the invariant that it breaks: of the task, the contract, a repository rule, or what the code or
   its documentation promises. Going on purpose around a guard that is documented as advisory, or as no fence, is
-  `out_of_contract`: write that word into the finding, make it `minor`, never let it block, and ask for no parser against it.
+  `out_of_contract`, and so is what only the same user could do to their own local files: write that word into the finding,
+  make it `minor`, never let it block, and ask for no parser against it.
 - When the change shows that it was mended before (`prior.json` says so for certain), and what was added to settle a defect is
   a parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
   `redesign_required`, also with nothing else that blocks, and not one more round of patches.
+- When `inputs` lists `dispute.md`, the CLI put it there and not the change: nobody has changed the code since the findings of
+  `prior.json`, and you say whether they are findings at all, as it asks. Say `withdrawn` only with a `rationale` of at least
+  20 characters that names the code, else `open`. `fixed` is taken for `open`, and the rebuttal beside it is a claim to check.
 - You can only read. That you ran no test and no build is `material: false`, if you name it at all: the gates do that.
 
 Answer with one JSON object and nothing else, no code fence:

@@ -1,7 +1,7 @@
 from __future__ import annotations
-# Read-only, offline repository status across all linked worktrees (`swarm.py status`): worktree cleanliness & holds,
-# blocking trees n/4, active/idle/stale locks & crashed work-runs, armed main-broken targets, unmerged local shipped PRs,
-# and pairwise changed-path overlaps across active local worktrees.
+# Read-only, offline repository status across all linked worktrees (`swarm.py status`): worktree cleanliness, holds & next
+# steps, blocking trees n/4, active/idle/stale locks & crashed work-runs, armed main-broken targets, unmerged local shipped
+# PRs, and pairwise changed-path overlaps across active local worktrees.
 
 import os
 
@@ -10,6 +10,8 @@ from ahoo_swarm.base import SwarmError, sha256
 
 REDACTED = "<redacted>"
 USUAL_BRANCHES = ("main", "master", "HEAD")  # their names say nothing about the work
+PLAIN = ("action", "reviewer", "mode", "reason", "findings", "runs", "merged", "early_stop", "optional")  # what a step says without a name of anything
+NOT_BESIDE_EDITS = ("ready_to_ship", "run_gate")  # these are about what is committed, and refused as long as something is not
 
 
 def _worktree_id(path: str) -> str:
@@ -81,41 +83,60 @@ def _classify_locks(store: receipts.Store, corrupt: list) -> tuple:
     return locks, {"active": active_wr, "crashed": crashed_wr}, active_set
 
 
+def _steps(entry: dict, found: list) -> list:
+    """The next steps for a worktree. `found` are those of its change, which is what is committed: what else goes on there comes first, and
+    then it is not ready, whatever its receipts say. Of one that nobody could look at, only that is known."""
+    if entry["holds"] is None:
+        return [{"action": "inspect_worktree"}]
+    if entry["active_implement_lock"]:
+        return [{"action": "wait_active_run", "reason": "implement"}]  # what it writes makes another change
+    reason = "crashed_work_run" if entry["crashed_work_run"] else "dirty" if entry["dirty"] else None
+    return [{"action": "inspect_worktree", "reason": reason}, *(one for one in found if one["action"] not in NOT_BESIDE_EDITS)] if reason else found
+
+
+def _look_at(wt: gitio.Worktree, store: receipts.Store, settings: dict, ledger: receipts.Ledger, base_ref: str | None, entry: dict) -> list:
+    """Fill in what is known about the change of a worktree, and give its next steps. Without a target from the caller it is looked at against
+    the one that its own receipts name, for against another one it would answer for the work that it stands on."""
+    entry["dirty"] = gitio.dirt(wt.path)
+    if entry["dirty"]:  # work that overlaps with that of others as well, also before the first commit of a branch
+        entry["changed_paths"] = entry["uncommitted"] = gitio.dirty_paths(wt.path)
+    wt_repo = gitio.open_repo(wt.path)
+    entry["inferred_base"] = None if base_ref else review.recorded_target(wt_repo, wt.branch, ledger.receipts)
+    target = base_ref or entry["inferred_base"]
+    entry["target_ref"], tip = gitio.resolve_target(wt_repo, target)
+    entry["ahead"] = _ahead_count(wt_repo.root, tip, wt.head)
+    subject = gitio.load_subject(wt_repo, target)
+    situation = review.load_situation(wt_repo, store, settings, subject, ledger=ledger)
+    verdict, line = policy.evaluate(situation), policy.Lineage(situation)
+    entry["holds"] = [{"code": h.code, "text": h.text} for h in verdict.holds]
+    entry["blocking_trees"], entry["rework_limit"] = len(line.blocking_trees()), line.rework_limit()
+    entry["changed_paths"] = sorted({*entry["uncommitted"], *(c["path"] for c in subject.data["changed"])})
+    return policy.next_actions(situation, verdict)
+
+
 def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict, ledger: receipts.Ledger,
                       base_ref: str | None, active_locks: set, crashed_by_wt: dict) -> dict:
     wt_id = _worktree_id(wt.path) if not wt.missing else sha256(wt.path.encode("utf-8", "surrogateescape"))[:16]
     entry = {
         "path": wt.path, "branch": wt.branch, "head_sha": wt.head, "bare": wt.bare, "detached": wt.detached,
-        "missing": wt.missing, "dirty": "", "ahead": 0, "worktree_id": wt_id,
+        "missing": wt.missing, "dirty": "", "ahead": 0, "worktree_id": wt_id, "target_ref": None, "inferred_base": None,
         "holds": [], "error": None, "blocking_trees": 0, "rework_limit": policy.REWORK_LIMIT, "changed_paths": [], "uncommitted": [],
         "active_implement_lock": ("wt-" + wt_id + ".lock") in active_locks,
         "crashed_work_run": crashed_by_wt.get(wt_id),
     }
+    found: list = []
     if wt.missing or wt.bare:
-        return dict(entry, holds=None)  # there is nothing to look at, which is no error, and not the same as nothing that holds it
-    try:
-        entry["dirty"] = gitio.dirt(wt.path)
-        if entry["dirty"]:  # work that overlaps with that of others as well, also before the first commit of a branch
-            entry["changed_paths"] = entry["uncommitted"] = gitio.dirty_paths(wt.path)
-        wt_repo = gitio.open_repo(wt.path)
-        _, tip = gitio.resolve_target(wt_repo, base_ref)
-        entry["ahead"] = _ahead_count(wt_repo.root, tip, wt.head)
-        subject = gitio.load_subject(wt_repo, base_ref)
-        situation = review.load_situation(wt_repo, store, settings, subject, ledger=ledger)
-    except SwarmError as error:
-        if error.exit == base.CONFIG:
-            raise  # settings that count for every worktree alike
-        if error.code != "empty_change":
-            # Nobody knows what holds it, which is not the same as nothing. Nor is it compared, and a part of its paths would look so.
-            entry.update(holds=None, error=error.code, changed_paths=[])
-        return entry
-    verdict = policy.evaluate(situation)
-    line = policy.Lineage(situation)
-    entry["holds"] = [{"code": h.code, "text": h.text} for h in verdict.holds]
-    entry["blocking_trees"] = len(line.blocking_trees())
-    entry["rework_limit"] = policy.REWORK_LIMIT + line.raises("rework_cap")
-    entry["changed_paths"] = sorted({*entry["uncommitted"], *(c["path"] for c in subject.data["changed"])})
-    return entry
+        entry["holds"] = None  # there is nothing to look at, which is no error, and not the same as nothing that holds it
+    else:
+        try:
+            found = _look_at(wt, store, settings, ledger, base_ref, entry)
+        except SwarmError as error:
+            if error.exit == base.CONFIG:
+                raise  # settings that count for every worktree alike
+            if error.code != "empty_change":
+                # Nobody knows what holds it, which is not the same as nothing. Nor is it compared, and a part of its paths would look so.
+                entry.update(holds=None, error=error.code, changed_paths=[])
+    return dict(entry, next_actions=_steps(entry, found))
 
 
 def _stands_on(repo: gitio.Repo, high: dict, low: dict, shared: list) -> bool:
@@ -171,6 +192,8 @@ def _redact_worktree(wt: dict) -> dict:
         changed_paths=[], changed_paths_count=len(wt["changed_paths"]),
         holds=None if wt["holds"] is None else [{"code": h["code"], "text": REDACTED} for h in wt["holds"]],
         crashed_work_run=_redact_run(wt["crashed_work_run"]) if wt["crashed_work_run"] else None,
+        target_ref=_redact_ref(wt.get("target_ref")), inferred_base=_redact_ref(wt.get("inferred_base")),
+        next_actions=[{key: one[key] for key in PLAIN if key in one} for one in wt.get("next_actions", ())],
     )
 
 
@@ -238,8 +261,17 @@ def _verdict(wt: dict) -> tuple:
     return "ok", "holds=" + (",".join(h["code"] for h in wt["holds"]) or "clean")
 
 
+def _label(wt: dict) -> str:
+    return wt["branch"] or ("detached" if wt["detached"] else ("bare" if wt["bare"] else "?"))
+
+
+def _next_lines(wt: dict) -> list:
+    """What can be done next in a worktree, and against which target when nobody but its receipts has said so."""
+    onto = " (onto %s, by its last receipt)" % wt["inferred_base"] if wt.get("inferred_base") else ""
+    return ["next:     %s%s: %s" % (_label(wt), onto, policy.action_text(one)) for one in wt.get("next_actions", ())]
+
+
 def _wt_line(wt: dict) -> str:
-    label = wt["branch"] or ("detached" if wt["detached"] else ("bare" if wt["bare"] else "?"))
     flags = []
     if wt["missing"]:
         flags.append("MISSING")
@@ -254,7 +286,7 @@ def _wt_line(wt: dict) -> str:
     if wt["crashed_work_run"]:
         flags.append("CRASHED(%s)" % wt["crashed_work_run"]["run_id"])
     state, found = _verdict(wt)
-    return "worktree: %s (%s) [%s] %s %s" % (label, (wt["head_sha"] or "-")[:12], " ".join(flags) or state, found, wt["path"])
+    return "worktree: %s (%s) [%s] %s %s" % (_label(wt), (wt["head_sha"] or "-")[:12], " ".join(flags) or state, found, wt["path"])
 
 
 def _overlap_line(o: dict) -> str:
@@ -264,7 +296,7 @@ def _overlap_line(o: dict) -> str:
 
 def render(report: dict) -> str:
     rows = ["status:   %s (target=%s)" % (report["repo_id"], report["target_ref"] or "unknown")]
-    rows += [_wt_line(wt) for wt in report["worktrees"]]
+    rows += [row for wt in report["worktrees"] for row in (_wt_line(wt), *_next_lines(wt))]
     locks, wrs = report["locks"], report["work_runs"]
     if locks["active"] or locks["stale"]:
         rows.append("locks:    active=%d stale=%d (%s)" % (

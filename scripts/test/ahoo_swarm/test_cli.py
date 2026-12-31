@@ -507,6 +507,82 @@ class Delta(RepoCase):
         self.assertEqual(place.learn(place.store.load()).delta_spans, {"claude": (later, 0)})
 
 
+class Dispute(RepoCase):
+    """A finding that is none, and code that nobody changes for its sake."""
+
+    ASK = ("--delta", "--dispute", "--attach", "../rebuttal.md")
+
+    def setUp(self):
+        super().setUp()
+        self.put("rebuttal.md", "x is never 0 here: its only caller checks that.\n")
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        self.uid = self.receipts().of("review")[0]["body"]["finding_index"][0]["uid"]
+        self.fake_claude(settled="withdrawn")
+
+    def host(self, status="withdrawn", code=0):
+        """The critic of the host is asked the same, and says this. What its snapshot had besides the change."""
+        self.ok(*REVIEW, "--export-view", *self.ASK)
+        place = self.receipts().of("started")[-1]["body"]["view_path"]
+        with open(os.path.join(place, "index.json"), encoding="utf-8") as handle:
+            index = json.load(handle)
+        said = report("approved" if status == "withdrawn" else "changes_requested", dispositions={self.uid: status}, token=index["view_token"], files=["src/app.py"])
+        self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)), "--host-model", "Gemini Carbon (High)", code=code)
+        return index["inputs"]
+
+    def verified(self, code=20):
+        found = self.ok("verify", "--json", code=code).result()
+        return [hold["code"] for hold in found["holds"]], found
+
+    def test_it_needs_no_other_commit(self):
+        ran = self.ok(*REVIEW, "--delta", code=64)
+        self.assertEqual(ran.error, "nothing_to_recheck")
+        self.assertIn("--delta --dispute", ran.err, "whoever tries that is told what there is instead")
+        self.assertEqual(self.ok(*REVIEW, *self.ASK).done["outcome"], "approved")
+        with open(os.path.join(PLUGIN, "skills", "cross-review", "prompts", "dispute.md"), encoding="utf-8") as handle:
+            words = handle.read()
+        prompt = self.calls()[-1]["prompt"]
+        self.assertTrue(prompt.startswith(words.rstrip("\n")), prompt[:200])
+        self.assertIn("`inputs/attach-1/rebuttal.md`", prompt)
+        run = self.receipts().of("started")[-1]["body"]
+        self.assertEqual((run["mode"], run["prior_uids"], run["input_sha256"]["prompt/dispute.md"]), ("delta", [self.uid], base.sha256(words.encode())))
+        self.assertEqual(set(run["input_sha256"]), {"prompt/dispute.md", CLOSING_RULES, "attach-1/rebuttal.md"})
+
+        codes, found = self.verified()
+        self.assertEqual(codes, ["open_blocking", "review_missing"], "who raised it does not take it back alone")
+        self.assertIn(("run_dispute_round", "host"), [(one["action"], one.get("reviewer")) for one in found["next_actions"]])
+        self.assertEqual(self.ok(*REVIEW, *self.ASK, code=64).error, "nothing_to_recheck", "nobody is asked twice on one tree")
+        self.assertIn("inputs/dispute.md", self.host(), "the critic is told by its snapshot what it is asked")
+
+        codes, found = self.verified(code=0)
+        self.assertEqual((codes, found["next_actions"]), ([], [{"action": "ready_to_ship"}]))
+        self.assertTrue([note for note in found["notes"] if note.startswith("disputed: ")], found["notes"])
+        self.assertIn("\nnext:   ready_to_ship\n", self.ok("verify").out)
+        [here] = self.ok("status", "--json").result()["worktrees"]
+        self.assertEqual((here["holds"], here["blocking_trees"], here["next_actions"]), ([], 0, [{"action": "ready_to_ship"}]))
+
+    def test_nothing_is_fixed_by_it(self):
+        self.fake_claude(settled="fixed")
+        self.assertEqual(self.ok(*REVIEW, *self.ASK, code=10).done["outcome"], "changes_requested", "nobody has changed anything")
+        self.host("fixed", code=10)
+        self.assertEqual(self.verified()[0], ["open_blocking", "review_missing"])
+
+    def test_who_still_sees_it_is_not_outvoted(self):
+        self.ok(*REVIEW, *self.ASK)
+        self.host("open", code=10)
+        self.fake_claude()
+        self.ok(*REVIEW)
+        codes, found = self.verified()
+        self.assertEqual(codes, ["open_blocking"])
+        self.assertIn("dispute_impasse", [one.get("reason") for one in found["next_actions"]])
+
+    def test_calls_that_are_wrong(self):
+        for args in (("--dispute", "--attach", "../rebuttal.md"), ("--delta", "--dispute"), ("--dispute", "--prompt", "../rebuttal.md", "--attach", "../rebuttal.md")):
+            self.assertEqual(self.ok(*REVIEW, *args, code=64).error, "usage", args)
+        self.assertEqual(self.ok("review", "--import-host-report", "x", "--host-model", "gemini", "--dispute", code=64).error, "usage")
+        self.assertEqual(len(self.receipts().of("started")), 1)
+
+
 class Implemented(RepoCase):
     """What `implement` wrote in a checkout is of Claude, in the change that it was written for and in no other."""
 

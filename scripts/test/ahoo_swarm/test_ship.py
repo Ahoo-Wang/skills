@@ -655,6 +655,37 @@ class ShipTests(ShipRepoCase):
         self.put(active, self.DELEGATE, 0o644)
         self.assertEqual(plan().code, 0, "git does not run this one")
 
+    def test_a_gate_behind_husky_holds_it_too(self):
+        """Husky leads git to .husky/_, where a wrapper runs the file of the same name one directory up by `sh`, whether that may be executed or not."""
+        self.approve_head()
+        self.put(os.path.join(self.repo, ".git", "info", "exclude"), ".husky/\n")
+        husky = os.path.join(self.repo, ".husky")
+        wrapper, own, gate = os.path.join(husky, "_", "pre-push"), os.path.join(husky, "pre-push"), os.path.join(self.repo, ".git", "hooks", "pre-push")
+        fdir = install_fake_forge(self, self._gh_rules(self._git(self.repo, "rev-parse", "HEAD")), tools=("gh",))
+        self._git(self.repo, "config", "core.hooksPath", ".husky/_")
+
+        def plan():
+            ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                                forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+            self.assertIn((ran.code, ran.error), ((0, None), (20, "legacy_hook_active")), str(ran))
+            return ran
+
+        self.put(wrapper, '#!/usr/bin/env sh\n. "$(dirname -- "$0")/h"\n', 0o755)
+        self.assertEqual(plan().code, 0, "there is nothing behind it")
+        self.put(own, self.GATE, 0o644)
+        held = plan()
+        self.assertEqual(held.code, 20)
+        self.assertIn("is still active, because %s calls it. Look at it first:\ncat %s\n" % (wrapper, own), held.err)
+        os.chmod(wrapper, 0o644)
+        self.assertEqual(plan().code, 0, "git does not run this one")
+        os.chmod(wrapper, 0o755)
+
+        self.put(gate, self.GATE, 0o755)
+        self.put(own, "npm test\n", 0o644)
+        self.assertEqual(plan().code, 0, "one of the user, so nobody runs the gate")
+        self.put(own, self.DELEGATE, 0o644)
+        self.assertIn("is still active, because %s calls it. Look at it first:\ncat %s\n" % (own, gate), plan().err)
+
     def ship_beside(self, view, **extra_env):
         """Ship PR 42 when PR 7 was shipped before, of which the forge says this now. (what came of it, what is known of PR 7 then)"""
         self.approve_head()

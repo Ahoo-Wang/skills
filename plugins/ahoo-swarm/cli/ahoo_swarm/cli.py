@@ -46,6 +46,8 @@ def _parsers() -> dict:
     add("--attach", metavar="FILE", action="append", default=[])
     add("--prompt", metavar="FILE", help="ask for something besides; such a run cannot approve")
     add("--delta", action="store_true", help="check whether open findings are settled")
+    add("--dispute", action="store_true", help="with --delta, on code that nobody has changed: ask whether the open findings are findings at all. "
+        "--attach has to say why they are none")
     add("--max-usd", type=float, metavar="N")
     add("--export-view", nargs="?", const=AUTO_VIEW, metavar="DIR", help="write a snapshot for the critic of the host, and start no run")
     add("--import-host-report", metavar="FILE")
@@ -151,19 +153,21 @@ def _order(args, place: review.Place) -> review.Order:
         raise SwarmError("author_missing", "say with --author who wrote the change: %s" % ", ".join(FAMILIES))
     if args.prompt and args.delta:
         raise SwarmError("usage", "--prompt and --delta do not go together")
+    if args.dispute and not (args.delta and args.attach):
+        raise SwarmError("usage", "--dispute goes with --delta, and with --attach <rebuttal.md> that says why the findings are none")
     backend_cfg = place.config[args.backend]
     return review.Order(
         authors=sorted(set(args.author)), mode="delta" if args.delta else "guided" if args.prompt else "blind", backend=args.backend,
         model=args.model or backend_cfg["model"], effort=args.effort or backend_cfg["effort"],
         effort_chosen=bool(args.effort or backend_cfg["effort_chosen"]), max_usd=_max_usd(args, backend_cfg),
         limits=config.review_limits(backend_cfg, args.timeout, os.environ),
-        inputs=review.read_inputs(args.task, args.contract, args.attach, args.prompt),
+        inputs=review.read_inputs(args.task, args.contract, args.attach, args.prompt), is_dispute=args.dispute,
     )
 
 
 def _import(args) -> review.Done:
     others = (args.author, args.base, args.risk, args.model, args.effort, args.task, args.contract, args.attach, args.prompt, args.delta,
-              args.export_view is not None, args.timeout, args.max_usd is not None)
+              args.dispute, args.export_view is not None, args.timeout, args.max_usd is not None)
     if any(others):
         raise SwarmError("usage", "--import-host-report goes with --run, --host-family and --host-model, and nothing else")
     place, model = _place(), (args.host_model or "").strip() or None
@@ -214,12 +218,14 @@ def _gate(args) -> tuple:
 def _verify(args) -> tuple:
     place = _look(_place(args.worktree), args)
     now, found, subject = place.situation, policy.evaluate(place.situation), place.subject.data
-    sources = {name: "local" if name in now.local_gates else "repo" for name in now.gates}
+    own, steps = "auto" if (now.config_oid or "").startswith("auto:") else "local", policy.next_actions(now, found)
+    sources = {name: own if name in now.local_gates else "repo" for name in now.gates}
     result = {
         "head_sha": subject["head_sha"], "head_tree": subject["head_tree"], "target_ref": subject["target_ref"],
         "target_tip": subject["target_tip"], "risk": found.risk, "reasons": found.reasons, "notes": found.notes,
         "gate_sources": sources, "shadowed_gates": list(now.shadowed_gates), "gates_policy": now.gates_policy,
         "holds": [{"code": hold.code, "text": hold.text, "items": list(hold.items), "waivable": hold.code in policy.WAIVABLE} for hold in found.holds],
+        "next_actions": steps,  # what follows from the holds; the exit code alone says whether the change may go
     }
     if args.json:
         _print_json(result)
@@ -229,6 +235,7 @@ def _verify(args) -> tuple:
         rows += ["gates:  " + ", ".join("%s (%s)" % pair for pair in sources.items())] if sources else []
         rows += ["note:   " + note for note in found.notes]
         rows += ["hold:   %s: %s" % (hold.code, hold.text) for hold in found.holds]
+        rows += ["next:   " + policy.action_text(step) for step in steps]
         _show("\n".join(rows))
     if found.holds:
         raise SwarmError(found.holds[0].code, "%d holds: %s" % (len(found.holds), ", ".join(hold.code for hold in found.holds)))
@@ -274,8 +281,9 @@ def _implement(args) -> tuple:
     )
     receipt_path, body, text = work.run_implement(place.repo, place.store, place.config, order)
     if not args.json:
-        _show("implement: %s (changed=%d, ops=%d)" % (body["outcome"], len(body["changed_paths"]), len(body["applied_operations"])))
-    return body["outcome"], receipt_path, dict(body, output=text)
+        red = ", red_test %s" % order.red_test["after"] if order.red_test else ""
+        _show("implement: %s (changed=%d, ops=%d%s)" % (body["outcome"], len(body["changed_paths"]), len(body["applied_operations"]), red))
+    return body["outcome"], receipt_path, dict(body, output=text, **({"red_test": order.red_test} if order.red_test else {}))
 
 
 RUN = {

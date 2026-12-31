@@ -48,8 +48,10 @@ then: one of Codex and one of the critic of the host, and not both of families t
 ## The way through
 
 1. Commit, and fetch the target.
-2. Run the CLI review and the critic of the host. They may run side by side, because neither sees the other.
-3. Mend what either has found, all at once, and commit.
+2. Run the CLI review and the second family, Codex or the critic of the host. They may run side by side, because neither sees
+   the other.
+3. [Dispute](#when-a-finding-is-disputed) what is no defect while the tree is still the same. Mend the rest, all at once, and
+   commit.
 4. Now, on the new tree and side by side: one `--delta` run for the old findings, by the family that
    [may close them](#findings-that-stay-open), and one fresh blind review by the second family. When you know already that the
    delta run [will not be enough](#when-a-delta-run-is-enough), start the fresh blind run of the CLI beside it as well.
@@ -123,10 +125,14 @@ A delta run and a blind one may go on at the same time for one tree. A second on
   `rate_limited`, `api_error` or `refused_by_model` ended do not count there, and exports for the critic neither. All runs
   together, of every kind, are at most three times as many. `review.run_cap` in the settings changes both.
 - Four trees with blocking findings, then `rework_cap` holds. It lets go of a tree that has every approval it needs and no
-  open finding. Before that no review starts and no snapshot is exported: switch to
-  [architect-implement](../../architect-implement/SKILL.md) (guided by
-  [rework.md](../../architect-implement/prompts/rework.md)) to rethink the approach on a read-only `.git`-free snapshot,
-  then show the answer to the user.
+  open finding. Before that no review starts and no snapshot is exported, but for a [dispute](#when-a-finding-is-disputed):
+  switch to [architect-implement](../../architect-implement/SKILL.md) (guided by
+  [rework.md](../../architect-implement/prompts/rework.md)) to rethink the approach on a read-only `.git`-free snapshot.
+- A design by `architect --mode rework` that succeeded lifts `rework_cap` by two trees, by itself. A second one does so again
+  once another tree has been held since, and a third one does not: 4, then 6, then 8 trees, and then the user decides. The open
+  findings stay open, and `run_cap` is not lifted by it.
+- Not counted are a tree whose findings were all withdrawn there in a dispute, and on a branch that merges lanes the settled
+  rounds of a lane that came in by a merge. A finding of a lane that is still open holds the merging branch as well.
 - A new branch or an amended commit does not start anew: the runs are found again by tree, patch, branch, and the authors
   and dates of the commits. What the target has already does: once the work is merged, rebased or squashed into it, the
   next change on the same branch has its own count and its own findings. That holds as well for a finding from before the
@@ -152,7 +158,7 @@ asked about it. Look at each one yourself, and tell the user which you left, and
 | The delta run says | When it closes the finding |
 |---|---|
 | `fixed` | when the code was changed since it was found, in its file or elsewhere, and that change is still there |
-| `withdrawn` | when the file of the finding was changed since, and still is; else the user decides |
+| `withdrawn` | when the file of the finding was changed since, and still is. The family that raised it may also take it back when only something else was changed, such as a test that shows them better. On the same code it takes a [dispute](#when-a-finding-is-disputed) |
 | `open` | not at all |
 
 Whose word it is counts as well:
@@ -168,7 +174,8 @@ Whose word it is counts as well:
 - **The latest tree that has a word decides,** by when its runs began. What was said before a state on which somebody still
   found it `open` does not count towards two families any more.
 - **What is `open` on the tree of `HEAD` stays so,** also when another tree was looked at later and found `fixed`. Only a new
-  word on this very tree, of the family that said `open`, takes that back.
+  word on this very tree, of the family that said `open`, takes that back. The same goes for the bad code of an earlier tree
+  that comes back with other commits around it, as after a revert and a rebase.
 - **Two families have to be right about the code of now, each of them.** When a later commit takes back what one of the two
   called `fixed`, the finding is open again, also when the other one has looked since.
 - **An unsound run closes nothing serious.** That is one with a `material: true` in `not_checked`: the CLI warns with
@@ -183,6 +190,25 @@ A file that goes back to the code in which something was found opens the finding
 stays as it is now.
 
 What a run with `token_mismatch` found is kept in its receipt, and holds nothing: nobody knows which code it is about.
+
+### When a finding is disputed
+
+`review --delta --dispute --attach rebuttal.md` asks a reviewer on code that nobody has changed whether a finding is one at all.
+[When a finding is wrong](../SKILL.md#when-a-finding-is-wrong) says when to take it. Its words have rules of their own:
+
+- **Only `withdrawn` settles anything,** with a rationale of at least 20 characters. `fixed` and a withdrawal without a reason are
+  taken for `open`, and a run with a material gap (`REVIEW_UNSOUND`) withdraws nothing serious.
+- **`critical` and `high`** take the family that raised the finding and one more named family that wrote no part of the change. When
+  the first cannot be asked on this computer, two such families do. One `open` keeps the finding, whoever said it and however
+  many others think otherwise.
+- **`medium`** takes the family that raised it, or two other named families that wrote no part of the change.
+- **One round for a finding on a tree.** A reviewer that has answered is refused with `nothing_to_recheck`. A run that failed was
+  no answer, and may be repeated.
+- **It holds for as long as the code that the finding is about is the same.** When that file is changed later, somebody has to
+  look again. An `open` that is said later counts, too.
+- A blind review that asked for changes, and whose findings were all withdrawn on its own tree, counts as an approval of that
+  tree, and `verify` notes `disputed: …`. A `redesign_required` does not, and a waiver of the user makes none of it either.
+- A dispute counts for `run_cap` like any other run, and not as a round of rework. What it finds on the way counts.
 
 ## What a waiver is, and what it is not
 

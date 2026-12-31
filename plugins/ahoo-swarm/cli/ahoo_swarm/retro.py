@@ -403,13 +403,20 @@ def _failure_alerts(window: list) -> list:
     return alerts
 
 
+def _has_failed(body: dict) -> bool:
+    """Whether CI has found a real failure in a merged PR. As long as other checks go on nobody knows how many there will be, but one that has
+    failed by its name is one already."""
+    failures = body["ci_real_failures"]
+    return failures > 0 if failures is not None else (body["note"] or "").startswith("failed checks: ")
+
+
 def _gate_escape_alerts(deliv: list) -> list:
     """What CI has found in a commit although its gates had passed here. Once can happen; again, and that check belongs into a gate. The last
     PRs are those that were merged last, in whatever order somebody has asked about them."""
     shipped_by_pr, forge_out, _ = _partition_delivery(deliv)
     merged = [r for r in deliv if r["body"] is forge_out.get(_pr_key(r)) and r["body"]["terminal_state"] == "merged"]
     last = sorted(merged, key=lambda r: (outcome._merged_ns(r), r["created_ns"]))[-ESCAPE_WINDOW:]
-    count = sum(1 for r in last if (r["body"]["ci_real_failures"] or 0) > 0 and any(
+    count = sum(1 for r in last if _has_failed(r["body"]) and any(
         sent["body"]["gate_receipt_ids"] and sent["body"]["head_sha"] == r["body"]["final_head_sha"] for sent in shipped_by_pr.get(_pr_key(r), ())))
     text = "%d of the last %d merged PR(s) had real CI failures after their local gates had passed" % (count, len(last))
     return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []

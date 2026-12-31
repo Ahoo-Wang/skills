@@ -43,12 +43,22 @@ upfront design and contract-scoped implementation, `multi-lane-swarm` for parall
 | Any change, low risk | [Routine review](#routine-review) |
 | `verify` says `risk: high`, or you know it is | [High-risk review](#high-risk-review) |
 | A review found something, and it was mended | [After findings](#after-findings) |
-| "May I push this?" | `verify`, then [Reading holds](#reading-holds) |
+| A finding is wrong, or out of scope | One [dispute round](#when-a-finding-is-wrong) on the same tree, and no patch for it |
+| "May I push this?", or "what is next?" | `verify --json`, then [Reading holds](#reading-holds) |
 | `redesign_required`, or `rework_cap` holds | Stop mending, and see [When mending does not end](#when-mending-does-not-end) |
 
 The risk is `routine` or `high`. The CLI takes it from the paths and the size of the diff: CI, build files, lock files,
 infrastructure, plugins and skills, security, migrations, locks, more than 400 changed lines, and more. `--risk high`
 raises it; nothing but a waiver of the user lowers it.
+
+Who does what, when nothing else is said:
+
+- **Claude Code** (Opus 5.6 at `xhigh`) and **Codex** (`gpt-6.3-astra` at `xhigh`) review whatever is not trivial. Claude is the
+  first pair of eyes, and Codex the second family. `xhigh` is the default effort of both.
+- **You, the host,** run what has to be run: builds, tests, gates, the failing test before a fix, and a look of half a minute at
+  who else uses what was changed. No reviewer does that, for they can only read.
+- **`blind-critic`** is the third view to compare with, or the second family where Codex cannot be asked. It works off the
+  board, through `invoke_subagent`, on nothing but a snapshot.
 
 ## Before the first run
 
@@ -80,7 +90,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --task
   approvals of two different families do.
 - `--task` and `--contract` take what the change should do, in the words of whoever wanted it. Leave out your own
   reasoning, your doubts, and what an earlier review found: with it the review is not blind.
-- `--base REF` when the change does not go to the default branch of `origin`.
+- `--base REF` when the change does not go to the default branch of `origin`, as a lane that stands on another branch. Then pass
+  the same `REF` to `review`, `gate`, `verify` and `ship` alike. When you forget it, the note `base_ref_mismatch` names the one
+  that the last receipt of this branch was for: without it, findings and runs of the branch below count as yours.
 - It takes minutes, and may take up to 45 of them. Start it in the background, and wait for the DONE line. Do not start a
   second one for the same tree, and do not end it yourself: one that hangs ends by itself. `--timeout` can only raise the
   limit of the settings, never lower it.
@@ -132,10 +144,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --import-host-report /
 
 A finding is open until something closes it. A new review that does not mention it does not close it.
 
-1. Read each finding, and follow its counterexample in the code before you believe it. When it is wrong, do not argue it
-   away: the delta run or the user decides.
-2. Mend the cause, look for the same defect elsewhere, and commit. One commit for all of them is better than one each,
-   because every new tree needs its approval anew.
+1. Read each finding, and follow its counterexample in the code before you believe it. When it is wrong or out of scope, do not
+   patch for it and do not argue it away: [dispute it](#when-a-finding-is-wrong) on the same tree, before you commit anything.
+2. Mend the cause of the rest, look for the same defect elsewhere, and commit. One commit for all of them is better than one
+   each, because every new tree needs its approval anew.
 3. Have the findings checked. This is refused while the code is the same as when they were found:
 
 ```bash
@@ -159,27 +171,67 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delt
 `verify` says whether that was enough. When it still says `review_missing` or `second_family_missing`, run a blind `review`
 of the family that is missing.
 
-### When mending does not end
+### When a finding is wrong
 
-After `redesign_required`, when `rework_cap` holds, or when `verify` warns of stalled blocking rounds (`2/4` or `3/4`),
-the next small fix is not the answer. While `rework_cap` holds, the CLI starts no review and exports no snapshot either.
+A finding cites an invariant that the change breaks: a line of the task or the contract, a redline of the repository, or what
+the code or its documentation promises. Without one it is `out_of_contract`, `minor` at most, and never blocks. That goes for a
+deliberate way around a guard that is documented as advisory or as no fence, and for what only the same user could do to their
+own local files.
 
-1. Switch to [architect-implement](../architect-implement/SKILL.md) and follow its rework workflow (guided by
-   [rework.md](../architect-implement/prompts/rework.md)) to diagnose root causes on a read-only `.git`-free snapshot,
-   present options to the user, and apply the chosen redesign within a verified path contract.
-2. Commit the redesign. When `rework_cap` holds it too, the user may allow one more round with this command:
+When a reviewer blocks with something like that, or with a case that does not fail, ask for **one dispute round on the same
+tree**. No commit is needed for it, and no `--task` either:
 
 ```bash
-python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold rework_cap --reason "redesigned: one writer instead of two"
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delta --dispute --attach rebuttal.md
 ```
 
-3. Go on as [after findings](#after-findings): the old findings are still open.
+- `rebuttal.md` says for each finding which code, or which documented boundary, shows that it is none. Write what can be
+  checked: no word on who wrote the change, on earlier rounds, or on how much is left to do. The reviewer takes it for a claim.
+- Ask the reviewer that raised the finding, and beside it a second family: `--backend codex`, or `--export-view` with the same
+  flags for the critic. Both may run at the same time.
+
+| Severity | What settles it as `withdrawn` |
+|---|---|
+| `critical`, `high` | the family that raised it, **and** one other that wrote no part of the change. Two such others when the first cannot be asked here |
+| `medium` | the family that raised it, or two others |
+
+- An `open` on a `critical` or `high` finding is never outvoted. Then mend it, or take it to the user as a
+  [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user).
+- `fixed` closes nothing on code that nobody has changed, and neither does a withdrawal without a reason of 20 characters.
+- There is one round for a finding on a tree: whoever has answered is not asked again until the code is another one.
+- When all that a blind review found is withdrawn on its very tree, that review counts as an approval, and the tree does not
+  count for `rework_cap`. No empty commit is needed. A `redesign_required` never becomes an approval in this way.
+
+**Stop early.** Dispute at once when a finding is about something that the change does not touch or that lies out of scope, and
+after a single round of patches when the same boundary comes back. `next_actions` then has `run_dispute_round` with `early_stop`,
+before `fix_findings`. Three rounds of patches against a finding that is none cost more than the whole change.
+
+### When mending does not end
+
+Three rules keep a change from going in circles:
+
+1. **The third fix for the same cause takes the premise away.** Delete or replace what keeps failing, and guard it no further.
+2. **From the second round on,** a fix with more than 100 net lines of production code, or with a new parser, grammar or table
+   of options, is `redesign_required`, also when every single finding is `fixed`.
+3. **Stop the line** after four states with findings that block (`rework_cap`), or when more than 15% of a file that was just
+   reworked is written anew. `verify` warns before that (`stop_the_line: 2/4`, `3/4`). While `rework_cap` holds, the CLI starts
+   no review and exports no snapshot, but for a dispute.
+
+Then:
+
+1. Switch to [architect-implement](../architect-implement/SKILL.md#rework-redesign---mode-rework) and have
+   `architect --mode rework` diagnose the causes on a read-only snapshot. Its first question is what can be deleted or replaced.
+2. Such a design lifts `rework_cap` by two states by itself, and that twice for one piece of work: 4, then 6, then 8. Nothing has
+   to be waived for it. After that only the user can go on, and `next_actions` says `escalate_human`.
+3. Commit the redesign, and go on as [after findings](#after-findings): the old findings are still open.
 
 ## Gates
 
 A gate is a command that the **target branch** declares in `.ahoo-swarm.json`. What the change itself writes into that file
 counts only once it is merged. Besides, the user can declare gates for this computer alone, in
 `~/.config/ahoo-swarm/repos.json`: [how, and what you must not do there](./references/workflow.md#gates-of-this-computer).
+When neither declares any, the CLI takes the usual test command of the files that the target branch has, such as `npm test`:
+[Gates that nobody declares](./references/workflow.md#gates-that-nobody-declares).
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py gate
@@ -202,13 +254,18 @@ satisfies no gate.
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py verify
 ```
 
-Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; deal with them from the top.
+Exit 0 means that nothing holds the change, and nothing else means that. Exit 20 lists all holds at once.
+
+`verify --json` also has `next_actions`: every step that can be taken now, by the same receipts and rules. Take them from there,
+also after a break or when you have lost the thread, and not from memory. Those that stand side by side may run side by side, but
+for `fix_findings`, which makes another tree. `command` holds the words after `swarm.py`; fill in what stands in `<…>`. A step
+that is `optional` can be left out. `ready_to_ship` only repeats what exit 0 says: ask `verify` once more right before `ship`.
 
 | Hold | What to do |
 |---|---|
 | `corrupt_receipt` | Show the user the file that it names. Nothing else helps, and nothing waives it |
 | `active_review_in_flight` | Wait, or import the report of the critic |
-| `main_broken` | The target is marked as broken. Mend it there first |
+| `main_broken` | The target is marked as broken. A change that mends it needs no waiver: run `gate --merged`, and once every gate passes on the merge it may go. Any other one waits |
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
 | `review_missing` | Run a blind review of this very tree, on `routine` risk by a family that wrote none of it. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
@@ -216,9 +273,9 @@ Exit 0 means that nothing holds the change. Exit 20 lists all holds at once; dea
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is. At its end stand the ids of the approvals that leave it open, `r-…` |
 | `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared: show the user an entry for [`repos.json`](./references/workflow.md#gates-of-this-computer), or let them waive it with `--gate '*'` |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
-| `rework_cap` | Four states of this work had blocking findings. [When mending does not end](#when-mending-does-not-end) |
+| `rework_cap` | Four states of this work had blocking findings, or more after a redesign. [When mending does not end](#when-mending-does-not-end) |
 
-Behind each gate stands whose it is, `repo` or `local`. A note holds nothing. But when no gate is listed, and the notes say
+Behind each gate stands whose it is: `repo`, `local`, or `auto` when nobody declares it. A note holds nothing. But when no gate is listed, and the notes say
 `no_gates_declared` or `gates_policy: ci_only`, nothing was tested on this computer: say so when you report that the change
 is ready.
 
@@ -257,7 +314,8 @@ too, and ask again. The waiver is for the gaps of these approvals alone: another
 - Never write or change `~/.config/ahoo-swarm/repos.json` without showing the user the exact entry or command first, and
   having their yes. A gate `true` or `ci_only` in it lets a change through that nothing has tested.
 - Never tell a reviewer who wrote the change, what you think of it, or that it "only needs a quick look".
-- Never repeat a review of the same tree until one approves. Open findings stay, and the runs are counted.
+- Never repeat a review of the same tree until one approves. Open findings stay, and the runs are counted. A dispute is one
+  round, and never a way to have a real defect voted down.
 - Never call an exit other than 0 an approval, nor the exit 0 of anything but a blind review; whether a delta run was enough
   only `verify` says. Say what was not reviewed.
 

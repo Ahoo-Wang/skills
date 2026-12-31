@@ -43,8 +43,9 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
 
 - **A finding that blocks cites the invariant that it breaks:** a line of the task or the contract, a redline of the
   repository, or what the code or its documentation promises. Going on purpose around a guard that is documented as advisory,
-  or as no fence, is `out_of_contract`: write that word into the finding, make it `minor`, never let it block, and ask for no
-  parser against it.
+  or as no fence, is `out_of_contract`, and so is what only the same user could do to their own local files: write that word
+  into the finding, make it `minor`, never let it block, and ask for no parser against it. A finding of `prior.json` that is
+  no more than that is `withdrawn`.
 - **A growing fix is a question of design.** This change was mended already. When what was added to settle the findings is a
   parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
   `redesign_required`, and not one more round of patches, also when every single finding is `fixed`.

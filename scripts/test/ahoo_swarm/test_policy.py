@@ -1769,6 +1769,469 @@ class Prelaunch(TempCase):
                 self.assertRaisesCode("independent_reviewer_unavailable", prelaunch, situation(history, other, floor=HIGH, host_family=family), "cli")
 
 
+class Disputed(TempCase):
+    """A blind review whose findings turned out to be none, on the very tree that it has looked at."""
+
+    def setUp(self):
+        super().setUp()
+        self.history = History(is_strict=True)
+
+    def found(self, tree=1, names=("F1",), **more):
+        """What a blind run finds in a tree: the uids."""
+        review = self.history.review(subject(tree), **dict({"outcome": "changes_requested", "findings": [finding(name) for name in names]}, **more))
+        return [entry["uid"] for entry in review["body"]["finding_index"]]
+
+    def ask(self, uids, *families, tree=1, **more):
+        for family in families:
+            self.history.dispute(subject(tree), uids, family, **more)
+
+    def trees(self, tree=1):
+        return list(policy.Lineage(situation(self.history, subject(tree))).blocking_trees())
+
+    def test_the_tree_is_approved_without_another_commit(self):
+        uids = self.found(names=("F1", "F2"))
+        self.assertEqual((holds(self.history, subject(1)), self.trees()), (["open_blocking", "review_missing"], [oid(1)]))
+        self.ask(uids, "claude")
+        self.assertEqual(holds(self.history, subject(1)), ["open_blocking", "review_missing"], "whoever raised them does not do alone")
+        self.ask(uids, "gemini")
+        found = evaluate(situation(self.history, subject(1)))
+        self.assertEqual((found.holds, self.trees()), ([], []))
+        self.assertIn("disputed: every finding of review %s was withdrawn on this very tree, so it counts as an approval" % self.history.receipts[1]["id"], found.notes)
+        self.assertEqual(holds(self.history, amended(2)), ["open_blocking", "review_missing"], "another tree with another src/a.py has to be looked at")
+
+    def test_on_high_risk_it_is_one_vote_of_two(self):
+        self.ask(self.found(), "claude", "gemini")
+        self.history.gate(subject(1))
+        self.assertEqual(holds(self.history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["second_family_missing"], "a dispute is no blind look")
+        self.history.review(subject(1), source="host")
+        self.assertEqual(holds(self.history, subject(1), floor=HIGH, gates={"unit": UNIT}), [])
+
+    def test_all_that_it_has_found_has_to_be_none(self):
+        first, second = self.found(names=("F1", "F2"))
+        self.ask([first], "claude", "gemini")
+        found = evaluate(situation(self.history, subject(1)))
+        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("open_blocking", (second,)), ("review_missing", ())])
+        self.assertEqual(self.trees(), [oid(1)])
+
+    def test_whoever_wants_another_approach_has_approved_nothing(self):
+        self.ask(self.found(outcome="redesign_required"), "claude", "gemini")
+        self.assertEqual((holds(self.history, subject(1)), self.trees()), (["review_missing"], [oid(1)]))
+
+    def test_one_that_somebody_still_sees_holds(self):
+        uids = self.found()
+        self.ask(uids, "claude")
+        self.ask(uids, "gemini", said="open")
+        self.history.review(subject(1))
+        self.assertEqual(holds(self.history, subject(1)), ["open_blocking"], "neither the family that raised it nor a new approval outvotes the other one")
+
+    def test_nothing_is_fixed_on_the_same_tree(self):
+        self.ask(self.found(), "claude", "gemini", said="fixed")
+        self.assertEqual(holds(self.history, subject(1)), ["open_blocking", "review_missing"])
+
+    def test_it_is_no_round_of_rework(self):
+        for is_disputed in (False, True):
+            self.history = History(is_strict=True)
+            uids = [self.found(tree) for tree in (1, 2, 3, 4)][-1]
+            if is_disputed:
+                self.ask(uids, "claude", "gemini", tree=4)
+            self.assertEqual((len(self.trees(4)), "rework_cap" in holds(self.history, subject(4))), (3, False) if is_disputed else (4, True))
+
+    def test_each_is_asked_once_on_a_tree(self):
+        uids = self.found()
+
+        def asked(source, backend, tree=1):
+            return [row["uid"] for row in policy.to_recheck(situation(self.history, subject(tree)), source, backend, is_dispute=True)]
+
+        error = self.assertRaisesCode("nothing_to_recheck", policy.to_recheck, situation(self.history, subject(1)), "cli", "claude")
+        self.assertIn("--dispute", str(error), "a delta run has nothing to look at, and is told what does")
+        self.ask(uids, "claude", outcome="timeout")
+        self.assertEqual(asked("cli", "claude"), uids, "a run that failed was none")
+        self.ask(uids, "claude", said="open")
+        self.assertRaisesCode("nothing_to_recheck", asked, "cli", "claude")
+        self.assertEqual((asked("cli", "codex"), asked("host", None), asked("cli", "claude", 2)), (uids, uids, uids), "others, and on another tree")
+        more = self.found(names=("F2",))
+        self.assertEqual(asked("cli", "claude"), more, "what came to it since")
+        self.history = History(is_strict=True)
+        self.assertRaisesCode("nothing_to_recheck", asked, "cli", "claude")
+
+    def test_it_goes_on_where_rework_ends_and_not_beyond_the_cap_of_runs(self):
+        for tree in (1, 2, 3, 4):
+            self.found(tree)
+        self.assertRaisesCode("rework_cap", prelaunch, situation(self.history, subject(4)), "cli", "claude", "delta")
+        self.assertEqual(prelaunch(situation(self.history, subject(4)), "cli", "claude", "delta", is_dispute=True), "routine")
+        self.assertRaisesCode("run_cap", prelaunch, situation(self.history, subject(4), run_cap=4), "cli", "claude", "delta", is_dispute=True)
+
+
+class Lifts(TempCase):
+    """What a design for a rework does to the limit of blocking trees."""
+
+    def setUp(self):
+        super().setUp()
+        self.history = History()
+
+    def block(self, *trees):
+        for tree in trees:
+            self.history.review(amended(tree), outcome="changes_requested", findings=[finding()])
+
+    def design(self, tree, **more):
+        self.history.architect(amended(tree), **dict({"mode": "rework"}, **more))
+
+    def snapshot(self, tree):
+        """(states that were held, the limit, whether that holds the change, whether one more design would help)"""
+        line = policy.Lineage(situation(self.history, amended(tree)))
+        return len(line.blocking_trees()), line.rework_limit(), "rework_cap" in holds(self.history, amended(tree)), line.can_lift()
+
+    def test_two_of_them_lift_it_and_then_the_user_has_to(self):
+        self.block(1, 2, 3, 4)
+        self.assertEqual(self.snapshot(4), (4, 4, True, True))
+        self.assertRaisesCode("rework_cap", prelaunch, situation(self.history, amended(5)), "cli")
+        self.design(4)
+        self.assertEqual(self.snapshot(4), (4, 6, False, False))
+        self.assertEqual(prelaunch(situation(self.history, amended(5)), "cli"), "routine")
+        self.design(4)
+        self.assertEqual(self.snapshot(4), (4, 6, False, False), "a second one without a round between them lifts nothing")
+        self.block(5, 6)
+        self.assertEqual(self.snapshot(6), (6, 6, True, True))
+        self.design(6)
+        self.assertEqual(self.snapshot(6), (6, 8, False, False))
+        self.block(7, 8)
+        self.assertEqual(self.snapshot(8), (8, 8, True, False))
+        self.design(8)
+        self.assertEqual(self.snapshot(8), (8, 8, True, False), "a third one lifts nothing")
+        hold = next(hold for hold in evaluate(situation(self.history, amended(8))).holds if hold.code == "rework_cap")
+        self.assertIn("the user has to decide", hold.text)
+        self.history.waive(amended(8), "rework_cap")
+        self.assertEqual(self.snapshot(8), (8, 9, False, False))
+
+    def test_it_settles_nothing_and_allows_no_more_runs(self):
+        self.block(1, 2, 3, 4)
+        self.design(4)
+        found = next(hold for hold in evaluate(situation(self.history, amended(4))).holds if hold.code == "open_blocking")
+        self.assertEqual(len(found.items), 4, "all that was found is still open")
+        self.assertRaisesCode("run_cap", prelaunch, situation(self.history, amended(4), run_cap=4), "cli")
+
+    def test_which_design_lifts_it(self):
+        elsewhere = subject(9, branch="z", commits=[{"sha": oid(9), "patch_id": oid(9), "key": "9" * 16}])
+        for name, more in (("one that failed", {"outcome": "timeout"}), ("one for the beginning", {"mode": "upfront"})):
+            self.history = History()
+            self.block(1, 2, 3, 4)
+            self.design(4, **more)
+            self.assertEqual(self.snapshot(4), (4, 4, True, True), name)
+        self.history.architect(elsewhere, mode="rework")
+        self.assertEqual(self.snapshot(4), (4, 4, True, True), "one of other work")
+        self.history = History()
+        self.design(1)
+        self.block(1, 2, 3, 4)
+        self.assertEqual(self.snapshot(4), (4, 4, True, True), "one from before anything was found")
+        self.history = History()
+        self.block(1, 2)
+        self.design(2)
+        self.block(3, 4, 5)
+        self.assertEqual(self.snapshot(5), (5, 6, False, True), "who thinks about it early has as much left as others")
+
+
+class Integration(unittest.TestCase):
+    """A branch that puts lanes together. What it took to get each of them right is none of its own rounds."""
+
+    def setUp(self):
+        self.history, self.commits, self.blobs = History(is_strict=True), [], {}
+
+    def lane(self, number, branch=None, is_settled=True):
+        """A lane in whose first state something was found, and which mended that in the second one. The uid of the finding."""
+        file, own = "src/l%d.py" % number, {"branch": branch or "feat/l%d" % number, "target": "refs/heads/ahoo-swarm"}
+        first = subject(2 * number, files=(file,), **own)
+        second = subject(2 * number + 1, files=(file,), commits=first["commits"] + subject(2 * number + 1)["commits"], **own)
+        uid = self.history.review(first, outcome="changes_requested", findings=[finding(file=file)])["body"]["finding_index"][0]["uid"]
+        if is_settled:
+            self.history.review(second, mode="delta", dispositions={uid: "fixed"})
+        self.commits += second["commits"]
+        self.blobs[file] = 2 * number + 1
+        return uid
+
+    def merged(self, is_known=True):
+        """(the branch with the lanes that are there, what git tells of its commits)"""
+        now = subject(50, branch="ahoo-swarm", files=tuple(self.blobs), blobs=self.blobs, commits=self.commits + subject(50)["commits"])
+        return now, {"merged_commits": frozenset(commit["sha"] for commit in self.commits)} if is_known else {}
+
+    def state(self, **options):
+        now, more = self.merged(**options)
+        line = policy.Lineage(situation(self.history, now, **more))
+        return len(line.blocking_trees()), [(hold.code, hold.items) for hold in evaluate(situation(self.history, now, **more)).holds]
+
+    def test_the_rounds_of_lanes_are_not_its_own(self):
+        for number in (1, 2, 3, 4):
+            self.lane(number)
+        self.assertEqual(self.state(), (0, [("review_missing", ())]))
+        self.assertEqual(self.state(is_known=False), (4, [("review_missing", ()), ("rework_cap", ())]), "commits that came in without a merge are its own")
+
+    def test_what_a_lane_left_open_holds_it(self):
+        for number in (1, 2, 3):
+            self.lane(number)
+        uid = self.lane(4, is_settled=False)
+        self.assertEqual(self.state(), (1, [("open_blocking", (uid,)), ("review_missing", ())]))
+
+    def test_what_was_found_on_the_branch_itself_counts(self):
+        for number in (1, 2, 3, 4):
+            self.lane(number, branch="ahoo-swarm")
+        self.assertEqual(self.state()[0], 4)
+
+    def test_a_lane_that_was_amended_before_its_merge(self):
+        first = subject(1, branch="feat/a")
+        commit = {"sha": oid(999), "patch_id": oid(999), "key": first["commits"][0]["key"]}
+        uid = self.history.review(first, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        self.history.review(subject(2, head=999, branch="feat/a", commits=[commit]), mode="delta", dispositions={uid: "fixed"})
+        self.commits, self.blobs = [commit], {"src/a.py": 2}
+        self.assertEqual(self.state(), (0, [("review_missing", ())]))
+
+
+class Repair(unittest.TestCase):
+    """A change that mends the broken target. Its gates tell that, when they pass on the merge of both."""
+
+    ARMED = {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON}
+    MERGED = {"scope": "merged"}
+
+    def now(self, *runs, before=(), about=None, **more):
+        history = History()
+        history.review(subject(1))
+        history.review(subject(1), source="host")
+        for run in before:
+            history.gate(subject(1), **run)
+        history.add("main_broken", None, self.ARMED)
+        for run in runs:
+            history.gate(subject(1), **run)
+        return situation(history, about or subject(1), **dict({"gates": {"unit": UNIT}}, **more))
+
+    def check(self, expected, *runs, **more):
+        found = evaluate(self.now(*runs, **more))
+        self.assertEqual([hold.code for hold in found.holds], expected, (runs, more))
+        self.assertEqual(any(note.startswith("main_broken_repair: ") for note in found.notes), "main_broken" not in expected)
+
+    def test_it_goes_when_its_gates_pass_on_the_merge(self):
+        self.check(["main_broken", "gates_missing"])
+        self.check(["main_broken"], {})
+        self.check([], self.MERGED)
+        self.check([], {"outcome": "failed", "scope": "merged"}, self.MERGED)
+        self.check(["main_broken", "gates_missing"], self.MERGED, {"outcome": "failed", "scope": "merged"})
+        self.check(["main_broken"], before=[self.MERGED])
+        self.check(["main_broken", "gates_missing"], self.MERGED, about=subject(1, tip=150))
+
+    def test_all_that_it_needs_have_to_pass(self):
+        both, slow = {"unit": UNIT, "slow": SLOW}, {"name": "slow", "argv": ("npm", "run", "e2e"), "scope": "merged"}
+        self.check([], self.MERGED, gates=both)
+        self.check(["main_broken", "gates_missing"], self.MERGED, gates=both, floor=HIGH)
+        self.check([], self.MERGED, slow, gates=both, floor=HIGH)
+
+    def test_without_a_gate_nothing_tells_that_it_mends_anything(self):
+        self.check(["main_broken"], self.MERGED, gates={})
+
+    def test_which_gates_are_still_to_run(self):
+        self.assertEqual(policy.gates_for_repair(self.now({})), ("unit",), "it passed on HEAD, and that does not do")
+        self.assertEqual(policy.gates_for_repair(self.now(self.MERGED)), ())
+        history = History()
+        self.assertEqual(policy.gates_for_repair(situation(history, subject(1), gates={"unit": UNIT})), (), "nothing is broken")
+
+
+class NextActions(TempCase):
+    """What `verify` and `status` say can be done now. All of it follows from the receipts, and nothing that is named would be refused."""
+
+    def setUp(self):
+        super().setUp()
+        self.history = History(is_strict=True)
+
+    def found(self, tree=1, **more):
+        """What Claude finds in a tree: the uid."""
+        given = {"outcome": "changes_requested", "findings": [finding()]}
+        return self.history.review(subject(tree), **dict(given, **more))["body"]["finding_index"][0]["uid"]
+
+    def plan(self, about=None, **more):
+        now = situation(self.history, about or subject(1), **dict({"gates": {"unit": UNIT}}, **more))
+        found = policy.next_actions(now)
+        self.assertEqual(policy.next_actions(now, evaluate(now)), found, "the same receipts give the same steps")
+        for one in found:
+            self.assertAllowed(now, one)
+        self.assertEqual([one["action"] for one in found if one["action"] == "ready_to_ship"], [] if evaluate(now).holds else ["ready_to_ship"])
+        return found
+
+    def assertAllowed(self, now, action):
+        """That a run which is named would be let in, and be asked about these findings."""
+        if "reviewer" in action:
+            source, backend = ("host", None) if action["reviewer"] == "host" else ("cli", action["reviewer"])
+            is_dispute = action["action"] == "run_dispute_round"
+            prelaunch(now, source, backend, action["mode"], is_dispute)
+            if action["mode"] == "delta":
+                rows = policy.to_recheck(now, source, backend, is_dispute)
+                self.assertLessEqual(set(action.get("findings", ())), {row["uid"] for row in rows})
+
+    def names(self, *args, **more):
+        """Each step as "action", "action reviewer mode", and with a "?" when it is optional."""
+        return [" ".join(filter(None, (one["action"], one.get("reviewer"), one.get("mode")))) + ("?" if one.get("optional") else "") for one in self.plan(*args, **more)]
+
+    def test_a_change_that_nobody_has_looked_at(self):
+        self.assertEqual(self.plan(), [
+            {"action": "run_review", "reviewer": "claude", "mode": "blind", "command": "review --author <family> --backend claude"},
+            {"action": "run_gate", "gates": ["unit"], "why": "unit: it did not run on this tree", "command": "gate"}])
+        self.assertEqual(self.names(floor=HIGH, codex_enabled=True), ["run_review claude blind", "run_review codex blind", "run_gate"], "all side by side")
+        self.assertEqual(self.names(floor=HIGH), ["run_review claude blind", "run_review host blind", "run_gate"])
+        self.assertEqual(self.plan(floor=HIGH)[1]["command"], "review --author <family> --export-view")
+        moved = self.plan(subject(1, tip=150), floor=HIGH)[-1]
+        self.assertEqual((moved["action"], moved["merged"], moved["command"]), ("run_gate", True, "gate --merged"))
+
+    def test_who_has_written_it_is_not_asked_first(self):
+        self.history.start(subject(1), authors=("claude",), state="abandoned")
+        self.assertEqual(self.names(), ["run_review host blind", "run_gate"])
+        self.assertEqual(self.names(host_family=None, codex_enabled=True), ["run_review codex blind", "run_gate"])
+        self.assertIn("--author claude --backend codex", self.plan(host_family=None, codex_enabled=True)[0]["command"])
+
+    def test_a_run_that_goes_on_is_not_started_again(self):
+        run = self.history.start(subject(1))
+        found = self.plan(floor=HIGH)
+        self.assertEqual(found[0], {"action": "wait_active_run", "runs": [run["id"]]})
+        self.assertEqual(self.names(floor=HIGH), ["wait_active_run", "run_review host blind", "run_gate"], "and the rest does not wait for it")
+
+    def test_when_nothing_holds_it(self):
+        self.history.review(subject(1))
+        self.assertEqual(self.names(), ["run_gate"])
+        self.history.gate(subject(1))
+        self.assertEqual(self.plan(), [{"action": "ready_to_ship"}])
+
+    def test_a_finding_is_mended_or_disputed(self):
+        uid = self.found()
+        found = self.plan()
+        self.assertEqual(found[0], {"action": "fix_findings", "findings": [uid]})
+        self.assertEqual(self.names(), ["fix_findings", "run_dispute_round claude delta?", "run_dispute_round host delta?"], "a gate would run on code that goes")
+        self.assertEqual(found[1]["command"], "review --author human --backend claude --delta --dispute --attach <rebuttal.md>")
+        self.assertEqual(found[2]["command"], "review --author human --export-view --delta --dispute --attach <rebuttal.md>")
+        self.history.dispute(subject(1), [uid], "claude")
+        self.assertEqual(self.names(), ["fix_findings", "run_dispute_round host delta?"], "only who has not said anything yet")
+        self.history.dispute(subject(1), [uid], "gemini")
+        self.assertEqual(self.names(), ["run_gate"], "its tree is approved by that")
+
+    def test_one_outside_the_change_is_disputed_first(self):
+        uid = self.found(findings=[finding(file="src/other.py")])
+        found = self.plan()
+        self.assertEqual(self.names(), ["run_dispute_round claude delta", "run_dispute_round host delta", "fix_findings"])
+        self.assertEqual((found[0]["early_stop"], found[0]["findings"]), (["out_of_scope"], [uid]))
+
+    def test_one_that_a_patch_did_not_settle_is_disputed_first(self):
+        uid = self.found()
+        self.history.review(subject(2), mode="delta", outcome="changes_requested", dispositions={uid: "open"})
+        self.assertEqual(self.names(subject(2)), ["run_dispute_round claude delta", "run_dispute_round host delta", "fix_findings"])
+        self.assertEqual(self.plan(subject(2))[0]["early_stop"], ["repeated"])
+
+    def test_one_more_in_the_same_place(self):
+        first = self.found()
+        second = self.found(2)
+        found = self.plan(subject(2))
+        self.assertEqual(self.names(subject(2)), ["run_delta claude delta", "run_dispute_round host delta", "fix_findings", "stop_the_line_rework?"])
+        self.assertEqual([one.get("findings") for one in found[:3]], [[first], [second], [second]])
+
+    def test_who_does_not_agree_is_for_the_user(self):
+        uid = self.found()
+        self.history.dispute(subject(1), [uid], "claude")
+        self.history.dispute(subject(1), [uid], "gemini", said="open")
+        self.assertEqual(self.names(codex_enabled=True), ["fix_findings", "escalate_human?"], "nobody else is asked: no majority overrules it")
+        self.assertEqual((self.plan()[1]["reason"], self.plan()[1]["findings"]), ("dispute_impasse", [uid]))
+
+    def test_code_that_has_changed_since_is_looked_at_again(self):
+        uid = self.found()
+        found = self.plan(subject(2))
+        self.assertEqual(self.names(subject(2)), ["run_delta claude delta", "run_review claude blind", "run_gate"])
+        self.assertEqual((found[0]["findings"], found[0]["command"]), ([uid], "review --author human --backend claude --delta"))
+        self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
+        self.assertEqual(self.names(subject(2)), ["run_review claude blind", "run_gate"])
+
+    def test_two_others_look_again_when_who_raised_it_is_away(self):
+        uid = self.history.review(subject(1), family="openai", outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        found = [one for one in self.plan(subject(2)) if one["action"] == "run_delta"]
+        self.assertEqual([(one["reviewer"], one["findings"]) for one in found], [("claude", [uid]), ("host", [uid])])
+        found = [one for one in self.plan(subject(2), codex_enabled=True) if one["action"] == "run_delta"]
+        self.assertEqual([one["reviewer"] for one in found], ["codex"])
+
+    def test_a_delta_run_that_is_the_vote_too(self):
+        """On high risk little has changed since the blind run of Claude Code, so its delta run settles the finding and gives the first vote."""
+        self.found()
+        first = self.history.receipts[-1]
+        self.assertEqual(self.names(subject(2), floor=HIGH, delta_spans={"claude": (first["id"], 12)}),
+                         ["run_delta claude delta", "run_review host blind", "run_gate"])
+
+    def test_the_line_is_stopped(self):
+        for tree in (1, 2, 3):
+            self.found(tree)
+        self.assertIn("stop_the_line_rework?", self.names(subject(3)))
+        self.found(4)
+        found = self.plan(subject(4))
+        self.assertEqual(self.names(subject(4)), ["run_dispute_round claude delta", "run_dispute_round host delta", "stop_the_line_rework"], "no patch is next")
+        self.assertEqual(found[-1]["command"], "architect --mode rework --prompt <brief.md>")
+        for last in (4, 6):
+            self.history.architect(subject(last), mode="rework")
+            self.assertIn("fix_findings", self.names(subject(last)), "with a design the work goes on")
+            self.found(last + 1)
+            self.found(last + 2)
+        found = self.plan(subject(8))
+        self.assertEqual(([one["action"] for one in found][-1], found[-1]["reason"]), ("escalate_human", "rework_cap"))
+        self.assertNotIn("stop_the_line_rework", [one["action"] for one in found])
+
+    def test_what_only_the_user_can_decide(self):
+        self.history.start(subject(1), state="abandoned")
+        found = self.plan(gates={}, run_cap=1)
+        self.assertEqual([(one["action"], one["reason"]) for one in found], [("escalate_human", "run_cap")])
+        self.history = History()
+        found = self.plan(floor=HIGH, host_family=None)
+        self.assertEqual([(one["action"], one.get("reason")) for one in found], [("escalate_human", "independent_reviewer_unavailable"), ("run_gate", None)])
+        self.history.review(subject(1))
+        self.history.review(subject(1), source="host")
+        found = self.plan(floor=HIGH, gates={})
+        self.assertEqual([(one["action"], one["reason"]) for one in found], [("escalate_human", "no_base_gates")])
+
+    def test_what_somebody_has_to_look_at(self):
+        self.history.review(subject(1), not_checked=(gap(),))
+        self.history.gate(subject(1))
+        [found] = self.plan()
+        self.assertEqual((found["action"], found["gaps"]), ("inspect_coverage_gap", ["the build"]))
+        now = situation(self.history, subject(1), corrupt=["x.json"])
+        self.assertEqual([one["action"] for one in policy.next_actions(now)], ["inspect_corrupt_receipt"], "nobody knows what else holds")
+        about = subject(1, files=("src/a.py", "src/b.py"))
+        self.history = History()
+        self.history.review(about)
+        [found] = self.plan(about, gates={}, require_architect_for={"paths": ["src/**"]})
+        self.assertEqual((found["action"], found["command"]), ("run_architect", "architect --mode upfront --prompt <brief.md>"))
+
+    def test_a_broken_target(self):
+        self.history.review(subject(1))
+        self.history.gate(subject(1))
+        self.history.add("main_broken", None, Repair.ARMED)
+        found = self.plan()
+        self.assertEqual([one["action"] for one in found], ["resolve_main_broken", "run_gate"])
+        self.assertEqual((found[1]["gates"], found[1]["command"]), (["unit"], "gate --merged"))
+        self.history.gate(subject(1), scope="merged")
+        self.assertEqual(self.plan(), [{"action": "ready_to_ship"}])
+
+    def test_a_branch_that_goes_to_another_one(self):
+        """Its last receipt says so, and the caller has not. Everything is told as asked, and before that how to ask."""
+        onto = "refs/heads/ahoo-swarm"
+        now = situation(self.history, subject(1), recorded_target=onto)
+        found = evaluate(now)
+        self.assertEqual([hold.code for hold in found.holds], holds(self.history, subject(1)), "it holds nothing by itself")
+        self.assertTrue(found.notes[0].startswith("base_ref_mismatch: "), found.notes)
+        self.assertIn("--base " + onto, found.notes[0])
+        first = self.plan(recorded_target=onto)[0]
+        self.assertEqual((first["action"], first["base"], first["command"]), ("check_base_ref", onto, "verify --base " + onto))
+        self.assertFalse([note for note in evaluate(situation(self.history, subject(1))).notes if note.startswith("base_ref_mismatch")])
+        there = self.plan(subject(1, target=onto), non_default_target="refs/remotes/origin/main")
+        self.assertEqual([one["command"].endswith(" --base " + onto) for one in there], [True, True], "each call names it from then on")
+
+    def test_a_step_for_people(self):
+        for action, expected in (
+            ({"action": "ready_to_ship"}, "ready_to_ship"),
+            ({"action": "run_gate", "gates": ["unit", "e2e"], "merged": True, "command": "gate --merged"}, "run_gate: unit, e2e -> swarm.py gate --merged"),
+            ({"action": "escalate_human", "reason": "run_cap", "why": "w"}, "escalate_human (run_cap)"),
+            ({"action": "run_dispute_round", "reviewer": "host", "mode": "delta", "early_stop": ["out_of_scope"], "findings": ["f-1"], "command": "review"},
+             "run_dispute_round (host, delta, out_of_scope): f-1 -> swarm.py review"),
+            ({"action": "fix_findings", "findings": ["f-1"], "optional": True}, "fix_findings (optional): f-1"),
+        ):
+            self.assertEqual(policy.action_text(action), expected)
+
+
 class V11Policy(unittest.TestCase):
     def test_design_advised_linked_design_and_require_architect_for(self):
         from ahoo_swarm.risk import Change
