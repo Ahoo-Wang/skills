@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shlex
+import signal
 import tempfile
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -15,13 +17,18 @@ from ahoo_swarm.forge import DeliveryError
 
 DEFAULT_PLAN_TTL_SEC = 300
 SHOWN_COMMITS = 20
+SYNC_SECONDS = 15.0
+LEGACY_HOOK = b"# ahoo-claude-swarm pre-push gate v1"
+LEGACY_DELEGATE = b"h=$(git rev-parse --git-common-dir)/hooks/pre-push"  # the line of that plugin by which a hook elsewhere runs it
 BASE_BRANCHES = frozenset(("main", "master"))
 BINDING_KEYS = (
-    "schema_version", "repo_id", "push_url", "forge", "forge_repo", "branch", "target_ref", "target_tip",
-    "expected_old_remote_sha", "head_sha", "head_tree", "pr_number", "pr_action", "title_digest", "body_digest",
-    "labels", "effective_risk", "review_receipt_ids", "gate_receipt_ids", "waiver_ids", "force_rewrite",
-    "auto_merge_requested", "overlap_waived", "overlaps",
+    "schema_version", "repo_id", "push_url", "forge", "forge_repo", "branch", "target_ref", "target_tip", "expected_old_remote_sha",
+    "head_sha", "head_tree", "pr_number", "pr_action", "title_digest", "body_digest", "labels", "effective_risk", "review_receipt_ids",
+    "gate_receipt_ids", "waiver_ids", "force_rewrite", "auto_merge_requested", "overlap_waived", "overlaps",
 )
+# What a `shipped` receipt has under the same name as the plan.
+SHIPPED_KEYS = ("forge", "forge_repo", "pr_action", "branch", "target_ref", "target_tip", "head_sha", "head_tree", "force_rewrite",
+                "effective_risk", "review_receipt_ids", "gate_receipt_ids", "waiver_ids", "plan_digest", "overlap_waived")
 
 
 @dataclass(frozen=True)
@@ -44,10 +51,7 @@ def _short_branch(ref: str) -> str:
         return ref[len("refs/remotes/origin/"):]
     if ref.startswith("refs/remotes/"):
         raise SwarmError("usage", "target ref %s is not on origin; ship targets origin branches only" % ref)
-    for prefix in ("refs/heads/", "origin/"):
-        if ref.startswith(prefix):
-            return ref[len(prefix):]
-    return ref
+    return next((ref[len(prefix):] for prefix in ("refs/heads/", "origin/") if ref.startswith(prefix)), ref)
 
 
 def _plans_dir(store: receipts.Store) -> str:
@@ -55,12 +59,10 @@ def _plans_dir(store: receipts.Store) -> str:
 
 
 def _plan_ttl_ns() -> int:
-    given = (os.environ.get("AHOO_SWARM_TEST_PLAN_TTL_SEC") or "").strip()
-    if given:
-        if not re.match(r"^[1-9][0-9]{0,5}\Z", given):
-            raise SwarmError("usage", "AHOO_SWARM_TEST_PLAN_TTL_SEC must be a positive integer")
-        return int(given) * 10**9
-    return DEFAULT_PLAN_TTL_SEC * 10**9
+    given = (os.environ.get("AHOO_SWARM_TEST_PLAN_TTL_SEC") or "").strip() or str(DEFAULT_PLAN_TTL_SEC)
+    if not re.match(r"^[1-9][0-9]{0,5}\Z", given):
+        raise SwarmError("usage", "AHOO_SWARM_TEST_PLAN_TTL_SEC must be a positive integer")
+    return int(given) * 10**9
 
 
 def _single_push_url(repo: gitio.Repo) -> tuple:
@@ -78,18 +80,39 @@ def _single_push_url(repo: gitio.Repo) -> tuple:
 
 def _remote_refs(repo: gitio.Repo, remote_url: str, branch: str, base_short: str) -> tuple:
     """Read-only ls-remote query against the exact push URL: (remote_branch_sha, remote_base_sha)."""
-    code, out, err = gitio.attempt(
-        repo.root, "ls-remote", remote_url, "refs/heads/" + branch, "refs/heads/" + base_short, user_config=True,
-    )
+    code, out, err = gitio.attempt(repo.root, "ls-remote", remote_url, "refs/heads/" + branch, "refs/heads/" + base_short, user_config=True)
     if code != 0:
         detail = err.decode("utf-8", "replace").strip().splitlines()[:1]
         raise SwarmError("api_error", "git ls-remote push URL failed%s" % (": " + detail[0] if detail else ""))
-    refs = {}
-    for row in gitio.text(out).splitlines():
-        parts = row.split()
-        if len(parts) >= 2:
-            refs[parts[1]] = parts[0]
+    refs = {parts[1]: parts[0] for parts in map(str.split, gitio.text(out).splitlines()) if len(parts) >= 2}
     return refs.get("refs/heads/" + branch, ""), refs.get("refs/heads/" + base_short, "")
+
+
+def _hook_text(hook: str) -> bytes:
+    """What is in a hook, or nothing when git would not run it."""
+    with contextlib.suppress(OSError):
+        if os.path.isfile(hook) and os.access(hook, os.X_OK):
+            with open(hook, "rb") as handle:
+                return handle.read(1 << 20)
+    return b""
+
+
+def _check_no_legacy_hook(repo: gitio.Repo) -> None:
+    """The gate of ahoo-claude-swarm refuses every push but its own. It is looked for where git takes the hook of our push from, also by
+    core.hooksPath, and in the hooks of the repository when the hook there runs them by the line that this plugin gave for that. Both are only
+    read: somebody may have added checks of their own to them, so whoever has put the gate there takes it away."""
+    hook = os.path.join(repo.root, gitio.line(repo.root, "rev-parse", "--git-path", "hooks/pre-push", user_config=True))
+    text, shared, by = _hook_text(hook), os.path.join(repo.common_dir, "hooks", "pre-push"), ""
+    if LEGACY_HOOK in text:
+        gate = hook
+    elif LEGACY_DELEGATE in text and LEGACY_HOOK in _hook_text(shared):
+        gate, by = shared, ", because %s calls it" % shlex.quote(hook)
+    else:
+        return
+    chained = gate + ".ahoo-chained"
+    then = "put your own hook from before back in its place: %s" % shlex.quote(chained) if os.path.lexists(chained) else "remove that file"
+    raise DeliveryError("legacy_hook_active", "the pre-push gate of ahoo-claude-swarm is still active%s. Look at it first:\ncat %s\n"
+                        "Keep a copy elsewhere if it has checks of your own. Then %s, and ship again" % (by, shlex.quote(gate), then))
 
 
 def _check_branch_safety(repo: gitio.Repo, subject: dict, base_short: str) -> str:
@@ -109,17 +132,12 @@ def _check_remote_history(repo: gitio.Repo, branch: str, head_sha: str, remote_s
     if gitio.attempt(repo.root, "merge-base", "--is-ancestor", remote_sha, head_sha)[0] == 0:
         return
     if not force_rewrite:
-        raise DeliveryError(
-            "non_fast_forward",
-            "remote %s is at %s (not an ancestor of HEAD); rebase/fetch or pass --force-rewrite" % (branch, remote_sha[:12]),
-        )
+        raise DeliveryError("non_fast_forward", "remote %s is at %s (not an ancestor of HEAD); rebase/fetch or pass --force-rewrite"
+                            % (branch, remote_sha[:12]))
     local_remote = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + branch + "^{commit}")
     if local_remote != remote_sha:
-        raise DeliveryError(
-            "remote_head_unseen",
-            "remote %s moved to unseen commit %s (local origin/%s is %s); run git fetch origin first"
-            % (branch, remote_sha[:12], branch, local_remote[:12] if local_remote else "missing"),
-        )
+        raise DeliveryError("remote_head_unseen", "remote %s moved to unseen commit %s (local origin/%s is %s); run git fetch origin first"
+                            % (branch, remote_sha[:12], branch, local_remote[:12] if local_remote else "missing"))
 
 
 def _dropped_commits(repo: gitio.Repo, data: dict, remote_sha: str) -> list:
@@ -166,10 +184,6 @@ def _check_merge_clean(repo: gitio.Repo, target_tip: str, head_sha: str) -> None
     if code != 0:
         detail = err.decode("utf-8", "replace").strip().splitlines()[:1]
         raise SwarmError("merge_conflict", "HEAD conflicts with target branch%s" % (": " + detail[0] if detail else ""))
-
-
-def _load_situation(repo: gitio.Repo, store: receipts.Store, settings: dict, subject: gitio.Subject, declared_risk: str | None):
-    return review.load_situation(repo, store, settings, subject, declared_risk)
 
 
 def _evidence_ids(situation: policy.Situation, risk: str) -> tuple:
@@ -279,29 +293,21 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     given = ship_scan.read_body(req.body, req.body_file)  # before all else: stdin can take for ever, and what was looked up before is old then
     saved = _load_saved_plan(store, req.expect_plan)
     _check_clean(repo)
-    legacy = forge.legacy_push_gate_paths(repo)
-    if legacy:
-        raise DeliveryError(
-            "legacy_hook_active",
-            "active ahoo-claude-swarm pre-push gate blocks ship (%s); run `swarm.py migrate` then `swarm.py migrate --apply` first"
-            % ", ".join(legacy),
-        )
+    _check_no_legacy_hook(repo)
     subject = gitio.load_subject(repo, req.base)
     data = subject.data
     base_short = _short_branch(data["target_ref"])
     branch = _check_branch_safety(repo, data, base_short)
     raw_push_url, push_url = _single_push_url(repo)
     _check_merge_clean(repo, data["target_tip"], data["head_sha"])
-    situation = _load_situation(repo, store, settings, subject, req.risk)
+    situation = review.load_situation(repo, store, settings, subject, req.risk)
     verdict = policy.evaluate(situation)
     if verdict.holds:
         texts = "".join("\n  %s: %s" % (hold.code, hold.text) for hold in verdict.holds)
         raise SwarmError(verdict.holds[0].code, "%d holds:%s" % (len(verdict.holds), texts))
     title, body_bytes = _commit_defaults(repo, data, req, given)
     labels = tuple(sorted(set(req.labels)))
-    scan_report = ship_scan.scan_range(
-        repo, data["merge_base"], data["head_sha"], branch=branch, title=title, body_bytes=body_bytes, labels=labels,
-    )
+    scan_report = ship_scan.scan_range(repo, data["merge_base"], data["head_sha"], branch=branch, title=title, body_bytes=body_bytes, labels=labels)
     for warn in scan_report.warnings:
         say("ahoo-swarm: warning: " + warn)
     if not scan_report.ok:
@@ -339,12 +345,10 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     return plan, saved, subject, client, existing, base_short, raw_push_url, title, body_bytes
 
 
-def create_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest,
-                adapter: forge.Forge | None = None) -> dict:
+def create_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest, adapter: forge.Forge | None = None) -> dict:
     """Validate and save a delivery plan without pushing or mutating the forge."""
     plan = _evaluate_plan(repo, store, settings, req, adapter)[0]
-    folder = _plans_dir(store)
-    base.durable_write(folder, plan["plan_digest"] + ".json", canonical(plan) + b"\n", replace=True)
+    base.durable_write(_plans_dir(store), plan["plan_digest"] + ".json", canonical(plan) + b"\n", replace=True)
     return plan
 
 
@@ -394,35 +398,33 @@ def _push_ref(repo: gitio.Repo, raw_push_url: str, branch: str, head_sha: str, o
         raise DeliveryError("push_failed", "remote %s is %s after push, expected %s" % (branch, actual[:12] or "missing", head_sha[:12]))
 
 
-def _post_update_comment(client: forge.Forge, pr_number: int, plan: dict) -> None:
-    text = (
-        "Updated PR head to `%s` (tree `%s`, risk `%s`, reviews=%d, gates=%d).\n"
-        % (plan["head_sha"][:12], plan["head_tree"][:12], plan["effective_risk"],
-           len(plan["review_receipt_ids"]), len(plan["gate_receipt_ids"]))
-    )
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
-        handle.write(text)
-        comment_path = handle.name
+@contextlib.contextmanager
+def _text_file(data: bytes):
+    """The path of a file with this text, which the CLI of a forge takes from there. Only its owner can read it, and it is gone afterwards."""
+    fd, path = tempfile.mkstemp(prefix="ahoo-body-", suffix=".md")
     try:
-        client.comment_pr(pr_number, comment_path)
-    except SwarmError as error:
-        say("ahoo-swarm: warning: update comment failed: %s" % error)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        yield path
     finally:
         with contextlib.suppress(OSError):
-            os.unlink(comment_path)
+            os.unlink(path)
+
+
+def _post_update_comment(client: forge.Forge, pr_number: int, plan: dict) -> None:
+    text = "Updated PR head to `%s` (tree `%s`, risk `%s`, reviews=%d, gates=%d).\n" % (
+        plan["head_sha"][:12], plan["head_tree"][:12], plan["effective_risk"], len(plan["review_receipt_ids"]), len(plan["gate_receipt_ids"]))
+    try:
+        with _text_file(text.encode("utf-8")) as path:
+            client.comment_pr(pr_number, path)
+    except SwarmError as error:
+        say("ahoo-swarm: warning: update comment failed: %s" % error)
 
 
 def _create_pr_from_bytes(client: forge.Forge, base_short: str, branch: str, title: str,
                           body_bytes: bytes, labels: tuple, head_sha: str) -> forge.PullRequest:
-    fd, temp_path = tempfile.mkstemp(prefix="ahoo-body-", suffix=".md")
-    try:
-        os.chmod(temp_path, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(body_bytes)
-        pr = client.create_pr(base_short, branch, title, temp_path, labels=labels)
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(temp_path)
+    with _text_file(body_bytes) as path:
+        pr = client.create_pr(base_short, branch, title, path, labels=labels)
     if pr.head_sha and pr.head_sha != head_sha:
         raise DeliveryError("pr_state_invalid", "created PR #%d head %s != planned %s" % (pr.number, pr.head_sha[:12], head_sha[:12]))
     return pr
@@ -452,8 +454,7 @@ def _configure_auto_merge(repo: gitio.Repo, client: forge.Forge, pr_number: int,
             plan["overlaps"] = overlaps
             if overlapping:
                 raise DeliveryError("pr_overlap", overlapping[0] + "; auto-merge refused")
-        mode = client.enable_auto_merge(pr_number, plan["head_sha"])
-        return mode, check_names, None
+        return client.enable_auto_merge(pr_number, plan["head_sha"]), check_names, None
     except SwarmError as error:
         say("ahoo-swarm: note: push succeeded but auto-merge stayed OFF on PR #%d: %s" % (pr_number, error))
         return "auto_merge_failed", check_names, str(error)
@@ -493,12 +494,36 @@ def _check_expected(req: ShipRequest, saved: dict | None, live: dict) -> None:
         raise DeliveryError("plan_drift", "plan inputs drifted (%s); re-plan before shipping" % ", ".join(changed))
 
 
-def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest,
-                 adapter: forge.Forge | None = None) -> tuple:
+class _TooLate(BaseException):
+    """The time of the sync is over. A SwarmError would be taken for what the forge says about one PR, and the next one be asked about."""
+
+
+def _too_late(*_) -> None:
+    raise _TooLate("no answer within %d seconds" % SYNC_SECONDS)
+
+
+def _sync_outcomes(repo: gitio.Repo, store: receipts.Store, settings: dict, adapter: forge.Forge | None) -> None:
+    """Learn what became of the PRs that were shipped before. This one is out and has its receipt, so a failure here is told, and no more."""
+    if os.environ.get("AHOO_SWARM_SKIP_POST_SHIP_SYNC") == "1":
+        return
+    try:
+        before = signal.signal(signal.SIGALRM, _too_late)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, SYNC_SECONDS)
+            trouble = "; ".join(outcome.sync_outcomes(repo, store, adapter, settings.get("host_aliases"))["errors"][:3])
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before or signal.SIG_DFL)
+    except (Exception, KeyboardInterrupt, _TooLate) as error:
+        trouble = str(error) or type(error).__name__
+    if trouble:
+        say("ahoo-swarm: note: the PR is shipped, but its outcome sync is not complete (%s); run swarm.py outcome sync later" % trouble)
+
+
+def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: ShipRequest, adapter: forge.Forge | None = None) -> tuple:
     """Check everything, push once, create/update PR, and write an immutable `shipped` receipt. Only --expect-plan needs a saved plan."""
     live_plan, saved, subject, client, existing, base_short, raw_push_url, title, body_bytes = _evaluate_plan(
-        repo, store, settings, req, adapter, direct=req.expect_plan is None,
-    )
+        repo, store, settings, req, adapter, direct=req.expect_plan is None)
     _check_expected(req, saved, live_plan)
     auto_disabled = _disable_auto_if_active(client, existing)
     try:
@@ -511,23 +536,16 @@ def execute_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req: S
     pr = _sync_pr_after_push(client, base_short, title, live_plan, body_bytes)
     merge_mode, required_checks, auto_err = _configure_auto_merge(repo, client, pr.number, base_short, live_plan, subject.data)
     key = (live_plan["forge"], live_plan["forge_repo"], pr.number)
-    prior_ships = [r for r in outcome.load_delivery(store).of("shipped")
-                   if (r["body"]["forge"], r["body"]["forge_repo"], r["body"]["pr_number"]) == key]
-    body = {
-        "forge": live_plan["forge"], "forge_repo": live_plan["forge_repo"], "pr_number": pr.number, "pr_url": pr.url,
-        "pr_action": live_plan["pr_action"], "branch": live_plan["branch"], "target_ref": live_plan["target_ref"],
-        "target_tip": live_plan["target_tip"], "head_sha": live_plan["head_sha"], "head_tree": live_plan["head_tree"],
-        "prev_remote_sha": live_plan["expected_old_remote_sha"], "force_rewrite": live_plan["force_rewrite"],
-        "merge_mode": merge_mode, "required_checks": required_checks, "effective_risk": live_plan["effective_risk"],
-        "review_receipt_ids": live_plan["review_receipt_ids"], "gate_receipt_ids": live_plan["gate_receipt_ids"],
-        "waiver_ids": live_plan["waiver_ids"], "plan_digest": live_plan["plan_digest"], "first_ship": not prior_ships,
-        "overlap_count": sum(1 for item in live_plan["overlaps"] if not item.get("stacked")),
-        "overlap_waived": bool(live_plan["overlap_waived"]),
-    }
+    body = dict(
+        {name: live_plan[name] for name in SHIPPED_KEYS}, pr_number=pr.number, pr_url=pr.url, prev_remote_sha=live_plan["expected_old_remote_sha"],
+        merge_mode=merge_mode, required_checks=required_checks, overlap_count=sum(1 for item in live_plan["overlaps"] if not item.get("stacked")),
+        first_ship=all(outcome._pr_key(shipped) != key for shipped in outcome.load_delivery(store).of("shipped")),
+    )
     receipt_path = outcome.append_delivery(store, "shipped", subject.data, body)
     if saved is not None:
         with contextlib.suppress(OSError, SwarmError):
             os.unlink(os.path.join(_plans_dir(store), saved["plan_digest"] + ".json"))
+    _sync_outcomes(repo, store, settings, adapter)
     if auto_err:
         raise DeliveryError("pr_state_invalid", "pushed PR #%d but auto-merge failed: %s" % (pr.number, auto_err), receipt=receipt_path)
     return body, receipt_path

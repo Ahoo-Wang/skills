@@ -83,15 +83,20 @@ Before dispatching any lane:
      the report finds the export, so reports of several lanes cannot be mixed up.
 - **Parallel verification on one frozen commit:** run CLI `review`, `gate`, and the air-gapped `blind-critic`
   simultaneously. Merge findings by union before committing any fix.
-- **After a fix:** run `swarm.py review --author <family> --delta` alongside a fresh `blind-critic` or
-  `--backend codex --delta`. On high risk clean CLI delta runs can settle Claude's first vote, Codex's second vote, or
-  both together up to 400 changed production or risk-ruled lines per family
-  ([conditions](../cross-review/references/high-risk.md#when-a-delta-run-is-enough)); on routine risk run the blind
-  `review` too. `medium` findings that are only `suspected` are advice, and do not hold a lane.
-- **Waivers across lanes:** each lane runs its own `swarm.py waive`, alone in one command, from its worktree or with
-  `-C /abs/worktree`. Antigravity asks the user, and that one answer counts: do not ask in the chat as well. The yes is for that
-  command in that directory, once, within one hour. What other lanes run does not end it, so none has to wait. After a no,
-  no lane runs that command in any other way.
+- **After a fix:** run `swarm.py review --author <family> --delta` by the family that raised the finding: a `critical` or
+  `high` one is closed by that family, or by two others together, and by nobody while one says `open` of the same tree
+  ([who closes what](../cross-review/references/high-risk.md#findings-that-stay-open)). Run a fresh blind review beside it.
+  On high risk a clean CLI delta run can be the vote of its own family up to 400 changed production or risk-ruled lines; both
+  votes together only up to 10 ([conditions](../cross-review/references/high-risk.md#when-a-delta-run-is-enough)). `medium`
+  findings that are only `suspected` are advice, and do not hold a lane.
+- **Who approves:** a family that wrote no part of the change. What `implement` wrote counts as `claude`, and what a Gemini
+  worker wrote needs `--author gemini` and Codex as the second family, not a critic on Gemini.
+- **Growing fixes:** from the second round on, a fix of more than 100 net production lines, or with a new parser or table of
+  options, gets `redesign_required` from the reviewers. Stop that lane and take `architect --mode rework`, not a third patch.
+- **Waivers across lanes:** each lane runs its own `swarm.py waive`, alone in one command with every word written out, from
+  its worktree or with `-C /abs/worktree`. Antigravity asks the user before it begins, and that one answer counts: do not ask
+  in the chat as well. The question leaves no file, so lanes never get in each other's way. After a no, no lane runs that
+  command in any other way.
 
 ## 5. Cross-swarm protocol (exactly 3 signals)
 

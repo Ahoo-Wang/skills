@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, repos, risk, schema, view, work_ops
 from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from ahoo_swarm.base import CLI_DIR, PLUGIN_DIR, SwarmError, parse_json, say, sha256
-from ahoo_swarm.receipts import CLI_SLACK_NS, Store, with_earlier_states
+from ahoo_swarm.receipts import CLI_SLACK_NS, CLOSING_RULES, Store, is_unsound, with_earlier_states
 
 HOST_SECONDS = 30 * 60
 MAX_INPUT = 1024 * 1024
@@ -51,6 +51,8 @@ class Place:
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
+        now.impl_links = work_ops.load_impl_links(self.store)
+        now.landed_ns = _landed_ns(self.repo, now)
         _compare(self.repo, now)  # another run may have become the one that counts since the first look
         return now
 
@@ -63,15 +65,25 @@ def _new_modules(repo: gitio.Repo, subject: gitio.Subject) -> frozenset:
     return frozenset({risk.unit_of(p) for p in added} - base_units)
 
 
+def _landed_ns(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{path: when the last receipt was written about work with it that the target has by now}, on whatever branch that was. Git is asked only
+    for the files of `implement` runs of this checkout from before there were links: of any other one the branch is known."""
+    wrote = {path for _, paths, is_linked in policy.Lineage(situation).runs_here() if not is_linked for path in paths}
+    about = [(r, wrote.intersection(change["path"] for change in r["subject"]["changed"])) for r in situation.receipts if wrote and r["subject"]]
+    landed = gitio.delivered(repo.root, situation.subject, [r for r, shared in about if shared])
+    return {path: r["created_ns"] for r, shared in about if r["id"] in landed for path in shared}  # they stand in the order of their writing
+
+
 def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> dict:
     """{family: (id of the blind review that its delta run may build on, lines changed since)}. Production counts, and whatever a rule of
-    risk.py names. A family without such a review is not there, nor one for which that cannot be counted in lines: a submodule is one line
-    wherever it lies. The two trees are compared: an amend may have left nothing else of the old state."""
+    risk.py or of the repository names. A family without such a review is not there, nor one for which that cannot be counted in lines: a
+    submodule is one line wherever it lies. The two trees are compared: an amend may have left nothing else of the old state."""
     line, found = policy.Lineage(situation), {}
     for family in policy.DELTA_EVIDENCE:
         anchor = line.blind_anchor(family)
         since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
-        counted = [c for c in since or () if risk.is_production(c.path) or risk.is_ruled(c.path) or SUBMODULE in (c.old_mode, c.new_mode)]
+        counted = [c for c in since or () if risk.is_production(c.path) or risk.is_ruled(c.path, situation.high_risk_paths)
+                   or SUBMODULE in (c.old_mode, c.new_mode)]
         if since is not None and not any(c.binary or SUBMODULE in (c.old_mode, c.new_mode) for c in counted):
             found[family] = anchor["id"], sum(c.added + c.deleted for c in counted)
     return found
@@ -107,11 +119,14 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         floor=risk.diff_risk_floor(stats, declared.high_risk_paths),
         declared=declared_risk, gates=declared.gates, config_oid=declared.oid,
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
-        codex_enabled=settings["codex"]["enabled"], delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
-        change_stats=stats, new_modules=new_mods,
+        codex_enabled=settings["codex"]["enabled"] and proc.find_binary("codex") is not None,
+        worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16],
+        delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
+        impl_links=work_ops.load_impl_links(store), change_stats=stats, new_modules=new_mods,
         non_default_target=default_ref if default_ref and default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
     )
+    now.landed_ns = _landed_ns(repo, now)
     _compare(repo, now)
     return now
 
@@ -191,7 +206,7 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
     deadline = base.now_ns() + seconds * 10**9 + (CLI_SLACK_NS if source == "cli" else 0)
     digests = {name: sha256(data) for name, data in order.inputs.items()}
     if order.mode == "delta":
-        digests[policy.DELTA_PROMPT] = sha256(_template("delta.md"))
+        digests.update({policy.DELTA_PROMPT: sha256(_template("delta.md")), CLOSING_RULES: sha256(CLOSING_RULES.encode("ascii"))})
     return {
         "source": source, "mode": order.mode, "backend": "host" if source == "host" else order.backend,
         "destination": destination, "authors": order.authors, "declared_risk": place.situation.declared or "routine",
@@ -202,10 +217,13 @@ def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, s
 
 
 def _admission(place: Place, body: dict):
-    """The same checks once more below the lock: another run may have raised the risk by now."""
+    """The same checks once more below the lock: another run may have raised the risk by now. That Claude wrote at the change by `implement` is
+    told by the branch, so the receipt says it too: the commit may be looked at under another name, or without one, next time."""
     def check(ledger):
         backend = body["backend"] if body["source"] == "cli" else None
         body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"])
+        if "claude" in policy.Lineage(place.situation).authors - set(body["authors"]):
+            body["authors"] = [*body["authors"], "claude"]
         if body["source"] == "cli":
             policy.check_not_revoked(ledger.receipts, body["backend"])
 
@@ -227,6 +245,30 @@ def _repository_path(path: str, known: set) -> str:
     path = path[2:] if path.startswith("./") else path
     inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
     return inner if path not in known and inner in known else path
+
+
+def _by_nfc(known: set) -> dict:
+    """{the usual spelling: the changed files that have it in any normalization}"""
+    found: dict = {}
+    for path in known:
+        found.setdefault(unicodedata.normalize("NFC", path), []).append(path)
+    return found
+
+
+def _meant(name: str, known: set, by_nfc: dict) -> set:
+    """The changed files that a name may stand for: the one that is spelled just so, or else each that differs from it in normalization
+    alone. Then nothing says either whether a files/ in front is that of the snapshot, so both readings count."""
+    path = _repository_path(name, known)
+    if path in known:
+        return {path}
+    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
+    return {match for spelling in (path, inner) for match in by_nfc.get(unicodedata.normalize("NFC", spelling), ())}
+
+
+def _file_of(name: str, known: set, by_nfc: dict) -> str:
+    """The file of a finding as git spells it, or as it was given when it is none of the changed ones, or could be several."""
+    meant = _meant(name, known, by_nfc)
+    return meant.pop() if len(meant) == 1 else _repository_path(name, known)
 
 
 def _blocks(finding: dict) -> bool:
@@ -253,7 +295,8 @@ def _settle_outcome(verdict: str, findings: list, holds: bool) -> str:
 
 def settle(report: dict, run_id: str, prior_uids: tuple, paths: set) -> tuple:
     """(outcome, report, finding_index): what a report of the right form comes to. SwarmError when it contradicts itself."""
-    findings = [dict(finding, file=_repository_path(finding["file"], paths)) for finding in report["findings"]]
+    by_nfc = _by_nfc(paths)
+    findings = [dict(finding, file=_file_of(finding["file"], paths, by_nfc)) for finding in report["findings"]]
     if len({finding["id"] for finding in findings}) != len(findings):
         raise SwarmError("schema_invalid", "two findings have the same id")
     said = [entry["uid"] for entry in report["prior_dispositions"]]
@@ -302,6 +345,8 @@ def _finish(store: Store, subject: dict, body: dict, problems: list, check=None)
     done = Done("recorded" if recorded else body["outcome"], path, body, len(policy.gaps_of(body)))
     if done.outcome == "approved" and done.coverage_gaps:
         say("ahoo-swarm: warning: approved with %d material coverage gap(s); verify will hold until resolved or waived" % done.coverage_gaps)
+    if body["mode"] == "delta" and is_unsound(body):
+        say("ahoo-swarm: warning: REVIEW_UNSOUND: this run left out something material, so it closes no critical or high finding")
     return done
 
 
@@ -378,6 +423,8 @@ def _note_replacements(order: Order, backend, seen: backends.ReadResult, family:
         say("ahoo-swarm: warning: %s answered in place of a %s model, so what it found counts, but it gives no vote" % (seen.model, backend.family))
     if order.effort and seen.effort and seen.effort != order.effort and not order.effort_chosen:
         say("ahoo-swarm: note: the reviewer ran with effort %s, not with the default %s" % (seen.effort, order.effort))
+    if backend.family == "claude" and any(code == "refused_by_model" for code, _ in seen.problems):
+        say("ahoo-swarm: note: Claude refused this tree, which uses up no run; on high risk a blind review by Codex and one by the host may stand for it")
 
 
 def _launch(place: Place, order: Order, backend, request: backends.RunRequest, spec, index: backends.ViewIndex, run_id: str) -> Done:
@@ -537,24 +584,11 @@ def host_family(given: str | None, usual: str, model: str | None) -> str:
     return given or usual
 
 
-def _meant(name: str, known: set, by_nfc: dict) -> set:
-    """The changed files that a name may stand for: the one that is spelled just so, or else each that differs from it in normalization
-    alone. Then nothing says either whether a files/ in front is that of the snapshot, so both readings count."""
-    path = _repository_path(name, known)
-    if path in known:
-        return {path}
-    inner = path.partition("/")[2] if path.startswith(("files/", "base/")) else path
-    return {match for spelling in (path, inner) for match in by_nfc.get(unicodedata.normalize("NFC", spelling), ())}
-
-
 def _named_files(report: dict, known: set) -> set:
     """The changed files that a report names, as git spells them: two that only look the same are two. A name that fits none of them, or
     more than one, is refused before anything is recorded, so that a slip does not use up the run. Only such names are told: whoever hears
     what else is missing could add it without having read it."""
-    by_nfc: dict = {}
-    for path in known:
-        by_nfc.setdefault(unicodedata.normalize("NFC", path), []).append(path)
-    resolved, unknown, ambiguous, wrong = set(), set(), set(), []
+    by_nfc, resolved, unknown, ambiguous, wrong = _by_nfc(known), set(), set(), set(), []
     for name in report["reviewed_files"]:
         meant = _meant(name, known, by_nfc)
         if len(meant) == 1:

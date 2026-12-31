@@ -366,6 +366,16 @@ def load_design_links(store: receipts.Store) -> list:
     return _load_json_dir(os.path.join(store.folder, "design-links"))
 
 
+def save_impl_link(store: receipts.Store, run_id: str, branch: str | None, worktree_id: str, created_ns: int) -> str:
+    """For which branch an `implement` run writes, which its receipt has no place for."""
+    return _write_sidecar(store, "impl-links", run_id + ".json", {
+        "schema_version": 1, "run_id": run_id, "branch": branch, "worktree_id": worktree_id, "created_ns": created_ns})
+
+
+def load_impl_links(store: receipts.Store) -> list:
+    return _load_json_dir(os.path.join(store.folder, "impl-links"))
+
+
 def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tuple:
     """(design links, when the last receipt was written about work of this branch that the target has by now): a design from before
     that moment was for that work. Of `now` only branch and target_tip count, so a change that is not made yet is told the same."""

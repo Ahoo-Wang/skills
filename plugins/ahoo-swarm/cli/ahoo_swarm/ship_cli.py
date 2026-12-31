@@ -1,15 +1,15 @@
 from __future__ import annotations
-# Delivery, outcome, migration, and retro subcommands registered into the unified `cli/swarm.py` entrypoint.
+# Delivery, outcome, and retro subcommands registered into the unified `cli/swarm.py` entrypoint.
 
 import json
 import math
 import os
 
-from ahoo_swarm import config, gitio, migrate, outcome, retro, risk, ship, ship_scan, status
+from ahoo_swarm import config, gitio, outcome, retro, risk, ship, ship_scan, status
 from ahoo_swarm.base import SwarmError, printable, say
 from ahoo_swarm.receipts import Store
 
-COMMANDS = ("status", "scan", "ship", "outcome", "migrate", "retro")
+COMMANDS = ("status", "scan", "ship", "outcome", "retro")
 
 
 def configure_parsers(parsers: dict) -> None:
@@ -40,10 +40,6 @@ def configure_parsers(parsers: dict) -> None:
     out("--no-escaped-defect", action="store_true", help="explicitly mark no escaped defect on this PR")
     out("--root-cause", metavar="TEXT", help="root cause note for outcome record")
     out("--note", metavar="TEXT", help="freeform note for outcome record")
-    mig = parsers["migrate"].add_argument
-    mig("--apply", action="store_true", help="apply safe migration (requires confirmation)")
-    mig("--remove-collab", action="store_true", help="also back up and remove legacy .git/collab")
-    mig("--force-remove-collab", action="store_true", help="allow removing .git/collab even with open findings")
     ret = parsers["retro"].add_argument
     ret("--global", dest="all_repos", action="store_true", help="aggregate across all repositories in state dir")
     ret("--since", type=float, metavar="DAYS", help="restrict metrics to the last DAYS days")
@@ -51,6 +47,7 @@ def configure_parsers(parsers: dict) -> None:
     ret("--strict", action="store_true", help="exit 20 if any safety or operational anomaly is detected")
     ret("--compare-versions", nargs=2, metavar=("OLD", "NEW"), help="compare two cli_version cohorts side-by-side")
     ret("--include-local", action="store_true", help="include originless/* and local/* temporary stores")
+    ret("--redact", action="store_true", help="hash the repositories of sync.open_prs and hide its texts and paths for safe patrol output")
 
 
 def _place() -> tuple:
@@ -131,7 +128,7 @@ def _cmd_outcome(args) -> tuple:
         else:
             rows = ["outcome sync: synced=%d already_terminal=%d still_open=%d errors=%d" % (
                 result["synced"], result["already_terminal"], result["still_open"], len(result["errors"]))]
-            rows += ["error: " + err for err in result["errors"]]
+            rows += ["note:  " + note for note in result["notes"]] + ["error: " + err for err in result["errors"]]
             _show("\n".join(rows))
         return "ok", result["receipts"][-1] if result["receipts"] else None, None
     if args.pr is None:
@@ -146,20 +143,6 @@ def _cmd_outcome(args) -> tuple:
     else:
         _show("outcome recorded: PR #%d -> %s" % (args.pr, path))
     return "recorded", path, None
-
-
-def _cmd_migrate(args) -> tuple:
-    repo, store, _ = _place()
-    if args.apply:
-        result = migrate.apply_migration(repo, store, args.argv, remove_collab=args.remove_collab,
-                                         force_remove_collab=args.force_remove_collab)
-    else:
-        result = migrate.inspect_repo(repo)
-    if args.json:
-        _print_json(result)
-    else:
-        _show(migrate.render(result, applied=args.apply))
-    return "applied" if args.apply else "ok", None, None
 
 
 def _cmd_status(args) -> tuple:
@@ -182,6 +165,8 @@ def _cmd_retro(args) -> tuple:
         include_local=args.include_local,
     )
     report = retro.evaluate(os.getcwd(), settings, opts)
+    if args.redact and report["sync"]:
+        report["sync"] = status.redact_sync(report["sync"])
     if args.json:
         _print_json(report)
     else:
@@ -193,5 +178,5 @@ def _cmd_retro(args) -> tuple:
 
 
 RUN = {
-    "status": _cmd_status, "scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "migrate": _cmd_migrate, "retro": _cmd_retro,
+    "status": _cmd_status, "scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "retro": _cmd_retro,
 }

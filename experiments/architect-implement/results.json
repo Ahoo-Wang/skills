@@ -19,5 +19,12 @@
     "change": "owner",
     "why": "Zero-config architect-implement for ahoo-swarm v2: implement signs in as the user's own Claude Code does, and a gitignored .env in the worktree no longer stops it, because the secret scan covers what goes along. Rules removed on purpose: config_missing, consent_required, auth_required and routing_conflict in the exit-code table together with the consent step; consent_revoked takes their place for an explicit no from before.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "2f81716aeea1",
+    "change": "owner",
+    "why": "Non-author review in architect-implement for ahoo-swarm v2: what implement wrote counts as written by claude, also when --author does not say so, so the handoff to cross-review names the blind approval of another family that a routine change then needs.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

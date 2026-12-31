@@ -1,7 +1,11 @@
 import sys; sys.dont_write_bytecode = True
+import contextlib
+import io
 import json
 import os
+import signal
 import subprocess
+import time
 import unittest
 from unittest import mock
 
@@ -554,34 +558,139 @@ class ShipTests(ShipRepoCase):
         self.assertEqual(plan.code, 0, str(plan))
         self.assertEqual(plan.result()["effective_risk"], "routine")
 
-    def test_active_legacy_pre_push_hook_blocked_upfront_and_reported_by_doctor(self):
-        from ahoo_swarm import forge
+    GATE = "#!/bin/sh\n# ahoo-claude-swarm pre-push gate v1\nexit 1\n"
+
+    def test_the_gate_of_the_plugin_before_this_one_holds_it_and_stays_where_it_is(self):
+        """The user is told where it is and what to do about it, and gets no line that deletes it: it may have checks of their own."""
         self.approve_head()
-        hook = os.path.join(self.repo, ".git", "hooks", "pre-push")
-        os.makedirs(os.path.dirname(hook), exist_ok=True)
-        with open(hook, "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\n" + forge.LEGACY_HOOK_MARKER + "\nexit 1\n")
-        os.chmod(hook, 0o755)
+        hooks = os.path.join(self.repo, ".git", "hooks")
+        hook, chained = os.path.join(hooks, "pre-push"), os.path.join(hooks, "pre-push.ahoo-chained")
         head = self._git(self.repo, "rev-parse", "HEAD")
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
-        held = self.run_ship("ship", "--base", "main", "--title", "T", "--body-file", self.body_file,
-                             forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
-        self.assertEqual(held.code, 20)
-        self.assertEqual(held.error, "legacy_hook_active")
-        self.assertIn("migrate", held.err)
-        doc = self.run_ship("doctor", "--json")
-        self.assertIn("legacy_hook", doc.result())
-        self.assertIn("migrate", doc.result()["legacy_hook"])
+        args = ("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file)
+        more = {"forge_dir": fdir, "extra_env": {"AHOO_SWARM_FORGE": "github"}}
+        self.put(hook, self.GATE, 0o755)
+        for has_chained, then in ((False, "remove that file"), (True, "put your own hook from before back in its place: " + chained)):
+            if has_chained:
+                self.put(chained, "#!/bin/sh\nexit 0\n", 0o755)
+            before = sup.tree_hash(hooks)
+            for given in (args, tuple(word for word in args if word != "--plan")):
+                held = self.run_ship(*given, **more)
+                self.assertEqual((held.code, held.error, held.done["outcome"]), (20, "legacy_hook_active", "held"), str(held))
+                self.assertIn("\ncat %s\nKeep a copy elsewhere if it has checks of your own. Then %s, and ship again" % (hook, then), held.err)
+                self.assertNotRegex(held.err, r"\b(?:rm|mv) ")
+            self.assertEqual(sup.tree_hash(hooks), before)
+            self.assertEqual(self._git(self.remote, "for-each-ref", "refs/heads/feat/x"), "")
+        os.replace(chained, hook)  # what the user does then
+        self.assertEqual(self.run_ship(*args, **more).code, 0, "whatever else is in a hook is no business of ours")
+        self.assertEqual(self.run_ship("migrate").error, "usage", "nothing here changes a hook of git")
 
-        # Inert .husky/pre-push delegate without an active common hook must NOT block ship!
-        os.unlink(hook)
-        self.commit("add husky delegate", {".husky/pre-push": "#!/bin/sh\n" + forge.LEGACY_HOOK_DELEGATE + "\n"})
-        self.approve_head(high_risk=True, with_gate=False)
-        head2 = self._git(self.repo, "rev-parse", "HEAD")
-        fdir2 = install_fake_forge(self, self._gh_rules(head2), tools=("gh",))
-        ok = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
-                           "--json", forge_dir=fdir2, extra_env={"AHOO_SWARM_FORGE": "github"})
-        self.assertEqual(ok.code, 0, str(ok))
+    def test_only_the_hook_that_git_would_run_holds_it(self):
+        self.approve_head()
+        hook, elsewhere = os.path.join(self.repo, ".git", "hooks", "pre-push"), os.path.join(self.tmp, "my hooks")
+        fdir = install_fake_forge(self, self._gh_rules(self._git(self.repo, "rev-parse", "HEAD")), tools=("gh",))
+        settings = self.put("gitconfig", "[core]\n\thooksPath = %s\n" % elsewhere)
+
+        def plan(**env):
+            ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                                forge_dir=fdir, extra_env=dict(env, AHOO_SWARM_FORGE="github"))
+            self.assertIn((ran.code, ran.error), ((0, None), (20, "legacy_hook_active")), str(ran))
+            return ran
+
+        self.put(hook, self.GATE, 0o644)
+        self.assertEqual(plan().code, 0, "one that is not executable")
+        os.chmod(hook, 0o755)
+        self.assertEqual(plan().code, 20)
+        self.assertEqual(plan(GIT_CONFIG_GLOBAL=settings).code, 0, "the user has them in another folder")
+        self._git(self.repo, "config", "core.hooksPath", elsewhere)
+        self.assertEqual(plan().code, 0, "and so has the repository")
+        other = self.put(os.path.join(elsewhere, "pre-push"), self.GATE, 0o755)
+        self.assertIn("\ncat '%s'\n" % other, plan().err)
+        os.unlink(other)
+        os.mkdir(other)
+        self.assertEqual(plan().code, 0, "a folder is no hook")
+
+    # The line that the plugin before this one gave for a hook that git takes from elsewhere: it runs the one of the repository.
+    DELEGATE = '#!/bin/sh\nh=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?\nexit 0\n'
+
+    def test_a_shared_hook_that_runs_the_gate_of_the_repository_holds_it_too(self):
+        """Git runs the shared one, and that runs the gate, so the push would be refused all the same. Both are named, and both stay."""
+        self.approve_head()
+        hooks, elsewhere = os.path.join(self.repo, ".git", "hooks"), os.path.join(self.tmp, "my hooks")
+        gate, active = os.path.join(hooks, "pre-push"), os.path.join(elsewhere, "pre-push")
+        fdir = install_fake_forge(self, self._gh_rules(self._git(self.repo, "rev-parse", "HEAD")), tools=("gh",))
+        self._git(self.repo, "config", "core.hooksPath", elsewhere)
+
+        def plan():
+            before = sup.tree_hash(hooks, elsewhere)
+            ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file,
+                                forge_dir=fdir, extra_env={"AHOO_SWARM_FORGE": "github"})
+            self.assertIn((ran.code, ran.error), ((0, None), (20, "legacy_hook_active")), str(ran))
+            self.assertEqual(sup.tree_hash(hooks, elsewhere), before, "nothing here changes a hook")
+            return ran
+
+        self.put(active, self.DELEGATE, 0o755)
+        self.put(gate, self.GATE, 0o755)
+        held = plan()
+        self.assertEqual(held.code, 20)
+        self.assertIn("is still active, because '%s' calls it. Look at it first:\ncat %s\n" % (active, gate), held.err)
+        self.assertIn("Then remove that file, and ship again", held.err)
+        self.assertNotRegex(held.err, r"\b(?:rm|mv) ")
+        chained = self.put(gate + ".ahoo-chained", "#!/bin/sh\nexit 0\n", 0o755)
+        self.assertIn("put your own hook from before back in its place: %s, and ship again" % chained, plan().err)
+
+        os.chmod(gate, 0o644)
+        self.assertEqual(plan().code, 0, "the line does not run one that is not executable")
+        self.put(gate, "#!/bin/sh\nexit 0\n", 0o755)
+        self.assertEqual(plan().code, 0, "one of the user")
+        os.unlink(gate)
+        os.mkdir(gate)
+        self.assertEqual(plan().code, 0, "a folder is no hook")
+        os.rmdir(gate)
+        self.assertEqual(plan().code, 0, "the line does nothing where the gate is not")
+
+        self.put(gate, self.GATE, 0o755)
+        self.put(active, "#!/bin/sh\necho checked\n", 0o755)
+        self.assertEqual(plan().code, 0, "a shared hook that has nothing to do with it, so nobody runs the gate")
+        self.put(active, self.DELEGATE, 0o644)
+        self.assertEqual(plan().code, 0, "git does not run this one")
+
+    def ship_beside(self, view, **extra_env):
+        """Ship PR 42 when PR 7 was shipped before, of which the forge says this now. (what came of it, what is known of PR 7 then)"""
+        self.approve_head()
+        repo, store = self.store()
+        head = self._git(self.repo, "rev-parse", "HEAD")
+        subject = gitio.load_subject(repo, "main").data
+        outcome.append_delivery(store, "shipped", subject, {
+            "forge": "github", "forge_repo": "org/app", "pr_number": 7, "pr_url": "https://github.com/org/app/pull/7", "pr_action": "create",
+            "branch": "feat/w", "target_ref": subject["target_ref"], "target_tip": subject["target_tip"], "head_sha": head,
+            "head_tree": subject["head_tree"], "prev_remote_sha": "", "force_rewrite": False, "merge_mode": "open_manual", "required_checks": [],
+            "effective_risk": "routine", "review_receipt_ids": [], "gate_receipt_ids": [], "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True})
+        fdir = install_fake_forge(self, [{"tool": "gh", "prefix": ["pr", "view", "7"], **view}, *self._gh_rules(head)], tools=("gh",))
+        ran = self.run_ship("ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json", forge_dir=fdir,
+                            extra_env=dict({"AHOO_SWARM_FORGE": "github"}, **extra_env))
+        self.assertEqual((ran.code, ran.done["outcome"], ran.result()["pr_number"]), (0, "shipped", 42), str(ran))
+        ledger = outcome.load_delivery(store)
+        self.assertEqual((ledger.corrupt, [r["body"]["pr_number"] for r in ledger.of("shipped")]), ([], [7, 42]))
+        self.assertTrue(ran.done["receipt"].endswith(ledger.of("shipped")[-1]["id"] + ".json"), "the receipt is that of the delivery")
+        asked = [call["argv"][2] for call in read_calls(fdir) if call["argv"][:2] == ["pr", "view"] and "statusCheckRollup" in call["argv"][-1]]
+        return ran, [(r["body"]["pr_number"], r["body"]["terminal_state"]) for r in ledger.of("outcome")], asked
+
+    def test_a_delivery_learns_what_became_of_those_before(self):
+        ran, known, asked = self.ship_beside({"stdout": {
+            "number": 7, "state": "MERGED", "headRefOid": "a" * 40, "mergedAt": "2026-12-30T05:00:00Z", "commits": [], "statusCheckRollup": []}})
+        self.assertEqual((known, asked), ([(7, "merged")], ["7", "42"]))
+        self.assertNotIn("outcome sync", ran.err)
+
+    def test_a_forge_that_does_not_say_so_is_no_failure_of_the_delivery(self):
+        ran, known, _ = self.ship_beside({"exit": 1, "stderr": "HTTP 502"})
+        self.assertEqual(known, [])
+        self.assertIn("note: the PR is shipped, but its outcome sync is not complete (PR #7 (github): gh pr view failed", ran.err)
+
+    def test_the_user_can_do_without(self):
+        ran, known, asked = self.ship_beside({"exit": 1}, AHOO_SWARM_SKIP_POST_SHIP_SYNC="1")
+        self.assertEqual((known, asked), ([], []))
+        self.assertNotIn("outcome sync", ran.err)
 
     def test_durable_write_replace_and_idempotent_create_plan(self):
         folder = os.path.join(self.tmp, "dw")
@@ -952,6 +1061,33 @@ class OneStepTests(ShipRepoCase):
         self.assertEqual(plan_calls[0], 2)
         shipped = outcome.load_delivery(store).of("shipped")[-1]["body"]
         self.assertEqual((shipped["merge_mode"], shipped["overlap_count"]), ("auto_merge_failed", 1))
+
+    # What it learns afterwards
+
+    def test_whatever_happens_in_the_sync_the_pr_is_shipped(self):
+        """Also when it takes for ever. Nothing of it is left over then: neither the timer nor what it does."""
+        def slow(*_):
+            try:
+                time.sleep(30)
+            except Exception:  # as somebody on the way might do, who takes it for a failure of one PR
+                time.sleep(30)
+
+        def broken(error):
+            def sync(*_):
+                raise error
+            return sync
+
+        for sync, said in ((slow, "no answer within 0 seconds"), (broken(ValueError("a surprise")), "a surprise"), (broken(KeyboardInterrupt()), "KeyboardInterrupt"),
+                           (broken(base.SwarmError("backend_missing", "gh CLI not found")), "gh CLI not found")):
+            err, began, before = io.StringIO(), time.monotonic(), signal.getsignal(signal.SIGALRM)
+            with self.subTest(said), mock.patch.object(outcome, "sync_outcomes", sync), mock.patch.object(ship, "SYNC_SECONDS", 0.2), \
+                    contextlib.redirect_stderr(err):
+                body, path = ship.execute_plan(*self.call(title="T", body="b"))
+            self.assertLess(time.monotonic() - began, 20)
+            self.assertEqual((body["pr_number"], os.path.basename(path)), (42, outcome._file_name(self.deliveries()[-1])))
+            self.assertIn("note: the PR is shipped, but its outcome sync is not complete (%s)" % said, err.getvalue())
+            self.assertEqual((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), (before, (0.0, 0.0)))
+        self.assertEqual(ship.SYNC_SECONDS, 15.0)
 
     # What a PR says
 

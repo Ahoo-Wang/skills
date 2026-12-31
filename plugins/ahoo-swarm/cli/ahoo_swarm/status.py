@@ -23,14 +23,8 @@ def _ahead_count(root: str, target_tip: str, head_sha: str) -> int:
     return int(out) if out.isdigit() else 0
 
 
-def _blocking_trees(line: policy.Lineage) -> int:
-    return len({r["subject"]["head_tree"] for r in line.reviews if any(f["blocking"] for f in r["body"]["finding_index"])})
-
-
 def _armed_main_broken(ledger: receipts.Ledger) -> list:
-    latest = {}
-    for rec in ledger.of("main_broken"):
-        latest[rec["body"]["target_ref"]] = rec
+    latest = {rec["body"]["target_ref"]: rec for rec in ledger.of("main_broken")}
     return [
         {"target_ref": ref, "reason": rec["body"]["reason"], "created_ns": rec["created_ns"]}
         for ref, rec in sorted(latest.items())
@@ -71,8 +65,9 @@ def _classify_locks(store: receipts.Store, corrupt: list) -> tuple:
     """(locks, work-runs, the names of the locks that are held). What nobody can read among the work-runs goes to `corrupt`. The lock of a
     worktree stays when nobody holds it, and is idle then; that of a run goes with it, so one that nobody holds was left by a crash."""
     locks: dict = {"active": [], "idle": [], "stale": []}
-    for entry in receipts.run_locks(store.runs):
-        locks["active" if entry["active"] else "idle" if entry["name"].startswith("wt-") else "stale"].append(entry["name"])
+    for name in (name for name in receipts._listed(store.runs) if name.endswith(".lock")):
+        is_held = receipts._is_held(os.path.join(store.runs, name))
+        locks["active" if is_held else "idle" if name.startswith("wt-") else "stale"].append(name)
     active_set = set(locks["active"])
     active_wr, crashed_wr = [], []
     for rec in work_ops.load_work_runs(store, corrupt):
@@ -117,7 +112,7 @@ def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict,
     verdict = policy.evaluate(situation)
     line = policy.Lineage(situation)
     entry["holds"] = [{"code": h.code, "text": h.text} for h in verdict.holds]
-    entry["blocking_trees"] = _blocking_trees(line)
+    entry["blocking_trees"] = len(line.blocking_trees())
     entry["rework_limit"] = policy.REWORK_LIMIT + line.raises("rework_cap")
     entry["changed_paths"] = sorted({*entry["uncommitted"], *(c["path"] for c in subject.data["changed"])})
     return entry
@@ -177,6 +172,12 @@ def _redact_worktree(wt: dict) -> dict:
         holds=None if wt["holds"] is None else [{"code": h["code"], "text": REDACTED} for h in wt["holds"]],
         crashed_work_run=_redact_run(wt["crashed_work_run"]) if wt["crashed_work_run"] else None,
     )
+
+
+def redact_sync(sync: dict) -> dict:
+    """What a sync of outcomes says, with the same marks. Its receipts are paths, and how many there are stands beside them."""
+    prs = [(_mark("repo", rid), name, _mark("forge_repo", slug), number) for rid, name, slug, number in sync["open_prs"]]
+    return dict(sync, open_prs=prs, receipts=[], **{name: [REDACTED] * len(sync.get(name, ())) for name in ("errors", "notes")})
 
 
 def redact_report(report: dict) -> dict:

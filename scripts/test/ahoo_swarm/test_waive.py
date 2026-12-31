@@ -1,6 +1,5 @@
 import sys; sys.dont_write_bytecode = True
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -12,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, REPO_ID, RepoCase, TempCase, clean_env, finding, gap
+from _support import CLI, CONVERSATION, REASON, REPO_ID, RepoCase, TempCase, clean_env, environment, finding, gap, report, tree_hash
 
 from ahoo_swarm import cli, config, gitio, policy, receipts, review, waive
 from ahoo_swarm.base import SwarmError
@@ -21,132 +20,40 @@ ARGV = ["waive", "--hold", "review_missing", "--reason", REASON]
 WAIVE = ("waive", "--reason", REASON, "--hold")
 
 
-class Tickets(TempCase):
-    """What the hook leaves for the CLI when it has asked. What it makes of a command is in test_hook.py."""
+class Confirm(TempCase):
+    """Whose word it is: at a terminal that of whoever sits there, and else that of the user whom the hook of Antigravity has asked."""
 
-    OTHER = ["waive", "--hold", "run_cap", "--reason", REASON]
+    def confirm(self, answer, conversation):
+        """How it was confirmed, or the text of the refusal, when a terminal gives this answer (None for no terminal)."""
+        err, before = io.StringIO(), tree_hash(self.tmp)
+        with mock.patch.object(waive, "ask_terminal", return_value=answer) as terminal, environment(ANTIGRAVITY_CONVERSATION_ID=conversation), \
+                contextlib.redirect_stderr(err):
+            try:
+                said = waive.confirm(ARGV, "what it is about", self.tmp)
+            except SwarmError as error:
+                self.assertEqual(error.code, "confirmation_required")
+                return str(error)
+            finally:
+                self.assertEqual(tree_hash(self.tmp), before, "neither a ticket nor a lock")
+                self.assertEqual(terminal.called, not conversation, "nobody sits at the one that a conversation may give us")
+        self.assertEqual(list(said), ["method", "at_ns"])
+        self.assertLess(time.time_ns() - said["at_ns"], 60 * 10**9)
+        self.assertEqual("what it is about" in err.getvalue(), said["method"] == "hook", "at a terminal they have read it there")
+        return said["method"]
 
-    def setUp(self):
-        super().setUp()
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(self.tmp)
-        self.number = 0
+    def test_who_is_asked(self):
+        for answer, conversation, method in ((True, None, "tty"), (True, "conv-A", "hook"), (None, "conv-A", "hook"), (False, "conv-A", "hook")):
+            self.assertEqual(self.confirm(answer, conversation), method, (answer, conversation))
+        for answer, conversation, why in ((None, None, "nobody can be asked here"), (None, "", "nobody can be asked here"),
+                                          (False, None, "nobody confirmed it")):
+            said = self.confirm(answer, conversation)
+            self.assertIn(why, said, (answer, conversation))
+            self.assertIn(shlex.join(ARGV), said)
 
-    def ticket(self, argv=ARGV, cwd=None, age=0, mode=0o600, text=None, conv=None):
-        self.number += 1
-        call = "\0".join((os.path.realpath(cwd or self.tmp), *argv))
-        tag = hashlib.sha256(conv.encode()).hexdigest()[:12] if conv else "none"
-        name = "%s-%s-%016x.json" % (hashlib.sha256(call.encode()).hexdigest(), tag, self.number)
-        text = json.dumps({"schema_version": 1, "created_ns": time.time_ns() - age * 10**9}) if text is None else text
-        return self.put(os.path.join(self.state, "hook-asks", name), text, mode)
-
-    def left(self):
-        return sorted(os.path.join(self.state, "hook-asks", name) for name in os.listdir(os.path.join(self.state, "hook-asks")))
-
-    def test_it_is_good_for_one_call(self):
-        self.assertFalse(waive.use_ticket(ARGV))
-        self.ticket()
-        self.assertFalse(waive.use_ticket(ARGV + ["--gate", "unit"]))
-        self.assertFalse(waive.use_ticket(self.OTHER))
-        self.assertTrue(waive.use_ticket(ARGV))
-        self.assertFalse(waive.use_ticket(ARGV))
-        self.assertEqual(self.left(), [])
-
-    def test_only_one_of_two_gets_it(self):
-        look = waive._asked_at
-
-        def somebody_is_faster(path):
-            asked = look(path)
-            os.unlink(path)
-            return asked
-
-        self.ticket()
-        with mock.patch.object(waive, "_asked_at", somebody_is_faster):
-            self.assertFalse(waive.use_ticket(ARGV))
-
-    def test_how_old_it_may_be(self):
-        for age in (0, 55, 61, 599, 3590):
-            self.ticket(age=age)
-            self.assertTrue(waive.use_ticket(ARGV), age)
-            self.assertFalse(waive.use_ticket(ARGV), "it is good for one call, however long it would have lasted")
-            self.assertEqual(self.left(), [], age)
-        for age in (3605, 2 * 3600, -60):
-            self.ticket(age=age)
-            self.assertFalse(waive.use_ticket(ARGV), age)
-            self.assertEqual(self.left(), [], "what is of no use any more is gone")
-
-    def test_those_for_the_same_call_go_with_it_and_all_others_stay(self):
-        """Another conversation is about to use them. Only what is too old for anybody is cleared away."""
-        for age in (1, 20, 40):
-            self.ticket(age=age)
-        self.ticket(self.OTHER, age=4000)
-        others = sorted([self.ticket(self.OTHER, age=30), self.ticket(cwd=self.home)])
-        self.assertTrue(waive.use_ticket(ARGV))
-        self.assertEqual(self.left(), others)
-        self.assertFalse(waive.use_ticket(ARGV))
-        self.assertTrue(waive.use_ticket(self.OTHER))
-        os.chdir(self.home)
-        self.assertTrue(waive.use_ticket(ARGV))
-
-    def test_the_time_is_that_of_the_earliest_question(self):
-        """A later concurrent prompt for the same command must not widen the coverage_gap window of an earlier approval."""
-        t1 = self.ticket(age=500)
-        with open(t1, encoding="utf-8") as handle:
-            earliest = json.load(handle)["created_ns"]
-        for age in (100, 0):
-            self.ticket(age=age)
-        self.assertEqual(waive.use_ticket(ARGV), earliest)
-        self.assertEqual(self.left(), [])
-
-    def test_concurrent_consumers_on_same_digest_cannot_split_batch(self):
-        import threading
-        t1 = self.ticket(age=500)
-        with open(t1, encoding="utf-8") as handle:
-            earliest = json.load(handle)["created_ns"]
-        self.ticket(age=0)
-        barrier, got = threading.Barrier(2), []
-
-        def run():
-            barrier.wait()
-            got.append(waive.use_ticket(ARGV))
-
-        threads = [threading.Thread(target=run) for _ in range(2)]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
-        self.assertEqual(sorted(got), [0, earliest])
-        self.assertEqual(self.left(), [])
-
-    def test_cross_conversation_ticket_cannot_be_claimed_even_with_same_argv(self):
-        from _support import environment
-        self.ticket(conv="conv-A")
-        with environment(ANTIGRAVITY_CONVERSATION_ID="conv-B"):
-            self.assertEqual(waive.use_ticket(ARGV), 0)
-        self.assertEqual(waive.use_ticket(ARGV), 0)
-        with environment(ANTIGRAVITY_CONVERSATION_ID="conv-A"):
-            self.assertGreater(waive.use_ticket(ARGV), 0)
-            self.assertEqual(waive.use_ticket(ARGV), 0)
-
-    def test_a_directory_by_another_name(self):
-        here, link = os.path.join(self.tmp, "here"), os.path.join(self.tmp, "link")
-        os.mkdir(here)
-        os.symlink(here, link)
-        self.ticket(cwd=link)
-        self.assertFalse(waive.use_ticket(ARGV))
-        os.chdir(link)
-        self.assertTrue(waive.use_ticket(ARGV))
-
-    def test_one_that_is_not_from_the_hook(self):
-        self.ticket(mode=0o644)
-        self.assertFalse(waive.use_ticket(ARGV))
-        path = self.ticket()
-        os.rename(path, os.path.join(self.tmp, "else"))
-        os.symlink(os.path.join(self.tmp, "else"), path)
-        self.assertFalse(waive.use_ticket(ARGV))
-        for text in ("[", "[]", "{}", '{"created_ns":"1"}', '{"created_ns":null}'):
-            self.ticket(text=text)
-            self.assertFalse(waive.use_ticket(ARGV), text)
+    def test_two_calls_of_one_conversation_or_of_two(self):
+        """There is nothing that one of them could use up."""
+        for conversation in ("conv-A", "conv-A", "conv-B"):
+            self.assertEqual(self.confirm(None, conversation), "hook")
 
 
 class Terminal(TempCase):
@@ -184,7 +91,8 @@ class Terminal(TempCase):
             near, far = socket.socketpair()
             real = os.open
             try:
-                with mock.patch.object(waive.os, "open", lambda path, *rest: os.dup(near.fileno()) if path == "near" else real(path, *rest)):
+                with mock.patch.object(waive.os, "open", lambda path, *rest: os.dup(near.fileno()) if path == "near" else real(path, *rest)), \
+                        mock.patch.object(waive.os, "isatty", lambda _: True):
                     return self.ask("near", far.fileno(), answer)
             finally:
                 near.close()
@@ -212,7 +120,9 @@ class Terminal(TempCase):
     def test_nobody_answers_and_nobody_is_there(self):
         near, far = socket.socketpair()
         with near, far, mock.patch.object(waive.os, "open", lambda *_: os.dup(near.fileno())), mock.patch.object(waive, "TTY_SECONDS", 0.2):
-            self.assertIs(waive.ask_terminal("x"), False)
+            self.assertIsNone(waive.ask_terminal("x"), "that is no terminal")
+            with mock.patch.object(waive.os, "isatty", lambda _: True):
+                self.assertIs(waive.ask_terminal("x"), False)
         with mock.patch.object(waive, "TTY", os.path.join(self.tmp, "none")):
             self.assertIsNone(waive.ask_terminal("x"))
 
@@ -227,55 +137,44 @@ class Commands(RepoCase):
         self.assertEqual(words[:3] + words[4:6], ["cd", folder, "&&", "-B", "-I"])
         self.assertTrue(os.path.isabs(words[3]))
         self.assertEqual(words[6:], [CLI, *WAIVE, "review_missing"])
-        cd_answer = self.hook(line, cwd=folder)
-        self.assertEqual(cd_answer["decision"], "force_ask")
-        self.assertIn("As it stands it will be refused", cd_answer["reason"])
-        direct = shlex.join(words[3:])
-        self.assertEqual(self.hook(direct, cwd=folder)["decision"], "force_ask")
-        done = subprocess.run(["sh", "-c", direct], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env=clean_env(
-            AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config))
-        self.assertEqual(done.returncode, 0, done.stdout.decode())
+        self.assertEqual(self.receipts().receipts, [])
+        asked, out = self.shell(line, cwd=self.home)
+        self.assertTrue(asked, out)
         body = self.receipts().of("waiver")[0]["body"]
         self.assertEqual((body["hold"], body["reason"], body["confirmation"]["method"]), ("review_missing", REASON, "hook"))
         self.ok("verify")
 
-    def test_the_word_of_the_user_is_used_up(self):
+    def test_the_word_of_the_user_is_for_one_tree(self):
         self.confirmed(*WAIVE, "review_missing")
         self.commit("more", {"b.txt": "b\n"})
-        self.assertEqual(self.swarm(*WAIVE, "review_missing").error, "confirmation_required")
+        self.ok("verify", code=20)
+        self.assertEqual(self.swarm(*WAIVE, "review_missing").error, "confirmation_required", "outside of a conversation the hook has asked nobody")
 
     def shell(self, line, cwd=None):
         """Run a line as the host does it: the hook sees it first, and when that asks the user says yes."""
         asked = self.hook(line, cwd).get("decision") == "force_ask"
-        done = subprocess.run(["sh", "-c", line], cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                              start_new_session=True, env=clean_env(AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config))
+        done = subprocess.run(["sh", "-c", line], cwd=cwd or self.repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                              start_new_session=True, env=clean_env(AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config, **CONVERSATION))
         return asked, done.stdout.decode()
 
     LINE = shlex.join(["python3", "-B", "-I", CLI, *ARGV])
 
     def test_what_is_attached_to_the_call(self):
-        """With anything behind it nobody knows what the shell makes of it, so it is refused, also when the user has said yes."""
+        """The user has read the whole line, so it is run as it stands."""
         for line in (self.LINE + "; echo done", self.LINE + "&& echo ok", self.LINE + " 2>&1", self.LINE + "|cat", "true;" + self.LINE):
             asked, out = self.shell(line)
-            self.assertTrue(asked)
-            self.assertIn("error[confirmation_required]", out, line)
-        self.assertEqual(self.hook("echo " + self.LINE), {})
-        self.assertEqual(self.ok(*ARGV, code=20).error, "confirmation_required")
-        self.assertEqual(self.receipts().receipts, [])
+            self.assertTrue(asked, line)
+            self.assertNotIn("error[", out, line)
+            self.commit("next", {"b.txt": line})
+        self.assertEqual([waiver["body"]["confirmation"]["method"] for waiver in self.receipts().of("waiver")], ["hook"] * 5)
 
-    def test_a_call_that_nobody_was_asked_about(self):
-        """The hook does not see through a variable. So there is no ticket, and without one or a terminal nothing is waived."""
-        asked, out = self.shell('S=%s; python3 -B -I "$S" %s' % (CLI, shlex.join(ARGV)))
-        self.assertFalse(asked)
-        self.assertIn("error[confirmation_required]", out)
-        self.hook(self.LINE.replace(REASON, "another reason than that"))
-        self.assertEqual(self.ok(*ARGV, code=20).error, "confirmation_required", "they were asked about other words")
-        self.assertEqual(self.receipts().receipts, [])
-
-    def test_a_yes_for_another_repository(self):
-        self.hook(self.LINE, cwd=self.home)
-        self.assertEqual(self.ok(*ARGV, code=20).error, "confirmation_required")
+    def test_nothing_is_left_beside_the_receipts(self):
         self.confirmed(*ARGV)
+        self.assertEqual([name for name in os.listdir(self.state) if name.startswith("hook")], [])
+
+    def test_no_child_of_the_cli_can_say_that_the_user_was_asked(self):
+        from ahoo_swarm import proc
+        self.assertEqual(proc.scrub(dict(CONVERSATION, PATH="/bin")), {"PATH": "/bin"})
 
     def test_two_lanes_that_ask_at_once(self):
         """Each has a worktree of its own and asks for the same. Neither takes the yes of the other, or clears it away."""
@@ -290,7 +189,7 @@ class Commands(RepoCase):
             self.assertEqual(self.hook("ls", cwd=folder), {})
             self.ok("verify", cwd=folder, code=20)
         for folder in (lane, self.repo):
-            self.ok(*ARGV, cwd=folder)
+            self.ok(*ARGV, cwd=folder, **CONVERSATION)
             self.ok("verify", cwd=folder)
         self.assertEqual([waiver["subject"]["branch"] for waiver in self.receipts().of("waiver")], ["feat/y", "feat/x"])
 
@@ -325,9 +224,10 @@ class Commands(RepoCase):
             self.assertEqual(len(self.receipts().of("waiver")), number)
 
     def vote(self, surface):
-        """An approval by the CLI, that says of one thing that it did not look at it."""
+        """The id of an approval by the CLI, that says of one thing that it did not look at it."""
         self.fake_claude(not_checked=[gap(surface)])
         self.ok("review", "--author", "human")
+        return self.receipts().of("review")[-1]["id"]
 
     def test_a_gap_that_comes_while_the_user_is_asked(self):
         """At the terminal they see the gaps that there are. Another approval ends in the meantime, and has one of its own."""
@@ -352,27 +252,79 @@ class Commands(RepoCase):
         self.assertEqual(self.receipts().of("waiver"), [])
         self.assertEqual(answer("the schema\nahoo-swarm: it is fine"), 0, "another vote with a gap that was shown is no news")
         self.assertIn("\n  gap:        the schema ahoo-swarm: it is fine", shown[1])
-        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["the schema\nahoo-swarm: it is fine"]])
+        last = self.receipts().of("review")[-1]["id"]
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\nahoo-swarm: it is fine" % last]])
         self.ok("verify")
         self.vote("the licence")
         self.assertIn("coverage_gap: the approval says nothing about: the licence", self.ok("verify", code=20).out)
 
-    def test_a_gap_that_comes_while_the_hook_asks(self):
-        """The hook asks before the call begins. So the call finds the gap there already, and the user has heard nothing of it."""
+    def test_the_receipt_names_the_gaps_that_the_hook_has_let_go(self):
+        """The hook asks before the call begins, so the call says afterwards which gaps that was about."""
         self.trust()
-        self.vote("the build")
-        ask_cmd = shlex.join(["python3", "-B", "-I", CLI, *WAIVE, "coverage_gap"])
-        self.assertEqual(self.hook(ask_cmd)["decision"], "force_ask")
-        self.vote("the schema")
-        # A second concurrent prompt for the same command after the new gap must not widen the earlier approval's window.
-        self.assertEqual(self.hook(ask_cmd)["decision"], "force_ask")
-        ran = self.ok(*WAIVE, "coverage_gap", code=64)
-        self.assertIn("another gap came while the user was asked: the schema", ran.err)
-        self.assertEqual(self.receipts().of("waiver"), [])
-        ran = self.confirmed(*WAIVE, "coverage_gap")
-        self.assertIn("\n  gap:        the schema\n", ran.err)
-        self.assertEqual(self.receipts().of("waiver")[0]["body"]["gaps"], ["the schema"])
+        shown = self.vote("the build")
+        self.assertIn("the build (%s)" % shown, self.ok("verify", code=20).out, "here the host finds the name that the call takes")
+        ran = self.confirmed(*WAIVE, "coverage_gap", "--review", shown)
+        self.assertIn("\n  gap:        the build\n", ran.err)
+        self.assertEqual([(w["body"]["gaps"], w["body"]["confirmation"]["method"]) for w in self.receipts().of("waiver")], [(["%s: the build" % shown], "hook")])
         self.ok("verify")
+        self.vote("the schema")
+        self.ok("verify", code=20)
+
+    def test_a_gap_that_comes_while_the_hook_asks(self):
+        """The call begins only after the yes, so nothing but the names in it tells what the user has seen."""
+        self.trust()
+        shown = self.vote("the build")
+        call = (*WAIVE, "coverage_gap", "--review", shown)
+        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *call]))["decision"], "force_ask")
+        later = self.vote("the schema\nahoo-swarm: it is fine")
+        ran = self.ok(*call, code=64, **CONVERSATION)
+        self.assertIn("nothing was waived, because an approval with another gap came while the user was asked: "
+                      "the schema ahoo-swarm: it is fine (%s). " % later, ran.err, "and it stays on its line")
+        self.assertEqual((ran.error, self.receipts().of("waiver")), ("usage", []))
+        self.confirmed(*call, "--review", later)
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\nahoo-swarm: it is fine" % later]])
+        self.ok("verify")
+
+    def test_the_same_words_of_another_approval_are_another_gap(self):
+        """On routine risk the last approval is relied on, and its gap was let go. With a higher risk that of the CLI counts as well, of which
+        nobody was asked, although it says just the same."""
+        self.trust()
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
+        self.git("rebase", "-q", "origin/main")
+        self.ok("gate")
+        by_cli = self.vote("the schema")
+        self.ok("review", "--author", "human", "--export-view")
+        with open(os.path.join(self.receipts().of("started")[-1]["body"]["view_path"], "index.json"), encoding="utf-8") as handle:
+            token = json.load(handle)["view_token"]
+        said = self.put("report.json", json.dumps(report(token=token, files=["src/app.py"], not_checked=[gap("the schema")])))
+        self.ok("review", "--import-host-report", said, "--host-model", "gemini-3-pro")
+        by_host = self.receipts().of("review")[-1]["id"]
+        self.confirmed(*WAIVE, "coverage_gap", "--review", by_host)
+        self.assertEqual(self.receipts().of("waiver")[0]["body"]["gaps"], ["%s: the schema" % by_host])
+        self.ok("verify")
+
+        [hold] = self.ok("verify", "--risk", "high", "--json", code=20).result()["holds"]
+        self.assertEqual(hold["code"], "coverage_gap")
+        self.assertIn("the schema (%s)" % by_cli, hold["text"], "only this one is left")
+        self.confirmed(*WAIVE, "coverage_gap", "--risk", "high", "--review", by_cli)
+        self.ok("verify", "--risk", "high")
+
+    def test_which_approvals_a_call_may_name(self):
+        self.trust()
+        before = self.vote("the build")
+        self.commit("more", {"b.txt": "b\n"})
+        shown, nobody = self.vote("the build"), "r-" + "0" * 16
+        for args, why in (
+            (("coverage_gap",), "coverage_gap takes --review with the id of each approval whose gaps the user was shown; now: " + shown),
+            (("coverage_gap", "--review", nobody), "no approval of this very tree with an open gap: %s; now: %s" % (nobody, shown)),
+            (("coverage_gap", "--review", shown, "--review", before), "no approval of this very tree with an open gap: %s; now: %s" % (before, shown)),
+            (("review_missing", "--review", shown), "--review applies only when waiving coverage_gap"),
+        ):
+            ran = self.ok(*WAIVE, *args, code=64, **CONVERSATION)
+            self.assertEqual(ran.error, "usage", args)
+            self.assertIn(why, ran.err)
+        self.assertEqual(self.swarm(*WAIVE, "coverage_gap").error, "confirmation_required", "at a terminal the gaps are shown before the question")
+        self.assertEqual(self.receipts().of("waiver"), [])
 
     def test_only_a_waiver_of_gaps_names_some(self):
         self.confirmed(*WAIVE, "review_missing")
@@ -450,7 +402,7 @@ class Commands(RepoCase):
         self.assertEqual(self.swarm("waive", "--hold", "review_missing", "--reason", "short").error, "usage")
         self.assertEqual(self.receipts().receipts, [])
 
-    def test_a_ticket_for_the_exact_finding(self):
+    def test_a_yes_for_the_exact_finding(self):
         self.trust()
         self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
         self.ok("review", "--author", "human", code=10)

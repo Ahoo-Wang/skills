@@ -33,5 +33,12 @@
     "change": "owner",
     "why": "Simplify open-PR overlaps in ship-pr for ahoo-swarm v2: on every risk an overlap is a warning that names the PRs and files, and on high risk it also refuses --auto-merge with pr_overlap. Rules removed on purpose: the whole section on waiving an overlap, with --waive-overlap, --overlap-pr and where they stand in the command, and the short code at a terminal. The confirmation of migrate --apply and of the main_broken waiver is asked once, by Antigravity, and not in the chat as well.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "7f083c026375",
+    "change": "owner",
+    "why": "Honest delivery metrics in ship-pr for ahoo-swarm v2: ship ends with an outcome sync of at most 15 seconds that never changes its result, first_push_green is true only when a check has passed and is asked about again for 24 hours after a merge with pending checks, failed checks are named, escaped defects alert however old they are until a root cause is recorded, unknown rates are null beside defect_label_coverage, recurring_gate_escape looks at the gates of the final commit and proposes a local gate, and --compare-versions gives a verdict from 10 merged PRs and 5 known first_push_green per version and refuses two versions of which one begins with the other. Rules removed on purpose: the whole migrate command with migration.md, --apply and --force-remove-collab, because nothing of the plugin writes to .git/hooks any more; legacy_hook_active names the old gate that git would run, and has the user look into it before it is removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

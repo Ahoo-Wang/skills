@@ -129,6 +129,7 @@ class CodexEndToEnd(CodexCase):
         self.assertEqual(codex["models"], ["gpt-6.3-astra", "gpt-6.3-mini"])
         self.assertEqual(codex["account"], {"type": "chatgpt", "planType": "plus", "requiresOpenaiAuth": True})
         self.assertEqual(codex["rate_limits"]["primary"]["usedPercent"], 24)
+        self.assertEqual(codex["quota"], {"5h": 24, "7d": 15})
         for hidden in ("person@example.com", "user-secret-123", "SecretWS"):
             self.assertNotIn(hidden, ran.out + ran.err)
         asked = [c["msg"] for c in self.codex_calls(folder) if c["event"] == "recv"]

@@ -18,6 +18,8 @@ LOCK_SECONDS, BUSY_SECONDS = 30.0, 0.5
 CLI_SLACK_NS = 120 * 10**9
 FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))
 WORD_RANK = {"open": 0, "withdrawn": 1, "fixed": 2}  # which word of several families on one tree wins; an unknown one is taken for "open"
+CLOSING, SERIOUS = ("fixed", "withdrawn"), ("critical", "high")
+CLOSING_RULES = "policy/closing-v2"  # in input_sha256 of a delta run since not every family may close every finding. One without it counts as before
 FILE_NAME = re.compile(r"(\d{20})-([a-z_]+)-([a-z]-[0-9a-f]{16})\.json\Z")
 SINGLE_USE = re.compile(r"[sagi]-[0-9a-f]{16}\.lock\Z")  # the lock of a run. That of a worktree is used again, and never deleted
 
@@ -48,9 +50,6 @@ class Run:
             self.descriptor = None
 
 
-# Two states of a work, each the subject of a receipt
-
-
 def _of(rows: list, key: str) -> set:
     return {row[key] for row in rows} - {None}
 
@@ -61,12 +60,10 @@ def relates(then: dict, now: dict, delivered: bool = False) -> bool:
     def share(rows: str, key: str) -> bool:
         return bool(_of(then[rows], key) & _of(now[rows], key))
 
-    if then["head_tree"] == now["head_tree"] or then["head_sha"] in _of(now["commits"], "sha"):
-        return True
-    if then["patch_id"] == now["patch_id"] != "unbound" or share("commits", "patch_id"):
-        return True
-    if delivered:
-        return False
+    is_same_code = (then["head_tree"] == now["head_tree"] or then["head_sha"] in _of(now["commits"], "sha")
+                    or then["patch_id"] == now["patch_id"] != "unbound" or share("commits", "patch_id"))
+    if is_same_code or delivered:
+        return is_same_code
     # An amend with a rebase leaves none of these, and a branch may get a new name. The author and date of a commit stay.
     same_line = (then["branch"] is not None and then["branch"] == now["branch"]) or share("commits", "key")
     return same_line and then["target_ref"] == now["target_ref"] and share("changed", "path")
@@ -78,17 +75,11 @@ def changed(a: dict, b: dict) -> bool:
     return a["head_tree"] != b["head_tree"] and a[by] != b[by]
 
 
-def _differ(a: dict, b: dict) -> set:
-    """The paths of which two states of a change differ in blob content."""
-    one, other = ({c["path"]: c["new_oid"] or "deleted" for c in subject["changed"]} for subject in (a, b))
-    return {path for path in {*one, *other} if one.get(path) != other.get(path)}
-
-
-def _differ_modes(a: dict, b: dict) -> set:
-    """The paths whose file mode differs between two states, when both subjects record modes."""
-    if not all("new_mode" in c for subject in (a, b) for c in subject["changed"]):
+def _differ(a: dict, b: dict, key: str = "new_oid", gone: str | None = "deleted") -> set:
+    """The paths of which two states of a change differ in blob content, or in another `key` when both subjects record that."""
+    if not all(key in c for subject in (a, b) for c in subject["changed"]):
         return set()
-    one, other = ({c["path"]: c.get("new_mode") for c in subject["changed"]} for subject in (a, b))
+    one, other = ({c["path"]: c[key] or gone for c in subject["changed"]} for subject in (a, b))
     return {path for path in {*one, *other} if one.get(path) != other.get(path)}
 
 
@@ -98,68 +89,98 @@ def _marks(subject: dict) -> set:
     return (own | {subject["head_tree"], subject["patch_id"]}) - {None, "unbound"}
 
 
-# Findings, and what became of them
-
-
 def blocking(receipt: dict) -> list:
     """[(uid, finding)] of what blocks in a review; nothing for any other receipt."""
     if receipt["kind"] != "review":
         return []
-    report = receipt["body"]["report"]
-    named = {finding["id"]: finding for finding in report["findings"]} if report else {}
+    named = {finding["id"]: finding for finding in (receipt["body"]["report"] or {}).get("findings", ())}
     return [(entry["uid"], named.get(entry["id"], {"file": "", "title": entry["id"], "line": 0, "severity": "high"}))
             for entry in receipt["body"]["finding_index"] if entry["blocking"]]
 
 
-def _word_on(uid: str, raised: dict, receipt: dict) -> str | None:
-    """What a receipt says about a finding, when it has a say: a delta run that did not fail. The host has none over the CLI."""
+def is_unsound(body: dict, *files: str) -> bool:
+    """REVIEW_UNSOUND: a review says that it left out what matters, or could not read one of these files. It closes nothing serious there."""
+    missed = (body["report"] or {}).get("not_checked", ())
+    return any(gap["material"] for gap in missed) or any(gap["path"] in files for gap in body["coverage"]["not_checkable"])
+
+
+def _word_on(uid: str, finding: dict, raised: dict, receipt: dict, is_strict: bool) -> str | None:
+    """What a receipt says about a finding, when it has a say: a delta run that did not fail. Only since CLOSING_RULES has the host one over
+    the CLI, and does an unsound run close nothing serious. A word that nobody knows is taken for "open"."""
     body = receipt["body"]
     counts = receipt["kind"] == "review" and body["mode"] == "delta" and body["outcome"] not in FAILED and body["report"]
-    if not counts or (raised["body"]["source"], body["source"]) == ("cli", "host"):
+    if not counts or (not is_strict and (raised["body"]["source"], body["source"]) == ("cli", "host")):
         return None
-    return next((entry["status"] for entry in body["report"]["prior_dispositions"] if entry["uid"] == uid), None)
+    said = next((entry["status"] for entry in body["report"]["prior_dispositions"] if entry["uid"] == uid), None)
+    if is_strict and said in CLOSING and finding["severity"] in SERIOUS and is_unsound(body, finding["file"]):
+        return None
+    return said if said is None or said in WORD_RANK else "open"
 
 
-def last_word(uid: str, raised: dict, receipts: list) -> tuple:
-    """(status, the delta run that gave it) of a finding, or (None, None), also of a state that has landed: `closes` tells its worth for others.
-    On the latest tree that has a word on it, each family's last one counts in whatever order they ended, and the strictest of these wins."""
-    tree, by_family = None, {}
-    for receipt in reversed(receipts):
-        if receipt["created_ns"] <= raised["created_ns"]:
+def _may_close(finding: dict, raised: dict, words: list, now: dict, authors) -> bool:
+    """Whether they who closed a finding may: its own family, or one that did not write the change; for a serious one two others that call it
+    fixed. What each of them said has to close it for the state `now`. What was said before an older state was found wanting is over. A run from
+    before CLOSING_RULES is worth as much as its own family, and one of "other" since then closes nothing: nobody knows whether two are one."""
+    own, closers, is_serious = raised["body"]["family"], {}, finding["severity"] in SERIOUS
+    for _, said, receipt, is_strict in words:
+        if said == "open" and receipt["subject"]["head_tree"] != words[0][2]["subject"]["head_tree"]:
             break
-        said = _word_on(uid, raised, receipt)
-        if said is not None:
-            tree = tree or receipt["subject"]["head_tree"]
-            if receipt["subject"]["head_tree"] == tree:
-                by_family.setdefault(receipt["body"].get("family") or receipt["id"], (said if said in WORD_RANK else "open", receipt))
-    return min(by_family.values(), key=lambda word: WORD_RANK[word[0]], default=(None, None))  # of equals the latest
+        family = receipt["body"]["family"] if is_strict else own
+        if not (is_strict and family == "other") and closes(said, finding["file"], raised["subject"], receipt["subject"], now):
+            closers.setdefault(family, said)
+    others = {family for family, said in closers.items() if said == "fixed" or not is_serious}
+    return own in closers or (len(others) > 1 if is_serious else bool(others - set(authors)))
+
+
+def _on_tree(words: list, tree: str) -> list:
+    """[(status, receipt)]: the last word of each family on a tree. Of "other" nobody knows whether two are one, so each model there has its own."""
+    found: dict = {}
+    for _, said, receipt, _ in reversed(words):
+        family, model = (receipt["body"].get(name) or receipt["id"] for name in ("family", "observed_model"))
+        if receipt["subject"]["head_tree"] == tree:
+            found[(family, model) if family == "other" else family] = said, receipt
+    return list(found.values())
+
+
+def last_word(uid: str, raised: dict, receipts: list, authors=frozenset(), now: dict | None = None) -> tuple:
+    """(status, the delta run that gave it) of a finding, or (None, None), also of a state that has landed: `closes` tells its worth for others.
+    On the latest tree that has a word on it, each family's last one counts, and the strictest of these wins. Which is the latest goes by when
+    the runs began, in whatever order they ended, and for one from before CLOSING_RULES by when it was written, as it always did. One that
+    closes is "open" all the same as long as they who said so may not close it, for the state `now` or else for that tree. And what is still
+    "open" on the very tree of `now` is so whatever was said of another one since."""
+    finding, later = dict(blocking(raised))[uid], [r for r in receipts if r["created_ns"] > raised["created_ns"]]
+    runs, words = {r["id"]: r for r in later if r["kind"] == "started"}, []
+    for receipt in reversed(later):
+        run = runs.get(receipt["body"].get("run_id"), receipt)
+        is_strict = CLOSING_RULES in run["body"].get("input_sha256", ())
+        words.append(((run if is_strict else receipt)["created_ns"], _word_on(uid, finding, raised, receipt, is_strict), receipt, is_strict))
+    words = sorted((word for word in words if word[1]), key=lambda word: word[0], reverse=True)
+    here = _on_tree(words, words[0][2]["subject"]["head_tree"]) if words else []
+    held = [word for word in _on_tree(words, now["head_tree"]) if word[0] == "open"] if now else []
+    said, by = min(held or here, key=lambda word: (WORD_RANK[word[0]], -word[1]["created_ns"]), default=(None, None))
+    is_refused = said in CLOSING and not _may_close(finding, raised, words, now or by["subject"], authors)
+    return "open" if is_refused else said, by
 
 
 def closes(said: str | None, file: str, then: dict, by: dict, now: dict) -> bool:
     """Whether what was `said` about the state `by` closes for the state `now` a finding in a file of the state `then`."""
-    if said not in ("fixed", "withdrawn") or not changed(then, by) or not changed(then, now):
+    if said not in CLOSING or not changed(then, by) or not changed(then, now):
         return False
     # Whatever else is different by now: code or mode that went back to what it was brings back what was found in it.
-    mended, modes = _differ(then, by), _differ_modes(then, by)
-    kept, kept_modes = mended & _differ(then, now), modes & _differ_modes(then, now)
-    if file in mended:
-        return file in kept
-    if file in modes:
-        return file in kept_modes
+    mended, modes = _differ(then, by), _differ(then, by, "new_mode", None)
+    kept, kept_modes = mended & _differ(then, now), modes & _differ(then, now, "new_mode", None)
+    if file in mended or file in modes:
+        return file in (kept if file in mended else kept_modes)
     # It was settled elsewhere, or by a legacy mode-only change. A change of mind about the same code is for the user.
-    if mended or modes:
-        return said == "fixed" and kept == mended and kept_modes == modes
-    return said == "fixed" and not changed(by, now)
+    is_as_mended = (kept, kept_modes) == (mended, modes) if mended or modes else not changed(by, now)
+    return said == "fixed" and is_as_mended
 
 
 def _is_settled(raised: dict, receipts: list, gone: set) -> bool:
     """Whether something blocked in a review, and runs that are `gone` with their work have the last word on all of it and closed it."""
-    found = blocking(raised)
-    for uid, finding in found:
-        said, by = last_word(uid, raised, receipts)
-        if by is None or by["id"] not in gone or not closes(said, finding["file"], raised["subject"], by["subject"], by["subject"]):
-            return False
-    return bool(found)
+    words = [(finding["file"], *last_word(uid, raised, receipts)) for uid, finding in blocking(raised)]
+    return bool(words) and all(by is not None and by["id"] in gone and closes(said, file, raised["subject"], by["subject"], by["subject"])
+                               for file, said, by in words)
 
 
 def with_earlier_states(receipts: list, landed: frozenset, now: dict) -> frozenset:
@@ -217,12 +238,6 @@ def _listed(folder: str) -> list:
         return []
     except OSError as error:
         raise SwarmError("state_unwritable", "cannot read %s (%s)" % (folder, error.strerror))
-
-
-def run_locks(folder: str) -> list:
-    """Lock files under a repository's runs/ directory with live kernel flock status."""
-    return [{"name": name, "path": os.path.join(folder, name), "active": _is_held(os.path.join(folder, name))}
-            for name in _listed(folder) if name.endswith(".lock")]
 
 
 def active_runs(root: str) -> int:
@@ -294,9 +309,7 @@ class Store:
 
     def load(self) -> Ledger:
         """All receipts as of one moment. Without the lock a run that ends between the look at the files and at who is alive would be lost."""
-        if not os.path.lexists(self.lock):
-            return self._load_unlocked()  # nobody has written here yet
-        with self.locked(fcntl.LOCK_SH):
+        with self.locked(fcntl.LOCK_SH) if os.path.lexists(self.lock) else contextlib.nullcontext():  # without one nobody has written here yet
             return self._load_unlocked()
 
     def _load_unlocked(self) -> Ledger:

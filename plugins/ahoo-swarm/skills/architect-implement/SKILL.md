@@ -105,7 +105,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py implement --contract contract
      removed.
 7. **Commit, run the gates, and hand off.** Commit cleanly on your branch, because a gate counts only for what is
    committed. Then run `swarm.py gate`: it runs every declared gate that is still missing, and takes the merge by itself
-   once the target has moved. Continue with [cross-review](../cross-review/SKILL.md).
+   once the target has moved. Continue with [cross-review](../cross-review/SKILL.md). What `implement` wrote counts there as
+   written by `claude`, also when `--author` does not say so: a `routine` change needs the blind approval of another family,
+   such as `review --backend codex`.
 
 ## Rework redesign (`--mode rework`)
 

@@ -1,11 +1,15 @@
 import sys; sys.dont_write_bytecode = True
+import contextlib
+import io
 import json
 import os
+import shutil
+import signal
 import unittest
 from unittest import mock
 
 import _support as sup
-from ahoo_swarm import base, gitio, outcome, receipts, retro
+from ahoo_swarm import base, cli, gitio, outcome, receipts, retro
 
 
 def _write_core(store, kind, subject, body, *, created_ns=None, cli_version="1.0.0+v1", receipt_id=None):
@@ -64,7 +68,9 @@ def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="ap
 
 
 def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=0, cancelled=0, updates=0,
-                         created_ns=None, cli_version="1.0.0+v1", overlap_count=0, write_outcome=True):
+                         created_ns=None, cli_version="1.0.0+v1", overlap_count=0, write_outcome=True, gates=(),
+                         merged_at="2026-12-30T05:00:00Z", final=None):
+    """`final` is the commit that was merged, when that is not the one that was shipped here."""
     ts = created_ns if created_ns is not None else base.now_ns()
     pid = _write_delivery(store, "shipped", subj, {
         "forge": "github", "forge_repo": "team/app", "pr_number": pr, "pr_url": "https://example.com/pr/%d" % pr,
@@ -72,19 +78,34 @@ def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=
         "target_tip": subj["target_tip"], "head_sha": subj["head_sha"], "head_tree": subj["head_tree"],
         "prev_remote_sha": "", "force_rewrite": False, "merge_mode": "auto_merge_pinned",
         "required_checks": ["ci"], "effective_risk": "routine", "review_receipt_ids": [],
-        "gate_receipt_ids": [], "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True,
+        "gate_receipt_ids": list(gates), "waiver_ids": [], "plan_digest": "a" * 64, "first_ship": True,
         "overlap_count": overlap_count, "overlap_waived": False,
     }, created_ns=ts, cli_version=cli_version)
     if write_outcome:
         _write_delivery(store, "outcome", None, {
             "source": "forge", "enrichment": False, "forge": "github", "forge_repo": "team/app",
             "pr_number": pr, "shipped_receipt_ids": [pid], "terminal_state": "merged" if merged else "closed",
-            "merged_at": "2026-12-30T05:00:00Z" if merged else None,
-            "first_ship_sha": subj["head_sha"], "final_head_sha": subj["head_sha"] if green else sup.oid(9999),
-            "first_ship_sha_matched": green, "ship_update_count": updates, "post_open_commits": updates,
+            "merged_at": merged_at if merged else None,
+            "first_ship_sha": subj["head_sha"], "final_head_sha": final or subj["head_sha"],
+            "first_ship_sha_matched": final is None and not updates, "ship_update_count": updates, "post_open_commits": updates,
             "ci_real_failures": real_fail, "ci_cancelled": cancelled, "first_push_green": green,
             "escaped_defect": None, "root_cause": None, "note": None,
         }, created_ns=ts + 100, cli_version=cli_version)
+
+
+def _said(store, pr, *, created_ns, escaped=None, cause=None):
+    """What somebody has recorded about a PR."""
+    unknown = ("terminal_state", "merged_at", "first_ship_sha", "final_head_sha", "first_ship_sha_matched", "ship_update_count",
+               "post_open_commits", "ci_real_failures", "ci_cancelled", "first_push_green")
+    _write_delivery(store, "outcome", None, dict(
+        dict.fromkeys(unknown), source="human", enrichment=True, forge="github", forge_repo="team/app", pr_number=pr, shipped_receipt_ids=[],
+        escaped_defect=escaped, root_cause=cause, note=None), created_ns=created_ns)
+
+
+def _waiver(store, subj, hold, *, method="hook", created_ns):
+    _write_core(store, "waiver", subj, {
+        "hold": hold, "finding_uids": [], "gate_ids": ["*"] if hold == "gates_missing" else [], "gaps": None, "config_oid": None,
+        "reason": sup.REASON, "confirmation": {"method": method, "at_ns": created_ns}}, created_ns=created_ns)
 
 
 def _impl_receipt(store, *, session_id="s1", cost=1.0, outcome_val="ok", scope_violated=False,
@@ -189,7 +210,9 @@ class Failures(sup.RepoCase):
         report, alerts = self.evaluate()
         self.assertEqual((report["timeout_rate"], report["stages"]["review"]["timeout_rate"]), (0.1, 0.0))
         self.assertEqual(report["stages"]["gate"], {
-            "runs": 2, "ok_runs": 1, "non_ok_runs": 1, "timeout_runs": 1, "timeout_rate": 0.5, "duration_ms_p50": 700, "duration_ms_p95": 700})
+            "runs": 2, "ok_runs": 1, "non_ok_runs": 1, "timeout_runs": 1, "timeout_rate": 0.5, "duration_ms_p50": 700, "duration_ms_p95": 700,
+            "passed_runs": 0, "failed_runs": 1})
+        self.assertNotIn("passed_runs", report["stages"]["review"])
         self.assertEqual((report["stages"]["architect"]["runs"], report["stages"]["architect"]["timeout_rate"]), (0, None))
         self.assertEqual(list(alerts), ["timeout_rate"])
         self.assertEqual((alerts["timeout_rate"]["by_kind"], alerts["timeout_rate"]["message"]),
@@ -199,7 +222,7 @@ class Failures(sup.RepoCase):
         self.assertNotIn("--continue-run", tip)
         human = retro.render(report)
         self.assertIn("\nstages:     timeout_rate=0.1\n", human)
-        self.assertIn("\nstage[gate]: runs=2 non_ok=1 timeouts=1 timeout_rate=0.5 p50=700ms p95=700ms\n", human)
+        self.assertIn("\nstage[gate]: runs=2 non_ok=1 timeouts=1 timeout_rate=0.5 p50=700ms p95=700ms passed=0 failed=1\n", human)
         self.assertNotIn("stage[architect]", human)
 
         _impl_receipt(self.store, cost=None, outcome_val="timeout", created_ns=self.now - 1000)
@@ -215,6 +238,7 @@ class Failures(sup.RepoCase):
             _gate_receipt(self.store, sup.subject(1), ending, created_ns=self.now - 3000 + n * 10)
         gate = self.evaluate()[0]["stages"]["gate"]
         self.assertEqual((gate["runs"], gate["ok_runs"], gate["non_ok_runs"]), (6, 2, 4))
+        self.assertEqual((gate["passed_runs"], gate["failed_runs"]), (1, 1), "an answer is not yet the one that is wanted")
 
 
 class RetroTests(sup.RepoCase):
@@ -258,7 +282,7 @@ class RetroTests(sup.RepoCase):
         self.assertEqual(d["merged_prs"], 2)
         self.assertEqual(d["first_push_green_rate"], 0.5)
         self.assertEqual(d["real_ci_failure_rate"], 0.5)
-        self.assertEqual(d["escaped_defect_rate"], 0.5)
+        self.assertEqual((d["escaped_defects"], d["escaped_defect_rate"], d["defect_label_coverage"]), (1, 1.0, 0.5), "nobody has said anything of PR 1")
         self.assertEqual(d["unsynced_shipped_prs"], 1)
         self.assertAlmostEqual(d["open_pr_overlap_rate"], round(1 / 3, 4))
 
@@ -529,7 +553,7 @@ class RetroTests(sup.RepoCase):
             "shipped_receipt_ids": [pid10], "terminal_state": None, "merged_at": None, "first_ship_sha": None,
             "final_head_sha": None, "first_ship_sha_matched": None, "ship_update_count": None, "post_open_commits": None,
             "ci_real_failures": None, "ci_cancelled": None, "first_push_green": None,
-            "escaped_defect": True, "root_cause": "missed edge", "note": "escaped",
+            "escaped_defect": True, "root_cause": None, "note": "escaped",
         }, created_ns=now - 100, cli_version="1.1.0")
         rep_esc = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=now)
         esc_alerts = [a for a in rep_esc["anomalies"] if a["code"] == "escaped_defect"]
@@ -551,6 +575,258 @@ class RetroTests(sup.RepoCase):
         for bad in ("nan", "inf", "-inf", "0", "-5", "36501"):
             ran = self.swarm("retro", "--since", bad)
             self.assertEqual((ran.code, ran.error), (64, "usage"), bad)
+
+
+class Honest(sup.RepoCase):
+    """What nobody knows is told as unknown, and what is wrong does not get right by growing old."""
+
+    now = 1_800_000_000 * 10**9
+
+    def setUp(self):
+        super().setUp()
+        self.store = receipts.Store(sup.REPO_ID)
+
+    def evaluate(self, **options):
+        return retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(**options), now_ns=self.now)
+
+    def alerts(self, **options):
+        return {alert["code"]: alert for alert in self.evaluate(strict=True, **options)["anomalies"]}
+
+    def ship(self, pr, ago=retro.HOUR_NS, **facts):
+        about = sup.subject(1000 + pr, branch="feat/p%d" % pr)
+        _shipped_and_outcome(self.store, about, pr, created_ns=self.now - ago + pr, **facts)
+        return about
+
+    def test_a_defect_that_got_out_long_ago(self):
+        """Sixty runs and forty days later it is as open as it was, until somebody records why it got out, or that it was none."""
+        self.ship(1, ago=40 * retro.DAY_NS)
+        self.ship(2, ago=40 * retro.DAY_NS)
+        _said(self.store, 1, escaped=True, created_ns=self.now - 39 * retro.DAY_NS)
+        for n in range(60):
+            _review_pair(self.store, sup.subject(10 + n, branch="feat/c%d" % n), cost=0.1, created_ns=self.now - (60 - n) * 10**9)
+        for options in ({}, {"since_days": 1}):
+            alert = self.alerts(**options)["escaped_defect"]
+            self.assertEqual((alert["severity"], alert["count"]), ("critical", 1), options)
+        ran = self.swarm("retro", "--strict")
+        self.assertEqual((ran.code, ran.error), (20, "retro_anomaly"))
+        self.assertIn("escaped_defect", ran.err)
+
+        _said(self.store, 1, created_ns=self.now - 500)
+        self.assertIn("escaped_defect", self.alerts(), "a mere note settles nothing")
+        _said(self.store, 1, cause="the lock was taken twice", created_ns=self.now - 400)
+        self.assertNotIn("escaped_defect", self.alerts())
+        self.assertEqual(self.evaluate()["delivery"]["escaped_defects"], 1, "it got out all the same")
+        _said(self.store, 2, escaped=True, created_ns=self.now - 300)
+        self.assertEqual(self.alerts()["escaped_defect"]["count"], 1, "the next one is another")
+        _said(self.store, 2, escaped=False, created_ns=self.now - 200)
+        self.assertNotIn("escaped_defect", self.alerts())
+
+    def test_a_rate_of_which_nobody_knows_anything(self):
+        """No label is not a good one: without any there is no rate, and never one of 0."""
+        for pr in range(1, 5):
+            self.ship(pr)
+        found = self.evaluate()["delivery"]
+        self.assertEqual((found["merged_prs"], found["escaped_defect_rate"], found["defect_label_coverage"]), (4, None, 0.0))
+        _said(self.store, 1, escaped=False, created_ns=self.now - 300)
+        found = self.evaluate()["delivery"]
+        self.assertEqual((found["escaped_defect_rate"], found["defect_label_coverage"]), (0.0, 0.25))
+        _said(self.store, 2, escaped=True, created_ns=self.now - 200)
+        report = self.evaluate()
+        self.assertEqual((report["delivery"]["escaped_defect_rate"], report["delivery"]["defect_label_coverage"]), (0.5, 0.5))
+        self.assertIn("\ndefects:    escaped=1 rate=0.5 label_coverage=0.5\n", retro.render(report))
+
+    def test_nothing_at_all(self):
+        report = self.evaluate()
+        found, friction = report["delivery"], report["convergence"]
+        self.assertEqual((found["escaped_defect_rate"], found["defect_label_coverage"], found["first_push_green_rate"]), (None, None, None))
+        self.assertEqual((friction["waivers_per_merged_pr"], friction["waiver_counts_by_hold"], friction["confirmation_methods"]), (None, {}, {"hook": 0, "tty": 0}))
+        self.assertEqual((report["sync_scope"], report["cross_repo_unsynced_prs"], report["anomalies"]), ("cwd_only", None, []))
+        self.assertIn("\nwaivers:    per_merged_pr=None by_hold=none confirmed_by=hook=0,tty=0\n", retro.render(report))
+
+    def test_what_the_user_had_to_let_go(self):
+        shipped = [self.ship(pr) for pr in range(1, 5)]
+        for about, hold, method in ((shipped[0], "gates_missing", "hook"), (shipped[0], "coverage_gap", "tty"), (shipped[1], "run_cap", "hook")):
+            _waiver(self.store, about, hold, method=method, created_ns=self.now - 1000)
+        friction = self.evaluate()["convergence"]
+        self.assertEqual({key: friction[key] for key in ("waivers_per_merged_pr", "waiver_counts_by_hold", "waiver_rate_by_hold", "confirmation_methods")}, {
+            "waivers_per_merged_pr": 0.75, "waiver_counts_by_hold": {"coverage_gap": 1, "gates_missing": 1, "run_cap": 1},
+            "waiver_rate_by_hold": {"coverage_gap": 0.25, "gates_missing": 0.25, "run_cap": 0.25}, "confirmation_methods": {"hook": 2, "tty": 1}})
+        self.assertEqual([code for code in self.alerts() if code.startswith("waiver_rate")], [], "one of four pieces of work says nothing yet")
+        self.ship(5)
+        found = self.alerts()
+        self.assertEqual(sorted(code for code in found if code.startswith("waiver_rate")), ["waiver_rate_coverage_gap", "waiver_rate_gates_missing"])
+        self.assertEqual(found["waiver_rate_gates_missing"]["message"], "gates_missing waiver rate 20.0% exceeds 15% (n=5)")
+
+    def test_ci_finds_again_what_the_gates_here_let_pass(self):
+        gates = ["g-" + "1" * 16]
+        self.ship(1, green=False, real_fail=1, gates=gates)
+        self.ship(2, green=False, real_fail=2)
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "one of the two had no gate that could have passed")
+        self.ship(3, green=False, real_fail=1, gates=gates)
+        report = self.evaluate(strict=True)
+        [alert] = [alert for alert in report["anomalies"] if alert["code"] == "recurring_gate_escape"]
+        self.assertEqual((alert["severity"], alert["count"]), ("warning", 2))
+        [tip] = [tip for tip in report["recommendations"] if "local gates" in tip]
+        self.assertIn(".ahoo-swarm.json", tip)
+        for pr in range(4, 23):
+            self.ship(pr, gates=gates)
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "the first of them is not among the last 20 any more")
+
+    def test_the_last_merged_are_told_by_when_they_were_merged(self):
+        """A sync asks about the PRs in the order in which they were shipped, and about some of them late."""
+        gates = ["g-" + "1" * 16]
+        for pr in (1, 2):
+            self.ship(pr, green=False, real_fail=1, gates=gates, merged_at="2026-12-30T0%d:00:00+08:00" % pr)
+        for pr in range(3, 23):
+            self.ship(pr, gates=gates, merged_at="2026-12-29T01:%02d:00Z" % pr)
+        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2, "both were merged after all of the others, and asked about first")
+        for pr in range(23, 43):
+            self.ship(pr, ago=2 * retro.HOUR_NS, gates=gates, merged_at="2026-12-30T05:%02d:00.5Z" % pr)
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "20 came later, of which we have learnt before")
+
+    def test_a_gate_speaks_for_its_own_commit_alone(self):
+        gates = ["g-" + "1" * 16]
+        for pr in (1, 2, 3):
+            self.ship(pr, green=False, real_fail=1, gates=gates, final=sup.oid(9000 + pr))
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "what was merged is another commit, for which no gate has run here")
+        for pr in (1, 2):
+            about = sup.subject(8000 + pr, head=9000 + pr, branch="feat/p%d" % pr)
+            _shipped_and_outcome(self.store, about, pr, write_outcome=False, created_ns=self.now - 1000 + pr, gates=gates if pr == 1 else ())
+        self.assertNotIn("recurring_gate_escape", self.alerts(), "one of the two was shipped once more without a gate")
+        self.ship(4, green=False, real_fail=1, gates=gates)
+        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
+
+    def test_what_a_sync_from_here_does_not_reach(self):
+        self.ship(1, ago=2 * retro.HOUR_NS, write_outcome=False)
+        for repo_id in ("github.com/team/one", "github.com/team/two"):
+            _shipped_and_outcome(receipts.Store(repo_id), sup.subject(7), 7, write_outcome=False, created_ns=self.now - 3 * retro.HOUR_NS)
+        report = self.evaluate(all_repos=True)
+        self.assertEqual((report["sync_scope"], report["cross_repo_unsynced_prs"], report["delivery"]["unsynced_shipped_prs"]), ("cwd_only", 2, 3))
+        self.assertIn("\nsync:       only this repository can be synced from here; 2 shipped PR(s) of others are not\n", retro.render(report))
+        self.assertIsNone(self.evaluate()["cross_repo_unsynced_prs"], "nobody has looked at others")
+
+    def test_a_report_for_others_names_no_repository(self):
+        """The CLI is called here in this process, so that no forge is asked."""
+        found = {"synced": 0, "already_terminal": 0, "still_open": 1, "open_prs": [(sup.REPO_ID, "github", "team/app", 77)],
+                 "receipts": [os.path.join(self.state, "o-1.json")], "errors": ["PR #3 (github): team/app is not there"], "notes": ["PR #2 (github): failed checks: browsers"]}
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        for args, is_plain in (((), True), (("--redact",), False)):
+            out = io.StringIO()
+            with mock.patch("ahoo_swarm.outcome.sync_outcomes", return_value=found), contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["retro", "--sync", "--json", *args]), 0)
+            for name in ("team/app", self.state, "browsers"):
+                self.assertIs(name in out.getvalue(), is_plain, (args, name))
+            sync = json.loads(out.getvalue().splitlines()[-2])["sync"]
+            self.assertEqual((sync["still_open"], sync["open_prs"][0][1], sync["open_prs"][0][3]), (1, "github", 77), "how many there are stays")
+
+
+class Canary(sup.RepoCase):
+    """Whether a version is worse than the one before."""
+
+    now = 1_800_000_000 * 10**9
+
+    def setUp(self):
+        super().setUp()
+        self.store, self.count = receipts.Store(sup.REPO_ID), 0
+
+    def deliver(self, version, prs, red=0, unknown=0):
+        """So many merged PRs of a version. The first `red` of them failed in CI, and of the last `unknown` nobody knows."""
+        for number in range(prs):
+            self.count += 1
+            _shipped_and_outcome(self.store, sup.subject(self.count, branch="feat/p%d" % self.count), self.count,
+                                 green=None if number >= prs - unknown else number >= red,
+                                 real_fail=int(number < red), created_ns=self.now - 5000 + self.count, cli_version=version)
+        return self.count
+
+    def compare(self, old="1.0.0", new="1.1.0", **options):
+        return retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(compare_versions=(old, new), **options), now_ns=self.now)
+
+    def verdict(self):
+        report = self.compare()
+        found = report["version_comparison"]
+        self.assertIn(" verdict=%s " % found["verdict"], retro.render(report))
+        return found["verdict"]
+
+    def test_a_few_known_answers_say_nothing_about_ten(self):
+        """Ten were merged of each, and of one version it is hardly known whether they were green at once."""
+        for known, expected in ((4, "INSUFFICIENT_DATA"), (5, "ROLLBACK_RECOMMENDED")):
+            for few, many in (("1.0.0", "1.1.0"), ("1.1.0", "1.0.0")):
+                shutil.rmtree(self.store.folder, ignore_errors=True)
+                self.deliver(few, 10, unknown=10 - known, red=known if few == "1.1.0" else 0)
+                self.deliver(many, 10, red=10 if many == "1.1.0" else 0)
+                found = self.compare()["version_comparison"]
+                samples = {found[side]["version"]: found[side]["first_push_green_sample"] for side in ("old", "new")}
+                self.assertEqual((found["verdict"], samples), (expected, {few: known, many: 10}))
+        shutil.rmtree(self.store.folder)
+        _said(self.store, self.deliver("1.1.0", 1, unknown=1), escaped=True, created_ns=self.now - 200)
+        self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED", "a defect that got out is enough all the same")
+
+    def test_a_pr_that_was_closed_is_no_sample_of_a_release(self):
+        """Its first push may have been known to fail, but nothing of it went out. So it neither fills up the sample nor counts in the rate."""
+        self.deliver("1.0.0", 10)
+        self.deliver("1.1.0", 10, unknown=6)
+        for green in (False, True):
+            self.count += 1
+            _shipped_and_outcome(self.store, sup.subject(self.count, branch="feat/p%d" % self.count), self.count, merged=False, green=green,
+                                 created_ns=self.now - 1000 + self.count, cli_version="1.1.0")
+            found = self.compare()["version_comparison"]
+            self.assertEqual((found["verdict"], found["new"]["merged_prs"], found["new"]["first_push_green_sample"], found["new"]["first_push_green_rate"]),
+                             ("INSUFFICIENT_DATA", 10, 4, 1.0), green)
+        self.deliver("1.1.0", 1)
+        found = self.compare()["version_comparison"]
+        self.assertEqual((found["verdict"], found["new"]["first_push_green_sample"]), ("PROMOTE_ELIGIBLE", 5), "a merged one does")
+
+    def test_versions_that_share_their_prs(self):
+        """What begins with the one begins with the other too, so the same PRs would stand on both sides. Nobody is asked before that is said."""
+        self.deliver("1.0.0+hash", 10)
+        with mock.patch.object(outcome, "sync_outcomes", side_effect=AssertionError("a forge was asked")):
+            for old, new in (("1.0.0", "1.0.0+hash"), ("1.0.0+hash", "1.0.0"), ("1.0.0", "1.0.0"), ("", "1.0.0"), ("1.0.0", ""), ("", "")):
+                error = self.assertRaisesCode("usage", self.compare, old, new, sync=True)
+                self.assertIn("--compare-versions", str(error))
+        self.assertEqual(self.swarm("retro", "--compare-versions", "1.0.0", "1.0.0+hash").error, "usage")
+
+    def test_too_few_to_tell(self):
+        self.assertEqual(self.verdict(), "INSUFFICIENT_DATA")
+        self.deliver("1.0.0", 10)
+        self.deliver("1.1.0", 9, red=9)
+        self.assertEqual(self.verdict(), "INSUFFICIENT_DATA", "however bad the nine are")
+        self.deliver("1.1.0", 1)
+        self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED")
+
+    def test_too_few_of_the_old_one(self):
+        self.deliver("1.0.0", 9)
+        self.deliver("1.1.0", 12)
+        self.assertEqual(self.verdict(), "INSUFFICIENT_DATA")
+        self.deliver("1.0.0", 1)
+        self.assertEqual(self.verdict(), "PROMOTE_ELIGIBLE")
+
+    def test_one_defect_that_got_out_is_enough(self):
+        self.deliver("1.0.0", 10)
+        last = self.deliver("1.1.0", 1)
+        _said(self.store, 1, escaped=True, created_ns=self.now - 300)
+        self.assertEqual(self.verdict(), "INSUFFICIENT_DATA", "that one is of the old version")
+        _said(self.store, last, escaped=True, created_ns=self.now - 200)
+        self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED")
+        _said(self.store, last, escaped=False, created_ns=self.now - 100)
+        self.assertEqual(self.verdict(), "INSUFFICIENT_DATA")
+
+    def test_how_much_less_green_it_may_be(self):
+        """Five percentage points are not too much, and anything more is."""
+        self.deliver("1.0.0", 20)
+        self.deliver("1.1.0", 20, red=1)
+        self.assertEqual(self.verdict(), "PROMOTE_ELIGIBLE")
+        self.deliver("1.1.0", 1, red=1)
+        self.assertEqual(self.verdict(), "ROLLBACK_RECOMMENDED")
+
+    def test_nobody_knows_whether_they_were_green(self):
+        self.deliver("1.0.0", 10)
+        for number in range(10):
+            _shipped_and_outcome(self.store, sup.subject(500 + number, branch="feat/q%d" % number), 500 + number, green=None,
+                                 created_ns=self.now - 1000 + number, cli_version="1.1.0")
+        self.assertEqual(self.verdict(), "INSUFFICIENT_DATA")
 
 
 if __name__ == "__main__":
