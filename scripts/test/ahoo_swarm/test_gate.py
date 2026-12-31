@@ -10,9 +10,9 @@ import time
 import unittest
 from unittest import mock
 
-from _support import DONE, REASON, REPO_ID, RepoCase, TempCase, tree_hash
+from _support import CLI, DONE, REASON, REPO_ID, RepoCase, TempCase, tree_hash
 
-from ahoo_swarm import cli, gate, proc
+from ahoo_swarm import cli, gate, proc, receipts
 
 GATES = {
     "unit": {"argv": ["sh", "gate.sh"]},
@@ -122,7 +122,7 @@ class OnHead(GateCase):
         os.unlink(os.path.join(self.repo, "new.txt"))
         self.assertEqual(self.in_process(lambda: self.commit("same tree")), "gate_mutated_tree")
         self.assertEqual(self.in_process(lambda: self.commit("later", {"later.txt": "x\n"})), "gate_mutated_tree")
-        self.assertEqual(self.receipts().receipts, [])
+        self.assertEqual((self.receipts().receipts, os.listdir(receipts.Store(REPO_ID).runs)), ([], []))
 
     def test_a_tree_that_is_dirty_before_and_after_in_the_same_way(self):
         """The change is there before the start and the gate alters nothing: only the look before it can tell."""
@@ -189,6 +189,59 @@ class OnHead(GateCase):
             ran = self.ok("gate", *args, code=64)
             self.assertEqual((ran.error, ran.done["receipt"]), ("usage", None), args)
         self.assertEqual(self.receipts().receipts, [])
+
+
+class AsARun(GateCase):
+    """A gate loads the computer as a review does, so whoever counts the runs that go on counts it too."""
+
+    def setUp(self):
+        super().setUp()
+        self.runs = receipts.Store(REPO_ID).runs
+
+    def test_it_counts_for_as_long_as_it_goes_on(self):
+        look = self.put("look.py", "import sys\nsys.path.insert(0, %r)\nfrom ahoo_swarm import receipts\nprint('runs=%%d' %% receipts.active_runs(%r))\n" % (
+            os.path.dirname(CLI), self.state))
+        for args, ending, code, outcome in (
+            ((), "exit 0", 0, "passed"), (("--merged",), "exit 0", 0, "passed"), ((), "exit 3", 20, "failed"), (("--merged",), "exit 3", 20, "failed"),
+            (("--timeout", "5"), "exec sleep 60", 124, "timeout"), (("--merged", "--timeout", "5"), "exec sleep 60", 124, "timeout"),
+        ):
+            body = self.gate('python3 -B "%s"\n%s' % (look, ending), "--id", "unit", *args, code=code)
+            self.assertEqual(body["outcome"], outcome, str(self.ran))
+            self.assertIn("| runs=1\n", self.ran.err, (args, ending))
+            self.assertEqual((receipts.active_runs(self.state), os.listdir(self.runs)), (0, []), (args, ending))
+
+    def test_one_that_never_starts_leaves_no_lock_either(self):
+        self.assertEqual(self.gate(None, "--id", "x", "--", "no-such-program", code=20)["outcome"], "spawn_failed")
+        self.assertEqual(os.listdir(self.runs), [])
+        self.on_target({"src/app.py": "def one():\n    return 3\n"})
+        self.assertEqual(self.gate(None, "--id", "unit", "--merged", code=20)["outcome"], "conflict")
+        self.assertEqual(os.listdir(self.runs), [])
+
+    def test_its_lock_is_held_until_its_receipt_is_there(self):
+        """Else there would be a moment in which it neither goes on nor has ended."""
+        seen, append = [], receipts.Store.append
+
+        def late(store, kind, *about, **more):
+            seen.append((kind, receipts.active_runs(self.state), os.listdir(store.runs)))
+            path = append(store, kind, *about, **more)
+            seen.append((kind, receipts.active_runs(self.state), os.listdir(store.runs)))
+            return path
+
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        with mock.patch.object(receipts.Store, "append", late), contextlib.redirect_stderr(io.StringIO()):
+            found = cli._dispatch(["gate", "--id", "unit"])
+        self.assertEqual(found[0], "passed")
+        lock = self.receipts().of("gate")[0]["id"] + ".lock"
+        self.assertEqual(seen, [("gate", 1, [lock])] * 2)
+        self.assertEqual(os.listdir(self.runs), [])
+
+    def test_a_call_that_is_refused_is_none(self):
+        self.ok("gate", "--id", "none", code=64)
+        self.put(os.path.join(self.repo, "new.txt"), "x")
+        self.gate(None, code=20)
+        self.assertEqual(self.ran.error, "worktree_dirty")
+        self.assertFalse(os.path.exists(self.runs), "nothing was made for it, and so no lock")
 
 
 class Missing(GateCase):

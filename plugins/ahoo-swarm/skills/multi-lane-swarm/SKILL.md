@@ -64,7 +64,7 @@ Before dispatching any lane:
 - **Put these two sentences word for word into the brief of every `monitor`:**
   > A lane whose latest `[run] <what> until <ISO-time>` has not expired is `working` under every rule, "Going dormant" included: do not ping, flag, or replace it. Once that time has passed without a result or a new `[run]` from the lane, post `[stall] <lane> <what>` at once.
 - **Resource caps:** cap concurrent heavy builds (Gradle/Docker/full test suites) at **2–3**, and concurrent CLI runs
-  (`review`/`architect`/`implement`) at **3** (matching `retro --strict`'s `global_active_runs >= 4` alert). Never run
+  (`review`/`architect`/`implement`/`gate`) at **3** (matching `retro --strict`'s `global_active_runs >= 4` alert). Never run
   `./gradlew --stop` while sibling lanes share the host.
 - **Serial `ship` per base:** lanes design, implement, and verify in parallel; serialize only `swarm.py ship` per target
   branch to avoid `base_moved`. It is one command that checks, pushes, and opens or reuses the PR; `swarm.py ship --plan`
@@ -118,11 +118,12 @@ Never trust stale Swarm UI errors (`hit an error`) after disconnects or restarts
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 ```
 
-`status` is offline and read-only: it reports every linked worktree (branch, dirty state, ahead count), active/stale
-locks, armed `main-broken` targets, per-worktree `verify` holds and blocking rounds (`n/4`), unmerged local `shipped`
-PRs, and pairwise changed-path overlaps. A worktree with an `error` (`error=<code>`, also listed under `uncompared`) was
-not evaluated: treat it as neither clean nor free of overlaps until you have mended it. When a worker dies, replace the **worker** while keeping its **worktree** and
-branch; never start two writers in one worktree.
+`status` is offline and read-only: it reports every linked worktree (branch, dirty state, ahead count), active/idle/stale
+locks (idle `wt-*` worktree locks are kept reusable and not stale), armed `main-broken` targets, per-worktree `verify`
+holds and blocking rounds (`n/4`), unmerged local `shipped` PRs, and pairwise changed-path overlaps. Missing or bare
+worktrees report `holds: null` (`holds=unknown`), and a worktree with an `error` (`error=<code>`, also listed under
+`uncompared`) was not evaluated: treat none of these as clean or free of overlaps until mended. When a worker dies, replace
+the **worker** while keeping its **worktree** and branch; never start two writers in one worktree.
 
 ## 7. Overrides over native `/swarm` defaults
 

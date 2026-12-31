@@ -125,5 +125,6 @@ about a tree that is gone.
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/ahoo-swarm/`, and removing a worktree does not remove them.
 
-`doctor` says in `active_runs_all_repos` how many reviews of the CLI go on at this moment on this computer, in every
-repository. They share the quota of one account: when several do, wait before you start another.
+`doctor` says in `active_runs_all_repos` how many CLI runs (`review`, `architect`, `implement`, and `gate`) go on at this
+moment on this computer, in every repository. They share the host and account quota: when several do, wait before starting
+another.

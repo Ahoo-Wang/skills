@@ -1,6 +1,6 @@
 from __future__ import annotations
 # Read-only, offline repository status across all linked worktrees (`swarm.py status`): worktree cleanliness & holds,
-# blocking trees n/4, active/stale run locks & crashed work-runs, armed main-broken targets, unmerged local shipped PRs,
+# blocking trees n/4, active/idle/stale locks & crashed work-runs, armed main-broken targets, unmerged local shipped PRs,
 # and pairwise changed-path overlaps across active local worktrees.
 
 import os
@@ -68,11 +68,12 @@ def _unmerged_shipped(repo: gitio.Repo, deliv: outcome.DeliveryLedger) -> list:
 
 
 def _classify_locks(store: receipts.Store, corrupt: list) -> tuple:
-    """(run locks, work-runs, the names of the locks that are held). What nobody can read among the work-runs goes to `corrupt`."""
-    locks = receipts.run_locks(store.runs)
-    active = [entry["name"] for entry in locks if entry["active"]]
-    stale = [entry["name"] for entry in locks if not entry["active"]]
-    active_set = set(active)
+    """(locks, work-runs, the names of the locks that are held). What nobody can read among the work-runs goes to `corrupt`. The lock of a
+    worktree stays when nobody holds it, and is idle then; that of a run goes with it, so one that nobody holds was left by a crash."""
+    locks: dict = {"active": [], "idle": [], "stale": []}
+    for entry in receipts.run_locks(store.runs):
+        locks["active" if entry["active"] else "idle" if entry["name"].startswith("wt-") else "stale"].append(entry["name"])
+    active_set = set(locks["active"])
     active_wr, crashed_wr = [], []
     for rec in work_ops.load_work_runs(store, corrupt):
         rid, wt_id = rec.get("run_id") or "", rec.get("worktree_id") or ""
@@ -82,7 +83,7 @@ def _classify_locks(store: receipts.Store, corrupt: list) -> tuple:
             active_wr.append(info)
         else:
             crashed_wr.append(info)
-    return {"active": active, "stale": stale}, {"active": active_wr, "crashed": crashed_wr}, active_set
+    return locks, {"active": active_wr, "crashed": crashed_wr}, active_set
 
 
 def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict, ledger: receipts.Ledger,
@@ -96,7 +97,7 @@ def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict,
         "crashed_work_run": crashed_by_wt.get(wt_id),
     }
     if wt.missing or wt.bare:
-        return entry
+        return dict(entry, holds=None)  # there is nothing to look at, which is no error, and not the same as nothing that holds it
     try:
         entry["dirty"] = gitio.dirt(wt.path)
         if entry["dirty"]:  # work that overlaps with that of others as well, also before the first commit of a branch
@@ -231,6 +232,8 @@ def _verdict(wt: dict) -> tuple:
     """(what is said of a worktree that has no flag, what holds it or why nobody knows)"""
     if wt["error"]:
         return "?", "error=" + wt["error"]
+    if wt["holds"] is None:
+        return "?", "holds=unknown"
     return "ok", "holds=" + (",".join(h["code"] for h in wt["holds"]) or "clean")
 
 

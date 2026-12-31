@@ -208,24 +208,30 @@ def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_p
 
 
 def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> tuple:
-    """Run a gate and write its receipt. (outcome, path of the receipt), or SwarmError when it did not pass."""
+    """Run a gate and write its receipt. (outcome, path of the receipt), or SwarmError when it did not pass. From when it is let in
+    until its receipt is there it counts as a run that goes on; a call that is refused never does."""
     subject = situation.subject
     argv, authority, seconds = _choose(order, situation)
     dirt = gitio.dirt(repo.root)
     if dirt:
         raise SwarmError("worktree_dirty", "%s; a gate counts only for what is committed" % dirt)
     receipt_id = base.new_id("g")
-    log_path = store.log_path(receipt_id)
-    if order.merged:
-        done = _run_merged(repo, subject, argv, seconds, log_path)
-    else:
-        done = _run(argv, repo.root, subject["head_sha"], subject["head_tree"], seconds, log_path)
-    path = store.append("gate", subject, {
-        "gate_id": order.gate_id, "scope": "merged" if order.merged else "head", "authority": authority,
-        "config_oid": situation.config_oid, "argv": argv, "tested_tree": done.tree, "outcome": done.outcome,
-        "child_exit": done.exit, "timeout_sec": seconds, "duration_ms": done.duration_ms, "cleanup": done.cleanup,
-        "log_path": done.log, "log_sha256": done.log_sha256,
-    }, receipt_id=receipt_id)
+    with store.locked():
+        admitted = store.begin(receipt_id)
+    try:
+        log_path = store.log_path(receipt_id)
+        if order.merged:
+            done = _run_merged(repo, subject, argv, seconds, log_path)
+        else:
+            done = _run(argv, repo.root, subject["head_sha"], subject["head_tree"], seconds, log_path)
+        path = store.append("gate", subject, {
+            "gate_id": order.gate_id, "scope": "merged" if order.merged else "head", "authority": authority,
+            "config_oid": situation.config_oid, "argv": argv, "tested_tree": done.tree, "outcome": done.outcome,
+            "child_exit": done.exit, "timeout_sec": seconds, "duration_ms": done.duration_ms, "cleanup": done.cleanup,
+            "log_path": done.log, "log_sha256": done.log_sha256,
+        }, receipt_id=receipt_id)
+    finally:
+        admitted.release()
     if done.outcome != "passed":
         code, text = ENDS[done.outcome]
         raise SwarmError(code, "%s (gate %s, log %s)" % (text, order.gate_id, done.log or "none"), receipt=path)

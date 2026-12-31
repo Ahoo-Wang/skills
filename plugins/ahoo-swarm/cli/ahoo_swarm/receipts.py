@@ -15,10 +15,11 @@ from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, sha2
 
 VERSION = 1
 PREFIXES = {"started": "s", "review": "r", "gate": "g", "waiver": "w", "consent": "c", "main_broken": "m", "architect": "a", "implement": "i"}
-LOCK_SECONDS = 30.0
+LOCK_SECONDS, BUSY_SECONDS = 30.0, 0.5
 CLI_SLACK_NS = 120 * 10**9
 FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))
 FILE_NAME = re.compile(r"(\d{20})-([a-z_]+)-([a-z]-[0-9a-f]{16})\.json\Z")
+SINGLE_USE = re.compile(r"[sagi]-[0-9a-f]{16}\.lock\Z")  # the lock of a run. That of a worktree is used again, and never deleted
 
 
 @dataclass
@@ -33,13 +34,16 @@ class Ledger:
 
 @dataclass
 class Run:
-    """A run that was let in. It is alive for as long as this holds the lock."""
+    """A run that was let in. It is alive for as long as this holds the lock, whose file goes with it."""
 
     receipt: str
     descriptor: int | None
+    lock: str = ""
 
     def release(self) -> None:
         if self.descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(self.lock)  # while it is held, so that nobody else can have it. What stays is swept by a later run
             os.close(self.descriptor)
             self.descriptor = None
 
@@ -181,8 +185,11 @@ def _file_name(receipt: dict) -> str:
     return "%020d-%s-%s.json" % (receipt["created_ns"], receipt["kind"], receipt["id"])
 
 
-def _open_lock(path: str) -> int:
-    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def _open_lock(path: str, flags: int = os.O_RDWR | os.O_CREAT) -> int:
+    try:
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        raise SwarmError("state_unwritable", "cannot open the lock (%s)" % error.strerror)
 
 
 def _is_held(path: str) -> bool:
@@ -210,9 +217,6 @@ def _listed(folder: str) -> list:
         raise SwarmError("state_unwritable", "cannot read %s (%s)" % (folder, error.strerror))
 
 
-is_lock_held = _is_held
-
-
 def run_locks(folder: str) -> list:
     """Lock files under a repository's runs/ directory with live kernel flock status."""
     return [{"name": name, "path": os.path.join(folder, name), "active": _is_held(os.path.join(folder, name))}
@@ -234,8 +238,7 @@ class Store:
         self.repo_id = repo_id
         self.root = root or base.state_root()
         self.folder = os.path.join(self.root, "repos", "%s-%s" % (slug, sha256(repo_id.encode("utf-8", "surrogateescape"))[:12]))
-        self.receipts, self.runs, self.logs = (os.path.join(self.folder, name) for name in ("receipts", "runs", "logs"))
-        self.lock = os.path.join(self.folder, "lock")
+        self.receipts, self.runs, self.logs, self.lock = (os.path.join(self.folder, name) for name in ("receipts", "runs", "logs", "lock"))
 
     def _make(self) -> None:
         private_dir(self.root, readable=True)
@@ -247,23 +250,21 @@ class Store:
         return os.path.join(self.logs, receipt_id + ".log")
 
     @contextlib.contextmanager
-    def locked(self, how: int = fcntl.LOCK_EX):
-        """One writer at a time, so that what was counted still holds when the receipt is written; readers side by side."""
+    def locked(self, how: int = fcntl.LOCK_EX, path: str | None = None, busy: str | None = None):
+        """One writer at a time, so that what was counted still holds when the receipt is written; readers side by side. Another lock goes
+        by its `path`. With `busy`, which is said then, it is given up soon, but not at once: who only looks has it for a moment too."""
         if how == fcntl.LOCK_EX:
             self._make()
+        descriptor = _open_lock(path or self.lock, os.O_RDWR | os.O_CREAT if how == fcntl.LOCK_EX else os.O_RDONLY)
         try:
-            descriptor = _open_lock(self.lock) if how == fcntl.LOCK_EX else os.open(self.lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError as error:
-            raise SwarmError("state_unwritable", "cannot open the lock (%s)" % error.strerror)
-        try:
-            end = time.monotonic() + LOCK_SECONDS
+            end = time.monotonic() + (BUSY_SECONDS if busy else LOCK_SECONDS)
             while True:
                 try:
                     fcntl.flock(descriptor, how | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     if time.monotonic() >= end:
-                        raise SwarmError("state_locked", "another command has held the receipts for %d seconds" % LOCK_SECONDS)
+                        raise SwarmError("state_locked", busy or "another command has held the receipts for %d seconds" % LOCK_SECONDS)
                     time.sleep(0.05)
             yield
         finally:
@@ -344,17 +345,26 @@ class Store:
                 check(self._load_unlocked())
             return self._write(kind, subject, body, receipt_id)
 
+    def begin(self, run_id: str) -> Run:
+        """Only below the lock: so no file is there that was made and is not held yet. No name of a run is used twice, and one that
+        nobody holds was left by a run that died, so it goes."""
+        lock, names = os.path.join(self.runs, run_id + ".lock"), _listed(self.runs)
+        run = Run("", _open_lock(lock), lock)
+        fcntl.flock(run.descriptor, fcntl.LOCK_EX)  # waits at most for the moment in which `_is_held` tries it
+        for path in [os.path.join(self.runs, name) for name in names if SINGLE_USE.match(name)]:
+            with contextlib.suppress(OSError), open(path, "rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)  # shared, or whoever counts the runs would take this for one
+                os.unlink(path)
+        return run
+
     def admit(self, run_id: str, subject: dict, body: dict, check: Callable) -> Run:
         """Let a run in: whatever happens from here on, it was started and counts."""
         with self.locked():
             check(self._load_unlocked())
-            descriptor = None
-            if body["source"] == "cli":
-                descriptor = _open_lock(os.path.join(self.runs, run_id + ".lock"))
-                fcntl.flock(descriptor, fcntl.LOCK_EX)  # waits at most for the moment in which `active_runs` tries it
+            run = self.begin(run_id) if body["source"] == "cli" else Run("", None)
             try:
-                return Run(self._write("started", subject, body, run_id), descriptor)
+                run.receipt = self._write("started", subject, body, run_id)
             except BaseException:
-                if descriptor is not None:
-                    os.close(descriptor)
+                run.release()
                 raise
+            return run

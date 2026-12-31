@@ -5,9 +5,10 @@ import json
 import os
 import shutil
 import unittest
+from unittest import mock
 
 import _support as sup
-from ahoo_swarm import base, gitio, outcome, receipts, status, work, work_ops
+from ahoo_swarm import base, config, gitio, outcome, receipts, status, work, work_ops
 
 
 class StatusTests(sup.RepoCase):
@@ -101,6 +102,7 @@ class StatusTests(sup.RepoCase):
         self.assertTrue(by_branch["feat/overlap"]["dirty"])
         self.assertEqual(by_branch["feat/overlap"]["crashed_work_run"]["run_id"], "i-crashed000000001")
         self.assertTrue(by_branch["feat/gone"]["missing"])
+        self.assertEqual([name for name, w in by_branch.items() if w["holds"] is None], ["feat/gone"])
 
         self.assertEqual(res["locks"]["active"], ["s-1111111111111111.lock"])
         self.assertEqual(res["locks"]["stale"], ["s-2222222222222222.lock"])
@@ -141,6 +143,61 @@ class StatusTests(sup.RepoCase):
         self.assertNotIn(self.tmp, json.dumps(found) + human)
         self.assertEqual(sup.tree_hash(self.tmp), before, "status must remain read-only")
 
+    def test_start_records_that_nobody_can_list_are_told_and_stop_nothing(self):
+        if not os.geteuid():
+            self.skipTest("root may read everything")
+        store = receipts.Store(sup.REPO_ID)
+        folder = os.path.dirname(work_ops.save_work_run(store, "i-1111111111111111", {
+            "schema_version": 1, "run_id": "i-1111111111111111", "worktree_id": work._worktree_id(self.repo), "worktree_path": self.repo,
+            "contract_sha256": "0" * 64, "pre_state": {}, "session_id": "sess-lost", "started_ns": 100}))
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        found, human = self.ok("status", "--json").result(), self.ok("status").out
+        self.assertEqual(found["work_runs"], {"active": [], "crashed": []})
+        [line] = found["corrupt_receipts"]
+        self.assertTrue(line.startswith(folder + ": "), line)
+        self.assertIn("\ncorrupt:  %s: " % folder, human, "nobody may take it for a folder without any")
+        self.assertEqual(self.ok("status", "--json", "--redact").result()["corrupt_receipts"], ["<redacted:1>"])
+
+    def test_the_lock_of_a_worktree_that_nobody_holds_is_idle_and_tells_of_no_crash(self):
+        store = receipts.Store(sup.REPO_ID)
+        store._make()
+        idle, held, stale = "wt-1111111111111111.lock", "wt-2222222222222222.lock", "g-3333333333333333.lock"
+        self.put(os.path.join(store.runs, idle), "")
+        self.assertEqual(self.ok("status", "--json").result()["locks"], {"active": [], "idle": [idle], "stale": []})
+        self.assertNotIn("\nlocks:", self.ok("status").out, "every worktree that was ever used has one")
+
+        self.put(os.path.join(store.runs, stale), "")
+        handle = open(self.put(os.path.join(store.runs, held), ""), "rb")
+        self.addCleanup(handle.close)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        self.assertEqual(self.ok("status", "--json").result()["locks"], {"active": [held], "idle": [idle], "stale": [stale]})
+        self.assertIn("\nlocks:    active=1 stale=1 (%s, %s)\n" % (held, stale), self.ok("status").out)
+        self.assertEqual(sorted(os.listdir(store.runs)), sorted((idle, held, stale)), "status must remain read-only")
+
+    def test_a_worktree_that_is_gone_or_has_no_files_is_not_said_to_be_clean(self):
+        """Nobody looked, so nobody knows. That is no error either, and nothing that could have been compared."""
+        place = os.path.join(self.tmp, "wt-missing")
+        self.git("worktree", "add", "-q", "-b", "feat/gone", place, "refs/remotes/origin/main")
+        shutil.rmtree(place)
+        for args in ((), ("--redact",)):
+            self.assertIn(" [MISSING] holds=unknown ", self.ok("status", *args).out)
+
+        repo, listed = gitio.open_repo(self.repo), gitio.list_worktrees
+        bare = gitio.Worktree(os.path.join(self.tmp, "bare.git"), "", None, True, False, False)
+        for redact in (False, True):
+            with mock.patch.object(gitio, "list_worktrees", lambda root: [*listed(root), bare]):
+                report = status.examine(repo, receipts.Store(sup.REPO_ID), config.load_user_config(needed=False), redact=redact)
+            here, gone, without = report["worktrees"]
+            self.assertEqual((gone["missing"], without["bare"], report["uncompared"]), (True, True, []))
+            self.assertIn("review_missing", [h["code"] for h in here["holds"]])
+            for one in (gone, without):
+                self.assertEqual((one["holds"], one["error"], one["changed_paths"]), (None, None, []))
+            human = status.render(report)
+            self.assertIn("\nworktree: bare (-) [?] holds=unknown ", human)
+            self.assertIn(" [MISSING] holds=unknown ", human)
+            self.assertNotIn("holds=clean", human)
+
     def check_redacted(self, plain):
         """--redact says as much about the state of the work, and nothing about what the work is."""
         res, human = self.ok("status", "--json", "--redact").result(), self.ok("status", "--redact").out
@@ -158,7 +215,7 @@ class StatusTests(sup.RepoCase):
             self.assertEqual((now["path"], now["worktree_id"]), ("wt:" + was["worktree_id"], was["worktree_id"]))
             self.assertEqual((now["changed_paths"], now["changed_paths_count"]), ([], len(was["changed_paths"])))
             self.assertEqual(now["dirty"], "dirty" if was["dirty"] else "")
-            self.assertEqual(now["holds"], [{"code": h["code"], "text": "<redacted>"} for h in was["holds"]])
+            self.assertEqual(now["holds"], None if was["holds"] is None else [{"code": h["code"], "text": "<redacted>"} for h in was["holds"]])
             for key in ("ahead", "missing", "blocking_trees", "rework_limit", "active_implement_lock", "error", "head_sha"):
                 self.assertEqual(now[key], was[key], key)
 

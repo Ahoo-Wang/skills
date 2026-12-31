@@ -1002,7 +1002,7 @@ class WorkTests(sup.RepoCase):
             check(text)
         for field, values in (
             ("run_id", ("i-1111111111111111", None)), ("worktree_id", (None, 1)), ("pre_state", (None, [], {"a": "x"}, {"a": None})),
-            ("pgid", ("12", None, True, 1.5)), ("started_ns", ("1", None)), ("session_id", (1, ["x"])),
+            ("pgid", ("12", None, True, 1.5, 0, -1, 2**31)), ("started_ns", ("1", None)), ("session_id", (1, ["x"])),
         ):
             for value in values:
                 self.put(path, json.dumps(dict(own, **{field: value})))
@@ -1010,6 +1010,10 @@ class WorkTests(sup.RepoCase):
         for field in ("run_id", "worktree_id", "pre_state"):
             self.put(path, json.dumps({key: value for key, value in own.items() if key != field}))
             check("without " + field)
+        for pgid in (1, 2**31 - 1):
+            self.put(path, json.dumps(dict(own, pgid=pgid)))
+            corrupt = []
+            self.assertEqual((work_ops.load_work_runs(store, corrupt), corrupt), ([run, dict(own, pgid=pgid)], []))
 
         os.unlink(path)
         os.mkdir(path)
@@ -1047,6 +1051,100 @@ class WorkTests(sup.RepoCase):
         self.assertEqual((self.calls(), os.path.isfile(path)), ([], True), "nothing was spent, and nothing is forgotten")
         os.unlink(path)
         self.ok(*implement)
+
+    def test_start_records_that_nobody_can_list_are_not_taken_for_none(self):
+        from ahoo_swarm import receipts, work_ops
+        if not os.geteuid():
+            self.skipTest("root may read everything")
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        store, implement, corrupt = receipts.Store(sup.REPO_ID), self.implement("src/"), []
+        self.assertEqual((work_ops.load_work_runs(store, corrupt), corrupt), ([], []), "a folder that is not there holds none")
+
+        folder = os.path.dirname(self.crash("i-1111111111111111"))
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        self.assertEqual(work_ops.load_work_runs(store, corrupt), [])
+        self.assertEqual([line.startswith(folder + ": ") for line in corrupt], [True], corrupt)
+        self.assertRaisesCode("state_unwritable", work_ops.load_work_runs, store)
+        for more in ((), ("--recover-crashed",)):
+            ran = self.swarm(*implement, *more)
+            self.assertEqual((ran.code, ran.error, ran.done["retryable"]), (20, "corrupt_receipt", False), str(ran))
+            self.assertIn(folder, ran.err)
+            self.assertIn("never the whole folder", ran.err)
+        self.assertEqual(self.calls(), [], "nothing was spent")
+        os.chmod(folder, 0o700)
+        self.assertEqual(len(work_ops.load_work_runs(store)), 1, "and nothing is forgotten")
+        self.ok(*implement)
+
+    def test_links_that_nobody_can_list_are_not_written_over(self):
+        from ahoo_swarm import receipts, work_ops
+        if not os.geteuid():
+            self.skipTest("root may read everything")
+        store, design = receipts.Store(sup.REPO_ID), "a-1111111111111111"
+        folder = os.path.dirname(work_ops.save_design_link(store, design, {
+            "schema_version": 1, "run_id": design, "branch": "feat/x", "created_ns": 1, "implement_links": [{"branch": "feat/a"}]}))
+        os.chmod(folder, 0o300)  # a file could be written there all the same
+        self.addCleanup(os.chmod, folder, 0o700)
+        self.assertRaisesCode("state_unwritable", work_ops.link_design_implement, store, design, {"branch": "feat/b"})
+        os.chmod(folder, 0o700)
+        [link] = work_ops.load_design_links(store)
+        self.assertEqual(link["implement_links"], [{"branch": "feat/a"}])
+
+    def test_the_lock_of_a_run_goes_with_it_and_that_of_the_worktree_stays(self):
+        from ahoo_swarm import proc, receipts, work
+        self.trust()
+        store, implement = receipts.Store(sup.REPO_ID), self.implement("src/")
+        own, seen, found, stream = "wt-%s.lock" % work._worktree_id(self.repo), [], [], proc.stream
+
+        def watched(*given, **more):
+            seen.append((receipts.active_runs(self.state), sorted(name[:2] for name in os.listdir(store.runs))))
+            return stream(*given, **more)
+
+        for scenario, env, code in (({}, {}, None), ({"sleep": 60}, {"AHOO_SWARM_TEST_TIMEOUT": "3"}, "timeout")):
+            self.fake_work_claude(**scenario)
+            for run, order in ((work.run_implement, work.ImplementOrder(implement[2], implement[4])), (work.run_architect, work.ArchitectOrder(implement[4]))):
+                with mock.patch.object(proc, "stream", watched):
+                    error, said = self.run_here(run, order, **env)
+                self.assertEqual(error and error.code, code, said)
+                self.assertEqual(os.listdir(store.runs), [own])
+            found.append(os.stat(os.path.join(store.runs, own)).st_ino)
+        self.assertEqual(seen, [(1, ["i-", "wt"]), (1, ["a-", "wt"])] * 2)
+        self.assertEqual(found[0], found[1], "it is the same file for every run, or two could hold one each")
+
+    def test_a_look_at_the_lock_of_a_worktree_keeps_no_run_out(self):
+        """`status` tries it too, and holds it for a moment. That is no other run."""
+        import fcntl
+        import threading
+        from ahoo_swarm import receipts, work
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        store, implement, check = receipts.Store(sup.REPO_ID), self.implement("src/"), work.claude_backend.check_settings_root
+        store._make()
+        descriptor = receipts._open_lock(os.path.join(store.runs, "wt-%s.lock" % work._worktree_id(self.repo)))
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        timer = threading.Timer(0.2, os.close, (descriptor,))
+
+        def then_for_a_moment(root):
+            """The last step before the run asks for the lock."""
+            check(root)
+            timer.start()
+
+        with mock.patch.object(work.claude_backend, "check_settings_root", then_for_a_moment):
+            error, said = self.run_here(work.run_implement, work.ImplementOrder(implement[2], implement[4]))
+        timer.join()
+        self.assertIsNone(error, said)
+        self.assertEqual(self.receipts().of("implement")[0]["body"]["outcome"], "ok")
+
+    def test_a_run_that_is_not_let_in_leaves_no_start_record(self):
+        from ahoo_swarm import receipts, work, work_ops
+        from ahoo_swarm.base import SwarmError
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        store, implement = receipts.Store(sup.REPO_ID), self.implement("src/")
+        with mock.patch.object(receipts.Store, "begin", side_effect=SwarmError("state_locked", "somebody else writes")):
+            error, _ = self.run_here(work.run_implement, work.ImplementOrder(implement[2], implement[4]))
+        self.assertEqual((error.code, work_ops.load_work_runs(store), self.calls()), ("state_locked", [], []))
 
     def test_the_session_of_a_run_is_the_one_that_its_events_name(self):
         """Until one does, it is the session that was asked for. The one that is on record is the one that can be resumed."""
