@@ -1,6 +1,5 @@
 from __future__ import annotations
-# The receipts of a repository: files that are written once and never again, in the order in which they were written, and how
-# they hang together. They keep mistakes away, and no one who works as the same user.
+# The receipts of a repository: files written once, in order, and how they hang together. They stop mistakes, and no one who is the same user.
 
 import contextlib
 import fcntl
@@ -18,6 +17,7 @@ PREFIXES = {"started": "s", "review": "r", "gate": "g", "waiver": "w", "consent"
 LOCK_SECONDS, BUSY_SECONDS = 30.0, 0.5
 CLI_SLACK_NS = 120 * 10**9
 FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))
+WORD_RANK = {"open": 0, "withdrawn": 1, "fixed": 2}  # which word of several families on one tree wins; an unknown one ranks as "open"
 FILE_NAME = re.compile(r"(\d{20})-([a-z_]+)-([a-z]-[0-9a-f]{16})\.json\Z")
 SINGLE_USE = re.compile(r"[sagi]-[0-9a-f]{16}\.lock\Z")  # the lock of a run. That of a worktree is used again, and never deleted
 
@@ -121,15 +121,18 @@ def _word_on(uid: str, raised: dict, receipt: dict) -> str | None:
 
 
 def last_word(uid: str, raised: dict, receipts: list) -> tuple:
-    """(status, the delta run that gave it) of a finding, or (None, None). It names the finding, so it counts whatever state it
-    was about, also one that the target has by now; what it is worth for another one is told by `closes`."""
+    """(status, the delta run that gave it) of a finding, or (None, None), also of a state that has landed: `closes` tells its worth for others.
+    On the latest tree that has a word on it, each family's last one counts in whatever order they ended, and the strictest of these wins."""
+    tree, by_family = None, {}
     for receipt in reversed(receipts):
         if receipt["created_ns"] <= raised["created_ns"]:
             break
         said = _word_on(uid, raised, receipt)
         if said:
-            return said, receipt
-    return None, None
+            tree = tree or receipt["subject"]["head_tree"]
+            if receipt["subject"]["head_tree"] == tree:
+                by_family.setdefault(receipt["body"].get("family") or receipt["id"], (said, receipt))
+    return min(by_family.values(), key=lambda word: WORD_RANK.get(word[0], 0), default=(None, None))  # of equals the latest
 
 
 def closes(said: str | None, file: str, then: dict, by: dict, now: dict) -> bool:
@@ -160,10 +163,9 @@ def _is_settled(raised: dict, receipts: list, gone: set) -> bool:
 
 
 def with_earlier_states(receipts: list, landed: frozenset, now: dict) -> frozenset:
-    """The ids in `landed`, and those of the receipts about the states before. A squash shows only the last state of a work; that
-    the others went into it is told by their commits, whose authors and dates stay, and by the order of the receipts. A squash on
-    the branch itself leaves no such commit: there it is told by what a landed run has closed. When this change holds the landed
-    code once more, what was found on the way there still counts."""
+    """The ids in `landed`, and those of the receipts about the states before. A squash shows only the last state of a work; the others are
+    told by their commits, whose authors and dates stay, and by the order of the receipts. A squash on the branch itself leaves no such commit:
+    there a landed run's closed findings tell it. When this change holds the landed code once more, what was found on the way still counts."""
     found, into, gone, marks = set(landed), set(), set(), _marks(now)
     for receipt in reversed(receipts):
         name, keys = receipt["id"], {commit["key"] for commit in receipt["subject"]["commits"]}
@@ -291,8 +293,7 @@ class Store:
         return receipt
 
     def load(self) -> Ledger:
-        """All receipts as they were at one moment. Without the lock a run could end between the look at the files and the look
-        at who is alive: neither its result nor the run itself would be seen, and its findings would hold nothing."""
+        """All receipts as of one moment. Without the lock a run that ends between the look at the files and at who is alive would be lost."""
         if not os.path.lexists(self.lock):
             return self._load_unlocked()  # nobody has written here yet
         with self.locked(fcntl.LOCK_SH):
@@ -346,8 +347,7 @@ class Store:
             return self._write(kind, subject, body, receipt_id)
 
     def begin(self, run_id: str) -> Run:
-        """Only below the lock: so no file is there that was made and is not held yet. No name of a run is used twice, and one that
-        nobody holds was left by a run that died, so it goes."""
+        """Only below the lock, so no file is made and not held yet. No run's name is used twice: one that nobody holds is of a dead run, and goes."""
         lock, names = os.path.join(self.runs, run_id + ".lock"), _listed(self.runs)
         run = Run("", _open_lock(lock), lock)
         fcntl.flock(run.descriptor, fcntl.LOCK_EX)  # waits at most for the moment in which `_is_held` tries it

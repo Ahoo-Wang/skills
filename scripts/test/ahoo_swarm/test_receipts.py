@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, TempCase, subject, tree_hash
+from _support import CLI, REASON, History, TempCase, finding, subject, tree_hash
 
 from ahoo_swarm import base, receipts
 from ahoo_swarm.receipts import Store
@@ -420,6 +420,73 @@ class Locks(RunCase):
         with store.locked(path=path, busy="somebody works here"):
             self.assertTrue(receipts._is_held(path))
         timer.join()
+
+
+class FindingResolution(unittest.TestCase):
+    def _raise_cli(self):
+        history = History()
+        raised = history.review(subject(1), outcome="changes_requested", findings=[finding()])
+        uid = raised["body"]["finding_index"][0]["uid"]
+        return history, raised, uid
+
+    def test_parallel_open_beats_fixed_independent_of_completion_order(self):
+        t2 = subject(2)
+        for first_family, first_status, second_family, second_status in (
+            ("claude", "open", "openai", "fixed"),
+            ("openai", "fixed", "claude", "open"),
+        ):
+            history, raised, uid = self._raise_cli()
+            r1 = history.review(t2, mode="delta", family=first_family,
+                                outcome="changes_requested" if first_status == "open" else "approved",
+                                dispositions={uid: first_status})
+            r2 = history.review(t2, mode="delta", family=second_family,
+                                outcome="changes_requested" if second_status == "open" else "approved",
+                                dispositions={uid: second_status})
+            expected_receipt = r1 if first_status == "open" else r2
+            said, by = receipts.last_word(uid, raised, history.receipts)
+            self.assertEqual((said, by["id"]), ("open", expected_receipt["id"]), (first_family, second_family))
+
+    def test_parallel_withdrawn_beats_fixed_independent_of_completion_order(self):
+        t2 = subject(2)
+        for order in ((("claude", "withdrawn"), ("openai", "fixed")), (("openai", "fixed"), ("claude", "withdrawn"))):
+            history, raised, uid = self._raise_cli()
+            made = [history.review(t2, mode="delta", family=fam, dispositions={uid: status}) for fam, status in order]
+            expected = made[0] if order[0][1] == "withdrawn" else made[1]
+            said, by = receipts.last_word(uid, raised, history.receipts)
+            self.assertEqual((said, by["id"]), ("withdrawn", expected["id"]), order)
+
+    def test_same_family_retry_on_same_tree_supersedes_its_earlier_open(self):
+        t2 = subject(2)
+        history, raised, uid = self._raise_cli()
+        history.review(t2, mode="delta", family="claude", dispositions={uid: "fixed"})
+        history.review(t2, mode="delta", family="openai", outcome="changes_requested", dispositions={uid: "open"})
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts)[0], "open")
+        r_fixed = history.review(t2, mode="delta", family="openai", dispositions={uid: "fixed"})
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts), ("fixed", r_fixed))
+
+    def test_newer_tree_supersedes_older_tree_and_failed_or_host_runs_do_not_interfere(self):
+        t2, t3 = subject(2), subject(3)
+        history, raised, uid = self._raise_cli()
+        history.review(t2, mode="delta", family="claude", outcome="changes_requested", dispositions={uid: "open"})
+        history.review(t2, mode="delta", family="openai", dispositions={uid: "fixed"})
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts)[0], "open")
+        r3 = history.review(t3, mode="delta", family="claude", dispositions={uid: "fixed"})
+        history.review(t3, mode="delta", family="openai", outcome="timeout", dispositions={uid: "open"})
+        history.review(t3, mode="delta", source="host", family="gemini", outcome="changes_requested", dispositions={uid: "open"})
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts), ("fixed", r3))
+
+    def test_no_word_a_tie_and_a_return_to_an_earlier_tree(self):
+        t2, t3 = subject(2), subject(3)
+        history, raised, uid = self._raise_cli()
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts), (None, None))
+        history.review(t2, mode="delta", family="claude", dispositions={uid: "fixed"})
+        latest = history.review(t2, mode="delta", family="openai", dispositions={uid: "fixed"})
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts), ("fixed", latest), "of equal words the latest")
+        still_open = history.review(t2, mode="delta", family="claude", outcome="changes_requested", dispositions={uid: "open"})
+        fixed = history.review(t3, mode="delta", family="claude", dispositions={uid: "fixed"})
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts), ("fixed", fixed), "the later tree alone")
+        history.review(t2, mode="delta", family="openai", dispositions={uid: "fixed"})
+        self.assertEqual(receipts.last_word(uid, raised, history.receipts), ("open", still_open), "back on the tree where a family left it open")
 
 
 if __name__ == "__main__":

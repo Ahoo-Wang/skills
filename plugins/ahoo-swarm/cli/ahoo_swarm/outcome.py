@@ -122,7 +122,8 @@ def _first_push_green(terminal: str, matched: bool, updates: int, post_open: int
         return False
     if info.ci_real_failures is not None and info.ci_real_failures > 0:
         return False
-    if terminal == "merged" and info.checks_known and info.ci_real_failures == 0 and (info.ci_pending or 0) == 0:
+    # Checks that were all cancelled, skipped or a warning prove nothing: without one that passed it stays unknown.
+    if terminal == "merged" and info.checks_known and info.ci_real_failures == 0 and (info.ci_pending or 0) == 0 and (info.ci_passed or 0) > 0:
         return True
     return None
 

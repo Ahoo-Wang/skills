@@ -59,8 +59,10 @@ def legacy_push_gate_paths(repo: gitio.Repo) -> list:
 
 REAL_FAILURE_CONCLUSIONS = frozenset(("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"))
 CANCELLED_CONCLUSIONS = frozenset(("CANCELLED",))
+PASSED_CONCLUSIONS = frozenset(("SUCCESS",))
 PENDING_STATUSES = frozenset(("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"))
 REAL_FAILURE_STATES = frozenset(("FAILURE", "ERROR"))
+PASSED_STATES = frozenset(("SUCCESS",))
 GITEA_WILD = {"**": ".*", "*": "[^/]*", "?": "[^/]"}
 
 
@@ -121,6 +123,7 @@ class PrOutcomeInfo:
     ci_cancelled: int | None
     ci_pending: int | None
     checks_known: bool
+    ci_passed: int | None = None  # in memory only: the outcome receipt (schema v1) does not hold it
 
 
 def _resolve_binary(name: str, env_key: str) -> str:
@@ -421,7 +424,7 @@ class GitHubForge(Forge):
         return "auto_merge_pinned"
 
     def _classify_checks(self, rollup: list) -> tuple:
-        failures, cancelled, pending = 0, 0, 0
+        failures, cancelled, pending, passed = 0, 0, 0, 0
         for item in rollup:
             if not isinstance(item, dict):
                 continue
@@ -434,7 +437,9 @@ class GitHubForge(Forge):
                 cancelled += 1
             elif status in PENDING_STATUSES or state in ("PENDING",):
                 pending += 1
-        return failures, cancelled, pending
+            elif conclusion in PASSED_CONCLUSIONS or state in PASSED_STATES:
+                passed += 1
+        return failures, cancelled, pending, passed
 
     def query_pr_outcome(self, pr_number: int, repo_slug: str) -> PrOutcomeInfo:
         fields = "number,state,headRefOid,mergedAt,commits,statusCheckRollup"
@@ -448,11 +453,11 @@ class GitHubForge(Forge):
         commit_count = len(commits) if isinstance(commits, list) else None
         rollup = data.get("statusCheckRollup")
         if isinstance(rollup, list) and rollup:
-            failures, cancelled, pending = self._classify_checks(rollup)
+            failures, cancelled, pending, passed = self._classify_checks(rollup)
             return PrOutcomeInfo(pr_number, state, str(data.get("headRefOid") or ""), data.get("mergedAt") or None,
-                                 commit_count, failures, cancelled, pending, True)
+                                 commit_count, failures, cancelled, pending, True, passed)
         return PrOutcomeInfo(pr_number, state, str(data.get("headRefOid") or ""), data.get("mergedAt") or None,
-                             commit_count, None, None, None, False)
+                             commit_count, None, None, None, False, None)
 
 
 class GiteaForge(Forge):
@@ -588,17 +593,18 @@ class GiteaForge(Forge):
 
     def _commit_statuses(self, repo_slug: str, head_sha: str) -> tuple:
         if not head_sha:
-            return None, None, None, False
+            return None, None, None, None, False
         code, out, _ = self._run(["api", "repos/%s/commits/%s/status" % (repo_slug, head_sha)])
         if code != 0:
-            return None, None, None, False
+            return None, None, None, None, False
         data = _parse_one_json(out, "gt commit status")
         statuses = data.get("statuses") if isinstance(data, dict) else None
         if not isinstance(statuses, list) or not statuses:
-            return None, None, None, False
+            return None, None, None, None, False
         failures = sum(1 for s in statuses if isinstance(s, dict) and str(s.get("status") or "").lower() in ("failure", "error"))
         pending = sum(1 for s in statuses if isinstance(s, dict) and str(s.get("status") or "").lower() == "pending")
-        return failures, 0, pending, True
+        passed = sum(1 for s in statuses if isinstance(s, dict) and str(s.get("status") or "").lower() == "success")
+        return failures, 0, pending, passed, True
 
     def _paginated_commits(self, repo_slug: str, pr_number: int) -> int | None:
         code, out, _ = self._run(["api", "--paginate", "repos/%s/pulls/%d/commits" % (repo_slug, pr_number)])
@@ -612,8 +618,8 @@ class GiteaForge(Forge):
     def query_pr_outcome(self, pr_number: int, repo_slug: str) -> PrOutcomeInfo:
         pr = self.view_pr(pr_number)
         commit_count = self._paginated_commits(repo_slug, pr_number)
-        failures, cancelled, pending, known = self._commit_statuses(repo_slug, pr.head_sha)
-        return PrOutcomeInfo(pr_number, pr.state, pr.head_sha, pr.merged_at, commit_count, failures, cancelled, pending, known)
+        failures, cancelled, pending, passed, known = self._commit_statuses(repo_slug, pr.head_sha)
+        return PrOutcomeInfo(pr_number, pr.state, pr.head_sha, pr.merged_at, commit_count, failures, cancelled, pending, known, passed)
 
 
 def open_forge(root: str, push_url: str | None = None, name: str | None = None, host_aliases: dict | None = None) -> Forge:

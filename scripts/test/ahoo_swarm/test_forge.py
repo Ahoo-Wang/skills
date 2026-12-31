@@ -104,7 +104,42 @@ class GitHubForgeTests(sup.RepoCase):
         self.assertEqual(info.ci_real_failures, 1)
         self.assertEqual(info.ci_cancelled, 1)
         self.assertEqual(info.ci_pending, 0)
+        self.assertEqual(info.ci_passed, 1)
         self.assertTrue(info.checks_known)
+
+    def test_github_query_pr_outcome_tracks_ci_passed_for_cancelled_status_context_and_empty(self):
+        sha = "b" * 40
+        folder = install_fake_forge(self, [
+            {"tool": "gh", "prefix": ["pr", "view", "20"], "stdout": {
+                "number": 20, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T01:00:00Z",
+                "commits": [{"oid": sha}],
+                "statusCheckRollup": [
+                    {"conclusion": "CANCELLED", "status": "COMPLETED"},
+                    {"conclusion": "SKIPPED", "status": "COMPLETED"},
+                ],
+            }},
+            {"tool": "gh", "prefix": ["pr", "view", "21"], "stdout": {
+                "number": 21, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T01:00:00Z",
+                "commits": [{"oid": sha}],
+                "statusCheckRollup": [
+                    {"state": "SUCCESS"},
+                    {"conclusion": "CANCELLED", "status": "COMPLETED"},
+                ],
+            }},
+            {"tool": "gh", "prefix": ["pr", "view", "22"], "stdout": {
+                "number": 22, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T01:00:00Z",
+                "commits": [{"oid": sha}], "statusCheckRollup": [],
+            }},
+        ], tools=("gh",))
+        client = forge.GitHubForge(self.repo, binary=os.path.join(folder, "gh"))
+        cancelled_only = client.query_pr_outcome(20, "org/app")
+        self.assertEqual((cancelled_only.ci_real_failures, cancelled_only.ci_cancelled, cancelled_only.ci_pending, cancelled_only.ci_passed, cancelled_only.checks_known),
+                         (0, 1, 0, 0, True))
+        status_ctx = client.query_pr_outcome(21, "org/app")
+        self.assertEqual((status_ctx.ci_real_failures, status_ctx.ci_cancelled, status_ctx.ci_pending, status_ctx.ci_passed, status_ctx.checks_known),
+                         (0, 1, 0, 1, True))
+        empty = client.query_pr_outcome(22, "org/app")
+        self.assertEqual((empty.ci_passed, empty.checks_known), (None, False))
 
 
 class GiteaForgeTests(sup.RepoCase):
@@ -133,6 +168,7 @@ class GiteaForgeTests(sup.RepoCase):
         info = client.query_pr_outcome(7, "org/app")
         self.assertEqual(info.commit_count, 1)
         self.assertEqual(info.ci_real_failures, 1)
+        self.assertEqual(info.ci_passed, 1)
         calls = read_calls(folder)
         self.assertTrue(all(call["argv"][0] == "--no-input" for call in calls))
         self.assertFalse(any("--auto" in call["argv"] for call in calls))

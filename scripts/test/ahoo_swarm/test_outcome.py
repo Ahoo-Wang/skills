@@ -165,6 +165,57 @@ class OutcomeTests(sup.RepoCase):
         self.assertEqual(len(outs), 1)
         self.assertIsNone(outs[0]["body"]["first_push_green"])
 
+    def test_outcome_sync_only_cancelled_or_unpassed_checks_is_unknown_not_green(self):
+        repo, store = self._store()
+        sha = gitio.load_subject(repo, "main").head
+        self._write_shipped(store, repo, pr_number=301, forge_name="github", head_sha=sha)
+        self._write_shipped(store, repo, pr_number=302, forge_name="github", head_sha=sha)
+        self._write_shipped(store, repo, pr_number=303, forge_name="github", head_sha=sha)
+        self._write_shipped(store, repo, pr_number=304, forge_name="gitea", head_sha=sha)
+        fdir = install_fake_forge(self, [
+            {"tool": "gh", "prefix": ["pr", "view", "301"], "stdout": {
+                "number": 301, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T06:00:00Z",
+                "commits": [{"oid": sha}],
+                "statusCheckRollup": [{"conclusion": "CANCELLED", "status": "COMPLETED"}],
+            }},
+            {"tool": "gh", "prefix": ["pr", "view", "302"], "stdout": {
+                "number": 302, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T06:01:00Z",
+                "commits": [{"oid": sha}],
+                "statusCheckRollup": [
+                    {"conclusion": "CANCELLED", "status": "COMPLETED"},
+                    {"conclusion": "SKIPPED", "status": "COMPLETED"},
+                ],
+            }},
+            {"tool": "gh", "prefix": ["pr", "view", "303"], "stdout": {
+                "number": 303, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T06:02:00Z",
+                "commits": [{"oid": sha}],
+                "statusCheckRollup": [
+                    {"state": "SUCCESS"},
+                    {"conclusion": "CANCELLED", "status": "COMPLETED"},
+                ],
+            }},
+            {"tool": "gt", "prefix": ["--no-input", "repo", "view"], "stdout": {"full_name": "org/app"}},
+            {"tool": "gt", "prefix": ["--no-input", "pr", "view", "304"], "stdout": {
+                "number": 304, "state": "closed", "merged": True, "head": "feat/x", "base": "main",
+                "head_sha": sha, "head_repo": "org/app", "url": "https://gitea.example/org/app/pulls/304",
+                "merged_at": "2026-12-30T06:03:00Z",
+            }},
+            {"tool": "gt", "prefix": ["--no-input", "api", "--paginate", "repos/org/app/pulls/304/commits"], "stdout": [{"sha": sha}]},
+            {"tool": "gt", "prefix": ["--no-input", "api", "repos/org/app/commits/%s/status" % sha],
+             "stdout": {"statuses": [{"status": "warning"}]}},
+        ], tools=("gh", "gt"))
+        ran = self._run_cli("outcome", "sync", "--json", forge_dir=fdir)
+        self.assertEqual(ran.code, 0, str(ran))
+        self.assertEqual(ran.result()["synced"], 4)
+        outcomes = {r["body"]["pr_number"]: r["body"] for r in outcome.load_delivery(store).of("outcome")}
+        self.assertIsNone(outcomes[301]["first_push_green"])
+        self.assertEqual((outcomes[301]["ci_real_failures"], outcomes[301]["ci_cancelled"]), (0, 1))
+        self.assertNotIn("ci_passed", outcomes[301])
+        self.assertIsNone(outcomes[302]["first_push_green"])
+        self.assertTrue(outcomes[303]["first_push_green"])
+        self.assertIsNone(outcomes[304]["first_push_green"])
+        self.assertEqual(outcome.load_delivery(store).corrupt, [])
+
 
 if __name__ == "__main__":
     unittest.main()
