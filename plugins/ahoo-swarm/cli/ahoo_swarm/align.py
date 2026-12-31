@@ -11,8 +11,6 @@ from ahoo_swarm import backends, base, config, gitio, policy, proc, receipts, wo
 from ahoo_swarm.backends import claude
 from ahoo_swarm.base import SwarmError, canonical, private_dir, say, sha256
 
-MODEL = "claude-opus-5-6"  # unless the caller or the settings name another one
-
 
 @dataclass
 class AlignOrder:
@@ -107,7 +105,7 @@ def _prompt(inputs: dict, is_first: bool) -> str:
 def _launch(repo: gitio.Repo, own: dict, order: AlignOrder, prompt: str) -> tuple:
     """(request, argv), as for a review, but the session is kept: else no later turn could go on with it."""
     request = backends.RunRequest(
-        prompt, repo.root, {}, order.model or own["model"] or MODEL, order.effort or own["effort"],
+        prompt, repo.root, {}, order.model or own["model"], order.effort or own["effort"],
         order.max_usd if order.max_usd is not None else own["max_budget_usd"], effort_chosen=bool(order.effort or own["effort_chosen"]))
     argv = [
         backends.get("claude")._binary(), "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--safe-mode",
@@ -120,11 +118,11 @@ def _launch(repo: gitio.Repo, own: dict, order: AlignOrder, prompt: str) -> tupl
 
 def _talk(store: receipts.Store, run_id: str, argv: list, env: dict, request: backends.RunRequest, limits: tuple) -> tuple:
     """(how the process ended, what its events say), unless the user has said no. For as long as it goes on, active_runs() counts it."""
-    ledger = store.load()
-    if ledger.corrupt:  # one of them may be that no
-        raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
-    policy.check_not_revoked(ledger.receipts, "claude")
     with store.locked():
+        ledger = store._load_unlocked()
+        if ledger.corrupt:  # one of them may be that no
+            raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
+        policy.check_not_revoked(ledger.receipts, "claude")
         run = store.begin(run_id)
     try:
         log = proc.Log(store.log_path(run_id))
@@ -143,7 +141,7 @@ def _compare(seen: _Dialogue, request: backends.RunRequest) -> list:
     found, model, effort = [], seen.model(), seen.effort()
     if model is None:
         found.append(("model_unconfirmed", "the stream does not name one model: %s" % sorted(seen.models)))
-    elif not claude.is_same_model(request.model, model):
+    elif request.model and not claude.is_same_model(request.model, model):
         found.append(("model_mismatch", "asked for %s, but %s answered" % (request.model, model)))
     if request.effort_chosen and effort not in (None, request.effort):  # a default may be lowered by a model that has no such
         found.append(("effort_mismatch", "asked for %s, but it ran with %s" % (request.effort, effort)))
@@ -187,6 +185,12 @@ def _record(store: receipts.Store, name: str, entry: dict) -> str | None:
         return None
 
 
+def _head(repo: gitio.Repo) -> str | None:
+    """Current HEAD commit OID, or None on an unborn branch."""
+    code, out, _ = gitio.attempt(repo.root, "rev-parse", "--verify", "-q", "HEAD")
+    return out.decode("ascii", "replace").strip() if code == 0 else None
+
+
 def run_align(repo: gitio.Repo, store: receipts.Store, settings: dict, order: AlignOrder) -> Turn:
     """Ask Opus one thing, in a new session or in one that goes on. SwarmError when the answer does not count; its log is the `receipt`."""
     resumed, limits = order.resume_session is not None, config.review_limits(settings["claude"], order.timeout, os.environ)
@@ -197,9 +201,10 @@ def run_align(repo: gitio.Repo, store: receipts.Store, settings: dict, order: Al
     work_ops.scan_inputs(raw)
     claude.check_settings_root(repo.root)
     request, argv = _launch(repo, settings["claude"], order, _prompt(inputs, not resumed))
-    env, run_id, before = claude.child_env(), base.new_id("a"), work_ops.capture_worktree_state(repo)
+    env, run_id, before, head = claude.child_env(), base.new_id("a"), work_ops.capture_worktree_state(repo), _head(repo)
     done, seen = _talk(store, run_id, argv, env, request, limits)
-    problems = _judge(seen, done, limits, request, work_ops.diff_worktree_state(repo, before))
+    moved = (["HEAD"] if _head(repo) != head else []) + work_ops.diff_worktree_state(repo, before)
+    problems = _judge(seen, done, limits, request, moved)
     turn = Turn(
         seen.session_id if _is_session(seen.session_id) else order.resume_session, seen.told("result", str) or "", seen.model(), seen.effort(),
         seen.told("total_cost_usd", int, float), seen.usage(), done.duration_ms, base.CODES[problems[0][0]][1] if problems else "ok", resumed, repo.root)

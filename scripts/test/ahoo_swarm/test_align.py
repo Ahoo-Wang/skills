@@ -10,7 +10,7 @@ import _support as sup
 
 # A claude that answers in the directory that it is started in. The one of fake_claude.py wants the snapshot of a review there.
 FAKE_ALIGN_CLAUDE = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
@@ -42,6 +42,8 @@ for number, (path, content) in enumerate(SCEN.get("reads", [])):
 for path, content in SCEN.get("touches", {}).items():  # no event tells of it
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(content)
+for argv in SCEN.get("run", []):
+    subprocess.run(argv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(SCEN.get("sleep", 0))
 emit(dict({"type": "result", "subtype": "success", "is_error": False, "result": SCEN.get("text", "Cut the second store."),
            "total_cost_usd": 0.42, "num_turns": 2, "usage": IN_ALL}, **SCEN.get("result", {})))
@@ -105,11 +107,11 @@ class AlignTests(sup.RepoCase):
         self.assertEqual(call["cwd"], self.repo, "a session is found again only from the directory that it began in")
         self.assertTrue(os.path.isdir(os.path.join(call["cwd"], ".git")), "and that is no snapshot")
         for flag, value in (("--tools", "Read,Grep,Glob"), ("--output-format", "stream-json"), ("--permission-mode", "dontAsk"),
-                            ("--permission-prompts", "none"), ("--model", "claude-opus-5-6"), ("--effort", "xhigh")):
+                            ("--permission-prompts", "none"), ("--effort", "xhigh")):
             self.assertEqual(self.value_of(call["argv"], flag), value)
         for flag in ("-p", "--verbose", "--restricted", "--safe-mode", "--strict-mcp-config"):
             self.assertIn(flag, call["argv"])
-        for flag in ("--no-session-persistence", "--resume", "--json-schema", "--max-budget-usd"):
+        for flag in ("--model", "--no-session-persistence", "--resume", "--json-schema", "--max-budget-usd"):
             self.assertNotIn(flag, call["argv"])
         for tool in ("Bash", "Edit", "Write"):
             self.assertNotIn(tool, " ".join(call["argv"]))
@@ -169,15 +171,16 @@ class AlignTests(sup.RepoCase):
 
     def test_another_model_or_effort_is_no_answer(self):
         self.fake(model="claude-sonnet-5-6")
-        error, _ = self.refused("model_mismatch")
+        self.assertEqual(self.align().model, "claude-sonnet-5-6", "without a pinned model any concrete model counts")
+        error, _ = self.refused("model_mismatch", model="claude-opus-5-6")
         self.assertIn("asked for claude-opus-5-6, but claude-sonnet-5-6 answered", str(error))
         self.assertEqual(error.receipt, os.path.join(self.store().folder, "align", SESSION + ".jsonl"))
-        [record] = self.records()
+        [record] = self.records()[-1:]
         self.assertEqual((record["outcome"], record["reasons"], record["model"]), ("failed", ["model_mismatch"], "claude-sonnet-5-6"))
         self.fake(model="")
         self.refused("model_unconfirmed")
         self.fake(model="claude-opus-5-6-20260101")
-        self.assertEqual(self.align().outcome, "ok", "a date behind it makes no other model")
+        self.assertEqual(self.align(model="claude-opus-5-6").outcome, "ok", "a date behind it makes no other model")
 
         self.fake(effort="high")
         self.assertEqual(self.align().effort, "high", "a default may be lowered, and the turn says so")
@@ -185,6 +188,17 @@ class AlignTests(sup.RepoCase):
         self.assertNoReceipt()
 
     def test_a_worktree_that_changes_during_a_turn_is_told(self):
+        from ahoo_swarm import gitio
+        gitio.git(self.repo, "checkout", "-b", "other")
+        self.put(os.path.join(self.repo, "src", "app.py"), "x = 2\n")
+        gitio.git(self.repo, "commit", "-am", "other")
+        other = gitio.git(self.repo, "rev-parse", "HEAD").decode("ascii").strip()
+        gitio.git(self.repo, "checkout", "-")
+        self.fake(text="Kept.", run=[["git", "checkout", "--detach", other]])
+        error, _ = self.refused("isolation_violation")
+        self.assertIn("the worktree changed during the turn, through Claude or somebody else: HEAD", str(error))
+        gitio.git(self.repo, "checkout", "-")
+
         self.put(os.path.join(self.repo, "README.md"), "# Mine\n")
         self.fake()
         self.assertEqual(self.align().outcome, "ok", "what was changed before is no matter")
@@ -270,9 +284,18 @@ class AlignTests(sup.RepoCase):
         self.assertIn("## Attached: attach-1/a.md\n\n`````\n```\ncode\n````\n## The question\n`````\n", self.calls()[0]["prompt"])
 
     def test_who_was_told_no_sends_nothing(self):
+        from ahoo_swarm.receipts import Store
         self.fake()
-        self.past_consent("revoked")
-        self.refused("consent_revoked")
+        real_locked, fired = Store.locked, []
+        @contextlib.contextmanager
+        def revoke_before_lock(store_self, *args, **kwargs):
+            if not fired:
+                fired.append(True)
+                self.past_consent("revoked")
+            with real_locked(store_self, *args, **kwargs):
+                yield
+        with mock.patch.object(Store, "locked", revoke_before_lock):
+            self.refused("consent_revoked")
         self.put(os.path.join(self.store().receipts, "broken.json"), "{}")
         self.refused("corrupt_receipt")
         self.assertEqual(self.calls(), [])
