@@ -173,5 +173,12 @@
     "change": "owner",
     "why": "Make auto-discovered gates advisory (non-blocking in verify/ship, surfaced as auto_gate_advisory notes; declare explicit gates in target-branch .cofleet.json to enforce hard holds) and clarify that medium findings are non-blocking advisory across legacy receipts too. Rule replaced on purpose: holding verify and ship with gates_missing on auto-discovered gates.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/89"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "abcf95d0476a",
+    "change": "owner",
+    "why": "Carry passing declared (repo) path-scoped gate runs across follow-up commits when nothing in the gate's declared paths differs from the tested tree (emitting a gate_carried note), while keeping auto gates, gates without paths, same-tree runs, and main_broken fail-closed. Rule replaced on purpose: invalidating every declared path-scoped gate on follow-up commits whose changes lie outside that gate's paths.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/90"
   }
 ]

@@ -862,6 +862,31 @@ class Honest(sup.RepoCase):
         self.ship(4, green=False, real_fail=1, gates=gates)
         self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
 
+    def test_carried_gate_receipt_does_not_count_as_final_commit_escape(self):
+        # F2: two PRs ship with only carried gate receipts from an earlier commit (head_sha != final_head_sha) -> 0 escapes.
+        for pr in (10, 11):
+            prev_subj = sup.subject(100 + pr, head=200 + pr, branch="feat/c%d" % pr)
+            final_subj = sup.subject(120 + pr, head=300 + pr, branch="feat/c%d" % pr)
+            g_id = _gate_receipt(self.store, prev_subj, gate_id="core", created_ns=self.now - 5000 + pr)
+            _shipped_and_outcome(self.store, final_subj, pr, merged=True, green=False, real_fail=1,
+                                 gates=[g_id], created_ns=self.now - 3000 + pr)
+        self.assertNotIn("recurring_gate_escape", self.alerts())
+        core, deliv = self.store.load().receipts, outcome.load_delivery(self.store).receipts
+        sum_codes = {a["code"] for a in retro.summarize(core, deliv, self.now)["anomalies"]}
+        self.assertNotIn("recurring_gate_escape", sum_codes)
+        # Mixed: two PRs that each have at least one gate executed on final_head_sha DO trigger recurring_gate_escape.
+        for pr in (12, 13):
+            prev_subj = sup.subject(140 + pr, head=400 + pr, branch="feat/m%d" % pr)
+            final_subj = sup.subject(160 + pr, head=500 + pr, branch="feat/m%d" % pr)
+            g_prev = _gate_receipt(self.store, prev_subj, gate_id="core", created_ns=self.now - 4000 + pr)
+            g_final = _gate_receipt(self.store, final_subj, gate_id="docs", created_ns=self.now - 3500 + pr)
+            _shipped_and_outcome(self.store, final_subj, pr, merged=True, green=False, real_fail=1,
+                                 gates=[g_prev, g_final], created_ns=self.now - 2000 + pr)
+        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
+        core2, deliv2 = self.store.load().receipts, outcome.load_delivery(self.store).receipts
+        sum_alerts = {a["code"]: a for a in retro.summarize(core2, deliv2, self.now)["anomalies"]}
+        self.assertEqual(sum_alerts["recurring_gate_escape"]["count"], 2)
+
     def test_what_a_sync_from_here_does_not_reach(self):
         self.ship(1, ago=2 * retro.HOUR_NS, write_outcome=False)
         for repo_id in ("github.com/team/one", "github.com/team/two"):

@@ -374,8 +374,28 @@ class Scoped(GateCase):
         self.commit("core", {"src/core/a.py": "a = 2\n"})
         self.assertEqual(self.ran_gates(), [("core", "head", "passed")])
         self.commit("drop", {"docs/a.md": None})
-        self.assertEqual(self.ran_gates(), [("core", "head", "passed"), ("docs", "head", "passed")], "a file that is deleted was touched too")
+        self.assertEqual(self.ran_gates(), [("docs", "head", "passed")], "core carries forward while deleted docs/a.md triggers docs")
         self.assertEqual(self.verified(), (None, []))
+
+    def test_carried_gate_emits_note_and_reruns_on_path_mutations(self):
+        self.commit("core", {"src/core/a.py": "a = 2\n"})
+        self.assertEqual(self.ran_gates(), [("core", "head", "passed")])
+        self.commit("unrelated", {"docs/note.md": "n\n"})
+        self.assertEqual(self.ran_gates(), [("docs", "head", "passed")])
+        notes = self.ok("verify", "--json", code=20).result()["notes"]
+        self.assertTrue(any(n.startswith("gate_carried: core passed on tree ") for n in notes), notes)
+        # Add, chmod, rename, and delete inside core's paths each force core to rerun.
+        self.commit("add", {"src/core/new.py": "x = 1\n"})
+        self.assertEqual(self.ran_gates(), [("core", "head", "passed")])
+        os.chmod(os.path.join(self.repo, "src/core/new.py"), 0o755)
+        self.git("add", "src/core/new.py")
+        self.git("commit", "-q", "-m", "chmod")
+        self.assertEqual(self.ran_gates(), [("core", "head", "passed")])
+        self.git("mv", "src/core/new.py", "src/core/renamed.py")
+        self.git("commit", "-q", "-m", "rename")
+        self.assertEqual(self.ran_gates(), [("core", "head", "passed")])
+        self.commit("delete", {"src/core/renamed.py": None})
+        self.assertEqual(self.ran_gates(), [("core", "head", "passed")])
 
     IDLE = ["gates_out_of_scope: no changed file is in the `paths` of core, docs, so nothing asks for it here"]
 

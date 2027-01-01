@@ -251,13 +251,14 @@ missing. A gate may have a command of its own for that, [`merged_argv`](./refere
 `--merged`. When a gate ran on both, the merge decides. A command of your own behind `--` needs `--id`, and is recorded, but
 satisfies no gate.
 
-**Fast tests while mending, full `gate` at the end.** A gate counts for one tree only: run targeted fast tests by hand while
-mending, then run `gate` on the final commit (manual runs never satisfy it).
+**Fast tests while mending, full `gate` at the end.** Run targeted fast tests by hand while mending, then `gate` on the final
+commit (manual runs never satisfy it).
 
 **Path-scoped gates.** When a gate's [`paths`](./references/workflow.md#declare-the-gates) match no changed file, `gate` skips it
-and `verify` notes `gates_out_of_scope: …` (mention this when reporting ready). Once the target has moved, it goes by the merge: it
-keeps a pass while that merge has the same files in all of its `paths` as the tree that it tested. When git cannot tell what the
-merge is, as for a conflict, or `main_broken` is armed, every gate for the risk is required.
+and `verify` notes `gates_out_of_scope: …` (mention this when reporting ready). A `repo` gate with `paths` keeps its pass after a
+commit or a move of the target while nothing in them differs from the tree that it tested (`gate_carried: …`). `auto` gates and
+those without `paths` never carry to another commit. While `main_broken` is armed or git cannot tell what the merge is, every gate
+for the risk has to pass on the merge.
 
 [workflow.md](./references/workflow.md) shows how to declare gates, and how to run reviews and gates side by side.
 
