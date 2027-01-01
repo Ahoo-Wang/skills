@@ -128,6 +128,25 @@ class Found(TargetCase):
         self.on_target({"build.gradle.kts": "", "pom.xml": "<project/>\n", ".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": UNIT}})})
         self.assertEqual(self.load(), (self.git("rev-parse", "refs/remotes/origin/main:.cofleet.json"), {"unit": whole(UNIT)}, [], None))
 
+    def test_node_merged_argv_follows_the_runners_own_lockfile(self):
+        self.on_target({"Makefile": None, "package.json": '{"scripts":{"test":"vitest run"}}'})
+        bare = self.load()
+        self.assertEqual(bare.gates, {"node-test": whole({"argv": ["npm", "test"]})}, "without a lock file no install command is added")
+        for lock, argv, merged in (
+            ("package-lock.json", ["npm", "test"], ["sh", "-c", "npm ci && npm test"]),
+            ("pnpm-lock.yaml", ["pnpm", "test"], ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]),
+            ("yarn.lock", ["yarn", "test"], ["sh", "-c", "yarn install && yarn test"]),
+            ("bun.lock", ["bun", "run", "test"], ["sh", "-c", "bun install --frozen-lockfile && bun run test"]),
+            ("bun.lockb", ["bun", "run", "test"], ["sh", "-c", "bun install --frozen-lockfile && bun run test"]),
+        ):
+            self.on_target({lock: ""})
+            found = self.load()
+            self.assertEqual(found.gates, {"node-test": whole({"argv": argv, "merged_argv": merged})}, lock)
+            self.assertNotEqual(found.oid, bare.oid, "adding a lock file changes merged_argv and the auto oid")
+            self.on_target({lock: None})
+        self.on_target({"yarn.lock": "", "package.json": '{"packageManager":"pnpm@9.1.0","scripts":{"test":"vitest run"}}'})
+        self.assertEqual(self.load().gates, {"node-test": whole({"argv": ["pnpm", "test"]})}, "another runner's lock file adds no merged_argv")
+
 
 class Wrappers(TargetCase):
     """Whether the wrapper of a build tool can be started, as git has written that down for the target."""
