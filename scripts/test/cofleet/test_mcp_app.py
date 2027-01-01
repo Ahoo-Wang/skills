@@ -282,22 +282,22 @@ class Inside(test_dashboard.Board):
         self.assertEqual(said(), ["fast", "slow"], "what was asked is still answered at the end")
 
     def test_empty_args_from_non_git_cwd_opens_most_recently_tracked_repo(self):
-        self.gate("unit", "feat/x")
-        store = mcp_app.receipts.Store(sup.REPO_ID)
-        with open(os.path.join(store.folder, "root.txt"), "w", encoding="utf-8") as handle:
-            handle.write(os.path.realpath(self.repo) + "\n")
-        bad = os.path.join(mcp_app.base.state_root(), "repos", "aa-broken-repo")
-        os.makedirs(bad, exist_ok=True)
-        with open(os.path.join(bad, "root.txt"), "w", encoding="utf-8") as handle:
-            handle.write(os.path.realpath(self.repo) + "\n")
-        os.utime(bad, (1, 1))
         outside = os.path.join(self.tmp, "plugin-root")
         os.makedirs(outside, exist_ok=True)
         before = os.getcwd()
         os.chdir(outside)
         try:
+            self.assertEqual(self.server.call({"name": "open_dashboard", "arguments": {}})["structuredContent"]["error"], "usage", "no tracked repo yet")
+            self.gate("unit", "feat/x")  # real runs.note writes root.txt
+            store = mcp_app.receipts.Store(sup.REPO_ID)
+            self.assertTrue(os.path.isfile(os.path.join(store.folder, "root.txt")), "runs.note must persist root.txt")
+            bad = os.path.join(mcp_app.base.state_root(), "repos", "aa-broken-repo")
+            os.makedirs(bad, exist_ok=True)
+            with open(os.path.join(bad, "root.txt"), "w", encoding="utf-8") as handle:
+                handle.write(os.path.realpath(self.repo) + "\n")
+            os.utime(bad, (1, 1))
             data = self.server.call({"name": "open_dashboard", "arguments": {}})["structuredContent"]
-            self.assertEqual(data["cwd"], os.path.realpath(self.repo))
+            self.assertEqual(data["cwd"], os.path.realpath(self.repo), "retry succeeds once a repo becomes tracked")
             self.assertEqual(data["dashboard"]["repo_id"], sup.REPO_ID)
             self.assertEqual([r["cwd"] for r in data["repos"]], [os.path.realpath(self.repo)])
             self.assertEqual(data["repos"][0]["id"], os.path.basename(store.folder), "newest state folder wins deduplication")

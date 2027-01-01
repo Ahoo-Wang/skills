@@ -34,7 +34,7 @@ def _remember_root(lock: str, root: str) -> None:
         with open(target, "rb") as handle:
             if handle.read(4097) == raw:
                 return
-    base.durable_write(target, raw, replace=True)
+    base.durable_write(folder, "root.txt", raw, replace=True)
 
 
 def _mtime(path: str) -> int:

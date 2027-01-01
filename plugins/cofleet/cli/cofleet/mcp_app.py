@@ -93,8 +93,9 @@ def _tracked_repos() -> list:
                 if not top or not os.path.isdir(top):
                     continue
                 at = _newest_ns_in(folder) or 0
-                with contextlib.suppress(OSError):
-                    at = max(at, os.stat(folder).st_mtime_ns)
+                for sub in (folder, os.path.join(folder, "align"), os.path.join(folder, "runs")):
+                    with contextlib.suppress(OSError):
+                        at = max(at, os.stat(sub).st_mtime_ns)
                 candidates.append((at, {"id": name, "name": os.path.basename(top), "cwd": top}))
     found, seen = [], set()
     for _, row in sorted(candidates, key=lambda pair: (-pair[0], pair[1]["name"], pair[1]["id"])):
@@ -104,19 +105,23 @@ def _tracked_repos() -> list:
     return found
 
 
-def _folder(given: str | None, remembered: str | None = None) -> str:
-    """An empty name is most likely a variable that is not set, and must not stand for the directory of the server."""
+def _folder(given: str | None, remembered: str | None = None) -> tuple:
+    """(resolved directory, whether it is a confirmed git repo fallback). Empty cwd is refused."""
     if given is not None:
         if not os.path.isdir(given):
             raise SwarmError("usage", "cwd takes a directory that is there, and not %r" % given)
-        return os.path.realpath(given)
+        return os.path.realpath(given), False
     if remembered is not None and os.path.isdir(remembered):
-        return remembered
+        return remembered, True
     here = os.path.realpath(os.getcwd())
-    if gitio.attempt(here, "rev-parse", "--git-dir")[0] == 0:
-        return here
-    tracked = _tracked_repos()
-    return tracked[0]["cwd"] if tracked else here
+    code, _, err = gitio.attempt(here, "rev-parse", "--git-dir")
+    if code == 0:
+        return here, True
+    if code is not None and b"not a git repository" in err.lower():
+        tracked = _tracked_repos()
+        if tracked:
+            return tracked[0]["cwd"], True
+    return here, False
 
 
 def _said(text: str, data: dict) -> dict:
@@ -278,13 +283,13 @@ class Server:
         return {"dashboard": payload, "evidence": dict(_evidence(store), newest_receipt_ns=newest)}
 
     def _resolve_folder(self, given: str | None) -> str:
-        """Resolve `cwd`, remembering the first default when omitted so repeated polls never spawn git or switch repos mid-session."""
+        """Resolve `cwd`, remembering the first confirmed git default when omitted so repeated polls never spawn git or switch repos mid-session."""
         if given is not None:
-            return _folder(given)
+            return _folder(given)[0]
         with self.lock:
             remembered = self.default_cwd
-        resolved = _folder(None, remembered)
-        if remembered is None:
+        resolved, is_git = _folder(None, remembered)
+        if remembered is None and is_git:
             with self.lock:
                 self.default_cwd = self.default_cwd or resolved
         return resolved
