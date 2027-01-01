@@ -91,7 +91,7 @@ def _check_votes(situation: Situation, votes: list) -> None:
             raise SwarmError("usage", "coverage_gap takes --review with the id of each approval whose gaps the user was shown; now: %s" % ", ".join(now))
         return
     unknown = set(votes) - {r["id"] for r in line.reviews if line.same_tree(r)
-                            and (r["body"]["outcome"] == "approved" or line.is_cleared(r)) and line.open_gaps(r)}
+                            and (r["body"]["outcome"] == "approved" or line.is_cleared(r) or line.is_waived_clear(r)) and line.open_gaps(r)}
     if unknown:
         raise SwarmError("usage", "no approval of this very tree with an open gap: %s; now: %s" % (", ".join(sorted(unknown)), ", ".join(now)))
     _refuse_news(["%s (%s)" % ("; ".join(gaps), name) for name, gaps in now.items() if name not in votes])
@@ -110,8 +110,7 @@ def _named(holds: list, uids: list, gates: list, votes: list) -> dict:
         if hold not in WAIVABLE:
             raise SwarmError("usage", "%s cannot be waived; known: %s" % (hold, ", ".join(sorted(WAIVABLE))))
         if hold in ("open_blocking", "gates_missing") and not names:
-            raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate (--gate '*' when the target declares none), "
-                             "and nothing else takes either")
+            raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate, and nothing else takes either")
     return found
 
 

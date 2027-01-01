@@ -36,13 +36,15 @@ tests that cannot fail. Leave out taste, and what a formatter does.
 ## What blocks, and what does not
 
 - **A finding that blocks cites the invariant that it breaks:** a line of the task or the contract, a redline of the
-  repository, or what the code or its documentation promises. Mark the following `out_of_contract` (`minor`, never blocking,
-  no parser requested): (a) going on purpose around a guard documented as advisory or no fence, or what only the same user
-  could do to their own local files; (b) pre-existing defects in untouched code that this change neither introduces nor
-  worsens; (c) extreme edge cases requiring two or more independent unusual conditions at once **and** lying outside what
-  the task, contract, or repository promises. Always blocking — taking precedence over (b) and (c) and never `out_of_contract`:
-  data loss or corruption, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable inputs, cases named
-  by the task/contract/tests, or a single ordinary failure (such as bad input, crash, retry, or timeout).
+  repository, or what the code or its documentation promises. First apply the always-blocking list (taking precedence over
+  every exemption below): data loss or corruption, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable
+  inputs, cases named by the task/contract/tests, or a single ordinary failure (such as bad input, crash, retry, or timeout).
+- **Drop pure noise silently; keep `minor` high-signal:** omit style taste, untouched pre-existing defects not worsened here,
+  deliberate bypass of an advisory/no-fence guard, same-user local file tampering, and extreme `>= 2`-condition edge cases
+  outside task/contract/repo promises—do not emit them as `findings`, and name the omitted kinds in one short clause of
+  `summary`. When unsure, report at true severity. Use `minor` only for genuine low-impact defects in changed lines worth
+  fixing but not holding the change (most reviews have 0; at most 3 actionable `minor` findings per review; never raise a
+  severity to bypass this limit).
 - **A growing fix is a question of design.** Nobody tells you whether this change was mended before. When it shows that it
   was, and what was added to settle a defect is a parser, a grammar or a table of options, or more than 100 net lines of
   production code, the verdict is `redesign_required`, and not one more round of patches.
@@ -62,8 +64,8 @@ One JSON object of this form:
 - `severity` follows the impact, and not how sure you are: that is what `evidence` says. Lost or corrupted data, a hole in
   authentication or authorization, a leaked secret, a way around isolation or to more privileges, and state that
   concurrency corrupts are at least `high`, whether `traced` or `suspected`.
-- `critical` and `high` always block the change. `medium` blocks only when it is `traced`; one that is `suspected` is
-  advice. `minor` never blocks.
+- `critical` and `high` always block the change. `medium` and `minor` are advisory and never block: a review with nothing
+  heavier ends as `approved`, and what you found still goes into `findings`.
 - **First look at how a fix has grown:** when the change shows that it was mended before (round 2 or later), and that added
   more than 100 net lines of production code, or a parser, a grammar or a table of options, the verdict is
   `redesign_required`, even when no other finding blocks. This goes before the next rule.

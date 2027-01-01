@@ -159,5 +159,12 @@
     "change": "owner",
     "why": "Simplify medium same-tree dispute resolution in cross-review SKILL.md and references/high-risk.md: a medium finding is withdrawn by the raising family, one non-author family, or (when no other non-author can be asked on this host) an author family in a fresh session (noted by verify as dispute_session_only), keeping critical/high rules strict. Rule replaced on purpose: requiring two non-author families to withdraw a medium finding when the raiser does not.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/86"
+  },
+  {
+    "date": "2027-01-01",
+    "change": "owner",
+    "skill": "9ec396a75dd3",
+    "why": "Make medium findings advisory (only critical and high block), recalibrate minor into a silent-noise safety valve (cap 3 actionable notes, keeping missed medium notes in delta exempt, surfacing minor notes only when actionable), raise default gate.max_concurrent from 1 to 3 with coarse language paths on auto-discovered gates, turn no_base_gates and reviewer-declared material not_checked into notes rather than holds, and instruct combining same-commit holds into one waive call. Rules replaced on purpose: blocking on traced medium findings, blocking on no_base_gates and reviewer-declared material not_checked, emitting out_of_contract noise as minor findings, reporting all minor findings to the user, and throttling default gate.max_concurrent to 1.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/88"
   }
 ]

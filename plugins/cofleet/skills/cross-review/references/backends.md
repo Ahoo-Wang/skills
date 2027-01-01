@@ -33,7 +33,7 @@ Nobody needs this file. It changes a default, and may hold as little as this:
 | `host.enabled`, `host.family` | `true`, `gemini` | the critic of the host, and the usual family of its models |
 | `review.run_cap` | 16 | runs of the CLI for one piece of work |
 | `review.view_max_files`, `review.view_max_total_mb` | 20000, 200 | how large a snapshot may be |
-| `gate.max_concurrent` | 1 | host-wide OS `flock` slots for concurrent `gate` runs (1..32) |
+| `gate.max_concurrent` | 3 | host-wide OS `flock` slots for concurrent `gate` runs (1..32) |
 | `host_aliases` | | names of ssh hosts, and what they stand for |
 
 - An older file may also hold `mode`, `attended`, `gateway_base_url`, `cloud_provider` and `trusted_repo_roots`. They are let

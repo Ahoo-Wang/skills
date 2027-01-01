@@ -161,14 +161,15 @@ Otherwise, and for every delta run of the host, a fresh blind review is needed. 
 | Severity | `traced` | `suspected` |
 |---|---|---|
 | `critical`, `high` | blocks | blocks |
-| `medium` | blocks | is advice |
+| `medium` | is advice | is advice |
 | `minor` | holds nothing | holds nothing |
 
 The severity follows the impact: lost data, holes in authorization, leaked secrets, a way around isolation and corruption by
 concurrency are at least `high`, also when they are only suspected.
 
-`verify` lists advice as `advisory: medium, suspected: …`, for as long as the tree or the file is as it was. No delta run is
-asked about it. Look at each one yourself, and tell the user which you left, and why.
+`verify` lists advice as `advisory: medium, <evidence>: …`, for as long as the tree or the file is as it was. No delta run is
+asked about new `medium` findings (legacy `blocking: true` `medium` receipts still settle via the closing/dispute rules below).
+Look at each one yourself, and tell the user which you left, and why.
 
 ## Findings that stay open
 
@@ -224,8 +225,8 @@ What a run with `token_mismatch` found is kept in its receipt, and holds nothing
   no answer, and may be repeated.
 - **It holds for as long as the code that the finding is about is the same.** When that file is changed later, somebody has to
   look again. An `open` that is said later counts, too.
-- A blind review that asked for changes, and whose findings were all withdrawn on its own tree, counts as an approval of that
-  tree, and `verify` notes `disputed: …`. A `redesign_required` does not, and a waiver of the user makes none of it either.
+- A blind review that asked for changes, and whose blocking findings were all withdrawn or waived by the user on its own tree,
+  counts as an approval of that tree (`verify` notes `disputed: …` when withdrawn). A `redesign_required` does not.
 - A dispute counts for `run_cap` like any other run, and not as a round of rework. What it finds on the way counts.
 
 ## What a waiver is, and what it is not
@@ -244,12 +245,10 @@ the server, with branch protection and required checks.
 - Without a terminal and outside of Antigravity nobody can be asked. The call ends with `confirmation_required`, and prints the
   command for the user.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
-- A waiver of `gates_missing` (including `--gate '*'`) is for the target and the gates as they are now. It survives
+- A waiver of `gates_missing` is for the target and the gates as they are now. It survives
   target-branch movement only when `merge_base` and the gates (`config_oid`: `.cofleet.json`, or what was found) are unchanged and
   the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
-  it. One exception: a `'*'` waiver given because no gate's `paths` matched covers no gate by its name. Once the target has moved into the
-  [`paths`](./workflow.md#declare-the-gates) of one, or every gate is wanted because the target is marked as broken, such a gate has to
-  pass on the merge, or be waived by its name.
+  it. (Where no gate matches on high risk, `verify` notes `no_base_gates` and does not hold; legacy `'*'` waivers still cover no named gate.)
 - A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names each gap with the id of its
   approval. When another approval counts later, as after the risk has risen, its gaps hold, also the same ones. The call names these
   approvals, `waive --hold coverage_gap --review r-ID` with one `--review` for each that `verify` lists: the hook asks before

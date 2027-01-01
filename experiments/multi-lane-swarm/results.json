@@ -103,5 +103,12 @@
     "change": "owner",
     "why": "Remove fixed 3-slot CLI concurrency arithmetic and global_active_runs >= 4 alert reference in multi-lane-swarm/SKILL.md in favor of host-wide OS flock gate slots (gate.max_concurrent, default 1, renewing [run] lease while waiting) and quota headroom; allow proposing a minimal .cofleet.json once when multiple heavy gates are discovered or a gate times out or is OOM-killed. Rule removed on purpose: capping concurrent CLI runs at 3 - active_runs_all_repos.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/85"
+  },
+  {
+    "date": "2027-01-01",
+    "change": "owner",
+    "skill": "d63ba823386f",
+    "why": "Align multi-lane-swarm/SKILL.md with Antigravity built-in /swarm runtime, minor noise calibration, gate.max_concurrent default 3, and coordinator-routed combined waive: add the 6-line standard lane brief template with --base, explicit safe-replacement warning for swarm kill, monitor rule checking dashboard --json live.runs active states alongside required gate/non-CLI [run] leases, host minor reporting hygiene, gate.max_concurrent default 3, and routing waivers to @coordinator as one combined waive call. Tightened Stage A/B, Single PR row, and dispute recaps via links to stay within 200 lines without dropping rules.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/88"
   }
 ]

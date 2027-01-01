@@ -588,9 +588,10 @@ class Closing(unittest.TestCase):
         self.history = History(is_strict=True)
 
     def found(self, severity="high", family="claude", file="src/a.py"):
-        """What a blind run has found in tree 1."""
+        """What a blind run has found in tree 1 (including legacy blocking=True medium receipts)."""
         self.raised = self.history.review(subject(1, files=(file, "logo.png")), outcome="changes_requested", family=family, source=self.source(family),
                                           findings=[finding(severity=severity, file=file)])
+        self.raised["body"]["finding_index"][0]["blocking"] = True
         self.uid, self.files = self.raised["body"]["finding_index"][0]["uid"], (file, "logo.png")
         return self
 
@@ -867,6 +868,7 @@ class Closing(unittest.TestCase):
         for severity, family, expected in (("high", "claude", True), ("medium", "claude", True), ("high", "openai", False), ("medium", "openai", False)):
             self.setUp()
             self.raised = self.history.review(self.blobs(1, 11, 21), outcome="changes_requested", findings=[finding(severity=severity)])
+            self.raised["body"]["finding_index"][0]["blocking"] = True
             self.uid, tested = self.raised["body"]["finding_index"][0]["uid"], self.blobs(2, 11, 22)
             self.history.review(tested, mode="delta", family=family, dispositions={self.uid: "withdrawn"})
             self.assertIs(self.is_closed(tested), expected, (severity, family))
@@ -879,10 +881,11 @@ class Dispute(TempCase):
     ALL = frozenset(("claude", "gemini", "openai"))
 
     def found(self, severity="high", family="claude", file="src/a.py"):
-        """What a blind run has found in tree 1."""
+        """What a blind run has found in tree 1 (including legacy blocking=True medium receipts)."""
         self.history = History(is_strict=True)
         self.raised = self.history.review(subject(1), outcome="changes_requested", family=family, source="host" if family == "gemini" else "cli",
                                           findings=[finding(severity=severity, file=file)])
+        self.raised["body"]["finding_index"][0]["blocking"] = True
         self.uid = self.raised["body"]["finding_index"][0]["uid"]
         return self
 

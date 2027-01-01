@@ -40,8 +40,7 @@
   one of them tests a change of high risk.
 - A gate without `paths` keeps a pass on `HEAD` on routine risk, wherever the target moves. On high risk it has to pass on the merge
   anew after every move. What it said on an earlier merge never counts.
-- When no gate is for a change of high risk by its `paths`, it is held with `no_base_gates`, as if none were declared. One gate
-  without `paths` spares you that.
+- When no gate is for a change of high risk by its `paths`, `verify` notes `no_base_gates` without holding delivery.
 - In `paths` and `high_risk_paths` `**` goes through directories; `*` and `?` stay within one.
 - The CLI reads the file from the **tip of the target branch**, never from the change. So the file has to be merged before
   it holds anything, and a change cannot weaken the gate that judges it. The script that a gate calls does come from the
@@ -55,9 +54,9 @@ Nothing that is set on a computer adds a gate or takes one away: `verify` and `d
 
 Where a target declares no gate, the CLI takes [what it finds by itself](#gates-that-nobody-declares). While an `auto` gate
 works, use it silently and do not ask the user to add `.cofleet.json`. Propose a minimal `.cofleet.json` once in a PR of its
-own only when `verify` hits `no_base_gates`, multiple heavy gates are discovered, a gate times out or is OOM-killed, or the
+own only when `verify` notes `no_base_gates`, multiple heavy gates are discovered, a gate times out or is OOM-killed, or the
 user asks for custom, split, or stricter gates. That change is of high risk itself, and is judged by the target as it is before
-the merge: where nothing was found there either, the user has to let that go once, with `waive --hold gates_missing --gate '*'`.
+the merge (where nothing is found there either, `verify` notes `no_base_gates` and does not hold).
 
 ## Gates that nobody declares
 
@@ -74,16 +73,17 @@ change has no say in it: a test command that only `HEAD` has is not found.
 | `build.gradle`, `build.gradle.kts`, `settings.gradle` or `settings.gradle.kts` | `gradle-test` | `./gradlew test`, or `gradle test` without a `gradlew` that can be started |
 | `pom.xml` | `maven-test` | `./mvnw test`, or `mvn test` without an `mvnw` that can be started |
 
-- Such a gate is needed for every change, as a declared one is. `verify` notes `gates_discovered: …` and shows it as `auto`. When
-  more than one line fits, each of them is a gate, but for the `Makefile`, which stands alone.
+- Each language-specific discovered gate carries coarse language and build/lockfile `paths` (only `make-test` stays unscoped),
+  so pure Kotlin changes skip `node-test`, pure TypeScript changes skip `gradle-test`, and config-only changes skip both. `verify`
+  notes `gates_discovered: …` and shows it as `auto`. When more than one line fits, each of them is a gate, but for the `Makefile`,
+  which stands alone.
 - A wrapper can be started when git has it as executable on the target branch (mode `100755`).
 - Of Gradle and Maven it is `test` alone, and never `check` or `verify`. Whoever wants these, or integration tests, declares them.
 - On `--merged`, a discovered `node-test` whose runner has its own lock file at the target root installs dependencies first
   (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install`, or `bun install --frozen-lockfile`) before running tests. For
   other runners, build steps, or longer timeouts, declare the gates in `.cofleet.json`: one declared gate ends the search, and
   only the declared ones count then.
-- Where nothing is found, a change of high risk is held with `no_base_gates`: [declare a gate](#declare-the-gates) in `.cofleet.json`
-  on the target branch, or let the user waive it with `waive --hold gates_missing --gate '*'`.
+- Where nothing is found or no discovered gate matches a high-risk change, `verify` notes `no_base_gates` without holding delivery.
 
 ## What a gate run does
 
@@ -106,7 +106,6 @@ there. For each of them:
 | 20 | `gate_failed` | the command failed; the log says why |
 | 20 | `merge_conflict` | on the merge: the change does not merge. Merge or rebase first |
 | 20 | `gate_spawn_failed` | the command is not there |
-| 20 | `gates_missing` | without `--id`: the risk is high and no gate is declared, or none is for this change by its `paths`, so there was nothing to run |
 | 70 | `gate_mutated_tree` | it changed files, or `HEAD` moved: do not commit while a gate runs |
 | 124 | `timeout` | it did not end in time |
 
@@ -153,7 +152,7 @@ from the finding of the other. `verify` does the same.
 
 With `run_workflow` of Antigravity, or with whatever starts things side by side: start independent CLI runs from
 `next_actions` when quota allows (for **reviews only**, bounded by remaining `run_cap`; `gate` uses no `run_cap` and
-serializes automatically via host-wide OS `flock` slots — `gate.max_concurrent`, default `1`, kernel-released on crash),
+serializes automatically via host-wide OS `flock` slots — `gate.max_concurrent`, default `3`, kernel-released on crash),
 wait for every DONE line, read all findings, and only then begin to mend. Whoever mends after the first answer has the
 second one about a tree that is gone. `next_actions` of `verify --json` does not plan for `run_cap`: when `run_cap` cannot
 fit all reviews, finish any `host` export first (no CLI slot), start what fits, and ask again.

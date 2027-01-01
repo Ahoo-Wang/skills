@@ -111,7 +111,7 @@ class Files(TempCase):
         self.assertEqual(found["claude"], {"model": None, "effort": "xhigh", "max_budget_usd": None, "timeout_sec": 2700, "effort_chosen": False})
         self.assertEqual(found["codex"], {"enabled": True, "model": None, "effort": "xhigh", "timeout_sec": 2700, "effort_chosen": False})
         self.assertEqual((found["host"], found["review"]["run_cap"], found["gate"]["max_concurrent"], found["host_aliases"]),
-                         ({"enabled": True, "family": "gemini"}, 16, 1, {}))
+                         ({"enabled": True, "family": "gemini"}, 16, 3, {}))
         for nearly_none in ({"schema_version": 1}, {"schema_version": 1, "backends": {}}, {"schema_version": 1, "backends": {"claude": {}}}):
             self.put(os.path.join(self.config, "config.json"), json.dumps(nearly_none), 0o600)
             self.assertEqual(config.load_user_config(), found, nearly_none)

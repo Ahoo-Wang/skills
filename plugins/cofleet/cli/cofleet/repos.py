@@ -82,9 +82,28 @@ def discover(names: set, read, executable: set | None = None) -> dict:
     return {name: argv for name, argv in found.items() if argv}
 
 
+# Coarse language and build/lockfile paths for auto-discovered gates (make-test stays unscoped).
+AUTO_PATHS = {
+    "node-test": ["**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx", "**/*.mjs", "**/*.cjs", "**/*.mts", "**/*.cts",
+                  "**/*.vue", "**/*.svelte", "**/package.json", "**/pnpm-lock.yaml", "**/pnpm-workspace.yaml",
+                  "**/yarn.lock", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/.npmrc",
+                  "**/bun.lock", "**/bun.lockb", "**/tsconfig*.json"],
+    "pytest": ["**/*.py", "**/pyproject.toml", "**/pytest.ini", "**/.pytest.ini", "**/tox.ini",
+               "**/setup.cfg", "**/requirements*.txt", "**/uv.lock", "**/poetry.lock", "**/Pipfile.lock"],
+    "go-test": ["**/*.go", "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum"],
+    "cargo-test": ["**/*.rs", "**/Cargo.toml", "**/Cargo.lock", "**/.cargo/config.toml"],
+    "gradle-test": ["**/*.kt", "**/*.kts", "**/*.java", "**/*.groovy", "**/*.scala", "**/build.gradle*",
+                    "**/settings.gradle*", "**/gradle.properties", "**/gradle.lockfile", "**/gradle/**",
+                    "**/gradlew", "**/gradlew.bat"],
+    "maven-test": ["**/*.java", "**/*.kt", "**/*.scala", "**/pom.xml", "**/mvnw", "**/mvnw.cmd", "**/.mvn/**"],
+}
+
+
 def _gate(name: str, argv: list, names: set) -> dict:
-    """A discovered gate with its defaults, and `merged_argv` for a Node runner whose own lock file is at the target root."""
+    """A discovered gate with coarse language paths and `merged_argv` for a Node runner whose own lock file is at the target root."""
     gate = dict(config.GATE, argv=argv)
+    if name in AUTO_PATHS:
+        gate["paths"] = list(AUTO_PATHS[name])
     if name == "node-test":
         locks, merged = NODE_MERGED[argv[0]]
         if not names.isdisjoint(locks):

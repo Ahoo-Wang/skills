@@ -15,7 +15,7 @@ CLAUDE = {"model": None, "effort": "xhigh", "max_budget_usd": None, "timeout_sec
 CODEX = {"enabled": True, "model": None, "effort": "xhigh", "timeout_sec": 2700}
 HOST = {"enabled": True, "family": "gemini"}
 REVIEW = {"run_cap": 16, "view_max_files": 20000, "view_max_total_mb": 200}
-GATE_USER = {"max_concurrent": 1}
+GATE_USER = {"max_concurrent": 3}
 GATE = {"required_for": "all", "timeout_sec": 1800}
 IDLE_SECONDS = 900
 

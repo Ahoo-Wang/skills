@@ -37,14 +37,15 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
 A finding breaks an invariant, or it is none: a line of the task or the contract, a redline of the repository, or what the code
 or its documentation promises. Where no task comes with it, the documentation in `files/` says where the boundary runs.
 
-- Mark as `out_of_contract` and withdraw (writing that word into the rationale, asking for no parser): (a) deliberate bypass
-  of a guard documented as advisory or no fence, or what only the same user can do to their own local files; (b) pre-existing
-  defects in untouched code that this change neither introduces nor worsens; (c) extreme edge cases requiring two or more
-  independent unusual conditions at once **and** lying outside what the task, contract, or repository promises.
-- That something is out of scope is no word for what is inconvenient. Taking precedence over (b) and (c), lost or corrupted
-  data, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable inputs, cases named by the
-  task/contract/tests, and a single ordinary failure (such as bad input, crash, retry, or timeout) stay `open` when the case is real, whoever
-  wrote the rebuttal.
+- **First apply the always-blocking list** (taking precedence over every exemption below, for both `prior_dispositions` and
+  any newly encountered finding): lost or corrupted data, security, auth, isolation, secret, or concurrency bugs,
+  attacker-triggerable inputs, cases named by the task/contract/tests, and a single ordinary failure (such as bad input,
+  crash, retry, or timeout) stay `open` (or block) when the case is real, whoever wrote the rebuttal.
+- Only when none of the above applies, mark as `out_of_contract` and withdraw (writing that word into the rationale, asking
+  for no parser): (a) deliberate bypass of a guard documented as advisory or no fence, or what only the same user can do to
+  their own local files; (b) pre-existing defects in untouched code that this change neither introduces nor worsens; (c)
+  extreme edge cases requiring two or more independent unusual conditions at once **and** lying outside what the task,
+  contract, or repository promises.
 - That it was seldom, or that it was like this before, makes nothing right that this change makes worse.
 
 ## The answer
@@ -54,9 +55,12 @@ One JSON object with the keys `view_token`, `verdict`, `summary`, `reviewed_file
 
 - `prior_dispositions` has exactly one entry for each uid of `prior.json`: `uid`, `status` and a `rationale` of at least
   20 characters that names the code or the line it rests on. A shorter one is taken for `open`.
-- `findings` holds only what is new and what you came across on the way, each with `id`, `severity` (`critical`, `high`,
-  `medium`, `minor`), `evidence` (`traced`, `suspected`), `file`, `line`, `title`, `counterexample` and `fix_guidance`. Do not
-  look for a replacement: a finding that falls needs none.
+- `findings` holds only concrete blocking or actionable defects you came across on the way, each with `id`, `severity`
+  (`critical`, `high`, `medium`, `minor`), `evidence` (`traced`, `suspected`), `file`, `line`, `title`, `counterexample` and
+  `fix_guidance`. Do not look for a replacement: a finding that falls needs none. Apply the always-blocking list above first;
+  then omit style taste, untouched pre-existing defects not worsened by this change, and `out_of_contract` hypotheticals from
+  `findings` (note omitted kinds in one clause of `summary`; when unsure, report at true severity; use `minor` only for
+  concrete low-impact defects in changed lines, at most 3 actionable `minor` notes; never inflate severity to bypass).
 - `verdict` is `approved` when every disposition is `withdrawn` and no new finding blocks, and else `changes_requested`. It is
   `redesign_required` only when the dispute itself shows that the approach cannot hold.
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.

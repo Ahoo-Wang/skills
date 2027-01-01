@@ -506,16 +506,14 @@ class Scoped(GateCase):
         self.assertEqual(self.verified()[0], None)
 
     def test_high_risk_that_none_is_for(self):
-        """That the user has let that go covers no gate by its name, and once the target has moved into the `paths` of one that is wanted."""
+        """No declared gate matches at first (noted as no_base_gates, not held), and once the target moves into the `paths` of one it is wanted."""
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
-        self.assertEqual((self.ran_gates(code=20), self.ran.error), ([], "gates_missing"))
-        text, notes = self.verified()
-        self.assertIn("no_base_gates: no changed file is in the `paths` of a declared gate (core, docs, slow)", text)
-        self.assertEqual(len(notes), 1)
-        self.confirmed("waive", "--hold", "gates_missing", "--gate", "*", "--reason", REASON)
-        self.assertEqual((self.ran_gates(), self.ran.done["outcome"], self.verified()[0]), ([], "ok", None))
+        self.assertEqual((self.ran_gates(), self.ran.done["outcome"]), ([], "ok"))
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertIsNone(self.verified()[0])
+        self.assertTrue(any("no_base_gates: no changed file is in the `paths` of a declared gate (core, docs, slow)" in n for n in found["notes"]), found["notes"])
         self.on_target({"target.txt": "from the target\n"})
-        self.assertEqual((self.ran_gates(), self.verified()), ([], (None, notes)), "still none is for it, and the waiver stands")
+        self.assertEqual((self.ran_gates(), self.verified()[0]), ([], None), "still none is for it")
         self.on_target({"web/a.ts": "a\n"})
         self.assertEqual(self.verified()[0], "slow: it did not run on this tree")
         self.assertEqual(self.ran_gates(), [("slow", "merged", "passed")])
@@ -537,13 +535,17 @@ class Untested(GateCase):
         return next((hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"), None), steps
 
     def test_a_target_that_works_at_the_same_file_and_elsewhere(self):
-        for files in ({}, {"src/app.py": self.APP % (1, 3)}, {"web/a.ts": "a\n"}, {"src/core/b.py": "b = 1\n"}):
+        for files, want_gate in (({}, None), ({"src/app.py": self.APP % (1, 3)}, None), ({"web/a.ts": "a\n"}, "slow"), ({"src/core/b.py": "b = 1\n"}, "core")):
             if files:
                 self.on_target(files)
-            text, steps = self.held()
-            self.assertIn("no_base_gates: no changed file is in the `paths` of a declared gate (core, docs, slow)", text, files)
-            self.assertIn(("no_base_gates", None, None), steps, files)
-            self.assertEqual((self.ran_gates(code=20), self.ran.error), ([], "gates_missing"), files)
+            found = self.ok("verify", "--json", code=20).result()
+            self.assertTrue(any("no_base_gates: no changed file is in the `paths` of a declared gate (core, docs, slow)" in n for n in found["notes"]), (files, found["notes"]))
+            text, _ = self.held()
+            if want_gate is None:
+                self.assertIsNone(text, files)
+                self.assertEqual((self.ran_gates(), self.ran.done["outcome"]), ([], "ok"), files)
+            else:
+                self.assertIn("%s: it did not run on this tree" % want_gate, text, files)
 
     def test_a_target_that_renames_a_file_of_the_change_into_the_paths(self):
         self.on_target({"src/app.py": None, "src/core/app.py": self.base_files["src/app.py"]})
@@ -703,6 +705,9 @@ class OfTheTarget(RepoCase):
         found = self.ok("verify", "--json", code=20).result()
         return next((hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"), None)
 
+    def notes(self):
+        return "\n".join(self.ok("verify", "--json", code=20).result()["notes"])
+
     def last(self):
         return self.receipts().of("gate")[-1]["body"]
 
@@ -716,10 +721,8 @@ class OfTheTarget(RepoCase):
         self.git("rebase", "-q", "refs/remotes/origin/main")
 
     def test_from_no_gate_at_all_to_one_that_passed(self):
-        text = self.held()
-        self.assertIn("no_base_gates", text)
-        self.assertIn("declare some in .cofleet.json on the target branch", text)
-        self.assertLess(text.index(".cofleet.json"), text.index("waive --hold gates_missing --gate '*'"))
+        self.assertIsNone(self.held())
+        self.assertIn("no_base_gates", self.notes())
         self.declare({"unit": self.unit})
         self.assertEqual(self.held(), "unit: it did not run on this tree")
         ran = self.ok("gate", "--id", "unit")
@@ -741,7 +744,8 @@ class OfTheTarget(RepoCase):
         own = {"gates": {"mine": {"argv": ["true"]}}, "gates_policy": "ci_only"}
         for text in (json.dumps({"schema_version": 1, "repos": {REPO_ID: own}}), "{"):
             self.put(os.path.join(self.config, "repos.json"), text, 0o600)
-            self.assertIn("no_base_gates", self.held())
+            self.assertIsNone(self.held())
+            self.assertIn("no_base_gates", self.notes())
             self.assertIn("declares no gate mine; known: none", self.ok("gate", "--id", "mine", code=64).err)
         self.declare({"unit": self.unit})
         self.assertEqual(self.held(), "unit: it did not run on this tree")
@@ -773,7 +777,8 @@ class OfTheTarget(RepoCase):
 
     def test_one_that_is_for_other_files(self):
         self.declare({"unit": dict(self.unit, paths=["src/**"])})
-        self.assertIn("no changed file is in the `paths` of a declared gate (unit)", self.held())
+        self.assertIsNone(self.held())
+        self.assertIn("no changed file is in the `paths` of a declared gate (unit)", self.notes())
         self.declare({"unit": dict(self.unit, paths=[".github/**"])})
         self.assertEqual(self.held(), "unit: it did not run on this tree")
         self.ok("gate")
@@ -789,9 +794,9 @@ class OfTheTarget(RepoCase):
         self.assertIsNone(self.held())
 
     def test_without_a_name(self):
-        """What the target declares is run. When it declares none and its files speak for none there is nothing to run, and that is no pass."""
-        ran = self.ok("gate", code=20)
-        self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("gates_missing", "held", None))
+        """What the target declares is run. When it declares none and its files speak for none there is nothing to run."""
+        ran = self.ok("gate")
+        self.assertEqual((ran.done["outcome"], ran.done["receipt"]), ("ok", None))
         self.assertEqual(self.receipts().receipts, [])
         self.declare({"unit": self.unit})
         self.assertEqual(self.ok("gate").done["outcome"], "passed")
@@ -810,8 +815,7 @@ class OfTheTarget(RepoCase):
             done = self.ok("gate").done
             self.assertEqual((done["outcome"], done["receipt"], self.receipts().of("gate")), ("ok", None, []), why)
 
-        self.confirmed("waive", "--hold", "gates_missing", "--gate", "*", "--reason", REASON)
-        nothing("the user has let it go")
+        nothing("no gate is declared on high risk either")
         self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
         self.commit("routine", {"src/app.py": "def one():\n    return 2\n"})
         nothing("no gate is declared, and the risk wants none")
@@ -822,8 +826,9 @@ class OfTheTarget(RepoCase):
         self.assertIn("\nnote:   no_gates_declared\n", self.ok("verify", code=20).out)
         self.assertIsNone(self.held())
         self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "high_risk_paths": ["src/**"]})})
-        self.assertIn("no_base_gates", self.held())
-        self.assertEqual(self.ok("gate", code=20).error, "gates_missing")
+        self.assertIsNone(self.held())
+        self.assertIn("no_base_gates", self.notes())
+        self.assertEqual(self.ok("gate").done["outcome"], "ok")
 
 
 class Discovered(RepoCase):
@@ -903,7 +908,9 @@ class Wrapped(RepoCase):
     """A target that is built by Gradle, with the wrapper that it brings along."""
 
     base_files = dict(RepoCase.base_files, **{
-        "build.gradle.kts": "plugins {}\n", "gradlew": "#!/bin/sh\necho \"gradlew $*\"\ngrep -q 'return 2' src/app.py\n"})
+        "build.gradle.kts": "plugins {}\n", "src/App.kt": "fun one() = 1\n",
+        "gradlew": "#!/bin/sh\necho \"gradlew $*\"\ngrep -q 'one() = 2' src/App.kt\n"})
+    change = {"src/App.kt": "fun one() = 2\n"}
 
     def setUp(self):
         super().setUp()
@@ -925,7 +932,7 @@ class Wrapped(RepoCase):
         self.assertEqual((found["gate_sources"], [hold["code"] for hold in found["holds"]]), ({"gradle-test": "auto"}, ["review_missing"]))
 
     def test_one_that_fails_holds_the_change(self):
-        self.commit("break", {"src/app.py": "def one():\n    return 3\n"})
+        self.commit("break", {"src/App.kt": "fun one() = 3\n"})
         self.assertEqual(self.ok("gate", code=20).error, "gate_failed")
         self.assertIn("gate gradle-test", self.ok("gate", code=20).err)
         self.assertIn("gates_missing: gradle-test: its last run on the head tree ended with failed", self.ok("verify", code=20).out)
@@ -939,9 +946,9 @@ class OnlyOnHead(RepoCase):
                               "build.gradle": "", "pom.xml": "<project/>\n"})
         found = self.ok("verify", "--json", code=20).result()
         self.assertEqual((found["risk"], found["gate_sources"], found["notes"][-1]), ("high", {}, "no_gates_declared"))
-        self.assertIn("no_base_gates", next(hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"))
-        self.assertIn(("escalate_human", "no_base_gates"), [(one["action"], one.get("reason")) for one in found["next_actions"]])
-        self.assertEqual(self.ok("gate", code=20).error, "gates_missing")
+        self.assertTrue(any("no_base_gates" in n for n in found["notes"]), found["notes"])
+        self.assertNotIn("gates_missing", [h["code"] for h in found["holds"]])
+        self.assertEqual(self.ok("gate").done["outcome"], "ok")
         self.assertEqual(self.ok("gate", "--id", "make-test", code=64).error, "usage")
         self.publish()
         self.commit("more", {"src/app.py": "def one():\n    return 4\n"})
@@ -981,17 +988,18 @@ class GateSlots(GateCase):
 
     def test_waits_for_flock_slot_outside_active_runs_and_passes_after_release(self):
         import subprocess
-        fd = self._hold_slot(0)
+        fds = [self._hold_slot(i) for i in range(3)]
         try:
             proc_run = subprocess.Popen(
                 [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=os.environ.copy(),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
-            seen = self._wait_notice(proc_run, "waiting for a gate slot (0/1 free)")
-            self.assertIsNone(proc_run.poll(), "gate must still wait while slot-0 is held")
+            seen = self._wait_notice(proc_run, "waiting for a gate slot (0/3 free)")
+            self.assertIsNone(proc_run.poll(), "gate must still wait while all 3 default slots are held")
             self.assertEqual(receipts.active_runs(self.state), 0, "waiting for a gate slot does not count as an active run")
         finally:
-            os.close(fd)
+            for fd in fds:
+                os.close(fd)
         out, err = proc_run.communicate(timeout=30)
         self.assertEqual(proc_run.returncode, 0, seen + err.decode("utf-8", "replace"))
         self.assertIn('"outcome":"passed"', out.decode("utf-8", "replace"))
@@ -999,6 +1007,7 @@ class GateSlots(GateCase):
     def test_sigkill_holder_releases_slot_for_waiter(self):
         import signal
         import subprocess
+        self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 1}}), 0o600)
         folder = os.path.join(self.state, "gate-slots")
         os.makedirs(folder, mode=0o700, exist_ok=True)
         lock_path = os.path.join(folder, "slot-0.lock")
@@ -1030,6 +1039,7 @@ class GateSlots(GateCase):
 
     def test_merged_gate_dirty_or_moved_head_during_wait_refuses_without_receipt(self):
         import subprocess
+        self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 1}}), 0o600)
         for mode in ("dirty", "commit"):
             fd = self._hold_slot(0)
             try:
@@ -1055,6 +1065,7 @@ class GateSlots(GateCase):
 
     def test_nested_gate_succeeds_and_stale_marker_cannot_bypass_slot(self):
         import subprocess
+        self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 1}}), 0o600)
         nested = "%s -B -I %s gate --id unit -- true" % (sys.executable, CLI)
         self.assertEqual(self.gate(nested)["outcome"], "passed")
         self.assertEqual(len(self.receipts().of("gate")), 2)
@@ -1090,15 +1101,86 @@ class GateSlots(GateCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode) & 0o022, 0)
 
-    def test_max_concurrent_two_uses_second_slot_without_waiting(self):
-        self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 2}}), 0o600)
-        fd = self._hold_slot(0)
+    def test_default_three_slots_runs_in_parallel_without_waiting(self):
+        fds = [self._hold_slot(0), self._hold_slot(1)]
         try:
             body = self.gate("echo parallel")
             self.assertEqual(body["outcome"], "passed")
             self.assertNotIn("waiting for a gate slot", self.ran.err)
         finally:
-            os.close(fd)
+            for fd in fds:
+                os.close(fd)
+
+    def test_same_worktree_head_gates_serialize_even_with_three_slots(self):
+        import subprocess
+        marker, release, log = (os.path.join(self.tmp, name) for name in ("g1.started", "g1.release", "order.log"))
+        code1 = (
+            "import os, pathlib, time; pathlib.Path(%r).write_text('1'); "
+            "open(%r, 'a').write('1s\\n'); "
+            "dl = time.monotonic() + 15.0\n"
+            "while not os.path.exists(%r) and time.monotonic() < dl: time.sleep(0.02)\n"
+            "open(%r, 'a').write('1e\\n')"
+        ) % (marker, log, release, log)
+        code2 = "open(%r, 'a').write('2s\\n')" % log
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {
+            "g1": {"argv": [sys.executable, "-c", code1]}, "g2": {"argv": [sys.executable, "-c", code2]},
+        }})})
+        p1 = subprocess.Popen([sys.executable, "-B", "-I", CLI, "gate", "--id", "g1"], cwd=self.repo, env=os.environ.copy(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 10.0
+        while not os.path.exists(marker) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(marker), p1.stderr.read() if p1.poll() is not None else "g1 did not start")
+        p2 = subprocess.Popen([sys.executable, "-B", "-I", CLI, "gate", "--id", "g2"], cwd=self.repo, env=os.environ.copy(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        seen_wait, err2_lines = False, []
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            line = p2.stderr.readline()
+            if not line:
+                break
+            err2_lines.append(line)
+            if "waiting for a gate slot" in line:
+                seen_wait = True
+                break
+        with open(log, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().splitlines(), ["1s"], "g2 must not start while g1 holds the worktree lock")
+        self.assertTrue(seen_wait, "".join(err2_lines))
+        with open(release, "w", encoding="utf-8") as handle:
+            handle.write("go")
+        _, e1 = p1.communicate(timeout=30)
+        _, e2_rest = p2.communicate(timeout=30)
+        self.assertEqual((p1.returncode, p2.returncode), (0, 0), (e1, "".join(err2_lines) + e2_rest))
+        with open(log, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().splitlines(), ["1s", "1e", "2s"])
+
+    def test_nested_head_gate_in_other_worktree_still_serializes(self):
+        import fcntl, subprocess
+        from cofleet import runs
+        folder = os.path.join(self.state, "gate-slots")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        wt_id = runs.worktree_id(self.repo)
+        wt_fd = os.open(os.path.join(folder, "wt-%s.lock" % wt_id), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(wt_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        slot_fd = self._hold_slot(0, b"gs-parent0000000001")
+        env = os.environ.copy()
+        env[gate.SLOT_ENV] = "%s|0|gs-parent0000000001" % os.path.realpath(folder)
+        env[gate.WT_ENV] = "%s|other-worktree" % os.path.realpath(folder)
+        try:
+            p = subprocess.Popen([sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            seen_wait = False
+            for _ in range(20):
+                line = p.stderr.readline()
+                if "waiting for a gate slot" in line:
+                    seen_wait = True
+                    break
+            self.assertTrue(seen_wait, "nested gate in another worktree must wait for that worktree's HEAD lock")
+            os.close(wt_fd)
+            wt_fd = None
+            _, rest = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, rest)
+        finally:
+            if wt_fd is not None:
+                os.close(wt_fd)
+            os.close(slot_fd)
 
 
 if __name__ == "__main__":

@@ -100,14 +100,15 @@ Exit 0 is by itself an approval only after a blind review: the call had no `--de
 `outcome` is `approved`. The import of a report counts as the export that it belongs to. After any other call exit 0 says that
 the call did its work, and `verify` says what holds the change. Exit 10 means findings, and anything else is no verdict at all.
 
-`critical` and `high` findings always block, and `medium` ones when `traced`. `medium` `suspected` is advice, and `minor`
-never blocks: a review with nothing else ends as `approved`. `verify` lists `advisory: medium, suspected: …` and omits
-`minor`; read all advisory and `minor` findings (including `out_of_contract`) and report them honestly without blocking or
-asking for a waiver.
+`critical` and `high` findings always block. `medium` (traced or suspected) and `minor` are advisory and never block: a review
+with nothing heavier ends as `approved`. `verify` lists `advisory: medium, …` and omits `minor`; fix `medium` items in the next
+needed commit or a follow-up (never commit on an approved tree solely for a `medium` or `minor`). Keep non-blocking `minor`
+notes in receipts, mention them to the user only when actionable or materially affecting a decision or residual risk, and never
+ask for a waiver for a `minor`.
 
-An approval may still have gaps: files that nobody could read, or something that the reviewer could not judge. Then stderr
-warns of `material coverage gap(s)`, `coverage_gaps` in the output of `--json` is their number, and `verify` holds the change
-with `coverage_gap`. Tell the user at once, before the change is taken for done. A picture or a font that is what its name
+An approval may still have unreadable-file gaps (`coverage_gap` hold): files that the snapshot could not show as text. Reviewer-
+declared `not_checked` (`material: true`) surfaces are emitted as `not_checked_material` notes rather than holding delivery
+(though such a run still closes no serious finding and never counts as a delta vote). A picture or a font that is what its name
 says, a file that the change deletes, and a long line in a document are no gap. A snapshot of a test, an SVG, a minified file
 and a long line in `AGENTS.md` or a skill still are when nobody could read them. That a reviewer ran no test is none either:
 it can only read, and the gates do that.
@@ -144,9 +145,9 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --import-host-report /a
 
 A finding is open until something closes it. A new review that does not mention it does not close it.
 
-1. Read each finding, and follow its counterexample before believing it. Already-`minor` `out_of_contract` items are exempt
-   (report honestly, never dispute). If a **blocking** finding (`open_blocking`) is wrong or `out_of_contract`, do not patch
-   for it: [dispute it](#when-a-finding-is-wrong) on the same tree before committing.
+1. Read each finding, and follow its counterexample before believing it. Already-`minor` notes never block (never dispute
+   them, and mention them to the user only if actionable). If a **blocking** finding (`open_blocking`) is wrong or
+   `out_of_contract`, do not patch for it: [dispute it](#when-a-finding-is-wrong) on the same tree before committing.
 2. Mend the cause of the rest, look for the same defect elsewhere, and commit. One commit for all of them is better than one
    each, because every new tree needs its approval anew.
 3. Have the findings checked. This is refused while the code is the same as when they were found:
@@ -175,11 +176,10 @@ of the family that is missing.
 
 ### When a finding is wrong
 
-A finding cites an invariant that the change breaks (task, contract, repository redline, or code/doc promise). Without one it
-is `out_of_contract`, `minor` at most, and exempt by default (never blocks, no waiver or user confirmation needed; report
-honestly). That covers advisory/no-fence bypass, same-user local files, untouched pre-existing defects not worsened here, and
-extreme `>= 2`-condition edge cases outside task/contract/repo promises (see [prompts/review.md](./prompts/review.md) for the
-always-blocking non-exemptions).
+A finding cites an invariant that the change breaks (task, contract, repository redline, or code/doc promise). Style taste,
+advisory/no-fence bypass, same-user local files, untouched pre-existing defects not worsened here, and extreme `>= 2`-condition
+edge cases outside task/contract/repo promises are `out_of_contract` (dropped silently with a one-clause summary trace, never
+blocking, no waiver; see [prompts/review.md](./prompts/review.md) for the always-blocking non-exemptions).
 
 When a reviewer blocks with something like that, or with a case that does not fail, ask for **one dispute round on the same
 tree**. No commit is needed; pass the same `--task`/`--contract` if the review had one (otherwise omit it):
@@ -283,8 +283,8 @@ follows `cofleet.py` (fill in `<…>`); `optional` may be skipped. `ready_to_shi
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
 | `review_missing` | Run a blind review of this very tree, on `routine` risk by a family that wrote none of it. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
 | `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
-| `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is. At its end stand the ids of the approvals that leave it open, `r-…` |
-| `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared and none was found, or none is for this change by its `paths`: propose one in [`.cofleet.json`](./references/workflow.md#declare-the-gates) on the target branch, or let the user waive it with `waive --hold gates_missing --gate '*'` |
+| `coverage_gap` | Snapshot files could not be read as text: look at them yourself, and tell the user what they are. At its end stand the ids of the approvals that leave it open, `r-…` |
+| `gates_missing` | Run `gate`, which takes all that it names. When no gate matches a high-risk change, `verify` notes `no_base_gates` without holding delivery |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
 | `rework_cap` | Four states of this work had blocking findings, or more after a redesign. [When mending does not end](#when-mending-does-not-end) |
 
@@ -302,18 +302,17 @@ Antigravity then asks the user about it, and that one answer counts: do not ask 
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py waive --hold coverage_gap --review r-ID --reason "the logo was looked at by hand"
 ```
 
-Run it alone, with every word written out: no variable, and no `;`, `&&` or pipe around it. A hook of Antigravity knows the
-command by its words, and asks before it begins, each time anew. Written in another way it would run without that question,
-and the user would have let go what nobody showed them: never do that. Nothing of the question is kept, so other lanes and
-conversations go on meanwhile. At a terminal the CLI asks by itself, with `[y/N]`. With `confirmation_required` nobody said
-yes: give the user the command that it prints, for a terminal of their own. After a no, leave it, and never run it in any
-other way.
+Run it alone, with every word written out: no variable, and no `;`, `&&` or pipe around it. Combine all holds for the same
+commit into one `waive` call (`--hold ... --hold ...`) so the user is asked at most once. The hook knows the command by its
+words and asks before it begins, each time anew, keeping no state so other lanes go on meanwhile. Written in another way it
+would run without that question: never do that. At a terminal the CLI asks by itself, with `[y/N]`. With `confirmation_required`
+nobody said yes: give the user the command that it prints, for a terminal of their own. After a no, leave it, and never run
+it in any other way.
 
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
-takes `--gate ID`, or `--gate '*'` for `no_base_gates`: with the quotes, or the shell puts the names of files there. A waiver
-of a gate survives target movement only when `merge_base` and gate config are unchanged and the new target commits touch none
-of this change's files; overlapping drift or a config change ends it. With `--expect-head <SHA>` the call refuses with
-`plan_drift` when `HEAD` is another commit.
+takes `--gate ID`. A waiver of a gate survives target movement only when `merge_base` and gate config are unchanged and the
+new target commits touch none of this change's files; overlapping drift or a config change ends it. With `--expect-head <SHA>`
+the call refuses with `plan_drift` when `HEAD` is another commit.
 
 `coverage_gap` takes `--review r-ID`, once for each approval that `verify` names behind the gaps. Name only those whose gaps
 you have shown to the user: Antigravity asks before the command begins, so these names alone tell what the yes was about.

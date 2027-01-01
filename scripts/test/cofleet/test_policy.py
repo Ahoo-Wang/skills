@@ -453,7 +453,13 @@ class Votes(unittest.TestCase):
 
     def test_what_nobody_could_read(self):
         self.check(["coverage_gap"], {"not_checkable": ("logo.png",)})
-        self.check(["coverage_gap"], {"not_checked": ({"surface": "the schema", "reason": "absent", "material": True},)})
+        self.check([], {"not_checked": ({"surface": "the schema", "reason": "absent", "material": True},)})
+        found = evaluate(situation(History(), subject(1)))
+        history = History()
+        review = history.review(subject(1), not_checked=({"surface": "the schema", "reason": "absent", "material": True},))
+        found = evaluate(situation(history, subject(1)))
+        self.assertEqual(found.holds, [])
+        self.assertIn("not_checked_material: the schema (%s)" % review["id"], found.notes)
         self.check([], {"not_checked": ({"surface": "the build", "reason": "no shell", "material": False},)})
         self.check([], {"not_checkable": ("logo.png",)}, {})
         self.check([], {}, {"not_checkable": ("logo.png",)})
@@ -463,33 +469,33 @@ class Votes(unittest.TestCase):
         history.review(subject(1), not_checkable=("logo.png",))
         history.waive(subject(1), "coverage_gap")
         self.assertEqual(holds(history, subject(1)), [])
-        history.review(subject(1), not_checked=({"surface": "the schema", "reason": "absent", "material": True},))
+        history.review(subject(1), not_checkable=("schema.bin",))
         self.assertEqual(holds(history, subject(1)), ["coverage_gap"], "nobody has shown this one to the user")
         history.waive(subject(1), "coverage_gap")
         self.assertEqual(holds(history, subject(1)), [])
 
     def test_a_waiver_of_a_gap_is_for_each_vote_by_itself(self):
-        for later in ((), ({"surface": "the schema", "reason": "absent", "material": True},)):
+        for later in ((), ("schema.bin",)):
             history = History()
             history.review(subject(1), not_checkable=("logo.png",))
             history.gate(subject(1))
             history.waive(subject(1), "coverage_gap")
-            history.review(subject(1), source="host", not_checked=later)
+            history.review(subject(1), source="host", not_checkable=later)
             found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})).holds
             self.assertEqual([hold.code for hold in found], ["coverage_gap"] if later else [], "a later vote without a gap takes nothing back")
             for hold in found:
-                self.assertIn("the schema", hold.text)
+                self.assertIn("schema.bin (binary)", hold.text)
                 self.assertNotIn("logo.png", hold.text, "that one was let go")
 
     def test_a_waiver_of_a_gap_is_for_the_gaps_that_it_names(self):
         """Another vote was there already when it was written, with a gap that nobody had shown to the user."""
         history = History()
         history.review(subject(1), not_checkable=("logo.png",))
-        history.review(subject(1), source="host", not_checked=(gap("the schema"),))
+        history.review(subject(1), source="host", not_checkable=("schema.bin",))
         history.gate(subject(1))
         now = situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})
-        self.assertEqual(policy.waivable(now)["coverage_gap"], ("logo.png (binary)", "the schema"))
-        for named, left in ((["logo.png (binary)"], ["the schema"]), (["something else"], ["the schema"]), (["the schema"], [])):
+        self.assertEqual(policy.waivable(now)["coverage_gap"], ("logo.png (binary)", "schema.bin (binary)"))
+        for named, left in ((["logo.png (binary)"], ["schema.bin (binary)"]), (["something else"], ["schema.bin (binary)"]), (["schema.bin (binary)"], [])):
             history.waive(subject(1), "coverage_gap", gaps=named)
             self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", (one,)) for one in left], named)
 
@@ -497,10 +503,12 @@ class Votes(unittest.TestCase):
         """On routine risk the last approval is relied on. With a higher risk that of the CLI is as well, which leaves open the same and was
         never shown to the user. A waiver from before they named the approvals goes by the words alone."""
         cli, host = "r-%016x" % 2, "r-%016x" % 4
-        for named, left in ((["%s: the schema" % host], [cli]), (["%s: the schema" % cli, "%s: the schema" % host], []), (["the schema"], []), (None, []),
-                            (["%s: the build" % host], [cli, host]), (["r-%016x: the schema" % 9], [cli, host])):
+        for named, left in ((["%s: schema.bin (binary)" % host], [cli]),
+                            (["%s: schema.bin (binary)" % cli, "%s: schema.bin (binary)" % host], []),
+                            (["schema.bin (binary)"], []), (None, []),
+                            (["%s: build.bin (binary)" % host], [cli, host]), (["r-%016x: schema.bin (binary)" % 9], [cli, host])):
             history = History()
-            made = [history.review(subject(1), source=source, not_checked=(gap("the schema"),))["id"] for source in ("cli", "host")]
+            made = [history.review(subject(1), source=source, not_checkable=("schema.bin",))["id"] for source in ("cli", "host")]
             self.assertEqual(made, [cli, host])
             history.gate(subject(1))
             routine, high = (situation(history, subject(1), gates={"unit": UNIT}, **more) for more in ({}, {"floor": HIGH}))
@@ -509,6 +517,19 @@ class Votes(unittest.TestCase):
             self.assertEqual(holds(history, subject(1), gates={"unit": UNIT}), ["coverage_gap"] if host in left else [], named)
             self.assertEqual(list(policy.gaps_by_vote(policy.Lineage(high), "high")), left, named)
             self.assertEqual([hold.code for hold in evaluate(high).holds], ["coverage_gap"] if left else [], named)
+
+    def test_waiving_open_blocking_counts_review_as_approved(self):
+        """A changes_requested review whose blocking findings are all waived clears second_family_missing too."""
+        history = History()
+        ours = history.review(subject(1), family="claude")
+        theirs = history.review(subject(1), outcome="changes_requested", findings=[finding("F1", "high")], **SecondDelta.CODEX)
+        uid = theirs["body"]["finding_index"][0]["uid"]
+        history.gate(subject(1))
+        self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["open_blocking", "second_family_missing"])
+        history.waive(subject(1), "open_blocking", uids=[uid])
+        now = situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})
+        self.assertEqual(evaluate(now).holds, [])
+        self.assertEqual(policy.Lineage(now).votes("high"), (ours, theirs))
 
     def test_the_risk_is_the_highest_that_anybody_said(self):
         history = History()
@@ -653,7 +674,8 @@ class Delta(unittest.TestCase):
         for host, expected in (
             ({"mode": "delta"}, ["review_missing", "second_family_missing"]), ({"family": "claude"}, ["review_missing", "second_family_missing"]),
             ({"outcome": "invalid"}, ["review_missing", "second_family_missing"]), ({"family": "openai"}, []),
-            ({"not_checked": (gap("the schema"),)}, ["coverage_gap"]),
+            ({"not_checkable": ("schema.bin",)}, ["coverage_gap"]),
+            ({"not_checked": (gap("the schema"),)}, []),
         ):
             history, first, _ = self.reworked(host=host)
             self.assertEqual(self.held(history, first), expected, host)
@@ -683,15 +705,15 @@ class Delta(unittest.TestCase):
         self.assertEqual(self.held(history, later, 0), ["review_missing"])
 
     def test_a_part_that_the_user_let_go_hides_no_gap_of_the_whole(self):
-        """The host has looked twice: at all of the change, but for the schema, and at a part of it without a gap. The delta run counts
+        """The host has looked twice: at all of the change, but for a binary, and at a part of it without a gap. The delta run counts
         beside the first one alone, so that is the vote whose gaps hold, and the one that a delivery names."""
         history, first, run = self.without_host()
-        whole = history.review(subject(2), source="host", not_checked=(gap("the schema"),))
+        whole = history.review(subject(2), source="host", not_checkable=("schema.bin",))
         history.review(subject(2), source="host", reviewed_from=oid(900))
         history.waive(subject(2), "partial_review")
         now = situation(history, subject(2), **self.known(first))
-        self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("the schema",))])
-        history.waive(subject(2), "coverage_gap", gaps=["the schema"])
+        self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("schema.bin (binary)",))])
+        history.waive(subject(2), "coverage_gap", gaps=["schema.bin (binary)"])
         self.assertEqual(evaluate(now).holds, [])
         self.assertEqual(policy.Lineage(now).votes("high"), (run, whole))
         self.assertEqual(ship._evidence_ids(now, "high")[0], sorted([run["id"], whole["id"]]))
@@ -723,12 +745,14 @@ class Delta(unittest.TestCase):
         uid1 = first["body"]["finding_index"][0]["uid"]
         delta = history.review(subject(2), risk="routine", mode="delta", outcome="changes_requested",
                                findings=[finding("F2", severity="medium")], dispositions={uid1: "fixed"})
+        delta["body"]["finding_index"][0]["blocking"] = True
         uid2 = delta["body"]["finding_index"][0]["uid"]
+        spans = {"claude": (first["id"], 2), "openai": (other["id"], 2)}
+        self.assertEqual(policy.Lineage(situation(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans))._rounds(), 2)
         history.dispute(subject(2), [uid2])
         history.review(subject(2), risk="routine", mode="delta", family="openai", read_evidence="shell_heuristic",
                        model="gpt-6.3-astra", dispositions={uid1: "fixed"})
         history.gate(subject(2))
-        spans = {"claude": (first["id"], 2), "openai": (other["id"], 2)}
         now = situation(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans)
         self.assertEqual(policy.Lineage(now)._rounds(), 1)
         self.assertEqual(holds(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans), [])
@@ -928,15 +952,14 @@ class SecondDelta(unittest.TestCase):
         self.assertEqual(self.said(history, anchors)[0], votes)
 
     def test_it_hides_no_gap_of_a_blind_approval(self):
-        told = {"not_checked": (gap("the schema"),)}
+        told = {"not_checkable": ("schema.bin",)}
         for ours in ({}, self.BLIND):
             for by_codex in (True, False):
                 history, anchors, votes = self.reworked(ours)
                 blind = self.codex(history, subject(2), **told) if by_codex else history.review(subject(2), source="host", **told)
                 now = situation(history, subject(2), **self.known([anchors[0], blind if by_codex else anchors[1]]))
-                self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("the schema",))], (ours, by_codex))
+                self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("schema.bin (binary)",))], (ours, by_codex))
                 line = policy.Lineage(now)
-                # On a blind review of Codex that has left out the schema no delta run of its own builds.
                 self.assertEqual((line.votes("high"), line.settling_votes("openai")), ((votes[0], blind), [] if by_codex else [votes[1]]))
         history, anchors, _ = self.reworked(dict(self.BLIND, **told))
         self.assertEqual(self.held(history, anchors), ["coverage_gap"], "nor that of the first vote")
@@ -1223,7 +1246,7 @@ class RoutineDelta(unittest.TestCase):
     def test_it_hides_no_gap_of_a_blind_approval(self):
         first = self.found()
         self.settle(first)
-        theirs = self.look(2, "openai", not_checked=(gap("the schema"),))
+        theirs = self.look(2, "openai", not_checkable=("schema.bin",))
         self.assertEqual(self.held(first), ["coverage_gap"])
         self.assertEqual(policy.Lineage(self.now(first)).votes("routine"), (theirs, None))
 
@@ -1267,10 +1290,15 @@ class Advice(unittest.TestCase):
         self.assertTrue(found[0].startswith("observed_model: "), found)
 
     def test_what_blocks_is_no_advice(self):
-        for severity, evidence, blocks in (("medium", "traced", True), ("high", "suspected", True), ("critical", "suspected", True), ("minor", "traced", False)):
+        for severity, evidence, blocks, advised in (
+            ("medium", "traced", False, ["advisory: medium, traced: src/a.py:1 It breaks"]),
+            ("high", "suspected", True, []),
+            ("critical", "suspected", True, []),
+            ("minor", "traced", False, []),
+        ):
             history = History()
             history.review(subject(1), outcome="changes_requested" if blocks else "approved", findings=[finding("F1", severity, evidence=evidence)])
-            self.assertEqual(("open_blocking" in holds(history, subject(1)), self.notes(history, subject(1))), (blocks, []), (severity, evidence))
+            self.assertEqual(("open_blocking" in holds(history, subject(1)), self.notes(history, subject(1))), (blocks, advised), (severity, evidence))
 
     def test_it_ends_with_the_code_that_it_is_about(self):
         two = ("src/a.py", "src/b.py")
@@ -1593,8 +1621,7 @@ class Gates(unittest.TestCase):
 
     def test_none_is_declared(self):
         self.check([], gates={})
-        self.check(["*"], gates={}, floor=HIGH, text="no_base_gates")
-        self.check(["*"], gates={}, floor=HIGH, text="--gate '*'")
+        self.check([], gates={}, floor=HIGH, text="no_base_gates")
 
     def test_a_waiver_names_them(self):
         history = History()
@@ -1649,11 +1676,11 @@ class Gates(unittest.TestCase):
         history = History()
         history.review(subject(1))
         history.review(subject(1), source="host")
-        history.waive(subject(1, tip=150), "gates_missing", gates=["*"], config=None)
-        for path, expected in (("src/b.py", []), ("src/a.py", ["gates_missing"])):
+        for path in ("src/b.py", "src/a.py"):
             moves = {oid(150): frozenset((path,))}
-            self.assertEqual(holds(history, subject(1, tip=160), floor=HIGH, config_oid=None, target_moves=moves), expected, path)
-        self.assertEqual(holds(history, subject(1, tip=160), floor=HIGH, config_oid=None), ["gates_missing"])
+            found = evaluate(situation(history, subject(1, tip=160), floor=HIGH, config_oid=None, target_moves=moves))
+            self.assertEqual(found.holds, [], path)
+            self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
 
     def test_the_names_of_those_that_are_missing(self):
         """What `gate` runs when nobody names one."""
@@ -1670,9 +1697,7 @@ class Gates(unittest.TestCase):
         self.assertEqual(missing(subject(1, tip=150), gates=both, floor=HIGH), ("unit", "slow"), "it did not run on the merge")
         history.waive(subject(1), "gates_missing", gates=["slow"])
         self.assertEqual(missing(gates=both, floor=HIGH), ())
-        self.assertEqual((missing(), missing(floor=HIGH)), ((), ("*",)))
-        history.waive(subject(1), "gates_missing", gates=["*"])
-        self.assertEqual(missing(floor=HIGH), ())
+        self.assertEqual((missing(), missing(floor=HIGH)), ((), ()))
 
 
 def merge_diffs(files, moved, tip=150, there=None, since=None):
@@ -1737,14 +1762,11 @@ class ScopedGates(unittest.TestCase):
     def test_high_risk_wants_at_least_one_that_is_for_it(self):
         gates = {**self.CORE, **self.E2E}
         known = {"gates": gates, "floor": HIGH}
-        text = self.check(["*"], ["core", "e2e"], self.now(**known)).holds[0].text
-        for part in ("no_base_gates: no changed file is in the `paths` of a declared gate (core, e2e)",
-                     "declare one that fits in .cofleet.json on the target branch", "waive --hold gates_missing --gate '*'"):
-            self.assertIn(part, text)
-        self.assertNotIn("declares no gate", text, "there are some")
-        self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(self.now(**known))], [("escalate_human", "no_base_gates")])
-        self.history.waive(subject(1), "gates_missing", gates=["*"])
-        self.check([], ["core", "e2e"], self.now(**known))
+        found = self.check([], ["core", "e2e"], self.now(**known))
+        notes = "\n".join(found.notes)
+        self.assertIn("no_base_gates: no changed file is in the `paths` of a declared gate (core, e2e)", notes)
+        self.assertNotIn("declares no gate", notes, "there are some")
+        self.assertEqual(policy.next_actions(self.now(**known)), [{"action": "ready_to_ship"}])
 
     def test_a_target_that_moves_elsewhere_wants_no_more_gates(self):
         self.check([], ["core"], self.moved(self.ELSEWHERE))
@@ -1758,10 +1780,10 @@ class ScopedGates(unittest.TestCase):
             self.check(["core"], [], now)
             [step] = policy.next_actions(now)
             self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core"], "gate --merged"), paths)
-            # An unrelated target commit in a gate's paths must not lift no_base_gates on a high-risk change that no gate covers.
+            # An unrelated target commit in a gate's paths still requires that gate on the merge while noting no_base_gates.
             untested = self.moved(paths, gates=gates, floor=HIGH)
-            self.check(["*"], ["e2e"], untested)
-            self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(untested)], [("escalate_human", "no_base_gates")])
+            found = self.check(["core"], ["e2e"], untested)
+            self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
         renamed = self.moved(frozenset(("src/b.py", "src/core/b.py")), there=("src/core/b.py",), gates=gates, floor=HIGH)
         self.check(["core"], ["e2e"], renamed)
         [step] = policy.next_actions(renamed)
@@ -1771,8 +1793,8 @@ class ScopedGates(unittest.TestCase):
         """The target has worked at the file of the change too, and elsewhere in the `paths` of a gate. That gate sees nothing of the change."""
         gates, paths = {**self.CORE, **self.E2E}, frozenset(("src/b.py", "web/a.ts"))
         now = self.moved(paths, gates=gates, floor=HIGH)
-        self.check(["*"], ["core"], now)
-        self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(now)], [("escalate_human", "no_base_gates")])
+        found = self.check(["e2e"], ["core"], now)
+        self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
         self.check(["e2e"], ["core"], self.moved(paths, there=("web/b.ts",), gates=gates, floor=HIGH))
 
     def test_a_gate_for_where_only_the_merge_has_the_change(self):
@@ -1807,7 +1829,8 @@ class ScopedGates(unittest.TestCase):
         for name, argv in (("core", UNIT["argv"]), ("e2e", SLOW["argv"]), ("unit", UNIT["argv"])):
             self.history.gate(subject(1, tip=150), name=name, argv=argv, scope="merged")
         self.check([], [], self.now(tip=150, gates=gates))
-        self.check(["*"], [], self.now(tip=150, gates=gates, floor=HIGH))
+        found = self.check([], [], self.now(tip=150, gates=gates, floor=HIGH))
+        self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
         self.check([], [], self.now(tip=150, gates={**gates, "unit": UNIT}, floor=HIGH))
 
     def test_a_conflict_is_what_comes_next(self):
@@ -1967,14 +1990,11 @@ class DiscoveredGates(unittest.TestCase):
 
     def test_where_to_declare_one_when_there_is_none(self):
         nothing = {"gates": {}, "config_oid": None}
-        self.check(["*"], **nothing)
-        text = self.found(**nothing).holds[0].text
-        for part in ("no_base_gates: the target branch declares no gate", "declare some in .cofleet.json on the target branch",
-                     "waive --hold gates_missing --gate '*'"):
-            self.assertIn(part, text)
-        self.assertLess(text.index(".cofleet.json"), text.index("waive"), "to test something comes before letting it go")
-        self.assertNotIn(".config", text, "nothing on this computer has a say in it")
-        self.assertEqual(policy.waivable(situation(History(), subject(1), floor=HIGH, **nothing))["gates_missing"], ("*",))
+        self.check([], **nothing)
+        notes = "\n".join(self.found(**nothing).notes)
+        self.assertIn("no_base_gates: the target branch declares no gate", notes)
+        self.assertNotIn(".config", notes, "nothing on this computer has a say in it")
+        self.assertNotIn("gates_missing", policy.waivable(situation(History(), subject(1), floor=HIGH, **nothing)))
 
     def test_where_the_gates_come_from_is_said_last(self):
         def notes(**more):
@@ -2048,7 +2068,7 @@ class Others(unittest.TestCase):
         history.add("main_broken", None, {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON})
         self.assertEqual(holds(history, subject(1), floor=HIGH, corrupt=["x.json"]), [
             "corrupt_receipt", "active_review_in_flight", "main_broken", "open_blocking", "partial_review", "review_missing",
-            "second_family_missing", "gates_missing"])
+            "second_family_missing"])
 
     def test_a_run_that_has_not_ended(self):
         history = self.approved()
@@ -2374,11 +2394,17 @@ class Disputed(TempCase):
         self.assertRaisesCode("run_cap", prelaunch, situation(self.history, subject(4), run_cap=4), "cli", "claude", "delta", is_dispute=True)
 
     def test_medium_dispute_routes_to_one_non_author_or_session_only_author_and_notes_it(self):
-        # One non-author (claude) settles a medium raised by openai on gemini's code without session_only.
+        # New medium findings are advisory-only; legacy blocking=True medium receipts still settle via dispute.
         self.history = History(is_strict=True)
-        self.history.review(subject(1), family="openai", authors=("gemini",),
-                            outcome="changes_requested", findings=[finding("M0", "medium")])
-        uid0 = self.history.receipts[-1]["body"]["finding_index"][0]["uid"]
+        fresh = self.history.review(subject(1), family="openai", authors=("gemini",),
+                                    outcome="approved", findings=[finding("M0", "medium")])
+        self.assertFalse(fresh["body"]["finding_index"][0]["blocking"])
+        # Legacy blocking=True medium receipt settled by one non-author (claude) without session_only.
+        self.history = History(is_strict=True)
+        r0 = self.history.review(subject(1), family="openai", authors=("gemini",),
+                                 outcome="changes_requested", findings=[finding("M0", "medium")])
+        r0["body"]["finding_index"][0]["blocking"] = True
+        uid0 = r0["body"]["finding_index"][0]["uid"]
         self.history.dispute(subject(1), [uid0], "openai", "open")
         sit0 = situation(self.history, subject(1), codex_enabled=True, host_family="gemini")
         disputes0 = [a for a in policy.next_actions(sit0, evaluate(sit0)) if a["action"] == "run_dispute_round"]
@@ -2387,11 +2413,12 @@ class Disputed(TempCase):
         found0 = evaluate(situation(self.history, subject(1), codex_enabled=True, host_family="gemini"))
         self.assertNotIn("open_blocking", [h.code for h in found0.holds])
         self.assertFalse(any(n.startswith("dispute_session_only:") for n in found0.notes), found0.notes)
-        # Two families authored (claude + gemini) and the sole non-author (openai) raised a medium and insists open.
+        # Legacy blocking=True medium when two families authored (claude + gemini) and sole non-author insists open.
         self.history = History(is_strict=True)
-        self.history.review(subject(1), family="openai", authors=("claude", "gemini"),
-                            outcome="changes_requested", findings=[finding("M1", "medium")])
-        uid = self.history.receipts[-1]["body"]["finding_index"][0]["uid"]
+        r1 = self.history.review(subject(1), family="openai", authors=("claude", "gemini"),
+                                 outcome="changes_requested", findings=[finding("M1", "medium")])
+        r1["body"]["finding_index"][0]["blocking"] = True
+        uid = r1["body"]["finding_index"][0]["uid"]
         self.history.dispute(subject(1), [uid], "openai", "open")
         sit = situation(self.history, subject(1), codex_enabled=True, host_family="gemini")
         steps = policy.next_actions(sit, evaluate(sit))
@@ -3044,13 +3071,13 @@ class NextActions(TempCase):
         self.history.review(subject(1))
         self.history.review(subject(1), source="host")
         found = self.plan(floor=HIGH, gates={})
-        self.assertEqual([(one["action"], one["reason"]) for one in found], [("escalate_human", "no_base_gates")])
+        self.assertEqual(found, [{"action": "ready_to_ship"}])
 
     def test_what_somebody_has_to_look_at(self):
-        self.history.review(subject(1), not_checked=(gap(),))
+        self.history.review(subject(1), not_checkable=("build.bin",))
         self.history.gate(subject(1))
         [found] = self.plan()
-        self.assertEqual((found["action"], found["gaps"]), ("inspect_coverage_gap", ["the build"]))
+        self.assertEqual((found["action"], found["gaps"]), ("inspect_coverage_gap", ["build.bin (binary)"]))
         now = situation(self.history, subject(1), corrupt=["x.json"])
         self.assertEqual([one["action"] for one in policy.next_actions(now)], ["inspect_corrupt_receipt"], "nobody knows what else holds")
         about = subject(1, files=("src/a.py", "src/b.py"))
@@ -3231,7 +3258,7 @@ class V11Policy(unittest.TestCase):
         self.assertTrue(any("not origin default branch" in n for n in v2.notes), v2.notes)
 
         # 3rd blocking tree -> stop_the_line 3/4 advising architect --mode rework.
-        history.review(amended(3), outcome="changes_requested", findings=[finding("F3", "medium", "src/b.py")])
+        history.review(amended(3), outcome="changes_requested", findings=[finding("F3", "high", "src/b.py")])
         v3 = evaluate(situation(history, amended(3)))
         self.assertTrue(any("stop_the_line: 3/4" in n and "architect --mode rework" in n for n in v3.notes), v3.notes)
 

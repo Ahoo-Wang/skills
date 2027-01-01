@@ -153,17 +153,19 @@ class Review(RepoCase):
         self.commit("logo", {"logo.png": b"\x89PNG\0\0".decode("latin-1")})
         self.fake_claude(not_checked=[gap("the build"), gap("the tone", material=False)])
         ran = self.ok(*REVIEW, "--json")
-        self.assertEqual((ran.done["outcome"], ran.done["exit"], ran.result()["coverage_gaps"]), ("approved", 0, 2))
-        self.assertIn("cofleet: warning: approved with 2 material coverage gap(s); verify will hold until resolved or waived\n", ran.err)
-        self.assertIn("coverage_gap", self.ok("verify", code=20).out)
+        self.assertEqual((ran.done["outcome"], ran.done["exit"], ran.result()["coverage_gaps"]), ("approved", 0, 1))
+        self.assertIn("cofleet: warning: approved with 1 material coverage gap(s); verify will hold until resolved or waived\n", ran.err)
+        out = self.ok("verify", code=20).out
+        self.assertIn("coverage_gap", out)
+        self.assertIn("not_checked_material: the build", out)
         # Whoever does not approve needs no warning, and a guided run approves nothing.
         self.fake_claude(not_checked=[gap("the build")], verdict="changes_requested", findings=[finding(file="src/app.py")])
         ran = self.ok(*REVIEW, "--json", code=10)
-        self.assertEqual((ran.result()["coverage_gaps"], "warning" in ran.err), (2, False))
+        self.assertEqual((ran.result()["coverage_gaps"], "warning" in ran.err), (1, False))
         self.put("ask.md", "Look at the numbers.\n")
         self.fake_claude(not_checked=[gap("the build")])
         ran = self.ok(*REVIEW, "--json", "--prompt", "../ask.md")
-        self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"], "warning" in ran.err), ("recorded", 2, False))
+        self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"], "warning" in ran.err), ("recorded", 1, False))
 
     def test_a_worktree_with_other_things_in_it_only_warns(self):
         self.trust()
@@ -196,6 +198,9 @@ class Review(RepoCase):
         self.fake_claude(verdict="changes_requested")
         self.assertEqual(self.ok(*REVIEW, code=10).done["outcome"], "changes_requested", "nobody knows what they want")
         self.fake_claude(verdict="changes_requested", findings=[dict(doubt, evidence="traced")])
+        self.assertEqual(self.ok(*REVIEW).done["outcome"], "approved")
+        self.assertIn("\nnote:   advisory: medium, traced: src/app.py:1 It breaks\n", self.ok("verify").out)
+        self.fake_claude(verdict="changes_requested", findings=[dict(doubt, severity="high", evidence="traced")])
         self.assertEqual(self.ok(*REVIEW, code=10).done["outcome"], "changes_requested")
         self.assertIn("open_blocking", self.ok("verify", code=20).out)
 
@@ -985,7 +990,7 @@ class Refused(RepoCase):
         self.refuse("independent_reviewer_unavailable", 22)
         self.confirmed("waive", "--hold", "second_family_missing", "--reason", REASON)
         self.ok(*REVIEW)
-        self.assertIn("1 holds: gates_missing", self.ok("verify", code=20).err)
+        self.assertIn("no_base_gates:", self.ok("verify").out)
         self.commit("more", {"b.txt": "b\n"})
         self.assertEqual(self.ok(*REVIEW, code=22).error, "independent_reviewer_unavailable", "the waiver ends with its tree")
 
