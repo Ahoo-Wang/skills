@@ -7,17 +7,27 @@
         "GIT_CONFIG_GLOBAL=/dev/null",
         "sh",
         "-c",
-        "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -I -m unittest discover -s scripts/test/ahoo_swarm -p test_leak.py"
+        "dir=scripts/test/cofleet; [ -d \"$dir\" ] || dir=scripts/test/ahoo_swarm; set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/cofleet.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -I -m unittest discover -s \"$dir\" -p test_leak.py"
       ],
       "timeout_sec": 300
     },
     "ahoo-swarm": {
-      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/ahoo-swarm.test.mjs"],
+      "argv": [
+        "env",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "sh",
+        "-c",
+        "t=scripts/test/cofleet.test.mjs; [ -f \"$t\" ] || t=scripts/test/ahoo-swarm.test.mjs; node --test \"$t\""
+      ],
       "paths": [
         "plugins/ahoo-swarm/**",
         "scripts/test/ahoo-swarm.test.mjs",
         "scripts/test/ahoo_swarm/**",
+        "plugins/cofleet/**",
+        "scripts/test/cofleet.test.mjs",
+        "scripts/test/cofleet/**",
         ".ahoo-swarm.json",
+        ".cofleet.json",
         "package.json",
         "scripts/AGENTS.md"
       ],
@@ -40,6 +50,7 @@
     "scripts/AGENTS.md",
     "repos.json",
     "plugins/ahoo-swarm/**",
+    "plugins/cofleet/**",
     "plugins/ahoo-claude-swarm/**",
     "plugins/ahoo-agent-skills/**",
     "scripts/**",
