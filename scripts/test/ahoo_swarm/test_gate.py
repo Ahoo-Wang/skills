@@ -34,6 +34,12 @@ class GateCase(RepoCase):
         found = [r["body"] for r in self.receipts().of("gate")]
         return found[-1] if found else None
 
+    def ran_gates(self, *args, code=0, **options):
+        """The gates that a bare call has run, in their order: (id, scope, outcome)."""
+        before = len(self.receipts().of("gate"))
+        self.ran = self.ok("gate", *args, code=code, **options)
+        return [(r["body"]["gate_id"], r["body"]["scope"], r["body"]["outcome"]) for r in self.receipts().of("gate")[before:]]
+
 
 class OnHead(GateCase):
     def test_what_is_written_down(self):
@@ -247,12 +253,6 @@ class AsARun(GateCase):
 class Missing(GateCase):
     """`gate` without a name: whatever is declared and still holds the change, and nothing else."""
 
-    def ran_gates(self, *args, code=0, **options):
-        """The gates that a bare call has run, in their order: (id, scope, outcome)."""
-        before = len(self.receipts().of("gate"))
-        self.ran = self.ok("gate", *args, code=code, **options)
-        return [(r["body"]["gate_id"], r["body"]["scope"], r["body"]["outcome"]) for r in self.receipts().of("gate")[before:]]
-
     def high(self, script="exit 0"):
         """A change of high risk, for which all three gates are wanted."""
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n", "merged.sh": "exit 0\n"})
@@ -349,6 +349,59 @@ class Missing(GateCase):
         self.assertEqual(verified(), (["review_missing"], ["main_broken_repair"]))
         self.gate("exit 1", "--id", "unit", "--merged", code=20)
         self.assertEqual(verified(), (["main_broken", "review_missing", "gates_missing"], []), "another state of it, whose gate fails")
+
+
+class Scoped(GateCase):
+    """Gates with `paths`. The change is in src/app.py, which none of them names."""
+
+    base_files = dict(GateCase.base_files, **{"src/core/a.py": "a = 1\n", ".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {
+        "core": {"argv": ["sh", "-c", "! grep -rq 'return 2' src/core"], "paths": ["Src/Core/**"]},
+        "docs": {"argv": ["sh", "gate.sh"], "paths": ["docs/**"]},
+        "slow": {"argv": ["sh", "gate.sh"], "paths": ["web/**"], "required_for": "high"}}})})
+
+    def verified(self):
+        """(what `verify` says about the gates that hold the change or None, its notes on those that nothing asks for)."""
+        found = self.ok("verify", "--json", code=20).result()
+        text = next((hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"), None)
+        return text, [note for note in found["notes"] if note.startswith("gates_out_of_scope: ")]
+
+    def test_only_those_that_are_for_the_change(self):
+        self.assertEqual(self.ran_gates(), [])
+        self.assertEqual((self.ran.done["outcome"], self.ran.done["receipt"]), ("ok", None))
+        self.assertEqual(self.verified(), (None, ["gates_out_of_scope: no changed file is in the `paths` of core, docs, so nothing asks for it here"]))
+        self.assertEqual(self.gate(None, "--id", "docs")["outcome"], "passed", "by its name it can be run all the same")
+        self.commit("core", {"src/core/a.py": "a = 2\n"})
+        self.assertEqual(self.ran_gates(), [("core", "head", "passed")])
+        self.commit("drop", {"docs/a.md": None})
+        self.assertEqual(self.ran_gates(), [("core", "head", "passed"), ("docs", "head", "passed")], "a file that is deleted was touched too")
+        self.assertEqual(self.verified(), (None, []))
+
+    def test_every_one_once_the_target_has_moved(self):
+        self.assertEqual(self.ran_gates(), [])
+        self.on_target({"target.txt": "from the target\n"})
+        self.assertEqual(self.verified(), ("core: it did not run on this tree; docs: it did not run on this tree", []))
+        self.assertEqual(self.ran_gates(), [("core", "merged", "passed"), ("docs", "merged", "passed")])
+        self.assertEqual((self.verified(), self.ran_gates()), ((None, []), []))
+
+    def test_a_file_that_the_target_has_renamed_into_them(self):
+        """git takes the change along to where the file is now. By the names that the change has itself, nobody would test it there."""
+        self.assertEqual(self.ran_gates(), [])
+        self.on_target({"src/app.py": None, "src/core/app.py": self.base_files["src/app.py"]})
+        self.assertEqual(self.ran_gates(code=20), [("core", "merged", "failed"), ("docs", "merged", "passed")])
+        self.assertIn("core: its last run on the merged tree ended with failed", self.verified()[0])
+
+    def test_high_risk_that_none_is_for(self):
+        """That the user has let that go covers no gate by its name, and once the target has moved these are wanted."""
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.assertEqual((self.ran_gates(code=20), self.ran.error), ([], "gates_missing"))
+        text, notes = self.verified()
+        self.assertIn("no_base_gates: no changed file is in the `paths` of a declared gate (core, docs, slow)", text)
+        self.assertEqual(len(notes), 1)
+        self.confirmed("waive", "--hold", "gates_missing", "--gate", "*", "--reason", REASON)
+        self.assertEqual((self.ran_gates(), self.ran.done["outcome"], self.verified()[0]), ([], "ok", None))
+        self.on_target({"target.txt": "from the target\n"})
+        self.assertEqual(self.ran_gates(), [(name, "merged", "passed") for name in ("core", "docs", "slow")])
+        self.assertEqual(self.verified(), (None, []))
 
 
 class OnTheMerge(GateCase):
@@ -526,6 +579,14 @@ class OfTheUser(RepoCase):
             self.assertIn("unit: it did not run on this tree", self.held())
         self.local_settings(gates={"unit": self.unit}, high_risk_paths=["src/**"])
         self.assertIsNone(self.held(), "with the same gates as before it counts again")
+
+    def test_one_that_is_for_other_files(self):
+        self.local_settings(gates={"unit": dict(self.unit, paths=["src/**"])})
+        self.assertIn("no changed file is in the `paths` of a declared gate (unit)", self.held())
+        self.local_settings(gates={"unit": dict(self.unit, paths=[".github/**"])})
+        self.assertEqual(self.held(), "unit: it did not run on this tree")
+        self.ok("gate")
+        self.assertIsNone(self.held())
 
     def test_on_the_merge(self):
         self.on_target({"target.txt": "from the target\n"})

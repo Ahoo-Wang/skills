@@ -1465,6 +1465,91 @@ class Gates(unittest.TestCase):
         self.assertEqual(missing(floor=HIGH), ())
 
 
+class ScopedGates(unittest.TestCase):
+    """Gates with `paths`. These say which changes a gate is for, as long as the merge with the target is the very tree of HEAD."""
+
+    CORE = {"core": dict(UNIT, paths=["Src/Core/**", "*.lock"])}
+    E2E = {"e2e": dict(SLOW, paths=["web/**"])}
+
+    def setUp(self):
+        self.history = History()
+        self.history.review(subject(1))
+        self.history.review(subject(1), source="host")
+
+    def now(self, *files, tip=None, gates=None, **more):
+        """The situation of a change to these files that has both approvals."""
+        return situation(self.history, subject(1, tip=tip, files=files or ("src/b.py",)), gates=self.CORE if gates is None else gates, **more)
+
+    def check(self, held, idle, now):
+        """Which gates hold the change, and which the note names."""
+        found = evaluate(now)
+        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(held))] if held else [])
+        self.assertEqual(policy.missing_gates(now), tuple(held), "and `gate` runs just these")
+        self.assertEqual([note for note in found.notes if note.startswith("gates_out_of_scope: ")], [
+            "gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else [])
+        return found
+
+    def test_a_gate_is_for_the_changes_that_touch_its_paths(self):
+        for files in (("src/core/a.py",), ("SRC/core/deep/A.py",), ("src/b.py", "src/core/a.py"), ("yarn.lock",)):
+            self.check(["core"], [], self.now(*files))
+        for files in (("src/b.py",), ("src/core.py",), ("lib/src/core/a.py",), ("web/yarn.lock",)):
+            self.check([], ["core"], self.now(*files))
+
+    def test_a_file_that_is_deleted_counts(self):
+        now = self.now("src/core/a.py")
+        now.subject["changed"][0].update(status="D", new_oid=None)
+        self.check(["core"], [], now)
+
+    def test_each_gate_by_itself(self):
+        gates = {**self.CORE, **self.E2E, "unit": UNIT}
+        self.check(["unit"], ["core"], self.now(gates=gates))  # on routine risk nobody would ask for e2e, whatever the change touches
+        self.check(["unit"], ["core", "e2e"], self.now(gates=gates, floor=HIGH))
+        self.check(["e2e", "unit"], ["core"], self.now("web/a.ts", gates=gates, floor=HIGH))
+        self.history.gate(subject(1))
+        self.check([], ["core", "e2e"], self.now(gates=gates, floor=HIGH))
+
+    def test_high_risk_wants_at_least_one_that_is_for_it(self):
+        gates = {**self.CORE, **self.E2E}
+        known = {"gates": gates, "floor": HIGH, "repo_id": "git.example.com/team/app"}
+        text = self.check(["*"], ["core", "e2e"], self.now(**known)).holds[0].text
+        for part in ("no_base_gates: no changed file is in the `paths` of a declared gate (core, e2e)", "~/.config/ahoo-swarm/repos.json",
+                     '"git.example.com/team/app"', "--gate '*'"):
+            self.assertIn(part, text)
+        self.assertNotIn("declares no gate", text, "there are some")
+        self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(self.now(**known))], [("escalate_human", "no_base_gates")])
+        self.check([], ["core", "e2e"], self.now(gates_policy="ci_only", **known))
+        self.history.waive(subject(1), "gates_missing", gates=["*"])
+        self.check([], ["core", "e2e"], self.now(**known))
+
+    def test_no_paths_count_once_the_target_has_moved(self):
+        """It may have renamed a file of this change into the `paths` of a gate. Then the merge changes what the gate is for."""
+        gates, moved = {**self.CORE, **self.E2E}, subject(1, tip=150, files=("src/b.py",))
+        self.check([], ["core"], self.now(gates=gates))
+        self.check(["core"], [], self.now(tip=150, gates=gates))
+        self.check(["core", "e2e"], [], self.now(tip=150, gates=gates, floor=HIGH))
+        [step] = policy.next_actions(self.now(tip=150, gates=gates, floor=HIGH))
+        self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core", "e2e"], "gate --merged"))
+        for name, argv in (("core", UNIT["argv"]), ("e2e", SLOW["argv"])):
+            self.history.gate(moved, name=name, argv=argv, scope="merged")
+        self.check([], [], self.now(tip=150, gates=gates, floor=HIGH))
+
+    def test_a_waiver_of_none_lets_no_named_gate_go(self):
+        """The user let it go that no gate was for the change. The waiver stands when the target moves elsewhere, but now there are gates for it."""
+        self.history.waive(subject(1), "gates_missing", gates=["*"])
+        self.check([], ["core"], self.now(floor=HIGH))
+        moved = self.now(tip=150, floor=HIGH, target_moves={oid(100): frozenset(("docs/a.md",))})
+        self.assertEqual(policy.waived_gates(policy.Lineage(moved)), {"*"}, "it did not end with the move")
+        self.check(["core"], [], moved)
+        self.history.waive(moved.subject, "gates_missing", gates=["core"])
+        self.check([], [], moved)
+
+    def test_no_paths_count_while_the_target_is_broken(self):
+        self.history.add("main_broken", None, Repair.ARMED)
+        self.assertEqual((policy.missing_gates(self.now()), policy.gates_for_repair(self.now())), (("core",), ("core",)))
+        self.history.add("main_broken", None, dict(Repair.ARMED, action="cleared"))
+        self.check([], ["core"], self.now())
+
+
 class LocalGates(unittest.TestCase):
     """What repos.json of this computer adds to the gates of the target, and what may be left to CI."""
 
@@ -2321,6 +2406,14 @@ class Repair(unittest.TestCase):
 
     def test_without_a_gate_nothing_tells_that_it_mends_anything(self):
         self.check(["main_broken"], self.MERGED, gates={})
+
+    def test_a_gate_whose_paths_it_does_not_touch_has_to_pass_as_well(self):
+        """What broke the target may lie anywhere, so one that is for other files is no gate less."""
+        scoped = {"unit": dict(UNIT, paths=["web/**"])}
+        self.check(["main_broken", "gates_missing"], gates=scoped)
+        self.check(["main_broken"], {}, gates=scoped)
+        self.check([], self.MERGED, gates=scoped)
+        self.check([], self.MERGED, gates=scoped, floor=HIGH)
 
     def test_which_gates_are_still_to_run(self):
         self.assertEqual(policy.gates_for_repair(self.now({})), ("unit",), "it passed on HEAD, and that does not do")

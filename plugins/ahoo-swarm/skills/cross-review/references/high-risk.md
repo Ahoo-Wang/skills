@@ -9,7 +9,7 @@ the target branch and of `repos.json`, and from every `--risk high` that was eve
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
 | Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
-| Gates | the target branch declares them, or [the user for this computer](./workflow.md#gates-of-this-computer) | every gate passed on this tree; when the target has moved, on the merge with it |
+| Gates | the target branch declares them, or [the user for this computer](./workflow.md#gates-of-this-computer) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, every gate, on the merge with it |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
 
@@ -230,7 +230,9 @@ the server, with branch protection and required checks.
 - A waiver of `gates_missing` (including `--gate '*'`) is for the target and the gates as they are now. It survives
   target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and
   the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
-  it.
+  it. One exception: a `'*'` waiver given because no gate's `paths` matched no longer covers named gates once the target has
+  moved. From then on [`paths` do not count](./workflow.md#declare-the-gates), so each gate for the risk has to pass on the merge,
+  or be waived by its name.
 - A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names each gap with the id of its
   approval. When another approval counts later, as after the risk has risen, its gaps hold, also the same ones. The call names these
   approvals, `waive --hold coverage_gap --review r-ID` with one `--review` for each that `verify` lists: the hook asks before

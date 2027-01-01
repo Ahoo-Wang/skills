@@ -93,6 +93,14 @@ class Schemas(unittest.TestCase):
         self.assertEqual(own["$defs"]["gate"], target["additionalProperties"])
         self.assertEqual(entry["gates"]["propertyNames"], target["propertyNames"])
 
+    def test_gate_paths_validation(self):
+        good = {"schema_version": 1, "gates": {"core": {"argv": ["npm", "test"], "paths": ["src/**", "docs/*.md"]}}}
+        self.assertEqual(schema.check(good, "repo-config.schema.json"), [])
+        self.assertEqual(schema.check({"schema_version": 1, "repos": {"a/b": {"gates": good["gates"]}}}, "repos.schema.json"), [])
+        for bad_paths in ([], [""], [1], "src/**"):
+            bad = {"schema_version": 1, "gates": {"core": {"argv": ["npm", "test"], "paths": bad_paths}}}
+            self.assertNotEqual(schema.check(bad, "repo-config.schema.json"), [], bad_paths)
+
     def test_an_error_is_about_the_kind_that_was_meant(self):
         self.assertEqual(schema.check(self.receipt(), "receipt.schema.json"), [])
         body = {"action": "armed", "target_ref": "refs/heads/main", "reason": "short"}
