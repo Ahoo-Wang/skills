@@ -623,6 +623,23 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     return result
 
 
+def summarize(core: list, deliv: list, now_ns: int) -> dict:
+    """Delivery, spend and anomalies as `evaluate` has them, by the receipts of one repository that somebody has read already. What could not be read
+    or still goes on is for the caller to add. `uncosted_runs` are the paid runs that name no cost, so that nobody takes the sum for all of it."""
+    core, deliv = (sorted(rows, key=lambda r: (r["created_ns"], r["id"])) for rows in (core, deliv))
+    cost_map, delivery, window = _dedup_cost_map(core), _delivery_metrics(deliv, now_ns), _union_window(core, now_ns)
+    since = min([now_ns - UNION_WINDOW_NS, *(r["created_ns"] for r in window)])
+    waivers = [r for r in core if r["kind"] == "waiver" and r["created_ns"] >= since]
+    recent = _delivery_metrics(_window_delivery_receipts(deliv, since), now_ns)
+    friction = _convergence_metrics(window + waivers, recent, core)
+    paid = [r["body"] for r in core if r["kind"] in PAID_KINDS and r["body"].get("source") != "host"]
+    uncosted = sum(1 for body in paid if body["cost_usd"] is None and not _estimate_usd(body)[1])
+    return {
+        "delivery": delivery, "spend": dict(_spend_metrics(core, delivery["merged_prs"], cost_map), uncosted_runs=uncosted),
+        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, 0, cost_map) + _gate_escape_alerts(deliv),
+    }
+
+
 def render(report: dict) -> str:
     d, s, c = report["delivery"], report["spend"], report["convergence"]
     counts = lambda found: ",".join("%s=%d" % pair for pair in found.items()) or "none"

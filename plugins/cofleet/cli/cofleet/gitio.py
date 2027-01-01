@@ -218,10 +218,16 @@ def _commits(root: str, base: str, head: str, *without: str) -> list:
     return found
 
 
-def load_subject(repo: Repo, base: str | None) -> Subject:
-    """The whole change of HEAD against the branch it goes to."""
-    target_ref, target_tip = resolve_target(repo, base)
-    head = line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+def ref_oid(root: str, ref: str) -> str:
+    """What a ref with just this full name points to, or "" when there is none."""
+    return line(root, "show-ref", "--verify", "--hash", "--", ref)
+
+
+def load_subject(repo: Repo, base: str | None, *, head_ref: str | None = None, branch_name: str | None = None, pinned: tuple | None = None) -> Subject:
+    """The whole change of HEAD against the branch it goes to. `head_ref` stands for another commit than HEAD, whose branch is `branch_name` or none,
+    and `pinned` for a target that was resolved before."""
+    target_ref, target_tip = pinned or resolve_target(repo, base)
+    head = line(repo.root, "rev-parse", "--verify", "--quiet", (head_ref or "HEAD") + "^{commit}")
     if not head:
         raise SwarmError("empty_change", "there is no commit yet")
     bases = line(repo.root, "merge-base", "--all", target_tip, head).split()
@@ -233,7 +239,7 @@ def load_subject(repo: Repo, base: str | None) -> Subject:
     changes = _parse_raw(raw)
     return Subject({
         "head_sha": head, "head_tree": line(repo.root, "rev-parse", "--verify", head + "^{tree}"),  # HEAD may have moved
-        "branch": line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None,
+        "branch": branch_name if head_ref or branch_name else line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None,
         "target_ref": target_ref, "target_tip": target_tip, "merge_base": bases[0],
         "diff_digest": sha256(raw), "patch_id": patch_id(repo.root, bases[0], head),
         "commits": _commits(repo.root, bases[0], head),

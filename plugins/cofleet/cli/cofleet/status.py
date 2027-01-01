@@ -3,9 +3,12 @@ from __future__ import annotations
 # steps, blocking trees n/4, active/idle/stale locks & crashed work-runs, armed main-broken targets, unmerged local shipped
 # PRs, and pairwise changed-path overlaps across active local worktrees.
 
+import functools
 import os
+from dataclasses import dataclass
+from typing import Callable
 
-from cofleet import base, gitio, outcome, policy, receipts, review, work_ops
+from cofleet import base, gitio, outcome, policy, receipts, review, runs, work_ops
 from cofleet.base import SwarmError, sha256
 
 REDACTED = "<redacted>"
@@ -14,8 +17,49 @@ PLAIN = ("action", "reviewer", "mode", "reason", "findings", "runs", "merged", "
 NOT_BESIDE_EDITS = ("ready_to_ship", "run_gate")  # these are about what is committed, and refused as long as something is not
 
 
-def _worktree_id(path: str) -> str:
-    return sha256(os.path.realpath(path).encode("utf-8", "surrogateescape"))[:16]
+@dataclass
+class Loaded:
+    """What lies on disk about a repository. `examine` reads it part by part, unless somebody has read all of it at one moment."""
+
+    ledger: receipts.Ledger
+    delivery: outcome.DeliveryLedger
+    looked: dict  # by `runs.look`
+    work_runs: list
+    corrupt: list  # what is wrong with the records of work-runs
+    # Without these two each change reads them for itself when its turn comes.
+    impl_links: tuple | None = None  # (links, what is wrong with others)
+    design_links: list | SwarmError | None = None  # the error when nobody could read them
+
+
+@dataclass
+class _Eye:
+    """By what every change is looked at."""
+
+    repo: gitio.Repo
+    store: receipts.Store
+    settings: dict
+    base_ref: str | None
+    loaded: Loaded
+    resolve: Callable  # name of a target or None: (its full name, its tip)
+    seen: dict | None  # gets {(path, branch): (situation, verdict, lineage)}
+
+
+def _load(store: receipts.Store) -> Loaded:
+    ledger, delivery, looked, corrupt = store.load(), outcome.load_delivery(store), runs.look(store, []), []
+    return Loaded(ledger, delivery, looked, work_ops.load_work_runs(store, corrupt), corrupt)
+
+
+def ref_name(root: str, branch: str | None) -> str | None:
+    """A branch as `git symbolic-ref --short HEAD` names it, and so `verify`, every receipt and every link: with heads/ before it as long as a tag, or
+    another ref right below refs/, has the same name."""
+    is_shared = bool(branch) and any(gitio.ref_oid(root, place + branch) for place in ("refs/tags/", "refs/"))
+    return "heads/" + branch if is_shared else branch
+
+
+def open_findings(line: policy.Lineage) -> list:
+    """What blocks a change and is not settled, each with who has raised it."""
+    return [dict({key: finding[key] for key in ("severity", "file", "line", "title")}, uid=uid, family=raised["body"]["family"])
+            for uid, finding, raised in line.open_findings()]
 
 
 def _ahead_count(root: str, target_tip: str, head_sha: str) -> int:
@@ -63,16 +107,15 @@ def _unmerged_shipped(repo: gitio.Repo, deliv: outcome.DeliveryLedger) -> list:
     return found
 
 
-def _classify_locks(store: receipts.Store, corrupt: list) -> tuple:
-    """(locks, work-runs, the names of the locks that are held). What nobody can read among the work-runs goes to `corrupt`. The lock of a
-    worktree stays when nobody holds it, and is idle then; that of a run goes with it, so one that nobody holds was left by a crash."""
+def _classify_locks(loaded: Loaded) -> tuple:
+    """(locks, work-runs, the names of the locks that are held). The lock of a worktree stays when nobody holds it, and is idle then; that of a
+    run goes with it, so one that nobody holds was left by a crash."""
     locks: dict = {"active": [], "idle": [], "stale": []}
-    for name in (name for name in receipts._listed(store.runs) if name.endswith(".lock")):
-        is_held = receipts._is_held(os.path.join(store.runs, name))
-        locks["active" if is_held else "idle" if name.startswith("wt-") else "stale"].append(name)
+    for name, one in loaded.looked["locks"].items():
+        locks["active" if one["is_held"] else "idle" if name.startswith("wt-") else "stale"].append(name)
     active_set = set(locks["active"])
     active_wr, crashed_wr = [], []
-    for rec in work_ops.load_work_runs(store, corrupt):
+    for rec in loaded.work_runs:
         rid, wt_id = rec.get("run_id") or "", rec.get("worktree_id") or ""
         info = {"run_id": rid, "worktree_id": wt_id, "worktree_path": rec.get("worktree_path"),
                 "session_id": rec.get("session_id"), "started_ns": rec.get("started_ns")}
@@ -85,38 +128,43 @@ def _classify_locks(store: receipts.Store, corrupt: list) -> tuple:
 
 def _steps(entry: dict, found: list) -> list:
     """The next steps for a worktree. `found` are those of its change, which is what is committed: what else goes on there comes first, and
-    then it is not ready, whatever its receipts say. Of one that nobody could look at, only that is known."""
+    then it is not ready, whatever its receipts say. Of one that nobody could look at, only that is known, and a mere branch has none to inspect."""
     if entry["holds"] is None:
-        return [{"action": "inspect_worktree"}]
+        return [{"action": "inspect_worktree"}] if entry["path"] else []
     if entry["active_implement_lock"]:
         return [{"action": "wait_active_run", "reason": "implement"}]  # what it writes makes another change
     reason = "crashed_work_run" if entry["crashed_work_run"] else "dirty" if entry["dirty"] else None
     return [{"action": "inspect_worktree", "reason": reason}, *(one for one in found if one["action"] not in NOT_BESIDE_EDITS)] if reason else found
 
 
-def _look_at(wt: gitio.Worktree, store: receipts.Store, settings: dict, ledger: receipts.Ledger, base_ref: str | None, entry: dict) -> list:
+def _look_at(wt: gitio.Worktree, eye: _Eye, entry: dict) -> list:
     """Fill in what is known about the change of a worktree, and give its next steps. Without a target from the caller it is looked at against
-    the one that its own receipts name, for against another one it would answer for the work that it stands on."""
-    entry["dirty"] = gitio.dirt(wt.path)
+    the one that its own receipts name, for against another one it would answer for the work that it stands on. A branch that no worktree has
+    comes without a path: it is looked at from the repository of the caller, and only what is committed is there."""
+    entry["dirty"] = gitio.dirt(wt.path) if wt.path else ""
     if entry["dirty"]:  # work that overlaps with that of others as well, also before the first commit of a branch
         entry["changed_paths"] = entry["uncommitted"] = gitio.dirty_paths(wt.path)
-    wt_repo = gitio.open_repo(wt.path)
-    entry["inferred_base"] = None if base_ref else review.recorded_target(wt_repo, wt.branch, ledger.receipts)
-    target = base_ref or entry["inferred_base"]
-    entry["target_ref"], tip = gitio.resolve_target(wt_repo, target)
-    entry["ahead"] = _ahead_count(wt_repo.root, tip, wt.head)
-    subject = gitio.load_subject(wt_repo, target)
-    situation = review.load_situation(wt_repo, store, settings, subject, ledger=ledger)
+    repo, loaded = gitio.open_repo(wt.path) if wt.path else eye.repo, eye.loaded
+    name = ref_name(repo.root, wt.branch)
+    entry["inferred_base"] = None if eye.base_ref else review.recorded_target(repo, name, loaded.ledger.receipts, wt.head)
+    target = eye.base_ref or entry["inferred_base"]
+    entry["target_ref"], tip = eye.resolve(target)
+    entry["ahead"] = _ahead_count(repo.root, tip, wt.head)
+    subject = gitio.load_subject(repo, target, head_ref=wt.head, branch_name=name, pinned=(entry["target_ref"], tip))
+    situation = review.load_situation(repo, eye.store, eye.settings, subject, ledger=loaded.ledger, links=loaded.impl_links,
+                                      design_links=loaded.design_links, worktree_id=None if wt.path else "")
     verdict, line = policy.evaluate(situation), policy.Lineage(situation)
+    if eye.seen is not None:
+        eye.seen[wt.path, wt.branch] = situation, verdict, line
     entry["holds"] = [{"code": h.code, "text": h.text} for h in verdict.holds]
     entry["blocking_trees"], entry["rework_limit"] = len(line.blocking_trees()), line.rework_limit()
     entry["changed_paths"] = sorted({*entry["uncommitted"], *(c["path"] for c in subject.data["changed"])})
     return policy.next_actions(situation, verdict)
 
 
-def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict, ledger: receipts.Ledger,
-                      base_ref: str | None, active_locks: set, crashed_by_wt: dict) -> dict:
-    wt_id = _worktree_id(wt.path) if not wt.missing else sha256(wt.path.encode("utf-8", "surrogateescape"))[:16]
+def _inspect_worktree(wt: gitio.Worktree, eye: _Eye, active_locks: set, crashed_by_wt: dict) -> dict:
+    wt_id = runs.worktree_id(wt.path) if not wt.missing else sha256(wt.path.encode("utf-8", "surrogateescape"))[:16]
+    wt_id = wt_id if wt.path else ""
     entry = {
         "path": wt.path, "branch": wt.branch, "head_sha": wt.head, "bare": wt.bare, "detached": wt.detached,
         "missing": wt.missing, "dirty": "", "ahead": 0, "worktree_id": wt_id, "target_ref": None, "inferred_base": None,
@@ -129,9 +177,9 @@ def _inspect_worktree(wt: gitio.Worktree, store: receipts.Store, settings: dict,
         entry["holds"] = None  # there is nothing to look at, which is no error, and not the same as nothing that holds it
     else:
         try:
-            found = _look_at(wt, store, settings, ledger, base_ref, entry)
+            found = _look_at(wt, eye, entry)
         except SwarmError as error:
-            if error.exit == base.CONFIG:
+            if error.exit == base.CONFIG and wt.path:
                 raise  # settings that count for every worktree alike
             if error.code != "empty_change":
                 # Nobody knows what holds it, which is not the same as nothing. Nor is it compared, and a part of its paths would look so.
@@ -179,7 +227,7 @@ def _redact_ref(ref: str | None) -> str | None:
 
 def _redact_label(label: str, marks: dict) -> str:
     """A worktree goes by its branch, or by its path when it has none, and that by its id. No branch has a name that begins with a slash."""
-    return (marks.get(label) or "wt:" + _worktree_id(label)) if label.startswith("/") else _redact_branch(label)
+    return (marks.get(label) or "wt:" + runs.worktree_id(label)) if label.startswith("/") else _redact_branch(label)
 
 
 def _redact_run(run: dict) -> dict:
@@ -188,7 +236,7 @@ def _redact_run(run: dict) -> dict:
 
 def _redact_worktree(wt: dict) -> dict:
     return dict(
-        wt, path="wt:" + wt["worktree_id"], branch=_redact_branch(wt["branch"]), dirty="dirty" if wt["dirty"] else "",
+        wt, path="wt:" + wt["worktree_id"] if wt["path"] else "", branch=_redact_branch(wt["branch"]), dirty="dirty" if wt["dirty"] else "",
         changed_paths=[], changed_paths_count=len(wt["changed_paths"]),
         holds=None if wt["holds"] is None else [{"code": h["code"], "text": REDACTED} for h in wt["holds"]],
         crashed_work_run=_redact_run(wt["crashed_work_run"]) if wt["crashed_work_run"] else None,
@@ -210,8 +258,8 @@ def redact_report(report: dict) -> dict:
         report,
         repo_id=_mark("repo", report["repo_id"]) if report["repo_id"] else report["repo_id"],
         target_ref=_redact_ref(report["target_ref"]),
-        worktrees=[_redact_worktree(wt) for wt in report["worktrees"]],
-        work_runs={state: [_redact_run(run) for run in runs] for state, runs in report["work_runs"].items()},
+        **{name: [_redact_worktree(wt) for wt in report[name]] for name in ("worktrees", "branches") if name in report},
+        work_runs={state: [_redact_run(run) for run in found] for state, found in report["work_runs"].items()},
         main_broken=[dict(m, target_ref=_redact_ref(m["target_ref"]), reason=REDACTED) for m in report["main_broken"]],
         unmerged_shipped=[dict(p, branch=_redact_branch(p["branch"]), forge_repo=_mark("forge_repo", p["forge_repo"]), pr_url=None)
                           for p in report["unmerged_shipped"]],
@@ -222,32 +270,33 @@ def redact_report(report: dict) -> dict:
     )
 
 
-def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: str | None = None, redact: bool = False) -> dict:
-    """Inspect all worktrees, locks, holds, main-broken targets, unmerged shipped PRs, and overlaps offline."""
-    ledger = store.load()
-    deliv = outcome.load_delivery(store)
+def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: str | None = None, redact: bool = False, *,
+            loaded: Loaded | None = None, seen: dict | None = None, resolve: Callable | None = None, beside: list | None = None) -> dict:
+    """Inspect all worktrees, locks, holds, main-broken targets, unmerged shipped PRs, and overlaps offline. For whoever shows more than that: what is
+    `loaded` already is not read again, `resolve` stands for `gitio.resolve_target` of this repository, `seen` is filled with what each verdict goes by,
+    and the branches `beside` the worktrees, each a `gitio.Worktree` without a path, are looked at too, for a list `branches` of their own."""
+    loaded, resolve = loaded or _load(store), resolve or functools.partial(gitio.resolve_target, repo)
+    ledger, eye = loaded.ledger, _Eye(repo, store, settings, base_ref, loaded, resolve, seen)
     try:
-        target_ref, target_tip = gitio.resolve_target(repo, base_ref)
+        target_ref, target_tip = resolve(base_ref)
     except SwarmError:
         target_ref, target_tip = None, ""
-    corrupt = ledger.corrupt + deliv.corrupt
-    locks, work_runs, active_set = _classify_locks(store, corrupt)
+    corrupt = ledger.corrupt + loaded.delivery.corrupt + loaded.corrupt
+    locks, work_runs, active_set = _classify_locks(loaded)
     crashed_by_wt = {rec["worktree_id"]: rec for rec in work_runs["crashed"] if rec.get("worktree_id")}
-    wts = [
-        _inspect_worktree(wt, store, settings, ledger, base_ref, active_set, crashed_by_wt)
-        for wt in gitio.list_worktrees(repo.root)
-    ]
+    listed = (gitio.list_worktrees(repo.root), beside or ())
+    wts, branches = ([_inspect_worktree(wt, eye, active_set, crashed_by_wt) for wt in found] for found in listed)
     overlaps = _overlaps(repo, wts)
-    for wt in wts:
+    for wt in (*wts, *branches):
         del wt["uncommitted"]  # that was for the comparison; `dirty` and `changed_paths` say it to others
     report = {
         "repo_id": store.repo_id, "target_ref": target_ref, "target_tip": target_tip,
         "worktrees": wts, "locks": locks, "work_runs": work_runs,
         "main_broken": _armed_main_broken(ledger),
-        "unmerged_shipped": _unmerged_shipped(repo, deliv),
+        "unmerged_shipped": _unmerged_shipped(repo, loaded.delivery),
         "overlaps": overlaps,
         "uncompared": [{"worktree": wt["branch"] or wt["path"], "error": wt["error"]} for wt in wts if wt["error"]],
-        "corrupt_receipts": corrupt,
+        "corrupt_receipts": corrupt, **({} if beside is None else {"branches": branches}),
     }
     return redact_report(report) if redact else report
 

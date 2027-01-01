@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 
-from cofleet import backends, base, config, gitio, policy, proc, receipts, work_ops
+from cofleet import backends, base, config, gitio, policy, proc, receipts, runs, work_ops
 from cofleet.backends import claude
 from cofleet.base import SwarmError, canonical, private_dir, say, sha256
 
@@ -126,6 +126,7 @@ def _talk(store: receipts.Store, run_id: str, argv: list, env: dict, request: ba
             raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
         policy.check_not_revoked(ledger.receipts, "claude")
         run = store.begin(run_id)
+        runs.note(run, root=request.view, kind="align")
     try:
         log = proc.Log(store.log_path(run_id))
         done = proc.stream(argv, request.view, env, log, limits[0], data=request.prompt.encode("utf-8"), idle_sec=limits[1])

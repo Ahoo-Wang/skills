@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from cofleet import backends, base, config, gitio, policy, proc, receipts, risk, view, work_ops
+from cofleet import backends, base, config, gitio, policy, proc, receipts, risk, runs, view, work_ops
 from cofleet.backends import claude as claude_backend
 from cofleet.base import SwarmError, parse_json, private_dir, say, sha256
 
@@ -405,6 +405,7 @@ def _running(store: receipts.Store, run_id: str):
     with store.locked():
         _checked_ledger(store, is_locked=True)  # while all was made ready, the user may have said no, and below the lock nobody can any more
         run = store.begin(run_id)
+        runs.note(run, kind="implement" if run_id.startswith("i-") else "architect")
     try:
         yield
     finally:

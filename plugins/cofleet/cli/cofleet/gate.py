@@ -11,7 +11,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 
-from cofleet import base, gitio, proc
+from cofleet import base, gitio, proc, runs
 from cofleet.base import SwarmError, say
 from cofleet.policy import Situation, base_warning, declared_argv, gate_authority, gates_for_repair, is_judged_on_merge, missing_gates
 from cofleet.receipts import Store
@@ -217,6 +217,7 @@ def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> t
     receipt_id = base.new_id("g")
     with store.locked():
         admitted = store.begin(receipt_id)
+        runs.note(admitted, root=repo.root, kind="gate", gate_id=order.gate_id, scope="merged" if order.merged else "head", branch=subject["branch"])
     try:
         log_path = store.log_path(receipt_id)
         if order.merged:

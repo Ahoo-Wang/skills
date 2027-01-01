@@ -8,7 +8,7 @@ import os
 import signal
 import sys
 
-from cofleet import align, base, config, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
+from cofleet import align, base, config, dashboard, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
 from cofleet.base import FAMILIES, OK, SwarmError, printable, say
 from cofleet.receipts import Store
 
@@ -324,8 +324,9 @@ def _dispatch(argv: list) -> tuple:
             return "ok", False, OK, None
         if not argv or argv[0] not in COMMANDS:
             raise SwarmError("usage", "the first argument is one of: %s" % ", ".join(COMMANDS))
-        args = _parse(argv)
-        outcome, receipt, result = RUN[args.command](args)
+        with dashboard.hidden(argv[0] == "dashboard" and "--redact" in argv):  # around all of it: what is wrong with a call may name a branch too
+            args = _parse(argv)
+            outcome, receipt, result = RUN[args.command](args)
         if result is not None and args.json:
             _print_json(result)
         return outcome, False, EXITS.get(outcome, OK), receipt
