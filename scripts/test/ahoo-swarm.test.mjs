@@ -237,11 +237,32 @@ describe("ahoo-swarm: its files", () => {
     }
   });
 
-  test("the gate of this repository runs what `npm test` runs, with four files at a time", () => {
+  test("the gates of this repository partition `npm test` cleanly by impact scope", () => {
     const [{ gates }, { scripts }] = [".ahoo-swarm.json", "package.json"].map((name) => JSON.parse(fs.readFileSync(path.join(ROOT, name), "utf8")));
-    assert.match(scripts.test, /^node --test '/);
-    const command = scripts.test.replace("node --test ", "node --test --test-concurrency=4 ");
-    assert.deepEqual(gates.test, { argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", command], timeout_sec: 1200 });
+    assert.match(scripts.test, /^node --test 'scripts\/test\/\*\.test\.mjs' && node scripts\/skills\.mjs check$/);
+    assert.deepEqual(Object.keys(gates).sort(), ["ahoo-claude-swarm", "ahoo-swarm", "core"]);
+    assert.equal(gates.core.paths, undefined, "core runs on every change so high-risk diffs never lack a matching gate");
+
+    const expectedCoreCmd = "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -I -m unittest discover -s scripts/test/ahoo_swarm -p test_leak.py";
+    assert.deepEqual(gates.core, { argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", expectedCoreCmd], timeout_sec: 300 });
+    assert.deepEqual(gates["ahoo-swarm"], {
+      argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/ahoo-swarm.test.mjs"],
+      paths: ["plugins/ahoo-swarm/**", "scripts/test/ahoo-swarm.test.mjs", "scripts/test/ahoo_swarm/**", ".ahoo-swarm.json", "package.json", "scripts/AGENTS.md"],
+      timeout_sec: 900,
+    });
+    assert.deepEqual(gates["ahoo-claude-swarm"], {
+      argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/claude-swarm*.test.mjs'"],
+      paths: ["plugins/ahoo-claude-swarm/**", "scripts/test/claude-swarm*", "scripts/test/lib/**", ".ahoo-swarm.json", "package.json"],
+      timeout_sec: 1200,
+    });
+
+    // Verify all test files on disk partition cleanly into the three exact selectors.
+    const allTests = fs.readdirSync(HERE).filter((name) => name.endsWith(".test.mjs")).map((name) => `scripts/test/${name}`).sort();
+    const ahooSelected = allTests.filter((p) => p === "scripts/test/ahoo-swarm.test.mjs");
+    const claudeSelected = allTests.filter((p) => /^scripts\/test\/claude-swarm[^/]*\.test\.mjs$/.test(p));
+    const coreSelected = allTests.filter((p) => !ahooSelected.includes(p) && !claudeSelected.includes(p));
+    assert.ok(ahooSelected.length === 1 && claudeSelected.length > 0 && coreSelected.length > 0);
+    assert.deepEqual([...coreSelected, ...ahooSelected, ...claudeSelected].sort(), allTests);
   });
 
   test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
