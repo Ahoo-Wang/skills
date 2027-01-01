@@ -243,12 +243,18 @@ describe("ahoo-swarm: its files", () => {
     assert.deepEqual(Object.keys(gates).sort(), ["ahoo-claude-swarm", "ahoo-swarm", "core"]);
     assert.equal(gates.core.paths, undefined, "core runs on every change so high-risk diffs never lack a matching gate");
 
-    const expectedCoreCmd = "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -m unittest discover -s scripts/test/ahoo_swarm -p test_leak.py";
+    const expectedCoreCmd = "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -I -m unittest discover -s scripts/test/ahoo_swarm -p test_leak.py";
     assert.deepEqual(gates.core, { argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", expectedCoreCmd], timeout_sec: 300 });
-    assert.deepEqual(gates["ahoo-swarm"].argv, ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/ahoo-swarm.test.mjs"]);
-    assert.equal(gates["ahoo-swarm"].timeout_sec, 900);
-    assert.deepEqual(gates["ahoo-claude-swarm"].argv, ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/claude-swarm*.test.mjs'"]);
-    assert.equal(gates["ahoo-claude-swarm"].timeout_sec, 1200);
+    assert.deepEqual(gates["ahoo-swarm"], {
+      argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/ahoo-swarm.test.mjs"],
+      paths: ["plugins/ahoo-swarm/**", "scripts/test/ahoo-swarm.test.mjs", "scripts/test/ahoo_swarm/**", ".ahoo-swarm.json", "package.json", "scripts/AGENTS.md"],
+      timeout_sec: 900,
+    });
+    assert.deepEqual(gates["ahoo-claude-swarm"], {
+      argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/claude-swarm*.test.mjs'"],
+      paths: ["plugins/ahoo-claude-swarm/**", "scripts/test/claude-swarm*", "scripts/test/lib/**", ".ahoo-swarm.json", "package.json"],
+      timeout_sec: 1200,
+    });
 
     // Verify all test files on disk partition cleanly into the three exact selectors.
     const allTests = fs.readdirSync(HERE).filter((name) => name.endsWith(".test.mjs")).map((name) => `scripts/test/${name}`).sort();
@@ -257,14 +263,6 @@ describe("ahoo-swarm: its files", () => {
     const coreSelected = allTests.filter((p) => !ahooSelected.includes(p) && !claudeSelected.includes(p));
     assert.ok(ahooSelected.length === 1 && claudeSelected.length > 0 && coreSelected.length > 0);
     assert.deepEqual([...coreSelected, ...ahooSelected, ...claudeSelected].sort(), allTests);
-
-    // Verify paths cover required inputs (including non-.test.mjs fixtures like claude-swarm-budgets.json) and stay disjoint across plugins.
-    const matchesAny = (globs, rel) => globs.some((g) => new RegExp("^" + g.replace(/\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g, (m) => ({ "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]" }[m] ?? "\\" + m)) + "$", "i").test(rel));
-    assert.ok(matchesAny(gates["ahoo-swarm"].paths, "plugins/ahoo-swarm/cli/swarm.py"));
-    assert.ok(!matchesAny(gates["ahoo-swarm"].paths, "plugins/ahoo-claude-swarm/hooks/pre-tool.sh"));
-    assert.ok(matchesAny(gates["ahoo-claude-swarm"].paths, "plugins/ahoo-claude-swarm/hooks/pre-tool.sh"));
-    assert.ok(matchesAny(gates["ahoo-claude-swarm"].paths, "scripts/test/claude-swarm-budgets.json"));
-    assert.ok(!matchesAny(gates["ahoo-claude-swarm"].paths, "plugins/ahoo-swarm/cli/swarm.py"));
   });
 
   test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
