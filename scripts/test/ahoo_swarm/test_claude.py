@@ -1055,8 +1055,11 @@ class Launch(TempCase):
         for said, is_known in (
             ("  --autocompact <auto|tokens>  When to compact", True), ("Options:\n  --verbose\n\t--autocompact", True), ("--autocompact=<tokens>", True),
             ("  -a, --autocompact [tokens]", True), ("  --autocompact[=tokens]", True),
+            ("  --autocompact  Enable", True), ("  --autocompact", True),
             ("Error: --autocompact is not supported", False), ("  --compact  Once, unlike --autocompact", False), ("  --autocompact-window <tokens>", False),
             ("  --no-autocompact", False), ("", False),
+            ("Notes:\n  --autocompact is not supported in this build\n", False),  # a sentence that begins with it
+            ("Options:\n  --compact <limit>  Replaces the obsolete\n                     --autocompact option.\n", False),  # a description that goes on
         ):
             with mock.patch.dict(claude._AUTOCOMPACT, clear=True):  # the program is the same one each time
                 self.assertEqual(claude.autocompact_argv(self.helpful(said)), ["--autocompact", "900k"] if is_known else [], said)

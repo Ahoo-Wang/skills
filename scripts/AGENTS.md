@@ -86,7 +86,7 @@ delivery-quality pillars:
    blocker cites the invariant that it breaks; deliberate evasion of an advisory
    guard, same-user local files, untouched pre-existing defects not worsened
    here, and extreme `>= 2`-condition edge cases outside task/contract/repo
-   promises (never — overriding the above — data loss/corruption,
+   promises (never for the last two: data loss/corruption,
    security/auth/isolation/secret/concurrency bugs, attacker-triggerable,
    task/contract/test-named, or single ordinary failures) are `out_of_contract`
    (`minor`, non-blocking, honestly reported, no parser); on delta rounds, do

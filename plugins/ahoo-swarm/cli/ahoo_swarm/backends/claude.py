@@ -45,7 +45,7 @@ DOTTED = re.compile(r"\Aclaude-(?:(?:opus|sonnet|haiku|fable)-\d+\.\d+|\d+\.\d+-
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 12.0, 10.0, 4 * 1024 * 1024
 AUTOCOMPACT_TOKENS = "900k"  # left to itself it compacts a window of 1M before it is half full, which takes minutes and evicts the cache
-ADVERTISES_AUTOCOMPACT = re.compile(rb"(?m)^[ \t]*(?:-[A-Za-z0-9],[ \t]*)?--autocompact(?:[=\s<\[,]|$)")  # as an option of its own, not within a sentence
+ADVERTISES_AUTOCOMPACT = re.compile(rb"(?m)^[ \t]{0,4}(?:-[A-Za-z0-9],[ \t]*)?--autocompact(?:[ \t]*[=<\[,]|[ \t]{2,}|[ \t]*$)")  # as an option of its own, not within a sentence
 _AUTOCOMPACT: dict = {}  # (path, time, size) of a build: whether its --help names that flag
 WINDOWS = ("five_hour", "seven_day")
 # The names of a receipt, and those of the API.

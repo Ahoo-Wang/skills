@@ -152,11 +152,12 @@ A gate on `HEAD` runs in your worktree. Leave the files alone until it ends.
 Join the results as a **union**: a finding counts when either reviewer has it, and an approval of one takes nothing away
 from the finding of the other. `verify` does the same.
 
-With `run_workflow` of Antigravity, or with whatever starts things side by side: start at most `3 - active_runs_all_repos`
-CLI runs from `next_actions` when quota allows, wait for every DONE line, read all findings, and only then begin to mend.
-Whoever mends after the first answer has the second one about a tree that is gone. The list `next_actions` of `verify --json`
-does not plan for `run_cap` or host slots: finish any `host` export first (no CLI slot), then if `active_runs_all_repos >= 3`
-wait and re-check, else start only as many CLI runs as fit in the remaining host budget across lanes and ask again.
+With `run_workflow` of Antigravity, or with whatever starts things side by side: start independent CLI runs from
+`next_actions` only up to both remaining `run_cap` and `3 - active_runs_all_repos` when quota allows, wait for every DONE
+line, read all findings, and only then begin to mend. Whoever mends after the first answer has the second one about a tree
+that is gone. `next_actions` of `verify --json` does not plan for `run_cap` or host slots: when not all fit in either limit,
+finish any `host` export first (no CLI slot), then if `active_runs_all_repos >= 3` wait and re-check, else start only as many
+CLI runs as fit in both limits across lanes and ask again.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/ahoo-swarm/`, and removing a worktree does not remove them.

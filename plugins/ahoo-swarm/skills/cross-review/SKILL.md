@@ -43,7 +43,7 @@ upfront design and contract-scoped implementation, `multi-lane-swarm` for parall
 | Any change, low risk | [Routine review](#routine-review) |
 | `verify` says `risk: high`, or you know it is | [High-risk review](#high-risk-review) |
 | A review found something, and it was mended | [After findings](#after-findings) |
-| A finding is wrong, or out of scope | One [dispute round](#when-a-finding-is-wrong) on the same tree, and no patch for it |
+| A **blocking** finding is wrong, or out of scope | One [dispute round](#when-a-finding-is-wrong) on the same tree, and no patch for it |
 | "May I push this?", or "what is next?" | `verify --json`, then [Reading holds](#reading-holds) |
 | `redesign_required`, or `rework_cap` holds | Stop mending, and see [When mending does not end](#when-mending-does-not-end) |
 
@@ -145,8 +145,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --import-host-report /
 
 A finding is open until something closes it. A new review that does not mention it does not close it.
 
-1. Read each finding, and follow its counterexample in the code before you believe it. When it is wrong or out of scope, do not
-   patch for it and do not argue it away: [dispute it](#when-a-finding-is-wrong) on the same tree, before you commit anything.
+1. Read each finding, and follow its counterexample before believing it. Already-`minor` `out_of_contract` items are exempt
+   (report honestly, never dispute). If a **blocking** finding (`open_blocking`) is wrong or `out_of_contract`, do not patch
+   for it: [dispute it](#when-a-finding-is-wrong) on the same tree before committing.
 2. Mend the cause of the rest, look for the same defect elsewhere, and commit. One commit for all of them is better than one
    each, because every new tree needs its approval anew.
 3. Have the findings checked. This is refused while the code is the same as when they were found:
@@ -271,10 +272,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py verify
 Exit 0 means that nothing holds the change, and nothing else means that. Exit 20 lists all holds at once.
 
 `verify --json` also has `next_actions`: every step that can be taken now, by the same receipts and rules. Take them from there,
-also after a break or when you have lost the thread, and not from memory. Those that stand side by side may run side by side, but
-for `fix_findings`, `fix_gate` and `resolve_conflict`: each of these makes another tree, so nothing else may run beside it.
-`command` holds the words after `swarm.py`; fill in what stands in `<…>`. A step that is `optional` can be left out.
-`ready_to_ship` only repeats what exit 0 says: ask `verify` once more right before `ship`.
+also after a break or when you have lost the thread, and not from memory. Independent steps may run side by side up to both
+`run_cap` and `3 - active_runs_all_repos` ([workflow.md](./references/workflow.md#side-by-side)), except `fix_findings`,
+`fix_gate` and `resolve_conflict` (each makes another tree). `command` holds the words after `swarm.py`; fill in `<…>`. An
+`optional` step can be left out. `ready_to_ship` repeats exit 0: run `verify` once more right before `ship`.
 
 | Hold | What to do |
 |---|---|
