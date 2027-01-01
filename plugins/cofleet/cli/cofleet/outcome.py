@@ -94,8 +94,8 @@ def _load_unlocked(store: receipts.Store) -> DeliveryLedger:
     return ledger
 
 
-def load_delivery(store: receipts.Store) -> DeliveryLedger:
-    if not os.path.lexists(store.lock):
+def load_delivery(store: receipts.Store, is_locked: bool = False) -> DeliveryLedger:
+    if is_locked or not os.path.lexists(store.lock):
         return _load_unlocked(store)
     with store.locked(fcntl.LOCK_SH):
         return _load_unlocked(store)

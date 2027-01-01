@@ -517,9 +517,9 @@ class Store:
             raise ValueError("it is about another repository")
         return receipt
 
-    def load(self) -> Ledger:
-        """All receipts as of one moment. Without the lock a run that ends between the look at the files and at who is alive would be lost."""
-        with self.locked(fcntl.LOCK_SH) if os.path.lexists(self.lock) else contextlib.nullcontext():  # without one nobody has written here yet
+    shared_locked = lambda self: self.locked(fcntl.LOCK_SH) if os.path.lexists(self.lock) else contextlib.nullcontext()  # without one nobody has written here yet
+    def load(self, is_locked: bool = False) -> Ledger:  # as of one moment, or a run that ends between the look at the files and at who is alive would be lost
+        with contextlib.nullcontext() if is_locked else self.shared_locked():
             return self._load_unlocked()
 
     def _load_unlocked(self) -> Ledger:

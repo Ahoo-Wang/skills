@@ -553,6 +553,80 @@ class Lanes(sup.RepoCase):
         shutil.rmtree(self.lane)
         self.assertEqual((self.look()["holds"], self.look()["next_actions"]), (None, [{"action": "inspect_worktree"}]), "nobody knows, so it is not ready")
 
+    def test_a_branch_is_named_as_git_names_it(self):
+        for name, other in (("plain", None), ("v1", "refs/tags/v1"), ("stash", "refs/stash"), ("origin", None), ("a/b", "refs/tags/a/b")):
+            if other:
+                self.git("update-ref", other, "HEAD")
+            self.git("symbolic-ref", "HEAD", "refs/heads/" + name, cwd=self.lane)
+            self.assertEqual(status.ref_name(self.lane, name), self.git("symbolic-ref", "--short", "HEAD", cwd=self.lane), name)
+        self.assertEqual([status.ref_name(self.lane, name) for name in ("v1", "plain", None)], ["heads/v1", "plain", None])
+
+    def test_a_branch_that_shares_its_name_with_a_tag(self):
+        """git puts heads/ before such a name, and so do the receipts and links that are written then. `verify` finds them, so `status` has to as well."""
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["src/**"]}})})
+        self.git("tag", "feat/lane")
+        name = self.git("symbolic-ref", "--short", "HEAD", cwd=self.lane)
+        self.assertEqual(name, "heads/feat/lane")
+
+        def holds(found):
+            return [hold["code"] for hold in found["holds"]]
+
+        self.gate("--base", "cofleet")
+        found, told = self.look(), self.verify("--base", "cofleet")
+        self.assertEqual((found["branch"], found["inferred_base"]), ("feat/lane", self.ONTO), "its last receipt has the longer name")
+        self.assertEqual((holds(found), found["next_actions"]), (holds(told), told["next_actions"]))
+
+        self.review(self.lane)  # onto the usual target, so that is where it goes from now on
+        self.assertEqual((holds(self.look()), holds(self.verify())), (["architect_missing"],) * 2)
+        store, design, run = receipts.Store(sup.REPO_ID), base.new_id("a"), base.new_id("i")
+        common = {
+            "backend": "claude", "destination": "anthropic:signed-in", "requested_model": None, "requested_effort": None, "observed_model": "claude-opus-5-6",
+            "observed_effort": "high", "timeout_sec": 3600, "outcome": "ok", "reasons": [], "cost_usd": None, "usage": None, "duration_ms": 1,
+            "cleanup": "confirmed", "log_path": None}
+        store.append("architect", None, dict(common, input_sha256={}, output_path=None, output_sha256=None), receipt_id=design)
+        work_ops.save_design_link(store, design, {
+            "schema_version": 1, "run_id": design, "branch": name, "target_ref": "refs/remotes/origin/main", "head_sha": "", "mode": "upfront",
+            "had_diff": False, "output_path": None, "created_ns": base.now_ns(), "implement_links": []})
+        self.assertEqual(holds(self.look()), [], "the design is for this branch")
+        self.assertEqual(self.ok("verify", "--json", cwd=self.lane).result()["holds"], [])
+
+        store.append("implement", None, dict(
+            common, session_id="s1", continued_from=None, continuation_index=0, contract_sha256="b" * 64, worktree_id="0" * 16, scope_violated=False,
+            violating_paths=[], changed_paths=["src/lane.py"], applied_operations=[]), receipt_id=run)
+        work_ops.save_impl_link(store, run, name, "0" * 16, base.now_ns())
+        found, told = self.look(), self.verify()
+        self.assertEqual((holds(found), holds(told)), (["review_missing"],) * 2, "Claude wrote a part of it, so its approval does not do")
+        self.assertEqual(found["next_actions"], told["next_actions"])
+
+    def test_who_has_read_it_all_has_nothing_read_again(self):
+        """`dashboard` reads the receipts, the locks and the links at one moment. What came of that holds for every worktree, also an error."""
+        repo, store, settings = gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), config.load_user_config()
+        self.review(self.lane, found=[sup.finding(file="src/lane.py")])
+        plain, loaded = status.examine(repo, store, settings), status._load(store)
+        self.assertNotIn("branches", plain, "nobody has asked for more")
+        loaded.impl_links, loaded.design_links, seen, asked = ([], []), [], {}, []
+
+        def resolve(name):
+            asked.append(name)
+            return gitio.resolve_target(repo, name)
+
+        away = gitio.Worktree("", self.git("rev-parse", "cofleet"), "cofleet", False, False, False)
+        never = mock.Mock(side_effect=AssertionError("it was read already"))
+        with mock.patch.multiple(work_ops, load_work_runs=never, load_impl_links=never, load_design_links=never, load_designs=never), \
+                mock.patch.multiple(receipts.Store, load=never, _load_unlocked=never), mock.patch.object(outcome, "load_delivery", never):
+            found = status.examine(repo, store, settings, loaded=loaded, seen=seen, resolve=resolve, beside=[away])
+            [other] = found.pop("branches")
+            self.assertEqual(found, plain)
+            loaded.design_links = base.SwarmError("state_unwritable", "cannot read the designs")
+            broken = status.examine(repo, store, settings, loaded=loaded)
+        self.assertEqual({(wt["error"], wt["holds"] is None) for wt in broken["worktrees"]}, {("state_unwritable", True)}, "one that is told for each of them")
+        self.assertEqual((other["path"], other["worktree_id"], other["branch"], other["changed_paths"]), ("", "", "cofleet", ["src/app.py"]))
+        self.assertEqual(set(asked), {None})
+        self.assertEqual(set(seen), {(self.repo, "feat/x"), (self.lane, "feat/lane"), ("", "cofleet")})
+        situation, verdict, line = seen[self.lane, "feat/lane"]
+        self.assertEqual([one["uid"] for one in status.open_findings(line)], list(verdict.holds[0].items))
+        self.assertEqual((seen["", "cofleet"][0].worktree_id, situation.worktree_id), ("", work._worktree_id(self.lane)))
+
     def test_it_says_the_same_as_verify(self):
         uids = self.review(self.lane, found=[sup.finding(file="src/lane.py")])
         found = self.look()

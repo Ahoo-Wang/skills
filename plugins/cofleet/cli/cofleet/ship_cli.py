@@ -5,18 +5,19 @@ import json
 import math
 import os
 
-from cofleet import config, gitio, outcome, retro, risk, ship, ship_scan, status
+from cofleet import config, dashboard, gitio, outcome, retro, risk, ship, ship_scan, status
 from cofleet.base import SwarmError, printable, say
 from cofleet.receipts import Store
 
-COMMANDS = ("status", "scan", "ship", "outcome", "retro")
+COMMANDS = ("status", "dashboard", "scan", "ship", "outcome", "retro")
 
 
 def configure_parsers(parsers: dict) -> None:
     for name in COMMANDS:
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the DONE line")
-    parsers["status"].add_argument("--base", metavar="REF", help="the target branch")
-    parsers["status"].add_argument("--redact", action="store_true", help="hash repo/branch/worktree identifiers and hide changed filenames "
+    for name in ("status", "dashboard"):
+        parsers[name].add_argument("--base", metavar="REF", help="the target branch")
+        parsers[name].add_argument("--redact", action="store_true", help="hash repo/branch/worktree identifiers and hide changed filenames "
                                    "for safe patrol output")
     for name in ("scan", "ship"):
         parsers[name].add_argument("--base", metavar="REF", help="the target branch")
@@ -155,6 +156,16 @@ def _cmd_status(args) -> tuple:
     return "ok", None, None
 
 
+def _cmd_dashboard(args) -> tuple:
+    repo, store, settings = _place()
+    payload = dashboard.examine(repo, store, settings, base_ref=args.base, redact=args.redact)
+    if args.json:
+        _print_json(payload)
+    else:
+        _show(dashboard.render(payload))
+    return "ok", None, None
+
+
 def _cmd_retro(args) -> tuple:
     if args.since is not None and (not math.isfinite(args.since) or not 0 < args.since <= 36500):
         raise SwarmError("usage", "--since must be a finite number of days between 0 and 36500")
@@ -178,5 +189,5 @@ def _cmd_retro(args) -> tuple:
 
 
 RUN = {
-    "status": _cmd_status, "scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "retro": _cmd_retro,
+    "status": _cmd_status, "dashboard": _cmd_dashboard, "scan": _cmd_scan, "ship": _cmd_ship, "outcome": _cmd_outcome, "retro": _cmd_retro,
 }

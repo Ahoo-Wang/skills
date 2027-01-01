@@ -163,31 +163,47 @@ def usual_target(repo: gitio.Repo) -> str | None:
         return None
 
 
-def recorded_target(repo: gitio.Repo, branch: str | None, receipts: list) -> str | None:
+def recorded_target(repo: gitio.Repo, branch: str | None, receipts: list, head_sha: str | None = None) -> str | None:
     """Where a branch goes by its last receipt, when that is not the usual target and is still there. A lane that stands on another branch is so
     told by what was done for it, and nobody has to set anything. Once the target has that work, what comes next may go elsewhere, but a
-    branch that has nothing beyond it is done there, and is no change for the usual target."""
-    last = next((r for r in reversed(receipts) if branch and r["subject"] and r["subject"]["branch"] == branch), None)
+    branch that has nothing beyond it is done there, and is no change for the usual target. Its tip is `head_sha`, or else HEAD. While a tag had
+    the same name, its receipts have heads/ before it."""
+    names = (branch, "heads/" + branch) if branch else ()
+    last = next((r for r in reversed(receipts) if r["subject"] and r["subject"]["branch"] in names), None)
     ref = last["subject"]["target_ref"] if last else None
     if ref in (None, usual_target(repo)):
         return None
     tip = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
     is_open = bool(tip) and not gitio.delivered(repo.root, {"target_tip": tip}, [last])
-    return ref if is_open or (tip and gitio.attempt(repo.root, "merge-base", "--is-ancestor", "HEAD", tip)[0] == 0) else None
+    return ref if is_open or (tip and gitio.attempt(repo.root, "merge-base", "--is-ancestor", head_sha or "HEAD", tip)[0] == 0) else None
 
 
-def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: gitio.Subject,
-                   declared_risk: str | None = None, *, ledger=None) -> policy.Situation:
-    """Build a complete policy.Situation from target config, receipts, design links, and diff stats."""
+def _designs_of(root: str, links, known: list, now: dict) -> tuple:
+    """What `work_ops.load_designs` gives, by links that were read together with the receipts. An error that came of reading them is raised here."""
+    if isinstance(links, SwarmError):
+        raise SwarmError(links.code, str(links))
+    own = [r for r in known if r["subject"] and r["subject"]["branch"] == now["branch"]] if links and now["branch"] else []
+    landed = gitio.delivered(root, now, own)
+    return links, max((r["created_ns"] for r in own if r["id"] in landed), default=0)
+
+
+def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: gitio.Subject, declared_risk: str | None = None, *, ledger=None,
+                   links: tuple | None = None, design_links=None, worktree_id: str | None = None) -> policy.Situation:
+    """Build a complete policy.Situation from target config, receipts, design links, and diff stats. Whoever has read the links with the `ledger`
+    passes them on, and then the disk is not asked again: `links` are (those of `implement` runs, what is wrong with others), and `design_links`
+    a list, or the SwarmError that came instead. An empty `worktree_id` is for a branch that no worktree has."""
     data = subject.data
     declared = repos.load(repo.root, data["target_tip"])
     loaded = ledger if ledger is not None else store.load()
     corrupt = list(loaded.corrupt)  # a copy, as the ledger may be that of other worktrees too
-    links = work_ops.load_impl_links(store, corrupt)
+    if links is None:
+        links = work_ops.load_impl_links(store, corrupt), []
+    corrupt += links[1]
     merged = gitio.merged_in(repo.root, data["merge_base"], data["head_sha"])
     related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data, False, merged)]
     landed = with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
-    designs, cutoff = work_ops.load_designs(store, repo.root, loaded.receipts, data)
+    designs, cutoff = (work_ops.load_designs(store, repo.root, loaded.receipts, data) if design_links is None
+                       else _designs_of(repo.root, design_links, loaded.receipts, data))
     stats = gitio.risk_changes(repo, subject)
     host = settings["host"]
     req_arch = declared.require_architect_for
@@ -199,11 +215,11 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         declared=declared_risk, gates=declared.gates, config_oid=declared.oid,
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
         codex_enabled=settings["codex"]["enabled"] and proc.find_binary("codex") is not None,
-        worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16],
+        worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16] if worktree_id is None else worktree_id,
         delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
-        impl_links=links, change_stats=stats, new_modules=new_mods,
+        impl_links=links[0], change_stats=stats, new_modules=new_mods,
         non_default_target=(default_ref or "") if default_ref != data["target_ref"] else None,
-        recorded_target=recorded_target(repo, data["branch"], loaded.receipts) if data["target_ref"] == usual_target(repo) else None,
+        recorded_target=recorded_target(repo, data["branch"], loaded.receipts, data["head_sha"]) if data["target_ref"] == usual_target(repo) else None,
         merged_commits=merged,
     )
     now.landed_ns = _landed_ns(repo, now)
