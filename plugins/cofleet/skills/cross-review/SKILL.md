@@ -1,7 +1,7 @@
 ---
 name: cross-review
 description: >-
-  Have a committed change reviewed blind by a fresh Claude Code session and by Antigravity's own critic, and see what still
+  Have a committed change reviewed blind according to risk (one non-author vote on routine, two families on high), and see what still
   holds it before it is pushed. Use for "review my branch", "is this ready to push", "cross-model review", "check whether
   the findings are fixed", "run the gate", and before any push of a branch that others will rely on. Not for reviewing a
   change that is not committed, for style alone, or for pushing and opening pull requests.

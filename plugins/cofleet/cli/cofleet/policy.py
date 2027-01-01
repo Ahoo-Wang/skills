@@ -659,6 +659,11 @@ def gate_authority(situation: Situation, name: str) -> str:
     return "ad_hoc" if (situation.config_oid or "").startswith("auto:") else "base_config"
 
 
+def _in_dirs(dirs: set, path: str) -> bool:
+    parent = path.rpartition("/")[0]
+    return any(not d or not parent or parent == d or parent.startswith(d + "/") or d.startswith(parent + "/") for d in dirs)
+
+
 def _is_apart(line: Lineage, gate: dict, tip: str) -> bool:
     """Whether a run of a gate with `paths` from when the target was at `tip` still tells of the merge with it as it is: since then the target
     has changed nothing that the gate is for. Never while it is marked as broken, nor when nobody can tell what it has changed. When this
@@ -668,7 +673,7 @@ def _is_apart(line: Lineage, gate: dict, tip: str) -> bool:
         return False
     has_added = _touched(gate["paths"], [row for row in rows if row["status"] == "A"])
     left = {row["path"].rpartition("/")[0] for row in rows if row["status"] == "D"} if has_added else set()
-    return not _touched(gate["paths"], [{"path": path} for path in moved]) and left.isdisjoint(path.rpartition("/")[0] for path in moved)
+    return not _touched(gate["paths"], [{"path": path} for path in moved]) and not any(_in_dirs(left, path) for path in moved)
 
 
 def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
@@ -753,10 +758,13 @@ def _gates(line: Lineage, risk: str) -> tuple:
     tell what the target has changed, or when it is marked as broken, waived or not."""
     now, waived, base = line.situation, waived_gates(line), line.now["merge_base"]
     moved = () if line.now["target_tip"] == base else now.target_moves.get(base)
-    needed = _needed(now, risk, moved if _armed(line) is None else None)
+    is_known = moved is not None and _armed(line) is None
+    needed = _needed(now, risk, moved if is_known else None)
     idle = [name for name in _needed(now, risk) if name not in needed]
     notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
-    if risk == "high" and not needed and "*" not in waived:
+    own = {row["path"] for row in line.now["changed"]}
+    covered = needed if not is_known or not own.isdisjoint(moved) else _needed(now, risk, ())
+    if risk == "high" and not covered and "*" not in waived:
         return [Hold("gates_missing", _nothing_tests_it(now), ("*",))], notes
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
     missing = {name: state[0] for name, state in states.items() if state[0]}
@@ -1128,7 +1136,10 @@ class _Plan:
 
     def _gate_outcome(self, name: str) -> str | None:
         merged, at_head = _gate_runs(self.line, name, self.now.gates[name])
-        own = merged if self._is_merged_gate() else (merged or at_head)
+        if self._is_merged_gate():
+            own = [r for r in merged if r["subject"]["target_tip"] == self.line.now["target_tip"]]
+        else:
+            own = merged or at_head
         return own[-1]["body"]["outcome"] if own else None
 
     def _needed_gates(self) -> tuple:
