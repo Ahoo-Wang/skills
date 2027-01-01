@@ -544,8 +544,8 @@ def _advisory_notes(line: Lineage) -> list:
 
 def _touched(globs, changes: list) -> list:
     """The changed files that one of the globs names, in whatever capitals. A deleted one is among them, and both names of a renamed one."""
-    rules = [risk_mod.glob_regex(glob.lower()) for glob in globs]
-    return [change["path"] for change in changes if any(rule.search(change["path"].lower()) for rule in rules)]
+    rules = [risk_mod.glob_regex(glob) for glob in globs]
+    return [change["path"] for change in changes if any(rule.search(change["path"]) for rule in rules)]
 
 
 def _architect_triggers(line: Lineage, units: set) -> list:

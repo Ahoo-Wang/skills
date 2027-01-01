@@ -21,7 +21,7 @@
   [On the merge](#on-the-merge). Without it `argv` runs there too. Each counts only on the tree that it is declared for.
 - `required_for` is `all`, the default, or `high`. `timeout_sec` is 1800 when it is not there.
 - `paths` can be left out, and then the gate is for every change. With it the gate is only for a change that touches a file that
-  one of these globs names (write `web/**` for a directory; `web/` matches no file). Capitals make no difference. A deleted file counts, and of a renamed one both names do. `verify` notes
+  one of these globs names (write `web/**` for a directory; `web/` matches no file). Capitals make no difference, letter for letter (`ß` is not `SS`). A deleted file counts, and of a renamed one both names do. `verify` notes
   the gates that nothing asks for as `gates_out_of_scope: …`. Name all that the gate depends on, also lock files and build files.
 - **`paths` count only until the target moves.** Once the target has moved or is marked as broken, `paths` filtering stops and
   every gate for the risk of the change is wanted, whatever its `paths`: gates with `paths`, all gates on high risk, and any gate

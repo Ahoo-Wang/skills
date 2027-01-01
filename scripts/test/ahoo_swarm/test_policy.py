@@ -1489,6 +1489,9 @@ class ScopedGates(unittest.TestCase):
             "gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else [])
         return found
 
+    def test_a_gate_is_for_its_paths_in_any_capitals(self):
+        self.check(["core"], [], self.now("src/ΧΡΗΣΤΗΣ.py", gates={"core": dict(UNIT, paths=["src/ΧΡΗΣ*.py"])}))
+
     def test_a_gate_is_for_the_changes_that_touch_its_paths(self):
         for files in (("src/core/a.py",), ("SRC/core/deep/A.py",), ("src/b.py", "src/core/a.py"), ("yarn.lock",)):
             self.check(["core"], [], self.now(*files))
