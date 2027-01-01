@@ -307,7 +307,7 @@ class Votes(unittest.TestCase):
             ("a sibling has landed the same file", "w1", {"impl_links": link("feat/x"), "landed_ns": {"src/a.py": 9}}, True),
             ("the same by the word of a design", "w2", {"design_links": design, "landed_ns": {"src/a.py": 9}}, True),
             ("the branch was switched while it ran", "w2", {"impl_links": link("feat/y"), "design_links": design}, True),
-            ("this branch was delivered since", "w1", {"impl_links": link("feat/x"), "design_cutoff": 9}, False),
+            ("designs from before 9 are over, and only a delivered state ends a run", "w1", {"impl_links": link("feat/x"), "design_cutoff": 9}, True),
             ("without a branch nobody knows more than the worktree", "w1", {"impl_links": link(None)}, True),
             ("and that is another one", "w2", {"impl_links": link(None)}, False),
             ("nor then what became of the file", "w1", {"impl_links": link(None), "landed_ns": {"src/a.py": 9}}, False),
@@ -332,6 +332,68 @@ class Votes(unittest.TestCase):
         again = history.implement("src/a.py")
         found = situation(history, now, worktree_id="w1", impl_links=[*links, {"run_id": again["id"], "branch": "feat/x"}], delivered_ids=landed)
         self.assertIn("claude", policy.Lineage(found).authors, "it has written here again")
+
+    def test_what_comes_late_about_a_delivered_state_makes_it_no_younger(self):
+        """A report that is brought in, a gate and a waiver may be about a state from before the run. What came first about it says since when it was there."""
+        def authors(history, now, run, **more):
+            landed = frozenset(r["id"] for r in history.receipts if r["subject"])
+            links = [{"run_id": run["id"], "branch": "feat/x", "worktree_id": "w1", "created_ns": 0}]
+            return policy.Lineage(situation(history, now, worktree_id="w1", impl_links=links, delivered_ids=landed, **more)).authors
+
+        for patch in (None, "unbound"):
+            before, now = subject(1, patch=patch), subject(2, base=200, patch=patch)
+            for name, late in (
+                ("a report", lambda history, review: history.review(before, source="host", run_id=review["id"])),
+                ("a gate", lambda history, review: history.gate(before)), ("a waiver", lambda history, review: history.waive(before, "run_cap")),
+            ):
+                for is_first in (True, False):
+                    history = History()
+                    made = [history.implement("src/a.py") if is_run else history.start(before, source="host") for is_run in (is_first, not is_first)]
+                    run, review = made if is_first else reversed(made)
+                    late(history, review)
+                    design = {"run_id": "a-" + "1" * 16, "branch": "feat/x", "implement_links": [{"branch": "feat/x", "implement_run_id": run["id"]}]}
+                    for more in ({}, {"design_links": [design], "design_cutoff": history.receipts[-1]["created_ns"]}):
+                        self.assertEqual(authors(history, now, run, **more), set() if is_first else {"claude"}, (patch, name, is_first, bool(more)))
+
+        history = History()
+        history.review(subject(1, patch="unbound"))
+        run = history.implement("src/a.py")
+        history.review(subject(3, patch="unbound"))
+        self.assertEqual(authors(history, subject(2, base=200, patch="unbound"), run), set(), "two states without an id are two, and the second one came after the run")
+
+    def test_a_run_without_a_receipt_may_have_written_all_of_it(self):
+        """It crashed, or it still goes on. Its link says for which branch that is, and nothing says what it wrote or when it ended."""
+        now = subject(1, base=200)
+
+        def link(branch="feat/x", run="i-" + "f" * 16):
+            return {"schema_version": 1, "run_id": run, "branch": branch, "worktree_id": "w1", "created_ns": 0}
+
+        def authors(history, one, place="w1"):
+            landed = frozenset(r["id"] for r in history.receipts if r["subject"])
+            return policy.Lineage(situation(history, now, worktree_id=place, impl_links=[one], delivered_ids=landed)).authors
+
+        for name, branch, place, is_author in (
+            ("its branch", "feat/x", "w1", True), ("its branch, which is in another worktree by now", "feat/x", "w2", True), ("another branch", "feat/y", "w1", False),
+            ("on no branch, and here", None, "w1", True), ("on no branch, and elsewhere", None, "w2", False),
+        ):
+            self.assertEqual(authors(History(), link(branch), place), {"claude"} if is_author else set(), name)
+        for branch in ("feat/x", None):
+            history = History()
+            history.review(subject(9))
+            self.assertEqual(authors(history, link(branch)), {"claude"}, "a review of what was there before began after the run did, and that has landed")
+            history.implement("src/z.py", worktree_id="w2")
+            history.review(subject(8))
+            self.assertEqual(authors(history, link(branch)), {"claude"}, "a run in another worktree does not tell that this one is over")
+            history.implement("src/z.py")
+            self.assertEqual(authors(history, link(branch)), {"claude"}, "now it is over, and nothing from after that has landed")
+            history.review(subject(7))
+            self.assertEqual(authors(history, link(branch)), set(), "and now it has")
+        history = History()
+        self.assertEqual(authors(history, link(run=history.implement()["id"])), set(), "one that has ended and wrote nothing")
+        history = History()
+        history.review(now, authors=("gemini",))
+        for links, expected in (([], []), ([link()], ["review_missing"])):
+            self.assertEqual(holds(history, now, worktree_id="w1", impl_links=links), expected, "an approval by Claude does not do for what Claude may have written")
 
     def test_what_implement_wrote_for_the_change_before_is_no_part_of_this_one(self):
         history = History()
@@ -2105,7 +2167,8 @@ class Integration(unittest.TestCase):
         self.assertEqual(caught.exception.code, "run_cap")
 
     def test_same_second_key_collision_and_rebuilt_integration_keep_own_caps(self):
-        """Renaming + amending a merge commit whose key collides with a lane commit, or rebuilding the branch, never drops its own caps."""
+        """Renaming + amending a merge commit whose key collides with a lane commit, or rebuilding the branch, never drops its own caps. Git has no
+        patch for a merge. It has one for a plain commit on top of that, which keeps them just as well."""
         shared_key = "c" * 16
         lane_commit = {"sha": oid(201), "patch_id": oid(5201), "key": shared_key}
         self.blobs = {"src/a.py": 1}
@@ -2115,17 +2178,67 @@ class Integration(unittest.TestCase):
             ("same-second rebuilt branch", shared_key, "d" * 16),
         )
         for label, old_key, new_key in cases:
-            self.history = History(is_strict=True)
-            merge_old = {"sha": oid(301), "patch_id": oid(5301), "key": old_key}
-            merge_new = {"sha": oid(302), "patch_id": oid(5302), "key": new_key}
-            old_int = subject(50, head=301, branch="ahoo-swarm", files=("src/a.py",), blobs=self.blobs, commits=[lane_commit, merge_old])
-            self.history.review(old_int, outcome="changes_requested", findings=[finding()])
-            renamed = subject(51, head=302, branch="release", files=("src/a.py",), blobs=self.blobs, commits=[lane_commit, merge_new])
-            about = situation(self.history, renamed, run_cap=1, merged_commits=frozenset([oid(201)]))
-            self.assertEqual(len(policy.Lineage(about).blocking_trees()), 1, label)
-            with self.assertRaises(policy.SwarmError) as caught:
-                prelaunch(about, "cli")
-            self.assertEqual(caught.exception.code, "run_cap", label)
+            for has_more in (False, True):
+                self.history = History(is_strict=True)
+                old = [lane_commit, {"sha": oid(301), "patch_id": None, "key": old_key}]
+                new = [lane_commit, {"sha": oid(302), "patch_id": None, "key": new_key}]
+                if has_more:
+                    old.append({"sha": oid(303), "patch_id": oid(5303), "key": old_key})
+                    new.append({"sha": oid(304), "patch_id": oid(5304), "key": new_key})
+                old_int = subject(50, head=303 if has_more else 301, branch="ahoo-swarm", files=("src/a.py",), blobs=self.blobs, commits=old)
+                self.history.review(old_int, outcome="changes_requested", findings=[finding()])
+                renamed = subject(51, head=304 if has_more else 302, branch="release", files=("src/a.py",), blobs=self.blobs, commits=new)
+                about = situation(self.history, renamed, run_cap=1, merged_commits=frozenset([oid(201)]))
+                self.assertEqual(len(policy.Lineage(about).blocking_trees()), 1, (label, has_more))
+                with self.assertRaises(policy.SwarmError) as caught:
+                    prelaunch(about, "cli")
+                self.assertEqual(caught.exception.code, "run_cap", (label, has_more))
+
+    def test_a_branch_that_goes_to_another_target_by_now_keeps_its_own_caps(self):
+        """It stood on a parent whose commits are a part of it now, and has another name and a merge that was made anew. The lane in it is the same."""
+        parent, lane = subject(40)["commits"][0], {"sha": oid(201), "patch_id": oid(5201), "key": "c" * 16}
+        merge_old, merge_new = ({"sha": oid(number), "patch_id": None, "key": key * 16} for number, key in ((301, "d"), (302, "e")))
+        before = subject(50, head=301, branch="ahoo-swarm", target="refs/heads/parent", commits=[lane, merge_old])
+        now = subject(51, head=302, branch="release", commits=[parent, lane, merge_new])
+        self.history.review(before, outcome="changes_requested", findings=[finding()])
+        self.history.waive(before, "rework_cap")
+        about = situation(self.history, now, run_cap=1, merged_commits=frozenset([lane["sha"]]))
+        line = policy.Lineage(about)
+        self.assertEqual((len(line.blocking_trees()), line.rework_limit()), (1, 5))
+        with self.assertRaises(policy.SwarmError) as caught:
+            prelaunch(about, "cli")
+        self.assertEqual(caught.exception.code, "run_cap")
+
+    def test_a_commit_on_top_of_a_lane_is_of_the_branch_for_as_long_as_that_has_it(self):
+        """The branch went on from the lane without a merge, and was built anew with one. Without that commit it looks like a lane that has lost one."""
+        lane, own = ({"sha": oid(number), "patch_id": oid(5000 + number), "key": key * 16} for number, key in ((201, "c"), (303, "d")))
+        merge = {"sha": oid(302), "patch_id": None, "key": "e" * 16}
+        self.history.review(subject(50, head=303, branch="ahoo-swarm", commits=[lane, own]), outcome="changes_requested", findings=[finding()])
+        for head, rest, expected in ((304, [dict(own, sha=oid(304))], 1), (302, [], 0)):
+            now = subject(51, head=head, branch="release", commits=[lane, merge, *rest])
+            line = policy.Lineage(situation(self.history, now, merged_commits=frozenset([lane["sha"]])))
+            self.assertEqual((len(line.reviews), len(line.blocking_trees())), (1, expected), rest)
+
+    def test_a_lane_for_the_target_of_the_branch_itself_is_told_by_its_commits(self):
+        """Neither its name nor its target says so. Whatever became of it before the merge, something of its commits is left in what came in."""
+        one, two = ({"sha": oid(10 + number), "patch_id": oid(5010 + number), "key": str(number) * 16} for number in (1, 2))
+        merge = {"sha": oid(20), "patch_id": None, "key": "9" * 16}
+        for name, branch, was, came in (
+            ("another author and date", "feat/a", [one], dict(one, sha=oid(19), key="7" * 16)),
+            ("amended, and looked at on no branch", None, [one], dict(one, sha=oid(19), patch_id=oid(5019))),
+            ("squashed into its first commit", "feat/a", [one, two], dict(one, sha=oid(19), patch_id=oid(5019))),
+            ("without its last commit", "feat/a", [one, two], one),
+        ):
+            for target in ("refs/remotes/origin/main", "refs/heads/ahoo-swarm"):
+                self.history = History(is_strict=True)
+                lane = subject(1, head=10 + len(was), branch=branch, target=target, commits=was)
+                self.history.review(lane, outcome="changes_requested", findings=[finding()])
+                self.history.waive(lane, "rework_cap")
+                now = subject(50, head=20, branch="ahoo-swarm", commits=[came, merge])
+                about = situation(self.history, now, run_cap=1, merged_commits=frozenset([came["sha"]]))
+                line = policy.Lineage(about)
+                self.assertEqual((len(line.reviews), len(line.blocking_trees()), line.rework_limit()), (1, 0, 4), (name, target))
+                self.assertEqual(prelaunch(about, "cli", "claude", "delta"), "routine", (name, target))
 
     def test_squashed_or_dropped_lane_commits_stay_excluded(self):
         """Rounds on lane commits later squashed into an earlier commit or dropped before merge do not count on the integration branch."""
@@ -2163,6 +2276,10 @@ class Integration(unittest.TestCase):
             about = situation(self.history, now, run_cap=1, merged_commits=frozenset([oid(403)]))
             self.assertEqual(len(policy.Lineage(about).blocking_trees()), 0, label)
             self.assertEqual(prelaunch(about, "cli", "claude", "delta"), "routine", label)
+        self.history = History(is_strict=True)
+        self.history.review(subject(1, head=402, branch="feat/l1", commits=[old_lane]), outcome="changes_requested", findings=[finding()])
+        about = situation(self.history, now, merged_commits=frozenset([oid(403)]))
+        self.assertEqual(len(policy.Lineage(about).blocking_trees()), 1, "for the same target it may as well have been the parent, so it counts")
 
 
 class Repair(unittest.TestCase):
@@ -2307,6 +2424,27 @@ class NextActions(TempCase):
         self.assertEqual([one.get("findings") for one in found[:3]], [[first], [second], [second]])
         rows = policy.to_recheck(situation(self.history, subject(2)), "host", None, is_dispute=True)
         self.assertEqual([row["uid"] for row in rows], [second], "dispute excludes changed finding awaiting normal delta")
+
+    def test_a_dispute_gets_what_the_plan_sends_there(self):
+        """The file of the first finding is as it was, but a patch in another one may have settled it. So who raised it looks again, and only what
+        else stands is disputed."""
+        first, now = self.found(), subject(2, files=("src/a.py", "src/b.py"), blobs={"src/a.py": 1})
+        everybody = (("host", None), ("cli", "claude"), ("cli", "codex"))
+
+        def disputed(source, backend):
+            return [row["uid"] for row in policy.to_recheck(situation(self.history, now), source, backend, is_dispute=True)]
+
+        for who in everybody:
+            self.assertEqual(disputed(*who), [first], "nothing else is open, so whoever takes it for wrong can say so")
+        second = self.history.review(now, outcome="changes_requested", findings=[finding(file="src/b.py")])["body"]["finding_index"][0]["uid"]
+        asked = [(one["action"], one["reviewer"], one["findings"]) for one in self.plan(now) if "reviewer" in one]
+        self.assertEqual(asked, [("run_delta", "claude", [first]), ("run_dispute_round", "host", [second])])
+        for who in everybody:
+            self.assertEqual(disputed(*who), [second], who)
+        self.history.dispute(now, [second], "gemini")
+        self.assertRaisesCode("nothing_to_recheck", disputed, "host", None)
+        self.history.waive(now, "open_blocking", uids=[second])
+        self.assertEqual(disputed("host", None), [first], "the other one does not stand any more")
 
     def test_redesign_required_emits_stop_the_line_rework_until_redesigned(self):
         uid = self.found(outcome="redesign_required")
@@ -2614,6 +2752,16 @@ class V11Policy(unittest.TestCase):
             verdict = evaluate(now)
             self.assertEqual((verdict.holds, [note for note in verdict.notes if note.startswith("oversized_pr_warning: ")]), ([], found))
             self.assertEqual(prelaunch(now, "cli"), "routine")
+
+    def test_late_delivered_review_import_preserves_implement_authorship(self):
+        """A review of delivered commit P imported after a newer implement run on branch B must not erase claude authorship."""
+        p, now, history = subject(1, branch="feat/b"), subject(2, branch="feat/b"), History()
+        s_p = history.start(p, source="host")
+        impl = history.add("implement", None, {"changed_paths": ["src/a.py"], "worktree_id": "wt1"})
+        r_p = history.review(p, source="host", run_id=s_p["id"])
+        impl_links = [{"run_id": impl["id"], "branch": "feat/b", "worktree_id": "wt1", "created_ns": impl["created_ns"]}]
+        sit = situation(history, now, delivered_ids=frozenset((s_p["id"], r_p["id"])), impl_links=impl_links)
+        self.assertIn("claude", policy.Lineage(sit).authors)
 
 
 if __name__ == "__main__":

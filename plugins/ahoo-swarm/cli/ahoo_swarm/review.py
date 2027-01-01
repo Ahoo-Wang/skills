@@ -16,7 +16,9 @@ from dataclasses import dataclass, field
 from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, repos, risk, schema, view, work_ops
 from ahoo_swarm.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from ahoo_swarm.base import CLI_DIR, PLUGIN_DIR, SwarmError, parse_json, say, sha256
-from ahoo_swarm.receipts import CLI_SLACK_NS, CLOSING_RULES, DISPUTE_PROMPT, Store, is_unsound, with_earlier_states
+from ahoo_swarm.receipts import (  # noqa: F401  (MODEL_NAMES is for whoever looks for it here)
+    CLI_SLACK_NS, CLOSING_RULES, DISPUTE_PROMPT, MODEL_NAMES, OTHER_NAMES, Store, family_of, is_unsound, named_families, with_earlier_states,
+)
 
 HOST_SECONDS = 30 * 60
 MAX_INPUT = 1024 * 1024
@@ -24,14 +26,6 @@ MAX_REPORT = 4 * 1024 * 1024
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 PROMPTS = os.path.join(PLUGIN_DIR, "skills", "cross-review", "prompts")
 SUBMODULE = "160000"
-# What in the name of a model says of which family it is.
-MODEL_NAMES = {
-    "claude": re.compile(r"claude|opus|sonnet|haiku|fable"), "gemini": re.compile(r"gemini"),
-    "openai": re.compile(r"openai|gpt|codex|(?<![a-z0-9])o[1-9](?![a-z0-9])"),
-}
-OTHER_NAMES = re.compile(
-    r"(?<![a-z])(?:glm|deepseek|qwen|kimi|moonshot|minimax|grok|llama|mistral|gemma|doubao|cohere|command-a|ernie|baichuan|internlm|hunyuan)"
-)  # what a gateway may put in their place
 
 
 @dataclass
@@ -47,11 +41,11 @@ class Place:
     def learn(self, ledger) -> policy.Situation:
         """What is known about the change by these receipts."""
         now = self.situation
-        now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, ledger.corrupt
+        now.receipts, now.states, now.corrupt = ledger.receipts, ledger.states, list(ledger.corrupt)  # a copy, as links are added to it
         about = [r for r in now.receipts if r["subject"] and policy.relates(r["subject"], now.subject, False, now.merged_commits)]
         now.delivered_ids = with_earlier_states(about, gitio.delivered(self.repo.root, now.subject, about), now.subject)
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
-        now.impl_links = work_ops.load_impl_links(self.store)
+        now.impl_links = work_ops.load_impl_links(self.store, now.corrupt)
         now.landed_ns = _landed_ns(self.repo, now)
         _compare(self.repo, now)  # another run may have become the one that counts since the first look
         return now
@@ -170,6 +164,8 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     data = subject.data
     declared = repos.load(repo.root, data["target_tip"], store.repo_id)
     loaded = ledger if ledger is not None else store.load()
+    corrupt = list(loaded.corrupt)  # a copy, as the ledger may be that of other worktrees too
+    links = work_ops.load_impl_links(store, corrupt)
     merged = gitio.merged_in(repo.root, data["merge_base"], data["head_sha"])
     related = [r for r in loaded.receipts if r["subject"] is not None and policy.relates(r["subject"], data, False, merged)]
     landed = with_earlier_states(related, gitio.delivered(repo.root, data, related), data)
@@ -180,14 +176,14 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     new_mods = _new_modules(repo, subject) if req_arch and req_arch.get("new_module") else frozenset()
     default_ref = usual_target(repo)
     now = policy.Situation(
-        subject=data, receipts=loaded.receipts, states=loaded.states, corrupt=loaded.corrupt,
+        subject=data, receipts=loaded.receipts, states=loaded.states, corrupt=corrupt,
         floor=risk.diff_risk_floor(stats, declared.high_risk_paths),
         declared=declared_risk, gates=declared.gates, config_oid=declared.oid,
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
         codex_enabled=settings["codex"]["enabled"] and proc.find_binary("codex") is not None,
         worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16],
         delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
-        impl_links=work_ops.load_impl_links(store), change_stats=stats, new_modules=new_mods,
+        impl_links=links, change_stats=stats, new_modules=new_mods,
         non_default_target=(default_ref or "") if default_ref != data["target_ref"] else None,
         local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
         recorded_target=recorded_target(repo, data["branch"], loaded.receipts) if data["target_ref"] == usual_target(repo) else None,
@@ -481,21 +477,6 @@ def _ended(done: proc.Result, limits: tuple) -> list:
     }.get(done.ended, [])
 
 
-def _named_families(name: str) -> set:
-    tail = name.rsplit("/", 1)[-1]
-    named = {family for family, names in MODEL_NAMES.items() if names.search(tail)}
-    if not named and "/" in name:
-        named = {family for family, names in MODEL_NAMES.items() if names.search(name.rsplit("/", 1)[0])}
-    return named
-
-
-def family_of(usual: str, model: str | None) -> str:
-    """The family that a run counts for: that of its backend, unless the name of the model that answered clearly speaks for another. What
-    that one has found counts, but it must not pass as the vote of a family that has not looked."""
-    name = (model or "").lower()
-    return "other" if OTHER_NAMES.search(name) or (_named_families(name) - {usual}) else usual
-
-
 def _note_replacements(order: Order, backend, seen: backends.ReadResult, family: str) -> None:
     if family != backend.family:
         say("ahoo-swarm: warning: %s answered in place of a %s model, so what it found counts, but it gives no vote" % (seen.model, backend.family))
@@ -659,7 +640,7 @@ def host_family(given: str | None, usual: str, model: str | None) -> str:
     low = (model or "").lower()
     if OTHER_NAMES.search(low):
         return "other"
-    named = _named_families(low)
+    named = named_families(low)
     others = sorted(named - {given})
     if given and others:
         raise SwarmError("usage", "--host-family %s contradicts --host-model %s (%s)" % (given, model, ", ".join(others)))

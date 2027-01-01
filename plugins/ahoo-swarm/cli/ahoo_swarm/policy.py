@@ -98,6 +98,9 @@ class Lineage:
         self.is_codex_revoked = is_revoked(situation.receipts, "codex")
         is_codex_here = situation.codex_enabled and not self.is_codex_revoked
         self.reachable = {"claude", situation.host_family, "openai" if is_codex_here else None} - {None}  # the families that can be asked here
+        self.reviewers = _reviewers(situation)
+        self._lane_ids, self._own_ids = (_identities(c for c in self.now["commits"] if (c["sha"] in situation.merged_commits) is is_merged)
+                                         for is_merged in (True, False))  # of what came in by a merge, and of what was made on the branch itself
         self._none: dict = {}  # uid: whether a dispute has shown that a finding is none, which is asked often
 
     def _branches_of_runs(self) -> dict:
@@ -110,15 +113,26 @@ class Lineage:
                 found.setdefault(run_id, set()).add(branch)
         return found
 
+    def _silent_runs(self) -> list:
+        """What stands for each `implement` run with a link and no receipt: it crashed, or still goes on. Nobody knows what it wrote, so that is
+        every file here. It was over when the next run of its worktree was, and without one it may be writing now. When it began says nothing:
+        a review of what was there before may have begun after that."""
+        made = {r["id"]: (r["body"].get("worktree_id"), r["created_ns"]) for r in self.situation.receipts if r["kind"] == "implement"}
+        paths, found = [change["path"] for change in self.now["changed"]], []
+        for link in (link for link in self.situation.impl_links if link.get("run_id") not in made):
+            over = min((at for place, at in made.values() if place == link.get("worktree_id") and at > link.get("created_ns", 0)), default=float("inf"))
+            found.append({"id": link.get("run_id"), "created_ns": over, "body": {"worktree_id": link.get("worktree_id"), "changed_paths": paths}})
+        return found
+
     def runs_here(self) -> list:
         """[(an `implement` run, the files of this change that it wrote, whether its branch is known)]. Its receipt has no subject, so these files
         and its links tie it to a change: it is of the branch that it ran on, in whatever worktree that is by now, until that branch itself was
         delivered. Of one from before there were links only its worktree is known, and any delivery of this work ends it."""
         now, branches, found = self.situation, self._branches_of_runs(), []
         own, ended = {change["path"] for change in self.now["changed"]}, [r for r in now.receipts if r["id"] in now.delivered_ids]
-        own_end = max([now.design_cutoff, *(r["created_ns"] for r in ended if r["subject"]["branch"] == self.now["branch"])])
-        any_end = max([own_end, *(r["created_ns"] for r in ended)])
-        for run in (r for r in now.receipts if r["kind"] == "implement"):
+        own_end = _ended_ns([r for r in ended if r["subject"]["branch"] == self.now["branch"]])
+        any_end = max([now.design_cutoff, *(r["created_ns"] for r in ended)])
+        for run in [*(r for r in now.receipts if r["kind"] == "implement"), *self._silent_runs()]:
             wrote, is_linked = own.intersection(run["body"].get("changed_paths", ())), run["id"] in branches
             is_here = self.now["branch"] in branches[run["id"]] if is_linked else run["body"].get("worktree_id") == now.worktree_id
             if wrote and is_here and run["created_ns"] > (own_end if is_linked else any_end):
@@ -184,6 +198,26 @@ class Lineage:
         return [(uid, finding, review) for review in self.reviews for uid, finding in blocking(review)
                 if uid not in let_go and self._closed(uid, review)]
 
+    def _closers(self, finding: dict, review: dict, said: dict) -> list:
+        """Who has to look again at a finding whose code has changed: they who raised it, or else as many others as may close it together."""
+        own = review["body"]["family"]
+        raiser = [name for name, family in self.reviewers.items() if family == own and own not in said]
+        if raiser:
+            return raiser[:1]
+        others = [name for name, family in self.reviewers.items() if family not in {own, *self.authors, *said}]
+        wanted = (2 if finding["severity"] in SERIOUS else 1) - len(set(said) - {own, "other", *self.authors})
+        return others[:wanted] if 0 < wanted <= len(others) else []
+
+    def routed(self) -> list:
+        """[(uid, finding, the review that raised it, what was said of it here, who can close it by a normal delta run)] of what is open. One that
+        nobody can close so stands: it is mended, or disputed when it is wrong."""
+        found = []
+        for uid, finding, review in self.open_findings():
+            said = said_here(uid, review, self.situation.receipts, self.now)
+            is_answered = changed(review["subject"], self.now) and all(word != "open" for word, _ in said.values())
+            found.append((uid, finding, review, said, self._closers(finding, review, said) if is_answered else []))
+        return found
+
     def is_none(self, uid: str, raised: dict) -> bool:
         """Whether a dispute on the very state in which a finding was raised has shown that it is none. Whoever wants another approach is not
         answered by that."""
@@ -199,24 +233,20 @@ class Lineage:
         return review["body"]["outcome"] == "changes_requested" and bool(found) and all(self.is_none(uid, review) for uid, _ in found)
 
     def _is_merged_sublane(self, receipt: dict) -> bool:
-        """Whether a receipt belongs to a distinct sub-lane branch whose work reached this branch through a merge."""
-        then, merged = receipt["subject"], self.situation.merged_commits
+        """Whether a receipt is about a lane that came to this branch by a merge. Nothing else brings a commit of a lane here, so a state that has
+        one and no merge of its own is of that lane. With such a merge it is of a branch that puts lanes together, as this one was before it got
+        another name or was built anew, unless its tip has the very patch of a lane."""
+        then, merged, lane = receipt["subject"], self.situation.merged_commits, self._lane_ids - self._own_ids
         if not merged or (then["branch"] is not None and then["branch"] == self.now["branch"]):
             return False
-        if then["head_sha"] in merged:
+        tip = [commit for commit in then["commits"] if commit["sha"] == then["head_sha"]]
+        if then["head_sha"] in merged or lane.intersection(commit["patch_id"] for commit in tip):
             return True
-        own = [c for c in self.now["commits"] if c["sha"] not in merged]
-        return then["head_sha"] not in {c["sha"] for c in own} and self._is_rewritten_sublane(then, merged, {c["key"] for c in own})
-
-    def _is_rewritten_sublane(self, then: dict, merged: frozenset, own_keys: set) -> bool:
-        merged_commits = [c for c in self.now["commits"] if c["sha"] in merged]
-        if then["target_ref"] != self.now["target_ref"]:
-            merged_keys = {c["key"] for c in merged_commits}
-            return any(c["sha"] in merged or c["key"] in merged_keys for c in then["commits"])
-        if then["branch"] is None:
+        has_merge = any(not commit["patch_id"] for commit in then["commits"] if commit["sha"] not in merged)
+        if has_merge or _identities(tip) & (self._own_ids - self._lane_ids):
             return False
-        then_by_sha = {c["sha"]: c["key"] for c in then["commits"]}
-        return then_by_sha.get(then["head_sha"]) in ({c["key"] for c in merged_commits if c["sha"] not in then_by_sha} - own_keys)
+        # A lane and the branch may each have a commit of the same second. That one tells of the lane only when this was for another target.
+        return bool(_identities(then["commits"]) & (lane if then["target_ref"] == self.now["target_ref"] else self._lane_ids))
 
     def _blocks(self) -> list:
         """[(tree, finding, when it was written)] of all that a review has held against a state of this work and that was a finding. The rounds
@@ -403,6 +433,24 @@ class Lineage:
         first, second = self.votes(risk)
         is_voted = bool(first and (second or risk != "high")) and not any(map(self.open_gaps, filter(None, (first, second))))
         return is_voted and not self.open_findings()
+
+
+def _reviewers(situation: Situation) -> dict:
+    """{whom one can ask here for a run: the family that it counts for}"""
+    usable = {"claude": "claude", "codex": "openai" if situation.codex_enabled else None, "host": situation.host_family}
+    return {name: family for name, family in usable.items() if family and not is_revoked(situation.receipts, name)}
+
+
+def _identities(commits) -> set:
+    """All that commits can be told by after an amend or a rebase. A merge has no patch, and its author and date tell nothing of a lane."""
+    return {commit[key] for commit in commits if commit["patch_id"] for key in ("sha", "patch_id", "key")}
+
+
+def _ended_ns(delivered: list) -> int:
+    """When the last state that was delivered was there. Each is as old as its first receipt, which is kept here because it comes last: a review
+    that is brought in late, a gate or a waiver makes it no younger than what was written meanwhile."""
+    first = {r["subject"]["head_tree" if r["subject"]["patch_id"] == "unbound" else "patch_id"]: r["created_ns"] for r in reversed(delivered)}
+    return max(first.values(), default=0)
 
 
 def gaps_of(body: dict) -> list:
@@ -808,8 +856,11 @@ def _can_dispute(uid: str, finding: dict, review: dict, situation: Situation) ->
 
 
 def _dispute_targets(line: Lineage, situation: Situation, source: str, backend: str | None) -> list:
+    """What a dispute is about, parted as the plan does it: one that a normal delta run can close goes there, unless it is all that is left."""
     asked = line.disputed("host" if source == "host" else backend or "")
-    found = [row for row in line.open_findings() if row[0] not in asked and _can_dispute(row[0], row[1], row[2], situation)]
+    rows = [row for row in line.routed() if _can_dispute(row[0], row[1], row[2], situation)]
+    standing = [row for row in rows if not row[4]] or rows
+    found = [row[:3] for row in standing if row[0] not in asked]
     if not found:
         raise SwarmError("nothing_to_recheck", "no finding is open that this reviewer can dispute on this tree; "
                          "mend what is left, run a normal --delta, or leave it to the user")
@@ -874,9 +925,7 @@ class _Plan:
         self.is_capped, self.is_moving = bool(list(_run_cap(self.line))), False  # is_moving: the next step makes another state of the code
         self.base = " --base " + shlex.quote(situation.subject["target_ref"]) if situation.non_default_target is not None else ""
         self.risk_flag = " --risk high" if situation.declared == "high" and self.line.floor() != "high" else ""
-        usable = {"claude": "claude", "codex": "openai" if situation.codex_enabled else None, "host": situation.host_family}
-        self.reviewers = {name: family for name, family in usable.items() if family and not is_revoked(situation.receipts, name)}
-        waits = set(_waits_for(self.line))
+        self.reviewers, waits = self.line.reviewers, set(_waits_for(self.line))
         self.asked = {(run["body"]["backend"], run["body"].get("mode", "blind"))
                       for run in self.line.started if run["id"] in waits and self.line.same_tree(run)}
         self.actions: list = []
@@ -902,16 +951,6 @@ class _Plan:
         self.add(action, reviewer=reviewer, mode=mode, command="review " + " ".join(words) + self.risk_flag + self.base, **more)
 
     # The findings
-
-    def _closers(self, finding: dict, review: dict, said: dict) -> list:
-        """Who has to look again at a finding whose code has changed: they who raised it, or else as many others as may close it together."""
-        own, authors = review["body"]["family"], self.line.authors
-        raiser = [name for name, family in self.reviewers.items() if family == own and own not in said]
-        if raiser:
-            return raiser[:1]
-        others = [name for name, family in self.reviewers.items() if family not in {own, *authors, *said}]
-        wanted = (2 if finding["severity"] in SERIOUS else 1) - len(set(said) - {own, "other", *authors})
-        return others[:wanted] if 0 < wanted <= len(others) else []
 
     def _others_wanted(self, finding: dict, own: str, votes: dict, is_heard: bool) -> int:
         """How many others a dispute still takes, beside the family that raised the finding when that one is heard."""
@@ -942,10 +981,7 @@ class _Plan:
     def about_findings(self) -> None:
         """What is open goes to who can settle it, when its code has changed since. The rest is mended, or disputed when it is wrong."""
         again, standing = {}, []
-        for uid, finding, review in self.line.open_findings():
-            said = said_here(uid, review, self.now.receipts, self.line.now)
-            is_answered = changed(review["subject"], self.line.now) and all(word != "open" for word, _ in said.values())
-            names = self._closers(finding, review, said) if is_answered else []
+        for uid, finding, review, said, names in self.line.routed():
             standing += [] if names else [(uid, finding, review, said)]
             for name in names:
                 again.setdefault(name, []).append(uid)
