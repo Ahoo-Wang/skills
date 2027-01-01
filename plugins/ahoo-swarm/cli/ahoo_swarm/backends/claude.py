@@ -45,7 +45,7 @@ DOTTED = re.compile(r"\Aclaude-(?:(?:opus|sonnet|haiku|fable)-\d+\.\d+|\d+\.\d+-
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 12.0, 10.0, 4 * 1024 * 1024
 AUTOCOMPACT_TOKENS = "900k"  # left to itself it compacts a window of 1M before it is half full, which takes minutes and evicts the cache
-ADVERTISES_AUTOCOMPACT = re.compile(rb"(?:^|\s)--autocompact(?:\s|=|$)")
+ADVERTISES_AUTOCOMPACT = re.compile(rb"(?m)^[ \t]*(?:-[A-Za-z0-9],[ \t]*)?--autocompact(?:[=\s<\[,]|$)")  # as an option of its own, not within a sentence
 _AUTOCOMPACT: dict = {}  # (path, time, size) of a build: whether its --help names that flag
 WINDOWS = ("five_hour", "seven_day")
 # The names of a receipt, and those of the API.
@@ -61,14 +61,14 @@ def child_env() -> dict:
 
 def autocompact_argv(binary: str, env: dict | None = None) -> list:
     """What lets a session fill its window before it is compacted, or nothing for a build whose --help does not name the flag: that one
-    would refuse to start with it. Each build is asked once. One that cannot be asked, or does not answer in time, goes without."""
+    would refuse to start with it. Each build is asked until it has answered once. One that fails, or is too late, goes without this time."""
     try:
         found = os.stat(binary)
         key = (binary, found.st_mtime_ns, found.st_size)
         if key not in _AUTOCOMPACT:
             with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
                 code, out, _ = proc.capture([binary, "--help"], folder, env or child_env(), timeout=PROBE_SECONDS)
-            if code is None:
+            if code != 0:  # also None, when it did not end in time
                 return []
             _AUTOCOMPACT[key] = bool(ADVERTISES_AUTOCOMPACT.search(out))
     except OSError:

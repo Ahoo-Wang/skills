@@ -208,6 +208,24 @@ class WorkTests(sup.RepoCase):
         self.assertIn("ahoo-swarm-ops", call["prompt"])
         self.assertEqual(len(self.receipts().of("implement")), 1)
 
+    def test_both_kinds_of_work_set_autocompact_only_for_a_build_that_has_it(self):
+        """A build that does not know the flag would refuse to start with it."""
+        self.trust()
+        contract = self.put("contract.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p.md", "Do work.")
+        for scenario, is_known in (({"help": "Usage: claude [options]\n  --autocompact <auto|tokens>  When to compact"}, True), ({}, False)):
+            self.fake_work_claude(**scenario)
+            for command in (("architect",), ("implement", "--contract", contract)):
+                before = len(self.calls())
+                self.ok(*command, "--prompt", prompt, "--json")
+                [call] = self.calls()[before:]
+                if is_known:
+                    self.assertIn("--autocompact", call["argv"], command)
+                    self.assertEqual(call["argv"][call["argv"].index("--autocompact"):][:2], ["--autocompact", "900k"], command)
+                else:
+                    self.assertNotIn("--autocompact", call["argv"], command)
+                    self.assertNotIn("900k", call["argv"], command)
+
     def test_implement_rejects_derive_command_and_atomic_scope_failure(self):
         self.trust()
         # 1) Contract with non-data `derive` op is rejected upfront before calling Claude!

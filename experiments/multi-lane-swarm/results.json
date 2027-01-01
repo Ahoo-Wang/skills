@@ -71,7 +71,7 @@
   },
   {
     "date": "2027-01-01",
-    "skill": "85c8357c0f4f",
+    "skill": "9c5c7aaf0cb1",
     "change": "owner",
     "why": "Align proactive parallelism with quality-first, host concurrency cap (active_runs_all_repos < 3), and low-quota single-lane completion (>= 80% used in any doctor --live window or remaining quota fits only one lane: let active runs finish, drive one lane to shipped nearest-first, park the rest committed instead of leaving half-finished branches). No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"

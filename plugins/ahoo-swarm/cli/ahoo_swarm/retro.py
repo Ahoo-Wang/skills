@@ -260,14 +260,14 @@ def _has_material_gap(body: dict) -> bool:
     return any(g.get("material") for g in (body.get("report") or {}).get("not_checked", []))
 
 
-def _cache_hit_pct(bodies: list) -> float | None:
-    """The share of all prompts that came from the cache. The input tokens of OpenAI have the cached ones in them, those of Anthropic do not."""
+def _cache_hit_pct(bodies: list, *, inclusive: bool = False) -> float | None:
+    """The share of all prompts that came from the cache. Codex counts the cached ones as input tokens too, whatever model answers; Claude Code does not."""
     total_read = total = 0
     for b in bodies:
         usage = b.get("usage") or {}
         fresh, read, made = (usage.get(k, 0) for k in ("input_tokens", "cache_read_tokens", "cache_creation_tokens"))
-        total_read += read
-        total += max(fresh, read + made) if b.get("family") == "openai" else fresh + read + made
+        has_cached = inclusive or b.get("family") == "openai" or b.get("read_evidence") == "shell_heuristic"
+        total_read, total = total_read + read, total + (max(fresh, read + made) if has_cached else fresh + read + made)
     return round(100.0 * total_read / total, 2) if total > 0 else None
 
 
@@ -294,7 +294,7 @@ def _stage_metrics(core: list) -> tuple:
     return _rate(timeouts, runs), stages
 
 
-def _one_backend_stats(bodies: list) -> dict:
+def _one_backend_stats(bodies: list, backend: str = "") -> dict:
     """What a backend finds goes by the runs that gave an answer: one that was refused at once found nothing, and proves nothing."""
     valid, stats = _run_stats(bodies)
     r1 = [b for b in valid if b["mode"] == "blind"]
@@ -304,7 +304,7 @@ def _one_backend_stats(bodies: list) -> dict:
         stats, invalid_runs=sum(1 for b in bodies if b.get("outcome") == "invalid"),
         blocking_findings=sum(1 for b in valid for f in b["finding_index"] if f["blocking"]),
         blockers_per_r1=round(r1_blockers / len(r1), 3) if r1 else None,
-        cache_hit_pct=_cache_hit_pct(valid),
+        cache_hit_pct=_cache_hit_pct(valid, inclusive=(backend == "codex")),
         material_coverage_gap_rate=_rate(sum(1 for b in approved_blind if _has_material_gap(b)), len(approved_blind)),
     )
 
@@ -315,7 +315,7 @@ def _backend_metrics(core: list, all_core: list | None = None) -> dict:
     for b in (r["body"] for r in core if r["kind"] == "review"):
         fallback = "host" if b["source"] == "host" else ("codex" if b["family"] == "openai" or b.get("read_evidence") == "shell_heuristic" else "claude")
         grouped.setdefault(started_backend.get(b["run_id"]) or fallback, []).append(b)
-    return {name: _one_backend_stats(bodies) for name, bodies in sorted(grouped.items())}
+    return {name: _one_backend_stats(bodies, backend=name) for name, bodies in sorted(grouped.items())}
 
 
 def _work_line_key(receipt: dict) -> tuple:

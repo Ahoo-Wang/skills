@@ -36,10 +36,11 @@ not `files/...`.
 
 - A blocker cites the invariant it breaks. Mark `out_of_contract` (`minor`, non-blocking, no parser): bypass of an advisory/
   no-fence guard, same-user local files, untouched pre-existing defects not worsened here, or extreme cases needing `>= 2`
-  independent unusual conditions or unmentioned exotic data (never data loss/corruption, security/auth/isolation/secret/
-  concurrency, attacker-triggerable, task/contract/test-named, or single ordinary failures). When `prior.json` is present
-  (without `dispute.md`), check prior findings and rework regressions; do not mine new blocking `medium` items from untouched
-  code (`minor` at most; only genuine `critical`/`high` blocks from unchanged code).
+  independent unusual conditions at once and outside task/contract/repo promises (never — overriding the above — data
+  loss/corruption, security/auth/isolation/secret/concurrency bugs, attacker-triggerable, task/contract/test-named, or
+  single ordinary failures). With `prior.json` (without `dispute.md`), check prior findings, sibling defects, and rework
+  regressions; do not mine new blocking `medium` edge cases on code confirmed previously reviewed and unchanged (if in doubt
+  about prior coverage or change, keep blocking severity; `critical`/`high` always blocks).
 - When the change shows that it was mended before (`prior.json` says so for certain), and what was added to settle a defect is
   a parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
   `redesign_required`, also with nothing else that blocks, and not one more round of patches.

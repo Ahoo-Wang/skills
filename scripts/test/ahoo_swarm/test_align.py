@@ -171,6 +171,22 @@ class AlignTests(sup.RepoCase):
         self.assertEqual(found, [["opus", "high", "3"], ["sonnet", "max", "1.5"]])
         self.refused("usage", timeout=59)  # a limit is only ever raised
 
+    def test_a_turn_sets_autocompact_only_for_a_build_that_has_it(self):
+        """A build that does not know the flag would refuse to start with it."""
+        from ahoo_swarm.backends import claude
+        for scenario, is_known in (({"help": "Usage: claude [options]\n  --autocompact <auto|tokens>  When to compact"}, True), ({}, False)):
+            self.fake(**scenario)
+            with mock.patch.dict(claude._AUTOCOMPACT, clear=True):  # the program is the same one, whatever it says
+                self.align()
+            argv = self.calls()[-1]["argv"]
+            if is_known:
+                self.assertIn("--autocompact", argv)
+                self.assertEqual(argv[argv.index("--autocompact"):][:2], ["--autocompact", "900k"])
+            else:
+                self.assertNotIn("--autocompact", argv)
+                self.assertNotIn("900k", argv)
+        self.assertEqual(len(self.calls()), 2)
+
     # What does not count
 
     def test_another_model_or_effort_is_no_answer(self):

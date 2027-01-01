@@ -177,8 +177,8 @@ of the family that is missing.
 A finding cites an invariant that the change breaks (task, contract, repository redline, or code/doc promise). Without one it
 is `out_of_contract`, `minor` at most, and exempt by default (never blocks, no waiver or user confirmation needed; report
 honestly). That covers advisory/no-fence bypass, same-user local files, untouched pre-existing defects not worsened here, and
-extreme `>= 2`-condition edge cases outside task/contract/repo (see [prompts/review.md](./prompts/review.md) for the exact
-non-exemptions).
+extreme `>= 2`-condition edge cases outside task/contract/repo promises (see [prompts/review.md](./prompts/review.md) for the
+always-blocking non-exemptions).
 
 When a reviewer blocks with something like that, or with a case that does not fail, ask for **one dispute round on the same
 tree**. No commit is needed for it, and no `--task` either:

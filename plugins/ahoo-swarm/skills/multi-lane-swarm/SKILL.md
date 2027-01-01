@@ -22,12 +22,11 @@ instead of remembering it, before every dispatch and after every `/compact`, res
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 ```
 
-Each worktree has `next_actions`, a **list**: start everything in it that is not `optional` at the same time, never one after
-the other, but for `fix_findings`, `fix_gate` and `resolve_conflict`: each makes another tree, so nothing runs beside it.
-A lane reads the same list for itself from `swarm.py verify --json`. `command` is what stands after `swarm.py`.
-The list does not plan for the last places below `run_cap` or host load: run independent items side by side while
-`active_runs_all_repos < 3` and quota allows; when not all fit, finish any `host` export first (no CLI slot), then start
-the first CLI run and ask again.
+Each worktree has `next_actions`, a **list**: start independent non-optional items together only up to the remaining host
+budget (`3 - active_runs_all_repos`, checking `doctor --live`), never beside `fix_findings`, `fix_gate` or `resolve_conflict`
+(each makes another tree). A lane reads the same list from `swarm.py verify --json` (`command` follows `swarm.py`). When
+not all fit, finish any `host` export first (no CLI slot); if `active_runs_all_repos >= 3`, wait and re-check before starting
+any CLI run, else start only as many CLI runs as fit and ask again.
 
 | `action` | Who does what |
 |---|---|
@@ -99,10 +98,10 @@ dispatch from it. Split anew only when hotspots collide.
 3. **Bucket hotspots:** group high-conflict files (wiring/lifecycle hubs, shared registries/schemas, build entrypoints,
    derived catalog files) into buckets and allow **`<= 1` unmerged branch per bucket** until merged. On any overlap,
    narrow contracts, stack the PRs, or queue the second lane.
-4. **Parallel by default when safe (burden of proof on serial):** start disjoint write-sets in parallel whenever quality is
-   uncompromised and `doctor --live` shows headroom (`active_runs_all_repos < 3`, no window `>= 80%` used, and quota for all
-   planned lanes). Serialize on real hotspot overlap, unfrozen design spikes, or low quota (if remaining quota fits only one
-   lane, finish that one lane to `shipped` instead of fanning out into half-finished branches).
+4. **Parallel by default when safe (burden of proof on serial):** start disjoint write-sets in parallel up to the remaining
+   host slots (`3 - active_runs_all_repos`) whenever quality is uncompromised and `doctor --live` shows headroom (no window
+   `>= 80%` used, quota for all planned lanes). Serialize on hotspot overlap, unfrozen design spikes, full host slots, or
+   low quota (if quota fits only one lane, finish it to `shipped` instead of leaving half-finished branches).
 5. **Settle gates once per repository:** where the base declares none, the CLI takes the usual test command of the base. When
    that does not do, show the user an entry for [`repos.json`](../cross-review/references/workflow.md#gates-of-this-computer),
    and never write it without their yes. Nothing else has to be set up.

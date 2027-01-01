@@ -152,16 +152,16 @@ A gate on `HEAD` runs in your worktree. Leave the files alone until it ends.
 Join the results as a **union**: a finding counts when either reviewer has it, and an approval of one takes nothing away
 from the finding of the other. `verify` does the same.
 
-With `run_workflow` of Antigravity, or with whatever starts things side by side: start the two reviews and gates together
-when `active_runs_all_repos < 3` and quota allows, wait for every DONE line, read all findings, and only then begin to mend.
+With `run_workflow` of Antigravity, or with whatever starts things side by side: start at most `3 - active_runs_all_repos`
+CLI runs from `next_actions` when quota allows, wait for every DONE line, read all findings, and only then begin to mend.
 Whoever mends after the first answer has the second one about a tree that is gone. The list `next_actions` of `verify --json`
-names all that may be started now, so start all of it at once and not one after the other. The list does not plan for the last
-places below `run_cap`: when not all fit, finish any `host` export first (it uses no CLI slot), then start the first CLI run
-and ask again.
+does not plan for `run_cap` or host slots: finish any `host` export first (no CLI slot), then if `active_runs_all_repos >= 3`
+wait and re-check, else start only as many CLI runs as fit in the remaining host budget across lanes and ask again.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/ahoo-swarm/`, and removing a worktree does not remove them.
 
 `doctor` says in `active_runs_all_repos` how many CLI runs (`review`, `architect`, `implement`, and `gate`) go on at this
-moment on this computer, in every repository. They share the host and account quota: at 3, wait before starting another; on
-low quota, finish one lane before starting another ([multi-lane-swarm](../../multi-lane-swarm/SKILL.md#8-overrides-over-native-swarm-defaults)).
+moment on this computer, in every repository. They share the host and account quota: launch at most `3 - active_runs_all_repos`
+new CLI runs across lanes (at `>= 3`, wait and re-check); on low quota, finish one lane before starting another
+([multi-lane-swarm](../../multi-lane-swarm/SKILL.md#8-overrides-over-native-swarm-defaults)).
