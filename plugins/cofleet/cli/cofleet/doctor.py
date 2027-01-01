@@ -91,10 +91,10 @@ def _repository(report: Report, cwd: str, settings: dict | None) -> Store | None
 
     def gates():
         ref, tip = gitio.resolve_target(repo, None)
-        found = repos.load(repo.root, tip, name)
+        found = repos.load(repo.root, tip)
+        source = "auto" if (found.oid or "").startswith("auto:") else "repo"
         return {"target": ref, "gates": {gate_id: gate["required_for"] for gate_id, gate in found.gates.items()},
-                "sources": {gate_id: "local" if gate_id in found.local else "repo" for gate_id in found.gates},
-                "shadowed": list(found.shadowed), "gates_policy": found.policy}
+                "sources": {gate_id: source for gate_id in found.gates}}
 
     report.look("target", gates)
     return stores[0] if stores else None

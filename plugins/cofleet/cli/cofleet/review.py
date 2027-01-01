@@ -160,9 +160,9 @@ def recorded_target(repo: gitio.Repo, branch: str | None, receipts: list) -> str
 
 def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: gitio.Subject,
                    declared_risk: str | None = None, *, ledger=None) -> policy.Situation:
-    """Build a complete policy.Situation from target config, repos.json, receipts, design links, and diff stats."""
+    """Build a complete policy.Situation from target config, receipts, design links, and diff stats."""
     data = subject.data
-    declared = repos.load(repo.root, data["target_tip"], store.repo_id)
+    declared = repos.load(repo.root, data["target_tip"])
     loaded = ledger if ledger is not None else store.load()
     corrupt = list(loaded.corrupt)  # a copy, as the ledger may be that of other worktrees too
     links = work_ops.load_impl_links(store, corrupt)
@@ -185,7 +185,6 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
         impl_links=links, change_stats=stats, new_modules=new_mods,
         non_default_target=(default_ref or "") if default_ref != data["target_ref"] else None,
-        local_gates=declared.local, shadowed_gates=declared.shadowed, gates_policy=declared.policy, repo_id=store.repo_id,
         recorded_target=recorded_target(repo, data["branch"], loaded.receipts) if data["target_ref"] == usual_target(repo) else None,
         merged_commits=merged,
     )

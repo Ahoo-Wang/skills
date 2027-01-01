@@ -1,16 +1,14 @@
 from __future__ import annotations
-# What holds for a repository: what its target branch declares, and besides what the user has set for it on this computer, in
-# repos.json. The target comes first, and whoever changes either of the two ends what was proved under the old rules. When neither
-# names a gate, the usual way to test the repository is looked for in the files of the target.
+# What holds for a repository: what its target branch declares in .cofleet.json. When that names no gate, the usual way to test the
+# repository is looked for in the files of the target. Nothing that is set on this computer has a say in it.
 
-import os
 import re
-from typing import NamedTuple
 
 from cofleet import config, gitio
 from cofleet.base import canonical, parse_json, sha256
 
-PLAIN = ("100644", "100755")
+EXECUTABLE = "100755"
+PLAIN = ("100644", EXECUTABLE)
 MAKEFILES = ("GNUmakefile", "makefile", "Makefile")  # in the order in which GNU make looks for them
 # What a lock file says about who runs the scripts of a package.json. Without one it is npm.
 RUNNERS = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"), ("bun.lockb", "bun"))
@@ -19,33 +17,11 @@ PYTEST = ["python3", "-B", "-m", "pytest", "-p", "no:cacheprovider"]  # it must 
 PYTEST_INI = ("pytest.ini", ".pytest.ini")
 # A table or a section by which a file that has other uses too says that pytest is run here.
 PYTEST_TABLES = (("pyproject.toml", rb"(?m)^\[tool\.pytest\b"), ("tox.ini", rb"(?m)^\[pytest\]"), ("setup.cfg", rb"(?m)^\[tool:pytest\]"))
-
-
-class Effective(NamedTuple):
-    oid: str | None  # the blob of the target, "user:<sha256>" when repos.json has a say in the gates, or "auto:<sha256>" when they were found
-    gates: dict  # id: gate, with every default filled in
-    local: frozenset  # the ids that come from repos.json, or were found, and that the target does not declare itself
-    shadowed: tuple  # the ids of repos.json that the target declares too: there its own gate counts
-    high_risk_paths: list
-    policy: str | None  # "ci_only" when the gates of CI are to do, or None
-    require_architect_for: dict | None
-
-
-def place() -> str:
-    return os.path.join(config.config_dir(), "repos.json")
-
-
-def merge(declared: config.RepoConfig, own: dict) -> Effective:
-    """What the target declares, with what the user adds to it: `own` is the entry of the repository in repos.json."""
-    given = {name: dict(config.GATE, **gate) for name, gate in own.get("gates", {}).items()}
-    local = {name: gate for name, gate in given.items() if name not in declared.gates}
-    policy, oid = own.get("gates_policy"), declared.oid
-    if local or policy:
-        oid = "user:" + sha256(canonical([declared.oid, local, policy]))
-    return Effective(
-        oid, {**declared.gates, **local}, frozenset(local), tuple(sorted(set(given) - set(local))),
-        list(dict.fromkeys([*declared.high_risk_paths, *own.get("high_risk_paths", [])])), policy, declared.require_architect_for,
-    )
+# The gate, the files of which any one speaks for it, the wrapper that a repository may bring along, and the program without that.
+JVM = (
+    ("gradle-test", ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"), "gradlew", "gradle"),
+    ("maven-test", ("pom.xml",), "mvnw", "mvn"),
+)
 
 
 def _makes_test(text: bytes) -> bool:
@@ -72,9 +48,21 @@ def _node(names: set, text: bytes) -> list | None:
     return NODE[named.group(1) if named else next((runner for lock, runner in RUNNERS if lock in names), "npm")]
 
 
-def discover(names: set, read) -> dict:
+def _jvm(names: set, executable: set | None) -> dict:
+    """{id: argv} for Gradle and Maven: `test` alone, for `check` and `verify` may want more than a computer has. A wrapper that git does
+    not let anybody start is none."""
+    found = {}
+    for gate_id, markers, wrapper, program in JVM:
+        if not names.isdisjoint(markers):
+            can_start = wrapper in names and (executable is None or wrapper in executable)
+            found[gate_id] = ["./" + wrapper if can_start else program, "test"]
+    return found
+
+
+def discover(names: set, read, executable: set | None = None) -> dict:
     """{id: argv}: how a repository is tested by the usual signs, from the names of the files at its root and what `read` gives for one.
-    A Makefile with a target `test` is what its own people have put together from the rest, so it stands alone."""
+    `executable` are those of them that can be started; None when nobody knows, and then each of them can. A Makefile with a target `test`
+    is what its own people have put together from the rest, so it stands alone."""
     makefile = next((name for name in MAKEFILES if name in names), None)
     if makefile and _makes_test(read(makefile)):
         return {"make-test": ["make", "test"]}
@@ -83,22 +71,23 @@ def discover(names: set, read) -> dict:
     found["pytest"] = PYTEST if has_pytest else None
     found["go-test"] = ["go", "test", "./..."] if "go.mod" in names else None
     found["cargo-test"] = ["cargo", "test", *(["--locked"] if "Cargo.lock" in names else [])] if "Cargo.toml" in names else None
+    found.update(_jvm(names, executable))
     return {name: argv for name, argv in found.items() if argv}
 
 
-def _discovered(root: str, target_tip: str, known: Effective) -> Effective:
+def _discovered(root: str, target_tip: str, declared: config.RepoConfig) -> config.RepoConfig:
     """The same with the gates that the files of the target speak for. Never those of HEAD: a change must not say how it is tested."""
     rows = [row.split(b"\t", 1) for row in gitio.git(root, "ls-tree", "-z", "--full-tree", target_tip).split(b"\0")[:-1]]
-    names = {gitio.text(path) for about, path in rows if about.decode("ascii").split()[0] in PLAIN}
-    gates = {name: dict(config.GATE, argv=argv) for name, argv in discover(names, lambda name: gitio.base_file(root, target_tip, name)[1]).items()}
-    return known._replace(oid="auto:" + sha256(canonical(gates)), gates=gates, local=frozenset(gates)) if gates else known
+    modes = {gitio.text(path): about.decode("ascii").split()[0] for about, path in rows}
+    names = {name for name, mode in modes.items() if mode in PLAIN}
+    executable = {name for name in names if modes[name] == EXECUTABLE}
+    found = discover(names, lambda name: gitio.base_file(root, target_tip, name)[1], executable)
+    gates = {name: dict(config.GATE, argv=argv) for name, argv in found.items()}
+    return declared._replace(oid="auto:" + sha256(canonical(gates)), gates=gates) if gates else declared
 
 
-def load(root: str, target_tip: str, repo_id: str) -> Effective:
-    """What holds for a change onto this commit of the target. Without a repos.json that is what the target declares."""
+def load(root: str, target_tip: str) -> config.RepoConfig:
+    """What holds for a change onto this commit of the target. Its `oid` is the blob of .cofleet.json, or "auto:<sha256>" when the gates were
+    found: whatever changes them ends what was proved under the old ones."""
     declared = config.load_repo_config(gitio.base_file(root, target_tip, config.REPO_CONFIG))
-    path = place()
-    data = config._own_file(path)
-    known = config._checked(data, "repos.schema.json", "config_invalid", path)["repos"] if data is not None else {}
-    found = merge(declared, known.get(repo_id, {}))
-    return found if found.gates or found.policy else _discovered(root, target_tip, found)
+    return declared if declared.gates else _discovered(root, target_tip, declared)

@@ -2,16 +2,13 @@ import sys; sys.dont_write_bytecode = True
 import json
 import os
 import unittest
-from unittest import mock
 
-from _support import REPO_ID, RepoCase
+from _support import RepoCase
 
 from cofleet import config, gitio, repos
-from cofleet.config import RepoConfig
 
-UNIT, OTHER = {"argv": ["npm", "test"]}, {"argv": ["make", "check"]}
-NOTHING = RepoConfig(None, {}, [], None)
-BLOB = "a" * 40
+UNIT = {"argv": ["npm", "test"]}
+GRADLE = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
 
 
 def whole(gate, **more):
@@ -19,66 +16,20 @@ def whole(gate, **more):
     return dict({"required_for": "all", "timeout_sec": 1800}, **dict(gate, **more))
 
 
-class Merge(unittest.TestCase):
-    def test_without_a_word_of_the_user_it_is_what_the_target_declares(self):
-        for declared in (NOTHING, RepoConfig(BLOB, {"unit": whole(UNIT)}, ["db/**"], {"min_modules": 3})):
-            for own in ({}, {"gates": {}}, {"high_risk_paths": []}):
-                self.assertEqual(repos.merge(declared, own), (
-                    declared.oid, declared.gates, frozenset(), (), declared.high_risk_paths, None, declared.require_architect_for))
-
-    def test_a_gate_of_the_user(self):
-        found = repos.merge(NOTHING, {"gates": {"unit": dict(UNIT, merged_argv=["sh", "merged.sh"], required_for="high")}})
-        self.assertEqual(found.gates, {"unit": whole(UNIT, merged_argv=["sh", "merged.sh"], required_for="high")})
-        self.assertEqual((found.local, found.shadowed), (frozenset(("unit",)), ()))
-        self.assertRegex(found.oid, r"\Auser:[0-9a-f]{64}\Z")
-
-    def test_the_target_comes_first(self):
-        declared = RepoConfig(BLOB, {"unit": whole(UNIT)}, [], None)
-        found = repos.merge(declared, {"gates": {"unit": {"argv": ["true"]}}})
-        self.assertEqual((found.gates, found.local, found.shadowed), ({"unit": whole(UNIT)}, frozenset(), ("unit",)))
-        self.assertEqual(found.oid, BLOB, "nothing that counts is different, so what ran before still does")
-        found = repos.merge(declared, {"gates": {"unit": {"argv": ["true"]}, "more": OTHER}})
-        self.assertEqual((found.gates, found.local, found.shadowed), ({"unit": whole(UNIT), "more": whole(OTHER)}, frozenset(("more",)), ("unit",)))
-        self.assertTrue(found.oid.startswith("user:"))
-        self.assertEqual(declared.gates, {"unit": whole(UNIT)}, "what was given is as it was")
-
-    def test_the_oid_changes_with_whatever_counts_and_with_nothing_else(self):
-        declared = RepoConfig(BLOB, {"unit": whole(UNIT)}, [], None)
-        first = repos.merge(declared, {"gates": {"more": OTHER}}).oid
-        for same in ({"gates": {"more": whole(OTHER)}}, {"gates": {"more": OTHER, "unit": {"argv": ["true"]}}},
-                     {"gates": {"more": OTHER}, "high_risk_paths": ["db/**"]}):
-            self.assertEqual(repos.merge(declared, same).oid, first, same)
-        others = [repos.merge(declared, own).oid for own in (
-            {"gates": {"more": UNIT}}, {"gates": {"more": dict(OTHER, merged_argv=["true"])}}, {"gates": {"more": dict(OTHER, timeout_sec=5)}},
-            {"gates": {"else": OTHER}}, {"gates": {"more": OTHER}, "gates_policy": "ci_only"}, {"gates_policy": "ci_only"})]
-        others += [repos.merge(target, {"gates": {"more": OTHER}}).oid for target in (NOTHING, declared._replace(oid="b" * 40))]
-        self.assertEqual(len({first, *others}), len(others) + 1)
-
-    def test_ci_only(self):
-        found = repos.merge(NOTHING, {"gates_policy": "ci_only"})
-        self.assertEqual((found.gates, found.policy), ({}, "ci_only"))
-        self.assertTrue(found.oid.startswith("user:"))
-
-    def test_the_paths_of_both_count_once(self):
-        declared = RepoConfig(BLOB, {}, ["db/**", "core/**"], None)
-        found = repos.merge(declared, {"high_risk_paths": ["core/**", "pay/**", "pay/**"]})
-        self.assertEqual((found.high_risk_paths, found.oid), (["db/**", "core/**", "pay/**"], BLOB))
-
-
 class Discover(unittest.TestCase):
     """How a repository is tested by the usual signs, when nobody has said so."""
 
     TEST = b'{"scripts":{"test":"vitest run"}}'
 
-    def found(self, files):
-        return repos.discover(set(files), lambda name: files[name])
+    def found(self, files, executable=None):
+        return repos.discover(set(files), lambda name: files[name], executable)
 
     def test_a_makefile_stands_for_the_rest(self):
-        others = {"package.json": self.TEST, "go.mod": b"module x\n"}
+        others = {"package.json": self.TEST, "go.mod": b"module x\n", "build.gradle.kts": b"", "gradlew": b"", "pom.xml": b"", "mvnw": b""}
         for text in (b"build:\n\tgo build\ntest: build\n\tgo test\n", b"all test: x\n", b"test:: x\n", b"test:\n"):
             self.assertEqual(self.found(dict(others, Makefile=text)), {"make-test": ["make", "test"]}, text)
         for text in (b"", b"build:\n\ttest: x\n", b"test := 1\n", b"test ::= 1\n", b"# test: x\n", b".PHONY: test\n", b"tests:\n", b"a = b test: c\n"):
-            self.assertEqual(sorted(self.found(dict(others, Makefile=text))), ["go-test", "node-test"], text)
+            self.assertEqual(sorted(self.found(dict(others, Makefile=text))), ["go-test", "gradle-test", "maven-test", "node-test"], text)
         self.assertEqual(self.found({"GNUmakefile": b"build:\n", "Makefile": b"test:\n"}), {}, "GNU make reads the first one alone")
 
     def test_a_package_json(self):
@@ -102,109 +53,155 @@ class Discover(unittest.TestCase):
         ):
             self.assertEqual(self.found(files), expected, files)
 
+    def check_wrapper(self, marker, gate_id, wrapper, program):
+        """The wrapper when it is there and can be started, and else the program. What can be started beside it says nothing of it."""
+        own, usual = {gate_id: ["./" + wrapper, "test"]}, {gate_id: [program, "test"]}
+        alone, both = {marker: b""}, {marker: b"", wrapper: b""}
+        for files, executable, expected in (
+            (both, None, own), (both, {wrapper}, own), (both, set(), usual), (both, {"run.sh"}, usual), (alone, None, usual), (alone, set(), usual),
+            (alone, {wrapper}, usual),
+        ):
+            self.assertEqual(self.found(files, executable), expected, (sorted(files), executable))
 
-class Found(RepoCase):
+    def test_gradle(self):
+        for marker in GRADLE:
+            self.check_wrapper(marker, "gradle-test", "gradlew", "gradle")
+        self.assertEqual(self.found(dict.fromkeys((*GRADLE, "gradlew"), b"")), {"gradle-test": ["./gradlew", "test"]}, "all of them are one gate")
+
+    def test_maven(self):
+        self.check_wrapper("pom.xml", "maven-test", "mvnw", "mvn")
+
+    def test_what_is_no_sign_of_either(self):
+        """A wrapper alone builds nothing, and that of the one is none for the other."""
+        for files in (("gradlew", "mvnw"), ("gradlew.bat", "mvnw.cmd"), ("gradle.properties",), ("libs.versions.toml",), ("Build.gradle",), ("POM.xml",)):
+            self.assertEqual(self.found(dict.fromkeys(files, b"")), {}, files)
+        self.assertEqual(self.found(dict.fromkeys(("build.gradle", "mvnw"), b"")), {"gradle-test": ["gradle", "test"]})
+        self.assertEqual(self.found(dict.fromkeys(("pom.xml", "gradlew"), b"")), {"maven-test": ["mvn", "test"]})
+
+    def test_one_that_is_built_in_more_than_one_way(self):
+        files = {"package.json": self.TEST, "settings.gradle.kts": b"", "gradlew": b"", "pom.xml": b"", "mvnw": b""}
+        self.assertEqual(self.found(files, {"gradlew"}), {
+            "node-test": ["npm", "test"], "gradle-test": ["./gradlew", "test"], "maven-test": ["mvn", "test"]}, "each by itself")
+
+
+class TargetCase(RepoCase):
+    def load(self):
+        return repos.load(self.repo, self.git("rev-parse", "refs/remotes/origin/main"))
+
+    def argvs(self):
+        return {name: gate["argv"] for name, gate in self.load().gates.items()}
+
+
+class Found(TargetCase):
     """The same by the files of the target, as they are there and nowhere else."""
 
     base_files = dict(RepoCase.base_files, Makefile="test:\n\tsh check.sh\n")
 
-    def load(self):
-        return repos.load(self.repo, self.git("rev-parse", "refs/remotes/origin/main"), REPO_ID)
-
     def test_the_target_alone_is_asked(self):
         found = self.load()
-        self.assertEqual((found.gates, found.local, found.shadowed, found.policy),
-                         ({"make-test": whole({"argv": ["make", "test"]})}, frozenset(("make-test",)), (), None))
+        self.assertEqual((found.gates, found.high_risk_paths, found.require_architect_for), ({"make-test": whole({"argv": ["make", "test"]})}, [], None))
         self.assertRegex(found.oid, r"\Aauto:[0-9a-f]{64}\Z")
-        self.commit("mine", {"Makefile": None, "package.json": '{"scripts":{"test":"true"}}', "go.mod": "module x\n"})
+        self.commit("mine", {"Makefile": None, "package.json": '{"scripts":{"test":"true"}}', "go.mod": "module x\n", "pom.xml": "<project/>\n"})
         self.assertEqual(self.load(), found, "what the change says of it counts for nothing")
         self.on_target({"Makefile": None, "go.mod": "module x\n"})
         self.assertEqual((sorted(self.load().gates), self.load().oid == found.oid), (["go-test"], False), "what ran under another one is over")
         self.on_target({"Makefile": "  # test: npm test\nall:\n\techo ok\n", "package.json": '{"scripts":{"test":"node --test"}}', "go.mod": None})
         self.assertEqual(sorted(self.load().gates), ["node-test"], "indented Makefile comment does not hide real tests")
         self.on_target({"Makefile": None, "package.json": None})
-        self.assertEqual(self.load(), (None, {}, frozenset(), (), [], None, None))
+        self.assertEqual(self.load(), (None, {}, [], None))
 
-    def test_only_when_nobody_declares_any(self):
-        self.local_settings(gates={"unit": UNIT})
-        self.assertEqual(sorted(self.load().gates), ["unit"])
-        self.local_settings(gates_policy="ci_only")
-        self.assertEqual((self.load().gates, self.load().policy), ({}, "ci_only"))
-        self.local_settings(high_risk_paths=["src/**"])
-        self.assertEqual((sorted(self.load().gates), self.load().high_risk_paths), (["make-test"], ["src/**"]))
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "high_risk_paths": ["db/**"]})})
-        self.assertEqual((sorted(self.load().gates), self.load().high_risk_paths), (["make-test"], ["db/**", "src/**"]))
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": UNIT}})})
-        self.assertEqual((sorted(self.load().gates), self.load().local), (["unit"], frozenset()))
+    def test_only_the_root_counts(self):
+        self.on_target({"Makefile": None, "app/build.gradle.kts": "", "app/gradlew": "#!/bin/sh\n", "lib/pom.xml": "<project/>\n"})
+        self.assertEqual(self.load().gates, {})
+
+    def test_only_when_the_target_declares_none(self):
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "high_risk_paths": ["db/**"], "require_architect_for": {"min_modules": 3}})})
+        found = self.load()
+        self.assertEqual((sorted(found.gates), found.high_risk_paths, found.require_architect_for), (["make-test"], ["db/**"], {"min_modules": 3}))
+        self.assertTrue(found.oid.startswith("auto:"), "the gates are not those of the file")
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {}})})
+        self.assertEqual(sorted(self.load().gates), ["make-test"])
+        self.on_target({"Makefile": None})
+        self.assertEqual(self.load(), (self.git("rev-parse", "refs/remotes/origin/main:.cofleet.json"), {}, [], None))
+
+    def test_the_target_overrides_whatever_its_files_speak_for(self):
+        self.on_target({"build.gradle.kts": "", "pom.xml": "<project/>\n", ".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": UNIT}})})
+        self.assertEqual(self.load(), (self.git("rev-parse", "refs/remotes/origin/main:.cofleet.json"), {"unit": whole(UNIT)}, [], None))
 
 
-class Load(RepoCase):
-    base_files = dict(RepoCase.base_files, **{".cofleet.json": json.dumps({
+class Wrappers(TargetCase):
+    """Whether the wrapper of a build tool can be started, as git has written that down for the target."""
+
+    def wrapper(self, name, mode):
+        """The target has this file now, with these rights."""
+        self.git("checkout", "-q", "--detach", "refs/remotes/origin/main")
+        self.put(os.path.join(self.repo, name), "#!/bin/sh\n", mode)
+        self.commit(name)
+        self.publish()
+        self.git("checkout", "-q", "feat/x")
+
+    def test_each_by_its_rights(self):
+        for marker, gate_id, wrapper, program in (("build.gradle.kts", "gradle-test", "gradlew", "gradle"), ("pom.xml", "maven-test", "mvnw", "mvn")):
+            self.on_target({marker: "\n"})
+            self.assertEqual(self.argvs(), {gate_id: [program, "test"]}, "there is no wrapper")
+            usual = self.load().oid
+            self.wrapper(wrapper, 0o644)
+            self.assertEqual((self.argvs(), self.load().oid), ({gate_id: [program, "test"]}, usual), "nobody can start it")
+            self.wrapper(wrapper, 0o755)
+            self.assertEqual(self.argvs(), {gate_id: ["./" + wrapper, "test"]})
+            self.assertNotEqual(self.load().oid, usual, "another command, so what ran before is over")
+            self.assertEqual(self.load().gates, {gate_id: whole({"argv": ["./" + wrapper, "test"]})})
+            self.on_target({marker: None})
+
+    def test_a_link_is_no_wrapper(self):
+        """Where it leads is another matter, and it may be out of the repository."""
+        self.git("checkout", "-q", "--detach", "refs/remotes/origin/main")
+        os.symlink("/bin/sh", os.path.join(self.repo, "gradlew"))
+        self.commit("link", {"settings.gradle": ""})
+        self.publish()
+        self.git("checkout", "-q", "feat/x")
+        self.assertEqual(self.argvs(), {"gradle-test": ["gradle", "test"]})
+
+    def test_the_rights_that_the_change_gives_it_count_for_nothing(self):
+        self.on_target({"build.gradle": ""})
+        self.wrapper("gradlew", 0o644)
+        self.git("rebase", "-q", "refs/remotes/origin/main")
+        os.chmod(os.path.join(self.repo, "gradlew"), 0o755)
+        self.commit("mine")
+        self.assertEqual(self.argvs(), {"gradle-test": ["gradle", "test"]})
+
+
+class Load(TargetCase):
+    """What the target declares, and nothing beside it."""
+
+    base_files = dict(RepoCase.base_files, **{"Makefile": "test:\n\ttrue\n", ".cofleet.json": json.dumps({
         "schema_version": 1, "gates": {"unit": UNIT}, "high_risk_paths": ["db/**"], "require_architect_for": {"min_modules": 3}})})
 
-    def load(self, repo_id=REPO_ID):
-        return repos.load(self.repo, self.git("rev-parse", "refs/remotes/origin/main"), repo_id)
-
-    def declared(self):
-        return config.load_repo_config(gitio.base_file(self.repo, "refs/remotes/origin/main", config.REPO_CONFIG))
-
-    def test_without_the_file_and_without_an_entry(self):
-        declared = self.declared()
-        as_before = (declared.oid, {"unit": whole(UNIT)}, frozenset(), (), ["db/**"], None, {"min_modules": 3})
-        self.assertEqual(self.load(), as_before)
-        self.local_settings("git.example.com/team/other", gates={"more": OTHER}, gates_policy="ci_only")
-        self.assertEqual(self.load(), as_before, "that is about another repository")
-        self.local_settings()
-        self.assertEqual(self.load(), as_before)
-
-    def test_what_the_user_has_set(self):
-        self.assertEqual(self.local_settings(gates={"more": OTHER, "unit": OTHER}, high_risk_paths=["pay/**"], gates_policy="ci_only"), repos.place())
+    def test_it_is_what_the_file_of_the_target_says(self):
         found = self.load()
-        self.assertEqual(found.gates, {"unit": whole(UNIT), "more": whole(OTHER)})
-        self.assertEqual((found.local, found.shadowed, found.high_risk_paths, found.policy, found.require_architect_for),
-                         (frozenset(("more",)), ("unit",), ["db/**", "pay/**"], "ci_only", {"min_modules": 3}))
+        self.assertEqual(found, config.load_repo_config(gitio.base_file(self.repo, "refs/remotes/origin/main", config.REPO_CONFIG)))
+        self.assertEqual(found, (self.git("rev-parse", "refs/remotes/origin/main:.cofleet.json"), {"unit": whole(UNIT)}, ["db/**"], {"min_modules": 3}))
 
     def test_the_change_itself_has_no_say(self):
-        self.commit("weaken", {".cofleet.json": '{"schema_version":1}'})
-        self.local_settings(gates={"unit": {"argv": ["true"]}})
-        self.assertEqual((self.load().gates, self.load().shadowed), ({"unit": whole(UNIT)}, ("unit",)))
+        before = self.load()
+        self.commit("weaken", {".cofleet.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'})
+        self.assertEqual(self.load(), before)
+        self.commit("drop", {".cofleet.json": None})
+        self.assertEqual(self.load(), before)
 
     def test_a_file_that_is_wrong_is_never_taken_for_none(self):
-        def entry(**own):
-            return json.dumps({"schema_version": 1, "repos": {REPO_ID: own}})
+        """Its gates and its paths of high risk would be gone, and a test that the Makefile speaks for would stand in for them."""
+        for text in ("", "{", "{}", json.dumps({"schema_version": 1, "gates": {"unit": {}}}), json.dumps({"schema_version": 1, "gates_policy": "none"})):
+            self.on_target({".cofleet.json": text})
+            self.assertIn(".cofleet.json", str(self.assertRaisesCode("repo_config_invalid", self.load)), text)
 
-        for text in (
-            "", "{", "[]", "{}", '{"schema_version":1}', '{"schema_version":2,"repos":{}}', '{"schema_version":1,"repos":[]}',
-            '{"schema_version":1,"repos":{},"more":1}', '{"schema_version":1,"repos":{},"repos":{}}',
-            '{"schema_version":1,"repos":{"Git.example.com/team/app":{}}}', '{"schema_version":1,"repos":{"app":{}}}',
-            entry(more=1), entry(gates_policy="none"), entry(gates_policy=None), entry(require_architect_for={"min_modules": 3}),
-            entry(high_risk_paths="db/**"), entry(high_risk_paths=[""]), entry(gates={"A b": UNIT}), entry(gates={"unit": {}}),
-            entry(gates={"unit": {"argv": []}}), entry(gates={"unit": {"argv": "npm test"}}), entry(gates={"unit": {"merged_argv": ["true"]}}),
-            entry(gates={"unit": dict(UNIT, timeout_sec=0)}), entry(gates={"unit": dict(UNIT, required_for="none")}),
-            entry(gates={"unit": dict(UNIT, more=1)}),
-        ):
-            path = self.put(repos.place(), text, 0o600)
-            error = self.assertRaisesCode("config_invalid", self.load)
-            self.assertIn(path, str(error), text)
-            self.assertRaisesCode("config_invalid", self.load, "git.example.com/team/other")
-
-    def test_a_file_that_somebody_else_could_have_written(self):
-        path = self.local_settings(gates={"more": OTHER})
-        for mode, fits in ((0o666, False), (0o620, False), (0o602, False), (0o644, True), (0o600, True)):
-            os.chmod(path, mode)
-            if fits:
-                self.assertIn("more", self.load().gates)
-            else:
-                self.assertRaisesCode("config_invalid", self.load)
-        with mock.patch.object(os, "getuid", lambda real=os.getuid(): real + 1):
-            self.assertRaisesCode("config_invalid", config._own_file, path)
-
-    def test_what_is_no_plain_file(self):
-        os.mkdir(repos.place())
-        self.assertRaisesCode("config_invalid", self.load)
-        os.rmdir(repos.place())
-        os.mkfifo(repos.place(), 0o600)
-        self.assertRaisesCode("config_invalid", self.load)
+    def test_a_link_in_its_place(self):
+        self.git("checkout", "-q", "--detach", "refs/remotes/origin/main")
+        os.unlink(os.path.join(self.repo, ".cofleet.json"))
+        os.symlink("README.md", os.path.join(self.repo, ".cofleet.json"))
+        self.commit("link")
+        self.publish()
+        self.assertRaisesCode("repo_config_invalid", self.load)
 
 
 if __name__ == "__main__":

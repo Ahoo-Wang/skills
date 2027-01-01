@@ -486,7 +486,7 @@ def _timeout_tips(by_kind: dict) -> list:
     """What helps depends on what ran out of time."""
     tips = []
     if "gate" in by_kind:
-        tips.append("Raise gate timeout_sec in .cofleet.json / repos.json (or pass `cofleet.py gate --timeout SEC`) and limit "
+        tips.append("Raise gate timeout_sec in .cofleet.json (or pass `cofleet.py gate --timeout SEC`) and limit "
                     "concurrent heavy builds/reviews on the host.")
     if "implement" in by_kind:
         tips.append("Split oversized implement slices or use `cofleet.py implement --continue-run` for legitimate 60m+ tasks.")

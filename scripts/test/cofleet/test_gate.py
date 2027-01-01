@@ -556,8 +556,8 @@ class Wipe(TempCase):
         self.assertEqual(out.getvalue(), ("cofleet: warning: could not remove temporary directory %s\n" % folder) * 2)
 
 
-class OfTheUser(RepoCase):
-    """Gates of repos.json, on a change of high risk onto a target that declares none."""
+class OfTheTarget(RepoCase):
+    """A change of high risk onto a target that declares no gate at first, and whose files speak for none. Then it declares one."""
 
     base_files = dict(RepoCase.base_files, **{"gate.sh": "echo at head\n", "merged.sh": "echo merged\n"})
     change = {".github/workflows/ci.yml": "on: push\n"}
@@ -571,94 +571,96 @@ class OfTheUser(RepoCase):
     def last(self):
         return self.receipts().of("gate")[-1]["body"]
 
+    def target_declares(self, gates):
+        """Only the target has this, and the change stays where it began."""
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": gates})})
+
+    def declare(self, gates):
+        """The same, and the change is rebased onto it, so that the merge with the target is the very tree of HEAD."""
+        self.target_declares(gates)
+        self.git("rebase", "-q", "refs/remotes/origin/main")
+
     def test_from_no_gate_at_all_to_one_that_passed(self):
         text = self.held()
         self.assertIn("no_base_gates", text)
-        self.assertIn('~/.config/cofleet/repos.json under "%s"' % REPO_ID, text)
-        self.local_settings(gates={"unit": self.unit})
+        self.assertIn("declare some in .cofleet.json on the target branch", text)
+        self.assertLess(text.index(".cofleet.json"), text.index("waive --hold gates_missing --gate '*'"))
+        self.declare({"unit": self.unit})
         self.assertEqual(self.held(), "unit: it did not run on this tree")
         ran = self.ok("gate", "--id", "unit")
         self.assertNotIn("satisfies no gate", ran.err)
         body = self.last()
-        self.assertEqual((body["authority"], body["argv"], body["timeout_sec"], body["outcome"]), ("ad_hoc", ["sh", "gate.sh"], 1800, "passed"))
-        self.assertRegex(body["config_oid"], r"\Auser:[0-9a-f]{64}\Z")
+        self.assertEqual((body["authority"], body["argv"], body["timeout_sec"], body["outcome"]), ("base_config", ["sh", "gate.sh"], 1800, "passed"))
+        self.assertEqual(body["config_oid"], self.git("rev-parse", "refs/remotes/origin/main:.cofleet.json"))
         self.assertIsNone(self.held())
         found = self.ok("verify", "--json", code=20).result()
-        self.assertEqual((found["gate_sources"], found["shadowed_gates"], found["gates_policy"]), ({"unit": "local"}, [], None))
-        self.assertIn("\ngates:  unit (local)\n", self.ok("verify", code=20).out)
+        self.assertEqual((found["risk"], found["gate_sources"]), ("high", {"unit": "repo"}))
+        self.assertFalse({"shadowed_gates", "gates_policy"} & set(found))
+        self.assertFalse([note for note in found["notes"] if note.startswith(("no_gates_declared", "gates_discovered"))])
+        self.assertIn("\ngates:  unit (repo)\n", self.ok("verify", code=20).out)
         holds = self.ok("status", "--json").result()["worktrees"][0]["holds"]
         self.assertNotIn("gates_missing", [hold["code"] for hold in holds], "whoever asks gets the same answer")
 
+    def test_what_lies_on_this_computer_has_no_say(self):
+        """A repos.json that is left from before: it is neither read nor missed, whatever it says."""
+        own = {"gates": {"mine": {"argv": ["true"]}}, "gates_policy": "ci_only"}
+        for text in (json.dumps({"schema_version": 1, "repos": {REPO_ID: own}}), "{"):
+            self.put(os.path.join(self.config, "repos.json"), text, 0o600)
+            self.assertIn("no_base_gates", self.held())
+            self.assertIn("declares no gate mine; known: none", self.ok("gate", "--id", "mine", code=64).err)
+        self.declare({"unit": self.unit})
+        self.assertEqual(self.held(), "unit: it did not run on this tree")
+
     def test_another_command_under_its_name_proves_nothing(self):
-        self.local_settings(gates={"unit": self.unit})
+        self.declare({"unit": self.unit})
         self.assertIn("satisfies no gate", self.ok("gate", "--id", "unit", "--", "true").err)
+        self.assertEqual(self.last()["authority"], "ad_hoc")
         self.assertEqual(self.held(), "unit: it did not run on this tree")
         self.assertNotIn("satisfies no gate", self.ok("gate", "--id", "unit", "--", "sh", "gate.sh").err)
         self.assertIsNone(self.held())
-        self.assertEqual(self.ok("gate", "--id", "none", code=64).error, "usage")
+        ran = self.ok("gate", "--id", "none", code=64)
+        self.assertEqual(ran.error, "usage")
+        self.assertIn("refs/remotes/origin/main declares no gate none; known: unit\n", ran.err)
 
-    def test_whoever_edits_the_file_has_to_run_them_again(self):
-        self.local_settings(gates={"unit": self.unit})
-        self.ok("gate", "--id", "unit")
+    def test_when_the_target_declares_them_anew_they_have_to_run_again(self):
+        """The tree of the change is the same all along. What its run was worth goes by the file that the target has."""
+        self.target_declares({"unit": self.unit})
+        self.ok("gate", "--id", "unit", "--merged")
+        self.assertIsNone(self.held())
         for gates in ({"unit": dict(self.unit, timeout_sec=60)}, {"unit": self.unit, "more": dict(self.unit, required_for="high")}):
-            self.local_settings(gates=gates)
+            self.target_declares(gates)
             self.assertIn("unit: it did not run on this tree", self.held())
-        self.local_settings(gates={"unit": self.unit}, high_risk_paths=["src/**"])
-        self.assertIsNone(self.held(), "with the same gates as before it counts again")
+        self.target_declares({"unit": self.unit})
+        self.ok("gate", "--id", "unit")
+        self.assertEqual(self.held(), "unit: the target has moved; run it with --merged", "on HEAD alone it says too little")
+        self.ok("gate", "--id", "unit", "--merged")
+        self.assertIsNone(self.held())
 
     def test_one_that_is_for_other_files(self):
-        self.local_settings(gates={"unit": dict(self.unit, paths=["src/**"])})
+        self.declare({"unit": dict(self.unit, paths=["src/**"])})
         self.assertIn("no changed file is in the `paths` of a declared gate (unit)", self.held())
-        self.local_settings(gates={"unit": dict(self.unit, paths=[".github/**"])})
+        self.declare({"unit": dict(self.unit, paths=[".github/**"])})
         self.assertEqual(self.held(), "unit: it did not run on this tree")
         self.ok("gate")
         self.assertIsNone(self.held())
 
     def test_on_the_merge(self):
+        self.declare({"unit": self.unit})
         self.on_target({"target.txt": "from the target\n"})
-        self.local_settings(gates={"unit": self.unit})
         self.ok("gate", "--id", "unit")
         self.assertIn("run it with --merged", self.held())
         self.ok("gate", "--id", "unit", "--merged")
-        self.assertEqual((self.last()["authority"], self.last()["argv"], self.last()["scope"]), ("ad_hoc", ["sh", "merged.sh"], "merged"))
-        self.assertIsNone(self.held())
-
-    def test_the_target_comes_first(self):
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["sh", "gate.sh"]}}})})
-        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
-        self.commit("change", self.change)
-        self.ok("gate", "--id", "unit")
-        self.local_settings(gates={"unit": {"argv": ["true"]}})
-        self.assertIsNone(self.held(), "a gate that does not count voids nothing")
-        self.ok("gate", "--id", "unit")
-        self.assertEqual((self.last()["authority"], self.last()["argv"]), ("base_config", ["sh", "gate.sh"]))
-        self.assertEqual(self.last()["config_oid"], self.git("rev-parse", "refs/remotes/origin/main:.cofleet.json"))
-        ran = self.ok("verify", code=20)
-        self.assertIn("\ngates:  unit (repo)\n", ran.out)
-        self.assertIn("\nnote:   local gate shadowed: unit\n", ran.out)
-        found = self.ok("verify", "--json", code=20).result()
-        self.assertEqual((found["gate_sources"], found["shadowed_gates"]), ({"unit": "repo"}, ["unit"]))
-        self.assertEqual(found["notes"][-1], "local gate shadowed: unit")
-
-    def test_what_is_left_to_ci(self):
-        self.local_settings(gates_policy="ci_only")
-        self.assertIsNone(self.held())
-        found = self.ok("verify", "--json", code=20).result()
-        self.assertEqual((found["risk"], found["gates_policy"], found["notes"][-1]), ("high", "ci_only", "gates_policy: ci_only"))
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
-        self.assertIn("unit: it did not run", self.held(), "what the target wants is still wanted")
-        self.ok("gate", "--id", "unit", "--merged")
-        self.assertEqual(self.last()["authority"], "base_config")
+        self.assertEqual((self.last()["authority"], self.last()["argv"], self.last()["scope"]), ("base_config", ["sh", "merged.sh"], "merged"))
         self.assertIsNone(self.held())
 
     def test_without_a_name(self):
-        """What the user declares is run as well. When nobody declares any there is nothing to run, and that is no pass."""
+        """What the target declares is run. When it declares none and its files speak for none there is nothing to run, and that is no pass."""
         ran = self.ok("gate", code=20)
         self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("gates_missing", "held", None))
         self.assertEqual(self.receipts().receipts, [])
-        self.local_settings(gates={"unit": self.unit})
+        self.declare({"unit": self.unit})
         self.assertEqual(self.ok("gate").done["outcome"], "passed")
-        self.assertEqual([self.last()[key] for key in ("gate_id", "authority", "scope", "argv")], ["unit", "ad_hoc", "head", ["sh", "gate.sh"]])
+        self.assertEqual([self.last()[key] for key in ("gate_id", "authority", "scope", "argv")], ["unit", "base_config", "head", ["sh", "gate.sh"]])
         self.assertIsNone(self.held())
         self.on_target({"target.txt": "from the target\n"})
         self.assertIn("run it with --merged", self.held())
@@ -673,26 +675,24 @@ class OfTheUser(RepoCase):
             done = self.ok("gate").done
             self.assertEqual((done["outcome"], done["receipt"], self.receipts().of("gate")), ("ok", None, []), why)
 
-        self.local_settings(gates_policy="ci_only")
-        nothing("it is left to CI")
-        self.local_settings()
         self.confirmed("waive", "--hold", "gates_missing", "--gate", "*", "--reason", REASON)
         nothing("the user has let it go")
         self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
         self.commit("routine", {"src/app.py": "def one():\n    return 2\n"})
         nothing("no gate is declared, and the risk wants none")
 
-    def test_a_path_that_the_user_calls_risky(self):
+    def test_a_path_that_the_target_calls_risky(self):
         self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
         self.commit("routine", {"src/app.py": "def one():\n    return 2\n"})
         self.assertIn("\nnote:   no_gates_declared\n", self.ok("verify", code=20).out)
         self.assertIsNone(self.held())
-        self.local_settings(high_risk_paths=["src/**"])
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "high_risk_paths": ["src/**"]})})
         self.assertIn("no_base_gates", self.held())
+        self.assertEqual(self.ok("gate", code=20).error, "gates_missing")
 
 
 class Discovered(RepoCase):
-    """A target that declares no gate, and neither does the user. Then its own files say how it is tested."""
+    """A target that declares no gate. Then its own files say how it is tested."""
 
     base_files = dict(RepoCase.base_files, **{"Makefile": "test:\n\tsh check.sh\n", "check.sh": "echo checked; grep -q 'return 2' src/app.py\n"})
 
@@ -723,15 +723,39 @@ class Discovered(RepoCase):
         self.assertEqual(self.ok("gate", code=20).error, "gate_failed")
         self.assertEqual(self.verified()[1], ["review_missing", "gates_missing"])
 
-    def test_what_the_user_or_the_target_declares_takes_its_place(self):
-        self.local_settings(gates={"unit": {"argv": ["true"]}})
-        self.assertEqual(self.verified()[0]["gate_sources"], {"unit": "local"})
-        self.local_settings(gates_policy="ci_only")
-        found, codes = self.verified()
-        self.assertEqual((found["gate_sources"], codes), ({}, ["review_missing"]))
-        self.local_settings()
+    def test_another_command_under_its_name_proves_nothing(self):
+        """Its runs are ad hoc ones too, and still only the command that was found counts."""
+        self.assertIn("satisfies no gate", self.ok("gate", "--id", "make-test", "--", "true").err)
+        self.assertEqual(self.verified()[1], ["review_missing", "gates_missing"])
+        self.assertNotIn("satisfies no gate", self.ok("gate", "--id", "make-test", "--", "make", "test").err)
+        self.assertEqual(self.verified()[1], ["review_missing"])
+
+    def test_what_the_target_declares_takes_its_place(self):
+        self.ok("gate")
+        self.assertEqual(self.verified()[1], ["review_missing"])
         self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
-        self.assertEqual(self.verified()[0]["gate_sources"], {"unit": "repo"})
+        found, codes = self.verified()
+        self.assertEqual((found["gate_sources"], codes), ({"unit": "repo"}, ["review_missing", "gates_missing"]), "what ran before is for another gate")
+        self.assertFalse([note for note in found["notes"] if note.startswith("gates_discovered")])
+        self.ok("gate")
+        self.assertEqual(self.receipts().of("gate")[-1]["body"]["authority"], "base_config")
+        self.assertEqual(self.verified()[1], ["review_missing"])
+
+    def test_on_high_risk_too(self):
+        """Nothing has to be declared for it. Once the target has moved it runs on the merge, as any other gate does."""
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        held = ["review_missing", "second_family_missing"]
+        found, codes = self.verified()
+        self.assertEqual((found["risk"], codes), ("high", [*held, "gates_missing"]))
+        self.assertNotIn("no_base_gates", found["holds"][-1]["text"])
+        self.ok("gate")
+        self.assertEqual(self.verified()[1], held)
+        self.on_target({"target.txt": "from the target\n"})
+        self.assertEqual(self.verified()[1], [*held, "gates_missing"])
+        self.ok("gate")
+        body = self.receipts().of("gate")[-1]["body"]
+        self.assertEqual((body["authority"], body["scope"], body["argv"]), ("ad_hoc", "merged", ["make", "test"]))
+        self.assertEqual(self.verified()[1], held)
 
     def test_a_change_of_how_it_is_tested_is_of_high_risk(self):
         """The command is that of the target, and what it does there is up to the files of the change. So two others have to look."""
@@ -740,11 +764,44 @@ class Discovered(RepoCase):
         self.assertEqual((found["risk"], found["reasons"], found["gate_sources"]), ("high", ["build: Makefile"], {"make-test": "auto"}))
 
 
+class Wrapped(RepoCase):
+    """A target that is built by Gradle, with the wrapper that it brings along."""
+
+    base_files = dict(RepoCase.base_files, **{
+        "build.gradle.kts": "plugins {}\n", "gradlew": "#!/bin/sh\necho \"gradlew $*\"\ngrep -q 'return 2' src/app.py\n"})
+
+    def setUp(self):
+        super().setUp()
+        self.git("checkout", "-q", "main")
+        os.chmod(os.path.join(self.repo, "gradlew"), 0o755)
+        self.commit("it can be started")
+        self.publish()
+        self.git("checkout", "-q", "feat/x")
+        self.git("rebase", "-q", "main")
+
+    def test_the_wrapper_is_what_runs(self):
+        for args, scope in (((), "head"), (("--id", "gradle-test", "--merged"), "merged")):
+            ran = self.ok("gate", *args)
+            self.assertIn("| gradlew test\n", ran.err)
+            body = self.receipts().of("gate")[-1]["body"]
+            self.assertEqual([body[key] for key in ("gate_id", "authority", "scope", "argv", "outcome")],
+                             ["gradle-test", "ad_hoc", scope, ["./gradlew", "test"], "passed"])
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual((found["gate_sources"], [hold["code"] for hold in found["holds"]]), ({"gradle-test": "auto"}, ["review_missing"]))
+
+    def test_one_that_fails_holds_the_change(self):
+        self.commit("break", {"src/app.py": "def one():\n    return 3\n"})
+        self.assertEqual(self.ok("gate", code=20).error, "gate_failed")
+        self.assertIn("gate gradle-test", self.ok("gate", code=20).err)
+        self.assertIn("gates_missing: gradle-test: its last run on the head tree ended with failed", self.ok("verify", code=20).out)
+
+
 class OnlyOnHead(RepoCase):
     """The change brings a way to be tested along, and the target has none."""
 
     def test_it_is_not_asked_how_it_wants_to_be_tested(self):
-        self.commit("tests", {"Makefile": "test:\n\ttrue\n", "package.json": '{"scripts":{"test":"true"}}', "pytest.ini": "[pytest]\n"})
+        self.commit("tests", {"Makefile": "test:\n\ttrue\n", "package.json": '{"scripts":{"test":"true"}}', "pytest.ini": "[pytest]\n",
+                              "build.gradle": "", "pom.xml": "<project/>\n"})
         found = self.ok("verify", "--json", code=20).result()
         self.assertEqual((found["risk"], found["gate_sources"], found["notes"][-1]), ("high", {}, "no_gates_declared"))
         self.assertIn("no_base_gates", next(hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"))

@@ -194,7 +194,7 @@ describe("cofleet: its files", () => {
       for (const [key, value] of Object.entries(schema)) closed(value, `${where}.${key}`);
     };
     assert.deepEqual(fs.readdirSync(path.join(CLI, "schemas")).sort(),
-      ["config", "contract", "outcome", "plan", "receipt", "repo-config", "report", "repos", "shipped"].map((name) => `${name}.schema.json`));
+      ["config", "contract", "outcome", "plan", "receipt", "repo-config", "report", "shipped"].map((name) => `${name}.schema.json`));
     for (const name of fs.readdirSync(path.join(CLI, "schemas"))) closed(JSON.parse(read(`cli/schemas/${name}`)), name);
 
     const { properties } = JSON.parse(read("cli/schemas/report.schema.json"));

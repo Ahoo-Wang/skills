@@ -139,10 +139,6 @@ class TempCase(unittest.TestCase):
         value["backends"]["claude"].update(claude)
         return self.put(os.path.join(self.config, "config.json"), json.dumps(value), 0o600)
 
-    def local_settings(self, repo_id=REPO_ID, **own):
-        """What the user has set for one repository on this computer: gates, high_risk_paths, gates_policy."""
-        return self.put(os.path.join(self.config, "repos.json"), json.dumps({"schema_version": 1, "repos": {repo_id: own}}), 0o600)
-
     def assertRaisesCode(self, code, call, *args, **options):
         from cofleet.base import SwarmError
         with self.assertRaises(SwarmError) as caught:

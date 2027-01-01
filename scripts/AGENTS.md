@@ -98,11 +98,12 @@ fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
    `redesign_required`; not having run tests is `material: false`. At the 3rd
    fix for the same root cause, remove the premise.
    Gates run before speed (`target v2` unified workflow; live
-   `multi-lane-swarm` runs blind reviews and gates in parallel, while other live skills allow different gate/review
-   orders and local gates depend on target-branch and repo gate config, with
-   `ci_only` allowing high-risk local verification when no gates are declared):
-   targeted checks before commit, then parallel blind reviews + full/merged
-   gates, then one consolidated `implement` pass.
+   `multi-lane-swarm` runs blind reviews and gates in parallel, while other live
+   skills allow different gate/review orders; the gates are those that
+   `.cofleet.json` of the target branch declares or, when it declares none, the
+   usual test commands found by the root files of that branch, and nothing set on
+   a computer adds or drops one): targeted checks before commit, then parallel
+   blind reviews + full/merged gates, then one consolidated `implement` pass.
 3. **In-flight self-correction & 3-party consensus before human escalation:**
    Verify after `implement` before another `implement` (workflow discipline);
    live CLI enforces `rework_cap` at 4 distinct trees with blocking findings
@@ -116,8 +117,8 @@ fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
    on the same tree, or the user waives it. **Ask the user only when**
    (`target v2`; live CLI still requires confirmation for waivers such as
    `rework_cap`, and live skills also ask the user to choose an `architect`
-   design, configure local gates, and approve low-quota model switches) the
-   3-model team still disagrees after examining evidence, when
+   design, agree to gates in `.cofleet.json`, and approve low-quota model
+   switches) the 3-model team still disagrees after examining evidence, when
    product/goal/contract trade-offs require owner judgment, or when an
    irreversible redline cannot be auto-fixed.
 4. **Stateless Coordinator & vertical one-lane-per-PR `/swarm` factory:** The

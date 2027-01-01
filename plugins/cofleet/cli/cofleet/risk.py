@@ -31,7 +31,8 @@ RULES = (
         r"(?:\A|/)(?:package\.json|pnpm-workspace\.yaml|pom\.xml|cargo\.toml|pyproject\.toml|go\.mod|libs\.versions\.toml"
         r"|(?:gnu)?makefile|(?:build|settings)\.gradle(?:\.kts)?|dockerfile(?:\.[\w-]+)?|[\w.-]+\.dockerfile|containerfile"
         r"|(?:docker-)?compose[\w.-]*\.ya?ml|setup\.(?:py|cfg)|cmakelists\.txt|build\.(?:rs|sbt)|gemfile|composer\.json"
-        r"|[^/]+\.csproj|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt|\.?pytest\.ini|tox\.ini)\Z",
+        r"|[^/]+\.csproj|gradlew(?:\.bat)?|mvnw(?:\.cmd)?|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt"
+        r"|\.?pytest\.ini|tox\.ini)\Z", r"(?:\A|/)(?:gradle|\.mvn)/wrapper/.+",
     )),
     ("deps_lock", _any(
         r"\.lock\Z", r"(?:\A|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|gradle\.lockfile)\Z",

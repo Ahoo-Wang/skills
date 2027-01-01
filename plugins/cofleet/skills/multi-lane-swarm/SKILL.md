@@ -103,8 +103,8 @@ dispatch from it. Split anew only when hotspots collide.
    `>= 80%` used, quota for all planned lanes). Serialize on hotspot overlap, unfrozen design spikes, full host slots, or
    low quota (if quota fits only one lane, finish it to `shipped` instead of leaving half-finished branches).
 5. **Settle gates once per repository:** where the base declares none, the CLI takes the usual test command of the base. When
-   that does not do, show the user an entry for [`repos.json`](../cross-review/references/workflow.md#gates-of-this-computer),
-   and never write it without their yes. Nothing else has to be set up.
+   that does not do, propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates) to the user in a PR of
+   its own, and land it on the target branch before the lanes that need it. Nothing else has to be set up.
 
 ## 4. Leases, channels, and resource caps
 

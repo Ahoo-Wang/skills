@@ -235,10 +235,9 @@ To rethink the approach:
 ## Gates
 
 A gate is a command that the **target branch** declares in `.cofleet.json`. What the change itself writes into that file
-counts only once it is merged. Besides, the user can declare gates for this computer alone, in
-`~/.config/cofleet/repos.json`: [how, and what you must not do there](./references/workflow.md#gates-of-this-computer).
-When neither declares any, the CLI takes the usual test command of the files that the target branch has, such as `npm test`:
-[Gates that nobody declares](./references/workflow.md#gates-that-nobody-declares).
+counts only once it is merged. When the target declares none, the CLI takes the usual test command of the files that the
+target branch has, such as `npm test`, `./gradlew test` or `./mvnw test`:
+[Gates that nobody declares](./references/workflow.md#gates-that-nobody-declares). Nothing has to be set on this computer.
 
 ```bash
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py gate
@@ -286,13 +285,13 @@ follows `cofleet.py` (fill in `<…>`); `optional` may be skipped. `ready_to_shi
 | `review_missing` | Run a blind review of this very tree, on `routine` risk by a family that wrote none of it. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
 | `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is. At its end stand the ids of the approvals that leave it open, `r-…` |
-| `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared, or none is for this change by its `paths`: show the user an entry for [`repos.json`](./references/workflow.md#gates-of-this-computer), or let them waive it with `--gate '*'` |
+| `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared and none was found, or none is for this change by its `paths`: propose one in [`.cofleet.json`](./references/workflow.md#declare-the-gates) on the target branch, or let the user waive it with `waive --hold gates_missing --gate '*'` |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
 | `rework_cap` | Four states of this work had blocking findings, or more after a redesign. [When mending does not end](#when-mending-does-not-end) |
 
-Behind each gate stands whose it is: `repo`, `local`, or `auto` when nobody declares it. A note holds nothing. But when no gate is listed, and the notes say
-`no_gates_declared` or `gates_policy: ci_only`, nothing was tested on this computer: say so when you report that the change
-is ready.
+Behind each gate stands where it comes from: `repo` when the target declares it, or `auto` when its files speak for it. A note
+holds nothing. But when no gate is listed, and the notes say `no_gates_declared`, nothing was tested on this computer: say so
+when you report that the change is ready.
 
 `main-broken arm --reason "…"` tells everybody who works in this repository on this computer that the target is broken,
 and `main-broken clear --reason "…"` takes it back.
@@ -326,8 +325,8 @@ too, and ask again. The waiver is for the gaps of these approvals alone: another
 - Never run `waive` for a hold that you can mend, and never word the reason so that it hides something.
 - Never work around `confirmation_required`, and never type the answer of the user.
 - Never edit, delete or write a receipt or the report of a critic.
-- Never write or change `~/.config/cofleet/repos.json` without showing the user the exact entry or command first, and
-  having their yes. A gate `true` or `ci_only` in it lets a change through that nothing has tested.
+- Never declare a gate in `.cofleet.json` that tests nothing, such as `true`, and never weaken one there to get a change
+  through. Show the user what you propose for that file: it says what counts as tested for everybody.
 - Never tell a reviewer who wrote the change, what you think of it, or that it "only needs a quick look".
 - Never repeat a review of the same tree until one approves. Open findings stay, and the runs are counted. A dispute is one
   round, and never a way to have a real defect voted down.

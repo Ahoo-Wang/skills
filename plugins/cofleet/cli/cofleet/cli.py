@@ -219,12 +219,12 @@ def _gate(args) -> tuple:
 def _verify(args) -> tuple:
     place = _look(_place(args.worktree), args)
     now, found, subject = place.situation, policy.evaluate(place.situation), place.subject.data
-    own, steps = "auto" if (now.config_oid or "").startswith("auto:") else "local", policy.next_actions(now, found)
-    sources = {name: own if name in now.local_gates else "repo" for name in now.gates}
+    source, steps = "auto" if (now.config_oid or "").startswith("auto:") else "repo", policy.next_actions(now, found)
+    sources = {name: source for name in now.gates}
     result = {
         "head_sha": subject["head_sha"], "head_tree": subject["head_tree"], "target_ref": subject["target_ref"],
         "target_tip": subject["target_tip"], "risk": found.risk, "reasons": found.reasons, "notes": found.notes,
-        "gate_sources": sources, "shadowed_gates": list(now.shadowed_gates), "gates_policy": now.gates_policy,
+        "gate_sources": sources,
         "holds": [{"code": hold.code, "text": hold.text, "items": list(hold.items), "waivable": hold.code in policy.WAIVABLE} for hold in found.holds],
         "next_actions": steps,  # what follows from the holds; the exit code alone says whether the change may go
     }

@@ -159,12 +159,35 @@ class Files(TempCase):
                 self.assertIn(name, str(self.assertRaisesCode("usage", config.review_limits, claude, None, {name: value})), repr(value))
 
     def test_wrong_ones(self):
-        for value in ("{", "[]", json.dumps(dict(CONFIG, more=1)), json.dumps(dict(CONFIG, schema_version=2)), '{"schema_version":1,"schema_version":1}',
-                      '{"schema_version":1,"backends":{"claude":{"more":1}}}'):
-            self.put(os.path.join(self.config, "config.json"), value, 0o600)
-            self.assertRaisesCode("config_invalid", config.load_user_config)
-        os.chmod(self.settings(), 0o666)
+        """Never taken for none: the error names the file."""
+        for value in ("", "{", "[]", "{}", json.dumps(dict(CONFIG, more=1)), json.dumps(dict(CONFIG, schema_version=2)),
+                      '{"schema_version":1,"schema_version":1}', '{"schema_version":1,"backends":{"claude":{"more":1}}}'):
+            path = self.put(os.path.join(self.config, "config.json"), value, 0o600)
+            self.assertIn(path, str(self.assertRaisesCode("config_invalid", config.load_user_config)), value)
+
+    def test_a_file_that_somebody_else_could_have_written(self):
+        path = self.settings()
+        for mode, fits in ((0o666, False), (0o620, False), (0o602, False), (0o644, True), (0o600, True)):
+            os.chmod(path, mode)
+            if fits:
+                self.assertEqual(config.load_user_config()["claude"]["timeout_sec"], 60, oct(mode))
+            else:
+                self.assertIn(path, str(self.assertRaisesCode("config_invalid", config.load_user_config)), oct(mode))
+        with mock.patch.object(os, "getuid", lambda real=os.getuid(): real + 1):
+            self.assertRaisesCode("config_invalid", config._own_file, path)
+        with open(path, "rb") as handle:
+            self.assertEqual(config._own_file(path), handle.read())
+
+    def test_what_is_no_plain_file(self):
+        """A directory, and a pipe, which must not keep anybody waiting for who writes into it."""
+        path = os.path.join(self.config, "config.json")
+        self.assertIsNone(config._own_file(path), "there is none")
+        os.mkdir(path, 0o700)
         self.assertRaisesCode("config_invalid", config.load_user_config)
+        os.rmdir(path)
+        os.mkfifo(path, 0o600)
+        self.assertRaisesCode("config_invalid", config.load_user_config)
+        self.assertRaisesCode("config_invalid", config._own_file, path)
 
     def test_what_the_target_declares(self):
         self.assertEqual(config.load_repo_config(None), (None, {}, [], None))
@@ -184,9 +207,21 @@ class Files(TempCase):
         ):
             self.assertRaisesCode("repo_config_invalid", config.load_repo_config, ("oid", text))
 
-    def test_a_directory_in_the_place_of_the_settings(self):
-        os.mkdir(os.path.join(self.config, "config.json"))
-        self.assertRaisesCode("config_invalid", config.load_user_config)
+    def test_what_the_target_declares_wrongly_is_never_taken_for_nothing(self):
+        def given(**own):
+            return json.dumps(dict({"schema_version": 1}, **own))
+
+        unit = {"argv": ["npm", "test"]}
+        config.load_repo_config(("oid", given(gates={"unit": unit}, high_risk_paths=["db/**"]).encode()))
+        for text in (
+            "", "[]", '{"schema_version":2}', '{"schema_version":1,"schema_version":1}', given(more=1), given(gates_policy="ci_only"), given(repos={}),
+            given(gates=[]), given(high_risk_paths="db/**"), given(high_risk_paths=[""]), given(gates={"unit": {}}), given(gates={"unit": {"argv": []}}),
+            given(gates={"unit": {"merged_argv": ["true"]}}), given(gates={"unit": dict(unit, timeout_sec=0)}),
+            given(gates={"unit": dict(unit, required_for="none")}), given(gates={"unit": dict(unit, more=1)}),
+        ):
+            error = self.assertRaisesCode("repo_config_invalid", config.load_repo_config, ("oid", text.encode()))
+            self.assertEqual(error.exit, 78)
+            self.assertIn(".cofleet.json of the target branch", str(error), text)
 
     def test_broken_symlink_config_fails_closed(self):
         os.symlink(os.path.join(self.tmp, "missing-config.json"), os.path.join(self.config, "config.json"))

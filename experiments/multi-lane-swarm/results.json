@@ -82,5 +82,12 @@
     "change": "owner",
     "why": "Rename plugin from ahoo-swarm to cofleet (CoFleet): update CLI path (cofleet.py), plugin name, and config/state/env names. No behavioral rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "05cbbe1febc2",
+    "change": "owner",
+    "why": "Zero-config repository onboarding in multi-lane-swarm: update step 5 (Settle gates once per repository) to point directly to target-branch .cofleet.json instead of per-machine repos.json. Rule removed on purpose: suggesting an entry for ~/.config/cofleet/repos.json.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]
