@@ -58,7 +58,7 @@ class Review(RepoCase):
         self.assertIn("open_blocking: %s" % uid, self.ok("verify", code=20).out)
         self.assertEqual(self.ok(*REVIEW, "--delta", code=64).error, "nothing_to_recheck")
 
-        self.commit("fix", {"src/app.py": "def one():\n    return 3\n"}, amend=True, GIT_COMMITTER_DATE="2026-02-02T03:04:05Z")
+        self.commit("fix", {"src/app.py": "def one():\n    return 3\n" + "x = 1\n" * 10}, amend=True, GIT_COMMITTER_DATE="2026-02-02T03:04:05Z")
         self.fake_claude()
         self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
         self.assertIn("Prior", self.calls()[-1]["prompt"].title())

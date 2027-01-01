@@ -697,11 +697,12 @@ class Delta(unittest.TestCase):
         history.review(subject(2))
         self.assertEqual(self.held(history, later), [])
 
-    def test_a_routine_change_wants_a_blind_one_as_before(self):
+    def test_a_routine_change_wants_a_blind_one_after_more_than_a_small_fix(self):
         history, first, _ = self.without_host()
-        self.assertEqual(self.held(history, first, floor=("routine", []), about=subject(2)), ["review_missing", "second_family_missing"], "high was said")
+        self.assertEqual(self.held(history, first, 10, floor=("routine", []), about=subject(2)), ["review_missing", "second_family_missing"], "high was said")
         history, first, _ = self.without_host(anchor={"risk": "routine"})
-        self.assertEqual(self.held(history, first, floor=("routine", [])), ["review_missing"])
+        for lines, expected in ((10, []), (11, ["review_missing"]), (12, ["review_missing"])):
+            self.assertEqual(self.held(history, first, lines, floor=("routine", [])), expected, lines)
 
     def test_it_ends_the_hold_for_rework_too(self):
         history = History()
@@ -1033,6 +1034,126 @@ class SecondDelta(unittest.TestCase):
         with self.assertRaises(policy.SwarmError) as caught:
             prelaunch(situation(history, subject(2), **self.known(anchors, (0, 401), **off)), "cli", backend="claude")
         self.assertEqual(caught.exception.code, "independent_reviewer_unavailable")
+
+
+class RoutineDelta(unittest.TestCase):
+    """On routine risk one delta run approves a small fix alone, when its family wrote no part of the change and has looked at it blindly."""
+
+    def setUp(self):
+        self.history = History(is_strict=True)
+
+    def look(self, tree, family="claude", **more):
+        """A review by Claude Code, or by Codex."""
+        return self.history.review(subject(tree), **dict(SecondDelta.CODEX if family == "openai" else {}, **more))
+
+    def found(self, tree=1, family="claude", **more):
+        """A blind one that finds something."""
+        return self.look(tree, family, **dict({"outcome": "changes_requested", "findings": [finding()]}, **more))
+
+    def settle(self, *raised, family="claude", **more):
+        """A delta run on tree 2, by which all that these have found is fixed."""
+        uids = [entry["uid"] for review in raised for entry in review["body"]["finding_index"]]
+        return self.look(2, family, **dict({"mode": "delta", "dispositions": dict.fromkeys(uids, "fixed")}, **more))
+
+    def now(self, *anchors, lines=10, **more):
+        """Tree 2, so many lines after these blind reviews."""
+        spans = {review["body"]["family"]: (review["id"], lines) for review in anchors}
+        return situation(self.history, subject(2), **dict({"delta_spans": spans, "codex_enabled": True}, **more))
+
+    def held(self, *anchors, **more):
+        return [hold.code for hold in evaluate(self.now(*anchors, **more)).holds]
+
+    def test_one_clean_run_is_enough(self):
+        for family in ("claude", "openai"):
+            self.setUp()
+            first = self.found(family=family)
+            run = self.settle(first, family=family)
+            for lines, expected in ((0, []), (10, []), (11, ["review_missing"]), (400, ["review_missing"])):
+                self.assertEqual(self.held(first, lines=lines), expected, (family, lines))
+            line, found = policy.Lineage(self.now(first)), evaluate(self.now(first))
+            self.assertEqual((found.risk, line.votes("routine"), line.is_settled("routine")), ("routine", (run, None), True), family)
+            self.assertEqual(line.approvals(), [], "it stands for the vote, and is no blind approval")
+            self.assertIn("first_vote: delta run %s, 10 production lines after the blind review %s" % (run["body"]["run_id"], first["id"]), found.notes)
+
+    def test_nobody_approves_what_they_wrote(self):
+        first = self.found(authors=("claude",))
+        theirs = self.look(1, "openai", authors=("claude",))
+        self.settle(first, authors=("claude",))
+        self.assertEqual(self.held(first, theirs), ["review_missing"])
+        for alone in ({"host_family": None, "codex_enabled": False}, {"host_family": "claude", "codex_enabled": False}):
+            self.assertEqual(self.held(first, theirs, **alone), ["review_missing"], "also when nobody else can be asked")
+        run = self.settle(first, family="openai", authors=("claude",))
+        self.assertEqual(self.held(first, theirs), [])
+        self.assertEqual(policy.Lineage(self.now(first, theirs)).votes("routine"), (run, None))
+
+    def test_what_the_run_has_to_be(self):
+        for more, fits in (
+            ({}, True), ({"not_checked": (gap("the tone", material=False),)}, True), ({"not_checked": (gap("the schema"),)}, False),
+            ({"not_checkable": ("logo.png",)}, False), ({"unread": ("src/a.py",)}, False), ({"model": None}, False), ({"source": "host"}, False),
+            ({"read_evidence": "none"}, False), ({"reviewed_from": oid(900)}, False), ({"outcome": "changes_requested"}, False),
+            ({"outcome": "invalid"}, False), ({"mode": "guided"}, False), ({"is_dispute": True}, False),
+        ):
+            self.setUp()
+            first = self.found()
+            self.settle(first, **more)
+            self.assertEqual("review_missing" not in self.held(first), fits, more)
+
+    def test_what_it_builds_on(self):
+        first = self.found()
+        self.settle(first)
+        for why, spans in (("a binary file or a submodule has changed, so nobody can count it", {}), ("counted from another review", {"claude": ("r-" + "f" * 16, 1)}),
+                           ("counted for another family", {"openai": (first["id"], 1)})):
+            self.assertEqual(self.held(first, delta_spans=spans), ["review_missing"], why)
+        for more in ({"not_checked": (gap("the schema"),)}, {"reviewed_from": oid(900)}, {"source": "host"}, {"mode": "delta"}):
+            self.setUp()
+            first = self.found(**more)
+            self.settle(first)
+            self.assertIn("review_missing", self.held(first), more)
+
+    def test_after_a_redesign_somebody_has_to_look_blindly(self):
+        for outcome, is_held in (("changes_requested", False), ("redesign_required", True)):
+            self.setUp()
+            first = self.found()
+            other = self.history.review(subject(1), source="host", outcome=outcome, findings=[finding("R1")])
+            self.settle(first, other)
+            self.assertEqual("review_missing" in self.held(first), is_held, outcome)
+        self.look(2)
+        self.assertNotIn("review_missing", self.held(first))
+        self.setUp()
+        first = self.found(outcome="redesign_required")
+        self.settle(first)
+        self.assertEqual(self.held(first), ["review_missing"], "its own one, too")
+
+    def test_after_a_second_round_somebody_has_to_look_blindly(self):
+        both = self.found(1), self.found(3)
+        self.settle(*both)
+        self.assertEqual(self.held(both[1], lines=1), ["review_missing"])
+        self.look(2)
+        self.assertEqual(self.held(both[1], lines=1), [])
+
+    def test_it_hides_no_gap_of_a_blind_approval(self):
+        first = self.found()
+        self.settle(first)
+        theirs = self.look(2, "openai", not_checked=(gap("the schema"),))
+        self.assertEqual(self.held(first), ["coverage_gap"])
+        self.assertEqual(policy.Lineage(self.now(first)).votes("routine"), (theirs, None))
+
+    def test_who_is_asked_for_it(self):
+        """Once on a tree, and only while it can still give the vote."""
+        def asked(backend, *anchors, **more):
+            try:
+                return [row["uid"] for row in policy.to_recheck(self.now(*anchors, **more), "cli", backend)]
+            except policy.SwarmError as error:
+                self.assertEqual(error.code, "nothing_to_recheck")
+                return None
+
+        first = self.found(authors=("claude",))
+        theirs, uid = self.look(1, "openai", authors=("claude",)), first["body"]["finding_index"][0]["uid"]
+        self.settle(first, authors=("claude",))
+        self.assertEqual((asked("claude", first, theirs), asked("codex", first, theirs)), (None, [uid]), "it is closed, and the vote is missing")
+        self.assertIsNone(asked("codex", first, theirs, lines=11))
+        self.settle(first, family="openai", authors=("claude",), not_checked=(gap("the schema"),))
+        self.assertEqual((self.held(first, theirs), asked("codex", first, theirs)), (["review_missing"], None), "with a gap it is no vote, and a blind run is next")
 
 
 class Advice(unittest.TestCase):
@@ -1466,10 +1587,11 @@ class Gates(unittest.TestCase):
 
 
 class ScopedGates(unittest.TestCase):
-    """Gates with `paths`. These say which changes a gate is for, as long as the merge with the target is the very tree of HEAD."""
+    """Gates with `paths`. These say which changes a gate is for, and which moves of the target."""
 
     CORE = {"core": dict(UNIT, paths=["Src/Core/**", "*.lock"])}
     E2E = {"e2e": dict(SLOW, paths=["web/**"])}
+    INSIDE, ELSEWHERE = frozenset(("src/core/z.py",)), frozenset(("docs/a.md", "src/z.py"))
 
     def setUp(self):
         self.history = History()
@@ -1523,27 +1645,113 @@ class ScopedGates(unittest.TestCase):
         self.history.waive(subject(1), "gates_missing", gates=["*"])
         self.check([], ["core", "e2e"], self.now(**known))
 
-    def test_no_paths_count_once_the_target_has_moved(self):
-        """It may have renamed a file of this change into the `paths` of a gate. Then the merge changes what the gate is for."""
+    def test_a_target_that_moves_elsewhere_wants_no_more_gates(self):
+        gates, moves = {**self.CORE, **self.E2E, "unit": UNIT}, {oid(100): self.ELSEWHERE}
+        self.check([], ["core"], self.now(tip=150, target_moves=moves))
+        self.check(["unit"], ["core", "e2e"], self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves))
+
+    def test_a_target_that_moves_into_the_paths_wants_the_gate_on_the_merge(self):
+        """Also when it has only renamed a file of this change into them: then the merge changes what the gate is for."""
+        for paths in (self.INSIDE, self.INSIDE | self.ELSEWHERE, frozenset(("src/b.py", "src/core/b.py")), frozenset(("yarn.lock",))):
+            now = self.now(tip=150, gates={**self.CORE, **self.E2E}, floor=HIGH, target_moves={oid(100): paths})
+            self.check(["core"], ["e2e"], now)
+            [step] = policy.next_actions(now)
+            self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core"], "gate --merged"), paths)
+
+    def test_every_gate_is_wanted_when_nobody_can_tell_where_the_target_has_moved(self):
+        """It was rewritten, or its objects are not here."""
         gates, moved = {**self.CORE, **self.E2E}, subject(1, tip=150, files=("src/b.py",))
-        self.check([], ["core"], self.now(gates=gates))
-        self.check(["core"], [], self.now(tip=150, gates=gates))
-        self.check(["core", "e2e"], [], self.now(tip=150, gates=gates, floor=HIGH))
-        [step] = policy.next_actions(self.now(tip=150, gates=gates, floor=HIGH))
-        self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core", "e2e"], "gate --merged"))
+        self.history.gate(subject(1), name="core")
+        for moves in ({}, {oid(100): None}, {oid(140): self.ELSEWHERE}):
+            self.check(["core"], [], self.now(tip=150, gates=gates, target_moves=moves))
+            self.check(["core", "e2e"], [], self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves))
+            [step] = policy.next_actions(self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves))
+            self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core", "e2e"], "gate --merged"))
         for name, argv in (("core", UNIT["argv"]), ("e2e", SLOW["argv"])):
             self.history.gate(moved, name=name, argv=argv, scope="merged")
         self.check([], [], self.now(tip=150, gates=gates, floor=HIGH))
 
+    def test_a_pass_outlives_a_target_that_moves_elsewhere(self):
+        """On HEAD, or on a merge with the target of then, whatever that had changed before."""
+        for floor in (("routine", []), HIGH):
+            for scope, tip, moves in (("head", 100, {oid(100): self.ELSEWHERE}), ("merged", 100, {oid(100): self.ELSEWHERE}),
+                                      ("merged", 150, {oid(100): self.INSIDE, oid(150): self.ELSEWHERE})):
+                self.setUp()
+                run = self.history.gate(subject(1, tip=tip), name="core", scope=scope)
+                now = self.now("src/core/a.py", tip=160, floor=floor, target_moves=moves)
+                self.check([], [], now)
+                self.assertEqual(policy.gate_evidence(now, floor[0]), [run["id"]], "what holds no longer and what a delivery names are one")
+                self.assertEqual(policy.next_actions(now), [{"action": "ready_to_ship"}])
+
+    def test_which_run_ends_with_a_move_of_the_target(self):
+        moved, none = "the target has moved; run it with --merged", "it did not run on this tree"
+        for scope, tip, outcome, moves, text in (
+            ("head", 100, "passed", {oid(100): self.INSIDE}, moved), ("head", 100, "passed", {oid(100): None}, moved), ("head", 100, "passed", {}, moved),
+            ("head", 100, "failed", {oid(100): self.ELSEWHERE}, moved), ("merged", 150, "passed", {oid(100): self.ELSEWHERE, oid(150): self.INSIDE}, none),
+            ("merged", 150, "passed", {oid(100): self.ELSEWHERE, oid(150): None}, none), ("merged", 150, "passed", {oid(100): self.ELSEWHERE}, none),
+        ):
+            self.setUp()
+            self.history.gate(subject(1, tip=tip), name="core", outcome=outcome, scope=scope)
+            now = self.now("src/core/a.py", tip=160, target_moves=moves)
+            self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: " + text, (scope, outcome, moves))
+            self.assertEqual(policy.gate_evidence(now, "routine"), [])
+            [step] = policy.next_actions(now)
+            self.assertEqual((step["action"], step["command"]), ("run_gate", "gate --merged"))
+
+    def test_a_failure_on_an_earlier_merge_stands_as_well(self):
+        """Or a pass from before it would count again."""
+        self.history.gate(subject(1), name="core", scope="merged")
+        self.history.gate(subject(1, tip=150), name="core", scope="merged", outcome="failed")
+        now = self.now("src/core/a.py", tip=160, target_moves={oid(100): self.ELSEWHERE, oid(150): self.ELSEWHERE})
+        self.assertIn("its last run on the merged tree ended with failed", self.check(["core"], [], now).holds[0].text)
+        self.assertEqual([one["action"] for one in policy.next_actions(now)], ["fix_gate"])
+
+    def test_a_file_that_the_change_has_renamed_into_the_paths(self):
+        """git takes along what the target has done to it, or put beside it, under the old name. That is none of the `paths`."""
+        self.history.gate(subject(1), name="core")
+        for path, held in (("lib/b.py", ["core"]), ("lib/new.py", ["core"]), ("docs/a.md", [])):
+            now = self.now("lib/b.py", "src/core/b.py", tip=150, target_moves={oid(100): frozenset((path,))})
+            self.check([], [], now)  # as long as both files have only changed
+            for row, status in zip(now.subject["changed"], "DA"):
+                row["status"] = status
+            self.check(held, [], now)
+
+    def test_a_gate_without_paths_goes_by_the_rules_from_before(self):
+        moves = {oid(100): self.ELSEWHERE, oid(150): self.ELSEWHERE}
+        self.history.gate(subject(1))
+        for floor, held in ((("routine", []), []), (HIGH, ["unit"])):
+            self.check(held, [], self.now(tip=160, gates={"unit": UNIT}, floor=floor, target_moves=moves))
+        self.history.gate(subject(1, tip=150), scope="merged")
+        self.check([], [], self.now(tip=150, gates={"unit": UNIT}, floor=HIGH, target_moves=moves))
+        self.check(["unit"], [], self.now(tip=160, gates={"unit": UNIT}, floor=HIGH, target_moves=moves))
+
     def test_a_waiver_of_none_lets_no_named_gate_go(self):
-        """The user let it go that no gate was for the change. The waiver stands when the target moves elsewhere, but now there are gates for it."""
+        """The user let it go that no gate was for the change. The waiver stands when the target moves elsewhere, and lets no gate go that is
+        for the change by then."""
         self.history.waive(subject(1), "gates_missing", gates=["*"])
         self.check([], ["core"], self.now(floor=HIGH))
-        moved = self.now(tip=150, floor=HIGH, target_moves={oid(100): frozenset(("docs/a.md",))})
+        self.check([], ["core"], self.now(tip=150, floor=HIGH, target_moves={oid(100): self.ELSEWHERE}))
+        moved = self.now(tip=150, floor=HIGH, target_moves={oid(100): self.INSIDE})
         self.assertEqual(policy.waived_gates(policy.Lineage(moved)), {"*"}, "it did not end with the move")
         self.check(["core"], [], moved)
         self.history.waive(moved.subject, "gates_missing", gates=["core"])
         self.check([], [], moved)
+
+    def test_a_broken_target_wants_every_gate_on_the_merge_with_it_as_it_is(self):
+        """Waived or not. No run from before it moved counts, wherever it moved."""
+        known = {"tip": 150, "target_moves": {oid(100): self.ELSEWHERE}}
+        self.history.gate(subject(1), name="core")
+        self.history.gate(subject(1), name="core", scope="merged")
+        self.check([], [], self.now("src/core/a.py", **known))
+        self.history.add("main_broken", None, Repair.ARMED)
+        self.history.gate(subject(1), name="core", scope="merged")
+        for files in (("src/core/a.py",), ("src/b.py",)):
+            self.assertEqual(policy.gates_for_repair(self.now(*files, **known)), ("core",), files)
+        self.history.waive(subject(1, tip=150), "main_broken")
+        for files in (("src/core/a.py",), ("src/b.py",)):
+            self.check(["core"], [], self.now(*files, **known))
+        self.history.gate(subject(1, tip=150), name="core", scope="merged")
+        self.check([], [], self.now(**known))
 
     def test_no_paths_count_while_the_target_is_broken(self):
         self.history.add("main_broken", None, Repair.ARMED)
@@ -2593,6 +2801,40 @@ class NextActions(TempCase):
         self.assertEqual(self.names(subject(2), floor=HIGH, delta_spans={"claude": (first["id"], 12)}),
                          ["run_delta claude delta", "run_review host blind", "run_gate"])
 
+    def test_a_delta_run_is_all_that_a_small_fix_needs_on_routine_risk(self):
+        uid = self.found()
+        anchor = self.history.receipts[-1]["id"]
+        small, more = ({"delta_spans": {"claude": (anchor, lines)}} for lines in (10, 11))
+        self.assertEqual(self.names(subject(2), **small), ["run_delta claude delta", "run_gate"])
+        self.assertEqual(self.names(subject(2), **more), ["run_delta claude delta", "run_review claude blind", "run_gate"])
+        self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
+        self.history.gate(subject(2))
+        self.assertEqual(self.plan(subject(2), **small), [{"action": "ready_to_ship"}])
+        self.assertEqual(self.names(subject(2), **more), ["run_review claude blind"])
+
+    def test_a_delta_run_by_a_family_that_did_not_write_the_change(self):
+        """Claude wrote it and has found something too, and so has to settle that. The vote is for Codex, which has looked at it blindly."""
+        codex = dict(SecondDelta.CODEX, authors=("claude",))
+        uid = self.found(authors=("claude",))
+        ours = self.history.receipts[-1]["id"]
+        theirs = self.history.review(subject(1), **codex)["id"]
+        known = {"codex_enabled": True, "delta_spans": {"claude": (ours, 3), "openai": (theirs, 3)}}
+        self.assertEqual(self.names(subject(2), **known), ["run_delta claude delta", "run_review codex delta", "run_gate"])
+        self.history.review(subject(2), mode="delta", authors=("claude",), dispositions={uid: "fixed"})
+        self.assertEqual(self.names(subject(2), **known), ["run_review codex delta", "run_gate"], "nothing is open, and its vote is missing")
+        self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"}, not_checked=(gap(),), **codex)
+        self.assertEqual(self.names(subject(2), **known), ["run_review codex blind", "run_gate"], "with a gap it was none")
+
+    def test_who_has_to_settle_a_finding_gives_the_vote_as_well(self):
+        ours = self.history.review(subject(1))["id"]
+        raised = self.history.review(subject(1), outcome="changes_requested", findings=[finding()], **SecondDelta.CODEX)["id"]
+        known = {"codex_enabled": True, "delta_spans": {"claude": (ours, 3), "openai": (raised, 3)}}
+        self.assertEqual(self.names(subject(2), **known), ["run_delta codex delta", "run_gate"])
+
+    def test_where_nothing_was_found_there_is_nothing_for_a_delta_run(self):
+        anchor = self.history.review(subject(1))["id"]
+        self.assertEqual(self.names(subject(2), delta_spans={"claude": (anchor, 1)}), ["run_review claude blind", "run_gate"])
+
     def test_the_line_is_stopped(self):
         for tree in (1, 2, 3):
             self.found(tree)
@@ -2862,7 +3104,7 @@ class V11Policy(unittest.TestCase):
         self.assertIn("claude", policy.Lineage(sit).authors)
 
     def test_moved_target_requires_merged_path_gate_on_routine_and_waived_main_broken_keeps_gates(self):
-        # F1: Routine risk with a path-scoped gate passed on HEAD must re-run on --merged once target_tip != merge_base.
+        # F1: Routine risk with a path-scoped gate passed on HEAD must re-run on --merged once the target moved into its paths, or nobody knows where.
         gates = {"core": {"argv": ["npm", "test"], "required_for": "all", "paths": ["src/core/**"]}}
         before, after = subject(1, files=("src/core/a.py", "src/app.py")), subject(1, tip=101, files=("src/core/a.py", "src/app.py"))
         h1 = History()
@@ -2871,6 +3113,8 @@ class V11Policy(unittest.TestCase):
         self.assertEqual(holds(h1, before, gates=gates), [])
         self.assertEqual(holds(h1, after, gates=gates), ["gates_missing"])
         self.assertEqual(policy.gate_evidence(situation(h1, after, gates=gates), "routine"), [])
+        for path, held in (("src/core/b.py", ["gates_missing"]), ("docs/b.md", [])):
+            self.assertEqual(holds(h1, after, gates=gates, target_moves={before["target_tip"]: frozenset((path,))}), held, path)
         # F2: Waiving only main_broken while target is still armed must NOT drop a failing path-scoped gate into out-of-scope.
         web_gates = {"web": {"argv": ["npm", "test"], "required_for": "all", "paths": ["web/**"]}}
         now = subject(2, files=("src/app.py",))

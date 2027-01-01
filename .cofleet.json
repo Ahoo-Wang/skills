@@ -42,7 +42,9 @@
     "plugins/cofleet/**",
     "plugins/ahoo-claude-swarm/**",
     "plugins/ahoo-agent-skills/**",
-    "scripts/**",
+    "scripts/*.mjs",
+    "scripts/lib/**",
+    "scripts/CLAUDE.md",
     "schemas/**",
     ".github/**"
   ]

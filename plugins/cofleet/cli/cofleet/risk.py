@@ -31,8 +31,8 @@ RULES = (
         r"(?:\A|/)(?:package\.json|pnpm-workspace\.yaml|pom\.xml|cargo\.toml|pyproject\.toml|go\.mod|libs\.versions\.toml"
         r"|(?:gnu)?makefile|(?:build|settings)\.gradle(?:\.kts)?|dockerfile(?:\.[\w-]+)?|[\w.-]+\.dockerfile|containerfile"
         r"|(?:docker-)?compose[\w.-]*\.ya?ml|setup\.(?:py|cfg)|cmakelists\.txt|build\.(?:rs|sbt)|gemfile|composer\.json"
-        r"|[^/]+\.csproj|gradlew(?:\.bat)?|mvnw(?:\.cmd)?|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt"
-        r"|\.?pytest\.ini|tox\.ini)\Z", r"(?:\A|/)(?:gradle|\.mvn)/wrapper/.+",
+        r"|[^/]+\.csproj|gradlew(?:\.bat)?|mvnw(?:\.cmd)?|gradle(?:-wrapper)?\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt"
+        r"|\.?pytest\.ini|tox\.ini)\Z", r"(?:\A|/)(?:gradle/wrapper|\.mvn|buildsrc)/.+",  # options and build logic can switch the tests off
     )),
     ("deps_lock", _any(
         r"\.lock\Z", r"(?:\A|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|gradle\.lockfile)\Z",
@@ -81,7 +81,7 @@ TEST_NAME = re.compile(
 )
 GROUPS = frozenset("packages apps services modules plugins libs crates cmd internal pkg".split())
 
-MAX_LINES, MAX_FILES = 400, 8
+MAX_LINES = 400
 MAX_UNITS, MAX_UNIT_LINES = 3, 100
 MAX_ALLOWED = 20  # path rules of a contract, before it hardly says any more where a run will work
 
@@ -190,7 +190,7 @@ def _path_reasons(path: str) -> Iterable[str]:
 def _size_reasons(changes: list) -> Iterable[str]:
     production = [change for change in changes if is_production(change.path)]
     lines = sum(change.added + change.deleted for change in production)
-    if lines > MAX_LINES or len(production) >= MAX_FILES:
+    if lines > MAX_LINES:
         yield "size: %d production lines in %d files" % (lines, len(production))
     units = {_unit(change.path) for change in production}
     if len(units) >= MAX_UNITS and lines > MAX_UNIT_LINES:

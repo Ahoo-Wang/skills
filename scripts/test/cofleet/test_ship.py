@@ -307,6 +307,19 @@ class ShipTests(ShipRepoCase):
         blind = self.vote(risk="high")
         self.assertEqual(ship().result()["review_receipt_ids"], sorted([blind, theirs]))
 
+    def test_a_routine_delivery_names_the_sole_delta_run(self):
+        """A small routine fix approved by a single non-author delta produces (vote, None) without crashing evidence collection."""
+        uid, broken = "f-" + "b" * 12, sup.finding(file="src/app.py")
+        self.vote(risk="routine", outcome="changes_requested", report=sup.report("changes_requested", [broken]),
+                  finding_index=[{"uid": uid, "id": broken["id"], "blocking": True}])
+        head = self.commit("fix", {"src/app.py": "def one():\n    return 3\n"})
+        delta = self.vote(risk="routine", mode="delta", report=sup.report(dispositions={uid: "fixed"}))
+        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
+        ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json",
+                            forge_dir=fdir, extra_env={"COFLEET_FORGE": "github"})
+        self.assertEqual(ran.code, 0, str(ran))
+        self.assertEqual((ran.result()["effective_risk"], ran.result()["review_receipt_ids"]), ("routine", [delta]))
+
     def test_gitea_auto_merge_leaves_open_manual_and_never_calls_auto(self):
         self.approve_head()
         head = self._git(self.repo, "rev-parse", "HEAD")

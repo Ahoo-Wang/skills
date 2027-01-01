@@ -51,7 +51,8 @@ fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
    has landed. The next review writes `claude` into its receipt, so that the
    commits tell it from then on. `routine` risk needs one blind vote of a family
    that wrote nothing, or two distinct families when no such family can be
-   reached.
+   reached. After a fix of up to 10 lines one clean CLI delta of a non-author
+   family that had looked blindly is that vote.
    `high` risk needs Claude's blind CLI vote and a second family; one that wrote
    a part counts there only when no other can be reached, noted as
    `independence: session_only`. When Claude refused the tree
@@ -80,10 +81,10 @@ fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
    unrelated `not_checkable` file blocks nothing. Delta runs carry the marker
    `policy/closing-v2` in `input_sha256`; receipts without it keep the older
    rules and their order of writing, so lanes survive an upgrade mid-flight.
-   **High-risk rework:** two deltas do only up to 10 production or risk-ruled
-   lines (`high_risk_paths` too) since each anchor; otherwise one vote is a
-   fresh whole blind one, and after `redesign_required` or a second blocking
-   round one by the CLI.
+   **Rework:** two deltas on `high` risk, or one on `routine`, do only up to 10
+   production or risk-ruled lines (`high_risk_paths` too) since each anchor;
+   otherwise one vote is a fresh whole blind one. After `redesign_required` or
+   a second blocking round it always is, on `high` risk by the CLI.
    Anti-churn rules, which the prompts and the critic ask of every reviewer: a
    blocker cites the invariant that it breaks; deliberate evasion of an advisory
    guard, same-user local files, untouched pre-existing defects not worsened
@@ -102,7 +103,9 @@ fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
    skills allow different gate/review orders; the gates are those that
    `.cofleet.json` of the target branch declares or, when it declares none, the
    usual test commands found by the root files of that branch, and nothing set on
-   a computer adds or drops one): targeted checks before commit, then parallel
+   a computer adds or drops one; one with `paths` is wanted when the change or
+   the target since then touches them, and every one while the target is broken
+   or nobody knows what it changed): targeted checks before commit, then parallel
    blind reviews + full/merged gates, then one consolidated `implement` pass.
 3. **In-flight self-correction & 3-party consensus before human escalation:**
    Verify after `implement` before another `implement` (workflow discipline);

@@ -60,8 +60,9 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode align --resum
 ## Stage B: build it, and have it reviewed blind
 
 Only when the boundaries are frozen, go on with the formal `architect --mode upfront`, or with `contract.json` when the design is
-obvious, and with `/swarm` for more than one lane. From there on the work is mechanical, and three models review it blind: Claude,
-Codex, and off the board the `blind-critic` on Gemini Neon ([whose vote counts](../cross-review/SKILL.md)).
+obvious, and with `/swarm` for more than one lane. From there on the work is mechanical, and it is reviewed blind by as many as its
+risk asks for: one family that wrote no part of it on `routine`, two on `high`. `next_actions` of `verify --json` names them
+([whose vote counts](../cross-review/SKILL.md)).
 
 ### At most three rounds for one design
 

@@ -4,6 +4,7 @@ import sys; sys.dont_write_bytecode = True
 import json
 import os
 import unittest
+from unittest import mock
 
 from _support import REPO_ID, History, RepoCase, TempCase, finding
 
@@ -76,6 +77,67 @@ class Links(RepoCase):
             corrupt = look(ledger).corrupt
             self.assertEqual((corrupt[0], [line.startswith(path + ": ") for line in corrupt[1:]]), ("a.json: it is broken", [True]))
         self.assertEqual(ledger.corrupt, ["a.json: it is broken"], "the ledger may be that of other worktrees too")
+
+
+class Moves(RepoCase):
+    """What the target has changed since this change began, and since a gate ran on its tree. By that a gate with `paths` is wanted again, or not."""
+
+    def declared(**more):
+        return {".cofleet.json": json.dumps({"schema_version": 1, "gates": {"core": dict({"argv": ["true"]}, **more)}})}
+
+    SCOPED, PLAIN = declared(paths=["src/**"]), declared()
+    base_files = dict(RepoCase.base_files, **SCOPED)
+
+    def setUp(self):
+        super().setUp()
+        self.start = self.git("rev-parse", "origin/main")
+
+    def look(self):
+        repo = gitio.open_repo(self.repo)
+        return review.load_situation(repo, receipts.Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
+
+    def tip(self, files):
+        """The tip of the target after one more commit there."""
+        self.on_target(files)
+        return self.git("rev-parse", "origin/main")
+
+    def test_since_the_change_began_and_since_each_run_of_a_gate(self):
+        self.ok("gate")
+        self.assertEqual(self.look().target_moves, {}, "the target is where it was")
+        first = self.tip({"other.txt": "o\n"})
+        self.assertEqual(self.look().target_moves, {self.start: {"other.txt"}})
+        self.ok("gate", "--id", "core", "--merged")
+        self.assertEqual(self.look().target_moves, {self.start: {"other.txt"}}, "since this run nothing has changed")
+        second = self.tip({"README.md": None, "docs/b.md": self.base_files["README.md"]})
+        self.assertEqual(self.look().target_moves, {
+            self.start: {"other.txt", "README.md", "docs/b.md"}, first: {"README.md", "docs/b.md"}}, "what is renamed has both names")
+        self.assertEqual(policy.missing_gates(self.look()), ())
+        self.ok("gate", "--id", "core", "--merged")
+        self.publish(first)
+        self.assertEqual(self.look().target_moves, {self.start: {"other.txt"}, second: None}, "the target went back, so nobody can tell")
+
+    def test_a_run_on_another_tree_tells_nothing(self):
+        first = self.tip({"other.txt": "o\n"})
+        self.ok("gate", "--id", "core", "--merged")
+        self.commit("more", {"src/b.py": "b = 1\n"})
+        self.tip({"docs/b.md": "b\n"})
+        self.assertNotIn(first, self.look().target_moves)
+        self.assertEqual(policy.missing_gates(self.look()), ("core",))
+
+    def test_objects_that_are_not_here(self):
+        self.ok("gate")
+        self.tip({"other.txt": "o\n"})
+        self.assertEqual(policy.missing_gates(self.look()), ())
+        with mock.patch.object(gitio, "advanced", lambda *_: None):
+            now = self.look()
+        self.assertEqual((now.target_moves, policy.missing_gates(now)), ({self.start: None}, ("core",)))
+
+    def test_without_paths_nobody_has_to_know(self):
+        self.tip(self.PLAIN)
+        self.ok("gate", "--id", "core", "--merged")
+        self.tip({"other.txt": "o\n"})
+        self.assertEqual(self.look().target_moves, {})
+        self.assertEqual(policy.missing_gates(self.look()), ("core",), "a run on an earlier merge is none on this one")
 
 
 class Names(TempCase):

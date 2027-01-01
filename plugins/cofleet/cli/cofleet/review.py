@@ -84,9 +84,15 @@ def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> dict:
 
 
 def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
-    """{tip of the target when the user let a gate of this tree go: the paths that have changed there since, None when nobody can tell}"""
-    tips = {waiver["subject"]["target_tip"] for waiver in policy.Lineage(situation).waived("gates_missing")}
-    return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
+    """{earlier tip of the target: the paths that have changed there since, None when nobody can tell}. Of interest are those at which the user
+    let a gate of this tree go and, as soon as a gate has `paths`, where this change began and those at which a gate ran on this tree."""
+    line, now = policy.Lineage(situation), situation.subject
+    tips = {waiver["subject"]["target_tip"] for waiver in line.waived("gates_missing")}
+    if any("paths" in gate for gate in situation.gates.values()):
+        ran = {r["subject"]["target_tip"] for r in line.all
+               if r["kind"] == "gate" and line.same_tree(r) and r["subject"]["merge_base"] == now["merge_base"]}
+        tips |= (ran | {now["merge_base"]}) - {now["target_tip"]}
+    return {tip: gitio.advanced(repo.root, tip, now["target_tip"]) for tip in tips}
 
 
 def _outside_paths(reviews: list, now_paths: set) -> set:

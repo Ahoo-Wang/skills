@@ -61,8 +61,8 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gat
   English to Opus and never Chinese or another language, the answer back into that of the user, and nothing added, softened or
   summed up on either way. Opus reads the repository without Bash; output of `git log` goes along with `--attach`.
 - **Only decisions go into that session,** never `[run]` leases, polling of CI or routine `ship` slots.
-- **Stage B, execution:** with frozen boundaries, `architect --mode upfront` or `contract.json`, then the lanes, and blind reviews
-  by Claude, Codex and the off-board `blind-critic`.
+- **Stage B, execution:** with frozen boundaries, `architect --mode upfront` or `contract.json`, then the lanes, and the blind
+  reviews that `next_actions` names: one non-author family on `routine` risk, two families on `high`.
 - **A design has at most three rounds, and never a `v4`**
   ([rules](../architect-implement/SKILL.md#at-most-three-rounds-for-one-design)). What is disputed then goes to the user with the raw
   arguments of all three models. When it blocks, only the lanes that depend on it pause; else they start at once.
@@ -102,9 +102,10 @@ dispatch from it. Split anew only when hotspots collide.
    host slots (`3 - active_runs_all_repos`) whenever quality is uncompromised and `doctor --live` shows headroom (no window
    `>= 80%` used, quota for all planned lanes). Serialize on hotspot overlap, unfrozen design spikes, full host slots, or
    low quota (if quota fits only one lane, finish it to `shipped` instead of leaving half-finished branches).
-5. **Settle gates once per repository:** where the base declares none, the CLI takes the usual test command of the base. When
-   that does not do, propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates) to the user in a PR of
-   its own, and land it on the target branch before the lanes that need it. Nothing else has to be set up.
+5. **Use discovered gates silently:** where the base declares no `.cofleet.json`, the CLI takes the usual test command of the
+   base (`auto`). Run with that silently—do not ask or propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates)
+   upfront. Propose `.cofleet.json` only when `verify` hits `no_base_gates` or the user asks to customize or split gates. Nothing
+   else has to be set up.
 
 ## 4. Leases, channels, and resource caps
 

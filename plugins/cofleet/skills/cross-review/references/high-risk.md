@@ -9,7 +9,7 @@
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
 | Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
-| Gates | the target branch declares them, or [its files speak for them](./workflow.md#gates-that-nobody-declares) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, every gate, on the merge with it |
+| Gates | the target branch declares them, or [its files speak for them](./workflow.md#gates-that-nobody-declares) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, on the merge with it, but for a gate whose `paths` the target has not touched |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
 
@@ -32,8 +32,9 @@ What follows from that:
 - **`high`, second approval:** a family that wrote nothing. A critic on Gemini does not count for what Gemini wrote while
   Codex can be asked. When no such family is left, its vote counts all the same, and `verify` notes
   `independence: session_only`: tell the user.
-- **`routine`:** one blind approval of a family that wrote nothing. When nobody can be asked but authors, two different
-  families have to approve.
+- **`routine`:** one blind approval of a family that wrote nothing, or after a small fix
+  [its delta run](#on-routine-risk-one-after-a-small-fix). When nobody can be asked but authors, two different families have to
+  approve, both blindly.
 
 A family can be asked when it is Claude Code, the family of the host unless the settings switch it off, or Codex when it is
 installed, switched on, and not [taken back](./backends.md#a-no-from-before) by the user.
@@ -98,7 +99,20 @@ missing, `verify` keeps holding with `review_missing` or `second_family_missing`
 blind run of a family has approved the tree too, that ordinary blind vote counts ahead of a delta.
 
 A delta run and a blind one may go on at the same time for one tree. A second one of the same kind is refused with
-`active_review_in_flight`. For a change of `routine` risk a delta run approves nothing, whatever it says.
+`active_review_in_flight`.
+
+### On routine risk: one, after a small fix
+
+On `routine` risk one clean CLI delta run, of Claude Code or of Codex, is the whole vote when all of this holds:
+
+- Its family wrote no part of the change. An author's delta run approves nothing, also when nobody else can be asked.
+- It meets the conditions above for a delta vote: the same tree, every changed file read, nothing open, no material gap, and an
+  eligible blind review of its own family to build on.
+- At most 10 of the lines that are counted above have changed since that blind review.
+- No blind review has said `redesign_required` since, and only one state of the work had findings that block.
+
+Otherwise, and for every delta run of the host, a fresh blind review is needed. `next_actions` asks for the run with
+`mode: "delta"` where it can be the vote, and for a blind one where it cannot, also after a delta run that left a gap.
 
 ## The critic of the host
 
@@ -230,9 +244,9 @@ the server, with branch protection and required checks.
 - A waiver of `gates_missing` (including `--gate '*'`) is for the target and the gates as they are now. It survives
   target-branch movement only when `merge_base` and the gates (`config_oid`: `.cofleet.json`, or what was found) are unchanged and
   the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
-  it. One exception: a `'*'` waiver given because no gate's `paths` matched no longer covers named gates once the target has
-  moved or is marked as broken. From then on [`paths` do not count](./workflow.md#declare-the-gates), so each gate for the risk has to pass on the merge,
-  or be waived by its name.
+  it. One exception: a `'*'` waiver given because no gate's `paths` matched covers no gate by its name. Once the target has moved into the
+  [`paths`](./workflow.md#declare-the-gates) of one, or every gate is wanted because the target is marked as broken, such a gate has to
+  pass on the merge, or be waived by its name.
 - A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names each gap with the id of its
   approval. When another approval counts later, as after the risk has risen, its gaps hold, also the same ones. The call names these
   approvals, `waive --hold coverage_gap --review r-ID` with one `--review` for each that `verify` lists: the hook asks before
