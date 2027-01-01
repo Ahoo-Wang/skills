@@ -48,7 +48,8 @@ def configure_parsers(parsers: dict) -> None:
     ret("--strict", action="store_true", help="exit 20 if any safety or operational anomaly is detected")
     ret("--compare-versions", nargs=2, metavar=("OLD", "NEW"), help="compare two cli_version cohorts side-by-side")
     ret("--include-local", action="store_true", help="include originless/* and local/* temporary stores")
-    ret("--redact", action="store_true", help="hash repository and gate identifiers in sync.open_prs and gate alerts for safe patrol output")
+    ret("--redact", action="store_true", help="hash repository, branch, worktree and gate identifiers in sync.open_prs, branch attribution "
+                                              "and gate alerts for safe patrol output")
 
 
 def _place() -> tuple:

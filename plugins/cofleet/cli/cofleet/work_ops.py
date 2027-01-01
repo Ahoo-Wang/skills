@@ -367,6 +367,16 @@ def scan_inputs(named_inputs: dict) -> None:
 
 
 # External sidecar records stored outside receipts/ so v1.0 receipt schemas stay 100% compatible.
+def _read_record(path: str, check) -> dict:
+    """The one reader of such a record: an OSError says that it could not be read, a ValueError that nobody can go by what is in it."""
+    with open(path, "rb") as handle:
+        obj = parse_json(handle.read())
+    if not isinstance(obj, dict):
+        raise ValueError("it holds no JSON object")
+    check(os.path.basename(path), obj)
+    return obj
+
+
 def _load_json_dir(folder: str, corrupt: list | None = None, check=lambda name, obj: None) -> list:
     """The records in a folder. One that is there and of no use goes to `corrupt`, but not one that was deleted since the listing. So does
     a folder that nobody can list. Without `corrupt` that is raised: whoever took it for empty could write over what is in it."""
@@ -380,12 +390,7 @@ def _load_json_dir(folder: str, corrupt: list | None = None, check=lambda name, 
     for name in sorted(n for n in names if n.endswith(".json") and not n.startswith(".")):
         path = os.path.join(folder, name)
         try:
-            with open(path, "rb") as handle:
-                obj = parse_json(handle.read())
-            if not isinstance(obj, dict):
-                raise ValueError("it holds no JSON object")
-            check(name, obj)
-            found.append(obj)
+            found.append(_read_record(path, check))
         except (OSError, ValueError) as error:
             if corrupt is not None and (os.path.lexists(path) or not isinstance(error, FileNotFoundError)):
                 corrupt.append("%s: %s" % (path, error))
@@ -395,7 +400,10 @@ def _load_json_dir(folder: str, corrupt: list | None = None, check=lambda name, 
 def _write_sidecar(store: receipts.Store, subdir: str, name: str, data: dict) -> str:
     store._make()
     folder = private_dir(os.path.join(store.folder, subdir))
-    return base.durable_write(folder, name, canonical(data) + b"\n", replace=True)
+    try:
+        return base.durable_write(folder, name, canonical(data) + b"\n", replace=True)
+    except OSError as error:
+        raise SwarmError("state_unwritable", "cannot write %s (%s)" % (os.path.join(folder, name), error.strerror or error))
 
 
 def save_design_link(store: receipts.Store, run_id: str, record: dict) -> str:
@@ -406,22 +414,82 @@ def load_design_links(store: receipts.Store) -> list:
     return _load_json_dir(os.path.join(store.folder, "design-links"))
 
 
-def save_impl_link(store: receipts.Store, run_id: str, branch: str | None, worktree_id: str, created_ns: int) -> str:
-    """For which branch an `implement` run writes, which its receipt has no place for."""
-    return _write_sidecar(store, "impl-links", run_id + ".json", {
-        "schema_version": 1, "run_id": run_id, "branch": branch, "worktree_id": worktree_id, "created_ns": created_ns})
+def save_impl_link(store: receipts.Store, run_id: str, branch: str | None, worktree_id: str, created_ns: int, **more) -> str:
+    """For which branch an `implement` run writes, which its receipt has no place for. `more` is its target_ref and head_sha, when they are known."""
+    return _write_sidecar(store, "impl-links", run_id + ".json", dict(
+        more, schema_version=1, run_id=run_id, branch=branch, worktree_id=worktree_id, created_ns=created_ns))
 
 
-def _check_impl_link(name: str, link: dict) -> None:
-    fit = {"run_id": link.get("run_id") == name[:-len(".json")], "branch": isinstance(link.get("branch", 0), (str, type(None))),  # null, but there
-           "worktree_id": isinstance(link.get("worktree_id"), str), "created_ns": type(link.get("created_ns")) is int}
+def save_arch_link(store: receipts.Store, run_id: str, branch: str | None, worktree_id: str, created_ns: int, *,
+                   target_ref: str | None = None, head_sha: str = "") -> str:
+    """Where an `architect` run is, also one that will come to nothing. Never in impl-links/, for whoever is in there counts as an author."""
+    return _write_sidecar(store, "arch-links", run_id + ".json", {
+        "schema_version": 1, "run_id": run_id, "branch": branch, "worktree_id": worktree_id, "created_ns": created_ns,
+        "target_ref": target_ref, "head_sha": head_sha})
+
+
+def _refuse_unfit(fit: dict) -> None:
+    """`fit` says of each field of a record whether anybody can go by it."""
     if not all(fit.values()):
         raise ValueError("it holds no usable " + ", ".join(key for key, fits in fit.items() if not fits))
 
 
+def _is_name(text) -> bool:
+    """Null, or a text that git could have given: its bytes come back by `surrogateescape`, which no other half of a pair does."""
+    try:
+        return text is None or (isinstance(text, str) and text.encode("utf-8", "surrogateescape") is not None)
+    except UnicodeEncodeError:
+        return False
+
+
+def _check_place(name: str, link: dict) -> None:
+    _refuse_unfit({
+        "run_id": link.get("run_id") == name[:-len(".json")], "branch": _is_name(link.get("branch", 0)),  # null, but there
+        "worktree_id": isinstance(link.get("worktree_id"), str) and _is_name(link["worktree_id"]), "created_ns": type(link.get("created_ns")) is int,
+        "target_ref": _is_name(link.get("target_ref")), "head_sha": _is_name(link.get("head_sha"))})  # an older record has neither
+
+
+def _check_design(name: str, link: dict) -> None:
+    """What every reader of a design link needs. The places in it are judged one by one."""
+    _refuse_unfit({"run_id": link.get("run_id") == name[:-len(".json")], "target_ref": _is_name(link.get("target_ref")),
+                   "head_sha": _is_name(link.get("head_sha")), "implement_links": isinstance(link.get("implement_links"), (list, type(None)))})
+
+
 def load_impl_links(store: receipts.Store, corrupt: list | None = None) -> list:
     """For which branch each `implement` run wrote. `corrupt` gets "path: error" for each record, or folder, that nobody can go by."""
-    return _load_json_dir(os.path.join(store.folder, "impl-links"), corrupt, _check_impl_link)
+    return _load_json_dir(os.path.join(store.folder, "impl-links"), corrupt, _check_place)
+
+
+def _places_in(design: dict) -> list:
+    """Each place that a design link tells of: its own, and one for every entry of an `implement` run, also for one that is of no use."""
+    links = (link if isinstance(link, dict) else {} for link in design.get("implement_links") or ())
+    return [design, *(dict(link, run_id=link.get("implement_run_id")) for link in links)]
+
+
+def load_places(store: receipts.Store, corrupt: list) -> dict:
+    """{run id: the record of where it was}, for whoever tells what was spent where. Of an `architect` run from before arch-links/ there is only
+    its design link, and that only when it succeeded. An `implement` run from before impl-links/ is only named in the link of its design, which
+    was asked after the run. `corrupt` gets "path: error" for each record, or folder, that nobody can go by."""
+    places, folder = {}, os.path.join(store.folder, "design-links")
+    for design in _load_json_dir(folder, corrupt, _check_design):
+        told = _places_in(design)
+        sound = [one for one in told if all(_is_name(text) for text in (one["run_id"] or 0, one.get("branch", 0), one.get("worktree_id")))]
+        places.update((one["run_id"], one) for one in sound)
+        if len(sound) < len(told):
+            corrupt.append("%s: it names a place that nobody can go by" % os.path.join(folder, design["run_id"] + ".json"))
+    for name in ("arch-links", "impl-links"):  # a later one replaces an earlier one, also when it says that the run was on no branch
+        places.update((link["run_id"], link) for link in _load_json_dir(os.path.join(store.folder, name), corrupt, _check_place))
+    return places
+
+
+def is_reconstructed_design(link: dict, arch_rec: dict | None) -> bool:
+    """Whether an `implement` run made up this design link after the real one was lost. An older CLI put its own branch and target in there, which
+    say nothing of the architect. Such a link names no mode, although the receipt may show the guide of one among its inputs. Without a guide
+    it is known by the moment that it took over from the receipt: the architect writes the real one only after that."""
+    if not arch_rec or link.get("mode", "") is not None:  # only design links have a mode at all, so a record of another folder is never one
+        return False
+    has_guide = any(name.startswith("guide/") for name in arch_rec["body"].get("input_sha256") or ())
+    return has_guide or (bool(link.get("implement_links")) and link.get("created_ns") == arch_rec["created_ns"])
 
 
 def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tuple:
@@ -433,10 +501,28 @@ def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tu
     return links, max((r["created_ns"] for r in own if r["id"] in landed), default=0)
 
 
-def link_design_implement(store: receipts.Store, design_id: str, entry: dict, fallback: dict | None = None) -> str:
-    """Add a run to the record of its design. Lanes in other worktrees share that, so it is read and written below one lock."""
+def read_link(store: receipts.Store, subdir: str, run_id: str) -> dict | None:
+    """The record of one run, or None when there is none. One that is there and that nobody can go by is raised, and so is a folder that nobody
+    can list: whoever took it for none would go by a guess, or write over the runs that are in it."""
+    path = os.path.join(store.folder, subdir, run_id + ".json")
+    receipts._listed(os.path.dirname(path))
+    try:
+        return _read_record(path, _check_design if subdir == "design-links" else _check_place)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise SwarmError("state_unwritable", "cannot read %s (%s)" % (path, getattr(error, "strerror", None) or error))
+
+
+def link_design_implement(store: receipts.Store, design_id: str, entry: dict, fallback: dict | None = None, *,
+                          arch_rec: dict | None = None, target_known: bool = True) -> str:
+    """Add a run to the record of its design. Lanes in other worktrees share that, so it is read and written below one lock. Without `target_known`
+    the target in `entry` is a guess, and that of the record takes its place there, unless `arch_rec` shows that another run made the record up."""
     with store.locked():
-        rec = next((link for link in load_design_links(store) if link.get("run_id") == design_id), None) or dict(fallback or {
+        existing = read_link(store, "design-links", design_id)
+        if existing and not target_known and existing.get("target_ref") and not is_reconstructed_design(existing, arch_rec):
+            entry["target_ref"] = existing["target_ref"]
+        rec = existing or dict(fallback or {
             "schema_version": 1, "run_id": design_id, "branch": None, "target_ref": None, "head_sha": "", "mode": None,
             "output_path": None, "created_ns": base.now_ns()})
         rec["implement_links"] = [*(rec.get("implement_links") or ()), entry]
@@ -483,12 +569,11 @@ def crashed_scope(record: dict, touched: list, now: Contract) -> list:
 
 def _check_work_run(name: str, run: dict) -> None:
     state = run.get("pre_state")
-    fit = {"run_id": run.get("run_id") == name[:-len(".json")], "worktree_id": isinstance(run.get("worktree_id"), str),
-           "session_id": isinstance(run.get("session_id"), (str, type(None))), "started_ns": type(run.get("started_ns", 0)) is int,
-           "pgid": type(run.get("pgid", 1)) is int and 1 <= run.get("pgid", 1) <= 2**31 - 1,  # not there before the child is, but never empty
-           "pre_state": isinstance(state, dict) and all(isinstance(mark, list) for mark in state.values())}
-    if not all(fit.values()):
-        raise ValueError("it holds no usable " + ", ".join(key for key, fits in fit.items() if not fits))
+    _refuse_unfit({
+        "run_id": run.get("run_id") == name[:-len(".json")], "worktree_id": isinstance(run.get("worktree_id"), str),
+        "session_id": isinstance(run.get("session_id"), (str, type(None))), "started_ns": type(run.get("started_ns", 0)) is int,
+        "pgid": type(run.get("pgid", 1)) is int and 1 <= run.get("pgid", 1) <= 2**31 - 1,  # not there before the child is, but never empty
+        "pre_state": isinstance(state, dict) and all(isinstance(mark, list) for mark in state.values())})
 
 
 def load_work_runs(store: receipts.Store, corrupt: list | None = None) -> list:

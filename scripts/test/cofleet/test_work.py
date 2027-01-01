@@ -1111,7 +1111,7 @@ class WorkTests(sup.RepoCase):
         for text in ("", "{", "[]", "{}", "null"):
             self.put(path, text)
             check(text)
-        for field, values in (("run_id", (link["run_id"], None)), ("branch", (1, ["feat/x"])), ("worktree_id", (None, 1)), ("created_ns", ("1", 1.5, True, None))):
+        for field, values in (("run_id", (link["run_id"], None)), ("branch", (1, ["feat/x"], "feat/\ud800")), ("worktree_id", (None, 1, "w\ud800")), ("created_ns", ("1", 1.5, True, None))):
             for value in values:
                 self.put(path, json.dumps(dict(own, **{field: value})))
                 check((field, value))
@@ -1234,8 +1234,10 @@ class WorkTests(sup.RepoCase):
         runs = self.receipts().of("implement")
         self.assertEqual([run["body"]["outcome"] == "ok" for run in runs], [True, True, False, True])
         links = {link["run_id"]: link for link in work_ops.load_impl_links(receipts.Store(sup.REPO_ID))}
+        head = self.git("rev-parse", "HEAD")
         self.assertEqual(links, {run["id"]: {
             "schema_version": 1, "run_id": run["id"], "branch": branch, "worktree_id": run["body"]["worktree_id"], "created_ns": links[run["id"]]["created_ns"],
+            "target_ref": "refs/remotes/origin/main", "head_sha": head,
         } for run, branch in zip(runs, ("feat/x", "feat/x", "feat/x", None))}, "a checkout on no branch has none to tell")
         for run in runs:
             self.assertLess(links[run["id"]]["created_ns"], run["created_ns"], "it is there before the receipt")
@@ -1451,6 +1453,7 @@ class WorkTests(sup.RepoCase):
             self.assertEqual((self.calls(), os.listdir(store.logs), receipts.active_runs(self.state)), ([], [], 0), "nothing was sent")
         self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
         self.assertEqual((work_ops.load_work_runs(store), work_ops.load_impl_links(store)), ([], []), "and nothing looks like a run that crashed")
+        self.assertEqual(work_ops.load_places(store, []), {}, "nor is there a word about where either was")
 
     def test_a_wider_contract_makes_nothing_good_that_a_crashed_run_was_not_allowed(self):
         from cofleet import work_ops
@@ -1985,6 +1988,561 @@ class SpilledTests(sup.TempCase):
             self.assertEscapes(place, name=name, key=key)
         for name in ("Edit", "Write"):
             self.assertEscapes(self.place, kind="write", name=name)
+
+
+class PlaceOfRun(sup.RepoCase):
+    """Sidecar place records written before spending for every architect and implement run, leaving v1 receipt schemas unchanged."""
+
+    fake_work_claude = WorkTests.fake_work_claude
+    run_here = WorkTests.run_here
+
+    def _implement_args(self, *allowed):
+        contract = self.put("contract.json", json.dumps({"allowed_paths": list(allowed), "forbidden_paths": []}))
+        prompt = self.put("impl-prompt.md", "Implement it.\n")
+        return ("implement", "--contract", contract, "--prompt", prompt, "-C", self.repo)
+
+    def test_place_of_run_every_architect_is_on_record(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("arch-p.md", "Design it.\n")
+        wt_id = work._worktree_id(self.repo)
+        # 1. Ok without a diff (HEAD == origin/main)
+        self.git("checkout", "-q", "-b", "feat/nodiff", "origin/main")
+        self.fake_work_claude(text="## Design\n\nNo diff.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt)
+        r_nodiff = self.receipts().of("architect")[-1]
+        self.assertIsNone(r_nodiff["subject"])
+        # 2. Ok with --base dev
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/ondev", "dev")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        r_dev = self.receipts().of("architect")[-1]
+        # 3. Timeout (failed architect without a diff against dev)
+        self.fake_work_claude(sleep=60)
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev", code=124, COFLEET_TEST_TIMEOUT="3")
+        r_timeout = self.receipts().of("architect")[-1]
+        self.assertEqual(r_timeout["body"]["outcome"], "timeout")
+        self.assertIsNone(r_timeout["subject"])
+        # 4. Detached HEAD
+        self.git("checkout", "-q", "--detach")
+        self.fake_work_claude(text="## Design\n\nDetached.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt)
+        r_detached = self.receipts().of("architect")[-1]
+
+        places = work_ops.load_places(store, [])
+        for rec, branch, target in (
+            (r_nodiff, "feat/nodiff", "refs/remotes/origin/main"),
+            (r_dev, "feat/ondev", "refs/heads/dev"),
+            (r_timeout, "feat/ondev", "refs/heads/dev"),
+            (r_detached, None, "refs/remotes/origin/main"),
+        ):
+            self.assertIn(rec["id"], places, branch)
+            place = places[rec["id"]]
+            self.assertEqual((place["branch"], place["worktree_id"], place["target_ref"]), (branch, wt_id, target))
+            self.assertTrue(place["head_sha"])
+            self.assertLess(place["created_ns"], rec["created_ns"])
+
+    def test_place_of_run_implement_names_target_and_head(self):
+        from cofleet import receipts, work_ops
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("arch-dev.md", "Design.\n")
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/impl-place", "dev")
+        self.fake_work_claude(text="## Design\n\nFor dev.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        design_id = self.receipts().of("architect")[-1]["id"]
+        head_branch = self.git("rev-parse", "HEAD")
+
+        impl = self._implement_args("src/")
+        self.fake_work_claude(writes={"src/app.py": "x = 1\n"})
+        self.ok(*impl)
+        r_default = self.receipts().of("implement")[-1]
+        self.git("checkout", "-q", "--", "src/app.py")
+
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
+        self.ok(*impl, "--design", design_id)
+        r_dev = self.receipts().of("implement")[-1]
+        self.git("checkout", "-q", "--", "src/app.py")
+
+        self.git("checkout", "-q", "--detach")
+        self.fake_work_claude(writes={"src/app.py": "x = 3\n"})
+        self.ok(*impl)
+        r_detached = self.receipts().of("implement")[-1]
+
+        places = work_ops.load_places(store, [])
+        self.assertEqual((places[r_default["id"]]["branch"], places[r_default["id"]]["target_ref"], places[r_default["id"]]["head_sha"]),
+                         ("feat/impl-place", "refs/remotes/origin/main", head_branch))
+        self.assertEqual((places[r_dev["id"]]["branch"], places[r_dev["id"]]["target_ref"], places[r_dev["id"]]["head_sha"]),
+                         ("feat/impl-place", "refs/heads/dev", head_branch))
+        self.assertEqual((places[r_detached["id"]]["branch"], places[r_detached["id"]]["head_sha"]), (None, head_branch))
+
+    def test_place_of_run_missing_design_link_fallback(self):
+        from cofleet import receipts, work_ops
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("arch-miss.md", "Design.\n")
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/miss-link", "dev")
+        # Case 1: subjectless architect on --base dev whose design-links file was lost (only arch-links remains).
+        self.fake_work_claude(text="## Design\n\nFor dev.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        a_nodiff = self.receipts().of("architect")[-1]["id"]
+        os.unlink(os.path.join(store.folder, "design-links", a_nodiff + ".json"))
+        impl = self._implement_args("src/")
+        self.fake_work_claude(writes={"src/app.py": "x = 10\n"})
+        self.ok(*impl, "--design", a_nodiff)
+        i_from_arch = self.receipts().of("implement")[-1]["id"]
+        self.git("checkout", "-q", "--", "src/app.py")
+        # Case 2: legacy architect with a diff (subject has refs/heads/dev), missing both design-links and arch-links.
+        self.commit("diff on dev", {"src/app.py": "x = 11\n"})
+        self.fake_work_claude(text="## Design\n\nLegacy.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        a_legacy = self.receipts().of("architect")[-1]["id"]
+        for sub in ("design-links", "arch-links"):
+            path = os.path.join(store.folder, sub, a_legacy + ".json")
+            if os.path.exists(path):
+                os.unlink(path)
+        self.fake_work_claude(writes={"src/app.py": "x = 12\n"})
+        self.ok(*impl, "--design", a_legacy)
+        i_from_subj = self.receipts().of("implement")[-1]["id"]
+        places = work_ops.load_places(store, [])
+        self.assertEqual(places[i_from_arch]["target_ref"], "refs/heads/dev")
+        self.assertEqual(places[i_from_subj]["target_ref"], "refs/heads/dev")
+
+    def test_place_of_run_reconstructed_design_link_and_arch_target_precedence(self):
+        from cofleet import receipts, retro, work_ops
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("arch-mixed.md", "Design.\n")
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/design-origin", "origin/main")
+        # F1: legacy no-diff architect missing both design-links and arch-links, later consumed on feat/worker.
+        self.fake_work_claude(text="## Design\n\nLegacy.\n", cost_usd=2.0)
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt)
+        a_old = self.receipts().of("architect")[-1]["id"]
+        for sub in ("design-links", "arch-links"):
+            path = os.path.join(store.folder, sub, a_old + ".json")
+            if os.path.exists(path):
+                os.unlink(path)
+        self.git("checkout", "-q", "-b", "feat/worker", "origin/main")
+        impl = self._implement_args("src/")
+        self.fake_work_claude(writes={"src/app.py": "x = 20\n"}, cost_usd=3.0)
+        self.ok(*impl, "--design", a_old)
+        reconstructed = next(link for link in work_ops.load_design_links(store) if link["run_id"] == a_old)
+        self.assertIsNone(reconstructed["branch"])
+        self.assertEqual(reconstructed["head_sha"], "")
+        self.assertEqual(reconstructed["implement_links"][-1]["branch"], "feat/worker")
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions())["attribution"]
+        self.assertEqual({r["branch"]: r["usd"] for r in attr["by_branch"]}, {"feat/worker": 3.0})
+        self.assertEqual(attr["unattributed_usd"], 2.0)
+        self.git("checkout", "-q", "--", "src/app.py")
+        # F2: authoritative arch-links target (refs/heads/dev) beats a stale reconstructed design-links target (origin/main).
+        self.fake_work_claude(text="## Design\n\nDev target.\n", cost_usd=1.0)
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        a_dev = self.receipts().of("architect")[-1]["id"]
+        work_ops.save_design_link(store, a_dev, {
+            "schema_version": 1, "run_id": a_dev, "branch": "feat/other", "target_ref": "refs/remotes/origin/main",
+            "head_sha": "1" * 40, "mode": None, "had_diff": False, "output_path": None, "created_ns": 1, "implement_links": [],
+        })
+        self.fake_work_claude(writes={"src/app.py": "x = 21\n"}, cost_usd=1.0)
+        self.ok(*impl, "--design", a_dev)
+        i_dev = self.receipts().of("implement")[-1]["id"]
+        places = work_ops.load_places(store, [])
+        self.assertEqual(places[i_dev]["target_ref"], "refs/heads/dev")
+        dev_link = next(link for link in work_ops.load_design_links(store) if link["run_id"] == a_dev)
+        self.assertEqual(dev_link["implement_links"][-1]["target_ref"], "refs/heads/dev")
+        self.git("checkout", "-q", "--", "src/app.py")
+        # F2 mixed-version: legacy reconstructed link (mode=None, no arch-links/subject) guessed origin/main;
+        # a clone whose origin default is origin/dev must use origin/dev rather than the guessed origin/main.
+        self.git("update-ref", "refs/remotes/origin/dev", "dev")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
+        self.fake_work_claude(text="## Design\n\nLegacy reconstructed.\n", cost_usd=1.0)
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        a_rec = self.receipts().of("architect")[-1]
+        a_guessed = a_rec["id"]
+        os.unlink(os.path.join(store.folder, "arch-links", a_guessed + ".json"))
+        work_ops.save_design_link(store, a_guessed, {
+            "schema_version": 1, "run_id": a_guessed, "branch": "feat/old-clone", "target_ref": "refs/remotes/origin/main",
+            "head_sha": "1" * 40, "mode": None, "had_diff": False, "output_path": a_rec["body"]["output_path"],
+            "created_ns": a_rec["created_ns"],
+            "implement_links": [{"branch": "feat/old-clone", "target_ref": "refs/remotes/origin/main", "worktree_id": "9" * 16,
+                                 "head_sha": "1" * 40, "implement_run_id": "i-9999999999999999", "linked_ns": a_rec["created_ns"] + 5}],
+        })
+        self.fake_work_claude(writes={"src/app.py": "x = 22\n"}, cost_usd=1.0)
+        self.ok(*impl, "--design", a_guessed)
+        i_guessed = self.receipts().of("implement")[-1]["id"]
+        places = work_ops.load_places(store, [])
+        self.assertEqual(places[i_guessed]["target_ref"], "refs/remotes/origin/dev")
+        guessed_link = next(link for link in work_ops.load_design_links(store) if link["run_id"] == a_guessed)
+        self.assertEqual(guessed_link["implement_links"][-1]["target_ref"], "refs/remotes/origin/dev")
+
+    def test_place_of_run_unwritable_record_spends_nothing(self):
+        import errno
+        from cofleet import base, config, gitio, receipts, work
+        from cofleet.base import SwarmError
+        self.trust()
+        self.fake_work_claude(text="## Design\n\nNever called.\n")
+        prompt = self.put("unwritable.md", "Design.\n")
+        real_write = base.durable_write
+        for target_dir, run_fn in (
+            ("arch-links", lambda: work.run_architect(gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID),
+                                                      config.load_user_config(), work.ArchitectOrder(prompt, mode="upfront"))),
+            ("impl-links", lambda: work.run_implement(gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID),
+                                                      config.load_user_config(), work.ImplementOrder(
+                                                          self.put("c-unw.json", json.dumps({"allowed_paths": ["src/"]})),
+                                                          self.put("p-unw.md", "Edit.\n")))),
+        ):
+            def fail_dir(folder, name, data, *, replace=False, _d=target_dir):
+                if os.path.basename(folder) == _d:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_write(folder, name, data, replace=replace)
+            with mock.patch.object(base, "durable_write", side_effect=fail_dir):
+                old, out = os.getcwd(), io.StringIO()
+                os.chdir(self.repo)
+                try:
+                    with contextlib.redirect_stderr(out):
+                        with self.assertRaises(SwarmError) as caught:
+                            run_fn()
+                finally:
+                    os.chdir(old)
+            self.assertEqual((caught.exception.code, caught.exception.exit), ("state_unwritable", 69))
+        self.assertEqual(self.receipts().of("architect"), [])
+        self.assertEqual(self.receipts().of("implement"), [])
+        self.assertEqual(self.calls(), [])
+
+    def test_place_of_run_link_trouble_after_the_receipt(self):
+        import errno
+        from cofleet import base, config, gitio, receipts, work, work_ops
+        from cofleet.base import SwarmError
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("arch-post.md", "Design.\n")
+        self.fake_work_claude(text="## Design\n\nPost-receipt.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt)
+        design_id = self.receipts().of("architect")[-1]["id"]
+        contract_path = self.put("c-post.json", json.dumps({
+            "allowed_paths": ["src/"],
+            "red_test": [sys.executable, "-c", "import pathlib, sys; sys.exit(0 if 'fixed' in pathlib.Path('src/app.py').read_text() else 1)"],
+        }))
+        impl_prompt = self.put("p-post.md", "Fix.\n")
+        real_listed, real_write = receipts._listed, base.durable_write
+        for idx, (fail_sub, expect_linked) in enumerate((("arch-links", True), ("design-links", False)), 1):
+            self.git("checkout", "-q", "--", "src/app.py")
+            before_impl = {f for f in (os.listdir(store.receipts) if os.path.isdir(store.receipts) else ()) if "-implement-" in f}
+            self.fake_work_claude(writes={"src/app.py": "x = 'fixed-%d'\n" % idx})
+
+            def fail_after_receipt(folder, _sub=fail_sub, _before=before_impl):
+                now_impl = {f for f in (os.listdir(store.receipts) if os.path.isdir(store.receipts) else ()) if "-implement-" in f}
+                if os.path.basename(folder) == _sub and now_impl - _before:
+                    raise SwarmError("state_unwritable", "transient listing error")
+                return real_listed(folder)
+
+            with mock.patch.object(receipts, "_listed", side_effect=fail_after_receipt):
+                old, err = os.getcwd(), io.StringIO()
+                order = work.ImplementOrder(contract_path, impl_prompt, design=design_id)
+                os.chdir(self.repo)
+                try:
+                    with contextlib.redirect_stderr(err):
+                        rpath, body, _ = work.run_implement(gitio.open_repo(self.repo), store, config.load_user_config(), order)
+                finally:
+                    os.chdir(old)
+            self.assertEqual((body["outcome"], order.red_test.get("after")), ("ok", "passed"))
+            self.assertTrue(rpath and os.path.exists(rpath))
+            run_id = self.receipts().of("implement")[-1]["id"]
+            links = next(l for l in work_ops.load_design_links(store) if l["run_id"] == design_id)["implement_links"]
+            linked_ids = {e["implement_run_id"] for e in links}
+            if expect_linked:
+                self.assertIn(run_id, linked_ids)
+            else:
+                self.assertNotIn(run_id, linked_ids)
+                self.assertIn("warning:", err.getvalue())
+        # Guard: ENOSPC on the work-runs write that first holds session_id must not kill the paid run.
+        self.git("checkout", "-q", "--", "src/app.py")
+        self.fake_work_claude(writes={"src/app.py": "x = 'fixed-guard'\n"})
+        failed_once = [False]
+
+        def fail_session_note(folder, name, data, *, replace=False):
+            if not failed_once[0] and os.path.basename(folder) == "work-runs" and b'"session_id":' in data and b'"session_id":null' not in data:
+                failed_once[0] = True
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(folder, name, data, replace=replace)
+
+        with mock.patch.object(base, "durable_write", side_effect=fail_session_note):
+            old, err = os.getcwd(), io.StringIO()
+            order = work.ImplementOrder(contract_path, impl_prompt, design=design_id)
+            os.chdir(self.repo)
+            try:
+                with contextlib.redirect_stderr(err):
+                    rpath, body, _ = work.run_implement(gitio.open_repo(self.repo), store, config.load_user_config(), order)
+            finally:
+                os.chdir(old)
+        self.assertTrue(failed_once[0])
+        self.assertEqual((body["outcome"], order.red_test.get("after")), ("ok", "passed"))
+        self.assertTrue(rpath and os.path.exists(rpath))
+
+    def test_place_of_run_architect_link_trouble_keeps_its_receipt(self):
+        import errno
+        from cofleet import base, config, gitio, receipts, work
+        self.trust()
+        self.fake_work_claude(text="## Design\n\nKeep receipt.\n")
+        prompt = self.put("arch-keep.md", "Design.\n")
+        real_write = base.durable_write
+
+        def fail_design_link(folder, name, data, *, replace=False):
+            if os.path.basename(folder) == "design-links":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(folder, name, data, replace=replace)
+
+        with mock.patch.object(base, "durable_write", side_effect=fail_design_link):
+            old, err = os.getcwd(), io.StringIO()
+            os.chdir(self.repo)
+            try:
+                with contextlib.redirect_stderr(err):
+                    rpath, body, _ = work.run_architect(gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID),
+                                                        config.load_user_config(), work.ArchitectOrder(prompt, mode="upfront"))
+            finally:
+                os.chdir(old)
+        self.assertEqual(body["outcome"], "ok")
+        self.assertTrue(rpath and os.path.exists(rpath))
+        self.assertIn("warning:", err.getvalue())
+
+    def test_place_of_run_worklog_two_sessions_in_one_chunk(self):
+        from cofleet import work
+        from cofleet.base import SwarmError
+        calls = []
+
+        def fail_once(sid):
+            calls.append(sid)
+            raise SwarmError("state_unwritable", "disk full")
+
+        log_path = os.path.join(self.repo, "worklog.jsonl")
+        log = work._WorkLog(log_path, "implement", on_session=fail_once)
+        chunk = (json.dumps({"type": "system", "session_id": "s-1"}) + "\n" +
+                 json.dumps({"type": "assistant", "session_id": "s-1"}) + "\n").encode()
+        log._add(chunk)
+        log._add((json.dumps({"type": "result", "subtype": "success"}) + "\n").encode())
+        log.close()
+        self.assertEqual(calls, ["s-1"])
+        with open(log_path, "rb") as fh:
+            self.assertIn(b'"subtype": "success"', fh.read())
+
+    def test_place_of_run_design_file_eio_preserves_history(self):
+        import builtins
+        import errno
+        from cofleet import config, gitio, receipts, work, work_ops
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("arch-eio.md", "Design.\n")
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/eio-lane", "dev")
+        self.fake_work_claude(text="## Design\n\nLegacy dev.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        design_id = self.receipts().of("architect")[-1]["id"]
+        os.unlink(os.path.join(store.folder, "arch-links", design_id + ".json"))
+        prior_entry = {"branch": "feat/prior", "target_ref": "refs/heads/dev", "worktree_id": "1" * 16,
+                       "head_sha": "1" * 40, "implement_run_id": "i-1111111111111111", "linked_ns": 1}
+        design_path = work_ops.save_design_link(store, design_id, {
+            "schema_version": 1, "run_id": design_id, "branch": "feat/eio-lane", "target_ref": "refs/heads/dev",
+            "head_sha": "1" * 40, "mode": "upfront", "had_diff": False, "output_path": None, "created_ns": 1,
+            "implement_links": [prior_entry],
+        })
+        contract_path = self.put("c-eio.json", json.dumps({"allowed_paths": ["src/"]}))
+        impl_prompt = self.put("p-eio.md", "Edit.\n")
+        before_impl = {f for f in (os.listdir(store.receipts) if os.path.isdir(store.receipts) else ()) if "-implement-" in f}
+        real_open = builtins.open
+
+        def fail_design_open(path, *args, **kwargs):
+            now_impl = {f for f in (os.listdir(store.receipts) if os.path.isdir(store.receipts) else ()) if "-implement-" in f}
+            if str(path) == design_path and now_impl - before_impl:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_open(path, *args, **kwargs)
+
+        self.fake_work_claude(writes={"src/app.py": "x = 99\n"})
+        with mock.patch.object(builtins, "open", side_effect=fail_design_open):
+            old, err = os.getcwd(), io.StringIO()
+            os.chdir(self.repo)
+            try:
+                with contextlib.redirect_stderr(err):
+                    rpath, body, _ = work.run_implement(gitio.open_repo(self.repo), store, config.load_user_config(),
+                                                        work.ImplementOrder(contract_path, impl_prompt, design=design_id))
+            finally:
+                os.chdir(old)
+        self.assertEqual(body["outcome"], "ok")
+        self.assertTrue(rpath and os.path.exists(rpath))
+        self.assertIn("warning:", err.getvalue())
+        kept = next(l for l in work_ops.load_design_links(store) if l["run_id"] == design_id)
+        self.assertEqual(kept["target_ref"], "refs/heads/dev")
+        self.assertEqual(kept["implement_links"], [prior_entry])
+
+    def test_place_of_run_post_receipt_git_eagain_keeps_receipt(self):
+        import errno
+        from cofleet import config, gitio, receipts, work
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("arch-eagain.md", "Design.\n")
+        self.fake_work_claude(text="## Design\n\nGit EAGAIN.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt)
+        design_id = self.receipts().of("architect")[-1]["id"]
+        contract_path = self.put("c-eagain.json", json.dumps({
+            "allowed_paths": ["src/"],
+            "red_test": [sys.executable, "-c", "import pathlib, sys; sys.exit(0 if 'eagain-ok' in pathlib.Path('src/app.py').read_text() else 1)"],
+        }))
+        impl_prompt = self.put("p-eagain.md", "Edit.\n")
+        before_impl = {f for f in (os.listdir(store.receipts) if os.path.isdir(store.receipts) else ()) if "-implement-" in f}
+        real_line = gitio.line
+
+        def fail_git_after_receipt(root, *args):
+            now_impl = {f for f in (os.listdir(store.receipts) if os.path.isdir(store.receipts) else ()) if "-implement-" in f}
+            if now_impl - before_impl:
+                raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+            return real_line(root, *args)
+
+        self.fake_work_claude(writes={"src/app.py": "x = 'eagain-ok'\n"})
+        with mock.patch.object(gitio, "line", side_effect=fail_git_after_receipt):
+            old, err = os.getcwd(), io.StringIO()
+            order = work.ImplementOrder(contract_path, impl_prompt, design=design_id)
+            os.chdir(self.repo)
+            try:
+                with contextlib.redirect_stderr(err):
+                    rpath, body, _ = work.run_implement(gitio.open_repo(self.repo), store, config.load_user_config(), order)
+            finally:
+                os.chdir(old)
+        self.assertEqual((body["outcome"], order.red_test.get("after")), ("ok", "passed"))
+        self.assertTrue(rpath and os.path.exists(rpath))
+        self.assertIn("warning:", err.getvalue())
+
+    def test_place_of_run_selected_record_that_cannot_be_read_spends_nothing(self):
+        import builtins
+        import errno
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        store, prompt, real_open = receipts.Store(sup.REPO_ID), self.put("p-pre.md", "Work.\n"), builtins.open
+        contract = self.put("c-pre.json", json.dumps({"allowed_paths": ["src/"]}))
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/eio-pre", "dev")
+        for sub, lost in (("design-links", "arch-links"), ("arch-links", "design-links")):
+            self.fake_work_claude(text="## Design\n\nFor dev.\n")
+            self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+            design_id = self.receipts().of("architect")[-1]["id"]
+            os.unlink(os.path.join(store.folder, lost, design_id + ".json"))
+            path, left = os.path.join(store.folder, sub, design_id + ".json"), [errno.EIO]
+
+            def fail_once(name, *args, _path=path, _left=left, **more):
+                if str(name) == _path and _left:
+                    raise OSError(_left.pop(), "Input/output error")
+                return real_open(name, *args, **more)
+
+            self.fake_work_claude(writes={"src/app.py": "x = 1\n"})
+            count = len(self.calls())
+            with mock.patch.object(builtins, "open", side_effect=fail_once):
+                error, said = self.run_here(work.run_implement, work.ImplementOrder(contract, prompt, design=design_id))
+            self.assertEqual((error and error.code, len(self.calls())), ("state_unwritable", count), said)
+            self.assertEqual((self.receipts().of("implement"), work_ops.load_impl_links(store), work_ops.load_work_runs(store)), ([], [], []))
+
+    def test_place_of_run_late_legacy_design_link_reconciles_target(self):
+        from cofleet import config, gitio, policy, receipts, work, work_ops
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("p-late.md", "Work.\n")
+        contract = self.put("c-late.json", json.dumps({"allowed_paths": ["src/"]}))
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/late-worker", "origin/main")
+        # Legacy no-diff design for dev whose receipt is visible before its genuine design-links file is written (no arch-links).
+        self.fake_work_claude(text="## Design\n\nFor dev.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        design_id = self.receipts().of("architect")[-1]["id"]
+        saved_design = next(l for l in work_ops.load_design_links(store) if l["run_id"] == design_id)
+        for sub in ("design-links", "arch-links"):
+            os.unlink(os.path.join(store.folder, sub, design_id + ".json"))
+        # Publish the genuine dev design link mid-run (after _implement_place ran, right before Claude completes).
+        real_stream = work.proc.stream
+
+        def publish_during_run(*args, **kwargs):
+            work_ops.save_design_link(store, design_id, saved_design)
+            return real_stream(*args, **kwargs)
+
+        self.fake_work_claude(writes={"src/app.py": "x = 77\n"})
+        with mock.patch.object(work.proc, "stream", side_effect=publish_during_run):
+            old, err = os.getcwd(), io.StringIO()
+            os.chdir(self.repo)
+            try:
+                with contextlib.redirect_stderr(err):
+                    work.run_implement(gitio.open_repo(self.repo), store, config.load_user_config(),
+                                       work.ImplementOrder(contract, prompt, design=design_id))
+            finally:
+                os.chdir(old)
+        run_id = self.receipts().of("implement")[-1]["id"]
+        places = work_ops.load_places(store, [])
+        updated = next(l for l in work_ops.load_design_links(store) if l["run_id"] == design_id)
+        self.assertEqual(updated["implement_links"][-1]["target_ref"], "refs/heads/dev")
+        self.assertEqual(places[run_id]["target_ref"], "refs/heads/dev")
+        now_main = {"branch": "feat/late-worker", "target_ref": "refs/remotes/origin/main", "commits": []}
+        self.assertFalse(policy.covers(updated, now_main, 0))
+
+    def test_place_of_run_invalid_arch_target_refused_before_spending(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("p-badt.md", "Work.\n")
+        contract = self.put("c-badt.json", json.dumps({"allowed_paths": ["src/"]}))
+        self.git("checkout", "-q", "-b", "dev", "origin/main")
+        self.commit("dev base", {"dev.txt": "d\n"})
+        self.git("checkout", "-q", "-b", "feat/bad-target", "dev")
+        self.fake_work_claude(text="## Design\n\nFor dev.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--base", "dev")
+        design_id = self.receipts().of("architect")[-1]["id"]
+        arch_path = os.path.join(store.folder, "arch-links", design_id + ".json")
+        with open(arch_path, "rb") as fh:
+            arch_rec = json.loads(fh.read())
+        arch_rec["target_ref"] = ["bad"]
+        self.put(arch_path, json.dumps(arch_rec))
+        self.fake_work_claude(writes={"src/app.py": "x = 88\n"})
+        count = len(self.calls())
+        error, said = self.run_here(work.run_implement, work.ImplementOrder(contract, prompt, design=design_id))
+        self.assertEqual((error and error.code, len(self.calls())), ("state_unwritable", count), said)
+        self.assertEqual(self.receipts().of("implement"), [])
+
+    def test_place_of_run_refused_architect_leaves_no_record(self):
+        from cofleet import receipts, work_ops
+        self.trust()
+        store = receipts.Store(sup.REPO_ID)
+        self.past_consent("revoked")
+        self.fake_work_claude(text="## Design\n\nNo.\n")
+        ran = self.ok("architect", "--mode", "upfront", "--prompt", self.put("rev.md", "Design.\n"), code=78)
+        self.assertEqual(ran.error, "consent_revoked")
+        self.assertFalse(os.path.exists(os.path.join(store.folder, "arch-links")))
+
+    def test_place_of_run_architect_makes_nobody_an_author(self):
+        from cofleet import policy, receipts, work_ops
+        self.trust()
+        self.fake_work_claude(text="## Design\n\nRead only.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", self.put("ro.md", "Design.\n"))
+        store = receipts.Store(sup.REPO_ID)
+        self.assertEqual(work_ops.load_impl_links(store), [])
+        line = policy.Lineage(policy.Situation(sup.subject(1, branch="feat/x"), store.load().receipts, {},
+                                               impl_links=work_ops.load_impl_links(store)))
+        self.assertNotIn("claude", line.authors)
+
+    def test_place_of_run_receipts_keep_their_v1_keys(self):
+        self.trust()
+        self.fake_work_claude(text="## Design\n\nKeep v1.\n")
+        self.ok("architect", "--mode", "upfront", "--prompt", self.put("v1.md", "Design.\n"))
+        arch = self.receipts().of("architect")[-1]
+        self.assertEqual(set(arch["body"]), {
+            "backend", "destination", "requested_model", "requested_effort", "observed_model", "observed_effort",
+            "timeout_sec", "outcome", "reasons", "input_sha256", "output_path", "output_sha256", "cost_usd", "usage",
+            "duration_ms", "cleanup", "log_path",
+        })
+        self.fake_work_claude(writes={"src/app.py": "v = 1\n"})
+        self.ok(*self._implement_args("src/"))
+        impl = self.receipts().of("implement")[-1]
+        self.assertIsNone(impl["subject"])
+        self.assertEqual(set(impl["body"]), {
+            "backend", "destination", "requested_model", "requested_effort", "observed_model", "observed_effort",
+            "timeout_sec", "outcome", "reasons", "session_id", "continued_from", "continuation_index",
+            "contract_sha256", "worktree_id", "scope_violated", "violating_paths", "violating_fingerprints",
+            "changed_paths", "applied_operations", "cost_usd", "usage", "duration_ms", "cleanup", "log_path",
+        })
 
 
 if __name__ == "__main__":

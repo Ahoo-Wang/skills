@@ -1032,5 +1032,218 @@ class Canary(sup.RepoCase):
         self.assertNotIn("global_active_runs", [a["code"] for a in report["anomalies"]])
 
 
+class PlaceOfRunRetro(sup.RepoCase):
+    """Spend and run attribution by branch/worktree in `retro`, joining sidecar place records without modifying v1 receipts."""
+
+    now = 1_800_000_000 * 10**9
+
+    def setUp(self):
+        super().setUp()
+        self.store = receipts.Store(sup.REPO_ID)
+
+    def _arch(self, store, *, cost=2.0, duration_ms=1000, created_ns, subj=None):
+        return _write_core(store, "architect", subj, {
+            "backend": "claude", "destination": "anthropic:signed-in", "requested_model": "opus", "requested_effort": "xhigh",
+            "observed_model": "claude-opus-5-6", "observed_effort": "xhigh", "timeout_sec": 2700, "outcome": "ok", "reasons": [],
+            "input_sha256": {}, "output_path": None, "output_sha256": None, "cost_usd": cost, "usage": None,
+            "duration_ms": duration_ms, "cleanup": "confirmed", "log_path": None,
+        }, created_ns=created_ns)
+
+    def test_place_of_run_spend_goes_to_its_branch(self):
+        from cofleet import work_ops
+        a_id = self._arch(self.store, cost=2.5, duration_ms=2000, created_ns=self.now - 3000)
+        work_ops.save_arch_link(self.store, a_id, "feat/alpha", "a" * 16, self.now - 3001, target_ref="refs/remotes/origin/main", head_sha="1" * 40)
+        i_id = _impl_receipt(self.store, session_id="s-a", cost=3.5, created_ns=self.now - 2000)
+        work_ops.save_impl_link(self.store, i_id, "feat/alpha", "a" * 16, self.now - 2001)
+        _review_pair(self.store, sup.subject(1, branch="feat/alpha"), cost=1.0, duration_ms=1500, created_ns=self.now - 1000)
+        rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)
+        attr = rep["attribution"]
+        self.assertEqual((attr["attributed_usd"], attr["unattributed_usd"], attr["unattributed_pct"], attr["unattributed_runs"]),
+                         (7.0, 0.0, 0.0, 0))
+        self.assertAlmostEqual(attr["attributed_usd"] + attr["unattributed_usd"], rep["spend"]["total_usd"], places=6)
+        [row] = attr["by_branch"]
+        self.assertEqual((row["branch"], row["runs"], row["usd"], row["by_kind"]),
+                         ("feat/alpha", 3, 7.0, {"architect": 2.5, "implement": 3.5, "review": 1.0}))
+
+    def test_place_of_run_older_links_count(self):
+        from cofleet import work_ops
+        a_id = self._arch(self.store, cost=4.0, created_ns=self.now - 4000)
+        work_ops.save_design_link(self.store, a_id, {
+            "schema_version": 1, "run_id": a_id, "branch": "feat/old", "target_ref": "refs/remotes/origin/main",
+            "head_sha": "1" * 40, "mode": "upfront", "had_diff": False, "output_path": None, "created_ns": self.now - 3999, "implement_links": [],
+        })
+        i_id = _impl_receipt(self.store, session_id="s-old", cost=6.0, created_ns=self.now - 2000)
+        work_ops.save_impl_link(self.store, i_id, "feat/old", "b" * 16, self.now - 2001)
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual((attr["attributed_usd"], attr["unattributed_usd"]), (10.0, 0.0))
+        self.assertEqual(attr["by_branch"][0]["branch"], "feat/old")
+
+    def test_place_of_run_nested_design_implement_links(self):
+        from cofleet import work_ops
+        a_id = self._arch(self.store, cost=1.0, created_ns=self.now - 5000)
+        i_nested = _impl_receipt(self.store, session_id="s-n1", cost=5.0, created_ns=self.now - 4000)
+        i_det = _impl_receipt(self.store, session_id="s-n2", cost=3.0, created_ns=self.now - 3000)
+        work_ops.save_design_link(self.store, a_id, {
+            "schema_version": 1, "run_id": a_id, "branch": "feat/nested", "target_ref": "refs/remotes/origin/main",
+            "head_sha": "1" * 40, "mode": "upfront", "had_diff": False, "output_path": None, "created_ns": self.now - 4999,
+            "implement_links": [
+                {"branch": "feat/nested-impl", "target_ref": "refs/remotes/origin/main", "worktree_id": "1" * 16,
+                 "head_sha": "1" * 40, "implement_run_id": i_nested, "linked_ns": self.now - 3999},
+                {"branch": "feat/should-be-overridden", "target_ref": "refs/remotes/origin/main", "worktree_id": "2" * 16,
+                 "head_sha": "1" * 40, "implement_run_id": i_det, "linked_ns": self.now - 2999},
+            ],
+        })
+        # Dedicated pre-launch impl-link with explicit detached branch=None must override nested implement_links.
+        work_ops.save_impl_link(self.store, i_det, None, "2" * 16, self.now - 3001)
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual({row["branch"]: row["usd"] for row in attr["by_branch"]}, {
+            "feat/nested": 1.0, "feat/nested-impl": 5.0, "wt:" + "2" * 16: 3.0,
+        })
+
+    def test_place_of_run_explicit_detached_subject_not_overridden(self):
+        from cofleet import work_ops
+        a_id = self._arch(self.store, cost=4.0, created_ns=self.now - 3000, subj=sup.subject(2, branch=None))
+        work_ops.save_design_link(self.store, a_id, {
+            "schema_version": 1, "run_id": a_id, "branch": "feat/worker", "target_ref": "refs/remotes/origin/main",
+            "head_sha": "2" * 40, "mode": None, "had_diff": True, "output_path": "/tmp/a.md",
+            "created_ns": self.now - 2999, "implement_links": [],
+        })
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual(attr["by_branch"], [])
+        self.assertEqual(attr["unattributed_usd"], 4.0)
+
+    def test_place_of_run_legacy_reconstructed_design_link_not_attributed_to_worker(self):
+        from cofleet import work_ops
+        # Legacy no-diff upfront architect ($2) crashed before writing design-links (no arch-links);
+        # an older implement on feat/worker ($3) reconstructed design-links with feat/worker, mode=None, created_ns==arch created_ns.
+        arch_ns = self.now - 5000
+        a_id = _write_core(self.store, "architect", None, {
+            "backend": "claude", "destination": "anthropic:signed-in", "requested_model": "opus", "requested_effort": "xhigh",
+            "observed_model": "claude-opus-5-6", "observed_effort": "xhigh", "timeout_sec": 2700, "outcome": "ok", "reasons": [],
+            "input_sha256": {"prompt.md": "1" * 64, "guide/upfront.md": "2" * 64}, "output_path": None, "output_sha256": None,
+            "cost_usd": 2.0, "usage": None, "duration_ms": 1000, "cleanup": "confirmed", "log_path": None,
+        }, created_ns=arch_ns)
+        i_id = _impl_receipt(self.store, session_id="s-leg-rec", cost=3.0, created_ns=self.now - 3000)
+        work_ops.save_design_link(self.store, a_id, {
+            "schema_version": 1, "run_id": a_id, "branch": "feat/worker", "target_ref": "refs/remotes/origin/main",
+            "head_sha": "1" * 40, "mode": None, "had_diff": False, "output_path": None, "created_ns": arch_ns,
+            "implement_links": [{"branch": "feat/worker", "target_ref": "refs/remotes/origin/main", "worktree_id": "a" * 16,
+                                 "head_sha": "1" * 40, "implement_run_id": i_id, "linked_ns": self.now - 2999}],
+        })
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual({row["branch"]: row["usd"] for row in attr["by_branch"]}, {"feat/worker": 3.0})
+        self.assertEqual(attr["unattributed_usd"], 2.0)
+
+    def test_place_of_run_host_wait_is_no_run_time(self):
+        subj = sup.subject(1, branch="feat/host-dur")
+        _review_pair(self.store, subj, backend="claude", cost=1.0, duration_ms=1500, created_ns=self.now - 3000)
+        _review_pair(self.store, subj, backend="host", cost=None, duration_ms=3_600_000, created_ns=self.now - 2000)
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual(len(attr["by_branch"]), 1)
+        self.assertEqual((attr["by_branch"][0]["runs"], attr["by_branch"][0]["duration_ms"]), (2, 1500))
+
+    def test_place_of_run_label_that_is_no_text(self):
+        from cofleet import status, work_ops
+        bad, a_id = "feat/\ud800", self._arch(self.store, cost=1.0, created_ns=self.now - 5000)
+        one, two, three = (_impl_receipt(self.store, session_id="s-%d" % n, cost=2.0 ** n, created_ns=self.now - 4000 + n) for n in (1, 2, 3))
+        work_ops.save_design_link(self.store, a_id, {
+            "schema_version": 1, "run_id": a_id, "branch": bad, "target_ref": None, "head_sha": "", "mode": "upfront", "created_ns": 1,
+            "implement_links": [{"implement_run_id": one, "branch": "feat/nested", "worktree_id": "1" * 16},
+                                {"implement_run_id": two, "branch": bad, "worktree_id": "2" * 16}]})
+        work_ops.save_impl_link(self.store, one, bad, "1" * 16, 1)  # falls back to the sound entry of the design
+        work_ops.save_impl_link(self.store, three, "feat/\udcff", "3" * 16, 1)  # bytes that are no UTF-8, as git gives them
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True, redact=True), now_ns=self.now)["attribution"]
+        self.assertEqual({row["branch"]: row["usd"] for row in attr["by_branch"]},
+                         {status._redact_branch("feat/nested"): 2.0, status._redact_branch("feat/\udcff"): 8.0})
+        self.assertEqual((attr["unattributed_usd"], attr["unreadable_records"]), (5.0, 2))
+
+    def test_place_of_run_malformed_nested_entry_is_counted(self):
+        from cofleet import work_ops
+        a_id = self._arch(self.store, cost=1.0, created_ns=self.now - 5000)
+        i_id = _impl_receipt(self.store, session_id="s-mal", cost=3.0, created_ns=self.now - 3000)
+        work_ops.save_design_link(self.store, a_id, {
+            "schema_version": 1, "run_id": a_id, "branch": "feat/ok", "target_ref": None, "head_sha": "", "mode": "upfront", "created_ns": 1,
+            "implement_links": [None, {"implement_run_id": i_id, "branch": "feat/ok-impl", "worktree_id": "1" * 16}],
+        })
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=self.now)["attribution"]
+        self.assertEqual({row["branch"]: row["usd"] for row in attr["by_branch"]}, {"feat/ok": 1.0, "feat/ok-impl": 3.0})
+        self.assertEqual(attr["unreadable_records"], 1)
+
+    def test_place_of_run_detached_and_unknown(self):
+        from cofleet import work_ops
+        empty = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertIsNone(empty["unattributed_pct"])
+        i_det = _impl_receipt(self.store, session_id="s-d", cost=2.0, created_ns=self.now - 3000)
+        work_ops.save_impl_link(self.store, i_det, None, "deadbeef12345678", self.now - 3001)
+        self._arch(self.store, cost=3.0, created_ns=self.now - 2000)
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual((attr["attributed_usd"], attr["unattributed_usd"], attr["unattributed_pct"], attr["unattributed_runs"]),
+                         (2.0, 3.0, 60.0, 1))
+        self.assertEqual([r["branch"] for r in attr["by_branch"]], ["wt:deadbeef12345678"])
+
+    def test_place_of_run_session_over_two_branches(self):
+        from cofleet import work_ops
+        i1 = _impl_receipt(self.store, session_id="s-shared", cost=4.0, created_ns=self.now - 5 * retro.DAY_NS)
+        work_ops.save_impl_link(self.store, i1, "feat/one", "1" * 16, self.now - 5 * retro.DAY_NS - 1)
+        i2 = _impl_receipt(self.store, session_id="s-shared", cost=10.0, created_ns=self.now - 1000)
+        work_ops.save_impl_link(self.store, i2, "feat/two", "2" * 16, self.now - 1001)
+        all_attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual({r["branch"]: r["usd"] for r in all_attr["by_branch"]}, {"feat/one": 4.0, "feat/two": 6.0})
+        recent = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(since_days=1), now_ns=self.now)["attribution"]
+        self.assertEqual({r["branch"]: r["usd"] for r in recent["by_branch"]}, {"feat/two": 6.0})
+
+    def test_place_of_run_redacted(self):
+        from cofleet import status, work_ops
+        other = receipts.Store("git.example.com/team/other")
+        for st, br in ((self.store, "feat/secret-branch"), (self.store, "main"), (other, "main")):
+            i_id = _impl_receipt(st, session_id="s-" + st.repo_id + br, cost=2.0, created_ns=self.now - 1000)
+            work_ops.save_impl_link(st, i_id, br, "a" * 16, self.now - 1001)
+        rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True, redact=True), now_ns=self.now)
+        text = retro.render(rep)
+        self.assertNotIn("secret-branch", json.dumps(rep) + text)
+        self.assertNotIn(sup.REPO_ID, json.dumps(rep) + text)
+        by_branch = rep["attribution"]["by_branch"]
+        self.assertEqual(len(by_branch), 3, "two repos' main branches must stay separate")
+        marks = {r["branch"] for r in by_branch}
+        self.assertIn(status._redact_branch("feat/secret-branch"), marks)
+        self.assertIn("main", marks)
+
+    def test_place_of_run_unreadable_record(self):
+        self._arch(self.store, cost=1.0, created_ns=self.now - 1000)
+        folder = os.path.join(self.store.folder, "arch-links")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "a-bad0000000000000.json"), "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        rep = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=self.now)
+        self.assertEqual(rep["attribution"]["unreadable_records"], 1)
+        self.assertEqual(rep["anomalies"], [])
+
+    def test_place_of_run_receipts_are_read_before_places(self):
+        from cofleet import work_ops
+        order = []
+        orig_load, orig_places = receipts.Store.load, work_ops.load_places
+
+        def seen_load(self_store):
+            order.append("receipts")
+            return orig_load(self_store)
+
+        def seen_places(store, corrupt):
+            order.append("places")
+            return orig_places(store, corrupt)
+
+        with mock.patch.object(receipts.Store, "load", seen_load), mock.patch.object(work_ops, "load_places", seen_places):
+            retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)
+        self.assertEqual(order, ["receipts", "places"])
+
+    def test_place_of_run_many_branches(self):
+        from cofleet import work_ops
+        for idx in range(25):
+            i_id = _impl_receipt(self.store, session_id="s-%d" % idx, cost=float(idx + 1), created_ns=self.now - 5000 + idx)
+            work_ops.save_impl_link(self.store, i_id, "feat/b-%02d" % idx, "c" * 16, self.now - 5001 + idx)
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
+        self.assertEqual(len(attr["by_branch"]), 20)
+        self.assertEqual(attr["other_branches"], {"count": 5, "usd": 15.0})
+
+
 if __name__ == "__main__":
     unittest.main()
