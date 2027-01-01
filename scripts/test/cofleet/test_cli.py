@@ -647,13 +647,17 @@ class Align(RepoCase):
         self.assertEqual(self.ok(*self.ASK, "--effort", "high", "--json").result()["session_id"], SESSION)
         ran = self.ok(*self.ASK, "--resume", SESSION, "--attach", "../log.txt", "--model", "opus", "--effort", "high", "--max-usd", "2", "--timeout", "61", "--json")
         self.assertEqual((ran.result()["session_id"], ran.result()["resumed"]), (SESSION, True))
-        call = self.calls()[-1]
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        call = calls[-1]
         for flag, value in (("--resume", SESSION), ("--model", "opus"), ("--effort", "high"), ("--max-budget-usd", "2")):
             self.assertEqual(call["argv"][call["argv"].index(flag) + 1], value)
         self.assertEqual(call["prompt"], "Do we need the cache?\n\n## Attached: attach-1/log.txt\n\n```\nabc123 add the cache\n```\n")
-        missing = self.ok(*self.ASK, "--resume", "sess-unknown", code=64)
-        self.assertEqual((missing.error, missing.done["outcome"], missing.done["receipt"]), ("usage", "refused", None))
-        self.assertIn("start a fresh session without --resume", missing.err)
+        for bad in (("--resume", "sess-unknown"), ("--resume", "-p"), ("--resume",)):
+            missing = self.ok(*self.ASK, *bad, code=64)
+            self.assertEqual((missing.error, missing.done["outcome"], missing.done["receipt"]), ("usage", "refused", None), bad)
+            self.assertIn("start a fresh session without --resume", missing.err, bad)
+        self.assertEqual(len(self.calls()), 2)
 
     def test_a_session_is_for_this_mode_and_a_base_for_the_others(self):
         for args in (("--mode", "upfront", "--resume", SESSION), ("--mode", "rework", "--resume", SESSION), ("--resume", SESSION),

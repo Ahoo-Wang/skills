@@ -22,7 +22,8 @@ class Parser(argparse.ArgumentParser):
     """Says what is wrong as every other error, so that the DONE line comes after it."""
 
     def error(self, message):
-        raise SwarmError("author_missing" if "--author" in message and "required" in message else "usage", message)
+        hint = "; start a fresh session without --resume" if "--resume" in message else ""
+        raise SwarmError("author_missing" if "--author" in message and "required" in message else "usage", message + hint)
 
 
 def _parsers() -> dict:
