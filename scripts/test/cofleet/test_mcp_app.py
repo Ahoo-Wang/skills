@@ -286,6 +286,11 @@ class Inside(test_dashboard.Board):
         store = mcp_app.receipts.Store(sup.REPO_ID)
         with open(os.path.join(store.folder, "root.txt"), "w", encoding="utf-8") as handle:
             handle.write(os.path.realpath(self.repo) + "\n")
+        bad = os.path.join(mcp_app.base.state_root(), "repos", "aa-broken-repo")
+        os.makedirs(bad, exist_ok=True)
+        with open(os.path.join(bad, "root.txt"), "w", encoding="utf-8") as handle:
+            handle.write(os.path.realpath(self.repo) + "\n")
+        os.utime(bad, (1, 1))
         outside = os.path.join(self.tmp, "plugin-root")
         os.makedirs(outside, exist_ok=True)
         before = os.getcwd()
@@ -295,6 +300,10 @@ class Inside(test_dashboard.Board):
             self.assertEqual(data["cwd"], os.path.realpath(self.repo))
             self.assertEqual(data["dashboard"]["repo_id"], sup.REPO_ID)
             self.assertEqual([r["cwd"] for r in data["repos"]], [os.path.realpath(self.repo)])
+            self.assertEqual(data["repos"][0]["id"], os.path.basename(store.folder), "newest state folder wins deduplication")
+            with mock.patch.object(mcp_app.gitio, "attempt", side_effect=AssertionError("read_live must not spawn git after initial default resolution")):
+                live = self.server.call({"name": "read_live", "arguments": {}})["structuredContent"]
+            self.assertIn("runs", live)
             redacted = self.server.call({"name": "open_dashboard", "arguments": {"redact": True}})["structuredContent"]
             self.assertEqual((redacted["cwd"], redacted["repos"]), (None, []))
         finally:

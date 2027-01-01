@@ -1,6 +1,6 @@
 from __future__ import annotations
-# What goes on right now, for whoever only looks. A run says in its own lock file what it is, and that goes away with it. Nothing here makes a
-# file, waits for anybody or decides anything.
+# What goes on right now, for whoever only looks. A run says in its own lock file what it is, and remembers the repository root in
+# root.txt for the dashboard. Reading (`look`, `live`, `root_hint`) makes no file, waits for anybody or decides anything.
 
 import contextlib
 import os
@@ -29,36 +29,39 @@ def _remember_root(lock: str, root: str) -> None:
     """Remember this repository's root path under its state folder so the MCP dashboard can find it when started elsewhere."""
     folder, real = os.path.dirname(os.path.dirname(lock)), os.path.realpath(root)
     target = os.path.join(folder, "root.txt")
+    raw = (real + "\n").encode("utf-8", "surrogateescape")
     with contextlib.suppress(OSError):
-        with open(target, encoding="utf-8") as handle:
-            if handle.read().strip() == real:
+        with open(target, "rb") as handle:
+            if handle.read(4097) == raw:
                 return
-    tmp = "%s.%d.tmp" % (target, os.getpid())
-    descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.write(descriptor, (real + "\n").encode("utf-8"))
-    finally:
-        os.close(descriptor)
-    os.replace(tmp, target)
+    base.durable_write(target, raw, replace=True)
+
+
+def _mtime(path: str) -> int:
+    with contextlib.suppress(OSError):
+        return os.stat(path).st_mtime_ns
+    return 0
 
 
 def root_hint(folder: str) -> str | None:
-    """The repository root last seen for a state folder, from root.txt or the latest align log. Strictly read-only."""
+    """The repository root last seen for a state folder, from root.txt or the newest align log. Strictly read-only."""
     with contextlib.suppress(OSError):
         fd = os.open(os.path.join(folder, "root.txt"), os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            text = os.read(fd, 4096).decode("utf-8", "replace").strip()
+            text = os.read(fd, 4096).decode("utf-8", "surrogateescape").rstrip("\r\n")
         finally:
             os.close(fd)
         if text and os.path.isdir(text):
             return os.path.realpath(text)
     align_dir = os.path.join(folder, "align")
-    for name in sorted(receipts._listed(align_dir), reverse=True):
-        if name.endswith(".jsonl"):
+    with contextlib.suppress(OSError, base.SwarmError):
+        names = [os.path.join(align_dir, name) for name in receipts._listed(align_dir) if name.endswith(".jsonl")]
+        for path in sorted(names, key=_mtime, reverse=True):
             with contextlib.suppress(OSError, ValueError):
-                with open(os.path.join(align_dir, name), encoding="utf-8") as handle:
+                with open(path, encoding="utf-8") as handle:
                     first = handle.readline()
-                cwd = parse_json(first).get("cwd") if first else None
+                row = parse_json(first) if first else None
+                cwd = row.get("cwd") if isinstance(row, dict) else None
                 if isinstance(cwd, str) and os.path.isdir(cwd):
                     return os.path.realpath(cwd)
     return None
