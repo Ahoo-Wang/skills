@@ -95,16 +95,19 @@ def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
 
 def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> dict:
     """{commit or tree: the paths in which the merge with the target as it is differs from it}, for the target, for where this change began, for
-    HEAD, and for each earlier merge on which a gate has passed. Only a gate with `paths` goes by that, and only once the target has moved."""
-    line, now = policy.Lineage(situation), situation.subject
+    HEAD, and for what else a gate with `paths` has tested, whatever came of it. Only such a gate goes by that, and only once the target has moved
+    or the gate ran on another tree of this work, which counts when the target declares it."""
+    line, now, scoped = policy.Lineage(situation), situation.subject, {name for name, gate in situation.gates.items() if "paths" in gate}
     tip, base = now["target_tip"], now["merge_base"]
-    if tip == base or not any("paths" in gate for gate in situation.gates.values()):
+    runs = [r for r in line.all if r["kind"] == "gate" and r["body"]["gate_id"] in scoped and r["body"]["tested_tree"]
+            and (line.same_tree(r) or policy.gate_authority(situation, r["body"]["gate_id"]) == "base_config")]
+    if not scoped or (tip == base and all(map(line.same_tree, runs))):
         return {}
-    passed = [r for r in line.all if r["kind"] == "gate" and (r["body"]["scope"], r["body"]["outcome"]) == ("merged", "passed")]
-    made = {(r["subject"]["target_tip"], r["body"]["tested_tree"]) for r in passed
-            if line.same_tree(r) and r["subject"]["merge_base"] == base and r["subject"]["target_tip"] != tip
+    states = {tip, base, now["head_tree"], *(r["body"]["tested_tree"] for r in runs if r["body"]["scope"] == "head")}
+    made = {(r["subject"]["target_tip"], r["subject"]["head_sha"], r["body"]["tested_tree"]) for r in runs if r["body"]["scope"] == "merged"
+            and (not line.same_tree(r) or (r["subject"]["target_tip"] != tip, r["subject"]["merge_base"]) == (True, base))
             and gitio.attempt(repo.root, "merge-base", "--is-ancestor", r["subject"]["target_tip"], tip)[0] == 0}
-    return gitio.merge_diffs(repo, tip, now["head_sha"], {tip, base, now["head_tree"]}, made)
+    return gitio.merge_diffs(repo, tip, now["head_sha"], states, made)
 
 
 def _outside_paths(reviews: list, now_paths: set) -> set:

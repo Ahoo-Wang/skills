@@ -1935,6 +1935,101 @@ class ScopedGates(unittest.TestCase):
         self.history.add("main_broken", None, dict(Repair.ARMED, action="cleared"))
         self.check([], ["core"], self.now())
 
+    def test_carried_pass_across_trees_for_edit_outside_paths(self):
+        s1, s2 = subject(1, files=("src/core/a.py",)), subject(2, files=("src/core/a.py", "docs/a.md"))
+        self.history.review(s2)
+        self.history.review(s2, source="host")
+        run = self.history.gate(s1, name="core")
+        diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), s2["head_tree"]: frozenset(), s1["head_tree"]: self.ELSEWHERE}
+        now = situation(self.history, s2, gates=self.CORE, merge_diffs=diffs)
+        found = self.check([], [], now)
+        self.assertEqual(policy.gate_evidence(now, "routine"), [run["id"]])
+        self.assertIn("gate_carried: core passed on tree %s (%s), and nothing in its paths differs here"
+                      % (s1["head_tree"][:12], run["id"]), found.notes)
+        self.assertEqual(policy.next_actions(now), [{"action": "ready_to_ship"}])
+
+    def test_carried_pass_after_prior_failure_fixed_and_on_revert(self):
+        s0 = subject(0, files=("src/core/a.py",))
+        s1 = subject(1, files=("src/core/a.py",))
+        s2 = subject(2, files=("src/core/a.py", "docs/a.md"))
+        self.history.review(s2)
+        self.history.review(s2, source="host")
+        self.history.gate(s0, name="core", outcome="failed")
+        run = self.history.gate(s1, name="core", outcome="passed")
+        diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), s2["head_tree"]: frozenset(),
+                 s0["head_tree"]: self.INSIDE, s1["head_tree"]: self.ELSEWHERE}
+        now = situation(self.history, s2, gates=self.CORE, merge_diffs=diffs)
+        self.check([], [], now)
+        self.assertEqual(policy.gate_evidence(now, "routine"), [run["id"]])
+        # T3 reverts paths back to T1's content (diffs[s1] is outside paths): still kept.
+        s3 = subject(3, files=("src/core/a.py", "docs/b.md"))
+        self.history.review(s3)
+        self.history.review(s3, source="host")
+        diffs3 = {oid(100): frozenset(("src/core/a.py", "docs/b.md")), s3["head_tree"]: frozenset(),
+                  s0["head_tree"]: self.INSIDE, s1["head_tree"]: self.ELSEWHERE}
+        self.check([], [], situation(self.history, s3, gates=self.CORE, merge_diffs=diffs3))
+
+    def test_carried_pass_fails_closed_guards(self):
+        s1 = subject(1, files=("src/core/a.py",))
+        s2 = subject(2, files=("src/core/a.py", "docs/a.md"))
+        base_diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), s2["head_tree"]: frozenset(), s1["head_tree"]: self.ELSEWHERE}
+
+        # 1. T2 touched paths (diffs[s1] includes INSIDE): rerun.
+        self.setUp()
+        self.history.review(s2); self.history.review(s2, source="host")
+        self.history.gate(s1, name="core")
+        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs={**base_diffs, s1["head_tree"]: self.INSIDE}))
+
+        # 2. Failure/timeout/interrupted on T2 beats T1's pass.
+        for outcome in ("failed", "timeout", "interrupted"):
+            self.setUp()
+            self.history.review(s2); self.history.review(s2, source="host")
+            self.history.gate(s1, name="core")
+            self.history.gate(s2, name="core", outcome=outcome)
+            self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=base_diffs))
+
+        # 3. Equal tree failed, or failed tree cannot be compared: rerun.
+        for s0_diff in (self.ELSEWHERE, None):
+            self.setUp()
+            self.history.review(s2); self.history.review(s2, source="host")
+            s0 = subject(0, files=("src/core/a.py",))
+            self.history.gate(s0, name="core", outcome="failed")
+            self.history.gate(s1, name="core")
+            d = dict(base_diffs) if s0_diff is None else {**base_diffs, s0["head_tree"]: s0_diff}
+            self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=d))
+
+        # 4. Merge failed then HEAD passed on T1: rerun on T2.
+        self.setUp()
+        self.history.review(s2); self.history.review(s2, source="host")
+        self.history.gate(s1, name="core", scope="merged", outcome="failed")
+        self.history.gate(s1, name="core", scope="head", outcome="passed")
+        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs={**base_diffs, merged_tree(s1): self.ELSEWHERE}))
+
+        # 5. No paths, auto gate, other config_oid/argv, or main_broken (even waived): rerun.
+        self.setUp()
+        self.history.review(s2); self.history.review(s2, source="host")
+        self.history.gate(s1, name="unit")
+        self.check(["unit"], [], situation(self.history, s2, gates={"unit": UNIT}, merge_diffs=base_diffs))
+
+        self.setUp()
+        self.history.review(s2); self.history.review(s2, source="host")
+        auto_oid = "auto:" + "a" * 64
+        self.history.gate(s1, name="core", authority="ad_hoc", config=auto_oid)
+        auto_now = situation(self.history, s2, gates=self.CORE, config_oid=auto_oid, merge_diffs=base_diffs)
+        self.assertEqual(policy.advisory_gates(auto_now), ("core",))
+
+        self.setUp()
+        self.history.review(s2); self.history.review(s2, source="host")
+        self.history.gate(s1, name="core", config=oid(99))
+        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=base_diffs))
+
+        self.setUp()
+        self.history.review(s2); self.history.review(s2, source="host")
+        self.history.gate(s1, name="core")
+        self.history.add("main_broken", None, Repair.ARMED)
+        self.history.waive(s2, "main_broken")
+        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=base_diffs))
+
 
 class DiscoveredGates(unittest.TestCase):
     """Gates that the files of the target speak for, because it declares none itself, and what there is to say where there are none at all."""

@@ -213,11 +213,16 @@ class Change(RepoCase):
         second = self.git("rev-parse", "origin/main")
         then, other = self.git("merge-tree", "--write-tree", first, head), self.git("rev-parse", "HEAD^{tree}")
         own, gone = {"src/app.py", "new.txt", "README.md"}, "0" * 39 + "1"
-        self.assertEqual(gitio.merge_diffs(repo, second, head, {second, start, gone}, {(first, then), (first, other), (gone, then)}), {
+        self.assertEqual(gitio.merge_diffs(repo, second, head, {second, start, gone}, {(first, head, then), (first, head, other), (gone, head, then)}), {
             second: own, start: own | {"other.txt", "docs/a.md"}, then: {"docs/a.md"}}, "a tree that this merge does not come to is left out")
-        self.assertEqual(gitio.merge_diffs(repo, gone, head, {start}, {(first, then)}), {}, "nobody can tell what the merge is")
+        self.assertEqual(gitio.merge_diffs(repo, gone, head, {start}, {(first, head, then)}), {}, "nobody can tell what the merge is")
+        # An earlier commit's merge can be recreated against a newer HEAD too.
+        self.commit("unrelated", {"docs/note.md": "n\n"})
+        head2 = self.git("rev-parse", "HEAD")
+        self.assertEqual(gitio.merge_diffs(repo, second, head2, {second, start}, {(first, head, then)})[then], {"docs/a.md", "docs/note.md"})
+        self.git("reset", "--hard", "-q", head)
         self.on_target({"src/app.py": "def one():\n    return 3\n"})
-        self.assertEqual(gitio.merge_diffs(repo, self.git("rev-parse", "origin/main"), head, {start}, {(first, then)}), {}, "a conflict")
+        self.assertEqual(gitio.merge_diffs(repo, self.git("rev-parse", "origin/main"), head, {start}, {(first, head, then)}), {}, "a conflict")
 
     def test_no_patch_id_stands_for_a_diff_with_a_nul(self):
         self.commit("nul", {".gitattributes": "*.dat diff\n", "a.dat": b"a\0b\n"})

@@ -29,9 +29,20 @@
 - **A pass is kept as long as the gate would see the same files:** the tree that it has tested, of `HEAD` or of an earlier merge from
   the same merge base, and the merge as it is now are the same in all of its `paths`. Nothing has to run again then. Which commits
   the target has made in between, and what git has carried along with a rename, needs no rule of its own.
-- **Else it is wanted on the merge,** and `gate` runs it there. So it is as well when
+- **A pass also carries across follow-up commits** when the target declares the gate (`repo`), it has `paths`, and nothing in these
+  differs from the tree that it has tested, also when the target has moved since. `verify` notes `gate_carried: …` with that tree and
+  the run. The tested tree is compared with the present one, never one commit with the next, so small steps do not add up. The gate
+  runs again when
+  - a file in its `paths` was edited, added, deleted or renamed, or has another mode;
+  - its last run was on a commit that differs there, also when a later one goes back to what has passed before;
+  - its last run on a tree that is the same there, or that git cannot compare any more, did not pass;
+  - it ran on this very tree already: then only that counts, and no older pass makes up for a failure.
+
+  `auto` gates and gates without `paths` carry to no other commit, and nothing does while the target is marked as broken. A gate that
+  reads files outside of its `paths` can keep a stale pass, so name them all.
+- **Once the target has moved, a gate that keeps no pass is wanted on the merge,** and `gate` runs it there. So it is as well when
   - its last run on any earlier merge did not pass, also when one on another merge has passed since: which of two merges was tested
-    later tells nothing. Until there is a new commit, or a pass on that same merge, it runs again after each move of the target;
+    later tells nothing. Until a commit changes its `paths`, or it passes on that same merge, it runs again after each move of the target;
   - only `HEAD` has passed, and the gate ran on an earlier merge after all: from then on `HEAD` does not speak for it any more;
   - its last run on `HEAD` did not pass.
 - **Every gate for the risk of the change is wanted,** whatever its `paths`, when git cannot tell what the merge is, as for a conflict
@@ -114,7 +125,8 @@ there. For each of them:
 | 124 | `timeout` | it did not end in time |
 
 The last run on a tree decides for it. One on the merge with the present tip of the target counts more than any other. For a gate with
-[`paths`](#declare-the-gates) those on earlier merges come next, and one on `HEAD` only when there are none.
+[`paths`](#declare-the-gates) those on earlier merges come next, and one on `HEAD` only when there are none. Runs on other commits
+come last, and only when a gate of the target with `paths` has none on this tree.
 
 While the target is marked as broken (`main_broken`), `gate --merged` also runs what has passed on `HEAD` already: only the merge
 shows whether this change mends the target. Once every gate that it needs has passed there after the mark was set, `main_broken`

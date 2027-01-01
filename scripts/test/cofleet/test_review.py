@@ -130,9 +130,20 @@ class Moves(RepoCase):
         self.ok("gate", "--id", "core", "--merged")
         self.commit("more", {"src/b.py": "b = 1\n"})
         self.tip({"docs/b.md": "b\n"})
-        self.assertEqual(len(self.look().merge_diffs), 3)
-        self.assertNotIn(self._tested(), self.look().merge_diffs)
+        self.assertIn(self._tested(), self.look().merge_diffs)
         self.assertEqual(policy.missing_gates(self.look()), ("core",))
+
+    def test_an_earlier_pass_outside_paths_carries_across_commits_and_target_moves(self):
+        self.ok("gate", "--id", "core")
+        self.commit("docs only", {"docs/c.md": "c\n"})
+        self.assertEqual(policy.missing_gates(self.look()), ())
+        self.tip({"other.txt": "o\n"})
+        self.assertEqual(policy.missing_gates(self.look()), ())
+        # Also when the prior pass was on a merge before both an unrelated commit and an unrelated target move.
+        self.ok("gate", "--id", "core", "--merged")
+        self.commit("more docs", {"docs/d.md": "d\n"})
+        self.tip({"other2.txt": "o2\n"})
+        self.assertEqual(policy.missing_gates(self.look()), ())
 
     def test_objects_that_are_not_here(self):
         self.ok("gate")

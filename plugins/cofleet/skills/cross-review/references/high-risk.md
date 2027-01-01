@@ -9,7 +9,7 @@
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
 | Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
-| Gates | the target branch declares them in `.cofleet.json` (`repo`) | every declared gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, on the merge with it, but for a gate with `paths` that has passed on a tree where all of these are as on that merge. Auto-discovered (`auto`) gates are advisory only |
+| Gates | the target branch declares them in `.cofleet.json` (`repo`) | every declared gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree, or once the target has moved, on the merge with it. A gate with `paths` keeps a pass from an earlier commit or merge while nothing in these differs (`gate_carried: …`), but not while the target is marked as broken. Auto-discovered (`auto`) gates are advisory only |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
 
