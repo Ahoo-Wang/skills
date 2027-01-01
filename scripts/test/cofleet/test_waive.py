@@ -203,6 +203,53 @@ class Commands(RepoCase):
         self.assertEqual(self.receipts().of("waiver")[0]["subject"]["branch"], "feat/x")
         self.ok("verify", "-C", os.path.relpath(self.repo, self.home), cwd=self.home)
 
+    def dispatch(self, *args, confirm=None):
+        """((outcome, retryable, exit, receipt), stderr, how often somebody was asked) of a call in this process."""
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        asked, err = mock.Mock(side_effect=confirm, return_value={"method": "tty", "at_ns": time.time_ns()}), io.StringIO()
+        with mock.patch.object(waive, "confirm", asked), contextlib.redirect_stderr(err):
+            return cli._dispatch(list(args)), err.getvalue(), asked.call_count
+
+    def test_a_waiver_for_the_commit_that_was_shown(self):
+        head = self.git("rev-parse", "HEAD")
+        self.confirmed(*WAIVE, "review_missing", "--expect-head", head)
+        self.assertEqual([waiver["subject"]["head_sha"] for waiver in self.receipts().of("waiver")], [head])
+        self.ok("verify")
+
+    def test_another_commit_than_the_one_that_was_shown(self):
+        """Nobody is asked about it, and nothing is written."""
+        shown = self.git("rev-parse", "HEAD")
+        head = self.commit("more", {"b.txt": "b\n"})
+        for given in (shown, "0" * 40, "0" * 64):
+            done, err, asked = self.dispatch(*WAIVE, "review_missing", "--expect-head", given)
+            self.assertEqual((done, asked), (("held", False, 20, None), 0), err)
+            self.assertIn("error[plan_drift]: HEAD moved (%s != %s); inspect the new commit before waiving" % (head[:12], given[:12]), err)
+        for given in ("", head[:12], "A" * 40, "0" * 41, head + "\n", "HEAD"):
+            done, err, asked = self.dispatch(*WAIVE, "review_missing", "--expect-head", given)
+            self.assertEqual((done, asked), (("refused", False, 64, None), 0), repr(given))
+            self.assertIn("error[usage]: --expect-head takes the whole SHA of a commit", err)
+        self.assertEqual(self.ok(*WAIVE, "review_missing", "--expect-head", shown, code=20, **CONVERSATION).error, "plan_drift", "nor after the hook has asked")
+        self.assertEqual(self.ok(*WAIVE, "review_missing", "--expect-head", "HEAD", code=64, **CONVERSATION).error, "usage")
+        self.assertEqual(self.receipts().receipts, [])
+
+    def test_a_commit_that_comes_while_the_user_is_asked(self):
+        def confirm(*_):
+            self.commit("meanwhile", {"b.txt": "%d\n" % time.time_ns()})
+            return mock.DEFAULT
+
+        shown = self.git("rev-parse", "HEAD")
+        done, err, asked = self.dispatch(*WAIVE, "review_missing", "--expect-head", shown, confirm=confirm)
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual((done, asked), (("held", False, 20, None), 1), err)
+        self.assertIn("error[plan_drift]: HEAD moved (%s != %s); inspect" % (head[:12], shown[:12]), err)
+        self.assertEqual(self.receipts().receipts, [])
+
+        done, err, _ = self.dispatch(*WAIVE, "review_missing", confirm=confirm)
+        self.assertEqual(done[:3], ("recorded", False, 0), err)
+        self.assertEqual([waiver["subject"]["head_sha"] for waiver in self.receipts().of("waiver")], [head], "without it the waiver is for what was there before")
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), head)
+
     def test_two_that_waive_the_same_at_once(self):
         """The second user is asked before the first waiver is written: it must not lift a cap by two."""
         self.trust(review={"run_cap": 1})

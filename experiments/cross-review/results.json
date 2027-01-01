@@ -124,5 +124,12 @@
     "change": "owner",
     "why": "Calibrate review count, path-scoped gate survival, routine delta approval, and silent auto-discovered gates in cross-review: replace unconditional two-reviewer prose in SKILL.md (frontmatter and body) with risk-based next_actions routing; document in references/workflow.md that path-scoped gates survive disjoint target-branch moves and that working auto-discovered gates are used silently without prompting for .cofleet.json; document in references/high-risk.md single clean CLI delta approval for <= 10-line routine fixes from the non-author anchor family. Rules replaced on purpose: unconditional two-reviewer wording, invalidating all path-scoped gates on unrelated target moves, requiring a second full blind review for <= 10-line routine fixes, and prompting for .cofleet.json when an auto gate already works.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/78"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "dc9e9acfc543",
+    "change": "owner",
+    "why": "Document --expect-head on cofleet.py waive in cross-review/SKILL.md so interactive or deferred waiver commands fail closed with plan_drift when HEAD moved before confirmation. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/81"
   }
 ]

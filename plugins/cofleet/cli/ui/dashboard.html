@@ -72,6 +72,21 @@ section { margin-top: 20px; }
 .banner p { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .banner strong { margin-right: 6px; }
 
+.sheet { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 10px; }
+.sheet.sent { border-top-color: var(--info); }
+.sheet .numbers dd { text-align: left; }
+.sheet .lines, .sheet.sent p { margin: 0; }
+.sheet .gaps { list-style: disc; margin: 2px 0 0; padding-left: 18px; }
+.sheet label { display: block; margin-top: 12px; font-weight: 600; }
+.act, .sheet .row { margin-top: 8px; }
+textarea {
+  display: block; width: 100%; min-height: 62px; margin-top: 4px; padding: 6px 8px; resize: vertical; field-sizing: content;
+  font: 13px/1.45 var(--sans); color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; overflow-wrap: anywhere;
+}
+textarea:focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
+textarea.copy { font: 12px/1.45 var(--mono); background: var(--surface); }
+button:disabled { color: var(--muted); border-color: var(--line); cursor: not-allowed; }
+
 .card { max-width: 560px; max-height: 140px; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
 .card .where { margin: 0; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .row { flex-wrap: nowrap; }
@@ -86,11 +101,13 @@ section { margin-top: 20px; }
 <main id="app"></main>
 <script>
 "use strict";
-// The dashboard of CoFleet as an MCP App. It shows what the tools of cli/mcp_server.py have read, and can change nothing.
+// The dashboard of CoFleet as an MCP App. It shows what the tools of cli/mcp_server.py have read, and can change nothing. The most that it does is to
+// put the words of the user into the conversation, where a hook asks them once more before `waive` begins.
 // Every text goes in by textContent: names of branches, findings and errors are the words of others.
 
 const PROTOCOL = "2026-01-26";
 const POLL_MS = 5000, FALLBACK_MS = 120000, TIMEOUT_MS = 180000, MAX_IN_FLIGHT = 2;
+const MIN_REASON = 10; // characters, as in waive.py
 const DECISIONS = new Map([
   ["corrupt_receipt", ["Unreadable receipts", "danger"]], ["main_broken", ["Target broken", "danger"]],
   ["crashed_run", ["Crashed run", "danger"]], ["escalate_human", ["Needs your decision", "warning"]],
@@ -105,10 +122,11 @@ const TONES = new Map(Object.entries({
 const root = document.getElementById("app");
 const pending = new Map(); // requests to the host that wait for an answer, by id
 const running = new Set(); // names of the tools that are being called
-const keyed = new Map(); // the buttons on the page, so that the focus outlasts a repaint
+const keyed = new Map(); // the buttons and fields on the page, so that the focus outlasts a repaint
 const state = {
   view: "pane", args: {}, where: {}, dash: null, evidence: {}, live: null, error: null, liveError: null, failedFor: null,
   pins: new Set(), isPaused: false, isReady: false, isClosed: false, readAt: 0, timer: 0, nextId: 1, size: "",
+  sheets: new Map(), canMessage: false, isComposing: false, // isComposing: an input method is in the middle of a word
 };
 
 // The host
@@ -178,9 +196,11 @@ async function start() {
   document.addEventListener("visibilitychange", () => keepPolling(true));
   paint();
   try {
-    const { hostContext = {} } = await request("ui/initialize", {
+    const result = await request("ui/initialize", {
       appInfo: { name: "CoFleet", version: "1.0.0" }, appCapabilities: {}, protocolVersion: PROTOCOL,
     }) || {};
+    const hostContext = result.hostContext || {}, hostCapabilities = result.hostCapabilities || {};
+    state.canMessage = Boolean(hostCapabilities.message);
     applyContext(hostContext);
     const { tool } = hostContext.toolInfo || {};
     if (tool && tool.name === "show_summary") state.view = "card"; // so that an error has the size of a card too
@@ -239,6 +259,8 @@ function takeDashboard(result) {
   Object.assign(state, {
     view: data.view || state.view, where: { cwd: data.cwd, base: data.base }, dash: data.dashboard, evidence: data.evidence || {}, failedFor: null,
   });
+  const open = new Set(state.dash.decisions.filter(({ waive }) => waive).map(sheetKey));
+  for (const key of state.sheets.keys()) if (!open.has(key)) state.sheets.delete(key);
 }
 
 async function readDashboard(isForced) {
@@ -432,7 +454,122 @@ function decisionItem(decision, dash) {
     el("p", "", decision.text),
     details.length > 0 && list("lines", details),
     decision.command && el("p", "", [el("code", "", `cofleet.py ${decision.command}`)]),
+    ...(decision.waive ? decisionSheet(decision, lane) : []),
   ]);
+}
+
+// Letting a hold go. Nothing here does that: the hook asks in the conversation, `waive` writes the receipt, and the next reading shows what came of it.
+
+const sheetKey = ({ lane_id, waive }) => `sheet:${lane_id}:${waive.hold}`;
+const reasonOf = ({ reason }) => reason.trim().replace(/\s*[\r\n]+\s*/g, " "); // on one line, as the command is
+const isEnough = (reason) => [...reason].length >= MIN_REASON; // counted as Python does it
+const quoted = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'"'"'`)}'`); // as by shlex.quote
+
+/** What somebody has typed and sent, for just what they were shown. When that is something else by now, they begin anew. */
+function sheetOf(decision) {
+  const key = sheetKey(decision), shown = JSON.stringify(decision.waive);
+  const known = state.sheets.get(key);
+  if (known && known.shown === shown) return known;
+  const fresh = { shown, reason: "", isOpen: false, isSent: false, failure: "" };
+  state.sheets.set(key, fresh);
+  return fresh;
+}
+
+/** What goes into the conversation. The commit says what it is about: the name of a branch or a worktree is the word of others, and an agent reads this. */
+function waiverText({ waive }, lane, reason) {
+  const named = [["--finding", waive.finding_uids], ["--gate", waive.gate_ids], ["--review", waive.review_ids]]
+    .flatMap(([flag, names]) => names.map((name) => `${flag} ${quoted(name)}`));
+  const isElsewhere = state.where.base || state.args.base || (lane && lane.inferred_base);
+  return [
+    `Please run this CoFleet waiver for commit ${waive.head_sha}. I have seen what it names, and the reason is mine.`,
+    ["cofleet.py waive", `--expect-head ${waive.head_sha}`, `--hold ${waive.hold}`, ...named, `--reason ${quoted(reason)}`].join(" "),
+    "Run it alone, once, where HEAD is that commit, as the cross-review skill says: python3 -B -I and the absolute path of cofleet.py. Change nothing else in it, "
+      + `and tell me when it is refused.${isElsewhere ? " If the reviews of this change had a --base, add the same one." : ""}`,
+  ].join("\n\n");
+}
+
+async function sendWaiver(sheet, text) {
+  Object.assign(sheet, { isSent: true, failure: "" });
+  paint();
+  try {
+    const { isError } = await request("ui/message", { role: "user", content: [{ type: "text", text }] }) || {};
+    if (!isError) return;
+    sheet.failure = "The host refused the message.";
+  } catch (error) {
+    sheet.failure = error.message;
+  }
+  sheet.isSent = false;
+  paint();
+}
+
+/** All that the call names, and each approval with its own gaps. */
+function waiverFacts({ waive }, lane) {
+  const titles = new Map((lane ? lane.findings : []).map(({ uid, title }) => [uid, title]));
+  const commit = el("code", "", waive.head_sha.slice(0, 12));
+  commit.title = waive.head_sha;
+  const coded = (name, more) => el("li", "", [el("code", "", name), more && el("span", "", ` ${more}`)]);
+  const rows = [
+    ["Hold", el("code", "", waive.hold)], ["Commit", commit],
+    waive.finding_uids.length > 0 && ["Findings", list("lines", waive.finding_uids.map((uid) => coded(uid, titles.get(uid))))],
+    waive.gate_ids.length > 0 && ["Gates", list("lines", waive.gate_ids.map((id) => coded(id, id === "*" && "(no gate is for this change)")))],
+    ...waive.review_gaps.map(({ review_id, gaps }) => ["Not reviewed", el("div", "approval", [
+      el("code", "", review_id), list("gaps", gaps.map((gap) => el("li", "", gap))),
+    ])]),
+  ];
+  return el("dl", "numbers", rows.filter(Boolean).flatMap(([name, value]) => [el("dt", "", name), el("dd", "", [value])]));
+}
+
+function field(key, className, label, value) {
+  const node = el("textarea", className, "");
+  node.value = value;
+  node.dataset.key = key;
+  node.setAttribute("aria-label", label);
+  keyed.set(key, node);
+  return node;
+}
+
+/** The field for the reason, and below it the way into the conversation: a button, or the text to copy when the host takes no message. */
+function waiverForm(decision, lane, sheet) {
+  const key = sheetKey(decision), { canMessage } = state;
+  const box = field(`${key}:reason`, "reason", "Your reason", sheet.reason), hint = el("p", "muted", "");
+  const textNow = () => (isEnough(reasonOf(sheet)) ? waiverText(decision, lane, reasonOf(sheet)) : "");
+  const send = canMessage && button(`${key}:send`, "Send to conversation", () => { if (textNow() && !sheet.isSent) sendWaiver(sheet, textNow()); });
+  const copy = !canMessage && field(`${key}:copy`, "copy", "Waiver to copy", "");
+  if (copy) copy.readOnly = true;
+  const update = () => { // in place, as a repaint for each letter would disturb who types
+    const text = textNow(), count = [...reasonOf(sheet)].length;
+    hint.textContent = !text ? `Type at least ${MIN_REASON} characters (${count} so far).`
+      : canMessage ? "You are asked once more in the conversation, before anything is waived." : "This host takes no message. Copy this text into the conversation.";
+    if (send) send.disabled = !text;
+    if (copy) copy.value = text;
+  };
+  box.addEventListener("input", () => { sheet.reason = box.value; update(); });
+  box.addEventListener("compositionstart", () => { state.isComposing = true; });
+  box.addEventListener("compositionend", () => { state.isComposing = false; sheet.reason = box.value; paint(); });
+  update();
+  return [
+    el("label", "", [el("span", "", "Your reason"), box]), hint, copy,
+    sheet.failure && el("p", "danger", `Not confirmed as sent: ${sheet.failure}`), send && el("div", "row", [send]),
+  ];
+}
+
+function decisionSheet(decision, lane) {
+  const key = sheetKey(decision), sheet = sheetOf(decision), { dash } = state, { waive } = decision;
+  const about = `${words(waive.hold)}, ${lane ? nameOf(lane) : decision.lane_id}`;
+  if (sheet.isSent) {
+    const sent = el("p", "info", "Sent to conversation — awaiting hook confirmation & receipt");
+    sent.setAttribute("role", "status");
+    const again = button(`${key}:again`, "Edit and send again", () => { Object.assign(sheet, { isSent: false, isOpen: true }); paint(); }, `Edit and send again: ${about}`);
+    return [el("div", "sheet sent", [sent, el("div", "row", [again])])];
+  }
+  const toggle = button(key, sheet.isOpen ? "Close" : "Review & Waive", () => { sheet.isOpen = !sheet.isOpen; paint(); },
+    `${sheet.isOpen ? "Close" : "Review & Waive"}: ${about}`);
+  toggle.setAttribute("aria-expanded", String(sheet.isOpen));
+  // Nobody can decide on gaps that they do not see, and the mark of a gate is not its name.
+  const isHidden = dash.redacted && (waive.review_gaps.length > 0 || waive.gate_ids.some((id) => id !== "*"));
+  const form = isHidden ? [el("p", "warning", "Names and texts are hidden here. Open the dashboard without redact to decide.")]
+    : sheet.isOpen ? waiverForm(decision, lane, sheet) : [];
+  return [el("div", "row act", [toggle]), sheet.isOpen && el("div", "sheet", [waiverFacts(decision, lane), ...form])];
 }
 
 function decisions() {
@@ -557,12 +694,17 @@ function pane() {
 }
 
 function paint() {
-  const { dataset } = document.activeElement || {};
+  if (state.isComposing) return; // the end of the word paints
+  const { dataset, selectionStart: from, selectionEnd: to } = document.activeElement || {};
   const focused = dataset && dataset.key;
   keyed.clear();
   root.className = state.view;
   root.replaceChildren(...(state.view === "card" ? card() : pane()));
-  if (keyed.has(focused)) keyed.get(focused).focus({ preventScroll: true });
+  const again = keyed.get(focused);
+  if (again) {
+    again.focus({ preventScroll: true });
+    if (again.setSelectionRange && typeof from === "number") again.setSelectionRange(from, to);
+  }
   tellSize();
 }
 

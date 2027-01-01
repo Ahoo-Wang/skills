@@ -15,6 +15,12 @@ MAX_BRANCH_SCANS = 20  # branches without a worktree that one call looks at, for
 # What waits for somebody, the most urgent first: for as long as one of the first is there, nobody can go by the rest.
 DECISIONS = ("corrupt_receipt", "main_broken", "crashed_run", "escalate_human", "stalled_run", "unknown_lane", "coverage_gap", "ready_to_ship")
 ASKED = {"escalate_human": "escalate_human", "inspect_coverage_gap": "coverage_gap", "ready_to_ship": "ready_to_ship"}  # which steps are for a person
+# The holds behind the reason of such a step, when that is not the code of the hold itself. Of several the first that is there comes first.
+BEHIND = {
+    "no_base_gates": ("gates_missing",), "dispute_impasse": ("open_blocking",),
+    "independent_reviewer_unavailable": ("partial_review", "review_missing", "second_family_missing"),
+}
+MARKS = {"gates": lambda name: name if name == "*" else status._mark("gate", name)}  # what stands for a name with --redact; "*" is none
 # Where a lane stands, by the first step that has to be taken.
 STAGES = {
     "inspect_corrupt_receipt": "blocked", "resolve_main_broken": "blocked", "escalate_human": "blocked", "inspect_coverage_gap": "blocked",
@@ -154,6 +160,11 @@ def _stage(entry: dict, own: list, is_sent: bool) -> str:
     return steps[0] if steps else "idle"
 
 
+def _lane_id(entry: dict) -> str:
+    """The same in every call, with --redact and without it."""
+    return "wt:" + entry["worktree_id"] if entry["path"] else status._mark("branch", entry["branch"])
+
+
 def _lane(entry: dict, shown: dict, fact: tuple | None, rows: list, sent: set, redact: bool) -> dict:
     """A worktree, or a branch without one. `entry` is what `status` says of it, and `shown` the same as it may be shown."""
     situation, verdict, line = fact or (None, None, None)
@@ -161,7 +172,7 @@ def _lane(entry: dict, shown: dict, fact: tuple | None, rows: list, sent: set, r
     findings = status.open_findings(line) if line else []
     return dict(
         {key: shown[key] for key in LANE_KEYS},
-        lane_id="wt:" + entry["worktree_id"] if entry["path"] else status._mark("branch", entry["branch"]),
+        lane_id=_lane_id(entry),
         kind="worktree" if entry["path"] else "branch", stage=_stage(entry, own, entry["head_sha"] in sent), dirty=bool(entry["dirty"]),
         risk=verdict.risk if verdict else None, runs=[run["run_id"] for run in own], changed_path_count=len(entry["changed_paths"]),
         findings=[{key: one[key] for key in FINDING_KEYS} for one in findings] if redact else findings,
@@ -184,7 +195,26 @@ def _run(row: dict, redact: bool) -> dict:
 # What waits for somebody
 
 
-def _ask(lane: dict, add) -> None:
+def _offer(step: dict, fact: tuple, redact: bool) -> dict | None:
+    """All that a call of `waive` has to name to let go what a step asks a person about, or None when they cannot let that go. It names the whole commit,
+    for --expect-head, and each approval by itself with the gaps that it leaves open: `waive` wants all of these named, and only after somebody has
+    seen them. Which holds there are is asked of the same function by which `waive` goes."""
+    situation, verdict, line = fact
+    reason, present = "coverage_gap" if step["action"] == "inspect_coverage_gap" else step.get("reason"), policy.waivable(situation)
+    hold = next((code for code in BEHIND.get(reason, (reason,)) if code in present), None)
+    if hold is None:
+        return None
+    gaps = policy.gaps_by_vote(line, verdict.risk) if hold == "coverage_gap" else {}
+    gates = sorted(present[hold]) if hold == "gates_missing" else []
+    return {
+        "hold": hold, "head_sha": situation.subject["head_sha"],
+        "finding_uids": sorted(step.get("findings") or present[hold]) if hold == "open_blocking" else [],
+        "gate_ids": [MARKS["gates"](name) for name in gates] if redact else gates, "review_ids": sorted(gaps),
+        "review_gaps": [{"review_id": name, "gaps": [status.REDACTED] * len(own) if redact else list(own)} for name, own in sorted(gaps.items())],
+    }
+
+
+def _ask(lane: dict, fact: tuple | None, redact: bool, add) -> None:
     """What a lane wants of a person. Its other steps are for whoever works on it."""
     if lane["error"]:
         add("unknown_lane", "nobody could look at it (%s), so nobody knows what holds it" % lane["error"], lane["lane_id"], reason=lane["error"])
@@ -193,15 +223,17 @@ def _ask(lane: dict, add) -> None:
         if kind is None or step.get("optional") or (kind == "ready_to_ship" and lane["stage"] == "shipped"):
             continue
         more = {key: step[key] for key in ("reason", "command") if key in step}
-        add(kind, step.get("why") or policy.action_text(step), lane["lane_id"], **more)
+        offer = _offer(step, fact, redact) if fact and kind != "ready_to_ship" else None
+        add(kind, step.get("why") or policy.action_text(step), lane["lane_id"], waive=offer, **more)
 
 
-def _decisions(payload: dict, crashed: list) -> list:
-    """What waits for somebody, by DECISIONS and then in the order of the lanes. It is made of what is shown already, so it tells no more than that."""
-    found = []
+def _decisions(payload: dict, crashed: list, facts: dict | None = None) -> list:
+    """What waits for somebody, by DECISIONS and then in the order of the lanes. It is made of what is shown already, so it tells no more than that, but
+    for `waive`: what the user may let go, by what the verdict of a lane goes by. `facts` has that for each id of a lane."""
+    found, facts, redact = [], facts or {}, bool(payload.get("redacted"))
 
     def add(kind: str, text: str, lane_id: str | None = None, **more) -> None:
-        found.append(dict({"priority": DECISIONS.index(kind) + 1, "kind": kind, "lane_id": lane_id, "text": text}, **more))
+        found.append(dict({"priority": DECISIONS.index(kind) + 1, "kind": kind, "lane_id": lane_id, "text": text, "waive": None}, **more))
 
     if payload["corrupt_receipts"]:
         add("corrupt_receipt", "%d file(s) cannot be read, and nobody knows what they held" % len(payload["corrupt_receipts"]))
@@ -214,7 +246,7 @@ def _decisions(payload: dict, crashed: list) -> list:
         add("stalled_run", "%s run %s has said nothing for %d minutes, and should have been cut off by now" % (
             run["kind"], run["run_id"], run["quiet_sec"] // 60), run_id=run["run_id"])
     for lane in payload["lanes"]:
-        _ask(lane, add)
+        _ask(lane, facts.get(lane["lane_id"]), redact, add)
     return sorted(found, key=lambda one: one["priority"])
 
 
@@ -262,7 +294,8 @@ def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: s
             **{name: shown[name] for name in SECTIONS},
             delivery=summary["delivery"], spend=_spend(seen, rows, summary, corrupt), health=_health(summary, corrupt, redact),
         )
-        return dict(payload, decisions=_decisions(payload, shown["work_runs"]["crashed"]))
+        by_lane = {_lane_id(entry): facts.get((entry["path"], entry["branch"])) for name in ("worktrees", "branches") for entry in report[name]}
+        return dict(payload, decisions=_decisions(payload, shown["work_runs"]["crashed"], by_lane))
 
 
 # For people

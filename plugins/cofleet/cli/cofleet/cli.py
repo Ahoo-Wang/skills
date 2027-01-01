@@ -79,6 +79,7 @@ def _parsers() -> dict:
     add("--finding", action="append", default=[], metavar="UID")
     add("--gate", action="append", default=[], metavar="ID")
     add("--review", action="append", default=[], metavar="r-ID", help="an approval whose gaps the user was shown, for coverage_gap")
+    add("--expect-head", metavar="SHA", help="refuse when HEAD is another commit than the one that the user was shown")
     parsers["main-broken"].add_argument("action", choices=("arm", "clear", "status"))
     parsers["main-broken"].add_argument("--reason")
     ship_cli.configure_parsers(parsers)
@@ -245,8 +246,16 @@ def _verify(args) -> tuple:
 
 def _waive(args) -> tuple:
     place = _look(_place(args.worktree), args)
-    return "recorded", waive.waive(
-        place.store, place.situation, place.learn, args.argv, os.getcwd(), args.hold, args.reason, args.finding, args.gate, args.review), None
+
+    def learn(ledger) -> policy.Situation:
+        """`Place.learn` reads the receipts anew, and not HEAD, which may have moved while the user was asked at a terminal."""
+        known = place.learn(ledger)
+        if args.expect_head is not None:
+            known.subject = dict(known.subject, head_sha=gitio.line(place.repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"))
+        return known
+
+    return "recorded", waive.waive(place.store, place.situation, learn, args.argv, os.getcwd(), args.hold, args.reason, args.finding, args.gate, args.review,
+                                   expect_head=args.expect_head), None
 
 
 def _main_broken(args) -> tuple:

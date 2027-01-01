@@ -3,6 +3,7 @@ from __future__ import annotations
 # get around it, so the last word is with the server that takes the push.
 
 import os
+import re
 import select
 import shlex
 import sys
@@ -10,6 +11,7 @@ from typing import Callable
 
 from cofleet import base, receipts
 from cofleet.base import CLI_DIR, SwarmError, say
+from cofleet.forge import DeliveryError
 from cofleet.policy import WAIVABLE, Lineage, Situation, bound_gap, gaps_by_vote, waivable, waived_gates
 from cofleet.receipts import Store
 
@@ -17,6 +19,7 @@ TTY_SECONDS = 120.0
 TTY = "/dev/tty"
 SESSION = "ANTIGRAVITY_CONVERSATION_ID"  # set where hooks/confirm-hook.py has asked before the call began. No child of ours gets it
 MIN_REASON = 10
+SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 def ask_terminal(summary: str) -> bool | None:
@@ -55,6 +58,16 @@ def _check_reason(reason: str | None) -> str:
     if not reason or len(reason.strip()) < MIN_REASON:
         raise SwarmError("usage", "--reason needs at least %d characters that say why" % MIN_REASON)
     return reason.strip()
+
+
+def _check_head(situation: Situation, expect_head: str | None) -> None:
+    """Whether the change is still the commit that the user was shown, when the call names one. What came after it nobody has let go."""
+    current = situation.subject["head_sha"]
+    if expect_head is None or expect_head == current:
+        return
+    if not SHA.fullmatch(expect_head):
+        raise SwarmError("usage", "--expect-head takes the whole SHA of a commit, which is 40 or 64 lowercase hex digits")
+    raise DeliveryError("plan_drift", "HEAD moved (%s != %s); inspect the new commit before waiving" % (current[:12] or "nothing", expect_head[:12]))
 
 
 def _on_a_line(gap: str) -> str:
@@ -169,10 +182,13 @@ def _write_all(store: Store, subject: dict, bodies: dict) -> dict:
     return written
 
 
-def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: str, hold, reason: str, uids: list, gates: list, votes: list) -> str:
+def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: str, hold, reason: str, uids: list, gates: list, votes: list,
+          expect_head: str | None = None) -> str:
     """Let one or more holds go under a single user confirmation, writing one standard waiver receipt per hold. The paths of these in
-    the order of the holds, one on a line, with those from before when the same call has ended halfway."""
+    the order of the holds, one on a line, with those from before when the same call has ended halfway. With `expect_head` only for that
+    commit: what `learn` gives then has to name HEAD as it is by that time."""
     reason = _check_reason(reason)
+    _check_head(situation, expect_head)
     holds = [hold] if isinstance(hold, str) else list(dict.fromkeys(hold))
     (fresh, given, _), subject = _check_holds(situation, holds, uids, gates, votes), situation.subject
     hold_label = ", ".join(holds)
@@ -185,6 +201,7 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: 
 
     with store.locked():
         known = learn(store._load_unlocked())
+        _check_head(known, expect_head)
         fresh, given, gone = _check_holds(known, holds, uids, gates, votes)
         if "coverage_gap" in fresh:  # by the approval and not by its words: another one that says the same was not shown either
             _refuse_news(sorted({pair[1] for pair in _open_gaps(known) if pair not in shown}))
