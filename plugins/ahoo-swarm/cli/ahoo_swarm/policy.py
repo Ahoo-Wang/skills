@@ -663,16 +663,21 @@ def is_judged_on_merge(situation: Situation, name: str) -> bool:
     return bool(_gate_runs(Lineage(situation), name, situation.gates[name])[0])
 
 
+def _needs_merge(line: Lineage, gate: dict, risk: str) -> bool:
+    """Whether only a run on the merge tells of a gate. Then one on HEAD says nothing any more, whether it passed or failed."""
+    return line.now["target_tip"] != line.now["merge_base"] and (risk == "high" or "paths" in gate)
+
+
 def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
     """(what is missing or "", a note or "") for a gate that is needed."""
     merged, at_head = _gate_runs(line, name, gate)
+    if not merged and _needs_merge(line, gate, risk):
+        return ("the target has moved; run it with --merged" if at_head else "it did not run on this tree"), ""
     own = merged or at_head
     if not own:
         return "it did not run on this tree", ""
     if own[-1]["body"]["outcome"] != "passed":
         return "its last run on the %s tree ended with %s" % (own[-1]["body"]["scope"], own[-1]["body"]["outcome"]), ""
-    if not merged and (risk == "high" or "paths" in gate) and line.now["target_tip"] != line.now["merge_base"]:
-        return "the target has moved; run it with --merged", ""
     failures = sum(1 for run in own if run["body"]["outcome"] != "passed")
     return "", "gate %s passed after %d runs that did not" % (name, failures) if failures else ""
 
@@ -1092,8 +1097,9 @@ class _Plan:
     # The rest
 
     def _gate_outcome(self, name: str) -> str | None:
-        merged, at_head = _gate_runs(self.line, name, self.now.gates[name])
-        own = merged or at_head
+        gate = self.now.gates[name]
+        merged, at_head = _gate_runs(self.line, name, gate)
+        own = merged if _needs_merge(self.line, gate, self.risk) else (merged or at_head)
         return own[-1]["body"]["outcome"] if own else None
 
     def _needed_gates(self) -> tuple:

@@ -399,6 +399,23 @@ class Scoped(GateCase):
         self.assertEqual(self.ran_gates(code=20), [("core", "merged", "failed"), ("docs", "merged", "passed")])
         self.assertEqual(self.verified()[0], "core: its last run on the merged tree ended with failed")
 
+    def test_a_failure_on_head_before_the_target_moved_the_file_out_of_scope(self):
+        """A stale HEAD failure must schedule merged verification rather than fix_gate once the target moves."""
+        self.on_target({"src/core/bad.py": "def f():\n    return 1\n"})
+        self.git("rebase", "origin/main")
+        self.commit("core-bad", {"src/core/bad.py": "def f():\n    return 2\n"})
+        self.assertEqual(self.ran_gates(code=20), [("core", "head", "failed")])
+        self.on_target({"src/core/bad.py": None, "src/bad.py": "def f():\n    return 1\n"})
+        found = self.ok("verify", "--json", code=20).result()
+        gate_hold = next(h["text"] for h in found["holds"] if h["code"] == "gates_missing")
+        self.assertEqual(gate_hold, "core: the target has moved; run it with --merged; docs: it did not run on this tree")
+        actions = [a["action"] for a in found["next_actions"]]
+        self.assertNotIn("fix_gate", actions)
+        self.assertIn("run_gate", actions)
+        self.assertTrue(next(a for a in found["next_actions"] if a["action"] == "run_gate")["merged"])
+        self.assertEqual(self.ran_gates(), [("core", "merged", "passed"), ("docs", "merged", "passed")])
+        self.assertEqual(self.verified()[0], None)
+
     def test_high_risk_that_none_is_for(self):
         """That the user has let that go covers no gate by its name, and once the target has moved these are wanted."""
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})

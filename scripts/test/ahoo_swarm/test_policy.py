@@ -2876,6 +2876,33 @@ class V11Policy(unittest.TestCase):
         h2.waive(now, "main_broken")
         self.assertEqual(holds(h2, now, gates=web_gates), ["gates_missing"])
 
+    def test_stale_head_failure_schedules_merged_gate_when_target_moved(self):
+        # F1: When target moves and a gate requires a merged run (paths or high risk), a stale HEAD failure must schedule run_gate --merged, not fix_gate.
+        path_gates = {"core": {"argv": ["npm", "test"], "required_for": "all", "paths": ["src/core/**"]}}
+        before, after = subject(1, files=("src/core/app.py",)), subject(1, tip=101, files=("src/core/app.py",))
+        h1 = History()
+        h1.review(after)
+        h1.gate(before, "core", "failed", "head")
+        v1 = evaluate(situation(h1, after, gates=path_gates))
+        self.assertIn("the target has moved; run it with --merged", v1.holds[0].text)
+        p1 = policy.next_actions(situation(h1, after, gates=path_gates))
+        self.assertEqual([a["action"] for a in p1], ["run_gate"])
+        self.assertTrue(p1[0]["merged"])
+        # High risk without paths also ignores stale HEAD failure once target moves.
+        h2 = History()
+        h2.review(after)
+        h2.review(after, source="host")
+        h2.gate(before, "unit", "failed", "head")
+        p2 = policy.next_actions(situation(h2, after, floor=HIGH, gates={"unit": UNIT}))
+        self.assertEqual([a["action"] for a in p2], ["run_gate"])
+        self.assertTrue(p2[0]["merged"])
+        # Routine risk without paths retains HEAD failure semantics.
+        h3 = History()
+        h3.review(after)
+        h3.gate(before, "unit", "failed", "head")
+        p3 = policy.next_actions(situation(h3, after, gates={"unit": UNIT}))
+        self.assertEqual([a["action"] for a in p3], ["fix_gate"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,9 +23,11 @@
 - `paths` can be left out, and then the gate is for every change. With it the gate is only for a change that touches a file that
   one of these globs names. Capitals make no difference. A deleted file counts, and of a renamed one both names do. `verify` notes
   the gates that nothing asks for as `gates_out_of_scope: …`. Name all that the gate depends on, also lock files and build files.
-- **`paths` count only until the target moves.** Once the target has moved or is marked as broken, every gate for the risk of the
-  change is wanted, whatever its `paths`, and runs on the merge: with `gate` once the target has moved, and with `gate --merged`
-  while it is broken. The target may have renamed a file of the change into the `paths` of a gate, and only the merge shows that.
+- **`paths` count only until the target moves.** Once the target has moved or is marked as broken, `paths` filtering stops and
+  every gate for the risk of the change is wanted, whatever its `paths`: gates with `paths`, all gates on high risk, and any gate
+  not yet passed run on the merge with `gate` once the target has moved (a routine gate without `paths` that already passed on
+  `HEAD` keeps its pass), and every gate for the risk runs on the merge with `gate --merged` while the target is marked as broken.
+  The target may have renamed a file of the change into the `paths` of a gate, and only the merge shows that.
 - When no gate is for a change of high risk by its `paths`, it is held with `no_base_gates`, as if none were declared. One gate
   without `paths` spares you that.
 - In `paths` and `high_risk_paths` `**` goes through directories; `*` and `?` stay within one.
