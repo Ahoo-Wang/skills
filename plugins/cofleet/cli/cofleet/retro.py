@@ -1,14 +1,14 @@
 from __future__ import annotations
 # Observability & self-iteration evaluation engine (`cofleet.py retro`): computes delivery quality, spend & waste,
 # multi-backend ROI, convergence friction, version comparisons, and calibrated `--strict` anomaly alerts purely from
-# immutable receipts (`receipts/` + `ship-receipts/`).
+# immutable receipts (`receipts/` + `ship-receipts/`). Only the attribution of spend to branches goes by the place records beside them too.
 
 import contextlib
 import math
 import os
 from dataclasses import dataclass
 
-from cofleet import base, gitio, outcome, policy, receipts
+from cofleet import base, gitio, outcome, policy, receipts, work_ops
 from cofleet.base import SwarmError, parse_json
 
 HOUR_NS = 3600 * 10**9
@@ -31,6 +31,9 @@ NON_OK_OUTCOMES = frozenset(("timeout", "invalid", "backend_failed", "interrupte
 STAGES = ("architect", "implement", "review", "gate")
 RUN_KINDS = frozenset(STAGES)
 PAID_KINDS = ("review", "architect", "implement")
+STORED = ("core", "delivery", "corrupt", "places", "bad_places")  # the lists that `_load_store` gives, in this order
+TOP_BRANCHES = 20  # so many are told one by one, and the others as one sum
+USUAL_BRANCHES = ("main", "master", "HEAD")  # those that `status --redact` names too, so that the two can be compared
 # Conservative per-million-token fallback rates when a timed-out run has partial usage but no final total_cost_usd.
 PARTIAL_RATES = {"input_tokens": 15.0, "output_tokens": 75.0, "cache_read_tokens": 1.5, "cache_creation_tokens": 18.75}
 
@@ -65,11 +68,13 @@ def _peek_repo_id(paths: list) -> str | None:
 
 
 def _load_store(store: receipts.Store, include_local: bool) -> tuple:
-    """Return (core_receipts, delivery_receipts, corrupt_list)."""
-    core, deliv = store.load(), outcome.load_delivery(store)
+    """Return the lists of STORED. The places, each with its repo_id, are read after the receipts: every run notes its place before it has a
+    receipt, so no receipt is found here whose place is not there yet. One that cannot be read is no corrupt receipt, and holds nothing."""
+    core, deliv, bad_places = store.load(), outcome.load_delivery(store), []
+    places = [(store.repo_id, place) for place in work_ops.load_places(store, bad_places).values()]
     drop_override = (not include_local) and ("COFLEET_STATE_DIR" not in os.environ)
     keep = lambda r: not (drop_override and r.get("state_overridden"))
-    return [r for r in core.receipts if keep(r)], [r for r in deliv.receipts if keep(r)], core.corrupt + deliv.corrupt
+    return [r for r in core.receipts if keep(r)], [r for r in deliv.receipts if keep(r)], core.corrupt + deliv.corrupt, places, bad_places
 
 
 def _here(cwd: str, settings: dict, root: str) -> tuple:
@@ -81,13 +86,12 @@ def _collect_single(cwd: str, opts: RetroOptions, settings: dict, root: str) -> 
     repo, store = _here(cwd, settings, root)
     sync_res = outcome.sync_outcomes(repo, store, host_aliases=settings.get("host_aliases")) if opts.sync else None
     is_left_out = store.repo_id.startswith(LOCAL_PREFIXES) and not opts.include_local
-    core, deliv, bad = ([], [], []) if is_left_out else _load_store(store, opts.include_local)
-    return {"core": core, "delivery": deliv, "corrupt": bad, "repos_scanned": int(not is_left_out), "repos_excluded": int(is_left_out),
-            "sync": sync_res, "here": store.repo_id}
+    found = [[] for _ in STORED] if is_left_out else _load_store(store, opts.include_local)
+    return dict(zip(STORED, found), repos_scanned=int(not is_left_out), repos_excluded=int(is_left_out), sync=sync_res, here=store.repo_id)
 
 
 def _collect_global(cwd: str, opts: RetroOptions, settings: dict, root: str) -> dict:
-    data = {"core": [], "delivery": [], "corrupt": [], "repos_scanned": 0, "repos_excluded": 0, "sync": None, "here": None}
+    data = {"core": [], "delivery": [], "corrupt": [], "places": [], "bad_places": [], "repos_scanned": 0, "repos_excluded": 0, "sync": None, "here": None}
     with contextlib.suppress(SwarmError):  # also outside of a repository, and when its forge does not answer
         repo, store = _here(cwd, settings, root)
         data["here"] = store.repo_id
@@ -109,7 +113,7 @@ def _collect_global(cwd: str, opts: RetroOptions, settings: dict, root: str) -> 
         if rid is None or is_wrong:
             data["corrupt"].append("%s: %s" % (folder, "repo_id mismatch (%s)" % rid if is_wrong else "unreadable receipts"))
             continue
-        for name, found in zip(("core", "delivery", "corrupt"), _load_store(receipts.Store(rid, root=root), opts.include_local)):
+        for name, found in zip(STORED, _load_store(receipts.Store(rid, root=root), opts.include_local)):
             data[name].extend(found)
     return data
 
@@ -254,6 +258,56 @@ def _spend_metrics(core: list, merged_prs: int, cost_map: dict | None = None) ->
         "non_ok_waste_usd": non_ok_usd,
         "non_ok_waste_pct": round(100.0 * non_ok_usd / total, 2) if total > 0 else 0.0,
         "estimated_partial_usd": round(sum(c for _, c, est in costs if est), 6),
+    }
+
+
+def _where(receipt: dict, place: dict) -> str | None:
+    """On which branch a run was: by the subject of its receipt, also when that says that it was on none, and only without a subject by its place
+    record. One on no branch goes by its worktree, and None is for what nobody knows. No branch has a colon in its name, so a worktree is never
+    taken for one."""
+    if receipt["kind"] == "architect" and work_ops.is_reconstructed_design(place, receipt):
+        place = {}  # the branch in it may be that of the `implement` run that made it up
+    worktree = place.get("worktree_id") or receipt["body"].get("worktree_id")
+    branch = (place if receipt["subject"] is None else receipt["subject"]).get("branch")
+    return branch or ("wt:" + worktree if worktree else None)
+
+
+def _redact_where(label: str) -> str:
+    """A branch gets the mark that it has in `status --redact`."""
+    if label.startswith("wt:"):
+        return _tag("wt", label[len("wt:"):], 8)
+    return label if label in USUAL_BRANCHES else _tag("branch", label, 8)
+
+
+def _sum_usd(runs: list) -> float:
+    return round(sum(usd for _, usd in runs), 6)
+
+
+def _branch_row(repo_id: str, label: str, runs: list, opts: RetroOptions) -> dict:
+    """The numbers of a branch. `runs` has the (receipt, USD) of each run on it."""
+    row = {"repo": _repo_label(repo_id, opts.redact)} if opts.all_repos else {}
+    return dict(
+        row, branch=_redact_where(label) if opts.redact else label, runs=len(runs), usd=_sum_usd(runs), duration_ms=_total_ms([r["body"] for r, _ in runs]),
+        by_kind={kind: _sum_usd([run for run in runs if run[0]["kind"] == kind]) for kind in PAID_KINDS})
+
+
+def _attribution(costs: list, raw: dict, opts: RetroOptions) -> dict:
+    """What was spent on each branch. `costs` has of each run only what it has added to its session, so a session that went over two branches
+    counts for both with its own part, and all parts together are the `total_usd` of the spend."""
+    places = {(repo_id, place["run_id"]): place for repo_id, place in raw["places"]}
+    by_label: dict = {}
+    for r, usd, _ in costs:
+        label = _where(r, places.get((r["repo_id"], r["id"]), {}))
+        by_label.setdefault((r["repo_id"], label), []).append((r, usd))
+    lost = [run for (_, label), runs in by_label.items() if label is None for run in runs]
+    rows = [_branch_row(repo_id, label, runs, opts) for (repo_id, label), runs in by_label.items() if label is not None]
+    rows.sort(key=lambda row: (-row["usd"], -row["runs"], row["branch"], row.get("repo", "")))
+    known, unknown, others = round(sum(row["usd"] for row in rows), 6), _sum_usd(lost), [row["usd"] for row in rows[TOP_BRANCHES:]]
+    return {
+        "attributed_usd": known, "unattributed_usd": unknown,
+        "unattributed_pct": round(100.0 * unknown / (known + unknown), 2) if known + unknown > 0 else None,
+        "unattributed_runs": len(lost), "unreadable_records": len(raw["bad_places"]),
+        "other_branches": {"count": len(others), "usd": round(sum(others), 6)}, "by_branch": rows[:TOP_BRANCHES],
     }
 
 
@@ -471,12 +525,18 @@ def _gate_escape_alerts(deliv: list, core=()) -> list:
     return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []
 
 
-def _tag(prefix: str, text: str) -> str:
-    return "%s:%s" % (prefix, base.sha256(text.encode("utf-8", "surrogateescape"))[:12])
+def _tag(prefix: str, text: str, size: int = 12) -> str:
+    return "%s:%s" % (prefix, base.sha256(text.encode("utf-8", "surrogateescape"))[:size])
 
 
-def _gate_ms(bodies: list) -> int:
-    return sum(ms for b in bodies for ms in (b.get("duration_ms"),) if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0)
+def _repo_label(repo_id: str, redact: bool) -> str:
+    return _tag("repo", repo_id) if redact else repo_id
+
+
+def _total_ms(bodies: list) -> int:
+    """How long runs took, all together. Nobody measures that of a host: its number is the time from the export to the import."""
+    told = [b.get("duration_ms") for b in bodies if b.get("source") != "host"]
+    return sum(ms for ms in told if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0)
 
 
 def _top_counts(names: list, limit: int = 3) -> tuple:
@@ -494,9 +554,9 @@ def _repo_gate_alert(rid: str, rows: list, *, all_repos: bool, redact: bool) -> 
     rate = len(failed) / len(rows) if rows else 0.0
     if len(rows) < MIN_GATE_SAMPLE or rate <= GATE_FAIL_THRESHOLD:
         return None
-    waste_ms = _gate_ms(failed)
+    waste_ms = _total_ms(failed)
     by_gate, gates_txt = _top_counts([_gate_label(b.get("gate_id") or "unknown", redact) for b in failed])
-    label = (_tag("repo", rid) if redact else rid) if all_repos else ""
+    label = _repo_label(rid, redact) if all_repos else ""
     where = " in %s" % label if label else ""
     msg = "gate_fail_rate %.1f%% exceeds %d%%%s (%d/%d, %.1fm wasted; %s)" % (
         rate * 100, int(GATE_FAIL_THRESHOLD * 100), where, len(failed), len(rows), waste_ms / 60000.0, gates_txt)
@@ -675,6 +735,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
         # Only the repository that somebody stands in has a forge to ask, also with --global.
         "sync": raw["sync"], "sync_scope": "cwd_only", "cross_repo_unsynced_prs": len(elsewhere) if opts.all_repos else None,
         "delivery": delivery, "spend": _spend_metrics(core, delivery["merged_prs"], cost_map), "backends": _backend_metrics(core, core_all),
+        "attribution": _attribution(_dedup_costs(core, cost_map), raw, opts),
         "timeout_rate": timeout_rate, "stages": stages,
         "convergence": _convergence_metrics(core, delivery, core_all), "anomalies": anomalies, "recommendations": _recommendations(anomalies),
     }
@@ -701,6 +762,14 @@ def summarize(core: list, deliv: list, now_ns: int) -> dict:
     }
 
 
+def _attribution_line(a: dict) -> str:
+    """All of it in one line, with the three branches that have cost the most."""
+    top = ["%s=$%.2f" % ("@".join(filter(None, (row["branch"], row.get("repo")))), row["usd"]) for row in a["by_branch"][:3]]
+    return "attrib:     attributed=$%.2f unattributed=$%.2f (%s%%, runs=%d) unreadable_records=%d branches=%d top=%s" % (
+        a["attributed_usd"], a["unattributed_usd"], a["unattributed_pct"], a["unattributed_runs"], a["unreadable_records"],
+        len(a["by_branch"]) + a["other_branches"]["count"], ",".join(top) or "none")
+
+
 def render(report: dict) -> str:
     d, s, c = report["delivery"], report["spend"], report["convergence"]
     counts = lambda found: ",".join("%s=%d" % pair for pair in found.items()) or "none"
@@ -714,6 +783,7 @@ def render(report: dict) -> str:
         "spend:      total=$%.2f usd_per_merged_pr=%s timeout_waste=$%.2f (%.1f%%) non_ok_waste=$%.2f (%.1f%%)" % (
             s["total_usd"], s["usd_per_merged_pr"], s["timeout_waste_usd"], s["timeout_waste_pct"],
             s["non_ok_waste_usd"], s["non_ok_waste_pct"]),
+        _attribution_line(report["attribution"]),
         "converge:   blocking_trees p50=%s p95=%s max=%d rework_cap_hits=%d overlap_rate=%s" % (
             c["blocking_trees_per_pr"]["p50"], c["blocking_trees_per_pr"]["p95"], c["blocking_trees_per_pr"]["max"],
             c["rework_cap_hits"], c["open_pr_overlap_rate"]),

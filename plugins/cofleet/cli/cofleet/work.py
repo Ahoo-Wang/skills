@@ -62,17 +62,16 @@ class _WorkLog(proc.Log):
         super()._add(chunk)
         if self._on_session is not None:
             self._buf += chunk
-            while b"\n" in self._buf:
+            while self._on_session is not None and b"\n" in self._buf:  # asked each time, for one that failed is not called again either
                 raw_line, self._buf = self._buf.split(b"\n", 1)
                 if b"session_id" not in raw_line:
                     continue
-                with contextlib.suppress(ValueError, OSError):
+                with contextlib.suppress(ValueError, OSError, SwarmError):  # raised here, it would end the reader, and with it a run that is paid for
                     ev = parse_json(raw_line)
                     sid = ev.get("session_id") if isinstance(ev, dict) else None
                     if isinstance(sid, str) and sid.strip():
                         cb, self._on_session = self._on_session, None
                         cb(sid)
-                        break
         if time.monotonic() - self.told > 60:
             self.told = time.monotonic()
             say("cofleet: %s still running (%d KB of events)" % (self.label, self.size // 1024))
@@ -455,27 +454,26 @@ def _implement_prompt(contract: work_ops.Contract, prompt_raw: bytes, design_raw
     return (header + design_part + prompt_raw.decode("utf-8", "replace")).encode("utf-8", "replace")
 
 
-def _safe_target_ref(repo: gitio.Repo, base_ref: str | None) -> str | None:
-    try:
-        return gitio.resolve_target(repo, base_ref)[0]
-    except SwarmError:
-        return None
+def _head_place(repo: gitio.Repo) -> dict:
+    return {"branch": gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None,
+            "head_sha": gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")}
 
 
 def _design_place(repo: gitio.Repo, base_ref: str | None) -> dict:
-    """What a design is about. Asked before Claude begins: by the time it ends, the worktree may be on another branch."""
-    return {
-        "branch": gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None,
-        "head_sha": gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
-        "target_ref": _safe_target_ref(repo, base_ref),
-    }
+    """What a run is about. Asked before Claude begins: by the time it ends, the worktree may be on another branch."""
+    place = dict(_head_place(repo), target_ref=None)
+    with contextlib.suppress(SwarmError):
+        place["target_ref"] = gitio.resolve_target(repo, base_ref)[0]
+    return place
 
 
 def _record_architect_design(store: receipts.Store, order: ArchitectOrder, place: dict, had_diff: bool, run_id: str, out_path: str | None) -> None:
-    work_ops.save_design_link(store, run_id, dict(
-        place, schema_version=1, run_id=run_id, mode=order.mode, had_diff=had_diff, output_path=out_path, created_ns=base.now_ns(),
-        implement_links=[],
-    ))
+    """Its receipt is there by now, so what goes wrong here is told, and undoes nothing."""
+    try:
+        work_ops.save_design_link(store, run_id, dict(place, schema_version=1, run_id=run_id, mode=order.mode, had_diff=had_diff,
+                                                      output_path=out_path, created_ns=base.now_ns(), implement_links=[]))
+    except (SwarmError, OSError) as error:
+        say("cofleet: warning: architect run %s has no design link (%s)" % (run_id, error))
 
 
 def _collect_architect_inputs(order: ArchitectOrder) -> dict:
@@ -507,6 +505,8 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         prompt_text = _architect_prompt(inputs, has_diff=subject is not None, mode=order.mode)
         argv, env = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, wanted, read_only=True), claude_backend.child_env()
         with _running(store, run_id):  # first, for a run that is not let in must not leave an empty log
+            # Then where it is, which its receipt says only of a run with a diff. Should this fail, nothing was spent.
+            work_ops.save_arch_link(store, run_id, worktree_id=_worktree_id(repo.root), created_ns=base.now_ns(), **place)
             log = _WorkLog(store.log_path(run_id), "architect")
             done = proc.stream(argv, index.root, env, log, limits[0], data=prompt_text.encode("utf-8"), idle_sec=limits[1])
         seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
@@ -853,21 +853,33 @@ def _start_work_run(store: receipts.Store, repo: gitio.Repo, wt_id: str, run_id:
     return note
 
 
-def _record_implement_design_link(repo: gitio.Repo, store: receipts.Store, order: ImplementOrder,
-                                  arch_rec, wt_id: str, run_id: str) -> None:
-    branch = gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None
-    head_sha = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    # `implement` takes no --base, so the target is the one that the design was made for, and else the default.
-    design = next((link for link in work_ops.load_design_links(store) if link.get("run_id") == order.design), {})
-    target_ref = design.get("target_ref") or _safe_target_ref(repo, None)
-    work_ops.link_design_implement(
-        store, order.design,
-        {"branch": branch, "target_ref": target_ref, "worktree_id": wt_id, "head_sha": head_sha, "implement_run_id": run_id, "linked_ns": base.now_ns()},
-        fallback={"schema_version": 1, "run_id": order.design, "branch": branch, "target_ref": target_ref,
-                  "head_sha": head_sha, "mode": None, "had_diff": bool(arch_rec and arch_rec.get("subject")),
-                  "output_path": arch_rec["body"].get("output_path") if arch_rec else None,
-                  "created_ns": arch_rec["created_ns"] if arch_rec else base.now_ns()},
-    )
+def _implement_place(repo: gitio.Repo, store: receipts.Store, arch_rec: dict | None, wt_id: str) -> tuple:
+    """(where an `implement` run is, the record of its design should the real one be lost, or {} without a design, whether its target is known).
+    It takes no --base, so the target is the one that its design was made for: by the architect's own evidence, or else by the link of the design,
+    unless another run made that up with a guess. When neither names one it is the default, a guess as well. All this is asked once, before
+    anything is spent, and a record that is there and that nobody can read stops the run."""
+    place = dict(_design_place(repo, None), worktree_id=wt_id, created_ns=base.now_ns())
+    if not arch_rec:
+        return place, {}, False
+    link = work_ops.read_link(store, "design-links", arch_rec["id"]) or {}  # in any case: this run has to be added to it afterwards
+    linked = None if work_ops.is_reconstructed_design(link, arch_rec) else link.get("target_ref")
+    own = arch_rec["subject"] or work_ops.read_link(store, "arch-links", arch_rec["id"]) or {}  # the architect's own word, never `place`
+    design = dict(schema_version=1, run_id=arch_rec["id"], branch=own.get("branch"), target_ref=own.get("target_ref"), head_sha=own.get("head_sha") or "",
+                  mode=None, had_diff=bool(arch_rec["subject"]), output_path=arch_rec["body"].get("output_path"), created_ns=arch_rec["created_ns"])
+    named = design["target_ref"] or linked
+    return dict(place, target_ref=named or place["target_ref"]), design, bool(named)
+
+
+def _record_implement_design_link(repo: gitio.Repo, store: receipts.Store, place: dict, design: dict, arch_rec: dict, target_known: bool,
+                                  run_id: str) -> None:
+    """Branch and commit are asked anew, for the user may have switched since. Its receipt is there, so trouble is told, and undoes nothing."""
+    try:
+        entry = dict(_head_place(repo), target_ref=place["target_ref"], worktree_id=place["worktree_id"], implement_run_id=run_id, linked_ns=base.now_ns())
+        work_ops.link_design_implement(store, design["run_id"], entry, fallback=design, arch_rec=arch_rec, target_known=target_known)
+        if entry["target_ref"] != place["target_ref"]:  # the architect's own link came in only during the run, and shows that the guess was wrong
+            work_ops.save_impl_link(store, run_id, **dict(place, target_ref=entry["target_ref"]))
+    except (SwarmError, OSError) as error:  # an OSError when git could not even be started
+        say("cofleet: warning: the link of implement run %s to its design %s is not complete (%s)" % (run_id, design["run_id"], error))
 
 
 def _violating_fps(root: str, left_behind: list) -> dict:
@@ -924,7 +936,8 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, wanted, resume_session=resume_session)
     with _running(store, run_id):  # first, for a run that is not let in must not leave a start record as if it had crashed
         # Then its branch, with a design or without, so that no receipt is ever there without it. Should this fail, nothing was spent.
-        work_ops.save_impl_link(store, run_id, gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None, wt_id, base.now_ns())
+        place, design, target_known = _implement_place(repo, store, arch_rec, wt_id)
+        work_ops.save_impl_link(store, run_id, **place)
         note = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session, orphans)
         log = _WorkLog(store.log_path(run_id), "implement", on_session=lambda sid: note(session_id=sid))
         done = proc.stream(argv, repo.root, env, log, limits[0], idle_sec=limits[1],
@@ -948,8 +961,8 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     receipt_path = store.append("implement", None, body, receipt_id=run_id)
     if done.cleanup == "confirmed":
         work_ops.delete_work_run(store, run_id)
-    if order.design and not violating and "isolation_violation" not in body["reasons"]:
-        _record_implement_design_link(repo, store, order, arch_rec, wt_id, run_id)
+    if design and not violating and "isolation_violation" not in body["reasons"]:
+        _record_implement_design_link(repo, store, place, design, arch_rec, target_known, run_id)
     if problems:
         _tell_continuation(repo, order, run_id, body)
         raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
