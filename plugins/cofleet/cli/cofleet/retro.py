@@ -633,7 +633,7 @@ def summarize(core: list, deliv: list, now_ns: int) -> dict:
     uncosted = sum(1 for body in paid if body["cost_usd"] is None and not _estimate_usd(body)[1])
     return {
         "delivery": delivery, "spend": dict(_spend_metrics(core, delivery["merged_prs"], cost_map), uncosted_runs=uncosted),
-        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, 0, cost_map) + _gate_escape_alerts(deliv),
+        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, cost_map) + _gate_escape_alerts(deliv),
     }
 
 

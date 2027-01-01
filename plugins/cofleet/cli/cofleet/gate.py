@@ -220,11 +220,41 @@ def _open_slots(folder: str, count: int) -> list:
         raise SwarmError("state_unwritable", "cannot open gate slot in %s (%s)" % (folder, error.strerror or error))
 
 
-def _try_slot(fds: list) -> int | None:
-    for fd in fds:
+def _slot_token(fd: int, token: bytes) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    if token:
+        os.write(fd, token)
+
+
+def _live_parent_slot(folder: str, tag: str) -> str | None:
+    """Return inherited slot marker only when the exact slot is still locked and carries that live owner's token."""
+    raw = os.environ.get(SLOT_ENV, "")
+    parts = raw.rsplit("|", 2)
+    if len(parts) != 3 or parts[0] != tag or not parts[1].isdigit() or not parts[2] or not parts[2].isascii():
+        return None
+    path = os.path.join(folder, "slot-%s.lock" % parts[1])
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
+            return None  # slot is unlocked, so the previous owner is gone
+        except BlockingIOError:
+            pass
+        return raw if os.read(fd, 128) == parts[2].encode("ascii", "ignore") else None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _try_slot(fds: list) -> tuple | None:
+    for index, fd in enumerate(fds):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return index, fd
         except BlockingIOError:
             continue
     return None
@@ -233,25 +263,33 @@ def _try_slot(fds: list) -> int | None:
 @contextlib.contextmanager
 def _gate_slot(state_root: str, limit: int):
     """Hold one host-wide OS flock slot so heavy gates serialize cleanly and kernel-release on SIGKILL. Never unlinks lock files."""
+    base.private_dir(state_root, readable=True)
     count, folder = max(1, limit), base.private_dir(os.path.join(state_root, "gate-slots"))
     tag = os.path.realpath(folder)
-    if os.environ.get(SLOT_ENV) == tag:
-        yield tag
+    inherited = _live_parent_slot(folder, tag)
+    if inherited is not None:
+        yield inherited
         return
     fds, held, announced = _open_slots(folder, count), None, None
     try:
-        while (held := _try_slot(fds)) is None:
+        while (found := _try_slot(fds)) is None:
             now = time.monotonic()
             if announced is None or now - announced >= SLOT_NOTICE:
                 say("cofleet: waiting for a gate slot (0/%d free)" % count)
                 announced = now
             time.sleep(SLOT_POLL)
+        index, held = found
         for fd in fds:
             if fd != held:
                 os.close(fd)
         fds = []
-        yield tag
+        token = base.new_id("gs")
+        _slot_token(held, token.encode("ascii"))
+        yield "%s|%d|%s" % (tag, index, token)
     finally:
+        if held is not None:
+            with contextlib.suppress(OSError):
+                _slot_token(held, b"")
         for fd in fds + ([held] if held is not None else []):
             with contextlib.suppress(OSError):
                 os.close(fd)

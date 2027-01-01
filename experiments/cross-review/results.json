@@ -148,9 +148,9 @@
   },
   {
     "date": "2027-01-01",
-    "skill": "eed92f1be160",
+    "skill": "92daff13f6b7",
     "change": "owner",
-    "why": "Replace the fixed 3-slot CLI concurrency arithmetic in cross-review SKILL.md and references/workflow.md with host-wide OS flock gate slots (gate.max_concurrent, default 1, documented in references/backends.md) and quota-based model concurrency. Rule removed on purpose: capping concurrent CLI runs across repositories at 3 - active_runs_all_repos.",
+    "why": "Replace the fixed 3-slot CLI concurrency arithmetic in cross-review SKILL.md and references/workflow.md with host-wide OS flock gate slots (gate.max_concurrent, default 1, documented in references/backends.md) and quota-based model concurrency, and align references/workflow.md with multi-lane-swarm so a minimal .cofleet.json may be proposed once on multiple heavy discovered gates or gate timeout/OOM. Rule removed on purpose: capping concurrent CLI runs across repositories at 3 - active_runs_all_repos.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/85"
   }
 ]

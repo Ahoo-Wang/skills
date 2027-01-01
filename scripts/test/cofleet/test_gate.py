@@ -128,7 +128,8 @@ class OnHead(GateCase):
         os.unlink(os.path.join(self.repo, "new.txt"))
         self.assertEqual(self.in_process(lambda: self.commit("same tree")), "gate_mutated_tree")
         self.assertEqual(self.in_process(lambda: self.commit("later", {"later.txt": "x\n"})), "gate_mutated_tree")
-        self.assertEqual((self.receipts().receipts, os.listdir(receipts.Store(REPO_ID).runs)), ([], []))
+        runs_dir = receipts.Store(REPO_ID).runs
+        self.assertEqual((self.receipts().receipts, os.listdir(runs_dir) if os.path.exists(runs_dir) else []), ([], []))
 
     def test_a_tree_that_is_dirty_before_and_after_in_the_same_way(self):
         """The change is there before the start and the gate alters nothing: only the look before it can tell."""
@@ -948,15 +949,35 @@ class OnlyOnHead(RepoCase):
 
 
 class GateSlots(GateCase):
-    """Host-wide OS flock gate slots: serialize heavy builds, release on exit/kill, avoid nested self-deadlock."""
+    """Host-wide OS flock gate slots: serialize heavy builds, release on exit/SIGKILL, avoid nested self-deadlock."""
 
-    def _hold_slot(self, index=0):
+    def _hold_slot(self, index=0, token=b""):
         import fcntl
         folder = os.path.join(self.state, "gate-slots")
         os.makedirs(folder, mode=0o700, exist_ok=True)
         fd = os.open(os.path.join(folder, "slot-%d.lock" % index), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if token:
+            os.ftruncate(fd, 0)
+            os.write(fd, token)
         return fd
+
+    def _wait_notice(self, proc_run, needle="waiting for a gate slot", timeout=15.0):
+        import select
+        buf, deadline = "", time.monotonic() + timeout
+        fd = proc_run.stderr.fileno()
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], max(0.05, min(0.25, deadline - time.monotonic())))
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", "replace")
+                if needle in buf:
+                    return buf
+            elif proc_run.poll() is not None:
+                break
+        self.fail("did not observe %r in stderr before deadline; got: %r" % (needle, buf))
 
     def test_waits_for_flock_slot_outside_active_runs_and_passes_after_release(self):
         import subprocess
@@ -964,44 +985,110 @@ class GateSlots(GateCase):
         try:
             proc_run = subprocess.Popen(
                 [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=os.environ.copy(),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not os.path.exists(os.path.join(self.state, "gate-slots", "slot-0.lock")):
-                time.sleep(0.05)
-            time.sleep(0.5)
-            self.assertIsNone(proc_run.poll(), "gate must wait while slot-0 is held")
+            seen = self._wait_notice(proc_run, "waiting for a gate slot (0/1 free)")
+            self.assertIsNone(proc_run.poll(), "gate must still wait while slot-0 is held")
             self.assertEqual(receipts.active_runs(self.state), 0, "waiting for a gate slot does not count as an active run")
         finally:
             os.close(fd)
         out, err = proc_run.communicate(timeout=30)
-        self.assertEqual(proc_run.returncode, 0, err)
-        self.assertIn("waiting for a gate slot (0/1 free)", err)
-        self.assertIn('"outcome":"passed"', out)
+        self.assertEqual(proc_run.returncode, 0, seen + err.decode("utf-8", "replace"))
+        self.assertIn('"outcome":"passed"', out.decode("utf-8", "replace"))
 
-    def test_dirty_tree_while_waiting_refuses_without_receipt(self):
+    def test_sigkill_holder_releases_slot_for_waiter(self):
+        import signal
         import subprocess
-        fd = self._hold_slot(0)
+        folder = os.path.join(self.state, "gate-slots")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        lock_path = os.path.join(folder, "slot-0.lock")
+        holder = subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import fcntl, os, time; fd = os.open(%r, os.O_RDWR | os.O_CREAT, 0o600); "
+             "fcntl.flock(fd, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(60)" % lock_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         try:
-            proc_run = subprocess.Popen(
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            waiter = subprocess.Popen(
                 [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=os.environ.copy(),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
-            time.sleep(0.5)
-            self.assertIsNone(proc_run.poll())
-            self.put(os.path.join(self.repo, "late.txt"), "dirty\n")
+            self._wait_notice(waiter, "waiting for a gate slot (0/1 free)")
+            os.kill(holder.pid, signal.SIGKILL)
+            holder.wait(timeout=10)
+            out, err = waiter.communicate(timeout=30)
+            self.assertEqual(waiter.returncode, 0, err.decode("utf-8", "replace"))
+            self.assertIn('"outcome":"passed"', out.decode("utf-8", "replace"))
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=5)
+            for pipe in (holder.stdout, holder.stderr):
+                if pipe:
+                    pipe.close()
+
+    def test_merged_gate_dirty_or_moved_head_during_wait_refuses_without_receipt(self):
+        import subprocess
+        for mode in ("dirty", "commit"):
+            fd = self._hold_slot(0)
+            try:
+                proc_run = subprocess.Popen(
+                    [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit", "--merged"], cwd=self.repo, env=os.environ.copy(),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                self._wait_notice(proc_run, "waiting for a gate slot (0/1 free)")
+                if mode == "dirty":
+                    self.put(os.path.join(self.repo, "late.txt"), "dirty\n")
+                else:
+                    self.commit("moved-while-waiting", {"moved.txt": "x\n"})
+            finally:
+                os.close(fd)
+            _, err = proc_run.communicate(timeout=30)
+            err_text = err.decode("utf-8", "replace")
+            if mode == "dirty":
+                self.assertEqual((proc_run.returncode, "error[worktree_dirty]" in err_text), (20, True), err_text)
+                os.unlink(os.path.join(self.repo, "late.txt"))
+            else:
+                self.assertEqual((proc_run.returncode, "error[gate_mutated_tree]" in err_text), (70, True), err_text)
+            self.assertEqual(self.receipts().of("gate"), [])
+
+    def test_nested_gate_succeeds_and_stale_marker_cannot_bypass_slot(self):
+        import subprocess
+        nested = "%s -B -I %s gate --id unit -- true" % (sys.executable, CLI)
+        self.assertEqual(self.gate(nested)["outcome"], "passed")
+        self.assertEqual(len(self.receipts().of("gate")), 2)
+        # Now another gate holds slot-0 with a different token: a stale inherited marker must NOT bypass flock.
+        fd = self._hold_slot(0, token=b"gs-live-owner-b")
+        try:
+            env = os.environ.copy()
+            env[gate.SLOT_ENV] = "%s|0|gs-stale-owner-a" % os.path.realpath(os.path.join(self.state, "gate-slots"))
+            proc_run = subprocess.Popen(
+                [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self._wait_notice(proc_run, "waiting for a gate slot (0/1 free)")
         finally:
             os.close(fd)
         out, err = proc_run.communicate(timeout=30)
-        self.assertEqual(proc_run.returncode, 20, err)
-        self.assertIn("error[worktree_dirty]", err)
-        self.assertEqual(self.receipts().of("gate"), [])
+        self.assertEqual(proc_run.returncode, 0, err.decode("utf-8", "replace"))
+        self.assertIn('"outcome":"passed"', out.decode("utf-8", "replace"))
 
-    def test_nested_gate_in_same_state_dir_does_not_self_deadlock(self):
-        nested = "%s -B -I %s gate --id unit -- true" % (sys.executable, CLI)
-        body = self.gate(nested)
-        self.assertEqual(body["outcome"], "passed")
-        self.assertEqual(len(self.receipts().of("gate")), 2)
+    def test_fresh_missing_state_root_under_umask_002_stays_private(self):
+        import subprocess
+        fresh = os.path.join(self.tmp, "fresh-state-root")
+        env = os.environ.copy()
+        env["COFLEET_STATE_DIR"] = fresh
+        old_umask = os.umask(0o002)
+        try:
+            done = subprocess.run(
+                [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+            )
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode) & 0o022, 0)
 
     def test_max_concurrent_two_uses_second_slot_without_waiting(self):
         self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 2}}), 0o600)

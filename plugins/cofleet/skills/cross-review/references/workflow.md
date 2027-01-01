@@ -54,10 +54,10 @@ Nothing that is set on a computer adds a gate or takes one away: `verify` and `d
 (`repo`) or its files speak for it (`auto`).
 
 Where a target declares no gate, the CLI takes [what it finds by itself](#gates-that-nobody-declares). While an `auto` gate
-works, use it silently and do not ask the user to add `.cofleet.json`. Propose `.cofleet.json` in a PR of its own only when
-`verify` hits `no_base_gates` or the user asks for custom, split, or stricter gates. That change is of high risk itself, and
-is judged by the target as it is before the merge: where nothing was found there either, the user has to let that go once, with
-`waive --hold gates_missing --gate '*'`.
+works, use it silently and do not ask the user to add `.cofleet.json`. Propose a minimal `.cofleet.json` once in a PR of its
+own only when `verify` hits `no_base_gates`, multiple heavy gates are discovered, a gate times out or is OOM-killed, or the
+user asks for custom, split, or stricter gates. That change is of high risk itself, and is judged by the target as it is before
+the merge: where nothing was found there either, the user has to let that go once, with `waive --hold gates_missing --gate '*'`.
 
 ## Gates that nobody declares
 
