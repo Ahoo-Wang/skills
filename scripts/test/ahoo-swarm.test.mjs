@@ -242,7 +242,10 @@ describe("ahoo-swarm: its files", () => {
     assert.match(scripts.test, /^node --test 'scripts\/test\/\*\.test\.mjs' && node scripts\/skills\.mjs check$/);
     assert.deepEqual(Object.keys(gates).sort(), ["ahoo-claude-swarm", "ahoo-swarm", "core"]);
     assert.equal(gates.core.paths, undefined, "core runs on every change so high-risk diffs never lack a matching gate");
-    assert.ok(highRisk.includes("plugins/cofleet/**"), "cofleet plugin path stays high risk during rename");
+    assert.deepEqual(highRisk, [
+      "AGENTS.md", "scripts/AGENTS.md", "repos.json", "plugins/ahoo-swarm/**", "plugins/cofleet/**",
+      "plugins/ahoo-claude-swarm/**", "plugins/ahoo-agent-skills/**", "scripts/**", "schemas/**", ".github/**",
+    ]);
 
     const expectedCoreCmd = "dir=scripts/test/cofleet; [ -d \"$dir\" ] || dir=scripts/test/ahoo_swarm; set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/cofleet.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -I -m unittest discover -s \"$dir\" -p test_leak.py";
     assert.deepEqual(gates.core, { argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", expectedCoreCmd], timeout_sec: 300 });
