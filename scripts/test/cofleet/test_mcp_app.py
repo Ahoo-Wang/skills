@@ -135,7 +135,7 @@ class Spoken(test_dashboard.Board):
             self.assertEqual(result["content"], [{"type": "text", "text": dashboard.render(data["dashboard"])}])
 
         data = client.tool("read_dashboard", force=True)["structuredContent"]
-        self.assertEqual((set(data), data["cwd"]), ({"cwd", "base", "dashboard", "evidence"}, self.repo), "the page knows which view it is")
+        self.assertEqual((set(data), data["cwd"]), ({"cwd", "base", "repos", "dashboard", "evidence"}, self.repo), "the page knows which view it is")
         live = client.tool("read_live")["structuredContent"]
         self.assertEqual((live["schema"], live["repo_id"], live["runs"], live["corrupt_receipts"]), (dashboard.LIVE_SCHEMA, sup.REPO_ID, [], 0))
         self.assertEqual(live["newest_receipt_ns"], data["evidence"]["newest_receipt_ns"])
@@ -280,6 +280,25 @@ class Inside(test_dashboard.Board):
             goes_on.set()
             self.server.serve([])
         self.assertEqual(said(), ["fast", "slow"], "what was asked is still answered at the end")
+
+    def test_empty_args_from_non_git_cwd_opens_most_recently_tracked_repo(self):
+        self.gate("unit", "feat/x")
+        store = mcp_app.receipts.Store(sup.REPO_ID)
+        with open(os.path.join(store.folder, "root.txt"), "w", encoding="utf-8") as handle:
+            handle.write(os.path.realpath(self.repo) + "\n")
+        outside = os.path.join(self.tmp, "plugin-root")
+        os.makedirs(outside, exist_ok=True)
+        before = os.getcwd()
+        os.chdir(outside)
+        try:
+            data = self.server.call({"name": "open_dashboard", "arguments": {}})["structuredContent"]
+            self.assertEqual(data["cwd"], os.path.realpath(self.repo))
+            self.assertEqual(data["dashboard"]["repo_id"], sup.REPO_ID)
+            self.assertEqual([r["cwd"] for r in data["repos"]], [os.path.realpath(self.repo)])
+            redacted = self.server.call({"name": "open_dashboard", "arguments": {"redact": True}})["structuredContent"]
+            self.assertEqual((redacted["cwd"], redacted["repos"]), (None, []))
+        finally:
+            os.chdir(before)
 
 
 class Once(unittest.TestCase):
