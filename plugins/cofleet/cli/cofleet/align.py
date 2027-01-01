@@ -205,11 +205,37 @@ def _check_state_dir(repo: gitio.Repo, store: receipts.Store) -> None:
                          "worktree by itself; place COFLEET_STATE_DIR outside the repository" % store.root)
 
 
+def _check_resumable(repo: gitio.Repo, store: receipts.Store, session_id: str) -> None:
+    """Refuse --resume before spawning Claude unless this worktree has a clean align log for `session_id`."""
+    path, want = os.path.join(store.folder, "align", session_id + ".jsonl"), os.path.realpath(repo.root)
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        lines = []
+    for raw in lines:
+        try:
+            entry = base.parse_json(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("session_id") != session_id:
+            continue
+        cwd = entry.get("cwd")
+        if not isinstance(cwd, str) or not cwd or os.path.realpath(cwd) != want:
+            continue
+        is_origin = entry.get("resumed") is False and "isolation_violation" not in (entry.get("reasons") or ())
+        if is_origin or entry.get("outcome") == "ok":
+            return
+    raise SwarmError("usage", "session %s has no clean align log for %s; start a fresh session without --resume" % (session_id, repo.root))
+
+
 def run_align(repo: gitio.Repo, store: receipts.Store, settings: dict, order: AlignOrder) -> Turn:
     """Ask Opus one thing, in a new session or in one that goes on. SwarmError when the answer does not count; its log is the `receipt`."""
     resumed, limits = order.resume_session is not None, config.review_limits(settings["claude"], order.timeout, os.environ)
     if resumed and not _is_session(order.resume_session):
         raise SwarmError("usage", "%r is no id of a session" % order.resume_session)
+    if resumed:
+        _check_resumable(repo, store, order.resume_session)
     inputs = _inputs(order)
     raw = {name: text.encode("utf-8") for name, text in inputs.items()}
     work_ops.scan_inputs(raw)
