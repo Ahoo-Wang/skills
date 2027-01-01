@@ -95,16 +95,14 @@ def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
 
 def _past_merges(runs: list, now: dict) -> dict:
     """{id: (tip of the target, HEAD, tested tree)} of the runs on a merge, but for those on that of this very tree with the target as it is."""
-    keys = ("head_tree", "merge_base", "target_tip")
     return {r["id"]: (r["subject"]["target_tip"], r["subject"]["head_sha"], r["body"]["tested_tree"]) for r in runs
-            if r["body"]["scope"] == "merged" and any(r["subject"][key] != now[key] for key in keys)}
+            if r["body"]["scope"] == "merged" and any(r["subject"][key] != now[key] for key in ("head_tree", "merge_base", "target_tip"))}
 
 
 def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> tuple:
     """({commit or tree: the paths in which the merge with the target as it is differs from it}, the ids of the runs on a merge that git does not
-    come to any more). The first is for the target, for where this change began, for HEAD, and for what else a gate with `paths` has tested, whatever
-    came of it. Only such a gate goes by these, and only once the target has moved or the gate ran on another tree of this work, which counts when
-    the target declares it. A run of the second kind tells nothing, also when HEAD has the very tree that it tested."""
+    come to any more). The first has the target, the merge base, HEAD and whatever a gate with `paths` has tested, also when it failed. It is only
+    for such gates, once the target moved or one it declares ran on another tree. A run of the second tells nothing, even if HEAD has its tree."""
     line, now, scoped = policy.Lineage(situation), situation.subject, {name for name, gate in situation.gates.items() if "paths" in gate}
     tip, base = now["target_tip"], now["merge_base"]
     runs = [r for r in line.all if r["kind"] == "gate" and r["body"]["gate_id"] in scoped and r["body"]["tested_tree"]
@@ -176,10 +174,9 @@ def usual_target(repo: gitio.Repo) -> str | None:
 
 
 def recorded_target(repo: gitio.Repo, branch: str | None, receipts: list, head_sha: str | None = None) -> str | None:
-    """Where a branch goes by its last receipt, when that is not the usual target and is still there. A lane that stands on another branch is so
-    told by what was done for it, and nobody has to set anything. Once the target has that work, what comes next may go elsewhere, but a
-    branch that has nothing beyond it is done there, and is no change for the usual target. Its tip is `head_sha`, or else HEAD. While a tag had
-    the same name, its receipts have heads/ before it."""
+    """Where a branch goes by its last receipt, when that is not the usual target and is still there, so that nobody has to set it for a lane on
+    another branch. Once the target has that work, what comes next may go elsewhere, but a branch with nothing beyond it is done there, and is no
+    change for the usual target. Its tip is `head_sha`, or else HEAD. While a tag had the same name, its receipts have heads/ before it."""
     names = (branch, "heads/" + branch) if branch else ()
     last = next((r for r in reversed(receipts) if r["subject"] and r["subject"]["branch"] in names), None)
     ref = last["subject"]["target_ref"] if last else None
@@ -295,11 +292,8 @@ def _prompt(order: Order) -> str:
     """The words of the skill, and after them only what the caller has added."""
     text = _template(order.template).decode("utf-8").rstrip("\n") + "\n"
     if order.backend == "codex":
-        text += (
-            "\n## Reading files with shell commands\n\n"
-            "Read each changed patch whole with an unpiped `cat` or `nl` command; piped or redirected commands "
-            "(such as `| head` or `| sed`) do not count as whole reads.\n"
-        )
+        text += ("\n## Reading files with shell commands\n\nRead each changed patch whole with an unpiped `cat` or `nl` command; piped "
+                 "or redirected commands (such as `| head` or `| sed`) do not count as whole reads.\n")
     others = [name for name in order.inputs if name != "prompt.md"]
     if others:
         text += "\n## What comes with it\n\n" + "".join("- `inputs/%s`\n" % name for name in others)
@@ -425,10 +419,8 @@ def settle(report: dict, run_id: str, prior_uids: tuple, paths: set, is_dispute:
         _add_redesign(findings, run_id, report["summary"])
     unsettled = ("open", "fixed") if is_dispute else ("open",)
     outcome = _settle_outcome(outcome, findings, holds or any(entry["status"] in unsettled for entry in report["prior_dispositions"]))
-    index = [{
-        "uid": "f-" + sha256((run_id + "\0" + finding["id"]).encode("utf-8", "surrogatepass"))[:12], "id": finding["id"],
-        "blocking": _blocks(finding),
-    } for finding in findings]
+    index = [{"uid": "f-" + sha256((run_id + "\0" + finding["id"]).encode("utf-8", "surrogatepass"))[:12], "id": finding["id"],
+              "blocking": _blocks(finding)} for finding in findings]
     return outcome, dict(report, findings=findings), index
 
 
@@ -586,10 +578,8 @@ def run(place: Place, order: Order) -> Done:
     lease = view.Lease(run_id)
     try:
         index = _snapshot(place, order, lease.path, run_id, prior)
-        request = backends.RunRequest(
-            _prompt(order), index.root, schema.load("report.schema.json"), order.model, order.effort, order.max_usd,
-            effort_chosen=order.effort_chosen,
-        )
+        request = backends.RunRequest(_prompt(order), index.root, schema.load("report.schema.json"), order.model, order.effort, order.max_usd,
+                                      effort_chosen=order.effort_chosen)
         spec = backend.launch(request)
         body = _started(place, order, index, risk, "cli", config.destination_for(order.backend, spec.env), order.limits[0])
         admitted = place.store.admit(run_id, place.subject.data, body, _admission(place, body))
