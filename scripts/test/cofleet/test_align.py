@@ -272,11 +272,13 @@ class AlignTests(sup.RepoCase):
             self.assertIn("Read " + other, str(self.refused("isolation_violation")[0]))
 
     def test_a_turn_without_an_answer_says_why(self):
+        self.fake(session_id="sess-gone")
+        self.assertEqual(self.align().session_id, "sess-gone")
         self.fake(stderr="No conversation found with session ID: sess-gone")
         error, said = self.refused("no_result", resume_session="sess-gone")
         self.assertIn("claude exited with 1 and gave 0 results instead of one", str(error))
         self.assertIn("No conversation found", said)
-        self.assertEqual(self.records("sess-gone")[0]["reasons"], ["no_result"])
+        self.assertEqual(self.records("sess-gone")[-1]["reasons"], ["no_result"])
         for scenario, code in (
             ({"text": " \n"}, "no_result"), ({"session_id": "../evil"}, "no_result"), ({"exit": 3}, "api_error"),
             ({"result": {"stop_reason": "refusal"}}, "refused_by_model"), ({"result": {"subtype": "error_max_budget_usd"}}, "budget_exhausted"),
@@ -384,9 +386,61 @@ class AlignTests(sup.RepoCase):
         from cofleet import base
         self.assertLessEqual(len(self.guide().splitlines()), 60)
         self.fake()
+        self.assertEqual(self.align().outcome, "ok")
         with mock.patch.object(base, "PLUGIN_DIR", self.tmp):
             self.assertIn("align.md", str(self.refused("usage")[0]))
             self.assertEqual(self.align(resume_session=SESSION).outcome, "ok", "a session that goes on has it already")
+
+    def test_resume_preflight_refuses_foreign_wrong_cwd_and_failed_sessions(self):
+        from cofleet import align
+        self.fake()
+        with mock.patch.object(align, "_launch", side_effect=AssertionError("claude must not be launched")) as no_launch:
+            error, _ = self.refused("usage", resume_session="")
+            self.assertIn("start a fresh session without --resume", str(error))
+            error, _ = self.refused("usage", resume_session="sess-foreign")
+            self.assertIn("start a fresh session without --resume", str(error))
+            self.store()._make()
+            align._record(self.store(), "sess-failed", {
+                "session_id": "sess-failed", "resumed": True, "outcome": "failed",
+                "reasons": ["isolation_violation"], "cwd": self.repo,
+            })
+            self.refused("usage", resume_session="sess-failed")
+            align._record(self.store(), "sess-other-wt", {
+                "session_id": "sess-other-wt", "resumed": False, "outcome": "ok",
+                "reasons": [], "cwd": os.path.join(self.tmp, "other-worktree"),
+            })
+            self.refused("usage", resume_session="sess-other-wt")
+            align._record(self.store(), "sess-dirty", {
+                "session_id": "sess-dirty", "resumed": False, "outcome": "failed",
+                "reasons": ["isolation_violation"], "cwd": self.repo,
+            })
+            self.refused("usage", resume_session="sess-dirty")
+            align._record(self.store(), "sess-wrong-id", {
+                "session_id": "sess-else", "resumed": False, "outcome": "ok", "reasons": [], "cwd": self.repo,
+            })
+            self.refused("usage", resume_session="sess-wrong-id")
+            align._record(self.store(), "sess-bad-reasons", {
+                "session_id": "sess-bad-reasons", "resumed": False, "outcome": "timeout", "reasons": 1, "cwd": self.repo,
+            })
+            self.refused("usage", resume_session="sess-bad-reasons")
+            # Symlinked log must be refused via O_NOFOLLOW.
+            valid_path = align._record(self.store(), "sess-valid-target", {
+                "session_id": "sess-link", "resumed": False, "outcome": "ok", "reasons": [], "cwd": self.repo,
+            })
+            os.symlink(valid_path, os.path.join(self.store().folder, "align", "sess-link.jsonl"))
+            self.refused("usage", resume_session="sess-link")
+            no_launch.assert_not_called()
+        self.assertEqual(self.calls(), [], "no claude call was started for any refused resume")
+        # Malformed line followed by a clean origin timeout record (non-ok, no isolation_violation) is accepted.
+        align._record(self.store(), "sess-bad-reasons", {
+            "session_id": "sess-bad-reasons", "resumed": False, "outcome": "timeout", "reasons": ["timeout"], "cwd": self.repo,
+        })
+        self.assertEqual(self.align(resume_session="sess-bad-reasons").outcome, "ok")
+        # Rotated session ID with outcome ok and same cwd is accepted.
+        align._record(self.store(), "sess-rotated", {
+            "session_id": "sess-rotated", "resumed": True, "outcome": "ok", "reasons": [], "cwd": self.repo,
+        })
+        self.assertEqual(self.align(resume_session="sess-rotated").outcome, "ok")
 
 
 if __name__ == "__main__":
