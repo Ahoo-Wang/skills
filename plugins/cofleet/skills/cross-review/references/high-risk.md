@@ -81,8 +81,8 @@ spares a full blind review after every mended finding. All of this has to hold f
 - The other approval is also present on this very tree (whole blind approval, or the other CLI family's eligible delta vote).
   A waiver of `second_family_missing` or `partial_review` does not complete a delta pair.
 - That family already has an eligible blind review of this work that read every changed file, began from the same merge base
-  as the change does now, left nothing material unchecked, and did not say `redesign_required`. Its latest one counts, and no
-  older one takes its place.
+  as the change does now, left nothing material unchecked, did not say `redesign_required`, and finished before the delta run
+  began. Its latest one counts, and no older one takes its place.
 - Since that family's latest blind review at most 400 lines of production or risk-ruled files (such as CI, manifests,
   `SKILL.md`, and whatever `high_risk_paths` of the target branch names) have changed, with no binary file among those counted
   paths and no submodule change. Ordinary docs and tests that neither a risk rule nor `high_risk_paths` names are not counted.
@@ -108,8 +108,9 @@ On `routine` risk one clean CLI delta run, of Claude Code or of Codex, is the wh
 - Its family wrote no part of the change. An author's delta run approves nothing, also when nobody else can be asked.
 - It meets the conditions above for a delta vote: the same tree, every changed file read, nothing open, no material gap, and an
   eligible blind review of its own family to build on.
-- At most 10 of the lines that are counted above have changed since that blind review.
-- No blind review has said `redesign_required` since, and only one state of the work had findings that block.
+- At most 10 of the lines that are counted above have changed since that blind review, with no binary file or submodule change
+  anywhere in the diff since that review.
+- No review of any mode has said `redesign_required` since, and only one state of the work had findings that block.
 
 Otherwise, and for every delta run of the host, a fresh blind review is needed. `next_actions` asks for the run with
 `mode: "delta"` where it can be the vote, and for a blind one where it cannot, also after a delta run that left a gap.

@@ -6,7 +6,7 @@ import os
 import unittest
 from unittest import mock
 
-from _support import REPO_ID, History, RepoCase, TempCase, finding
+from _support import REPO_ID, History, RepoCase, TempCase, finding, tree_hash
 
 from cofleet import config, gitio, policy, receipts, review, work_ops
 
@@ -132,11 +132,23 @@ class Moves(RepoCase):
             now = self.look()
         self.assertEqual((now.target_moves, policy.missing_gates(now)), ({self.start: None}, ("core",)))
 
+    def test_what_the_change_touches_on_the_merge(self):
+        """git makes the merge for that, and `status` asks it too. So nothing of it may stay in the repository, or anywhere else."""
+        self.assertIsNone(self.look().merged_changed, "the target is where it was")
+        for files, expected in (
+            ({"other.txt": "o\n"}, {"src/app.py"}), ({"src/app.py": None, "lib/app.py": self.base_files["src/app.py"]}, {"lib/app.py"}),
+            ({"lib/app.py": "def one():\n    return 3\n"}, None),  # a conflict
+        ):
+            self.tip(files)
+            before = tree_hash(self.tmp)
+            self.assertEqual(self.look().merged_changed, expected, files)
+            self.assertEqual(tree_hash(self.tmp), before, files)
+
     def test_without_paths_nobody_has_to_know(self):
         self.tip(self.PLAIN)
         self.ok("gate", "--id", "core", "--merged")
         self.tip({"other.txt": "o\n"})
-        self.assertEqual(self.look().target_moves, {})
+        self.assertEqual((self.look().target_moves, self.look().merged_changed), ({}, None))
         self.assertEqual(policy.missing_gates(self.look()), ("core",), "a run on an earlier merge is none on this one")
 
 

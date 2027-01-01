@@ -28,8 +28,10 @@
   merge from the same merge base, keeps its pass. Nothing has to run again.
 - **Such a gate is wanted on the merge,** and `gate` runs it there, when
   - the new commits of the target touch one of its `paths`, or rename a file into or out of them: of a renamed file both names count;
-  - the change added files in its `paths` and took others away, and the target has worked in a directory where it took one away:
-    git may carry that work along into the `paths`;
+  - the change added files in its `paths` and took others away, and the target has worked in, above, or below a directory where it
+    took one away: git may carry that work along into the `paths`;
+  - an earlier merged run came from a target tip whose subsequent target commits touched a file of this change (so a two-step
+    rename could carry the change into the `paths`), or the merge places the change into the `paths` under a new name not on `HEAD`;
   - its last run on `HEAD` did not pass.
 - **Every gate for the risk of the change is wanted,** whatever its `paths`, when nobody can tell what the target has changed, as when
   its objects are not here, and while the target is marked as broken: then each has to pass on the merge with its present tip.

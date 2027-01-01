@@ -419,6 +419,16 @@ class Scoped(GateCase):
         self.assertEqual(self.ran_gates(code=20), [("core", "merged", "failed")])
         self.assertEqual(self.verified()[0], "core: its last run on the merged tree ended with failed")
 
+    def test_a_file_that_the_target_has_copied_into_them_and_then_deleted(self):
+        """A rename by two commits. The gate has passed on the merge with the first one, where the change was still beside the copy."""
+        self.on_target({"src/core/app.py": self.base_files["src/app.py"]})
+        self.assertEqual(self.ran_gates(), [("core", "merged", "passed")])
+        self.assertIsNone(self.verified()[0])
+        self.on_target({"src/app.py": None})
+        self.assertEqual(self.verified()[0], "core: it did not run on this tree")
+        self.assertEqual(self.ran_gates(code=20), [("core", "merged", "failed")])
+        self.assertEqual(self.verified()[0], "core: its last run on the merged tree ended with failed")
+
     def test_a_file_that_the_change_has_renamed_into_them(self):
         """The target goes on with it under the old name, which is none of the `paths`. git takes that along too, and HEAD has not seen it."""
         self.commit("move", {"src/app.py": None, "src/core/app.py": self.base_files["src/app.py"]})
@@ -468,6 +478,38 @@ class Scoped(GateCase):
         self.assertEqual(self.verified()[0], "slow: it did not run on this tree")
         self.assertEqual(self.ran_gates(), [("slow", "merged", "passed")])
         self.assertIsNone(self.verified()[0])
+
+
+class Untested(GateCase):
+    """A change of high risk that none of the gates is for, as `Scoped` declares them. Only what becomes of the change itself on the merge can
+    alter that, and not what else the target does."""
+
+    APP = "def one():\n    return %d\n\n\ndef two():\n    return %d\n"
+    base_files = dict(Scoped.base_files, **{"src/app.py": APP % (1, 1)})
+    change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": APP % (2, 1)}
+
+    def held(self):
+        """What `verify` says about the gates that hold the change, and the steps that it names for them."""
+        found = self.ok("verify", "--json", code=20).result()
+        steps = [(one.get("reason"), one.get("gates"), one.get("merged")) for one in found["next_actions"] if one["action"] in ("run_gate", "escalate_human")]
+        return next((hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"), None), steps
+
+    def test_a_target_that_works_at_the_same_file_and_elsewhere(self):
+        for files in ({}, {"src/app.py": self.APP % (1, 3)}, {"web/a.ts": "a\n"}, {"src/core/b.py": "b = 1\n"}):
+            if files:
+                self.on_target(files)
+            text, steps = self.held()
+            self.assertIn("no_base_gates: no changed file is in the `paths` of a declared gate (core, docs, slow)", text, files)
+            self.assertIn(("no_base_gates", None, None), steps, files)
+            self.assertEqual((self.ran_gates(code=20), self.ran.error), ([], "gates_missing"), files)
+
+    def test_a_target_that_renames_a_file_of_the_change_into_the_paths(self):
+        self.on_target({"src/app.py": None, "src/core/app.py": self.base_files["src/app.py"]})
+        text, steps = self.held()
+        self.assertEqual(text, "core: it did not run on this tree")
+        self.assertIn((None, ["core"], True), steps)
+        self.assertEqual(self.ran_gates(code=20), [("core", "merged", "failed")])
+        self.assertEqual(self.held()[0], "core: its last run on the merged tree ended with failed")
 
 
 class OnTheMerge(GateCase):

@@ -69,6 +69,31 @@ class Review(RepoCase):
         self.assertEqual(self.ok(*REVIEW).done["outcome"], "approved")
         self.assertEqual(self.ok("verify").done, {"command": "verify", "outcome": "ok", "retryable": False, "exit": 0, "receipt": None})
 
+    def test_a_small_fix_that_brings_a_picture_along(self):
+        """Nobody has to read a picture, so the delta run approves without a gap. Alone it does for the vote only once the picture is gone."""
+        def known():
+            repo = gitio.open_repo(self.repo)
+            now = review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
+            return now.delta_spans, now.delta_binaries
+
+        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        anchor = self.receipts().of("review")[0]["id"]
+        self.fake_claude()
+        picture = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        self.commit("fix", {"src/app.py": "def one():\n    return 3\n", "docs/logo.png": picture})
+        ran = self.ok(*REVIEW, "--delta", "--json")
+        self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"]), ("approved", 0))
+        self.assertEqual(known(), ({"claude": (anchor, 2)}, {"claude"}))
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual((found["risk"], [hold["code"] for hold in found["holds"]]), ("routine", ["review_missing"]))
+        self.assertEqual([(one["action"], one.get("mode")) for one in found["next_actions"]], [("run_review", "blind")])
+
+        self.commit("fix", {"docs/logo.png": None}, amend=True)
+        self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
+        self.assertEqual(known(), ({"claude": (anchor, 2)}, frozenset()))
+        self.assertIn("\nnote:   first_vote: delta run ", self.ok("verify").out)
+
     def test_what_is_written_down(self):
         self.trust()
         before = os.listdir(os.environ["TMPDIR"])

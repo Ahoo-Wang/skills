@@ -141,7 +141,8 @@ dispatch from it. Split anew only when hotspots collide.
      `cofleet.py review --import-host-report /abs/view/report.json --host-model "NAME"`. Name the model that the critic really
      ran on, and add its `--host-family` when that is not Gemini; without either flag the import is refused.
 - **Who approves:** a family that wrote no part of the change. What `implement` wrote counts as `claude`, and what a Gemini
-  worker wrote needs `--author gemini` and Codex as the second family, not a critic on Gemini.
+  worker wrote needs `--author gemini`. A routine change takes one such vote, by whom `next_actions` names. Only when a second
+  vote is needed (`high` risk) does code by Gemini require Codex as the second family, not a critic on Gemini.
 - **After a fix:** `cofleet.py review --author <family> --delta` by the family that raised the finding, and beside it what else
   `next_actions` names ([who closes what](../cross-review/references/high-risk.md#findings-that-stay-open)).
 - **Stop early at the edge of the scope:** an `out_of_contract` `minor` finding is already exempt (report honestly, never
