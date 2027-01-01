@@ -16,7 +16,12 @@ Answer in this order, citing exact repository paths and line numbers where possi
 
 1. **Group findings by root cause.** Cluster open and repeated findings by the underlying mechanism that produces them
    instead of listing line-by-line symptoms. Say of each cluster whether it breaks an invariant of the task, the repository or
-   the documentation at all: what only goes around a guard that is documented as no fence is out of scope, and needs no design.
+   the documentation at all. Design nothing for what is `out_of_contract`: going around a guard documented as no fence;
+   what only the same user can do to their own local files; a defect in untouched code that this change does not worsen;
+   or an extreme case that needs two or more independent unusual conditions and that nothing promises (flag unsupported
+   blockers for evidence-based dispute instead of redesigning). The last two never cover data loss or corruption, security,
+   auth, isolation, secrets, concurrency, anything an attacker can trigger, a single ordinary failure, or a case that the
+   task, contract or tests name.
 2. **Broken invariants with counterexamples.** Name every invariant the current design fails to hold (noting whether it
    comes from the task or from existing code) and give one concrete counterexample (input, state, or event order) for
    each.

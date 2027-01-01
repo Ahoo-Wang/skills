@@ -34,11 +34,8 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
 
 ## What is out of scope
 
-Hard redlines (security, secrets/privacy, data loss/corruption, auth/isolation, reproducible real main-path defects)
-always block; high-quality value delivery speed comes next; theoretical or multi-condition edge-case completeness never
-blocks delivery. A finding breaks an invariant, or it is none: a line of the task or the contract, a redline of the
-repository, or what the code or its documentation promises. Where no task comes with it, the documentation in `files/`
-says where the boundary runs.
+A finding breaks an invariant, or it is none: a line of the task or the contract, a redline of the repository, or what the code
+or its documentation promises. Where no task comes with it, the documentation in `files/` says where the boundary runs.
 
 - Mark as `out_of_contract` and withdraw (writing that word into the rationale, asking for no parser): (a) deliberate bypass
   of a guard documented as advisory or no fence, or what only the same user can do to their own local files; (b) pre-existing

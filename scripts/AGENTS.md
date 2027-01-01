@@ -11,20 +11,25 @@ a skill or manifest kept here. The rules for every change are in the
 on Antigravity's native `/swarm` runtime. It turns tasks into tested,
 independently blind-reviewed, merge-ready PRs with minimal human interruption.
 
-**Value priority (strictly ordered; when two collide, the higher tier wins):**
+**Value priority (strictly ordered; when two things cannot both be had, the
+higher tier wins):**
 
-1. **Hard redlines (never compromised):** security, secrets and privacy, zero
-   data loss or corruption, auth and isolation, reproducible real main-path
-   defects (`critical`/`high`), and real tests and builds passing (targeting
-   zero escaped defects).
+1. **Hard redlines (never compromised):** irreversible harm (published secrets
+   or private names, silently overwriting unseen remote commits), data loss or
+   corruption, security, auth and isolation, independent blind review, real
+   tests and builds on the target branch, and every defect that the review
+   rules let block (targeting zero escaped defects).
 2. **High-quality value delivery speed (core objective):** small single-topic
    PRs merged fast, >= 95% first-push green, zero-config out-of-the-box
-   onboarding, clean rebases and zero-production-line fixes never discarding
-   approvals, and no single-model narrow-scenario deadlocks.
-3. **Theoretical edge-case completeness (post-delivery iteration, never blocks
-   Tier 2):** low-probability multi-condition edge cases and defensive
-   hardening are downgraded to honest advisory notes or follow-up items driven
-   by real-device feedback, never blocking delivery.
+   onboarding, autonomous multi-lane flow (no setup, no needless prompts, no
+   lane disrupting another), no deadlock over one model's `medium` (`target v2`),
+   and clean rebases and zero-production-line fixes never discarding approvals
+   (`target v2`).
+3. **Cost and `out_of_contract` edge-case completeness (post-delivery
+   iteration, never blocks Tier 2):** cost, and low-probability multi-condition
+   edge cases eligible for exemption under the review rules below (rarity alone
+   is never an exemption), which are reported honestly and never hold a
+   delivery.
 
 **Language boundary:** all agent-to-agent artifacts (prompts, review and
 dispute JSON, task and contract files, rebuttals, design briefs, and board
@@ -200,12 +205,6 @@ model backend.
    them with a known first-push result for each, and then goes by a drop of more
    than 5 points in the first-push green rate; it refuses versions of which one
    begins with the other, and changes no version.
-
-**When two things cannot both be had**, the upper one wins: (1) irreversible
-harm (published secrets/private names, silently overwriting unseen remote
-commits); (2) sound delivery (independent blind review and real target-branch
-verification); (3) autonomous zero-config multi-lane flow (no setup, no needless
-prompts, no lane disrupting another); (4) speed and cost.
 
 **It must withstand** model refusals, quota exhaustion, or outages (a missing
 reviewer has not agreed); wrong reviewers; prompt injection in repo text;

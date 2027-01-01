@@ -35,9 +35,6 @@ tests that cannot fail. Leave out taste, and what a formatter does.
 
 ## What blocks, and what does not
 
-- **Value priority:** Hard redlines (security, secrets/privacy, data loss/corruption, auth/isolation, reproducible real
-  main-path defects) always block; high-quality value delivery speed comes next; theoretical or multi-condition edge-case
-  completeness never blocks delivery — record it as `minor` (`out_of_contract`) for post-delivery iteration.
 - **A finding that blocks cites the invariant that it breaks:** a line of the task or the contract, a redline of the
   repository, or what the code or its documentation promises. Mark the following `out_of_contract` (`minor`, never blocking,
   no parser requested): (a) going on purpose around a guard documented as advisory or no fence, or what only the same user
