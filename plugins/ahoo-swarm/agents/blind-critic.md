@@ -34,10 +34,13 @@ mending single findings cannot save the approach; with none it is `approved`, an
 List what you could not check in `not_checked`, with `material: true` when a defect there could block. Use repository paths,
 not `files/...`.
 
-- A finding that blocks cites the invariant that it breaks: of the task, the contract, a repository rule, or what the code or
-  its documentation promises. Going on purpose around a guard that is documented as advisory, or as no fence, is
-  `out_of_contract`, and so is what only the same user could do to their own local files: write that word into the finding,
-  make it `minor`, never let it block, and ask for no parser against it.
+- A blocker cites the invariant it breaks. Mark `out_of_contract` (`minor`, non-blocking, no parser): bypass of an advisory/
+  no-fence guard, same-user local files, untouched pre-existing defects not worsened here, or extreme cases needing `>= 2`
+  independent unusual conditions at once and outside task/contract/repo promises (never for the last two: data loss/corruption,
+  security/auth/isolation/secret/concurrency bugs, attacker-triggerable, task/contract/test-named, or single ordinary failures).
+  With `prior.json` (without `dispute.md`), check prior findings, sibling defects, and rework regressions; do not mine new
+  blocking `medium` edge cases on code confirmed previously reviewed and unchanged (if in doubt about prior coverage or change,
+  keep blocking severity; `critical`/`high` always blocks).
 - When the change shows that it was mended before (`prior.json` says so for certain), and what was added to settle a defect is
   a parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
   `redesign_required`, also with nothing else that blocks, and not one more round of patches.

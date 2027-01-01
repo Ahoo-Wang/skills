@@ -26,6 +26,10 @@ def speak(block):
     emit({"type": "assistant", "parent_tool_use_id": None, "message": {
         "id": "msg_1", "role": "assistant", "model": MODEL, "content": [block], "usage": SPENT}})
 
+if sys.argv[1:] == ["--help"]:
+    print(SCEN.get("help", "Usage: claude [options]"))
+    sys.exit(0)
+
 prompt = sys.stdin.buffer.read().decode("utf-8")
 with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
     handle.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ), "prompt": prompt}) + "\n")
@@ -166,6 +170,22 @@ class AlignTests(sup.RepoCase):
         found = [[self.value_of(call["argv"], flag) for flag in ("--model", "--effort", "--max-budget-usd")] for call in self.calls()]
         self.assertEqual(found, [["opus", "high", "3"], ["sonnet", "max", "1.5"]])
         self.refused("usage", timeout=59)  # a limit is only ever raised
+
+    def test_a_turn_sets_autocompact_only_for_a_build_that_has_it(self):
+        """A build that does not know the flag would refuse to start with it."""
+        from ahoo_swarm.backends import claude
+        for scenario, is_known in (({"help": "Usage: claude [options]\n  --autocompact <auto|tokens>  When to compact"}, True), ({}, False)):
+            self.fake(**scenario)
+            with mock.patch.dict(claude._AUTOCOMPACT, clear=True):  # the program is the same one, whatever it says
+                self.align()
+            argv = self.calls()[-1]["argv"]
+            if is_known:
+                self.assertIn("--autocompact", argv)
+                self.assertEqual(argv[argv.index("--autocompact"):][:2], ["--autocompact", "900k"])
+            else:
+                self.assertNotIn("--autocompact", argv)
+                self.assertNotIn("900k", argv)
+        self.assertEqual(len(self.calls()), 2)
 
     # What does not count
 

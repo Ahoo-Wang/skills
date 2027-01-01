@@ -41,8 +41,9 @@ def _write_delivery(store, kind, subject, body, *, created_ns=None, cli_version=
 
 
 def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="approved", findings=(), cost=1.0,
-                 duration_ms=1000, usage=None, created_ns=None, cli_version="1.0.0+v1", reasons=(), not_checked=(), withdrawn=()):
-    """`withdrawn` are the findings that it takes back, in a dispute on this very tree."""
+                 duration_ms=1000, usage=None, created_ns=None, cli_version="1.0.0+v1", reasons=(), not_checked=(), withdrawn=(), family=None):
+    """`withdrawn` are the findings that it takes back, in a dispute on this very tree. `family` is that of the model that answered, when it is
+    not the usual one of the backend."""
     ts, mode = created_ns if created_ns is not None else base.now_ns(), "delta" if withdrawn else mode
     run_id = _write_core(store, "started", subj, {
         "source": "host" if backend == "host" else "cli", "mode": mode, "backend": backend,
@@ -53,7 +54,7 @@ def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="ap
         "input_sha256": dict.fromkeys((receipts.DISPUTE_PROMPT, receipts.CLOSING_RULES) if withdrawn else (), "0" * 64), "prior_uids": list(withdrawn),
     }, created_ns=ts, cli_version=cli_version)
     f_index = [{"uid": "f-%012x" % (i + 1), "id": f["id"], "blocking": f["severity"] != "minor"} for i, f in enumerate(findings)]
-    family = {"claude": "claude", "codex": "openai", "host": "gemini"}[backend]
+    family = family or {"claude": "claude", "codex": "openai", "host": "gemini"}[backend]
     read_ev = {"claude": "tool_exact", "codex": "shell_heuristic", "host": "self_report"}[backend]
     _write_core(store, "review", subj, {
         "run_id": run_id, "source": "host" if backend == "host" else "cli", "mode": mode,
@@ -305,6 +306,40 @@ class RetroTests(sup.RepoCase):
         self.assertEqual(b["claude"]["blockers_per_r1"], 1.0)
         self.assertEqual(b["codex"]["blockers_per_r1"], 2.0)
         self.assertEqual(b["host"]["material_coverage_gap_rate"], 1.0)
+
+    def test_codex_cache_hit_pct_does_not_double_count_cached_input_tokens(self):
+        """OpenAI/Codex input_tokens already includes cachedInputTokens; retro must not sum both in the denominator."""
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+        s1 = sup.subject(1, branch="feat/cache")
+        claude_usage = {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 900, "cache_creation_tokens": 0, "num_turns": 3, "cost_estimated_from_partial": False}
+        codex_usage = {"input_tokens": 1000, "output_tokens": 50, "cache_read_tokens": 900, "cache_creation_tokens": 0, "num_turns": 1, "cost_estimated_from_partial": False}
+        codex_usage_cc = {"input_tokens": 1000, "output_tokens": 50, "cache_read_tokens": 900, "cache_creation_tokens": 50, "num_turns": 1, "cost_estimated_from_partial": False}
+        _review_pair(store, s1, backend="claude", outcome_val="approved", cost=1.0, duration_ms=1000, usage=claude_usage, created_ns=now - 3000)
+        _review_pair(store, s1, backend="codex", outcome_val="approved", cost=None, duration_ms=1000, usage=codex_usage, created_ns=now - 2000)
+        _review_pair(store, s1, backend="codex", outcome_val="approved", cost=None, duration_ms=1000, usage=codex_usage_cc, created_ns=now - 1000)
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=now)
+        self.assertEqual(report["backends"]["claude"]["cache_hit_pct"], 90.0)
+        self.assertEqual(report["backends"]["codex"]["cache_hit_pct"], 90.0)
+
+    def test_cache_hit_pct_goes_by_the_backend_and_not_by_the_model_that_answered(self):
+        """Behind a gateway any model may answer, and the family is "other" then. How tokens are counted is up to the program that reports them."""
+        now = 1_800_000_000 * 10**9
+        store, subj = receipts.Store(sup.REPO_ID), sup.subject(1, branch="feat/gateway")
+        usage = {"input_tokens": 120, "output_tokens": 50, "cache_read_tokens": 80, "cache_creation_tokens": 10, "num_turns": 1, "cost_estimated_from_partial": False}
+        for n, backend in enumerate(("codex", "claude")):
+            _review_pair(store, subj, backend=backend, family="other", cost=None, usage=usage, created_ns=now - 3000 + n * 1000)
+        self.assertEqual([r["body"]["family"] for r in store.load().of("review")], ["other", "other"])
+        backends = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=now)["backends"]
+        self.assertEqual(backends["codex"]["cache_hit_pct"], 66.67, "80 of 120: the cached ones are among the input tokens")
+        self.assertEqual(backends["claude"]["cache_hit_pct"], 38.1, "80 of 120 + 80 + 10: they come on top")
+
+        # Each sign of Codex is enough by itself.
+        body = {"family": "other", "read_evidence": "tool_exact", "usage": usage}
+        self.assertEqual(retro._cache_hit_pct([body]), 38.1)
+        self.assertEqual(retro._cache_hit_pct([body], inclusive=True), 66.67)
+        for sign in ({"family": "openai"}, {"read_evidence": "shell_heuristic"}):
+            self.assertEqual(retro._cache_hit_pct([dict(body, **sign)]), 66.67, sign)
 
     def test_global_hygiene_excludes_originless_and_local_by_default(self):
         now = 1_800_000_000 * 10**9

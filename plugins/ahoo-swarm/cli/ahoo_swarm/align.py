@@ -107,9 +107,11 @@ def _launch(repo: gitio.Repo, own: dict, order: AlignOrder, prompt: str) -> tupl
     request = backends.RunRequest(
         prompt, repo.root, {}, order.model or own["model"], order.effort or own["effort"],
         order.max_usd if order.max_usd is not None else own["max_budget_usd"], effort_chosen=bool(order.effort or own["effort_chosen"]))
+    binary = backends.get("claude")._binary()
     argv = [
-        backends.get("claude")._binary(), "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--safe-mode",
+        binary, "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--safe-mode",
         "--strict-mcp-config", "--tools", ",".join(claude.TOOLS), "--permission-mode", "dontAsk", "--permission-prompts", "none",
+        *claude.autocompact_argv(binary),
     ]
     for flag, value in (("--resume", order.resume_session), ("--model", request.model), ("--effort", request.effort)):
         argv += [flag, value] if value else []

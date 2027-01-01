@@ -43,7 +43,7 @@ upfront design and contract-scoped implementation, `multi-lane-swarm` for parall
 | Any change, low risk | [Routine review](#routine-review) |
 | `verify` says `risk: high`, or you know it is | [High-risk review](#high-risk-review) |
 | A review found something, and it was mended | [After findings](#after-findings) |
-| A finding is wrong, or out of scope | One [dispute round](#when-a-finding-is-wrong) on the same tree, and no patch for it |
+| A **blocking** finding is wrong, or out of scope | One [dispute round](#when-a-finding-is-wrong) on the same tree, and no patch for it |
 | "May I push this?", or "what is next?" | `verify --json`, then [Reading holds](#reading-holds) |
 | `redesign_required`, or `rework_cap` holds | Stop mending, and see [When mending does not end](#when-mending-does-not-end) |
 
@@ -101,9 +101,10 @@ Exit 0 is an approval only after a blind review: the call had no `--delta`, no `
 `outcome` is `approved`. The import of a report counts as the export that it belongs to. After any other call exit 0 says that
 the call did its work, and `verify` says what holds the change. Exit 10 means findings, and anything else is no verdict at all.
 
-`critical` and `high` findings always block, and `medium` ones when the reviewer has `traced` them. A `medium` one that is
-only `suspected` is advice, and `minor` holds nothing: a review with nothing else ends as `approved`. `verify` goes on
-listing the advice as `advisory: medium, suspected: …`. Look at all of them, and say which you left, and why.
+`critical` and `high` findings always block, and `medium` ones when `traced`. `medium` `suspected` is advice, and `minor`
+never blocks: a review with nothing else ends as `approved`. `verify` lists `advisory: medium, suspected: …` and omits
+`minor`; read all advisory and `minor` findings (including `out_of_contract`) and report them honestly without blocking or
+asking for a waiver.
 
 An approval may still have gaps: files that nobody could read, or something that the reviewer could not judge. Then stderr
 warns of `material coverage gap(s)`, `coverage_gaps` in the output of `--json` is their number, and `verify` holds the change
@@ -144,8 +145,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --import-host-report /
 
 A finding is open until something closes it. A new review that does not mention it does not close it.
 
-1. Read each finding, and follow its counterexample in the code before you believe it. When it is wrong or out of scope, do not
-   patch for it and do not argue it away: [dispute it](#when-a-finding-is-wrong) on the same tree, before you commit anything.
+1. Read each finding, and follow its counterexample before believing it. Already-`minor` `out_of_contract` items are exempt
+   (report honestly, never dispute). If a **blocking** finding (`open_blocking`) is wrong or `out_of_contract`, do not patch
+   for it: [dispute it](#when-a-finding-is-wrong) on the same tree before committing.
 2. Mend the cause of the rest, look for the same defect elsewhere, and commit. One commit for all of them is better than one
    each, because every new tree needs its approval anew.
 3. Have the findings checked. This is refused while the code is the same as when they were found:
@@ -173,13 +175,14 @@ of the family that is missing.
 
 ### When a finding is wrong
 
-A finding cites an invariant that the change breaks: a line of the task or the contract, a redline of the repository, or what
-the code or its documentation promises. Without one it is `out_of_contract`, `minor` at most, and never blocks. That goes for a
-deliberate way around a guard that is documented as advisory or as no fence, and for what only the same user could do to their
-own local files.
+A finding cites an invariant that the change breaks (task, contract, repository redline, or code/doc promise). Without one it
+is `out_of_contract`, `minor` at most, and exempt by default (never blocks, no waiver or user confirmation needed; report
+honestly). That covers advisory/no-fence bypass, same-user local files, untouched pre-existing defects not worsened here, and
+extreme `>= 2`-condition edge cases outside task/contract/repo promises (see [prompts/review.md](./prompts/review.md) for the
+always-blocking non-exemptions).
 
 When a reviewer blocks with something like that, or with a case that does not fail, ask for **one dispute round on the same
-tree**. No commit is needed for it, and no `--task` either:
+tree**. No commit is needed; pass the same `--task`/`--contract` if the review had one (otherwise omit it):
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delta --dispute --attach rebuttal.md
@@ -202,9 +205,9 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py review --author gemini --delt
 - When all that a blind review found is withdrawn on its very tree, that review counts as an approval, and the tree does not
   count for `rework_cap`. No empty commit is needed. A `redesign_required` never becomes an approval in this way.
 
-**Stop early.** Dispute at once when a finding is about something that the change does not touch or that lies out of scope, and
-after a single round of patches when the same boundary comes back. `next_actions` then has `run_dispute_round` with `early_stop`,
-before `fix_findings`. Three rounds of patches against a finding that is none cost more than the whole change.
+**Stop early.** Dispute at once when a **blocking** finding is untouched or out of scope, and after one patch round when the
+same boundary recurs (`minor` `out_of_contract` items are exempt; never dispute them). `next_actions` then puts
+`run_dispute_round` (`early_stop`) before `fix_findings`, avoiding three rounds of patches against a non-finding.
 
 ### When mending does not end
 
@@ -268,11 +271,10 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py verify
 
 Exit 0 means that nothing holds the change, and nothing else means that. Exit 20 lists all holds at once.
 
-`verify --json` also has `next_actions`: every step that can be taken now, by the same receipts and rules. Take them from there,
-also after a break or when you have lost the thread, and not from memory. Those that stand side by side may run side by side, but
-for `fix_findings`, `fix_gate` and `resolve_conflict`: each of these makes another tree, so nothing else may run beside it.
-`command` holds the words after `swarm.py`; fill in what stands in `<…>`. A step that is `optional` can be left out.
-`ready_to_ship` only repeats what exit 0 says: ask `verify` once more right before `ship`.
+`verify --json` lists `next_actions` by the same receipts and rules: follow it after a break instead of memory. Independent
+steps run side by side up to `3 - active_runs_all_repos` (and `run_cap` for reviews only; `gate` uses none —
+[workflow.md](./references/workflow.md#side-by-side)), except `fix_findings`, `fix_gate` and `resolve_conflict`. `command`
+follows `swarm.py` (fill in `<…>`); `optional` may be skipped. `ready_to_ship` repeats exit 0: re-run `verify` before `ship`.
 
 | Hold | What to do |
 |---|---|

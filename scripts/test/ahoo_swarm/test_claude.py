@@ -1008,6 +1008,63 @@ class Launch(TempCase):
         _, spec = self.spec(model="opus", effort="high", max_usd=2.5)
         self.assertEqual(spec.argv[-6:], ["--model", "opus", "--effort", "high", "--max-budget-usd", "2.5"])
 
+    def test_autocompact_flag_added_only_when_supported(self):
+        """Claude Code builds that advertise --autocompact receive a built-in threshold; older builds omit it."""
+        _, spec_old = self.spec()
+        self.assertNotIn("--autocompact", spec_old.argv)
+        binary = self.put("bin/claude", "#!/bin/sh\necho '  --autocompact <auto|tokens>'\n", 0o755)
+        with environment(PATH=os.path.dirname(binary)):
+            request = RunRequest("the prompt", "/view", schema.load("report.schema.json"), None, None, None)
+            spec_new = ClaudeBackend().launch(request)
+        idx = spec_new.argv.index("--autocompact")
+        self.assertEqual(spec_new.argv[idx + 1], "900k")
+
+    def helpful(self, said, code=0):
+        """A claude whose --help says this and ends with `code`. Another call changes the answer and not the program, which stays the same build."""
+        self.put("bin/help", "echo '%s'\nexit %d\n" % (said, code))
+        binary = os.path.join(self.tmp, "bin", "claude")
+        return binary if os.path.exists(binary) else self.put(binary, '#!/bin/sh\necho "$*" >> "${0%/*}/asked"\n. "${0%/*}/help"\n', 0o755)
+
+    def asked(self):
+        """What that claude was called with, each time."""
+        with open(os.path.join(self.tmp, "bin", "asked"), encoding="utf-8") as handle:
+            return handle.read().splitlines()
+
+    def test_a_build_is_asked_for_its_help_only_once(self):
+        binary = self.helpful("  --autocompact <auto|tokens>")
+        request = RunRequest("the prompt", "/view", schema.load("report.schema.json"), None, None, None)
+        with environment(PATH=os.path.dirname(binary)):
+            first, second = (ClaudeBackend().launch(request).argv for _ in range(2))
+        for argv in (first, second):
+            self.assertEqual(argv[argv.index("--autocompact"):][:2], ["--autocompact", "900k"])
+        self.assertEqual(self.asked(), ["--help"], "the second launch goes by what the first one was told")
+
+    def test_a_help_that_fails_says_nothing_and_is_asked_for_again(self):
+        """Whatever it has printed until then. What made it fail may be gone by the next run, so it is not kept of the build."""
+        for count in (1, 2):
+            binary = self.helpful("  --autocompact <auto|tokens>", code=1)
+            self.assertEqual(claude.autocompact_argv(binary), [])
+            self.assertEqual(self.asked(), ["--help"] * count)
+        with mock.patch.object(proc, "capture", return_value=(None, b"  --autocompact <auto|tokens>\n", b"")):
+            self.assertEqual(claude.autocompact_argv(binary), [], "it did not end in time")
+        self.assertNotIn(binary, [key[0] for key in claude._AUTOCOMPACT])
+        self.helpful("  --autocompact <auto|tokens>")
+        self.assertEqual(claude.autocompact_argv(binary), ["--autocompact", "900k"], "the same build, once it answers")
+
+    def test_only_an_option_of_its_own_counts_as_support(self):
+        for said, is_known in (
+            ("  --autocompact <auto|tokens>  When to compact", True), ("Options:\n  --verbose\n\t--autocompact", True), ("--autocompact=<tokens>", True),
+            ("  -a, --autocompact [tokens]", True), ("  --autocompact[=tokens]", True),
+            ("  --autocompact  Enable", True), ("  --autocompact", True), ("  --autocompact, -a <tokens>\n", True),
+            ("Error: --autocompact is not supported", False), ("  --compact  Once, unlike --autocompact", False), ("  --autocompact-window <tokens>", False),
+            ("  --no-autocompact", False), ("", False),
+            ("Notes:\n  --autocompact is not supported in this build\n", False),  # a sentence that begins with it
+            ("Notes:\n  --autocompact, for example, is not supported in this build.\n", False),  # and one that goes on after a comma
+            ("Options:\n  --compact <limit>  Replaces the obsolete\n                     --autocompact option.\n", False),  # a description that goes on
+        ):
+            with mock.patch.dict(claude._AUTOCOMPACT, clear=True):  # the program is the same one each time
+                self.assertEqual(claude.autocompact_argv(self.helpful(said)), ["--autocompact", "900k"] if is_known else [], said)
+
     def test_settings_that_lie_where_it_would_run(self):
         """Every search of the whole would be a violation there, so nothing is begun that would only be thrown away."""
         binary, view, link = self.put("bin/claude", "#!/bin/sh\n", 0o755), os.path.join(self.tmp, "view"), os.path.join(self.tmp, "link")

@@ -22,11 +22,11 @@ instead of remembering it, before every dispatch and after every `/compact`, res
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 ```
 
-Each worktree has `next_actions`, a **list**: start everything in it that is not `optional` at the same time, never one after
-the other, but for `fix_findings`, `fix_gate` and `resolve_conflict`: each makes another tree, so nothing runs beside it.
-A lane reads the same list for itself from `swarm.py verify --json`. `command` is what stands after `swarm.py`.
-The list does not plan for the last places below `run_cap`: when not all fit, finish any `host` export first (it uses no CLI
-slot), then start the first CLI run and ask again.
+Each worktree has `next_actions`, a **list**: start independent non-optional items together up to the host budget
+(`3 - active_runs_all_repos`, via `doctor --live`) and, for **reviews only**, remaining `run_cap` (`gate` uses no `run_cap`),
+never beside `fix_findings`, `fix_gate` or `resolve_conflict` (each makes another tree). A lane reads the same list from
+`swarm.py verify --json` (`command` follows `swarm.py`). When `run_cap` cannot fit all reviews, finish any `host` export
+first (no CLI slot); if `active_runs_all_repos >= 3`, wait and re-check, else start only what fits and ask again.
 
 | `action` | Who does what |
 |---|---|
@@ -98,8 +98,10 @@ dispatch from it. Split anew only when hotspots collide.
 3. **Bucket hotspots:** group high-conflict files (wiring/lifecycle hubs, shared registries/schemas, build entrypoints,
    derived catalog files) into buckets and allow **`<= 1` unmerged branch per bucket** until merged. On any overlap,
    narrow contracts, stack the PRs, or queue the second lane.
-4. **Parallel by default (burden of proof on serial):** start disjoint write-sets in parallel. Serialize lanes only on real
-   hotspot overlap or unfrozen design spikes, and not for merge order or target-branch gates.
+4. **Parallel by default when safe (burden of proof on serial):** start disjoint write-sets in parallel up to the remaining
+   host slots (`3 - active_runs_all_repos`) whenever quality is uncompromised and `doctor --live` shows headroom (no window
+   `>= 80%` used, quota for all planned lanes). Serialize on hotspot overlap, unfrozen design spikes, full host slots, or
+   low quota (if quota fits only one lane, finish it to `shipped` instead of leaving half-finished branches).
 5. **Settle gates once per repository:** where the base declares none, the CLI takes the usual test command of the base. When
    that does not do, show the user an entry for [`repos.json`](../cross-review/references/workflow.md#gates-of-this-computer),
    and never write it without their yes. Nothing else has to be set up.
@@ -118,9 +120,10 @@ dispatch from it. Split anew only when hotspots collide.
   > A lane whose latest `[run] <what> until <ISO-time>` has not expired is `working` under every rule, "Going dormant" included: do not ping, flag, or replace it. Once that time has passed without a result or a new `[run]` from the lane, post `[stall] <lane> <what>` at once.
 - **Channels:** where the runtime has `#channels`, an area that several workers share gets one of its own, and its chatter stays
   there. `#main` is quiet: the 3 signals of [section 6](#6-cross-swarm-protocol-exactly-3-signals), the `ship` slot, `[stall]`.
-- **Resource caps:** cap concurrent heavy builds (Gradle/Docker/full test suites) at **2–3**, and concurrent CLI runs
-  (`review`/`architect`/`implement`/`gate`) at **3** (matching `retro --strict`'s `global_active_runs >= 4` alert). Never run
-  `./gradlew --stop` while sibling lanes share the host.
+- **Resource caps & finish bar:** cap concurrent heavy builds (Gradle/Docker/full test suites) at **2–3**, and concurrent
+  CLI runs (`review`/`architect`/`implement`/`gate`) at **3** (`active_runs_all_repos`, matching `retro --strict`'s
+  `global_active_runs >= 4` alert). Check `doctor --live` before fanning out. Never run `./gradlew --stop` while sibling
+  lanes share the host. A lane is finished only when `verify` exits `0` — never trade required review or gate checks for speed.
 - **Serial `ship` per base:** serialize only `swarm.py ship` per target branch to avoid `base_moved`. `swarm.py ship --plan`
   only previews, and needs no slot. Release the slot as soon as `shipped` is posted (do not wait for merge).
 - **Overlap with an open PR:** `ship` warns and names the PRs and files. Narrow, stack, or queue first. On high risk it also
@@ -140,10 +143,11 @@ dispatch from it. Split anew only when hotspots collide.
   worker wrote needs `--author gemini` and Codex as the second family, not a critic on Gemini.
 - **After a fix:** `swarm.py review --author <family> --delta` by the family that raised the finding, and beside it what else
   `next_actions` names ([who closes what](../cross-review/references/high-risk.md#findings-that-stay-open)).
-- **Stop early at the edge of the scope:** when a reviewer raises or repeats something that is out of scope, or a synthetic case
-  against a guard that is no fence (`out_of_contract`), do not patch for it. Run one round of
-  `swarm.py review --author <family> --delta --dispute --attach rebuttal.md` on the same tree, by the family that raised it and one
-  other ([rules](../cross-review/SKILL.md#when-a-finding-is-wrong)). It needs no `--task`, and spares three rounds of patches.
+- **Stop early at the edge of the scope:** an `out_of_contract` `minor` finding is already exempt (report honestly, never
+  dispute). Only when a reviewer **blocks** (`open_blocking`) with something wrong or `out_of_contract`, do not patch for it:
+  run one round of `swarm.py review --author <family> --delta --dispute --attach rebuttal.md` on the same tree (passing the
+  same `--task`/`--contract` if the review had one), by the family that raised it and one other
+  ([rules](../cross-review/SKILL.md#when-a-finding-is-wrong)). It spares three rounds of patches.
 - **Growing fixes:** from the second round on, a fix of more than 100 net production lines, or with a new parser or table of
   options, is `redesign_required`. Stop that lane and take `architect --mode rework`, not a third patch.
 - **Round 2 goes to `@coordinator`, always before Round 3:** when a second state of the lane has findings that block, the lane
@@ -183,7 +187,7 @@ worker dies, replace the **worker** while keeping its **worktree** and branch; n
 | Quiet worker | `working` until its `[run]` lease expires. |
 | Finished worker | Parked at `shipped`; `kill` only after `merged`. |
 | Shipping | Serial per target base via `swarm.py ship`. |
-| Low quota | Finish active runs, dispatch nothing new, and ask the user before switching models. |
+| Low quota | At `>= 80%` used in any window, or when remaining quota fits only one lane: let active runs finish, drive one lane to `shipped` (nearest first), park the rest committed, and ask before switching models. |
 
 ## When this skill is wrong
 

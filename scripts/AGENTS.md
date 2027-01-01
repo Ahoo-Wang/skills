@@ -84,8 +84,15 @@ delivery-quality pillars:
    round one by the CLI.
    Anti-churn rules, which the prompts and the critic ask of every reviewer: a
    blocker cites the invariant that it breaks; deliberate evasion of an advisory
-   guard is `out_of_contract` (`minor`, no parser); from Round 2 on, a growing
-   fix (>100 net production lines or new parser/option table) is
+   guard, same-user local files, untouched pre-existing defects not worsened
+   here, and extreme `>= 2`-condition edge cases outside task/contract/repo
+   promises (never for the last two: data loss/corruption,
+   security/auth/isolation/secret/concurrency bugs, attacker-triggerable,
+   task/contract/test-named, or single ordinary failures) are `out_of_contract`
+   (`minor`, non-blocking, honestly reported, no parser); on delta rounds, do
+   not mine new blocking `medium` edge cases on code confirmed previously
+   reviewed and unchanged (when in doubt, keep blocking severity); from Round 2
+   on, a growing fix (>100 net production lines or new parser/option table) is
    `redesign_required`; not having run tests is `material: false`. At the 3rd
    fix for the same root cause, remove the premise.
    Gates run before speed (`target v2` unified workflow; live

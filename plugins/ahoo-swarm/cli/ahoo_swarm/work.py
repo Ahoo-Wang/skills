@@ -325,6 +325,7 @@ def _build_claude_argv(binary: str, tools: tuple, wanted: _Wanted, *, resume_ses
         argv += ["--safe-mode", "--setting-sources", "", "--permission-mode", "acceptEdits"]
         if resume_session:
             argv += ["--resume", resume_session]
+    argv += claude_backend.autocompact_argv(binary)
     for flag, val in (("--model", wanted.model), ("--effort", wanted.effort)):
         if val:
             argv += [flag, val]
