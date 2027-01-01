@@ -68,5 +68,12 @@
     "change": "owner",
     "why": "Document tiered touched-path testing on fix_findings, mandatory Round-2 escalation to coordinator before Round 3 (with explicit stop_the_line priority), and run_cap batching note for next_actions in multi-lane-swarm SKILL.md. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "85c8357c0f4f",
+    "change": "owner",
+    "why": "Align proactive parallelism with quality-first, host concurrency cap (active_runs_all_repos < 3), and low-quota single-lane completion (>= 80% used in any doctor --live window or remaining quota fits only one lane: let active runs finish, drive one lane to shipped nearest-first, park the rest committed instead of leaving half-finished branches). No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

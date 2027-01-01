@@ -37,10 +37,14 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
 A finding breaks an invariant, or it is none: a line of the task or the contract, a redline of the repository, or what the code
 or its documentation promises. Where no task comes with it, the documentation in `files/` says where the boundary runs.
 
-- Going on purpose around a guard that is documented as advisory, or as no fence, is `out_of_contract`. So is what only the same
-  user can do to their own files. Withdraw it, write that word into the rationale, and ask for no parser against it.
+- Mark as `out_of_contract` and withdraw (writing that word into the rationale, asking for no parser): (a) deliberate bypass
+  of a guard documented as advisory or no fence, or what only the same user can do to their own local files; (b) pre-existing
+  defects in untouched code that this change neither introduces nor worsens; (c) extreme edge cases requiring two or more
+  independent unusual conditions at once, or exotic data/environments neither the task, contract, nor repository mentions.
 - That something is out of scope is no word for what is inconvenient. Lost or corrupted data, a hole in authentication or
-  authorization, a leaked secret and a way around isolation stay `open` when the case is real, whoever wrote the rebuttal.
+  authorization, a leaked secret, a way around isolation, concurrency corruption, attacker-triggerable inputs, cases named by
+  the task/contract/tests, and a single ordinary bad input, crash, retry, or timeout stay `open` when the case is real,
+  whoever wrote the rebuttal.
 - That it was seldom, or that it was like this before, makes nothing right that this change makes worse.
 
 ## The answer

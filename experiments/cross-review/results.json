@@ -96,5 +96,12 @@
     "change": "owner",
     "why": "Document path-scoped gates (paths apply until target moves or is marked broken, gates_out_of_scope note, '*' waiver exception once target moves), tiered targeted-vs-full gate discipline, host-side 2-round same-file medium convention, and delta.md material:false clarification for unmeasurable rework line counts. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "6ec9535369fc",
+    "change": "owner",
+    "why": "Extend out_of_contract (minor, non-blocking, exempt by default without requiring a waiver, honestly reported to the user) across cross-review SKILL.md and review/delta/dispute prompts to cover untouched pre-existing defects not worsened by the change and extreme >= 2-condition edge cases outside the task/contract/repo while strictly keeping data loss/corruption, security/auth/isolation/secret/concurrency, attacker-triggerable, task/contract/test-named, and single ordinary failures blocking; add Round 2+ anti-drip-feed guard in delta.md against mining new blocking medium items from untouched code; align workflow.md concurrency cap (wait at 3) and low-quota single-lane completion link. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

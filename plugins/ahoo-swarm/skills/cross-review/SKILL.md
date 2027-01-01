@@ -101,9 +101,10 @@ Exit 0 is an approval only after a blind review: the call had no `--delta`, no `
 `outcome` is `approved`. The import of a report counts as the export that it belongs to. After any other call exit 0 says that
 the call did its work, and `verify` says what holds the change. Exit 10 means findings, and anything else is no verdict at all.
 
-`critical` and `high` findings always block, and `medium` ones when the reviewer has `traced` them. A `medium` one that is
-only `suspected` is advice, and `minor` holds nothing: a review with nothing else ends as `approved`. `verify` goes on
-listing the advice as `advisory: medium, suspected: …`. Look at all of them, and say which you left, and why.
+`critical` and `high` findings always block, and `medium` ones when `traced`. `medium` `suspected` is advice, and `minor`
+never blocks: a review with nothing else ends as `approved`. `verify` lists `advisory: medium, suspected: …` and omits
+`minor`; read all advisory and `out_of_contract` `minor` items and report them honestly to the user without blocking or
+asking for a waiver.
 
 An approval may still have gaps: files that nobody could read, or something that the reviewer could not judge. Then stderr
 warns of `material coverage gap(s)`, `coverage_gaps` in the output of `--json` is their number, and `verify` holds the change
@@ -173,10 +174,11 @@ of the family that is missing.
 
 ### When a finding is wrong
 
-A finding cites an invariant that the change breaks: a line of the task or the contract, a redline of the repository, or what
-the code or its documentation promises. Without one it is `out_of_contract`, `minor` at most, and never blocks. That goes for a
-deliberate way around a guard that is documented as advisory or as no fence, and for what only the same user could do to their
-own local files.
+A finding cites an invariant that the change breaks (task, contract, repository redline, or code/doc promise). Without one it
+is `out_of_contract`, `minor` at most, and exempt by default (never blocks, no waiver or user confirmation needed; report
+honestly). That covers advisory/no-fence bypass, same-user local files, untouched pre-existing defects not worsened here, and
+extreme `>= 2`-condition edge cases outside task/contract/repo (see [prompts/review.md](./prompts/review.md) for the exact
+non-exemptions).
 
 When a reviewer blocks with something like that, or with a case that does not fail, ask for **one dispute round on the same
 tree**. No commit is needed for it, and no `--task` either:
