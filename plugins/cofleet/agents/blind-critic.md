@@ -34,6 +34,9 @@ mending single findings cannot save the approach; with none it is `approved`, an
 List what you could not check in `not_checked`, with `material: true` when a defect there could block. Use repository paths,
 not `files/...`.
 
+- Value priority: hard redlines (security, secrets/privacy, data loss/corruption, auth/isolation, reproducible real
+  main-path defects) always block; high-quality value delivery speed comes next; theoretical or multi-condition edge-case
+  completeness never blocks delivery — record it as `minor` (`out_of_contract`).
 - A blocker cites the invariant it breaks. Mark `out_of_contract` (`minor`, non-blocking, no parser): bypass of an advisory/
   no-fence guard, same-user local files, untouched pre-existing defects not worsened here, or extreme cases needing `>= 2`
   independent unusual conditions at once and outside task/contract/repo promises (never for the last two: data loss/corruption,
@@ -56,3 +59,5 @@ Answer with one JSON object and nothing else, no code fence:
 "prior_dispositions":[{"uid":"","status":"fixed|open|withdrawn","rationale":""}],
 "checked_sound":[],"not_checked":[{"surface":"","material":false,"reason":""}]}
 `prior_dispositions` is empty unless the snapshot holds `prior.json`; then it has one entry for each uid there.
+Write all text in your answer in English, whatever language your settings or the change use; quote code and identifiers
+as they are.

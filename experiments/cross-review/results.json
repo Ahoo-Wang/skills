@@ -138,5 +138,12 @@
     "change": "owner",
     "why": "Document automatic merged_argv dependency installation for discovered node-test gates when the selected runner's own lock file exists at the target root in cross-review/references/workflow.md. Rule replaced on purpose: claiming discovered gates never set merged_argv or install dependencies.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/82"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "a7d083836626",
+    "change": "owner",
+    "why": "Codify the owner-confirmed three-tier value priority (hard redlines > high-quality value delivery speed > theoretical multi-condition edge-case completeness) and agent-to-agent English output/input discipline across cross-review SKILL.md and review, delta, and dispute prompts. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/84"
   }
 ]

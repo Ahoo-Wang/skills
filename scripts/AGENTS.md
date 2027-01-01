@@ -9,9 +9,27 @@ a skill or manifest kept here. The rules for every change are in the
 
 `cofleet` is an out-of-the-box multi-model engineering delivery engine built
 on Antigravity's native `/swarm` runtime. It turns tasks into tested,
-independently blind-reviewed, merge-ready PRs with **absolute high-quality
-delivery first** (targeting zero escaped defects and >= 95% first-push green)
-and minimal human interruption.
+independently blind-reviewed, merge-ready PRs with minimal human interruption.
+
+**Value priority (strictly ordered; when two collide, the higher tier wins):**
+
+1. **Hard redlines (never compromised):** security, secrets and privacy, zero
+   data loss or corruption, auth and isolation, reproducible real main-path
+   defects (`critical`/`high`), and real tests and builds passing (targeting
+   zero escaped defects).
+2. **High-quality value delivery speed (core objective):** small single-topic
+   PRs merged fast, >= 95% first-push green, zero-config out-of-the-box
+   onboarding, clean rebases and zero-production-line fixes never discarding
+   approvals, and no single-model narrow-scenario deadlocks.
+3. **Theoretical edge-case completeness (post-delivery iteration, never blocks
+   Tier 2):** low-probability multi-condition edge cases and defensive
+   hardening are downgraded to honest advisory notes or follow-up items driven
+   by real-device feedback, never blocking delivery.
+
+**Language boundary:** all agent-to-agent artifacts (prompts, review and
+dispute JSON, task and contract files, rebuttals, design briefs, and board
+notes) are written in English; host communication with the user follows the
+user's language.
 
 **The owner decides** this section. Where it and the [root](../AGENTS.md)
 differ, the root wins. What is marked `target v2` is not enforced yet by the CLI

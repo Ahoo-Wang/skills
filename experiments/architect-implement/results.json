@@ -54,5 +54,12 @@
     "change": "owner",
     "why": "Remove unconditional three-model review wording in Stage B of architect-implement/SKILL.md so reviewer count follows risk (routine: one non-author vote; high: two families) as emitted by verify next_actions. Rule replaced on purpose: claiming every Stage B change is reviewed blindly by three models regardless of risk.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/78"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "bf0d4f77fc9d",
+    "change": "owner",
+    "why": "Require English output in architect-implement prompts/upfront.md and prompts/rework.md so agent-to-agent design artifacts stay in English regardless of caller or repository language. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/84"
   }
 ]

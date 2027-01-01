@@ -45,6 +45,9 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
 
 ## What blocks, and what does not
 
+- **Value priority:** Hard redlines (security, secrets/privacy, data loss/corruption, auth/isolation, reproducible real
+  main-path defects) always block; high-quality value delivery speed comes next; theoretical or multi-condition edge-case
+  completeness never blocks delivery — record it as `minor` (`out_of_contract`) for post-delivery iteration.
 - **A finding that blocks cites the invariant that it breaks:** a line of the task or the contract, a redline of the
   repository, or what the code or its documentation promises. Mark the following `out_of_contract` (`minor`, never blocking,
   no parser requested): (a) going on purpose around a guard documented as advisory or no fence, or what only the same user
@@ -81,3 +84,5 @@ One JSON object with the keys `view_token`, `verdict`, `summary`, `reviewed_file
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.
 - `not_checked` covers the whole change, and not only what the findings were about: all that you could not judge, with
   `surface`, `material` and `reason`, and `material: true` when a defect there could block.
+- Write all text in your answer in English, whatever language your settings or the change use; quote code and identifiers
+  as they are.

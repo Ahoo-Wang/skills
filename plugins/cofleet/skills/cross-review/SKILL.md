@@ -86,8 +86,9 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --task 
 - The approval has to come from a family that wrote no part of the change. When Claude did, take `--backend codex` or the
   [critic of the host](#high-risk-review) for it. Only when no other family can be asked on this computer, the blind
   approvals of two different families do.
-- `--task` and `--contract` take what the change should do, in the words of whoever wanted it. Leave out your own
-  reasoning, your doubts, and what an earlier review found: with it the review is not blind.
+- `--task` and `--contract` take what the change should do, in the words of whoever wanted it. Write them in English
+  (translate for the user only in chat), and leave out your own reasoning, your doubts, and what an earlier review found:
+  with it the review is not blind.
 - `--base REF` when the change does not go to the default branch of `origin`, as a lane that stands on another branch. Then pass
   the same `REF` to `review`, `gate`, `verify` and `ship` alike. When you forget it, the note `base_ref_mismatch` names the one
   that the last receipt of this branch was for: without it, findings and runs of the branch below count as yours.
@@ -187,8 +188,9 @@ tree**. No commit is needed; pass the same `--task`/`--contract` if the review h
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta --dispute --attach rebuttal.md
 ```
 
-- `rebuttal.md` says for each finding which code, or which documented boundary, shows that it is none. Write what can be
-  checked: no word on who wrote the change, on earlier rounds, or on how much is left to do. The reviewer takes it for a claim.
+- `rebuttal.md` says for each finding which code, or which documented boundary, shows that it is none. Write it in
+  English, and write what can be checked: no word on who wrote the change, on earlier rounds, or on how much is left to
+  do. The reviewer takes it for a claim.
 - Ask the reviewer that raised the finding, and beside it a second family: `--backend codex`, or `--export-view` with the same
   flags for the critic. Both may run at the same time.
 
