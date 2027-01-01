@@ -461,7 +461,7 @@ def _gate_escape_alerts(deliv: list) -> list:
     return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []
 
 
-def _operational_alerts(window: list, delivery: dict, convergence: dict, global_active: int, cost_map: dict | None = None) -> list:
+def _operational_alerts(window: list, delivery: dict, convergence: dict, cost_map: dict | None = None) -> list:
     alerts = _timeout_alerts(window, cost_map) + _failure_alerts(window)
     fpg, n_fpg = delivery["first_push_green_rate"], delivery["first_push_green_sample"]
     if n_fpg >= MIN_GREEN_SAMPLE and fpg is not None and fpg < 0.80:
@@ -477,8 +477,6 @@ def _operational_alerts(window: list, delivery: dict, convergence: dict, global_
         if rate is not None and rate > 0.15:
             alerts.append(_alert("waiver_rate_" + hold, "%s waiver rate %.1f%% exceeds 15%% (n=%d)" % (
                 hold, rate * 100, convergence["waiver_sample"]), value=rate))
-    if global_active >= 4:
-        alerts.append(_alert("global_active_runs", "global_active_runs=%d (>=4 concurrent CLI runs across host)" % global_active, value=global_active))
     return alerts
 
 
@@ -509,7 +507,6 @@ def _recommendations(anomalies: list) -> list:
         "unsynced_shipped_prs": "Run `cofleet.py retro --sync` (or `cofleet.py outcome sync`) so merged PR telemetry stays current.",
         "waiver_rate_gates_missing": "Fix or add target-branch .cofleet.json gates (or merged_argv) to stop recurring gate waivers.",
         "waiver_rate_coverage_gap": "Reduce oversized/binary changed files or refine prompts to eliminate recurring material coverage gaps.",
-        "global_active_runs": "Limit concurrent heavy write branches to 2-3 per repo to avoid rate limits and PR overlaps.",
         "corrupt_receipt": "Inspect corrupt receipt files listed in doctor output; never edit receipts manually.",
         "escaped_defect": "Find the root cause of each escaped defect, add a regression test or gate for it, and record it with "
                           "`cofleet.py outcome record --pr N --root-cause TEXT`.",
@@ -603,7 +600,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     win_delivery = _delivery_metrics(_window_delivery_receipts(deliv_all, win_cutoff), now, known_open=known_open, synced_only=synced_only)
     anomalies = (
         _safety_alerts(window, len(raw["corrupt"]), _open_escapes(deliv_all))
-        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), raw["global_active_runs"], cost_map)
+        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), cost_map)
         + _gate_escape_alerts(deliv_all)
     )
     elsewhere = [rid for rid in _unsynced(*_partition_delivery(deliv_all)[:2], now, known_open) if rid != raw["here"]]
@@ -636,7 +633,7 @@ def summarize(core: list, deliv: list, now_ns: int) -> dict:
     uncosted = sum(1 for body in paid if body["cost_usd"] is None and not _estimate_usd(body)[1])
     return {
         "delivery": delivery, "spend": dict(_spend_metrics(core, delivery["merged_prs"], cost_map), uncosted_runs=uncosted),
-        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, 0, cost_map) + _gate_escape_alerts(deliv),
+        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, cost_map) + _gate_escape_alerts(deliv),
     }
 
 

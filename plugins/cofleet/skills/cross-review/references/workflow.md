@@ -54,10 +54,10 @@ Nothing that is set on a computer adds a gate or takes one away: `verify` and `d
 (`repo`) or its files speak for it (`auto`).
 
 Where a target declares no gate, the CLI takes [what it finds by itself](#gates-that-nobody-declares). While an `auto` gate
-works, use it silently and do not ask the user to add `.cofleet.json`. Propose `.cofleet.json` in a PR of its own only when
-`verify` hits `no_base_gates` or the user asks for custom, split, or stricter gates. That change is of high risk itself, and
-is judged by the target as it is before the merge: where nothing was found there either, the user has to let that go once, with
-`waive --hold gates_missing --gate '*'`.
+works, use it silently and do not ask the user to add `.cofleet.json`. Propose a minimal `.cofleet.json` once in a PR of its
+own only when `verify` hits `no_base_gates`, multiple heavy gates are discovered, a gate times out or is OOM-killed, or the
+user asks for custom, split, or stricter gates. That change is of high risk itself, and is judged by the target as it is before
+the merge: where nothing was found there either, the user has to let that go once, with `waive --hold gates_missing --gate '*'`.
 
 ## Gates that nobody declares
 
@@ -152,16 +152,15 @@ Join the results as a **union**: a finding counts when either reviewer has it, a
 from the finding of the other. `verify` does the same.
 
 With `run_workflow` of Antigravity, or with whatever starts things side by side: start independent CLI runs from
-`next_actions` up to `3 - active_runs_all_repos` (and, for **reviews only**, remaining `run_cap`; `gate` uses no `run_cap`)
-when quota allows, wait for every DONE line, read all findings, and only then begin to mend. Whoever mends after the first
-answer has the second one about a tree that is gone. `next_actions` of `verify --json` does not plan for `run_cap` or host
-slots: when `run_cap` cannot fit all reviews, finish any `host` export first (no CLI slot); if `active_runs_all_repos >= 3`
-wait and re-check, else start only what fits across lanes and ask again.
+`next_actions` when quota allows (for **reviews only**, bounded by remaining `run_cap`; `gate` uses no `run_cap` and
+serializes automatically via host-wide OS `flock` slots — `gate.max_concurrent`, default `1`, kernel-released on crash),
+wait for every DONE line, read all findings, and only then begin to mend. Whoever mends after the first answer has the
+second one about a tree that is gone. `next_actions` of `verify --json` does not plan for `run_cap`: when `run_cap` cannot
+fit all reviews, finish any `host` export first (no CLI slot), start what fits, and ask again.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/cofleet/`, and removing a worktree does not remove them.
 
-`doctor` says in `active_runs_all_repos` how many CLI runs (`review`, `architect`, `implement`, and `gate`) go on at this
-moment on this computer, in every repository. They share the host and account quota: launch at most `3 - active_runs_all_repos`
-new CLI runs across lanes (at `>= 3`, wait and re-check); on low quota, finish one lane before starting another
+`doctor` reports `active_runs_all_repos` for visibility across repositories on this computer. On low quota (`>= 80%` used in
+any `doctor --live` window, or remaining quota fits only one lane), finish one lane before starting another
 ([multi-lane-swarm](../../multi-lane-swarm/SKILL.md#8-overrides-over-native-swarm-defaults)).

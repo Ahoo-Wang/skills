@@ -211,10 +211,10 @@ def _gate(args) -> tuple:
     if args.id is None and args.rest is not None:
         raise SwarmError("usage", "a command behind -- needs --id, which says what gate it is run as")
     place = _look(_place(), args)
-    about = (place.repo, place.store, place.situation)
+    about, limit = (place.repo, place.store, place.situation), place.config["gate"]["max_concurrent"]
     if args.id is None:
-        return (*gate.run_missing(*about, timeout=args.timeout, merged=args.merged), None)
-    return (*gate.run(*about, gate.Order(args.id, args.rest, args.merged, args.timeout)), None)
+        return (*gate.run_missing(*about, timeout=args.timeout, merged=args.merged, max_concurrent=limit), None)
+    return (*gate.run(*about, gate.Order(args.id, args.rest, args.merged, args.timeout), max_concurrent=limit), None)
 
 
 def _verify(args) -> tuple:

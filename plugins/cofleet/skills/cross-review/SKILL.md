@@ -272,7 +272,7 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py verify
 Exit 0 means that nothing holds the change, and nothing else means that. Exit 20 lists all holds at once.
 
 `verify --json` lists `next_actions` by the same receipts and rules: follow it after a break instead of memory. Independent
-steps run side by side up to `3 - active_runs_all_repos` (and `run_cap` for reviews only; `gate` uses none —
+steps run side by side when quota allows (`run_cap` for reviews only; `gate` uses none and serializes via OS `flock` slots —
 [workflow.md](./references/workflow.md#side-by-side)), except `fix_findings`, `fix_gate` and `resolve_conflict`. `command`
 follows `cofleet.py` (fill in `<…>`); `optional` may be skipped. `ready_to_ship` repeats exit 0: re-run `verify` before `ship`.
 

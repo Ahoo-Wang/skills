@@ -196,7 +196,7 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py retro --global --sync --strict
   `gate_mutated_tree`, `scope_violated` regardless of outcome, `cleanup_unconfirmed`), every run that ended as `invalid` or
   `backend_failed`, and calibrated operational thresholds (`timeout_rate > 5%`, `timeout_waste_pct > 10%`,
   `first_push_green_rate < 80%` for `n >= 5`, `blocking_trees >= 4`, `unsynced_shipped_prs > 0`,
-  `gates_missing`/`coverage_gap` waiver rate `> 15%` for `n >= 5`, `global_active_runs >= 4`).
+  `gates_missing`/`coverage_gap` waiver rate `> 15%` for `n >= 5`).
 - **`escaped_defect` has no window:** a defect that got out triggers, however old it is, until its cause is recorded with
   `outcome record --pr N --root-cause TEXT`, or it is taken back with `--no-escaped-defect`.
 - **`recurring_gate_escape`:** at least 2 of the 20 PRs that were merged last had real CI failures although local gates had

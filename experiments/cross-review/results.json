@@ -145,5 +145,12 @@
     "change": "owner",
     "why": "Require English output across cross-review review.md, delta.md, and dispute.md prompts and English task, contract, and rebuttal inputs in cross-review/SKILL.md so agent-to-agent artifacts stay in English regardless of caller or repository language. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/84"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "92daff13f6b7",
+    "change": "owner",
+    "why": "Replace the fixed 3-slot CLI concurrency arithmetic in cross-review SKILL.md and references/workflow.md with host-wide OS flock gate slots (gate.max_concurrent, default 1, documented in references/backends.md) and quota-based model concurrency, and align references/workflow.md with multi-lane-swarm so a minimal .cofleet.json may be proposed once on multiple heavy discovered gates or gate timeout/OOM. Rule removed on purpose: capping concurrent CLI runs across repositories at 3 - active_runs_all_repos.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/85"
   }
 ]

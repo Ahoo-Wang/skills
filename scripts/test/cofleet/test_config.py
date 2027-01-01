@@ -110,10 +110,16 @@ class Files(TempCase):
         found = config.load_user_config()
         self.assertEqual(found["claude"], {"model": None, "effort": "xhigh", "max_budget_usd": None, "timeout_sec": 2700, "effort_chosen": False})
         self.assertEqual(found["codex"], {"enabled": True, "model": None, "effort": "xhigh", "timeout_sec": 2700, "effort_chosen": False})
-        self.assertEqual((found["host"], found["review"]["run_cap"], found["host_aliases"]), ({"enabled": True, "family": "gemini"}, 16, {}))
+        self.assertEqual((found["host"], found["review"]["run_cap"], found["gate"]["max_concurrent"], found["host_aliases"]),
+                         ({"enabled": True, "family": "gemini"}, 16, 1, {}))
         for nearly_none in ({"schema_version": 1}, {"schema_version": 1, "backends": {}}, {"schema_version": 1, "backends": {"claude": {}}}):
             self.put(os.path.join(self.config, "config.json"), json.dumps(nearly_none), 0o600)
             self.assertEqual(config.load_user_config(), found, nearly_none)
+        self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 4}}), 0o600)
+        self.assertEqual(config.load_user_config()["gate"]["max_concurrent"], 4)
+        for bad in (0, -1, 33, "2", True):
+            self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": bad}}), 0o600)
+            self.assertRaisesCode("config_invalid", config.load_user_config)
 
     def test_what_is_set_counts(self):
         self.settings(dict(CONFIG, host={"enabled": False}, host_aliases={"git-work": "git.example.com"}), model="opus", effort="high", max_budget_usd=5)
@@ -126,7 +132,7 @@ class Files(TempCase):
         self.put(os.path.join(self.config, "config.json"), json.dumps(OLD), 0o600)
         found = config.load_user_config()
         self.assertEqual((found["claude"]["max_budget_usd"], found["codex"]["timeout_sec"]), (7, 3000))
-        self.assertEqual(set(found), {"claude", "codex", "host", "review", "host_aliases"})
+        self.assertEqual(set(found), {"claude", "codex", "host", "review", "gate", "host_aliases"})
         for backend in ("claude", "codex"):
             self.assertFalse({"mode", "attended", "gateway_base_url", "cloud_provider", "trusted_repo_roots"} & set(found[backend]), backend)
         for claude in ({"mode": "api"}, {"mode": "signed-in", "attended": False}, {"mode": "cloud", "cloud_provider": "bedrock"}):

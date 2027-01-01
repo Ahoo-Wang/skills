@@ -957,6 +957,12 @@ class Canary(sup.RepoCase):
                                  created_ns=self.now - 1000 + number, cli_version="1.1.0")
         self.assertEqual(self.verdict(), "INSUFFICIENT_DATA")
 
+    def test_global_active_runs_reported_without_strict_alert(self):
+        with mock.patch("cofleet.receipts.active_runs", return_value=5):
+            report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=self.now)
+        self.assertEqual(report["global_active_runs"], 5)
+        self.assertNotIn("global_active_runs", [a["code"] for a in report["anomalies"]])
+
 
 if __name__ == "__main__":
     unittest.main()
