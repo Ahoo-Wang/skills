@@ -319,24 +319,25 @@ def advanced(root: str, old: str, new: str) -> frozenset | None:
     return differing(root, old, new) if went_on else None
 
 
-def merge_diffs(repo: Repo, tip: str, head: str, states, made) -> dict:
+def merge_diffs(repo: Repo, tip: str, head: str, states, made, verified: set | None = None) -> dict:
     """{state: the paths in which the merge of these two commits differs from it}, for these commits or trees. `made` are (tip of then, HEAD of then,
-    tree that was tested) of earlier merges: each is made again, and its tree is a state too when it is the same one. What git cannot tell is
-    left out, so a conflict leaves nothing. It is done in an empty repository that borrows the objects, as the clone of a gate does: neither
-    the settings nor the attributes of this one have a say, and nothing is left behind."""
+    tree that was tested) of earlier merges: each is made again, and if that comes to the same tree, it is a state too, and `verified` gets the three.
+    What git cannot tell is left out, so a conflict leaves nothing. It is done in an empty repository that borrows the objects, as the clone of a
+    gate does: neither the settings nor the attributes of this one have a say, and nothing is left behind."""
     def merged(target: str, commit: str) -> str | None:
         code, out, _ = attempt(repo.root, "merge-tree", "--write-tree", target, commit, extra=apart)
         return text(out).partition("\n")[0] if code == 0 else None
 
     with tempfile.TemporaryDirectory(prefix="cofleet-merge-") as folder:
         apart = {"GIT_DIR": folder}
-        kind = "sha1" if len(head) == 40 else "sha256"
-        attempt(repo.root, "init", "--quiet", "--bare", "--template=", "--object-format=" + kind, folder)
+        attempt(repo.root, "init", "--quiet", "--bare", "--template=", "--object-format=" + ("sha1" if len(head) == 40 else "sha256"), folder)
         with open(os.path.join(folder, "objects", "info", "alternates"), "w", encoding="utf-8") as handle:
             handle.write(os.path.join(repo.common_dir, "objects") + "\n")
         now = merged(tip, head)
-        again = {tree for target, commit, tree in made if now and merged(target, commit) == tree}
-        found = {state: differing(repo.root, state, now, apart) for state in {*states, *again}} if now else {}
+        again = {(target, commit, tree) for target, commit, tree in made if now and merged(target, commit) == tree}
+        found = {state: differing(repo.root, state, now, apart) for state in {*states, *(tree for _, _, tree in again)}} if now else {}
+    if verified is not None:
+        verified.update(again)
     return {state: paths for state, paths in found.items() if paths is not None}
 
 

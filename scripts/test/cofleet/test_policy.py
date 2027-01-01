@@ -2030,6 +2030,28 @@ class ScopedGates(unittest.TestCase):
         self.history.waive(s2, "main_broken")
         self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=base_diffs))
 
+        # 6. F1: failed merged run on current tree from an older merge_base blocks carrying an older commit's pass.
+        self.setUp()
+        s2_old_base = subject(2, base=90, tip=150, files=("src/core/a.py", "docs/a.md"))
+        s2_new_base = subject(2, base=100, tip=160, files=("src/core/a.py", "docs/a.md"))
+        self.history.review(s2_new_base); self.history.review(s2_new_base, source="host")
+        self.history.gate(s1, name="core")
+        self.history.gate(s2_old_base, name="core", scope="merged", outcome="failed")
+        d_new = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), oid(160): frozenset(("src/core/a.py", "docs/a.md")),
+                 s2_new_base["head_tree"]: frozenset(), s1["head_tree"]: self.ELSEWHERE}
+        self.check(["core"], [], situation(self.history, s2_new_base, gates=self.CORE, merge_diffs=d_new))
+
+        # 7. F2: a conflict (tested_tree=None) does not erase the preceding differing run's block on reverting back to s1.
+        self.setUp()
+        s_diff = subject(4, files=("src/core/a.py",))
+        s_conf = subject(5, tip=150, files=("src/core/a.py",))
+        self.history.review(s2); self.history.review(s2, source="host")
+        self.history.gate(s1, name="core", outcome="passed")
+        self.history.gate(s_diff, name="core", outcome="failed")
+        self.history.gate(s_conf, name="core", scope="merged", outcome="conflict")
+        d_conf = {**base_diffs, s_diff["head_tree"]: self.INSIDE}
+        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=d_conf))
+
 
 class DiscoveredGates(unittest.TestCase):
     """Gates that the files of the target speak for, because it declares none itself, and what there is to say where there are none at all."""

@@ -93,21 +93,29 @@ def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
     return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
 
 
-def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> dict:
-    """{commit or tree: the paths in which the merge with the target as it is differs from it}, for the target, for where this change began, for
-    HEAD, and for what else a gate with `paths` has tested, whatever came of it. Only such a gate goes by that, and only once the target has moved
-    or the gate ran on another tree of this work, which counts when the target declares it."""
+def _past_merges(runs: list, now: dict) -> dict:
+    """{id: (tip of the target, HEAD, tested tree)} of the runs on a merge, but for those on that of this very tree with the target as it is."""
+    keys = ("head_tree", "merge_base", "target_tip")
+    return {r["id"]: (r["subject"]["target_tip"], r["subject"]["head_sha"], r["body"]["tested_tree"]) for r in runs
+            if r["body"]["scope"] == "merged" and any(r["subject"][key] != now[key] for key in keys)}
+
+
+def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> tuple:
+    """({commit or tree: the paths in which the merge with the target as it is differs from it}, the ids of the runs on a merge that git does not
+    come to any more). The first is for the target, for where this change began, for HEAD, and for what else a gate with `paths` has tested, whatever
+    came of it. Only such a gate goes by these, and only once the target has moved or the gate ran on another tree of this work, which counts when
+    the target declares it. A run of the second kind tells nothing, also when HEAD has the very tree that it tested."""
     line, now, scoped = policy.Lineage(situation), situation.subject, {name for name, gate in situation.gates.items() if "paths" in gate}
     tip, base = now["target_tip"], now["merge_base"]
     runs = [r for r in line.all if r["kind"] == "gate" and r["body"]["gate_id"] in scoped and r["body"]["tested_tree"]
             and (line.same_tree(r) or policy.gate_authority(situation, r["body"]["gate_id"]) == "base_config")]
     if not scoped or (tip == base and all(map(line.same_tree, runs))):
-        return {}
+        return {}, frozenset()
     states = {tip, base, now["head_tree"], *(r["body"]["tested_tree"] for r in runs if r["body"]["scope"] == "head")}
-    made = {(r["subject"]["target_tip"], r["subject"]["head_sha"], r["body"]["tested_tree"]) for r in runs if r["body"]["scope"] == "merged"
-            and (not line.same_tree(r) or (r["subject"]["target_tip"] != tip, r["subject"]["merge_base"]) == (True, base))
-            and gitio.attempt(repo.root, "merge-base", "--is-ancestor", r["subject"]["target_tip"], tip)[0] == 0}
-    return gitio.merge_diffs(repo, tip, now["head_sha"], states, made)
+    past, verified = _past_merges(runs, now), set()
+    made = {then for then in set(past.values()) if gitio.attempt(repo.root, "merge-base", "--is-ancestor", then[0], tip)[0] == 0}
+    diffs = gitio.merge_diffs(repo, tip, now["head_sha"], states, made, verified)
+    return diffs, frozenset(name for name, then in past.items() if then not in verified)
 
 
 def _outside_paths(reviews: list, now_paths: set) -> set:
@@ -154,7 +162,8 @@ def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
 def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
     """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
     situation.delta_spans, situation.delta_binaries = _delta_spans(repo, situation)
-    situation.target_moves, situation.merge_diffs = _target_moves(repo, situation), _merge_diffs(repo, situation)
+    situation.target_moves = _target_moves(repo, situation)
+    situation.merge_diffs, situation.excluded_runs = _merge_diffs(repo, situation)
     situation.file_blobs = _file_blobs(repo, situation)
 
 

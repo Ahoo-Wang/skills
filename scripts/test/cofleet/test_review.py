@@ -141,9 +141,21 @@ class Moves(RepoCase):
         self.assertEqual(policy.missing_gates(self.look()), ())
         # Also when the prior pass was on a merge before both an unrelated commit and an unrelated target move.
         self.ok("gate", "--id", "core", "--merged")
+        merged_id = self.receipts().of("gate")[-1]["id"]
         self.commit("more docs", {"docs/d.md": "d\n"})
         self.tip({"other2.txt": "o2\n"})
-        self.assertEqual(policy.missing_gates(self.look()), ())
+        looked = self.look()
+        self.assertEqual(policy.missing_gates(looked), ())
+        self.assertEqual(policy.gate_evidence(looked, "routine"), [merged_id])
+
+    def test_rewound_target_merged_pass_not_carried_when_tree_matches_head(self):
+        # F3: merged gate passes on tree M against target T; local branch merges T (HEAD tree == M),
+        # then target rewinds to start B (T is no longer an ancestor of target): M must NOT be carried.
+        self.tip({"other.txt": "o\n"})
+        self.ok("gate", "--id", "core", "--merged")
+        self.git("merge", "-q", "-m", "merge target", "origin/main")
+        self.publish(self.start)
+        self.assertEqual(policy.missing_gates(self.look()), ("core",))
 
     def test_objects_that_are_not_here(self):
         self.ok("gate")

@@ -63,6 +63,7 @@ class Situation:
     delta_binaries: frozenset = frozenset()  # families since whose blind review a binary file or a submodule has changed, wherever that lies
     target_moves: dict = field(default_factory=dict)  # tip at which a gate was waived: the paths changed there since, None when nobody can tell
     merge_diffs: dict = field(default_factory=dict)  # commit or tree: the paths in which the merge with the target as it is differs from it
+    excluded_runs: frozenset = frozenset()  # gate runs on an earlier merge that git does not come to any more: what they tested tells nothing
     recorded_target: str | None = None  # where the last receipt of this branch says that it goes, when that is another branch than this one
     merged_commits: frozenset = frozenset()  # those of the change that came in by a merge, as those of a lane do
     file_blobs: dict = field(default_factory=dict)  # (head_tree, path): (oid, mode) | None for files outside a change
@@ -710,24 +711,25 @@ def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
 
 
 def _is_apart(line: Lineage, gate: dict, run: dict) -> bool | None:
-    """Whether the present merge differs in the `paths` of a gate from the tree that a run has tested, or None when git cannot tell."""
-    paths = line.situation.merge_diffs.get(run["body"]["tested_tree"])
+    """Whether the present merge differs in the `paths` of a gate from the tree that a run has tested, or None when git cannot tell. Nor can it
+    for an excluded run, also when another commit has that very tree."""
+    paths = None if run["id"] in line.situation.excluded_runs else line.situation.merge_diffs.get(run["body"]["tested_tree"])
     return None if paths is None else bool(_touched(gate["paths"], [{"path": path} for path in paths]))
 
 
 def _kept(line: Lineage, gate: dict, runs: list) -> list:
     """Of these runs of a gate with `paths` the latest on a tree that has the same in all of these as the present merge, when it passed there.
     Each tree has a last word of its own, by scope, for which of two was tested later tells nothing: when one of them did not pass, the gate
-    has to run again. Another commit that is known to differ in these has no word. But when the gate ran on such a one last, no older pass
-    comes back after a revert. None is kept while the target is marked as broken."""
+    has to run again. Another commit that is known to differ in these has no word. But when the last one that was tested is such a one, or one
+    that nobody can compare, no older pass comes back after a revert. None is kept while the target is marked as broken."""
     by_tree: dict = {}
-    for run in runs:
-        tree = run["body"]["tested_tree"]  # a conflict has none, and tested nothing
-        if tree and (line.same_tree(run) or not _is_apart(line, gate, run)):
-            by_tree.setdefault((run["body"]["scope"], tree), []).append(run)
+    tested = [run for run in runs if run["body"]["tested_tree"]]  # a conflict has none, and tested nothing
+    for run in tested:
+        if line.same_tree(run) or not _is_apart(line, gate, run):
+            by_tree.setdefault((run["body"]["scope"], run["body"]["tested_tree"]), []).append(run)
     if (_armed(line) is not None or any(own[-1]["body"]["outcome"] != "passed" for own in by_tree.values())
             or not {line.now["target_tip"], line.now["merge_base"]} <= line.situation.merge_diffs.keys()
-            or any(not line.same_tree(run) and _is_apart(line, gate, run) for run in runs[-1:])):
+            or any(not line.same_tree(run) and _is_apart(line, gate, run) is not False for run in tested[-1:])):
         return []
     return max((own for own in by_tree.values() if _is_apart(line, gate, own[-1]) is False), key=lambda own: own[-1]["created_ns"], default=[])
 
@@ -740,7 +742,8 @@ def _deciding(line: Lineage, name: str, gate: dict, risk: str) -> list:
     if present or (at_head and line.now["target_tip"] == line.now["merge_base"]):
         return present or at_head
     if "paths" in gate:
-        others = _runs_of(line, name, gate, same_tree=False) if gate_authority(line.situation, name) == "base_config" else []
+        is_new = not _runs_of(line, name, gate)  # a run from another merge base is one on this tree too
+        others = _runs_of(line, name, gate, same_tree=False) if is_new and gate_authority(line.situation, name) == "base_config" else []
         return _kept(line, gate, earlier or at_head or others)
     return at_head if risk != "high" and at_head and at_head[-1]["body"]["outcome"] == "passed" else []
 
