@@ -52,9 +52,11 @@ until the limit.
 
 ## A no from before
 
-An older version asked the user for each repository, and wrote down what they said. A yes means nothing any more. A no still
-stands: the run ends with `consent_revoked` and names the receipt, and `doctor` says `revoked`. Only the user can take it back,
-by deleting that receipt. Tell them so, and do not do it for them.
+An older version asked the user for each repository, and wrote down what they said. A yes means nothing any more. A no in
+`~/.local/state/cofleet` still stands: the run ends with `consent_revoked` and names the receipt, and `doctor` says
+`revoked`. Only the user can take it back, by deleting that receipt. Tell them so, and do not do it for them. As a
+clean-break rename, `cofleet` uses only its own state, config, view, and `.cofleet.json` paths and does not read or migrate
+retired `ahoo-swarm` directories or files.
 
 ## What the reviewer can do
 

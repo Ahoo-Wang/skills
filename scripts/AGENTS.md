@@ -21,8 +21,10 @@ or the skills in this tree; everything else is live.
 Antigravity host) owns its own authentication, billing, endpoint routing, OS
 sandboxing, and repository access. No setup and no consent is asked for:
 `~/.config/cofleet/config.json` is optional and only changes defaults, and a
-consent that the user once revoked stays revoked. `cofleet` owns its six
-delivery-quality pillars:
+consent that the user once revoked in `~/.local/state/cofleet` stays revoked.
+As a clean-break rename, `cofleet` does not read, migrate, lock against, or
+fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
+`cofleet` owns its six delivery-quality pillars:
 
 1. **Core powerhouse + complexity routing:** **Claude Opus 5.6 `xhigh` + Codex
    `gpt-6.3-astra xhigh`** form the core engineering powerhouse — Claude leads
@@ -176,8 +178,8 @@ prompts, no lane disrupting another); (4) speed and cost.
 
 **It must withstand** model refusals, quota exhaustion, or outages (a missing
 reviewer has not agreed); wrong reviewers; prompt injection in repo text;
-self-approving authors; mixed-version parallel lanes (v1 receipt schemas stay
-unchanged, and older receipts keep their meaning); and mid-run crashes.
+self-approving authors; mixed-version parallel `cofleet` lanes (v1 receipt schemas stay
+unchanged, and older `cofleet` receipts keep their meaning); and mid-run crashes.
 
 ## Derived Files
 
