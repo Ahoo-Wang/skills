@@ -7,7 +7,7 @@
         "GIT_CONFIG_GLOBAL=/dev/null",
         "sh",
         "-c",
-        "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && PYTHONPATH=scripts/test/ahoo_swarm python3 -B -m unittest test_leak"
+        "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -m unittest discover -s scripts/test/ahoo_swarm -p test_leak.py"
       ],
       "timeout_sec": 300
     },

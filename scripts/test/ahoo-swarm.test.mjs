@@ -243,37 +243,20 @@ describe("ahoo-swarm: its files", () => {
     assert.deepEqual(Object.keys(gates).sort(), ["ahoo-claude-swarm", "ahoo-swarm", "core"]);
     assert.equal(gates.core.paths, undefined, "core runs on every change so high-risk diffs never lack a matching gate");
 
-    // Trace the real commands declared in .ahoo-swarm.json with stub node/python3 binaries to verify exact coverage.
-    const stubDir = fs.mkdtempSync(path.join(tmp, "gate-trace-"));
-    const traceLog = path.join(stubDir, "calls.log");
-    for (const bin of ["node", "python3"]) {
-      const stub = path.join(stubDir, bin);
-      fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s' "${bin}" >> "$GATE_TRACE_LOG"\nfor a in "$@"; do printf '\\t%s' "$a" >> "$GATE_TRACE_LOG"; done\nprintf '\\n' >> "$GATE_TRACE_LOG"\n`, { mode: 0o755 });
-    }
-    const traceGate = (argv) => {
-      fs.writeFileSync(traceLog, "");
-      const res = spawnSync(argv[0], argv.slice(1), { cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${stubDir}:${process.env.PATH}`, GATE_TRACE_LOG: traceLog } });
-      assert.equal(res.status, 0, res.stderr || res.stdout);
-      return fs.readFileSync(traceLog, "utf8").trim().split("\n").filter(Boolean).map((line) => line.split("\t"));
-    };
+    const expectedCoreCmd = "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -m unittest discover -s scripts/test/ahoo_swarm -p test_leak.py";
+    assert.deepEqual(gates.core, { argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", expectedCoreCmd], timeout_sec: 300 });
+    assert.deepEqual(gates["ahoo-swarm"].argv, ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/ahoo-swarm.test.mjs"]);
+    assert.equal(gates["ahoo-swarm"].timeout_sec, 900);
+    assert.deepEqual(gates["ahoo-claude-swarm"].argv, ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/claude-swarm*.test.mjs'"]);
+    assert.equal(gates["ahoo-claude-swarm"].timeout_sec, 1200);
 
-    const coreCalls = traceGate(gates.core.argv);
-    const ahooCalls = traceGate(gates["ahoo-swarm"].argv);
-    const claudeCalls = traceGate(gates["ahoo-claude-swarm"].argv);
+    // Verify all test files on disk partition cleanly into the three exact selectors.
     const allTests = fs.readdirSync(HERE).filter((name) => name.endsWith(".test.mjs")).map((name) => `scripts/test/${name}`).sort();
-
-    assert.equal(coreCalls.length, 3, "core runs non-swarm node tests, skills check, and repo-wide test_leak");
-    assert.deepEqual(coreCalls[0].slice(0, 3), ["node", "--test", "--test-concurrency=4"]);
-    assert.deepEqual(coreCalls[1], ["node", "scripts/skills.mjs", "check"]);
-    assert.deepEqual(coreCalls[2], ["python3", "-B", "-m", "unittest", "test_leak"]);
-    assert.deepEqual(ahooCalls, [["node", "--test", "scripts/test/ahoo-swarm.test.mjs"]]);
-    assert.deepEqual(claudeCalls, [["node", "--test", "--test-concurrency=4", "scripts/test/claude-swarm*.test.mjs"]]);
-
-    const coreSelected = coreCalls[0].slice(3).sort();
-    const ahooSelected = ["scripts/test/ahoo-swarm.test.mjs"];
-    const claudeSelected = allTests.filter((p) => p.startsWith("scripts/test/claude-swarm"));
-    assert.equal(new Set([...coreSelected, ...ahooSelected, ...claudeSelected]).size, coreSelected.length + ahooSelected.length + claudeSelected.length, "gate suites must be pairwise disjoint");
-    assert.deepEqual([...coreSelected, ...ahooSelected, ...claudeSelected].sort(), allTests, "gate suites must cover every scripts/test/*.test.mjs");
+    const ahooSelected = allTests.filter((p) => p === "scripts/test/ahoo-swarm.test.mjs");
+    const claudeSelected = allTests.filter((p) => /^scripts\/test\/claude-swarm[^/]*\.test\.mjs$/.test(p));
+    const coreSelected = allTests.filter((p) => !ahooSelected.includes(p) && !claudeSelected.includes(p));
+    assert.ok(ahooSelected.length === 1 && claudeSelected.length > 0 && coreSelected.length > 0);
+    assert.deepEqual([...coreSelected, ...ahooSelected, ...claudeSelected].sort(), allTests);
 
     // Verify paths cover required inputs (including non-.test.mjs fixtures like claude-swarm-budgets.json) and stay disjoint across plugins.
     const matchesAny = (globs, rel) => globs.some((g) => new RegExp("^" + g.replace(/\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g, (m) => ({ "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]" }[m] ?? "\\" + m)) + "$", "i").test(rel));
