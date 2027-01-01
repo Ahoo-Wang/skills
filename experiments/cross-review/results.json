@@ -131,5 +131,12 @@
     "change": "owner",
     "why": "Document --expect-head on cofleet.py waive in cross-review/SKILL.md so interactive or deferred waiver commands fail closed with plan_drift when HEAD moved before confirmation. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/81"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "50af4ef284c8",
+    "change": "owner",
+    "why": "Document automatic merged_argv dependency installation for discovered node-test gates when the selected runner's own lock file exists at the target root in cross-review/references/workflow.md. Rule replaced on purpose: claiming discovered gates never set merged_argv or install dependencies.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/82"
   }
 ]

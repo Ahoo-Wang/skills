@@ -78,8 +78,10 @@ change has no say in it: a test command that only `HEAD` has is not found.
   more than one line fits, each of them is a gate, but for the `Makefile`, which stands alone.
 - A wrapper can be started when git has it as executable on the target branch (mode `100755`).
 - Of Gradle and Maven it is `test` alone, and never `check` or `verify`. Whoever wants these, or integration tests, declares them.
-- It knows nothing of a `merged_argv`, of a longer limit, or of what has to be installed first. Where that matters, declare the
-  gates: one declared gate ends the search, and only the declared ones count then.
+- On `--merged`, a discovered `node-test` whose runner has its own lock file at the target root installs dependencies first
+  (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install`, or `bun install --frozen-lockfile`) before running tests. For
+  other runners, build steps, or longer timeouts, declare the gates in `.cofleet.json`: one declared gate ends the search, and
+  only the declared ones count then.
 - Where nothing is found, a change of high risk is held with `no_base_gates`: [declare a gate](#declare-the-gates) in `.cofleet.json`
   on the target branch, or let the user waive it with `waive --hold gates_missing --gate '*'`.
 

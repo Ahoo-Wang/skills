@@ -13,6 +13,13 @@ MAKEFILES = ("GNUmakefile", "makefile", "Makefile")  # in the order in which GNU
 # What a lock file says about who runs the scripts of a package.json. Without one it is npm.
 RUNNERS = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"), ("bun.lockb", "bun"))
 NODE = {"npm": ["npm", "test"], "pnpm": ["pnpm", "test"], "yarn": ["yarn", "test"], "bun": ["bun", "run", "test"]}
+# On --merged a temporary clone has no node_modules; install first only when the selected runner's own lock file stands at the target root.
+NODE_MERGED = {
+    "npm": (("package-lock.json",), ["sh", "-c", "npm ci && npm test"]),
+    "pnpm": (("pnpm-lock.yaml",), ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]),
+    "yarn": (("yarn.lock",), ["sh", "-c", "yarn install && yarn test"]),
+    "bun": (("bun.lock", "bun.lockb"), ["sh", "-c", "bun install --frozen-lockfile && bun run test"]),
+}
 PYTEST = ["python3", "-B", "-m", "pytest", "-p", "no:cacheprovider"]  # it must leave nothing in the tree that it tests
 PYTEST_INI = ("pytest.ini", ".pytest.ini")
 # A table or a section by which a file that has other uses too says that pytest is run here.
@@ -75,6 +82,16 @@ def discover(names: set, read, executable: set | None = None) -> dict:
     return {name: argv for name, argv in found.items() if argv}
 
 
+def _gate(name: str, argv: list, names: set) -> dict:
+    """A discovered gate with its defaults, and `merged_argv` for a Node runner whose own lock file is at the target root."""
+    gate = dict(config.GATE, argv=argv)
+    if name == "node-test":
+        locks, merged = NODE_MERGED[argv[0]]
+        if not names.isdisjoint(locks):
+            gate["merged_argv"] = merged
+    return gate
+
+
 def _discovered(root: str, target_tip: str, declared: config.RepoConfig) -> config.RepoConfig:
     """The same with the gates that the files of the target speak for. Never those of HEAD: a change must not say how it is tested."""
     rows = [row.split(b"\t", 1) for row in gitio.git(root, "ls-tree", "-z", "--full-tree", target_tip).split(b"\0")[:-1]]
@@ -82,7 +99,7 @@ def _discovered(root: str, target_tip: str, declared: config.RepoConfig) -> conf
     names = {name for name, mode in modes.items() if mode in PLAIN}
     executable = {name for name in names if modes[name] == EXECUTABLE}
     found = discover(names, lambda name: gitio.base_file(root, target_tip, name)[1], executable)
-    gates = {name: dict(config.GATE, argv=argv) for name, argv in found.items()}
+    gates = {name: _gate(name, argv, names) for name, argv in found.items()}
     return declared._replace(oid="auto:" + sha256(canonical(gates)), gates=gates) if gates else declared
 
 
