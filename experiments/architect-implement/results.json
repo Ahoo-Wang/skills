@@ -57,7 +57,7 @@
   },
   {
     "date": "2027-01-01",
-    "skill": "de2f0381a258",
+    "skill": "abac06e1f75d",
     "change": "owner",
     "why": "Require English output in architect-implement prompts/upfront.md and prompts/rework.md, add small single-topic PR and explicit Left-out scope trimming (not passed to blind reviewers, never excluding data loss, security, auth, isolation, secrets, concurrency, or attacker-triggerable inputs) to upfront.md, and align rework.md with full out_of_contract exemptions so designs and rework do not expand on unpromised multi-condition edge cases. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/84"
