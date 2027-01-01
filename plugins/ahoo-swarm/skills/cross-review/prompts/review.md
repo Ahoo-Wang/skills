@@ -42,7 +42,7 @@ tests that cannot fail. Leave out taste, and what a formatter does.
   worsens; (c) extreme edge cases requiring two or more independent unusual conditions at once **and** lying outside what
   the task, contract, or repository promises. Always blocking — taking precedence over (b) and (c) and never `out_of_contract`:
   data loss or corruption, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable inputs, cases named
-  by the task/contract/tests, or a single ordinary bad input, crash, retry, or timeout.
+  by the task/contract/tests, or a single ordinary failure (such as bad input, crash, retry, or timeout).
 - **A growing fix is a question of design.** Nobody tells you whether this change was mended before. When it shows that it
   was, and what was added to settle a defect is a parser, a grammar or a table of options, or more than 100 net lines of
   production code, the verdict is `redesign_required`, and not one more round of patches.

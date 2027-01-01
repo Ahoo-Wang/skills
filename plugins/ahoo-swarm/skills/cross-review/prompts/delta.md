@@ -52,7 +52,7 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
   worsens; (c) extreme edge cases requiring two or more independent unusual conditions at once **and** lying outside what
   the task, contract, or repository promises. Always blocking — taking precedence over (b) and (c) and never `out_of_contract`:
   data loss or corruption, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable inputs, cases named
-  by the task/contract/tests, or a single ordinary bad input, crash, retry, or timeout. A finding of `prior.json` that is
+  by the task/contract/tests, or a single ordinary failure (such as bad input, crash, retry, or timeout). A finding of `prior.json` that is
   no more than `out_of_contract` is `withdrawn`.
 - **A growing fix is a question of design.** This change was mended already. When what was added to settle the findings is a
   parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is

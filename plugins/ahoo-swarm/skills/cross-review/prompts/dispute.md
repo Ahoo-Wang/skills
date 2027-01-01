@@ -43,7 +43,7 @@ or its documentation promises. Where no task comes with it, the documentation in
   independent unusual conditions at once **and** lying outside what the task, contract, or repository promises.
 - That something is out of scope is no word for what is inconvenient. Taking precedence over (b) and (c), lost or corrupted
   data, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable inputs, cases named by the
-  task/contract/tests, and a single ordinary bad input, crash, retry, or timeout stay `open` when the case is real, whoever
+  task/contract/tests, and a single ordinary failure (such as bad input, crash, retry, or timeout) stay `open` when the case is real, whoever
   wrote the rebuttal.
 - That it was seldom, or that it was like this before, makes nothing right that this change makes worse.
 
