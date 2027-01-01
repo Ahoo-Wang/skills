@@ -89,5 +89,12 @@
     "change": "owner",
     "why": "Zero-config repository onboarding in multi-lane-swarm: update step 5 (Settle gates once per repository) to point directly to target-branch .cofleet.json instead of per-machine repos.json. Rule removed on purpose: suggesting an entry for ~/.config/cofleet/repos.json.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "473f0d4919c6",
+    "change": "owner",
+    "why": "Align multi-lane-swarm/SKILL.md with risk-based review routing (remove unconditional multi-model reviewer prose and defer to next_actions) and silent auto-discovered gates (use discovered auto gates silently without proposing .cofleet.json upfront unless no_base_gates hits or the user asks to customize/split gates). Rules replaced on purpose: unconditional multi-reviewer wording and upfront .cofleet.json gate-settling prompt.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/78"
   }
 ]

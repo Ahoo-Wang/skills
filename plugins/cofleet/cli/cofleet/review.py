@@ -25,7 +25,6 @@ MAX_INPUT = 1024 * 1024
 MAX_REPORT = 4 * 1024 * 1024
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 PROMPTS = os.path.join(PLUGIN_DIR, "skills", "cross-review", "prompts")
-SUBMODULE = "160000"
 
 
 @dataclass
@@ -68,25 +67,44 @@ def _landed_ns(repo: gitio.Repo, situation: policy.Situation) -> dict:
     return {path: r["created_ns"] for r, shared in about if r["id"] in landed for path in shared}  # they stand in the order of their writing
 
 
-def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> dict:
-    """{family: (id of the blind review that its delta run may build on, lines changed since)}. Production counts, and whatever a rule of
-    risk.py or of the repository names. A family without such a review is not there, nor one for which that cannot be counted in lines: a
-    submodule is one line wherever it lies. The two trees are compared: an amend may have left nothing else of the old state."""
-    line, found = policy.Lineage(situation), {}
+def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> tuple:
+    """({family: (id of the blind review that its delta run may build on, lines changed since)}, the families since whose review a binary file or a
+    submodule has changed, wherever that lies). Production counts, and whatever a rule of risk.py or of the repository names. A family
+    without such a review is in neither, and not in the first when what counts cannot be counted in lines: a submodule is one line wherever
+    it lies. The two trees are compared: an amend may have left nothing else of the old state."""
+    line, found, binaries = policy.Lineage(situation), {}, set()
     for family in policy.DELTA_EVIDENCE:
         anchor = line.blind_anchor(family)
         since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
-        counted = [c for c in since or () if risk.is_production(c.path) or risk.is_ruled(c.path, situation.high_risk_paths)
-                   or SUBMODULE in (c.old_mode, c.new_mode)]
-        if since is not None and not any(c.binary or SUBMODULE in (c.old_mode, c.new_mode) for c in counted):
-            found[family] = anchor["id"], sum(c.added + c.deleted for c in counted)
-    return found
+        changes = since or ()
+        modules = {c.path for c in changes if gitio.SUBMODULE in (c.old_mode, c.new_mode)}
+        unlined = modules.union(c.path for c in changes if c.binary)
+        counted = {c.path: c.added + c.deleted for c in changes if c.path in modules or risk.is_production(c.path)
+                   or risk.is_ruled(c.path, situation.high_risk_paths)}
+        if since is not None and unlined.isdisjoint(counted):
+            found[family] = anchor["id"], sum(counted.values())
+        binaries |= {family} if unlined else set()
+    return found, frozenset(binaries)
 
 
 def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
-    """{tip of the target when the user let a gate of this tree go: the paths that have changed there since, None when nobody can tell}"""
+    """{tip of the target at which the user let a gate of this tree go: the paths that have changed there since, None when nobody can tell}"""
     tips = {waiver["subject"]["target_tip"] for waiver in policy.Lineage(situation).waived("gates_missing")}
     return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
+
+
+def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{commit or tree: the paths in which the merge with the target as it is differs from it}, for the target, for where this change began, for
+    HEAD, and for each earlier merge on which a gate has passed. Only a gate with `paths` goes by that, and only once the target has moved."""
+    line, now = policy.Lineage(situation), situation.subject
+    tip, base = now["target_tip"], now["merge_base"]
+    if tip == base or not any("paths" in gate for gate in situation.gates.values()):
+        return {}
+    passed = [r for r in line.all if r["kind"] == "gate" and (r["body"]["scope"], r["body"]["outcome"]) == ("merged", "passed")]
+    made = {(r["subject"]["target_tip"], r["body"]["tested_tree"]) for r in passed
+            if line.same_tree(r) and r["subject"]["merge_base"] == base and r["subject"]["target_tip"] != tip
+            and gitio.attempt(repo.root, "merge-base", "--is-ancestor", r["subject"]["target_tip"], tip)[0] == 0}
+    return gitio.merge_diffs(repo, tip, now["head_sha"], {tip, base, now["head_tree"]}, made)
 
 
 def _outside_paths(reviews: list, now_paths: set) -> set:
@@ -132,8 +150,8 @@ def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
 
 def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
     """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
-    situation.delta_spans = _delta_spans(repo, situation)
-    situation.target_moves = _target_moves(repo, situation)
+    situation.delta_spans, situation.delta_binaries = _delta_spans(repo, situation)
+    situation.target_moves, situation.merge_diffs = _target_moves(repo, situation), _merge_diffs(repo, situation)
     situation.file_blobs = _file_blobs(repo, situation)
 
 

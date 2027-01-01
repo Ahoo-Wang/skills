@@ -16,9 +16,10 @@ through `implement` under a strict path contract. Every run writes an immutable 
 for shipping. Only [`--mode align`](#stage-a-settle-the-boundaries-with-opus) is a talk in the repository itself, and writes none.
 
 **Who does what.** Claude Opus 5.6 at `xhigh` designs and writes what is complex, on a blank slate and without a shell. Codex
-`gpt-6.3-astra` at `xhigh` reviews it as the second family. The host (Gemini) routes by complexity: it edits by itself what is a
-deterministic change of up to 10 lines in one file, a document or a pure test, hands on everything else, and runs all that has
-to be run: the failing test before the fix, builds, gates, and the delivery.
+`gpt-6.3-astra` at `xhigh` reviews where `next_actions` names it: as the second family on `high` risk, or as the lone vote for
+Claude's code. The host (Gemini) routes by complexity: it edits by itself what is a deterministic change of up to 10 lines in one
+file, a document or a pure test, hands on everything else, and runs all that has to be run: the failing test before the fix,
+builds, gates, and the delivery.
 
 ## The command
 
@@ -60,8 +61,9 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode align --resum
 ## Stage B: build it, and have it reviewed blind
 
 Only when the boundaries are frozen, go on with the formal `architect --mode upfront`, or with `contract.json` when the design is
-obvious, and with `/swarm` for more than one lane. From there on the work is mechanical, and three models review it blind: Claude,
-Codex, and off the board the `blind-critic` on Gemini Neon ([whose vote counts](../cross-review/SKILL.md)).
+obvious, and with `/swarm` for more than one lane. From there on the work is mechanical, and it is reviewed blind by as many as its
+risk asks for: one family that wrote no part of it on `routine`, two on `high`. `next_actions` of `verify --json` names them
+([whose vote counts](../cross-review/SKILL.md)).
 
 ### At most three rounds for one design
 

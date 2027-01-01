@@ -23,11 +23,23 @@
 - `paths` can be left out, and then the gate is for every change. With it the gate is only for a change that touches a file that
   one of these globs names (write `web/**` for a directory; `web/` matches no file). Capitals make no difference, letter for letter (`ß` is not `SS`). A deleted file counts, and of a renamed one both names do. `verify` notes
   the gates that nothing asks for as `gates_out_of_scope: …`. Name all that the gate depends on, also lock files and build files.
-- **`paths` count only until the target moves.** Once the target has moved or is marked as broken, `paths` filtering stops and
-  every gate for the risk of the change is wanted, whatever its `paths`: gates with `paths`, all gates on high risk, and any gate
-  not yet passed run on the merge with `gate` once the target has moved (a routine gate without `paths` that already passed on
-  `HEAD` keeps its pass), and every gate for the risk runs on the merge with `gate --merged` while the target is marked as broken.
-  The target may have renamed a file of the change into the `paths` of a gate, and only the merge shows that.
+- **When the target moves, `paths` go by the merge with it.** Such a gate is wanted when that merge differs in one of its `paths` from
+  where the change began, or from the target as it is now. While the target works elsewhere, a gate that is not for the change stays
+  out of scope.
+- **A pass is kept as long as the gate would see the same files:** the tree that it has tested, of `HEAD` or of an earlier merge from
+  the same merge base, and the merge as it is now are the same in all of its `paths`. Nothing has to run again then. Which commits
+  the target has made in between, and what git has carried along with a rename, needs no rule of its own.
+- **Else it is wanted on the merge,** and `gate` runs it there. So it is as well when
+  - its last run on any earlier merge did not pass, also when one on another merge has passed since: which of two merges was tested
+    later tells nothing. Until there is a new commit, or a pass on that same merge, it runs again after each move of the target;
+  - only `HEAD` has passed, and the gate ran on an earlier merge after all: from then on `HEAD` does not speak for it any more;
+  - its last run on `HEAD` did not pass.
+- **Every gate for the risk of the change is wanted,** whatever its `paths`, when git cannot tell what the merge is, as for a conflict
+  or when objects are not here, and while the target is marked as broken: then each has to pass on the merge with its present tip.
+  Of a conflict `gate` says `merge_conflict`, and that has to be resolved first. Gates with `paths` alone do not show then that
+  one of them tests a change of high risk.
+- A gate without `paths` keeps a pass on `HEAD` on routine risk, wherever the target moves. On high risk it has to pass on the merge
+  anew after every move. What it said on an earlier merge never counts.
 - When no gate is for a change of high risk by its `paths`, it is held with `no_base_gates`, as if none were declared. One gate
   without `paths` spares you that.
 - In `paths` and `high_risk_paths` `**` goes through directories; `*` and `?` stay within one.
@@ -41,9 +53,10 @@
 Nothing that is set on a computer adds a gate or takes one away: `verify` and `doctor` say of each whether the target declares it
 (`repo`) or its files speak for it (`auto`).
 
-Where a target declares no gate, the CLI takes [what it finds by itself](#gates-that-nobody-declares). When that does not do,
-propose the file to the user in a change of its own. That change is of high risk itself, and is judged by the target as it is
-before the merge: where nothing was found there either, the user has to let that go once, with
+Where a target declares no gate, the CLI takes [what it finds by itself](#gates-that-nobody-declares). While an `auto` gate
+works, use it silently and do not ask the user to add `.cofleet.json`. Propose `.cofleet.json` in a PR of its own only when
+`verify` hits `no_base_gates` or the user asks for custom, split, or stricter gates. That change is of high risk itself, and
+is judged by the target as it is before the merge: where nothing was found there either, the user has to let that go once, with
 `waive --hold gates_missing --gate '*'`.
 
 ## Gates that nobody declares
@@ -95,7 +108,8 @@ there. For each of them:
 | 70 | `gate_mutated_tree` | it changed files, or `HEAD` moved: do not commit while a gate runs |
 | 124 | `timeout` | it did not end in time |
 
-The last run decides. A run on the merge with the present tip of the target counts more than one on `HEAD`.
+The last run on a tree decides for it. One on the merge with the present tip of the target counts more than any other. For a gate with
+[`paths`](#declare-the-gates) those on earlier merges come next, and one on `HEAD` only when there are none.
 
 While the target is marked as broken (`main_broken`), `gate --merged` also runs what has passed on `HEAD` already: only the merge
 shows whether this change mends the target. Once every gate that it needs has passed there after the mark was set, `main_broken`

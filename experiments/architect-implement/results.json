@@ -47,5 +47,12 @@
     "change": "owner",
     "why": "Rename plugin from ahoo-swarm to cofleet (CoFleet): update CLI path (cofleet.py), config/state/env names (.cofleet.json, ~/.local/state/cofleet, COFLEET_*), and fenced ops block (cofleet-ops). No behavioral rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "6feaeaeb7dd8",
+    "change": "owner",
+    "why": "Remove unconditional three-model review wording in Stage B of architect-implement/SKILL.md so reviewer count follows risk (routine: one non-author vote; high: two families) as emitted by verify next_actions. Rule replaced on purpose: claiming every Stage B change is reviewed blindly by three models regardless of risk.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/78"
   }
 ]

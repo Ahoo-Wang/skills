@@ -16,7 +16,7 @@ from cofleet.risk import highest
 REWORK_LIMIT = 4
 LIFT, MAX_LIFTS = 2, 2  # by how many blocking trees a design for a rework lifts that limit by itself, and how often
 REWORK_GUIDE = "guide/rework.md"  # in input_sha256 of an architect run with --mode rework
-SMALL_REWORK = 10  # lines since each of the blind reviews, up to which two delta runs do without a blind one of the final tree
+SMALL_REWORK = 10  # lines since each blind review, up to which two delta runs, or one on routine risk, do without a blind one of the final tree
 TOTAL_RUNS = 3  # times the cap, for runs of every kind: also what costs nothing must not go on for ever
 OVERSIZED_LINES, OVERSIZED_FILES = 1500, 25
 ARCH_SURFACES = frozenset(("surface", "security", "cross_module", "plugin", "infra"))
@@ -59,7 +59,9 @@ class Situation:
     new_modules: frozenset = frozenset()  # newly added production units when require_architect_for.new_module is set
     non_default_target: str | None = None  # origin default ref name when target_ref differs from it
     delta_spans: dict = field(default_factory=dict)  # family: (id of the blind review that its delta run builds on, lines since), if anybody can tell
-    target_moves: dict = field(default_factory=dict)  # earlier tip of the target: the paths changed there since, None when nobody can tell
+    delta_binaries: frozenset = frozenset()  # families since whose blind review a binary file or a submodule has changed, wherever that lies
+    target_moves: dict = field(default_factory=dict)  # tip at which a gate was waived: the paths changed there since, None when nobody can tell
+    merge_diffs: dict = field(default_factory=dict)  # commit or tree: the paths in which the merge with a target that has moved differs from it
     recorded_target: str | None = None  # where the last receipt of this branch says that it goes, when that is another branch than this one
     merged_commits: frozenset = frozenset()  # those of the change that came in by a merge, as those of a lane do
     file_blobs: dict = field(default_factory=dict)  # (head_tree, path): (oid, mode) | None for files outside a change
@@ -258,6 +260,13 @@ class Lineage:
             found.setdefault(tree, []).append(finding)
         return found
 
+    def _rounds(self) -> int:
+        """How many states of this work were held, be it only by a full delta run for which an old finding is still open there."""
+        again = {r["subject"]["head_tree"] for r in self.reviews if r["body"]["run_id"] in self.full_deltas
+                 and any(item["status"] == "open" for item in (r["body"].get("report") or {}).get("prior_dispositions", ()))
+                 and not self._is_merged_sublane(r)}
+        return len(again.union(self.blocking_trees()))
+
     def _own_reworks(self) -> list:
         """Timestamps of successful rework designs made for this branch itself (not merged sub-lanes)."""
         return [r["created_ns"] for r in self.all if r["kind"] == "architect" and r["body"]["outcome"] == "ok"
@@ -361,11 +370,13 @@ class Lineage:
 
     def _settles(self, review: dict, family: str) -> bool:
         """Whether a delta run of a family approves this very tree, and all of the change, without a gap. No waiver stands in for that, and
-        neither does a run that was only asked about the old findings."""
-        body = review["body"]
+        neither does a run that was only asked about the old findings. The blind review that it builds on had ended before it began: a later
+        one says how little has changed since that one, and not what this run had to go by."""
+        body, anchor = review["body"], self.blind_anchor(family)
         is_clean = _has_read(review, "delta", family) and body["outcome"] == "approved" and body["observed_model"] is not None and not gaps_of(body)
         is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
-        return is_clean and is_full and self._started_ns(review) > self._rework_ns() and self._is_wanted(review)
+        is_built = anchor is not None and self._started_ns(review) >= anchor["created_ns"]
+        return is_clean and is_full and is_built and self._started_ns(review) > self._rework_ns() and self._is_wanted(review)
 
     def settling_votes(self, family: str | None) -> list:
         """The delta runs of a family that can be a vote on high risk, each beside one of another family."""
@@ -373,16 +384,35 @@ class Lineage:
 
     def awaits_delta(self, family: str | None) -> bool:
         """Whether a delta run of a family could give a vote that this tree does not have yet, also when nothing is open any more. Where a
-        blind one of the whole change has the place already, votes() would not ask for it."""
+        blind one of the whole change has the place already, votes() would not ask for it. On routine risk a family is asked once on a tree:
+        when its run was no vote, as with a gap, a blind one is next."""
+        risk = self.risk()[0]
+        if risk != "high":
+            has_looked = any(self.same_tree(r) and r["body"]["run_id"] in self.full_deltas and _has_read(r, "delta", family) for r in self.reviews)
+            return self._is_small(family) and not has_looked and not self.votes(risk)[0]
         has_blind = self._whole_first_votes() if family == "claude" else self._whole_second_votes("claude")
-        return self.risk()[0] == "high" and self._is_near(family) and not (has_blind or self.settling_votes(family) or self.is_settled("high"))
+        return self._is_near(family) and not (has_blind or self.settling_votes(family) or self.is_settled("high"))
 
     def _is_redesigned(self) -> bool:
         """Whether anybody who looked blindly, the host too, has said since the older of the reviews that delta runs build on began that it
-        wants another approach. When it began to look itself does not matter: that review did not know of it. Two of these runs would
-        then be all that has seen the new one."""
+        wants another approach. When it began to look itself does not matter: that review did not know of it. Two of these runs would then
+        be all that has seen the new one."""
         since = min((self._started_ns(anchor) for anchor in map(self.blind_anchor, DELTA_EVIDENCE) if anchor), default=0)
-        return any((r["body"]["mode"], r["body"]["outcome"]) == ("blind", "redesign_required") and r["created_ns"] > since for r in self.reviews)
+        return any(r["body"]["outcome"] == "redesign_required" and r["body"]["mode"] == "blind" and r["created_ns"] > since for r in self.reviews)
+
+    def _is_small(self, family: str | None) -> bool:
+        """Whether a delta run of a family can approve a routine change alone: it wrote no part of it, has looked at it blindly, and hardly
+        anything was mended since, and nothing that has no lines, be it a picture among the documents. Once a second state was held, or a
+        run of any kind has ever wanted a redesign, somebody has to look at the final tree blindly."""
+        if family in self.authors or family in self.situation.delta_binaries or not self._is_near(family):
+            return False
+        if self._rounds() > 1 or any(r["body"]["outcome"] == "redesign_required" for r in self.reviews):
+            return False
+        return self.situation.delta_spans[family][1] <= SMALL_REWORK
+
+    def _small_delta(self) -> dict | None:
+        """The delta run that approves a routine change alone. An author never does, also when nobody else can look: that takes two blind ones."""
+        return _best([r for r in self.reviews if self._settles(r, r["body"]["family"]) and self._is_small(r["body"]["family"])])
 
     def _pair_with_delta(self) -> tuple | None:
         """The votes when a delta run has to stand for one or for both, or None. One of Codex can only be the second: what it read is told
@@ -420,7 +450,7 @@ class Lineage:
         if risk != "high":
             is_apart = not first or first["body"]["family"] not in self.authors
             second = None if is_apart else _best([vote for vote in found if vote["body"]["family"] != first["body"]["family"]])
-            return (first, second) if is_apart or second else (None, None)
+            return (first, second) if first and (is_apart or second) else (self._small_delta(), None)
         second = _best(self.second_votes(first["body"]["family"] if first else "claude"))
         return (first, second) if first and second else self._pair_with_delta() or self._pair_after_refusal() or (first, second)
 
@@ -644,13 +674,45 @@ def gate_authority(situation: Situation, name: str) -> str:
 
 
 def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
-    """(runs on the merge with the target as it is, runs on HEAD) of a gate as it is declared now."""
+    """(runs on the merge with the target as it is, those on a merge with it as it was at another time, runs on HEAD) of a gate as it is declared now."""
     wanted = {"gate_id": name, "authority": gate_authority(line.situation, name), "config_oid": line.situation.config_oid}
     runs = [r for r in line.all if r["kind"] == "gate" and line.same_tree(r) and all(r["body"][key] == value for key, value in wanted.items())
             and r["body"]["argv"] == declared_argv(gate, r["body"]["scope"])]
     # From another merge base the same two trees merge into something else.
-    onto = [r for r in runs if all(r["subject"][key] == line.now[key] for key in ("target_tip", "merge_base"))]
-    return [r for r in onto if r["body"]["scope"] == "merged"], [r for r in runs if r["body"]["scope"] == "head"]
+    merged = [r for r in runs if r["body"]["scope"] == "merged" and r["subject"]["merge_base"] == line.now["merge_base"]]
+    present = [r for r in merged if r["subject"]["target_tip"] == line.now["target_tip"]]
+    earlier = [r for r in merged if r["subject"]["target_tip"] != line.now["target_tip"]]
+    return present, earlier, [r for r in runs if r["body"]["scope"] == "head"]
+
+
+def _kept(line: Lineage, gate: dict, runs: list) -> list:
+    """Of these runs of a gate with `paths` those on a tree that has the same in all of these as the present merge, when it passed there. Each
+    tree has a last word of its own, for which of two trees was tested later tells nothing: when one of them did not pass, the gate has to
+    run again. None is kept while the target is marked as broken."""
+    by_tree: dict = {}
+    for run in runs:
+        if run["body"]["tested_tree"]:  # a conflict has tested nothing
+            by_tree.setdefault(run["body"]["tested_tree"], []).append(run)
+    if (_armed(line) is not None or any(own[-1]["body"]["outcome"] != "passed" for own in by_tree.values())
+            or not {line.now["target_tip"], line.now["merge_base"]} <= line.situation.merge_diffs.keys()):
+        return []
+    for tree, own in by_tree.items():
+        paths = line.situation.merge_diffs.get(tree)
+        if paths is not None and not _touched(gate["paths"], [{"path": path} for path in paths]):
+            return own
+    return []
+
+
+def _deciding(line: Lineage, name: str, gate: dict, risk: str) -> list:
+    """The runs of a gate of which the last one decides. Those on the present merge go before all others, and HEAD is that merge as long as the
+    target has not moved. After that a gate with `paths` goes by what it has said on earlier merges, and by HEAD only when it never ran on
+    one. Of any other gate a pass on HEAD does on routine risk."""
+    present, earlier, at_head = _gate_runs(line, name, gate)
+    if present or line.now["target_tip"] == line.now["merge_base"]:
+        return present or at_head
+    if "paths" in gate:
+        return _kept(line, gate, earlier or at_head)
+    return at_head if risk != "high" and at_head and at_head[-1]["body"]["outcome"] == "passed" else []
 
 
 def is_judged_on_merge(situation: Situation, name: str) -> bool:
@@ -659,16 +721,12 @@ def is_judged_on_merge(situation: Situation, name: str) -> bool:
 
 
 def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
-    """(what is missing or "", a note or "") for a gate that is needed. Once the target has moved, a run on HEAD counts only when it passed,
-    and then only on routine risk and for a gate without `paths`."""
-    merged, at_head = _gate_runs(line, name, gate)
-    own = merged or at_head
+    """(what is missing or "", a note or "") for a gate that is needed."""
+    own = _deciding(line, name, gate, risk)
     if not own:
-        return "it did not run on this tree", ""
-    has_passed = own[-1]["body"]["outcome"] == "passed"
-    if not merged and line.now["target_tip"] != line.now["merge_base"] and (risk == "high" or "paths" in gate or not has_passed):
-        return "the target has moved; run it with --merged", ""
-    if not has_passed:
+        ran_at_head = _gate_runs(line, name, gate)[2]
+        return "the target has moved; run it with --merged" if ran_at_head else "it did not run on this tree", ""
+    if own[-1]["body"]["outcome"] != "passed":
         return "its last run on the %s tree ended with %s" % (own[-1]["body"]["scope"], own[-1]["body"]["outcome"]), ""
     failures = sum(1 for run in own if run["body"]["outcome"] != "passed")
     return "", "gate %s passed after %d runs that did not" % (name, failures) if failures else ""
@@ -677,12 +735,9 @@ def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
 def gate_evidence(situation: Situation, risk: str) -> list:
     """The id of the run that decides for each declared gate that is satisfied. A command that nobody has declared is no evidence,
     whatever name it was run under, and neither is a run that a later one or one on the merge has replaced."""
-    line, found = Lineage(situation), []
-    for name, gate in situation.gates.items():
-        if not _gate_state(line, name, gate, risk)[0]:
-            merged, at_head = _gate_runs(line, name, gate)
-            found.append((merged or at_head)[-1]["id"])
-    return found
+    line = Lineage(situation)
+    last = [_deciding(line, name, gate, risk)[-1:] for name, gate in situation.gates.items()]
+    return [run["id"] for runs in last for run in runs if run["body"]["outcome"] == "passed"]
 
 
 def waived_gates(line: Lineage) -> set:
@@ -699,10 +754,11 @@ def waived_gates(line: Lineage) -> set:
     return {name for w in waivers for name in w["body"]["gate_ids"]}
 
 
-def _needed(situation: Situation, risk: str, by_paths: bool = True) -> dict:
-    """The gates that a change of this risk has to pass, and by their `paths` only those that are for one of its files."""
+def _needed(situation: Situation, risk: str, paths=None) -> dict:
+    """The gates that a change of this risk has to pass: when `paths` are given only those that are for one of these, and else every one."""
+    files = None if paths is None else [{"path": path} for path in paths]
     return {name: gate for name, gate in situation.gates.items() if (gate["required_for"] == "all" or risk == "high")
-            and (not by_paths or "paths" not in gate or _touched(gate["paths"], situation.subject["changed"]))}
+            and (files is None or "paths" not in gate or _touched(gate["paths"], files))}
 
 
 def _nothing_tests_it(situation: Situation) -> str:
@@ -715,18 +771,31 @@ def _nothing_tests_it(situation: Situation) -> str:
             "waive --hold gates_missing --gate '*'" % (why, wanted))
 
 
+def _gate_scope(line: Lineage, risk: str) -> tuple:
+    """(the gates that are wanted, the names of those that nothing asks for, the gates that test the change itself or None when nobody can tell).
+    One with `paths` is wanted when the merge differs in these from where the change began, or from the target as it is. It tests the change
+    itself only by the latter: what else the target did there is no reason to take the change for tested. Every gate is wanted when git cannot
+    tell what the merge is, as for a conflict, or when the target is marked as broken, waived or not."""
+    now, every, tip, base = line.situation, _needed(line.situation, risk), line.now["target_tip"], line.now["merge_base"]
+    if _armed(line) is not None:
+        return every, [], every
+    own = [row["path"] for row in line.now["changed"]]
+    there, since = (own, own) if tip == base else (now.merge_diffs.get(tip), now.merge_diffs.get(base))
+    if there is None or since is None:
+        return every, [], _needed(now, risk, ()) or None
+    needed = _needed(now, risk, [*there, *since])
+    return needed, [name for name in every if name not in needed], _needed(now, risk, there)
+
+
 def _gates(line: Lineage, risk: str) -> tuple:
-    """([Hold], notes) of the gates that the target branch declares, or that its files speak for. Their `paths` count only while the merge is
-    the very tree of HEAD: a moved target may have renamed a file of the change into them, and a broken one, waived or not, wants every gate."""
-    now, waived = line.situation, waived_gates(line)
-    is_exact = _armed(line) is None and line.now["target_tip"] == line.now["merge_base"]
-    needed = _needed(now, risk, by_paths=is_exact)
-    idle = [name for name in _needed(now, risk, by_paths=False) if name not in needed]
+    """([Hold], notes) of the gates that the target branch declares, or that its files speak for. When none of them tests a change of high risk
+    itself, that holds it before any other gate does. As long as nobody can tell, what is missing comes first: to run it shows a conflict."""
+    waived, (needed, idle, covered) = waived_gates(line), _gate_scope(line, risk)
     notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
-    if risk == "high" and not needed and "*" not in waived:
-        return [Hold("gates_missing", _nothing_tests_it(now), ("*",))], notes
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
     missing = {name: state[0] for name, state in states.items() if state[0]}
+    if risk == "high" and not covered and "*" not in waived and (covered is not None or not missing):
+        return [Hold("gates_missing", _nothing_tests_it(line.situation), ("*",))], notes
     holds = [Hold("gates_missing", "; ".join("%s: %s" % pair for pair in missing.items()), tuple(missing))] if missing else []
     return holds, notes + [note for _, note in states.values() if note]
 
@@ -753,13 +822,13 @@ def _alarm(line: Lineage) -> dict | None:
 
 def _unproven(line: Lineage, risk: str, since: int) -> list:
     """The needed gates whose last run on the merge with the target as it is did not pass, or began to count before the target broke."""
-    last = {name: _gate_runs(line, name, gate)[0][-1:] for name, gate in _needed(line.situation, risk, by_paths=False).items()}
+    last = {name: _gate_runs(line, name, gate)[0][-1:] for name, gate in _needed(line.situation, risk).items()}
     return [name for name, runs in last.items() if not runs or runs[0]["body"]["outcome"] != "passed" or runs[0]["created_ns"] <= since]
 
 
 def _is_repair(line: Lineage, risk: str, alarm: dict) -> bool:
     """Whether a change mends the broken target: every gate that it needs has passed on the merge of both. Without a gate nothing tells."""
-    return bool(_needed(line.situation, risk, by_paths=False)) and not _unproven(line, risk, alarm["created_ns"])
+    return bool(_needed(line.situation, risk)) and not _unproven(line, risk, alarm["created_ns"])
 
 
 def _main_broken(line: Lineage, risk: str):
@@ -1048,12 +1117,12 @@ class _Plan:
     def _mode(self, reviewer: str) -> str:
         """Whether a delta run of a reviewer would give the vote that is missing, which costs less than one more blind run."""
         line, family = self.line, self.reviewers[reviewer]
-        if self.risk != "high" or reviewer == "host" or not line.awaits_delta(family):
+        if reviewer == "host" or not line.awaits_delta(family):
             return "blind"
         is_late = line._is_redesigned() or len(line.blocking_trees()) > 1  # then one of the CLI has to look at the final tree blindly
         is_paired = ("codex" in self.reviewers or not is_late) if reviewer == "claude" else bool(line._whole_first_votes())
         is_any = any(changed(review["subject"], line.now) for _, _, review in [*line.open_findings(), *line.closed_findings()])
-        return "delta" if is_paired and is_any else "blind"
+        return "delta" if (is_paired or self.risk != "high") and is_any else "blind"
 
     def _for_high(self) -> list:
         """Claude Code for the first vote, and for the second one a family that did not write the change, as long as there is such a one."""
@@ -1068,11 +1137,13 @@ class _Plan:
         return first + (apart[:1] if "second_family_missing" in self.codes else [])
 
     def _for_routine(self) -> list:
-        """One that did not write the change, or two families when nobody else can look."""
+        """One that did not write the change, or two families when nobody else can look. First comes whoever can do it by a delta run, and of these
+        who has to settle a finding by one anyway."""
         can = {name: family for name, family in self.reviewers.items() if name != "claude" or not self.line.is_refused()}
         apart = [name for name, family in can.items() if family not in self.line.authors]
+        small = sorted((name for name in apart if self._mode(name) == "delta"), key=lambda name: (name, "delta") not in self.asked)
         seen = {vote["body"]["family"] for vote in self.line.first_votes("routine")}
-        return apart[:1] or [name for name, family in can.items() if family not in seen][:2 - len(seen)]
+        return (small or apart)[:1] or [name for name, family in can.items() if family not in seen][:2 - len(seen)]
 
     def about_votes(self) -> None:
         missing = {"review_missing", "partial_review", "second_family_missing"}.intersection(self.codes)
@@ -1091,8 +1162,8 @@ class _Plan:
         return "main_broken" in self.codes or self.line.now["target_tip"] != self.line.now["merge_base"]
 
     def _gate_outcome(self, name: str) -> str | None:
-        merged, at_head = _gate_runs(self.line, name, self.now.gates[name])
-        own = merged if self._is_merged_gate() else (merged or at_head)
+        present, _, at_head = _gate_runs(self.line, name, self.now.gates[name])
+        own = present if self._is_merged_gate() else present or at_head
         return own[-1]["body"]["outcome"] if own else None
 
     def _needed_gates(self) -> tuple:

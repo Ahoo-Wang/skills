@@ -1,7 +1,9 @@
 import sys; sys.dont_write_bytecode = True
+import json
+import os
 import unittest
 
-from _support import History, RepoCase, subject
+from _support import ROOT, History, RepoCase, subject
 
 from cofleet.policy import Lineage, Situation
 from cofleet.risk import (
@@ -70,6 +72,15 @@ class Rules(unittest.TestCase):
                      "mygradle/wrapper/a.py", "x.mvn/wrapper/a.py", "gradle/wrapper.py", "gradle/a/wrapper/a.py"):
             self.assertEqual(diff_risk_floor([change(path)]), ("routine", []), path)
 
+    def test_the_options_and_the_logic_of_a_build_can_switch_its_tests_off(self):
+        """`-DskipTests` in a file of Maven is enough for that, and the gate that was found by the pom.xml would pass all the same."""
+        for path in (".mvn/maven.config", ".mvn/jvm.config", ".mvn/extensions.xml", "gradle.properties", "buildSrc/build.gradle.kts",
+                     "buildSrc/src/main/kotlin/Foo.kt", "buildSrc/src/test/kotlin/FooTest.kt"):
+            for named in (path, "backend/" + path, path.upper()):
+                self.assertEqual(diff_risk_floor([change(named)]), ("high", ["build: " + named]))
+        for path in ("x.mvn/maven.config", "mvn/maven.config", ".mvn.py", "my-gradle.properties", "gradle.properties.py", "src/buildsrc.py", "mybuildSrc/a.kt"):
+            self.assertEqual(diff_risk_floor([change(path)]), ("routine", []), path)
+
     def test_what_a_rule_names_whatever_kind_of_file_it_is(self):
         """A delta run counts the lines of these too, also where they are no production: a skill is a document, and tells an agent what to do."""
         for path, production in (("skills/a/SKILL.md", False), ("Agents/Critic.md", False), ("skills/a/prompts/x.md", False), ("tests/hooks/pre.py", False),
@@ -118,11 +129,15 @@ class Rules(unittest.TestCase):
         self.assertEqual(reasons(change("bin/tool", binary=True)), {"binary_code"})
         self.assertEqual(reasons(change("logo.png", binary=True), change("a.woff2", binary=True)), set())
 
-    def test_size_begins_behind_400_lines_and_at_8_files(self):
+    def test_size_begins_behind_400_lines_in_however_many_files(self):
         self.assertEqual(reasons(change("src/a.py", 300, 100)), set())
         self.assertEqual(reasons(change("src/a.py", 300, 101)), {"size"})
-        self.assertEqual(reasons(*[change("src/%d.py" % n) for n in range(7)]), set())
-        self.assertEqual(reasons(*[change("src/%d.py" % n) for n in range(8)]), {"size"})
+        for count in (7, 8, 40):
+            self.assertEqual(reasons(*[change("src/%d.py" % n, 10) for n in range(count)]), set(), count)
+        self.assertEqual(reasons(*[change("src/%d.py" % n, 10) for n in range(41)]), {"size"})
+        two = [change("%s/%d.py" % (unit, n), 20) for unit in ("lib", "src") for n in range(4)]
+        self.assertEqual(reasons(*two), set(), "eight files of two modules")
+        self.assertEqual(reasons(*two, change("app/a.py")), {"cross_module"}, "and a third module")
 
     def test_units(self):
         self.assertEqual(reasons(change("a/x.py", 50), change("b/x.py", 50), change("c/x.py", 1)), {"cross_module"})
@@ -146,6 +161,16 @@ class Rules(unittest.TestCase):
         for glob, good, bad in (("**/x.py", ["x.py", "a/b/x.py"], ["xx.py"]), ("a/**", ["a/b", "a/b/c"], ["ab"]), ("a.?", ["a.b"], ["a.bc", "a./", "axb"])):
             self.assertTrue(all(glob_regex(glob).match(path) for path in good), glob)
             self.assertFalse(any(glob_regex(glob).match(path) for path in bad), glob)
+
+
+class ThisRepository(unittest.TestCase):
+    def test_its_tests_are_routine_and_its_scripts_are_not(self):
+        with open(os.path.join(ROOT, ".cofleet.json"), encoding="utf-8") as handle:
+            globs = json.load(handle)["high_risk_paths"]
+        for path in ("scripts/test/cofleet.test.mjs", "scripts/test/cofleet/test_policy.py", "scripts/test/cofleet/_support.py", "scripts/test/lib/repo.mjs"):
+            self.assertEqual(diff_risk_floor([change(path)], globs), ("routine", []), path)
+        for path in ("scripts/skills.mjs", "scripts/lib/check.mjs", "scripts/AGENTS.md", "scripts/CLAUDE.md", "AGENTS.md", "plugins/cofleet/README.md"):
+            self.assertEqual(diff_risk_floor([change(path)], globs), ("high", ["repo_rule: " + path]), path)
 
 
 class Contracts(unittest.TestCase):
@@ -198,6 +223,12 @@ class InARepository(RepoCase):
         found = self.swarm("verify", "--json").result()
         self.assertEqual(found["risk"], "high")
         self.assertIn("binary_code: src/new.py", found["reasons"])
+
+    def test_nor_does_one_make_a_text_of_a_program(self):
+        """With `diff` git counts lines in it, as if somebody could read them."""
+        self.commit("hide", {".gitattributes": "*.bin diff\n", "src/tool.bin": b"a\0b\n"})
+        found = self.swarm("verify", "--json").result()
+        self.assertEqual((found["risk"], found["reasons"]), ("high", ["binary_code: src/tool.bin"]))
 
     def test_the_target_says_what_else_is_high_and_the_change_does_not(self):
         self.commit("rules", {".cofleet.json": '{"schema_version":1,"high_risk_paths":["docs/**"]}'})

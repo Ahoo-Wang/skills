@@ -4,8 +4,9 @@ import sys; sys.dont_write_bytecode = True
 import json
 import os
 import unittest
+from unittest import mock
 
-from _support import REPO_ID, History, RepoCase, TempCase, finding
+from _support import REPO_ID, History, RepoCase, TempCase, finding, tree_hash
 
 from cofleet import config, gitio, policy, receipts, review, work_ops
 
@@ -76,6 +77,101 @@ class Links(RepoCase):
             corrupt = look(ledger).corrupt
             self.assertEqual((corrupt[0], [line.startswith(path + ": ") for line in corrupt[1:]]), ("a.json: it is broken", [True]))
         self.assertEqual(ledger.corrupt, ["a.json: it is broken"], "the ledger may be that of other worktrees too")
+
+
+class Moves(RepoCase):
+    """What git tells of the merge with a target that has moved. By that a gate with `paths` is wanted again, or not."""
+
+    def declared(**more):
+        return {".cofleet.json": json.dumps({"schema_version": 1, "gates": {"core": dict({"argv": ["true"]}, **more)}})}
+
+    SCOPED, PLAIN = declared(paths=["src/**"]), declared()
+    base_files = dict(RepoCase.base_files, **SCOPED)
+
+    def setUp(self):
+        super().setUp()
+        self.start = self.git("rev-parse", "origin/main")
+
+    def look(self):
+        repo = gitio.open_repo(self.repo)
+        return review.load_situation(repo, receipts.Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
+
+    def tip(self, files):
+        """The tip of the target after one more commit there."""
+        self.on_target(files)
+        return self.git("rev-parse", "origin/main")
+
+    def _tested(self):
+        """The tree that the last run of a gate has tested."""
+        return self.receipts().of("gate")[-1]["body"]["tested_tree"]
+
+    def test_what_the_merge_differs_in(self):
+        """From the target, from where the change began, from HEAD, and from each earlier merge on which a gate has passed."""
+        self.ok("gate")
+        head, own = self._tested(), {"src/app.py"}
+        self.assertEqual(self.look().merge_diffs, {}, "the target is where it was")
+        first = self.tip({"other.txt": "o\n"})
+        since = {first: own, self.start: own | {"other.txt"}, head: {"other.txt"}}
+        self.assertEqual(self.look().merge_diffs, since)
+        self.ok("gate", "--id", "core", "--merged")
+        then, moved = self._tested(), {"README.md", "docs/b.md"}
+        self.assertEqual(self.look().merge_diffs, since, "that was the present merge itself")
+        second = self.tip({"README.md": None, "docs/b.md": self.base_files["README.md"]})
+        self.assertEqual(self.look().merge_diffs, {
+            second: own, self.start: own | moved | {"other.txt"}, head: moved | {"other.txt"}, then: moved}, "what is renamed has both names")
+        self.assertEqual(policy.missing_gates(self.look()), ())
+        self.ok("gate", "--id", "core", "--merged")
+        self.publish(first)
+        self.assertEqual(self.look().merge_diffs, since, "a non-ancestor target tip is not reused after history rewrite")
+        self.assertEqual(self.look().target_moves, {}, "only a waiver goes by these")
+
+    def test_a_run_on_another_tree_tells_nothing(self):
+        self.tip({"other.txt": "o\n"})
+        self.ok("gate", "--id", "core", "--merged")
+        self.commit("more", {"src/b.py": "b = 1\n"})
+        self.tip({"docs/b.md": "b\n"})
+        self.assertEqual(len(self.look().merge_diffs), 3)
+        self.assertNotIn(self._tested(), self.look().merge_diffs)
+        self.assertEqual(policy.missing_gates(self.look()), ("core",))
+
+    def test_objects_that_are_not_here(self):
+        self.ok("gate")
+        self.tip({"other.txt": "o\n"})
+        self.assertEqual(policy.missing_gates(self.look()), ())
+        with mock.patch.object(gitio, "differing", lambda *_: None):
+            now = self.look()
+        self.assertEqual((now.merge_diffs, policy.missing_gates(now)), ({}, ("core",)))
+        real = gitio.differing
+        with mock.patch.object(gitio, "differing", lambda root, one, other, extra=None: None if one == self.start else real(root, one, other, extra)):
+            partial = self.look()
+        self.assertEqual(policy.missing_gates(partial), ("core",), "partial merge_diffs fails closed")
+
+    def test_what_the_change_touches_on_the_merge(self):
+        """git makes the merge for that, and `status` asks it too. So nothing of it may stay in the repository, or anywhere else."""
+        for files, expected in (
+            ({"other.txt": "o\n"}, {"src/app.py"}), ({"src/app.py": None, "lib/app.py": self.base_files["src/app.py"]}, {"lib/app.py"}),
+            ({"lib/app.py": "def one():\n    return 3\n"}, None),  # a conflict
+        ):
+            tip, before = self.tip(files), tree_hash(self.tmp)
+            found = self.look().merge_diffs
+            self.assertEqual((found.get(tip), bool(found)), (expected, expected is not None), files)
+            self.assertEqual(tree_hash(self.tmp), before, files)
+
+    def test_the_settings_of_the_repository_have_no_say_in_it(self):
+        """The gate runs in a clone, which has none of them, so what is known of the merge must not go by them either."""
+        tip = self.tip({"src/app.py": None, "lib/app.py": self.base_files["src/app.py"]})
+        known = self.look().merge_diffs
+        self.assertEqual(known[tip], {"lib/app.py"})
+        for key, value in {"merge.renames": "false", "diff.renames": "false", "merge.directoryRenames": "false"}.items():
+            self.git("config", key, value)
+        self.assertEqual(self.look().merge_diffs, known)
+
+    def test_without_paths_nobody_has_to_know(self):
+        self.tip(self.PLAIN)
+        self.ok("gate", "--id", "core", "--merged")
+        self.tip({"other.txt": "o\n"})
+        self.assertEqual((self.look().target_moves, self.look().merge_diffs), ({}, {}))
+        self.assertEqual(policy.missing_gates(self.look()), ("core",), "a run on an earlier merge is none on this one")
 
 
 class Names(TempCase):

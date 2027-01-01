@@ -45,9 +45,9 @@ first (no CLI slot); if `active_runs_all_repos >= 3`, wait and re-check, else st
 | `escalate_human` | One [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user) to the user, once. |
 | `ready_to_ship` | Ask for the `ship` slot. `verify` with exit 0 releases a change, and nothing else does. |
 
-**Who works.** Claude Opus 5.6 at `xhigh` designs, implements what is complex, and reviews. Codex `gpt-6.3-astra` at `xhigh`
-reviews as the second family. Gemini workers run what has to be run (failing test first, consumer sweep of half a minute,
-builds, gates, `ship`, CI, `retro`) and take docs, pure tests and single-file edits of up to 10 lines themselves.
+**Who works.** Claude Opus 5.6 at `xhigh` designs, implements what is complex, and reviews. Codex `gpt-6.3-astra` at `xhigh` reviews
+where `next_actions` names it: as the second family on `high` risk, or as the lone vote for Claude's code. Gemini workers run the
+failing test first, quick consumer sweeps, builds, gates, `ship`, CI and `retro`, and take docs, pure tests and single-file edits of up to 10 lines.
 
 ## 2. Topology: one lane per PR
 
@@ -61,8 +61,8 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gat
   English to Opus and never Chinese or another language, the answer back into that of the user, and nothing added, softened or
   summed up on either way. Opus reads the repository without Bash; output of `git log` goes along with `--attach`.
 - **Only decisions go into that session,** never `[run]` leases, polling of CI or routine `ship` slots.
-- **Stage B, execution:** with frozen boundaries, `architect --mode upfront` or `contract.json`, then the lanes, and blind reviews
-  by Claude, Codex and the off-board `blind-critic`.
+- **Stage B, execution:** with frozen boundaries, `architect --mode upfront` or `contract.json`, then the lanes, and the blind
+  reviews that `next_actions` names: one non-author family on `routine` risk, two families on `high`.
 - **A design has at most three rounds, and never a `v4`**
   ([rules](../architect-implement/SKILL.md#at-most-three-rounds-for-one-design)). What is disputed then goes to the user with the raw
   arguments of all three models. When it blocks, only the lanes that depend on it pause; else they start at once.
@@ -102,9 +102,10 @@ dispatch from it. Split anew only when hotspots collide.
    host slots (`3 - active_runs_all_repos`) whenever quality is uncompromised and `doctor --live` shows headroom (no window
    `>= 80%` used, quota for all planned lanes). Serialize on hotspot overlap, unfrozen design spikes, full host slots, or
    low quota (if quota fits only one lane, finish it to `shipped` instead of leaving half-finished branches).
-5. **Settle gates once per repository:** where the base declares none, the CLI takes the usual test command of the base. When
-   that does not do, propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates) to the user in a PR of
-   its own, and land it on the target branch before the lanes that need it. Nothing else has to be set up.
+5. **Use discovered gates silently:** where the base declares no `.cofleet.json`, the CLI takes the usual test command of the
+   base (`auto`). Run with that silently—do not ask or propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates)
+   upfront. Propose `.cofleet.json` only when `verify` hits `no_base_gates` or the user asks to customize or split gates. Nothing
+   else has to be set up.
 
 ## 4. Leases, channels, and resource caps
 
@@ -140,7 +141,8 @@ dispatch from it. Split anew only when hotspots collide.
      `cofleet.py review --import-host-report /abs/view/report.json --host-model "NAME"`. Name the model that the critic really
      ran on, and add its `--host-family` when that is not Gemini; without either flag the import is refused.
 - **Who approves:** a family that wrote no part of the change. What `implement` wrote counts as `claude`, and what a Gemini
-  worker wrote needs `--author gemini` and Codex as the second family, not a critic on Gemini.
+  worker wrote needs `--author gemini`. A routine change takes one such vote, by whom `next_actions` names. Only when a second
+  vote is needed (`high` risk) does code by Gemini require Codex as the second family, not a critic on Gemini.
 - **After a fix:** `cofleet.py review --author <family> --delta` by the family that raised the finding, and beside it what else
   `next_actions` names ([who closes what](../cross-review/references/high-risk.md#findings-that-stay-open)).
 - **Stop early at the edge of the scope:** an `out_of_contract` `minor` finding is already exempt (report honestly, never

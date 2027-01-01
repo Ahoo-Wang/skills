@@ -1,7 +1,7 @@
 ---
 name: cross-review
 description: >-
-  Have a committed change reviewed blind by a fresh Claude Code session and by Antigravity's own critic, and see what still
+  Have a committed change reviewed blind according to risk (one non-author vote on routine, two families on high), and see what still
   holds it before it is pushed. Use for "review my branch", "is this ready to push", "cross-model review", "check whether
   the findings are fixed", "run the gate", and before any push of a branch that others will rely on. Not for reviewing a
   change that is not committed, for style alone, or for pushing and opening pull requests.
@@ -30,11 +30,9 @@ The last line on stdout is always `COFLEET_DONE {"command":…,"outcome":…,"re
 its `exit` and `outcome`, not by the prose above it. Why something was refused stands on stderr as
 `cofleet: error[CODE]: …`.
 
-This plugin has the unified CLI commands `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`,
-`main-broken`, `status`, `scan`, `ship`, `outcome`, and `retro`, with Claude Code as the primary backend and an
-optional review-only Codex (`--backend codex`) second-family backend. Use `architect-implement` for
-upfront design and contract-scoped implementation, `multi-lane-swarm` for parallel `/swarm` lanes, and `ship-pr` for
-`scan`, `ship`, `outcome`, and `retro`.
+Unified CLI commands: `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`, `main-broken`, `status`, `scan`,
+`ship`, `outcome`, `retro` (Claude Code primary; optional review-only `--backend codex`). Use `architect-implement` for
+design/implementation, `multi-lane-swarm` for `/swarm` lanes, and `ship-pr` for `scan`/`ship`/`outcome`/`retro`.
 
 ## Pick the mode
 
@@ -53,12 +51,12 @@ raises it; nothing but a waiver of the user lowers it.
 
 Who does what, when nothing else is said:
 
-- **Claude Code** (Opus 5.6 at `xhigh`) and **Codex** (`gpt-6.3-astra` at `xhigh`) review whatever is not trivial. Claude is the
-  first pair of eyes, and Codex the second family. `xhigh` is the default effort of both.
-- **You, the host,** run what has to be run: builds, tests, gates, the failing test before a fix, and a look of half a minute at
-  who else uses what was changed. No reviewer does that, for they can only read.
-- **`blind-critic`** is the third view to compare with, or the second family where Codex cannot be asked. It works off the
-  board, through `invoke_subagent`, on nothing but a snapshot.
+- **Risk sets the vote count:** `routine` needs one non-author vote, `high` two families. `verify --json`'s `next_actions`
+  names who to ask; start no extra reviewer.
+- **Claude Code** (Opus 5.6, `xhigh`) is first; **Codex** (`gpt-6.3-astra`, `xhigh`) is the second family or the lone vote for
+  Claude's code.
+- **Host (you):** run builds, tests, gates, red-before-fix, and a quick consumer sweep—reviewers only read.
+- **`blind-critic`:** off-board subagent (`invoke_subagent`) on a snapshot; third view, or second family without Codex.
 
 ## Before the first run
 
@@ -97,7 +95,7 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --task 
   second one for the same tree, and do not end it yourself: one that hangs ends by itself. `--timeout` can only raise the
   limit of the settings, never lower it.
 
-Exit 0 is an approval only after a blind review: the call had no `--delta`, no `--prompt` and no `--export-view`, and the
+Exit 0 is by itself an approval only after a blind review: the call had no `--delta`, no `--prompt` and no `--export-view`, and the
 `outcome` is `approved`. The import of a report counts as the export that it belongs to. After any other call exit 0 says that
 the call did its work, and `verify` says what holds the change. Exit 10 means findings, and anything else is no verdict at all.
 
@@ -163,7 +161,8 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
 
 4. Have the same tree approved. A delta run was told what to look for, so for the most part it settles findings and
    approves nothing. What is needed beside it may run at the same time:
-   - **routine**: a blind `review` without `--delta`;
+   - **routine**: nothing, when the clean CLI `--delta` run is of a family that wrote no part of the change and at most 10 such lines
+     (see below) have changed since its own last whole blind review. Otherwise a blind `review` without `--delta`;
    - **high**: a second family (`blind-critic` or `--backend codex`). A clean CLI `--delta` run can stand in for a blind
      review by its own family, Claude for the first vote or Codex for the second, when at most 400 lines of production, or of
      what a risk rule or `high_risk_paths` names, have changed since that family's last whole blind review. For both votes at
@@ -252,13 +251,13 @@ missing. A gate may have a command of its own for that, [`merged_argv`](./refere
 `--merged`. When a gate ran on both, the merge decides. A command of your own behind `--` needs `--id`, and is recorded, but
 satisfies no gate.
 
-**Fast tests while you mend, the full gate at the end.** A gate counts for one tree only, so what it says between two patches is
-gone with the next commit. While you mend, run the failing test and the fast ones beside it by hand. Once the tree is the one that
-you want to deliver, run `gate`: nothing that you ran by hand stands in for it.
+**Fast tests while mending, full `gate` at the end.** A gate counts for one tree only: run targeted fast tests by hand while
+mending, then run `gate` on the final commit (manual runs never satisfy it).
 
-**A gate may be for some files only.** When it declares [`paths`](./references/workflow.md#declare-the-gates) and the change touches
-none of them, `gate` leaves it out, and `verify` notes `gates_out_of_scope: …`: say so when you report that the change is ready.
-That holds only until the target moves. Once it has moved or is marked as broken, every gate for the risk of the change is wanted.
+**Path-scoped gates.** When a gate's [`paths`](./references/workflow.md#declare-the-gates) match no changed file, `gate` skips it
+and `verify` notes `gates_out_of_scope: …` (mention this when reporting ready). Once the target has moved, it goes by the merge: it
+keeps a pass while that merge has the same files in all of its `paths` as the tree that it tested. When git cannot tell what the
+merge is, as for a conflict, or `main_broken` is armed, every gate for the risk is required.
 
 [workflow.md](./references/workflow.md) shows how to declare gates, and how to run reviews and gates side by side.
 

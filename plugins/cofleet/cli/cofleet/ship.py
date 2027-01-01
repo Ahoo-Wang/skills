@@ -205,7 +205,7 @@ def _evidence_ids(situation: policy.Situation, risk: str) -> tuple:
     first, second = line.votes(risk)
     # A delta run is no approval of its own: it counts together with the very vote beside it, and with no other one.
     stands_on = [first, second] if any(vote and vote["body"]["mode"] == "delta" for vote in (first, second)) else line.approvals()
-    reviews = sorted({r["id"] for r in stands_on})
+    reviews = sorted({r["id"] for r in stands_on if r})
     waivers = sorted(w["id"] for w in line.waivers if line.same_tree(w))
     return reviews, sorted(policy.gate_evidence(situation, risk)), waivers
 
