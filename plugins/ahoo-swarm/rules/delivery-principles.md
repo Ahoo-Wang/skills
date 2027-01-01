@@ -7,5 +7,5 @@ description: Load before starting cross-module or high-risk changes, committing,
 - Never use `git stash` in a shared worktree. Commit on your own branch.
 - Cross-module, contract, concurrency or security changes start with `architect-implement`.
 - Review with `cross-review`. Before a push `swarm.py verify` must exit 0. Take the next step from its `next_actions`, not from memory.
-- A finding that is wrong or out of scope gets one dispute on the same tree, no patch. The third fix for one cause removes the mechanism.
+- A blocking finding that is wrong or out of scope gets one dispute on the same tree, no patch. The third fix for one cause removes the mechanism.
 - `waive` is a decision of the user. Never work around its confirmation, and after a no leave it.

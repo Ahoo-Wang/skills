@@ -71,9 +71,9 @@
   },
   {
     "date": "2027-01-01",
-    "skill": "f4701940d325",
+    "skill": "12cc53632593",
     "change": "owner",
-    "why": "Align proactive parallelism with quality-first, host concurrency cap (active_runs_all_repos < 3), and low-quota single-lane completion (>= 80% used in any doctor --live window or remaining quota fits only one lane: let active runs finish, drive one lane to shipped nearest-first, park the rest committed instead of leaving half-finished branches). No rule was removed.",
+    "why": "Align proactive parallelism with quality-first, host concurrency budget (3 - active_runs_all_repos; run_cap for reviews only), low-quota single-lane completion (>= 80% used in any doctor --live window or remaining quota fits only one lane: let active runs finish, drive one lane to shipped nearest-first, park the rest committed), and blocking-only dispute scope preserving --task/--contract. Rules replaced on purpose: 'dispatch nothing new' on low quota, unlimited parallel launch of all non-optional next_actions, and 'It needs no --task' on disputes.",
     "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

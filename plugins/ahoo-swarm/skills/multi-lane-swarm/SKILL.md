@@ -22,11 +22,11 @@ instead of remembering it, before every dispatch and after every `/compact`, res
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 ```
 
-Each worktree has `next_actions`, a **list**: start independent non-optional items together only up to both remaining
-`run_cap` and host budget (`3 - active_runs_all_repos`, via `doctor --live`), never beside `fix_findings`, `fix_gate` or
-`resolve_conflict` (each makes another tree). A lane reads the same list from `swarm.py verify --json` (`command` follows
-`swarm.py`). When `run_cap` or host slots cannot fit all items, finish any `host` export first (no CLI slot); if
-`active_runs_all_repos >= 3`, wait and re-check, else start only as many CLI runs as fit in both limits and ask again.
+Each worktree has `next_actions`, a **list**: start independent non-optional items together up to the host budget
+(`3 - active_runs_all_repos`, via `doctor --live`) and, for **reviews only**, remaining `run_cap` (`gate` uses no `run_cap`),
+never beside `fix_findings`, `fix_gate` or `resolve_conflict` (each makes another tree). A lane reads the same list from
+`swarm.py verify --json` (`command` follows `swarm.py`). When `run_cap` cannot fit all reviews, finish any `host` export
+first (no CLI slot); if `active_runs_all_repos >= 3`, wait and re-check, else start only what fits and ask again.
 
 | `action` | Who does what |
 |---|---|
@@ -145,9 +145,9 @@ dispatch from it. Split anew only when hotspots collide.
   `next_actions` names ([who closes what](../cross-review/references/high-risk.md#findings-that-stay-open)).
 - **Stop early at the edge of the scope:** an `out_of_contract` `minor` finding is already exempt (report honestly, never
   dispute). Only when a reviewer **blocks** (`open_blocking`) with something wrong or `out_of_contract`, do not patch for it:
-  run one round of `swarm.py review --author <family> --delta --dispute --attach rebuttal.md` on the same tree, by the family
-  that raised it and one other ([rules](../cross-review/SKILL.md#when-a-finding-is-wrong)). It needs no `--task`, and spares
-  three rounds of patches.
+  run one round of `swarm.py review --author <family> --delta --dispute --attach rebuttal.md` on the same tree (passing the
+  same `--task`/`--contract` if the review had one), by the family that raised it and one other
+  ([rules](../cross-review/SKILL.md#when-a-finding-is-wrong)). It spares three rounds of patches.
 - **Growing fixes:** from the second round on, a fix of more than 100 net production lines, or with a new parser or table of
   options, is `redesign_required`. Stop that lane and take `architect --mode rework`, not a third patch.
 - **Round 2 goes to `@coordinator`, always before Round 3:** when a second state of the lane has findings that block, the lane
