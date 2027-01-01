@@ -1,8 +1,37 @@
 {
   "schema_version": 1,
   "gates": {
-    "test": {
-      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/*.test.mjs' && node scripts/skills.mjs check"],
+    "core": {
+      "argv": [
+        "env",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "sh",
+        "-c",
+        "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/ahoo-swarm.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check"
+      ],
+      "timeout_sec": 300
+    },
+    "ahoo-swarm": {
+      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/ahoo-swarm.test.mjs"],
+      "paths": [
+        "plugins/ahoo-swarm/**",
+        "scripts/test/ahoo-swarm.test.mjs",
+        "scripts/test/ahoo_swarm/**",
+        ".ahoo-swarm.json",
+        "package.json",
+        "scripts/AGENTS.md"
+      ],
+      "timeout_sec": 900
+    },
+    "ahoo-claude-swarm": {
+      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/claude-swarm*.test.mjs'"],
+      "paths": [
+        "plugins/ahoo-claude-swarm/**",
+        "scripts/test/claude-swarm*.test.mjs",
+        "scripts/test/lib/**",
+        ".ahoo-swarm.json",
+        "package.json"
+      ],
       "timeout_sec": 1200
     }
   },

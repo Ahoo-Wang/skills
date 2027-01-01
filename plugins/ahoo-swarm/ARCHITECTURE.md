@@ -40,9 +40,21 @@ CLI defaults leave `model` unset (`None`). Because Claude runs are launched in i
 
 ```mermaid
 flowchart TD
-    USER["User (talks only to Coordinator · product choices, waivers, or a 3-party impasse as one DECISION screen)"]
+    USER["User (talks only to Neon Relay in Stage A / Coordinator in Stage B · product choices, waivers, or a 3-party impasse as one DECISION screen)"]
 
-    subgraph NATIVE["Antigravity Native /swarm Runtime [Host runtime]"]
+    subgraph STAGEA["Stage A · 0 -> 1 Alignment & Convergence (Before Freezing Boundaries)"]
+        RELAY["Gemini Neon Relay ([Manual convention]: lossless EN/user translation both ways · zero raw non-English to Opus · git log via --attach · zero [run]/CI noise)"]
+        ALIGN["Claude Opus (architect --mode align --resume · fixed repo cwd · Read/Grep/Glob only, zero Bash · align/<sid>.jsonl, no receipt)"]
+        CAP["Design Convergence Hard Gate ([Manual convention]: max 3 rounds v1->v2->v3, never v4 · no 3rd field-patch round on one mechanism · post-R3 dispute shelved with raw 3-party arguments: blocker pauses blocked scope only, non-blocker starts work asynchronously)"]
+        RELAY <-->|"faithful EN + --attach / sharp rulings & 1-2 decisions"| ALIGN
+        ALIGN --> CAP
+    end
+    USER <--> RELAY
+
+    FREEZE["FREEZE Handoff -> architect --mode upfront (Write-Set DAG + contract.json + optional red_test + immutable receipt a-...)"]
+    CAP -->|"boundaries frozen"| FREEZE
+
+    subgraph NATIVE["Stage B · Antigravity Native /swarm Runtime [Host runtime]"]
         COORD["Coordinator (Gemini · stateless scheduler · [Manual convention] no heavy inline work)"]
         UI["swarm_pane (plan.json display only) + open_board [Host runtime]"]
         MON["swarm_monitor (injected [run] until lease brief · pings peer or @coordinator [stall])"]
@@ -53,6 +65,7 @@ flowchart TD
         MON <--> MAIN
     end
     USER <--> COORD
+    FREEZE -->|"enter /swarm only after freeze"| COORD
 
     subgraph OFFBOARD["Off-Board Air-Gapped Zone (NEVER joins /swarm board or channels)"]
         BC["invoke_subagent (agents/blind-critic.md · self_report fallback/3rd blind view)"]

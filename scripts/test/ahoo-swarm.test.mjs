@@ -237,11 +237,23 @@ describe("ahoo-swarm: its files", () => {
     }
   });
 
-  test("the gate of this repository runs what `npm test` runs, with four files at a time", () => {
+  test("the gates of this repository partition `npm test` cleanly by impact scope", () => {
     const [{ gates }, { scripts }] = [".ahoo-swarm.json", "package.json"].map((name) => JSON.parse(fs.readFileSync(path.join(ROOT, name), "utf8")));
-    assert.match(scripts.test, /^node --test '/);
-    const command = scripts.test.replace("node --test ", "node --test --test-concurrency=4 ");
-    assert.deepEqual(gates.test, { argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", command], timeout_sec: 1200 });
+    assert.match(scripts.test, /^node --test 'scripts\/test\/\*\.test\.mjs' && node scripts\/skills\.mjs check$/);
+    assert.deepEqual(Object.keys(gates).sort(), ["ahoo-claude-swarm", "ahoo-swarm", "core"]);
+    assert.equal(gates.core.paths, undefined, "core runs on every change so high-risk diffs never lack a matching gate");
+    assert.match(gates.core.argv.at(-1), /node scripts\/skills\.mjs check$/);
+    const allTests = fs.readdirSync(HERE).filter((name) => name.endsWith(".test.mjs")).sort();
+    assert.ok(allTests.length > 0);
+    const ahooTests = allTests.filter((name) => name === "ahoo-swarm.test.mjs");
+    const claudeTests = allTests.filter((name) => name.startsWith("claude-swarm"));
+    const coreTests = allTests.filter((name) => name !== "ahoo-swarm.test.mjs" && !name.startsWith("claude-swarm"));
+    assert.deepEqual([...coreTests, ...ahooTests, ...claudeTests].sort(), allTests, "every *.test.mjs belongs to exactly one gate");
+    assert.ok(ahooTests.length === 1 && claudeTests.length > 0 && coreTests.length > 0);
+    assert.ok(gates["ahoo-swarm"].paths.includes("plugins/ahoo-swarm/**"));
+    assert.ok(!gates["ahoo-swarm"].paths.some((p) => p.includes("ahoo-claude-swarm") || p.includes("claude-swarm")));
+    assert.ok(gates["ahoo-claude-swarm"].paths.includes("plugins/ahoo-claude-swarm/**"));
+    assert.ok(!gates["ahoo-claude-swarm"].paths.some((p) => p.includes("ahoo-swarm") && !p.includes(".ahoo-swarm.json")));
   });
 
   test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
