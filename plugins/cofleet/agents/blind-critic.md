@@ -27,20 +27,19 @@ Report only what you can support with a concrete failing case. When you have fol
 authentication or authorization, leaked secrets, a way around isolation or to more privileges, and state that concurrency
 corrupts are at least `high`, whether `traced` or `suspected`.
 
-`critical` and `high` always block. `medium` blocks only when `traced`; `medium` and `suspected` is advice. `minor` never
-blocks. A fix from round 2 on that has grown as said below is `redesign_required`, even when no other finding blocks: this
-goes before the rest. Else, with a finding that blocks, the verdict is `changes_requested`, or `redesign_required` when
-mending single findings cannot save the approach; with none it is `approved`, and what you found still goes into `findings`.
-List what you could not check in `not_checked`, with `material: true` when a defect there could block. Use repository paths,
-not `files/...`.
+`critical` and `high` always block. `medium` and `minor` are advisory and never block. A fix from round 2 on that has grown as
+said below is `redesign_required`, even when no other finding blocks: this goes before the rest. Else, with a finding that
+blocks, the verdict is `changes_requested`, or `redesign_required` when mending single findings cannot save the approach;
+with none it is `approved`, and what you found still goes into `findings`. List what you could not check in `not_checked`, with
+`material: true` when a defect there could block. Use repository paths, not `files/...`.
 
-- A blocker cites the invariant it breaks. Mark `out_of_contract` (`minor`, non-blocking, no parser): bypass of an advisory/
-  no-fence guard, same-user local files, untouched pre-existing defects not worsened here, or extreme cases needing `>= 2`
-  independent unusual conditions at once and outside task/contract/repo promises (never for the last two: data loss/corruption,
-  security/auth/isolation/secret/concurrency bugs, attacker-triggerable, task/contract/test-named, or single ordinary failures).
-  With `prior.json` (without `dispute.md`), check prior findings, sibling defects, and rework regressions; do not mine new
-  blocking `medium` edge cases on code confirmed previously reviewed and unchanged (if in doubt about prior coverage or change,
-  keep blocking severity; `critical`/`high` always blocks).
+- A blocker cites the invariant it breaks. Always-blocking first: data loss/corruption, security/auth/isolation/secret/
+  concurrency bugs, attacker-triggerable inputs, task/contract/test-named cases, or single ordinary failures. Omit style
+  taste, advisory/no-fence bypass, same-user local files, untouched pre-existing defects not worsened here, and extreme
+  `>= 2`-condition `out_of_contract` cases from `findings` (name omitted kinds in one `summary` clause; if unsure, report
+  true severity). Use `minor` only for concrete low-impact defects in changed lines (0 normal; max 3; never inflate severity).
+  With `prior.json` (no `dispute.md`), check prior findings (marking `out_of_contract` priors `withdrawn` with boundary
+  rationale), siblings, and rework regressions; record missed `medium` on unchanged reviewed code as `minor` (exempt from cap).
 - When the change shows that it was mended before (`prior.json` says so for certain), and what was added to settle a defect is
   a parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
   `redesign_required`, also with nothing else that blocks, and not one more round of patches.

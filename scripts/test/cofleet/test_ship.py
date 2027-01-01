@@ -230,7 +230,7 @@ class ShipTests(ShipRepoCase):
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
         args = ("ship", "--plan", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file, "--json")
         more = {"forge_dir": fdir, "extra_env": {"COFLEET_FORGE": "github"}}
-        self.assertEqual(self.run_ship(*args, **more).error, "gates_missing")
+        self.assertEqual(self.run_ship(*args, **more).code, 0, "no declared gates is a note, not a hold")
         self.declare(unit={"argv": ["true"], "required_for": "high"})
         self.assertEqual(self.run_ship(*args, **more).error, "gates_missing")
         self.assertEqual(self.run_ship("gate", "--id", "unit").code, 0)
@@ -248,6 +248,7 @@ class ShipTests(ShipRepoCase):
         self._git(self.repo, "push", "-q", "origin", "main")
         self._git(self.repo, "checkout", "-q", "feat/x")
         self._git(self.repo, "rebase", "-q", "main")
+        self.commit("java change", {"src/App.java": "class App {}\n"})
         self.approve_head(high_risk=True, with_gate=True)  # a run of a gate by another name
         head = self._git(self.repo, "rev-parse", "HEAD")
         _, store = self.store()

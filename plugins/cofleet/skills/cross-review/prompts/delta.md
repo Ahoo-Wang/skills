@@ -38,22 +38,25 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
    In another place it is a new finding.
 6. Report as new findings what the rework broke, sibling defects of `prior.json` (step 5), and genuine `critical`/`high`
    defects missed earlier. Only on code confirmed to be previously reviewed, unchanged in this rework, and unaffected by
-   rework regressions, do not mine new blocking `medium` edge cases (record any such note as `minor` instead). When in doubt
-   about prior review coverage or whether lines changed, treat them as changed and keep blocking severity (including for
-   task/contract/test-named cases and ordinary failures). Think of a concrete case that fails first. When you have traced it
-   through the code, the evidence is `traced`; when you could not, it is `suspected`.
+   rework regressions, do not mine new `medium` edge cases (record any such note as `minor` instead). When in doubt about
+   prior review coverage or whether lines changed, treat them as changed and report `critical`/`high` defects normally (and
+   keep `medium` advisory for task/contract/test-named cases and ordinary failures). Think of a concrete case that fails
+   first. When you have traced it through the code, the evidence is `traced`; when you could not, it is `suspected`.
 
 ## What blocks, and what does not
 
 - **A finding that blocks cites the invariant that it breaks:** a line of the task or the contract, a redline of the
-  repository, or what the code or its documentation promises. Mark the following `out_of_contract` (`minor`, never blocking,
-  no parser requested): (a) going on purpose around a guard documented as advisory or no fence, or what only the same user
-  could do to their own local files; (b) pre-existing defects in untouched code that this change neither introduces nor
-  worsens; (c) extreme edge cases requiring two or more independent unusual conditions at once **and** lying outside what
-  the task, contract, or repository promises. Always blocking — taking precedence over (b) and (c) and never `out_of_contract`:
-  data loss or corruption, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable inputs, cases named
-  by the task/contract/tests, or a single ordinary failure (such as bad input, crash, retry, or timeout). A finding of `prior.json` that is
-  no more than `out_of_contract` is `withdrawn`.
+  repository, or what the code or its documentation promises. First apply the always-blocking list (taking precedence over
+  every exemption below): data loss or corruption, security, auth, isolation, secret, or concurrency bugs, attacker-triggerable
+  inputs, cases named by the task/contract/tests, or a single ordinary failure (such as bad input, crash, retry, or timeout).
+  A finding of `prior.json` that is no more than `out_of_contract` is `withdrawn` with a rationale naming the boundary.
+- **Drop pure noise silently; keep `minor` high-signal:** for new findings, omit style taste, untouched pre-existing defects
+  not worsened here, deliberate bypass of an advisory/no-fence guard, same-user local file tampering, and extreme
+  `>= 2`-condition edge cases outside task/contract/repo promises—do not emit them as `findings`, and name the omitted kinds
+  in one short clause of `summary`. When unsure, report at true severity. Use `minor` only for genuine low-impact defects in
+  changed lines (most reviews have 0; at most 3 actionable `minor` findings per review; never raise a severity to bypass this
+  limit). A missed `medium` on unchanged previously-reviewed code recorded as `minor` (step 6) is always reported and does
+  not count against this limit.
 - **A growing fix is a question of design.** This change was mended already. When what was added to settle the findings is a
   parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
   `redesign_required`, and not one more round of patches, also when every single finding is `fixed`. The snapshot does not
@@ -74,8 +77,7 @@ One JSON object with the keys `view_token`, `verdict`, `summary`, `reviewed_file
 - `severity` follows the impact, and not how sure you are: that is what `evidence` says. Lost or corrupted data, a hole in
   authentication or authorization, a leaked secret, a way around isolation or to more privileges, and state that
   concurrency corrupts are at least `high`, whether `traced` or `suspected`.
-- `critical` and `high` always block the change. `medium` blocks only when it is `traced`; one that is `suspected` is
-  advice. `minor` never blocks.
+- `critical` and `high` always block the change. `medium` and `minor` are advisory and never block.
 - `verdict` is `approved` only when no disposition is `open` and no new finding blocks. Else it is `changes_requested`, or
   `redesign_required` when mending single findings cannot save the approach, or when the fix has grown as said above.
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.

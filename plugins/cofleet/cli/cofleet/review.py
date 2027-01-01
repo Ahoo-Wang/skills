@@ -377,8 +377,8 @@ def _file_of(name: str, known: set, by_nfc: dict) -> str:
 
 
 def _blocks(finding: dict) -> bool:
-    """Whether a finding holds the change. One of medium weight does when the reviewer has traced it; a mere suspicion is advice."""
-    return finding["severity"] in ("critical", "high") or (finding["severity"] == "medium" and finding["evidence"] == "traced")
+    """Whether a finding holds the change. Only critical and high findings block; medium and minor are advisory."""
+    return finding["severity"] in ("critical", "high")
 
 
 def _add_redesign(findings: list, run_id: str, summary: str) -> None:

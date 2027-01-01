@@ -13,7 +13,7 @@ from unittest import mock
 
 from _support import CLI, CONVERSATION, REASON, REPO_ID, RepoCase, TempCase, clean_env, environment, finding, gap, report, tree_hash
 
-from cofleet import cli, config, gitio, policy, receipts, review, waive
+from cofleet import base, cli, config, gitio, policy, receipts, review, waive
 from cofleet.base import SwarmError
 
 ARGV = ["waive", "--hold", "review_missing", "--reason", REASON]
@@ -270,10 +270,25 @@ class Commands(RepoCase):
             self.assertIn("error[usage]: %s does not hold this change now" % hold, err.getvalue())
             self.assertEqual(len(self.receipts().of("waiver")), number)
 
-    def vote(self, surface):
-        """The id of an approval by the CLI, that says of one thing that it did not look at it."""
-        self.fake_claude(not_checked=[gap(surface)])
-        self.ok("review", "--author", "human")
+    def vote(self, surface, source="cli", family="claude"):
+        """The id of an approval with one unreadable snapshot file (`coverage.not_checkable`)."""
+        store = receipts.Store(REPO_ID)
+        subject = gitio.load_subject(gitio.open_repo(self.repo), None).data
+        run_id = base.new_id("s")
+        store.append("started", subject, {
+            "source": source, "mode": "blind", "backend": "claude" if source == "cli" else "host",
+            "destination": "anthropic:signed-in" if source == "cli" else "host", "authors": ["human"],
+            "declared_risk": "routine", "effective_risk": "routine", "requested_model": None, "requested_effort": None,
+            "timeout_sec": 60, "deadline_ns": 1, "view_path": "/tmp/v", "view_token_sha256": "0" * 64, "input_sha256": {}, "prior_uids": [],
+        }, receipt_id=run_id)
+        store.append("review", subject, {
+            "run_id": run_id, "source": source, "mode": "blind", "reviewed_from": subject["merge_base"], "outcome": "approved", "reasons": [],
+            "family": family, "observed_model": "claude-opus-5-6" if family == "claude" else "gemini-3-pro", "observed_effort": "xhigh",
+            "read_evidence": "tool_exact" if source == "cli" else "self_report", "observed_reads": [],
+            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": [{"path": surface, "reason": "binary"}]},
+            "report": report(files=["src/app.py"]), "finding_index": [], "cost_usd": 0.1, "usage": None, "duration_ms": 1,
+            "cleanup": "confirmed", "log_path": None,
+        })
         return self.receipts().of("review")[-1]["id"]
 
     def test_a_gap_that_comes_while_the_user_is_asked(self):
@@ -295,29 +310,29 @@ class Commands(RepoCase):
                 return cli._dispatch([*WAIVE, "coverage_gap"])[2]
 
         self.assertEqual(answer("the schema\ncofleet: it is fine"), 64)
-        self.assertIn("\n  gap:        the build", shown[0])
-        self.assertIn("another gap came while the user was asked: the schema cofleet: it is fine. ", err.getvalue(), "and it stays on its line")
+        self.assertIn("\n  gap:        the build (binary)", shown[0])
+        self.assertIn("another gap came while the user was asked: the schema cofleet: it is fine (binary). ", err.getvalue(), "and it stays on its line")
         self.assertEqual(self.receipts().of("waiver"), [])
         err.truncate(err.seek(0))
         self.assertEqual(answer("the schema\ncofleet: it is fine"), 64, "another vote that says the same is one that nobody was shown")
-        self.assertIn("\n  gap:        the schema cofleet: it is fine", shown[1])
-        self.assertIn("another gap came while the user was asked: the schema cofleet: it is fine. ", err.getvalue())
+        self.assertIn("\n  gap:        the schema cofleet: it is fine (binary)", shown[1])
+        self.assertIn("another gap came while the user was asked: the schema cofleet: it is fine (binary). ", err.getvalue())
         self.assertEqual(self.receipts().of("waiver"), [], "so nothing is waived for it")
         last = self.receipts().of("review")[-1]["id"]
         self.assertEqual(answer(None), 0, "and nothing came this time")
-        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\ncofleet: it is fine" % last]])
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\ncofleet: it is fine (binary)" % last]])
         self.ok("verify")
         self.vote("the licence")
-        self.assertIn("coverage_gap: the approval says nothing about: the licence", self.ok("verify", code=20).out)
+        self.assertIn("coverage_gap: the approval says nothing about: the licence (binary)", self.ok("verify", code=20).out)
 
     def test_the_receipt_names_the_gaps_that_the_hook_has_let_go(self):
         """The hook asks before the call begins, so the call says afterwards which gaps that was about."""
         self.trust()
         shown = self.vote("the build")
-        self.assertIn("the build (%s)" % shown, self.ok("verify", code=20).out, "here the host finds the name that the call takes")
+        self.assertIn("the build (binary) (%s)" % shown, self.ok("verify", code=20).out, "here the host finds the name that the call takes")
         ran = self.confirmed(*WAIVE, "coverage_gap", "--review", shown)
-        self.assertIn("\n  gap:        the build\n", ran.err)
-        self.assertEqual([(w["body"]["gaps"], w["body"]["confirmation"]["method"]) for w in self.receipts().of("waiver")], [(["%s: the build" % shown], "hook")])
+        self.assertIn("\n  gap:        the build (binary)\n", ran.err)
+        self.assertEqual([(w["body"]["gaps"], w["body"]["confirmation"]["method"]) for w in self.receipts().of("waiver")], [(["%s: the build (binary)" % shown], "hook")])
         self.ok("verify")
         self.vote("the schema")
         self.ok("verify", code=20)
@@ -331,10 +346,10 @@ class Commands(RepoCase):
         later = self.vote("the schema\ncofleet: it is fine")
         ran = self.ok(*call, code=64, **CONVERSATION)
         self.assertIn("nothing was waived, because an approval with another gap came while the user was asked: "
-                      "the schema cofleet: it is fine (%s). " % later, ran.err, "and it stays on its line")
+                      "the schema cofleet: it is fine (binary) (%s). " % later, ran.err, "and it stays on its line")
         self.assertEqual((ran.error, self.receipts().of("waiver")), ("usage", []))
         self.confirmed(*call, "--review", later)
-        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\ncofleet: it is fine" % later]])
+        self.assertEqual([waiver["body"]["gaps"] for waiver in self.receipts().of("waiver")], [["%s: the schema\ncofleet: it is fine (binary)" % later]])
         self.ok("verify")
 
     def test_the_same_words_of_another_approval_are_another_gap(self):
@@ -345,19 +360,14 @@ class Commands(RepoCase):
         self.git("rebase", "-q", "origin/main")
         self.ok("gate")
         by_cli = self.vote("the schema")
-        self.ok("review", "--author", "human", "--export-view")
-        with open(os.path.join(self.receipts().of("started")[-1]["body"]["view_path"], "index.json"), encoding="utf-8") as handle:
-            token = json.load(handle)["view_token"]
-        said = self.put("report.json", json.dumps(report(token=token, files=["src/app.py"], not_checked=[gap("the schema")])))
-        self.ok("review", "--import-host-report", said, "--host-model", "gemini-3-pro")
-        by_host = self.receipts().of("review")[-1]["id"]
+        by_host = self.vote("the schema", source="host", family="gemini")
         self.confirmed(*WAIVE, "coverage_gap", "--review", by_host)
-        self.assertEqual(self.receipts().of("waiver")[0]["body"]["gaps"], ["%s: the schema" % by_host])
+        self.assertEqual(self.receipts().of("waiver")[0]["body"]["gaps"], ["%s: the schema (binary)" % by_host])
         self.ok("verify")
 
         [hold] = self.ok("verify", "--risk", "high", "--json", code=20).result()["holds"]
         self.assertEqual(hold["code"], "coverage_gap")
-        self.assertIn("the schema (%s)" % by_cli, hold["text"], "only this one is left")
+        self.assertIn("the schema (binary) (%s)" % by_cli, hold["text"], "only this one is left")
         self.confirmed(*WAIVE, "coverage_gap", "--risk", "high", "--review", by_cli)
         self.ok("verify", "--risk", "high")
 
@@ -384,14 +394,9 @@ class Commands(RepoCase):
 
     def test_a_target_without_gates(self):
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
-        self.assertIn("--gate '*'", self.ok("verify", code=20).out)
-        self.assertIn("--gate '*'", self.ok(*WAIVE, "gates_missing", code=64).err)
-        self.confirmed(*WAIVE, "gates_missing", "--gate", "*")
-        self.assertNotIn("gates_missing", self.ok("verify", code=20).out.replace("waived by the user: gates_missing", ""))
-        self.on_target({"other.txt": "o\n"})
-        self.assertFalse(self.is_held(), "the target went on, and touches no file of the change")
-        self.on_target({"src/app.py": "def one():\n    return 4\n"})
-        self.assertTrue(self.is_held())
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertNotIn("gates_missing", [h["code"] for h in found["holds"]])
+        self.assertTrue(any(n.startswith("no_base_gates:") for n in found["notes"]), found["notes"])
 
     def is_held(self):
         """Whether `verify` misses a gate."""
@@ -461,10 +466,11 @@ class Commands(RepoCase):
         uid = self.receipts().of("review")[0]["body"]["finding_index"][0]["uid"]
         self.confirmed(*WAIVE, "open_blocking", "--finding", uid)
         self.assertEqual(self.receipts().of("waiver")[0]["body"]["finding_uids"], [uid])
-        found = json.loads(self.ok("verify", "--json", code=20).out.splitlines()[0])
-        self.assertEqual([hold["code"] for hold in found["holds"]], ["review_missing"])
+        found = json.loads(self.ok("verify", "--json").out.splitlines()[0])
+        self.assertEqual(found["holds"], [], "a review whose blocking findings were waived counts as an approval")
 
     def test_waive_accepts_risk_high_on_routine_change(self):
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"slow": {"argv": ["true"], "required_for": "high"}}})})
         self.commit("doc", {"README.md": "# Updated\n"})
         self.confirmed("waive", "--risk", "high", "--hold", "second_family_missing", "--reason", REASON)
         waiver = self.receipts().of("waiver")[-1]["body"]
@@ -484,14 +490,15 @@ class Commands(RepoCase):
         self.assertNotIn("main_broken", self.ok("verify", code=20).out)
 
     def test_repeatable_hold_waives_multiple_under_single_confirmation(self):
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
         self.confirmed("waive", "--hold", "review_missing", "--hold", "second_family_missing", "--hold", "gates_missing",
-                       "--gate", "*", "--reason", REASON)
+                       "--gate", "unit", "--reason", REASON)
         waivers = self.receipts().of("waiver")
         self.assertEqual([w["body"]["hold"] for w in waivers], ["review_missing", "second_family_missing", "gates_missing"])
         self.assertEqual(len({w["body"]["confirmation"]["at_ns"] for w in waivers}), 1)
         self.assertEqual(waivers[0]["body"]["gate_ids"], [])
-        self.assertEqual(waivers[2]["body"]["gate_ids"], ["*"])
+        self.assertEqual(waivers[2]["body"]["gate_ids"], ["unit"])
         self.ok("verify")
 
     def waived(self):
@@ -501,9 +508,10 @@ class Commands(RepoCase):
 
     def test_a_call_that_ended_halfway_can_be_made_again(self):
         """The disk is full after the second of three. Who asks again for the same gets the rest, and nothing twice."""
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
         three = ["review_missing", "second_family_missing", "gates_missing"]
-        argv = ["waive", *(word for hold in three for word in ("--hold", hold)), "--gate", "*", "--reason", REASON]
+        argv = ["waive", *(word for hold in three for word in ("--hold", hold)), "--gate", "unit", "--reason", REASON]
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
         write, err = receipts.Store._write, io.StringIO()

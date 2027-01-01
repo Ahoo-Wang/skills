@@ -26,7 +26,7 @@ class Settle(TempCase):
     def test_what_blocks(self):
         for severity, evidence, expected in (
             ("critical", "traced", True), ("critical", "suspected", True), ("high", "traced", True), ("high", "suspected", True),
-            ("medium", "traced", True), ("medium", "suspected", False), ("minor", "traced", False), ("minor", "suspected", False),
+            ("medium", "traced", False), ("medium", "suspected", False), ("minor", "traced", False), ("minor", "suspected", False),
         ):
             one = finding("F1", severity, evidence=evidence)
             self.assertIs(review._blocks(one), expected, (severity, evidence))
@@ -210,9 +210,8 @@ class Host(RepoCase):
     def test_what_the_critic_did_not_check_is_said_at_once(self):
         self.export()
         ran = self.ok("review", "--json", "--import-host-report", self.answer(not_checked=[gap("the build"), gap("the tone", material=False)]), "--run", self.run_id, *FAMILY)
-        self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"]), ("approved", 1))
-        self.assertIn("warning: approved with 1 material coverage gap(s); verify will hold until resolved or waived", ran.err)
-        self.assertIn("coverage_gap: the approval says nothing about: the build", self.ok("verify", code=20).out)
+        self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"]), ("approved", 0))
+        self.assertIn("not_checked_material: the build", self.ok("verify").out)
 
     def test_a_picture_and_a_long_line_of_prose_hold_nobody_up(self):
         """Nobody has to name the picture, which nobody can read. The prose is there, so that is another matter."""
@@ -641,6 +640,10 @@ class Host(RepoCase):
         self.assertIn("\nnote:   advisory: medium, suspected: src/b.py:1 It breaks\n", self.ok("verify").out)
         self.export()
         found[0]["evidence"] = "traced"
+        self.assertEqual(self.bring(verdict="changes_requested", findings=found).done["outcome"], "approved")
+        self.assertIn("\nnote:   advisory: medium, traced: src/b.py:1 It breaks\n", self.ok("verify").out)
+        self.export()
+        found[0]["severity"] = "high"
         self.assertEqual(self.bring(code=10, verdict="changes_requested", findings=found).done["outcome"], "changes_requested")
         self.assertIn("open_blocking", self.ok("verify", code=20).out)
 

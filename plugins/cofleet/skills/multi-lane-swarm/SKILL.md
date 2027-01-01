@@ -49,45 +49,42 @@ export first (no CLI slot), start what fits, and ask again.
 where `next_actions` names it: as the second family on `high` risk, or as the lone vote for Claude's code. Gemini workers run the
 failing test first, quick consumer sweeps, builds, gates, `ship`, CI and `retro`, and take docs, pure tests and single-file edits of up to 10 lines.
 
-## 2. Topology: one lane per PR
+## 2. Topology and lane briefs
 
 Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gates, review, `ship`, CI triage until
 `merged`). Split vertically by PR — never by phase ("code", "test", "review").
 
-**Stage A before Stage B.** No lane starts on something whose boundaries are still open:
+- **Stage A before Stage B:** settle open boundaries with Opus via `cofleet.py architect --mode align` (`--resume <session_id>`,
+  decisions only, English verbatim; [rules](../architect-implement/SKILL.md#stage-a-settle-the-boundaries-with-opus), max 3
+  rounds, never `v4`). Then freeze contracts and dispatch `next_actions` reviews (`routine`: 1 non-author; `high`: 2 families).
+- **Split first (`>= 2` lanes or cross-module work):** run `cofleet.py architect --mode upfront` once to emit a frozen table of
+  lanes (write-sets, hotspots, contracts, stacking). Re-split only when hotspots collide.
 
-- **Stage A, judgment:** the coordinator settles them with Opus by `cofleet.py architect --mode align`, and goes on with
-  `--resume <session_id>` ([how](../architect-implement/SKILL.md#stage-a-settle-the-boundaries-with-opus)). It only translates:
-  English to Opus and never Chinese or another language, the answer back into that of the user, and nothing added, softened or
-  summed up on either way. Opus reads the repository without Bash; output of `git log` goes along with `--attach`.
-- **Only decisions go into that session,** never `[run]` leases, polling of CI or routine `ship` slots.
-- **Stage B, execution:** with frozen boundaries, `architect --mode upfront` or `contract.json`, then the lanes, and the blind
-  reviews that `next_actions` names: one non-author family on `routine` risk, two families on `high`.
-- **A design has at most three rounds, and never a `v4`**
-  ([rules](../architect-implement/SKILL.md#at-most-three-rounds-for-one-design)). What is disputed then goes to the user with the raw
-  arguments of all three models. When it blocks, only the lanes that depend on it pause; else they start at once.
+**Standard lane brief (required — fresh `/swarm` workers load no plugins or MCP servers):**
 
-**Split first, for two or more lanes or work across modules:** run `cofleet.py architect --mode upfront` once and have it emit a
-table of lanes: files that each lane writes, hotspots, frozen contracts, and what stacks on what. Freeze that table and
-dispatch from it. Split anew only when hotspots collide.
+```text
+Lane: <PR/task> | Base: <base-ref> | Own: <allowed_paths> | Forbidden: <hotspots>
+CLI:  python3 -B -I /abs/path/to/cofleet/cli/cofleet.py
+Loop: Pass `--base <base-ref>` to `verify --json` (`next_actions`), `review`, `gate`, `ship`. Fast tests while mending; full `gate` on final commit.
+Escalate: @coordinator for `blind-critic`, `waive`, `ship` slot, Round 2 check-in, or blockers (switch `--base` only when coordinator confirms parent merged).
+Rules: Never `git stash`, never run `waive` yourself, commit WIP on your branch, freeze worktree during `implement`/`gate`.
+Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
+```
 
 | Regime | When | How |
 |---|---|---|
-| **Single PR** | One change, or overlapping files | One lane. |
 | **Disjoint wave** | Multiple PRs with disjoint `allowed_paths` | One lane each, all cut from `origin/<base>` in parallel. |
 | **Stacked PRs** | PR B depends on PR A's unmerged contract/SPI | Start B from A's branch once A's contract compiles. Work with `--base <branch-of-A>` until A merges, then `git rebase --onto origin/<base> <old-tip-of-A> <B>`, one full verification without that `--base`, and `ship`. |
 | **Local integration branch** | Lanes that only make sense together | Lanes are cut from it and reviewed with `--base <integration-branch>`. Merge finished lanes into it with a merge commit, then review, gate and `ship` the whole onto `origin/<base>`. |
 
-- **`--base` on every call of such a lane,** or it answers for the findings and runs of what it stands on. `status` finds the
-  base by itself from the last receipt of each branch (`inferred_base`); `status --base <ref>` measures all against one.
-- **What a merged lane has settled is over:** its rounds do not count for the `rework_cap` of the integration branch. A finding
-  that is still open comes along and holds it.
-- **Never rebase merely because `origin/<base>` moved:** `git fetch origin`, then run `cofleet.py gate`. It runs every gate
-  that is missing, and once the base has moved it tests the merge in an isolated temporary clone.
+- **`--base` on every call of such a lane,** or it answers for the findings and runs of what it stands on. `status` infers the
+  base from each branch's last receipt (`inferred_base`); `status --base <ref>` measures all against one.
+- **What a merged lane has settled is over:** its rounds do not count for the `rework_cap` of the integration branch. An open
+  finding still holds it.
+- **Never rebase merely because `origin/<base>` moved:** `git fetch origin`, then run `cofleet.py gate` (tests the merge in a
+  temporary clone when the base moved).
 - **`workspace: "share"` always** (never `workspace: "branch"` for delivery), so linked worktrees share git common state
-  and repo identity.
-- **Never `git stash`:** linked worktrees share one stash. Commit WIP on the lane's own branch.
-- **Freeze `$WT`** while `implement` or a `gate` on `HEAD` runs in it: no edits, formatters, rebases, or checkouts.
+  and repo identity. Never `git stash`, and freeze `$WT` while `implement` or a `gate` on `HEAD` runs.
 
 ## 3. Pre-dispatch claim check and hotspot buckets
 
@@ -109,27 +106,24 @@ dispatch from it. Split anew only when hotspots collide.
 
 ## 4. Leases, channels, and resource caps
 
-- **Post a `[run]` lease** (unaddressed, no `@`) before every long background command:
-
-```text
-[run] <what> until <ISO-time>
-```
-
-  Set both the lease and `NotificationTimeoutSeconds` to: **50m** for `review` / `architect`, **65m** for `implement`,
-  and **gate timeout + 5m** for `gate`. Post a fresh `[run]` line before extending a wait.
+- **Post a `[run]` lease** (unaddressed, no `@`) and set `NotificationTimeoutSeconds` to the same span before every `gate`
+  (renewing while `waiting for a gate slot` is printed, since queued gates are not yet in `live.runs`) and any long non-CLI
+  wait (CI, manual builds): `[run] <what> until <ISO-time>` (50m `review`/`architect`, 65m `implement`, gate timeout + 5m `gate`).
 - **Put these two sentences word for word into the brief of every `monitor`:**
-  > A lane whose latest `[run] <what> until <ISO-time>` has not expired is `working` under every rule, "Going dormant" included: do not ping, flag, or replace it. Once that time has passed without a result or a new `[run]` from the lane, post `[stall] <lane> <what>` at once.
+  > Before posting `[stall]`, run `cofleet.py dashboard --json` and check `live.runs`: any lane with a `live.runs` entry in state `running`, `quiet`, `finishing`, or `waiting` — or an unexpired `[run] <what> until <ISO-time>` lease (required for gates waiting for a slot and non-CLI waits) — is `working` under every rule, "Going dormant" included, so do not ping, flag, or replace it. When a lane shows `crashed` or `stalled` in `live.runs`, or has no active run and an unclosed `[run]` lease expired without a result or renewal, post `[stall] <lane> <what>` at once.
 - **Channels:** where the runtime has `#channels`, an area that several workers share gets one of its own, and its chatter stays
   there. `#main` is quiet: the 3 signals of [section 6](#6-cross-swarm-protocol-exactly-3-signals), the `ship` slot, `[stall]`.
 - **Host concurrency & finish bar:** `cofleet.py gate` serializes heavy builds automatically via host-wide OS `flock` slots
-  (`gate.max_concurrent`, default `1`; renew your `[run]` lease while waiting for a slot). Model runs scale by quota headroom
-  (`doctor --live`, `< 80%` window rule; pause on `rate_limited`). Never run `./gradlew --stop` while sibling lanes share the
-  host. A lane is finished only when `verify` exits `0` — never trade required review or gate checks for speed.
+  (`gate.max_concurrent`, default `3`). Model runs scale by quota headroom (`doctor --live`, `< 80%` window rule; pause on
+  `rate_limited`). Never run `./gradlew --stop` while sibling lanes share the host. A lane is finished only when `verify`
+  exits `0` — never trade required review or gate checks for speed.
 - **Serial `ship` per base:** serialize only `cofleet.py ship` per target branch to avoid `base_moved`. `cofleet.py ship --plan`
   only previews, and needs no slot. Release the slot as soon as `shipped` is posted (do not wait for merge).
 - **Overlap with an open PR:** `ship` warns and names the PRs and files. Narrow, stack, or queue first. On high risk it also
   refuses `--auto-merge` (`pr_overlap`): ship without it, and let the overlapping PRs land one after the other.
-- **`kill` only after `merged`:** parked lanes cost nothing and still own red CI, rebases, and `ship --update`.
+- **`kill` only after `merged`:** parked lanes cost nothing and still own red CI, rebases, and `ship --update`. **Warning:**
+  `swarm kill` permanently deletes a `share`/`branch` workspace — commit and land or extract work first; never use `kill` to
+  replace a worker.
 
 ## 5. Critic, disputes, and waivers
 
@@ -138,28 +132,24 @@ dispatch from it. Split anew only when hotspots collide.
   1. `cofleet.py review --author <family> --export-view`, which prints the directory of the snapshot.
   2. `invoke_subagent` on `blind-critic` with **only the exported absolute path** (no summary, round, or hints).
   3. Save the critic's raw JSON unchanged and run
-     `cofleet.py review --import-host-report /abs/view/report.json --host-model "NAME"`. Name the model that the critic really
-     ran on, and add its `--host-family` when that is not Gemini; without either flag the import is refused.
-- **Who approves:** a family that wrote no part of the change. What `implement` wrote counts as `claude`, and what a Gemini
-  worker wrote needs `--author gemini`. A routine change takes one such vote, by whom `next_actions` names. Only when a second
-  vote is needed (`high` risk) does code by Gemini require Codex as the second family, not a critic on Gemini.
-- **After a fix:** `cofleet.py review --author <family> --delta` by the family that raised the finding, and beside it what else
-  `next_actions` names ([who closes what](../cross-review/references/high-risk.md#findings-that-stay-open)).
-- **Stop early at the edge of the scope:** an `out_of_contract` `minor` finding is already exempt (report honestly, never
-  dispute). Only when a reviewer **blocks** (`open_blocking`) with something wrong or `out_of_contract`, do not patch for it:
-  run one round of `cofleet.py review --author <family> --delta --dispute --attach rebuttal.md` on the same tree (passing the
-  same `--task`/`--contract` if the review had one), by the family that raised it and one other
-  ([rules](../cross-review/SKILL.md#when-a-finding-is-wrong)). It spares three rounds of patches.
-- **Growing fixes:** from the second round on, a fix of more than 100 net production lines, or with a new parser or table of
-  options, is `redesign_required`. Stop that lane and take `architect --mode rework`, not a third patch.
-- **Round 2 goes to `@coordinator`, always before Round 3:** when a second state of the lane has findings that block, the lane
-  posts them to `@coordinator` with what each patch has changed, and patches no further until it has an answer, the first that
-  fits: a dispute, when the finding is wrong or out of scope; `architect --mode rework`, when the defect is real and
-  `stop_the_line` or another [reason to stop](../architect-implement/SKILL.md#rework-redesign---mode-rework) has fired; one more
-  patch, only when none has. The CLI does not enforce this, and `next_actions` may still name `fix_findings`.
-- **Waivers across lanes:** each lane runs its own `cofleet.py waive`, alone in one command with every word written out, from
-  its worktree or with `-C /abs/worktree`. Antigravity asks the user before it begins, and that one answer counts: do not ask
-  in the chat as well. After a no, no lane runs that command in any other way.
+     `cofleet.py review --import-host-report /abs/view/report.json --host-model "NAME"` (add `--host-family` if not Gemini).
+- **Who approves:** a non-author family (`implement` counts as `claude`, Gemini worker needs `--author gemini`). Routine takes
+  one vote (`next_actions`); `high` risk takes two (Gemini code needs Codex, not a Gemini critic).
+- **After a fix:** run `cofleet.py review --author <family> --delta` by the raising family alongside what `next_actions` names
+  ([closing rules](../cross-review/references/high-risk.md#findings-that-stay-open)).
+- **Disputes & stop-the-line:** `minor` notes never block (keep in receipts; mention to user only if actionable; never ask for
+  a waiver, dispute, or commit for one alone). Dispute wrong or out-of-scope `open_blocking` findings on the same tree
+  (`review --author <family> --delta --dispute --attach rebuttal.md`; [rules](../cross-review/SKILL.md#when-a-finding-is-wrong)).
+  Growing fixes from Round 2 on (`> 100` net prod lines or new parser/option table) get `redesign_required` — switch to
+  `architect --mode rework` ([rules](../cross-review/SKILL.md#when-mending-does-not-end)).
+- **Round 2 goes to `@coordinator` before Round 3:** on a second blocking tree, post findings and patch summaries to
+  `@coordinator` and wait for the first answer that fits: a dispute (if wrong/out of scope), `architect --mode rework` (if
+  real and `stop_the_line` or another [stop condition](../architect-implement/SKILL.md#rework-redesign---mode-rework) fired),
+  or one more patch only when none applies (even if `next_actions` still names `fix_findings`).
+- **Waivers route through `@coordinator`:** because fresh `/swarm` workers load no plugins (and thus no confirmation hook),
+  lanes escalate holds to `@coordinator` with `<head_sha>` (and `--base <ref>` if set); the coordinator verifies that
+  worktree and runs one combined `cofleet.py waive -C /abs/worktree --expect-head <sha> --hold ...` (plus `--base <ref>` if
+  set) standalone with literal path so the plugin hook asks the user once (never ask in chat too; after a no, stop).
 
 ## 6. Cross-swarm protocol (exactly 3 signals)
 
@@ -177,7 +167,8 @@ committed locally, do not push), align ownership, and pivot the lane to a disjoi
 Never trust stale Swarm UI errors (`hit an error`) after disconnects or restarts: `status` is offline and read-only, and goes
 by receipts, locks and git. Missing or bare worktrees report `holds: null` (`holds=unknown`), and one with an `error` (also
 under `uncompared`) was not evaluated: treat none of these as clean or free of overlaps. Idle `wt-*` locks are no crash. When a
-worker dies, replace the **worker** while keeping its **worktree** and branch; never start two writers in one worktree.
+worker dies, replace the **worker** while keeping its **worktree** and branch (never `kill` an unlanded workspace); never
+start two writers in one worktree.
 
 ## 8. Overrides over native `/swarm` defaults
 
@@ -186,7 +177,7 @@ worker dies, replace the **worker** while keeping its **worktree** and branch; n
 | Workspace | `share`, never `branch`. |
 | Work split | Vertical by PR, never by role or phase. |
 | Critic | Air-gapped `invoke_subagent` off-board, never a board worker. |
-| Quiet worker | `working` until its `[run]` lease expires. |
+| Quiet worker | `working` while `dashboard --json` `live.runs` is active or `[run]` lease holds. |
 | Finished worker | Parked at `shipped`; `kill` only after `merged`. |
 | Shipping | Serial per target base via `cofleet.py ship`. |
 | Low quota | At `>= 80%` used in any window, or when remaining quota fits only one lane: let active runs finish, drive one lane to `shipped` (nearest first), park the rest committed, and ask before switching models. |

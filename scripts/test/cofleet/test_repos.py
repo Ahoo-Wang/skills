@@ -131,7 +131,8 @@ class Found(TargetCase):
     def test_node_merged_argv_follows_the_runners_own_lockfile(self):
         self.on_target({"Makefile": None, "package.json": '{"scripts":{"test":"vitest run"}}'})
         bare = self.load()
-        self.assertEqual(bare.gates, {"node-test": whole({"argv": ["npm", "test"]})}, "without a lock file no install command is added")
+        paths = repos.AUTO_PATHS["node-test"]
+        self.assertEqual(bare.gates, {"node-test": whole({"argv": ["npm", "test"], "paths": paths})}, "without a lock file no install command is added")
         for lock, argv, merged in (
             ("package-lock.json", ["npm", "test"], ["sh", "-c", "npm ci && npm test"]),
             ("pnpm-lock.yaml", ["pnpm", "test"], ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]),
@@ -141,11 +142,29 @@ class Found(TargetCase):
         ):
             self.on_target({lock: ""})
             found = self.load()
-            self.assertEqual(found.gates, {"node-test": whole({"argv": argv, "merged_argv": merged})}, lock)
+            self.assertEqual(found.gates, {"node-test": whole({"argv": argv, "merged_argv": merged, "paths": paths})}, lock)
             self.assertNotEqual(found.oid, bare.oid, "adding a lock file changes merged_argv and the auto oid")
             self.on_target({lock: None})
         self.on_target({"yarn.lock": "", "package.json": '{"packageManager":"pnpm@9.1.0","scripts":{"test":"vitest run"}}'})
-        self.assertEqual(self.load().gates, {"node-test": whole({"argv": ["pnpm", "test"]})}, "another runner's lock file adds no merged_argv")
+        self.assertEqual(self.load().gates, {"node-test": whole({"argv": ["pnpm", "test"], "paths": paths})}, "another runner's lock file adds no merged_argv")
+
+    def test_auto_paths_match_wrappers_lockfiles_and_sources(self):
+        from _support import History, subject
+        from cofleet import policy
+        gates = {name: whole({"argv": ["true"], "paths": list(patterns)}) for name, patterns in repos.AUTO_PATHS.items()}
+        for changed, expected in (
+            ("gradlew", ("gradle-test",)),
+            ("mvnw", ("maven-test",)),
+            (".mvn/wrapper/maven-wrapper.properties", ("maven-test",)),
+            ("uv.lock", ("pytest",)),
+            ("pnpm-workspace.yaml", ("node-test",)),
+            ("src/App.vue", ("node-test",)),
+            ("go.work", ("go-test",)),
+            (".cargo/config.toml", ("cargo-test",)),
+            ("README.md", ()),
+        ):
+            now = policy.Situation(subject(1, files=(changed,)), History().receipts, {}, gates=gates)
+            self.assertEqual(policy.missing_gates(now), expected, changed)
 
 
 class Wrappers(TargetCase):
@@ -169,7 +188,7 @@ class Wrappers(TargetCase):
             self.wrapper(wrapper, 0o755)
             self.assertEqual(self.argvs(), {gate_id: ["./" + wrapper, "test"]})
             self.assertNotEqual(self.load().oid, usual, "another command, so what ran before is over")
-            self.assertEqual(self.load().gates, {gate_id: whole({"argv": ["./" + wrapper, "test"]})})
+            self.assertEqual(self.load().gates, {gate_id: whole({"argv": ["./" + wrapper, "test"], "paths": repos.AUTO_PATHS[gate_id]})})
             self.on_target({marker: None})
 
     def test_a_link_is_no_wrapper(self):

@@ -22,14 +22,14 @@ higher tier wins):**
 2. **High-quality value delivery speed (core objective):** small single-topic
    PRs merged fast, >= 95% first-push green, zero-config out-of-the-box
    onboarding, autonomous multi-lane flow (no setup, no needless prompts, no
-   lane disrupting another), no deadlock over one model's `medium`, and clean
-   rebases and zero-production-line fixes never discarding approvals
-   (`target v2`).
+   lane disrupting another), and no deadlock over one model's `medium`.
 3. **Cost and `out_of_contract` edge-case completeness (post-delivery
    iteration, never blocks Tier 2):** cost, and low-probability multi-condition
    edge cases eligible for exemption under the review rules below (rarity alone
-   is never an exemption), which are reported honestly and never hold a
-   delivery.
+   is never an exemption), which are dropped silently (with a one-clause
+   `summary` trace), while genuine low-impact `minor` defects (and the
+   protected delta exception) are retained in receipts without requiring Owner
+   chatter or waivers.
 
 **Language boundary:** all agent-to-agent artifacts (prompts, review and
 dispute JSON, task and contract files, rebuttals, design briefs, and board
@@ -51,6 +51,18 @@ The MCP server of CoFleet (`cli/mcp_server.py`, `cli/cofleet/mcp_app.py`) is
 strictly read-only: it serves the dashboard UI and reads receipts and git state,
 and never changes a file of a repository, writes state or a receipt, or invokes a
 model backend.
+
+**Thin CLI, Rich Skills (anti-bloat rule):** Operate **loose first, tight later;
+trust first, retro afterwards**—keep tasks flowing without needless interruption
+or upfront preventive throttling, and tighten only when real receipts or `retro`
+prove a defect. The CLI enforces invariants an author would gain by skipping
+(isolation, locks, authorship, independent votes, serious-finding closing rules,
+target-branch gates, secret scan, CAS `ship`, and user waivers). Skills own
+engineering judgment, workflow choreography, and coordination. Before adding CLI
+policy logic or raising the module ceiling of `policy.py` or `receipts.py`
+(`scripts/test/cofleet.test.mjs`), verify the problem cannot be solved by
+deleting an existing CLI restriction or updating a Skill, and name either the
+deleted rule or the receipts proving what breaks without it.
 `cofleet` owns its six delivery-quality pillars:
 
 1. **Core powerhouse + complexity routing:** **Claude Opus 5.6 `xhigh` + Codex
@@ -93,19 +105,23 @@ model backend.
    merge by union (never outvoted by another family's "sound"). Live
    `plugins/cofleet/cli/schemas/report.schema.json` accepts `traced` and
    `suspected` evidence, blocking on `critical`/`high` (whether `traced` or
-   `suspected`) and `traced` `medium`; `target v2` adds `executed` evidence and
-   restricts blockers to `executed` or `traced` evidence.
+   `suspected`); `medium` (traced or suspected) is advisory (`verify` lists
+   `advisory: medium, …`) and never blocks delivery. `target v2` adds `executed`
+   evidence and restricts blockers to `executed` or `traced` evidence.
    **Closing is enforced (`receipts.py`):** the strictest last word of any
    family on a tree wins (`open` > `withdrawn` > `fixed`, an unknown one is
    `open`), in whatever order parallel runs end; each `other` model has a word
    of its own, and `open` on the current tree outlasts a later `fixed` on
    another one. `critical`/`high` closes by the family that raised it or by two
    others together that are both right about the current tree, `withdrawn` only
-   by the former; `medium` by any non-author family; `other` closes nothing. An
-   unsound review (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's
-   own file in `not_checkable`) closes no `critical`/`high` finding, approves
-   nothing without a waiver of `coverage_gap`, and is no delta anchor; an
-   unrelated `not_checkable` file blocks nothing. Delta runs carry the marker
+   by the former; `medium` (for legacy blocking receipts) by any non-author
+   family; `other` closes nothing. A review whose blocking findings are all
+   waived on the same tree counts as an approval. An unsound review
+   (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's own file in
+   `not_checkable`) closes no `critical`/`high` finding and is no delta anchor;
+   only snapshot `not_checkable` files hold with `coverage_gap`, while
+   reviewer-declared `not_checked` (`material: true`) surfaces emit a
+   `not_checked_material` note. Delta runs carry the marker
    `policy/closing-v2` in `input_sha256`; receipts without it keep the older
    rules and their order of writing, so lanes survive an upgrade mid-flight.
    **Rework:** two deltas on `high` risk, or one on `routine`, do only up to 10
@@ -116,15 +132,18 @@ model backend.
    where a delta left a finding open is a round too, and a binary file is told by
    its bytes.
    Anti-churn rules, which the prompts and the critic ask of every reviewer: a
-   blocker cites the invariant that it breaks; deliberate evasion of an advisory
-   guard, same-user local files, untouched pre-existing defects not worsened
-   here, and extreme `>= 2`-condition edge cases outside task/contract/repo
-   promises (never for the last two: data loss/corruption,
-   security/auth/isolation/secret/concurrency bugs, attacker-triggerable,
-   task/contract/test-named, or single ordinary failures) are `out_of_contract`
-   (`minor`, non-blocking, honestly reported, no parser); on delta rounds, do
-   not mine new blocking `medium` edge cases on code confirmed previously
-   reviewed and unchanged (when in doubt, keep blocking severity); from Round 2
+   blocker cites the invariant that it breaks; always-blocking redlines (data
+   loss/corruption, security/auth/isolation/secret/concurrency bugs,
+   attacker-triggerable inputs, task/contract/test-named cases, and single
+   ordinary failures) take precedence; style taste, deliberate evasion of an
+   advisory guard, same-user local files, untouched pre-existing defects not
+   worsened here, and extreme `>= 2`-condition `out_of_contract` cases are
+   omitted from `findings` (named in one clause of `summary`), while `minor` is
+   reserved for concrete low-impact defects in changed lines (cap 3 actionable
+   notes, never inflating severity to bypass; on delta rounds, missed `medium`
+   notes on unchanged previously-reviewed code are always reported as `minor`
+   and exempt from the cap, and hosts surface `minor` notes to the user only
+   when actionable); from Round 2
    on, a growing fix (>100 net production lines or new parser/option table) is
    `redesign_required`; not having run tests is `material: false`. At the 3rd
    fix for the same root cause, remove the premise.

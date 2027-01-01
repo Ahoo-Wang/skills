@@ -230,6 +230,14 @@ class Lineage:
         found = blocking(review)
         return review["body"]["outcome"] == "changes_requested" and bool(found) and all(self.is_none(uid, review) for uid, _ in found)
 
+    def is_waived_clear(self, review: dict) -> bool:
+        """Whether every blocking finding of a same-tree review was withdrawn or explicitly waived by the user, so it counts as an approval."""
+        found = blocking(review)
+        if not (self.same_tree(review) and review["body"]["outcome"] == "changes_requested" and found):
+            return False
+        waived = {uid for w in self.waived("open_blocking") for uid in w["body"]["finding_uids"]}
+        return all(uid in waived or self.is_none(uid, review) for uid, _ in found)
+
     def _is_merged_sublane(self, receipt: dict) -> bool:
         """Whether a receipt is about a lane that came to this branch by a merge. Nothing else brings a commit of a lane here, so a state that has
         one and no merge of its own is of that lane. With such a merge it is of a branch that puts lanes together, as this one was before it got
@@ -312,7 +320,8 @@ class Lineage:
         body = review["body"]
         return (
             # A delta run knows what was found, so it settles that, and approves nothing.
-            body["mode"] == "blind" and self.same_tree(review) and (body["outcome"] == "approved" or self.is_cleared(review))
+            body["mode"] == "blind" and self.same_tree(review)
+            and (body["outcome"] == "approved" or self.is_cleared(review) or self.is_waived_clear(review))
             and self._started_ns(review) > self._rework_ns()
             and self._is_whole(review) != partial and not body["coverage"]["unread"]
         )
@@ -373,7 +382,8 @@ class Lineage:
         neither does a run that was only asked about the old findings. The blind review that it builds on had ended before it began: a later
         one says how little has changed since that one, and not what this run had to go by."""
         body, anchor = review["body"], self.blind_anchor(family)
-        is_clean = _has_read(review, "delta", family) and body["outcome"] == "approved" and body["observed_model"] is not None and not gaps_of(body)
+        is_clean = (_has_read(review, "delta", family) and body["outcome"] == "approved"
+                    and body["observed_model"] is not None and not gaps_of(body) and not _said_gaps(body))
         is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
         is_built = anchor is not None and self._started_ns(review) >= anchor["created_ns"]
         return is_clean and is_full and is_built and self._started_ns(review) > self._rework_ns() and self._is_wanted(review)
@@ -479,10 +489,14 @@ def _ended_ns(delivered: list) -> int:
     return max(first.values(), default=0)
 
 
+def _said_gaps(body: dict) -> list:
+    """Material surfaces a reviewer reported in `not_checked`; noted on verify and still disqualifying for delta votes and closing."""
+    return [gap["surface"] for gap in (body["report"] or {}).get("not_checked", []) if gap["material"]]
+
+
 def gaps_of(body: dict) -> list:
-    """What a review says nothing about, and what could hide a defect that blocks."""
-    said = [gap["surface"] for gap in (body["report"] or {}).get("not_checked", []) if gap["material"]]
-    return ["%s (%s)" % (gap["path"], gap["reason"]) for gap in body["coverage"]["not_checkable"]] + said
+    """What the snapshot could not show as text (unreadable files); reviewer-declared `not_checked` surfaces are noted separately."""
+    return ["%s (%s)" % (gap["path"], gap["reason"]) for gap in body["coverage"]["not_checkable"]]
 
 
 def bound_gap(vote_id: str, gap: str) -> str:
@@ -544,6 +558,10 @@ def _notes_on_votes(line: Lineage, risk: str):
         if vote and vote["body"]["mode"] == "delta":
             anchor, lines = line.situation.delta_spans[vote["body"]["family"]]
             yield "%s: delta run %s, %d production lines after the blind review %s" % (slot, vote["body"]["run_id"], lines, anchor)
+    for vote in (v for v in (first, second) if v):
+        said = _said_gaps(vote["body"])
+        if said:
+            yield "not_checked_material: %s (%s)" % ("; ".join(said), vote["id"])
 
 
 def _model_notes(line: Lineage, risk: str) -> list:
@@ -563,8 +581,8 @@ def _advisory_notes(line: Lineage) -> list:
         light = {entry["id"] for entry in review["body"]["finding_index"] if not entry["blocking"]}
         for f in (review["body"]["report"] or {}).get("findings", ()):
             is_here = line.same_tree(review) or (f["file"] and blob(review["subject"], f["file"]) == blob(line.now, f["file"]))
-            if is_here and f["id"] in light and (f["severity"], f["evidence"]) == ("medium", "suspected"):
-                found.append("advisory: medium, suspected: %s:%d %s" % (f["file"] or "-", f["line"], f["title"]))
+            if is_here and f["id"] in light and f["severity"] == "medium":
+                found.append("advisory: medium, %s: %s:%d %s" % (f["evidence"], f["file"] or "-", f["line"], f["title"]))
     return list(dict.fromkeys(found))
 
 
@@ -762,13 +780,10 @@ def _needed(situation: Situation, risk: str, paths=None) -> dict:
 
 
 def _nothing_tests_it(situation: Situation) -> str:
-    """Why a change of high risk has no gate, and what can be done about that: to test something comes before letting it go."""
-    why, wanted = "the target branch declares no gate and its files speak for none, so nothing was tested", "some"
+    """Why a change of high risk has no matching gate (emitted as a note rather than a hold)."""
     if situation.gates:
-        why = "no changed file is in the `paths` of a declared gate (%s), so none of them is for this change" % ", ".join(situation.gates)
-        wanted = "one that fits"
-    return ("no_base_gates: %s; declare %s in .cofleet.json on the target branch, or have the user let that go, with "
-            "waive --hold gates_missing --gate '*'" % (why, wanted))
+        return "no_base_gates: no changed file is in the `paths` of a declared gate (%s)" % ", ".join(situation.gates)
+    return "no_base_gates: the target branch declares no gate and its files speak for none, so nothing was tested"
 
 
 def _gate_scope(line: Lineage, risk: str) -> tuple:
@@ -794,8 +809,8 @@ def _gates(line: Lineage, risk: str) -> tuple:
     notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
     missing = {name: state[0] for name, state in states.items() if state[0]}
-    if risk == "high" and not covered and "*" not in waived and (covered is not None or not missing):
-        return [Hold("gates_missing", _nothing_tests_it(line.situation), ("*",))], notes
+    if risk == "high" and not covered and (covered is not None or not missing):
+        notes.append(_nothing_tests_it(line.situation))
     holds = [Hold("gates_missing", "; ".join("%s: %s" % pair for pair in missing.items()), tuple(missing))] if missing else []
     return holds, notes + [note for _, note in states.values() if note]
 

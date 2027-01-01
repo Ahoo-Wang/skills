@@ -53,7 +53,7 @@ class Board(sup.RepoCase):
         }, receipt_id=run_id)
         return run_id
 
-    def review(self, place=None, found=(), cost=1.5, backend="claude", gaps=()):
+    def review(self, place=None, found=(), cost=1.5, backend="claude", gaps=(), not_checkable=()):
         """A whole blind review of what a worktree has now, and the uids of what it has found."""
         subject = gitio.load_subject(gitio.open_repo(place or self.repo), None).data
         run_id, is_codex = self.started(subject, backend), backend == "codex"
@@ -63,7 +63,8 @@ class Board(sup.RepoCase):
             "run_id": run_id, "source": "cli", "mode": "blind", "reviewed_from": subject["merge_base"], "outcome": verdict, "reasons": [],
             "family": "openai" if is_codex else "claude", "observed_model": "gpt-6.3-astra" if is_codex else "claude-opus-5-6", "observed_effort": "high",
             "read_evidence": "shell_heuristic" if is_codex else "tool_exact", "observed_reads": [],
-            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []}, "report": sup.report(verdict, found, not_checked=[sup.gap(one) for one in gaps]),
+            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": list(not_checkable)},
+            "report": sup.report(verdict, found, not_checked=[sup.gap(one) for one in gaps]),
             "finding_index": [{"uid": uid, "id": one["id"], "blocking": True} for uid, one in zip(uids, found)],
             "cost_usd": cost, "usage": None, "duration_ms": 1, "cleanup": "confirmed", "log_path": None,
         })
@@ -302,12 +303,13 @@ class Waivable(Board):
         return {one["kind"]: one["waive"] for one in found["decisions"]}
 
     def two_votes(self):
-        """A change of high risk without any gate, which two families have approved, each with gaps of its own. Gives {id of an approval: its gaps}."""
+        """A change of high risk with snapshot coverage gaps, approved by two families. Gives {id of an approval: its gaps}."""
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
-        gaps = ["the build", "the schema"], ["the build"]
-        self.review(gaps=gaps[0])
-        self.review(gaps=gaps[1], backend="codex")
-        return dict(zip((one["id"] for one in self.receipts().of("review")), gaps))
+        nc = [[{"path": "the build", "reason": "binary"}, {"path": "the schema", "reason": "binary"}], [{"path": "the build", "reason": "binary"}]]
+        self.review(not_checkable=nc[0])
+        self.review(not_checkable=nc[1], backend="codex")
+        return dict(zip((one["id"] for one in self.receipts().of("review")),
+                        (["%s (%s)" % (g["path"], g["reason"]) for g in row] for row in nc)))
 
     def test_each_approval_stands_with_its_own_gaps(self):
         """Two that leave out the same are two all the same, for the call has to name both."""
@@ -315,25 +317,22 @@ class Waivable(Board):
         names = sorted(by_vote)
         found = self.board()
         self.assertEqual(self.asked(found), {
-            "escalate_human": self.offer("gates_missing", gate_ids=["*"]),
             "coverage_gap": self.offer("coverage_gap", review_ids=names, review_gaps=[{"review_id": name, "gaps": by_vote[name]} for name in names])})
-        self.assertEqual(found["decisions"][0]["reason"], "no_base_gates")
 
         # And `waive` takes just that.
-        for kind, flag, key in (("coverage_gap", "--review", "review_ids"), ("escalate_human", "--gate", "gate_ids")):
-            offer = self.asked(self.board())[kind]
-            self.confirmed("waive", "--expect-head", offer["head_sha"], "--hold", offer["hold"], *(word for name in offer[key] for word in (flag, name)),
-                           "--reason", sup.REASON)
-            self.assertNotIn(kind, self.asked(self.board()))
+        offer = self.asked(self.board())["coverage_gap"]
+        self.confirmed("waive", "--expect-head", offer["head_sha"], "--hold", offer["hold"],
+                       *(word for name in offer["review_ids"] for word in ("--review", name)), "--reason", sup.REASON)
+        self.assertNotIn("coverage_gap", self.asked(self.board()))
         self.ok("verify")
         self.assertEqual(self.asked(self.board()), {"ready_to_ship": None})
 
     def test_one_that_was_let_go_is_not_asked_about_again(self):
         by_vote = self.two_votes()
         self.confirmed("waive", "--hold", "coverage_gap", *(word for name in by_vote for word in ("--review", name)), "--reason", sup.REASON)
-        self.review(gaps=["the licence"])
+        self.review(not_checkable=[{"path": "the licence", "reason": "binary"}])
         last = self.receipts().of("review")[-1]["id"]
-        self.assertEqual(self.asked(self.board())["coverage_gap"], self.offer("coverage_gap", review_ids=[last], review_gaps=[{"review_id": last, "gaps": ["the licence"]}]))
+        self.assertEqual(self.asked(self.board())["coverage_gap"], self.offer("coverage_gap", review_ids=[last], review_gaps=[{"review_id": last, "gaps": ["the licence (binary)"]}]))
 
     def test_the_limit_of_rework(self):
         self.review(found=[sup.finding(file="src/app.py")])
@@ -359,7 +358,6 @@ class Waivable(Board):
         by_vote = self.two_votes()
         names, found = sorted(by_vote), self.board(redact=True)
         self.assertEqual(self.asked(found), {
-            "escalate_human": self.offer("gates_missing", gate_ids=["*"]),
             "coverage_gap": self.offer("coverage_gap", review_ids=names, review_gaps=[
                 {"review_id": name, "gaps": [status.REDACTED] * len(by_vote[name])} for name in names])})
         for gap in ("the build", "the schema"):
