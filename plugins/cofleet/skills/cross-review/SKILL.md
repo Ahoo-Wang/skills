@@ -312,7 +312,8 @@ other way.
 A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
 takes `--gate ID`, or `--gate '*'` for `no_base_gates`: with the quotes, or the shell puts the names of files there. A waiver
 of a gate survives target movement only when `merge_base` and gate config are unchanged and the new target commits touch none
-of this change's files; overlapping drift or a config change ends it.
+of this change's files; overlapping drift or a config change ends it. With `--expect-head <SHA>` the call refuses with
+`plan_drift` when `HEAD` is another commit.
 
 `coverage_gap` takes `--review r-ID`, once for each approval that `verify` names behind the gaps. Name only those whose gaps
 you have shown to the user: Antigravity asks before the command begins, so these names alone tell what the yes was about.

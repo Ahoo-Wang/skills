@@ -23,11 +23,11 @@ const MODULES = {
   "gitio.py": [2, 485], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 593], "backends/__init__.py": [2, 135],
   "view.py": [3, 530], "policy.py": [3, 1275], "repos.py": [3, 110], "backends/claude.py": [3, 579], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 496], "runs.py": [3, 160],
-  "align.py": [4, 240], "gate.py": [4, 300], "waive.py": [4, 205], "review.py": [4, 740], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 975],
+  "align.py": [4, 240], "gate.py": [4, 300], "waive.py": [4, 222], "review.py": [4, 740], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 975],
   "ship.py": [5, 570], "retro.py": [5, 678], "status.py": [5, 360],
   "dashboard.py": [6, 430],
   "ship_cli.py": [7, 200],
-  "cli.py": [8, 356], "mcp_app.py": [8, 320],
+  "cli.py": [8, 366], "mcp_app.py": [8, 320],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -321,6 +321,7 @@ const openPage = () => {
     addEventListener(name, listener) { this.on[name] = listener; }
     getBoundingClientRect() { return { width: 480.4, height: 96.2 }; }
     focus() { document.activeElement = this; }
+    setSelectionRange(from, to) { Object.assign(this, { selectionStart: from, selectionEnd: to }); }
   }
   const root = new Element("main");
   const document = {
@@ -355,7 +356,9 @@ const openPage = () => {
   return {
     document, send, button, textOf, text: () => textOf(root), take: () => posted.splice(0), reply: (id, result) => send({ id, result }),
     find: (name) => within(root).filter(({ className }) => className.split(" ").includes(name)),
+    tagged: (name) => within(root).filter(({ tag }) => tag === name),
     press: async (key) => { button(key).on.click(); await settled(); },
+    write: async (key, value) => { Object.assign(button(key), { value }).on.input(); await settled(); },
     see: async (isSeen) => { document.hidden = !isSeen; listeners.visibilitychange(); await settled(); },
     pass: async (ms) => {
       const end = clock.now + ms;
@@ -396,9 +399,9 @@ describe("cofleet: its dashboard in Antigravity", () => {
   const failure = { isError: true, content: [], structuredContent: { error: "usage", message: "/w/a is in no worktree" } };
 
   /** The page after its host has given it what a tool said. */
-  const openWith = async (result, { input = {}, hostContext = {} } = {}) => {
+  const openWith = async (result, { input = {}, hostContext = {}, hostCapabilities } = {}) => {
     const page = openPage();
-    await page.reply(page.take()[0].id, { hostContext });
+    await page.reply(page.take()[0].id, { hostContext, hostCapabilities });
     await page.send({ method: "ui/notifications/tool-input", params: { arguments: input } });
     await page.send({ method: "ui/notifications/tool-result", params: result });
     assert.equal(page.take()[0].method, "ui/notifications/initialized");
@@ -435,6 +438,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
       assert.ok(!page.includes(banned), banned);
     }
     assert.doesNotMatch(page, /\ssrc=|<link|@import|url\(/);
+    assert.doesNotMatch(page, /radio|checkbox|<input|"input", "/, "a reason is typed, and never picked");
   });
 
   test("the page greets its host, answers it and takes its theme", async () => {
@@ -521,6 +525,146 @@ describe("cofleet: its dashboard in Antigravity", () => {
     assert.equal(page.button("retry"), undefined);
     await page.pass(5000);
     assert.equal(page.take()[0].params.name, "read_live");
+  });
+
+  describe("how the user lets a hold go", () => {
+    const SHA = "c0ffee".padEnd(40, "1"), [ONE, TWO] = ["1", "2"].map((digit) => `r-${digit.repeat(16)}`);
+    const KEY = "sheet:wt:a:coverage_gap", SENT = "Sent to conversation — awaiting hook confirmation & receipt";
+    const REASON = "it's the logo,\n  and I looked at it", CALL = `cofleet.py waive --expect-head ${SHA} --hold`;
+    const GAPS = {
+      hold: "coverage_gap", head_sha: SHA, finding_uids: [], gate_ids: [], review_ids: [ONE, TWO],
+      review_gaps: [{ review_id: ONE, gaps: ["the build", "logo.png (binary)"] }, { review_id: TWO, gaps: ["the build"] }],
+    };
+    const asked = (waive, more) => ({
+      lanes: [lane("a", { head_sha: SHA })], decisions: [{ priority: 7, kind: "coverage_gap", lane_id: "wt:a", text: "Something was not looked at", waive }], ...more,
+    });
+    const talking = { hostCapabilities: { message: {} } };
+    const sheet = (page) => page.textOf(page.find("sheet")[0]);
+    const refresh = async (page, more, facts) => {
+      await page.press("refresh");
+      await page.reply(page.take()[0].id, answer(more, facts));
+    };
+
+    test("the user sees every gap, types a reason, and it goes into the conversation", async () => {
+      const page = await openWith(answer(asked(GAPS)), talking);
+      assert.deepEqual([page.textOf(page.button(KEY)), page.find("sheet")], ["Review & Waive", []]);
+      await page.press(KEY);
+      assert.match(sheet(page), new RegExp(`^Hold coverage_gap Commit c0ffee111111 Not reviewed ${ONE} the build logo\\.png \\(binary\\) Not reviewed ${TWO} the build Your reason `));
+      assert.deepEqual([page.tagged("input"), page.tagged("select"), page.tagged("textarea").map(({ value }) => value)], [[], [], [""]], "nothing is suggested");
+
+      for (const reason of ["", "too short", "   too short \n\n  ", "a\n\n\n\n\n\n\n\n\nb"]) {
+        await page.write(`${KEY}:reason`, reason);
+        assert.equal(page.button(`${KEY}:send`).disabled, true, reason);
+        assert.match(sheet(page), /Type at least 10 characters \(\d so far\)\./);
+        await page.press(`${KEY}:send`);
+      }
+      assert.deepEqual(page.take(), []);
+
+      await page.write(`${KEY}:reason`, REASON);
+      assert.equal(page.button(`${KEY}:send`).disabled, false);
+      assert.doesNotMatch(sheet(page), /Type at least/);
+      await page.press(`${KEY}:send`);
+      const [{ id, method, params }, ...others] = page.take(), [{ type, text }, ...rest] = params.content;
+      assert.deepEqual([method, params.role, type, others, rest], ["ui/message", "user", "text", [], []]);
+      assert.ok(text.includes(`\n${CALL} coverage_gap --review ${ONE} --review ${TWO} --reason 'it'"'"'s the logo, and I looked at it'\n`), text);
+      for (const name of ["feat/a", "/w/a", "origin/main", "the build", "logo.png"]) assert.ok(!text.includes(name), `${name} is the word of others`);
+
+      const isSent = () => assert.deepEqual([sheet(page), page.find("sheet")[0].className], [`${SENT} Edit and send again`, "sheet sent"]);
+      isSent();
+      await page.reply(id, {});
+      isSent();
+      await refresh(page, asked(GAPS));
+      isSent();
+      assert.match(page.text(), /Decisions 1 Coverage gap /, "it waits for as long as the next reading says so");
+      await refresh(page, asked(GAPS, { decisions: [] }));
+      assert.deepEqual([page.find("sheet"), page.button(KEY)], [[], undefined]);
+      await refresh(page, asked(GAPS));
+      assert.equal(page.textOf(page.button(KEY)), "Review & Waive", "what comes back is asked anew");
+    });
+
+    test("each hold is named with what it takes", async () => {
+      const none = { ...GAPS, review_ids: [], review_gaps: [] };
+      const finding = { uid: "f-1", severity: "high", file: "src/a.py", line: 3, title: "It breaks", family: "claude" };
+      for (const [waive, seen, flags] of [
+        [{ ...none, hold: "gates_missing", gate_ids: ["*"] }, /Gates \* \(no gate is for this change\)/, "gates_missing --gate '*'"],
+        [{ ...none, hold: "gates_missing", gate_ids: ["lint", "unit"] }, /Gates lint unit /, "gates_missing --gate lint --gate unit"],
+        [{ ...none, hold: "open_blocking", finding_uids: ["f-1", "f-2"] }, /Findings f-1 It breaks f-2 /, "open_blocking --finding f-1 --finding f-2"],
+        [{ ...none, hold: "rework_cap" }, /Hold rework_cap Commit c0ffee111111 Your reason/, "rework_cap"],
+      ]) {
+        const page = await openWith(answer(asked(waive, { lanes: [lane("a", { findings: [finding] })] })), talking), key = `sheet:wt:a:${waive.hold}`;
+        await page.press(key);
+        assert.match(sheet(page), seen);
+        await page.write(`${key}:reason`, "I have looked at it");
+        await page.press(`${key}:send`);
+        assert.ok(page.take()[0].params.content[0].text.includes(`\n${CALL} ${flags} --reason 'I have looked at it'\n`), flags);
+      }
+      const page = await openWith(answer(asked(null)), talking);
+      assert.deepEqual([page.button(KEY), page.tagged("textarea")], [undefined, []], "what nobody can let go has no sheet");
+    });
+
+    test("a host that takes no message gets a text to copy", async () => {
+      for (const hostCapabilities of [undefined, {}, { openLinks: {} }]) {
+        const page = await openWith(answer(asked(GAPS)), { hostCapabilities });
+        await page.press(KEY);
+        const copy = () => page.button(`${KEY}:copy`);
+        assert.deepEqual([page.button(`${KEY}:send`), copy().tag, copy().readOnly, copy().value], [undefined, "textarea", true, ""]);
+        await page.write(`${KEY}:reason`, REASON);
+        assert.ok(copy().value.includes(`\n${CALL} coverage_gap --review ${ONE} --review ${TWO} --reason '`), copy().value);
+        assert.ok(!copy().value.includes("feat/a"));
+        assert.match(sheet(page), /This host takes no message\. Copy this text into the conversation\./);
+        assert.deepEqual(page.take(), []);
+      }
+    });
+
+    test("what was not sent can be sent again, with the reason that was typed", async () => {
+      const page = await openWith(answer(asked(GAPS)), talking);
+      await page.press(KEY);
+      await page.write(`${KEY}:reason`, REASON);
+      for (const [reply, told] of [[{ result: { isError: true } }, "The host refused the message."], [{ error: { message: "No conversation" } }, "No conversation"]]) {
+        await page.press(`${KEY}:send`);
+        assert.match(sheet(page), /^Sent to conversation/);
+        await page.send({ id: page.take()[0].id, ...reply });
+        assert.ok(sheet(page).includes(`Not confirmed as sent: ${told}`), sheet(page));
+        assert.equal(page.button(`${KEY}:reason`).value, REASON);
+      }
+      await page.press(`${KEY}:send`);
+      await page.press(`${KEY}:again`);
+      assert.deepEqual([page.button(`${KEY}:reason`).value, page.button(`${KEY}:send`).disabled], [REASON, false], "as after a no to the hook");
+    });
+
+    test("a new reading keeps what somebody types, unless it asks about something else", async () => {
+      const page = await openWith(answer(asked(GAPS)), talking), box = () => page.button(`${KEY}:reason`);
+      await page.press(KEY);
+      await page.write(`${KEY}:reason`, "I have loo");
+      box().focus();
+      box().setSelectionRange(2, 4);
+      await refresh(page, asked(GAPS, { unscanned_branches: 1 }));
+      assert.deepEqual([page.document.activeElement === box(), box().value, box().selectionStart, box().selectionEnd], [true, "I have loo", 2, 4]);
+
+      const before = box();
+      before.on.compositionstart();
+      await refresh(page, asked(GAPS));
+      assert.equal(box(), before, "nothing is replaced in the middle of a word");
+      before.value = "I have looked";
+      before.on.compositionend();
+      assert.deepEqual([box() === before, box().value], [false, "I have looked"]);
+
+      for (const news of [{ ...GAPS, head_sha: "d".repeat(40) }, { ...GAPS, review_gaps: [GAPS.review_gaps[0], { review_id: TWO, gaps: ["the build", "the schema"] }] }]) {
+        await refresh(page, asked(news));
+        assert.deepEqual([page.find("sheet"), page.textOf(page.button(KEY))], [[], "Review & Waive"], "nobody has seen that yet");
+        await page.press(KEY);
+        assert.equal(box().value, "");
+        await page.write(`${KEY}:reason`, "I have looked");
+      }
+    });
+
+    test("nobody decides on what is hidden from them", async () => {
+      const hidden = { ...GAPS, review_gaps: GAPS.review_gaps.map((one) => ({ ...one, gaps: one.gaps.map(() => "<redacted>") })) };
+      const page = await openWith(answer(asked(hidden, { redacted: true })), talking);
+      await page.press(KEY);
+      assert.match(sheet(page), /Names and texts are hidden here\. Open the dashboard without redact to decide\.$/);
+      assert.deepEqual([page.button(`${KEY}:send`), page.tagged("textarea")], [undefined, []]);
+    });
   });
 
   describe("how it is kept up to date", () => {

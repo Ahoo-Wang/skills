@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 import _support as sup
-from cofleet import base, config, dashboard, gitio, outcome, receipts, retro, runs, status, work_ops
+from cofleet import base, config, dashboard, gitio, outcome, policy, receipts, retro, runs, status, work_ops
 from cofleet.base import SwarmError
 
 SEC = 10**9
@@ -21,6 +21,9 @@ class Board(sup.RepoCase):
 
     def board(self, **more):
         return dashboard.examine(gitio.open_repo(self.repo), self.store, config.load_user_config(), **more)
+
+    def survey(self):
+        return dashboard._survey(gitio.open_repo(self.repo), self.store, config.load_user_config(), None, dashboard._observe(self.store))
 
     def lanes(self, found):
         return {lane["branch"]: lane for lane in found["lanes"]}
@@ -50,7 +53,7 @@ class Board(sup.RepoCase):
         }, receipt_id=run_id)
         return run_id
 
-    def review(self, place=None, found=(), cost=1.5, backend="claude"):
+    def review(self, place=None, found=(), cost=1.5, backend="claude", gaps=()):
         """A whole blind review of what a worktree has now, and the uids of what it has found."""
         subject = gitio.load_subject(gitio.open_repo(place or self.repo), None).data
         run_id, is_codex = self.started(subject, backend), backend == "codex"
@@ -60,7 +63,7 @@ class Board(sup.RepoCase):
             "run_id": run_id, "source": "cli", "mode": "blind", "reviewed_from": subject["merge_base"], "outcome": verdict, "reasons": [],
             "family": "openai" if is_codex else "claude", "observed_model": "gpt-6.3-astra" if is_codex else "claude-opus-5-6", "observed_effort": "high",
             "read_evidence": "shell_heuristic" if is_codex else "tool_exact", "observed_reads": [],
-            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []}, "report": sup.report(verdict, found),
+            "coverage": {"changed": 1, "covered": 1, "unread": [], "not_checkable": []}, "report": sup.report(verdict, found, not_checked=[sup.gap(one) for one in gaps]),
             "finding_index": [{"uid": uid, "id": one["id"], "blocking": True} for uid, one in zip(uids, found)],
             "cost_usd": cost, "usage": None, "duration_ms": 1, "cleanup": "confirmed", "log_path": None,
         })
@@ -205,9 +208,6 @@ class Branches(Board):
         facts = self.survey()[1]
         self.assertEqual((facts[self.repo, "feat/x"][2].authors, facts["", "feat/away"][2].authors), ({"claude"}, set()))
 
-    def survey(self):
-        return dashboard._survey(gitio.open_repo(self.repo), self.store, config.load_user_config(), None, dashboard._observe(self.store))
-
     def test_one_that_shares_its_name_with_a_tag_keeps_its_runs(self):
         self.branch("feat/away", "src/away.py")
         self.git("tag", "feat/away")
@@ -265,6 +265,7 @@ class Decisions(Board):
         self.assertEqual([one["priority"] for one in found], [1, 2, 3, 4, 5, 6, 7, 8, 8])
         self.assertEqual((found[3]["reason"], found[3]["text"], found[6]["text"]), ("rework_cap", "think", "of x"))
         self.assertIn("20 minutes", found[4]["text"])
+        self.assertEqual([one["waive"] for one in found], [None] * 9, "without a verdict nobody knows what could be let go")
 
     def test_they_come_from_what_is_there(self):
         place = self.worktree("feat/y")
@@ -275,12 +276,101 @@ class Decisions(Board):
         self.assertEqual(self.kinds(found), ["main_broken", "crashed_run"], "nothing goes out while the target is broken")
         self.assertEqual(found["decisions"][1]["lane_id"], self.lanes(found)["feat/x"]["lane_id"])
         self.assertEqual(self.lanes(found)["feat/x"]["stage"], "crashed")
+        self.assertEqual([one["waive"] for one in found["decisions"]], [None, None])
         self.ok("main-broken", "clear", "--reason", sup.REASON)
-        self.assertEqual(self.kinds(self.board()), ["crashed_run", "ready_to_ship"])
+        found = self.board()
+        self.assertEqual(self.kinds(found), ["crashed_run", "ready_to_ship"])
+        self.assertEqual([one["waive"] for one in found["decisions"]], [None, None])
+        self.spoil()
+        found = self.board()
+        self.assertEqual(self.kinds(found)[0], "corrupt_receipt")
+        self.assertEqual({one["waive"] for one in found["decisions"]}, {None})
 
     def test_every_step_has_a_stage_and_every_question_a_place(self):
         self.assertLessEqual(set(dashboard.ASKED), set(dashboard.STAGES))
         self.assertLessEqual(set(dashboard.ASKED.values()), set(dashboard.DECISIONS))
+
+
+class Waivable(Board):
+    """What a decision says of the call that lets it go."""
+
+    def offer(self, hold, **more):
+        return dict({"hold": hold, "head_sha": self.git("rev-parse", "HEAD"), "finding_uids": [], "gate_ids": [], "review_ids": [], "review_gaps": []}, **more)
+
+    def asked(self, found):
+        """{kind of a decision: what it offers}"""
+        return {one["kind"]: one["waive"] for one in found["decisions"]}
+
+    def two_votes(self):
+        """A change of high risk without any gate, which two families have approved, each with gaps of its own. Gives {id of an approval: its gaps}."""
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        gaps = ["the build", "the schema"], ["the build"]
+        self.review(gaps=gaps[0])
+        self.review(gaps=gaps[1], backend="codex")
+        return dict(zip((one["id"] for one in self.receipts().of("review")), gaps))
+
+    def test_each_approval_stands_with_its_own_gaps(self):
+        """Two that leave out the same are two all the same, for the call has to name both."""
+        by_vote = self.two_votes()
+        names = sorted(by_vote)
+        found = self.board()
+        self.assertEqual(self.asked(found), {
+            "escalate_human": self.offer("gates_missing", gate_ids=["*"]),
+            "coverage_gap": self.offer("coverage_gap", review_ids=names, review_gaps=[{"review_id": name, "gaps": by_vote[name]} for name in names])})
+        self.assertEqual(found["decisions"][0]["reason"], "no_base_gates")
+
+        # And `waive` takes just that.
+        for kind, flag, key in (("coverage_gap", "--review", "review_ids"), ("escalate_human", "--gate", "gate_ids")):
+            offer = self.asked(self.board())[kind]
+            self.confirmed("waive", "--expect-head", offer["head_sha"], "--hold", offer["hold"], *(word for name in offer[key] for word in (flag, name)),
+                           "--reason", sup.REASON)
+            self.assertNotIn(kind, self.asked(self.board()))
+        self.ok("verify")
+        self.assertEqual(self.asked(self.board()), {"ready_to_ship": None})
+
+    def test_one_that_was_let_go_is_not_asked_about_again(self):
+        by_vote = self.two_votes()
+        self.confirmed("waive", "--hold", "coverage_gap", *(word for name in by_vote for word in ("--review", name)), "--reason", sup.REASON)
+        self.review(gaps=["the licence"])
+        last = self.receipts().of("review")[-1]["id"]
+        self.assertEqual(self.asked(self.board())["coverage_gap"], self.offer("coverage_gap", review_ids=[last], review_gaps=[{"review_id": last, "gaps": ["the licence"]}]))
+
+    def test_the_limit_of_rework(self):
+        self.review(found=[sup.finding(file="src/app.py")])
+        self.assertEqual(self.asked(self.board()), {}, "that is for whoever works on it")
+        with mock.patch.object(policy, "REWORK_LIMIT", 1), mock.patch.object(policy, "MAX_LIFTS", 0):
+            found = self.board()
+        self.assertEqual([(one["reason"], one["waive"]) for one in found["decisions"]], [("rework_cap", self.offer("rework_cap"))])
+
+    def test_what_a_step_is_about(self):
+        """A dispute without an end is about some findings, and not about every one that is open."""
+        uids = self.review(found=[sup.finding(name, file="src/app.py") for name in ("F1", "F2")])
+        fact = self.survey()[1][self.repo, "feat/x"]
+        for step, expected in (
+            ({"reason": "dispute_impasse", "findings": uids[1:]}, self.offer("open_blocking", finding_uids=uids[1:])),
+            ({"reason": "open_blocking"}, self.offer("open_blocking", finding_uids=sorted(uids))),
+            ({"reason": "independent_reviewer_unavailable"}, self.offer("review_missing")),
+            ({"reason": "no_base_gates"}, None), ({"reason": "rework_cap"}, None), ({"reason": "active_review_in_flight"}, None), ({}, None),
+        ):
+            for redact in (False, True):
+                self.assertEqual(dashboard._offer(dict(step, action="escalate_human"), fact, redact), expected, step)
+
+    def test_what_is_hidden(self):
+        by_vote = self.two_votes()
+        names, found = sorted(by_vote), self.board(redact=True)
+        self.assertEqual(self.asked(found), {
+            "escalate_human": self.offer("gates_missing", gate_ids=["*"]),
+            "coverage_gap": self.offer("coverage_gap", review_ids=names, review_gaps=[
+                {"review_id": name, "gaps": [status.REDACTED] * len(by_vote[name])} for name in names])})
+        for gap in ("the build", "the schema"):
+            self.assertIn(gap, json.dumps(self.board()), "or the test says nothing")
+            self.assertNotIn(gap, json.dumps(found))
+
+    def test_the_name_of_a_gate_is_hidden(self):
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"secret-gate": {"argv": ["true"]}}})})
+        fact, step = self.survey()[1][self.repo, "feat/x"], {"action": "escalate_human", "reason": "gates_missing"}
+        self.assertEqual(dashboard._offer(step, fact, False), self.offer("gates_missing", gate_ids=["secret-gate"]))
+        self.assertEqual(dashboard._offer(step, fact, True), self.offer("gates_missing", gate_ids=["gate:" + base.sha256(b"secret-gate")[:12]]))
 
 
 class Sums(Board):
