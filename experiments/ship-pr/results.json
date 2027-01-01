@@ -54,5 +54,12 @@
     "change": "owner",
     "why": "Note tiered gate discipline in ship-pr SKILL.md: run targeted tests for touched paths during fix rounds and run the full gate, verify, and ship on the final tree. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "0c78609205c1",
+    "change": "owner",
+    "why": "Rename plugin from ahoo-swarm to cofleet (CoFleet): update CLI path (cofleet.py), config/state/env names (COFLEET_SKIP_POST_SHIP_SYNC), and stdout marker (COFLEET_DONE). No behavioral rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

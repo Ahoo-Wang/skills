@@ -103,5 +103,12 @@
     "change": "owner",
     "why": "Extend out_of_contract (minor, non-blocking, exempt by default without requiring a waiver, honestly reported to the user) across cross-review SKILL.md and review/delta/dispute prompts to cover untouched pre-existing defects not worsened by the change and extreme >= 2-condition edge cases outside the task/contract/repo while strictly keeping data loss/corruption, security/auth/isolation/secret/concurrency, attacker-triggerable, task/contract/test-named, and single ordinary failures blocking; add Round 2+ anti-drip-feed guard in delta.md against mining new blocking medium items from untouched code; align workflow.md concurrency cap (wait at 3) and low-quota single-lane completion link. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "f721484bf2c9",
+    "change": "owner",
+    "why": "Rename plugin from ahoo-swarm to cofleet (CoFleet): update CLI path (cofleet.py), config/state/env names (.cofleet.json, ~/.config/cofleet, ~/.local/state/cofleet, COFLEET_*), and stdout marker (COFLEET_DONE). Rule removed on purpose in references/backends.md: the statement that the older ahoo-claude-swarm plugin shares the same state-directory environment variable, since COFLEET_STATE_DIR is now distinct from AHOO_SWARM_STATE_DIR.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

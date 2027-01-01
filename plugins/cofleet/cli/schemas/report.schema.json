@@ -1,0 +1,23 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"CoFleetReport","type":"object","additionalProperties":false,
+"required":["view_token","verdict","summary","reviewed_files","findings","prior_dispositions","checked_sound","not_checked"],
+"properties":{
+ "view_token":{"type":"string","pattern":"^[0-9a-f]{32}$"},
+ "verdict":{"type":"string","enum":["approved","changes_requested","redesign_required"]},
+ "summary":{"type":"string","minLength":1,"maxLength":8000},
+ "reviewed_files":{"type":"array","items":{"type":"string","minLength":1}},
+ "findings":{"type":"array","maxItems":200,"items":{"type":"object","additionalProperties":false,
+  "required":["id","severity","evidence","file","line","title","counterexample","fix_guidance"],
+  "properties":{
+   "id":{"type":"string","minLength":1,"maxLength":64},
+   "severity":{"type":"string","enum":["critical","high","medium","minor"]},
+   "evidence":{"type":"string","enum":["traced","suspected"]},
+   "file":{"type":"string"},"line":{"type":"integer","minimum":0},
+   "title":{"type":"string","minLength":1},"counterexample":{"type":"string"},"fix_guidance":{"type":"string"}}}},
+ "prior_dispositions":{"type":"array","items":{"type":"object","additionalProperties":false,
+  "required":["uid","status","rationale"],
+  "properties":{"uid":{"type":"string","pattern":"^f-[0-9a-f]{12}$"},
+   "status":{"type":"string","enum":["fixed","open","withdrawn"]},"rationale":{"type":"string","minLength":20}}}},
+ "checked_sound":{"type":"array","items":{"type":"string"}},
+ "not_checked":{"type":"array","items":{"type":"object","additionalProperties":false,
+  "required":["surface","material","reason"],
+  "properties":{"surface":{"type":"string","minLength":1},"material":{"type":"boolean"},"reason":{"type":"string"}}}}}}

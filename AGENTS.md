@@ -10,16 +10,16 @@ projects, often before a person has read them.
   skills, and declare in their own `skills/plugins.json` how they split into
   plugins.
 - **Its two main local works are the `project-spec` skill (in
-  `ahoo-agent-skills`) and the `ahoo-swarm` plugin** (alongside other local
+  `ahoo-agent-skills`) and the `cofleet` plugin** (alongside other local
   plugins in `repos.json`), and after them what this repository runs itself
   (sync, patrol, experiments). For `project-spec`: Experiments of our own are to
   hold its bottom line, reports from real projects to make it better, and that
   loop to run by itself, for the better. When rules are slimmed, losing none
-  counts more than being shorter. For `ahoo-swarm`, its top-level spec stands in
-  [scripts/AGENTS.md](scripts/AGENTS.md#ahoo-swarm).
+  counts more than being shorter. For `cofleet`, its top-level spec stands in
+  [scripts/AGENTS.md](scripts/AGENTS.md#cofleet).
 
-**The owner decides** this section, the `ahoo-swarm` section in
-[scripts/AGENTS.md](scripts/AGENTS.md#ahoo-swarm), and
+**The owner decides** this section, the `cofleet` section in
+[scripts/AGENTS.md](scripts/AGENTS.md#cofleet), and
 [When Something Is Reported](#when-something-is-reported), which sources are here
 and which skills are kept here, the line of the experiments and whether a change
 that missed it is taken all the same, and what is merged. Two things may reach
@@ -155,9 +155,9 @@ and `assets/logo.svg` of every plugin, both marketplaces, the table between the
 `docs/zh-CN/index.html`. The site's styles and behavior are written by hand in
 `docs/assets/`; its pages have to work without JavaScript, which no test holds.
 
-**Before you change `scripts/`, `docs/`, a workflow, `plugins/ahoo-swarm/`, or a
+**Before you change `scripts/`, `docs/`, a workflow, `plugins/cofleet/`, or a
 skill or manifest kept here, read [scripts/AGENTS.md](scripts/AGENTS.md)**: it
-opens with `ahoo-swarm`'s top-level spec, followed by how each file is derived,
+opens with `cofleet`'s top-level spec, followed by how each file is derived,
 what of a skill the site shows, when the site is published, and what `check`
 wants of a skill and of a manifest.
 
@@ -180,7 +180,7 @@ plugin whose `policy` installs it by default is always refused.
   the tools it targets (all three by default, or declare
   `{ "name": "<plugin>", "targets": ["antigravity"] }` in `local` of
   `repos.json` for a tool-specific plugin such as `ahoo-claude-swarm` or
-  `ahoo-swarm`), then run `npm run build`. Each skill ends with where to
+  `cofleet`), then run `npm run build`. Each skill ends with where to
   report that it is wrong (`.github/ISSUE_TEMPLATE/skill.yml`), and every
   change of it has an entry in `experiments/<skill>/results.json`
   ([how](experiments/README.md)); tests hold both. A local plugin also has to be
@@ -253,7 +253,7 @@ npm test
 git diff --check --merge-base origin/main -- . ':(exclude)plugins'
 git diff --check --merge-base origin/main -- plugins/ahoo-agent-skills
 git diff --check --merge-base origin/main -- plugins/ahoo-claude-swarm
-git diff --check --merge-base origin/main -- plugins/ahoo-swarm
+git diff --check --merge-base origin/main -- plugins/cofleet
 ```
 
 `.github/workflows/ci.yml` runs the same on every pull request and push to

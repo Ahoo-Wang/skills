@@ -123,7 +123,7 @@
             <p>One plugin per source project, and those maintained in this repository. Each skill links to its full instructions.</p>
           </div>
           <div class="toolbar">
-            <nav aria-label="Jump to a plugin"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-claude-swarm">claude-swarm</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-swarm">swarm</a></li><li><a href="#ahoo-wow-skills">Wow</a></li></ul></nav>
+            <nav aria-label="Jump to a plugin"><ul class="jump"><li><a href="#ahoo-agent-skills">agent</a></li><li><a href="#ahoo-claude-swarm">claude-swarm</a></li><li><a href="#ahoo-coapi-skills">CoApi</a></li><li><a href="#ahoo-cocache-skills">CoCache</a></li><li><a href="#ahoo-cosec-skills">CoSec</a></li><li><a href="#ahoo-cosid-skills">CosId</a></li><li><a href="#ahoo-cosky-skills">CoSky</a></li><li><a href="#ahoo-fetcher-skills">fetcher</a></li><li><a href="#ahoo-fluent-assert-skills">FluentAssert</a></li><li><a href="#ahoo-simba-skills">Simba</a></li><li><a href="#ahoo-wow-skills">Wow</a></li><li><a href="#cofleet">cofleet</a></li></ul></nav>
             <label class="filter" hidden><span class="visually-hidden">Filter by project, skill or keyword</span><input type="search" placeholder="Filter by project, skill or keyword" autocomplete="off"></label>
           </div>
           <p class="empty" role="status" hidden>No plugin matches that filter.</p>
@@ -486,39 +486,6 @@ guide for testing code built on simba 5 (leader election and distributed locks).
           </div>
         </article>
 
-        <article class="plugin reveal" id="ahoo-swarm" data-search="ahoo-swarm
-upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe pr delivery, and receipt-backed retro observability for antigravity. exports immutable snapshots for fresh claude code sessions, antigravity&#39;s blind critic, and an optional review-only codex app-server backend, enforces target-branch gates and safe plan-and-execute pr shipping, and evaluates delivery quality and safety anomalies via immutable receipts.
-antigravity
-swarm
-claude-code
-code-review
-blind-review
-architect-implement
-design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.
-cross-review
-have a committed change reviewed blind by a fresh claude code session and by antigravity&#39;s own critic, and see what still holds it before it is pushed.
-multi-lane-swarm
-coordinate multiple parallel pr lanes in antigravity /swarm with native ahoo-swarm gates, air-gapped blind critics, and ground-truth status recovery.
-ship-pr
-deliver a reviewed branch cleanly to github or gitea without mutating git hooks: run a full per-commit leak scan, build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with…">
-          <header class="plugin-head">
-            <div>
-              <h3><a href="#ahoo-swarm">ahoo-swarm</a></h3>
-              <p class="plugin-meta"><span class="source local">Maintained in this repository</span><span>4 skills</span></p>
-            </div>
-            <p class="plugin-desc" lang="en">Upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe PR delivery, and receipt-backed retro observability for Antigravity. Exports immutable snapshots for fresh Claude Code sessions, Antigravity&#39;s blind critic, and an optional review-only Codex app-server backend, enforces target-branch gates and safe plan-and-execute PR shipping, and evaluates delivery quality and safety anomalies via immutable receipts.</p>
-          </header>
-          <ul class="skills">
-            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/architect-implement/SKILL.md"><code>architect-implement</code></a><p lang="en">Design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.</p></li>
-            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/cross-review/SKILL.md"><code>cross-review</code></a><p lang="en">Have a committed change reviewed blind by a fresh Claude Code session and by Antigravity&#39;s own critic, and see what still holds it before it is pushed.</p></li>
-            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/multi-lane-swarm/SKILL.md"><code>multi-lane-swarm</code></a><p lang="en">Coordinate multiple parallel PR lanes in Antigravity /swarm with native ahoo-swarm gates, air-gapped blind critics, and ground-truth status recovery.</p></li>
-            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/ahoo-swarm/skills/ship-pr/SKILL.md"><code>ship-pr</code></a><p lang="en">Deliver a reviewed branch cleanly to GitHub or Gitea without mutating git hooks: run a full per-commit leak scan, build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with…</p></li>
-          </ul>
-          <div class="plugin-install" role="group" aria-label="Install ahoo-swarm">
-            <span class="tool">Antigravity</span><div class="cmd"><code>git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/ahoo-swarm</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/ahoo-swarm" hidden>Copy</button></div>
-          </div>
-        </article>
-
         <article class="plugin reveal" id="ahoo-wow-skills" data-search="ahoo-wow-skills
 wow
 agent skills for downstream applications built on wow v10, the reactive ddd, event sourcing and cqrs framework: building, reviewing, debugging and operating wow services, 9.x-to-v10 migrations, typescript clients generated from the manifest or written by hand, answering business data questions from a running service&#39;s read-only queries, and writing and hosting wow view engine views.
@@ -579,6 +546,39 @@ wire the wow view engine into a host app over wow v10 services: one engine with 
           <div class="plugin-install" role="group" aria-label="Install ahoo-wow-skills">
             <span class="tool">Claude Code</span><div class="cmd"><code>/plugin install ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: /plugin install ahoo-wow-skills@ahoo-skills" hidden>Copy</button></div>
             <span class="tool">Codex</span><div class="cmd"><code>codex plugin add ahoo-wow-skills@ahoo-skills</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: codex plugin add ahoo-wow-skills@ahoo-skills" hidden>Copy</button></div>
+          </div>
+        </article>
+
+        <article class="plugin reveal" id="cofleet" data-search="cofleet
+upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe pr delivery, and receipt-backed retro observability for antigravity. exports immutable snapshots for fresh claude code sessions, antigravity&#39;s blind critic, and an optional review-only codex app-server backend, enforces target-branch gates and safe plan-and-execute pr shipping, and evaluates delivery quality and safety anomalies via immutable receipts.
+antigravity
+swarm
+claude-code
+code-review
+blind-review
+architect-implement
+design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.
+cross-review
+have a committed change reviewed blind by a fresh claude code session and by antigravity&#39;s own critic, and see what still holds it before it is pushed.
+multi-lane-swarm
+coordinate multiple parallel pr lanes in antigravity /swarm with native cofleet gates, air-gapped blind critics, and ground-truth status recovery.
+ship-pr
+deliver a reviewed branch cleanly to github or gitea without mutating git hooks: run a full per-commit leak scan, build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with…">
+          <header class="plugin-head">
+            <div>
+              <h3><a href="#cofleet">cofleet</a></h3>
+              <p class="plugin-meta"><span class="source local">Maintained in this repository</span><span>4 skills</span></p>
+            </div>
+            <p class="plugin-desc" lang="en">Upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe PR delivery, and receipt-backed retro observability for Antigravity. Exports immutable snapshots for fresh Claude Code sessions, Antigravity&#39;s blind critic, and an optional review-only Codex app-server backend, enforces target-branch gates and safe plan-and-execute PR shipping, and evaluates delivery quality and safety anomalies via immutable receipts.</p>
+          </header>
+          <ul class="skills">
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/cofleet/skills/architect-implement/SKILL.md"><code>architect-implement</code></a><p lang="en">Design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/cofleet/skills/cross-review/SKILL.md"><code>cross-review</code></a><p lang="en">Have a committed change reviewed blind by a fresh Claude Code session and by Antigravity&#39;s own critic, and see what still holds it before it is pushed.</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/cofleet/skills/multi-lane-swarm/SKILL.md"><code>multi-lane-swarm</code></a><p lang="en">Coordinate multiple parallel PR lanes in Antigravity /swarm with native cofleet gates, air-gapped blind critics, and ground-truth status recovery.</p></li>
+            <li><a href="https://github.com/Ahoo-Wang/skills/blob/main/plugins/cofleet/skills/ship-pr/SKILL.md"><code>ship-pr</code></a><p lang="en">Deliver a reviewed branch cleanly to GitHub or Gitea without mutating git hooks: run a full per-commit leak scan, build a deterministic delivery plan bound to exact commit, remote state and receipts, push once with…</p></li>
+          </ul>
+          <div class="plugin-install" role="group" aria-label="Install cofleet">
+            <span class="tool">Antigravity</span><div class="cmd"><code>git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/cofleet</code><button type="button" class="copy" data-copied="Copied" aria-label="Copy command: git clone --depth 1 https://github.com/Ahoo-Wang/skills.git &amp;&amp; agy plugin install ./skills/plugins/cofleet" hidden>Copy</button></div>
           </div>
         </article>
           </div>

@@ -40,5 +40,12 @@
     "change": "owner",
     "why": "Stage A and Stage B in architect-implement for ahoo-swarm v2. New: architect --mode align with --resume and its guide prompts/align.md, a read-only talk with Opus in the repository itself that settles the boundaries before any design; the host only translates between the user and Opus, who gets and writes English, passes output of git with --attach, and keeps leases, CI polling and ship slots out of the session; upfront design, contract and blind review by three models begin only when the boundaries are frozen; a design has at most three rounds, no third patch of fields on one mechanism, and what is disputed after that goes to the user with the raw arguments of all three models, while only what blocks waits. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "46da6d3185f8",
+    "change": "owner",
+    "why": "Rename plugin from ahoo-swarm to cofleet (CoFleet): update CLI path (cofleet.py), config/state/env names (.cofleet.json, ~/.local/state/cofleet, COFLEET_*), and fenced ops block (cofleet-ops). No behavioral rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]
