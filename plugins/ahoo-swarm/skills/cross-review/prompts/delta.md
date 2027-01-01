@@ -48,7 +48,8 @@ place. Open that very file with Read only, never with Grep or Glob: these count 
   no more than that is `withdrawn`.
 - **A growing fix is a question of design.** This change was mended already. When what was added to settle the findings is a
   parser, a grammar or a table of options, or more than 100 net lines of production code, the verdict is
-  `redesign_required`, and not one more round of patches, also when every single finding is `fixed`.
+  `redesign_required`, and not one more round of patches, also when every single finding is `fixed`. The snapshot does not
+  show how much the rework added. When you cannot tell, that is `material: false`.
 - **That you ran nothing is no gap.** You can only read here, and the tests and the build run elsewhere. When you name that in
   `not_checked` at all, it has `material: false`. `material: true` is for what you could not judge by reading either.
 

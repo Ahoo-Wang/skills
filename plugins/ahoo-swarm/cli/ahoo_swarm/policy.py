@@ -542,14 +542,19 @@ def _advisory_notes(line: Lineage) -> list:
     return list(dict.fromkeys(found))
 
 
+def _touched(globs, changes: list) -> list:
+    """The changed files that one of the globs names, in whatever capitals. A deleted one is among them, and both names of a renamed one."""
+    rules = [risk_mod.glob_regex(glob) for glob in globs]
+    return [change["path"] for change in changes if any(rule.search(change["path"]) for rule in rules)]
+
+
 def _architect_triggers(line: Lineage, units: set) -> list:
     """Why the target wants a design for this change. One without production, or of a few lines in a single file, needs none."""
     now, req = line.situation, line.situation.require_architect_for
     is_small = len(now.change_stats) == 1 and not now.change_stats[0].binary and now.change_stats[0].added + now.change_stats[0].deleted <= 10
     if not req or not units or is_small:
         return []
-    globs, least = [risk_mod.glob_regex(glob.lower()) for glob in req.get("paths", ())], req.get("min_modules")
-    matched = [change["path"] for change in line.now["changed"] if any(glob.search(change["path"].lower()) for glob in globs)]
+    matched, least = _touched(req.get("paths", ()), line.now["changed"]), req.get("min_modules")
     triggers = ["paths: %s" % ", ".join(matched[:3])] if matched else []
     if isinstance(least, int) and len(units) >= least:
         triggers.append("%d modules >= %d" % (len(units), least))
@@ -659,15 +664,17 @@ def is_judged_on_merge(situation: Situation, name: str) -> bool:
 
 
 def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
-    """(what is missing or "", a note or "") for a gate that is needed."""
+    """(what is missing or "", a note or "") for a gate that is needed. Once the target has moved, a run on HEAD counts only when it passed,
+    and then only on routine risk and for a gate without `paths`."""
     merged, at_head = _gate_runs(line, name, gate)
     own = merged or at_head
     if not own:
         return "it did not run on this tree", ""
-    if own[-1]["body"]["outcome"] != "passed":
-        return "its last run on the %s tree ended with %s" % (own[-1]["body"]["scope"], own[-1]["body"]["outcome"]), ""
-    if not merged and risk == "high" and line.now["target_tip"] != line.now["merge_base"]:
+    has_passed = own[-1]["body"]["outcome"] == "passed"
+    if not merged and line.now["target_tip"] != line.now["merge_base"] and (risk == "high" or "paths" in gate or not has_passed):
         return "the target has moved; run it with --merged", ""
+    if not has_passed:
+        return "its last run on the %s tree ended with %s" % (own[-1]["body"]["scope"], own[-1]["body"]["outcome"]), ""
     failures = sum(1 for run in own if run["body"]["outcome"] != "passed")
     return "", "gate %s passed after %d runs that did not" % (name, failures) if failures else ""
 
@@ -697,22 +704,36 @@ def waived_gates(line: Lineage) -> set:
     return {name for w in waivers for name in w["body"]["gate_ids"]}
 
 
-def _needed(situation: Situation, risk: str) -> dict:
-    """The gates that a change of this risk has to pass."""
-    return {name: gate for name, gate in situation.gates.items() if gate["required_for"] == "all" or risk == "high"}
+def _needed(situation: Situation, risk: str, by_paths: bool = True) -> dict:
+    """The gates that a change of this risk has to pass, and by their `paths` only those that are for one of its files."""
+    return {name: gate for name, gate in situation.gates.items() if (gate["required_for"] == "all" or risk == "high")
+            and (not by_paths or "paths" not in gate or _touched(gate["paths"], situation.subject["changed"]))}
+
+
+def _nothing_tests_it(situation: Situation) -> str:
+    """Why a change of high risk has no gate, and what the user can do about that."""
+    why, wanted = "the target branch declares no gate, so nothing was tested", "some"
+    if situation.gates:
+        why = "no changed file is in the `paths` of a declared gate (%s), so none of them is for this change" % ", ".join(situation.gates)
+        wanted = "one that fits"
+    return ("no_base_gates: %s; only the user can declare %s for this computer, in ~/.config/ahoo-swarm/repos.json under \"%s\", or let that "
+            "go, with waive --hold gates_missing --gate '*'" % (why, wanted, situation.repo_id))
 
 
 def _gates(line: Lineage, risk: str) -> tuple:
-    """([Hold], notes) of the gates that the target branch declares, or the user for this computer."""
-    now, waived, needed = line.situation, waived_gates(line), _needed(line.situation, risk)
-    if risk == "high" and not now.gates and now.gates_policy != "ci_only" and "*" not in waived:
-        return [Hold("gates_missing", "no_base_gates: the target branch declares no gate, so nothing was tested; only the user can declare "
-                     "some for this computer, in ~/.config/ahoo-swarm/repos.json under \"%s\", or let that go, with waive --hold "
-                     "gates_missing --gate '*'" % now.repo_id, ("*",))], []
+    """([Hold], notes) of the gates that the target branch declares, or the user for this computer. Their `paths` count only while the merge is
+    the very tree of HEAD: a moved target may have renamed a file of the change into them, and a broken one, waived or not, wants every gate."""
+    now, waived = line.situation, waived_gates(line)
+    is_exact = _armed(line) is None and line.now["target_tip"] == line.now["merge_base"]
+    needed = _needed(now, risk, by_paths=is_exact)
+    idle = [name for name in _needed(now, risk, by_paths=False) if name not in needed]
+    notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
+    if risk == "high" and not needed and now.gates_policy != "ci_only" and "*" not in waived:
+        return [Hold("gates_missing", _nothing_tests_it(now), ("*",))], notes
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
     missing = {name: state[0] for name, state in states.items() if state[0]}
     holds = [Hold("gates_missing", "; ".join("%s: %s" % pair for pair in missing.items()), tuple(missing))] if missing else []
-    return holds, [note for _, note in states.values() if note]
+    return holds, notes + [note for _, note in states.values() if note]
 
 
 def _source_notes(situation: Situation) -> list:
@@ -726,22 +747,26 @@ def _source_notes(situation: Situation) -> list:
     return notes + ["local gate shadowed: %s" % name for name in situation.shadowed_gates]
 
 
-def _alarm(line: Lineage) -> dict | None:
-    """The receipt that marked the target as broken, as long as that stands and the user has not let it go."""
+def _armed(line: Lineage) -> dict | None:
+    """The receipt that marked the target as broken, as long as that stands. `_alarm` is the same, unless the user has let it go."""
     entries = [r for r in line.situation.receipts if r["kind"] == "main_broken" and r["body"]["target_ref"] == line.now["target_ref"]]
-    is_armed = bool(entries) and entries[-1]["body"]["action"] == "armed" and not line.waived("main_broken", entries[-1]["created_ns"])
-    return entries[-1] if is_armed else None
+    return entries[-1] if entries and entries[-1]["body"]["action"] == "armed" else None
+
+
+def _alarm(line: Lineage) -> dict | None:
+    armed = _armed(line)
+    return armed if armed and not line.waived("main_broken", armed["created_ns"]) else None
 
 
 def _unproven(line: Lineage, risk: str, since: int) -> list:
     """The needed gates whose last run on the merge with the target as it is did not pass, or began to count before the target broke."""
-    last = {name: _gate_runs(line, name, gate)[0][-1:] for name, gate in _needed(line.situation, risk).items()}
+    last = {name: _gate_runs(line, name, gate)[0][-1:] for name, gate in _needed(line.situation, risk, by_paths=False).items()}
     return [name for name, runs in last.items() if not runs or runs[0]["body"]["outcome"] != "passed" or runs[0]["created_ns"] <= since]
 
 
 def _is_repair(line: Lineage, risk: str, alarm: dict) -> bool:
     """Whether a change mends the broken target: every gate that it needs has passed on the merge of both. Without a gate nothing tells."""
-    return bool(_needed(line.situation, risk)) and not _unproven(line, risk, alarm["created_ns"])
+    return bool(_needed(line.situation, risk, by_paths=False)) and not _unproven(line, risk, alarm["created_ns"])
 
 
 def _main_broken(line: Lineage, risk: str):
@@ -828,7 +853,7 @@ def evaluate(situation: Situation) -> Verdict:
 
 
 def missing_gates(situation: Situation) -> tuple:
-    """The declared gates that still hold the change, or ("*",) when none is declared and its risk wants one. None that was waived."""
+    """The declared gates that still hold the change, or ("*",) when none is for it and its risk wants one. None that was waived."""
     return next((hold.items for hold in evaluate(situation).holds if hold.code == "gates_missing"), ())
 
 
@@ -1068,19 +1093,23 @@ class _Plan:
 
     # The rest
 
+    def _is_merged_gate(self) -> bool:
+        """Whether gates run on the merge now. What stops for a failed gate and what runs the next one both go by this, so they never part."""
+        return "main_broken" in self.codes or self.line.now["target_tip"] != self.line.now["merge_base"]
+
     def _gate_outcome(self, name: str) -> str | None:
         merged, at_head = _gate_runs(self.line, name, self.now.gates[name])
-        own = merged or at_head
+        own = merged if self._is_merged_gate() else (merged or at_head)
         return own[-1]["body"]["outcome"] if own else None
 
     def _needed_gates(self) -> tuple:
         hold, is_broken = self.codes.get("gates_missing"), "main_broken" in self.codes
         names = list(dict.fromkeys([*(hold.items if hold and "*" not in hold.items else ()), *(gates_for_repair(self.now) if is_broken else ())]))
-        return hold, is_broken, names
+        return hold, names
 
     def about_gate_stops(self) -> None:
         """Check before votes/gates whether a gate conflicted or deterministically failed on this tree, since fixing it replaces the tree."""
-        hold, _, names = self._needed_gates()
+        hold, names = self._needed_gates()
         if self.is_moving or not names:
             return
         by_state = {name: self._gate_outcome(name) for name in names}
@@ -1105,13 +1134,13 @@ class _Plan:
                      command="gate" + (" --merged" if is_merged else "") + self.base)
 
     def about_gates(self) -> None:
-        hold, is_broken, names = self._needed_gates()
+        hold, names = self._needed_gates()
         if hold and "*" in hold.items:
             self.escalate("no_base_gates", hold.text)
             return
         if self.is_moving or not names:
             return
-        is_merged = is_broken or self.line.now["target_tip"] != self.line.now["merge_base"]
+        is_merged = self._is_merged_gate()
         self._emit_gates(names, is_merged, hold)
 
     def about_design(self) -> None:

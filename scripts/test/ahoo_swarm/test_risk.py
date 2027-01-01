@@ -20,6 +20,13 @@ def reasons(*changes, globs=()):
 
 
 class Rules(unittest.TestCase):
+    def test_capitals_make_no_difference_letter_by_letter(self):
+        for glob, path in (("src/ΧΡΗΣ*.py", "src/ΧΡΗΣΤΗΣ.py"), ("src/χρης*.py", "src/ΧΡΗΣΤΗΣ.py"), ("src/?.py", "src/İ.py"),
+                           ("src/stra?e.py", "src/STRAßE.py"), ("SRC/*.PY", "src/a.py")):
+            self.assertEqual(reasons(change(path), globs=[glob]), {"repo_rule"}, (glob, path))
+            self.assertTrue(is_ruled(path, (glob,)), (glob, path))
+        self.assertEqual(reasons(change("src/strasse.py"), globs=["src/straße.py"]), set(), "each letter stands for one")
+
     def test_each_rule_has_what_it_catches_and_what_it_leaves(self):
         table = {
             "ci": ([".github/workflows/ci.yml", ".github/actions/x/action.yml", ".gitea/workflows/a.yml", ".forgejo/workflows/a.yml",

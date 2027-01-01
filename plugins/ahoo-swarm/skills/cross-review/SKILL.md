@@ -217,7 +217,11 @@ Three rules keep a change from going in circles:
    reworked is written anew. `verify` warns before that (`stop_the_line: 2/4`, `3/4`). While `rework_cap` holds, the CLI starts
    no review and exports no snapshot, but for a dispute.
 
-Then:
+One more is a convention for you, the host, and nothing in the CLI holds you to it: **no third patch for a `medium` finding in the
+same file.** `next_actions` goes on naming `fix_findings` then. [Dispute](#when-a-finding-is-wrong) the finding when it is wrong, and
+otherwise rethink the approach as below.
+
+To rethink the approach:
 
 1. Switch to [architect-implement](../architect-implement/SKILL.md#rework-redesign---mode-rework) and have
    `architect --mode rework` diagnose the causes on a read-only snapshot. Its first question is what can be deleted or replaced.
@@ -246,6 +250,14 @@ missing. A gate may have a command of its own for that, [`merged_argv`](./refere
 `--merged`. When a gate ran on both, the merge decides. A command of your own behind `--` needs `--id`, and is recorded, but
 satisfies no gate.
 
+**Fast tests while you mend, the full gate at the end.** A gate counts for one tree only, so what it says between two patches is
+gone with the next commit. While you mend, run the failing test and the fast ones beside it by hand. Once the tree is the one that
+you want to deliver, run `gate`: nothing that you ran by hand stands in for it.
+
+**A gate may be for some files only.** When it declares [`paths`](./references/workflow.md#declare-the-gates) and the change touches
+none of them, `gate` leaves it out, and `verify` notes `gates_out_of_scope: …`: say so when you report that the change is ready.
+That holds only until the target moves. Once it has moved or is marked as broken, every gate for the risk of the change is wanted.
+
 [workflow.md](./references/workflow.md) shows how to declare gates, and how to run reviews and gates side by side.
 
 ## Reading holds
@@ -272,7 +284,7 @@ for `fix_findings`, `fix_gate` and `resolve_conflict`: each of these makes anoth
 | `review_missing` | Run a blind review of this very tree, on `routine` risk by a family that wrote none of it. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
 | `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
 | `coverage_gap` | Something could not be read or judged: look at it yourself, and tell the user what it is. At its end stand the ids of the approvals that leave it open, `r-…` |
-| `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared: show the user an entry for [`repos.json`](./references/workflow.md#gates-of-this-computer), or let them waive it with `--gate '*'` |
+| `gates_missing` | Run `gate`, which takes all that it names. With `no_base_gates` none is declared, or none is for this change by its `paths`: show the user an entry for [`repos.json`](./references/workflow.md#gates-of-this-computer), or let them waive it with `--gate '*'` |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
 | `rework_cap` | Four states of this work had blocking findings, or more after a redesign. [When mending does not end](#when-mending-does-not-end) |
 

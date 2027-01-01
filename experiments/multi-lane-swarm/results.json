@@ -61,5 +61,12 @@
     "change": "owner",
     "why": "Add fix_gate and resolve_conflict to the next_actions table in multi-lane-swarm SKILL.md so every action emitted by policy is documented. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "50508ec86481",
+    "change": "owner",
+    "why": "Document tiered touched-path testing on fix_findings, mandatory Round-2 escalation to coordinator before Round 3 (with explicit stop_the_line priority), and run_cap batching note for next_actions in multi-lane-swarm SKILL.md. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

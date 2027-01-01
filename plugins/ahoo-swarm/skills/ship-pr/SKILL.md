@@ -56,6 +56,9 @@ Fetch `origin` first (`git fetch origin`) and run `verify` on the current `HEAD`
 holds one, `next_actions` of `verify --json` names every step that is left; take them from there and not from memory. Keep
 concurrent heavy write branches to 2–3 per repository to minimize overlaps and rebase regressions.
 
+While you still mend, run only the fast tests of what you touch. On the final tree run the full `gate`, then `verify`, then `ship`,
+with no commit in between: gates and approvals count for one tree only.
+
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py ship --base main --title 'Fix parser' --body-file pr-body.md --json
 ```

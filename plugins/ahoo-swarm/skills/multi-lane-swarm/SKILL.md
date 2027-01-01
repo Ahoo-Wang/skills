@@ -25,12 +25,14 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 Each worktree has `next_actions`, a **list**: start everything in it that is not `optional` at the same time, never one after
 the other, but for `fix_findings`, `fix_gate` and `resolve_conflict`: each makes another tree, so nothing runs beside it.
 A lane reads the same list for itself from `swarm.py verify --json`. `command` is what stands after `swarm.py`.
+The list does not plan for the last places below `run_cap`: when not all fit, finish any `host` export first (it uses no CLI
+slot), then start the first CLI run and ask again.
 
 | `action` | Who does what |
 |---|---|
 | `run_review`, `run_delta`, `run_gate` | The lane runs them side by side on one frozen commit. `reviewer: host` goes [off-board](#5-critic-disputes-and-waivers). |
 | `wait_active_run` | Nobody starts another one. Wait for the DONE line, or import the report of the critic. |
-| `fix_findings` | The lane mends all of them in one commit, once every run on this commit has ended. |
+| `fix_findings` | The lane mends all of them in one commit, once every run on this commit has ended. While it mends it runs only the fast tests of what it touches; the full `gate` is for the final tree. |
 | `fix_gate` | A gate failed on this very tree. Once every run on it has ended, the lane mends the cause in a new commit, and only then runs the gate again. |
 | `resolve_conflict` | A gate could not merge the change with its target. Once every run on this commit has ended, the lane rebases onto the target or merges it. |
 | `run_dispute_round` | The lane [disputes](#5-critic-disputes-and-waivers) on the same tree. With `early_stop` this comes before any patch. |
@@ -144,6 +146,11 @@ dispatch from it. Split anew only when hotspots collide.
   other ([rules](../cross-review/SKILL.md#when-a-finding-is-wrong)). It needs no `--task`, and spares three rounds of patches.
 - **Growing fixes:** from the second round on, a fix of more than 100 net production lines, or with a new parser or table of
   options, is `redesign_required`. Stop that lane and take `architect --mode rework`, not a third patch.
+- **Round 2 goes to `@coordinator`, always before Round 3:** when a second state of the lane has findings that block, the lane
+  posts them to `@coordinator` with what each patch has changed, and patches no further until it has an answer, the first that
+  fits: a dispute, when the finding is wrong or out of scope; `architect --mode rework`, when the defect is real and
+  `stop_the_line` or another [reason to stop](../architect-implement/SKILL.md#rework-redesign---mode-rework) has fired; one more
+  patch, only when none has. The CLI does not enforce this, and `next_actions` may still name `fix_findings`.
 - **Waivers across lanes:** each lane runs its own `swarm.py waive`, alone in one command with every word written out, from
   its worktree or with `-C /abs/worktree`. Antigravity asks the user before it begins, and that one answer counts: do not ask
   in the chat as well. After a no, no lane runs that command in any other way.

@@ -9,7 +9,8 @@
   "schema_version": 1,
   "gates": {
     "unit": { "argv": ["npm", "test"], "merged_argv": ["sh", "scripts/test-merged.sh"], "timeout_sec": 900 },
-    "integration": { "argv": ["./gradlew", "integrationTest"], "required_for": "high" }
+    "integration": { "argv": ["./gradlew", "integrationTest"], "required_for": "high" },
+    "web": { "argv": ["npm", "run", "test:web"], "paths": ["web/**", "package.json", "package-lock.json"] }
   },
   "high_risk_paths": ["src/billing/**", "AGENTS.md"]
 }
@@ -19,7 +20,17 @@
 - `merged_argv` is the command for `gate --merged`, where it needs another one, see
   [On the merge](#on-the-merge). Without it `argv` runs there too. Each counts only on the tree that it is declared for.
 - `required_for` is `all`, the default, or `high`. `timeout_sec` is 1800 when it is not there.
-- In `high_risk_paths` `**` goes through directories; `*` and `?` stay within one.
+- `paths` can be left out, and then the gate is for every change. With it the gate is only for a change that touches a file that
+  one of these globs names (write `web/**` for a directory; `web/` matches no file). Capitals make no difference, letter for letter (`ß` is not `SS`). A deleted file counts, and of a renamed one both names do. `verify` notes
+  the gates that nothing asks for as `gates_out_of_scope: …`. Name all that the gate depends on, also lock files and build files.
+- **`paths` count only until the target moves.** Once the target has moved or is marked as broken, `paths` filtering stops and
+  every gate for the risk of the change is wanted, whatever its `paths`: gates with `paths`, all gates on high risk, and any gate
+  not yet passed run on the merge with `gate` once the target has moved (a routine gate without `paths` that already passed on
+  `HEAD` keeps its pass), and every gate for the risk runs on the merge with `gate --merged` while the target is marked as broken.
+  The target may have renamed a file of the change into the `paths` of a gate, and only the merge shows that.
+- When no gate is for a change of high risk by its `paths`, it is held with `no_base_gates`, as if none were declared. One gate
+  without `paths` spares you that.
+- In `paths` and `high_risk_paths` `**` goes through directories; `*` and `?` stay within one.
 - The CLI reads the file from the **tip of the target branch**, never from the change. So the file has to be merged before
   it holds anything, and a change cannot weaken the gate that judges it. The script that a gate calls does come from the
   change, which is why changes of build files count as high risk.
@@ -52,8 +63,8 @@ is why `verify` and `doctor` always say whose word a gate is: `repo` or `local`,
   declares a gate of the same name, that one counts, and `verify` notes `local gate shadowed: unit`.
 - The `high_risk_paths` of both files count.
 - `"gates_policy": "ci_only"` leaves the tests to CI: a change of high risk is no longer held because no gate is declared at
-  all. A gate that is declared has to pass all the same. `verify` notes `gates_policy: ci_only`; without a gate that means
-  that nothing was tested here.
+  all, or none is for it by its `paths`. A gate that is for it has to pass all the same. `verify` notes `gates_policy: ci_only`;
+  without a gate that means that nothing was tested here.
 - Whoever changes `gates` or `gates_policy` ends what was proved under the old ones. Run `gate` again.
 - The file has to belong to the user, and nobody else may write it. With an unknown key, a key in capitals or other mistakes
   the CLI exits 78 with `config_invalid`, and does not go on without the file.
@@ -78,10 +89,11 @@ for the usual way to test a repository. The change has no say in it: a test comm
 
 ## What a gate run does
 
-`gate` alone runs, one after the other, every declared gate that still holds the change. It leaves out what has passed and
-what was waived, and says `ok` when nothing is left. It tests `HEAD`, or the merge once the target has moved, and says which
-on stderr. One that fails or runs out of time keeps no other from running, and the first of them is what the command ends
-with. `--id unit` runs one gate, on `HEAD` unless `--merged` is there. For each of them:
+`gate` alone runs, one after the other, every declared gate that still holds the change. It leaves out what has passed, what
+was waived and what is not for the change by its [`paths`](#declare-the-gates), and says `ok` when nothing is left. It tests
+`HEAD`, or the merge once the target has moved, and says which on stderr. One that fails or runs out of time keeps no other
+from running, and the first of them is what the command ends with. `--id unit` runs one gate, on `HEAD` unless `--merged` is
+there. For each of them:
 
 1. It wants a clean worktree, with untracked files counted, and exits 20 with `worktree_dirty` otherwise. It looks once more
    right before the command starts. What the build writes has to be ignored by git.
@@ -96,7 +108,7 @@ with. `--id unit` runs one gate, on `HEAD` unless `--merged` is there. For each 
 | 20 | `gate_failed` | the command failed; the log says why |
 | 20 | `merge_conflict` | on the merge: the change does not merge. Merge or rebase first |
 | 20 | `gate_spawn_failed` | the command is not there |
-| 20 | `gates_missing` | without `--id`: the risk is high and no gate is declared, so there was nothing to run |
+| 20 | `gates_missing` | without `--id`: the risk is high and no gate is declared, or none is for this change by its `paths`, so there was nothing to run |
 | 70 | `gate_mutated_tree` | it changed files, or `HEAD` moved: do not commit while a gate runs |
 | 124 | `timeout` | it did not end in time |
 
@@ -143,7 +155,8 @@ from the finding of the other. `verify` does the same.
 With `run_workflow` of Antigravity, or with whatever starts things side by side: start the two reviews, wait for both DONE
 lines, read the findings of both, and only then begin to mend. Whoever mends after the first answer has the second one
 about a tree that is gone. The list `next_actions` of `verify --json` names all that may be started now, so start all of it at
-once and not one after the other.
+once and not one after the other. The list does not plan for the last places below `run_cap`: when not all fit, finish any
+`host` export first (it uses no CLI slot), then start the first CLI run and ask again.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/ahoo-swarm/`, and removing a worktree does not remove them.

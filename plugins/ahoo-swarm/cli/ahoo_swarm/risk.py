@@ -86,7 +86,7 @@ MAX_ALLOWED = 20  # path rules of a contract, before it hardly says any more whe
 
 
 def glob_regex(pattern: str) -> re.Pattern:
-    """`**` crosses a slash, `*` and `?` do not."""
+    """`**` crosses a slash, `*` and `?` do not. Capitals make no difference, letter for letter: `ß` is not `SS`."""
     out, index = "", 0
     while index < len(pattern):
         if pattern.startswith("**/", index):
@@ -96,7 +96,7 @@ def glob_regex(pattern: str) -> re.Pattern:
         else:
             char = pattern[index]
             out, index = out + {"*": "[^/]*", "?": "[^/]"}.get(char, re.escape(char)), index + 1
-    return re.compile(r"\A" + out + r"\Z", re.DOTALL)
+    return re.compile(r"\A" + out + r"\Z", re.DOTALL | re.IGNORECASE)
 
 
 def _extension(path: str) -> str:
@@ -144,7 +144,7 @@ def is_ruled(path: str, extra_globs: Iterable[str] = ()) -> bool:
     """Whether a rule names this path, or one of the globs of the repository, also of a document or a test: a skill is Markdown, and an agent
     does what it says."""
     lower = path.lower()
-    return any(rule.search(lower) for _, rule in RULES) or any(glob_regex(glob.lower()).search(lower) for glob in extra_globs)
+    return any(rule.search(lower) for _, rule in RULES) or any(glob_regex(glob).search(path) for glob in extra_globs)
 
 
 def is_prose(path: str) -> bool:
@@ -199,7 +199,7 @@ def _size_reasons(changes: list) -> Iterable[str]:
 def diff_risk_floor(changes: Iterable[Change], extra_globs: Iterable[str] = ()) -> tuple:
     """(level, reasons): the least risk that a change has, whatever its author says."""
     changes = list(changes)
-    globs = [glob_regex(glob.lower()) for glob in extra_globs]
+    globs = [glob_regex(glob) for glob in extra_globs]
     reasons = []
     for change in changes:
         found = list(dict.fromkeys(_path_reasons(change.path)))
@@ -207,7 +207,7 @@ def diff_risk_floor(changes: Iterable[Change], extra_globs: Iterable[str] = ()) 
             found.append("special_mode")
         if change.binary and _extension(change.path) not in MEDIA:
             found.append("binary_code")
-        if any(glob.search(change.path.lower()) for glob in globs):
+        if any(glob.search(change.path) for glob in globs):
             found.append("repo_rule")
         reasons.extend("%s: %s" % (reason, change.path) for reason in found)
     reasons.extend(_size_reasons(changes))
