@@ -719,19 +719,18 @@ def _is_apart(line: Lineage, gate: dict, run: dict) -> bool | None:
 
 def _kept(line: Lineage, gate: dict, runs: list) -> list:
     """Of these runs of a gate with `paths` the latest on a tree that has the same in all of these as the present merge, when it passed there.
-    Each tree has a last word of its own, by scope, for which of two was tested later tells nothing: when one of them did not pass, the gate
-    has to run again. Another commit that is known to differ in these has no word. But when the last one that was tested is such a one, or one
-    that nobody can compare, no older pass comes back after a revert. None is kept while the target is marked as broken."""
-    by_tree: dict = {}
-    tested = [run for run in runs if run["body"]["tested_tree"]]  # a conflict has none, and tested nothing
+    Each tree has a last word of its own, by scope, which settles what was said of it before, also by an excluded run. When one did not pass, the
+    gate has to run again, whichever was tested later. Another commit that is known to differ in these has no word. But when the last one that
+    was tested is such a one, or one that nobody can compare, no older pass comes back after a revert. None is kept on a broken target."""
+    by_tree, tested = {}, [run for run in runs if run["body"]["tested_tree"]]  # a conflict has none, and tested nothing
     for run in tested:
-        if line.same_tree(run) or not _is_apart(line, gate, run):
-            by_tree.setdefault((run["body"]["scope"], run["body"]["tested_tree"]), []).append(run)
-    if (_armed(line) is not None or any(own[-1]["body"]["outcome"] != "passed" for own in by_tree.values())
+        by_tree.setdefault((run["body"]["scope"], run["body"]["tested_tree"]), []).append(run)
+    live = [own for own in by_tree.values() if line.same_tree(own[-1]) or _is_apart(line, gate, own[-1]) is not True]
+    if (_armed(line) is not None or any(own[-1]["body"]["outcome"] != "passed" for own in live)
             or not {line.now["target_tip"], line.now["merge_base"]} <= line.situation.merge_diffs.keys()
             or any(not line.same_tree(run) and _is_apart(line, gate, run) is not False for run in tested[-1:])):
         return []
-    return max((own for own in by_tree.values() if _is_apart(line, gate, own[-1]) is False), key=lambda own: own[-1]["created_ns"], default=[])
+    return max((own for own in live if _is_apart(line, gate, own[-1]) is False), key=lambda own: own[-1]["created_ns"], default=[])
 
 
 def _deciding(line: Lineage, name: str, gate: dict, risk: str) -> list:
@@ -768,11 +767,12 @@ def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
 
 
 def gate_evidence(situation: Situation, risk: str) -> list:
-    """The id of the run that decides for each declared gate that is satisfied. A command that nobody has declared is no evidence,
-    whatever name it was run under, and neither is a run that a later one or one on the merge has replaced."""
+    """The id of the run that decides for each declared gate that is satisfied. A command that nobody has declared is no evidence, whatever name it
+    was run under, nor is a run that a later one or one on the merge has replaced, or a carried one of a gate that nothing asks for here."""
     line = Lineage(situation)
-    last = [_deciding(line, name, gate, risk)[-1:] for name, gate in situation.gates.items()]
-    return [run["id"] for runs in last for run in runs if run["body"]["outcome"] == "passed"]
+    wanted = set(_gate_scope(line, risk)[0]) - waived_gates(line)
+    return [run["id"] for name, gate in situation.gates.items() for run in _deciding(line, name, gate, risk)[-1:]
+            if run["body"]["outcome"] == "passed" and (line.same_tree(run) or name in wanted)]
 
 
 def waived_gates(line: Lineage) -> set:

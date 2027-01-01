@@ -456,14 +456,17 @@ def _has_failed(body: dict) -> bool:
     return failures > 0 if failures is not None else (body["note"] or "").startswith("failed checks: ")
 
 
-def _gate_escape_alerts(deliv: list) -> list:
+def _gate_escape_alerts(deliv: list, core=()) -> list:
     """What CI has found in a commit although its gates had passed here. Once can happen; again, and that check belongs into a gate. The last
-    PRs are those that were merged last, in whatever order somebody has asked about them."""
+    PRs are those that were merged last, in whatever order somebody has asked about them. A pass that was carried from another commit does not
+    count, and a gate whose receipt is not in `core` is taken to have run on the commit that was shipped."""
     shipped_by_pr, forge_out, _ = _partition_delivery(deliv)
+    gate_heads = {(r["repo_id"], r["id"]): (r["subject"] or {}).get("head_sha") for r in core if r["kind"] == "gate"}
     merged = [r for r in deliv if r["body"] is forge_out.get(_pr_key(r)) and r["body"]["terminal_state"] == "merged"]
     last = sorted(merged, key=lambda r: (outcome._merged_ns(r), r["created_ns"]))[-ESCAPE_WINDOW:]
-    count = sum(1 for r in last if _has_failed(r["body"]) and any(
-        sent["body"]["gate_receipt_ids"] and sent["body"]["head_sha"] == r["body"]["final_head_sha"] for sent in shipped_by_pr.get(_pr_key(r), ())))
+    count = sum(1 for r in last if _has_failed(r["body"]) and any(sent["body"]["head_sha"] == r["body"]["final_head_sha"] and any(
+        gate_heads.get((sent["repo_id"], gid), sent["body"]["head_sha"]) == r["body"]["final_head_sha"] for gid in sent["body"]["gate_receipt_ids"])
+        for sent in shipped_by_pr.get(_pr_key(r), ())))
     text = "%d of the last %d merged PR(s) had real CI failures after their local gates had passed" % (count, len(last))
     return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []
 
@@ -661,7 +664,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
         _safety_alerts(window, len(raw["corrupt"]), _open_escapes(deliv_all))
         + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), cost_map,
                               all_repos=opts.all_repos, redact=opts.redact)
-        + _gate_escape_alerts(deliv_all)
+        + _gate_escape_alerts(deliv_all, core_all)
     )
     elsewhere = [rid for rid in _unsynced(*_partition_delivery(deliv_all)[:2], now, known_open) if rid != raw["here"]]
     result = {
@@ -693,7 +696,8 @@ def summarize(core: list, deliv: list, now_ns: int) -> dict:
     uncosted = sum(1 for body in paid if body["cost_usd"] is None and not _estimate_usd(body)[1])
     return {
         "delivery": delivery, "spend": dict(_spend_metrics(core, delivery["merged_prs"], cost_map), uncosted_runs=uncosted),
-        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, cost_map) + _gate_escape_alerts(deliv),
+        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, cost_map)
+        + _gate_escape_alerts(deliv, core),
     }
 
 

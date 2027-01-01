@@ -2052,6 +2052,38 @@ class ScopedGates(unittest.TestCase):
         d_conf = {**base_diffs, s_diff["head_tree"]: self.INSIDE}
         self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=d_conf))
 
+    def test_carried_pass_ignores_superseded_excluded_merge_failure_and_out_of_scope_evidence(self):
+        # F1: failed merged run on tree M against rewound target X, retried and passed on same tree M against target Y,
+        # then fixed on tree N and followed by docs-only H3 -> M was settled by retry so N carries forward.
+        s_h1_x = subject(1, tip=140, files=("src/core/a.py",))
+        s_h1_y = subject(1, tip=150, files=("src/core/a.py",))
+        s_h2 = subject(2, tip=160, files=("src/core/a.py",))
+        s_h3 = subject(3, tip=160, files=("src/core/a.py", "docs/a.md"))
+        self.history.review(s_h3); self.history.review(s_h3, source="host")
+        same_m = merged_tree(s_h1_y)
+        r_fail = self.history.gate(s_h1_x, name="core", scope="merged", outcome="failed")
+        r_fail["body"]["tested_tree"] = same_m
+        r_retry = self.history.gate(s_h1_y, name="core", scope="merged", outcome="passed")
+        r_retry["body"]["tested_tree"] = same_m
+        r_ok = self.history.gate(s_h2, name="core", scope="merged", outcome="passed")
+        diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), oid(160): frozenset(("src/core/a.py", "docs/a.md")),
+                 s_h3["head_tree"]: frozenset(), same_m: self.INSIDE, merged_tree(s_h2): self.ELSEWHERE}
+        now = situation(self.history, s_h3, gates=self.CORE, merge_diffs=diffs, excluded_runs=frozenset((r_fail["id"],)))
+        self.check([], [], now)
+        self.assertEqual(policy.gate_evidence(now, "routine"), [r_ok["id"]])
+
+        # F3: explicitly run out-of-scope gate on earlier commit is not returned in gate_evidence on a follow-up commit.
+        self.setUp()
+        s_doc1 = subject(10, files=("docs/a.md",))
+        s_doc2 = subject(11, files=("docs/a.md", "docs/b.md"))
+        self.history.review(s_doc2); self.history.review(s_doc2, source="host")
+        self.history.gate(s_doc1, name="core")
+        diffs_doc = {oid(100): frozenset(("docs/a.md", "docs/b.md")), s_doc2["head_tree"]: frozenset(), s_doc1["head_tree"]: self.ELSEWHERE}
+        now_doc = situation(self.history, s_doc2, gates=self.CORE, merge_diffs=diffs_doc)
+        found = self.check([], ["core"], now_doc)
+        self.assertFalse(any(n.startswith("gate_carried:") for n in found.notes), found.notes)
+        self.assertEqual(policy.gate_evidence(now_doc, "routine"), [])
+
 
 class DiscoveredGates(unittest.TestCase):
     """Gates that the files of the target speak for, because it declares none itself, and what there is to say where there are none at all."""
