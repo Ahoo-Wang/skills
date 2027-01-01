@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CoFleet</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: var(--color-background-primary, light-dark(#ffffff, #17181b));
+  --surface: var(--color-background-secondary, light-dark(#f5f6f8, #212327));
+  --text: var(--color-text-primary, light-dark(#1b1d21, #e8e9ec));
+  --muted: var(--color-text-secondary, light-dark(#5b6270, #a4a9b4));
+  --line: var(--color-border-primary, light-dark(#dadde4, #363940));
+  --danger: var(--color-text-danger, light-dark(#b3261e, #ff8f86));
+  --warning: var(--color-text-warning, light-dark(#855000, #f0b35a));
+  --success: var(--color-text-success, light-dark(#1a7340, #70d196));
+  --info: var(--color-text-info, light-dark(#1d5bb8, #8cb9ff));
+  --sans: var(--font-sans, system-ui, sans-serif);
+  --mono: var(--font-mono, ui-monospace, Menlo, Consolas, monospace);
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 var(--sans); }
+h2, h3, p, ul, dl, dd { margin: 0; padding: 0; }
+ul { list-style: none; }
+h2 { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+h3 { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+code { font: 12px/1.45 var(--mono); overflow-wrap: anywhere; }
+button {
+  font: inherit; font-size: 12px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer;
+}
+button:hover { border-color: var(--muted); }
+button:focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
+
+.danger { color: var(--danger); }
+.warning { color: var(--warning); }
+.success { color: var(--success); }
+.info { color: var(--info); }
+.muted { color: var(--muted); }
+
+.pane { padding: 0 14px 20px; }
+.top { position: sticky; top: 0; z-index: 1; background: var(--bg); border-bottom: 1px solid var(--line); padding: 12px 0 10px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.spacer { flex: 1 1 0; }
+.grow { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.brand { font-weight: 700; }
+.where { margin-top: 6px; overflow-wrap: anywhere; }
+.badge { border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; font-size: 11px; white-space: nowrap; }
+.badge.danger, .badge.warning, .badge.success, .badge.info { border-color: currentColor; }
+.count { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.empty { color: var(--muted); padding: 2px 0; }
+
+section { margin-top: 20px; }
+.list > li { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.list > li + li { margin-top: 8px; }
+.list p, .list ul, .list .row + .row { margin-top: 6px; }
+.lines > li { overflow-wrap: anywhere; }
+.lines > li + li { margin-top: 4px; }
+.facts { display: flex; flex-wrap: wrap; gap: 0 12px; margin-top: 6px; font-size: 12px; }
+.chip { background: var(--surface); border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+.runs { border-top: 1px solid var(--line); padding-top: 6px; font-size: 12px; }
+.runs > li + li { margin-top: 4px; }
+.numbers { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; }
+.numbers dt { color: var(--muted); }
+.numbers dd { text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.part { margin-top: 14px; }
+.part > h3 { margin-bottom: 6px; }
+.banner { display: flex; align-items: center; gap: 10px; margin-top: 12px; border: 1px solid var(--danger); border-radius: 8px; padding: 8px 12px; }
+.banner p { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.banner strong { margin-right: 6px; }
+
+.card { max-width: 560px; max-height: 140px; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+.card .where { margin: 0; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card .row { flex-wrap: nowrap; }
+.card .banner { margin: 0; border: 0; padding: 0; }
+.card .banner p { max-height: 76px; overflow: hidden; }
+.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+.stats strong { display: block; font-size: 17px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.stats span { display: block; font-size: 11px; line-height: 1.25; }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+"use strict";
+// The dashboard of CoFleet as an MCP App. It shows what the tools of cli/mcp_server.py have read, and can change nothing.
+// Every text goes in by textContent: names of branches, findings and errors are the words of others.
+
+const PROTOCOL = "2026-01-26";
+const POLL_MS = 5000, FALLBACK_MS = 120000, TIMEOUT_MS = 180000, MAX_IN_FLIGHT = 2;
+const DECISIONS = new Map([
+  ["corrupt_receipt", ["Unreadable receipts", "danger"]], ["main_broken", ["Target broken", "danger"]],
+  ["crashed_run", ["Crashed run", "danger"]], ["escalate_human", ["Needs your decision", "warning"]],
+  ["stalled_run", ["Stalled run", "warning"]], ["unknown_lane", ["Lane not examined", "warning"]],
+  ["coverage_gap", ["Coverage gap", "warning"]], ["ready_to_ship", ["Ready to ship", "success"]],
+]);
+const TONES = new Map(Object.entries({
+  blocked: "danger", crashed: "danger", rework: "warning", unknown: "warning", running: "info", ready: "success", shipped: "success",
+  quiet: "warning", stalled: "danger", finishing: "info", critical: "danger", high: "danger", medium: "warning",
+}));
+
+const root = document.getElementById("app");
+const pending = new Map(); // requests to the host that wait for an answer, by id
+const running = new Set(); // names of the tools that are being called
+const keyed = new Map(); // the buttons on the page, so that the focus outlasts a repaint
+const state = {
+  view: "pane", args: {}, where: {}, dash: null, evidence: {}, live: null, error: null, liveError: null, failedFor: null,
+  pins: new Set(), isPaused: false, isReady: false, isClosed: false, readAt: 0, timer: 0, nextId: 1, size: "",
+};
+
+// The host
+
+const post = (message) => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = state.nextId++;
+    const timer = setTimeout(() => settle({ id, error: { message: "The host gave no answer within 3 minutes." } }), TIMEOUT_MS);
+    pending.set(id, { resolve, reject, timer });
+    post({ id, method, params });
+  });
+}
+
+function settle({ id, result, error }) {
+  const waiting = pending.get(id);
+  if (!waiting) return;
+  pending.delete(id);
+  clearTimeout(waiting.timer);
+  if (error) waiting.reject(new Error(error.message || "The host refused the request."));
+  else waiting.resolve(result);
+}
+
+const NOTICES = new Map([
+  ["ui/notifications/tool-input", (params) => { state.args = params.arguments || {}; state.where = {}; }],
+  ["ui/notifications/tool-result", (params) => { takeDashboard(params); keepPolling(false); paint(); }],
+  ["ui/notifications/tool-cancelled", () => {
+    if (!state.dash) state.error = { code: "cancelled", message: "The reading was cancelled." };
+    paint();
+  }],
+  ["ui/notifications/host-context-changed", applyContext],
+]);
+
+function onRequest({ id, method }) {
+  if (method === "ping") return post({ id, result: {} });
+  if (method === "ui/resource-teardown") {
+    state.isClosed = true;
+    keepPolling(false);
+    return post({ id, result: {} });
+  }
+  return post({ id, error: { code: -32601, message: "There is no such method." } });
+}
+
+function onMessage(event) {
+  const message = event.data;
+  if (event.source !== window.parent || !message || message.jsonrpc !== "2.0") return;
+  if (typeof message.method !== "string") return settle(message);
+  if (message.id !== undefined && message.id !== null) return onRequest(message);
+  const take = NOTICES.get(message.method);
+  if (take) take(message.params || {});
+}
+
+/** A change of the context names only what is different. */
+function applyContext(context) {
+  const page = document.documentElement;
+  if (context.theme === "light" || context.theme === "dark") page.dataset.theme = context.theme;
+  for (const [name, value] of Object.entries((context.styles && context.styles.variables) || {})) {
+    if (!name.startsWith("--")) continue;
+    if (value) page.style.setProperty(name, String(value));
+    else page.style.removeProperty(name);
+  }
+}
+
+async function start() {
+  window.addEventListener("message", onMessage);
+  document.addEventListener("visibilitychange", () => keepPolling(true));
+  paint();
+  try {
+    const { hostContext = {} } = await request("ui/initialize", {
+      appInfo: { name: "CoFleet", version: "1.0.0" }, appCapabilities: {}, protocolVersion: PROTOCOL,
+    }) || {};
+    applyContext(hostContext);
+    const { tool } = hostContext.toolInfo || {};
+    if (tool && tool.name === "show_summary") state.view = "card"; // so that an error has the size of a card too
+    state.isReady = true;
+    post({ method: "ui/notifications/initialized", params: {} });
+    keepPolling(false);
+  } catch (error) {
+    state.error = { code: "host", message: error.message };
+  }
+  paint();
+  if (typeof ResizeObserver === "function") new ResizeObserver(tellSize).observe(root);
+}
+
+function tellSize() {
+  if (state.view !== "card" || !state.isReady || state.isClosed) return;
+  const box = root.getBoundingClientRect();
+  const params = { height: Math.ceil(box.height), width: Math.ceil(box.width) };
+  if (state.size === JSON.stringify(params)) return;
+  state.size = JSON.stringify(params);
+  post({ method: "ui/notifications/size-changed", params });
+}
+
+// Reading
+
+/** What a tool gave, or null when as many calls go on as may. */
+async function callTool(name, args) {
+  if (running.size >= MAX_IN_FLIGHT || running.has(name)) return null;
+  running.add(name);
+  try {
+    return await request("tools/call", { name, arguments: args });
+  } finally {
+    running.delete(name);
+  }
+}
+
+function failureOf(result) {
+  const { structuredContent, content, isError } = result || {};
+  const { error, message } = structuredContent || {};
+  if (!error && !isError) return null;
+  const said = (content || []).find(({ type }) => type === "text");
+  return { code: String(error || "error"), message: String(message || (said && said.text) || "The server gave no reason.") };
+}
+
+/** The same repository as the last time. A redacted answer names no directory, so then that of the call counts. */
+function argsFor(...names) {
+  const redact = state.dash ? state.dash.redacted : state.args.redact;
+  const known = { cwd: state.where.cwd || state.args.cwd, base: state.where.base || state.args.base, redact: redact === true };
+  return Object.fromEntries(names.filter((name) => known[name]).map((name) => [name, known[name]]));
+}
+
+function takeDashboard(result) {
+  const data = (result && result.structuredContent) || {};
+  state.readAt = Date.now();
+  state.error = failureOf(result) || (data.dashboard ? null : { code: "no_result", message: "The answer holds no dashboard." });
+  if (state.error) return;
+  Object.assign(state, {
+    view: data.view || state.view, where: { cwd: data.cwd, base: data.base }, dash: data.dashboard, evidence: data.evidence || {}, failedFor: null,
+  });
+}
+
+async function readDashboard(isForced) {
+  if (!state.isReady || running.has("read_dashboard")) return;
+  const wanted = state.live && signature(state.live);
+  const reading = callTool("read_dashboard", { ...argsFor("cwd", "base", "redact"), ...(isForced ? { force: true } : {}) });
+  state.readAt = Date.now();
+  paint();
+  try {
+    takeDashboard(await reading);
+  } catch (error) {
+    state.error = { code: "host", message: error.message };
+  }
+  if (state.error) state.failedFor = wanted; // not once more for the same news: the fallback and the button try again
+  if (!state.timer) keepPolling(false);
+  paint();
+}
+
+async function readLive() {
+  if (running.has("read_live")) return;
+  const shown = () => JSON.stringify([runsNow(), state.liveError]);
+  const before = shown();
+  try {
+    const result = await callTool("read_live", argsFor("cwd", "redact"));
+    if (!result) return;
+    const { structuredContent: live } = result;
+    state.liveError = failureOf(result) || (live && live.runs ? null : { code: "no_result", message: "The answer holds no runs." });
+    if (!state.liveError) state.live = live;
+  } catch (error) {
+    state.liveError = { code: "host", message: error.message };
+  }
+  if (shown() !== before) paint();
+  if (!state.liveError && isNews()) readDashboard(false);
+}
+
+/** What tells one moment from another without asking git: the last receipt, the files that nobody can read, and how each run stands. */
+function signature({ newest_receipt_ns, corrupt_receipts, runs }) {
+  return JSON.stringify([newest_receipt_ns, corrupt_receipts, runs.map(({ run_id, state: how }) => `${run_id}:${how}`).sort()]);
+}
+
+/** Held against what the dashboard itself goes by, so one that was read a moment too early is read once more. */
+function isNews() {
+  const { dash, evidence, live } = state, now = signature(live);
+  const then = signature({ newest_receipt_ns: evidence.newest_receipt_ns, corrupt_receipts: dash.corrupt_receipts.length, runs: dash.live.runs });
+  return now !== then && now !== state.failedFor;
+}
+
+/** A card in the chat shows the moment in which it was asked for. Only the pane goes on looking, and only while somebody can see it. */
+const isPolling = () => state.view === "pane" && state.dash !== null && state.isReady && !state.isPaused && !state.isClosed && !document.hidden;
+
+function tick() {
+  if (!isPolling()) return;
+  if (Date.now() - state.readAt >= FALLBACK_MS) readDashboard(false);
+  readLive();
+}
+
+function keepPolling(isNow) {
+  clearInterval(state.timer);
+  state.timer = isPolling() ? setInterval(tick, POLL_MS) : 0;
+  if (isNow) tick();
+}
+
+// Words
+
+const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+const words = (name) => String(name).replaceAll("_", " ");
+const shortRef = (ref) => (ref ? ref.replace(/^refs\/(?:remotes|heads)\//, "") : "no target");
+const usd = (amount) => `$${amount.toFixed(2)}`;
+const rate = (part, all) => `${Math.floor((100 * part) / all + 1e-9)}%`; // rounded down, so that 100% means all; 100 * 0.29 is a bit less than 29
+const clock = (ns) => new Date(ns / 1e6).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const nameOf = (lane) => lane.branch || lane.path || lane.lane_id;
+
+function lasting(sec) {
+  if (sec === null || sec === undefined) return "unknown time";
+  if (sec < 60) return `${sec}s`;
+  return sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+}
+
+function gateRate({ gate_runs: all, gate_passed: passed }) {
+  if (all === undefined) return "unknown";
+  return all ? rate(passed, all) : "none";
+}
+
+// What is shown
+
+const runsNow = () => (state.live && state.live.generated_ns > state.dash.generated_ns ? state.live.runs : state.dash.live.runs);
+
+/** Why the dashboard does not show all that there is. */
+function gapsOf(dash) {
+  const left = dash.unscanned_branches;
+  return [
+    ...(dash.target.tip ? [] : ["No target branch was found, so nothing could be compared with it."]),
+    ...dash.corrupt_receipts.map((text) => `Unreadable receipt: ${text}`),
+    ...dash.lanes.filter((lane) => lane.error).map((lane) => `${nameOf(lane)} could not be examined (${lane.error}).`),
+    ...(left ? [`${plural(left, "more branch", "more branches")} without a worktree, not examined.`] : []),
+  ];
+}
+
+/** Every open finding once: a lane that stands on another one has its findings too. */
+function openFindings(dash) {
+  const found = new Map();
+  for (const lane of dash.lanes) {
+    for (const finding of lane.findings) {
+      const { lanes: others } = found.get(finding.uid) || { lanes: [] };
+      found.set(finding.uid, { finding, lanes: [...others, nameOf(lane)] });
+    }
+  }
+  return [...found.values()];
+}
+
+const isOn = (run, lane) => lane.runs.includes(run.run_id)
+  || (run.worktree_id ? run.worktree_id === lane.worktree_id : Boolean(run.branch) && run.branch === lane.branch);
+
+/** An element with a text, or with other elements, of which those that are not wanted may be false. */
+function el(tag, className, content) {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (Array.isArray(content)) node.replaceChildren(...content.filter(Boolean));
+  else node.textContent = String(content);
+  return node;
+}
+
+const badge = (text, tone = "") => el("span", `badge ${tone}`, text);
+const fact = (text, tone = "muted") => el("span", tone, text);
+const list = (className, items) => el("ul", className, items);
+
+function button(key, label, onClick, name = "") {
+  const node = el("button", "", label);
+  node.type = "button";
+  node.dataset.key = key;
+  if (name) node.setAttribute("aria-label", name);
+  node.addEventListener("click", onClick);
+  keyed.set(key, node);
+  return node;
+}
+
+function section(title, count, content) {
+  const node = el("section", "", [el("h2", "", [el("span", "", title), count !== null && el("span", "count", count)]), ...content]);
+  node.setAttribute("aria-label", title);
+  return node;
+}
+
+function banner({ code, message }) {
+  const node = el("div", "banner", [
+    el("p", "", [el("strong", "danger", words(code)), el("span", "", message)]),
+    button("retry", "Retry", () => { state.liveError = null; readDashboard(true); }),
+  ]);
+  node.setAttribute("role", "alert");
+  return node;
+}
+
+const completeness = (gaps) => (gaps.length ? badge(`INCOMPLETE: ${plural(gaps.length, "gap")}`, "warning") : badge("complete", "success"));
+
+function header() {
+  const { dash } = state;
+  return el("header", "top", [
+    el("div", "row", [
+      el("span", "brand", "CoFleet"), dash && completeness(gapsOf(dash)), el("span", "spacer", ""),
+      dash && button("pause", state.isPaused ? "Resume" : "Pause", togglePause, state.isPaused ? "Resume live updates" : "Pause live updates"),
+      button("refresh", running.has("read_dashboard") ? "Refreshing…" : "Refresh", () => readDashboard(true)),
+    ]),
+    dash && el("p", "where", [
+      el("span", "", dash.repo_id), fact(` → ${shortRef(dash.target.ref)}, as of ${clock(dash.generated_ns)}${state.isPaused ? ", paused" : ""}`),
+    ]),
+  ]);
+}
+
+function togglePause() {
+  state.isPaused = !state.isPaused;
+  keepPolling(true);
+  paint();
+}
+
+const findingLine = ({ finding, lanes = [] }) => el("li", "", [
+  badge(finding.severity, TONES.get(finding.severity)), el("span", "", ` ${finding.title || finding.uid}`),
+  finding.file && el("code", "muted", ` ${finding.file}:${finding.line}`),
+  fact(` ${[...lanes, `raised by ${finding.family}`].join(", ")}`),
+]);
+
+function decisionItem(decision, dash) {
+  const [title, tone] = DECISIONS.get(decision.kind) || [words(decision.kind), "warning"];
+  const lane = dash.lanes.find(({ lane_id }) => lane_id === decision.lane_id);
+  const details = decision.kind === "corrupt_receipt" ? dash.corrupt_receipts.map((text) => el("li", "", text))
+    : decision.kind === "escalate_human" && lane ? lane.findings.map((finding) => findingLine({ finding })) : [];
+  return el("li", "decision", [
+    el("div", "row", [
+      badge(title, tone), lane && el("h3", "", nameOf(lane)), !lane && decision.lane_id && el("h3", "", decision.lane_id),
+      decision.reason && fact(words(decision.reason)),
+    ]),
+    lane && lane.kind === "worktree" && lane.branch && el("p", "muted", lane.path),
+    el("p", "", decision.text),
+    details.length > 0 && list("lines", details),
+    decision.command && el("p", "", [el("code", "", `cofleet.py ${decision.command}`)]),
+  ]);
+}
+
+function decisions() {
+  const { dash } = state, isWhole = gapsOf(dash).length === 0;
+  const none = isWhole ? "Nothing waits for you." : "Nothing waits for you in what could be examined. The gaps are listed below.";
+  const items = dash.decisions.map((decision) => decisionItem(decision, dash));
+  return section("Decisions", items.length, [items.length ? list("list", items) : el("p", "empty", none)]);
+}
+
+function runRow(run) {
+  const isStalled = run.state === "stalled", isSilent = isStalled || run.state === "quiet";
+  return el("li", "row", [
+    el("span", "grow", [words(run.kind), run.gate_id, run.backend, run.mode].filter(Boolean).join(", ")),
+    badge(isStalled ? "STALLED?" : words(run.state), TONES.get(run.state)),
+    fact(`for ${lasting(run.elapsed_sec)}`),
+    run.quiet_sec !== null && fact(`silent ${lasting(run.quiet_sec)}`, isSilent ? "warning" : "muted"),
+  ]);
+}
+
+function stepChip(step) {
+  const about = [step.reviewer, step.mode, step.reason, step.optional && "optional"].filter(Boolean).map(words).join(", ");
+  const node = el("li", step.optional ? "chip muted" : "chip", words(step.action) + (about ? ` (${about})` : ""));
+  if (step.why) node.title = step.why;
+  return node;
+}
+
+function laneCard(lane, runs) {
+  const { dash, pins } = state, name = nameOf(lane), isPinned = pins.has(lane.lane_id);
+  const pr = dash.unmerged_shipped.filter((one) => (lane.branch ? one.branch === lane.branch : one.head_sha === lane.head_sha)).pop();
+  const held = (lane.holds || []).map(({ code }) => words(code)).join(", ");
+  const holds = lane.holds === null ? "holds unknown" : held && `held by: ${held}`; // null is not the same as none
+  const pin = () => { if (!pins.delete(lane.lane_id)) pins.add(lane.lane_id); paint(); };
+  return el("li", isPinned ? "lane pinned" : "lane", [
+    el("div", "row", [
+      el("h3", "grow", name), pr && badge(`PR #${pr.pr_number}`, "info"),
+      button(`pin:${lane.lane_id}`, isPinned ? "Unpin" : "Pin", pin, `${isPinned ? "Unpin" : "Pin"} ${name}`),
+    ]),
+    el("div", "row", [
+      badge(words(lane.stage), TONES.get(lane.stage)),
+      badge(lane.risk ? `${lane.risk} risk` : "risk unknown", lane.risk === "routine" ? "" : "warning"),
+      lane.dirty && badge("uncommitted changes", "warning"), lane.error && badge(words(lane.error), "danger"),
+      lane.kind === "branch" && badge("no worktree"),
+    ]),
+    el("div", "facts", [
+      fact(`${lane.ahead} ahead`), fact(holds || "no holds", holds ? "warning" : "muted"),
+      fact(plural(lane.findings.length, "open blocker"), lane.findings.length ? "danger" : "muted"),
+      fact(`rework ${lane.blocking_trees}/${lane.rework_limit}`, lane.blocking_trees ? "warning" : "muted"),
+    ]),
+    lane.next_actions.length > 0 && list("row", lane.next_actions.map(stepChip)),
+    runs.length > 0 && list("runs", runs.map(runRow)),
+  ]);
+}
+
+function lanes() {
+  const { dash, pins } = state, rows = runsNow(), taken = new Set();
+  const sorted = [...dash.lanes].sort((a, b) => pins.has(b.lane_id) - pins.has(a.lane_id));
+  const cards = sorted.map((lane) => {
+    const own = rows.filter((run) => isOn(run, lane));
+    own.forEach(({ run_id }) => taken.add(run_id));
+    return laneCard(lane, own);
+  });
+  const others = rows.filter(({ run_id }) => !taken.has(run_id));
+  return section("Lanes", cards.length, [
+    cards.length ? list("list", cards) : el("p", "empty", "No worktree or open branch was found."),
+    others.length > 0 && el("div", "part", [el("h3", "", "Runs of no lane here"), list("runs", others.map(runRow))]),
+  ]);
+}
+
+function numbers() {
+  const { dash, evidence } = state, { spend, delivery } = dash, atLeast = spend.is_lower_bound ? "at least " : "";
+  const { gate_runs: all, gate_passed: passed, gate_ms_p50: p50, gate_ms_p95: p95 } = evidence;
+  const time = (ms) => lasting(Math.round(ms / 1000)), green = delivery.first_push_green_rate;
+  const rows = [
+    ["Gate pass rate", all ? `${gateRate(evidence)} (${passed} of ${all} runs)` : gateRate(evidence)],
+    ["Gate duration, p50 and p95", p50 === null || p50 === undefined ? "unknown" : `${time(p50)}, ${time(p95)}`],
+    ["Waivers", evidence.waivers === undefined ? "unknown" : evidence.waivers],
+    ["Most blocking trees in a lane", Math.max(0, ...dash.lanes.map((lane) => lane.blocking_trees))],
+    ["Confirmed spend", atLeast + usd(spend.total_usd - spend.estimated_partial_usd)],
+    ["Estimated spend", usd(spend.estimated_partial_usd)],
+    ["Unpriced runs", spend.uncosted_runs + spend.lost_runs],
+    ["PRs shipped and merged", `${delivery.shipped_prs}, ${delivery.merged_prs}`],
+    ["First push green", green === null ? "unknown" : rate(green, 1)],
+  ];
+  return el("dl", "numbers", rows.flatMap(([name, value]) => [el("dt", "", name), el("dd", "", value)]));
+}
+
+function health() {
+  const { dash } = state, open = openFindings(dash), gaps = gapsOf(dash), warnings = dash.health.anomalies;
+  const part = (title, items) => items.length > 0 && el("div", "part", [el("h3", "", title), list("lines", items)]);
+  return section("Evidence and health", null, [
+    numbers(),
+    part(`Open blocking findings (${open.length})`, open.map(findingLine)),
+    part("Warnings", warnings.map((one) => el("li", "", [
+      badge(one.severity, one.severity === "critical" ? "danger" : "warning"), el("span", "", ` ${one.message || words(one.code)}`),
+    ]))),
+    part(`Gaps (${gaps.length})`, gaps.map((text) => el("li", "", text))),
+  ]);
+}
+
+function card() {
+  const { dash, error, evidence } = state;
+  if (error) return [banner(error)];
+  if (!dash) return [el("p", "empty", "Reading the repository…")];
+  const waiting = dash.decisions.length, active = runsNow().filter((run) => run.state !== "crashed").length, open = openFindings(dash).length;
+  const stat = (value, label, tone = "") => el("div", "", [el("strong", tone, value), el("span", "muted", label)]);
+  return [
+    el("div", "row", [
+      el("span", "brand", "CoFleet"), el("p", "where muted", `${dash.repo_id}, ${clock(dash.generated_ns)}`), completeness(gapsOf(dash)),
+    ]),
+    el("div", "stats", [
+      stat(waiting, waiting === 1 ? "decision" : "decisions", waiting ? "warning" : ""), stat(active, active === 1 ? "active run" : "active runs"),
+      stat(dash.lanes.length, dash.lanes.length === 1 ? "lane" : "lanes"), stat(open, open === 1 ? "open blocker" : "open blockers", open ? "danger" : ""),
+      stat(gateRate(evidence), evidence.gate_runs === 0 ? "gates run" : "gates passed"),
+    ]),
+  ];
+}
+
+function pane() {
+  const { dash } = state, failure = state.error || state.liveError;
+  const body = dash ? [decisions(), lanes(), health()] : [!failure && el("p", "empty part", "Reading the repository…")];
+  return [header(), failure && banner(failure), ...body].filter(Boolean);
+}
+
+function paint() {
+  const { dataset } = document.activeElement || {};
+  const focused = dataset && dataset.key;
+  keyed.clear();
+  root.className = state.view;
+  root.replaceChildren(...(state.view === "card" ? card() : pane()));
+  if (keyed.has(focused)) keyed.get(focused).focus({ preventScroll: true });
+  tellSize();
+}
+
+start();
+</script>
+</body>
+</html>

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
@@ -26,7 +27,7 @@ const MODULES = {
   "ship.py": [5, 570], "retro.py": [5, 678], "status.py": [5, 360],
   "dashboard.py": [6, 430],
   "ship_cli.py": [7, 200],
-  "cli.py": [8, 356],
+  "cli.py": [8, 356], "mcp_app.py": [8, 320],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -104,7 +105,7 @@ const STDLIB = new Set(("__future__ argparse base64 contextlib dataclasses fcntl
 
 describe("cofleet: its files", () => {
   test("no bytecode is written: the first line of the entry and of the package says so", () => {
-    for (const rel of ["cli/cofleet.py", "cli/cofleet/__init__.py"]) assert.equal(read(rel).split("\n")[0], FIRST_LINE, rel);
+    for (const rel of ["cli/cofleet.py", "cli/mcp_server.py", "cli/cofleet/__init__.py"]) assert.equal(read(rel).split("\n")[0], FIRST_LINE, rel);
     for (const rel of Object.keys(MODULES)) {
       assert.equal(read(`cli/cofleet/${rel}`).split("\n")[0], "from __future__ import annotations", rel);
     }
@@ -116,6 +117,7 @@ describe("cofleet: its files", () => {
     assert.deepEqual(Object.entries(MODULES).map(([name, [, ceiling]]) => [name, linesOf(read(`cli/cofleet/${name}`)), ceiling])
       .filter(([, lines, ceiling]) => lines > ceiling), [], "[file, lines, ceiling]");
     assert.ok(linesOf(read("cli/cofleet.py")) <= 12);
+    assert.ok(linesOf(read("cli/mcp_server.py")) <= 15);
     assert.ok(linesOf(read("cli/cofleet/__init__.py")) <= 3);
     assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 25);
   });
@@ -297,6 +299,343 @@ describe("cofleet: its files", () => {
         if (span.startsWith("--") || commands.includes(span.split(" ")[0])) check(rel, span, FOREIGN_FLAGS);
       }
     }
+  });
+});
+
+/** The page of the dashboard without a browser: as much of a DOM as it uses, a clock that only the test moves, and the test as its host. */
+const openPage = () => {
+  const [, script] = read("cli/ui/dashboard.html").match(/<script>\n([^]*?)<\/script>/);
+  const posted = [], listeners = {}, timers = new Map(), clock = { now: 1_000_000, id: 1 };
+  class Element {
+    constructor(tag) {
+      const variables = {};
+      const style = { setProperty: (name, value) => { variables[name] = value; }, removeProperty: (name) => { delete variables[name]; } };
+      Object.assign(this, { tag, className: "", kids: [], text: "", dataset: {}, attributes: {}, on: {}, variables, style });
+    }
+    set textContent(text) { Object.assign(this, { kids: [], text }); }
+    replaceChildren(...kids) {
+      for (const kid of kids) assert.ok(kid instanceof Element, "a text goes in by textContent alone");
+      Object.assign(this, { kids, text: "" });
+    }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    addEventListener(name, listener) { this.on[name] = listener; }
+    getBoundingClientRect() { return { width: 480.4, height: 96.2 }; }
+    focus() { document.activeElement = this; }
+  }
+  const root = new Element("main");
+  const document = {
+    hidden: false, activeElement: null, documentElement: new Element("html"), getElementById: () => root,
+    createElement: (tag) => new Element(tag), addEventListener: (name, listener) => { listeners[name] = listener; },
+  };
+  const parent = {
+    postMessage: (message) => {
+      assert.ok(listeners.message, "it listens before it speaks");
+      posted.push(JSON.parse(JSON.stringify(message)));
+    },
+  };
+  const window = { parent, addEventListener: (name, listener) => { listeners[name] = listener; } };
+  const later = (isRepeated) => (callback, ms) => {
+    timers.set(clock.id, { at: clock.now + ms, callback, every: isRepeated ? ms : 0 });
+    return clock.id++;
+  };
+  const clear = (id) => timers.delete(id);
+  class Time extends Date { static now() { return clock.now; } }
+  vm.runInContext(script, vm.createContext({
+    window, document, Date: Time, setTimeout: later(false), setInterval: later(true), clearTimeout: clear, clearInterval: clear,
+  }));
+
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  const within = (node) => [node, ...node.kids.flatMap(within)];
+  const textOf = (node) => within(node).filter(({ kids }) => !kids.length).map(({ text }) => text).join(" ").replace(/\s+/g, " ").trim();
+  const button = (key) => within(root).find(({ dataset }) => dataset.key === key);
+  const send = async (message, source = parent) => {
+    listeners.message({ source, data: { jsonrpc: "2.0", ...message } });
+    await settled();
+  };
+  return {
+    document, send, button, textOf, text: () => textOf(root), take: () => posted.splice(0), reply: (id, result) => send({ id, result }),
+    find: (name) => within(root).filter(({ className }) => className.split(" ").includes(name)),
+    press: async (key) => { button(key).on.click(); await settled(); },
+    see: async (isSeen) => { document.hidden = !isSeen; listeners.visibilitychange(); await settled(); },
+    pass: async (ms) => {
+      const end = clock.now + ms;
+      for (;;) {
+        const [due] = [...timers].filter(([, { at }]) => at <= end).sort(([, a], [, b]) => a.at - b.at);
+        if (!due) break;
+        const [id, timer] = due;
+        clock.now = timer.at;
+        if (timer.every) timer.at += timer.every;
+        else timers.delete(id);
+        timer.callback();
+        await settled();
+      }
+      clock.now = end;
+    },
+  };
+};
+
+describe("cofleet: its dashboard in Antigravity", () => {
+  const REPO = "git.example.com/team/app";
+  const run = (run_id, more) => ({
+    run_id, kind: "review", state: "running", backend: "claude", mode: "blind", gate_id: null, branch: null, worktree_id: null, elapsed_sec: 65, quiet_sec: 5, ...more,
+  });
+  const lane = (name, more) => ({
+    lane_id: `wt:${name}`, kind: "worktree", branch: `feat/${name}`, path: `/w/${name}`, worktree_id: name, head_sha: name, stage: "review", risk: "routine",
+    dirty: false, ahead: 1, holds: [], error: null, blocking_trees: 0, rework_limit: 4, findings: [], next_actions: [], runs: [], ...more,
+  });
+  const board = (more) => ({
+    schema: "cofleet/dashboard-v1", generated_ns: 1e18, redacted: false, repo_id: REPO, target: { ref: "refs/remotes/origin/main", tip: "f00" },
+    lanes: [lane("a"), lane("b")], unscanned_branches: 0, live: { runs: [] }, main_broken: [], unmerged_shipped: [], overlaps: [], uncompared: [], corrupt_receipts: [],
+    delivery: { shipped_prs: 5, merged_prs: 4, first_push_green_rate: 0.29 }, health: { anomalies: [], corrupt_receipts: 0, is_lower_bound: false },
+    spend: { total_usd: 4, estimated_partial_usd: 0.5, uncosted_runs: 1, lost_runs: 2, is_lower_bound: true }, decisions: [], ...more,
+  });
+  const evidence = { gate_runs: 4, gate_passed: 3, gate_ms_p50: 1600, gate_ms_p95: 65000, waivers: 1, newest_receipt_ns: 7 };
+  const answer = (more, facts, where = { view: "pane", cwd: "/w/a", base: null }) => ({
+    content: [], structuredContent: { ...where, dashboard: board(more), evidence: { ...evidence, ...facts } },
+  });
+  const failure = { isError: true, content: [], structuredContent: { error: "usage", message: "/w/a is in no worktree" } };
+
+  /** The page after its host has given it what a tool said. */
+  const openWith = async (result, { input = {}, hostContext = {} } = {}) => {
+    const page = openPage();
+    await page.reply(page.take()[0].id, { hostContext });
+    await page.send({ method: "ui/notifications/tool-input", params: { arguments: input } });
+    await page.send({ method: "ui/notifications/tool-result", params: result });
+    assert.equal(page.take()[0].method, "ui/notifications/initialized");
+    return page;
+  };
+  /** Somebody whose state has a finding, a PR, a stalled run and a question. */
+  const busy = {
+    lanes: [
+      lane("a", {
+        stage: "rework", dirty: true, blocking_trees: 1, runs: ["g-1"], holds: [{ code: "open_blocking", text: "1 finding" }],
+        findings: [{ uid: "f-1", severity: "high", file: "src/a.py", line: 3, title: "It breaks", family: "claude" }], next_actions: [{ action: "fix_findings" }],
+      }),
+      lane("b", { risk: "high", next_actions: [{ action: "run_review", reviewer: "codex", mode: "blind" }] }),
+    ],
+    live: { runs: [
+      run("g-1", { kind: "gate", gate_id: "unit", backend: null, mode: null }),
+      run("s-1", { state: "stalled", branch: "feat/b", elapsed_sec: 1200, quiet_sec: 960 }),
+    ] },
+    unmerged_shipped: [{ pr_number: 42, branch: "feat/a", head_sha: "a" }],
+    decisions: [{ priority: 4, kind: "escalate_human", lane_id: "wt:a", text: "The limit is reached", reason: "rework_cap" }],
+  };
+
+  test("the host starts one server, which reads alone", () => {
+    assert.deepEqual(JSON.parse(read("mcp_config.json")), {
+      mcpServers: { dashboard: { command: "python3", args: ["-B", "-I", "-S", "-u", "${PLUGIN_ROOT}/cli/mcp_server.py"] } },
+    });
+    assert.doesNotMatch(read("cli/cofleet/mcp_app.py"), /durable_write|private_dir|\.append\("|\.locked\(|\.admit\(|\.begin\(|open\((?!UI_PATH, "rb"\))/);
+  });
+
+  test("the page is one file that loads nothing, and no text in it becomes markup", () => {
+    const page = read("cli/ui/dashboard.html");
+    assert.ok(linesOf(page) <= 750, `${linesOf(page)} lines`);
+    for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "http://", "https://"]) {
+      assert.ok(!page.includes(banned), banned);
+    }
+    assert.doesNotMatch(page, /\ssrc=|<link|@import|url\(/);
+  });
+
+  test("the page greets its host, answers it and takes its theme", async () => {
+    const page = openPage();
+    const [hello, ...more] = page.take();
+    assert.deepEqual([hello.jsonrpc, hello.method, more], ["2.0", "ui/initialize", []]);
+    assert.deepEqual(hello.params, { appInfo: { name: "CoFleet", version: "1.0.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    await page.reply(hello.id, { protocolVersion: "2026-01-26", hostContext: { theme: "light", styles: { variables: { "--color-text-primary": "#111111" } } } });
+    assert.deepEqual(page.take(), [{ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }]);
+    const { dataset, variables } = page.document.documentElement;
+    assert.deepEqual([dataset.theme, variables], ["light", { "--color-text-primary": "#111111" }]);
+
+    await page.send({ id: "p-1", method: "ping" });
+    assert.deepEqual(page.take(), [{ jsonrpc: "2.0", id: "p-1", result: {} }]);
+    await page.send({ id: 7, method: "ui/unknown" });
+    assert.equal(page.take()[0].error.code, -32601);
+    await page.send({ id: 8, method: "ping" }, {});
+    assert.deepEqual(page.take(), [], "nobody but the host is heard");
+
+    const change = { theme: "dark", styles: { variables: { "--color-text-primary": "#eeeeee", "--color-border-primary": "#333333", color: "red" } } };
+    await page.send({ method: "ui/notifications/host-context-changed", params: change });
+    assert.deepEqual([dataset.theme, variables], ["dark", { "--color-text-primary": "#eeeeee", "--color-border-primary": "#333333" }]);
+  });
+
+  test("the pane shows what waits, then the lanes, then the evidence", async () => {
+    const page = await openWith(answer(busy));
+    const text = page.text();
+    for (const part of [
+      /^CoFleet complete Pause Refresh git\.example\.com\/team\/app → origin\/main, as of /,
+      /Decisions 1 Needs your decision feat\/a rework cap \/w\/a The limit is reached high It breaks src\/a\.py:3 raised by claude /,
+      /Lanes 2 feat\/a PR #42 Pin rework routine risk uncommitted changes 1 ahead held by: open blocking 1 open blocker rework 1\/4 fix findings gate, unit running for 1m 5s silent 5s /,
+      /feat\/b Pin review high risk 1 ahead no holds 0 open blockers rework 0\/4 run review \(codex, blind\) review, claude, blind STALLED\? for 20m 0s silent 16m 0s /,
+      /Gate pass rate 75% \(3 of 4 runs\) Gate duration, p50 and p95 2s, 1m 5s Waivers 1 Most blocking trees in a lane 1 /,
+      /Confirmed spend at least \$3\.50 Estimated spend \$0\.50 Unpriced runs 3 PRs shipped and merged 5, 4 First push green 29% /,
+      /Open blocking findings \(1\) high It breaks src\/a\.py:3 feat\/a, raised by claude$/,
+    ]) assert.match(text, part);
+
+    const names = () => page.find("lane").map((one) => page.textOf(one).split(" ")[0]);
+    assert.deepEqual(names(), ["feat/a", "feat/b"]);
+    page.button("pin:wt:b").focus();
+    await page.press("pin:wt:b");
+    assert.deepEqual([names(), page.textOf(page.document.activeElement)], [["feat/b", "feat/a"], "Unpin"], "it comes first, and the focus stays");
+    await page.press("pin:wt:b");
+    assert.deepEqual(names(), ["feat/a", "feat/b"]);
+  });
+
+  test("the pane never passes a part off as the whole", async () => {
+    const page = await openWith(answer({
+      target: { ref: null, tip: "" }, lanes: [lane("a", { error: "internal", holds: null, risk: null, stage: "unknown" })], unscanned_branches: 3,
+      corrupt_receipts: ["x.json: its digest does not fit"],
+    }, { gate_runs: 0, gate_passed: 0, gate_ms_p50: null, gate_ms_p95: null }));
+    for (const part of [/^CoFleet INCOMPLETE: 4 gaps /, /Nothing waits for you in what could be examined/, /holds unknown/, /risk unknown/, /Gate pass rate none Gate duration, p50 and p95 unknown/,
+      /Gaps \(4\) No target branch was found.* Unreadable receipt: x\.json.* feat\/a could not be examined \(internal\)\. 3 more branches without a worktree, not examined\.$/]) {
+      assert.match(page.text(), part);
+    }
+    assert.match((await openWith(answer())).text(), /Decisions 0 Nothing waits for you\. Lanes 2 /);
+  });
+
+  test("the card is small, says its size once, and does not go on asking", async () => {
+    const page = await openWith(answer(busy, {}, { view: "card", cwd: "/w/a", base: null }));
+    assert.match(page.text(), /^CoFleet git\.example\.com\/team\/app, .* complete 1 decision 2 active runs 2 lanes 1 open blocker 75% gates passed$/);
+    await page.send({ method: "ui/notifications/host-context-changed", params: { theme: "dark" } });
+    await page.pass(300_000);
+    assert.deepEqual(page.take(), [], "one is there for every time that somebody asked");
+
+    const fresh = openPage();
+    await fresh.reply(fresh.take()[0].id, { hostContext: { toolInfo: { tool: { name: "show_summary" } } } });
+    const sizes = fresh.take().filter(({ method }) => method === "ui/notifications/size-changed");
+    assert.deepEqual(sizes, [{ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height: 97, width: 481 } }]);
+    await fresh.send({ method: "ui/notifications/tool-result", params: failure });
+    assert.match(fresh.text(), /^usage \/w\/a is in no worktree Retry$/);
+  });
+
+  test("an error is told, and can be tried again", async () => {
+    const page = await openWith(failure, { input: { cwd: "/w/a" } });
+    assert.match(page.text(), /usage \/w\/a is in no worktree Retry$/);
+    await page.pass(60_000);
+    assert.deepEqual(page.take(), [], "there is nothing yet that could be kept up to date");
+    await page.press("retry");
+    const [{ id, params }] = page.take();
+    assert.deepEqual(params, { name: "read_dashboard", arguments: { cwd: "/w/a", force: true } });
+    await page.reply(id, answer({}, {}, { cwd: "/w/a", base: null }));
+    assert.match(page.text(), /Lanes 2 /);
+    assert.equal(page.button("retry"), undefined);
+    await page.pass(5000);
+    assert.equal(page.take()[0].params.name, "read_live");
+  });
+
+  describe("how it is kept up to date", () => {
+    const calls = (page) => page.take().map(({ id, method, params }) => {
+      assert.equal(method, "tools/call");
+      return { id, name: params.name, given: params.arguments };
+    });
+    const named = (page) => calls(page).map(({ name }) => name);
+    const live = (more) => ({ content: [], structuredContent: { generated_ns: 2e18, runs: [], corrupt_receipts: 0, newest_receipt_ns: 7, ...more } });
+    /** Five seconds go by, and the look at the runs gives this. What the page does then is left for the test. */
+    const look = async (page, more) => {
+      await page.pass(5000);
+      const [{ id, name, given }, ...others] = calls(page);
+      assert.deepEqual([name, given, others], ["read_live", { cwd: "/w/a" }, []]);
+      await page.reply(id, live(more));
+    };
+
+    test("git is asked only when something is new", async () => {
+      const page = await openWith(answer());
+      await page.pass(4999);
+      assert.deepEqual(named(page), []);
+      await page.pass(1);
+      const [{ id, name }] = calls(page);
+      assert.equal(name, "read_live");
+      await page.reply(id, live());
+      assert.deepEqual(named(page), []);
+
+      for (const [news, more, facts] of [
+        [{ newest_receipt_ns: 8 }, {}, { newest_receipt_ns: 8 }],
+        [{ corrupt_receipts: 1 }, { corrupt_receipts: ["x.json"] }, {}],
+        [{ runs: [run("s-1")] }, { live: { runs: [run("s-1")] } }, {}],
+        [{ runs: [run("s-1", { state: "stalled" })] }, { live: { runs: [run("s-1", { state: "stalled" })] } }, {}],
+      ]) {
+        await look(page, news);
+        const [asked, ...others] = calls(page);
+        assert.deepEqual([asked.name, asked.given, others], ["read_dashboard", { cwd: "/w/a" }, []], JSON.stringify(news));
+        await page.reply(asked.id, answer(more, facts, { cwd: "/w/a", base: null }));
+        await look(page, news);
+        assert.deepEqual(named(page), [], "that is known by now");
+      }
+
+      await look(page, { newest_receipt_ns: 9 });
+      await page.reply(calls(page)[0].id, answer());
+      await look(page, { newest_receipt_ns: 9 });
+      const [again] = calls(page);
+      assert.equal(again.name, "read_dashboard", "the last one was from before the news");
+      await page.reply(again.id, failure);
+      assert.match(page.text(), /usage \/w\/a is in no worktree Retry .*Lanes 2 /, "what was known before stays");
+      await look(page, { newest_receipt_ns: 9 });
+      assert.deepEqual(named(page), [], "one that fails is not repeated for the same news");
+    });
+
+    test("two calls go on at the same time, and no more", async () => {
+      const page = await openWith(answer());
+      await look(page, { newest_receipt_ns: 8 });
+      const [slow] = calls(page);
+      await page.pass(5000);
+      const [second, ...others] = calls(page);
+      assert.deepEqual([slow.name, second.name, others], ["read_dashboard", "read_live", []]);
+      await page.pass(150_000);
+      await page.press("refresh");
+      assert.deepEqual(named(page), []);
+      await page.reply(second.id, live({ newest_receipt_ns: 8 }));
+      assert.deepEqual(named(page), [], "the one that goes on is waited for");
+      await page.reply(slow.id, answer({}, { newest_receipt_ns: 8 }));
+      await look(page, { newest_receipt_ns: 8 });
+      assert.deepEqual(named(page), []);
+    });
+
+    test("without any news it is read every two minutes", async () => {
+      const page = await openWith(answer());
+      for (let count = 1; count < 24; count++) {
+        await look(page);
+        assert.deepEqual(named(page), [], `after ${count * 5} seconds`);
+      }
+      await page.pass(5000);
+      assert.deepEqual(named(page), ["read_dashboard", "read_live"]);
+    });
+
+    test("nobody is asked while nobody looks, and the user may stop it and ask by hand", async () => {
+      const page = await openWith(answer());
+      await page.see(false);
+      await page.pass(60_000);
+      assert.deepEqual(named(page), []);
+      await page.see(true);
+      const [{ id, name }] = calls(page);
+      assert.equal(name, "read_live", "at once");
+      await page.reply(id, live());
+
+      await page.press("pause");
+      assert.match(page.text(), /^CoFleet complete Resume Refresh .*, paused /);
+      await page.pass(60_000);
+      assert.deepEqual(named(page), []);
+      await page.press("refresh");
+      assert.match(page.text(), /^CoFleet complete Resume Refreshing… /);
+      await page.press("refresh");
+      const [asked, ...others] = calls(page);
+      assert.deepEqual([asked.name, asked.given, others], ["read_dashboard", { cwd: "/w/a", force: true }, []]);
+      await page.reply(asked.id, answer());
+      await page.press("pause");
+      assert.deepEqual(named(page), ["read_live"]);
+
+      await page.send({ id: 1, method: "ui/resource-teardown" });
+      assert.deepEqual(page.take(), [{ jsonrpc: "2.0", id: 1, result: {} }]);
+      await page.pass(150_000);
+      assert.deepEqual(page.take(), []);
+    });
+
+    test("what was hidden stays so in every later call", async () => {
+      const page = await openWith(answer({ redacted: true }, {}, { view: "pane", cwd: null, base: null }), { input: { cwd: "/w/a", base: "next", redact: true } });
+      await page.pass(5000);
+      assert.deepEqual(calls(page)[0].given, { cwd: "/w/a", redact: true });
+      await page.press("refresh");
+      assert.deepEqual(calls(page)[0].given, { cwd: "/w/a", base: "next", redact: true, force: true });
+    });
   });
 });
 

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dashboard": {
+      "command": "python3",
+      "args": ["-B", "-I", "-S", "-u", "${PLUGIN_ROOT}/cli/mcp_server.py"]
+    }
+  }
+}

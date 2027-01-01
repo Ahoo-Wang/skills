@@ -24,6 +24,10 @@ sandboxing, and repository access. No setup and no consent is asked for:
 consent that the user once revoked in `~/.local/state/cofleet` stays revoked.
 As a clean-break rename, `cofleet` does not read, migrate, lock against, or
 fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
+The MCP server of CoFleet (`cli/mcp_server.py`, `cli/cofleet/mcp_app.py`) is
+strictly read-only: it serves the dashboard UI and reads receipts and git state,
+and never changes a file of a repository, writes state or a receipt, or invokes a
+model backend.
 `cofleet` owns its six delivery-quality pillars:
 
 1. **Core powerhouse + complexity routing:** **Claude Opus 5.6 `xhigh` + Codex
