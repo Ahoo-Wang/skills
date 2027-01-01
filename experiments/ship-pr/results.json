@@ -68,5 +68,12 @@
     "change": "owner",
     "why": "Remove global_active_runs >= 4 from the retro --strict operational alert list in ship-pr/SKILL.md now that heavy gates serialize via host-wide OS flock slots and model concurrency is governed by quota headroom. Rule removed on purpose: alerting in retro --strict when global_active_runs >= 4.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/85"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "943868741121",
+    "change": "owner",
+    "why": "Document per-repo gate_fail_rate (> 30% for n >= 5) and gate_spawn_failed anomalies, stages.gate fail_rate and failed_duration_ms metrics, and --redact hashing of global gate_fail_rate repository names in ship-pr/SKILL.md. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/89"
   }
 ]

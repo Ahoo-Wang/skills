@@ -13,7 +13,7 @@ from cofleet import base, receipts
 from cofleet.base import CLI_DIR, SwarmError, say
 from cofleet.forge import DeliveryError
 from cofleet.policy import WAIVABLE, Lineage, Situation, bound_gap, gaps_by_vote, waivable, waived_gates
-from cofleet.receipts import Store
+from cofleet.receipts import Store, is_legacy_medium_only
 
 TTY_SECONDS = 120.0
 TTY = "/dev/tty"
@@ -91,7 +91,8 @@ def _check_votes(situation: Situation, votes: list) -> None:
             raise SwarmError("usage", "coverage_gap takes --review with the id of each approval whose gaps the user was shown; now: %s" % ", ".join(now))
         return
     unknown = set(votes) - {r["id"] for r in line.reviews if line.same_tree(r)
-                            and (r["body"]["outcome"] == "approved" or line.is_cleared(r) or line.is_waived_clear(r)) and line.open_gaps(r)}
+                            and (r["body"]["outcome"] == "approved" or line.is_cleared(r) or line.is_waived_clear(r) or is_legacy_medium_only(r))
+                            and line.open_gaps(r)}
     if unknown:
         raise SwarmError("usage", "no approval of this very tree with an open gap: %s; now: %s" % (", ".join(sorted(unknown)), ", ".join(now)))
     _refuse_news(["%s (%s)" % ("; ".join(gaps), name) for name, gaps in now.items() if name not in votes])

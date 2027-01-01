@@ -73,6 +73,10 @@ change has no say in it: a test command that only `HEAD` has is not found.
 | `build.gradle`, `build.gradle.kts`, `settings.gradle` or `settings.gradle.kts` | `gradle-test` | `./gradlew test`, or `gradle test` without a `gradlew` that can be started |
 | `pom.xml` | `maven-test` | `./mvnw test`, or `mvn test` without an `mvnw` that can be started |
 
+- Auto-discovered (`auto`) gates are **advisory** (non-blocking in `verify` and `ship`, surfaced as `auto_gate_advisory` notes)
+  so zero-config repositories never stall or force waivers on guessed full-repo test commands; run them explicitly with
+  `cofleet.py gate` or `gate --id <name>` whenever useful, or declare explicit gates in target-branch `.cofleet.json` (`repo`)
+  to make them hard holds.
 - Each language-specific discovered gate carries coarse language and build/lockfile `paths` (only `make-test` stays unscoped),
   so pure Kotlin changes skip `node-test`, pure TypeScript changes skip `gradle-test`, and config-only changes skip both. `verify`
   notes `gates_discovered: …` and shows it as `auto`. When more than one line fits, each of them is a gate, but for the `Makefile`,

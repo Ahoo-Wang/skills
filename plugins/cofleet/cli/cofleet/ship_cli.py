@@ -48,7 +48,7 @@ def configure_parsers(parsers: dict) -> None:
     ret("--strict", action="store_true", help="exit 20 if any safety or operational anomaly is detected")
     ret("--compare-versions", nargs=2, metavar=("OLD", "NEW"), help="compare two cli_version cohorts side-by-side")
     ret("--include-local", action="store_true", help="include originless/* and local/* temporary stores")
-    ret("--redact", action="store_true", help="hash the repositories of sync.open_prs and hide its texts and paths for safe patrol output")
+    ret("--redact", action="store_true", help="hash repository and gate identifiers in sync.open_prs and gate alerts for safe patrol output")
 
 
 def _place() -> tuple:
@@ -173,7 +173,7 @@ def _cmd_retro(args) -> tuple:
     opts = retro.RetroOptions(
         all_repos=args.all_repos, since_days=args.since, sync=args.sync, strict=args.strict,
         compare_versions=tuple(args.compare_versions) if args.compare_versions else None,
-        include_local=args.include_local,
+        include_local=args.include_local, redact=args.redact,
     )
     report = retro.evaluate(os.getcwd(), settings, opts)
     if args.redact and report["sync"]:

@@ -106,12 +106,21 @@ def _marks(subject: dict) -> set:
 
 
 def blocking(receipt: dict) -> list:
-    """[(uid, finding)] of what blocks in a review; nothing for any other receipt."""
+    """[(uid, finding)] of what blocks in a review (critical/high only, including legacy receipts); nothing for any other receipt."""
     if receipt["kind"] != "review":
         return []
     named = {finding["id"]: finding for finding in (receipt["body"]["report"] or {}).get("findings", ())}
-    return [(entry["uid"], named.get(entry["id"], {"file": "", "title": entry["id"], "line": 0, "severity": "high"}))
-            for entry in receipt["body"]["finding_index"] if entry["blocking"]]
+    return [(entry["uid"], finding)
+            for entry in receipt["body"]["finding_index"]
+            for finding in (named.get(entry["id"], {"file": "", "title": entry["id"], "line": 0, "severity": "high"}),)
+            if entry["blocking"] and finding.get("severity") in SERIOUS]
+
+
+def is_legacy_medium_only(receipt: dict) -> bool:
+    """Whether a legacy changes_requested review had indexed blocking entries that were all medium (now advisory)."""
+    if receipt["kind"] != "review" or receipt["body"]["outcome"] != "changes_requested":
+        return False
+    return any(entry["blocking"] for entry in receipt["body"]["finding_index"]) and not blocking(receipt)
 
 
 def _plain(path: str) -> str:

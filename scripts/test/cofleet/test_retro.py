@@ -134,9 +134,9 @@ def _impl_receipt(store, *, session_id="s1", cost=1.0, outcome_val="ok", scope_v
     }, created_ns=ts, cli_version=cli_version)
 
 
-def _gate_receipt(store, subj, outcome_val="passed", *, duration_ms=1000, created_ns=None):
+def _gate_receipt(store, subj, outcome_val="passed", *, gate_id="unit", duration_ms=1000, created_ns=None):
     return _write_core(store, "gate", subj, {
-        "gate_id": "unit", "scope": "head", "authority": "base_config", "config_oid": None, "argv": ["true"], "tested_tree": subj["head_tree"],
+        "gate_id": gate_id, "scope": "head", "authority": "base_config", "config_oid": None, "argv": ["true"], "tested_tree": subj["head_tree"],
         "outcome": outcome_val, "child_exit": None, "timeout_sec": 1800, "duration_ms": duration_ms, "cleanup": "confirmed",
         "log_path": None, "log_sha256": None,
     }, created_ns=created_ns)
@@ -223,7 +223,7 @@ class Failures(sup.RepoCase):
         self.assertEqual((report["timeout_rate"], report["stages"]["review"]["timeout_rate"]), (0.1, 0.0))
         self.assertEqual(report["stages"]["gate"], {
             "runs": 2, "ok_runs": 1, "non_ok_runs": 1, "timeout_runs": 1, "timeout_rate": 0.5, "duration_ms_p50": 700, "duration_ms_p95": 700,
-            "passed_runs": 0, "failed_runs": 1})
+            "passed_runs": 0, "failed_runs": 1, "fail_rate": 0.5, "failed_duration_ms": 1800700})
         self.assertNotIn("passed_runs", report["stages"]["review"])
         self.assertEqual((report["stages"]["architect"]["runs"], report["stages"]["architect"]["timeout_rate"]), (0, None))
         self.assertEqual(list(alerts), ["timeout_rate"])
@@ -234,7 +234,7 @@ class Failures(sup.RepoCase):
         self.assertNotIn("--continue-run", tip)
         human = retro.render(report)
         self.assertIn("\nstages:     timeout_rate=0.1\n", human)
-        self.assertIn("\nstage[gate]: runs=2 non_ok=1 timeouts=1 timeout_rate=0.5 p50=700ms p95=700ms passed=0 failed=1\n", human)
+        self.assertIn("\nstage[gate]: runs=2 non_ok=1 timeouts=1 timeout_rate=0.5 p50=700ms p95=700ms passed=0 failed=1 fail_rate=0.5 fail_time=30.0m\n", human)
         self.assertNotIn("stage[architect]", human)
 
         _impl_receipt(self.store, cost=None, outcome_val="timeout", created_ns=self.now - 1000)
@@ -248,9 +248,52 @@ class Failures(sup.RepoCase):
     def test_a_gate_that_never_got_to_an_answer(self):
         for n, ending in enumerate(("passed", "failed", "spawn_failed", "conflict", "mutated", "interrupted")):
             _gate_receipt(self.store, sup.subject(1), ending, created_ns=self.now - 3000 + n * 10)
-        gate = self.evaluate()[0]["stages"]["gate"]
+        report, alerts = self.evaluate()
+        gate = report["stages"]["gate"]
         self.assertEqual((gate["runs"], gate["ok_runs"], gate["non_ok_runs"]), (6, 2, 4))
-        self.assertEqual((gate["passed_runs"], gate["failed_runs"]), (1, 1), "an answer is not yet the one that is wanted")
+        self.assertEqual((gate["passed_runs"], gate["failed_runs"], gate["fail_rate"]), (1, 1, 0.1667), "an answer is not yet the one that is wanted")
+        self.assertIn("gate_spawn_failed", alerts)
+        self.assertIn("unit=1", alerts["gate_spawn_failed"]["message"])
+        self.assertTrue(any("PATH" in tip for tip in report["recommendations"]))
+
+    def test_high_gate_fail_rate_alerts_per_repo_and_respects_redact(self):
+        # Below sample threshold (4/4 failed) -> no gate_fail_rate alert yet.
+        for n in range(4):
+            _gate_receipt(self.store, sup.subject(1), "failed", gate_id="gradle-test", duration_ms=120000, created_ns=self.now - 9000 + n * 10)
+        self.assertNotIn("gate_fail_rate", self.evaluate()[1])
+        # 5th run makes 4/5 = 80% > 30% -> triggers with wasted time and top failing gate_id.
+        _gate_receipt(self.store, sup.subject(1), "passed", gate_id="gradle-test", duration_ms=60000, created_ns=self.now - 8000)
+        report, alerts = self.evaluate()
+        self.assertIn("gate_fail_rate", alerts)
+        alert = alerts["gate_fail_rate"]
+        self.assertEqual((alert["value"], alert["count"], alert["runs"], alert["wasted_ms"], alert["by_gate"]),
+                         (0.8, 4, 5, 480000, {"gradle-test": 4}))
+        self.assertIn("8.0m wasted; gradle-test=4", alert["message"])
+        self.assertTrue(any("gate.max_concurrent" in tip for tip in report["recommendations"]))
+        # Global mode: a healthy second repo (20/20 passed) must NOT mask the failing repo, and --redact hashes both repo_id and gate_id.
+        _gate_receipt(self.store, sup.subject(1), "spawn_failed", gate_id="secret-gate", created_ns=self.now - 7000)
+        healthy = receipts.Store("git.example.com/team/healthy")
+        for n in range(20):
+            _gate_receipt(healthy, sup.subject(1), "passed", gate_id="unit", created_ns=self.now - 5000 + n * 10)
+        # Surrogate-escaped non-UTF-8 repo_id must hash cleanly under --redact without raising UnicodeEncodeError.
+        weird_rid = "git.example.com/team/repo-\udcff"
+        weird = receipts.Store(weird_rid)
+        for n in range(5):
+            _gate_receipt(weird, sup.subject(1), "failed", gate_id="weird-gate", created_ns=self.now - 4000 + n * 10)
+        glob = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True), now_ns=self.now)
+        g_alerts = [a for a in glob["anomalies"] if a["code"] == "gate_fail_rate"]
+        self.assertEqual([a["repo"] for a in g_alerts], sorted([sup.REPO_ID, weird_rid]))
+        redacted = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True, redact=True), now_ns=self.now)
+        r_fail = [a for a in redacted["anomalies"] if a["code"] == "gate_fail_rate"]
+        self.assertEqual(len(r_fail), 2)
+        for alert in r_fail:
+            self.assertTrue(alert["repo"].startswith("repo:"), alert)
+            self.assertNotIn("gradle-test", alert["message"])
+            self.assertNotIn("weird-gate", alert["message"])
+            self.assertTrue(all(k.startswith("gate:") for k in alert["by_gate"]), alert)
+        [r_spawn] = [a for a in redacted["anomalies"] if a["code"] == "gate_spawn_failed"]
+        self.assertNotIn("secret-gate", r_spawn["message"])
+        self.assertTrue(all(k.startswith("gate:") for k in r_spawn["by_gate"]), r_spawn)
 
 
 class RetroTests(sup.RepoCase):

@@ -65,7 +65,7 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gat
 ```text
 Lane: <PR/task> | Base: <base-ref> | Own: <allowed_paths> | Forbidden: <hotspots>
 CLI:  python3 -B -I /abs/path/to/cofleet/cli/cofleet.py
-Loop: Pass `--base <base-ref>` to `verify --json` (`next_actions`), `review`, `gate`, `ship`. Fast tests while mending; full `gate` on final commit.
+Loop: Pass `--base <base-ref>` to `verify --json` (`next_actions`), `review`, `gate`, `ship`. Run targeted tests while mending; run required repo gates (if any) on the final commit.
 Escalate: @coordinator for `blind-critic`, `waive`, `ship` slot, Round 2 check-in, or blockers (switch `--base` only when coordinator confirms parent merged).
 Rules: Never `git stash`, never run `waive` yourself, commit WIP on your branch, freeze worktree during `implement`/`gate`.
 Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
@@ -99,10 +99,10 @@ Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
    uncompromised and `doctor --live` shows headroom (no window `>= 80%` used, quota for all planned lanes). Serialize on
    hotspot overlap, unfrozen design spikes, or low quota (if quota fits only one lane, finish it to `shipped` instead of
    leaving half-finished branches).
-5. **Use discovered gates silently:** where the base declares no `.cofleet.json`, the CLI takes the usual test command of the
-   base (`auto`). Run with that silently—do not propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates)
-   upfront. Propose a minimal `.cofleet.json` once only on `no_base_gates`, multiple heavy discovered gates, gate timeout/OOM,
-   or a user request to customize/split gates. Nothing else has to be set up.
+5. **Auto-discovered gates are advisory:** where the base declares no `.cofleet.json`, discovered `auto` gates never hold
+   `verify`/`ship` (no waiver needed); run targeted module tests (or explicit `gate --id <name>`) and let CI enforce the full
+   suite. Propose a minimal [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates) once only when `retro`
+   flags `first_push_green_rate` / `recurring_gate_escape` or the user asks for hard local gates. Nothing else has to be set up.
 
 ## 4. Leases, channels, and resource caps
 

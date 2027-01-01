@@ -255,10 +255,13 @@ class ShipTests(ShipRepoCase):
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
         args = ("ship", "--plan", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file, "--json")
         more = {"forge_dir": fdir, "extra_env": {"COFLEET_FORGE": "github"}}
-        self.assertEqual(self.run_ship(*args, **more).error, "gates_missing")
+        before = self.run_ship(*args, **more)
+        self.assertEqual(before.code, 0, "auto-discovered gates are advisory and do not block ship")
+        self.assertTrue(any("auto_gate_advisory: maven-test:" in w for w in before.result()["warnings"]), before.result()["warnings"])
         self.assertEqual(self.run_ship("gate", "--id", "maven-test").code, 0)
         ran = self.run_ship(*args, **more)
         self.assertEqual(ran.code, 0, str(ran))
+        self.assertFalse(any("auto_gate_advisory:" in w for w in ran.result()["warnings"]), ran.result()["warnings"])
         made = store.load().of("gate")[-1]
         self.assertEqual((made["body"]["argv"], made["body"]["authority"]), (["./mvnw", "test"], "ad_hoc"))
         self.assertEqual((ran.result()["effective_risk"], ran.result()["gate_receipt_ids"], ran.result()["waiver_ids"]), ("high", [made["id"]], []))

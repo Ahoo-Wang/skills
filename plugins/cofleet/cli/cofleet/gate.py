@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from cofleet import base, gitio, proc, runs
 from cofleet.base import SwarmError, say
-from cofleet.policy import Situation, base_warning, declared_argv, gate_authority, gates_for_repair, is_judged_on_merge, missing_gates
+from cofleet.policy import Situation, advisory_gates, base_warning, declared_argv, gate_authority, gates_for_repair, is_judged_on_merge, missing_gates
 from cofleet.receipts import Store
 from cofleet.work_ops import resolve_program
 
@@ -365,7 +365,7 @@ def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: i
     run is what `verify` goes by. ("passed", receipt of the last one), or ("ok", None) when none was missing. One that fails keeps no
     other from running, and the first of these is raised at the end. While the target is marked as broken only the merge tells whether this
     change mends it, so with `merged` the gates run there also when they have passed on HEAD."""
-    missing, subject = missing_gates(situation), situation.subject
+    missing, subject = missing_gates(situation) or advisory_gates(situation), situation.subject
     if merged and "*" not in missing:
         missing = tuple(dict.fromkeys([*missing, *gates_for_repair(situation)]))
     if "*" in missing:

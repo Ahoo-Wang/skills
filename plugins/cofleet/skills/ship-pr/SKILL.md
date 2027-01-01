@@ -189,14 +189,14 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py retro --global --sync --strict
 - Excludes `originless/*` and `local/*` temporary stores by default; pass `--include-local` to inspect them.
 - `--sync` asks only the forge of the repository that you stand in, also with `--global` (`sync_scope: "cwd_only"`).
   `cross_repo_unsynced_prs` counts what is left in the others: sync each of these from its own directory.
-- Pass `--redact` when the output of `--sync` is to leave this computer: the repositories in `sync.open_prs` become hashes,
-  and the texts and paths of `sync` are left out.
+- Pass `--redact` when the output is to leave this computer: repository and gate identifiers in `sync.open_prs`, global
+  `gate_fail_rate`, and `gate_spawn_failed` anomalies become hashes, and the texts and paths of `sync` are left out.
 - `--strict` exits 20 if any anomaly triggers. Over the union window `(last 50 runs) U (last 24h)` these are zero-tolerance
   safety alerts (`isolation_violation`, `model_mismatch`, `model_unconfirmed`, `effort_mismatch`, `corrupt_receipt`,
-  `gate_mutated_tree`, `scope_violated` regardless of outcome, `cleanup_unconfirmed`), every run that ended as `invalid` or
-  `backend_failed`, and calibrated operational thresholds (`timeout_rate > 5%`, `timeout_waste_pct > 10%`,
-  `first_push_green_rate < 80%` for `n >= 5`, `blocking_trees >= 4`, `unsynced_shipped_prs > 0`,
-  `gates_missing`/`coverage_gap` waiver rate `> 15%` for `n >= 5`).
+  `gate_mutated_tree`, `scope_violated` regardless of outcome, `cleanup_unconfirmed`), every run that ended as `invalid`,
+  `backend_failed`, or `gate_spawn_failed`, and calibrated operational thresholds (`timeout_rate > 5%`,
+  `timeout_waste_pct > 10%`, per-repo `gate_fail_rate > 30%` for `n >= 5`, `first_push_green_rate < 80%` for `n >= 5`,
+  `blocking_trees >= 4`, `unsynced_shipped_prs > 0`, `gates_missing`/`coverage_gap` waiver rate `> 15%` for `n >= 5`).
 - **`escaped_defect` has no window:** a defect that got out triggers, however old it is, until its cause is recorded with
   `outcome record --pr N --root-cause TEXT`, or it is taken back with `--no-escaped-defect`.
 - **`recurring_gate_escape`:** at least 2 of the 20 PRs that were merged last had real CI failures although local gates had
@@ -208,7 +208,7 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py retro --global --sync --strict
 - `null` is "nobody knows", and never zero. `escaped_defect_rate` counts only the merged PRs of which somebody said whether a
   defect got out, and `defect_label_coverage` is their share: a rate of 0 at a low coverage proves little.
 - `convergence` shows what the user had to do by hand: `waivers_per_merged_pr`, `waiver_counts_by_hold`, and
-  `confirmation_methods` (`hook` or `tty`). `stages.gate` tells `passed_runs` from `failed_runs`.
+  `confirmation_methods` (`hook` or `tty`). `stages.gate` tells `passed_runs`, `failed_runs`, `fail_rate`, and `failed_duration_ms`.
 - `--since DAYS` narrows the metrics, and none of the alerts.
 
 ### Compare two versions of the plugin
