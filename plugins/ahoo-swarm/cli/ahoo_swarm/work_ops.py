@@ -306,6 +306,12 @@ def apply_operations(ops: list, repo_root: str) -> list:
     return applied
 
 
+def _repo_digest(root: str) -> str:
+    """What a repository within the worktree is at: its commit, and what lies there beside that. Of all this git shows one dirty path."""
+    head = gitio.line(root, "rev-parse", "--verify", "-q", "HEAD")  # "" before the first commit
+    return sha256(canonical([head, {rel: _fingerprint(root, rel) for rel in _porcelain_paths(root)}]))
+
+
 def _fingerprint(root: str, rel_path: str) -> tuple:
     full = os.path.join(root, rel_path)
     if not os.path.lexists(full):
@@ -313,10 +319,13 @@ def _fingerprint(root: str, rel_path: str) -> tuple:
     info = os.lstat(full)
     if stat.S_ISLNK(info.st_mode):
         return ("link", "", os.readlink(full))
+    mode = oct(stat.S_IMODE(info.st_mode))
+    if stat.S_ISDIR(info.st_mode) and os.path.lexists(os.path.join(full, ".git")):
+        return ("other", mode, _repo_digest(full))
     if not stat.S_ISREG(info.st_mode):
-        return ("other", oct(stat.S_IMODE(info.st_mode)), "")
+        return ("other", mode, "")
     with open(full, "rb") as handle:
-        return ("file", oct(stat.S_IMODE(info.st_mode)), sha256(handle.read()))
+        return ("file", mode, sha256(handle.read()))
 
 
 def _porcelain_paths(repo_root: str) -> list:
@@ -403,8 +412,16 @@ def save_impl_link(store: receipts.Store, run_id: str, branch: str | None, workt
         "schema_version": 1, "run_id": run_id, "branch": branch, "worktree_id": worktree_id, "created_ns": created_ns})
 
 
-def load_impl_links(store: receipts.Store) -> list:
-    return _load_json_dir(os.path.join(store.folder, "impl-links"))
+def _check_impl_link(name: str, link: dict) -> None:
+    fit = {"run_id": link.get("run_id") == name[:-len(".json")], "branch": isinstance(link.get("branch", 0), (str, type(None))),  # null, but there
+           "worktree_id": isinstance(link.get("worktree_id"), str), "created_ns": type(link.get("created_ns")) is int}
+    if not all(fit.values()):
+        raise ValueError("it holds no usable " + ", ".join(key for key, fits in fit.items() if not fits))
+
+
+def load_impl_links(store: receipts.Store, corrupt: list | None = None) -> list:
+    """For which branch each `implement` run wrote. `corrupt` gets "path: error" for each record, or folder, that nobody can go by."""
+    return _load_json_dir(os.path.join(store.folder, "impl-links"), corrupt, _check_impl_link)
 
 
 def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tuple:

@@ -208,6 +208,27 @@ class AlignTests(sup.RepoCase):
             self.assertEqual(self.records()[-1]["reply"], "Kept.", "what was paid for can be read there")
         self.assertNoReceipt()
 
+    def test_a_submodule_that_was_dirty_before_hides_nothing(self):
+        """Git shows it as changed before and after, whatever has become of it during the turn."""
+        sub, made = os.path.join(self.repo, "sub"), []
+        os.mkdir(sub)
+        self.git("init", "-q", "-b", "main", cwd=sub)
+        for text in ("a = 0\n", "a = 1\n", "a = 2\n"):
+            self.put(os.path.join(sub, "a.py"), text)
+            self.git("add", "-A", cwd=sub)
+            self.git("commit", "-q", "-m", "a", cwd=sub)
+            made.append(self.git("rev-parse", "HEAD", cwd=sub))
+            if len(made) == 1:
+                self.commit("a submodule")
+        self.git("checkout", "-q", "--detach", made[1], cwd=sub)
+        self.put(os.path.join(sub, "b.py"), "mine = 1\n")
+        self.fake()
+        self.assertEqual(self.align().outcome, "ok", "nobody has touched it")
+        for scenario in ({"touches": {"sub/b.py": "theirs = 1\n"}}, {"run": [["git", "-C", "sub", "checkout", "-q", "--detach", made[2]]]}):
+            self.fake(**scenario)
+            error, _ = self.refused("isolation_violation")
+            self.assertIn("the worktree changed during the turn, through Claude or somebody else: sub", str(error), scenario)
+
     def test_a_session_that_could_do_more_than_read_is_a_violation(self):
         outside = self.put("outside.txt", "x\n")
         for scenario, said in (

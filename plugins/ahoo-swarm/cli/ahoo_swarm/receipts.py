@@ -6,6 +6,7 @@ import fcntl
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -24,6 +25,12 @@ DISPUTE_PROMPT = "prompt/dispute.md"  # in input_sha256 of a delta run that was 
 MIN_RATIONALE = 20  # characters by which somebody has to say why a finding is none
 FILE_NAME = re.compile(r"(\d{20})-([a-z_]+)-([a-z]-[0-9a-f]{16})\.json\Z")
 SINGLE_USE = re.compile(r"[sagi]-[0-9a-f]{16}\.lock\Z")  # the lock of a run. That of a worktree is used again, and never deleted
+# What in the name of a model says of which family it is, and then what a gateway may put in the place of all of these.
+MODEL_NAMES = {
+    "claude": re.compile(r"claude|opus|sonnet|haiku|fable"), "gemini": re.compile(r"gemini"),
+    "openai": re.compile(r"openai|gpt|codex|(?<![a-z0-9])o[1-9](?![a-z0-9])"),
+}
+OTHER_NAMES = re.compile(r"glm|deepseek|qwen|kimi|moonshot|minimax|grok|llama|[sx]tral|gemma|doubao|cohere|command-a|ernie|baichuan|internlm|hunyuan")
 
 
 @dataclass
@@ -107,10 +114,17 @@ def blocking(receipt: dict) -> list:
             for entry in receipt["body"]["finding_index"] if entry["blocking"]]
 
 
+def _plain(path: str) -> str:
+    """The usual spelling of a path, without what a snapshot puts before it. Two files that share one are taken for the same here, so that
+    what is said of either closes less, and never more."""
+    path = path[2:] if path.startswith("./") else path
+    return unicodedata.normalize("NFC", path.partition("/")[2] if path.startswith(("files/", "base/")) else path)
+
+
 def is_unsound(body: dict, *files: str) -> bool:
     """REVIEW_UNSOUND: a review says that it left out what matters, or could not read one of these files. It closes nothing serious there."""
-    missed = (body["report"] or {}).get("not_checked", ())
-    return any(gap["material"] for gap in missed) or any(gap["path"] in files for gap in body["coverage"]["not_checkable"])
+    missed, meant = (body["report"] or {}).get("not_checked", ()), set(map(_plain, files))
+    return any(gap["material"] for gap in missed) or any(_plain(gap["path"]) in meant for gap in body["coverage"]["not_checkable"])
 
 
 @dataclass(frozen=True)
@@ -130,9 +144,9 @@ class Word:
 
     @property
     def speaker(self) -> tuple:
-        """Its family. Of "other" nobody knows whether two are one, so each model there speaks for itself."""
+        """Its family. Of "other" nobody knows whether two are one, so each model there speaks for itself, but not before CLOSING_RULES."""
         family, model = (self.receipt["body"].get(name) or self.receipt["id"] for name in ("family", "observed_model"))
-        return family, model if family == "other" else ""
+        return family, model if family == "other" and self.is_strict else ""
 
 
 def _in_dispute(entry: dict) -> str:
@@ -175,14 +189,17 @@ def _words(uid: str, raised: dict, receipts: list) -> list:
 def _may_close(finding: dict, raised: dict, words: list, now: dict, authors) -> bool:
     """Whether they who closed a finding may: its own family, or one that did not write the change; for a serious one two others that call it
     fixed. What each of them said has to close it for the state `now`. What was said before an older state was found wanting is over. A run from
-    before CLOSING_RULES is worth as much as its own family, and one of "other" since then closes nothing: nobody knows whether two are one.
-    What was said in a dispute has rules of its own."""
-    own, closers, is_serious = raised["body"]["family"], {}, finding["severity"] in SERIOUS
+    before CLOSING_RULES is worth as much as its own family, unless somebody has left the finding open since: then it speaks for its real one
+    alone. Of "other" a word that speaks for its real family closes nothing: nobody knows whether two are one. What was said in a dispute has
+    rules of its own."""
+    own, closers, is_serious, is_reopened = raised["body"]["family"], {}, finding["severity"] in SERIOUS, False
     for word in words:
         if word.said == "open" and word.subject["head_tree"] != words[0].subject["head_tree"]:
             break
-        family = word.receipt["body"]["family"] if word.is_strict else own
-        is_nobody = word.is_dispute or (word.is_strict and family == "other")
+        is_reopened |= word.said == "open"
+        is_named = word.is_strict or is_reopened
+        family = word.receipt["body"]["family"] if is_named else own
+        is_nobody = word.is_dispute or (is_named and family == "other")
         if not is_nobody and closes(word.said, finding["file"], raised["subject"], word.subject, now, word.is_own):
             closers.setdefault(family, word.said)
     others = {family for family, said in closers.items() if said == "fixed" or not is_serious}
@@ -190,18 +207,19 @@ def _may_close(finding: dict, raised: dict, words: list, now: dict, authors) -> 
 
 
 def _spot(file: str, state: dict, blobs: dict | None):
-    """(oid, mode) of `file` in `state` from `changed` or `blobs`, or None if unavailable."""
-    found = next(((c["new_oid"], c.get("new_mode")) for c in state["changed"] if c["path"] == file), None)
-    if found is not None:
-        return found
-    return blobs[(state["head_tree"], file)] if blobs and (state["head_tree"], file) in blobs else None
+    """(path, oid, mode) of `file` in `state` from `changed` or `blobs`, or None if unavailable, or if several changed files may be meant."""
+    alike = {c["path"]: (c["path"], c["new_oid"], c.get("new_mode")) for c in state["changed"] if _plain(c["path"]) == _plain(file)}
+    if alike:
+        return alike.get(file) or (alike.popitem()[1] if len(alike) == 1 else None)
+    blob = (blobs or {}).get((state["head_tree"], file))
+    return (file, *blob) if blob else None
 
 
 def is_same_spot(file: str, a: dict, b: dict, blobs: dict | None = None) -> bool:
     """Whether what a finding is about is the same code in two states. Uses `changed` or `blobs` per side, falling back to `merge_base`."""
     if not file or not changed(a, b):
         return not changed(a, b)
-    in_a, in_b = (any(c["path"] == file for c in s["changed"]) for s in (a, b))
+    in_a, in_b = (any(_plain(c["path"]) == _plain(file) for c in s["changed"]) for s in (a, b))
     if not in_a and not in_b and a["merge_base"] == b["merge_base"]:
         return True
     one, other = _spot(file, a, blobs), _spot(file, b, blobs)
@@ -343,21 +361,53 @@ def _is_settled(raised: dict, receipts: list, gone: set) -> bool:
     return any(by_gone) and all(is_gone or (is_over and by.is_dispute) for is_gone, (_, by, is_over) in zip(by_gone, found))
 
 
+def _stands_here(raised: dict, receipts: list, now: dict) -> bool:
+    """Whether somebody's last word on what blocks in a review is "open" in the very code of `now`. That other code has landed is no answer."""
+    last = ({word.speaker: word.said for word in reversed(_words(uid, raised, receipts)) if not changed(word.subject, now)}
+            for uid, _ in blocking(raised))
+    return any("open" in said.values() for said in last)
+
+
 def with_earlier_states(receipts: list, landed: frozenset, now: dict) -> frozenset:
     """The ids in `landed`, and those of the receipts about the states before. A squash shows only the last state of a work; the others are
     told by their commits, whose authors and dates stay, and by the order of the receipts. A squash on the branch itself leaves no such commit:
-    there a landed run's closed findings tell it. When this change holds the landed code once more, what was found on the way still counts."""
+    there a landed run's closed findings tell it. When this change holds the landed code once more, what was found on the way still counts, and
+    so does a review with its start as long as something of it is open in the code of `now`."""
     found, into, gone, marks = set(landed), set(), set(), _marks(now)
+    held = {name for r in receipts if _stands_here(r, receipts, now) for name in (r["id"], r["body"].get("run_id"))}
     for receipt in reversed(receipts):
         name, keys = receipt["id"], {commit["key"] for commit in receipt["subject"]["commits"]}
         is_back = bool(_marks(receipt["subject"]) & marks)
         if name in landed:
             into |= set() if is_back else keys
-        elif (keys and keys <= into) or _is_settled(receipt, receipts, gone):
+        elif name not in held and ((keys and keys <= into) or _is_settled(receipt, receipts, gone)):
             found.update((name, receipt["body"].get("run_id", name)))  # and the start of that run
         if name in found and not is_back:
             gone.add(name)
     return frozenset(found)
+
+
+def named_families(name: str) -> set:
+    tail = name.rsplit("/", 1)[-1]
+    named = {family for family, names in MODEL_NAMES.items() if names.search(tail)}
+    if not named and "/" in name:
+        named = {family for family, names in MODEL_NAMES.items() if names.search(name.rsplit("/", 1)[0])}
+    return named
+
+
+def family_of(usual: str, model: str | None) -> str:
+    """The family that a run counts for: that of its backend, unless the name of the model that answered clearly speaks for another. What
+    that one has found counts, but it must not pass as the vote of a family that has not looked."""
+    name = (model or "").lower()
+    return "other" if OTHER_NAMES.search(name) or (named_families(name) - {usual}) else usual
+
+
+def _attributed(receipt: dict) -> dict:
+    """A receipt as it counts today: who wrote it may have known fewer names of models. Its file, and so its digest, stays as it is."""
+    body = receipt["body"]
+    if receipt["kind"] != "review" or body["source"] != "cli":
+        return receipt
+    return dict(receipt, body=dict(body, family=family_of(body["family"], body["observed_model"])))
 
 
 def digest_of(receipt: dict) -> str:
@@ -479,7 +529,7 @@ class Store:
             private_dir(self.receipts)
         for name in self._names():
             try:
-                ledger.receipts.append(self._read(name))
+                ledger.receipts.append(_attributed(self._read(name)))
             except (OSError, ValueError) as error:
                 ledger.corrupt.append("%s: %s" % (os.path.join(self.receipts, name), error))
         finished = {review["body"]["run_id"] for review in ledger.of("review")}

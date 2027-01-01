@@ -1071,6 +1071,72 @@ class WorkTests(sup.RepoCase):
         [link] = work_ops.load_design_links(store)
         self.assertEqual(link["implement_links"], [{"branch": "feat/a"}])
 
+    def test_a_link_that_nobody_can_go_by_is_told(self):
+        """It says for which branch a run wrote, so without it nobody knows whose work that is."""
+        from ahoo_swarm import receipts, work_ops
+        store, corrupt = receipts.Store(sup.REPO_ID), []
+        self.assertEqual((work_ops.load_impl_links(store, corrupt), corrupt), ([], []), "a folder that is not there holds none")
+        sound, path = (work_ops.save_impl_link(store, "i-" + digit * 16, branch, "w1", 1) for digit, branch in (("1", "feat/x"), ("2", None)))
+        links = work_ops.load_impl_links(store, corrupt)
+        self.assertEqual(([link["branch"] for link in links], corrupt), (["feat/x", None], []), "a checkout on no branch has none to tell")
+        [link, own] = links
+
+        def check(said):
+            corrupt = []
+            self.assertEqual(work_ops.load_impl_links(store, corrupt), [link], said)
+            self.assertEqual([line.startswith(path + ": ") for line in corrupt], [True], (said, corrupt))
+            self.assertEqual(work_ops.load_impl_links(store), [link], "who does not ask goes on without it")
+
+        for text in ("", "{", "[]", "{}", "null"):
+            self.put(path, text)
+            check(text)
+        for field, values in (("run_id", (link["run_id"], None)), ("branch", (1, ["feat/x"])), ("worktree_id", (None, 1)), ("created_ns", ("1", 1.5, True, None))):
+            for value in values:
+                self.put(path, json.dumps(dict(own, **{field: value})))
+                check((field, value))
+            self.put(path, json.dumps({key: value for key, value in own.items() if key != field}))
+            check("without " + field)
+        if os.geteuid():
+            os.chmod(path, 0)
+            check("one that may not be read")
+            os.chmod(path, 0o600)
+        self.put(path, json.dumps(own))
+        self.assertEqual((work_ops.load_impl_links(store, corrupt), corrupt), ([link, own], []))
+        self.assertTrue(os.path.isfile(sound))
+
+    def test_a_repository_in_the_worktree_is_told_by_its_commit_and_by_what_lies_in_it(self):
+        """Git shows one dirty path for all of it. When it was dirty before, that it still is hides what has been done there since."""
+        from ahoo_swarm import gitio, work_ops
+        repo = gitio.open_repo(self.repo)
+
+        def write(path, text):
+            return lambda: self.put(os.path.join(self.repo, path), text)
+
+        def commit(folder, text):
+            def done():
+                write(folder + "/a.py", text)()
+                self.git("add", "-A", cwd=os.path.join(self.repo, folder))
+                self.git("commit", "-q", "-m", text, cwd=os.path.join(self.repo, folder))
+            return done
+
+        for folder in ("sub", "loose"):
+            os.mkdir(os.path.join(self.repo, folder))
+            self.git("init", "-q", "-b", "main", cwd=os.path.join(self.repo, folder))
+            commit(folder, "a = 0")()
+            if folder == "sub":
+                self.commit("a submodule")
+                self.assertEqual(work_ops.capture_worktree_state(repo), {})
+        for folder in ("sub", "loose"):  # one that the repository has a commit of, and one that it knows nothing of
+            for name, step in (
+                ("a commit", commit(folder, "a = 1")), ("one more", commit(folder, "a = 2")), ("an edit", write(folder + "/a.py", "a = 3")),
+                ("another one of the same file", write(folder + "/a.py", "a = 4")), ("a new file", write(folder + "/b.py", "b = 1")),
+                ("that one once more", write(folder + "/b.py", "b = 2")), ("its mode", lambda: os.chmod(os.path.join(self.repo, folder, "b.py"), 0o755)),
+            ):
+                before = work_ops.capture_worktree_state(repo)
+                self.assertEqual(work_ops.diff_worktree_state(repo, before), [], "nobody has touched it")
+                step()
+                self.assertEqual([path.rstrip("/") for path in work_ops.diff_worktree_state(repo, before)], [folder], (folder, name))
+
     def test_the_lock_of_a_run_goes_with_it_and_that_of_the_worktree_stays(self):
         from ahoo_swarm import proc, receipts, work
         self.trust()

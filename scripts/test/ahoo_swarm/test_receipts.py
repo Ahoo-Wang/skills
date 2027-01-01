@@ -10,10 +10,13 @@ import time
 import unittest
 from unittest import mock
 
-from _support import CLI, REASON, History, TempCase, finding, gap, oid, report, subject, tree_hash
+import _support
+from _support import CLI, REASON, TempCase, finding, gap, oid, report, subject, tree_hash
 
 from ahoo_swarm import base, policy, receipts, review
 from ahoo_swarm.receipts import Store
+
+COMPOSED, APART = "src/caf\u00e9.py", "src/cafe\u0301.py"  # one name, as a report spells it and as a Mac may have written it
 
 BROKEN = {"action": "armed", "target_ref": "refs/heads/main", "reason": REASON}
 # Starts a run in another process, says so, and stays until it is killed.
@@ -49,6 +52,17 @@ for _ in range(int(sys.argv[2])):
     run.release()
 print(wrong)
 """
+
+
+class History(_support.History):
+    """One in which a single run can say by which `rules` it is: True for those of today, False for those from before."""
+
+    def review(self, about, *given, rules=None, **more):
+        usual, self.is_strict = self.is_strict, self.is_strict if rules is None else rules
+        try:
+            return super().review(about, *given, **more)
+        finally:
+            self.is_strict = usual
 
 
 def started(source="cli", seconds=600):
@@ -189,6 +203,42 @@ class Files(TempCase):
                 self.put("plugin/.antigravity-plugin/plugin.json", json.dumps({"version": version}))
                 self.write()
         self.assertEqual([receipt["cli_version"] for receipt in self.store.load().receipts], ["1.0.0+old"] * 2)
+
+
+class Attribution(TempCase):
+    """Of which family a review counts, whatever an older version has written into its receipt."""
+
+    def test_a_review_is_loaded_with_the_family_that_its_model_speaks_for(self):
+        store = Store("a/b")
+        for source, family, model, expected in (
+            ("cli", "claude", "gpt-5", "other"), ("cli", "openai", "claude-opus-5-6", "other"), ("cli", "openai", "codestral-2508", "other"),
+            ("cli", "claude", "chatglm3-6b", "other"), ("cli", "claude", "claude-opus-5-6", "claude"), ("cli", "openai", "gpt-6.3-astra", "openai"),
+            ("cli", "openai", "gpt-5", "openai"), ("cli", "claude", "my-custom-critic", "claude"), ("cli", "claude", None, "claude"),
+            ("cli", "other", "glm-5", "other"), ("cli", "other", "claude-opus-5-6", "other"), ("host", "gemini", "a-model", "gemini"),
+        ):
+            made = History().review(subject(1), outcome="changes_requested", source=source, family=family, model=model, findings=[finding()])
+            path = store.append("review", made["subject"], dict(
+                made["body"], observed_effort=None, observed_reads=[], cost_usd=None, usage=None, duration_ms=1, cleanup="confirmed", log_path=None))
+            with open(path, "rb") as handle:
+                before = handle.read()
+            written, ledger = json.loads(before), store.load()
+            self.assertEqual((written["body"]["family"], ledger.corrupt), (family, []), (source, family, model))
+            self.assertEqual(ledger.receipts[-1], dict(written, body=dict(written["body"], family=expected)), "nothing else of it is another")
+            self.assertEqual([found["title"] for _, found in receipts.blocking(ledger.receipts[-1])], ["It breaks"], "what it found counts")
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), before, "the file stays as it was written")
+
+    def test_a_known_name_counts_wherever_it_stands_and_an_unknown_one_says_nothing(self):
+        for usual in ("claude", "openai"):
+            for model in ("chatglm3-6b", "mixtral-8x7b", "codestral-2508", "mistral-large", "mistralai/Codestral-2508", "glm-5", "Qwen/QwQ-32B"):
+                self.assertEqual(receipts.family_of(usual, model), "other", (usual, model))
+            for model in ("my-custom-critic", "solo3", "gateway/a-model", "", None):
+                self.assertEqual(receipts.family_of(usual, model), usual, (usual, model))
+        for usual, model, family in (
+            ("claude", "claude-opus-5-6", "claude"), ("claude", "openrouter/anthropic/claude-opus-5-6", "claude"), ("openai", "gpt-6.3-astra", "openai"),
+            ("openai", "openai/gpt-5", "openai"), ("claude", "gpt-5", "other"), ("claude", "anthropic/gpt-5", "other"), ("openai", "openai/claude-sonnet-4-5", "other"),
+        ):
+            self.assertEqual(receipts.family_of(usual, model), family, (usual, model))
 
 
 class RunCase(TempCase):
@@ -748,6 +798,28 @@ class Closing(unittest.TestCase):
         self.say("claude", "fixed")
         self.assertEqual((self.word(), self.open_items()), ("fixed", []), "and whoever could does")
 
+    def test_a_gap_counts_in_whatever_way_it_spells_the_file(self):
+        """A finding may name its file in another form than git has it, as when that was none of the changed ones, or as it lies in the snapshot."""
+        closed, held = ("fixed", False), (None, True)
+        for file, path, expected in (
+            (COMPOSED, APART, held), (APART, COMPOSED, held), (COMPOSED, "files/" + APART, held), (COMPOSED, "./base/" + APART, held),
+            (COMPOSED, "src/cafe.py", closed), ("src/auth.py", "files/src/auth.py", held), ("src/auth.py", "docs/src/auth.py", closed),
+        ):
+            self.setUp()
+            self.found("critical", file=file).say("claude", "fixed", not_checkable=(path,))
+            self.assertEqual((self.word(), self.open_items() == [self.uid]), expected, (ascii(file), ascii(path)))
+
+    def test_a_changed_file_is_another_spot_in_whatever_way_it_is_spelled(self):
+        before, after = subject(1, files=("src/b.py",)), subject(2, files=("src/b.py", APART))
+        for file, expected in ((COMPOSED, False), (APART, False), ("files/" + COMPOSED, False), ("src/c.py", True)):
+            self.assertIs(receipts.is_same_spot(file, before, after), expected, ascii(file))
+        later = subject(3, files=("src/b.py", APART), blobs={APART: 2})
+        self.assertTrue(receipts.is_same_spot(COMPOSED, after, later), "it is the same there, and the other file is not")
+        self.assertFalse(receipts.is_same_spot(COMPOSED, after, subject(4, files=("src/b.py", APART))))
+        ring, angstrom, either = "src/\u00c5.py", "src/\u212b.py", "src/A\u030a.py"
+        one, two = (subject(tree, files=(ring, angstrom, "src/b.py"), blobs={ring: 1, angstrom: 1}) for tree in (1, 2))
+        self.assertEqual([receipts.is_same_spot(file, one, two) for file in (ring, angstrom, either)], [True, True, False], "nobody knows which is meant")
+
     def test_an_unsound_run_still_finds_something(self):
         self.found()
         made = self.say("claude", "fixed", outcome="changes_requested", not_checked=(gap("the schema"),), findings=[finding("F2")])
@@ -923,6 +995,71 @@ class Dispute(TempCase):
         diff = {(subject(1)["head_tree"], "src/other.py"): ("a" * 40, "100644"), (merged["head_tree"], "src/other.py"): ("b" * 40, "100644")}
         self.assertTrue(receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(), merged, self.ALL, same))
         self.assertFalse(receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(), merged, self.ALL, diff))
+
+    def test_legacy_revoked_word_cannot_close_and_legacy_other_collapses(self):
+        t1, t2 = subject(1), subject(2)
+        history = History()
+        raised = history.review(t1, family="claude", outcome="changes_requested", findings=[finding()])
+        uid = raised["body"]["finding_index"][0]["uid"]
+        # Legacy Codex fixed -> legacy Codex open -> strict Codex fixed on T2 must NOT credit revoked legacy fixed as Claude.
+        history.review(t2, mode="delta", family="openai", dispositions={uid: "fixed"}, rules=False)
+        history.review(t2, mode="delta", family="openai", outcome="changes_requested", dispositions={uid: "open"}, rules=False)
+        history.review(t2, mode="delta", family="openai", dispositions={uid: "fixed"}, rules=True)
+        self.assertFalse(receipts.is_closed(uid, raised, history.receipts, frozenset(), t2, self.ALL))
+        # Legacy non-strict other models collapse by family (glm-5 open -> qwen fixed closes).
+        h2 = History()
+        r2 = h2.review(t1, family="claude", outcome="changes_requested", findings=[finding()])
+        u2 = r2["body"]["finding_index"][0]["uid"]
+        h2.review(t2, mode="delta", family="other", model="glm-5", outcome="changes_requested", dispositions={u2: "open"}, rules=False)
+        h2.review(t2, mode="delta", family="other", model="qwen", dispositions={u2: "fixed"}, rules=False)
+        self.assertTrue(receipts.is_closed(u2, r2, h2.receipts, frozenset(), t2, self.ALL))
+
+    def test_what_a_word_from_before_these_rules_is_worth_once_somebody_has_left_the_finding_open(self):
+        """Each run is (family, model, what it says, whether it is by the rules of today), all of them on tree 2."""
+        codex, glm, qwen, gemini = ("openai", "gpt-6.3-astra"), ("other", "glm-5"), ("other", "qwen"), ("gemini", "gemini-3-pro")
+        for name, runs, expected in (
+            ("alone it closes as before", [(*codex, "fixed", False)], True),
+            ("revoked, and then repeated by one family", [(*codex, "fixed", False), (*codex, "open", False), (*codex, "fixed", True)], False),
+            ("the same by a model of no known family", [(*glm, "fixed", False), (*glm, "open", False), (*glm, "fixed", True)], False),
+            ("revoked by another family, which then changes its mind", [(*glm, "fixed", False), (*codex, "open", True), (*codex, "fixed", True)], False),
+            ("its real family is still one of two", [(*codex, "fixed", False), (*gemini, "open", True), (*gemini, "fixed", True)], True),
+            ("said after the open one it closes as before", [(*codex, "open", False), (*codex, "fixed", False)], True),
+            ("of no known family all were one before", [(*glm, "open", False), (*qwen, "fixed", False)], True),
+            ("and since then they are two", [(*glm, "open", True), (*qwen, "fixed", True), ("claude", "claude-opus-5-6", "fixed", True)], False),
+        ):
+            history, about = History(), subject(2)
+            raised = history.review(subject(1), outcome="changes_requested", findings=[finding()])
+            uid = raised["body"]["finding_index"][0]["uid"]
+            for family, model, said, rules in runs:
+                history.review(about, mode="delta", family=family, model=model, rules=rules, dispositions={uid: said},
+                               outcome="changes_requested" if said == "open" else "approved")
+            self.assertIs(receipts.is_closed(uid, raised, history.receipts, frozenset(), about, self.ALL), expected, name)
+
+    def test_a_dispute_ends_with_a_change_of_its_file_in_whatever_way_that_is_spelled(self):
+        self.found(file=COMPOSED).say("claude", "gemini")
+        for other, expected in (("src/b.py", True), (APART, False)):
+            self.assertIs(self.is_over(now=subject(2, files=("src/a.py", other), blobs={"src/a.py": 1})), expected, ascii(other))
+
+
+class Landed(unittest.TestCase):
+    """What stays behind with work that the target has by now."""
+
+    def test_what_is_open_in_the_code_of_now_is_not_settled_by_other_code_that_landed(self):
+        """Tree 2 was found wanting and tree 3 was not. That one has landed, and then the branch goes back to tree 2."""
+        for name, commits in (("by the same commit", lambda tree: [{"sha": oid(1000 + tree), "patch_id": oid(5000 + tree), "key": "a" * 16}]),
+                              ("by what the landed run has closed", lambda tree: None)):
+            history = History(is_strict=True)
+            raised = history.review(subject(1, commits=commits(1)), outcome="changes_requested", findings=[finding()])
+            uid, first = raised["body"]["finding_index"][0]["uid"], {raised["id"], raised["body"]["run_id"]}
+            history.review(subject(2, commits=commits(2)), mode="delta", outcome="changes_requested", dispositions={uid: "open"})
+            history.review(subject(3, commits=commits(3)), mode="delta", dispositions={uid: "fixed"})
+            landed = frozenset(r["id"] for r in history.receipts[-2:])
+            for tree, left, items in ((2, set(), [(uid,)]), (5, first, [])):
+                now = subject(tree, base=200, commits=commits(tree))
+                behind = receipts.with_earlier_states(history.receipts, landed, now)
+                self.assertEqual(first & behind, left, (name, tree))
+                verdict = policy.evaluate(policy.Situation(now, history.receipts, history.states, delivered_ids=behind))
+                self.assertEqual([hold.items for hold in verdict.holds if hold.code == "open_blocking"], items, (name, tree))
 
 
 if __name__ == "__main__":
