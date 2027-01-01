@@ -22,11 +22,11 @@ instead of remembering it, before every dispatch and after every `/compact`, res
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py status --json
 ```
 
-Each worktree has `next_actions`, a **list**: start independent non-optional items together up to the host budget
-(`3 - active_runs_all_repos`, via `doctor --live`) and, for **reviews only**, remaining `run_cap` (`gate` uses no `run_cap`),
-never beside `fix_findings`, `fix_gate` or `resolve_conflict` (each makes another tree). A lane reads the same list from
-`cofleet.py verify --json` (`command` follows `cofleet.py`). When `run_cap` cannot fit all reviews, finish any `host` export
-first (no CLI slot); if `active_runs_all_repos >= 3`, wait and re-check, else start only what fits and ask again.
+Each worktree has `next_actions`, a **list**: start independent non-optional items together when `doctor --live` shows
+quota headroom (for **reviews only**, bounded by remaining `run_cap`; `gate` uses no `run_cap` and serializes via OS `flock`
+slots), never beside `fix_findings`, `fix_gate` or `resolve_conflict` (each makes another tree). A lane reads the same list
+from `cofleet.py verify --json` (`command` follows `cofleet.py`). When `run_cap` cannot fit all reviews, finish any `host`
+export first (no CLI slot), start what fits, and ask again.
 
 | `action` | Who does what |
 |---|---|
@@ -98,14 +98,14 @@ dispatch from it. Split anew only when hotspots collide.
 3. **Bucket hotspots:** group high-conflict files (wiring/lifecycle hubs, shared registries/schemas, build entrypoints,
    derived catalog files) into buckets and allow **`<= 1` unmerged branch per bucket** until merged. On any overlap,
    narrow contracts, stack the PRs, or queue the second lane.
-4. **Parallel by default when safe (burden of proof on serial):** start disjoint write-sets in parallel up to the remaining
-   host slots (`3 - active_runs_all_repos`) whenever quality is uncompromised and `doctor --live` shows headroom (no window
-   `>= 80%` used, quota for all planned lanes). Serialize on hotspot overlap, unfrozen design spikes, full host slots, or
-   low quota (if quota fits only one lane, finish it to `shipped` instead of leaving half-finished branches).
+4. **Parallel by default when safe (burden of proof on serial):** start disjoint write-sets in parallel whenever quality is
+   uncompromised and `doctor --live` shows headroom (no window `>= 80%` used, quota for all planned lanes). Serialize on
+   hotspot overlap, unfrozen design spikes, or low quota (if quota fits only one lane, finish it to `shipped` instead of
+   leaving half-finished branches).
 5. **Use discovered gates silently:** where the base declares no `.cofleet.json`, the CLI takes the usual test command of the
-   base (`auto`). Run with that silently—do not ask or propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates)
-   upfront. Propose `.cofleet.json` only when `verify` hits `no_base_gates` or the user asks to customize or split gates. Nothing
-   else has to be set up.
+   base (`auto`). Run with that silently—do not propose [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates)
+   upfront. Propose a minimal `.cofleet.json` once only on `no_base_gates`, multiple heavy discovered gates, gate timeout/OOM,
+   or a user request to customize/split gates. Nothing else has to be set up.
 
 ## 4. Leases, channels, and resource caps
 
@@ -121,10 +121,10 @@ dispatch from it. Split anew only when hotspots collide.
   > A lane whose latest `[run] <what> until <ISO-time>` has not expired is `working` under every rule, "Going dormant" included: do not ping, flag, or replace it. Once that time has passed without a result or a new `[run]` from the lane, post `[stall] <lane> <what>` at once.
 - **Channels:** where the runtime has `#channels`, an area that several workers share gets one of its own, and its chatter stays
   there. `#main` is quiet: the 3 signals of [section 6](#6-cross-swarm-protocol-exactly-3-signals), the `ship` slot, `[stall]`.
-- **Resource caps & finish bar:** cap concurrent heavy builds (Gradle/Docker/full test suites) at **2–3**, and concurrent
-  CLI runs (`review`/`architect`/`implement`/`gate`) at **3** (`active_runs_all_repos`, matching `retro --strict`'s
-  `global_active_runs >= 4` alert). Check `doctor --live` before fanning out. Never run `./gradlew --stop` while sibling
-  lanes share the host. A lane is finished only when `verify` exits `0` — never trade required review or gate checks for speed.
+- **Host concurrency & finish bar:** `cofleet.py gate` serializes heavy builds automatically via host-wide OS `flock` slots
+  (`gate.max_concurrent`, default `1`; renew your `[run]` lease while waiting for a slot). Model runs scale by quota headroom
+  (`doctor --live`, `< 80%` window rule; pause on `rate_limited`). Never run `./gradlew --stop` while sibling lanes share the
+  host. A lane is finished only when `verify` exits `0` — never trade required review or gate checks for speed.
 - **Serial `ship` per base:** serialize only `cofleet.py ship` per target branch to avoid `base_moved`. `cofleet.py ship --plan`
   only previews, and needs no slot. Release the slot as soon as `shipped` is posted (do not wait for merge).
 - **Overlap with an open PR:** `ship` warns and names the PRs and files. Narrow, stack, or queue first. On high risk it also

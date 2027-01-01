@@ -3,12 +3,14 @@ from __future__ import annotations
 # target, and writes down what came of it. The change decides neither what is run nor what the output says.
 
 import contextlib
+import fcntl
 import os
 import re
 import shutil
 import stat
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 
 from cofleet import base, gitio, proc, runs
@@ -24,7 +26,7 @@ NOBODY = {
     "GIT_COMMITTER_NAME": "cofleet", "GIT_COMMITTER_EMAIL": "cofleet@example.invalid",
 }
 # Where the worktree lies that a merge was made of, with the dependencies and caches that git ignores. Only a gate on the merge has it.
-SOURCE_ROOT = "COFLEET_SOURCE_ROOT"
+SOURCE_ROOT, SLOT_ENV = "COFLEET_SOURCE_ROOT", "COFLEET_GATE_SLOT"
 # By these a program finds where to put its temporary files.
 TEMPORARY = ("TMPDIR", "TEMP", "TMP")
 # Set by git for its hooks, and by a gate around this one: with these the commands of a gate would work on another repository.
@@ -43,6 +45,7 @@ ENDS = {
 }
 # After these the other gates can still say something. After anything else they would run into the same, or on another tree.
 GOES_ON = frozenset(("gate_failed", "timeout"))
+SLOT_POLL, SLOT_NOTICE = 0.25, 60.0
 
 
 @dataclass
@@ -181,7 +184,7 @@ def _wipe(folder: str) -> None:
         say("cofleet: warning: could not remove temporary directory %s" % folder)
 
 
-def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_path: str) -> Tested:
+def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_path: str, slot_tag: str) -> Tested:
     """In a clone that borrows the objects of the repository, so that nothing is written there. Temporary files of the gate get a
     directory of their own beside it: in the clone they would count as a change, and in that of the user other runs would meet them."""
     folders: list = []
@@ -191,7 +194,7 @@ def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_p
         clone, scratch = os.path.join(folders[0], "merged"), folders[1]
         gitio.git(repo.root, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", repo.root, clone)
         merged = _merge(clone, subject)
-        extra = {SOURCE_ROOT: repo.root, **dict.fromkeys(TEMPORARY, scratch)}
+        extra = {SOURCE_ROOT: repo.root, SLOT_ENV: slot_tag, **dict.fromkeys(TEMPORARY, scratch)}
         return _run(argv, clone, *merged, seconds, log_path, extra) if merged else Tested("conflict", None)
     finally:
         for folder in folders:
@@ -199,46 +202,95 @@ def _run_merged(repo: gitio.Repo, subject: dict, argv: list, seconds: int, log_p
 
 
 def _warn_of_base(situation: Situation) -> None:
-    """Its receipt is about the target of this call, so whoever meant another one should hear that before the gate begins."""
     warning = base_warning(situation)
     if warning:
         say("cofleet: warning: " + warning)
 
 
-def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order) -> tuple:
-    """Run a gate and write its receipt. (outcome, path of the receipt), or SwarmError when it did not pass. From when it is let in
-    until its receipt is there it counts as a run that goes on; a call that is refused never does."""
+def _open_slots(folder: str, count: int) -> list:
+    fds: list = []
+    try:
+        for index in range(count):
+            fds.append(os.open(os.path.join(folder, "slot-%d.lock" % index), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        return fds
+    except OSError as error:
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise SwarmError("state_unwritable", "cannot open gate slot in %s (%s)" % (folder, error.strerror or error))
+
+
+def _try_slot(fds: list) -> int | None:
+    for fd in fds:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            continue
+    return None
+
+
+@contextlib.contextmanager
+def _gate_slot(state_root: str, limit: int):
+    """Hold one host-wide OS flock slot so heavy gates serialize cleanly and kernel-release on SIGKILL. Never unlinks lock files."""
+    count, folder = max(1, limit), base.private_dir(os.path.join(state_root, "gate-slots"))
+    tag = os.path.realpath(folder)
+    if os.environ.get(SLOT_ENV) == tag:
+        yield tag
+        return
+    fds, held, announced = _open_slots(folder, count), None, None
+    try:
+        while (held := _try_slot(fds)) is None:
+            now = time.monotonic()
+            if announced is None or now - announced >= SLOT_NOTICE:
+                say("cofleet: waiting for a gate slot (0/%d free)" % count)
+                announced = now
+            time.sleep(SLOT_POLL)
+        for fd in fds:
+            if fd != held:
+                os.close(fd)
+        fds = []
+        yield tag
+    finally:
+        for fd in fds + ([held] if held is not None else []):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def run(repo: gitio.Repo, store: Store, situation: Situation, order: Order, max_concurrent: int = 1) -> tuple:
+    """Run a gate and write its receipt. (outcome, path of the receipt), or SwarmError when it did not pass."""
     subject = situation.subject
     argv, authority, seconds = _choose(order, situation)
     _warn_of_base(situation)
     dirt = gitio.dirt(repo.root)
     if dirt:
         raise SwarmError("worktree_dirty", "%s; a gate counts only for what is committed" % dirt)
-    receipt_id = base.new_id("g")
-    with store.locked():
-        admitted = store.begin(receipt_id)
-        runs.note(admitted, root=repo.root, kind="gate", gate_id=order.gate_id, scope="merged" if order.merged else "head", branch=subject["branch"])
-    try:
-        log_path = store.log_path(receipt_id)
-        if order.merged:
-            done = _run_merged(repo, subject, argv, seconds, log_path)
-        else:
-            done = _run(argv, repo.root, subject["head_sha"], subject["head_tree"], seconds, log_path)
-        path = store.append("gate", subject, {
-            "gate_id": order.gate_id, "scope": "merged" if order.merged else "head", "authority": authority,
-            "config_oid": situation.config_oid, "argv": argv, "tested_tree": done.tree, "outcome": done.outcome,
-            "child_exit": done.exit, "timeout_sec": seconds, "duration_ms": done.duration_ms, "cleanup": done.cleanup,
-            "log_path": done.log, "log_sha256": done.log_sha256,
-        }, receipt_id=receipt_id)
-    finally:
-        admitted.release()
+    with _gate_slot(store.root, max_concurrent) as slot_tag:
+        _refuse_other_state(repo.root, subject["head_sha"], subject["head_tree"])
+        receipt_id = base.new_id("g")
+        with store.locked():
+            admitted = store.begin(receipt_id)
+            runs.note(admitted, root=repo.root, kind="gate", gate_id=order.gate_id, scope="merged" if order.merged else "head", branch=subject["branch"])
+        try:
+            log_path = store.log_path(receipt_id)
+            done = (_run_merged(repo, subject, argv, seconds, log_path, slot_tag) if order.merged else
+                    _run(argv, repo.root, subject["head_sha"], subject["head_tree"], seconds, log_path, {SLOT_ENV: slot_tag}))
+            path = store.append("gate", subject, {
+                "gate_id": order.gate_id, "scope": "merged" if order.merged else "head", "authority": authority,
+                "config_oid": situation.config_oid, "argv": argv, "tested_tree": done.tree, "outcome": done.outcome,
+                "child_exit": done.exit, "timeout_sec": seconds, "duration_ms": done.duration_ms, "cleanup": done.cleanup,
+                "log_path": done.log, "log_sha256": done.log_sha256,
+            }, receipt_id=receipt_id)
+        finally:
+            admitted.release()
     if done.outcome != "passed":
         code, text = ENDS[done.outcome]
         raise SwarmError(code, "%s (gate %s, log %s)" % (text, order.gate_id, done.log or "none"), receipt=path)
     return "passed", path
 
 
-def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: int | None = None, merged: bool = False) -> tuple:
+def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: int | None = None, merged: bool = False,
+                max_concurrent: int = 1) -> tuple:
     """Run each declared gate that still holds the change, on the merge once the target has moved or the gate ran there before: what is
     run is what `verify` goes by. ("passed", receipt of the last one), or ("ok", None) when none was missing. One that fails keeps no
     other from running, and the first of these is raised at the end. While the target is marked as broken only the merge tells whether this
@@ -255,7 +307,7 @@ def run_missing(repo: gitio.Repo, store: Store, situation: Situation, timeout: i
         on_merge = merged or is_judged_on_merge(situation, name)
         say("cofleet: gate %s runs on %s" % (name, "the merge with the target" if on_merge else "HEAD"))
         try:
-            outcome, path = run(repo, store, situation, Order(name, None, on_merge, timeout))
+            outcome, path = run(repo, store, situation, Order(name, None, on_merge, timeout), max_concurrent=max_concurrent)
         except SwarmError as error:
             if error.code not in GOES_ON:
                 raise

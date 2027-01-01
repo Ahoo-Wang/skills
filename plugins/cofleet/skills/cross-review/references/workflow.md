@@ -152,16 +152,15 @@ Join the results as a **union**: a finding counts when either reviewer has it, a
 from the finding of the other. `verify` does the same.
 
 With `run_workflow` of Antigravity, or with whatever starts things side by side: start independent CLI runs from
-`next_actions` up to `3 - active_runs_all_repos` (and, for **reviews only**, remaining `run_cap`; `gate` uses no `run_cap`)
-when quota allows, wait for every DONE line, read all findings, and only then begin to mend. Whoever mends after the first
-answer has the second one about a tree that is gone. `next_actions` of `verify --json` does not plan for `run_cap` or host
-slots: when `run_cap` cannot fit all reviews, finish any `host` export first (no CLI slot); if `active_runs_all_repos >= 3`
-wait and re-check, else start only what fits across lanes and ask again.
+`next_actions` when quota allows (for **reviews only**, bounded by remaining `run_cap`; `gate` uses no `run_cap` and
+serializes automatically via host-wide OS `flock` slots — `gate.max_concurrent`, default `1`, kernel-released on crash),
+wait for every DONE line, read all findings, and only then begin to mend. Whoever mends after the first answer has the
+second one about a tree that is gone. `next_actions` of `verify --json` does not plan for `run_cap`: when `run_cap` cannot
+fit all reviews, finish any `host` export first (no CLI slot), start what fits, and ask again.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/cofleet/`, and removing a worktree does not remove them.
 
-`doctor` says in `active_runs_all_repos` how many CLI runs (`review`, `architect`, `implement`, and `gate`) go on at this
-moment on this computer, in every repository. They share the host and account quota: launch at most `3 - active_runs_all_repos`
-new CLI runs across lanes (at `>= 3`, wait and re-check); on low quota, finish one lane before starting another
+`doctor` reports `active_runs_all_repos` for visibility across repositories on this computer. On low quota (`>= 80%` used in
+any `doctor --live` window, or remaining quota fits only one lane), finish one lane before starting another
 ([multi-lane-swarm](../../multi-lane-swarm/SKILL.md#8-overrides-over-native-swarm-defaults)).

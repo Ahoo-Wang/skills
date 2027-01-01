@@ -24,5 +24,7 @@
  "review":{"type":"object","additionalProperties":false,"properties":{
   "run_cap":{"type":"integer","minimum":1,"maximum":100},
   "view_max_files":{"type":"integer","minimum":1},"view_max_total_mb":{"type":"integer","minimum":1}}},
+ "gate":{"type":"object","additionalProperties":false,"properties":{
+  "max_concurrent":{"type":"integer","minimum":1,"maximum":32}}},
  "trusted_repo_roots":{"type":"array","items":{"type":"string","pattern":"^/"}},
  "host_aliases":{"type":"object","additionalProperties":{"type":"string","minLength":1}}}}

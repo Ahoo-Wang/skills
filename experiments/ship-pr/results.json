@@ -61,5 +61,12 @@
     "change": "owner",
     "why": "Rename plugin from ahoo-swarm to cofleet (CoFleet): update CLI path (cofleet.py), config/state/env names (COFLEET_SKIP_POST_SHIP_SYNC), and stdout marker (COFLEET_DONE). No behavioral rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "ecc39b6b4a79",
+    "change": "owner",
+    "why": "Remove global_active_runs >= 4 from the retro --strict operational alert list in ship-pr/SKILL.md now that heavy gates serialize via host-wide OS flock slots and model concurrency is governed by quota headroom. Rule removed on purpose: alerting in retro --strict when global_active_runs >= 4.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/85"
   }
 ]

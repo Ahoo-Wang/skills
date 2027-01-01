@@ -15,6 +15,7 @@ CLAUDE = {"model": None, "effort": "xhigh", "max_budget_usd": None, "timeout_sec
 CODEX = {"enabled": True, "model": None, "effort": "xhigh", "timeout_sec": 2700}
 HOST = {"enabled": True, "family": "gemini"}
 REVIEW = {"run_cap": 16, "view_max_files": 20000, "view_max_total_mb": 200}
+GATE_USER = {"max_concurrent": 1}
 GATE = {"required_for": "all", "timeout_sec": 1800}
 IDLE_SECONDS = 900
 
@@ -85,7 +86,7 @@ def load_user_config() -> dict:
     return {
         "claude": _filled(CLAUDE, of_backends.get("claude", {})), "codex": _filled(CODEX, of_backends.get("codex", {})),
         "host": dict(HOST, **given.get("host", {})), "review": dict(REVIEW, **given.get("review", {})),
-        "host_aliases": given.get("host_aliases", {}),
+        "gate": dict(GATE_USER, **given.get("gate", {})), "host_aliases": given.get("host_aliases", {}),
     }
 
 
@@ -156,8 +157,7 @@ def _host_label(raw: str | None) -> str | None:
     return re.sub(r"[^a-z0-9.:-]+", "-", label).strip("-") or "unknown"
 
 
-def _is_on(env, key: str) -> bool:
-    return str(env.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
+def _is_on(env, key: str) -> bool: return str(env.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
 def destination_for(backend: str, env) -> str:

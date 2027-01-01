@@ -947,5 +947,72 @@ class OnlyOnHead(RepoCase):
         self.assertEqual(self.ok("verify", "--json", code=20).result()["gate_sources"], {"make-test": "auto"}, "once the target has it, it counts")
 
 
+class GateSlots(GateCase):
+    """Host-wide OS flock gate slots: serialize heavy builds, release on exit/kill, avoid nested self-deadlock."""
+
+    def _hold_slot(self, index=0):
+        import fcntl
+        folder = os.path.join(self.state, "gate-slots")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(folder, "slot-%d.lock" % index), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    def test_waits_for_flock_slot_outside_active_runs_and_passes_after_release(self):
+        import subprocess
+        fd = self._hold_slot(0)
+        try:
+            proc_run = subprocess.Popen(
+                [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=os.environ.copy(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not os.path.exists(os.path.join(self.state, "gate-slots", "slot-0.lock")):
+                time.sleep(0.05)
+            time.sleep(0.5)
+            self.assertIsNone(proc_run.poll(), "gate must wait while slot-0 is held")
+            self.assertEqual(receipts.active_runs(self.state), 0, "waiting for a gate slot does not count as an active run")
+        finally:
+            os.close(fd)
+        out, err = proc_run.communicate(timeout=30)
+        self.assertEqual(proc_run.returncode, 0, err)
+        self.assertIn("waiting for a gate slot (0/1 free)", err)
+        self.assertIn('"outcome":"passed"', out)
+
+    def test_dirty_tree_while_waiting_refuses_without_receipt(self):
+        import subprocess
+        fd = self._hold_slot(0)
+        try:
+            proc_run = subprocess.Popen(
+                [sys.executable, "-B", "-I", CLI, "gate", "--id", "unit"], cwd=self.repo, env=os.environ.copy(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.5)
+            self.assertIsNone(proc_run.poll())
+            self.put(os.path.join(self.repo, "late.txt"), "dirty\n")
+        finally:
+            os.close(fd)
+        out, err = proc_run.communicate(timeout=30)
+        self.assertEqual(proc_run.returncode, 20, err)
+        self.assertIn("error[worktree_dirty]", err)
+        self.assertEqual(self.receipts().of("gate"), [])
+
+    def test_nested_gate_in_same_state_dir_does_not_self_deadlock(self):
+        nested = "%s -B -I %s gate --id unit -- true" % (sys.executable, CLI)
+        body = self.gate(nested)
+        self.assertEqual(body["outcome"], "passed")
+        self.assertEqual(len(self.receipts().of("gate")), 2)
+
+    def test_max_concurrent_two_uses_second_slot_without_waiting(self):
+        self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 2}}), 0o600)
+        fd = self._hold_slot(0)
+        try:
+            body = self.gate("echo parallel")
+            self.assertEqual(body["outcome"], "passed")
+            self.assertNotIn("waiting for a gate slot", self.ran.err)
+        finally:
+            os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()
