@@ -242,18 +242,46 @@ describe("ahoo-swarm: its files", () => {
     assert.match(scripts.test, /^node --test 'scripts\/test\/\*\.test\.mjs' && node scripts\/skills\.mjs check$/);
     assert.deepEqual(Object.keys(gates).sort(), ["ahoo-claude-swarm", "ahoo-swarm", "core"]);
     assert.equal(gates.core.paths, undefined, "core runs on every change so high-risk diffs never lack a matching gate");
-    assert.match(gates.core.argv.at(-1), /node scripts\/skills\.mjs check$/);
-    const allTests = fs.readdirSync(HERE).filter((name) => name.endsWith(".test.mjs")).sort();
-    assert.ok(allTests.length > 0);
-    const ahooTests = allTests.filter((name) => name === "ahoo-swarm.test.mjs");
-    const claudeTests = allTests.filter((name) => name.startsWith("claude-swarm"));
-    const coreTests = allTests.filter((name) => name !== "ahoo-swarm.test.mjs" && !name.startsWith("claude-swarm"));
-    assert.deepEqual([...coreTests, ...ahooTests, ...claudeTests].sort(), allTests, "every *.test.mjs belongs to exactly one gate");
-    assert.ok(ahooTests.length === 1 && claudeTests.length > 0 && coreTests.length > 0);
-    assert.ok(gates["ahoo-swarm"].paths.includes("plugins/ahoo-swarm/**"));
-    assert.ok(!gates["ahoo-swarm"].paths.some((p) => p.includes("ahoo-claude-swarm") || p.includes("claude-swarm")));
-    assert.ok(gates["ahoo-claude-swarm"].paths.includes("plugins/ahoo-claude-swarm/**"));
-    assert.ok(!gates["ahoo-claude-swarm"].paths.some((p) => p.includes("ahoo-swarm") && !p.includes(".ahoo-swarm.json")));
+
+    // Trace the real commands declared in .ahoo-swarm.json with stub node/python3 binaries to verify exact coverage.
+    const stubDir = fs.mkdtempSync(path.join(tmp, "gate-trace-"));
+    const traceLog = path.join(stubDir, "calls.log");
+    for (const bin of ["node", "python3"]) {
+      const stub = path.join(stubDir, bin);
+      fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s' "${bin}" >> "$GATE_TRACE_LOG"\nfor a in "$@"; do printf '\\t%s' "$a" >> "$GATE_TRACE_LOG"; done\nprintf '\\n' >> "$GATE_TRACE_LOG"\n`, { mode: 0o755 });
+    }
+    const traceGate = (argv) => {
+      fs.writeFileSync(traceLog, "");
+      const res = spawnSync(argv[0], argv.slice(1), { cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${stubDir}:${process.env.PATH}`, GATE_TRACE_LOG: traceLog } });
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      return fs.readFileSync(traceLog, "utf8").trim().split("\n").filter(Boolean).map((line) => line.split("\t"));
+    };
+
+    const coreCalls = traceGate(gates.core.argv);
+    const ahooCalls = traceGate(gates["ahoo-swarm"].argv);
+    const claudeCalls = traceGate(gates["ahoo-claude-swarm"].argv);
+    const allTests = fs.readdirSync(HERE).filter((name) => name.endsWith(".test.mjs")).map((name) => `scripts/test/${name}`).sort();
+
+    assert.equal(coreCalls.length, 3, "core runs non-swarm node tests, skills check, and repo-wide test_leak");
+    assert.deepEqual(coreCalls[0].slice(0, 3), ["node", "--test", "--test-concurrency=4"]);
+    assert.deepEqual(coreCalls[1], ["node", "scripts/skills.mjs", "check"]);
+    assert.deepEqual(coreCalls[2], ["python3", "-B", "-m", "unittest", "test_leak"]);
+    assert.deepEqual(ahooCalls, [["node", "--test", "scripts/test/ahoo-swarm.test.mjs"]]);
+    assert.deepEqual(claudeCalls, [["node", "--test", "--test-concurrency=4", "scripts/test/claude-swarm*.test.mjs"]]);
+
+    const coreSelected = coreCalls[0].slice(3).sort();
+    const ahooSelected = ["scripts/test/ahoo-swarm.test.mjs"];
+    const claudeSelected = allTests.filter((p) => p.startsWith("scripts/test/claude-swarm"));
+    assert.equal(new Set([...coreSelected, ...ahooSelected, ...claudeSelected]).size, coreSelected.length + ahooSelected.length + claudeSelected.length, "gate suites must be pairwise disjoint");
+    assert.deepEqual([...coreSelected, ...ahooSelected, ...claudeSelected].sort(), allTests, "gate suites must cover every scripts/test/*.test.mjs");
+
+    // Verify paths cover required inputs (including non-.test.mjs fixtures like claude-swarm-budgets.json) and stay disjoint across plugins.
+    const matchesAny = (globs, rel) => globs.some((g) => new RegExp("^" + g.replace(/\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g, (m) => ({ "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]" }[m] ?? "\\" + m)) + "$", "i").test(rel));
+    assert.ok(matchesAny(gates["ahoo-swarm"].paths, "plugins/ahoo-swarm/cli/swarm.py"));
+    assert.ok(!matchesAny(gates["ahoo-swarm"].paths, "plugins/ahoo-claude-swarm/hooks/pre-tool.sh"));
+    assert.ok(matchesAny(gates["ahoo-claude-swarm"].paths, "plugins/ahoo-claude-swarm/hooks/pre-tool.sh"));
+    assert.ok(matchesAny(gates["ahoo-claude-swarm"].paths, "scripts/test/claude-swarm-budgets.json"));
+    assert.ok(!matchesAny(gates["ahoo-claude-swarm"].paths, "plugins/ahoo-swarm/cli/swarm.py"));
   });
 
   test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
