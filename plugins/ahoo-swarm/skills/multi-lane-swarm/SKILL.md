@@ -25,7 +25,8 @@ python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py status --json
 Each worktree has `next_actions`, a **list**: start everything in it that is not `optional` at the same time, never one after
 the other, but for `fix_findings`, `fix_gate` and `resolve_conflict`: each makes another tree, so nothing runs beside it.
 A lane reads the same list for itself from `swarm.py verify --json`. `command` is what stands after `swarm.py`.
-The list does not plan for the last places below `run_cap`: when not all fit, start the first and ask again.
+The list does not plan for the last places below `run_cap`: when not all fit, finish any `host` export first (it uses no CLI
+slot), then start the first CLI run and ask again.
 
 | `action` | Who does what |
 |---|---|

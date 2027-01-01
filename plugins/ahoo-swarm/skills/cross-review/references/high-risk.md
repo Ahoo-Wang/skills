@@ -231,7 +231,7 @@ the server, with branch protection and required checks.
   target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and
   the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
   it. One exception: a `'*'` waiver given because no gate's `paths` matched no longer covers named gates once the target has
-  moved. From then on [`paths` do not count](./workflow.md#declare-the-gates), so each gate for the risk has to pass on the merge,
+  moved or is marked as broken. From then on [`paths` do not count](./workflow.md#declare-the-gates), so each gate for the risk has to pass on the merge,
   or be waived by its name.
 - A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names each gap with the id of its
   approval. When another approval counts later, as after the risk has risen, its gaps hold, also the same ones. The call names these

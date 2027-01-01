@@ -2896,12 +2896,28 @@ class V11Policy(unittest.TestCase):
         p2 = policy.next_actions(situation(h2, after, floor=HIGH, gates={"unit": UNIT}))
         self.assertEqual([a["action"] for a in p2], ["run_gate"])
         self.assertTrue(p2[0]["merged"])
-        # Routine risk without paths retains HEAD failure semantics.
+        # Routine risk without paths: a stale HEAD failure after target movement also schedules run_gate --merged (matching bare gate),
+        # while a HEAD pass on routine non-path gates still stays valid, and coexisting path gates are scheduled together.
         h3 = History()
         h3.review(after)
         h3.gate(before, "unit", "failed", "head")
-        p3 = policy.next_actions(situation(h3, after, gates={"unit": UNIT}))
-        self.assertEqual([a["action"] for a in p3], ["fix_gate"])
+        both_gates = {"unit": UNIT, "core": {"argv": ["npm", "test"], "required_for": "all", "paths": ["src/core/**"]}}
+        v3 = evaluate(situation(h3, after, gates=both_gates))
+        self.assertIn("unit: the target has moved; run it with --merged", v3.holds[0].text)
+        p3 = policy.next_actions(situation(h3, after, gates=both_gates))
+        self.assertEqual([a["action"] for a in p3], ["run_gate"])
+        self.assertTrue(p3[0]["merged"])
+        self.assertEqual(p3[0]["gates"], ["unit", "core"])
+        # Armed main_broken on an unmoved target with a distinct merged_argv must schedule run_gate --merged, not fix_gate on HEAD failure.
+        h4 = History()
+        h4.review(before)
+        web = {"web": {"argv": ["npm", "test"], "merged_argv": ["sh", "merged.sh"], "required_for": "all", "paths": ["web/**"]}}
+        h4.gate(before, "web", "failed", "head")
+        h4.add("main_broken", None, {"action": "armed", "target_ref": before["target_ref"], "reason": "broken"})
+        p4 = policy.next_actions(situation(h4, before, gates=web))
+        self.assertEqual([a["action"] for a in p4], ["resolve_main_broken", "run_gate"])
+        self.assertTrue(p4[1]["merged"])
+        self.assertEqual(p4[1]["gates"], ["web"])
 
 
 if __name__ == "__main__":

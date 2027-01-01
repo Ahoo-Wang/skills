@@ -21,7 +21,7 @@
   [On the merge](#on-the-merge). Without it `argv` runs there too. Each counts only on the tree that it is declared for.
 - `required_for` is `all`, the default, or `high`. `timeout_sec` is 1800 when it is not there.
 - `paths` can be left out, and then the gate is for every change. With it the gate is only for a change that touches a file that
-  one of these globs names. Capitals make no difference. A deleted file counts, and of a renamed one both names do. `verify` notes
+  one of these globs names (write `web/**` for a directory; `web/` matches no file). Capitals make no difference. A deleted file counts, and of a renamed one both names do. `verify` notes
   the gates that nothing asks for as `gates_out_of_scope: …`. Name all that the gate depends on, also lock files and build files.
 - **`paths` count only until the target moves.** Once the target has moved or is marked as broken, `paths` filtering stops and
   every gate for the risk of the change is wanted, whatever its `paths`: gates with `paths`, all gates on high risk, and any gate
@@ -155,8 +155,8 @@ from the finding of the other. `verify` does the same.
 With `run_workflow` of Antigravity, or with whatever starts things side by side: start the two reviews, wait for both DONE
 lines, read the findings of both, and only then begin to mend. Whoever mends after the first answer has the second one
 about a tree that is gone. The list `next_actions` of `verify --json` names all that may be started now, so start all of it at
-once and not one after the other. The list does not plan for the last places below `run_cap`: when not all fit, start the
-first and ask again.
+once and not one after the other. The list does not plan for the last places below `run_cap`: when not all fit, finish any
+`host` export first (it uses no CLI slot), then start the first CLI run and ask again.
 
 Several worktrees of one repository share their receipts, because these go by the address of `origin`. A lock keeps their
 runs apart. They lie in `~/.local/state/ahoo-swarm/`, and removing a worktree does not remove them.
