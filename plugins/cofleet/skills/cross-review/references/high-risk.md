@@ -218,7 +218,8 @@ What a run with `token_mismatch` found is kept in its receipt, and holds nothing
 - **`critical` and `high`** take the family that raised the finding and one more named family that wrote no part of the change. When
   the first cannot be asked on this computer, two such families do. One `open` keeps the finding, whoever said it and however
   many others think otherwise.
-- **`medium`** takes the family that raised it, or two other named families that wrote no part of the change.
+- **`medium`** takes the family that raised it, one other named family that wrote no part of the change, or (when no other
+  non-author can be asked on this computer) an author family in a fresh session, noted by `verify` as `dispute_session_only`.
 - **One round for a finding on a tree.** A reviewer that has answered is refused with `nothing_to_recheck`. A run that failed was
   no answer, and may be repeated.
 - **It holds for as long as the code that the finding is about is the same.** When that file is changed later, somebody has to

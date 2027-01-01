@@ -913,14 +913,27 @@ class Dispute(TempCase):
         self.assertEqual((self.is_over(reachable=away), self.is_over("openai", reachable=away), self.is_over()), (True, False, False))
         self.assertTrue(self.found().say("claude", "gemini").is_over(reachable=away), "it had said so while it could be asked")
 
-    def test_one_of_medium_weight_takes_who_raised_it_or_two_others(self):
+    def test_one_of_medium_weight_takes_who_raised_it_or_one_non_author_or_session_only_author(self):
         self.assertTrue(self.found("medium").say("claude").is_over("claude"))
+        # One non-author settles a medium even when the raiser stays open.
         self.found("medium").say("openai")
-        self.assertFalse(self.is_over())
-        self.say("gemini")
-        self.assertEqual((self.is_over(), self.is_over("gemini")), (True, False))
+        self.assertTrue(self.is_over())
+        self.assertIsNone(receipts.session_only_dispute(self.uid, self.raised, self.history.receipts, frozenset(), subject(1), self.ALL))
         self.say("claude", said="open")
-        self.assertTrue(self.is_over(), "here two of them outvote it")
+        self.assertTrue(self.is_over(), "one non-author outvotes a medium open")
+        # An author alone cannot withdraw when another non-author is reachable.
+        self.found("medium").say("gemini")
+        self.assertFalse(self.is_over("gemini"), "openai is reachable as a non-author")
+        # When no non-author other than the raiser is reachable (two families authored), an author in a fresh session withdraws with session_only.
+        self.found("medium", family="openai").say("gemini")
+        self.assertTrue(self.is_over("claude", "gemini"))
+        self.assertEqual(receipts.session_only_dispute(
+            self.uid, self.raised, self.history.receipts, frozenset(("claude", "gemini")), subject(1), self.ALL), "gemini")
+        # Even when raiser insists open, session_only author fallback settles medium when no non-author exists.
+        self.say("openai", said="open")
+        self.assertTrue(self.is_over("claude", "gemini"))
+        # An author cannot withdraw when reachable is None (unknown reachability).
+        self.assertFalse(self.is_over("claude", "gemini", reachable=None))
 
     def test_nobody_outvotes_who_still_sees_a_serious_one(self):
         for family in ("claude", "openai", "other"):

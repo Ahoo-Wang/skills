@@ -188,16 +188,14 @@ tree**. No commit is needed; pass the same `--task`/`--contract` if the review h
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta --dispute --attach rebuttal.md
 ```
 
-- `rebuttal.md` says for each finding which code, or which documented boundary, shows that it is none. Write it in
-  English, and write what can be checked: no word on who wrote the change, on earlier rounds, or on how much is left to
-  do. The reviewer takes it for a claim.
-- Ask the reviewer that raised the finding, and beside it a second family: `--backend codex`, or `--export-view` with the same
-  flags for the critic. Both may run at the same time.
+- `rebuttal.md` (in English) cites the code or documented boundary that refutes each finding: only checkable facts, never
+  author, round, or remaining work. The reviewer takes it as a claim.
+- Ask the raiser and a second family (`--backend codex`, or `--export-view` for the critic); both may run in parallel.
 
 | Severity | What settles it as `withdrawn` |
 |---|---|
-| `critical`, `high` | the family that raised it, **and** one other that wrote no part of the change. Two such others when the first cannot be asked here |
-| `medium` | the family that raised it, or two others |
+| `critical`, `high` | the raiser **and** one non-author (two non-authors when the raiser cannot be asked here) |
+| `medium` | the raiser, one non-author, or (when no other non-author exists) an author in a fresh session (`dispute_session_only`) |
 
 - An `open` on a `critical` or `high` finding is never outvoted. Then mend it, or take it to the user as a
   [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user).

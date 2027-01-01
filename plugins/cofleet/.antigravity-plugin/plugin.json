@@ -3,7 +3,7 @@
   "name": "cofleet",
   "displayName": "CoFleet",
   "description": "Upfront architecture design, contract-scoped implementation, cross-model blind review, multi-lane /swarm coordination, safe PR delivery, and receipt-backed retro observability for Antigravity. Exports immutable snapshots for fresh Claude Code sessions, Antigravity's blind critic, and an optional review-only Codex app-server backend, enforces target-branch gates and safe plan-and-execute PR shipping, and evaluates delivery quality and safety anomalies via immutable receipts.",
-  "version": "1.0.0+9a0f96fe0372",
+  "version": "1.0.0+a8633e01bb9e",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run a blind cross-model review of my current branch",
