@@ -460,14 +460,17 @@ class Delta(RepoCase):
         self.assertIsNone(self.span(), "a picture has no lines, and here it would have to be counted")
 
     def test_what_the_repository_names_is_counted_too(self):
-        """A document or a test in high_risk_paths, those of the target and those of this computer. Two delta runs do without a blind one
-        up to policy.SMALL_REWORK lines, so what is left out here would go unseen."""
+        """A document or a test in high_risk_paths of the target. Two delta runs do without a blind one up to policy.SMALL_REWORK lines, so
+        what is left out here would go unseen."""
+        def named(*globs):
+            self.on_target({".cofleet.json": json.dumps(dict(json.loads(GATES[".cofleet.json"]), high_risk_paths=globs))})
+
         anchor = self.blind()
         self.commit("words", {"AGENTS.md": "w\n" * 4, "tests/Shape/test_a.py": "x = 1\n" * 6, "docs/b.md": "w\n" * 900})
         self.assertEqual(self.span(), (anchor, 0), "nobody has named them")
-        self.on_target({".cofleet.json": json.dumps(dict(json.loads(GATES[".cofleet.json"]), high_risk_paths=["AGENTS.md"]))})
+        named("AGENTS.md")
         self.assertEqual(self.span(), (anchor, 4))
-        self.local_settings(high_risk_paths=["tests/shape/**"])
+        named("AGENTS.md", "tests/shape/**")
         self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK))
         self.commit("one more", {"AGENTS.md": "w\n" * 5})
         self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK + 1))
@@ -863,15 +866,16 @@ class Refused(RepoCase):
         self.commit("more", {"b.txt": "b\n"})
         self.refuse("repo_config_invalid", 78)
 
-    def test_a_repos_json_that_is_wrong(self):
-        """It is never taken for none: a gate or a path of high risk would be gone, and nobody would hear of it."""
+    def test_a_target_whose_file_is_wrong(self):
+        """It is never taken for none: a gate or a path of high risk would be gone, and nobody would hear of it. That the Makefile of the target
+        says how it is tested does not make up for that."""
         self.trust()
-        self.local_settings("Git.example.com/team/app", gates={"unit": {"argv": ["true"]}})
+        self.on_target({".cofleet.json": '{"schema_version":1,"gates":{"A b":{"argv":["true"]}}}', "Makefile": "test:\n\ttrue\n"})
         for args in (REVIEW, ("verify",), ("gate", "--id", "unit"), ("status",), ("waive", "--hold", "review_missing", "--reason", REASON),
                      (*REVIEW, "--export-view", os.path.join(self.tmp, "view"))):
-            self.assertIn("repos.json", self.refuse("config_invalid", 78, *args).err, args)
-        self.assertIn("config_invalid: ", self.refuse("config_invalid", 78, "doctor", "--json").result()["target"])
-        self.local_settings(gates={"unit": {"argv": ["true"]}})
+            self.assertIn(".cofleet.json of the target branch", self.refuse("repo_config_invalid", 78, *args).err, args)
+        self.assertIn("repo_config_invalid: ", self.refuse("repo_config_invalid", 78, "doctor", "--json").result()["target"])
+        self.on_target(GATES)
         self.ok("gate", "--id", "unit")
 
     def test_no_claude(self):
@@ -1048,12 +1052,18 @@ class ReadOnly(RepoCase):
         self.trust()
         self.on_target(GATES)
         self.assertEqual(self.ok("doctor", "--json").result()["target"], {
-            "target": "refs/remotes/origin/main", "gates": {"unit": "all"}, "sources": {"unit": "repo"}, "shadowed": [], "gates_policy": None})
-        self.local_settings(gates={"unit": {"argv": ["false"]}, "slow": {"argv": ["true"], "required_for": "high"}}, gates_policy="ci_only")
+            "target": "refs/remotes/origin/main", "gates": {"unit": "all"}, "sources": {"unit": "repo"}})
+        slow = {"unit": {"argv": ["true"]}, "slow": {"argv": ["true"], "required_for": "high"}}
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": slow}), "go.mod": "module x\n"})
         self.assertEqual(self.ok("doctor", "--json").result()["target"], {
-            "target": "refs/remotes/origin/main", "gates": {"unit": "all", "slow": "high"}, "sources": {"unit": "repo", "slow": "local"},
-            "shadowed": ["unit"], "gates_policy": "ci_only"})
-        self.assertIn("slow local", self.ok("doctor").out)
+            "target": "refs/remotes/origin/main", "gates": {"unit": "all", "slow": "high"}, "sources": {"unit": "repo", "slow": "repo"}})
+        self.assertIn("slow repo", self.ok("doctor").out)
+        self.on_target({".cofleet.json": None, "pom.xml": "<project/>\n"})
+        self.assertEqual(self.ok("doctor", "--json").result()["target"], {
+            "target": "refs/remotes/origin/main", "gates": {"go-test": "all", "maven-test": "all"}, "sources": {"go-test": "auto", "maven-test": "auto"}})
+        self.assertIn("maven-test auto", self.ok("doctor").out)
+        self.on_target({"go.mod": None, "pom.xml": None})
+        self.assertEqual(self.ok("doctor", "--json").result()["target"], {"target": "refs/remotes/origin/main", "gates": {}, "sources": {}})
 
     def test_the_doctor_counts_the_runs_of_every_repository(self):
         self.fake_claude()

@@ -1,6 +1,6 @@
 from __future__ import annotations
-# Runs a gate that the target branch or the user declares, on exactly the tree of HEAD or on the merge with the target, and
-# writes down what came of it. The change decides neither what is run nor what the output says.
+# Runs a gate that the target branch declares or its files speak for, on exactly the tree of HEAD or on the merge with the
+# target, and writes down what came of it. The change decides neither what is run nor what the output says.
 
 import contextlib
 import os
@@ -89,13 +89,12 @@ class Log(proc.Log):
 
 
 def _choose(order: Order, situation: Situation) -> tuple:
-    """(argv, authority, seconds): what the target or repos.json declares or the files of the target speak for, or a command that proves
-    nothing about a gate."""
+    """(argv, authority, seconds): what the target declares or its files speak for, or a command that proves nothing about a gate."""
     if not NAME.match(order.gate_id):
         raise SwarmError("usage", "a gate is named with small letters, digits, dots and dashes")
     declared = situation.gates.get(order.gate_id)
     if order.command is None and declared is None:
-        raise SwarmError("usage", "neither %s nor repos.json declares a gate %s; known: %s" % (
+        raise SwarmError("usage", "%s declares no gate %s; known: %s" % (
             situation.subject["target_ref"], order.gate_id, ", ".join(sorted(situation.gates)) or "none"))
     own = declared_argv(declared, "merged" if order.merged else "head") if declared else None
     argv = order.command or own

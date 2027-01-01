@@ -1,7 +1,7 @@
 # A change of high risk
 
-`verify` prints why the risk is high. The reasons come from the paths and the size of the diff, from `high_risk_paths` of
-the target branch and of `repos.json`, and from every `--risk high` that was ever said about this work.
+`verify` prints why the risk is high. The reasons come from the paths and the size of the diff, from `high_risk_paths` in
+`.cofleet.json` of the target branch, and from every `--risk high` that was ever said about this work.
 
 ## What it needs
 
@@ -9,7 +9,7 @@ the target branch and of `repos.json`, and from every `--risk high` that was eve
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
 | Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
-| Gates | the target branch declares them, or [the user for this computer](./workflow.md#gates-of-this-computer) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, every gate, on the merge with it |
+| Gates | the target branch declares them, or [its files speak for them](./workflow.md#gates-that-nobody-declares) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, every gate, on the merge with it |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
 
@@ -83,8 +83,8 @@ spares a full blind review after every mended finding. All of this has to hold f
   as the change does now, left nothing material unchecked, and did not say `redesign_required`. Its latest one counts, and no
   older one takes its place.
 - Since that family's latest blind review at most 400 lines of production or risk-ruled files (such as CI, manifests,
-  `SKILL.md`, and whatever `high_risk_paths` of the target branch or of `repos.json` names) have changed, with no binary file
-  among those counted paths and no submodule change. Ordinary docs and tests that neither names are not counted.
+  `SKILL.md`, and whatever `high_risk_paths` of the target branch names) have changed, with no binary file among those counted
+  paths and no submodule change. Ordinary docs and tests that neither a risk rule nor `high_risk_paths` names are not counted.
 
 **Two delta runs, and no blind one of the final tree,** do only after a small rework: at most 10 of these lines since the blind
 review of each of the two. With more, one of the votes has to be a fresh blind review of the whole change. When a blind review
@@ -215,7 +215,7 @@ What a run with `token_mismatch` found is kept in its receipt, and holds nothing
 
 `waive` asks the user in Antigravity through a hook, or at a terminal, where a `y` is enough. That keeps an agent from waiving
 by mistake. It is no protection against somebody who wants to get around it: a process that runs as the same user can
-open a terminal, or write a receipt or `repos.json` itself. What must not get into a branch without a review has to be held by
+open a terminal, or write a receipt itself. What must not get into a branch without a review has to be held by
 the server, with branch protection and required checks.
 
 - The hook asks before the command begins, and Antigravity does not start it after a no. It writes and deletes no file, so
@@ -228,7 +228,7 @@ the server, with branch protection and required checks.
   command for the user.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
 - A waiver of `gates_missing` (including `--gate '*'`) is for the target and the gates as they are now. It survives
-  target-branch movement only when `merge_base` and the gate configuration (`config_oid` / `repos.json`) are unchanged and
+  target-branch movement only when `merge_base` and the gates (`config_oid`: `.cofleet.json`, or what was found) are unchanged and
   the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
   it. One exception: a `'*'` waiver given because no gate's `paths` matched no longer covers named gates once the target has
   moved or is marked as broken. From then on [`paths` do not count](./workflow.md#declare-the-gates), so each gate for the risk has to pass on the merge,

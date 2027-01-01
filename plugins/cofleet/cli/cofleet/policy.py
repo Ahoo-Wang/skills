@@ -51,17 +51,13 @@ class Situation:
     delivered_ids: frozenset = frozenset()  # receipts of work that the target has already
     landed_ns: dict = field(default_factory=dict)  # path: when the last receipt was written about landed work with it, for runs without a link
     impl_links: list = field(default_factory=list)  # external impl-links/*.json records: for which branch an `implement` run wrote
-    high_risk_paths: tuple = ()  # globs of the target's .cofleet.json and of repos.json
+    high_risk_paths: tuple = ()  # globs of the target's .cofleet.json
     require_architect_for: dict | None = None  # optional target-branch policy from .cofleet.json
     design_links: list = field(default_factory=list)  # external design-links/*.json records
     design_cutoff: int = 0  # when the last receipt was written about work of this branch that the target has by now
     change_stats: list = field(default_factory=list)  # list[risk.Change] with exact line counts when available
     new_modules: frozenset = frozenset()  # newly added production units when require_architect_for.new_module is set
     non_default_target: str | None = None  # origin default ref name when target_ref differs from it
-    local_gates: frozenset = frozenset()  # those of the gates that repos.json of this computer declares, and not the target
-    shadowed_gates: tuple = ()  # gates of repos.json that do not count, because the target declares them too
-    gates_policy: str | None = None  # "ci_only" when the user leaves the gates to CI
-    repo_id: str = ""  # the key of this repository in repos.json
     delta_spans: dict = field(default_factory=dict)  # family: (id of the blind review that its delta run builds on, lines since), if anybody can tell
     target_moves: dict = field(default_factory=dict)  # earlier tip of the target: the paths changed there since, None when nobody can tell
     recorded_target: str | None = None  # where the last receipt of this branch says that it goes, when that is another branch than this one
@@ -642,10 +638,9 @@ def declared_argv(gate: dict, scope: str) -> list:
 
 
 def gate_authority(situation: Situation, name: str) -> str:
-    """What a run of a declared gate stands on. Only the target speaks for itself: a run of a gate from repos.json, or of one that was found
-    because nobody declares any, stays an ad hoc one, and counts because it names the settings that it was run under."""
-    is_local = name in situation.local_gates and (situation.config_oid or "").startswith(("user:", "auto:"))
-    return "ad_hoc" if is_local else "base_config"
+    """What a run of a gate stands on. Only what the target declares speaks for itself: a run of a gate that was found because the target
+    declares none stays an ad hoc one, and counts because it names what was found."""
+    return "ad_hoc" if (situation.config_oid or "").startswith("auto:") else "base_config"
 
 
 def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
@@ -711,24 +706,24 @@ def _needed(situation: Situation, risk: str, by_paths: bool = True) -> dict:
 
 
 def _nothing_tests_it(situation: Situation) -> str:
-    """Why a change of high risk has no gate, and what the user can do about that."""
-    why, wanted = "the target branch declares no gate, so nothing was tested", "some"
+    """Why a change of high risk has no gate, and what can be done about that: to test something comes before letting it go."""
+    why, wanted = "the target branch declares no gate and its files speak for none, so nothing was tested", "some"
     if situation.gates:
         why = "no changed file is in the `paths` of a declared gate (%s), so none of them is for this change" % ", ".join(situation.gates)
         wanted = "one that fits"
-    return ("no_base_gates: %s; only the user can declare %s for this computer, in ~/.config/cofleet/repos.json under \"%s\", or let that "
-            "go, with waive --hold gates_missing --gate '*'" % (why, wanted, situation.repo_id))
+    return ("no_base_gates: %s; declare %s in .cofleet.json on the target branch, or have the user let that go, with "
+            "waive --hold gates_missing --gate '*'" % (why, wanted))
 
 
 def _gates(line: Lineage, risk: str) -> tuple:
-    """([Hold], notes) of the gates that the target branch declares, or the user for this computer. Their `paths` count only while the merge is
+    """([Hold], notes) of the gates that the target branch declares, or that its files speak for. Their `paths` count only while the merge is
     the very tree of HEAD: a moved target may have renamed a file of the change into them, and a broken one, waived or not, wants every gate."""
     now, waived = line.situation, waived_gates(line)
     is_exact = _armed(line) is None and line.now["target_tip"] == line.now["merge_base"]
     needed = _needed(now, risk, by_paths=is_exact)
     idle = [name for name in _needed(now, risk, by_paths=False) if name not in needed]
     notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
-    if risk == "high" and not needed and now.gates_policy != "ci_only" and "*" not in waived:
+    if risk == "high" and not needed and "*" not in waived:
         return [Hold("gates_missing", _nothing_tests_it(now), ("*",))], notes
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
     missing = {name: state[0] for name, state in states.items() if state[0]}
@@ -737,14 +732,12 @@ def _gates(line: Lineage, risk: str) -> tuple:
 
 
 def _source_notes(situation: Situation) -> list:
-    """Whose word on the gates counts here. Always said, because whoever works as the user can write repos.json too."""
-    if situation.gates_policy == "ci_only":
-        notes = ["gates_policy: ci_only"]
-    else:
-        notes = [] if situation.gates else ["no_gates_declared"]
-        if (situation.config_oid or "").startswith("auto:"):
-            notes = ["gates_discovered: %s, from the files of the target, because nobody declares a gate" % ", ".join(situation.gates)]
-    return notes + ["local gate shadowed: %s" % name for name in situation.shadowed_gates]
+    """Where the gates come from when the target declares none. Always said, so that nobody takes them for ones that somebody chose."""
+    if not situation.gates:
+        return ["no_gates_declared"]
+    if (situation.config_oid or "").startswith("auto:"):
+        return ["gates_discovered: %s, from the files of the target, because it declares no gate" % ", ".join(situation.gates)]
+    return []
 
 
 def _armed(line: Lineage) -> dict | None:

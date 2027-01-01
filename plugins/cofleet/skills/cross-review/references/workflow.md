@@ -34,45 +34,22 @@
 - The CLI reads the file from the **tip of the target branch**, never from the change. So the file has to be merged before
   it holds anything, and a change cannot weaken the gate that judges it. The script that a gate calls does come from the
   change, which is why changes of build files count as high risk.
+- Whoever changes the file ends what was proved under the old one. Run `gate` again.
+- With an unknown key or another mistake in the file of the target the CLI exits 78 with `repo_config_invalid`, and does not go
+  on without it.
 
-Where a target declares no gate, propose the file to the user in a change of its own. Until that is merged, or where it never
-will be, there are the gates of this computer, and below them what the CLI finds by itself.
+Nothing that is set on a computer adds a gate or takes one away: `verify` and `doctor` say of each whether the target declares it
+(`repo`) or its files speak for it (`auto`).
 
-## Gates of this computer
-
-The user can declare gates for a repository on this computer alone, in `~/.config/cofleet/repos.json`:
-
-```json
-{
-  "schema_version": 1,
-  "repos": {
-    "github.com/owner/name": {
-      "gates": { "unit": { "argv": ["npm", "test"], "timeout_sec": 900 } },
-      "high_risk_paths": ["src/billing/**"]
-    }
-  }
-}
-```
-
-**Never write or change this file on your own account.** Show the user the exact entry, or the exact command that writes it,
-and wait for their yes. It says what counts as tested, and nothing keeps a process of the user from writing `true` there. That
-is why `verify` and `doctor` always say whose word a gate is: `repo` or `local`, and `verify` also says `auto`.
-
-- The key is the id of the repository, in small letters. `doctor` shows it, and `verify` names it with `no_base_gates`.
-- A gate takes the same keys as in `.cofleet.json`, and a passed one satisfies the hold in the same way. Where the target
-  declares a gate of the same name, that one counts, and `verify` notes `local gate shadowed: unit`.
-- The `high_risk_paths` of both files count.
-- `"gates_policy": "ci_only"` leaves the tests to CI: a change of high risk is no longer held because no gate is declared at
-  all, or none is for it by its `paths`. A gate that is for it has to pass all the same. `verify` notes `gates_policy: ci_only`;
-  without a gate that means that nothing was tested here.
-- Whoever changes `gates` or `gates_policy` ends what was proved under the old ones. Run `gate` again.
-- The file has to belong to the user, and nobody else may write it. With an unknown key, a key in capitals or other mistakes
-  the CLI exits 78 with `config_invalid`, and does not go on without the file.
+Where a target declares no gate, the CLI takes [what it finds by itself](#gates-that-nobody-declares). When that does not do,
+propose the file to the user in a change of its own. That change is of high risk itself, and is judged by the target as it is
+before the merge: where nothing was found there either, the user has to let that go once, with
+`waive --hold gates_missing --gate '*'`.
 
 ## Gates that nobody declares
 
-When neither the target nor `repos.json` declares a gate, nor says `ci_only`, the CLI looks at the root of the **target branch**
-for the usual way to test a repository. The change has no say in it: a test command that only `HEAD` has is not found.
+When the target declares no gate, the CLI looks at the root of the **target branch** for the usual way to test a repository. The
+change has no say in it: a test command that only `HEAD` has is not found.
 
 | What the target has | Gate | Command |
 |---|---|---|
@@ -81,11 +58,17 @@ for the usual way to test a repository. The change has no say in it: a test comm
 | `pytest.ini`, or a table for pytest in `pyproject.toml`, `tox.ini` or `setup.cfg` | `pytest` | `python3 -m pytest` |
 | `go.mod` | `go-test` | `go test ./...` |
 | `Cargo.toml` | `cargo-test` | `cargo test` |
+| `build.gradle`, `build.gradle.kts`, `settings.gradle` or `settings.gradle.kts` | `gradle-test` | `./gradlew test`, or `gradle test` without a `gradlew` that can be started |
+| `pom.xml` | `maven-test` | `./mvnw test`, or `mvn test` without an `mvnw` that can be started |
 
-- Such a gate is needed for every change, as a declared one is. `verify` notes `gates_discovered: …` and shows it as `auto`.
+- Such a gate is needed for every change, as a declared one is. `verify` notes `gates_discovered: …` and shows it as `auto`. When
+  more than one line fits, each of them is a gate, but for the `Makefile`, which stands alone.
+- A wrapper can be started when git has it as executable on the target branch (mode `100755`).
+- Of Gradle and Maven it is `test` alone, and never `check` or `verify`. Whoever wants these, or integration tests, declares them.
 - It knows nothing of a `merged_argv`, of a longer limit, or of what has to be installed first. Where that matters, declare the
   gates: one declared gate ends the search, and only the declared ones count then.
-- Where nothing is found, a change of high risk is held with `no_base_gates`: only the user can declare a gate or let that go.
+- Where nothing is found, a change of high risk is held with `no_base_gates`: [declare a gate](#declare-the-gates) in `.cofleet.json`
+  on the target branch, or let the user waive it with `waive --hold gates_missing --gate '*'`.
 
 ## What a gate run does
 
@@ -122,7 +105,7 @@ lets it go, and `verify` notes `main_broken_repair`. Without any gate nothing ca
 
 With `--merged`, and without `--id` also by itself once the target has moved, a gate runs in a temporary clone. What git
 ignores is not there: no `node_modules`, no virtual environment, no cache of a build. When a gate fails there for that reason
-alone, propose a `merged_argv` to the user, for the file that declares the gate. It either installs what is missing, or takes
+alone, propose a `merged_argv` to the user, for `.cofleet.json` on the target branch. It either installs what is missing, or takes
 it from the worktree, whose absolute path stands in `COFLEET_SOURCE_ROOT`:
 
 ```sh

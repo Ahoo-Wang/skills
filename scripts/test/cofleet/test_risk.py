@@ -59,6 +59,17 @@ class Rules(unittest.TestCase):
             for path in misses:
                 self.assertNotIn(reason, reasons(change(path)), path)
 
+    def test_the_wrapper_of_a_build_runs_what_it_says(self):
+        for path in ("gradlew", "gradlew.bat", "mvnw", "mvnw.cmd", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
+                     ".mvn/wrapper/maven-wrapper.jar", ".mvn/wrapper/maven-wrapper.properties", ".mvn/wrapper/MavenWrapperDownloader.java"):
+            for named in (path, "backend/" + path, path.upper()):
+                self.assertEqual(diff_risk_floor([change(named)]), ("high", ["build: " + named]))
+        jar = change("gradle/wrapper/gradle-wrapper.jar", binary=True)
+        self.assertEqual(reasons(jar), {"build", "binary_code"})
+        for path in ("mygradlew", "src/gradlew.txt", "gradlew.py", "gradlew/a.py", "mymvnw", "mvnw.bat", "gradlew.cmd", "src/wrapper/a.py",
+                     "mygradle/wrapper/a.py", "x.mvn/wrapper/a.py", "gradle/wrapper.py", "gradle/a/wrapper/a.py"):
+            self.assertEqual(diff_risk_floor([change(path)]), ("routine", []), path)
+
     def test_what_a_rule_names_whatever_kind_of_file_it_is(self):
         """A delta run counts the lines of these too, also where they are no production: a skill is a document, and tells an agent what to do."""
         for path, production in (("skills/a/SKILL.md", False), ("Agents/Critic.md", False), ("skills/a/prompts/x.md", False), ("tests/hooks/pre.py", False),

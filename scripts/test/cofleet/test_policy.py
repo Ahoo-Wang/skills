@@ -1460,7 +1460,7 @@ class Gates(unittest.TestCase):
         self.assertEqual(missing(subject(1, tip=150), gates=both, floor=HIGH), ("unit", "slow"), "it did not run on the merge")
         history.waive(subject(1), "gates_missing", gates=["slow"])
         self.assertEqual(missing(gates=both, floor=HIGH), ())
-        self.assertEqual((missing(), missing(floor=HIGH), missing(floor=HIGH, gates_policy="ci_only")), ((), ("*",), ()))
+        self.assertEqual((missing(), missing(floor=HIGH)), ((), ("*",)))
         history.waive(subject(1), "gates_missing", gates=["*"])
         self.assertEqual(missing(floor=HIGH), ())
 
@@ -1513,14 +1513,13 @@ class ScopedGates(unittest.TestCase):
 
     def test_high_risk_wants_at_least_one_that_is_for_it(self):
         gates = {**self.CORE, **self.E2E}
-        known = {"gates": gates, "floor": HIGH, "repo_id": "git.example.com/team/app"}
+        known = {"gates": gates, "floor": HIGH}
         text = self.check(["*"], ["core", "e2e"], self.now(**known)).holds[0].text
-        for part in ("no_base_gates: no changed file is in the `paths` of a declared gate (core, e2e)", "~/.config/cofleet/repos.json",
-                     '"git.example.com/team/app"', "--gate '*'"):
+        for part in ("no_base_gates: no changed file is in the `paths` of a declared gate (core, e2e)",
+                     "declare one that fits in .cofleet.json on the target branch", "waive --hold gates_missing --gate '*'"):
             self.assertIn(part, text)
         self.assertNotIn("declares no gate", text, "there are some")
         self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(self.now(**known))], [("escalate_human", "no_base_gates")])
-        self.check([], ["core", "e2e"], self.now(gates_policy="ci_only", **known))
         self.history.waive(subject(1), "gates_missing", gates=["*"])
         self.check([], ["core", "e2e"], self.now(**known))
 
@@ -1553,43 +1552,52 @@ class ScopedGates(unittest.TestCase):
         self.check([], ["core"], self.now())
 
 
-class LocalGates(unittest.TestCase):
-    """What repos.json of this computer adds to the gates of the target, and what may be left to CI."""
+class DiscoveredGates(unittest.TestCase):
+    """Gates that the files of the target speak for, because it declares none itself, and what there is to say where there are none at all."""
 
-    OWN = "user:" + "a" * 64
+    OWN = "auto:" + "a" * 64
 
     def found(self, *runs, about=None, **more):
-        """The verdict on a change of high risk that has both approvals, after these runs of a gate that the user has declared."""
+        """The verdict on a change of high risk that has both approvals, after these runs of a gate that was found."""
         history = History()
         history.review(subject(1))
         history.review(subject(1), source="host")
         for run in runs:
             history.gate(**dict({"about": subject(1), "authority": "ad_hoc", "config": self.OWN}, **run))
-        known = {"floor": HIGH, "gates": {"unit": UNIT}, "local_gates": frozenset(("unit",)), "config_oid": self.OWN, "repo_id": "git.example.com/team/app"}
+        known = {"floor": HIGH, "gates": {"unit": UNIT}, "config_oid": self.OWN}
         return evaluate(situation(history, about or subject(1), **dict(known, **more)))
 
     def check(self, expected, *runs, **more):
         found = self.found(*runs, **more)
         self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(expected))] if expected else [], runs)
 
-    def test_a_run_of_it_counts_as_it_is_declared_now(self):
+    def test_a_run_of_it_counts_as_it_is_found_now(self):
         self.check(["unit"])
         self.check([], {})
         self.check(["unit"], {"outcome": "failed"})
         self.check(["unit"], {"argv": ("true",)})
         self.check(["unit"], {"name": "x"})
         self.check(["unit"], {"about": amended(5)})
-        for other in ("user:" + "b" * 64, oid(77), None):
+        for other in ("auto:" + "b" * 64, "user:" + "a" * 64, oid(77), None):
             self.check(["unit"], {"config": other})
         self.check(["unit"], {"authority": "base_config"})
 
-    def test_an_ad_hoc_run_counts_for_no_other_gate(self):
-        """Also with the very same settings and the very same command, when the target declares the gate."""
+    def test_each_of_several_by_itself(self):
         gates, slow = {"unit": UNIT, "slow": SLOW}, {"name": "slow", "argv": ("npm", "run", "e2e")}
-        self.check(["slow"], {}, slow, gates=gates)
-        self.check([], {}, dict(slow, authority="base_config"), gates=gates)
-        self.check(["unit"], {}, local_gates=frozenset())
-        self.check(["unit"], {"config": oid(77)}, config_oid=oid(77))
+        self.check(["slow"], {}, gates=gates)
+        self.check(["slow"], {}, dict(slow, authority="base_config"), gates=gates)
+        self.check([], {}, slow, gates=gates)
+
+    def test_an_ad_hoc_run_counts_for_no_gate_that_the_target_declares(self):
+        """Also with the very same settings and the very same command."""
+        for declared in (oid(77), None):
+            self.check(["unit"], {"config": declared}, config_oid=declared)
+            self.check([], {"config": declared, "authority": "base_config"}, config_oid=declared)
+
+    def test_what_a_run_stands_on(self):
+        for config_oid, expected in ((self.OWN, "ad_hoc"), (oid(77), "base_config"), (None, "base_config"), ("", "base_config")):
+            now = situation(History(), subject(1), gates={"unit": UNIT}, config_oid=config_oid)
+            self.assertEqual(policy.gate_authority(now, "unit"), expected, config_oid)
 
     def test_a_target_that_has_moved_wants_the_merge_here_too(self):
         gates, moved = {"unit": dict(UNIT, merged_argv=["sh", "merged.sh"])}, subject(1, tip=150)
@@ -1599,22 +1607,17 @@ class LocalGates(unittest.TestCase):
         self.check(["unit"], dict(merged, argv=("npm", "test")), about=moved, gates=gates)
 
     def test_where_to_declare_one_when_there_is_none(self):
-        nothing = {"gates": {}, "local_gates": frozenset(), "config_oid": None}
+        nothing = {"gates": {}, "config_oid": None}
         self.check(["*"], **nothing)
         text = self.found(**nothing).holds[0].text
-        for part in ("no_base_gates", "~/.config/cofleet/repos.json", '"git.example.com/team/app"', "--gate '*'"):
+        for part in ("no_base_gates: the target branch declares no gate", "declare some in .cofleet.json on the target branch",
+                     "waive --hold gates_missing --gate '*'"):
             self.assertIn(part, text)
-        self.assertLess(text.index("repos.json"), text.index("waive"), "to test something comes before letting it go")
+        self.assertLess(text.index(".cofleet.json"), text.index("waive"), "to test something comes before letting it go")
+        self.assertNotIn(".config", text, "nothing on this computer has a say in it")
+        self.assertEqual(policy.waivable(situation(History(), subject(1), floor=HIGH, **nothing))["gates_missing"], ("*",))
 
-    def test_what_is_left_to_ci(self):
-        nothing = {"gates": {}, "local_gates": frozenset(), "gates_policy": "ci_only"}
-        self.check([], **nothing)
-        self.assertNotIn("gates_missing", policy.waivable(situation(History(), subject(1), floor=HIGH, **nothing)))
-        self.check(["unit"], gates_policy="ci_only")
-        self.check([], {}, gates_policy="ci_only")
-        self.check([], {"authority": "base_config"}, gates_policy="ci_only", local_gates=frozenset())
-
-    def test_whose_word_counts_is_said_last(self):
+    def test_where_the_gates_come_from_is_said_last(self):
         def notes(**more):
             history = History()
             history.review(subject(1))
@@ -1624,11 +1627,10 @@ class LocalGates(unittest.TestCase):
         nothing = notes()
         self.assertEqual(nothing[-1], "no_gates_declared")
         self.assertIn("ended without a result", nothing[0])
-        self.assertEqual(notes(gates_policy="ci_only"), nothing[:-1] + ["gates_policy: ci_only"])
-        self.assertEqual(notes(gates={"unit": UNIT}), nothing[:-1])
-        self.assertEqual(notes(gates={"unit": UNIT}, shadowed_gates=("e2e", "unit")), nothing[:-1] + ["local gate shadowed: e2e", "local gate shadowed: unit"])
-        self.assertEqual(notes(gates={"unit": UNIT}, shadowed_gates=("unit",), gates_policy="ci_only"),
-                         nothing[:-1] + ["gates_policy: ci_only", "local gate shadowed: unit"])
+        self.assertEqual(notes(config_oid=None), nothing, "nor is there a file that could declare any")
+        self.assertEqual(notes(gates={"unit": UNIT}), nothing[:-1], "the target declares it, and that goes without saying")
+        self.assertEqual(notes(gates={"unit": UNIT, "slow": SLOW}, config_oid=self.OWN), nothing[:-1] + [
+            "gates_discovered: unit, slow, from the files of the target, because it declares no gate"])
 
 
 class Evidence(unittest.TestCase):
@@ -1668,9 +1670,9 @@ class Evidence(unittest.TestCase):
         slow = {"name": "slow", "argv": ("npm", "run", "e2e")}
         self.check([1, 0], slow, {}, gates={"unit": UNIT, "slow": SLOW}, risk="high")
         self.check([0], {}, dict(slow, outcome="failed"), gates={"unit": UNIT, "slow": SLOW}, risk="high")
-        own = LocalGates.OWN
-        self.check([0, 1], {"config": own}, dict(slow, authority="ad_hoc", config=own), dict(slow, config=own), risk="high",
-                   gates={"unit": UNIT, "slow": SLOW}, local_gates=frozenset(("slow",)), config_oid=own)
+        own, both = {"authority": "ad_hoc", "config": DiscoveredGates.OWN}, {"unit": UNIT, "slow": SLOW}
+        self.check([0, 1], own, dict(slow, **own), dict(slow, config=own["config"]), risk="high", gates=both, config_oid=own["config"])
+        self.check([2], own, dict(slow, **own), dict(slow), risk="high", gates=both)
 
 
 class Others(unittest.TestCase):

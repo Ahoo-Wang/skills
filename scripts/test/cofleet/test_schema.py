@@ -84,19 +84,12 @@ class Schemas(unittest.TestCase):
             for one in form.get("oneOf", []):
                 visit(one)
 
-        for name in ("report", "receipt", "config", "repo-config", "repos", "contract", "outcome", "plan", "shipped"):
+        for name in ("report", "receipt", "config", "repo-config", "contract", "outcome", "plan", "shipped"):
             visit(schema.load(name + ".schema.json"))
-
-    def test_a_gate_looks_the_same_wherever_it_is_declared(self):
-        target, own = schema.load("repo-config.schema.json")["properties"]["gates"], schema.load("repos.schema.json")
-        entry = own["properties"]["repos"]["additionalProperties"]["properties"]
-        self.assertEqual(own["$defs"]["gate"], target["additionalProperties"])
-        self.assertEqual(entry["gates"]["propertyNames"], target["propertyNames"])
 
     def test_gate_paths_validation(self):
         good = {"schema_version": 1, "gates": {"core": {"argv": ["npm", "test"], "paths": ["src/**", "docs/*.md"]}}}
         self.assertEqual(schema.check(good, "repo-config.schema.json"), [])
-        self.assertEqual(schema.check({"schema_version": 1, "repos": {"a/b": {"gates": good["gates"]}}}, "repos.schema.json"), [])
         for bad_paths in ([], [""], [1], "src/**"):
             bad = {"schema_version": 1, "gates": {"core": {"argv": ["npm", "test"], "paths": bad_paths}}}
             self.assertNotEqual(schema.check(bad, "repo-config.schema.json"), [], bad_paths)
