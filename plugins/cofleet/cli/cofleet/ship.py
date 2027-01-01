@@ -333,7 +333,7 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     pr_action, pr_number, existing, kept = _check_pr_target(client, base_short, branch, req, title, body_bytes)
     is_new = pr_action == "create"  # only then does the PR get what was scanned for it
     overlaps, overlapping = _check_overlaps(repo, client, base_short, branch, data, verdict.risk, req.auto_merge)
-    warnings += kept + overlapping
+    warnings += kept + overlapping + [n for n in verdict.notes if n.startswith("auto_gate_advisory: ")]
     for warn in warnings:
         say("cofleet: warning: " + warn)
     reviews, gates, waivers = _evidence_ids(situation, verdict.risk)

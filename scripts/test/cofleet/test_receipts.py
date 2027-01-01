@@ -612,7 +612,7 @@ class Closing(unittest.TestCase):
         return [uid for hold in verdict.holds if hold.code == "open_blocking" for uid in hold.items]
 
     def test_the_family_that_raised_it_closes_it_alone(self):
-        for severity in ("critical", "high", "medium"):
+        for severity in ("critical", "high"):
             for status in ("fixed", "withdrawn"):
                 for family in ("claude", "openai", "gemini"):
                     self.setUp()
@@ -637,7 +637,7 @@ class Closing(unittest.TestCase):
 
     def test_two_models_of_no_known_family_are_not_the_same_one(self):
         """glm-5 has raised it and qwen calls it fixed. Both are "other", and that is all that they have in common."""
-        for severity in ("critical", "high", "medium"):
+        for severity in ("critical", "high"):
             for status in ("fixed", "withdrawn"):
                 self.setUp()
                 self.found(severity, "other").say("other", status, model="qwen")
@@ -683,13 +683,11 @@ class Closing(unittest.TestCase):
         self.assertEqual((word(fourth), held(fourth)), ("fixed", []), "now both have seen it so")
 
     def test_one_of_medium_weight_takes_any_family_that_did_not_write_the_change(self):
-        for status in ("fixed", "withdrawn"):
-            self.setUp()
-            self.found("medium").say("openai", status)
-            self.assertEqual((self.word("gemini"), self.word("gemini", "openai")), (status, "open"), status)
+        """Even legacy blocking=True medium receipts are never treated as blocking by receipts.blocking()."""
         self.setUp()
-        self.found("medium").say("other", "fixed")
-        self.assertEqual(self.word(), "open")
+        self.found("medium")
+        self.assertEqual(receipts.blocking(self.raised), [])
+        self.assertEqual(self.open_items(), [])
 
     def test_only_who_raised_a_serious_one_takes_it_back(self):
         self.found().say("openai", "withdrawn")
@@ -772,7 +770,7 @@ class Closing(unittest.TestCase):
         self.assertEqual((self.word(), self.open_items(5)), ("fixed", []))
 
     def test_a_run_that_left_out_what_matters_closes_nothing_serious(self):
-        for severity, expected in (("critical", (None, True)), ("high", (None, True)), ("medium", ("fixed", False))):
+        for severity, expected in (("critical", (None, True)), ("high", (None, True))):
             self.setUp()
             self.found(severity).say("claude", "fixed", not_checked=(gap("the schema"),))
             self.assertEqual((self.word(), self.open_items() == [self.uid]), expected, severity)
@@ -865,7 +863,7 @@ class Closing(unittest.TestCase):
 
     def test_who_raised_it_takes_it_back_when_only_a_test_came_to_it(self):
         """The test shows that there is no defect. To take back what somebody else has found, that is not enough."""
-        for severity, family, expected in (("high", "claude", True), ("medium", "claude", True), ("high", "openai", False), ("medium", "openai", False)):
+        for severity, family, expected in (("high", "claude", True), ("critical", "claude", True), ("high", "openai", False), ("critical", "openai", False)):
             self.setUp()
             self.raised = self.history.review(self.blobs(1, 11, 21), outcome="changes_requested", findings=[finding(severity=severity)])
             self.raised["body"]["finding_index"][0]["blocking"] = True
@@ -917,26 +915,8 @@ class Dispute(TempCase):
         self.assertTrue(self.found().say("claude", "gemini").is_over(reachable=away), "it had said so while it could be asked")
 
     def test_one_of_medium_weight_takes_who_raised_it_or_one_non_author_or_session_only_author(self):
-        self.assertTrue(self.found("medium").say("claude").is_over("claude"))
-        # One non-author settles a medium even when the raiser stays open.
-        self.found("medium").say("openai")
-        self.assertTrue(self.is_over())
-        self.assertIsNone(receipts.session_only_dispute(self.uid, self.raised, self.history.receipts, frozenset(), subject(1), self.ALL))
-        self.say("claude", said="open")
-        self.assertTrue(self.is_over(), "one non-author outvotes a medium open")
-        # An author alone cannot withdraw when another non-author is reachable.
-        self.found("medium").say("gemini")
-        self.assertFalse(self.is_over("gemini"), "openai is reachable as a non-author")
-        # When no non-author other than the raiser is reachable (two families authored), an author in a fresh session withdraws with session_only.
-        self.found("medium", family="openai").say("gemini")
-        self.assertTrue(self.is_over("claude", "gemini"))
-        self.assertEqual(receipts.session_only_dispute(
-            self.uid, self.raised, self.history.receipts, frozenset(("claude", "gemini")), subject(1), self.ALL), "gemini")
-        # Even when raiser insists open, session_only author fallback settles medium when no non-author exists.
-        self.say("openai", said="open")
-        self.assertTrue(self.is_over("claude", "gemini"))
-        # An author cannot withdraw when reachable is None (unknown reachability).
-        self.assertFalse(self.is_over("claude", "gemini", reachable=None))
+        self.found("medium")
+        self.assertEqual(receipts.blocking(self.raised), [])
 
     def test_nobody_outvotes_who_still_sees_a_serious_one(self):
         for family in ("claude", "openai", "other"):
@@ -945,12 +925,12 @@ class Dispute(TempCase):
                 self.assertEqual((self.is_over(), self.is_over(reachable=frozenset(("gemini", "openai")))), (False, False), (family, severity))
 
     def test_nothing_is_fixed_in_code_that_nobody_has_changed(self):
-        for severity in ("high", "medium"):
+        for severity in ("high", "critical"):
             self.found(severity).say("claude", "gemini", "openai", said="fixed")
             self.assertFalse(self.is_over(), severity)
             self.assertEqual(receipts.said_here(self.uid, self.raised, self.history.receipts, subject(1)), dict.fromkeys(("claude", "gemini", "openai"), ("open", True)))
         for said in ("fixed", "withdrawn"):  # by delta runs that were asked for something else
-            self.found("medium")
+            self.found("high")
             for family in ("claude", "openai"):
                 self.history.review(subject(1), mode="delta", family=family, dispositions={self.uid: said})
             self.assertFalse(self.is_over(), said)

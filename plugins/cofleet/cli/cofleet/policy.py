@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from cofleet import risk as risk_mod
 from cofleet.base import SwarmError
 from cofleet.receipts import (
-    DISPUTE_PROMPT, FAILED, SERIOUS, blocking, changed, is_closed, is_same_spot, is_taken_back, is_unsound, relates, said_here, session_only_dispute,
+    DISPUTE_PROMPT, FAILED, SERIOUS, blocking, changed, is_closed, is_legacy_medium_only, is_same_spot, is_taken_back, is_unsound, relates,
+    said_here, session_only_dispute,
 )
 from cofleet.risk import highest
 
@@ -321,7 +322,7 @@ class Lineage:
         return (
             # A delta run knows what was found, so it settles that, and approves nothing.
             body["mode"] == "blind" and self.same_tree(review)
-            and (body["outcome"] == "approved" or self.is_cleared(review) or self.is_waived_clear(review))
+            and (body["outcome"] == "approved" or self.is_cleared(review) or self.is_waived_clear(review) or is_legacy_medium_only(review))
             and self._started_ns(review) > self._rework_ns()
             and self._is_whole(review) != partial and not body["coverage"]["unread"]
         )
@@ -578,10 +579,10 @@ def _advisory_notes(line: Lineage) -> list:
 
     found = []
     for review in line.reviews:
-        light = {entry["id"] for entry in review["body"]["finding_index"] if not entry["blocking"]}
+        indexed = {entry["id"] for entry in review["body"]["finding_index"]}
         for f in (review["body"]["report"] or {}).get("findings", ()):
             is_here = line.same_tree(review) or (f["file"] and blob(review["subject"], f["file"]) == blob(line.now, f["file"]))
-            if is_here and f["id"] in light and f["severity"] == "medium":
+            if is_here and f["id"] in indexed and f["severity"] == "medium":
                 found.append("advisory: medium, %s: %s:%d %s" % (f["evidence"], f["file"] or "-", f["line"], f["title"]))
     return list(dict.fromkeys(found))
 
@@ -803,14 +804,16 @@ def _gate_scope(line: Lineage, risk: str) -> tuple:
 
 
 def _gates(line: Lineage, risk: str) -> tuple:
-    """([Hold], notes) of the gates that the target branch declares, or that its files speak for. When none of them tests a change of high risk
-    itself, that holds it before any other gate does. As long as nobody can tell, what is missing comes first: to run it shows a conflict."""
+    """([Hold], notes) of the gates that the target branch declares, or advisory notes for auto-discovered gates."""
     waived, (needed, idle, covered) = waived_gates(line), _gate_scope(line, risk)
     notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
     states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
     missing = {name: state[0] for name, state in states.items() if state[0]}
     if risk == "high" and not covered and (covered is not None or not missing):
         notes.append(_nothing_tests_it(line.situation))
+    if (line.situation.config_oid or "").startswith("auto:"):
+        notes += ["auto_gate_advisory: %s: %s (add .cofleet.json to enforce)" % pair for pair in missing.items()]
+        return [], notes + [note for _, note in states.values() if note]
     holds = [Hold("gates_missing", "; ".join("%s: %s" % pair for pair in missing.items()), tuple(missing))] if missing else []
     return holds, notes + [note for _, note in states.values() if note]
 
@@ -933,8 +936,18 @@ def evaluate(situation: Situation) -> Verdict:
 
 
 def missing_gates(situation: Situation) -> tuple:
-    """The declared gates that still hold the change, or ("*",) when none is for it and its risk wants one. None that was waived."""
+    """The declared gates that still hold the change. None that was waived."""
     return next((hold.items for hold in evaluate(situation).holds if hold.code == "gates_missing"), ())
+
+
+def advisory_gates(situation: Situation) -> tuple:
+    """Auto-discovered gates that match this change and have not yet passed or been waived, for explicit `cofleet.py gate` runs."""
+    if not (situation.config_oid or "").startswith("auto:"):
+        return ()
+    line = Lineage(situation)
+    risk = line.risk()[0]
+    waived, needed = waived_gates(line), _gate_scope(line, risk)[0]
+    return tuple(name for name, gate in needed.items() if name not in waived and _gate_state(line, name, gate, risk)[0])
 
 
 def gates_for_repair(situation: Situation) -> tuple:

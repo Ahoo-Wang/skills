@@ -744,12 +744,12 @@ class Delta(unittest.TestCase):
         other = history.review(subject(1), risk="routine", family="openai", read_evidence="shell_heuristic", model="gpt-6.3-astra")
         uid1 = first["body"]["finding_index"][0]["uid"]
         delta = history.review(subject(2), risk="routine", mode="delta", outcome="changes_requested",
-                               findings=[finding("F2", severity="medium")], dispositions={uid1: "fixed"})
-        delta["body"]["finding_index"][0]["blocking"] = True
+                               findings=[finding("F2", severity="high")], dispositions={uid1: "fixed"})
         uid2 = delta["body"]["finding_index"][0]["uid"]
         spans = {"claude": (first["id"], 2), "openai": (other["id"], 2)}
         self.assertEqual(policy.Lineage(situation(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans))._rounds(), 2)
-        history.dispute(subject(2), [uid2])
+        history.dispute(subject(2), [uid2], family="claude")
+        history.dispute(subject(2), [uid2], family="gemini")
         history.review(subject(2), risk="routine", mode="delta", family="openai", read_evidence="shell_heuristic",
                        model="gpt-6.3-astra", dispositions={uid1: "fixed"})
         history.gate(subject(2))
@@ -1327,11 +1327,13 @@ class Advice(unittest.TestCase):
         self.assertEqual([row["uid"] for row in policy.to_recheck(situation(history, amended(2)), "cli")], [uid])
 
     def test_a_receipt_from_before_keeps_its_word(self):
-        """It says itself what blocks. What held a change yesterday does not let go with an update of the plugin."""
+        """Legacy receipts with blocking=True on medium findings are treated as advisory-only, never blocking."""
         history, review = self.suspected()
         review["body"]["finding_index"][0]["blocking"] = True
-        self.assertEqual((holds(history, subject(1)), self.notes(history, subject(1))), (["open_blocking"], []))
-        self.assertEqual(len(policy.to_recheck(situation(history, amended(2)), "cli")), 1)
+        self.assertEqual((holds(history, subject(1)), self.notes(history, subject(1))), ([], [self.SAID]))
+        with self.assertRaises(policy.SwarmError) as caught:
+            policy.to_recheck(situation(history, amended(2)), "cli")
+        self.assertEqual(caught.exception.code, "nothing_to_recheck")
 
     def test_what_was_found_in_another_snapshot_is_not_said(self):
         history, review = self.suspected()
@@ -1951,7 +1953,13 @@ class DiscoveredGates(unittest.TestCase):
 
     def check(self, expected, *runs, **more):
         found = self.found(*runs, **more)
-        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(expected))] if expected else [], runs)
+        is_auto = (more.get("config_oid", self.OWN) or "").startswith("auto:")
+        if is_auto:
+            self.assertEqual(found.holds, [], runs)
+            advised = [n.split(": ", 2)[1] for n in found.notes if n.startswith("auto_gate_advisory: ")]
+            self.assertEqual(advised, list(expected), runs)
+        else:
+            self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(expected))] if expected else [], runs)
 
     def test_a_run_of_it_counts_as_it_is_found_now(self):
         self.check(["unit"])
@@ -1969,6 +1977,11 @@ class DiscoveredGates(unittest.TestCase):
         self.check(["slow"], {}, gates=gates)
         self.check(["slow"], {}, dict(slow, authority="base_config"), gates=gates)
         self.check([], {}, slow, gates=gates)
+        # Advisory gate selection skips already-waived auto gates while keeping unwaived ones.
+        history = History()
+        history.waive(subject(1), "gates_missing", gates=["unit"], config=self.OWN)
+        sit = situation(history, subject(1), floor=HIGH, gates=gates, config_oid=self.OWN)
+        self.assertEqual(policy.advisory_gates(sit), ("slow",))
 
     def test_an_ad_hoc_run_counts_for_no_gate_that_the_target_declares(self):
         """Also with the very same settings and the very same command."""
@@ -2008,7 +2021,9 @@ class DiscoveredGates(unittest.TestCase):
         self.assertIn("ended without a result", nothing[0])
         self.assertEqual(notes(config_oid=None), nothing, "nor is there a file that could declare any")
         self.assertEqual(notes(gates={"unit": UNIT}), nothing[:-1], "the target declares it, and that goes without saying")
-        self.assertEqual(notes(gates={"unit": UNIT, "slow": SLOW}, config_oid=self.OWN), nothing[:-1] + [
+        self.assertEqual(notes(gates={"unit": UNIT, "slow": SLOW}, config_oid=self.OWN), [
+            "auto_gate_advisory: unit: it did not run on this tree (add .cofleet.json to enforce)",
+            *nothing[:-1],
             "gates_discovered: unit, slow, from the files of the target, because it declares no gate"])
 
 
@@ -2394,42 +2409,37 @@ class Disputed(TempCase):
         self.assertRaisesCode("run_cap", prelaunch, situation(self.history, subject(4), run_cap=4), "cli", "claude", "delta", is_dispute=True)
 
     def test_medium_dispute_routes_to_one_non_author_or_session_only_author_and_notes_it(self):
-        # New medium findings are advisory-only; legacy blocking=True medium receipts still settle via dispute.
-        self.history = History(is_strict=True)
-        fresh = self.history.review(subject(1), family="openai", authors=("gemini",),
-                                    outcome="approved", findings=[finding("M0", "medium")])
-        self.assertFalse(fresh["body"]["finding_index"][0]["blocking"])
-        # Legacy blocking=True medium receipt settled by one non-author (claude) without session_only.
-        self.history = History(is_strict=True)
-        r0 = self.history.review(subject(1), family="openai", authors=("gemini",),
-                                 outcome="changes_requested", findings=[finding("M0", "medium")])
-        r0["body"]["finding_index"][0]["blocking"] = True
-        uid0 = r0["body"]["finding_index"][0]["uid"]
-        self.history.dispute(subject(1), [uid0], "openai", "open")
-        sit0 = situation(self.history, subject(1), codex_enabled=True, host_family="gemini")
-        disputes0 = [a for a in policy.next_actions(sit0, evaluate(sit0)) if a["action"] == "run_dispute_round"]
-        self.assertEqual([a["reviewer"] for a in disputes0], ["claude"])
-        self.history.dispute(subject(1), [uid0], "claude", "withdrawn")
-        found0 = evaluate(situation(self.history, subject(1), codex_enabled=True, host_family="gemini"))
-        self.assertNotIn("open_blocking", [h.code for h in found0.holds])
-        self.assertFalse(any(n.startswith("dispute_session_only:") for n in found0.notes), found0.notes)
-        # Legacy blocking=True medium when two families authored (claude + gemini) and sole non-author insists open.
-        self.history = History(is_strict=True)
-        r1 = self.history.review(subject(1), family="openai", authors=("claude", "gemini"),
-                                 outcome="changes_requested", findings=[finding("M1", "medium")])
-        r1["body"]["finding_index"][0]["blocking"] = True
-        uid = r1["body"]["finding_index"][0]["uid"]
-        self.history.dispute(subject(1), [uid], "openai", "open")
-        sit = situation(self.history, subject(1), codex_enabled=True, host_family="gemini")
-        steps = policy.next_actions(sit, evaluate(sit))
-        disputes = [a for a in steps if a["action"] == "run_dispute_round"]
-        self.assertEqual(len(disputes), 1)
-        self.assertIn(disputes[0]["reviewer"], ("claude", "host"))
-        # Fresh author session withdraws -> closed with dispute_session_only note.
-        self.history.dispute(subject(1), [uid], "gemini", "withdrawn")
-        found = evaluate(situation(self.history, subject(1), codex_enabled=True, host_family="gemini"))
-        self.assertNotIn("open_blocking", [h.code for h in found.holds])
-        self.assertTrue(any(n.startswith("dispute_session_only: %s withdrawn by author family (gemini)" % uid) for n in found.notes), found.notes)
+        # Both new and legacy blocking=True medium-only reviews approve cleanly (holds == []) untouched, waived, or disputed.
+        for legacy in (False, True):
+            for mode in ("untouched", "waived", "disputed"):
+                self.history = History(is_strict=True)
+                rec = self.history.review(subject(1), family="openai", authors=("gemini",),
+                                          outcome="changes_requested" if legacy else "approved", findings=[finding("M0", "medium")])
+                if legacy:
+                    rec["body"]["finding_index"][0]["blocking"] = True
+                uid = rec["body"]["finding_index"][0]["uid"]
+                if mode == "waived":
+                    self.history.waive(subject(1), "open_blocking", uids=[uid])
+                elif mode == "disputed":
+                    self.history.dispute(subject(1), [uid], "openai", "withdrawn")
+                sit = situation(self.history, subject(1), codex_enabled=True, host_family="gemini")
+                verdict = evaluate(sit)
+                self.assertEqual(verdict.holds, [], (legacy, mode))
+                self.assertEqual([a for a in policy.next_actions(sit, verdict) if a["action"] == "run_dispute_round"], [], (legacy, mode))
+                self.assertTrue(any("advisory: medium," in n for n in verdict.notes), verdict.notes)
+        # Empty changes_requested, redesign_required, and mixed high+legacy-medium still hold.
+        h_empty = History(is_strict=True)
+        h_empty.review(subject(1), family="openai", authors=("gemini",), outcome="changes_requested")
+        self.assertEqual(holds(h_empty, subject(1)), ["review_missing"])
+        h_redesign = History(is_strict=True)
+        r_red = h_redesign.review(subject(1), family="openai", authors=("gemini",), outcome="redesign_required", findings=[finding("M0", "medium")])
+        r_red["body"]["finding_index"][0]["blocking"] = True
+        self.assertEqual(holds(h_redesign, subject(1)), ["review_missing"])
+        h_mixed = History(is_strict=True)
+        r_mix = h_mixed.review(subject(1), family="openai", authors=("gemini",), outcome="changes_requested",
+                               findings=[finding("M0", "medium"), finding("H1", "high")])
+        r_mix["body"]["finding_index"][0]["blocking"] = True
+        self.assertEqual(holds(h_mixed, subject(1)), ["open_blocking", "review_missing"])
 
 
 class Lifts(TempCase):

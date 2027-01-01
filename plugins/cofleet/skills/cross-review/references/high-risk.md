@@ -9,7 +9,7 @@
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
 | Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
-| Gates | the target branch declares them, or [its files speak for them](./workflow.md#gates-that-nobody-declares) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, on the merge with it, but for a gate with `paths` that has passed on a tree where all of these are as on that merge |
+| Gates | the target branch declares them in `.cofleet.json` (`repo`) | every declared gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, on the merge with it, but for a gate with `paths` that has passed on a tree where all of these are as on that merge. Auto-discovered (`auto`) gates are advisory only |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
 
@@ -168,7 +168,7 @@ The severity follows the impact: lost data, holes in authorization, leaked secre
 concurrency are at least `high`, also when they are only suspected.
 
 `verify` lists advice as `advisory: medium, <evidence>: …`, for as long as the tree or the file is as it was. No delta run is
-asked about new `medium` findings (legacy `blocking: true` `medium` receipts still settle via the closing/dispute rules below).
+asked about `medium` findings (including legacy receipts written before `medium` became advisory).
 Look at each one yourself, and tell the user which you left, and why.
 
 ## Findings that stay open
@@ -184,7 +184,6 @@ Whose word it is counts as well:
 | Severity | Who closes it |
 |---|---|
 | `critical`, `high` | the family that raised it, or two other families that both say `fixed`. `withdrawn` only the family that raised it |
-| `medium` | the family that raised it, or any other that wrote no part of the change |
 
 - **Every family has one word for a tree, its last.** When they do not agree, the strictest counts: `open` before `withdrawn`
   before `fixed`. Which run ended first plays no part, so two that go on side by side give the same result in either order. A
@@ -218,9 +217,7 @@ What a run with `token_mismatch` found is kept in its receipt, and holds nothing
   taken for `open`, and a run with a material gap (`REVIEW_UNSOUND`) withdraws nothing serious.
 - **`critical` and `high`** take the family that raised the finding and one more named family that wrote no part of the change. When
   the first cannot be asked on this computer, two such families do. One `open` keeps the finding, whoever said it and however
-  many others think otherwise.
-- **`medium`** takes the family that raised it, one other named family that wrote no part of the change, or (when no other
-  non-author can be asked on this computer) an author family in a fresh session, noted by `verify` as `dispute_session_only`.
+  many others think otherwise. (`medium` findings are advisory-only and require no dispute.)
 - **One round for a finding on a tree.** A reviewer that has answered is refused with `nothing_to_recheck`. A run that failed was
   no answer, and may be repeated.
 - **It holds for as long as the code that the finding is about is the same.** When that file is changed later, somebody has to

@@ -847,28 +847,32 @@ class Discovered(RepoCase):
 
     def test_the_target_says_how_it_is_tested(self):
         found, codes = self.verified()
-        self.assertEqual((found["gate_sources"], codes), ({"make-test": "auto"}, ["review_missing", "gates_missing"]))
+        self.assertEqual((found["gate_sources"], codes), ({"make-test": "auto"}, ["review_missing"]))
+        self.assertTrue(any(n.startswith("auto_gate_advisory: make-test:") for n in found["notes"]), found["notes"])
         self.assertTrue(found["notes"][-1].startswith("gates_discovered: make-test, "), found["notes"])
-        self.assertEqual([one["gates"] for one in found["next_actions"] if one["action"] == "run_gate"], [["make-test"]])
         self.assertIn("\ngates:  make-test (auto)\n", self.ok("verify", code=20).out)
         ran = self.ok("gate")
         self.assertIn("| make test\n| checked\n", ran.err)
         body = self.receipts().of("gate")[-1]["body"]
         self.assertEqual([body[key] for key in ("gate_id", "authority", "scope", "argv", "outcome")], ["make-test", "ad_hoc", "head", ["make", "test"], "passed"])
         self.assertRegex(body["config_oid"], r"\Aauto:[0-9a-f]{64}\Z")
-        self.assertEqual(self.verified()[1], ["review_missing"])
+        after, codes = self.verified()
+        self.assertEqual(codes, ["review_missing"])
+        self.assertFalse(any(n.startswith("auto_gate_advisory:") for n in after["notes"]), after["notes"])
 
     def test_one_that_fails_holds_the_change(self):
         self.commit("break", {"src/app.py": "def one():\n    return 3\n"})
         self.assertEqual(self.ok("gate", code=20).error, "gate_failed")
-        self.assertEqual(self.verified()[1], ["review_missing", "gates_missing"])
+        found, codes = self.verified()
+        self.assertEqual(codes, ["review_missing"])
+        self.assertTrue(any("auto_gate_advisory: make-test:" in n and "ended with failed" in n for n in found["notes"]), found["notes"])
 
     def test_another_command_under_its_name_proves_nothing(self):
         """Its runs are ad hoc ones too, and still only the command that was found counts."""
         self.assertIn("satisfies no gate", self.ok("gate", "--id", "make-test", "--", "true").err)
-        self.assertEqual(self.verified()[1], ["review_missing", "gates_missing"])
+        self.assertTrue(any(n.startswith("auto_gate_advisory: make-test:") for n in self.verified()[0]["notes"]))
         self.assertNotIn("satisfies no gate", self.ok("gate", "--id", "make-test", "--", "make", "test").err)
-        self.assertEqual(self.verified()[1], ["review_missing"])
+        self.assertFalse(any(n.startswith("auto_gate_advisory:") for n in self.verified()[0]["notes"]))
 
     def test_what_the_target_declares_takes_its_place(self):
         self.ok("gate")
@@ -882,16 +886,16 @@ class Discovered(RepoCase):
         self.assertEqual(self.verified()[1], ["review_missing"])
 
     def test_on_high_risk_too(self):
-        """Nothing has to be declared for it. Once the target has moved it runs on the merge, as any other gate does."""
+        """Nothing has to be declared for it. Once the target has moved explicit `gate` runs on the merge while verify stays advisory."""
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
         held = ["review_missing", "second_family_missing"]
         found, codes = self.verified()
-        self.assertEqual((found["risk"], codes), ("high", [*held, "gates_missing"]))
-        self.assertNotIn("no_base_gates", found["holds"][-1]["text"])
+        self.assertEqual((found["risk"], codes), ("high", held))
+        self.assertTrue(any(n.startswith("auto_gate_advisory: make-test:") for n in found["notes"]), found["notes"])
         self.ok("gate")
-        self.assertEqual(self.verified()[1], held)
+        self.assertFalse(any(n.startswith("auto_gate_advisory:") for n in self.verified()[0]["notes"]))
         self.on_target({"target.txt": "from the target\n"})
-        self.assertEqual(self.verified()[1], [*held, "gates_missing"])
+        self.assertTrue(any(n.startswith("auto_gate_advisory: make-test:") for n in self.verified()[0]["notes"]))
         self.ok("gate")
         body = self.receipts().of("gate")[-1]["body"]
         self.assertEqual((body["authority"], body["scope"], body["argv"]), ("ad_hoc", "merged", ["make", "test"]))
@@ -935,7 +939,7 @@ class Wrapped(RepoCase):
         self.commit("break", {"src/App.kt": "fun one() = 3\n"})
         self.assertEqual(self.ok("gate", code=20).error, "gate_failed")
         self.assertIn("gate gradle-test", self.ok("gate", code=20).err)
-        self.assertIn("gates_missing: gradle-test: its last run on the head tree ended with failed", self.ok("verify", code=20).out)
+        self.assertIn("auto_gate_advisory: gradle-test: its last run on the head tree ended with failed", self.ok("verify", code=20).out)
 
 
 class OnlyOnHead(RepoCase):

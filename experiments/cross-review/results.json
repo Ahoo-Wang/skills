@@ -166,5 +166,12 @@
     "skill": "9ec396a75dd3",
     "why": "Make medium findings advisory (only critical and high block), recalibrate minor into a silent-noise safety valve (cap 3 actionable notes, keeping missed medium notes in delta exempt, surfacing minor notes only when actionable), raise default gate.max_concurrent from 1 to 3 with coarse language paths on auto-discovered gates, turn no_base_gates and reviewer-declared material not_checked into notes rather than holds, and instruct combining same-commit holds into one waive call. Rules replaced on purpose: blocking on traced medium findings, blocking on no_base_gates and reviewer-declared material not_checked, emitting out_of_contract noise as minor findings, reporting all minor findings to the user, and throttling default gate.max_concurrent to 1.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/88"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "93be2103e326",
+    "change": "owner",
+    "why": "Make auto-discovered gates advisory (non-blocking in verify/ship, surfaced as auto_gate_advisory notes; declare explicit gates in target-branch .cofleet.json to enforce hard holds) and clarify that medium findings are non-blocking advisory across legacy receipts too. Rule replaced on purpose: holding verify and ship with gates_missing on auto-discovered gates.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/89"
   }
 ]

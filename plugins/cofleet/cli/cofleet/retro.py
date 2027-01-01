@@ -20,6 +20,8 @@ LOCAL_SLUGS = ("originless-", "local-")
 CHURN_ROUNDS = 4
 MIN_GREEN_SAMPLE = 5
 MIN_WAIVER_SAMPLE = 5
+MIN_GATE_SAMPLE = 5
+GATE_FAIL_THRESHOLD = 0.30
 WAIVER_ALERT_HOLDS = ("gates_missing", "coverage_gap")
 CANARY_PRS = 10  # merged PRs of each version, below which a comparison says nothing
 GREEN_DROP = 5  # percentage points, whole so that nothing is rounded
@@ -41,6 +43,7 @@ class RetroOptions:
     strict: bool = False
     compare_versions: tuple | None = None
     include_local: bool = False
+    redact: bool = False
 
 
 def _json_files(folder: str) -> list:
@@ -288,8 +291,12 @@ def _run_stats(bodies: list) -> tuple:
 def _stage_metrics(core: list) -> tuple:
     """(share of all runs that ran out of time, the numbers of each stage). A gate that failed gave an answer, and not the one that is wanted."""
     stages = {kind: _run_stats([r["body"] for r in core if r["kind"] == kind])[1] for kind in STAGES}
-    endings = [r["body"].get("outcome") for r in core if r["kind"] == "gate"]
-    stages["gate"].update(passed_runs=endings.count("passed"), failed_runs=endings.count("failed"))
+    gates = [r["body"] for r in core if r["kind"] == "gate"]
+    endings = [b.get("outcome") for b in gates]
+    failed_ms = sum(ms for b in gates if b.get("outcome") != "passed"
+                    for ms in (b.get("duration_ms"),) if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0)
+    stages["gate"].update(passed_runs=endings.count("passed"), failed_runs=endings.count("failed"),
+                          fail_rate=_rate(endings.count("failed"), len(gates)), failed_duration_ms=failed_ms)
     timeouts, runs = (sum(stage[key] for stage in stages.values()) for key in ("timeout_runs", "runs"))
     return _rate(timeouts, runs), stages
 
@@ -461,8 +468,57 @@ def _gate_escape_alerts(deliv: list) -> list:
     return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []
 
 
-def _operational_alerts(window: list, delivery: dict, convergence: dict, cost_map: dict | None = None) -> list:
-    alerts = _timeout_alerts(window, cost_map) + _failure_alerts(window)
+def _tag(prefix: str, text: str) -> str:
+    return "%s:%s" % (prefix, base.sha256(text.encode("utf-8", "surrogateescape"))[:12])
+
+
+def _gate_ms(bodies: list) -> int:
+    return sum(ms for b in bodies for ms in (b.get("duration_ms"),) if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0)
+
+
+def _top_counts(names: list, limit: int = 3) -> tuple:
+    """({name: count} for the top `limit` entries, formatted summary)."""
+    top = sorted(set(names), key=lambda name: (-names.count(name), name))[:limit]
+    return {name: names.count(name) for name in top}, ", ".join("%s=%d" % (name, names.count(name)) for name in top)
+
+
+def _gate_label(name: str, redact: bool) -> str:
+    return _tag("gate", name) if redact else name
+
+
+def _repo_gate_alert(rid: str, rows: list, *, all_repos: bool, redact: bool) -> dict | None:
+    failed = [r["body"] for r in rows if r["body"].get("outcome") == "failed"]
+    rate = len(failed) / len(rows) if rows else 0.0
+    if len(rows) < MIN_GATE_SAMPLE or rate <= GATE_FAIL_THRESHOLD:
+        return None
+    waste_ms = _gate_ms(failed)
+    by_gate, gates_txt = _top_counts([_gate_label(b.get("gate_id") or "unknown", redact) for b in failed])
+    label = (_tag("repo", rid) if redact else rid) if all_repos else ""
+    where = " in %s" % label if label else ""
+    msg = "gate_fail_rate %.1f%% exceeds %d%%%s (%d/%d, %.1fm wasted; %s)" % (
+        rate * 100, int(GATE_FAIL_THRESHOLD * 100), where, len(failed), len(rows), waste_ms / 60000.0, gates_txt)
+    extra = {"repo": label} if label else {}
+    return _alert("gate_fail_rate", msg, value=round(rate, 4), count=len(failed), runs=len(rows), wasted_ms=waste_ms, by_gate=by_gate, **extra)
+
+
+def _gate_alerts(window: list, *, all_repos: bool = False, redact: bool = False) -> list:
+    """Per-repo gate failure rate so a healthy repo never masks a broken one, plus immediate spawn_failed alerts."""
+    by_repo, spawned = {}, []
+    for r in (r for r in window if r["kind"] == "gate"):
+        by_repo.setdefault(r["repo_id"], []).append(r)
+        if r["body"].get("outcome") == "spawn_failed":
+            spawned.append(_gate_label(r["body"].get("gate_id") or "unknown", redact))
+    alerts = [a for rid, rows in sorted(by_repo.items()) for a in (_repo_gate_alert(rid, rows, all_repos=all_repos, redact=redact),) if a]
+    if spawned:
+        by_gate, gates_txt = _top_counts(spawned)
+        alerts.append(_alert("gate_spawn_failed", "gate_spawn_failed=%d in safety window (%s)" % (len(spawned), gates_txt),
+                             count=len(spawned), by_gate=by_gate))
+    return alerts
+
+
+def _operational_alerts(window: list, delivery: dict, convergence: dict, cost_map: dict | None = None,
+                        *, all_repos: bool = False, redact: bool = False) -> list:
+    alerts = _timeout_alerts(window, cost_map) + _failure_alerts(window) + _gate_alerts(window, all_repos=all_repos, redact=redact)
     fpg, n_fpg = delivery["first_push_green_rate"], delivery["first_push_green_sample"]
     if n_fpg >= MIN_GREEN_SAMPLE and fpg is not None and fpg < 0.80:
         alerts.append(_alert("first_push_green_rate", "first_push_green_rate %.1f%% below 80%% (n=%d)" % (fpg * 100, n_fpg), value=fpg))
@@ -507,6 +563,9 @@ def _recommendations(anomalies: list) -> list:
         "unsynced_shipped_prs": "Run `cofleet.py retro --sync` (or `cofleet.py outcome sync`) so merged PR telemetry stays current.",
         "waiver_rate_gates_missing": "Fix or add target-branch .cofleet.json gates (or merged_argv) to stop recurring gate waivers.",
         "waiver_rate_coverage_gap": "Reduce oversized/binary changed files or refine prompts to eliminate recurring material coverage gaps.",
+        "gate_fail_rate": "Inspect failing gate logs (OOM, missing dependencies, or flaky tests); narrow paths or tune resources in "
+                          ".cofleet.json or set gate.max_concurrent in ~/.config/cofleet/config.json.",
+        "gate_spawn_failed": "Check that the gate executable is on PATH or declare explicit argv/merged_argv in target-branch .cofleet.json.",
         "corrupt_receipt": "Inspect corrupt receipt files listed in doctor output; never edit receipts manually.",
         "escaped_defect": "Find the root cause of each escaped defect, add a regression test or gate for it, and record it with "
                           "`cofleet.py outcome record --pr N --root-cause TEXT`.",
@@ -600,7 +659,8 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     win_delivery = _delivery_metrics(_window_delivery_receipts(deliv_all, win_cutoff), now, known_open=known_open, synced_only=synced_only)
     anomalies = (
         _safety_alerts(window, len(raw["corrupt"]), _open_escapes(deliv_all))
-        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), cost_map)
+        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), cost_map,
+                              all_repos=opts.all_repos, redact=opts.redact)
         + _gate_escape_alerts(deliv_all)
     )
     elsewhere = [rid for rid in _unsynced(*_partition_delivery(deliv_all)[:2], now, known_open) if rid != raw["here"]]
@@ -661,7 +721,8 @@ def render(report: dict) -> str:
         rows.append("sync:       only this repository can be synced from here; %d shipped PR(s) of others are not" % report["cross_repo_unsynced_prs"])
     rows += ["stage[%s]: runs=%d non_ok=%d timeouts=%d timeout_rate=%s p50=%sms p95=%sms%s" % (
         name, one["runs"], one["non_ok_runs"], one["timeout_runs"], one["timeout_rate"], one["duration_ms_p50"], one["duration_ms_p95"],
-        " passed=%d failed=%d" % (one["passed_runs"], one["failed_runs"]) if name == "gate" else "")
+        " passed=%d failed=%d fail_rate=%s fail_time=%.1fm" % (
+            one["passed_runs"], one["failed_runs"], one["fail_rate"], one["failed_duration_ms"] / 60000.0) if name == "gate" else "")
         for name, one in report["stages"].items() if one["runs"]]
     for name, b in report["backends"].items():
         rows.append("backend[%s]: runs=%d non_ok=%d (invalid=%d timeouts=%d) blockers=%d blockers/r1=%s p50=%sms cache_hit=%s%% gap_rate=%s" % (
