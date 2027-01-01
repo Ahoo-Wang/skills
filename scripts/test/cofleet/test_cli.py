@@ -91,7 +91,13 @@ class Review(RepoCase):
         self.assertEqual((found["risk"], [hold["code"] for hold in found["holds"]]), ("routine", ["review_missing"]))
         self.assertEqual([(one["action"], one.get("mode")) for one in found["next_actions"]], [("run_review", "blind")])
 
-        self.commit("fix", {"docs/logo.png": None}, amend=True)
+        jpeg = b"\xff\xd8\xff\xfe" + b"A" * 9000 + b"\xff\xd9"
+        self.commit("fix", {"docs/logo.png": None, "assets/photo.jpg": jpeg}, amend=True)
+        self.assertEqual(known(), ({"claude": (anchor, 2)}, {"claude"}))
+        self.assertEqual(self.swarm(*REVIEW, "--delta").error, "nothing_to_recheck")
+        self.assertEqual([hold["code"] for hold in self.ok("verify", "--json", code=20).result()["holds"]], ["review_missing"])
+
+        self.commit("fix", {"assets/photo.jpg": None}, amend=True)
         self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
         self.assertEqual(known(), ({"claude": (anchor, 2)}, frozenset()))
         self.assertIn("\nnote:   first_vote: delta run ", self.ok("verify").out)

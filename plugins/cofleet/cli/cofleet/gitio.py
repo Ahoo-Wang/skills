@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from cofleet import proc
 from cofleet.base import SwarmError, sha256
-from cofleet.risk import Change
+from cofleet.risk import Change, is_picture
 
 MIN_GIT = (2, 39)  # for `patch-id --verbatim`
 MAX_COMMITS, MAX_PATHS = 500, 100  # of one change that are looked at one by one
@@ -267,8 +267,8 @@ def delivered(root: str, now: dict, receipts: list) -> frozenset:
 
 def _has_nul(blobs: Blobs, change: RawChange) -> bool:
     """Whether a side of a change is binary by what is in it, as view.py takes it: an attribute can have git count the lines of a picture."""
-    sides = (change.old_mode, change.old_oid), (change.new_mode, change.new_oid)
-    return any(oid and mode != SUBMODULE and b"\0" in blobs.read(oid, 8000) for mode, oid in sides)
+    chunks = [blobs.read(oid, 8000) for mode, oid in ((change.old_mode, change.old_oid), (change.new_mode, change.new_oid)) if oid and mode != SUBMODULE]
+    return any(b"\0" in data or is_picture(change.path, data) for data in chunks)
 
 
 def _counted(root: str, raw: tuple, base: str, head: str) -> list:
@@ -323,9 +323,11 @@ def merge_diffs(repo: Repo, tip: str, head: str, states, made) -> dict:
         return text(out).partition("\n")[0] if code == 0 else None
 
     with tempfile.TemporaryDirectory(prefix="cofleet-merge-") as folder:
-        apart = {"GIT_DIR": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(repo.common_dir, "objects")}
+        apart = {"GIT_DIR": folder}
         kind = "sha1" if len(head) == 40 else "sha256"
         attempt(repo.root, "init", "--quiet", "--bare", "--template=", "--object-format=" + kind, folder)
+        with open(os.path.join(folder, "objects", "info", "alternates"), "w", encoding="utf-8") as handle:
+            handle.write(os.path.join(repo.common_dir, "objects") + "\n")
         now = merged(tip)
         again = {tree for target, tree in made if now and merged(target) == tree}
         found = {state: differing(repo.root, state, now, apart) for state in {*states, *again}} if now else {}

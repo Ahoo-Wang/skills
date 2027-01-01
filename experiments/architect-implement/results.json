@@ -53,6 +53,6 @@
     "skill": "6feaeaeb7dd8",
     "change": "owner",
     "why": "Remove unconditional three-model review wording in Stage B of architect-implement/SKILL.md so reviewer count follows risk (routine: one non-author vote; high: two families) as emitted by verify next_actions. Rule replaced on purpose: claiming every Stage B change is reviewed blindly by three models regardless of risk.",
-    "shown": "https://github.com/Ahoo-Wang/skills"
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/78"
   }
 ]

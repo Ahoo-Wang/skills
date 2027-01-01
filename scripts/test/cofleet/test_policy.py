@@ -716,6 +716,23 @@ class Delta(unittest.TestCase):
         for lines, expected in ((10, []), (11, ["review_missing"]), (12, ["review_missing"])):
             self.assertEqual(self.held(history, first, lines, floor=("routine", [])), expected, lines)
 
+    def test_a_withdrawn_new_finding_on_a_delta_is_no_second_round(self):
+        history = History()
+        first = history.review(subject(1), risk="routine", outcome="changes_requested", findings=[finding("F1")])
+        other = history.review(subject(1), risk="routine", family="openai", read_evidence="shell_heuristic", model="gpt-6.3-astra")
+        uid1 = first["body"]["finding_index"][0]["uid"]
+        delta = history.review(subject(2), risk="routine", mode="delta", outcome="changes_requested",
+                               findings=[finding("F2", severity="medium")], dispositions={uid1: "fixed"})
+        uid2 = delta["body"]["finding_index"][0]["uid"]
+        history.dispute(subject(2), [uid2])
+        history.review(subject(2), risk="routine", mode="delta", family="openai", read_evidence="shell_heuristic",
+                       model="gpt-6.3-astra", dispositions={uid1: "fixed"})
+        history.gate(subject(2))
+        spans = {"claude": (first["id"], 2), "openai": (other["id"], 2)}
+        now = situation(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans)
+        self.assertEqual(policy.Lineage(now)._rounds(), 1)
+        self.assertEqual(holds(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans), [])
+
     def test_it_ends_the_hold_for_rework_too(self):
         history = History()
         found = [history.review(subject(tree), outcome="changes_requested", findings=[finding()]) for tree in (1, 2, 3, 4)]

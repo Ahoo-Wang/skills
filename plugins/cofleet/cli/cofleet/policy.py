@@ -263,7 +263,8 @@ class Lineage:
     def _rounds(self) -> int:
         """How many states of this work were held, be it only by a full delta run for which an old finding is still open there."""
         again = {r["subject"]["head_tree"] for r in self.reviews if r["body"]["run_id"] in self.full_deltas
-                 and r["body"]["outcome"] == "changes_requested" and not self._is_merged_sublane(r)}
+                 and any(item["status"] == "open" for item in (r["body"].get("report") or {}).get("prior_dispositions", ()))
+                 and not self._is_merged_sublane(r)}
         return len(again.union(self.blocking_trees()))
 
     def _own_reworks(self) -> list:
@@ -692,7 +693,8 @@ def _kept(line: Lineage, gate: dict, runs: list) -> list:
     for run in runs:
         if run["body"]["tested_tree"]:  # a conflict has tested nothing
             by_tree.setdefault(run["body"]["tested_tree"], []).append(run)
-    if _armed(line) is not None or any(own[-1]["body"]["outcome"] != "passed" for own in by_tree.values()):
+    if (_armed(line) is not None or any(own[-1]["body"]["outcome"] != "passed" for own in by_tree.values())
+            or not {line.now["target_tip"], line.now["merge_base"]} <= line.situation.merge_diffs.keys()):
         return []
     for tree, own in by_tree.items():
         paths = line.situation.merge_diffs.get(tree)

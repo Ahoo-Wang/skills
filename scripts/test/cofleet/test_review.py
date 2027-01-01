@@ -121,9 +121,8 @@ class Moves(RepoCase):
             second: own, self.start: own | moved | {"other.txt"}, head: moved | {"other.txt"}, then: moved}, "what is renamed has both names")
         self.assertEqual(policy.missing_gates(self.look()), ())
         self.ok("gate", "--id", "core", "--merged")
-        later = self._tested()
         self.publish(first)
-        self.assertEqual(self.look().merge_diffs, dict(since, **{later: moved}), "trees are compared, also when the target went back")
+        self.assertEqual(self.look().merge_diffs, since, "a non-ancestor target tip is not reused after history rewrite")
         self.assertEqual(self.look().target_moves, {}, "only a waiver goes by these")
 
     def test_a_run_on_another_tree_tells_nothing(self):
@@ -142,6 +141,10 @@ class Moves(RepoCase):
         with mock.patch.object(gitio, "differing", lambda *_: None):
             now = self.look()
         self.assertEqual((now.merge_diffs, policy.missing_gates(now)), ({}, ("core",)))
+        real = gitio.differing
+        with mock.patch.object(gitio, "differing", lambda root, one, other, extra=None: None if one == self.start else real(root, one, other, extra)):
+            partial = self.look()
+        self.assertEqual(policy.missing_gates(partial), ("core",), "partial merge_diffs fails closed")
 
     def test_what_the_change_touches_on_the_merge(self):
         """git makes the merge for that, and `status` asks it too. So nothing of it may stay in the repository, or anywhere else."""

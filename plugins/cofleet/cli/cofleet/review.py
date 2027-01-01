@@ -102,7 +102,8 @@ def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> dict:
         return {}
     passed = [r for r in line.all if r["kind"] == "gate" and (r["body"]["scope"], r["body"]["outcome"]) == ("merged", "passed")]
     made = {(r["subject"]["target_tip"], r["body"]["tested_tree"]) for r in passed
-            if line.same_tree(r) and r["subject"]["merge_base"] == base and r["subject"]["target_tip"] != tip}
+            if line.same_tree(r) and r["subject"]["merge_base"] == base and r["subject"]["target_tip"] != tip
+            and gitio.attempt(repo.root, "merge-base", "--is-ancestor", r["subject"]["target_tip"], tip)[0] == 0}
     return gitio.merge_diffs(repo, tip, now["head_sha"], {tip, base, now["head_tree"]}, made)
 
 
