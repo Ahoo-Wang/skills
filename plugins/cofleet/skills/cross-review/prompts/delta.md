@@ -81,3 +81,5 @@ One JSON object with the keys `view_token`, `verdict`, `summary`, `reviewed_file
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.
 - `not_checked` covers the whole change, and not only what the findings were about: all that you could not judge, with
   `surface`, `material` and `reason`, and `material: true` when a defect there could block.
+- Write all text in your answer in English, whatever language your settings or the change use; quote code and identifiers
+  as they are.

@@ -9,9 +9,32 @@ a skill or manifest kept here. The rules for every change are in the
 
 `cofleet` is an out-of-the-box multi-model engineering delivery engine built
 on Antigravity's native `/swarm` runtime. It turns tasks into tested,
-independently blind-reviewed, merge-ready PRs with **absolute high-quality
-delivery first** (targeting zero escaped defects and >= 95% first-push green)
-and minimal human interruption.
+independently blind-reviewed, merge-ready PRs with minimal human interruption.
+
+**Value priority (strictly ordered; when two things cannot both be had, the
+higher tier wins):**
+
+1. **Hard redlines (never compromised):** irreversible harm (published secrets
+   or private names, silently overwriting unseen remote commits), data loss or
+   corruption, security, auth and isolation, independent blind review, real
+   tests and builds on the target branch, and every defect that the review
+   rules let block (targeting zero escaped defects).
+2. **High-quality value delivery speed (core objective):** small single-topic
+   PRs merged fast, >= 95% first-push green, zero-config out-of-the-box
+   onboarding, autonomous multi-lane flow (no setup, no needless prompts, no
+   lane disrupting another), no deadlock over one model's `medium` (`target v2`),
+   and clean rebases and zero-production-line fixes never discarding approvals
+   (`target v2`).
+3. **Cost and `out_of_contract` edge-case completeness (post-delivery
+   iteration, never blocks Tier 2):** cost, and low-probability multi-condition
+   edge cases eligible for exemption under the review rules below (rarity alone
+   is never an exemption), which are reported honestly and never hold a
+   delivery.
+
+**Language boundary:** all agent-to-agent artifacts (prompts, review and
+dispute JSON, task and contract files, rebuttals, design briefs, and board
+notes) are written in English; host communication with the user follows the
+user's language.
 
 **The owner decides** this section. Where it and the [root](../AGENTS.md)
 differ, the root wins. What is marked `target v2` is not enforced yet by the CLI
@@ -182,12 +205,6 @@ model backend.
    them with a known first-push result for each, and then goes by a drop of more
    than 5 points in the first-push green rate; it refuses versions of which one
    begins with the other, and changes no version.
-
-**When two things cannot both be had**, the upper one wins: (1) irreversible
-harm (published secrets/private names, silently overwriting unseen remote
-commits); (2) sound delivery (independent blind review and real target-branch
-verification); (3) autonomous zero-config multi-lane flow (no setup, no needless
-prompts, no lane disrupting another); (4) speed and cost.
 
 **It must withstand** model refusals, quota exhaustion, or outages (a missing
 reviewer has not agreed); wrong reviewers; prompt injection in repo text;

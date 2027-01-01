@@ -49,7 +49,7 @@ not `files/...`.
   20 characters that names the code, else `open`. `fixed` is taken for `open`, and the rebuttal beside it is a claim to check.
 - You can only read. That you ran no test and no build is `material: false`, if you name it at all: the gates do that.
 
-Answer with one JSON object and nothing else, no code fence:
+Answer with one JSON object and nothing else, no code fence; write all text in English and quote code/identifiers as-is:
 {"view_token":"","verdict":"approved|changes_requested|redesign_required","summary":"","reviewed_files":[],
 "findings":[{"id":"F1","severity":"critical|high|medium|minor","evidence":"traced|suspected","file":"","line":0,
 "title":"","counterexample":"","fix_guidance":""}],

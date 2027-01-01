@@ -138,5 +138,12 @@
     "change": "owner",
     "why": "Document automatic merged_argv dependency installation for discovered node-test gates when the selected runner's own lock file exists at the target root in cross-review/references/workflow.md. Rule replaced on purpose: claiming discovered gates never set merged_argv or install dependencies.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/82"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "3e5d85356e78",
+    "change": "owner",
+    "why": "Require English output across cross-review review.md, delta.md, and dispute.md prompts and English task, contract, and rebuttal inputs in cross-review/SKILL.md so agent-to-agent artifacts stay in English regardless of caller or repository language. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/84"
   }
 ]

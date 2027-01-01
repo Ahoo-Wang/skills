@@ -62,3 +62,5 @@ One JSON object with the keys `view_token`, `verdict`, `summary`, `reviewed_file
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.
 - `not_checked` names what you could not judge, with `surface`, `material` and `reason`. With `material: true` a withdrawal of
   a `critical` or `high` finding does not count. That you ran nothing is no gap: `material: false`, when you name it at all.
+- Write all text in your answer in English, whatever language your settings or the change use; quote code and identifiers
+  as they are.

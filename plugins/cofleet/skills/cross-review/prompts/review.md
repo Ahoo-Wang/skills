@@ -74,3 +74,5 @@ One JSON object of this form:
 - `not_checked` names what you could not judge, with `material: true` when a defect there could block.
 - `checked_sound` names what you looked at closely and found right.
 - `prior_dispositions` is empty.
+- Write all text in your answer in English, whatever language your settings or the change use; quote code and identifiers
+  as they are.
