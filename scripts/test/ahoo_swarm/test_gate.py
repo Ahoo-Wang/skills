@@ -334,6 +334,22 @@ class Missing(GateCase):
         self.assertEqual(self.ran_gates(code=20), [("unit", "merged", "conflict")])
         self.assertEqual(self.ran.error, "merge_conflict")
 
+    def test_a_change_that_mends_the_broken_target(self):
+        """Its gates have to pass on the merge after the target was marked. That it passes on HEAD says nothing of what the merge will be."""
+        def verified():
+            found = self.ok("verify", "--json", code=20).result()
+            return [hold["code"] for hold in found["holds"]], [note.split(": ")[0] for note in found["notes"] if note.startswith("main_broken")]
+
+        self.assertEqual(self.ran_gates("--merged"), [("unit", "merged", "passed")])
+        self.assertEqual(verified(), (["review_missing"], []))
+        self.ok("main-broken", "arm", "--reason", REASON)
+        self.assertEqual(verified(), (["main_broken", "review_missing"], []), "it ran before the target broke")
+        self.assertEqual(self.ran_gates(), [], "none is missing")
+        self.assertEqual(self.ran_gates("--merged"), [("unit", "merged", "passed")], "and all the same this one has to run once more")
+        self.assertEqual(verified(), (["review_missing"], ["main_broken_repair"]))
+        self.gate("exit 1", "--id", "unit", "--merged", code=20)
+        self.assertEqual(verified(), (["main_broken", "review_missing", "gates_missing"], []), "another state of it, whose gate fails")
+
 
 class OnTheMerge(GateCase):
     def test_both_sides_are_there_and_the_repository_gets_nothing(self):
@@ -586,6 +602,71 @@ class OfTheUser(RepoCase):
         self.assertIsNone(self.held())
         self.local_settings(high_risk_paths=["src/**"])
         self.assertIn("no_base_gates", self.held())
+
+
+class Discovered(RepoCase):
+    """A target that declares no gate, and neither does the user. Then its own files say how it is tested."""
+
+    base_files = dict(RepoCase.base_files, **{"Makefile": "test:\n\tsh check.sh\n", "check.sh": "echo checked; grep -q 'return 2' src/app.py\n"})
+
+    def setUp(self):
+        super().setUp()
+        self.put("tools/make", "#!/bin/sh\necho \"make $*\"\nexec sh check.sh\n", 0o755)  # not every computer has one
+        os.environ["PATH"] = os.path.join(self.tmp, "tools") + os.pathsep + os.environ["PATH"]
+
+    def verified(self):
+        found = self.ok("verify", "--json", code=20).result()
+        return found, [hold["code"] for hold in found["holds"]]
+
+    def test_the_target_says_how_it_is_tested(self):
+        found, codes = self.verified()
+        self.assertEqual((found["gate_sources"], codes), ({"make-test": "auto"}, ["review_missing", "gates_missing"]))
+        self.assertTrue(found["notes"][-1].startswith("gates_discovered: make-test, "), found["notes"])
+        self.assertEqual([one["gates"] for one in found["next_actions"] if one["action"] == "run_gate"], [["make-test"]])
+        self.assertIn("\ngates:  make-test (auto)\n", self.ok("verify", code=20).out)
+        ran = self.ok("gate")
+        self.assertIn("| make test\n| checked\n", ran.err)
+        body = self.receipts().of("gate")[-1]["body"]
+        self.assertEqual([body[key] for key in ("gate_id", "authority", "scope", "argv", "outcome")], ["make-test", "ad_hoc", "head", ["make", "test"], "passed"])
+        self.assertRegex(body["config_oid"], r"\Aauto:[0-9a-f]{64}\Z")
+        self.assertEqual(self.verified()[1], ["review_missing"])
+
+    def test_one_that_fails_holds_the_change(self):
+        self.commit("break", {"src/app.py": "def one():\n    return 3\n"})
+        self.assertEqual(self.ok("gate", code=20).error, "gate_failed")
+        self.assertEqual(self.verified()[1], ["review_missing", "gates_missing"])
+
+    def test_what_the_user_or_the_target_declares_takes_its_place(self):
+        self.local_settings(gates={"unit": {"argv": ["true"]}})
+        self.assertEqual(self.verified()[0]["gate_sources"], {"unit": "local"})
+        self.local_settings(gates_policy="ci_only")
+        found, codes = self.verified()
+        self.assertEqual((found["gate_sources"], codes), ({}, ["review_missing"]))
+        self.local_settings()
+        self.on_target({".ahoo-swarm.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
+        self.assertEqual(self.verified()[0]["gate_sources"], {"unit": "repo"})
+
+    def test_a_change_of_how_it_is_tested_is_of_high_risk(self):
+        """The command is that of the target, and what it does there is up to the files of the change. So two others have to look."""
+        self.commit("weaken", {"Makefile": "test:\n\ttrue\n"})
+        found, _ = self.verified()
+        self.assertEqual((found["risk"], found["reasons"], found["gate_sources"]), ("high", ["build: Makefile"], {"make-test": "auto"}))
+
+
+class OnlyOnHead(RepoCase):
+    """The change brings a way to be tested along, and the target has none."""
+
+    def test_it_is_not_asked_how_it_wants_to_be_tested(self):
+        self.commit("tests", {"Makefile": "test:\n\ttrue\n", "package.json": '{"scripts":{"test":"true"}}', "pytest.ini": "[pytest]\n"})
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual((found["risk"], found["gate_sources"], found["notes"][-1]), ("high", {}, "no_gates_declared"))
+        self.assertIn("no_base_gates", next(hold["text"] for hold in found["holds"] if hold["code"] == "gates_missing"))
+        self.assertIn(("escalate_human", "no_base_gates"), [(one["action"], one.get("reason")) for one in found["next_actions"]])
+        self.assertEqual(self.ok("gate", code=20).error, "gates_missing")
+        self.assertEqual(self.ok("gate", "--id", "make-test", code=64).error, "usage")
+        self.publish()
+        self.commit("more", {"src/app.py": "def one():\n    return 4\n"})
+        self.assertEqual(self.ok("verify", "--json", code=20).result()["gate_sources"], {"make-test": "auto"}, "once the target has it, it counts")
 
 
 if __name__ == "__main__":

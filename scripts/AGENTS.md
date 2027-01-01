@@ -1,8 +1,176 @@
 # scripts/
 
-How files are derived and what `check` wants: for whoever changes `scripts/`,
-`docs/`, a workflow, or a skill or manifest kept here. The rules for every change
-are in the [root](../AGENTS.md).
+Top-level spec of `ahoo-swarm`, how files are derived, and what `check` wants:
+for whoever changes `plugins/ahoo-swarm/`, `scripts/`, `docs/`, a workflow, or
+a skill or manifest kept here. The rules for every change are in the
+[root](../AGENTS.md).
+
+## ahoo-swarm
+
+`ahoo-swarm` is an out-of-the-box multi-model engineering delivery engine built
+on Antigravity's native `/swarm` runtime. It turns tasks into tested,
+independently blind-reviewed, merge-ready PRs with **absolute high-quality
+delivery first** (targeting zero escaped defects and >= 95% first-push green)
+and minimal human interruption.
+
+**The owner decides** this section. Where it and the [root](../AGENTS.md)
+differ, the root wins. What is marked `target v2` is not enforced yet by the CLI
+or the skills in this tree; everything else is live.
+
+**Single-responsibility boundary.** Each installed agent CLI (`claude`, `codex`,
+Antigravity host) owns its own authentication, billing, endpoint routing, OS
+sandboxing, and repository access. No setup and no consent is asked for:
+`~/.config/ahoo-swarm/config.json` is optional and only changes defaults, and a
+consent that the user once revoked stays revoked. `ahoo-swarm` owns its six
+delivery-quality pillars:
+
+1. **Core powerhouse + complexity routing:** **Claude Opus 5.6 `xhigh` + Codex
+   `gpt-6.3-astra xhigh`** form the core engineering powerhouse — Claude leads
+   blank-slate `architect` design, contract-scoped core `implement` (never
+   running heavy test suites), deep semantic primary blind `review`, and
+   root-cause rework; Codex serves as the independent second-family blind
+   reviewer and verifier for concurrency, state-machine, boundary, and contract
+   defects. **Gemini Neon High (Host)** handles complexity-based routing (takes
+   deterministic `<= 10`-line single-file fixes, docs, and pure tests directly,
+   without `architect`/`implement` but with non-author review, and dispatches
+   complex/cross-module/high-risk work to Opus + Codex), all empirical execution
+   (Red-Before-Fix, quick consumer sweeps, builds, tests, local/merged gates,
+   `ship`, CI triage, `retro`), stateless `/swarm` coordination, and a
+   comparative third perspective in architecture and review where that helps
+   (`blind-critic`, strictly off-board). The routing is a discipline of the
+   skills: the CLI pins no model (`model` stays that of the program unless it is
+   configured, `effort` defaults to `xhigh`).
+   **Non-author review is enforced (`policy.py`):** an `implement` run counts as
+   `claude` authorship of the files it wrote for the branch that it ran on
+   (`impl-links/`, `design-links/` beside the receipts) and for no other, in any
+   worktree, until that branch itself is delivered; what a sibling lands ends
+   nothing. Only a run without a known branch (from before the links, or on a
+   detached `HEAD`) goes by its worktree, for each file until later work with it
+   has landed. The next review writes `claude` into its receipt, so that the
+   commits tell it from then on. `routine` risk needs one blind vote of a family
+   that wrote nothing, or two distinct families when no such family can be
+   reached.
+   `high` risk needs Claude's blind CLI vote and a second family; one that wrote
+   a part counts there only when no other can be reached, noted as
+   `independence: session_only`. When Claude refused the tree
+   (`refused_by_model`, which uses up no `run_cap`), a whole blind review by
+   Codex and one by the host, at least one of them no author and never a delta,
+   stand for both votes, noted as `claude_refused_degraded`.
+2. **Unbiased blind review & union-of-evidence quality floor:** Reviewers
+   inspect a clean `.git`-free snapshot (plus caller-supplied `--task`/
+   `--contract` inputs when provided; requiring a frozen task contract on every
+   blind review is `target v2`) — never author rationalization — and findings
+   merge by union (never outvoted by another family's "sound"). Live
+   `plugins/ahoo-swarm/cli/schemas/report.schema.json` accepts `traced` and
+   `suspected` evidence, blocking on `critical`/`high` (whether `traced` or
+   `suspected`) and `traced` `medium`; `target v2` adds `executed` evidence and
+   restricts blockers to `executed` or `traced` evidence.
+   **Closing is enforced (`receipts.py`):** the strictest last word of any
+   family on a tree wins (`open` > `withdrawn` > `fixed`, an unknown one is
+   `open`), in whatever order parallel runs end; each `other` model has a word
+   of its own, and `open` on the current tree outlasts a later `fixed` on
+   another one. `critical`/`high` closes by the family that raised it or by two
+   others together that are both right about the current tree, `withdrawn` only
+   by the former; `medium` by any non-author family; `other` closes nothing. An
+   unsound review (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's
+   own file in `not_checkable`) closes no `critical`/`high` finding, approves
+   nothing without a waiver of `coverage_gap`, and is no delta anchor; an
+   unrelated `not_checkable` file blocks nothing. Delta runs carry the marker
+   `policy/closing-v2` in `input_sha256`; receipts without it keep the older
+   rules and their order of writing, so lanes survive an upgrade mid-flight.
+   **High-risk rework:** two deltas do only up to 10 production or risk-ruled
+   lines (`high_risk_paths` too) since each anchor; otherwise one vote is a
+   fresh whole blind one, and after `redesign_required` or a second blocking
+   round one by the CLI.
+   Anti-churn rules, which the prompts and the critic ask of every reviewer: a
+   blocker cites the invariant that it breaks; deliberate evasion of an advisory
+   guard is `out_of_contract` (`minor`, no parser); from Round 2 on, a growing
+   fix (>100 net production lines or new parser/option table) is
+   `redesign_required`; not having run tests is `material: false`. At the 3rd
+   fix for the same root cause, remove the premise.
+   Gates run before speed (`target v2` unified workflow; live
+   `multi-lane-swarm` runs blind reviews and gates in parallel, while other live skills allow different gate/review
+   orders and local gates depend on target-branch and repo gate config, with
+   `ci_only` allowing high-risk local verification when no gates are declared):
+   targeted checks before commit, then parallel blind reviews + full/merged
+   gates, then one consolidated `implement` pass.
+3. **In-flight self-correction & 3-party consensus before human escalation:**
+   Verify after `implement` before another `implement` (workflow discipline);
+   live CLI enforces `rework_cap` at 4 distinct trees with blocking findings
+   and emits advisory `stop_the_line` notes on `verify` at 2/4 (stalled) and
+   3/4, on which live skills switch to `architect --mode rework`, as they do on
+   a >15% refactored-file rebound (first evaluating deleting or replacing the
+   failing mechanism); `target v2` makes stalled-round triggers binding. False
+   positives and disagreements are settled internally via tests or 3-party
+   evidence review: a blocking finding stays open until an eligible `--delta`
+   review closes it on a changed tree, a `--delta --dispute` round withdraws it
+   on the same tree, or the user waives it. **Ask the user only when**
+   (`target v2`; live CLI still requires confirmation for waivers such as
+   `rework_cap`, and live skills also ask the user to choose an `architect`
+   design, configure local gates, and approve low-quota model switches) the
+   3-model team still disagrees after examining evidence, when
+   product/goal/contract trade-offs require owner judgment, or when an
+   irreversible redline cannot be auto-fixed.
+4. **Stateless Coordinator & vertical one-lane-per-PR `/swarm` factory:** The
+   Coordinator never does heavy inline work; for `>= 2` parallel lanes, upfront
+   Opus `architect` produces the frozen lane/hotspot split table (a rule of the
+   skills, which the CLI does not check). The coordinator also buckets hotspots
+   from open PRs and `status --json`; for a single lane the complexity of the
+   change triggers upfront `architect`, and simple tasks skip it. One lane
+   (`workspace: "share"`) owns its branch, worktree, and PR from first commit to
+   `merged`; design/implement/test/review run in parallel while only `ship`
+   serializes per target. Parallel lanes never wipe each other's confirmations or
+   locks: `plugins/ahoo-swarm/hooks/confirm-hook.py` answers `swarm.py waive`
+   with a pure `force_ask`, and writes and deletes no file. A waiver is recorded
+   as `method: hook` within an Antigravity conversation, where no terminal is
+   looked for, else as `method: tty` after a `[y/N]` at a terminal, and refused
+   anywhere else. In a conversation one of `coverage_gap` names with
+   `--review r-ID` each approval whose gaps the user was shown, and is refused
+   when another one with a gap has come since. Its receipt binds each gap to the
+   id of its approval, so it never clears the same gap of another one.
+5. **Clean atomic delivery:** Silent pre-push secret, private-data (live CLI
+   relies on a user-configured private denylist file and warns while continuing
+   with built-in secret and AI-attribution detectors when no denylist is
+   present; zero-config private-data scanning is `target v2`), and
+   AI-attribution scan, `merge-tree` conflict check, open-PR overlap check, and
+   atomic compare-and-swap push. Nothing ever writes or deletes a hook of git:
+   `ship` reads the pre-push hook that git would run (`core.hooksPath` too), and
+   while that is the gate of `ahoo-claude-swarm`, or has the line by which that
+   plugin hands over to the gate in the common `hooks/pre-push`, it fails with
+   `legacy_hook_active` and tells the user to look into it before they remove
+   it. After the `shipped` receipt `ship` runs `outcome sync` for at
+   most 15 seconds (`AHOO_SWARM_SKIP_POST_SHIP_SYNC=1` skips it); no failure of
+   that changes its exit code or receipt.
+6. **Lexicographic empirical self-iteration:** Judge strictly in order
+   (`target v2` lexicographic ranking; live `retro --strict` exits 20 on any
+   anomaly alike without tier ranking): (0) zero tolerance for escaped defects
+   without a recorded root cause, however old they are, wrong model, or leaked
+   secrets (live `scan`/`ship` block secrets pre-push; `retro` itself has no
+   leaked-secret signal yet, `target v2`); (1) first-push green from real forge
+   truth & confirmed blocker quality (`target v2` for confirmed blocker
+   quality); (2) latency/cost (informational only in `target v2`; live `retro
+   --strict` still exits 20 on `timeout_rate` and `timeout_waste_pct` alerts).
+   What nobody knows is `null` and never a good rate: `first_push_green` is
+   `true` only when a check passed, and `escaped_defect_rate` stands beside its
+   `defect_label_coverage`. When `>= 2` of the last 20 merged PRs failed in CI
+   after local gates had passed on their final commit, `recurring_gate_escape`
+   proposes a local gate (promoting it by itself is `target v2`).
+   `retro --compare-versions OLD NEW` says `ROLLBACK_RECOMMENDED` on any escaped
+   defect of the new version, `INSUFFICIENT_DATA` below 10 merged PRs or 5 of
+   them with a known first-push result for each, and then goes by a drop of more
+   than 5 points in the first-push green rate; it refuses versions of which one
+   begins with the other, and changes no version.
+
+**When two things cannot both be had**, the upper one wins: (1) irreversible
+harm (published secrets/private names, silently overwriting unseen remote
+commits); (2) sound delivery (independent blind review and real target-branch
+verification); (3) autonomous zero-config multi-lane flow (no setup, no needless
+prompts, no lane disrupting another); (4) speed and cost.
+
+**It must withstand** model refusals, quota exhaustion, or outages (a missing
+reviewer has not agreed); wrong reviewers; prompt injection in repo text;
+self-approving authors; mixed-version parallel lanes (v1 receipt schemas stay
+unchanged, and older receipts keep their meaning); and mid-run crashes.
 
 ## Derived Files
 

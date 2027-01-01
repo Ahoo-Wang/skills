@@ -334,20 +334,11 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(repeat_capped.code, 21)
         self.assertEqual(repeat_capped.error, "continuation_cap")
 
-    def test_implement_catches_gitignored_write_gitignored_env_secret_and_timeout_isolation(self):
+    def test_implement_catches_gitignored_write_and_timeout_isolation(self):
         self.trust()
         self.commit("add gitignore", {".gitignore": ".env\nlocal.secret\n"})
         contract = self.put("c-ign.json", json.dumps({"allowed_paths": ["src/"]}))
         prompt = self.put("p-ign.md", "Edit src/app.py")
-
-        # F2: gitignored .env holding a secret blocks pre-disclosure BEFORE calling Claude!
-        env_file = self.put(os.path.join(self.repo, ".env"), "API_KEY=sk-ant-api03-" + "B" * 48 + "\n")
-        self.fake_work_claude(writes={"src/app.py": "ok\n"})
-        blocked = self.swarm("implement", "--contract", contract, "--prompt", prompt)
-        self.assertEqual(blocked.code, 20)
-        self.assertEqual(blocked.error, "pre_disclosure_secret")
-        self.assertEqual(len(self.calls()), 0)
-        os.unlink(env_file)
 
         # F1: Write to gitignored path outside contract is caught via stream-json Write tool tracking,
         # AND retrying while that gitignored stray file remains on disk is also refused!
@@ -385,7 +376,7 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(arch_sur.result()["outcome"], "ok")
         self.assertTrue(os.path.isfile(arch_sur.result()["output_path"]))
 
-    def test_adversarial_symlink_chain_realpath_git_tainted_lineage_pre_op_scope_and_binary_secret_name(self):
+    def test_adversarial_symlink_chain_realpath_git_tainted_lineage_and_pre_op_scope(self):
         from ahoo_swarm import work_ops
         self.trust()
         # M4-01: Chained rename moving a symlink into a parent dir prefix then deleting through it MUST be refused!
@@ -434,14 +425,6 @@ class WorkTests(sup.RepoCase):
         # Attempting to continue the clean root MUST fail because its connected lineage is tainted!
         tainted = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", clean_root_id)
         self.assertEqual(tainted.error, "scope_violation")
-
-        # M4-05: Binary sensitive filename (.p12) in worktree is caught by pre-disclosure scan!
-        p12 = self.put(os.path.join(self.repo, "prod.p12"), b"\x00\x01\x02binary-keystore")
-        self.fake_work_claude(writes={"src/app.py": "v2\n"})
-        sec = self.swarm("implement", "--contract", contract, "--prompt", prompt)
-        self.assertEqual(sec.code, 20)
-        self.assertEqual(sec.error, "pre_disclosure_secret")
-        os.unlink(p12)
 
     def test_v11_architect_modes_prompt_layout_design_links_and_require_architect_for(self):
         self.trust()
@@ -835,11 +818,8 @@ class WorkTests(sup.RepoCase):
 
     def test_a_write_is_on_record_also_when_the_run_is_killed_right_after_it(self):
         """Nobody empties a buffer after a SIGKILL, and git says nothing of a file that it ignores: only the log on the disk does."""
-        from ahoo_swarm import leak
         self.trust()
         self.commit("ignore", {".gitignore": ".env\n"})
-        # The user has let this name pass, or the scan before a run would stop the next one first.
-        self.put(os.path.join(self.config, "leak-allowlist.txt"), leak.Hit("sensitive_filename", ".env", 0, ".env").fingerprint + "\n")
         self.fake_work_claude(writes={".env": "x = 1\n"}, sleep=60)
         implement = self.implement("src/")
         self.end_group(self.killed(implement)["pgid"])
@@ -886,7 +866,7 @@ class WorkTests(sup.RepoCase):
         call, said = (gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), config.load_user_config(), order), io.StringIO()
         with sup.environment(**env), mock.patch.object(proc, "DRAIN", 0.3), contextlib.redirect_stderr(said):
             try:
-                run(*call, config.Routing("anthropic:signed-in", {}))
+                run(*call)
             except SwarmError as error:
                 return error, said.getvalue()
         return None, said.getvalue()
@@ -1091,6 +1071,72 @@ class WorkTests(sup.RepoCase):
         [link] = work_ops.load_design_links(store)
         self.assertEqual(link["implement_links"], [{"branch": "feat/a"}])
 
+    def test_a_link_that_nobody_can_go_by_is_told(self):
+        """It says for which branch a run wrote, so without it nobody knows whose work that is."""
+        from ahoo_swarm import receipts, work_ops
+        store, corrupt = receipts.Store(sup.REPO_ID), []
+        self.assertEqual((work_ops.load_impl_links(store, corrupt), corrupt), ([], []), "a folder that is not there holds none")
+        sound, path = (work_ops.save_impl_link(store, "i-" + digit * 16, branch, "w1", 1) for digit, branch in (("1", "feat/x"), ("2", None)))
+        links = work_ops.load_impl_links(store, corrupt)
+        self.assertEqual(([link["branch"] for link in links], corrupt), (["feat/x", None], []), "a checkout on no branch has none to tell")
+        [link, own] = links
+
+        def check(said):
+            corrupt = []
+            self.assertEqual(work_ops.load_impl_links(store, corrupt), [link], said)
+            self.assertEqual([line.startswith(path + ": ") for line in corrupt], [True], (said, corrupt))
+            self.assertEqual(work_ops.load_impl_links(store), [link], "who does not ask goes on without it")
+
+        for text in ("", "{", "[]", "{}", "null"):
+            self.put(path, text)
+            check(text)
+        for field, values in (("run_id", (link["run_id"], None)), ("branch", (1, ["feat/x"])), ("worktree_id", (None, 1)), ("created_ns", ("1", 1.5, True, None))):
+            for value in values:
+                self.put(path, json.dumps(dict(own, **{field: value})))
+                check((field, value))
+            self.put(path, json.dumps({key: value for key, value in own.items() if key != field}))
+            check("without " + field)
+        if os.geteuid():
+            os.chmod(path, 0)
+            check("one that may not be read")
+            os.chmod(path, 0o600)
+        self.put(path, json.dumps(own))
+        self.assertEqual((work_ops.load_impl_links(store, corrupt), corrupt), ([link, own], []))
+        self.assertTrue(os.path.isfile(sound))
+
+    def test_a_repository_in_the_worktree_is_told_by_its_commit_and_by_what_lies_in_it(self):
+        """Git shows one dirty path for all of it. When it was dirty before, that it still is hides what has been done there since."""
+        from ahoo_swarm import gitio, work_ops
+        repo = gitio.open_repo(self.repo)
+
+        def write(path, text):
+            return lambda: self.put(os.path.join(self.repo, path), text)
+
+        def commit(folder, text):
+            def done():
+                write(folder + "/a.py", text)()
+                self.git("add", "-A", cwd=os.path.join(self.repo, folder))
+                self.git("commit", "-q", "-m", text, cwd=os.path.join(self.repo, folder))
+            return done
+
+        for folder in ("sub", "loose"):
+            os.mkdir(os.path.join(self.repo, folder))
+            self.git("init", "-q", "-b", "main", cwd=os.path.join(self.repo, folder))
+            commit(folder, "a = 0")()
+            if folder == "sub":
+                self.commit("a submodule")
+                self.assertEqual(work_ops.capture_worktree_state(repo), {})
+        for folder in ("sub", "loose"):  # one that the repository has a commit of, and one that it knows nothing of
+            for name, step in (
+                ("a commit", commit(folder, "a = 1")), ("one more", commit(folder, "a = 2")), ("an edit", write(folder + "/a.py", "a = 3")),
+                ("another one of the same file", write(folder + "/a.py", "a = 4")), ("a new file", write(folder + "/b.py", "b = 1")),
+                ("that one once more", write(folder + "/b.py", "b = 2")), ("its mode", lambda: os.chmod(os.path.join(self.repo, folder, "b.py"), 0o755)),
+            ):
+                before = work_ops.capture_worktree_state(repo)
+                self.assertEqual(work_ops.diff_worktree_state(repo, before), [], "nobody has touched it")
+                step()
+                self.assertEqual([path.rstrip("/") for path in work_ops.diff_worktree_state(repo, before)], [folder], (folder, name))
+
     def test_the_lock_of_a_run_goes_with_it_and_that_of_the_worktree_stays(self):
         from ahoo_swarm import proc, receipts, work
         self.trust()
@@ -1145,6 +1191,33 @@ class WorkTests(sup.RepoCase):
         with mock.patch.object(receipts.Store, "begin", side_effect=SwarmError("state_locked", "somebody else writes")):
             error, _ = self.run_here(work.run_implement, work.ImplementOrder(implement[2], implement[4]))
         self.assertEqual((error.code, work_ops.load_work_runs(store), self.calls()), ("state_locked", [], []))
+        self.assertEqual(work_ops.load_impl_links(store), [], "nor a word about its branch")
+
+    def test_the_branch_of_a_run_is_on_record_beside_its_receipt(self):
+        """With a design and without one, also when the run came to nothing: it may have written by then."""
+        from ahoo_swarm import receipts, work_ops
+        self.trust()
+        self.fake_work_claude(text="## Design\n\nKeep state isolated.\n")
+        self.ok("architect", "--prompt", self.put("p.md", "Work."), "--mode", "upfront")
+        design, implement = self.receipts().of("architect")[-1]["id"], self.implement("src/")
+        for args, writes, code in (((), "src/app.py", 0), (("--design", design), "src/app.py", 0), ((), "other.py", 20)):
+            self.fake_work_claude(writes={writes: "after = 1\n"})
+            ran = self.swarm(*implement, *args)
+            self.assertEqual(ran.code, code, str(ran))
+            self.git("checkout", "-q", "--", "src/app.py")
+        os.unlink(os.path.join(self.repo, "other.py"))
+        self.git("checkout", "-q", "--detach")
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        self.ok(*implement)
+
+        runs = self.receipts().of("implement")
+        self.assertEqual([run["body"]["outcome"] == "ok" for run in runs], [True, True, False, True])
+        links = {link["run_id"]: link for link in work_ops.load_impl_links(receipts.Store(sup.REPO_ID))}
+        self.assertEqual(links, {run["id"]: {
+            "schema_version": 1, "run_id": run["id"], "branch": branch, "worktree_id": run["body"]["worktree_id"], "created_ns": links[run["id"]]["created_ns"],
+        } for run, branch in zip(runs, ("feat/x", "feat/x", "feat/x", None))}, "a checkout on no branch has none to tell")
+        for run in runs:
+            self.assertLess(links[run["id"]]["created_ns"], run["created_ns"], "it is there before the receipt")
 
     def test_the_session_of_a_run_is_the_one_that_its_events_name(self):
         """Until one does, it is the session that was asked for. The one that is on record is the one that can be resumed."""
@@ -1221,6 +1294,72 @@ class WorkTests(sup.RepoCase):
                 again = self.ok(*implement, "--continue-run", self.receipts().of("implement")[-1]["id"])
                 self.assertNotIn("warning: the contract", again.err, "it was told of already")
 
+    def red(self, *argv):
+        """The arguments of an implement run whose contract names this command as its red_test."""
+        contract = self.put("c-red.json", json.dumps({"allowed_paths": ["src/"], "red_test": list(argv)}))
+        return "implement", "--contract", contract, "--prompt", self.put("p-red.md", "Mend it.")
+
+    def test_a_red_test_fails_before_the_change_and_passes_after_it(self):
+        from ahoo_swarm import receipts, work_ops
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        implement = self.red("grep", "-q", "fixed", "src/app.py")
+        ran = self.ok(*implement, "--json")
+        self.assertEqual(ran.result()["red_test"], {"before": "failed", "after": "passed"})
+        self.assertIn("red_test fails before the change (exit 1), as it should", ran.err)
+        self.assertIn("red_test passes after the change", ran.err)
+        self.assertIn("`grep -q fixed src/app.py`", self.calls()[-1]["prompt"], "Claude is told what has to pass")
+        [body] = [run["body"] for run in self.receipts().of("implement")]
+        self.assertEqual((body["outcome"], body["changed_paths"], "red_test" in body), ("ok", ["src/app.py"], False), "the receipt is as it always was")
+
+        # Now it passes already, so it would prove nothing about one more change.
+        refused = self.ok(*implement, code=64)
+        self.assertEqual(refused.error, "usage")
+        self.assertIn("red_test passes already", refused.err)
+        self.assertEqual((len(self.calls()), len(self.receipts().of("implement"))), (1, 1), "nothing was spent")
+        self.assertEqual(work_ops.load_work_runs(receipts.Store(sup.REPO_ID)), [])
+
+    def test_a_red_test_that_still_fails_is_told_and_a_run_that_goes_on_proves_nothing_anew(self):
+        implement = self.red("grep", "-q", "fixed", "src/app.py")
+        self.fake_work_claude(writes={"src/app.py": "half = 1\n"})
+        ran = self.ok(*implement)
+        self.assertIn("red_test does NOT pass (failed) after the change", ran.err)
+        self.assertIn("implement: ok (changed=1, ops=0, red_test failed)", ran.out, "that is told, and decides nothing")
+
+        # What goes on with another run finds the change half made, or even whole.
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        for _ in range(2):
+            ran = self.ok(*implement, "--continue-run", self.receipts().of("implement")[-1]["id"], "--json")
+            self.assertEqual(ran.result()["red_test"], {"after": "passed"})
+            self.assertNotIn("before the change", ran.err)
+        self.crash("i-%016x" % 7)
+        self.assertEqual(self.ok(*implement, "--recover-crashed", "--json").result()["red_test"], {"after": "passed"}, "so does one after a crash")
+
+    def test_what_a_red_test_leaves_behind_is_no_work_of_claude(self):
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        ran = self.ok(*self.red("sh", "-c", "echo AHOO_SWARM_DONE x; echo x > left.txt; exit 3"), "--json")
+        self.assertIn("(exit 3), as it should", ran.err)
+        self.assertIn("\n| AHOO_SWARM_DONE x\n", ran.err, "it says nothing in our name")
+        self.assertEqual(ran.result()["red_test"], {"before": "failed", "after": "failed"})
+        body = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual((body["changed_paths"], body["scope_violated"]), (["src/app.py"], False), "left.txt lies outside of the contract")
+
+    def test_a_red_test_without_a_result_stops_the_run(self):
+        from ahoo_swarm import work_ops
+        self.fake_work_claude()
+        for argv in (("no-such-program",), ("./no-such-file", "x")):
+            ran = self.ok(*self.red(*argv), code=64)
+            self.assertEqual(ran.error, "usage")
+            self.assertIn("did not come to a result (spawn_failed)", ran.err)
+        for wrong in ("grep -q x src/app.py", [], [""], [1]):
+            contract = self.put("c-wrong.json", json.dumps({"allowed_paths": ["src/"], "red_test": wrong}))
+            self.assertEqual(self.ok("implement", "--contract", contract, "--prompt", self.put("p.md", "Work."), code=64).error, "usage", wrong)
+        self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "nothing was spent")
+        with mock.patch.object(work_ops, "RED_SECONDS", 0.2), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(work_ops.run_red_test(("sleep", "30"), self.repo), ("timeout", None))
+        done = work_ops.proc.Result(exit=1, ended="exit", cleanup="unconfirmed", duration_ms=10, stderr=b"")
+        with mock.patch.object(work_ops.proc, "stream", return_value=done), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(work_ops.run_red_test(("true",), self.repo), ("cleanup_unconfirmed", 1))
+
     def test_a_mode_without_its_guide_is_refused(self):
         from ahoo_swarm import base, work
         prompt = self.put("p.md", "Design.")
@@ -1230,36 +1369,67 @@ class WorkTests(sup.RepoCase):
             with mock.patch.object(base, "PLUGIN_DIR", self.tmp):
                 self.assertIn(mode + ".md", str(self.assertRaisesCode("usage", work._collect_architect_inputs, order)))
 
-    def test_consent_that_is_taken_back_while_a_run_is_made_ready_stops_it(self):
+    def test_the_files_of_the_worktree_stop_no_run(self):
+        """Claude Code works there as it does for the user, whose own .env lies there too. What is scanned is what goes along."""
+        self.commit("ignore", {".gitignore": ".env\n"})
+        secret = "sk-ant-api03-" + "B" * 48
+        self.put(os.path.join(self.repo, ".env"), "API_KEY=%s\n" % secret)
+        self.fake_work_claude(writes={"src/app.py": "ok = 1\n"})
+        implement = self.implement("src/")
+        ran = self.ok(*implement, "--json")
+        self.assertEqual((ran.result()["changed_paths"], os.listdir(self.config)), (["src/app.py"], []), "and nobody has set anything")
+        self.assertNotIn(secret, ran.out + ran.err + self.calls()[0]["prompt"])
+        self.put(implement[4], "Use %s for it." % secret)
+        self.assertEqual(self.ok(*implement, code=20).error, "pre_disclosure_secret")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_no_that_comes_while_a_run_is_made_ready_stops_it(self):
         from ahoo_swarm import config, gitio, receipts, work, work_ops
-        self.trust()
         self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
         implement, store = self.implement("src/"), receipts.Store(sup.REPO_ID)
-        about, routing = (gitio.open_repo(self.repo), store, config.load_user_config()), config.Routing("anthropic:signed-in", {})
+        about = (gitio.open_repo(self.repo), store, config.load_user_config())
         self.crash("i-1111111111111111")
-
-        def user(action):
-            store.append("consent", None, {"action": action, "backend": "claude", "destination": routing.destination,
-                                           "confirmation": {"method": "tty", "at_ns": 1}})
-
         for run, order, last_step in (
             (work.run_architect, work.ArchitectOrder(implement[4]), "_architect_snapshot"),
             (work.run_implement, work.ImplementOrder(implement[2], implement[4], recover_crashed=True), "_check_crashed_work_runs"),
         ):
-            user("granted")
+            self.past_consent("granted")
 
             def and_then_revoked(*given, step=getattr(work, last_step)):
                 found = step(*given)
-                user("revoked")
+                self.past_consent("revoked")
                 return found
 
             with mock.patch.object(work, last_step, and_then_revoked):
-                self.assertRaisesCode("consent_required", run, *about, order, routing)
+                self.assertRaisesCode("consent_revoked", run, *about, order)
         self.assertEqual((self.calls(), self.receipts().of("architect"), self.receipts().of("implement")), ([], [], []), "nothing was sent")
         self.assertEqual([one["run_id"] for one in work_ops.load_work_runs(store)], ["i-1111111111111111"], "and nothing was forgotten")
 
-        user("granted")
+        self.past_consent("granted")
         self.ok(*implement, "--recover-crashed")
+
+    def test_a_no_that_comes_right_before_a_run_is_let_in_stops_it(self):
+        """Until the run has the lock anybody may still write, so it has to be asked there, whatever was found before."""
+        from ahoo_swarm import config, gitio, receipts, work, work_ops
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement, store, let_in = self.implement("src/"), receipts.Store(sup.REPO_ID), work._running
+        about = (gitio.open_repo(self.repo), store, config.load_user_config())
+
+        @contextlib.contextmanager
+        def revoked_before(*given):
+            self.past_consent("revoked")
+            with let_in(*given):
+                yield
+
+        for run, order in (
+            (work.run_architect, work.ArchitectOrder(implement[4])), (work.run_implement, work.ImplementOrder(implement[2], implement[4])),
+        ):
+            self.past_consent("granted")
+            with mock.patch.object(work, "_running", revoked_before):
+                self.assertRaisesCode("consent_revoked", run, *about, order)
+            self.assertEqual((self.calls(), os.listdir(store.logs), receipts.active_runs(self.state)), ([], [], 0), "nothing was sent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.assertEqual((work_ops.load_work_runs(store), work_ops.load_impl_links(store)), ([], []), "and nothing looks like a run that crashed")
 
     def test_a_wider_contract_makes_nothing_good_that_a_crashed_run_was_not_allowed(self):
         from ahoo_swarm import work_ops
@@ -1300,7 +1470,7 @@ class WorkTests(sup.RepoCase):
         self.crash("i-1111111111111111", pre_state=before)
         kept = work_ops.load_work_runs(store)
         order = work.ImplementOrder(implement[2], implement[4], recover_crashed=True)
-        call = (repo, store, config.load_user_config(), order, config.Routing("anthropic:signed-in", {}))
+        call = (repo, store, config.load_user_config(), order)
 
         with mock.patch.object(work_ops, "save_work_run", side_effect=SwarmError("state_unwritable", "the disk is full")):
             self.assertRaisesCode("state_unwritable", work.run_implement, *call)
@@ -1535,8 +1705,7 @@ class WorkTests(sup.RepoCase):
         implement, inside = self.implement("src/"), os.path.join(self.repo, "cfg")
         architect = ("architect", "--prompt", implement[4])
         store = receipts.Store(sup.REPO_ID)
-        call = (gitio.open_repo(self.repo), store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]),
-                config.Routing("anthropic:signed-in", {}))
+        call = (gitio.open_repo(self.repo), store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]))
         for folder in (inside, self.repo, "cfg", "~/cfg"):
             with sup.environment(CLAUDE_CONFIG_DIR=folder), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
                 self.assertRaisesCode("config_invalid", work.run_implement, *call)
@@ -1552,8 +1721,7 @@ class WorkTests(sup.RepoCase):
         self.ok(*implement)
 
     def test_settings_by_a_path_that_is_not_absolute_are_refused_before_anything_is_asked(self):
-        """By every command that would start Claude Code. The user has allowed nothing yet, and hears of this first."""
-        self.settings()
+        """By every command that would start Claude Code."""
         self.fake_work_claude(text="ok")
         implement = self.implement("src/")
         commands = (implement, ("architect", "--prompt", implement[4]), ("review", "--author", "human"))
@@ -1566,7 +1734,7 @@ class WorkTests(sup.RepoCase):
                 self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (command[0], env, str(ran)))
                 self.assertIn(name + " has to be an absolute path", ran.err)
         self.assertEqual((self.calls(), self.receipts().receipts), ([], []))
-        self.assertEqual(self.swarm(*implement).error, "consent_required")
+        self.ok(*implement)
 
     def test_a_home_in_the_worktree_and_a_worktree_in_projects_stop_it_too(self):
         """Claude Code goes by the HOME that it is given when CLAUDE_CONFIG_DIR does not say where its settings lie."""
@@ -1578,7 +1746,7 @@ class WorkTests(sup.RepoCase):
         tree = os.path.join(away, ".claude", "projects", "-x", "tree")
         os.makedirs(os.path.dirname(tree))
         self.git("worktree", "add", "-q", "-b", "feat/tree", tree, "main")
-        call = (store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]), config.Routing("anthropic:signed-in", {}))
+        call = (store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]))
         for root, env in (
             (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": inside}), (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": self.repo}),
             (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": "home"}), (tree, {"CLAUDE_CONFIG_DIR": None, "HOME": away}),
@@ -1740,10 +1908,21 @@ class SpilledTests(sup.TempCase):
     def test_what_belongs_to_nobody_or_to_another_session(self):
         self.assertEscapes(self.place, session=None, later=None)
         self.assertEscapes(self.place, session="sess-2", later="sess-2")
-        for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-1.jsonl",), ("sess-1", "toolu_abc123.txt"),
+        own_log = self.put(os.path.join(self.project, "sess-1.jsonl"), "x\n")
+        self.assertEqual(self.isolation(own_log, name="Read", key="file_path"), [])
+        self.assertEqual(self.isolation(own_log, name="Grep", key="path"), [])
+        self.assertEscapes(own_log, name="Glob", key="path")
+        for name in ("Edit", "Write"):
+            self.assertEscapes(own_log, kind="write", name=name)
+        self.ephemeral = True
+        self.assertEscapes(own_log, name="Read", key="file_path")
+        self.assertEscapes(own_log, name="Grep", key="path")
+        self.ephemeral = False
+        for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-2.jsonl",), ("sess-1", "toolu_abc123.txt"),
                       ("sess-1", "tool-results", "more", "toolu_abc123.txt"), ("sess-1", "tool-results", "sess-1.jsonl")):
             self.assertEscapes(self.put(os.path.join(self.project, *parts), "x\n"))
         self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results", "toolu_abc123.txt"), "x\n"))
+        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1.jsonl"), "x\n"))
 
     def test_a_later_event_does_not_make_it_another_session(self):
         """The first event says whose files these are. One that names another session opens nothing of that one."""

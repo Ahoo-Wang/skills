@@ -9,8 +9,9 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
-from ahoo_swarm import backends, base, config, gitio, leak, policy, proc, receipts, risk, view, work_ops
+from ahoo_swarm import backends, base, config, gitio, policy, proc, receipts, risk, view, work_ops
 from ahoo_swarm.backends import claude as claude_backend
 from ahoo_swarm.base import SwarmError, parse_json, private_dir, say, sha256
 
@@ -18,7 +19,6 @@ ARCHITECT_TOOLS = ("Read", "Grep", "Glob")
 IMPLEMENT_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
 IMPLEMENT_TIMEOUT = 3600
 MAX_CONTINUATIONS = 3
-SHOWN_HITS = 50
 
 
 @dataclass
@@ -47,6 +47,7 @@ class ImplementOrder:
     continue_run: str | None = None
     design: str | None = None
     recover_crashed: bool = False
+    red_test: dict = field(default_factory=dict)  # what the red_test of the contract came to "before" and "after". Its receipt has no place for it
 
 
 class _WorkLog(proc.Log):
@@ -243,15 +244,31 @@ def _ended_problems(done: proc.Result, limits: tuple, label: str) -> list:
     }.get(done.ended, [])
 
 
-def _check_model_effort(seen: _WorkStream, model: str | None, effort: str | None,
-                        req_model: str | None, req_effort: str | None, exact_model: bool) -> list:
+class _Wanted(NamedTuple):
+    """Which model a run asks for, and how it asks. A default effort may be lowered by a model that has no such."""
+
+    model: str | None
+    effort: str | None
+    effort_chosen: bool
+    max_usd: float | None
+
+
+def _wanted(order, cfg: dict) -> _Wanted:
+    return _Wanted(order.model or cfg["model"], order.effort or cfg["effort"], bool(order.effort or cfg["effort_chosen"]),
+                   order.max_usd if order.max_usd is not None else cfg["max_budget_usd"])
+
+
+def _check_model_effort(seen: _WorkStream, model: str | None, effort: str | None, wanted: _Wanted) -> list:
     issues = []
     if model is None:
         issues.append(("model_unconfirmed", "stream does not name one model: %s" % sorted(seen.models)))
-    elif req_model and not claude_backend.is_same_model(req_model, model, exact_model):
-        issues.append(("model_mismatch", "asked for %s, got %s" % (req_model, model)))
-    if req_effort and effort and req_effort != effort:
-        issues.append(("effort_mismatch", "asked for %s, ran with %s" % (req_effort, effort)))
+    elif wanted.model and not claude_backend.is_same_model(wanted.model, model):
+        issues.append(("model_mismatch", "asked for %s, got %s" % (wanted.model, model)))
+    if wanted.effort and effort and wanted.effort != effort:
+        if wanted.effort_chosen:
+            issues.append(("effort_mismatch", "asked for %s, ran with %s" % (wanted.effort, effort)))
+        else:
+            say("ahoo-swarm: note: it ran with effort %s, not with the default %s" % (effort, wanted.effort))
     return issues
 
 
@@ -261,8 +278,7 @@ def _isolation_problems(seen: _WorkStream, has_result: bool) -> list:
     return [("isolation_violation", msg) for msg in seen.isolation()]
 
 
-def _judge_stream(seen: _WorkStream, done: proc.Result, limits: tuple, label: str, req_model: str | None,
-                  req_effort: str | None, exact_model: bool) -> tuple:
+def _judge_stream(seen: _WorkStream, done: proc.Result, limits: tuple, label: str, wanted: _Wanted) -> tuple:
     """Return (problems, observed_model, observed_effort, cost_usd, usage)."""
     problems = _ended_problems(done, limits, label)
     model = (next(iter(seen.models)) or None) if len(seen.models) == 1 else None
@@ -279,7 +295,7 @@ def _judge_stream(seen: _WorkStream, done: proc.Result, limits: tuple, label: st
         if fail:
             problems.append(fail)
         elif not problems:
-            problems.extend(_check_model_effort(seen, model, effort, req_model, req_effort, exact_model))
+            problems.extend(_check_model_effort(seen, model, effort, wanted))
     elif not problems:
         problems.append(("no_result", "stream holds %d results instead of one" % len(seen.results)))
     if done.exit not in (0, None) and not problems:
@@ -301,8 +317,7 @@ def _outcome_of(problems: list) -> str:
     return {base.TIMEOUT: "timeout", base.BACKEND: "backend_failed"}.get(ending, "invalid")
 
 
-def _build_claude_argv(binary: str, tools: tuple, mode: str, claude_cfg: dict, model: str | None, effort: str | None,
-                       max_usd: float | None, *, resume_session: str | None = None, read_only: bool = False) -> list:
+def _build_claude_argv(binary: str, tools: tuple, wanted: _Wanted, *, resume_session: str | None = None, read_only: bool = False) -> list:
     argv = [binary, "-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", ",".join(tools)]
     if read_only:
         argv += ["--no-session-persistence", "--restricted", "--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none"]
@@ -310,35 +325,27 @@ def _build_claude_argv(binary: str, tools: tuple, mode: str, claude_cfg: dict, m
         argv += ["--safe-mode", "--setting-sources", "", "--permission-mode", "acceptEdits"]
         if resume_session:
             argv += ["--resume", resume_session]
-    for flag, val in (("--model", model), ("--effort", effort)):
+    for flag, val in (("--model", wanted.model), ("--effort", wanted.effort)):
         if val:
             argv += [flag, val]
-    if max_usd is not None:
-        argv += ["--max-budget-usd", "%g" % max_usd]
-    if claude_cfg["mode"] == "api":
-        argv += ["--bare"]
+    if wanted.max_usd is not None:
+        argv += ["--max-budget-usd", "%g" % wanted.max_usd]
     return argv
 
 
-def _check_consent(repo: gitio.Repo, ledger: receipts.Ledger, settings: dict, routing: config.Routing) -> None:
+def _checked_ledger(store: receipts.Store, is_locked: bool = False) -> receipts.Ledger:
+    """The receipts, unless some of them cannot be read or the user has said that nothing of this repository may go to Claude Code."""
+    ledger = store._load_unlocked() if is_locked else store.load()
     if ledger.corrupt:
         raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
-    word = policy.consent_word(ledger.receipts, "claude", routing.destination)
-    config.check_consent(settings, repo.trust_roots(), word, routing.destination, backend="claude")
+    policy.check_not_revoked(ledger.receipts, "claude")
+    return ledger
 
 
-def _check_consent_again(repo: gitio.Repo, store: receipts.Store, settings: dict, routing: config.Routing) -> None:
-    """The last thing before a run leaves its first trace: while all was made ready, the user may have taken back the consent."""
-    with store.locked():
-        _check_consent(repo, store._load_unlocked(), settings, routing)
-
-
-def _check_consent_and_probe(repo: gitio.Repo, store: receipts.Store, settings: dict, routing: config.Routing) -> tuple:
-    ledger = store.load()
-    _check_consent(repo, ledger, settings, routing)
-    backend = backends.get("claude")
+def _probed(store: receipts.Store) -> tuple:
+    ledger, backend = _checked_ledger(store), backends.get("claude")
     with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
-        backend.probe(settings["claude"], routing, folder)
+        backend.probe(folder)
     return backend, ledger
 
 
@@ -362,17 +369,13 @@ def _architect_snapshot(repo: gitio.Repo, order: ArchitectOrder, root: str, run_
     if subject is not None:
         exporter = view.Exporter(repo, subject, root)
         index = exporter.export(run_id, settings["review"], inputs, [])
-        names = [entry.path for entry in exporter.entries] + sorted(exporter.changed)
+        names, changed = [entry.path for entry in exporter.entries] + sorted(exporter.changed), exporter.changed
     else:
         if not head:
             raise SwarmError("empty_change", "repository has no commits yet")
         index, names = view.export_tree(repo, head, root, run_id, settings["review"], inputs)
-    hits = leak.scan(view.scannable(root), names)
-    if hits:
-        secrets_found = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
-        for hit in hits[:SHOWN_HITS]:
-            say("ahoo-swarm: secret: " + hit.shown(secrets_found))
-        raise SwarmError("pre_disclosure_secret", "%d secrets in architect snapshot; nothing was sent" % len(hits))
+        changed = set()
+    view.screen(root, names, changed)
     return subject, index
 
 
@@ -399,6 +402,7 @@ def _save_output(store: receipts.Store, run_id: str, text: str) -> tuple:
 def _running(store: receipts.Store, run_id: str):
     """For as long as this goes on active_runs() counts the run. The receipts are locked only while it begins."""
     with store.locked():
+        _checked_ledger(store, is_locked=True)  # while all was made ready, the user may have said no, and below the lock nobody can any more
         run = store.begin(run_id)
     try:
         yield
@@ -443,6 +447,8 @@ def _implement_prompt(contract: work_ops.Contract, prompt_raw: bytes, design_raw
         '  `{"op":"delete","path":"..."}`, `{"op":"rename","src":"...","dst":"..."}`, '
         '`{"op":"chmod","path":"...","mode":"0644"|"0755"}`.\n\n'
     ) % (allowed, forbidden)
+    if contract.red_test:
+        header += "This command failed before the change, and has to pass after it. You need not run it: `%s`\n\n" % shlex.join(contract.red_test)
     design_part = ("# Linked architect design\n\n" + design_raw.decode("utf-8", "replace").rstrip("\n") + "\n\n") if design_raw else ""
     return (header + design_part + prompt_raw.decode("utf-8", "replace")).encode("utf-8", "replace")
 
@@ -480,17 +486,14 @@ def _collect_architect_inputs(order: ArchitectOrder) -> dict:
     return inputs
 
 
-def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder,
-                  routing: config.Routing) -> tuple:
+def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder) -> tuple:
     """Run strictly read-only Claude architect on a .git-free snapshot and write an immutable `architect` receipt."""
     if order.backend != "claude":
         raise SwarmError("usage", "architect supports only --backend claude")
-    place, claude_cfg = _design_place(repo, order.base_ref), settings["claude"]
-    limits = config.review_limits(claude_cfg, order.timeout, os.environ)
+    place, wanted = _design_place(repo, order.base_ref), _wanted(order, settings["claude"])
+    limits = config.review_limits(settings["claude"], order.timeout, os.environ)
     inputs = _collect_architect_inputs(order)
-    backend, _ = _check_consent_and_probe(repo, store, settings, routing)
-    req_model, req_effort = order.model or claude_cfg["model"], order.effort or claude_cfg["effort"]
-    max_usd = order.max_usd if order.max_usd is not None else claude_cfg["max_budget_usd"]
+    backend, _ = _probed(store)
     run_id = base.new_id("a")
     view.sweep()
     lease = view.Lease(run_id)
@@ -500,21 +503,18 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         if subject is not None:
             place = {key: subject.data[key] for key in place}  # the state that is in the snapshot
         prompt_text = _architect_prompt(inputs, has_diff=subject is not None, mode=order.mode)
-        argv = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, "architect", claude_cfg, req_model, req_effort, max_usd, read_only=True)
-        _check_consent_again(repo, store, settings, routing)
-        log = _WorkLog(store.log_path(run_id), "architect")
-        with _running(store, run_id):
-            done = proc.stream(argv, index.root, claude_backend.child_env(routing), log, limits[0],
-                               data=prompt_text.encode("utf-8"), idle_sec=limits[1])
+        argv, env = _build_claude_argv(backend._binary(), ARCHITECT_TOOLS, wanted, read_only=True), claude_backend.child_env()
+        with _running(store, run_id):  # first, for a run that is not let in must not leave an empty log
+            log = _WorkLog(store.log_path(run_id), "architect")
+            done = proc.stream(argv, index.root, env, log, limits[0], data=prompt_text.encode("utf-8"), idle_sec=limits[1])
         seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
-        problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
-            seen, done, limits, "architect", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
-        )
+        problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(seen, done, limits, "architect", wanted)
         problems = _prioritize_problems(problems)
         output_text = seen.output_text()
         out_path, out_sha = _save_output(store, run_id, output_text)
         body = {
-            "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
+            "backend": "claude", "destination": config.destination_for("claude", env),
+            "requested_model": wanted.model, "requested_effort": wanted.effort,
             "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
             "reasons": list(dict.fromkeys(code for code, _ in problems)),
             "input_sha256": {name: sha256(data) for name, data in inputs.items()},
@@ -781,8 +781,7 @@ def _check_pre_implement_architect(repo: gitio.Repo, store: receipts.Store, ledg
         )
 
 
-def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
-                       routing: config.Routing) -> tuple:
+def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder) -> tuple:
     if order.backend != "claude":
         raise SwarmError("usage", "implement supports only --backend claude")
     limits = config.review_limits(settings["claude"], order.timeout, os.environ, floor=IMPLEMENT_TIMEOUT)
@@ -793,16 +792,14 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
                       if not contract.allows(rel)})
     if bad_ops:
         raise SwarmError("scope_violation", "contract requested_operations violate scope: %s" % ", ".join(bad_ops))
-    ledger = store.load()
-    if ledger.corrupt:
-        raise SwarmError("corrupt_receipt", "; ".join(ledger.corrupt))
+    ledger = _checked_ledger(store)
     arch_rec, design_raw = _load_design(ledger, order.design)
     _check_pre_implement_architect(repo, store, ledger, contract, order)
     scan_map = {"contract.json": contract_raw, "prompt.md": prompt_raw}
     if design_raw:
         scan_map["design.md"] = design_raw
-    work_ops.scan_inputs_and_repo(repo, scan_map)
-    backend, ledger = _check_consent_and_probe(repo, store, settings, routing)
+    work_ops.scan_inputs(scan_map)
+    backend, ledger = _probed(store)
     resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
     pre_state = work_ops.capture_worktree_state(repo)
     prior_dirty = _uncleaned_violations(repo, ledger, contract, pre_state)
@@ -886,35 +883,58 @@ def _tell_continuation(repo: gitio.Repo, order: ImplementOrder, run_id: str, bod
         "--continue-run", run_id, *(word for name, value in given.items() if value is not None for word in (name, str(value)))]))
 
 
-def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
-                              routing: config.Routing, wt_id: str) -> tuple:
-    claude_cfg = settings["claude"]
+def _prove_red(repo: gitio.Repo, contract: work_ops.Contract, order: ImplementOrder, pre_state: dict, goes_on: bool) -> dict:
+    """Refuse a change whose red_test does not fail yet, before anything is spent: a test that passes already will prove nothing about it. Gives
+    the state to compare with afterwards, in which what the test itself has left behind is no work of Claude. A run that goes on with another
+    one, also with one that crashed, finds the change half made, so there it is only looked at afterwards."""
+    if not contract.red_test or goes_on:
+        return pre_state
+    before = work_ops.capture_worktree_state(repo)
+    outcome, code = work_ops.run_red_test(contract.red_test, repo.root)
+    if outcome != "failed":
+        why = "passes already, so it proves nothing about the change" if outcome == "passed" else "did not come to a result (%s)" % outcome
+        raise SwarmError(outcome if outcome in ("timeout", "interrupted") else "usage",
+                         "red_test %s; it has to fail before the change. Nothing was sent" % why)
+    say("ahoo-swarm: red_test fails before the change (exit %d), as it should" % code)
+    order.red_test["before"] = outcome
+    after = work_ops.capture_worktree_state(repo)
+    left = {path: after.get(path) for path in {*before, *after} if before.get(path) != after.get(path)}
+    return {path: mark for path, mark in {**pre_state, **left}.items() if mark is not None}
+
+
+def _tell_red(repo: gitio.Repo, contract: work_ops.Contract, order: ImplementOrder) -> None:
+    """Whether the red_test passes now. That is told and decides nothing: `gate` and `verify` do, for what is committed."""
+    if contract.red_test:
+        order.red_test["after"] = work_ops.run_red_test(contract.red_test, repo.root)[0]
+        say("ahoo-swarm: red_test %s after the change" % (
+            "passes" if order.red_test["after"] == "passed" else "does NOT pass (%s)" % order.red_test["after"]))
+
+
+def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder, wt_id: str) -> tuple:
     limits, contract, prompt_raw, design_raw, arch_rec, backend, resume_session, cont_index, pre_state = _prepare_implement(
-        repo, store, settings, order, routing,
+        repo, store, settings, order,
     )
     pre_state, orphans = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed)
     if pre_state and not order.continue_run:
         say("ahoo-swarm: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
-    req_model, req_effort = order.model or claude_cfg["model"], order.effort or claude_cfg["effort"]
-    max_usd = order.max_usd if order.max_usd is not None else claude_cfg["max_budget_usd"]
-    run_id = base.new_id("i")
-    argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, "implement", claude_cfg, req_model, req_effort, max_usd,
-                              resume_session=resume_session, read_only=False)
-    _check_consent_again(repo, store, settings, routing)
+    pre_state = _prove_red(repo, contract, order, pre_state, bool(order.continue_run or (orphans and order.recover_crashed)))
+    wanted, run_id, env = _wanted(order, settings["claude"]), base.new_id("i"), claude_backend.child_env()
+    argv = _build_claude_argv(backend._binary(), IMPLEMENT_TOOLS, wanted, resume_session=resume_session)
     with _running(store, run_id):  # first, for a run that is not let in must not leave a start record as if it had crashed
+        # Then its branch, with a design or without, so that no receipt is ever there without it. Should this fail, nothing was spent.
+        work_ops.save_impl_link(store, run_id, gitio.line(repo.root, "symbolic-ref", "--short", "--quiet", "HEAD") or None, wt_id, base.now_ns())
         note = _start_work_run(store, repo, wt_id, run_id, contract, pre_state, resume_session, orphans)
         log = _WorkLog(store.log_path(run_id), "implement", on_session=lambda sid: note(session_id=sid))
-        done = proc.stream(argv, repo.root, claude_backend.child_env(routing), log, limits[0], idle_sec=limits[1],
+        done = proc.stream(argv, repo.root, env, log, limits[0], idle_sec=limits[1],
                            data=_implement_prompt(contract, prompt_raw, design_raw), on_start=lambda pid: note(pgid=pid))
         note(cleanup=done.cleanup)  # at once: whatever fails from here on, the next run knows whether something may be left of this one
     seen = _read_work_stream(log.path, repo.root, frozenset(IMPLEMENT_TOOLS), resumed=resume_session)
-    problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(
-        seen, done, limits, "implement", req_model, req_effort, claude_cfg["cloud_provider"] == "foundry",
-    )
+    problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(seen, done, limits, "implement", wanted)
     applied_ops, changed_paths, violating, left_behind = _post_implement_scope(repo, pre_state, seen, contract, problems)
     problems = _prioritize_problems(problems)
     body = {
-        "backend": "claude", "destination": routing.destination, "requested_model": req_model, "requested_effort": req_effort,
+        "backend": "claude", "destination": config.destination_for("claude", env),
+        "requested_model": wanted.model, "requested_effort": wanted.effort,
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
         "reasons": list(dict.fromkeys(code for code, _ in problems)),
         "session_id": seen.session_id, "continued_from": order.continue_run, "continuation_index": cont_index,
@@ -931,14 +951,14 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     if problems:
         _tell_continuation(repo, order, run_id, body)
         raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
+    _tell_red(repo, contract, order)  # last: its receipt is there by now, and what the test leaves behind is not taken for a part of the change
     return receipt_path, body, seen.output_text()
 
 
-def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder,
-                  routing: config.Routing) -> tuple:
+def run_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ImplementOrder) -> tuple:
     """Run contract-scoped Claude implement (acceptEdits, no Bash) with exclusive worktree lock & crash-safe start record."""
     claude_backend.check_settings_root(repo.root)
     wt_id = _worktree_id(repo.root)
     # This lock is used again by the next run here, so its file is never deleted: else two runs could each hold one of the same name.
     with store.locked(path=os.path.join(store.runs, "wt-" + wt_id + ".lock"), busy="another implement run is already active in this worktree"):
-        return _execute_implement_locked(repo, store, settings, order, routing, wt_id)
+        return _execute_implement_locked(repo, store, settings, order, wt_id)

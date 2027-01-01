@@ -31,7 +31,7 @@ RULES = (
         r"(?:\A|/)(?:package\.json|pnpm-workspace\.yaml|pom\.xml|cargo\.toml|pyproject\.toml|go\.mod|libs\.versions\.toml"
         r"|(?:gnu)?makefile|(?:build|settings)\.gradle(?:\.kts)?|dockerfile(?:\.[\w-]+)?|[\w.-]+\.dockerfile|containerfile"
         r"|(?:docker-)?compose[\w.-]*\.ya?ml|setup\.(?:py|cfg)|cmakelists\.txt|build\.(?:rs|sbt)|gemfile|composer\.json"
-        r"|[^/]+\.csproj|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt)\Z",
+        r"|[^/]+\.csproj|gradle-wrapper\.properties|\.npmrc|\.yarnrc\.yml|requirements[^/]*\.txt|\.?pytest\.ini|tox\.ini)\Z",
     )),
     ("deps_lock", _any(
         r"\.lock\Z", r"(?:\A|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|gradle\.lockfile)\Z",
@@ -61,6 +61,16 @@ DOCUMENTS = frozenset("md mdx markdown rst adoc txt png jpg jpeg gif svg webp".s
 MEDIA = frozenset(
     "png jpg jpeg gif svg webp ico bmp tiff avif heic woff woff2 ttf otf eot mp3 mp4 m4a webm wav ogg flac mov avi".split()
 )
+# What an agent does as it is told there, although it is Markdown. Of these a reader has to see each line whole.
+INSTRUCTIONS = _any(r"(?:\A|/)(?:agents|claude|gemini|skill)\.md\Z", r"(?:\A|/)(?:rules|agents|prompts)/(?:.+/)?[^/]+\.md\Z")
+# How a file of a kind that nobody has to read begins, by its extension. An SVG is code.
+MAGIC = {
+    "png": re.compile(rb"\x89PNG\r\n\x1a\n"), "jpg": re.compile(rb"\xff\xd8\xff"), "jpeg": re.compile(rb"\xff\xd8\xff"),
+    "gif": re.compile(rb"GIF8[79]a"), "webp": re.compile(rb"RIFF.{4}WEBP", re.DOTALL), "ico": re.compile(rb"\x00\x00\x01\x00"),
+    "woff": re.compile(rb"wOFF"), "woff2": re.compile(rb"wOF2"),
+}
+SNAPSHOT_DIR = re.compile(r"(?:\A|/)(?:__fixtures__|goldens?|baselines?|referenceimages[^/]*|(?:[^/]*[-_])?(?:snapshots|screenshots)_*)/", re.IGNORECASE)
+PICTURE_TEST_DIR = re.compile(r"(?:\A|/)[^/]*(?:[a-z]|[A-Z]{2})Tests?/")
 JVM_LAYOUT = re.compile(r"(?:\A|/)src/([^/]+)/(?:java|kotlin|scala|groovy|resources)/")
 TEST_DIRS = frozenset("test tests __tests__ __mocks__ e2e spec specs fixtures testdata test_data testing".split())
 TEST_DIR_ENDS = (".tests", ".test", "-test", "-tests", "_test", "_tests")
@@ -130,9 +140,29 @@ def broad_contract(allowed_paths: Iterable[str]) -> list:
     return found + (["the contract opens all of %s; name what the task needs below it" % ", ".join(whole[:5])] if whole else [])
 
 
-def is_ruled(path: str) -> bool:
-    """Whether a rule names this path, also of a document or a test: a skill is Markdown, and an agent does what it says."""
-    return any(rule.search(path.lower()) for _, rule in RULES)
+def is_ruled(path: str, extra_globs: Iterable[str] = ()) -> bool:
+    """Whether a rule names this path, or one of the globs of the repository, also of a document or a test: a skill is Markdown, and an agent
+    does what it says."""
+    lower = path.lower()
+    return any(rule.search(lower) for _, rule in RULES) or any(glob_regex(glob.lower()).search(lower) for glob in extra_globs)
+
+
+def is_prose(path: str) -> bool:
+    """Whether people read this and nothing else does what it says, so that a long line of it holds nobody up."""
+    is_text = _extension(path) in DOCUMENTS - MEDIA - {"mdx"} and is_document(path)
+    return is_text and not is_ruled(path) and not INSTRUCTIONS.search(path.lower())
+
+
+def is_picture_path(path: str) -> bool:
+    """Whether a path has a known media extension and is neither ruled nor under a test/snapshot path."""
+    return _extension(path) in MAGIC and not (is_ruled(path) or is_test(path) or SNAPSHOT_DIR.search(path.lower()) or PICTURE_TEST_DIR.search(path))
+
+
+def is_picture(path: str, data: bytes) -> bool:
+    """Whether this is the image or the font that its name says, and nothing depends on it: neither a rule names it, nor does a test
+    compare with it."""
+    magic = MAGIC.get(_extension(path))
+    return bool(magic and magic.match(data)) and is_picture_path(path)
 
 
 def unit_of(path: str) -> str:

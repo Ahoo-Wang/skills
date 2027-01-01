@@ -4,7 +4,8 @@ description: Load before starting cross-module or high-risk changes, committing,
 ---
 - Never put names, paths, domains, rules or data of a private repository into anything public.
 - No AI or tool attribution anywhere: commits, branches, pull requests, issues, comments.
-- Never use `git stash` in a shared worktree. Commit on your own branch instead.
-- For cross-module, contract, concurrency, security, or multi-option changes, start with `architect-implement`.
-- Review through the `cross-review` skill. Before a push, `swarm.py verify` must exit 0.
-- `waive` and `consent` are decisions of the user. Never work around their confirmation.
+- Never use `git stash` in a shared worktree. Commit on your own branch.
+- Cross-module, contract, concurrency or security changes start with `architect-implement`.
+- Review with `cross-review`. Before a push `swarm.py verify` must exit 0. Take the next step from its `next_actions`, not from memory.
+- A finding that is wrong or out of scope gets one dispute on the same tree, no patch. The third fix for one cause removes the mechanism.
+- `waive` is a decision of the user. Never work around its confirmation, and after a no leave it.

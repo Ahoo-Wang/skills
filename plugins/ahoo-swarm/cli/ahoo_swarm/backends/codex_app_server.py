@@ -17,12 +17,7 @@ from ahoo_swarm import backends, leak, proc, schema
 from ahoo_swarm.backends import LaunchSpec, Probe, ReadResult, RunRequest, ViewIndex
 from ahoo_swarm.base import SwarmError, cli_version, parse_json, say
 
-PASSED = frozenset((
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TZ", "LANG", "LANGUAGE",
-    "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
-    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
-))
+PREFIXES = ("OPENAI_", "CODEX_", "XDG_")  # how it signs in, where it goes, and where it keeps what is its own
 PROBE_SECONDS, LIVE_SECONDS, UNSUB_SECONDS, EOF_SETTLE = 12.0, 12.0, 2.0, 2.0
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 LIMITED = re.compile(r"rate.?limit|usage limit|quota|overloaded", re.IGNORECASE)
@@ -43,8 +38,8 @@ DECLINE_RESULTS = {
 }
 
 
-def child_env(routing) -> dict:
-    return dict({k: v for k, v in proc.scrub(os.environ).items() if k in PASSED or k.startswith("LC_")}, **routing.env)
+def child_env() -> dict:
+    return backends.child_env(PREFIXES)
 
 
 def _inside(path, root: str) -> str | None:
@@ -61,51 +56,13 @@ def _is_readonly_sandbox(sandbox) -> bool:
     return isinstance(sandbox, dict) and sandbox.get("type") == "readOnly" and sandbox.get("networkAccess") in (None, False)
 
 
-OFFICIAL_ENDPOINTS = {
-    "chatgpt_base_url": frozenset(("https://chatgpt.com/backend-api", "https://chat.openai.com/backend-api")),
-    "openai_base_url": frozenset(("https://api.openai.com/v1",)),
-}
-# What leads the requests of a provider elsewhere, or sends a key or anything else along with them.
-DETOURS = ("model_catalog_url", "usage_url", "env_key", "experimental_bearer_token", "auth", "gateway_oauth", "aws", "project_id",
-           "location", "credential_file", "query_params", "http_headers", "env_http_headers")
+def _codex_settings(res) -> dict | None:
+    """The user's own settings of Codex. Without them nobody knows which MCP servers have to be disabled."""
+    return res["config"] if isinstance(res, dict) and isinstance(res.get("config"), dict) else None
 
 
-def _is_official_url(key: str, value) -> bool:
-    return not isinstance(value, str) or not value.strip() or value.strip().rstrip("/").lower() in OFFICIAL_ENDPOINTS[key]
-
-
-def _is_official_provider(prov_cfg) -> bool:
-    """Whether a provider is OpenAI under another name, as Codex Desktop sets one up: its address, its login, and no detour."""
-    return (isinstance(prov_cfg, dict) and _is_official_url("openai_base_url", prov_cfg.get("base_url"))
-            and prov_cfg.get("requires_openai_auth") is True and not any(prov_cfg.get(key) for key in DETOURS))
-
-
-def _provider_name(res) -> str:
-    """The provider that the settings name, by which a thread names it too. Only _config_routing_error says whether it may be used."""
-    cfg = res.get("config") if isinstance(res, dict) else None
-    name = cfg.get("model_provider") if isinstance(cfg, dict) else None
-    return (name.strip() if isinstance(name, str) else "") or "openai"
-
-
-def _config_routing_error(res) -> str | None:
-    if not isinstance(res, dict) or not isinstance(res.get("config"), dict):
-        return "config/read did not return a config object"
-    cfg, provider = res["config"], _provider_name(res)
-    providers = cfg.get("model_providers") if isinstance(cfg.get("model_providers"), dict) else {}
-    if provider != "openai" and not _is_official_provider(providers.get(provider)):
-        return "codex model_provider is %s, not openai" % provider
-    for key in ("openai_base_url", "chatgpt_base_url"):
-        if not _is_official_url(key, cfg.get(key)):
-            return "codex %s overrides the OpenAI endpoint" % key
-    openai_cfg = providers.get("openai") if isinstance(providers.get("openai"), dict) else {}
-    if not _is_official_url("openai_base_url", openai_cfg.get("base_url")):
-        return "codex model_providers.openai.base_url overrides the OpenAI endpoint"
-    return None
-
-
-def _isolation_overrides(config_result: dict, effort: str | None) -> dict:
-    cfg = config_result.get("config") if isinstance(config_result, dict) else None
-    servers = cfg.get("mcp_servers") if isinstance(cfg, dict) and isinstance(cfg.get("mcp_servers"), dict) else {}
+def _isolation_overrides(cfg: dict, effort: str | None) -> dict:
+    servers = cfg["mcp_servers"] if isinstance(cfg.get("mcp_servers"), dict) else {}
     overrides = {"features.plugins": False, "features.apps": False, "web_search": "disabled"}
     overrides.update({"mcp_servers.%s.enabled" % name: False for name in servers})
     return dict(overrides, model_reasoning_effort=effort) if effort else overrides
@@ -378,10 +335,10 @@ class _CodexStream:
     """What the NDJSON events of one Codex app-server review run add up to."""
 
     def __init__(self, view: ViewIndex):
-        self.view, self.provider, self.thread_started, self.config_checked = view, "openai", False, False
+        self.view, self.thread_started = view, False
         self.thread_id = self.turn_id = self.model = self.effort = None
         self.final_answer = self.unphased_message = self.token_usage = self.turn_completed = None
-        self.isolation_errors, self.routing_errors, self.rpc_errors, self.rerouted = [], [], [], []
+        self.isolation_errors, self.rpc_errors, self.rerouted = [], [], []
         self.counts = {"mcp_tool_call": 0, "file_change": 0, "web_search": 0}
         self.seen_items, self.read_paths, self.command_count = set(), set(), 0
         self.known_paths = tuple(sorted({
@@ -407,10 +364,8 @@ class _CodexStream:
 
     def _result(self, res: dict, req_id) -> None:
         if req_id == 2:
-            self.config_checked = True
-            err, self.provider = _config_routing_error(res), _provider_name(res)
-            if err:
-                self.routing_errors.append(err)
+            if _codex_settings(res) is None:
+                self.isolation_errors.append("config/read did not name the MCP servers that have to be disabled")
         elif req_id == 3 or (req_id is None and "thread" in res and "sandbox" in res):
             self._thread_start(res)
         elif "turn" in res and isinstance(res["turn"], dict) and isinstance(res["turn"].get("id"), str):
@@ -422,8 +377,6 @@ class _CodexStream:
             self.isolation_errors.append("sandbox is not read-only: %s" % res.get("sandbox"))
         if res.get("approvalPolicy") != "never":
             self.isolation_errors.append("approvalPolicy is %s, not never" % res.get("approvalPolicy"))
-        if res.get("modelProvider") not in ("openai", self.provider):
-            self.routing_errors.append("codex modelProvider is %s, not openai" % res.get("modelProvider"))
         thread = res.get("thread") if isinstance(res.get("thread"), dict) else {}
         if isinstance(thread.get("id"), str) and thread["id"]:
             self.thread_id = thread["id"]
@@ -463,8 +416,6 @@ class _CodexStream:
 
     def _settings_updated(self, settings: dict) -> None:
         self._set_meta(settings.get("model"), settings.get("effort"))
-        if settings.get("modelProvider") not in (None, "openai", self.provider):
-            self.routing_errors.append("codex modelProvider changed to %s" % settings["modelProvider"])
         if settings.get("sandboxPolicy") is not None and not _is_readonly_sandbox(settings["sandboxPolicy"]):
             self.isolation_errors.append("sandbox changed to non-read-only")
         if settings.get("approvalPolicy") not in (None, "never"):
@@ -553,11 +504,9 @@ def _parse_answer(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def _verified_thread_id(started: dict | None, provider: str) -> str | None:
+def _verified_thread_id(started: dict | None) -> str | None:
     res = started.get("result") if isinstance(started, dict) and isinstance(started.get("result"), dict) else None
     if not res or not _is_readonly_sandbox(res.get("sandbox")) or res.get("approvalPolicy") != "never":
-        return None
-    if res.get("modelProvider") not in ("openai", provider):
         return None
     tid = res["thread"].get("id") if isinstance(res.get("thread"), dict) else None
     return tid if isinstance(tid, str) and tid else None
@@ -573,61 +522,42 @@ class CodexAppServerBackend:
             raise SwarmError("backend_missing", "there is no codex in an absolute entry of PATH")
         return found
 
-    def probe(self, settings: dict, routing, tmpdir: str, strict: bool = True) -> Probe:
-        """Zero-token probe: version, mode-compatible login status, and read-only sandbox check in tmpdir."""
-        binary, env = self._binary(), child_env(routing)
-        isolated_home = os.path.join(tmpdir, "codex-home")
-        os.makedirs(isolated_home, mode=0o700, exist_ok=True)
-        isolated_env = dict(env, CODEX_HOME=isolated_home)
-        code, out, _ = proc.capture([binary, "--version"], tmpdir, isolated_env, timeout=PROBE_SECONDS)
+    def probe(self, tmpdir: str) -> Probe:
+        """Zero-token probe: the version, and what it says about its login, which is for people to read."""
+        binary, env = self._binary(), child_env()
+        if not os.path.isdir(env.get("CODEX_HOME") or os.path.join(env.get("HOME", ""), ".codex")):
+            env["CODEX_HOME"] = tmpdir  # a question must not leave a directory behind that was not there
+        code, out, _ = proc.capture([binary, "--version"], tmpdir, env, timeout=PROBE_SECONDS)
         version = re.search(rb"\d+\.\d+\.\d+", out)
         if code != 0 or not version:
             raise SwarmError("backend_missing", "codex --version does not work")
-        real_home = env.get("CODEX_HOME") or os.path.join(env.get("HOME", ""), ".codex")
-        login_env = env if real_home and os.path.isdir(real_home) else isolated_env
-        logged_in, login_status = _login_status(*proc.capture([binary, "login", "status"], tmpdir, login_env, timeout=PROBE_SECONDS))
-        scode, _, _ = proc.capture([binary, "sandbox", "--", "/usr/bin/true"], tmpdir, isolated_env, timeout=PROBE_SECONDS)
-        sandbox = "works" if scode == 0 else "fails"
-        mode = settings.get("mode", "signed-in")
-        login_ok = (logged_in and login_status != "api") if mode == "signed-in" else bool(routing.env.get("OPENAI_API_KEY"))
-        facts = {"logged_in": logged_in, "login_status": login_status, "login_compatible": login_ok, "sandbox": sandbox, "read_boundary": self.read_boundary, "roles": list(self.roles)}
-        if strict and not login_ok:
-            raise SwarmError("auth_required", "codex is not signed in with ChatGPT; run codex login" if mode == "signed-in" else "OPENAI_API_KEY is required")
-        if strict and sandbox != "works":
-            raise SwarmError("isolation_violation", "codex sandbox does not work on this computer")
-        return Probe(version.group(0).decode("ascii"), facts)
+        logged_in, login_status = _login_status(*proc.capture([binary, "login", "status"], tmpdir, env, timeout=PROBE_SECONDS))
+        return Probe(version.group(0).decode("ascii"), {
+            "logged_in": logged_in, "login_status": login_status, "read_boundary": self.read_boundary, "roles": list(self.roles)})
 
-    def live_probe(self, routing, tmpdir: str) -> dict:
-        """Zero-token app-server probe: model/list, redacted account/read, and account/rateLimits/read, and as `routing_error`
-        why `_handshake` would refuse a review with these settings, when it would."""
-        method = "api" if routing.destination == "openai:api" else "chatgpt"
-        argv = [self._binary(), "app-server", "--stdio", "--forced-login-method", method]
-        session = _RpcSession(argv, tmpdir, child_env(routing), None, (LIVE_SECONDS, LIVE_SECONDS))
+    def live_probe(self, tmpdir: str) -> dict:
+        """Zero-token app-server probe: model/list, redacted account/read, and account/rateLimits/read."""
+        session = _RpcSession([self._binary(), "app-server", "--stdio"], tmpdir, child_env(), None, (LIVE_SECONDS, LIVE_SECONDS))
         session.start()
         try:
             init = session.call(1, "initialize", {"clientInfo": {"name": "ahoo-swarm", "version": cli_version()}, "capabilities": {"experimentalApi": True}}, None)
             if not init or "error" in init:
                 raise SwarmError("api_error", "codex app-server did not answer initialize")
             session.send({"method": "initialized", "params": {}})
-            cfg_msg = session.call(2, "config/read", {"cwd": tmpdir}, None)
-            models_msg = session.call(3, "model/list", {"includeHidden": False}, None) or {}
-            acct_msg = session.call(4, "account/read", {}, None) or {}
-            limits_msg = session.call(5, "account/rateLimits/read", {}, None) or {}
+            models_msg = session.call(2, "model/list", {"includeHidden": False}, None) or {}
+            acct_msg = session.call(3, "account/read", {}, None) or {}
+            limits_msg = session.call(4, "account/rateLimits/read", {}, None) or {}
             session.protocol_done = True
         finally:
             session.close()
-        unanswered = not cfg_msg or "error" in cfg_msg
-        routing_error = "codex app-server did not answer config/read" if unanswered else _config_routing_error(cfg_msg.get("result"))
         raw_models = (models_msg.get("result") or {}).get("data") or ()
         models = [m["id"] for m in raw_models if isinstance(m, dict) and isinstance(m.get("id"), str) and not m.get("hidden")]
-        found = {"models": models, "account": _sanitized_account(acct_msg.get("result")), "rate_limits": _sanitized_rate_limits(limits_msg.get("result"))}
-        return dict(found, routing_error=routing_error) if routing_error else found
+        return {"models": models, "account": _sanitized_account(acct_msg.get("result")), "rate_limits": _sanitized_rate_limits(limits_msg.get("result"))}
 
-    def launch(self, request: RunRequest, settings: dict, routing) -> LaunchSpec:
+    def launch(self, request: RunRequest) -> LaunchSpec:
         if request.max_usd is not None:
             raise SwarmError("usage", "--max-usd is not supported by the codex backend")
-        method = "api" if settings.get("mode") == "api" else "chatgpt"
-        return LaunchSpec([self._binary(), "app-server", "--stdio", "--forced-login-method", method], child_env(routing), request.view, b"")
+        return LaunchSpec([self._binary(), "app-server", "--stdio"], child_env(), request.view, b"")
 
     def stream_run(self, spec: LaunchSpec, request: RunRequest, index: ViewIndex, log, limits: tuple) -> proc.Result:
         """Run one isolated review turn over per-run stdio JSON-RPC v2 and tear down the process group cleanly."""
@@ -650,16 +580,16 @@ class CodexAppServerBackend:
         if not init or "error" in init:
             return None
         session.send({"method": "initialized", "params": {}}, interrupted)
-        cfg = session.call(2, "config/read", {"cwd": index.root}, interrupted)
-        if not cfg or "error" in cfg or _config_routing_error(cfg.get("result")):
+        cfg = _codex_settings((session.call(2, "config/read", {"cwd": index.root}, interrupted) or {}).get("result"))
+        if cfg is None:
             return None
         params = {
             "cwd": index.root, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
-            "ephemeral": True, "config": _isolation_overrides(cfg.get("result") or {}, request.effort), "threadSource": "user",
+            "ephemeral": True, "config": _isolation_overrides(cfg, request.effort), "threadSource": "user",
         }
         if request.model:
             params["model"] = request.model
-        return _verified_thread_id(session.call(3, "thread/start", params, interrupted), _provider_name(cfg.get("result")))
+        return _verified_thread_id(session.call(3, "thread/start", params, interrupted))
 
     def _run_turn(self, session: _RpcSession, request: RunRequest, thread_id: str, interrupted) -> None:
         form = {key: value for key, value in request.report_schema.items() if key != "$schema"}
@@ -699,7 +629,6 @@ class CodexAppServerBackend:
         return backends.coverage_of(view.changed, is_read)
 
     def _judge(self, seen: _CodexStream, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
-        out.problems.extend(("routing_conflict", text) for text in seen.routing_errors)
         out.problems.extend(("isolation_violation", text) for text in seen.isolation())
         out.coverage = self._coverage(seen, view)
         if seen.rpc_errors and not seen.turn_completed:
@@ -752,7 +681,7 @@ class CodexAppServerBackend:
             out.problems.append(("model_unconfirmed", "codex did not report an observed model"))
         elif request.model and request.model.strip() != out.model.strip():
             out.problems.append(("model_mismatch", "asked for %s, but %s answered" % (request.model, out.model)))
-        if request.effort and out.effort and request.effort != out.effort:
+        if request.effort_chosen and request.effort and out.effort and request.effort != out.effort:
             out.problems.append(("effort_mismatch", "asked for %s, but it ran with %s" % (request.effort, out.effort)))
         if out.coverage["unread"]:
             out.problems.append(("unread_files", "never read whole: %s" % ", ".join(out.coverage["unread"])))

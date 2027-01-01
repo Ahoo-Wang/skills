@@ -7,18 +7,26 @@ When CI fails on an open PR, inspect the actual failure logs before pushing anot
 | Class | Signal | Action |
 |---|---|---|
 | Transient flake | Network timeout, runner crash, or unrelated infra error | Re-run failed jobs on the forge (`gh run rerun <run-id> --failed`); do not push a dummy commit |
-| `main` regression | Same test fails on the target branch itself | Stop retrying; mark target broken with `main-broken arm`, land a surgical unblock PR (user waives `main_broken`), then `main-broken clear` |
+| `main` regression | Same test fails on the target branch itself | Stop retrying; mark target broken with `main-broken arm`, land a surgical repair PR once its `gate --merged` passes, then `main-broken clear` |
 | PR `gate_escape` | Failure is caused by this branch's diff | Reproduce locally, add a regression test, re-run gates and review, then update the PR via `ship --update` |
 
-While `main-broken` is armed on a target branch, `verify` and `ship` hold **every** PR targeting that base with
-`main_broken` — including the surgical unblock PR itself. Show the fix to the user and ask them to explicitly confirm a
-tree-scoped waiver before shipping the fix PR:
+While `main-broken` is armed on a target branch, `verify` and `ship` hold every PR targeting that base with `main_broken`,
+but for one that mends it. What shows that are the gates on the merge of both, run after the target was marked:
+
+```bash
+python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py gate --merged
+```
+
+When every gate that the change needs has passed there, `verify` notes `main_broken_repair`, and the repair PR goes out like any
+other, reviews included. Nobody has to waive anything. A gate that passed on `HEAD` alone proves nothing here. Where the
+repository has no gate at all, or the broken check is none of the gates, show the fix to the user. For the first case the
+tree-scoped waiver is left; Antigravity asks them, and that one answer counts:
 
 ```bash
 python3 -B -I /abs/path/to/ahoo-swarm/cli/swarm.py waive --hold main_broken --reason "surgical unblock PR for main"
 ```
 
-Once the unblock PR has merged and target CI is green, clear the hold with `swarm.py main-broken clear --reason "…"`.
+Once the repair PR has merged and target CI is green, clear the hold with `swarm.py main-broken clear --reason "…"`.
 
 Cancelled runs (`CANCELLED`, such as superseded workflow runs after a push) are not counted as real CI failures by
 `outcome sync`.

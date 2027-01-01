@@ -17,15 +17,15 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 
 /** A module may import only from a lower layer, and none may outgrow its ceiling. */
 const MODULES = {
-  "base.py": [0, 175], "risk.py": [0, 210],
+  "base.py": [0, 172], "risk.py": [0, 220],
   "schema.py": [1, 150], "proc.py": [1, 310],
-  "gitio.py": [2, 430], "leak.py": [2, 330], "config.py": [2, 320], "receipts.py": [2, 370], "backends/__init__.py": [2, 110],
-  "view.py": [3, 410], "policy.py": [3, 670], "repos.py": [3, 100], "backends/claude.py": [3, 547], "backends/codex_app_server.py": [3, 765],
-  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 500],
-  "gate.py": [4, 300], "waive.py": [4, 305], "review.py": [4, 590], "doctor.py": [4, 260], "outcome.py": [4, 240], "work.py": [4, 960],
-  "ship.py": [5, 580], "migrate.py": [5, 360], "retro.py": [5, 640], "status.py": [5, 280],
-  "ship_cli.py": [6, 220],
-  "cli.py": [7, 385],
+  "gitio.py": [2, 450], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 593], "backends/__init__.py": [2, 135],
+  "view.py": [3, 530], "policy.py": [3, 1174], "repos.py": [3, 110], "backends/claude.py": [3, 558], "backends/codex_app_server.py": [3, 700],
+  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 496],
+  "align.py": [4, 240], "gate.py": [4, 300], "waive.py": [4, 205], "review.py": [4, 730], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 975],
+  "ship.py": [5, 570], "retro.py": [5, 656], "status.py": [5, 320],
+  "ship_cli.py": [6, 200],
+  "cli.py": [7, 355],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -33,14 +33,14 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ahoo-swarm-suite-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const read = (rel) => fs.readFileSync(path.join(PLUGIN, rel), "utf8");
 
-/** What the plugin itself takes for CI. A test that is about that sets it by itself; the others hold what a person sees. */
-const CI_MARKERS = (/^CI_MARKERS = \(([^)]*)\)/m.exec(read("cli/ahoo_swarm/config.py"))?.[1] ?? "").match(/\w+/g) ?? [];
+/** How a CI says that it is one. The plugin does the same there as anywhere, and its tests hold what a person sees. */
+const CI_MARKERS = ["CI", "GITHUB_ACTIONS", "BUILDKITE", "CIRCLECI", "GITLAB_CI", "JENKINS_URL", "TF_BUILD", "TRAVIS"];
 
 /** The environment for the Python tests: nothing of a user's session, keys or settings, and not that the suite runs in CI. */
 const cleaned = (from) => {
   const env = { ...from, PYTHONDONTWRITEBYTECODE: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   for (const name of Object.keys(env)) {
-    if (CI_MARKERS.includes(name) || /^(ANTHROPIC_|CLAUDE|AHOO_SWARM_|ANTIGRAVITY_|GIT_(?!CONFIG_GLOBAL))/.test(name)) delete env[name];
+    if (CI_MARKERS.includes(name) || /^(ANTHROPIC_|OPENAI_|CODEX_|CLAUDE|AHOO_SWARM_|ANTIGRAVITY_|GIT_(?!CONFIG_GLOBAL))/.test(name)) delete env[name];
   }
   return env;
 };
@@ -56,8 +56,7 @@ const SKILLS = fs.readdirSync(path.join(PLUGIN, "skills"), { withFileTypes: true
 const skillFiles = SKILLS.flatMap((skill) =>
   walk(path.join(PLUGIN, "skills", skill)).filter((name) => name.endsWith(".md")).sort().map((name) => `skills/${skill}/${name}`));
 /** What the skills name of git, gh, claude and codex without the program before it. A flag in neither list is a mistake. */
-const FOREIGN_FLAGS = new Set(("--auto --cc --force-with-lease --forced-login-method --no-session-persistence --permission-mode --restricted "
-  + "--safe-mode --tools").split(" "));
+const FOREIGN_FLAGS = new Set("--auto --cc --force-with-lease --no-session-persistence --permission-mode --restricted --safe-mode --tools".split(" "));
 
 // 1 for the function, and 1 for each way that the code may take besides. A function within another one counts for both.
 const FACTS = `
@@ -117,7 +116,20 @@ describe("ahoo-swarm: its files", () => {
       .filter(([, lines, ceiling]) => lines > ceiling), [], "[file, lines, ceiling]");
     assert.ok(linesOf(read("cli/swarm.py")) <= 12);
     assert.ok(linesOf(read("cli/ahoo_swarm/__init__.py")) <= 3);
-    assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 60);
+    assert.ok(linesOf(read("hooks/confirm-hook.py")) <= 25);
+  });
+
+  test("nothing of it writes or deletes a hook of git, and the hook of the plugin touches no file", () => {
+    for (const rel of pythonFiles.filter((name) => /pre-push|["']hooks["']/.test(read(name)))) {
+      assert.ok(["cli/ahoo_swarm/ship.py", "cli/ahoo_swarm/doctor.py"].includes(rel), `${rel} names a hook`);
+    }
+    const ship = read("cli/ahoo_swarm/ship.py");
+    assert.match(ship, /def _hook_text\(hook: str\) -> bytes:\n[^]{0,250}open\(hook, "rb"\)/);
+    assert.match(ship, /hook = os\.path\.join\(repo\.root, gitio\.line\(repo\.root, "rev-parse", "--git-path", "hooks\/pre-push", user_config=True\)\)\n[^]{0,40}_hook_text\(hook\)/);
+    assert.match(ship, /LEGACY_HOOK in _hook_text\(shared\)/, "the one of the repository is read in the same way");
+    assert.doesNotMatch(ship, /open\((?:hook|shared|gate|chained)\b(?!, "rb"\))/);
+    assert.doesNotMatch(ship, /["' ](?:rm|mv) -f /, "somebody may have checks of their own in it");
+    assert.doesNotMatch(read("hooks/confirm-hook.py"), /\bopen\(|\bos\b|unlink|mkdir|rename/);
   });
 
   test("a module imports only from lower layers, and else only the standard library", () => {
@@ -206,12 +218,16 @@ describe("ahoo-swarm: its files", () => {
     assert.match(read("agents/blind-critic.md"), /`reviewed_files` lists only entries of `changed` that you read whole/);
     // And it refuses an answer that leaves one out, which happens most with the tests.
     assert.match(read("agents/blind-critic.md"), /verify that `reviewed_files` covers every path in the `changed` list of `index\.json`, all\s+changed test files included/);
+    // A fix that has grown wants another design also when nothing else blocks, and that is said before what makes an approval.
+    for (const rel of ["agents/blind-critic.md", "skills/cross-review/prompts/review.md"]) {
+      assert.match(read(rel), /`redesign_required`, even when no other finding blocks[^]*\b[Ww]ith none it is `approved`/, rel);
+    }
     const skill = read("skills/cross-review/SKILL.md");
     assert.ok(linesOf(skill) <= 500);
     for (const name of ["high-risk", "workflow", "backends"]) assert.ok(skill.includes(`./references/${name}.md`), name);
     const shipSkill = read("skills/ship-pr/SKILL.md");
     assert.ok(linesOf(shipSkill) <= 500);
-    for (const name of ["ci-triage", "migration"]) assert.ok(shipSkill.includes(`./references/${name}.md`), name);
+    for (const name of ["ci-triage"]) assert.ok(shipSkill.includes(`./references/${name}.md`), name);
     for (const name of SKILLS) assert.ok(skillFiles.includes(`skills/${name}/SKILL.md`), name);
     for (const rel of skillFiles) {
       // Every link but one within the page or to an address.
@@ -231,7 +247,6 @@ describe("ahoo-swarm: its files", () => {
   test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
     const lanes = read("skills/multi-lane-swarm/SKILL.md");
     assert.ok(linesOf(lanes) <= 200, `${linesOf(lanes)} lines`);
-    // Only there: ship-pr/references/migration.md is about the way from these, and has to name them.
     for (const legacy of ["slice-init", "circuit-breaker", "install-hooks", "collab/"]) assert.ok(!lanes.includes(legacy), legacy);
   });
 
@@ -278,17 +293,9 @@ describe("ahoo-swarm: its behavior", { concurrency: 4 }, () => {
     });
   }
 
-  test("CI around the suite reaches neither the environment of the tests nor what they set up", async () => {
-    for (const name of ["CI", "GITHUB_ACTIONS", "BUILDKITE", "CIRCLECI", "GITLAB_CI", "JENKINS_URL", "TF_BUILD", "TRAVIS"]) {
-      assert.ok(CI_MARKERS.includes(name), name);
-    }
+  test("CI around the suite does not reach the environment of the tests", () => {
     const around = { ...process.env, ...Object.fromEntries(CI_MARKERS.map((name) => [name, "true"])) };
     assert.deepEqual(Object.keys(cleaned(around)).filter((name) => CI_MARKERS.includes(name)), []);
-    // These begin with an account that is signed in, which the plugin refuses in CI: the helpers of the tests see to it as well.
-    const env = { ...cleaned(around), CI: "true", GITHUB_ACTIONS: "true", TMPDIR: tmp };
-    const { status, output } = await run("test_claude.py", env, "-k", "Launch");
-    assert.equal(status, 0, output);
-    assert.match(output, /\nRan [1-9]\d* tests? in /);
   });
 
   test("none of it leaves bytecode behind", () => assert.deepEqual(bytecode(), []));

@@ -13,59 +13,23 @@ from ahoo_swarm.base import BACKEND, HELD, USAGE, SwarmError
 
 DELIVERY_CODES = {
     **dict.fromkeys(("pr_overlap", "plan_drift", "base_moved", "plan_expired", "non_fast_forward",
-                     "remote_head_unseen", "pr_state_invalid", "hook_modified", "open_legacy_findings",
-                     "legacy_hook_active"), (HELD, "held", False)),
+                     "remote_head_unseen", "pr_state_invalid", "legacy_hook_active"), (HELD, "held", False)),
     **dict.fromkeys(("multi_push_url", "push_to_base_branch", "detached_head", "forge_ambiguous", "pr_not_found"),
                     (USAGE, "refused", False)),
     "push_failed": (BACKEND, "failed", False),
 }
-LEGACY_HOOK_MARKER = "# ahoo-claude-swarm pre-push gate v1"
-LEGACY_HOOK_DELEGATE = (
-    'h=$(git rev-parse --git-common-dir)/hooks/pre-push; [ ! -x "$h" ] || [ "$h" -ef "$0" ] || "$h" "$@" || exit $?'
-)
-LEGACY_HOOK_DELEGATE_PREFIX = LEGACY_HOOK_DELEGATE.partition(";")[0]
-
-
-def _read_hook_text(path: str) -> str:
-    if not os.path.isfile(path):
-        return ""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            return handle.read(1 << 20)
-    except OSError:
-        return ""
-
-
-def legacy_push_gate_paths(repo: gitio.Repo) -> list:
-    """Return active legacy `ahoo-claude-swarm` pre-push gate paths (ignoring inert delegate lines when common hook is absent)."""
-    common_hook = os.path.join(repo.common_dir, "hooks", "pre-push")
-    common_active = os.access(common_hook, os.X_OK) and LEGACY_HOOK_MARKER in _read_hook_text(common_hook)
-    found = [common_hook] if common_active else []
-    candidates = []
-    hooks_path = gitio.line(repo.root, "config", "--get", "core.hooksPath", user_config=True)
-    if hooks_path:
-        resolved = hooks_path if os.path.isabs(hooks_path) else os.path.join(repo.root, hooks_path)
-        candidates.append(os.path.join(resolved, "pre-push"))
-    candidates.append(os.path.join(repo.root, ".husky", "pre-push"))
-    for path in dict.fromkeys(candidates):
-        if os.path.realpath(path) == os.path.realpath(common_hook):
-            continue
-        text = _read_hook_text(path)
-        if not text:
-            continue
-        if (LEGACY_HOOK_MARKER in text and os.access(path, os.X_OK)) or (LEGACY_HOOK_DELEGATE_PREFIX in text and common_active):
-            found.append(path)
-    return found
-
 REAL_FAILURE_CONCLUSIONS = frozenset(("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"))
 CANCELLED_CONCLUSIONS = frozenset(("CANCELLED",))
+PASSED_CONCLUSIONS = frozenset(("SUCCESS",))
 PENDING_STATUSES = frozenset(("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"))
 REAL_FAILURE_STATES = frozenset(("FAILURE", "ERROR"))
+PASSED_STATES = frozenset(("SUCCESS",))
+PENDING_STATES = frozenset(("PENDING", "EXPECTED"))  # the second is of a required status that nobody has reported yet
 GITEA_WILD = {"**": ".*", "*": "[^/]*", "?": "[^/]"}
 
 
 class DeliveryError(SwarmError):
-    """Error for delivery/migration subcodes not yet registered in base.CODES."""
+    """Error for delivery subcodes not yet registered in base.CODES."""
 
     def __init__(self, code: str, message: str, receipt: str | None = None):
         if code in base.CODES:
@@ -121,6 +85,13 @@ class PrOutcomeInfo:
     ci_cancelled: int | None
     ci_pending: int | None
     checks_known: bool
+    ci_passed: int | None = None  # in memory only: the outcome receipt (schema v1) does not hold it
+    failed_checks: tuple = ()  # their names, which the receipt has in its note
+
+
+def _check_name(item: dict) -> str:
+    """What the forge calls a check, on one line: whoever writes a workflow chooses that name."""
+    return " ".join(base.printable(str(item.get("name") or item.get("context") or "unnamed")).split())[:100]
 
 
 def _resolve_binary(name: str, env_key: str) -> str:
@@ -421,7 +392,8 @@ class GitHubForge(Forge):
         return "auto_merge_pinned"
 
     def _classify_checks(self, rollup: list) -> tuple:
-        failures, cancelled, pending = 0, 0, 0
+        """(names of those that failed, how many were cancelled, are not done, have passed)"""
+        failed, cancelled, pending, passed = [], 0, 0, 0
         for item in rollup:
             if not isinstance(item, dict):
                 continue
@@ -429,12 +401,14 @@ class GitHubForge(Forge):
             status = str(item.get("status") or "").upper()
             state = str(item.get("state") or "").upper()
             if conclusion in REAL_FAILURE_CONCLUSIONS or state in REAL_FAILURE_STATES:
-                failures += 1
+                failed.append(_check_name(item))
             elif conclusion in CANCELLED_CONCLUSIONS:
                 cancelled += 1
-            elif status in PENDING_STATUSES or state in ("PENDING",):
-                pending += 1
-        return failures, cancelled, pending
+            elif status in PENDING_STATUSES or state in PENDING_STATES or ("conclusion" in item and not conclusion):
+                pending += 1  # a check run without a conclusion is not done, whatever its status says
+            elif conclusion in PASSED_CONCLUSIONS or state in PASSED_STATES:
+                passed += 1
+        return tuple(failed), cancelled, pending, passed
 
     def query_pr_outcome(self, pr_number: int, repo_slug: str) -> PrOutcomeInfo:
         fields = "number,state,headRefOid,mergedAt,commits,statusCheckRollup"
@@ -448,11 +422,11 @@ class GitHubForge(Forge):
         commit_count = len(commits) if isinstance(commits, list) else None
         rollup = data.get("statusCheckRollup")
         if isinstance(rollup, list) and rollup:
-            failures, cancelled, pending = self._classify_checks(rollup)
+            failed, cancelled, pending, passed = self._classify_checks(rollup)
             return PrOutcomeInfo(pr_number, state, str(data.get("headRefOid") or ""), data.get("mergedAt") or None,
-                                 commit_count, failures, cancelled, pending, True)
+                                 commit_count, len(failed), cancelled, pending, True, passed, failed)
         return PrOutcomeInfo(pr_number, state, str(data.get("headRefOid") or ""), data.get("mergedAt") or None,
-                             commit_count, None, None, None, False)
+                             commit_count, None, None, None, False, None)
 
 
 class GiteaForge(Forge):
@@ -587,18 +561,21 @@ class GiteaForge(Forge):
         return "merged_immediate"
 
     def _commit_statuses(self, repo_slug: str, head_sha: str) -> tuple:
+        """(failures, cancelled, pending, whether anybody knows, passed, names of those that failed)"""
+        unknown = (None, None, None, False, None, ())
         if not head_sha:
-            return None, None, None, False
+            return unknown
         code, out, _ = self._run(["api", "repos/%s/commits/%s/status" % (repo_slug, head_sha)])
         if code != 0:
-            return None, None, None, False
+            return unknown
         data = _parse_one_json(out, "gt commit status")
         statuses = data.get("statuses") if isinstance(data, dict) else None
         if not isinstance(statuses, list) or not statuses:
-            return None, None, None, False
-        failures = sum(1 for s in statuses if isinstance(s, dict) and str(s.get("status") or "").lower() in ("failure", "error"))
-        pending = sum(1 for s in statuses if isinstance(s, dict) and str(s.get("status") or "").lower() == "pending")
-        return failures, 0, pending, True
+            return unknown
+        told = [(str(item.get("status") or "").lower(), item) for item in statuses if isinstance(item, dict)]
+        failed = tuple(_check_name(item) for state, item in told if state in ("failure", "error"))
+        pending, passed = (sum(1 for state, _ in told if state == wanted) for wanted in ("pending", "success"))
+        return len(failed), 0, pending, True, passed, failed
 
     def _paginated_commits(self, repo_slug: str, pr_number: int) -> int | None:
         code, out, _ = self._run(["api", "--paginate", "repos/%s/pulls/%d/commits" % (repo_slug, pr_number)])
@@ -612,8 +589,7 @@ class GiteaForge(Forge):
     def query_pr_outcome(self, pr_number: int, repo_slug: str) -> PrOutcomeInfo:
         pr = self.view_pr(pr_number)
         commit_count = self._paginated_commits(repo_slug, pr_number)
-        failures, cancelled, pending, known = self._commit_statuses(repo_slug, pr.head_sha)
-        return PrOutcomeInfo(pr_number, pr.state, pr.head_sha, pr.merged_at, commit_count, failures, cancelled, pending, known)
+        return PrOutcomeInfo(pr_number, pr.state, pr.head_sha, pr.merged_at, commit_count, *self._commit_statuses(repo_slug, pr.head_sha))
 
 
 def open_forge(root: str, push_url: str | None = None, name: str | None = None, host_aliases: dict | None = None) -> Forge:

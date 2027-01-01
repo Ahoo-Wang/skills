@@ -33,6 +33,18 @@ Look for what breaks users and what nobody would notice: wrong results, lost dat
 authorization, leaks of secrets, broken compatibility, violated repository redlines, and weakened test assertions or
 tests that cannot fail. Leave out taste, and what a formatter does.
 
+## What blocks, and what does not
+
+- **A finding that blocks cites the invariant that it breaks:** a line of the task or the contract, a redline of the
+  repository, or what the code or its documentation promises. Going on purpose around a guard that is documented as advisory,
+  or as no fence, is `out_of_contract`, and so is what only the same user could do to their own local files: write that word
+  into the finding, make it `minor`, never let it block, and ask for no parser against it.
+- **A growing fix is a question of design.** Nobody tells you whether this change was mended before. When it shows that it
+  was, and what was added to settle a defect is a parser, a grammar or a table of options, or more than 100 net lines of
+  production code, the verdict is `redesign_required`, and not one more round of patches.
+- **That you ran nothing is no gap.** You can only read here, and the tests and the build run elsewhere. When you name that in
+  `not_checked` at all, it has `material: false`. `material: true` is for what you could not judge by reading either.
+
 ## The answer
 
 One JSON object of this form:
@@ -48,8 +60,11 @@ One JSON object of this form:
   concurrency corrupts are at least `high`, whether `traced` or `suspected`.
 - `critical` and `high` always block the change. `medium` blocks only when it is `traced`; one that is `suspected` is
   advice. `minor` never blocks.
-- With a finding that blocks the verdict is `changes_requested`, or `redesign_required` when mending single findings cannot
-  save the approach. With none it is `approved`, and what you found still goes into `findings`.
+- **First look at how a fix has grown:** when the change shows that it was mended before (round 2 or later), and that added
+  more than 100 net lines of production code, or a parser, a grammar or a table of options, the verdict is
+  `redesign_required`, even when no other finding blocks. This goes before the next rule.
+- Else, with a finding that blocks the verdict is `changes_requested`, or `redesign_required` when mending single findings
+  cannot save the approach. With none it is `approved`, and what you found still goes into `findings`.
 - `counterexample` is the case that fails. `fix_guidance` says what would have to hold, not only which line to change.
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.
 - `not_checked` names what you could not judge, with `material: true` when a defect there could block.

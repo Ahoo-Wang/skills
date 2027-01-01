@@ -62,9 +62,9 @@ class Stream(TempCase):
     def end(self, value=None, **more):
         self.add("result", **dict({"subtype": "success", "is_error": False, "structured_output": value or report(), "total_cost_usd": 0.5}, **more))
 
-    def result(self, *changes, asked=None, effort=None, exact=False):
+    def result(self, *changes, asked=None, effort=None, chosen=True):
         view = ViewIndex(self.view, TOKEN, tuple(changes) or (change(),))
-        request = RunRequest("p", self.view, {}, asked, effort, None, exact)
+        request = RunRequest("p", self.view, {}, asked, effort, None, chosen)
         lines = [json.dumps(event).encode() + b"\n" for event in self.events]
         return ClaudeBackend().read(lines, view, request)
 
@@ -426,6 +426,31 @@ class Spilled(Stream):
                 self.assertEqual(claude._stray("Read", {"file_path": place}, self.view, "s", {place}, any_session=any_session),
                                  None if is_open else place, (folder, any_session))
 
+    def test_persisted_implement_may_read_or_grep_its_own_transcript_only(self):
+        """Auto-compaction in long persisted implement runs reads or greps its own <session_id>.jsonl; foreign/review runs stay isolated."""
+        own = self.spill(self.projects, self.slug, "s.jsonl")
+        foreign_session = self.spill(self.projects, self.slug, "other.jsonl")
+        foreign_project = self.spill(self.projects, "-other-project", "s.jsonl")
+        missing = os.path.join(self.projects, self.slug, "missing.jsonl")
+        tilde = "~/.claude/projects/%s/s.jsonl" % self.slug
+        for path in (own, tilde):
+            self.assertIsNone(claude._stray("Read", {"file_path": path}, self.view, "s", any_session=False), path)
+            self.assertIsNone(claude._stray("Grep", {"path": path, "pattern": "x"}, self.view, "s", any_session=False), path)
+            self.assertIsNone(claude._stray("Grep", {"path": path, "pattern": "x", "glob": "*.jsonl"}, self.view, "s", any_session=False), path)
+            self.assertEqual(claude._stray("Glob", {"path": path, "pattern": "*"}, self.view, "s", any_session=False), path)
+            self.assertEqual(claude._stray("Read", {"file_path": path}, self.view, "s", any_session=True), path, "review/architect stay strict")
+            self.assertEqual(claude._stray("Grep", {"path": path, "pattern": "x"}, self.view, "s", any_session=True), path)
+        self.assertEqual(claude._stray("Grep", {"path": own, "pattern": "x", "glob": "../*.jsonl"}, self.view, "s", any_session=False), own)
+        for bad in (foreign_session, foreign_project, missing, os.path.join(self.projects, self.slug, "..", self.slug, "s.jsonl")):
+            for tool, key in (("Read", "file_path"), ("Grep", "path")):
+                self.assertEqual(claude._stray(tool, {key: bad}, self.view, "s", any_session=False), bad, (tool, bad))
+        for sid in (None, "", " s ", "../s"):
+            self.assertEqual(claude._stray("Read", {"file_path": own}, self.view, sid, any_session=False), own, repr(sid))
+        link = os.path.join(self.projects, self.slug, "link.jsonl")
+        os.symlink(own, link)
+        self.assertEqual(claude._stray("Read", {"file_path": link}, self.view, "link", any_session=False), link)
+        self.assertEqual(self.look(own), ["isolation_violation"], "review stream still rejects s.jsonl")
+
     def settle(self, folder):
         """Let the settings lie in a directory of the snapshot from now on, with a result of this session in them."""
         self.folder = os.path.join(self.view, folder)
@@ -739,13 +764,13 @@ class Spilled(Stream):
 
 
 class Answers(Stream):
-    def judged(self, value=None, start=None, model=MODEL, asked=None, effort=None, exact=False, **result):
+    def judged(self, value=None, start=None, model=MODEL, asked=None, effort=None, chosen=True, **result):
         self.events = []
         self.start(**(start or {}))
         self.read("diffs/0001.patch")
         self.events[1]["message"]["model"] = model
         self.end(value, **result)
-        return self.codes(asked=asked, effort=effort, exact=exact)
+        return self.codes(asked=asked, effort=effort, chosen=chosen)
 
     def test_one_that_counts(self):
         self.assertEqual(self.judged(), [])
@@ -791,8 +816,7 @@ class Answers(Stream):
     def test_the_model(self):
         self.assertEqual(self.judged(asked="opus"), [])
         self.assertEqual(self.judged(asked="sonnet"), ["model_mismatch"])
-        self.assertEqual(self.judged(asked="opus", exact=True), ["model_mismatch"])
-        self.assertEqual(self.judged(asked="my-name", model="my-name", exact=True), [])
+        self.assertEqual(self.judged(asked="my-name", model="my-name"), [], "a deployment of Foundry is called as the user has called it")
         self.assertEqual(self.judged(model=None), ["model_unconfirmed"])
         self.judged()
         self.use("Glob", model="claude-haiku-5-5", parent="t1")
@@ -814,11 +838,54 @@ class Answers(Stream):
 
     def test_names_of_models(self):
         for name in ("claude-opus-5-6-20261001", "us.anthropic.claude-opus-5-6-20261001-v1:0", "claude-opus-5-6@20261001", "claude-opus-5-6[1m]",
-                     "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v2:0"):
+                     "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-5-6-v2:0", "anthropic/claude-opus-5-6",
+                     "anthropic/claude-opus-5-6-20261001", "openrouter/anthropic/claude-opus-5-6"):
             self.assertEqual(normalize(name), MODEL, name)
-            self.assertTrue(is_same_model(MODEL, name, False) and is_same_model("opus", name, False))
-        self.assertFalse(is_same_model("claude-opus-5", MODEL, False))
-        self.assertFalse(is_same_model("op", MODEL, False))
+            self.assertTrue(is_same_model(MODEL, name) and is_same_model("opus", name))
+        self.assertTrue(is_same_model("opus", "anthropic/claude-opus-4.6"), "a gateway puts a dot into the version")
+        self.assertFalse(is_same_model("sonnet", "anthropic/claude-opus-5-6"))
+        self.assertFalse(is_same_model("opus", "someone/claude-opus-5-6"), "nobody but anthropic/ says whose model it is")
+        self.assertFalse(is_same_model("opus", "anthropic/other-model"))
+        self.assertFalse(is_same_model("claude-opus-5", MODEL))
+        self.assertFalse(is_same_model("op", MODEL))
+        self.assertTrue(is_same_model("opus[1m]", MODEL))
+        self.assertTrue(is_same_model("sonnet[1m]", "claude-sonnet-5-6"))
+        self.assertTrue(is_same_model("claude-sonnet-4-5", "us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0"))
+        self.assertTrue(is_same_model("claude-opus-4-6", "claude-opus-4-6@default"))
+        self.assertTrue(is_same_model("critic-v1", "critic-v1"))
+        self.assertFalse(is_same_model("critic-v1", "critic-v2"))
+        self.assertFalse(is_same_model("critic-20260101", "critic-20260202"))
+        self.assertFalse(is_same_model("prod-claude-critic-v1", "prod-claude-critic-v2"))
+        self.assertFalse(is_same_model("my-claude-v1", "my-claude-v2"))
+
+    def test_a_provider_before_the_name(self):
+        """A gateway says with it from where it has a published model. Before any other name it says nothing."""
+        for name in ("bedrock/us.anthropic.claude-opus-4-6-v1:0", "bedrock/converse/anthropic.claude-opus-4-6-v1:0", "vertex_ai/claude-opus-4-6",
+                     "bedrock/arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-4-6-v1:0", "litellm/vertex_ai/claude-opus-4-6@20260101"):
+            self.assertEqual(normalize(name), "claude-opus-4-6", name)
+            self.assertTrue(is_same_model("opus", name) and is_same_model("claude-opus-4-6", name) and is_same_model(name, "claude-opus-4-6"), name)
+            self.assertFalse(is_same_model("sonnet", name) or is_same_model("claude-opus-4-5", name), name)
+        for custom in ("vertex_ai/claude-critic-v1", "bedrock/anthropic.claude-critic-v1", "bedrock/prod-claude-critic-v1", "azure/claude-opus-4-6"):
+            self.assertEqual(normalize(custom), custom)
+
+    def test_only_an_alias_stands_for_a_family(self):
+        self.assertFalse(is_same_model("critic", "claude-critic-v2"), "a deployment that somebody has named so")
+        self.assertFalse(is_same_model("opus-4", "claude-opus-4-6"))
+        for alias in ("opus", "sonnet", "haiku", "fable"):
+            self.assertTrue(is_same_model(alias, "claude-%s-5-6" % alias), alias)
+
+    def test_a_version_with_a_dot(self):
+        """So a gateway writes what Anthropic writes with a hyphen. Whoever has pinned one of them means the other too."""
+        for asked, dotted in (("claude-opus-4-6", "claude-opus-4.6"), ("claude-sonnet-4-5", "claude-sonnet-4.5"), ("claude-opus-5-6", "claude-opus-5.6"),
+                              ("claude-3-7-sonnet", "claude-3.7-sonnet")):
+            for name in (dotted, "anthropic/" + dotted, "openrouter/anthropic/" + dotted, "anthropic/%s-20261001" % dotted):
+                self.assertEqual(normalize(name), asked, name)
+                self.assertTrue(is_same_model(asked, name) and is_same_model(name, asked), name)
+        self.assertFalse(is_same_model("claude-opus-4-6", "anthropic/claude-opus-4.5"))
+        self.assertFalse(is_same_model("claude-opus-4-6", "anthropic/claude-sonnet-4.6"))
+        for custom in ("claude-opus-4.6-prod", "claude-opus-prod.eu", "claude-opus-4.6.1", "team-claude-opus-4.6", "critic-4.6", "gemini-3.1-pro"):
+            self.assertEqual(normalize(custom), custom, "a name that somebody gave to a deployment")
+            self.assertFalse(is_same_model(custom.replace(".", "-"), custom), custom)
 
     def test_a_name_of_bedrock_that_says_nothing(self):
         for name in ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6",
@@ -838,6 +905,8 @@ class Answers(Stream):
         self.assertEqual(self.judged(effort="high"), [])
         self.assertEqual(self.judged(effort="high", start={"effort": "high"}), [])
         self.assertEqual(self.judged(effort="high", start={"effort": "low"}), ["effort_mismatch"])
+        self.assertEqual(self.judged(effort="xhigh", chosen=False, start={"effort": "high"}), [], "nobody has asked for the default")
+        self.assertEqual(self.result().effort, "high", "and the receipt says what it was")
 
     def test_noise_in_the_stream(self):
         self.judged()
@@ -912,35 +981,31 @@ class Usage(Stream):
 
 
 class Launch(TempCase):
-    def routed(self, mode, env=None, **more):
-        settings = dict(config.CLAUDE, mode=mode, attended=True, **more)
-        with environment(**(env or {})):
-            return settings, config.route(settings, os.environ, True)
-
-    def spec(self, mode, env=None, model=None, effort=None, max_usd=None, **more):
+    def spec(self, env=None, own=None, model=None, effort=None, max_usd=None):
+        """What is launched with an environment, and with `own` as the variables that the user's settings of Claude Code set."""
         binary = self.put("bin/claude", "#!/bin/sh\n", 0o755)
-        extra = dict(env or {}, PATH=os.path.dirname(binary), GITHUB_TOKEN="forge", GH_TOKEN="forge", GITLAB_TOKEN="forge", SSH_AUTH_SOCK="s", LC_ALL="C",
+        if own is not None:
+            self.put("home/.claude/settings.json", json.dumps({"env": own}))
+        extra = {key: None for key in os.environ if key.startswith(claude.PREFIXES)}  # what whoever runs the tests has set for themselves
+        extra.update(PATH=os.path.dirname(binary), GITHUB_TOKEN="forge", GH_TOKEN="forge", GITLAB_TOKEN="forge", SSH_AUTH_SOCK="s", LC_ALL="C",
                      CLAUDECODE="1", MAX_THINKING_TOKENS="9", CLAUDE_CODE_EFFORT_LEVEL="low", HTTPS_PROXY="http://proxy")
-        settings, routing = self.routed(mode, extra, **more)
-        with environment(**extra):
+        with environment(**dict(extra, **(env or {}))):
             request = RunRequest("the prompt", "/view", schema.load("report.schema.json"), model, effort, max_usd)
-            return binary, ClaudeBackend().launch(request, settings, routing)
+            return binary, ClaudeBackend().launch(request)
 
-    def test_the_command_of_each_mode(self):
-        cloud = {"env": {"AWS_REGION": "r"}, "cloud_provider": "bedrock"}
-        for mode, options in (("signed-in", {}), ("api", {"env": {"ANTHROPIC_API_KEY": "k"}}), ("cloud", cloud),
-                              ("gateway", {"env": {"ANTHROPIC_API_KEY": "k"}, "gateway_base_url": "https://g.example"})):
-            binary, spec = self.spec(mode, **options)
+    def test_the_command_is_the_same_however_it_signs_in(self):
+        for env in ({}, {"ANTHROPIC_API_KEY": "k"}, {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r"}, {"ANTHROPIC_AUTH_TOKEN": "t", "ANTHROPIC_BASE_URL": "https://g.example"}):
+            binary, spec = self.spec(env)
             form = spec.argv[spec.argv.index("--json-schema") + 1]
             self.assertEqual(spec.argv, [
                 binary, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--json-schema", form,
                 "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk",
-                "--permission-prompts", "none"] + (["--bare"] if mode == "api" else []))
+                "--permission-prompts", "none"])
             self.assertEqual(json.loads(form)["additionalProperties"], False)
             self.assertEqual((spec.cwd, spec.stdin), ("/view", b"the prompt"))
 
     def test_what_was_asked_for(self):
-        _, spec = self.spec("signed-in", model="opus", effort="high", max_usd=2.5)
+        _, spec = self.spec(model="opus", effort="high", max_usd=2.5)
         self.assertEqual(spec.argv[-6:], ["--model", "opus", "--effort", "high", "--max-budget-usd", "2.5"])
 
     def test_settings_that_lie_where_it_would_run(self):
@@ -948,26 +1013,24 @@ class Launch(TempCase):
         binary, view, link = self.put("bin/claude", "#!/bin/sh\n", 0o755), os.path.join(self.tmp, "view"), os.path.join(self.tmp, "link")
         os.mkdir(view)
         os.symlink(view, link)
-        settings, routing = self.routed("signed-in")
         request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
         for folder in (os.path.join(view, "cfg"), os.path.join(view, "a/b/"), view, os.path.join(link, "cfg")):
             with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
-                error = self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                error = self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request)
                 self.assertIn("move CLAUDE_CONFIG_DIR outside the repository", str(error), folder)
         for folder in ("cfg", "./cfg/", ".", "../cfg", "~/cfg"):  # also one that would lead out of there
             with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
-                error = self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                error = self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request)
                 self.assertIn("CLAUDE_CONFIG_DIR has to be an absolute path", str(error), folder)
         for folder in (os.path.join(self.tmp, "cfg"), view + "2"):
             with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=folder):
-                self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, folder)
+                self.assertEqual(ClaudeBackend().launch(request).cwd, view, folder)
 
     def test_a_home_that_lies_where_it_would_run(self):
         """Without CLAUDE_CONFIG_DIR the settings lie below HOME, wherever the account has its own."""
         binary, view, link = self.put("bin/claude", "#!/bin/sh\n", 0o755), os.path.join(self.tmp, "view"), os.path.join(self.tmp, "link")
         os.mkdir(view)
         os.symlink(view, link)
-        settings, routing = self.routed("signed-in")
         request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
         outside, inside = os.path.join(self.tmp, "account"), os.path.join(view, "home")
         for account, homes, is_refused in (
@@ -978,9 +1041,9 @@ class Launch(TempCase):
                 with environment(PATH=os.path.dirname(binary), CLAUDE_CONFIG_DIR=None, HOME=home), \
                         mock.patch.object(config, "account_home", return_value=account):
                     if is_refused:
-                        self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                        self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request)
                     else:
-                        self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, (account, home))
+                        self.assertEqual(ClaudeBackend().launch(request).cwd, view, (account, home))
 
     def test_a_place_to_run_that_lies_in_what_sessions_were_given(self):
         """Whatever it looked at there would be a violation."""
@@ -990,7 +1053,6 @@ class Launch(TempCase):
         inside = os.path.join(projects, "-a", "view")
         os.makedirs(inside)
         os.symlink(inside, link)
-        settings, routing = self.routed("signed-in")
         for env in ({"CLAUDE_CONFIG_DIR": folder}, {"CLAUDE_CONFIG_DIR": None, "HOME": home}):
             with environment(PATH=os.path.dirname(binary), **env):
                 for view, is_refused in ((projects, True), (os.path.join(projects, "new"), True), (inside, True), (link, True),
@@ -998,19 +1060,53 @@ class Launch(TempCase):
                     request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
                     if is_refused:
                         self.assertRaisesCode("config_invalid", claude.check_settings_root, view)
-                        self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request, settings, routing)
+                        self.assertRaisesCode("config_invalid", ClaudeBackend().launch, request)
                     else:
-                        self.assertEqual(ClaudeBackend().launch(request, settings, routing).cwd, view, env)
+                        self.assertEqual(ClaudeBackend().launch(request).cwd, view, env)
 
-    def test_what_the_process_gets_to_see(self):
-        _, spec = self.spec("api", env={"ANTHROPIC_API_KEY": "k"})
-        self.assertEqual(set(spec.env) - {"USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE", "LC_CTYPE", "NO_PROXY", "ALL_PROXY", "HTTP_PROXY", "http_proxy",
-                                          "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"},
-                         {"PATH", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "LC_ALL", "HTTPS_PROXY", "ANTHROPIC_API_KEY"})
-        self.assertNotIn("forge", json.dumps(spec.env))
+    def seen(self, env=None, own=None):
+        """The variables that it gets, but for those that every program may have."""
+        given = self.spec(env, own or {})[1].env
+        self.assertNotIn("forge", json.dumps(given))
+        usual = {"USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE", "LC_CTYPE", "NO_PROXY", "ALL_PROXY", "HTTP_PROXY", "http_proxy",
+                 "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"}
+        always = {"PATH", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "LC_ALL", "HTTPS_PROXY", *claude.FIXED}
+        self.assertLessEqual(always, set(given))
+        self.assertEqual({given[name] for name in claude.FIXED}, {"1"})
+        return {name: value for name, value in given.items() if name not in usual | always}
+
+    def test_how_it_signs_in_goes_along(self):
+        """Whose key that is, and over which gateway or cloud it goes, is between the user and Claude Code."""
+        for env in (
+            {}, {"ANTHROPIC_API_KEY": "k"}, {"ANTHROPIC_AUTH_TOKEN": "t", "ANTHROPIC_BASE_URL": "https://gate.example.com", "ANTHROPIC_CUSTOM_HEADERS": "x: y"},
+            {"CLAUDE_CODE_OAUTH_TOKEN": "t"}, {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r", "AWS_PROFILE": "p"},
+            {"CLAUDE_CODE_USE_VERTEX": "1", "CLOUD_ML_REGION": "r", "GOOGLE_APPLICATION_CREDENTIALS": "/f"},
+            {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "f", "AZURE_CLIENT_ID": "c"},
+        ):
+            self.assertEqual(self.seen(env), env)
+            self.assertEqual(self.seen(None, own=env), env, "the same out of its settings, which the run itself does not load")
+        self.assertEqual(self.seen({"ANTHROPIC_BASE_URL": "https://shell.example"}, own={"ANTHROPIC_BASE_URL": "https://set.example"}),
+                         {"ANTHROPIC_BASE_URL": "https://set.example"}, "they count for more, as in Claude Code itself")
+
+    def test_what_never_gets_there(self):
+        """The tokens of a forge, the marks of the session that started it, and what makes a reviewer think less, wherever they come from."""
+        kept_away = dict.fromkeys(("GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "GITEA_TOKEN", "FORGEJO_TOKEN"), "forge")
+        kept_away.update(MAX_THINKING_TOKENS="9", CLAUDE_CODE_DISABLE_THINKING="1", CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING="1", CLAUDE_CODE_EFFORT_LEVEL="low")
+        self.assertEqual(self.seen(kept_away), {})
+        self.assertEqual(self.seen(None, own=kept_away), {})
+        fallback = dict.fromkeys(claude.FIXED, "0")
+        self.assertEqual(self.seen(fallback, own=fallback), {}, "and nobody can let another model step in: seen() looks at the values")
+
+    def test_its_settings_do_not_say_where_the_program_and_they_themselves_are(self):
+        _, spec = self.spec(own={"PATH": "/else", "HOME": "/else", "CLAUDE_CONFIG_DIR": "/else"})
+        self.assertNotIn("/else", (spec.env["PATH"], spec.env["HOME"], spec.env["CLAUDE_CONFIG_DIR"]))
+
+    def test_settings_that_nobody_can_read_stop_it(self):
+        self.put("home/.claude/settings.json", "{")
+        self.assertRaisesCode("config_invalid", self.spec)
 
 
-class Fake(Launch):
+class Fake(TempCase):
     """What a claude says about itself."""
 
     def fake(self, **scenario):
@@ -1021,11 +1117,10 @@ class Fake(Launch):
         scope = environment(PATH=folder + os.pathsep + os.environ["PATH"])
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
-        return self.routed("signed-in")
 
     def test_the_account_stays_unnamed(self):
-        settings, routing = self.fake()
-        found = ClaudeBackend().probe(settings, routing, self.tmp)
+        self.fake()
+        found = ClaudeBackend().probe(self.tmp)
         self.assertEqual((found.version, found.facts), ("2.1.358", {
             "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}))
 
@@ -1036,43 +1131,44 @@ class Fake(Launch):
         self.put("view/diffs/0001.patch", "x\n" * 10)
         request = RunRequest("the prompt", view, schema.load("report.schema.json"), None, None, None)
         for is_announced, codes in ((True, []), (False, ["isolation_violation"])):
-            settings, routing = self.fake(session_id=NAMED, spill={"folder": LAID, "announced": is_announced})
-            spec = ClaudeBackend().launch(request, settings, routing)
+            self.fake(session_id=NAMED, spill={"folder": LAID, "announced": is_announced})
+            spec = ClaudeBackend().launch(request)
             done = subprocess.run(spec.argv, cwd=spec.cwd, env=spec.env, input=spec.stdin, stdout=subprocess.PIPE, check=True)
             self.assertEqual(os.listdir(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", claude._slug(view))), [], "it is gone")
             found = ClaudeBackend().read(done.stdout.splitlines(True), ViewIndex(view, TOKEN, (change(),)), request)
             self.assertEqual([code for code, _ in found.problems], codes, is_announced)
             self.assertEqual(found.reads, [{"path": "diffs/0001.patch", "ranges": [[1, 10]]}])
 
-    def test_who_is_not_signed_in_with_anthropic(self):
+    def test_how_it_signs_in_stops_nothing(self):
+        """A cloud or a gateway needs no login with Anthropic. Whether it may work shows when it does."""
         for auth in ({"loggedIn": False}, {"apiProvider": "bedrock"}, {"loggedIn": "yes"}):
-            settings, routing = self.fake(auth=auth)
-            self.assertRaisesCode("auth_required", ClaudeBackend().probe, settings, routing, self.tmp)
+            self.fake(auth=auth)
+            found = ClaudeBackend().probe(self.tmp)
+            self.assertEqual({key: found.facts[key] for key in auth}, auth)
 
     def test_no_claude(self):
-        settings, routing = self.routed("signed-in")
-        with environment(PATH="/usr/bin:/bin"):
-            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, settings, routing, self.tmp)
+        with environment(PATH=self.no_agents_path()):
+            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, self.tmp)
             self.put("bin/claude", "#!/bin/sh\nexit 1\n", 0o755)
         with environment(PATH=os.path.join(self.tmp, "bin")):
-            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, settings, routing, self.tmp)
+            self.assertRaisesCode("backend_missing", ClaudeBackend().probe, self.tmp)
 
     def test_the_quota(self):
-        _, routing = self.fake()
-        self.assertEqual(ClaudeBackend().usage(routing, self.tmp), {"five_hour": 12, "seven_day": 38})
-        _, routing = self.fake(usage={"pad": "z" * (3 * 2**20), "rate_limits": {"five_hour": {"used_percentage": 7.5}}})
-        self.assertEqual(ClaudeBackend().usage(routing, self.tmp), {"five_hour": 7.5})
+        self.fake()
+        self.assertEqual(ClaudeBackend().usage(self.tmp), {"five_hour": 12, "seven_day": 38})
+        self.fake(usage={"pad": "z" * (3 * 2**20), "rate_limits": {"five_hour": {"used_percentage": 7.5}}})
+        self.assertEqual(ClaudeBackend().usage(self.tmp), {"five_hour": 7.5})
 
     def test_a_quota_in_another_form(self):
         for usage in ({}, {"rate_limits": []}, {"five_hour": 12}, {"rate_limits": {"five_hour": {"utilization": "12"}}}, [1]):
-            _, routing = self.fake(usage=usage)
-            self.assertRaisesCode("api_error", ClaudeBackend().usage, routing, self.tmp)
+            self.fake(usage=usage)
+            self.assertRaisesCode("api_error", ClaudeBackend().usage, self.tmp)
 
     def test_no_answer_at_all(self):
         for name in ("initialize", "get_usage"):
-            _, routing = self.fake(silent=name)
+            self.fake(silent=name)
             with mock.patch.object(claude, "USAGE_SECONDS", 1.0), mock.patch.object(proc, "GRACE", [(2, 1.0), (9, 5.0)]):
-                self.assertRaisesCode("api_error", ClaudeBackend().usage, routing, self.tmp)
+                self.assertRaisesCode("api_error", ClaudeBackend().usage, self.tmp)
 
 
 if __name__ == "__main__":

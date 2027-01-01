@@ -4,7 +4,9 @@ import unittest
 from _support import History, RepoCase, subject
 
 from ahoo_swarm.policy import Lineage, Situation
-from ahoo_swarm.risk import MAX_ALLOWED, Change, broad_contract, diff_risk_floor, glob_regex, is_prod_rule, is_production, is_ruled
+from ahoo_swarm.risk import (
+    MAX_ALLOWED, Change, broad_contract, diff_risk_floor, glob_regex, is_picture, is_picture_path, is_prod_rule, is_production, is_prose, is_ruled,
+)
 
 
 def change(path, added=1, deleted=0, status="M", old="100644", new="100644", binary=False):
@@ -26,8 +28,9 @@ class Rules(unittest.TestCase):
             "build": (["package.json", "web/package.json", "Makefile", "build.gradle.kts", "Dockerfile.prod", "compose.yaml", "setup.py", "setup.cfg",
                        "CMakeLists.txt", "build.rs", "build.sbt", "Gemfile", "composer.json", "src/App.csproj",
                        "gradle/wrapper/gradle-wrapper.properties", ".npmrc", ".yarnrc.yml", "pom.xml", "go.mod",
-                       "requirements.txt", "requirements-dev.txt", "backend/requirements.prod.txt"],
-                      ["package.ts", "src/makefile.py", "packages.json", "my-setup.py", "docs/notes.txt"]),
+                       "requirements.txt", "requirements-dev.txt", "backend/requirements.prod.txt",
+                       "pyproject.toml", "Cargo.toml", "GNUmakefile", "pytest.ini", ".pytest.ini", "tox.ini"],
+                      ["package.ts", "src/makefile.py", "packages.json", "my-setup.py", "docs/notes.txt", "src/pytest.py", "detox.ini"]),
             "deps_lock": (["yarn.lock", "Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "gradle.lockfile"],
                           ["src/lockfile.ts", "go.summary"]),
             "infra": (["main.tf", "env/prod.tfvars", "k8s/app.yaml", "deploy/helm/values.yaml"], ["src/tf.py", "k8s.md"]),
@@ -57,6 +60,38 @@ class Rules(unittest.TestCase):
         # What is risky for another reason is no matter of a rule: its words, the name of its settings, or what the repository says.
         for path in ("docs/a.md", "README.md", "src/a.py", "test/a.py", "src/auth.ts", "config/security.yml", "logo.png", "skills/a/notes.md"):
             self.assertFalse(is_ruled(path), path)
+        # What the repository says counts only for whoever asks with its globs, in letters of either size.
+        for path, named in (("AGENTS.md", True), ("docs/API/a.md", True), ("docs/a.md", False), ("pkg/AGENTS.md", False), ("skills/a/SKILL.md", True)):
+            self.assertEqual(is_ruled(path, ("agents.md", "docs/api/**")), named, path)
+
+    def test_what_only_people_read(self):
+        for path in ("README.md", "docs/a.md", "docs/a.rst", "NOTES.TXT", "docs/a.adoc", "test/notes.md", "skills/a/notes.md"):
+            self.assertTrue(is_prose(path), path)
+        for path in ("AGENTS.md", "pkg/CLAUDE.md", "GEMINI.md", "skills/a/SKILL.md", "rules/a/b.md", "agents/critic.md", "skills/a/prompts/x.md", "prompts/x.md",
+                     "requirements.txt", "requirements-dev.txt", "docs/page.mdx", "docs/a.svg", "docs/a.png", "src/a.py", "docs/a.html", "LICENSE"):
+            self.assertFalse(is_prose(path), path)
+
+    def test_a_picture_is_what_its_name_says_and_nothing_depends_on_it(self):
+        begins = {"png": b"\x89PNG\r\n\x1a\n", "jpg": b"\xff\xd8\xff", "jpeg": b"\xff\xd8\xff", "gif": b"GIF89a", "webp": b"RIFF\n\0\0\0WEBP",
+                  "ico": b"\0\0\1\0", "woff": b"wOFF", "woff2": b"wOF2"}
+        for extension, data in begins.items():
+            self.assertTrue(is_picture("assets/a." + extension, data + b"\0\0"), extension)
+            self.assertTrue(is_picture("assets/A." + extension.upper(), data), extension)
+            self.assertFalse(is_picture("assets/a." + extension, b"\x7fELF\2\1\1\0" + data), extension)
+            self.assertFalse(is_picture("assets/a." + extension, data[:2]), extension)
+        png = begins["png"]
+        for path in ("a", "a.svg", "a.jpg", "a.py", "src/__snapshots__/a.png", "src/__image_snapshots__/login-1-snap.png", "__screenshots__/a.png",
+                     "e.spec.ts-snapshots/a.png", "e.spec.ts-screenshots/a.png", "snapshots/login.png", "screenshots/login.png", "__fixtures__/login.png",
+                     "MyAppTests/ReferenceImages_64/LoginTests/testLogin@2x.png", "app/src/androidTest/assets/golden/login.png", "ui/baselines/home.png",
+                     "tests/a.png", "fixtures/a.png", "k8s/a.png", ".claude-plugin/logo.png"):
+            self.assertFalse(is_picture(path, png), path)
+
+    def test_a_picture_in_the_tests_of_an_app(self):
+        """Xcode names them AppTests and AppUITests, so before the word there may be a small letter or an abbreviation."""
+        for path in ("MyAppUITests/Resources/expected.png", "UITests/expected.png", "ios/MyAppUITests/expected.png", "AppTests/expected.png", "AppTest/a.png"):
+            self.assertFalse(is_picture_path(path), path)
+        for path in ("contests/banner.png", "assets/latests/banner.png", "assets/UITests.png"):
+            self.assertTrue(is_picture_path(path), path)
 
     def test_modes_and_what_is_no_text(self):
         self.assertEqual(reasons(change("a", old="100644", new="120000", status="T")), {"special_mode"})

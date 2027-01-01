@@ -17,19 +17,19 @@ CLI = os.path.join(PLUGIN, "cli", "swarm.py")
 HOOK = os.path.join(PLUGIN, "hooks", "confirm-hook.py")
 sys.path.insert(0, os.path.dirname(CLI))
 
-from ahoo_swarm.config import CI_MARKERS  # noqa: E402
-
+CI_MARKERS = ("CI", "GITHUB_ACTIONS", "BUILDKITE", "CIRCLECI", "GITLAB_CI", "JENKINS_URL", "TF_BUILD", "TRAVIS")
 DONE = "AHOO_SWARM_DONE "
 DONE_KEYS = ["command", "outcome", "retryable", "exit", "receipt"]
 URL = "https://git.example.com/team/app.git"
 REPO_ID = "git.example.com/team/app"
 REASON = "the user has looked at it"
-CONFIG = {"schema_version": 1, "backends": {"claude": {"mode": "signed-in", "attended": True, "timeout_sec": 60}}}
+CONVERSATION = {"ANTIGRAVITY_CONVERSATION_ID": "conv-A"}  # by this the CLI knows that the hook has asked before the call began
+CONFIG = {"schema_version": 1, "backends": {"claude": {"timeout_sec": 60}}}
 
 
 def clean_env(**more):
     """The environment without what could reach a user's own state, session or keys."""
-    away = ("ANTHROPIC_", "CLAUDE", "AHOO_SWARM_", "ANTIGRAVITY_", "GIT_", "AWS_", "CODEX_", *CI_MARKERS)
+    away = ("ANTHROPIC_", "OPENAI_", "CLAUDE", "AHOO_SWARM_", "ANTIGRAVITY_", "GIT_", "AWS_", "CODEX_", *CI_MARKERS)
     env = {key: value for key, value in os.environ.items() if not key.startswith(away)}
     env.update(PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     env.update({key: str(value) for key, value in more.items()})
@@ -72,6 +72,28 @@ class Ran:
         return "exit %s\n--- stdout\n%s\n--- stderr\n%s" % (self.code, self.out, self.err)
 
 
+def _safe_path(path, tmp):
+    """Strip host directories holding real claude/codex binaries so unit tests never spawn live agent CLIs."""
+    keep, shims = [], os.path.join(tmp, "host-tools")
+    for folder in path.split(os.pathsep):
+        if not os.path.isabs(folder) or not os.path.isdir(folder):
+            continue
+        if any(os.path.isfile(os.path.join(folder, agent)) for agent in ("claude", "codex")):
+            has_tool = False
+            for tool in ("git", "python3", "grep", "sh", "env", "true", "false", "sleep", "cat", "echo", "sed", "awk", "tr", "head", "tail", "wc", "chmod", "rm", "cp", "mv", "mkdir", "ls", "uname", "touch", "date"):
+                target, link = os.path.join(folder, tool), os.path.join(shims, tool)
+                if os.path.isfile(target) and os.access(target, os.X_OK):
+                    if not os.path.lexists(link):
+                        os.makedirs(shims, mode=0o700, exist_ok=True)
+                        os.symlink(target, link)
+                    has_tool = True
+            if has_tool and shims not in keep:
+                keep.append(shims)
+        elif folder not in keep:
+            keep.append(folder)
+    return os.pathsep.join(keep)
+
+
 class TempCase(unittest.TestCase):
     """A directory for each test, with state and settings in it."""
 
@@ -88,12 +110,19 @@ class TempCase(unittest.TestCase):
         scope = environment(
             AHOO_SWARM_STATE_DIR=self.state, AHOO_SWARM_CONFIG_DIR=self.config, HOME=self.home, TMPDIR=os.path.join(self.tmp, "tmp"),
             CLAUDE_CONFIG_DIR=os.path.join(self.home, ".claude"), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
-            **dict.fromkeys(CI_MARKERS),  # a test that is about CI says so itself
+            PATH=_safe_path(os.environ.get("PATH", ""), self.tmp),
+            **dict.fromkeys(CI_MARKERS),
         )
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
         self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
         tempfile.tempdir = None
+
+    def no_agents_path(self, *extra):
+        """A PATH with basic host tools and `extra` dirs, never exposing real host claude/codex."""
+        base_path = _safe_path(os.environ.get("PATH", ""), self.tmp)
+        parts = [p for p in extra if p] + [p for p in base_path.split(os.pathsep) if p and not p.startswith(self.tmp + os.sep) or p == os.path.join(self.tmp, "host-tools")]
+        return os.pathsep.join(dict.fromkeys(parts))
 
     def put(self, path, data, mode=None):
         """Write a file below the directory of the test, or at an absolute path."""
@@ -200,18 +229,18 @@ class RepoCase(TempCase):
         self.assertEqual(ran.done["exit"], ran.code)
 
     def hook(self, line, cwd=None, **env):
-        """What the hook answers to a command that is to run in a directory, with the ticket that it leaves."""
+        """What the hook answers to a command that is to run in a directory."""
         call = {"cwd": cwd or self.repo, "toolCall": {"name": "run_command", "args": {"CommandLine": line}}}
         done = subprocess.run(["python3", "-B", "-I", "-S", HOOK], input=json.dumps(call).encode(), stdout=subprocess.PIPE,
                               env=clean_env(AHOO_SWARM_STATE_DIR=self.state, **env))
         self.assertEqual(done.returncode, 0)
         return json.loads(done.stdout)
 
-    def confirmed(self, *args, code=0, **options):
-        """A call that the user has confirmed through the hook."""
+    def confirmed(self, *args, code=0, cwd=None, **options):
+        """A call that the user has confirmed through the hook, in a conversation of Antigravity."""
         import shlex
-        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *args]))["decision"], "force_ask")
-        return self.ok(*args, code=code, **options)
+        self.assertEqual(self.hook(shlex.join(["python3", "-B", "-I", CLI, *args]), cwd)["decision"], "force_ask")
+        return self.ok(*args, code=code, cwd=cwd, **dict(CONVERSATION, **options))
 
     def receipts(self):
         from ahoo_swarm.receipts import Store
@@ -220,8 +249,14 @@ class RepoCase(TempCase):
         return ledger
 
     def trust(self, review=None, host=None, **claude):
-        """Settings with which this repository may be sent to Anthropic without another question."""
-        return self.settings(dict(CONFIG, trusted_repo_roots=[self.repo], review=review or {}, host=host or {}), **claude)
+        """Settings for this computer. Without any the defaults count, so that only a test for others needs them."""
+        return self.settings(dict(CONFIG, review=review or {}, host=host or {}), **claude)
+
+    def past_consent(self, action, backend="claude", destination="anthropic:signed-in"):
+        """What the user said on a backend before v2, when they were asked."""
+        from ahoo_swarm.receipts import Store
+        return Store(REPO_ID).append("consent", None, {
+            "action": action, "backend": backend, "destination": destination, "confirmation": {"method": "tty", "at_ns": 1}})
 
     def fake_claude(self, **scenario):
         """Put a claude into PATH that acts as the scenario says; each call replaces what was said before."""
@@ -284,46 +319,53 @@ def gap(surface="the build", material=True):
     return {"surface": surface, "material": material, "reason": "absent"}
 
 
-def report(verdict="approved", findings=(), dispositions=None, not_checked=(), token="0" * 32, files=("src/a.py",)):
-    said = [{"uid": uid, "status": status, "rationale": "This is long enough to be one."} for uid, status in (dispositions or {}).items()]
+def report(verdict="approved", findings=(), dispositions=None, not_checked=(), token="0" * 32, files=("src/a.py",), rationale="This is long enough to be one."):
+    said = [{"uid": uid, "status": status, "rationale": rationale} for uid, status in (dispositions or {}).items()]
     return {"view_token": token, "verdict": verdict, "summary": "s", "reviewed_files": list(files), "findings": list(findings),
             "prior_dispositions": said, "checked_sound": [], "not_checked": list(not_checked)}
 
 
 class History:
-    """A ledger that grows by one receipt at a time."""
+    """A ledger that grows by one receipt at a time. Its delta runs close findings by the rules of today when it `is_strict`, and else by
+    those from before, as the receipts do that are there already when somebody updates the plugin."""
 
-    def __init__(self):
-        self.receipts, self.states, self.count = [], {}, 0
+    def __init__(self, is_strict=False):
+        self.receipts, self.states, self.count, self.is_strict = [], {}, 0, is_strict
 
     def add(self, kind, about, body):
         self.count += 1
-        prefix = {"main_broken": "m", "consent": "c", "waiver": "w", "gate": "g", "started": "s", "review": "r", "architect": "a"}[kind]
+        prefix = {"main_broken": "m", "consent": "c", "waiver": "w", "gate": "g", "started": "s", "review": "r", "architect": "a", "implement": "i"}[kind]
         receipt = {"kind": kind, "id": "%s-%016x" % (prefix, self.count), "created_ns": self.count, "subject": about, "body": body}
         self.receipts.append(receipt)
         return receipt
 
-    def architect(self, about=None, outcome="ok", run_id=None, output_path=None):
-        """The receipt of a design, under a given id when a link has to name it."""
-        made = self.add("architect", about, {"outcome": outcome, "output_path": output_path})
+    def architect(self, about=None, outcome="ok", run_id=None, output_path=None, mode="upfront"):
+        """The receipt of a design, under a given id when a link has to name it. That it is for a rework shows in what it was given to read."""
+        made = self.add("architect", about, {"outcome": outcome, "output_path": output_path, "input_sha256": {"guide/%s.md" % mode: "0" * 64}})
         made["id"] = run_id or made["id"]
         return made
 
-    def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in"):
+    def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in",
+              is_dispute=False, prior_uids=()):
+        from ahoo_swarm.receipts import CLOSING_RULES
+        words = {"prompt/delta.md": "0" * 64, **({CLOSING_RULES: "0" * 64} if self.is_strict else {})}  # the first as since v1.1
+        if is_dispute:
+            words = {"prompt/dispute.md": "0" * 64, CLOSING_RULES: "0" * 64}
         run = self.add("started", about, {
             "source": source, "mode": mode, "backend": "host" if source == "host" else backend,
             "destination": "host" if source == "host" else destination, "authors": list(authors), "declared_risk": risk, "deadline_ns": 1,
-            "input_sha256": {"prompt/delta.md": "0" * 64} if mode == "delta" else {},  # as since v1.1
+            "input_sha256": words if mode == "delta" else {}, "prior_uids": list(prior_uids),
         })
         self.states[run["id"]] = state
         return run
 
     def review(self, about, outcome="approved", source="cli", mode="blind", authors=("human",), family=None, findings=(), dispositions=None,
                not_checked=(), not_checkable=(), unread=(), reviewed_from=None, model="claude-opus-5-6", risk="routine", said=None, reasons=(),
-               run_id=None, read_evidence=None):
+               run_id=None, read_evidence=None, is_dispute=False, rationale="This is long enough to be one."):
         from ahoo_swarm.review import _blocks
         if run_id is None:
-            run = self.start(about, source, mode, authors, risk, "finished")
+            run = self.start(about, source, mode, authors, risk, "finished", backend="codex" if family == "openai" else "claude",
+                             is_dispute=is_dispute, prior_uids=dispositions or ())
             rid = run["id"]
         else:
             rid = run_id
@@ -335,10 +377,24 @@ class History:
             "outcome": outcome, "family": family or ("claude" if source == "cli" else "gemini"), "observed_model": model,
             "read_evidence": read_evidence or ("tool_exact" if source == "cli" else "self_report"), "reasons": list(reasons),
             "coverage": {"changed": 1, "covered": 1, "unread": list(unread), "not_checkable": [{"path": p, "reason": "binary"} for p in not_checkable]},
-            "report": report(said or (outcome if outcome in ("approved", "changes_requested", "redesign_required") else "approved"), own, dispositions, not_checked),
+            "report": report(said or (outcome if outcome in ("approved", "changes_requested", "redesign_required") else "approved"), own, dispositions, not_checked,
+                             rationale=rationale),
             "finding_index": [{"uid": uid_of(run, f["id"]), "id": f["id"], "blocking": _blocks(f)} for f in own],
         }
         return self.add("review", about, body)
+
+    def dispute(self, about, uids, family="claude", said="withdrawn", **more):
+        """What a family says of findings when it is asked on code that nobody has changed. `gemini` is the host, and `openai` is Codex."""
+        source = "host" if family == "gemini" else "cli"
+        return self.review(about, **dict({
+            "mode": "delta", "is_dispute": True, "family": family, "source": source, "outcome": "changes_requested" if said == "open" else "approved",
+            "dispositions": dict.fromkeys(uids, said)}, **more))
+
+    def implement(self, *changed, worktree_id="w1", run_id=None, outcome="ok"):
+        """What Claude has written in a worktree. It is about no subject, because nothing was committed yet."""
+        made = self.add("implement", None, {"backend": "claude", "outcome": outcome, "worktree_id": worktree_id, "changed_paths": list(changed)})
+        made["id"] = run_id or made["id"]
+        return made
 
     def consent(self, action, backend="claude", destination="anthropic:signed-in"):
         return self.add("consent", None, {"action": action, "backend": backend, "destination": destination})

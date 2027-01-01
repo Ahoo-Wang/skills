@@ -14,9 +14,9 @@ import time
 import unicodedata
 from typing import NamedTuple
 
-from ahoo_swarm import base, gitio
+from ahoo_swarm import base, gitio, leak, risk
 from ahoo_swarm.backends import ViewChange, ViewIndex
-from ahoo_swarm.base import SwarmError, parse_json, private_dir
+from ahoo_swarm.base import SwarmError, parse_json, private_dir, say
 
 MARKER = ".ahoo-swarm-view"
 MAX_CHANGED = 2000
@@ -27,8 +27,9 @@ MAX_NAMED = 200_000  # bytes of paths in one call of git
 SPARE = 256 * 1024 * 1024
 STALE_SECONDS = 3600
 LISTED = 200  # unchanged files that index.json names as not checkable
+SHOWN_HITS = 50
 LFS = b"version https://git-lfs.github.com/spec/"
-EXECUTABLE, LINK, MODULE = "100755", "120000", "160000"
+REGULAR, EXECUTABLE, LINK, MODULE = "100644", "100755", "120000", "160000"
 # What Git takes out of a name before it compares it with .git, because HFS+ does.
 IGNORABLE = frozenset(map(chr, (*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF)))
 FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -40,6 +41,7 @@ class Side(NamedTuple):
     data: bytes | None  # None when it is not in the snapshot
     reason: str | None  # why nobody can check it
     target: str | int | None = None  # where a link leads, or how many bytes that takes when it is too long to be shown
+    is_picture: bool = False  # an image or a font that nobody has to read
 
 
 ABSENT = Side(None, None)
@@ -84,15 +86,19 @@ def _path_reason(path: str, collisions: set, root: str) -> str | None:
     return None
 
 
-def _content(mode: str, oid: str, size: int | None, blobs: gitio.Blobs) -> Side:
+def _content(entry: gitio.TreeEntry, blobs: gitio.Blobs, check_picture: bool = True) -> Side:
+    mode, oid, size = entry.mode, entry.oid, entry.size
     if mode == MODULE:
         return Side(None, "submodule")
     if mode == LINK:
         # The first part of a longer one could end within a secret, and no rule finds a half.
         return Side(None, "symlink", size if size is None or size > MAX_TARGET else gitio.text(blobs.read(oid)))
     if size is None or size > MAX_FILE:
-        return Side(None, "too_large")
+        is_pic = check_picture and size is not None and mode == REGULAR and risk.is_picture_path(entry.path) and risk.is_picture(entry.path, blobs.read(oid, 16))
+        return Side(None, "too_large", None, is_pic)
     data = blobs.read(oid)
+    if mode == REGULAR and risk.is_picture(entry.path, data[:16]):
+        return Side(None, "binary", None, True)
     if b"\0" in data[:8000]:
         return Side(None, "binary")
     return Side(data, "lfs" if data.startswith(LFS) else None)
@@ -167,7 +173,36 @@ def _reason_of(new: Side, old: Side, patch: bytes) -> str | None:
         return new.reason or old.reason
     if len(patch) > MAX_PATCH:
         return "too_large"
-    return "overlong_line" if any(len(line) > MAX_LINE for line in patch.split(b"\n")) else None
+    return "overlong_line" if _adds_long_line(patch) else None
+
+
+def _adds_long_line(patch: bytes) -> bool:
+    """Whether the change adds a line of more characters than a reader gets to see. One that only stands around it, or that the change
+    takes away, was there before, and a header is no line of the file."""
+    is_in_hunk = False
+    for line in patch.split(b"\n"):
+        if line.startswith((b"@@", b"diff --git ")):  # a line of the file has a sign before it
+            is_in_hunk = line.startswith(b"@@")
+        elif is_in_hunk and line.startswith(b"+") and len(line) > MAX_LINE:  # no more characters than bytes
+            if len(line[1:].rstrip(b"\r").decode("utf-8", "replace")) > MAX_LINE:
+                return True
+    return False
+
+
+def _is_material(change: gitio.RawChange, reason: str | None, new: Side, old: Side) -> bool:
+    """Whether an approval says nothing about a change for this reason. It does all the same about a file that is gone, a long line of
+    prose, and an image or a font that is one on each side that there is."""
+    if reason and (change.status == "D" or (reason == "overlong_line" and risk.is_prose(change.path))):
+        return False
+    return reason not in ("binary", "too_large") or not all(side.is_picture for side in (new, old) if side is not ABSENT)
+
+
+def _index_text(head: dict, changed: list, gaps: list) -> bytes:
+    """index.json with a line for every file, so that it can be read in parts."""
+    def lines(rows):
+        return "[" + ",".join("\n  " + json.dumps(row, ensure_ascii=True) for row in rows) + "]"
+
+    return (json.dumps(head)[:-1] + ',\n "changed": %s,\n "not_checkable": %s}\n' % (lines(changed), lines(gaps))).encode("ascii")
 
 
 class Exporter:
@@ -205,7 +240,7 @@ class Exporter:
 
     def _put(self, folder: str, entry: gitio.TreeEntry, blobs, collisions: set) -> Side:
         """Write one side of a file, unless its path or its content stand against it."""
-        side = _content(entry.mode, entry.oid, entry.size, blobs)
+        side = _content(entry, blobs, check_picture=entry.path in self.changed)
         reason = _path_reason(entry.path, collisions, os.path.join(self.root, folder))
         if reason:
             return Side(None, reason, side.target)
@@ -260,27 +295,22 @@ class Exporter:
                 self._write(name, patch)
             found.append((ViewChange(
                 change.path, change.status, name if has_patch else None, _count(patch) if has_patch else 0,
-                _count(new.data), _count(old.data), reason, _has_mode_to_see(change),
+                _count(new.data), _count(old.data), reason, _has_mode_to_see(change), _is_material(change, reason, new, old),
             ), new.target or old.target))
         return found
 
     def _index(self, token: str, changes: list, inputs: list) -> bytes:
-        """index.json with a line for every file, so that it can be read in parts."""
-        def lines(rows):
-            return "[" + ",".join("\n  " + json.dumps(row, ensure_ascii=True) for row in rows) + "]"
-
         def gap(path, reason, material, target):
             shown = {"target_bytes" if isinstance(target, int) else "target": target} if target else {}
             return dict({"path": path, "reason": reason, "material": material}, **shown)
 
         keys = ("path", "status", "mode_changed", "patch", "patch_lines", "head_lines", "base_lines")
         rows = [{key: getattr(change, key) for key in keys} for change, _ in changes]
-        blocked = [gap(change.path, change.reason, True, target) for change, target in changes if change.reason]
+        blocked = [gap(change.path, change.reason, change.material, target) for change, target in changes if change.reason]
         blocked += [gap(path, side.reason, False, side.target) for path, side in self.unchanged[:LISTED]]
         head = {"view_token": token, "base": self.subject.base, "head": self.subject.head, "inputs": inputs,
                 "not_checkable_not_listed": max(0, len(self.unchanged) - LISTED)}
-        text = json.dumps(head)[:-1] + ',\n "changed": %s,\n "not_checkable": %s}\n' % (lines(rows), lines(blocked))
-        return text.encode("ascii")
+        return _index_text(head, rows, blocked)
 
     def export(self, run_id: str, limits: dict, inputs: dict, prior: list) -> ViewIndex:
         """`inputs` are {name: bytes} for inputs/, `prior` the findings that a delta run has to settle."""
@@ -313,9 +343,10 @@ def load_index(root: str) -> ViewIndex:
     try:
         with open(os.path.join(root, "index.json"), "rb") as handle:
             index = parse_json(handle.read())
-        reasons = {gap["path"]: gap["reason"] for gap in index["not_checkable"] if gap["material"]}
-        changed = tuple(ViewChange(reason=reasons.get(row["path"]), **row) for row in index["changed"])
-        return ViewIndex(root, index["view_token"], changed)
+        # What is not material keeps its reason too: else a picture that nobody can read would count as a file that was not read.
+        gaps = {gap["path"]: (gap["reason"], gap["material"]) for gap in index["not_checkable"]}
+        found = [(row, *gaps.get(row["path"], (None, True))) for row in index["changed"]]
+        return ViewIndex(root, index["view_token"], tuple(ViewChange(reason=reason, material=material, **row) for row, reason, material in found))
     except (OSError, ValueError, KeyError, TypeError):
         raise SwarmError("usage", "the snapshot in %s is gone or was changed; export it again" % root)
 
@@ -334,6 +365,111 @@ def scannable(root: str):
             if top != "diffs" and (top, rest) not in ((MARKER, ""), ("index.json", "")):
                 with open(path, "rb") as handle:
                     yield rest if top in ("files", "base") else os.path.join(top, rest).rstrip("/"), handle.read()
+
+
+def _withhold(root: str, paths: list) -> None:
+    """Take unchanged files out of a snapshot again. All that index.json still says of one is that it was there: not where a link leads."""
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(root, "files", path))
+    name = os.path.join(root, "index.json")
+    with open(name, "rb") as handle:
+        index = parse_json(handle.read())
+    gaps = [gap for gap in index.pop("not_checkable") if gap["path"] not in set(paths)]
+    text = _index_text(index, index.pop("changed"), gaps + [{"path": path, "reason": "withheld", "material": False} for path in paths])
+    with open(name, "wb") as handle:
+        handle.write(text)
+
+
+def _report_leaks(left: list, extra_paths: list, values: set) -> None:
+    for hit in left[:SHOWN_HITS]:
+        say("ahoo-swarm: secret: " + hit.shown(values))
+    for path in extra_paths[:max(0, SHOWN_HITS - len(left))]:
+        shown = "<redacted>" if any(v in path for v in values) else path
+        say("ahoo-swarm: secret: recognized_secret %s:0 (matches a secret detected elsewhere in the snapshot)" % shown)
+    total = len(left) + len(extra_paths)
+    raise SwarmError("pre_disclosure_secret", "%d secrets are in the snapshot, so nothing was sent. Take them out, or put the "
+                     "fingerprint of a false alarm into %s" % (total, os.path.join(base.config_dir(), "leak-allowlist.txt")))
+
+
+SPECIFIC_RULES = frozenset((
+    "aws_access_key_id", "aws_secret_key", "github_token", "gitlab_token", "gitea_token",
+    "anthropic_key", "openai_key", "stripe_key", "slack_token", "jwt", "pem_private_key", "gcp_service_account",
+))
+CHAR_CLASSES = (re.compile(r"[a-z]"), re.compile(r"[A-Z]"), re.compile(r"[0-9]"), re.compile(r"[^A-Za-z0-9]"))
+
+
+def _is_specific_secret(hit, least: int = 12) -> bool:
+    """Whether a recognized secret value, of `least` characters, is specific enough to cross-check across unrelated files and paths."""
+    if hit.rule == "sensitive_filename":
+        return False
+    return hit.rule in SPECIFIC_RULES or (len(hit.value) >= least and sum(bool(p.search(hit.value)) for p in CHAR_CLASSES) >= 2)
+
+
+def _marks_of(root: str, hit) -> set:
+    """By what a shorter value is known again: itself when it is no mere word, and its line of a .properties, which no rule finds elsewhere."""
+    marks = {hit.value} if _is_specific_secret(hit, 8) else set()
+    if hit.rule == "gradle_credential" and hit.line:
+        with contextlib.suppress(OSError), open(os.path.join(root, "files", hit.path), "rb") as handle:
+            marks.update(re.findall(r"\A\s*([^=:]*[=:]\s*\S+)", gitio.text(handle.read().split(b"\n")[hit.line - 1])))
+    return marks
+
+
+def _copied(root: str, hits: list, loose: set, changed: set) -> tuple:
+    """(hits in `loose` files whose value is not specific and leaves all the same, the inputs and changed files that have a mark of one in
+    their text or name). Elsewhere nobody looks for these, and a mere word such as postgres is no mark."""
+    marks = [(hit, mark, mark.encode("utf-8", "surrogateescape")) for hit in hits
+             if hit.path in loose and not _is_specific_secret(hit) for mark in _marks_of(root, hit)]
+    found = {(hit, path) for path in changed for hit, mark, _ in marks if mark in path}
+    for path, data in scannable(root) if marks else ():
+        found.update((hit, path) for hit, mark, raw in marks if path not in loose and (mark in path or raw in data))
+    return {hit for hit, _ in found}, {path for _, path in found}
+
+
+def _extra_secret_paths(root: str, names: list, values: set) -> tuple:
+    """(all exported/repo paths carrying a specific secret, scannable paths whose bytes carry a specific secret)."""
+    raw_values = [v.encode("utf-8", "surrogateescape") for v in values if v]
+    if not raw_values:
+        return set(), set()
+    leaked_names = {p for p in names if any(v in p for v in values)}
+    extra = set()
+    for p, data in scannable(root):
+        if any(v in p for v in values):
+            leaked_names.add(p)
+        if any(rv in data for rv in raw_values):
+            extra.add(p)
+    return leaked_names, extra
+
+
+def _telling_paths(hits: list, values: set, leaked_names: set) -> set:
+    return {hit.path for hit in hits if (not hit.line and hit.rule != "sensitive_filename") or any(v in hit.path for v in values)} | leaked_names
+
+
+def screen(root: str, names: list, changed: set) -> None:
+    """Refuse a snapshot with which a secret would leave, by its files, by the names of the tree, and by all that goes along. A file that
+    did not change is only left out: a review does not have to wait until a repository is clean. Any specific recognized secret value that
+    still appears in a filename (including attachments), changed file, or input stops the run and prints the originating fingerprint. So does
+    a shorter one that was copied into an input or a changed file."""
+    hits = leak.scan(scannable(root), names)
+    values = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
+    specific = {hit.value for hit in hits if _is_specific_secret(hit)}
+    loose = set(names) - changed - {name for name in names if os.path.lexists(os.path.join(root, name))}  # what can be left out
+    leaked_names, extra = _extra_secret_paths(root, names, specific)
+    copied, places = _copied(root, hits, loose, changed)
+    telling = _telling_paths(hits, values, leaked_names)
+    held = sorted((({hit.path for hit in hits} | extra) & loose) - telling)
+    if held:
+        _withhold(root, held)
+        say("ahoo-swarm: note: %d file(s) that did not change look like a secret and stay out of the snapshot: %s%s" % (
+            len(held), ", ".join(held[:5]), ", ..." if len(held) > 5 else ""))
+    held_set = set(held)
+    left = [hit for hit in hits if hit.path not in held_set or hit in copied]
+    extra_paths = sorted(((extra - held_set) | leaked_names | places) - {hit.path for hit in left})
+    if extra_paths:
+        seen = set(left)
+        left += [hit for hit in hits if hit not in seen and hit.value in specific]
+    if left or extra_paths:
+        _report_leaks(left, extra_paths, values)
 
 
 def views_dir() -> str:

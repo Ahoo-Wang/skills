@@ -1,160 +1,54 @@
 from __future__ import annotations
-# What only the user decides: to let a hold go, and to let code leave this computer. This keeps an agent from doing it by
-# mistake. Whoever works as the same user can get around it, so the last word is with the server that takes the push.
+# What only the user decides: to let a hold go. This keeps an agent from doing it by mistake. Whoever works as the same user can
+# get around it, so the last word is with the server that takes the push.
 
-import contextlib
 import os
-import secrets
 import select
 import shlex
-import stat
 import sys
-import time
-from dataclasses import replace
 from typing import Callable
 
 from ahoo_swarm import base, receipts
-from ahoo_swarm.base import CLI_DIR, SwarmError, parse_json, say
-from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, waivable, waived_gates
+from ahoo_swarm.base import CLI_DIR, SwarmError, say
+from ahoo_swarm.policy import WAIVABLE, Lineage, Situation, bound_gap, gaps_by_vote, waivable, waived_gates
 from ahoo_swarm.receipts import Store
 
-TICKET_NS = 3600 * 10**9
-TTY_SECONDS, TRIES = 120.0, 3
+TTY_SECONDS = 120.0
 TTY = "/dev/tty"
-LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"
-ENDS = frozenset((";", "&&", "||", "|"))
+SESSION = "ANTIGRAVITY_CONVERSATION_ID"  # set where hooks/confirm-hook.py has asked before the call began. No child of ours gets it
 MIN_REASON = 10
 
 
-def _words(line: str) -> list:
-    """The words of a command line. What separates two commands is a word of its own, also right behind another one."""
-    lexer = shlex.shlex(line.replace("\\\n", " "), posix=True, punctuation_chars=";&|")
-    lexer.whitespace_split, lexer.commenters = True, ""
-    try:
-        return list(lexer)
-    except ValueError:
-        return []
-
-
-def _ends(rest: list) -> bool:
-    """Whether a command is over before these words. The lexer cuts 2>&1 into three."""
-    rest = rest[3:] if rest[:3] == ["2>", "&", "1"] else rest
-    return not rest or rest[0] in ENDS
-
-
-def _is_here(cwd: str, root: str) -> bool:
-    """Whether a line ran in this repository. When nobody has said where it ran, nothing speaks against it; but a cd to a
-    place that depends on that does not name one."""
-    if not root or not cwd:
-        return True
-    root = os.path.realpath(root)
-    return os.path.isabs(cwd) and os.path.commonpath((os.path.realpath(cwd), root)) == root
-
-
-def _without_options(rest: list) -> list:
-    """The words behind a cd from its directory on."""
-    while rest[:1] in (["-L"], ["-P"]):
-        rest = rest[1:]
-    return rest[1:] if rest[:1] == ["--"] else rest
-
-
-def _names_us(line: str, argv: list, cwd: str = "", root: str = "") -> bool:
-    """Whether a command line that ran in `cwd` holds this very call. What the shell has filled in was not what the user saw."""
-    words = _words(line)
-    for index, word in enumerate(words):
-        if word == "cd" and (index == 0 or words[index - 1] in ENDS):
-            goal = _without_options(words[index + 1:])
-            cwd = os.path.join(cwd, *goal[:1]) if _ends(goal[1:]) else cwd
-        end = index + 1 + len(argv)
-        if os.path.basename(word) == "swarm.py" and words[index + 1:end] == argv and _ends(words[end:]) and _is_here(cwd, root):
-            return True
-    return False
-
-
-def _read_ticket(path: str) -> dict | None:
-    """A ticket of ours, or None for anything else that lies there."""
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as handle:
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                return None
-            ticket = parse_json(handle.read(256 * 1024))
-    except (OSError, ValueError):
-        return None
-    return ticket if isinstance(ticket, dict) and isinstance(ticket.get("created_ns"), int) else None
-
-
-def _take(path: str) -> bool:
-    """Whether a ticket was still there. A rename lets only one of two through that want it."""
-    taken = path + ".used-" + secrets.token_hex(4)
-    try:
-        os.rename(path, taken)
-    except OSError:
-        return False
-    with contextlib.suppress(OSError):
-        os.unlink(taken)
-    return True
-
-
-def use_ticket(argv: list, root: str = "") -> int:
-    """When the hook has asked the user about this very call in this repository, or 0 when it has not. Each ticket is good for one
-    call; the older ones for the same go with it, because what they asked for was refused, or is done now."""
-    folder, asked = os.path.join(base.state_root(), "hook-tickets"), 0
-    try:
-        names = sorted((name for name in os.listdir(folder) if name.endswith(".json")), reverse=True)
-    except OSError:
-        return 0
-    for path in (os.path.join(folder, name) for name in names):
-        ticket = _read_ticket(path)
-        if ticket is None:
-            continue
-        if not 0 <= base.now_ns() - ticket["created_ns"] <= TICKET_NS:
-            _take(path)
-        elif ticket.get("subcommand") == argv[0] and _names_us(str(ticket.get("command_line")), argv, str(ticket.get("cwd") or ""), root):
-            asked = max(asked, ticket["created_ns"]) if _take(path) else asked
-    return asked
-
-
-def _ask(descriptor: int, text: str, end: float) -> str | None:
-    os.write(descriptor, text.encode("utf-8", "replace"))
-    ready, _, _ = select.select([descriptor], [], [], max(0.0, end - time.monotonic()))
-    return os.read(descriptor, 256).decode("utf-8", "replace").strip() if ready else None
-
-
 def ask_terminal(summary: str) -> bool | None:
-    """Whether somebody at the terminal wants it; None without a terminal. A code is typed, so that no key does it alone."""
+    """Whether somebody at the terminal wants it; None without a terminal. Anything but a yes is a no."""
     try:
         descriptor = os.open(TTY, os.O_RDWR | os.O_NOCTTY)
     except OSError:
         return None
     try:
-        code, end = "".join(secrets.choice(LETTERS) for _ in range(4)), time.monotonic() + TTY_SECONDS
-        question = "%s\nType %s to go on: " % (base.printable(summary), code)
-        for _ in range(TRIES):
-            answer = _ask(descriptor, question, end)
-            if answer is None or answer == code:
-                return answer == code
-            question = "That is not %s. Again: " % code
-        return False
+        if not os.isatty(descriptor):
+            return None
+        os.write(descriptor, ("%s\nGo on? [y/N] " % base.printable(summary)).encode("utf-8", "replace"))
+        ready, _, _ = select.select([descriptor], [], [], TTY_SECONDS)
+        return bool(ready) and os.read(descriptor, 256).decode("utf-8", "replace").strip().lower() in ("y", "yes")
     finally:
         os.close(descriptor)
 
 
-def confirm(argv: list, summary: str, root: str) -> dict:
-    """The user's word for this call, from the hook or from the terminal, or SwarmError with the command to type. The hook has
-    asked before this call began: the time is that of the question, and what the word was about is shown now."""
-    asked = use_ticket(argv, root)
-    if asked:
+def confirm(argv: list, summary: str, cwd: str) -> dict:
+    """The user's word for this call, or SwarmError with the command to type in `cwd`. In a conversation of Antigravity its hook has asked them
+    before the call began, and what their word was about is shown now. Nobody sits at a terminal that it may give us, so none is looked for.
+    Elsewhere they are asked at the terminal."""
+    if os.environ.get(SESSION):
         say(summary)
-        return {"method": "hook", "at_ns": asked}
+        return {"method": "hook", "at_ns": base.now_ns()}
     answer = ask_terminal(summary)
     if answer:
         return {"method": "tty", "at_ns": base.now_ns()}
     command = [os.path.abspath(sys.executable or "python3"), "-B", "-I", os.path.join(CLI_DIR, "swarm.py"), *argv]
     why = "nobody confirmed it" if answer is False else "nobody can be asked here"
     raise SwarmError("confirmation_required", "%s. The user can run this in a terminal:\ncd %s && %s" % (
-        why, shlex.quote(root), shlex.join(command)))
+        why, shlex.quote(cwd), shlex.join(command)))
 
 
 def _check_reason(reason: str | None) -> str:
@@ -163,8 +57,37 @@ def _check_reason(reason: str | None) -> str:
     return reason.strip()
 
 
-def _named(holds: list, uids: list, gates: list) -> dict:
+def _on_a_line(gap: str) -> str:
+    """A gap as it is shown. A model wrote it, and what it says must not look like another line of ours."""
+    return " ".join(gap.split())
+
+
+def _refuse_news(news: list) -> None:
+    if news:
+        raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
+                         "Show them this one too, and ask again" % "; ".join(map(_on_a_line, news)))
+
+
+def _check_votes(situation: Situation, votes: list) -> None:
+    """Whether the call names every approval whose gaps it would let go. The hook asks before the call begins, so only these names tell which
+    gaps the user has seen: one that came while they were asked is not among them. At a terminal the gaps are shown here, and no name is needed."""
+    line = Lineage(situation)
+    now = gaps_by_vote(line, line.risk()[0])
+    if not votes:
+        if os.environ.get(SESSION):
+            raise SwarmError("usage", "coverage_gap takes --review with the id of each approval whose gaps the user was shown; now: %s" % ", ".join(now))
+        return
+    unknown = set(votes) - {r["id"] for r in line.reviews if line.same_tree(r)
+                            and (r["body"]["outcome"] == "approved" or line.is_cleared(r)) and line.open_gaps(r)}
+    if unknown:
+        raise SwarmError("usage", "no approval of this very tree with an open gap: %s; now: %s" % (", ".join(sorted(unknown)), ", ".join(now)))
+    _refuse_news(["%s (%s)" % ("; ".join(gaps), name) for name, gaps in now.items() if name not in votes])
+
+
+def _named(holds: list, uids: list, gates: list, votes: list) -> dict:
     """{hold: the findings or gates that the call names for it}, when every one can be waived and has the names that it needs."""
+    if votes and "coverage_gap" not in holds:
+        raise SwarmError("usage", "--review applies only when waiving coverage_gap")
     if uids and "open_blocking" not in holds:
         raise SwarmError("usage", "--finding applies only when waiving open_blocking")
     if gates and "gates_missing" not in holds:
@@ -187,12 +110,12 @@ def _waived_before(situation: Situation, hold: str, names: set) -> dict | None:
     return next((w for w in reversed(line.waived(hold)) if names <= {*w["body"]["finding_uids"], *w["body"]["gate_ids"]}), None)
 
 
-def _check_holds(situation: Situation, holds: list, uids: list, gates: list) -> tuple:
-    """({hold to waive: its gaps, which nobody has to name}, {hold that was waived before: its waiver}, what is said of the others).
+def _check_holds(situation: Situation, holds: list, uids: list, gates: list, votes: list) -> tuple:
+    """({hold to waive: its gaps, of the approvals in `votes`}, {hold that was waived before: its waiver}, what is said of the others).
     A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it. Only a call
     for several holds may name some that were waived already, so that it can be made again when not all of them were written."""
     present, fresh, given, gone = waivable(situation), {}, {}, []
-    for hold, names in _named(holds, uids, gates).items():
+    for hold, names in _named(holds, uids, gates, votes).items():
         unknown = names - set(present.get(hold, ()))
         if hold in present and not unknown:
             fresh[hold] = list(present[hold]) if hold == "coverage_gap" else []
@@ -207,28 +130,24 @@ def _check_holds(situation: Situation, holds: list, uids: list, gates: list) -> 
             gone.append(text)
     if gone and not given:
         raise SwarmError("usage", gone[0])
+    if "coverage_gap" in fresh:
+        _check_votes(situation, votes)
     return fresh, given, gone  # without the hold that was let go first, as risk_floor, another one may be gone too
 
 
-def _on_a_line(gap: str) -> str:
-    """A gap as it is shown. A model wrote it, and what it says must not look like another line of ours."""
-    return " ".join(gap.split())
+def _open_gaps(situation: Situation) -> list:
+    """[(id of the approval that leaves it open, gap)] of what holds the change now. When another one is relied on later, as with a higher
+    risk, what that leaves open is for the user again, also when it says the same."""
+    line = Lineage(situation)
+    return [(vote_id, gap) for vote_id, gaps in gaps_by_vote(line, line.risk()[0]).items() for gap in gaps]
 
 
-def _gaps_when(situation: Situation, confirmation: dict, gaps: list) -> list:
-    """Those of the gaps that the user can have known: what the hook asked about was asked before the gaps were looked up."""
-    if confirmation["method"] != "hook":
-        return gaps
-    then = replace(situation, receipts=[r for r in situation.receipts if r["created_ns"] <= confirmation["at_ns"]])
-    return [gap for gap in waivable(then).get("coverage_gap", ()) if gap in gaps]
-
-
-def _waive_body(hold: str, uids: list, gates: list, gaps: list, reason: str, confirmation: dict, situation: Situation) -> dict:
+def _waive_body(hold: str, uids: list, gates: list, reason: str, confirmation: dict, situation: Situation) -> dict:
     body = {
         "hold": hold, "finding_uids": uids if hold == "open_blocking" else [],
         "gate_ids": gates if hold == "gates_missing" else [], "reason": reason, "confirmation": confirmation,
         "config_oid": situation.config_oid if hold == "gates_missing" and gates else None,
-        "gaps": (gaps or None) if hold == "coverage_gap" else None,
+        "gaps": [bound_gap(*pair) for pair in _open_gaps(situation)] if hold == "coverage_gap" else None,
     }
     if situation.declared == "high":
         body["declared_risk"] = "high"
@@ -250,45 +169,30 @@ def _write_all(store: Store, subject: dict, bodies: dict) -> dict:
     return written
 
 
-def waive(store: Store, situation: Situation, learn: Callable, argv: list, root: str, hold, reason: str, uids: list, gates: list) -> str:
+def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: str, hold, reason: str, uids: list, gates: list, votes: list) -> str:
     """Let one or more holds go under a single user confirmation, writing one standard waiver receipt per hold. The paths of these in
     the order of the holds, one on a line, with those from before when the same call has ended halfway."""
     reason = _check_reason(reason)
     holds = [hold] if isinstance(hold, str) else list(dict.fromkeys(hold))
-    (fresh, given, _), subject = _check_holds(situation, holds, uids, gates), situation.subject
+    (fresh, given, _), subject = _check_holds(situation, holds, uids, gates, votes), situation.subject
     hold_label = ", ".join(holds)
     summary = "ahoo-swarm waive\n  repository: %s\n  tree:       %s\n  target:     %s\n  hold:       %s %s\n  reason:     %s" % (
-        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join(uids + gates), reason)
+        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join([*uids, *gates, *votes]), reason)
     summary += "".join("\n  before:     %s was waived already, and is not once more" % name for name in given)
-    gaps = fresh.get("coverage_gap", [])
-    summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in gaps)
-    confirmation = confirm(argv, summary, root)
-    if gaps:
-        gaps = _gaps_when(situation, confirmation, gaps)
+    summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in fresh.get("coverage_gap", []))
+    shown = _open_gaps(situation)
+    confirmation = confirm(argv, summary, cwd)
 
     with store.locked():
-        fresh, given, gone = _check_holds(learn(store._load_unlocked()), holds, uids, gates)
-        unseen = sorted(set(fresh.get("coverage_gap", [])) - set(gaps))
-        if unseen:
-            raise SwarmError("usage", "nothing was waived, because an approval with another gap came while the user was asked: %s. "
-                             "Show them this one too, and ask again" % "; ".join(map(_on_a_line, unseen)))
+        known = learn(store._load_unlocked())
+        fresh, given, gone = _check_holds(known, holds, uids, gates, votes)
+        if "coverage_gap" in fresh:  # by the approval and not by its words: another one that says the same was not shown either
+            _refuse_news(sorted({pair[1] for pair in _open_gaps(known) if pair not in shown}))
         for text in gone:
             say("ahoo-swarm: note: %s, so there is nothing to waive" % text)
         paths = {h: os.path.join(store.receipts, receipts._file_name(waiver)) for h, waiver in given.items()}
-        paths.update(_write_all(store, subject, {h: _waive_body(h, uids, gates, gaps, reason, confirmation, situation) for h in fresh}))
+        paths.update(_write_all(store, subject, {h: _waive_body(h, uids, gates, reason, confirmation, known) for h in fresh}))
         return "\n".join(paths[h] for h in holds if h in paths)
-
-
-def consent(store: Store, argv: list, root: str, action: str, backend: str, destination: str, read_boundary: str = "snapshot") -> str:
-    """Allow or forbid that this repository is sent to a destination. The path of the receipt."""
-    summary = "ahoo-swarm consent\n  repository: %s\n  action:     %s\n  The whole tree of every reviewed commit goes to: %s (%s)" % (
-        store.repo_id, action, destination, backend)
-    if read_boundary == "machine":
-        summary += "\n  read_boundary: machine (read-only sandbox blocks writes and network, not host reads outside the snapshot)"
-    confirmation = confirm(argv, summary, root)
-    said = {"grant": "granted", "revoke": "revoked"}[action]
-    return store.append("consent", None, {
-        "action": said, "backend": backend, "destination": destination, "confirmation": confirmation})
 
 
 def main_broken(store: Store, action: str, target_ref: str, reason: str | None) -> str:

@@ -9,12 +9,12 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 
-from ahoo_swarm import base, gitio, leak, receipts, schema
+from ahoo_swarm import base, gitio, leak, proc, receipts, schema
 from ahoo_swarm.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 MAX_INPUT = 1024 * 1024
-MAX_SCAN_FILE = 5 * 1024 * 1024
 SHOWN_HITS = 50
+RED_SECONDS, RED_LINES = 1800, 20  # how long the red_test of a contract may take, and how much of the end of its output is shown
 ALLOWED_OPS = frozenset(("delete", "rename", "chmod"))
 ALLOWED_MODES = frozenset(("0644", "0755"))
 OP_KEYS = {"delete": frozenset(("op", "path")), "rename": frozenset(("op", "src", "dst")), "chmod": frozenset(("op", "path", "mode"))}
@@ -27,6 +27,7 @@ class Contract:
     forbidden_paths: tuple
     requested_operations: tuple
     digest: str
+    red_test: tuple = ()  # a command that has to fail before the change, and is run once more after it
 
     def allows(self, rel_path: str) -> bool:
         if not is_safe_relpath(rel_path):
@@ -152,8 +153,37 @@ def load_contract(path: str) -> tuple:
         forbidden_paths=tuple(data.get("forbidden_paths", ())),
         requested_operations=tuple(data.get("requested_operations", ())),
         digest=sha256(canonical(data)),
+        red_test=tuple(data.get("red_test", ())),
     )
     return contract, raw
+
+
+def resolve_program(argv: list, root: str) -> list:
+    """The command with the program that it means: a path goes from the root of the repository, a name by PATH."""
+    if os.sep in argv[0]:
+        return [os.path.normpath(os.path.join(root, argv[0])), *argv[1:]]
+    found = proc.find_binary(argv[0])
+    if not found:
+        raise SwarmError("backend_missing", "there is no %s in an absolute entry of PATH" % argv[0])
+    return [found, *argv[1:]]
+
+
+def run_red_test(argv: tuple, root: str) -> tuple:
+    """(outcome, exit code or None) of the red_test of a contract in a worktree: "passed", "failed", "timeout", "interrupted" or "spawn_failed".
+    It is run as it stands there, without a shell. The end of what it says is shown with a sign before each line, so that it says nothing in
+    our name."""
+    said = proc.Tail()
+    env = {key: value for key, value in proc.scrub(os.environ).items() if not key.startswith("GIT_")}  # those of a hook name another repository
+    try:
+        done = proc.stream(resolve_program(list(argv), root), root, env, said, RED_SECONDS, merged=True)
+    except SwarmError as error:
+        say("ahoo-swarm: red_test: %s" % error)
+        return "spawn_failed", None
+    for line in said.kept.decode("utf-8", "replace").splitlines()[-RED_LINES:]:
+        say("| " + line)
+    if done.cleanup == "unconfirmed":
+        return "cleanup_unconfirmed", done.exit
+    return (done.ended if done.ended != "exit" else "passed" if done.exit == 0 else "failed"), done.exit
 
 
 def extract_model_operations(text: str) -> list:
@@ -276,6 +306,12 @@ def apply_operations(ops: list, repo_root: str) -> list:
     return applied
 
 
+def _repo_digest(root: str) -> str:
+    """What a repository within the worktree is at: its commit, and what lies there beside that. Of all this git shows one dirty path."""
+    head = gitio.line(root, "rev-parse", "--verify", "-q", "HEAD")  # "" before the first commit
+    return sha256(canonical([head, {rel: _fingerprint(root, rel) for rel in _porcelain_paths(root)}]))
+
+
 def _fingerprint(root: str, rel_path: str) -> tuple:
     full = os.path.join(root, rel_path)
     if not os.path.lexists(full):
@@ -283,10 +319,13 @@ def _fingerprint(root: str, rel_path: str) -> tuple:
     info = os.lstat(full)
     if stat.S_ISLNK(info.st_mode):
         return ("link", "", os.readlink(full))
+    mode = oct(stat.S_IMODE(info.st_mode))
+    if stat.S_ISDIR(info.st_mode) and os.path.lexists(os.path.join(full, ".git")):
+        return ("other", mode, _repo_digest(full))
     if not stat.S_ISREG(info.st_mode):
-        return ("other", oct(stat.S_IMODE(info.st_mode)), "")
+        return ("other", mode, "")
     with open(full, "rb") as handle:
-        return ("file", oct(stat.S_IMODE(info.st_mode)), sha256(handle.read()))
+        return ("file", mode, sha256(handle.read()))
 
 
 def _porcelain_paths(repo_root: str) -> list:
@@ -316,71 +355,10 @@ def diff_worktree_state(repo: gitio.Repo, before: dict) -> list:
     return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
 
 
-SKIP_IGNORED_DIRS = frozenset("node_modules .venv venv target build dist .gradle .cache __pycache__ .tox .mypy_cache .pytest_cache".split())
-
-
-def _ignored_files(repo_root: str) -> list:
-    """Gitignored files in the worktree (excluding large dependency/build directories) so .env/secrets are still scanned."""
-    code, raw, _ = gitio.attempt(repo_root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
-    if code != 0 or not raw:
-        return []
-    found = []
-    for entry in raw.split(b"\0"):
-        if not entry:
-            continue
-        rel = gitio.text(entry)
-        if not SKIP_IGNORED_DIRS.intersection(rel.split("/")[:-1]):
-            found.append(rel)
-    return found
-
-
-def _read_scan_file(root: str, rel: str):
-    full = os.path.join(root, rel)
-    if not os.path.lexists(full) or os.path.islink(full) or not os.path.isfile(full):
-        return None
-    if os.lstat(full).st_size > MAX_SCAN_FILE:
-        return None
-    with open(full, "rb") as handle:
-        data = handle.read(MAX_SCAN_FILE)
-    return None if b"\0" in data[:8000] else data
-
-
-def _collect_head_scan(repo: gitio.Repo, files: list, names: list) -> None:
-    head = gitio.line(repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if not head:
-        return
-    with gitio.Blobs(repo.root) as blobs:
-        for entry in gitio.list_tree(repo.root, head):
-            names.append(entry.path)
-            if entry.mode == "120000" and entry.size is not None and entry.size <= 4096:
-                files.append((entry.path, blobs.read(entry.oid)))
-            elif entry.mode not in ("120000", "160000") and entry.size is not None and entry.size <= MAX_SCAN_FILE:
-                data = blobs.read(entry.oid)
-                if b"\0" not in data[:8000]:
-                    files.append((entry.path, data))
-
-
-def _collect_worktree_scan(repo: gitio.Repo, files: list, names: list) -> None:
-    for rel in sorted(set(_porcelain_paths(repo.root)) | set(_ignored_files(repo.root))):
-        names.append(rel)
-        full = os.path.join(repo.root, rel)
-        if os.path.islink(full):
-            with contextlib.suppress(OSError):
-                files.append((rel, os.fsencode(os.readlink(full))))
-            continue
-        data = _read_scan_file(repo.root, rel)
-        if data is not None:
-            files.append((rel, data))
-
-
-def scan_inputs_and_repo(repo: gitio.Repo | None, named_inputs: dict) -> None:
-    """Pre-disclosure leak scan across prompt/contract/attachments and (when present) all repository files & names."""
-    files = list(named_inputs.items())
-    names = list(named_inputs)
-    if repo is not None:
-        _collect_head_scan(repo, files, names)
-        _collect_worktree_scan(repo, files, names)
-    hits = leak.scan(files, names)
+def scan_inputs(named_inputs: dict) -> None:
+    """Refuse what is sent as the task when it holds a secret. What lies in the worktree is for Claude Code to read or not, as in any
+    session of the user, and `ship` scans what comes of it."""
+    hits = leak.scan(named_inputs.items())
     if hits:
         secrets_found = {hit.value for hit in hits if hit.rule != "sensitive_filename"}
         for hit in hits[:SHOWN_HITS]:
@@ -426,6 +404,24 @@ def save_design_link(store: receipts.Store, run_id: str, record: dict) -> str:
 
 def load_design_links(store: receipts.Store) -> list:
     return _load_json_dir(os.path.join(store.folder, "design-links"))
+
+
+def save_impl_link(store: receipts.Store, run_id: str, branch: str | None, worktree_id: str, created_ns: int) -> str:
+    """For which branch an `implement` run writes, which its receipt has no place for."""
+    return _write_sidecar(store, "impl-links", run_id + ".json", {
+        "schema_version": 1, "run_id": run_id, "branch": branch, "worktree_id": worktree_id, "created_ns": created_ns})
+
+
+def _check_impl_link(name: str, link: dict) -> None:
+    fit = {"run_id": link.get("run_id") == name[:-len(".json")], "branch": isinstance(link.get("branch", 0), (str, type(None))),  # null, but there
+           "worktree_id": isinstance(link.get("worktree_id"), str), "created_ns": type(link.get("created_ns")) is int}
+    if not all(fit.values()):
+        raise ValueError("it holds no usable " + ", ".join(key for key, fits in fit.items() if not fits))
+
+
+def load_impl_links(store: receipts.Store, corrupt: list | None = None) -> list:
+    """For which branch each `implement` run wrote. `corrupt` gets "path: error" for each record, or folder, that nobody can go by."""
+    return _load_json_dir(os.path.join(store.folder, "impl-links"), corrupt, _check_impl_link)
 
 
 def load_designs(store: receipts.Store, root: str, known: list, now: dict) -> tuple:

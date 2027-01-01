@@ -54,5 +54,40 @@
     "change": "owner",
     "why": "Clarify in cross-review/references/workflow.md that doctor active_runs_all_repos counts active review, architect, implement, and gate CLI runs across all repositories.",
     "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "8a7c3b0f9c1d",
+    "change": "owner",
+    "why": "Zero-config cross-review for ahoo-swarm v2: Claude Code and Codex own their sign-in, billing and routing, so the skill no longer names a mandatory config.json, modes, attended, trusted_repo_roots or a consent step. Rules removed on purpose: ask how Claude Code is paid for, run consent before the first review, consent for Codex in each repository, hold every other command while a confirmation is open, and ask in the chat before the prompt of Antigravity. New: a waiver is asked once, for one command in one directory, and other lanes do not end it; verified pictures and fonts, deleted files and long lines in documents are no coverage_gap; an unchanged file that looks like a secret is left out instead of stopping the run; an explicit no from before still ends a run with consent_revoked.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "0bbb45cc0494",
+    "change": "owner",
+    "why": "Hardened quality engine in cross-review for ahoo-swarm v2. New: approvals come from a family that wrote no part of the change, and an author's only when no other can be asked, and what implement wrote makes Claude an author of the branch that it ran on, in any worktree and until that branch itself is delivered, and of no other branch; a waiver of coverage_gap names with --review the approvals whose gaps the user was shown and is bound to them, so that neither one that comes while the hook asks nor another one with the same gap is waived unseen; files in high_risk_paths count among the lines that a delta run may stand for; a critical or high finding is closed by the family that raised it or by two others together that are both right about the current tree, a model of no named family closes nothing, the strictest last word on a tree wins in whatever order parallel runs end, what is open on the tree of HEAD stays so whatever is said of another tree later, and a run with a material gap (REVIEW_UNSOUND) closes nothing serious; two delta runs do for high risk only up to 10 lines, and after redesign_required or a second blocking round one blind review by the CLI is needed; refused_by_model uses up no run_cap, and Codex and the host can stand in for Claude blindly; quota windows of Codex by their length. Both prompts restore three guardrails: a blocker cites the invariant that it breaks and evasion of an advisory guard is out_of_contract, a growing fix gets redesign_required also when no other finding blocks, and not having run tests is material: false. Rules removed on purpose: the migrate command, and the lifetime of a confirmation of one hour with its ticket, because the hook now only asks and touches no file; that a finding of the CLI can only be closed by a delta run of the CLI.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "23345a6916bc",
+    "change": "owner",
+    "why": "Convergence without a dummy commit in cross-review for ahoo-swarm v2. New: a finding that is no defect or out of scope is disputed once on the unchanged tree with review --delta --dispute --attach and prompts/dispute.md, where critical and high take the family that raised it and one independent family, an open is never outvoted, and fixed closes nothing; a blind review whose findings were all withdrawn on its own tree counts as an approval and its tree not for rework_cap; out_of_contract also covers what only the same user could do to their own local files; stop early at the edge of the scope instead of three rounds of patches; three rules against going in circles (the third fix takes the premise away, more than 100 net lines or a new parser from round 2 on is a redesign, four states or 15% rebound stop the line); a design by architect --mode rework lifts rework_cap by two states, at most twice; next_actions of verify --json names every step that can be taken now; base_ref_mismatch for a branch that stands on another one; gates found in the files of the target where nobody declares any; a repair of a broken target needs no waiver when its gates pass on the merge. Rules removed on purpose: that a wrong finding is left to the delta run or the user, that the user confirms waive --hold rework_cap after each redesign, and that a broken target is mended elsewhere first.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "3bf6733497c8",
+    "change": "owner",
+    "why": "End the deadlock of a branch that merges lanes in references/high-risk.md: the rounds and the runs of a lane that came in by a merge count for neither rework_cap nor run_cap of the merging branch, whether its findings are settled or not. An open finding of a lane still holds that branch as open_blocking, and is closed there with a delta run, which rework_cap refused before. Rule removed on purpose: that an open finding of a merged lane counts for rework_cap too.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
+  },
+  {
+    "date": "2026-12-31",
+    "skill": "80e2e60e6845",
+    "change": "owner",
+    "why": "Name fix_gate and resolve_conflict alongside fix_findings as tree-replacing next_actions in cross-review SKILL.md so callers know none of them runs side by side with other steps. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

@@ -42,4 +42,16 @@ Answer in this order, citing exact repository paths and line numbers where possi
   disposition table classifying every existing capability as `keep/upgrade`, `platform-native + remaining invariants`,
   or `deliberately dropped + concrete failure risk`.
 - **Write-Set DAG & PR sizing:** provide a `PR x write-set x frozen contracts x parallel group` table that defaults
-  disjoint PRs to parallel start and caps each PR's core diff around ~1,500–2,000 lines / ~20 source files.
+  disjoint PRs to parallel start and caps each PR's core diff around ~1,500 lines / ~20 source files.
+
+## Work for two or more parallel lanes
+
+End with this table, one row for each lane, so that a coordinator can dispatch from it without a further decision:
+
+| Lane | Files it writes (`allowed_paths`) | Hotspots it owns | Contracts frozen before it starts | Stands on | Failing test that comes first |
+|---|---|---|---|---|---|
+
+- Two lanes that may run at the same time share no file. A file that two need is a hotspot: give it to one of them, or let
+  one lane stand on the other.
+- Name every derived file, registry, schema and build entry that more than one lane would touch, also when only one line changes.
+- A lane that would exceed the size above is two lanes.
