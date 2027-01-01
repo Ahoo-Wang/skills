@@ -404,8 +404,8 @@ class GitHubForge(Forge):
                 failed.append(_check_name(item))
             elif conclusion in CANCELLED_CONCLUSIONS:
                 cancelled += 1
-            elif status in PENDING_STATUSES or state in PENDING_STATES:
-                pending += 1
+            elif status in PENDING_STATUSES or state in PENDING_STATES or ("conclusion" in item and not conclusion):
+                pending += 1  # a check run without a conclusion is not done, whatever its status says
             elif conclusion in PASSED_CONCLUSIONS or state in PASSED_STATES:
                 passed += 1
         return tuple(failed), cancelled, pending, passed

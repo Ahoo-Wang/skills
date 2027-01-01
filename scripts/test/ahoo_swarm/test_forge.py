@@ -160,14 +160,15 @@ class GitHubForgeTests(sup.RepoCase):
     def test_a_required_status_that_nobody_has_reported_yet_is_pending(self):
         """GitHub calls it EXPECTED. As long as it is so, that the others have passed does not make a first push green."""
         sha = "d" * 40
-        for number, state in ((40, "EXPECTED"), (41, "PENDING")):
+        for number, item in ((40, {"context": "ci/deploy", "state": "EXPECTED"}), (41, {"context": "ci/deploy", "state": "PENDING"}),
+                             (42, {"name": "ci/build", "conclusion": ""}), (43, {"name": "ci/build", "conclusion": None})):
             folder = install_fake_forge(self, [{"tool": "gh", "prefix": ["pr", "view", str(number)], "stdout": {
                 "number": number, "state": "MERGED", "headRefOid": sha, "mergedAt": "2026-12-30T01:00:00Z", "commits": [{"oid": sha}],
-                "statusCheckRollup": [{"context": "ci/unit", "state": "SUCCESS"}, {"context": "ci/deploy", "state": state}],
+                "statusCheckRollup": [{"context": "ci/unit", "state": "SUCCESS"}, item],
             }}], tools=("gh",))
             info = forge.GitHubForge(self.repo, binary=os.path.join(folder, "gh")).query_pr_outcome(number, "org/app")
-            self.assertEqual((info.ci_real_failures, info.ci_cancelled, info.ci_pending, info.ci_passed), (0, 0, 1, 1), state)
-            self.assertIsNone(outcome._first_push_green("merged", True, 0, 0, info), state)
+            self.assertEqual((info.ci_real_failures, info.ci_cancelled, info.ci_pending, info.ci_passed), (0, 0, 1, 1), item)
+            self.assertIsNone(outcome._first_push_green("merged", True, 0, 0, info), item)
 
 
 class GiteaForgeTests(sup.RepoCase):
