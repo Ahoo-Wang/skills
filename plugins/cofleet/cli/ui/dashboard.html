@@ -86,6 +86,10 @@ textarea {
 textarea:focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
 textarea.copy { font: 12px/1.45 var(--mono); background: var(--surface); }
 button:disabled { color: var(--muted); border-color: var(--line); cursor: not-allowed; }
+select {
+  font: 12px/1.3 var(--sans); color: var(--text); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 6px; padding: 3px 6px; max-width: 180px;
+}
 
 .card { max-width: 560px; max-height: 140px; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
 .card .where { margin: 0; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -124,7 +128,7 @@ const pending = new Map(); // requests to the host that wait for an answer, by i
 const running = new Set(); // names of the tools that are being called
 const keyed = new Map(); // the buttons and fields on the page, so that the focus outlasts a repaint
 const state = {
-  view: "pane", args: {}, where: {}, dash: null, evidence: {}, live: null, error: null, liveError: null, failedFor: null,
+  view: "pane", args: {}, where: {}, repos: [], gen: 0, dash: null, evidence: {}, live: null, error: null, liveError: null, failedFor: null,
   pins: new Set(), isPaused: false, isReady: false, isClosed: false, readAt: 0, timer: 0, nextId: 1, size: "",
   sheets: new Map(), canMessage: false, isComposing: false, // isComposing: an input method is in the middle of a word
 };
@@ -257,7 +261,9 @@ function takeDashboard(result) {
   state.error = failureOf(result) || (data.dashboard ? null : { code: "no_result", message: "The answer holds no dashboard." });
   if (state.error) return;
   Object.assign(state, {
-    view: data.view || state.view, where: { cwd: data.cwd, base: data.base }, dash: data.dashboard, evidence: data.evidence || {}, failedFor: null,
+    view: data.view || state.view, where: { cwd: data.cwd, base: data.base },
+    repos: Array.isArray(data.repos) ? data.repos : state.repos,
+    dash: data.dashboard, evidence: data.evidence || {}, failedFor: null,
   });
   const open = new Set(state.dash.decisions.filter(({ waive }) => waive).map(sheetKey));
   for (const key of state.sheets.keys()) if (!open.has(key)) state.sheets.delete(key);
@@ -265,15 +271,21 @@ function takeDashboard(result) {
 
 async function readDashboard(isForced) {
   if (!state.isReady || running.has("read_dashboard")) return;
-  const wanted = state.live && signature(state.live);
+  const gen = state.gen, wanted = state.live && signature(state.live);
   const reading = callTool("read_dashboard", { ...argsFor("cwd", "base", "redact"), ...(isForced ? { force: true } : {}) });
   state.readAt = Date.now();
   paint();
   try {
-    takeDashboard(await reading);
+    const result = await reading;
+    if (gen !== state.gen) return;
+    takeDashboard(result);
   } catch (error) {
+    if (gen !== state.gen) return;
     state.error = { code: "host", message: error.message };
+  } finally {
+    if (gen !== state.gen) readDashboard(true);
   }
+  if (gen !== state.gen) return;
   if (state.error) state.failedFor = wanted; // not once more for the same news: the fallback and the button try again
   if (!state.timer) keepPolling(false);
   paint();
@@ -281,19 +293,21 @@ async function readDashboard(isForced) {
 
 async function readLive() {
   if (running.has("read_live")) return;
-  const shown = () => JSON.stringify([runsNow(), state.liveError]);
+  const gen = state.gen, shown = () => JSON.stringify([runsNow(), state.liveError]);
   const before = shown();
   try {
     const result = await callTool("read_live", argsFor("cwd", "redact"));
-    if (!result) return;
+    if (!result || gen !== state.gen) return;
     const { structuredContent: live } = result;
     state.liveError = failureOf(result) || (live && live.runs ? null : { code: "no_result", message: "The answer holds no runs." });
     if (!state.liveError) state.live = live;
   } catch (error) {
+    if (gen !== state.gen) return;
     state.liveError = { code: "host", message: error.message };
   }
+  if (gen !== state.gen) return;
   if (shown() !== before) paint();
-  if (!state.liveError && isNews()) readDashboard(false);
+  if (!state.liveError && state.dash && isNews()) readDashboard(false);
 }
 
 /** What tells one moment from another without asking git: the last receipt, the files that nobody can read, and how each run stands. */
@@ -346,7 +360,7 @@ function gateRate({ gate_runs: all, gate_passed: passed }) {
 
 // What is shown
 
-const runsNow = () => (state.live && state.live.generated_ns > state.dash.generated_ns ? state.live.runs : state.dash.live.runs);
+const runsNow = () => (!state.dash ? [] : (state.live && state.live.generated_ns > state.dash.generated_ns ? state.live.runs : state.dash.live.runs));
 
 /** Why the dashboard does not show all that there is. */
 function gapsOf(dash) {
@@ -414,11 +428,38 @@ function banner({ code, message }) {
 
 const completeness = (gaps) => (gaps.length ? badge(`INCOMPLETE: ${plural(gaps.length, "gap")}`, "warning") : badge("complete", "success"));
 
+function repoSelect() {
+  if (state.view !== "pane" || (state.dash && state.dash.redacted) || state.repos.length < 2) return null;
+  const current = state.where.cwd || state.repos[0].cwd;
+  const items = state.repos.some(({ cwd }) => cwd === current) ? state.repos : [{ name: current, cwd: current }, ...state.repos];
+  const node = el("select", "", items.map(({ name, cwd }) => {
+    const option = el("option", "", name || cwd);
+    option.value = cwd;
+    if (cwd === current) option.selected = true;
+    return option;
+  }));
+  node.dataset.key = "repo-select";
+  node.setAttribute("aria-label", "Switch repository");
+  node.value = current;
+  node.addEventListener("change", () => {
+    if (!node.value || node.value === state.where.cwd) return;
+    Object.assign(state, {
+      gen: state.gen + 1, args: { redact: state.args.redact }, where: { cwd: node.value, base: null },
+      dash: null, live: null, error: null, liveError: null, failedFor: null,
+    });
+    state.sheets.clear();
+    paint();
+    readDashboard(true);
+  });
+  keyed.set("repo-select", node);
+  return node;
+}
+
 function header() {
   const { dash } = state;
   return el("header", "top", [
     el("div", "row", [
-      el("span", "brand", "CoFleet"), dash && completeness(gapsOf(dash)), el("span", "spacer", ""),
+      el("span", "brand", "CoFleet"), repoSelect(), dash && completeness(gapsOf(dash)), el("span", "spacer", ""),
       dash && button("pause", state.isPaused ? "Resume" : "Pause", togglePause, state.isPaused ? "Resume live updates" : "Pause live updates"),
       button("refresh", running.has("read_dashboard") ? "Refreshing…" : "Refresh", () => readDashboard(true)),
     ]),

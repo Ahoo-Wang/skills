@@ -22,12 +22,12 @@ const MODULES = {
   "schema.py": [1, 150], "proc.py": [1, 310],
   "gitio.py": [2, 485], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 593], "backends/__init__.py": [2, 135],
   "view.py": [3, 530], "policy.py": [3, 1275], "repos.py": [3, 110], "backends/claude.py": [3, 579], "backends/codex_app_server.py": [3, 700],
-  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 496], "runs.py": [3, 160],
+  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 496], "runs.py": [3, 190],
   "align.py": [4, 240], "gate.py": [4, 300], "waive.py": [4, 222], "review.py": [4, 740], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 975],
   "ship.py": [5, 570], "retro.py": [5, 678], "status.py": [5, 360],
   "dashboard.py": [6, 430],
   "ship_cli.py": [7, 200],
-  "cli.py": [8, 366], "mcp_app.py": [8, 320],
+  "cli.py": [8, 366], "mcp_app.py": [8, 385],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -433,7 +433,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("the page is one file that loads nothing, and no text in it becomes markup", () => {
     const page = read("cli/ui/dashboard.html");
-    assert.ok(linesOf(page) <= 750, `${linesOf(page)} lines`);
+    assert.ok(linesOf(page) <= 780, `${linesOf(page)} lines`);
     for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "http://", "https://"]) {
       assert.ok(!page.includes(banned), banned);
     }
@@ -779,6 +779,25 @@ describe("cofleet: its dashboard in Antigravity", () => {
       assert.deepEqual(calls(page)[0].given, { cwd: "/w/a", redact: true });
       await page.press("refresh");
       assert.deepEqual(calls(page)[0].given, { cwd: "/w/a", base: "next", redact: true, force: true });
+    });
+
+    test("a repo switcher lets the pane change repositories without leaking on redact", async () => {
+      const repos = [{ id: "r1", name: "app", cwd: "/w/a" }, { id: "r2", name: "lib", cwd: "/w/b" }];
+      const page = await openWith(answer({}, {}, { view: "pane", cwd: "/w/a", base: "next", repos }), { input: { cwd: "/w/a", base: "next" } });
+      await page.press("refresh");
+      const [staleDash] = calls(page);
+      const picker = page.tagged("select")[0];
+      assert.ok(picker, "switcher appears when two or more repos are tracked");
+      assert.equal(picker.value, "/w/a");
+      picker.value = "/w/b";
+      picker.on.change();
+      await page.reply(staleDash.id, answer({}, {}, { view: "pane", cwd: "/w/a", base: "next", repos }));
+      const [switched] = calls(page);
+      assert.deepEqual([switched.name, switched.given], ["read_dashboard", { cwd: "/w/b", force: true }], "stale response dropped, base cleared, new repo fetched");
+      await page.reply(switched.id, answer({}, {}, { view: "pane", cwd: "/w/b", base: null, repos }));
+      assert.equal(page.tagged("select")[0].value, "/w/b");
+      const hidden = await openWith(answer({ redacted: true }, {}, { view: "pane", cwd: null, base: null, repos }));
+      assert.deepEqual(hidden.tagged("select"), [], "redacted pane hides the switcher");
     });
   });
 });

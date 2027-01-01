@@ -2,6 +2,7 @@ from __future__ import annotations
 # The MCP server behind the dashboard in Antigravity (`cli/mcp_server.py`): JSON-RPC 2.0 over stdio, one message in each line. It reads and shows, and
 # does nothing else: it writes no file, no receipt, no lock and no setting, and asks no backend.
 
+import contextlib
 import json
 import os
 import sys
@@ -9,7 +10,7 @@ import threading
 import time
 from typing import Callable
 
-from cofleet import base, config, dashboard, gitio, receipts
+from cofleet import base, config, dashboard, gitio, receipts, runs
 from cofleet.base import SwarmError
 
 PROTOCOLS, USUAL_PROTOCOL = ("2025-11-25", "2025-06-18", "2024-11-05"), "2025-06-18"
@@ -70,11 +71,57 @@ def _arguments(given, known: dict) -> dict:
     return {name: given.get(name) for name in known}
 
 
-def _folder(given: str | None) -> str:
-    """An empty name is most likely a variable that is not set, and must not stand for the directory of the server."""
-    if given is not None and not os.path.isdir(given):
-        raise SwarmError("usage", "cwd takes a directory that is there, and not %r" % given)
-    return os.path.realpath(os.getcwd() if given is None else given)
+def _newest_ns_in(folder: str) -> int | None:
+    """When the last receipt was written in a repo state folder, by file names alone."""
+    folders = (os.path.join(folder, "receipts"), os.path.join(folder, "ship-receipts"))
+    names = [name for sub in folders for name in receipts._listed(sub) if name.endswith(".json")]
+    return max((int(name[:20]) for name in names if name[:20].isdecimal()), default=None)
+
+
+def _tracked_repos() -> list:
+    """Tracked git repositories known to CoFleet on this computer, newest activity first. Strictly read-only; one unreadable repo never fails the rest."""
+    repos_dir, candidates = os.path.join(base.state_root(), "repos"), []
+    with contextlib.suppress(OSError, SwarmError):
+        for name in receipts._listed(repos_dir):
+            with contextlib.suppress(OSError, SwarmError, ValueError):
+                folder = os.path.join(repos_dir, name)
+                hint = runs.root_hint(folder)
+                if not hint:
+                    continue
+                code, out, _ = gitio.attempt(hint, "rev-parse", "--show-toplevel")
+                top = os.path.realpath(gitio.text(out).rstrip("\r\n")) if code == 0 and out.rstrip(b"\r\n") else ""
+                if not top or not os.path.isdir(top):
+                    continue
+                at = _newest_ns_in(folder) or 0
+                for sub in (folder, os.path.join(folder, "align"), os.path.join(folder, "runs")):
+                    with contextlib.suppress(OSError):
+                        at = max(at, os.stat(sub).st_mtime_ns)
+                candidates.append((at, {"id": name, "name": os.path.basename(top), "cwd": top}))
+    found, seen = [], set()
+    for _, row in sorted(candidates, key=lambda pair: (-pair[0], pair[1]["name"], pair[1]["id"])):
+        if row["cwd"] not in seen:
+            seen.add(row["cwd"])
+            found.append(row)
+    return found
+
+
+def _folder(given: str | None, remembered: str | None = None) -> tuple:
+    """(resolved directory, whether it is a confirmed git repo fallback). Empty cwd is refused."""
+    if given is not None:
+        if not os.path.isdir(given):
+            raise SwarmError("usage", "cwd takes a directory that is there, and not %r" % given)
+        return os.path.realpath(given), False
+    if remembered is not None and os.path.isdir(remembered):
+        return remembered, True
+    here = os.path.realpath(os.getcwd())
+    code, _, err = gitio.attempt(here, "rev-parse", "--git-dir")
+    if code == 0:
+        return here, True
+    if code is not None and b"not a git repository" in err.lower():
+        tracked = _tracked_repos()
+        if tracked:
+            return tracked[0]["cwd"], True
+    return here, False
 
 
 def _said(text: str, data: dict) -> dict:
@@ -100,9 +147,7 @@ def _failed(error: Exception) -> dict:
 
 def _newest_ns(store: receipts.Store) -> int | None:
     """When the last receipt was written, by the names of the files alone. A waiver or a PR that was shipped is news too, and no run tells of these."""
-    folders = (store.receipts, os.path.join(store.folder, "ship-receipts"))
-    names = [name for folder in folders for name in receipts._listed(folder) if name.endswith(".json")]
-    return max((int(name[:20]) for name in names if name[:20].isdecimal()), default=None)
+    return _newest_ns_in(store.folder)
 
 
 def _percentile(ordered: list, percent: int) -> int | None:
@@ -199,6 +244,7 @@ class Server:
     def __init__(self, out):
         self.out, self.lock, self.threads = out, threading.Lock(), []
         self.stores: dict = {}  # {directory: its receipts}
+        self.default_cwd: str | None = None
         self.snapshots = Snapshots(self._examine)
         self.methods = {
             "initialize": _initialize, "ping": lambda _: {}, "resources/list": _list_resources, "resources/read": _read_resource,
@@ -236,15 +282,28 @@ class Server:
         payload = dashboard.examine(repo, store, settings, base_ref, redact)
         return {"dashboard": payload, "evidence": dict(_evidence(store), newest_receipt_ns=newest)}
 
+    def _resolve_folder(self, given: str | None) -> str:
+        """Resolve `cwd`, remembering the first confirmed git default when omitted so repeated polls never spawn git or switch repos mid-session."""
+        if given is not None:
+            return _folder(given)[0]
+        with self.lock:
+            remembered = self.default_cwd
+        resolved, is_git = _folder(None, remembered)
+        if remembered is None and is_git:
+            with self.lock:
+                self.default_cwd = self.default_cwd or resolved
+        return resolved
+
     def _board(self, args: dict, view: str | None = None) -> dict:
-        folder, base_ref, redact = _folder(args["cwd"]), args["base"] or None, bool(args["redact"])
+        folder, base_ref, redact = self._resolve_folder(args["cwd"]), args["base"] or None, bool(args["redact"])
         found = self.snapshots.get((folder, base_ref, redact), bool(args.get("force")))
-        where = {"cwd": None, "base": None} if redact else {"cwd": folder, "base": base_ref}  # both may name what was to be hidden
+        repos = [] if redact else _tracked_repos()
+        where = {"cwd": None, "base": None, "repos": []} if redact else {"cwd": folder, "base": base_ref, "repos": repos}  # both may name what was to be hidden
         return _said(dashboard.render(found["dashboard"]), dict({"view": view} if view else {}, **where, **found))
 
     def _live(self, args: dict) -> dict:
         """It is asked every few seconds, so it calls no git: only the first look at a directory has to find out which repository that is."""
-        folder = _folder(args["cwd"])
+        folder = self._resolve_folder(args["cwd"])
         store = self.stores.get(folder) or self._place(folder)[1]
         newest = _newest_ns(store)
         payload = dashboard.live(store, redact=bool(args["redact"]))

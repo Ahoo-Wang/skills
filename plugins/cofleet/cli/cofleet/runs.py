@@ -1,6 +1,6 @@
 from __future__ import annotations
-# What goes on right now, for whoever only looks. A run says in its own lock file what it is, and that goes away with it. Nothing here makes a
-# file, waits for anybody or decides anything.
+# What goes on right now, for whoever only looks. A run says in its own lock file what it is, and remembers the repository root in
+# root.txt for the dashboard. Reading (`look`, `live`, `root_hint`) makes no file, waits for anybody or decides anything.
 
 import contextlib
 import os
@@ -25,6 +25,48 @@ def worktree_id(root: str) -> str:
     return sha256(os.path.realpath(root).encode("utf-8", "surrogateescape"))[:16]
 
 
+def _remember_root(lock: str, root: str) -> None:
+    """Remember this repository's root path under its state folder so the MCP dashboard can find it when started elsewhere."""
+    folder, real = os.path.dirname(os.path.dirname(lock)), os.path.realpath(root)
+    target = os.path.join(folder, "root.txt")
+    raw = (real + "\n").encode("utf-8", "surrogateescape")
+    with contextlib.suppress(OSError):
+        with open(target, "rb") as handle:
+            if handle.read(4097) == raw:
+                return
+    base.durable_write(folder, "root.txt", raw, replace=True)
+
+
+def _mtime(path: str) -> int:
+    with contextlib.suppress(OSError):
+        return os.stat(path).st_mtime_ns
+    return 0
+
+
+def root_hint(folder: str) -> str | None:
+    """The repository root last seen for a state folder, from root.txt or the newest align log. Strictly read-only."""
+    with contextlib.suppress(OSError):
+        fd = os.open(os.path.join(folder, "root.txt"), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            text = os.read(fd, 4096).decode("utf-8", "surrogateescape").rstrip("\r\n")
+        finally:
+            os.close(fd)
+        if text and os.path.isdir(text):
+            return os.path.realpath(text)
+    align_dir = os.path.join(folder, "align")
+    with contextlib.suppress(OSError, base.SwarmError):
+        names = [os.path.join(align_dir, name) for name in receipts._listed(align_dir) if name.endswith(".jsonl")]
+        for path in sorted(names, key=_mtime, reverse=True):
+            with contextlib.suppress(OSError, ValueError):
+                with open(path, encoding="utf-8") as handle:
+                    first = handle.readline()
+                row = parse_json(first) if first else None
+                cwd = row.get("cwd") if isinstance(row, dict) else None
+                if isinstance(cwd, str) and os.path.isdir(cwd):
+                    return os.path.realpath(cwd)
+    return None
+
+
 def note(run: receipts.Run, *, root: str | None = None, **about) -> None:
     """Write into the lock file of a run what that is, right after it was taken and still below the lock of the receipts, so that nobody sees half
     of it. This is only for whoever looks on: when it cannot be written, the run goes on without."""
@@ -32,6 +74,8 @@ def note(run: receipts.Run, *, root: str | None = None, **about) -> None:
         said = dict(about, started_ns=base.now_ns(), worktree_id=worktree_id(root) if root else None)
         if run.descriptor is not None:
             os.pwrite(run.descriptor, canonical({key: value for key, value in said.items() if value is not None}) + b"\n", 0)
+        if root and run.lock:
+            _remember_root(run.lock, root)
 
 
 def _said(path: str) -> dict:
