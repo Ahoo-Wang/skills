@@ -306,6 +306,21 @@ class RetroTests(sup.RepoCase):
         self.assertEqual(b["codex"]["blockers_per_r1"], 2.0)
         self.assertEqual(b["host"]["material_coverage_gap_rate"], 1.0)
 
+    def test_codex_cache_hit_pct_does_not_double_count_cached_input_tokens(self):
+        """OpenAI/Codex input_tokens already includes cachedInputTokens; retro must not sum both in the denominator."""
+        now = 1_800_000_000 * 10**9
+        store = receipts.Store(sup.REPO_ID)
+        s1 = sup.subject(1, branch="feat/cache")
+        claude_usage = {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 900, "cache_creation_tokens": 0, "num_turns": 3, "cost_estimated_from_partial": False}
+        codex_usage = {"input_tokens": 1000, "output_tokens": 50, "cache_read_tokens": 900, "cache_creation_tokens": 0, "num_turns": 1, "cost_estimated_from_partial": False}
+        codex_usage_cc = {"input_tokens": 1000, "output_tokens": 50, "cache_read_tokens": 900, "cache_creation_tokens": 50, "num_turns": 1, "cost_estimated_from_partial": False}
+        _review_pair(store, s1, backend="claude", outcome_val="approved", cost=1.0, duration_ms=1000, usage=claude_usage, created_ns=now - 3000)
+        _review_pair(store, s1, backend="codex", outcome_val="approved", cost=None, duration_ms=1000, usage=codex_usage, created_ns=now - 2000)
+        _review_pair(store, s1, backend="codex", outcome_val="approved", cost=None, duration_ms=1000, usage=codex_usage_cc, created_ns=now - 1000)
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=now)
+        self.assertEqual(report["backends"]["claude"]["cache_hit_pct"], 90.0)
+        self.assertEqual(report["backends"]["codex"]["cache_hit_pct"], 90.0)
+
     def test_global_hygiene_excludes_originless_and_local_by_default(self):
         now = 1_800_000_000 * 10**9
         for rid in (sup.REPO_ID, "originless/abc123", "local/tmp-repo"):

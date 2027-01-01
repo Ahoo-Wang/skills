@@ -122,6 +122,8 @@ def review():
 
 if sys.argv[1:] == ["--version"]:
     print("2.1.358 (Claude Code)")
+elif sys.argv[1:] == ["--help"]:
+    print(SAID.get("help", "Usage: claude [options]"))
 elif sys.argv[1:] == ["auth", "status", "--json"]:
     print(json.dumps(dict(AUTH, **SAID.get("auth", {}))))
 elif "--input-format" in sys.argv:

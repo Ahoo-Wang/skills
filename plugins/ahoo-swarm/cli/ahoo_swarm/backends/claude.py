@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import unicodedata
 
 from ahoo_swarm import backends, config, proc, schema
@@ -43,6 +44,9 @@ CLAUDE_ID = re.compile(r"\A(claude-(?:opus|sonnet|haiku|fable|[0-9])[a-z0-9.-]*?
 DOTTED = re.compile(r"\Aclaude-(?:(?:opus|sonnet|haiku|fable)-\d+\.\d+|\d+\.\d+-(?:opus|sonnet|haiku))\Z")  # the version of a published one, as gateways write it
 LIMITED = re.compile(r"rate.?limit|usage limit|hit your .*limit|overloaded", re.IGNORECASE)
 PROBE_SECONDS, USAGE_SECONDS, USAGE_LINE = 12.0, 10.0, 4 * 1024 * 1024
+AUTOCOMPACT_TOKENS = "900k"  # left to itself it compacts a window of 1M before it is half full, which takes minutes and evicts the cache
+ADVERTISES_AUTOCOMPACT = re.compile(rb"(?:^|\s)--autocompact(?:\s|=|$)")
+_AUTOCOMPACT: dict = {}  # (path, time, size) of a build: whether its --help names that flag
 WINDOWS = ("five_hour", "seven_day")
 # The names of a receipt, and those of the API.
 TOKENS = {"input_tokens": "input_tokens", "output_tokens": "output_tokens",
@@ -53,6 +57,23 @@ def child_env() -> dict:
     """Claude Code puts the variables of its settings over the environment, so they do that here too."""
     own = {key: value for key, value in config.claude_env(os.environ).items() if key not in FOUND_BY}
     return dict({key: value for key, value in backends.child_env(PREFIXES, own).items() if key not in CAPS}, **FIXED)
+
+
+def autocompact_argv(binary: str, env: dict | None = None) -> list:
+    """What lets a session fill its window before it is compacted, or nothing for a build whose --help does not name the flag: that one
+    would refuse to start with it. Each build is asked once. One that cannot be asked, or does not answer in time, goes without."""
+    try:
+        found = os.stat(binary)
+        key = (binary, found.st_mtime_ns, found.st_size)
+        if key not in _AUTOCOMPACT:
+            with tempfile.TemporaryDirectory(prefix="ahoo-swarm-probe-") as folder:
+                code, out, _ = proc.capture([binary, "--help"], folder, env or child_env(), timeout=PROBE_SECONDS)
+            if code is None:
+                return []
+            _AUTOCOMPACT[key] = bool(ADVERTISES_AUTOCOMPACT.search(out))
+    except OSError:
+        return []
+    return ["--autocompact", AUTOCOMPACT_TOKENS] if _AUTOCOMPACT[key] else []
 
 
 def normalize(model: str) -> str:
@@ -454,17 +475,18 @@ class ClaudeBackend:
     def launch(self, request: RunRequest) -> LaunchSpec:
         """Never --resume: a review that remembers is not blind. The prompt goes to stdin, so ps does not show it."""
         check_settings_root(request.view)
+        binary, env = self._binary(), child_env()
         form = {key: value for key, value in request.report_schema.items() if key != "$schema"}
         argv = [
-            self._binary(), "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+            binary, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--json-schema", json.dumps(form, separators=(",", ":")),
             "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", ",".join(TOOLS),
-            "--permission-mode", "dontAsk", "--permission-prompts", "none",
+            "--permission-mode", "dontAsk", "--permission-prompts", "none", *autocompact_argv(binary, env),
         ]
         for flag, value in (("--model", request.model), ("--effort", request.effort)):
             argv += [flag, value] if value else []
         argv += ["--max-budget-usd", "%g" % request.max_usd] if request.max_usd is not None else []
-        return LaunchSpec(argv, child_env(), request.view, request.prompt.encode("utf-8"))
+        return LaunchSpec(argv, env, request.view, request.prompt.encode("utf-8"))
 
     def read(self, lines, view: ViewIndex, request: RunRequest) -> ReadResult:
         seen = _Stream(view)

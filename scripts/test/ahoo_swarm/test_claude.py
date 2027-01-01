@@ -1008,6 +1008,17 @@ class Launch(TempCase):
         _, spec = self.spec(model="opus", effort="high", max_usd=2.5)
         self.assertEqual(spec.argv[-6:], ["--model", "opus", "--effort", "high", "--max-budget-usd", "2.5"])
 
+    def test_autocompact_flag_added_only_when_supported(self):
+        """Claude Code builds that advertise --autocompact receive a built-in threshold; older builds omit it."""
+        _, spec_old = self.spec()
+        self.assertNotIn("--autocompact", spec_old.argv)
+        binary = self.put("bin/claude", "#!/bin/sh\necho '  --autocompact <auto|tokens>'\n", 0o755)
+        with environment(PATH=os.path.dirname(binary)):
+            request = RunRequest("the prompt", "/view", schema.load("report.schema.json"), None, None, None)
+            spec_new = ClaudeBackend().launch(request)
+        idx = spec_new.argv.index("--autocompact")
+        self.assertEqual(spec_new.argv[idx + 1], claude.AUTOCOMPACT_TOKENS)
+
     def test_settings_that_lie_where_it_would_run(self):
         """Every search of the whole would be a violation there, so nothing is begun that would only be thrown away."""
         binary, view, link = self.put("bin/claude", "#!/bin/sh\n", 0o755), os.path.join(self.tmp, "view"), os.path.join(self.tmp, "link")

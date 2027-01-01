@@ -32,6 +32,9 @@ def emit(ev):
 if sys.argv[1:] == ["--version"]:
     print("2.1.358 (Claude Code)")
     sys.exit(0)
+if sys.argv[1:] == ["--help"]:
+    print(SCEN.get("help", "Usage: claude [options]"))
+    sys.exit(0)
 if sys.argv[1:] == ["auth", "status", "--json"]:
     print(json.dumps(AUTH))
     sys.exit(0)

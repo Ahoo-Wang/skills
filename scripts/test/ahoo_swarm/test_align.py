@@ -26,6 +26,10 @@ def speak(block):
     emit({"type": "assistant", "parent_tool_use_id": None, "message": {
         "id": "msg_1", "role": "assistant", "model": MODEL, "content": [block], "usage": SPENT}})
 
+if sys.argv[1:] == ["--help"]:
+    print(SCEN.get("help", "Usage: claude [options]"))
+    sys.exit(0)
+
 prompt = sys.stdin.buffer.read().decode("utf-8")
 with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
     handle.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ), "prompt": prompt}) + "\n")

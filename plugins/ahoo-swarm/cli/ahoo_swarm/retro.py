@@ -261,9 +261,14 @@ def _has_material_gap(body: dict) -> bool:
 
 
 def _cache_hit_pct(bodies: list) -> float | None:
-    cache_read = sum((b.get("usage") or {}).get("cache_read_tokens", 0) for b in bodies)
-    denom = sum((b.get("usage") or {}).get(k, 0) for b in bodies for k in ("input_tokens", "cache_read_tokens", "cache_creation_tokens"))
-    return round(100.0 * cache_read / denom, 2) if denom > 0 else None
+    """The share of all prompts that came from the cache. The input tokens of OpenAI have the cached ones in them, those of Anthropic do not."""
+    total_read = total = 0
+    for b in bodies:
+        usage = b.get("usage") or {}
+        fresh, read, made = (usage.get(k, 0) for k in ("input_tokens", "cache_read_tokens", "cache_creation_tokens"))
+        total_read += read
+        total += max(fresh, read + made) if b.get("family") == "openai" else fresh + read + made
+    return round(100.0 * total_read / total, 2) if total > 0 else None
 
 
 def _run_stats(bodies: list) -> tuple:
