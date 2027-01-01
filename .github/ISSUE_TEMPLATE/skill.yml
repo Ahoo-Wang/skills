@@ -1,5 +1,5 @@
 name: A skill is wrong
-description: A skill of a plugin maintained in this repository (ahoo-agent-skills, ahoo-claude-swarm or ahoo-swarm) says something wrong, made things worse, or was not loaded.
+description: A skill of a plugin maintained in this repository (ahoo-agent-skills, ahoo-claude-swarm or cofleet) says something wrong, made things worse, or was not loaded.
 title: "[Skill] "
 body:
   - type: markdown

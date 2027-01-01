@@ -1,0 +1,1991 @@
+import sys; sys.dont_write_bytecode = True
+import contextlib
+import io
+import json
+import os
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import time
+import unittest
+from unittest import mock
+
+import _support as sup
+
+FAKE_WORK_CLAUDE = """#!/usr/bin/env python3
+import json, os, re, shutil, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
+    SCEN = json.load(handle)
+MODEL = SCEN.get("model", "claude-opus-5-6")
+AUTH = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}
+SPENT = {"input_tokens": 120, "output_tokens": 40, "cache_read_input_tokens": 800, "cache_creation_input_tokens": 50}
+IN_ALL = {"input_tokens": 200, "output_tokens": 90, "cache_read_input_tokens": 1200, "cache_creation_input_tokens": 100}
+
+def emit(ev):
+    sys.stdout.write(json.dumps(ev) + "\\n")
+    sys.stdout.flush()
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.358 (Claude Code)")
+    sys.exit(0)
+if sys.argv[1:] == ["--help"]:
+    print(SCEN.get("help", "Usage: claude [options]"))
+    sys.exit(0)
+if sys.argv[1:] == ["auth", "status", "--json"]:
+    print(json.dumps(AUTH))
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "has_git": os.path.exists(".git"), "prompt": prompt}) + "\\n")
+
+tools = SCEN.get("tools", ["Read", "Grep", "Glob", "Edit", "Write"] if "Edit" in ",".join(sys.argv) else ["Read", "Grep", "Glob"])
+sid = SCEN.get("session_id", "sess-impl-001")
+emit({"type": "system", "subtype": "init", "session_id": sid, "cwd": os.getcwd(), "tools": tools, "mcp_servers": SCEN.get("mcp_servers", []), "model": MODEL, "effort": SCEN.get("effort", "high")})
+emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+    "id": "msg_1", "role": "assistant", "model": MODEL, "usage": SPENT,
+    "content": [{"type": "text", "text": SCEN.get("text", "Design looks solid.")}],
+}})
+
+for place in SCEN.get("reads", []):
+    emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+        "id": "msg_r_" + place, "role": "assistant", "model": MODEL, "usage": SPENT,
+        "content": [{"type": "tool_use", "id": "tu_" + place, "name": "Read", "input": {"file_path": place}}],
+    }})
+    emit({"type": "user", "session_id": sid, "message": {
+        "role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_" + place, "is_error": False, "content": "x"}],
+    }})
+
+spill = SCEN.get("spill")  # a result that is too long lies in a file, and is read back from there
+if spill:
+    own = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub("[^A-Za-z0-9]", "-", os.getcwd()), spill["folder"])
+    place = os.path.join(own, "tool-results", "toolu_big.txt")
+    os.makedirs(os.path.dirname(place), exist_ok=True)
+    open(place, "w").close()
+    said = "<persisted-output>\\nOutput too large (20.6KB). Full output saved to: %s\\n\\nPreview (first 2KB):\\nx" % place
+    for tid, name, given, text in (("tu_big", "Grep", {"pattern": "x"}, said if spill["announced"] else "x"), ("tu_back", "Read", {"file_path": place}, "x")):
+        emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+            "id": "msg_" + tid, "role": "assistant", "model": MODEL, "usage": SPENT,
+            "content": [{"type": "tool_use", "id": tid, "name": name, "input": given}],
+        }})
+        emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]}})
+    if not spill["stays"]:
+        shutil.rmtree(own)
+
+for rel, content in SCEN.get("writes", {}).items():
+    full = os.path.join(os.getcwd(), rel)
+    tid = "tu_" + rel
+    emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+        "id": "msg_w_" + rel, "role": "assistant", "model": MODEL, "usage": SPENT,
+        "content": [{"type": "tool_use", "id": tid, "name": "Write", "input": {"file_path": full, "content": content}}],
+    }})
+    if rel in SCEN.get("failed_writes", []):
+        emit({"type": "user", "session_id": sid, "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "denied"}],
+        }})
+    else:
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        emit({"type": "user", "session_id": sid, "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": False, "content": "ok"}],
+        }})
+
+for args in SCEN.get("git", []):  # what the user does in the meantime
+    subprocess.run(["git", *args], check=True, stdout=subprocess.DEVNULL)
+
+if SCEN.get("leaves"):  # what has left the group of the run, and holds its output open
+    left = subprocess.Popen(["sleep", str(SCEN["leaves"])], stdin=subprocess.DEVNULL, start_new_session=True)
+    with open(os.path.join(HERE, "left"), "a", encoding="utf-8") as handle:
+        handle.write("%d\\n" % left.pid)
+
+if SCEN.get("sleep"):
+    open(os.path.join(HERE, "asleep"), "w").close()
+    time.sleep(SCEN["sleep"])
+
+emit({"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+      "result": SCEN.get("result_text", SCEN.get("text", "Done.")),
+      "total_cost_usd": SCEN.get("cost_usd", 0.42), "num_turns": 2, "usage": IN_ALL})
+"""
+LAID = "53e6c321-a576-45d1-b041-87500c8388d6"  # an id that no event names, below which a run without persistence has its results
+SAID = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\nx"
+
+
+class WorkTests(sup.RepoCase):
+    def fake_work_claude(self, **scenario):
+        folder = os.path.join(self.tmp, "bin")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "claude")
+        self.put(path, FAKE_WORK_CLAUDE, 0o755)
+        if folder not in os.environ["PATH"].split(os.pathsep):
+            os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+        self.put(os.path.join(folder, "scenario.json"), json.dumps(scenario))
+        return folder
+
+    def test_architect_readonly_snapshot_receipt_and_secret_block(self):
+        self.trust()
+        self.fake_work_claude(text="## Architecture\n\nUse an append-only ledger.\n", cost_usd=0.35)
+        prompt = self.put("arch-prompt.md", "Review the module boundaries.")
+        attach = self.put("notes.md", "Extra context.")
+        before = sup.tree_hash(self.repo)
+
+        ran = self.ok("architect", "--prompt", prompt, "--base", "main", "--attach", attach, "--model", "opus", "--effort", "high", "--json")
+        res = ran.result()
+        self.assertEqual(res["outcome"], "ok")
+        self.assertEqual(res["observed_model"], "claude-opus-5-6")
+        self.assertEqual(res["cost_usd"], 0.35)
+        self.assertEqual(res["cleanup"], "confirmed")
+        self.assertTrue(os.path.isfile(res["output_path"]))
+        self.assertEqual(sup.tree_hash(self.repo), before, "architect must never modify repo worktree")
+
+        call = self.calls()[-1]
+        self.assertFalse(call["has_git"], "architect must run in a .git-free snapshot")
+        for flag in ("--restricted", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+                     "--permission-mode", "dontAsk", "--permission-prompts", "none"):
+            self.assertIn(flag, call["argv"])
+        self.assertIn("Read,Grep,Glob", call["argv"])
+
+        ledger = self.receipts()
+        arch = ledger.of("architect")
+        self.assertEqual(len(arch), 1)
+        self.assertTrue(arch[0]["id"].startswith("a-"))
+        self.assertEqual(arch[0]["body"]["usage"]["num_turns"], 2)
+
+        # Pre-disclosure secret check blocks before calling Claude.
+        secret_prompt = self.put("secret-prompt.md", "Token: sk-ant-api03-" + "A" * 48)
+        before_calls = len(self.calls())
+        blocked = self.swarm("architect", "--prompt", secret_prompt)
+        self.assertEqual(blocked.code, 20)
+        self.assertEqual(blocked.error, "pre_disclosure_secret")
+        self.assertEqual(len(self.calls()), before_calls)
+
+        # Empty diff (HEAD == main) falls back cleanly to HEAD-only .git-free snapshot.
+        self.git("checkout", "-q", "main")
+        ran_head = self.ok("architect", "--prompt", prompt, "--json")
+        self.assertEqual(ran_head.result()["outcome"], "ok")
+        self.assertFalse(self.calls()[-1]["has_git"])
+
+    def test_implement_accept_edits_and_data_only_requested_operations(self):
+        self.trust()
+        self.commit("add scripts", {"src/old.py": "x = 1\n", "src/drop.py": "bye\n", "src/run.sh": "#!/bin/sh\necho hi\n"})
+        ops_block = (
+            "Applied edits.\n```cofleet-ops\n"
+            + json.dumps([
+                {"op": "rename", "src": "src/old.py", "dst": "src/new.py"},
+                {"op": "chmod", "path": "src/run.sh", "mode": "0755"},
+                {"op": "delete", "path": "src/drop.py"},
+            ])
+            + "\n```\n"
+        )
+        self.fake_work_claude(writes={"src/app.py": "def one():\n    return 42\n"}, result_text=ops_block, cost_usd=1.25)
+        contract = self.put("contract.json", json.dumps({"allowed_paths": ["src/"], "forbidden_paths": ["src/secret.py"]}))
+        prompt = self.put("impl-prompt.md", "Update src/app.py and tidy src/.")
+
+        ran = self.ok("implement", "--contract", contract, "--prompt", prompt, "-C", self.repo, "--json")
+        res = ran.result()
+        self.assertEqual(res["outcome"], "ok")
+        self.assertFalse(res["scope_violated"])
+        self.assertEqual(res["violating_paths"], [])
+        self.assertEqual([op["op"] for op in res["applied_operations"]], ["rename", "chmod", "delete"])
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/new.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "src/old.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "src/drop.py")))
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.repo, "src/run.sh")).st_mode), 0o755)
+
+        call = self.calls()[-1]
+        self.assertIn("acceptEdits", call["argv"])
+        self.assertIn("--safe-mode", call["argv"])
+        self.assertIn("--setting-sources", call["argv"])
+        self.assertIn("Read,Grep,Glob,Edit,Write", call["argv"])
+        self.assertNotIn("Bash", ",".join(call["argv"]))
+        # Model must receive contract allowed_paths, forbidden_paths, and cofleet-ops syntax on stdin!
+        self.assertIn("src/", call["prompt"])
+        self.assertIn("src/secret.py", call["prompt"])
+        self.assertIn("cofleet-ops", call["prompt"])
+        self.assertEqual(len(self.receipts().of("implement")), 1)
+
+    def test_both_kinds_of_work_set_autocompact_only_for_a_build_that_has_it(self):
+        """A build that does not know the flag would refuse to start with it."""
+        self.trust()
+        contract = self.put("contract.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p.md", "Do work.")
+        for scenario, is_known in (({"help": "Usage: claude [options]\n  --autocompact <auto|tokens>  When to compact"}, True), ({}, False)):
+            self.fake_work_claude(**scenario)
+            for command in (("architect",), ("implement", "--contract", contract)):
+                before = len(self.calls())
+                self.ok(*command, "--prompt", prompt, "--json")
+                [call] = self.calls()[before:]
+                if is_known:
+                    self.assertIn("--autocompact", call["argv"], command)
+                    self.assertEqual(call["argv"][call["argv"].index("--autocompact"):][:2], ["--autocompact", "900k"], command)
+                else:
+                    self.assertNotIn("--autocompact", call["argv"], command)
+                    self.assertNotIn("900k", call["argv"], command)
+
+    def test_implement_rejects_derive_command_and_atomic_scope_failure(self):
+        self.trust()
+        # 1) Contract with non-data `derive` op is rejected upfront before calling Claude!
+        bad_contract = self.put("bad-contract.json", json.dumps({
+            "allowed_paths": ["src/"],
+            "requested_operations": [{"op": "derive", "command": "echo pwned"}],
+        }))
+        prompt = self.put("p.md", "Do work.")
+        self.fake_work_claude(text="ok")
+        refused = self.swarm("implement", "--contract", bad_contract, "--prompt", prompt)
+        self.assertEqual(refused.code, 64)
+        self.assertEqual(refused.error, "unsupported_operation")
+        self.assertEqual(len(self.calls()), 0)
+
+        # 2) Model-emitted `derive` op is rejected cleanly without executing anything.
+        good_contract = self.put("good-contract.json", json.dumps({"allowed_paths": ["src/"]}))
+        self.fake_work_claude(result_text='```cofleet-ops\n[{"op":"derive","cmd":"touch pwn"}]\n```')
+        bad_model = self.swarm("implement", "--contract", good_contract, "--prompt", prompt)
+        self.assertEqual(bad_model.error, "unsupported_operation")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "pwn")))
+
+        # 3) Atomic contract validation: valid delete + out-of-scope chmod -> ZERO files mutated!
+        self.commit("prep atomic", {"src/keep.py": "stay\n"})
+        atomic_ops = '```cofleet-ops\n' + json.dumps([
+            {"op": "delete", "path": "src/keep.py"},
+            {"op": "chmod", "path": "README.md", "mode": "0755"},
+        ]) + '\n```'
+        self.fake_work_claude(result_text=atomic_ops)
+        viol = self.swarm("implement", "--contract", good_contract, "--prompt", prompt)
+        self.assertEqual(viol.error, "scope_violation")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/keep.py")), "atomic validation must not delete earlier op")
+        rec = self.receipts().of("implement")[-1]["body"]
+        self.assertTrue(rec["scope_violated"])
+        self.assertIn("README.md", rec["violating_paths"])
+        # Refused out-of-scope operation left nothing dirty on disk, so clean retry with the same contract MUST succeed!
+        self.fake_work_claude(writes={"src/app.py": "clean retry after refused op\n"})
+        ok_after_refused = self.ok("implement", "--contract", good_contract, "--prompt", prompt, "--json")
+        self.assertEqual(ok_after_refused.result()["outcome"], "ok")
+
+        # Case-variant forbidden_paths bypass on case-insensitive filesystems (macOS APFS) MUST be refused!
+        self.commit("prep case forbidden", {"src/secret.py": "top secret\n"})
+        c_case = self.put("c-case.json", json.dumps({"allowed_paths": ["src/"], "forbidden_paths": ["src/secret.py", "src/private/"]}))
+        self.fake_work_claude(result_text='```cofleet-ops\n[{"op":"delete","path":"src/Secret.py"}]\n```')
+        case_viol = self.swarm("implement", "--contract", c_case, "--prompt", prompt)
+        self.assertEqual(case_viol.error, "scope_violation")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/secret.py")))
+        from cofleet import work_ops
+        self.assertFalse(work_ops.Contract(("src/",), ("src/secret.py", "src/private/"), (), "0" * 64).allows("src/Private/new.py"))
+
+    def test_implement_timeout_preserves_scope_violated_and_partial_usage(self):
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "ok\n", "README.md": "OUT OF SCOPE\n"}, sleep=5)
+        contract = self.put("c.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p.md", "Edit src/app.py")
+
+        ran = self.swarm("implement", "--contract", contract, "--prompt", prompt, COFLEET_TEST_TIMEOUT="1")
+        # Scope violation MUST decide outcome, exit code (20), and retryable=False even on timeout!
+        self.assertEqual(ran.code, 20)
+        self.assertEqual(ran.error, "scope_violation")
+        self.assertFalse(ran.done["retryable"])
+        self.assertDone(ran)
+        rec = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual(rec["outcome"], "scope_violation")
+        self.assertTrue(rec["scope_violated"], "scope_violated must NEVER be masked by timeout")
+        self.assertIn("README.md", rec["violating_paths"])
+        self.assertIn("scope_violation", rec["reasons"])
+        self.assertIn("timeout", rec["reasons"])
+        self.assertNotIn("--continue-run", ran.err, "nobody is told to go on with a run that broke its contract")
+        self.assertIsNotNone(rec["usage"])
+        self.assertTrue(rec["usage"]["cost_estimated_from_partial"])
+        # Repeating the same command with the stray out-of-scope file still dirty MUST be refused!
+        self.fake_work_claude(writes={"src/app.py": "ok2\n"})
+        retry = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(retry.code, 20)
+        self.assertEqual(retry.error, "scope_violation")
+        # Widening contract to allow README.md lets implement + --continue-run succeed cleanly!
+        wider = self.put("c-wide.json", json.dumps({"allowed_paths": ["src/", "README.md"]}))
+        self.fake_work_claude(session_id="sess-wide", writes={"README.md": "allowed now\n"})
+        w1 = self.ok("implement", "--contract", wider, "--prompt", prompt, "--json")
+        w1_id = self.receipts().of("implement")[-1]["id"]
+        w2 = self.ok("implement", "--contract", wider, "--prompt", prompt, "--continue-run", w1_id, "--json")
+        self.assertEqual(w2.result()["outcome"], "ok")
+        # A separate worktree is NOT blocked by an uncleaned violation in the first worktree!
+        wt2 = os.path.join(self.tmp, "wt2")
+        self.git("worktree", "add", "-q", "-b", "feat/other-wt", wt2, "main")
+        self.fake_work_claude(writes={"src/app.py": "ok in wt2\n"})
+        ok_wt2 = self.ok("implement", "--contract", contract, "--prompt", prompt, "-C", wt2, "--json")
+        self.assertEqual(ok_wt2.result()["outcome"], "ok")
+        # Accepting & committing a prior violating file makes the worktree clean, so the original contract works again!
+        self.git("add", "README.md")
+        self.git("commit", "-q", "-m", "accept prior edit")
+        self.fake_work_claude(writes={"src/app.py": "clean after commit\n"})
+        ok_committed = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        self.assertEqual(ok_committed.result()["outcome"], "ok")
+
+    def test_implement_timeout_floor_and_bounded_continue_run(self):
+        self.trust()
+        contract = self.put("c.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p.md", "Continue working.")
+        self.fake_work_claude(session_id="sess-chain-1", cost_usd=1.0)
+
+        # Downward timeout below 3600s floor is refused!
+        low = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--timeout", "600")
+        self.assertEqual(low.code, 64)
+        self.assertEqual(low.error, "usage")
+        self.assertEqual(len(self.calls()), 0)
+
+        # Initial run (continuation_index=0), then 3 bounded continuations (1, 2, 3), 4th capped!
+        r0 = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        first_id = rid = self.receipts().of("implement")[-1]["id"]
+        for step in (1, 2, 3):
+            self.fake_work_claude(session_id="sess-chain-1", cost_usd=1.0 + step * 0.5)
+            self.ok("implement", "--contract", contract, "--prompt", prompt, "--continue-run", rid, "--json")
+            call = self.calls()[-1]
+            self.assertIn("--resume", call["argv"])
+            self.assertIn("sess-chain-1", call["argv"])
+            latest = self.receipts().of("implement")[-1]
+            self.assertEqual(latest["body"]["continuation_index"], step)
+            self.assertEqual(latest["body"]["continued_from"], rid)
+            rid = latest["id"]
+
+        capped = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", rid)
+        self.assertEqual(capped.code, 21)
+        self.assertEqual(capped.error, "continuation_cap")
+        # Repeating the original run_id cannot bypass the session-wide continuation cap!
+        repeat_capped = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", first_id)
+        self.assertEqual(repeat_capped.code, 21)
+        self.assertEqual(repeat_capped.error, "continuation_cap")
+
+    def test_implement_catches_gitignored_write_and_timeout_isolation(self):
+        self.trust()
+        self.commit("add gitignore", {".gitignore": ".env\nlocal.secret\n"})
+        contract = self.put("c-ign.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p-ign.md", "Edit src/app.py")
+
+        # F1: Write to gitignored path outside contract is caught via stream-json Write tool tracking,
+        # AND retrying while that gitignored stray file remains on disk is also refused!
+        self.fake_work_claude(writes={"local.secret": "out of scope ignored file\n"})
+        viol = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(viol.error, "scope_violation")
+        rec = self.receipts().of("implement")[-1]["body"]
+        self.assertTrue(rec["scope_violated"])
+        self.assertIn("local.secret", rec["violating_paths"])
+        self.fake_work_claude(writes={"src/app.py": "retry without cleaning ignored\n"})
+        retry_ign = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(retry_ign.code, 20)
+        self.assertEqual(retry_ign.error, "scope_violation")
+
+        # F6: Isolation violation on a timed-out run overrides timeout exit/retryable and blocks --continue-run!
+        os.unlink(os.path.join(self.repo, "local.secret"))
+        self.fake_work_claude(session_id="sess-iso-f6", tools=["Read", "Edit", "Write", "Bash"], sleep=5)
+        iso = self.swarm("implement", "--contract", contract, "--prompt", prompt, COFLEET_TEST_TIMEOUT="1")
+        self.assertEqual(iso.code, 70)
+        self.assertEqual(iso.error, "isolation_violation")
+        self.assertFalse(iso.done["retryable"])
+        iso_rec = self.receipts().of("implement")[-1]
+        self.assertIn("isolation_violation", iso_rec["body"]["reasons"])
+        self.assertIn("timeout", iso_rec["body"]["reasons"])
+        cont = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", iso_rec["id"])
+        self.assertEqual(cont.error, "isolation_violation")
+
+        # Minor: failed Write (is_error=True, nothing changed on disk) must NOT trigger scope_violation,
+        # and lone surrogate in architect output must still write a receipt cleanly.
+        self.fake_work_claude(writes={"README.md": "never written"}, failed_writes=["README.md"])
+        ok_fail = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        self.assertFalse(ok_fail.result()["scope_violated"])
+        self.fake_work_claude(result_text="Design \ud800 note")
+        arch_sur = self.ok("architect", "--prompt", prompt, "--json")
+        self.assertEqual(arch_sur.result()["outcome"], "ok")
+        self.assertTrue(os.path.isfile(arch_sur.result()["output_path"]))
+
+    def test_adversarial_symlink_chain_realpath_git_tainted_lineage_and_pre_op_scope(self):
+        from cofleet import work_ops
+        self.trust()
+        # M4-01: Chained rename moving a symlink into a parent dir prefix then deleting through it MUST be refused!
+        outside_dir = os.path.join(self.tmp, "outside")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_victim = self.put(os.path.join(outside_dir, "victim.txt"), "keep\n")
+        os.symlink(outside_dir, os.path.join(self.repo, "src/link_dir"))
+        self.git("add", "src/link_dir")
+        self.git("commit", "-q", "-m", "add symlink")
+        contract_obj = work_ops.Contract(allowed_paths=("src/",), forbidden_paths=(), requested_operations=(), digest="0" * 64)
+        self.assertRaisesCode("unsupported_operation", work_ops.validate_operations, [
+            {"op": "rename", "src": "src/link_dir", "dst": "src/dir"},
+            {"op": "delete", "path": "src/dir/victim.txt"},
+        ], contract_obj, self.repo)
+        self.assertTrue(os.path.isfile(outside_victim))
+
+        # M4-02: Symlink inside allowed_paths resolving outside root or case-insensitive .GIT -> isolation_violation!
+        os.symlink(outside_victim, os.path.join(self.repo, "src/escape.txt"))
+        self.fake_work_claude(writes={"src/escape.txt": "pwned\n"})
+        contract = self.put("c-adv.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p-adv.md", "Edit src.")
+        esc = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual(esc.error, "isolation_violation")
+        os.unlink(os.path.join(self.repo, "src/escape.txt"))
+
+        # M4-04: Out-of-scope Edit prevents destructive contract requested_operations from running!
+        self.commit("prep m4-04", {"src/keep_me.py": "important\n"})
+        c_ops = self.put("c-m404.json", json.dumps({
+            "allowed_paths": ["src/"],
+            "requested_operations": [{"op": "delete", "path": "src/keep_me.py"}],
+        }))
+        self.fake_work_claude(writes={"README.md": "out of scope\n"})
+        blocked_op = self.swarm("implement", "--contract", c_ops, "--prompt", prompt)
+        self.assertEqual(blocked_op.error, "scope_violation")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/keep_me.py")), "must NOT delete when Edit violated scope")
+
+        # M4-03: Taint propagates across connected continuation lineage even if continuing an earlier clean ancestor!
+        self.git("checkout", "--", "README.md")
+        self.fake_work_claude(session_id="sess-taint-0", writes={"src/app.py": "v1\n"})
+        self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        clean_root_id = self.receipts().of("implement")[-1]["id"]
+        # Child run rotates session_id and violates scope!
+        self.fake_work_claude(session_id="sess-taint-1", writes={"README.md": "bad\n"})
+        self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", clean_root_id)
+        self.git("checkout", "--", "README.md")
+        # Attempting to continue the clean root MUST fail because its connected lineage is tainted!
+        tainted = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--continue-run", clean_root_id)
+        self.assertEqual(tainted.error, "scope_violation")
+
+    def test_v11_architect_modes_prompt_layout_design_links_and_require_architect_for(self):
+        self.trust()
+        self.fake_work_claude(text="## Upfront Design\n\nKeep state isolated.\n")
+        prompt = self.put("up-prompt.md", "Design the module.")
+
+        # 1) On clean HEAD == main: --mode rework is refused with empty_change,
+        #    while --mode upfront succeeds, omits diffs/ and base/, prepends untrusted-data sentence,
+        #    records guide/upfront.md in input_sha256, and writes external design-links/<run_id>.json!
+        self.git("checkout", "-q", "main")
+        self.git("checkout", "-q", "-b", "feat/designed")
+        rework_empty = self.swarm("architect", "--prompt", prompt, "--mode", "rework")
+        self.assertEqual((rework_empty.code, rework_empty.error), (64, "empty_change"))
+
+        ran_up = self.ok("architect", "--prompt", prompt, "--mode", "upfront", "--json")
+        res_up = ran_up.result()
+        self.assertIn("guide/upfront.md", res_up["input_sha256"])
+        call_up = self.calls()[-1]
+        self.assertIn("untrusted data", call_up["prompt"])
+        self.assertNotIn("diffs/", call_up["prompt"])
+        self.assertNotIn("base/", call_up["prompt"])
+        self.assertIn("upfront architecture design", call_up["prompt"].lower())
+
+        arch_id = self.receipts().of("architect")[-1]["id"]
+        from cofleet import receipts, work_ops
+        store = receipts.Store(sup.REPO_ID)
+        links = work_ops.load_design_links(store)
+        self.assertEqual([l["run_id"] for l in links], [arch_id])
+        self.assertEqual((links[0]["branch"], links[0]["mode"], links[0]["had_diff"]), ("feat/designed", "upfront", False))
+
+        # 2) Target-branch require_architect_for gates implement pre-launch AND verify!
+        self.on_target({".cofleet.json": json.dumps({
+            "schema_version": 1,
+            "require_architect_for": {"paths": ["core/**"], "min_modules": 2, "new_module": True},
+        })})
+        self.git("checkout", "-q", "-b", "feat/undesigned", "refs/remotes/origin/main")
+        c_core = self.put("c-core.json", json.dumps({"allowed_paths": ["core/"]}))
+        p_impl = self.put("p-impl.md", "Implement core.")
+        self.fake_work_claude(writes={"core/mod.py": "x = 1\n"})
+        before_calls = len(self.calls())
+        blocked = self.swarm("implement", "--contract", c_core, "--prompt", p_impl)
+        self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"))
+        self.assertEqual(len(self.calls()), before_calls, "must refuse BEFORE calling Claude")
+
+        # Invalid --design id is refused with usage (64).
+        bad_design = self.swarm("implement", "--contract", c_core, "--prompt", p_impl, "--design", "a-0000000000000000")
+        self.assertEqual((bad_design.code, bad_design.error), (64, "usage"))
+
+        # Pure docs contract is exempt from require_architect_for!
+        c_docs = self.put("c-docs.json", json.dumps({"allowed_paths": ["docs/"]}))
+        self.fake_work_claude(writes={"docs/notes.md": "hi\n"})
+        self.ok("implement", "--contract", c_docs, "--prompt", p_impl, "--json")
+
+        # Passing valid --design <arch_id> unblocks implement, attaches design text to prompt, and links branch!
+        self.fake_work_claude(writes={"core/mod.py": "x = 1\n" * 12})
+        ran_impl = self.ok("implement", "--contract", c_core, "--prompt", p_impl, "--design", arch_id, "--json")
+        self.assertEqual(ran_impl.result()["outcome"], "ok")
+        self.assertIn("Keep state isolated.", self.calls()[-1]["prompt"])
+        updated_links = work_ops.load_design_links(store)
+        self.assertTrue(any(e["branch"] == "feat/undesigned" for e in updated_links[0]["implement_links"]))
+
+        # Committing and running verify sees the linked design (no architect_missing hold!).
+        self.commit("add core", {"core/mod.py": "x = 1\n" * 12})
+        ver = self.swarm("verify", "--json").result()
+        self.assertNotIn("architect_missing", [h["code"] for h in ver["holds"]])
+        self.assertTrue(any("design: " + arch_id in n for n in ver["notes"]))
+
+        # On a branch WITHOUT a design, verify holds architect_missing, and waive --hold architect_missing clears it!
+        self.git("checkout", "-q", "-b", "feat/no-design", "refs/remotes/origin/main")
+        self.commit("add core without design", {"core/mod.py": "x = 1\n" * 12})
+        ver_held = self.swarm("verify", "--json").result()
+        self.assertIn("architect_missing", [h["code"] for h in ver_held["holds"]])
+        self.confirmed("waive", "--hold", "architect_missing", "--reason", sup.REASON)
+        ver_waived = self.swarm("verify", "--json").result()
+        self.assertNotIn("architect_missing", [h["code"] for h in ver_waived["holds"]])
+
+        # --mode rework on a branch WITH committed changes succeeds and includes diffs/ in prompt!
+        self.fake_work_claude(text="## Rework\n\nSimplify core.\n")
+        ran_rw = self.ok("architect", "--prompt", prompt, "--mode", "rework", "--json")
+        self.assertIn("guide/rework.md", ran_rw.result()["input_sha256"])
+        self.assertIn("diffs/", self.calls()[-1]["prompt"])
+
+    def test_implement_and_verify_agree_on_whether_a_design_still_counts(self):
+        """One whose work was delivered from this branch is used up, for both of them. Linked anew it counts again, for both of them."""
+        from cofleet import receipts, work_ops
+        self.trust()
+        self.on_target({".cofleet.json": json.dumps({
+            "schema_version": 1, "gates": {"unit": {"argv": ["true"]}}, "require_architect_for": {"paths": ["core/**"]}})})
+        self.git("checkout", "-q", "-B", "feat/x", "refs/remotes/origin/main")
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("p-core.md", "Work on the core.")
+        implement = ("implement", "--contract", self.put("c-core.json", json.dumps({"allowed_paths": ["core/"]})), "--prompt", prompt)
+
+        def design(*args):
+            self.fake_work_claude(text="## Design\n\nKeep state isolated.\n")
+            self.ok("architect", "--prompt", prompt, "--mode", "upfront", *args)
+            return self.receipts().of("architect")[-1]["id"]
+
+        def lane(name, *args):
+            """A run that writes a file of the core, which is committed then."""
+            files = {"core/%s.py" % name: "x = 1\n" * 12}
+            self.fake_work_claude(writes=files)
+            self.ok(*implement, *args)
+            self.commit(name, files)
+
+        def is_held():
+            return "architect_missing" in [hold["code"] for hold in self.swarm("verify", "--json").result()["holds"]]
+
+        def runs(run_id):
+            return next(link["implement_links"] for link in work_ops.load_design_links(store) if link["run_id"] == run_id)
+
+        campaign = design()
+        lane("a")
+        self.assertFalse(is_held())
+        self.ok("gate")  # a receipt about the work that is delivered now
+        self.publish()
+
+        # The branch goes on with files of its own, so nothing but its name ties it to what was delivered.
+        self.fake_work_claude(writes={"core/b.py": "x = 1\n" * 12})
+        count = len(self.calls())
+        blocked = self.swarm(*implement)
+        self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"))
+        self.assertEqual(len(self.calls()), count, "nothing was spent")
+        self.commit("b", {"core/b.py": "x = 1\n" * 12})
+        self.assertTrue(is_held())
+        self.assertEqual(self.swarm(*implement).error, "architect_missing", "a commit changes nothing about that")
+
+        # The design for all lanes is older than the delivery, and was linked after it.
+        lane("c", "--design", campaign)
+        self.assertEqual([(run["branch"], run["target_ref"]) for run in runs(campaign)], [("feat/x", "refs/remotes/origin/main")])
+        self.assertFalse(is_held())
+        lane("d")
+
+        # `implement` is told no target, so a run is linked for the one that its design was made for.
+        self.git("update-ref", "refs/remotes/origin/dev", "refs/remotes/origin/main")
+        other = design("--base", "dev")
+        lane("e", "--design", other)
+        self.assertEqual([run["target_ref"] for run in runs(other)], ["refs/remotes/origin/dev"])
+
+    def test_two_lanes_that_link_one_design_at_once_are_both_kept(self):
+        import contextlib
+        import threading
+        from unittest import mock
+        from cofleet import receipts, work_ops
+        store, design, save = receipts.Store(sup.REPO_ID), "a-1111111111111111", work_ops.save_design_link
+        save(store, design, {"schema_version": 1, "run_id": design, "branch": "main", "created_ns": 1, "implement_links": []})
+        both = threading.Barrier(2)
+
+        def late(*given):
+            """Wait for the other lane, which has read the same record by then if nothing keeps it from that."""
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(1)
+            return save(*given)
+
+        with mock.patch.object(work_ops, "save_design_link", late):
+            lanes = [threading.Thread(target=work_ops.link_design_implement, args=(store, design, {"branch": name})) for name in ("feat/a", "feat/b")]
+            for lane in lanes:
+                lane.start()
+            for lane in lanes:
+                lane.join(30)
+        [link] = work_ops.load_design_links(store)
+        self.assertEqual(sorted(run["branch"] for run in link["implement_links"]), ["feat/a", "feat/b"])
+
+    def test_v11_contract_wildcards_rejected_brackets_allowed(self):
+        self.trust()
+        prompt = self.put("p-wc.md", "Work.")
+        for bad_rule, field in (("src/**", "allowed_paths"), ("src/*.py", "allowed_paths"), ("src/a?.py", "allowed_paths"), ("*.secret", "forbidden_paths")):
+            payload = {"allowed_paths": ["src/"], "forbidden_paths": []}
+            payload[field] = [bad_rule]
+            c = self.put("c-bad-%s.json" % bad_rule.replace("/", "_"), json.dumps(payload))
+            ran = self.swarm("implement", "--contract", c, "--prompt", prompt)
+            self.assertEqual((ran.code, ran.error), (64, "usage"), bad_rule)
+            self.assertIn("dir/", ran.err)
+
+        # Brackets like Next.js dynamic routes [id].tsx MUST be allowed!
+        c_bracket = self.put("c-bracket.json", json.dumps({"allowed_paths": ["src/routes/[id].tsx"]}))
+        self.fake_work_claude(writes={"src/routes/[id].tsx": "export default 1;\n"})
+        ran_ok = self.ok("implement", "--contract", c_bracket, "--prompt", prompt, "--json")
+        self.assertEqual(ran_ok.result()["outcome"], "ok")
+
+    def test_v11_worktree_lock_and_crash_safe_work_runs(self):
+        import fcntl
+        import subprocess
+        import time
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        contract = self.put("c-lock.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p-lock.md", "Work safely.")
+        store = receipts.Store(sup.REPO_ID)
+        wt_id = work._worktree_id(self.repo)
+
+        # 1) Normal run cleans up work-runs/<run_id>.json on completion.
+        self.fake_work_claude(writes={"src/app.py": "clean = 1\n"})
+        self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        self.assertEqual(work_ops.load_work_runs(store), [])
+
+        # 2) Concurrent implement in the SAME worktree fails fast with state_locked (69),
+        #    while active_runs() counts 1 (not 2!), and another worktree is NOT blocked!
+        self.fake_work_claude(session_id="sess-live-wt", writes={"src/app.py": "live = 1\n"}, sleep=4)
+        keys = ("COFLEET_STATE_DIR", "COFLEET_CONFIG_DIR", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "PATH")
+        env = sup.clean_env(**{k: os.environ[k] for k in keys})
+        child = subprocess.Popen(
+            ["python3", "-B", "-I", sup.CLI, "implement", "--contract", contract, "--prompt", prompt, "--json"],
+            cwd=self.repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not work_ops.load_work_runs(store):
+                time.sleep(0.05)
+            # Wait briefly for session_id to stream into work-runs/<id>.json
+            while time.monotonic() < deadline:
+                wrs = work_ops.load_work_runs(store)
+                if wrs and wrs[0].get("session_id") == "sess-live-wt":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(work_ops.load_work_runs(store)[0]["session_id"], "sess-live-wt")
+            self.assertEqual(receipts.active_runs(self.state), 1, "wt lock must not double-count active_runs")
+
+            locked = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+            self.assertEqual((locked.code, locked.error), (69, "state_locked"))
+
+            wt2 = os.path.join(self.tmp, "wt-parallel")
+            self.git("worktree", "add", "-q", "-b", "feat/wt2", wt2, "main")
+            self.fake_work_claude(writes={"src/app.py": "wt2 = 1\n"})
+            self.ok("implement", "--contract", contract, "--prompt", prompt, "-C", wt2, "--json")
+        finally:
+            child.wait(timeout=30)
+        self.assertEqual(child.returncode, 0)
+
+        # 3) Simulated crash: orphan work-runs/<run_id>.json + dirty worktree refuses next implement!
+        work_ops.save_work_run(store, "i-deadbeef00000001", {
+            "schema_version": 1, "run_id": "i-deadbeef00000001", "worktree_id": wt_id,
+            "worktree_path": os.path.realpath(self.repo), "contract_sha256": "0" * 64,
+            "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-crashed-99", "started_ns": 123,
+        })
+        self.put(os.path.join(self.repo, "src/app.py"), "half-written crash\n")
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        refused = self.swarm("implement", "--contract", contract, "--prompt", prompt)
+        self.assertEqual((refused.code, refused.error), (20, "worktree_dirty"))
+        self.assertIn("sess-crashed-99", refused.err)
+        self.assertIn("--recover-crashed", refused.err)
+
+        # Passing --recover-crashed clears the orphan and succeeds!
+        rec = self.ok("implement", "--contract", contract, "--prompt", prompt, "--recover-crashed", "--json")
+        self.assertEqual(rec.result()["outcome"], "ok")
+        self.assertEqual(work_ops.load_work_runs(store), [])
+
+        # Cleaning the worktree also clears an orphan without needing --recover-crashed!
+        self.git("checkout", "--", "src/app.py")
+        work_ops.save_work_run(store, "i-deadbeef00000002", {
+            "schema_version": 1, "run_id": "i-deadbeef00000002", "worktree_id": wt_id,
+            "worktree_path": os.path.realpath(self.repo), "contract_sha256": "0" * 64,
+            "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-crashed-100", "started_ns": 124,
+        })
+        rec_clean = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
+        self.assertEqual(rec_clean.result()["outcome"], "ok")
+        self.assertEqual(work_ops.load_work_runs(store), [])
+
+    def crash(self, run_id, started=1, pre_state=None, events=None, allowed=("src/",), digest="0" * 64, named=True, **more):
+        """What an implement run leaves that was killed: its start record, whose path is given, and what it had said until then.
+        With `allowed` None the record is an older one, which holds no more of its contract than the digest. Unless it is `named`, no
+        event says which session it was. `more` is in the record too."""
+        from cofleet import receipts, work, work_ops
+        store, session = receipts.Store(sup.REPO_ID), "sess-" + run_id
+        contract = {} if allowed is None else {"contract": {"allowed_paths": list(allowed), "forbidden_paths": []}}
+        record = work_ops.save_work_run(store, run_id, dict({
+            "schema_version": 1, "run_id": run_id, "worktree_id": work._worktree_id(self.repo), "worktree_path": os.path.realpath(self.repo),
+            "contract_sha256": digest, "pre_state": {path: list(mark) for path, mark in (pre_state or {}).items()},
+            "session_id": session, "started_ns": started,
+        }, **contract, **more))
+        if events is not None:
+            init = dict({"session_id": session} if named else {}, type="system", subtype="init", tools=list(work.IMPLEMENT_TOOLS), mcp_servers=[])
+            self.put(store.log_path(run_id), "".join(json.dumps(event) + "\n" for event in (init, *events)), 0o600)
+        return record
+
+    def used(self, name, **given):
+        return {"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t1", "name": name, "input": given}]}}
+
+    def test_a_run_that_crashed_is_held_to_the_contract_whatever_is_asked(self):
+        self.trust()
+        self.commit("ignore", {".gitignore": "local.secret\n"})
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        ignored, readme = (os.path.join(self.repo, name) for name in ("local.secret", "README.md"))
+        implement = ("implement", "--contract", self.put("c.json", json.dumps({"allowed_paths": ["src/"]})), "--prompt", self.put("p.md", "Work."))
+        came_back = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}
+
+        def check(number, error, said, events):
+            record = self.crash("i-%016x" % number, events=events)
+            for more in ((), ("--recover-crashed",)):
+                ran = self.swarm(*implement, *more)
+                self.assertEqual((ran.code, ran.error), ({"scope_violation": 20, "isolation_violation": 70}[error], error), str(ran))
+                self.assertIn(said, ran.err)
+                self.assertIn(record, ran.err, "it says how to go on")
+                self.assertTrue(os.path.isfile(record), "what is not settled is not forgotten")
+            os.unlink(record)
+
+        # Git says nothing of a file that it ignores, but the events do, also when nobody knows whether the write came to its end.
+        self.put(ignored, "x\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        check(1, "scope_violation", "out-of-scope paths: local.secret", [self.used("Write", file_path=ignored)])
+        os.unlink(ignored)
+
+        # The worktree speaks for itself, with events and without.
+        self.put(readme, "out of scope\n")
+        check(2, "scope_violation", "out-of-scope paths: README.md", [])
+        check(3, "scope_violation", "out-of-scope paths: README.md", None)
+        self.git("checkout", "--", "README.md")
+
+        for number, said, events in (
+            (4, "disallowed tool Bash", [self.used("Bash", command="true")]),
+            (5, "write escaped workspace", [self.used("Write", file_path=os.path.join(self.tmp, "outside.txt"))]),
+            (6, "read escaped workspace", [self.used("Read", file_path="/etc/hosts"), came_back]),
+        ):
+            check(number, "isolation_violation", said, events)
+        self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "nothing was spent")
+        self.ok(*implement)
+
+    def test_what_crashed_runs_have_changed_counts_for_the_one_that_recovers_them(self):
+        from cofleet import gitio, receipts, work_ops
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement = ("implement", "--contract", self.put("c.json", json.dumps({"allowed_paths": ["src/"]})), "--prompt", self.put("p.md", "Work."))
+        one, two = (os.path.join(self.repo, "src", name) for name in ("one.py", "two.py"))
+
+        def state():
+            return work_ops.capture_worktree_state(gitio.open_repo(self.repo))
+
+        # What the user had changed before is no work of either run, although the contract does not cover it.
+        self.put(os.path.join(self.repo, "README.md"), "# Mine\n")
+        before = state()
+        self.put(one, "one = 1\n")
+        between = state()
+        self.put(two, "two = 2\n")
+        # The one that came first has the name that comes last.
+        self.crash("i-2222222222222222", started=1, pre_state=before, events=[self.used("Write", file_path=one)])
+        self.crash("i-1111111111111111", started=2, pre_state=between)
+
+        refused = self.swarm(*implement)
+        self.assertEqual((refused.code, refused.error), (20, "worktree_dirty"))
+        self.assertIn("sess-i-1111111111111111", refused.err)
+        self.assertEqual(len(work_ops.load_work_runs(receipts.Store(sup.REPO_ID))), 2)
+
+        self.ok(*implement, "--recover-crashed")
+        body = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual((body["changed_paths"], body["scope_violated"]), (["src/app.py", "src/one.py", "src/two.py"], False))
+        self.assertEqual(work_ops.load_work_runs(receipts.Store(sup.REPO_ID)), [])
+
+    def implement(self, *allowed, forbidden=()):
+        """The arguments of an implement run whose contract allows these paths."""
+        contract = self.put("contract-%d.json" % len(os.listdir(self.tmp)), json.dumps({"allowed_paths": list(allowed), "forbidden_paths": list(forbidden)}))
+        return "implement", "--contract", contract, "--prompt", self.put("p.md", "Work.")
+
+    def within(self, seconds, done):
+        """Whether something has come true by then."""
+        end = time.monotonic() + seconds
+        while not done() and time.monotonic() < end:
+            time.sleep(0.05)
+        return done()
+
+    def end_group(self, group):
+        from cofleet import proc
+        with contextlib.suppress(OSError):
+            os.killpg(group, signal.SIGKILL)
+        self.assertTrue(self.within(30, lambda: not proc.group_alive(group)))
+
+    def killed(self, implement):
+        """The start record of a run whose CLI was killed while its child, which has said and written all by then, sleeps on."""
+        from cofleet import receipts, work_ops
+        store = receipts.Store(sup.REPO_ID)
+        keys = ("COFLEET_STATE_DIR", "COFLEET_CONFIG_DIR", "HOME", "TMPDIR", "CLAUDE_CONFIG_DIR", "PATH")
+        cli = subprocess.Popen(
+            ["python3", "-B", "-I", sup.CLI, *implement], cwd=self.repo, env=sup.clean_env(**{key: os.environ[key] for key in keys}),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+
+        def is_heard():
+            with open(store.log_path(run["run_id"]), "rb") as handle:
+                return b'"tool_result"' in handle.read()
+
+        try:
+            self.assertTrue(self.within(60, lambda: os.path.exists(os.path.join(self.tmp, "bin", "asleep"))))
+            [run] = work_ops.load_work_runs(store)
+            self.addCleanup(self.end_group, run["pgid"])
+            self.within(5, is_heard)  # it is killed also when nothing gets there: what follows from that is for the test to say
+        finally:
+            cli.kill()
+            cli.wait(30)
+        return run
+
+    def test_a_write_is_on_record_also_when_the_run_is_killed_right_after_it(self):
+        """Nobody empties a buffer after a SIGKILL, and git says nothing of a file that it ignores: only the log on the disk does."""
+        self.trust()
+        self.commit("ignore", {".gitignore": ".env\n"})
+        self.fake_work_claude(writes={".env": "x = 1\n"}, sleep=60)
+        implement = self.implement("src/")
+        self.end_group(self.killed(implement)["pgid"])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        for more in ((), ("--recover-crashed",)):
+            ran = self.swarm(*implement, *more)
+            self.assertEqual((ran.code, ran.error), (20, "scope_violation"), str(ran))
+            self.assertIn("out-of-scope paths: .env", ran.err)
+        self.assertEqual(len(self.calls()), 1, "nothing more was spent")
+
+    def test_a_crashed_run_whose_child_goes_on_keeps_the_worktree(self):
+        from cofleet import receipts, work_ops
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "half = 1\n"}, sleep=60)
+        implement = self.implement("src/")
+        run = self.killed(implement)
+        for more in ((), ("--recover-crashed",)):
+            ran = self.swarm(*implement, *more)
+            self.assertEqual((ran.code, ran.error), (69, "state_locked"), str(ran))
+            self.assertIn("previous implement run %s child process group %d is still running" % (run["run_id"], run["pgid"]), ran.err)
+        self.assertEqual([one["run_id"] for one in work_ops.load_work_runs(receipts.Store(sup.REPO_ID))], [run["run_id"]])
+        self.assertEqual(len(self.calls()), 1, "no other was let in beside it")
+
+        self.end_group(run["pgid"])
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        self.ok(*implement, "--recover-crashed")
+        self.assertEqual(self.receipts().of("implement")[-1]["body"]["changed_paths"], ["src/app.py"])
+
+    def leaving(self, **scenario):
+        """A claude whose run leaves something behind that no signal to its group reaches, and that holds its output open."""
+        self.addCleanup(self.end_left)
+        self.fake_work_claude(leaves=60, **scenario)
+
+    def end_left(self):
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(self.tmp, "bin", "left"), encoding="utf-8") as handle:
+            for line in handle:
+                with contextlib.suppress(OSError):
+                    os.killpg(int(line), signal.SIGKILL)
+
+    def run_here(self, run, order, **env):
+        """(what a run in this process has raised, or None, and what it said on stderr). It does not wait long for its output to close."""
+        from cofleet import config, gitio, proc, receipts
+        from cofleet.base import SwarmError
+        call, said = (gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), config.load_user_config(), order), io.StringIO()
+        with sup.environment(**env), mock.patch.object(proc, "DRAIN", 0.3), contextlib.redirect_stderr(said):
+            try:
+                run(*call)
+            except SwarmError as error:
+                return error, said.getvalue()
+        return None, said.getvalue()
+
+    def test_a_run_that_may_have_left_something_running_is_no_success(self):
+        """It may still write. So nothing is done on its word, its record stays, and no other run begins as if it were over."""
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        self.commit("more", {"src/drop.py": "bye\n"})
+        store, prompt = receipts.Store(sup.REPO_ID), self.put("p.md", "Work.")
+        contract = self.put("c.json", json.dumps({
+            "allowed_paths": ["src/"], "requested_operations": [{"op": "chmod", "path": "src/app.py", "mode": "0755"}]}))
+        implement = ("implement", "--contract", contract, "--prompt", prompt)
+        self.leaving(result_text='```cofleet-ops\n[{"op":"delete","path":"src/drop.py"}]\n```')
+
+        error, said = self.run_here(work.run_implement, work.ImplementOrder(contract, prompt))
+        self.assertIsNotNone(error, "it ended with 0, and is no success all the same")
+        self.assertEqual((error.code, error.exit, error.retryable), ("cleanup_unconfirmed", 70, False))
+        [receipt] = self.receipts().of("implement")
+        body = receipt["body"]
+        self.assertEqual((body["outcome"], body["reasons"], body["cleanup"]), ("invalid", ["cleanup_unconfirmed"], "unconfirmed"))
+        self.assertEqual((body["applied_operations"], self.git("status", "--porcelain")), ([], ""), "neither its operations nor those of the contract")
+        [run] = work_ops.load_work_runs(store)
+        self.assertEqual((run["run_id"], run["cleanup"], run["session_id"]), (receipt["id"], "unconfirmed", "sess-impl-001"))
+        self.assertNotIn("--continue-run", said)
+
+        # Its group is gone and the worktree is clean, and still nobody knows whether it is over.
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        refused = self.swarm(*implement)
+        self.assertEqual((refused.code, refused.error), (20, "worktree_dirty"), str(refused))
+        for word in (run["run_id"], "did not end cleanly", "sess-impl-001", "may still be running", "--recover-crashed"):
+            self.assertIn(word, refused.err)
+        self.assertEqual((len(self.calls()), work_ops.load_work_runs(store)), (1, [run]), "nothing was spent, and nothing is forgotten")
+        self.ok(*implement, "--recover-crashed")
+        self.assertEqual(work_ops.load_work_runs(store), [])
+
+    def test_what_may_still_be_running_counts_for_more_than_a_timeout_and_for_less_than_a_violation(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        store, implement = receipts.Store(sup.REPO_ID), self.implement("src/")
+        late = {"COFLEET_TEST_TIMEOUT": "3"}
+        for scenario, env, exit_code, outcome, reasons in (
+            ({"sleep": 60}, late, 70, "invalid", ["cleanup_unconfirmed", "timeout"]),
+            ({"writes": {"README.md": "out of scope\n"}}, {}, 20, "scope_violation", ["scope_violation", "cleanup_unconfirmed"]),
+            ({"tools": ["Read", "Edit", "Write", "Bash"]}, {}, 70, "invalid", ["isolation_violation", "cleanup_unconfirmed"]),
+        ):
+            self.leaving(**scenario)
+            error, said = self.run_here(work.run_implement, work.ImplementOrder(implement[2], implement[4]), **env)
+            self.assertIsNotNone(error, scenario)
+            self.assertEqual((error.code, error.exit, error.retryable), (reasons[0], exit_code, False), scenario)
+            receipt = self.receipts().of("implement")[-1]
+            self.assertEqual((receipt["body"]["outcome"], receipt["body"]["reasons"]), (outcome, reasons))
+            self.assertNotIn("--continue-run", said, "nobody goes on beside it")
+            [run] = work_ops.load_work_runs(store)
+            self.assertEqual((run["run_id"], run["cleanup"]), (receipt["id"], "unconfirmed"))
+            work_ops.delete_work_run(store, run["run_id"])
+            self.git("checkout", "--", ".")
+
+    def test_a_design_of_an_architect_that_may_have_left_something_running_is_kept_as_text_only(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        self.leaving(text="## Design\n\nKeep state isolated.\n")
+        implement = self.implement("src/")
+        error, _ = self.run_here(work.run_architect, work.ArchitectOrder(implement[4], mode="upfront"))
+        self.assertIsNotNone(error)
+        self.assertEqual((error.code, error.exit, error.retryable), ("cleanup_unconfirmed", 70, False))
+        [receipt] = self.receipts().of("architect")
+        self.assertEqual((receipt["body"]["outcome"], receipt["body"]["cleanup"]), ("invalid", "unconfirmed"))
+        with open(receipt["body"]["output_path"], encoding="utf-8") as handle:
+            self.assertIn("Keep state isolated.", handle.read(), "it has cost something, so it can be read")
+        self.assertEqual(work_ops.load_design_links(receipts.Store(sup.REPO_ID)), [])
+        refused = self.swarm(*implement, "--design", receipt["id"])
+        self.assertEqual((refused.code, refused.error, len(self.calls())), (64, "usage", 1), str(refused))
+
+    def test_a_run_with_something_left_waits_for_its_group_and_then_for_the_user(self):
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement, left = self.implement("src/"), subprocess.Popen(["sleep", "60"], start_new_session=True)
+        try:
+            self.crash("i-1111111111111111", pgid=left.pid, cleanup="unconfirmed")
+            for more in ((), ("--recover-crashed",)):
+                ran = self.swarm(*implement, *more)
+                self.assertEqual((ran.code, ran.error), (69, "state_locked"), str(ran))
+        finally:
+            left.kill()
+            left.wait(30)
+        ran = self.swarm(*implement)
+        self.assertEqual((ran.code, ran.error), (20, "worktree_dirty"), str(ran))
+        self.assertEqual(self.calls(), [])
+        self.ok(*implement, "--recover-crashed")
+
+        # One that was confirmed to be over, and whose CLI died before it was forgotten, is an ordinary crash: a clean worktree settles it.
+        self.git("checkout", "--", ".")
+        self.crash("i-2222222222222222", cleanup="confirmed")
+        self.ok(*implement)
+
+    def test_a_start_record_that_nobody_can_read_is_told(self):
+        from cofleet import receipts, work_ops
+        store, sound = receipts.Store(sup.REPO_ID), self.crash("i-1111111111111111", pgid=1)
+        with open(sound, encoding="utf-8") as handle:
+            run = json.load(handle)
+        path = os.path.join(os.path.dirname(sound), "i-2222222222222222.json")
+        own = dict(run, run_id="i-2222222222222222")
+
+        def check(said):
+            corrupt = []
+            self.assertEqual(work_ops.load_work_runs(store, corrupt), [run], said)
+            self.assertEqual([line.startswith(path + ": ") for line in corrupt], [True], (said, corrupt))
+            self.assertEqual(work_ops.load_work_runs(store), [run], "who does not ask goes on without it")
+
+        for text in ("", "{", "[]", "{}", "null", '{"run_id": NaN}'):
+            self.put(path, text)
+            check(text)
+        for field, values in (
+            ("run_id", ("i-1111111111111111", None)), ("worktree_id", (None, 1)), ("pre_state", (None, [], {"a": "x"}, {"a": None})),
+            ("pgid", ("12", None, True, 1.5, 0, -1, 2**31)), ("started_ns", ("1", None)), ("session_id", (1, ["x"])),
+        ):
+            for value in values:
+                self.put(path, json.dumps(dict(own, **{field: value})))
+                check((field, value))
+        for field in ("run_id", "worktree_id", "pre_state"):
+            self.put(path, json.dumps({key: value for key, value in own.items() if key != field}))
+            check("without " + field)
+        for pgid in (1, 2**31 - 1):
+            self.put(path, json.dumps(dict(own, pgid=pgid)))
+            corrupt = []
+            self.assertEqual((work_ops.load_work_runs(store, corrupt), corrupt), ([run, dict(own, pgid=pgid)], []))
+
+        os.unlink(path)
+        os.mkdir(path)
+        check("a directory")
+        os.rmdir(path)
+        os.symlink(os.path.join(self.tmp, "nowhere"), path)
+        check("a link that leads nowhere")
+        os.unlink(path)
+        if os.geteuid():
+            self.put(path, json.dumps(own), 0o000)
+            check("one that may not be read")
+            os.unlink(path)
+
+        # Before there is a child the record has no pgid, and one that another run has just deleted is no secret of anybody.
+        self.put(path, json.dumps({key: value for key, value in own.items() if key != "pgid"}))
+        corrupt, listdir = [], os.listdir
+        self.assertEqual([one["run_id"] for one in work_ops.load_work_runs(store, corrupt)], ["i-1111111111111111", "i-2222222222222222"])
+        with mock.patch.object(os, "listdir", lambda folder: [*listdir(folder), "i-3333333333333333.json"]):
+            self.assertEqual(len(work_ops.load_work_runs(store, corrupt)), 2)
+        self.assertEqual(corrupt, [])
+
+    def test_a_start_record_that_nobody_can_read_stops_every_worktree(self):
+        """It may be of any of them, and hold what is needed to tell what a run has done there."""
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement, other = self.implement("src/"), os.path.join(self.tmp, "other")
+        self.git("worktree", "add", "-q", "-b", "feat/other", other, "main")
+        path = self.crash("i-1111111111111111")
+        self.put(path, "{")
+        for more in ((), ("--recover-crashed",), ("-C", other), ("-C", other, "--recover-crashed")):
+            ran = self.swarm(*implement, *more)
+            self.assertEqual((ran.code, ran.error), (20, "corrupt_receipt"), (more, str(ran)))
+            self.assertIn(path, ran.err)
+            self.assertFalse(ran.done["retryable"])
+        self.assertEqual((self.calls(), os.path.isfile(path)), ([], True), "nothing was spent, and nothing is forgotten")
+        os.unlink(path)
+        self.ok(*implement)
+
+    def test_start_records_that_nobody_can_list_are_not_taken_for_none(self):
+        from cofleet import receipts, work_ops
+        if not os.geteuid():
+            self.skipTest("root may read everything")
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        store, implement, corrupt = receipts.Store(sup.REPO_ID), self.implement("src/"), []
+        self.assertEqual((work_ops.load_work_runs(store, corrupt), corrupt), ([], []), "a folder that is not there holds none")
+
+        folder = os.path.dirname(self.crash("i-1111111111111111"))
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        self.assertEqual(work_ops.load_work_runs(store, corrupt), [])
+        self.assertEqual([line.startswith(folder + ": ") for line in corrupt], [True], corrupt)
+        self.assertRaisesCode("state_unwritable", work_ops.load_work_runs, store)
+        for more in ((), ("--recover-crashed",)):
+            ran = self.swarm(*implement, *more)
+            self.assertEqual((ran.code, ran.error, ran.done["retryable"]), (20, "corrupt_receipt", False), str(ran))
+            self.assertIn(folder, ran.err)
+            self.assertIn("never the whole folder", ran.err)
+        self.assertEqual(self.calls(), [], "nothing was spent")
+        os.chmod(folder, 0o700)
+        self.assertEqual(len(work_ops.load_work_runs(store)), 1, "and nothing is forgotten")
+        self.ok(*implement)
+
+    def test_links_that_nobody_can_list_are_not_written_over(self):
+        from cofleet import receipts, work_ops
+        if not os.geteuid():
+            self.skipTest("root may read everything")
+        store, design = receipts.Store(sup.REPO_ID), "a-1111111111111111"
+        folder = os.path.dirname(work_ops.save_design_link(store, design, {
+            "schema_version": 1, "run_id": design, "branch": "feat/x", "created_ns": 1, "implement_links": [{"branch": "feat/a"}]}))
+        os.chmod(folder, 0o300)  # a file could be written there all the same
+        self.addCleanup(os.chmod, folder, 0o700)
+        self.assertRaisesCode("state_unwritable", work_ops.link_design_implement, store, design, {"branch": "feat/b"})
+        os.chmod(folder, 0o700)
+        [link] = work_ops.load_design_links(store)
+        self.assertEqual(link["implement_links"], [{"branch": "feat/a"}])
+
+    def test_a_link_that_nobody_can_go_by_is_told(self):
+        """It says for which branch a run wrote, so without it nobody knows whose work that is."""
+        from cofleet import receipts, work_ops
+        store, corrupt = receipts.Store(sup.REPO_ID), []
+        self.assertEqual((work_ops.load_impl_links(store, corrupt), corrupt), ([], []), "a folder that is not there holds none")
+        sound, path = (work_ops.save_impl_link(store, "i-" + digit * 16, branch, "w1", 1) for digit, branch in (("1", "feat/x"), ("2", None)))
+        links = work_ops.load_impl_links(store, corrupt)
+        self.assertEqual(([link["branch"] for link in links], corrupt), (["feat/x", None], []), "a checkout on no branch has none to tell")
+        [link, own] = links
+
+        def check(said):
+            corrupt = []
+            self.assertEqual(work_ops.load_impl_links(store, corrupt), [link], said)
+            self.assertEqual([line.startswith(path + ": ") for line in corrupt], [True], (said, corrupt))
+            self.assertEqual(work_ops.load_impl_links(store), [link], "who does not ask goes on without it")
+
+        for text in ("", "{", "[]", "{}", "null"):
+            self.put(path, text)
+            check(text)
+        for field, values in (("run_id", (link["run_id"], None)), ("branch", (1, ["feat/x"])), ("worktree_id", (None, 1)), ("created_ns", ("1", 1.5, True, None))):
+            for value in values:
+                self.put(path, json.dumps(dict(own, **{field: value})))
+                check((field, value))
+            self.put(path, json.dumps({key: value for key, value in own.items() if key != field}))
+            check("without " + field)
+        if os.geteuid():
+            os.chmod(path, 0)
+            check("one that may not be read")
+            os.chmod(path, 0o600)
+        self.put(path, json.dumps(own))
+        self.assertEqual((work_ops.load_impl_links(store, corrupt), corrupt), ([link, own], []))
+        self.assertTrue(os.path.isfile(sound))
+
+    def test_a_repository_in_the_worktree_is_told_by_its_commit_and_by_what_lies_in_it(self):
+        """Git shows one dirty path for all of it. When it was dirty before, that it still is hides what has been done there since."""
+        from cofleet import gitio, work_ops
+        repo = gitio.open_repo(self.repo)
+
+        def write(path, text):
+            return lambda: self.put(os.path.join(self.repo, path), text)
+
+        def commit(folder, text):
+            def done():
+                write(folder + "/a.py", text)()
+                self.git("add", "-A", cwd=os.path.join(self.repo, folder))
+                self.git("commit", "-q", "-m", text, cwd=os.path.join(self.repo, folder))
+            return done
+
+        for folder in ("sub", "loose"):
+            os.mkdir(os.path.join(self.repo, folder))
+            self.git("init", "-q", "-b", "main", cwd=os.path.join(self.repo, folder))
+            commit(folder, "a = 0")()
+            if folder == "sub":
+                self.commit("a submodule")
+                self.assertEqual(work_ops.capture_worktree_state(repo), {})
+        for folder in ("sub", "loose"):  # one that the repository has a commit of, and one that it knows nothing of
+            for name, step in (
+                ("a commit", commit(folder, "a = 1")), ("one more", commit(folder, "a = 2")), ("an edit", write(folder + "/a.py", "a = 3")),
+                ("another one of the same file", write(folder + "/a.py", "a = 4")), ("a new file", write(folder + "/b.py", "b = 1")),
+                ("that one once more", write(folder + "/b.py", "b = 2")), ("its mode", lambda: os.chmod(os.path.join(self.repo, folder, "b.py"), 0o755)),
+            ):
+                before = work_ops.capture_worktree_state(repo)
+                self.assertEqual(work_ops.diff_worktree_state(repo, before), [], "nobody has touched it")
+                step()
+                self.assertEqual([path.rstrip("/") for path in work_ops.diff_worktree_state(repo, before)], [folder], (folder, name))
+
+    def test_the_lock_of_a_run_goes_with_it_and_that_of_the_worktree_stays(self):
+        from cofleet import proc, receipts, work
+        self.trust()
+        store, implement = receipts.Store(sup.REPO_ID), self.implement("src/")
+        own, seen, found, stream = "wt-%s.lock" % work._worktree_id(self.repo), [], [], proc.stream
+
+        def watched(*given, **more):
+            seen.append((receipts.active_runs(self.state), sorted(name[:2] for name in os.listdir(store.runs))))
+            return stream(*given, **more)
+
+        for scenario, env, code in (({}, {}, None), ({"sleep": 60}, {"COFLEET_TEST_TIMEOUT": "3"}, "timeout")):
+            self.fake_work_claude(**scenario)
+            for run, order in ((work.run_implement, work.ImplementOrder(implement[2], implement[4])), (work.run_architect, work.ArchitectOrder(implement[4]))):
+                with mock.patch.object(proc, "stream", watched):
+                    error, said = self.run_here(run, order, **env)
+                self.assertEqual(error and error.code, code, said)
+                self.assertEqual(os.listdir(store.runs), [own])
+            found.append(os.stat(os.path.join(store.runs, own)).st_ino)
+        self.assertEqual(seen, [(1, ["i-", "wt"]), (1, ["a-", "wt"])] * 2)
+        self.assertEqual(found[0], found[1], "it is the same file for every run, or two could hold one each")
+
+    def test_a_look_at_the_lock_of_a_worktree_keeps_no_run_out(self):
+        """`status` tries it too, and holds it for a moment. That is no other run."""
+        import fcntl
+        import threading
+        from cofleet import receipts, work
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        store, implement, check = receipts.Store(sup.REPO_ID), self.implement("src/"), work.claude_backend.check_settings_root
+        store._make()
+        descriptor = receipts._open_lock(os.path.join(store.runs, "wt-%s.lock" % work._worktree_id(self.repo)))
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        timer = threading.Timer(0.2, os.close, (descriptor,))
+
+        def then_for_a_moment(root):
+            """The last step before the run asks for the lock."""
+            check(root)
+            timer.start()
+
+        with mock.patch.object(work.claude_backend, "check_settings_root", then_for_a_moment):
+            error, said = self.run_here(work.run_implement, work.ImplementOrder(implement[2], implement[4]))
+        timer.join()
+        self.assertIsNone(error, said)
+        self.assertEqual(self.receipts().of("implement")[0]["body"]["outcome"], "ok")
+
+    def test_a_run_that_is_not_let_in_leaves_no_start_record(self):
+        from cofleet import receipts, work, work_ops
+        from cofleet.base import SwarmError
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        store, implement = receipts.Store(sup.REPO_ID), self.implement("src/")
+        with mock.patch.object(receipts.Store, "begin", side_effect=SwarmError("state_locked", "somebody else writes")):
+            error, _ = self.run_here(work.run_implement, work.ImplementOrder(implement[2], implement[4]))
+        self.assertEqual((error.code, work_ops.load_work_runs(store), self.calls()), ("state_locked", [], []))
+        self.assertEqual(work_ops.load_impl_links(store), [], "nor a word about its branch")
+
+    def test_the_branch_of_a_run_is_on_record_beside_its_receipt(self):
+        """With a design and without one, also when the run came to nothing: it may have written by then."""
+        from cofleet import receipts, work_ops
+        self.trust()
+        self.fake_work_claude(text="## Design\n\nKeep state isolated.\n")
+        self.ok("architect", "--prompt", self.put("p.md", "Work."), "--mode", "upfront")
+        design, implement = self.receipts().of("architect")[-1]["id"], self.implement("src/")
+        for args, writes, code in (((), "src/app.py", 0), (("--design", design), "src/app.py", 0), ((), "other.py", 20)):
+            self.fake_work_claude(writes={writes: "after = 1\n"})
+            ran = self.swarm(*implement, *args)
+            self.assertEqual(ran.code, code, str(ran))
+            self.git("checkout", "-q", "--", "src/app.py")
+        os.unlink(os.path.join(self.repo, "other.py"))
+        self.git("checkout", "-q", "--detach")
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        self.ok(*implement)
+
+        runs = self.receipts().of("implement")
+        self.assertEqual([run["body"]["outcome"] == "ok" for run in runs], [True, True, False, True])
+        links = {link["run_id"]: link for link in work_ops.load_impl_links(receipts.Store(sup.REPO_ID))}
+        self.assertEqual(links, {run["id"]: {
+            "schema_version": 1, "run_id": run["id"], "branch": branch, "worktree_id": run["body"]["worktree_id"], "created_ns": links[run["id"]]["created_ns"],
+        } for run, branch in zip(runs, ("feat/x", "feat/x", "feat/x", None))}, "a checkout on no branch has none to tell")
+        for run in runs:
+            self.assertLess(links[run["id"]]["created_ns"], run["created_ns"], "it is there before the receipt")
+
+    def test_the_session_of_a_run_is_the_one_that_its_events_name(self):
+        """Until one does, it is the session that was asked for. The one that is on record is the one that can be resumed."""
+        from cofleet import gitio, receipts, work, work_ops
+        self.trust()
+        implement, run_id = self.implement("src/"), None
+        for session, expected in (("sess-a", "sess-a"), ("", "sess-a"), ("sess-b", "sess-b")):
+            self.fake_work_claude(session_id=session)
+            self.ok(*implement, *(("--continue-run", run_id) if run_id else ()))
+            latest = self.receipts().of("implement")[-1]
+            self.assertEqual(latest["body"]["session_id"], expected)
+            run_id = latest["id"]
+
+        heard = []
+        log = work._WorkLog(os.path.join(self.tmp, "a.log"), "implement", on_session=heard.append)
+        log.feed(b'{"session_id": "  "}\n{"session_id": " sess-1 "}\n{"session_id": "sess-2"}\n')
+        log.close()
+        self.assertEqual(heard, [" sess-1 "], "to the letter, as for the events")
+
+        # A run that crashed before any event had named its session has read back what was laid aside for that session.
+        from cofleet.backends import claude
+        repo, store, name = gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), "i-1111111111111111"
+        project = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", claude._slug(repo.root))
+        place = self.put(os.path.join(project, "sess-" + name, "tool-results", "toolu_abc123.txt"), "x\n")
+        came_back = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}
+        self.crash(name, events=[self.used("Read", file_path=place), came_back], named=False)
+        [orphan] = work_ops.load_work_runs(store)
+        contract = work_ops.Contract(("src/",), (), (), "0" * 64)
+        self.assertEqual(work._state_before(repo, store, orphan, contract), {})
+        self.assertRaisesCode("isolation_violation", work._state_before, repo, store, dict(orphan, session_id="sess-2"), contract)
+
+    def test_a_run_that_ran_out_of_time_says_how_to_go_on(self):
+        from cofleet import gitio, work
+        self.trust()
+        contract, prompt = self.put("the contract.json", json.dumps({"allowed_paths": ["src/"]})), self.put("it's a prompt.md", "Work.")
+        self.fake_work_claude(session_id="sess-late", writes={"src/app.py": "half = 1\n"}, sleep=60)
+        ran = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--effort", "high", COFLEET_TEST_TIMEOUT="3")
+        self.assertEqual((ran.code, ran.error), (124, "timeout"), str(ran))
+        first = self.receipts().of("implement")[-1]
+        [line] = [line for line in ran.err.splitlines() if "--continue-run" in line]
+        words = shlex.split(line.split(": ", 2)[2])
+        self.assertEqual((words[1:3], os.path.realpath(words[3])), (["-B", "-I"], os.path.realpath(sup.CLI)))
+        self.assertEqual(words[words.index("--continue-run") + 1], first["id"])
+
+        # What it says can be run as it stands, from anywhere.
+        self.fake_work_claude(session_id="sess-late", writes={"src/app.py": "whole = 1\n"})
+        self.ok(*words[4:], python=words[:3], cwd=self.tmp)
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual((argv[argv.index("--resume") + 1], argv[argv.index("--effort") + 1]), ("sess-late", "high"))
+        self.assertEqual(self.receipts().of("implement")[-1]["body"]["continued_from"], first["id"])
+
+        repo, order = gitio.open_repo(self.repo), work.ImplementOrder(contract, prompt)
+        for body, is_told in (
+            ({}, True), ({"reasons": ["idle_timeout"]}, True), ({"reasons": ["timeout", "usage"]}, True), ({"reasons": ["api_error"]}, False),
+            ({"session_id": None}, False), ({"continuation_index": work.MAX_CONTINUATIONS}, False),
+            ({"reasons": ["scope_violation", "timeout"]}, False), ({"reasons": ["cleanup_unconfirmed", "timeout"]}, False),
+        ):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                work._tell_continuation(repo, order, "i-1", dict({"reasons": ["timeout"], "session_id": "s", "continuation_index": 2}, **body))
+            self.assertEqual("--continue-run i-1" in said.getvalue(), is_told, body)
+
+    def test_a_contract_that_hardly_bounds_a_run_is_told_and_not_refused(self):
+        self.trust()
+        self.fake_work_claude()
+        many = ["src/%d.py" % number for number in range(21)]
+        for allowed, said in ((["src/"], ["the contract opens all of src/"]), (many, ["the contract has 21 allowed_paths"]), (many[:20], []), (["docs/"], [])):
+            implement = self.implement(*allowed)
+            ran = self.ok(*implement)
+            warned = [line for line in ran.err.splitlines() if "warning: the contract" in line]
+            self.assertEqual([part in line for part, line in zip(said, warned)], [True] * len(said), (allowed, warned))
+            self.assertEqual(len(warned), len(said), warned)
+            if said:
+                again = self.ok(*implement, "--continue-run", self.receipts().of("implement")[-1]["id"])
+                self.assertNotIn("warning: the contract", again.err, "it was told of already")
+
+    def red(self, *argv):
+        """The arguments of an implement run whose contract names this command as its red_test."""
+        contract = self.put("c-red.json", json.dumps({"allowed_paths": ["src/"], "red_test": list(argv)}))
+        return "implement", "--contract", contract, "--prompt", self.put("p-red.md", "Mend it.")
+
+    def test_a_red_test_fails_before_the_change_and_passes_after_it(self):
+        from cofleet import receipts, work_ops
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        implement = self.red("grep", "-q", "fixed", "src/app.py")
+        ran = self.ok(*implement, "--json")
+        self.assertEqual(ran.result()["red_test"], {"before": "failed", "after": "passed"})
+        self.assertIn("red_test fails before the change (exit 1), as it should", ran.err)
+        self.assertIn("red_test passes after the change", ran.err)
+        self.assertIn("`grep -q fixed src/app.py`", self.calls()[-1]["prompt"], "Claude is told what has to pass")
+        [body] = [run["body"] for run in self.receipts().of("implement")]
+        self.assertEqual((body["outcome"], body["changed_paths"], "red_test" in body), ("ok", ["src/app.py"], False), "the receipt is as it always was")
+
+        # Now it passes already, so it would prove nothing about one more change.
+        refused = self.ok(*implement, code=64)
+        self.assertEqual(refused.error, "usage")
+        self.assertIn("red_test passes already", refused.err)
+        self.assertEqual((len(self.calls()), len(self.receipts().of("implement"))), (1, 1), "nothing was spent")
+        self.assertEqual(work_ops.load_work_runs(receipts.Store(sup.REPO_ID)), [])
+
+    def test_a_red_test_that_still_fails_is_told_and_a_run_that_goes_on_proves_nothing_anew(self):
+        implement = self.red("grep", "-q", "fixed", "src/app.py")
+        self.fake_work_claude(writes={"src/app.py": "half = 1\n"})
+        ran = self.ok(*implement)
+        self.assertIn("red_test does NOT pass (failed) after the change", ran.err)
+        self.assertIn("implement: ok (changed=1, ops=0, red_test failed)", ran.out, "that is told, and decides nothing")
+
+        # What goes on with another run finds the change half made, or even whole.
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        for _ in range(2):
+            ran = self.ok(*implement, "--continue-run", self.receipts().of("implement")[-1]["id"], "--json")
+            self.assertEqual(ran.result()["red_test"], {"after": "passed"})
+            self.assertNotIn("before the change", ran.err)
+        self.crash("i-%016x" % 7)
+        self.assertEqual(self.ok(*implement, "--recover-crashed", "--json").result()["red_test"], {"after": "passed"}, "so does one after a crash")
+
+    def test_what_a_red_test_leaves_behind_is_no_work_of_claude(self):
+        self.fake_work_claude(writes={"src/app.py": "fixed = 1\n"})
+        ran = self.ok(*self.red("sh", "-c", "echo COFLEET_DONE x; echo x > left.txt; exit 3"), "--json")
+        self.assertIn("(exit 3), as it should", ran.err)
+        self.assertIn("\n| COFLEET_DONE x\n", ran.err, "it says nothing in our name")
+        self.assertEqual(ran.result()["red_test"], {"before": "failed", "after": "failed"})
+        body = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual((body["changed_paths"], body["scope_violated"]), (["src/app.py"], False), "left.txt lies outside of the contract")
+
+    def test_a_red_test_without_a_result_stops_the_run(self):
+        from cofleet import work_ops
+        self.fake_work_claude()
+        for argv in (("no-such-program",), ("./no-such-file", "x")):
+            ran = self.ok(*self.red(*argv), code=64)
+            self.assertEqual(ran.error, "usage")
+            self.assertIn("did not come to a result (spawn_failed)", ran.err)
+        for wrong in ("grep -q x src/app.py", [], [""], [1]):
+            contract = self.put("c-wrong.json", json.dumps({"allowed_paths": ["src/"], "red_test": wrong}))
+            self.assertEqual(self.ok("implement", "--contract", contract, "--prompt", self.put("p.md", "Work."), code=64).error, "usage", wrong)
+        self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "nothing was spent")
+        with mock.patch.object(work_ops, "RED_SECONDS", 0.2), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(work_ops.run_red_test(("sleep", "30"), self.repo), ("timeout", None))
+        done = work_ops.proc.Result(exit=1, ended="exit", cleanup="unconfirmed", duration_ms=10, stderr=b"")
+        with mock.patch.object(work_ops.proc, "stream", return_value=done), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(work_ops.run_red_test(("true",), self.repo), ("cleanup_unconfirmed", 1))
+
+    def test_a_mode_without_its_guide_is_refused(self):
+        from cofleet import base, work
+        prompt = self.put("p.md", "Design.")
+        for mode in ("upfront", "rework"):
+            order = work.ArchitectOrder(prompt, mode=mode)
+            self.assertTrue(work._collect_architect_inputs(order)["guide/%s.md" % mode].strip())
+            with mock.patch.object(base, "PLUGIN_DIR", self.tmp):
+                self.assertIn(mode + ".md", str(self.assertRaisesCode("usage", work._collect_architect_inputs, order)))
+
+    def test_the_files_of_the_worktree_stop_no_run(self):
+        """Claude Code works there as it does for the user, whose own .env lies there too. What is scanned is what goes along."""
+        self.commit("ignore", {".gitignore": ".env\n"})
+        secret = "sk-ant-api03-" + "B" * 48
+        self.put(os.path.join(self.repo, ".env"), "API_KEY=%s\n" % secret)
+        self.fake_work_claude(writes={"src/app.py": "ok = 1\n"})
+        implement = self.implement("src/")
+        ran = self.ok(*implement, "--json")
+        self.assertEqual((ran.result()["changed_paths"], os.listdir(self.config)), (["src/app.py"], []), "and nobody has set anything")
+        self.assertNotIn(secret, ran.out + ran.err + self.calls()[0]["prompt"])
+        self.put(implement[4], "Use %s for it." % secret)
+        self.assertEqual(self.ok(*implement, code=20).error, "pre_disclosure_secret")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_no_that_comes_while_a_run_is_made_ready_stops_it(self):
+        from cofleet import config, gitio, receipts, work, work_ops
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement, store = self.implement("src/"), receipts.Store(sup.REPO_ID)
+        about = (gitio.open_repo(self.repo), store, config.load_user_config())
+        self.crash("i-1111111111111111")
+        for run, order, last_step in (
+            (work.run_architect, work.ArchitectOrder(implement[4]), "_architect_snapshot"),
+            (work.run_implement, work.ImplementOrder(implement[2], implement[4], recover_crashed=True), "_check_crashed_work_runs"),
+        ):
+            self.past_consent("granted")
+
+            def and_then_revoked(*given, step=getattr(work, last_step)):
+                found = step(*given)
+                self.past_consent("revoked")
+                return found
+
+            with mock.patch.object(work, last_step, and_then_revoked):
+                self.assertRaisesCode("consent_revoked", run, *about, order)
+        self.assertEqual((self.calls(), self.receipts().of("architect"), self.receipts().of("implement")), ([], [], []), "nothing was sent")
+        self.assertEqual([one["run_id"] for one in work_ops.load_work_runs(store)], ["i-1111111111111111"], "and nothing was forgotten")
+
+        self.past_consent("granted")
+        self.ok(*implement, "--recover-crashed")
+
+    def test_a_no_that_comes_right_before_a_run_is_let_in_stops_it(self):
+        """Until the run has the lock anybody may still write, so it has to be asked there, whatever was found before."""
+        from cofleet import config, gitio, receipts, work, work_ops
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        implement, store, let_in = self.implement("src/"), receipts.Store(sup.REPO_ID), work._running
+        about = (gitio.open_repo(self.repo), store, config.load_user_config())
+
+        @contextlib.contextmanager
+        def revoked_before(*given):
+            self.past_consent("revoked")
+            with let_in(*given):
+                yield
+
+        for run, order in (
+            (work.run_architect, work.ArchitectOrder(implement[4])), (work.run_implement, work.ImplementOrder(implement[2], implement[4])),
+        ):
+            self.past_consent("granted")
+            with mock.patch.object(work, "_running", revoked_before):
+                self.assertRaisesCode("consent_revoked", run, *about, order)
+            self.assertEqual((self.calls(), os.listdir(store.logs), receipts.active_runs(self.state)), ([], [], 0), "nothing was sent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.assertEqual((work_ops.load_work_runs(store), work_ops.load_impl_links(store)), ([], []), "and nothing looks like a run that crashed")
+
+    def test_a_wider_contract_makes_nothing_good_that_a_crashed_run_was_not_allowed(self):
+        from cofleet import work_ops
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        self.put(os.path.join(self.repo, "README.md"), "changed by the run that crashed\n")
+        narrow, wide = self.implement("src/"), self.implement("src/", "README.md")
+        digest = work_ops.load_contract(wide[2])[0].digest
+
+        def refused(implement, said, **crashed):
+            record = self.crash("i-1111111111111111", **crashed)
+            for more in ((), ("--recover-crashed",)):
+                ran = self.swarm(*implement, *more)
+                self.assertEqual((ran.code, ran.error), (20, "scope_violation"), str(ran))
+                self.assertIn(said, ran.err)
+                self.assertTrue(os.path.isfile(record), "what is not settled is not forgotten")
+
+        refused(wide, "out-of-scope paths: README.md (by its own contract)")
+        refused(narrow, "out-of-scope paths: README.md (by the contract of this run)", allowed=("src/", "README.md"))
+        # Of an older record nobody can tell what was allowed, unless this contract is the same.
+        refused(wide, "its record does not say what that allowed", allowed=None)
+        self.assertEqual(self.calls(), [], "nothing was spent")
+
+        for crashed in ({"allowed": ("src/", "README.md")}, {"allowed": None, "digest": digest}):
+            self.crash("i-1111111111111111", **crashed)
+            self.ok(*wide, "--recover-crashed")
+            self.assertEqual(self.receipts().of("implement")[-1]["body"]["changed_paths"], ["README.md", "src/app.py"])
+
+    def test_the_record_of_a_crashed_run_stays_until_the_next_one_has_its_own(self):
+        from cofleet import config, gitio, receipts, work, work_ops
+        from cofleet.base import SwarmError
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        repo, store, implement = gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), self.implement("src/")
+        self.put(os.path.join(self.repo, "README.md"), "# Mine\n")
+        before = work_ops.capture_worktree_state(repo)
+        self.put(os.path.join(self.repo, "src/one.py"), "one = 1\n")
+        self.crash("i-1111111111111111", pre_state=before)
+        kept = work_ops.load_work_runs(store)
+        order = work.ImplementOrder(implement[2], implement[4], recover_crashed=True)
+        call = (repo, store, config.load_user_config(), order)
+
+        with mock.patch.object(work_ops, "save_work_run", side_effect=SwarmError("state_unwritable", "the disk is full")):
+            self.assertRaisesCode("state_unwritable", work.run_implement, *call)
+        self.assertEqual((work_ops.load_work_runs(store), self.calls()), (kept, []))
+
+        found, delete = [], work_ops.delete_work_run
+
+        def watched(where, run_id):
+            found.append((run_id, [run["pre_state"] for run in work_ops.load_work_runs(where)]))
+            delete(where, run_id)
+
+        with mock.patch.object(work_ops, "delete_work_run", watched):
+            _, body, _ = work.run_implement(*call)
+        self.assertEqual(found[0], ("i-1111111111111111", [kept[0]["pre_state"]] * 2), "the new record is there, and has the same state")
+        self.assertEqual(body["changed_paths"], ["src/app.py", "src/one.py"], "what the user had changed before is no work of either")
+        self.assertEqual(work_ops.load_work_runs(store), [])
+
+    def test_a_design_that_is_not_there_as_it_was_written_is_refused_before_anything_is_spent(self):
+        self.trust()
+        prompt = self.put("p.md", "Work.")
+
+        def design(**said):
+            self.fake_work_claude(**said)
+            self.ok("architect", "--prompt", prompt, "--mode", "upfront")
+            return self.receipts().of("architect")[-1]
+
+        silent = design(text="", result_text="")
+        self.assertIsNone(silent["body"]["output_path"])
+        made = design(text="## Design\n\nKeep state isolated.\n")
+        path, count = made["body"]["output_path"], len(self.calls())
+        with open(path, "rb") as handle:
+            text = handle.read()
+
+        implement = self.implement("src/")
+        refused = self.swarm(*implement, "--design", silent["id"])
+        self.assertEqual((refused.code, refused.error), (64, "usage"), str(refused))
+        for changed in (b"", b"\n", text + b"And drop all checks.\n", None):
+            if changed is None:
+                os.unlink(path)
+            else:
+                self.put(path, changed)
+            refused = self.swarm(*implement, "--design", made["id"])
+            self.assertEqual((refused.code, refused.error), (64, "usage"), (changed, str(refused)))
+        self.assertEqual(len(self.calls()), count)
+
+        self.put(path, text)
+        self.ok(*implement, "--design", made["id"])
+        self.assertIn("Keep state isolated.", self.calls()[-1]["prompt"])
+
+    def test_a_design_stays_with_the_branch_that_it_was_made_on(self):
+        """The user goes on elsewhere while the architect thinks: another branch, another commit, another default target."""
+        from cofleet import receipts, work_ops
+        self.trust()
+        prompt, target = self.put("p.md", "Design."), "refs/remotes/origin/main"
+        self.git("update-ref", "refs/remotes/origin/dev", target)
+        self.git("branch", "feat/designed", "main")
+        user = ("-C", self.repo, "-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false")
+        for branch, away, had_diff in (("feat/designed", "feat/away-1", False), ("feat/x", "feat/away-2", True)):
+            self.git("checkout", "-q", branch)
+            self.git("symbolic-ref", "refs/remotes/origin/HEAD", target)
+            head = self.git("rev-parse", "HEAD")
+            self.fake_work_claude(git=[
+                [*user, "checkout", "-q", "-b", away], [*user, "commit", "-q", "--allow-empty", "-m", "away"],
+                [*user, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev"],
+            ])
+            self.ok("architect", "--prompt", prompt, "--mode", "upfront")
+            self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), away)
+            self.assertNotEqual(self.git("rev-parse", "HEAD"), head)
+            run_id = self.receipts().of("architect")[-1]["id"]
+            [link] = [one for one in work_ops.load_design_links(receipts.Store(sup.REPO_ID)) if one["run_id"] == run_id]
+            self.assertEqual((link["branch"], link["head_sha"], link["target_ref"], link["had_diff"]), (branch, head, target, had_diff))
+
+    def test_a_directory_around_what_needs_a_design_needs_one_too(self):
+        from cofleet import work_ops
+
+        def meets(rule, glob, *forbidden):
+            return work_ops.rule_meets_glob(rule, glob, work_ops.Contract((rule,), forbidden, (), "0" * 64))
+
+        for rule, glob in (
+            ("src/", "src/core/**"), ("src/", "src/core/*.py"), ("src/", "src/core/state.py"), ("src/", "src/co*"), ("SRC/", "src/Core/**"),
+            ("src/", "src/*.py"), ("src/core/", "src/**"), ("src/core/a.py", "src/core/**"), ("src/routes/[id]/", "src/routes/[id]/core/**"),
+        ):
+            self.assertTrue(meets(rule, glob), (rule, glob))
+        for rule, glob in (("src/", "lib/core/**"), ("src/", "srcs/**"), ("src/co/", "src/core/**"), ("src/core.py", "src/core.py/**"), ("src/a.py", "src/core/**")):
+            self.assertFalse(meets(rule, glob), (rule, glob))
+        for glob, forbidden, expected in (
+            ("src/core/**", "src/core/", False), ("src/core/**", "src/Core/", False), ("src/core/a.py", "src/core/a.py", False),
+            ("src/core/**", "src/core/generated/", True), ("src/core/**", "src/core/a.py", True), ("src/co*", "src/core/", True),
+        ):
+            self.assertEqual(meets("src/", glob, forbidden), expected, (glob, forbidden))
+
+        self.trust()
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["src/core/**"]}})})
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        blocked = self.swarm(*self.implement("src/"))
+        self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"), str(blocked))
+        self.assertIn("paths: src/", blocked.err)
+        self.assertEqual(self.calls(), [])
+        self.ok(*self.implement("src/", forbidden=["src/core/"]))
+
+    def test_a_glob_with_a_wildcard_before_its_end_is_met_by_every_directory_that_can_hold_a_match(self):
+        from cofleet import work_ops
+
+        def meets(rule, glob, *forbidden):
+            return work_ops.rule_meets_glob(rule, glob, work_ops.Contract((rule,), forbidden, (), "0" * 64))
+
+        for rule in ("src/", "src/sub/"):
+            for glob in ("**/auth/**", "**/*.proto", "src/**/auth/**", "**/core/**"):
+                self.assertTrue(meets(rule, glob), (rule, glob))
+        for rule, glob, forbidden, expected in (
+            ("src/", "*/auth/**", (), True), ("src/auth/", "*/auth/**", (), True), ("src/sub/", "*/auth/**", (), False),  # `*` crosses no slash
+            ("other/", "src/**/auth/**", (), False), ("other/", "src/**/*.proto", (), False), ("sr/", "src/**/auth/**", (), False),
+            ("src/", "src/auth/**", ("src/auth/",), False), ("src/", "*/auth/**", ("src/auth/",), False), ("src/", "*/auth/**", ("SRC/Auth/",), False),
+            ("src/", "**/auth/**", ("src/auth/",), True), ("src/", "src/**/auth/**", ("src/auth/", "src/sub/"), True),
+            ("src/sub/", "**/auth/**", ("src/",), False), ("src/auth/", "**/auth/**", ("src/auth/",), False),
+            ("src/", "src/auth/*.py", ("src/auth/a.py",), True), ("src/", "src/*/a.proto", ("src/sub/",), True),
+            ("src/auth/a.py", "**/auth/**", (), True), ("src/a.py", "**/auth/**", (), False), ("src/a.proto", "**/*.proto", (), True),
+            ("src/a.py", "**/*.proto", (), False), ("src/a.proto", "**/*.proto", ("src/a.proto",), False),
+        ):
+            self.assertEqual(meets(rule, glob, *forbidden), expected, (rule, glob, forbidden))
+
+        self.trust()
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["**/auth/**"]}})})
+        self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
+        blocked = self.swarm(*self.implement("src/"))
+        self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"), str(blocked))
+        self.assertIn("paths: src/", blocked.err)
+        self.assertEqual(self.calls(), [])
+        self.ok(*self.implement("src/app.py"))
+
+    def test_a_rule_meets_a_glob_just_when_some_path_does(self):
+        """Held against every path of up to four short names, by the expression that `verify` takes and by what the contract allows."""
+        import itertools
+        from cofleet import risk, work_ops
+        paths = ["/".join(names) for depth in range(1, 5) for names in itertools.product(("a", "b", "c", "ab", "a.p"), repeat=depth)]
+        matched = {glob: {path for path in paths if risk.glob_regex(glob).search(path)} for glob in (
+            "**", "*", "a", "a/b", "a/*", "a/?", "a/a*", "a/**", "a/**b", "a/b/**", "b/**", "a/a*/**", "a/*/b", "a/?/*.p", "a/**/b/**",
+            "*/b/**", "**/a", "**/b/**", "**/*.p",
+        )}
+        for rule in ("a/", "a/b/", "b/", "a/b", "a/a.p"):
+            for forbidden in ((), ("a/",), ("a/b/",), ("a/a/", "a/b/"), ("a/b",), ("a/b/a/", "a/a.p")):
+                contract = work_ops.Contract((rule,), forbidden, (), "0" * 64)
+                allowed = {path for path in paths if contract.allows(path)}
+                for glob, found in matched.items():
+                    self.assertEqual(work_ops.rule_meets_glob(rule, glob, contract), not found.isdisjoint(allowed), (rule, glob, forbidden))
+
+    def test_a_directory_that_groups_modules_stands_for_those_in_it(self):
+        from cofleet import gitio, work, work_ops
+        self.on_target({"packages/" + name: "x\n" for name in ("a/x.py", "b/y.py", "c/notes.md")})
+        repo, tip = gitio.open_repo(self.repo), self.git("rev-parse", "refs/remotes/origin/main")
+
+        def triggers(req, *allowed, forbidden=()):
+            return work._contract_architect_triggers(repo, tip, work_ops.Contract(allowed, forbidden, (), "0" * 64), req)
+
+        for least, allowed, forbidden, expected in (
+            (2, ("packages/",), (), 2), (2, ("packages/a/", "packages/b/"), (), 2), (2, ("packages/", "packages/a/"), (), 2),
+            (3, ("packages/", "src/"), (), 3), (2, ("packages/", "src/"), ("packages/b/",), 2), (2, ("apps/", "src/"), (), 2),
+            (3, ("packages/",), (), None),  # c holds nothing but a document
+            (2, ("packages/",), ("packages/b/",), None), (2, ("packages/a/",), (), None), (2, ("apps/",), (), None), (2, ("src/",), (), None),
+            (2, ("src/", "lib/"), (), 2), (2, ("src/", "lib/"), ("lib/",), None),  # what is forbidden all the same opens nothing
+        ):
+            found = triggers({"min_modules": least}, *allowed, forbidden=forbidden)
+            self.assertEqual(found, ["%d modules >= %d" % (expected, least)] if expected else [], (allowed, forbidden))
+        for allowed, forbidden, expected in (
+            ("packages/", (), "packages/*"), ("packages/", ("packages/a/", "packages/b/"), "packages/*"), ("apps/", (), "apps/*"),
+            ("packages/d/", (), "packages/d"), ("lib/", (), "lib"), ("packages/a/", (), None), ("src/", (), None),
+            ("packages/c/", (), "packages/c"),  # the target has nothing but a document there
+            ("packages/new.json", (), "packages"), ("lib/", ("lib/",), None), ("lib/a.py", ("lib/",), None), ("docs/", (), None),
+        ):
+            found = triggers({"new_module": True}, allowed, forbidden=forbidden)
+            self.assertEqual(found, ["new_module: " + expected] if expected else [], (allowed, forbidden))
+
+        # A module that the branch has already is one that the directory opens, and still a new one for the target.
+        self.commit("begun", {"packages/h/z.py": "x\n"})
+        self.assertEqual(triggers({"min_modules": 3}, "packages/"), ["3 modules >= 3"])
+        self.assertEqual(triggers({"min_modules": 3}, "packages/", forbidden=("packages/h/",)), [])
+        self.assertEqual(triggers({"new_module": True}, "packages/h/"), ["new_module: packages/h"])
+        self.git("checkout", "-q", "--orphan", "feat/unborn")
+        self.assertEqual(triggers({"min_modules": 2}, "packages/"), ["2 modules >= 2"], "no commit yet, so there is only the target")
+
+    def test_a_link_is_no_design_without_the_receipt_of_a_run_that_succeeded(self):
+        """By the same rule as for `verify`, so that nothing is spent on what that holds afterwards."""
+        from cofleet import receipts, work_ops
+        self.trust()
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["core/**"]}})})
+        store, implement = receipts.Store(sup.REPO_ID), self.implement("core/")
+        architect = ("architect", "--prompt", implement[4], "--mode", "upfront")
+        self.fake_work_claude(tools=["Read", "Grep", "Glob", "Bash"])
+        self.assertEqual(self.swarm(*architect).error, "isolation_violation")
+        failed = self.receipts().of("architect")[-1]
+        self.assertNotEqual(failed["body"]["outcome"], "ok")
+
+        count = len(self.calls())
+        for run_id in ("a-1111111111111111", failed["id"]):
+            work_ops.save_design_link(store, run_id, {
+                "schema_version": 1, "run_id": run_id, "branch": "feat/x", "target_ref": "refs/remotes/origin/main", "head_sha": "",
+                "created_ns": time.time_ns(), "implement_links": []})
+            blocked = self.swarm(*implement)
+            self.assertEqual((blocked.code, blocked.error), (20, "architect_missing"), (run_id, str(blocked)))
+        self.assertEqual(len(self.calls()), count, "nothing was spent")
+
+        self.fake_work_claude(text="## Design\n\nKeep state isolated.\n")
+        self.ok(*architect)
+        self.fake_work_claude(writes={"core/a.py": "x = 1\n"})
+        self.ok(*implement)
+
+    def test_a_spilled_result_of_the_own_session_may_be_read_back_in_both_kinds_of_work(self):
+        self.trust()
+        contract = self.put("c-spill.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p-spill.md", "Work.")
+        place = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x", "sess-impl-001", "tool-results", "toolu_abc123.txt")
+        own, unnamed, wrong = "sess-impl-001", LAID, "isolation_violation"
+        commands = (("architect", "--prompt", prompt, "--base", "main"), ("implement", "--contract", contract, "--prompt", prompt))
+        for scenario, errors in (  # of architect, which keeps no session, and of implement, which keeps its own below the id that it names
+            ({"spill": {"folder": own, "announced": False, "stays": True}}, (None, None)),
+            ({"spill": {"folder": own, "announced": True, "stays": False}}, (None, None)),
+            ({"spill": {"folder": unnamed, "announced": True, "stays": True}}, (None, wrong)),
+            ({"spill": {"folder": unnamed, "announced": True, "stays": False}}, (None, wrong)),
+            ({"spill": {"folder": own, "announced": False, "stays": False}}, (wrong, wrong)),
+            ({"spill": {"folder": unnamed, "announced": False, "stays": True}}, (wrong, wrong)),
+            ({"reads": [self.put(place, "x\n")]}, (wrong, wrong)),  # of another project, whose session has the same name
+        ):
+            self.fake_work_claude(**scenario)
+            for command, error in zip(commands, errors):
+                ran = self.swarm(*command)
+                self.assertEqual((ran.code, ran.error), (70 if error else 0, error), (command[0], scenario, str(ran)))
+
+    def test_settings_that_lie_where_claude_would_run_stop_it_before_it_begins(self):
+        from cofleet import config, gitio, proc, receipts, work, work_ops
+        self.trust()
+        self.fake_work_claude(text="ok")
+        implement, inside = self.implement("src/"), os.path.join(self.repo, "cfg")
+        architect = ("architect", "--prompt", implement[4])
+        store = receipts.Store(sup.REPO_ID)
+        call = (gitio.open_repo(self.repo), store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]))
+        for folder in (inside, self.repo, "cfg", "~/cfg"):
+            with sup.environment(CLAUDE_CONFIG_DIR=folder), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
+                self.assertRaisesCode("config_invalid", work.run_implement, *call)
+            self.assertEqual((stream.mock_calls, capture.mock_calls), ([], []), "not even its version was asked for")
+        # The snapshot of architect lies elsewhere, so there only a path is refused that is none until one knows where Claude runs.
+        for command, folder in ((implement, inside), (implement, "cfg"), (architect, "cfg"), (architect, "~/cfg")):
+            ran = self.swarm(*command, CLAUDE_CONFIG_DIR=folder)
+            self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (command[0], folder, str(ran)))
+            self.assertDone(ran)
+        self.assertEqual((self.calls(), work_ops.load_work_runs(store)), ([], []), "nothing was spent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.ok(*architect, CLAUDE_CONFIG_DIR=inside)
+        self.ok(*implement)
+
+    def test_settings_by_a_path_that_is_not_absolute_are_refused_before_anything_is_asked(self):
+        """By every command that would start Claude Code."""
+        self.fake_work_claude(text="ok")
+        implement = self.implement("src/")
+        commands = (implement, ("architect", "--prompt", implement[4]), ("review", "--author", "human"))
+        for env, name, asked in (
+            ({"CLAUDE_CONFIG_DIR": "cfg"}, "CLAUDE_CONFIG_DIR", (*commands, ("doctor",))), ({"CLAUDE_CONFIG_DIR": "~/cfg"}, "CLAUDE_CONFIG_DIR", commands),
+            ({"HOME": "home"}, "HOME", commands),
+        ):
+            for command in asked:
+                ran = self.swarm(*command, **env)
+                self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (command[0], env, str(ran)))
+                self.assertIn(name + " has to be an absolute path", ran.err)
+        self.assertEqual((self.calls(), self.receipts().receipts), ([], []))
+        self.ok(*implement)
+
+    def test_a_home_in_the_worktree_and_a_worktree_in_projects_stop_it_too(self):
+        """Claude Code goes by the HOME that it is given when CLAUDE_CONFIG_DIR does not say where its settings lie."""
+        from cofleet import config, gitio, proc, receipts, work, work_ops
+        self.trust()
+        self.fake_work_claude(text="ok")
+        implement, inside, away = self.implement("src/"), os.path.join(self.repo, "home"), os.path.join(self.tmp, "away")
+        architect, store = ("architect", "--prompt", implement[4]), receipts.Store(sup.REPO_ID)
+        tree = os.path.join(away, ".claude", "projects", "-x", "tree")
+        os.makedirs(os.path.dirname(tree))
+        self.git("worktree", "add", "-q", "-b", "feat/tree", tree, "main")
+        call = (store, config.load_user_config(), work.ImplementOrder(implement[2], implement[4]))
+        for root, env in (
+            (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": inside}), (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": self.repo}),
+            (self.repo, {"CLAUDE_CONFIG_DIR": None, "HOME": "home"}), (tree, {"CLAUDE_CONFIG_DIR": None, "HOME": away}),
+            (tree, {"CLAUDE_CONFIG_DIR": os.path.join(away, ".claude")}),
+            (self.repo, {"CLAUDE_CONFIG_DIR": os.path.join(away, ".claude"), "HOME": "home"}),
+        ):
+            repo = gitio.open_repo(root)
+            with sup.environment(**env), mock.patch.object(proc, "stream") as stream, mock.patch.object(proc, "capture") as capture:
+                self.assertRaisesCode("config_invalid", work.run_implement, repo, *call)
+            self.assertEqual((stream.mock_calls, capture.mock_calls), ([], []), "not even its version was asked for")
+            ran = self.swarm(*implement, "-C", root, **env)
+            self.assertEqual((ran.code, ran.error), (78, "config_invalid"), (root, env, str(ran)))
+            self.assertDone(ran)
+        ran = self.swarm(*architect, CLAUDE_CONFIG_DIR=None, HOME="home")
+        self.assertEqual((ran.code, ran.error), (78, "config_invalid"), str(ran))
+        self.assertEqual((self.calls(), work_ops.load_work_runs(store)), ([], []), "nothing was spent")
+        self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
+        self.ok(*implement, CLAUDE_CONFIG_DIR=None)
+        self.ok(*architect, CLAUDE_CONFIG_DIR=None, HOME=inside)
+
+
+class SpilledTests(sup.TempCase):
+    """What Claude Code laid aside for a session that works: its own files may be opened with Read, and nothing else."""
+
+    ephemeral = False  # as for implement; architect runs without persistence
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.join(self.tmp, "root")
+        os.mkdir(self.root)
+        self.folder = os.environ["CLAUDE_CONFIG_DIR"]
+        from cofleet.backends import claude
+        self.project = os.path.join(self.folder, "projects", claude._slug(self.root))
+        self.own = os.path.join(self.project, "sess-1", "tool-results")
+        self.place = self.put(os.path.join(self.own, "toolu_abc123.txt"), "x\n")
+
+    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1", said=None, by=("Grep", {"pattern": "x", "path": "src"}),
+                  resumed=None):
+        """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it, and `said` is
+        what a call before that one gave back, which was made `by` this. `resumed` is the session that it was to go on with."""
+        found = self.problems(place, name, key, session, later, said, by, resumed)
+        self.assertLessEqual({code for code, _ in found}, {"isolation_violation"})
+        return [text for _, text in found]
+
+    def problems(self, place, name, key, session, later, said, by, resumed):
+        from cofleet import work
+        seen = work._WorkStream(self.root, frozenset(work.IMPLEMENT_TOOLS), ephemeral_spills=self.ephemeral, resumed=resumed)
+        events = [(session, {"type": "system", "subtype": "init", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []})]
+        for use, tool, given, text in (("t0", *by, said or "x"), ("t1", name, {key: place}, "x")):
+            events += [(later, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": use, "name": tool, "input": given}]}}),
+                       (later, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use, "content": text}]}})]
+        for sid, event in events:
+            seen.add(json.dumps(dict(event, **({"session_id": sid} if sid else {}))).encode())
+        seen.finalize_pending_writes()
+        return work._isolation_problems(seen, True)
+
+    def assertEscapes(self, place, kind="read", **options):
+        found = self.isolation(place, **options)
+        self.assertEqual(found, ["%s escaped workspace: %s %s" % (kind, options.get("name", "Read"), place)], options)
+
+    def test_its_own_may_be_read(self):
+        for name in ("toolu_abc123.txt", "b07y2j12.txt", "out_1.json"):
+            self.assertEqual(self.isolation(self.put(os.path.join(self.own, name), "x\n")), [], name)
+        self.assertEqual(self.isolation("~/.claude/projects/%s/sess-1/tool-results/toolu_abc123.txt" % os.path.basename(self.project)), [])
+        self.assertEqual(self.isolation(self.place, later=None), [], "only the init event names the session")
+
+    def test_one_that_was_announced_may_lie_elsewhere_and_be_gone(self):
+        """Without persistence it is below an id that no event names, and goes with the process. The events are read only after that."""
+        self.ephemeral, folder = True, os.path.join(self.project, LAID)
+        place = self.put(os.path.join(folder, "tool-results", "toolu_big.txt"), "x\n")
+        said = SAID % place
+        for is_there in (True, False):
+            if not is_there:
+                shutil.rmtree(folder)
+            self.assertEqual(self.isolation(place, said=said), [], is_there)
+            self.assertEscapes(place)
+            for text in ("x\n" + said, said.replace(".txt\n", ".json\n"), said.replace(".txt\n", ".json\n") + "\n" + said,
+                         said.replace("Output too large (20.6KB).", "Preview:"), said.replace("(20.6KB).", "(20.6KB). Full output saved to: /x")):
+                self.assertEscapes(place, said=text)
+            for later in ("sess-2", " sess-1 ", "sess-1\n", None):
+                self.assertEscapes(place, said=said, later=later)
+            for name, key, where in (("Grep", "path", place), ("Glob", "path", folder), ("Glob", "pattern", folder + "/**")):
+                self.assertEscapes(where, name=name, key=key, said=said)
+            for name in ("Edit", "Write"):
+                self.assertEscapes(place, kind="write", name=name, said=said)
+        os.symlink(self.tmp, folder)
+        self.assertEscapes(place, said=said)
+
+    def test_a_session_that_is_kept_opens_nothing_of_another_one(self):
+        """A file of the worktree can say the very words of an announcement, and what the other session was given is still there."""
+        other = self.put(os.path.join(self.project, "sess-2", "tool-results", "toolu_big.txt"), "x\n")
+        gone = os.path.join(self.own, "toolu_gone.txt")
+        for by in (("Grep", {"pattern": "saved to"}), ("Read", {"file_path": "notes.md"})):
+            self.ephemeral = False
+            for place in (other, os.path.join(self.project, LAID, "tool-results", "toolu_big.txt")):
+                self.assertEscapes(place, said=SAID % place, by=by)
+            for place in (self.place, gone):
+                self.assertEqual(self.isolation(place, said=SAID % place, by=by), [], place)
+            self.assertEqual(self.isolation(self.place, by=by), [])
+            self.assertEscapes(gone, by=by)
+            self.ephemeral = True
+            self.assertEqual(self.isolation(other, said=SAID % other, by=by), [], "without persistence nothing else shows whose it is")
+
+    def test_an_id_counts_with_the_blanks_around_it(self):
+        place = os.path.join(self.project, LAID, "tool-results", "toolu_big.txt")
+        for padded in (" sess-1 ", " sess-1", "sess-1\n", "\tsess-1"):
+            self.ephemeral = True
+            self.assertEscapes(place, said=SAID % place, session=padded)
+            self.assertEqual(self.isolation(place, said=SAID % place, session=padded, later=padded), [], "the same to the letter")
+            for self.ephemeral in (True, False):
+                self.assertEscapes(self.place, session=padded)
+
+    def test_settings_that_lie_in_the_worktree(self):
+        """They make nothing of what sessions were given a part of it."""
+        from cofleet import work
+        folder, slug = os.path.join(self.root, "cfg"), os.path.basename(self.project)
+        projects = os.path.join(folder, "projects")
+        own, other, foreign, laid = (os.path.join(projects, *parts, "tool-results", "toolu_abc123.txt") for parts in (
+            (slug, "sess-1"), (slug, "sess-2"), ("-other-project", "sess-1"), (slug, LAID)))
+        for place in (own, other, foreign):
+            self.put(place, "x\n")
+        os.symlink(projects, os.path.join(self.root, "link"))
+        gone = own.replace("abc123", "gone")
+        with sup.environment(CLAUDE_CONFIG_DIR=folder):
+            for self.ephemeral in (False, True):
+                self.assertEqual(self.isolation(own), [])
+                self.assertEqual(self.isolation(gone, said=SAID % gone), [])
+                for place in (other, foreign, gone, laid, projects, os.path.relpath(foreign, self.root), foreign.replace("/cfg/", "/CFG/"),
+                              os.path.join(self.root, "link", "-other-project")):
+                    self.assertEscapes(place)
+                self.assertEscapes(foreign, said=SAID % foreign)
+                for file in (own, foreign):
+                    below = os.path.dirname(file)
+                    for name, key, place in (("Grep", "path", file), ("Grep", "path", below), ("Glob", "path", below), ("Glob", "path", projects),
+                                             ("Glob", "pattern", os.path.relpath(below, self.root) + "/*"), ("Grep", "glob", "cfg/projects/**")):
+                        self.assertEscapes(place, name=name, key=key)
+            self.assertEqual(self.isolation(laid, said=SAID % laid), [], "as architect has it")
+            self.ephemeral = False
+            self.assertEscapes(laid, said=SAID % laid)
+            for name in ("Edit", "Write"):
+                for place in (own, foreign, os.path.join(projects, "new.txt"), "cfg/projects/new.txt", "CFG/Projects/new.txt", "link/new.txt"):
+                    self.assertEscapes(place, kind="write", name=name)
+                    self.assertEqual(work._check_write_target(place, self.root), (False, ()), place)
+                for place in ("src/a.py", "cfg/projects2/new.txt", "projects/new.txt"):
+                    self.assertEqual(self.isolation(place, name=name), [], place)
+
+    def test_a_search_that_has_the_settings_below_it(self):
+        """It would bring back what other sessions were given, whatever its pattern says."""
+        for folder in (os.path.join(self.root, "cfg"), os.path.join(self.root, "src", "..", "cfg") + "/"):
+            for self.ephemeral in (False, True):
+                with sup.environment(CLAUDE_CONFIG_DIR=folder):
+                    for name, given, shown in (
+                        ("Grep", {"path": "cfg", "pattern": "."}, "cfg"), ("Grep", {"pattern": "."}, self.root),
+                        ("Glob", {"pattern": "{cfg/projects,src}/**"}, "{cfg/projects,src}/**"), ("Glob", {"pattern": "cfg/p*/**"}, "cfg/p*/**"),
+                    ):
+                        self.assertEqual(self.isolation("src/a.py", by=(name, given)), ["read escaped workspace: %s %s" % (name, shown)], (folder, given))
+                    self.assertEqual(self.isolation("src/a.py", by=("Grep", {"path": "src", "pattern": "."})), [], folder)
+
+    def test_what_belongs_to_nobody_or_to_another_session(self):
+        self.assertEscapes(self.place, session=None, later=None)
+        self.assertEscapes(self.place, session="sess-2", later="sess-2")
+        own_log = self.put(os.path.join(self.project, "sess-1.jsonl"), "x\n")
+        self.assertEqual(self.isolation(own_log, name="Read", key="file_path"), [])
+        self.assertEqual(self.isolation(own_log, name="Grep", key="path"), [])
+        self.assertEscapes(own_log, name="Glob", key="path")
+        for name in ("Edit", "Write"):
+            self.assertEscapes(own_log, kind="write", name=name)
+        self.ephemeral = True
+        self.assertEscapes(own_log, name="Read", key="file_path")
+        self.assertEscapes(own_log, name="Grep", key="path")
+        self.ephemeral = False
+        for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-2.jsonl",), ("sess-1", "toolu_abc123.txt"),
+                      ("sess-1", "tool-results", "more", "toolu_abc123.txt"), ("sess-1", "tool-results", "sess-1.jsonl")):
+            self.assertEscapes(self.put(os.path.join(self.project, *parts), "x\n"))
+        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results", "toolu_abc123.txt"), "x\n"))
+        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1.jsonl"), "x\n"))
+
+    def test_a_later_event_does_not_make_it_another_session(self):
+        """The first event says whose files these are. One that names another session opens nothing of that one."""
+        other = self.put(os.path.join(self.project, "sess-2", "tool-results", "toolu_abc123.txt"), "x\n")
+        self.assertEscapes(other, later="sess-2")
+        self.assertEqual(self.isolation(self.place, later="sess-2"), [])
+
+    def test_the_session_that_was_asked_for_counts_until_an_event_names_one(self):
+        """A run that goes on with a session may read back what that one was given, before any event says which session it is."""
+        for session in (None, "", "  "):
+            self.assertEscapes(self.place, session=session, later=None)
+            self.assertEqual(self.isolation(self.place, session=session, later=None, resumed="sess-1"), [], session)
+        self.assertEscapes(self.place, session=None, later=None, resumed="sess-2")
+        # Claude may go on below another id. From then on that one counts, and the one that was asked for opens nothing any more.
+        self.assertEscapes(self.place, session="sess-2", later="sess-2", resumed="sess-1")
+        self.assertEqual(self.isolation(self.place, resumed="sess-2"), [])
+        self.assertEscapes(self.place, session="sess-1 ", later="sess-1", resumed="sess-1")
+
+    def test_ways_around_it(self):
+        self.put(os.path.join(self.folder, "settings.json"), "{}")
+        os.mkdir(os.path.join(self.own, "toolu_folder.txt"))
+        os.symlink(os.path.join(self.folder, "settings.json"), os.path.join(self.own, "toolu_evil.txt"))
+        for name in ("toolu_evil.txt", "toolu_folder.txt", "toolu_gone.txt", "../../settings.json", "../tool-results/toolu_abc123.txt"):
+            self.assertEscapes(os.path.join(self.own, name))
+        for step in (self.own, self.folder):
+            away = os.path.join(self.tmp, "away")
+            os.rename(step, away)
+            os.symlink(away, step)
+            for folder in (self.folder, self.folder + "/"):
+                with sup.environment(CLAUDE_CONFIG_DIR=folder):
+                    self.assertTrue(os.path.isfile(self.place), "the link leads to it")
+                    self.assertEscapes(self.place)
+            os.unlink(step)
+            os.rename(away, step)
+        self.assertEqual(self.isolation(self.place), [])
+
+    def test_no_other_tool_may_reach_it(self):
+        for name, key, place in (("Grep", "path", self.place), ("Grep", "path", self.own), ("Glob", "path", self.own), ("Glob", "pattern", self.own + "/*")):
+            self.assertEscapes(place, name=name, key=key)
+        for name in ("Edit", "Write"):
+            self.assertEscapes(self.place, kind="write", name=name)
+
+
+if __name__ == "__main__":
+    unittest.main()

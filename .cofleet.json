@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "gates": {
+    "core": {
+      "argv": [
+        "env",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "sh",
+        "-c",
+        "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/cofleet.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -I -m unittest discover -s scripts/test/cofleet -p test_leak.py"
+      ],
+      "timeout_sec": 300
+    },
+    "cofleet": {
+      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/cofleet.test.mjs"],
+      "paths": [
+        "plugins/cofleet/**",
+        "scripts/test/cofleet.test.mjs",
+        "scripts/test/cofleet/**",
+        ".cofleet.json",
+        "package.json",
+        "scripts/AGENTS.md"
+      ],
+      "timeout_sec": 900
+    },
+    "ahoo-claude-swarm": {
+      "argv": ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/claude-swarm*.test.mjs'"],
+      "paths": [
+        "plugins/ahoo-claude-swarm/**",
+        "scripts/test/claude-swarm*",
+        "scripts/test/lib/**",
+        ".cofleet.json",
+        "package.json"
+      ],
+      "timeout_sec": 1200
+    }
+  },
+  "high_risk_paths": [
+    "AGENTS.md",
+    "scripts/AGENTS.md",
+    "repos.json",
+    "plugins/cofleet/**",
+    "plugins/ahoo-claude-swarm/**",
+    "plugins/ahoo-agent-skills/**",
+    "scripts/**",
+    "schemas/**",
+    ".github/**"
+  ]
+}

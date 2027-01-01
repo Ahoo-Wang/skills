@@ -1,13 +1,13 @@
 # scripts/
 
-Top-level spec of `ahoo-swarm`, how files are derived, and what `check` wants:
-for whoever changes `plugins/ahoo-swarm/`, `scripts/`, `docs/`, a workflow, or
+Top-level spec of `cofleet`, how files are derived, and what `check` wants:
+for whoever changes `plugins/cofleet/`, `scripts/`, `docs/`, a workflow, or
 a skill or manifest kept here. The rules for every change are in the
 [root](../AGENTS.md).
 
-## ahoo-swarm
+## cofleet
 
-`ahoo-swarm` is an out-of-the-box multi-model engineering delivery engine built
+`cofleet` is an out-of-the-box multi-model engineering delivery engine built
 on Antigravity's native `/swarm` runtime. It turns tasks into tested,
 independently blind-reviewed, merge-ready PRs with **absolute high-quality
 delivery first** (targeting zero escaped defects and >= 95% first-push green)
@@ -20,9 +20,11 @@ or the skills in this tree; everything else is live.
 **Single-responsibility boundary.** Each installed agent CLI (`claude`, `codex`,
 Antigravity host) owns its own authentication, billing, endpoint routing, OS
 sandboxing, and repository access. No setup and no consent is asked for:
-`~/.config/ahoo-swarm/config.json` is optional and only changes defaults, and a
-consent that the user once revoked stays revoked. `ahoo-swarm` owns its six
-delivery-quality pillars:
+`~/.config/cofleet/config.json` is optional and only changes defaults, and a
+consent that the user once revoked in `~/.local/state/cofleet` stays revoked.
+As a clean-break rename, `cofleet` does not read, migrate, lock against, or
+fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
+`cofleet` owns its six delivery-quality pillars:
 
 1. **Core powerhouse + complexity routing:** **Claude Opus 5.6 `xhigh` + Codex
    `gpt-6.3-astra xhigh`** form the core engineering powerhouse — Claude leads
@@ -61,7 +63,7 @@ delivery-quality pillars:
    `--contract` inputs when provided; requiring a frozen task contract on every
    blind review is `target v2`) — never author rationalization — and findings
    merge by union (never outvoted by another family's "sound"). Live
-   `plugins/ahoo-swarm/cli/schemas/report.schema.json` accepts `traced` and
+   `plugins/cofleet/cli/schemas/report.schema.json` accepts `traced` and
    `suspected` evidence, blocking on `critical`/`high` (whether `traced` or
    `suspected`) and `traced` `medium`; `target v2` adds `executed` evidence and
    restricts blockers to `executed` or `traced` evidence.
@@ -127,7 +129,7 @@ delivery-quality pillars:
    (`workspace: "share"`) owns its branch, worktree, and PR from first commit to
    `merged`; design/implement/test/review run in parallel while only `ship`
    serializes per target. Parallel lanes never wipe each other's confirmations or
-   locks: `plugins/ahoo-swarm/hooks/confirm-hook.py` answers `swarm.py waive`
+   locks: `plugins/cofleet/hooks/confirm-hook.py` answers `cofleet.py waive`
    with a pure `force_ask`, and writes and deletes no file. A waiver is recorded
    as `method: hook` within an Antigravity conversation, where no terminal is
    looked for, else as `method: tty` after a `[y/N]` at a terminal, and refused
@@ -146,7 +148,7 @@ delivery-quality pillars:
    plugin hands over to the gate in the common `hooks/pre-push`, it fails with
    `legacy_hook_active` and tells the user to look into it before they remove
    it. After the `shipped` receipt `ship` runs `outcome sync` for at
-   most 15 seconds (`AHOO_SWARM_SKIP_POST_SHIP_SYNC=1` skips it); no failure of
+   most 15 seconds (`COFLEET_SKIP_POST_SHIP_SYNC=1` skips it); no failure of
    that changes its exit code or receipt.
 6. **Lexicographic empirical self-iteration:** Judge strictly in order
    (`target v2` lexicographic ranking; live `retro --strict` exits 20 on any
@@ -176,8 +178,8 @@ prompts, no lane disrupting another); (4) speed and cost.
 
 **It must withstand** model refusals, quota exhaustion, or outages (a missing
 reviewer has not agreed); wrong reviewers; prompt injection in repo text;
-self-approving authors; mixed-version parallel lanes (v1 receipt schemas stay
-unchanged, and older receipts keep their meaning); and mid-run crashes.
+self-approving authors; mixed-version parallel `cofleet` lanes (v1 receipt schemas stay
+unchanged, and older `cofleet` receipts keep their meaning); and mid-run crashes.
 
 ## Derived Files
 
@@ -193,7 +195,7 @@ unchanged, and older receipts keep their meaning); and mid-run crashes.
 - **Local plugin manifests** are hand-written for each target declared in
   `local` of `repos.json` (all three tools when named as a string, or a subset
   via `{ "name", "targets" }`, such as Antigravity-only `ahoo-claude-swarm` and
-  `ahoo-swarm`); build only stamps `version` on each declared manifest (and
+  `cofleet`); build only stamps `version` on each declared manifest (and
   derives the plugin's `README.md` and `assets/logo.svg`).
 - **Versions**: every declared manifest of a plugin carries `1.0.0+<12 hex>`,
   the SHA-256 over the plugin's files (each declared manifest hashed without its
@@ -218,8 +220,8 @@ unchanged, and older receipts keep their meaning); and mid-run crashes.
   pushes made with `GITHUB_TOKEN` do not trigger other workflows, and also when
   the last deployment failed or was of another commit.
 
-The CLI of `ahoo-swarm` is Python 3.9 of the standard library only. Its tests are
-in `scripts/test/ahoo_swarm/`, and `scripts/test/ahoo-swarm.test.mjs` runs each
+The CLI of `cofleet` is Python 3.9 of the standard library only. Its tests are
+in `scripts/test/cofleet/`, and `scripts/test/cofleet.test.mjs` runs each
 file of them with state and settings of its own; it also holds the layers of the
 modules, their length and their complexity.
 
