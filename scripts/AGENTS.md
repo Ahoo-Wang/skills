@@ -22,8 +22,8 @@ higher tier wins):**
 2. **High-quality value delivery speed (core objective):** small single-topic
    PRs merged fast, >= 95% first-push green, zero-config out-of-the-box
    onboarding, autonomous multi-lane flow (no setup, no needless prompts, no
-   lane disrupting another), no deadlock over one model's `medium` (`target v2`),
-   and clean rebases and zero-production-line fixes never discarding approvals
+   lane disrupting another), no deadlock over one model's `medium`, and clean
+   rebases and zero-production-line fixes never discarding approvals
    (`target v2`).
 3. **Cost and `out_of_contract` edge-case completeness (post-delivery
    iteration, never blocks Tier 2):** cost, and low-probability multi-condition

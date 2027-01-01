@@ -20,8 +20,8 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 const MODULES = {
   "base.py": [0, 172], "risk.py": [0, 220],
   "schema.py": [1, 150], "proc.py": [1, 310],
-  "gitio.py": [2, 485], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 593], "backends/__init__.py": [2, 135],
-  "view.py": [3, 530], "policy.py": [3, 1275], "repos.py": [3, 110], "backends/claude.py": [3, 579], "backends/codex_app_server.py": [3, 700],
+  "gitio.py": [2, 485], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 620], "backends/__init__.py": [2, 135],
+  "view.py": [3, 530], "policy.py": [3, 1290], "repos.py": [3, 110], "backends/claude.py": [3, 579], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 496], "runs.py": [3, 190],
   "align.py": [4, 240], "gate.py": [4, 365], "waive.py": [4, 222], "review.py": [4, 740], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 975],
   "ship.py": [5, 570], "retro.py": [5, 678], "status.py": [5, 360],

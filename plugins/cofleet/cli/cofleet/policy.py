@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from cofleet import risk as risk_mod
 from cofleet.base import SwarmError
 from cofleet.receipts import (
-    DISPUTE_PROMPT, FAILED, SERIOUS, blocking, changed, is_closed, is_same_spot, is_taken_back, is_unsound, relates, said_here,
+    DISPUTE_PROMPT, FAILED, SERIOUS, blocking, changed, is_closed, is_same_spot, is_taken_back, is_unsound, relates, said_here, session_only_dispute,
 )
 from cofleet.risk import highest
 
@@ -905,6 +905,9 @@ def evaluate(situation: Situation) -> Verdict:
     notes = _base_notes(situation) + list(_notes_on_votes(line, risk)) + gate_notes + _repair_notes(line, risk)
     notes += ["disputed: every finding of review %s was withdrawn on this very tree, so it counts as an approval" % r["id"]
               for r in line.reviews if line.same_tree(r) and r["body"]["mode"] == "blind" and line.is_cleared(r)]
+    notes += ["dispute_session_only: %s withdrawn by author family (%s) because no non-author reviewer was available" % (uid, who)
+              for uid, _, review in line.closed_findings()
+              for who in (session_only_dispute(uid, review, situation.receipts, line.authors, line.now, line.reachable, situation.file_blobs),) if who]
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
               if situation.states.get(r["id"]) == "abandoned" and not line._is_merged_sublane(r)]
     notes += ["waived by the user: %s (%s)" % (w["body"]["hold"], w["body"]["reason"]) for w in line.waivers if line.same_tree(w)]
@@ -1041,9 +1044,10 @@ class _Plan:
 
     def _others_wanted(self, finding: dict, own: str, votes: dict, is_heard: bool) -> int:
         """How many others a dispute still takes, beside the family that raised the finding when that one is heard."""
+        is_serious = finding["severity"] in SERIOUS
         agreed = sum(1 for family, word in votes.items() if word == "withdrawn" and family not in {own, "other", *self.line.authors})
-        beside = 1 if finding["severity"] in SERIOUS else 0
-        return max(0, (beside if is_heard else 2) - agreed)
+        beside, alone = (1, 2) if is_serious else (0, 1)
+        return max(0, (beside if is_heard else alone) - agreed)
 
     def _disputers(self, uid: str, finding: dict, review: dict, said: dict) -> list:
         """Who to ask whether a finding is one at all: just as many as that takes, and nobody when it cannot be settled so any more."""
@@ -1054,7 +1058,12 @@ class _Plan:
         raiser = [name for name, family in free.items() if family == own][:1]
         others = [name for name, family in free.items() if family not in {own, *self.line.authors}]
         wanted = self._others_wanted(finding, own, votes, bool(raiser) or votes.get(own) == "withdrawn")
-        return raiser + others[:wanted] if wanted <= len(others) else []
+        if wanted <= len(others):
+            return raiser + others[:wanted]
+        if finding["severity"] not in SERIOUS and not (self.line.reachable - {own, *self.line.authors}):
+            fallback = [name for name, family in free.items() if family != own]
+            return raiser + fallback[:wanted] if wanted <= len(fallback) else []
+        return []
 
     def _doubts(self, finding: dict, review: dict, said: dict) -> set:
         """Why a finding should be disputed now, and not patched for once more: it is about a file that the change leaves alone, or a patch

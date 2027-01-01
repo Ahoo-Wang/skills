@@ -2373,6 +2373,37 @@ class Disputed(TempCase):
         self.assertEqual(prelaunch(situation(self.history, subject(4)), "cli", "claude", "delta", is_dispute=True), "routine")
         self.assertRaisesCode("run_cap", prelaunch, situation(self.history, subject(4), run_cap=4), "cli", "claude", "delta", is_dispute=True)
 
+    def test_medium_dispute_routes_to_one_non_author_or_session_only_author_and_notes_it(self):
+        # One non-author (claude) settles a medium raised by openai on gemini's code without session_only.
+        self.history = History(is_strict=True)
+        self.history.review(subject(1), family="openai", authors=("gemini",),
+                            outcome="changes_requested", findings=[finding("M0", "medium")])
+        uid0 = self.history.receipts[-1]["body"]["finding_index"][0]["uid"]
+        self.history.dispute(subject(1), [uid0], "openai", "open")
+        sit0 = situation(self.history, subject(1), codex_enabled=True, host_family="gemini")
+        disputes0 = [a for a in policy.next_actions(sit0, evaluate(sit0)) if a["action"] == "run_dispute_round"]
+        self.assertEqual([a["reviewer"] for a in disputes0], ["claude"])
+        self.history.dispute(subject(1), [uid0], "claude", "withdrawn")
+        found0 = evaluate(situation(self.history, subject(1), codex_enabled=True, host_family="gemini"))
+        self.assertNotIn("open_blocking", [h.code for h in found0.holds])
+        self.assertFalse(any(n.startswith("dispute_session_only:") for n in found0.notes), found0.notes)
+        # Two families authored (claude + gemini) and the sole non-author (openai) raised a medium and insists open.
+        self.history = History(is_strict=True)
+        self.history.review(subject(1), family="openai", authors=("claude", "gemini"),
+                            outcome="changes_requested", findings=[finding("M1", "medium")])
+        uid = self.history.receipts[-1]["body"]["finding_index"][0]["uid"]
+        self.history.dispute(subject(1), [uid], "openai", "open")
+        sit = situation(self.history, subject(1), codex_enabled=True, host_family="gemini")
+        steps = policy.next_actions(sit, evaluate(sit))
+        disputes = [a for a in steps if a["action"] == "run_dispute_round"]
+        self.assertEqual(len(disputes), 1)
+        self.assertIn(disputes[0]["reviewer"], ("claude", "host"))
+        # Fresh author session withdraws -> closed with dispute_session_only note.
+        self.history.dispute(subject(1), [uid], "gemini", "withdrawn")
+        found = evaluate(situation(self.history, subject(1), codex_enabled=True, host_family="gemini"))
+        self.assertNotIn("open_blocking", [h.code for h in found.holds])
+        self.assertTrue(any(n.startswith("dispute_session_only: %s withdrawn by author family (gemini)" % uid) for n in found.notes), found.notes)
+
 
 class Lifts(TempCase):
     """What a design for a rework does to the limit of blocking trees."""

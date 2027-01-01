@@ -152,5 +152,12 @@
     "change": "owner",
     "why": "Replace the fixed 3-slot CLI concurrency arithmetic in cross-review SKILL.md and references/workflow.md with host-wide OS flock gate slots (gate.max_concurrent, default 1, documented in references/backends.md) and quota-based model concurrency, and align references/workflow.md with multi-lane-swarm so a minimal .cofleet.json may be proposed once on multiple heavy discovered gates or gate timeout/OOM. Rule removed on purpose: capping concurrent CLI runs across repositories at 3 - active_runs_all_repos.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/85"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "e4388565f4a9",
+    "change": "owner",
+    "why": "Simplify medium same-tree dispute resolution in cross-review SKILL.md and references/high-risk.md: a medium finding is withdrawn by the raising family, one non-author family, or (when no other non-author can be asked on this host) an author family in a fresh session (noted by verify as dispute_session_only), keeping critical/high rules strict. Rule replaced on purpose: requiring two non-author families to withdraw a medium finding when the raiser does not.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/86"
   }
 ]
