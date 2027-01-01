@@ -671,7 +671,7 @@ def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
         return "it did not run on this tree", ""
     if own[-1]["body"]["outcome"] != "passed":
         return "its last run on the %s tree ended with %s" % (own[-1]["body"]["scope"], own[-1]["body"]["outcome"]), ""
-    if not merged and risk == "high" and line.now["target_tip"] != line.now["merge_base"]:
+    if not merged and (risk == "high" or "paths" in gate) and line.now["target_tip"] != line.now["merge_base"]:
         return "the target has moved; run it with --merged", ""
     failures = sum(1 for run in own if run["body"]["outcome"] != "passed")
     return "", "gate %s passed after %d runs that did not" % (name, failures) if failures else ""
@@ -720,9 +720,9 @@ def _nothing_tests_it(situation: Situation) -> str:
 
 def _gates(line: Lineage, risk: str) -> tuple:
     """([Hold], notes) of the gates that the target branch declares, or the user for this computer. Their `paths` count only while the merge is
-    the very tree of HEAD: a target that has moved may have renamed a file of the change into them, and a broken one wants every gate."""
+    the very tree of HEAD: a moved target may have renamed a file of the change into them, and a broken one, waived or not, wants every gate."""
     now, waived = line.situation, waived_gates(line)
-    is_exact = _alarm(line) is None and line.now["target_tip"] == line.now["merge_base"]
+    is_exact = _armed(line) is None and line.now["target_tip"] == line.now["merge_base"]
     needed = _needed(now, risk, by_paths=is_exact)
     idle = [name for name in _needed(now, risk, by_paths=False) if name not in needed]
     notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
@@ -745,11 +745,15 @@ def _source_notes(situation: Situation) -> list:
     return notes + ["local gate shadowed: %s" % name for name in situation.shadowed_gates]
 
 
-def _alarm(line: Lineage) -> dict | None:
-    """The receipt that marked the target as broken, as long as that stands and the user has not let it go."""
+def _armed(line: Lineage) -> dict | None:
+    """The receipt that marked the target as broken, as long as that stands. `_alarm` is the same, unless the user has let it go."""
     entries = [r for r in line.situation.receipts if r["kind"] == "main_broken" and r["body"]["target_ref"] == line.now["target_ref"]]
-    is_armed = bool(entries) and entries[-1]["body"]["action"] == "armed" and not line.waived("main_broken", entries[-1]["created_ns"])
-    return entries[-1] if is_armed else None
+    return entries[-1] if entries and entries[-1]["body"]["action"] == "armed" else None
+
+
+def _alarm(line: Lineage) -> dict | None:
+    armed = _armed(line)
+    return armed if armed and not line.waived("main_broken", armed["created_ns"]) else None
 
 
 def _unproven(line: Lineage, risk: str, since: int) -> list:

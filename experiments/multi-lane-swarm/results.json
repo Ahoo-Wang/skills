@@ -64,9 +64,9 @@
   },
   {
     "date": "2026-12-31",
-    "skill": "805cf1194c06",
+    "skill": "fcb38ec7388b",
     "change": "owner",
-    "why": "Document tiered touched-path testing on fix_findings, mandatory Round-2 escalation to coordinator before Round 3, and run_cap batching note for next_actions in multi-lane-swarm SKILL.md. No rule was removed.",
+    "why": "Document tiered touched-path testing on fix_findings, mandatory Round-2 escalation to coordinator before Round 3 (with explicit stop_the_line priority), and run_cap batching note for next_actions in multi-lane-swarm SKILL.md. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills"
   }
 ]

@@ -390,6 +390,15 @@ class Scoped(GateCase):
         self.assertEqual(self.ran_gates(code=20), [("core", "merged", "failed"), ("docs", "merged", "passed")])
         self.assertIn("core: its last run on the merged tree ended with failed", self.verified()[0])
 
+    def test_a_pass_on_head_from_before_the_target_renamed_a_file_into_them(self):
+        """On routine risk too: `core` never saw src/app.py on HEAD, and the merge brings that into its `paths`."""
+        self.commit("core", {"src/core/a.py": "a = 2\n"})
+        self.assertEqual((self.ran_gates(), self.verified()[0]), ([("core", "head", "passed")], None))
+        self.on_target({"src/app.py": None, "src/core/app.py": self.base_files["src/app.py"]})
+        self.assertEqual(self.verified()[0], "core: the target has moved; run it with --merged; docs: it did not run on this tree")
+        self.assertEqual(self.ran_gates(code=20), [("core", "merged", "failed"), ("docs", "merged", "passed")])
+        self.assertEqual(self.verified()[0], "core: its last run on the merged tree ended with failed")
+
     def test_high_risk_that_none_is_for(self):
         """That the user has let that go covers no gate by its name, and once the target has moved these are wanted."""
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})

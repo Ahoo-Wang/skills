@@ -2856,6 +2856,26 @@ class V11Policy(unittest.TestCase):
         sit = situation(history, now, delivered_ids=frozenset((s_p["id"], r_p["id"])), impl_links=impl_links)
         self.assertIn("claude", policy.Lineage(sit).authors)
 
+    def test_moved_target_requires_merged_path_gate_on_routine_and_waived_main_broken_keeps_gates(self):
+        # F1: Routine risk with a path-scoped gate passed on HEAD must re-run on --merged once target_tip != merge_base.
+        gates = {"core": {"argv": ["npm", "test"], "required_for": "all", "paths": ["src/core/**"]}}
+        before, after = subject(1, files=("src/core/a.py", "src/app.py")), subject(1, tip=101, files=("src/core/a.py", "src/app.py"))
+        h1 = History()
+        h1.review(before)
+        h1.gate(before, "core", "passed", "head")
+        self.assertEqual(holds(h1, before, gates=gates), [])
+        self.assertEqual(holds(h1, after, gates=gates), ["gates_missing"])
+        self.assertEqual(policy.gate_evidence(situation(h1, after, gates=gates), "routine"), [])
+        # F2: Waiving only main_broken while target is still armed must NOT drop a failing path-scoped gate into out-of-scope.
+        web_gates = {"web": {"argv": ["npm", "test"], "required_for": "all", "paths": ["web/**"]}}
+        now = subject(2, files=("src/app.py",))
+        h2 = History()
+        h2.review(now)
+        h2.add("main_broken", None, {"action": "armed", "target_ref": now["target_ref"], "reason": "broken"})
+        h2.gate(now, "web", "failed", "merged")
+        h2.waive(now, "main_broken")
+        self.assertEqual(holds(h2, now, gates=web_gates), ["gates_missing"])
+
 
 if __name__ == "__main__":
     unittest.main()

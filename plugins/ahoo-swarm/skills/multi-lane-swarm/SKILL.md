@@ -146,8 +146,10 @@ dispatch from it. Split anew only when hotspots collide.
 - **Growing fixes:** from the second round on, a fix of more than 100 net production lines, or with a new parser or table of
   options, is `redesign_required`. Stop that lane and take `architect --mode rework`, not a third patch.
 - **Round 2 goes to `@coordinator`, always before Round 3:** when a second state of the lane has findings that block, the lane
-  posts them to `@coordinator` with what each patch has changed, and patches no further until it has an answer: a dispute, one
-  more patch, or `architect --mode rework`. The CLI does not enforce this, and `next_actions` may still name `fix_findings`.
+  posts them to `@coordinator` with what each patch has changed, and patches no further until it has an answer, the first that
+  fits: a dispute, when the finding is wrong or out of scope; `architect --mode rework`, when the defect is real and
+  `stop_the_line` or another [reason to stop](../architect-implement/SKILL.md#rework-redesign---mode-rework) has fired; one more
+  patch, only when none has. The CLI does not enforce this, and `next_actions` may still name `fix_findings`.
 - **Waivers across lanes:** each lane runs its own `swarm.py waive`, alone in one command with every word written out, from
   its worktree or with `-C /abs/worktree`. Antigravity asks the user before it begins, and that one answer counts: do not ask
   in the chat as well. After a no, no lane runs that command in any other way.
