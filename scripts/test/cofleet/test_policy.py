@@ -1,7 +1,7 @@
 import sys; sys.dont_write_bytecode = True
 import unittest
 
-from _support import REASON, History, TempCase, finding, gap, oid, subject, uid_of
+from _support import REASON, History, TempCase, finding, gap, merged_tree, oid, subject, uid_of
 
 from cofleet import config, policy, ship
 from cofleet.policy import Situation, evaluate, prelaunch, relates
@@ -1172,12 +1172,36 @@ class RoutineDelta(unittest.TestCase):
         self.settle(first)
         self.assertEqual(self.held(first), ["review_missing"], "its own one, too")
 
+    def test_a_second_look_at_the_same_tree_takes_no_redesign_back(self):
+        """However it was asked: a blind run that began later and wants only a fix says nothing of the approach that somebody has refused."""
+        for who in ({}, {"mode": "guided"}, {"mode": "delta"}, {"source": "host"}):
+            self.setUp()
+            wanted = self.found(outcome="redesign_required", **who)
+            first = self.found()
+            self.settle(wanted, first)
+            self.assertIn("review_missing", self.held(first, lines=5), who)
+            self.look(2)
+            self.assertNotIn("review_missing", self.held(first, lines=5), who)
+
     def test_after_a_second_round_somebody_has_to_look_blindly(self):
         both = self.found(1), self.found(3)
         self.settle(*both)
         self.assertEqual(self.held(both[1], lines=1), ["review_missing"])
         self.look(2)
         self.assertEqual(self.held(both[1], lines=1), [])
+
+    def test_a_fix_that_did_not_do_is_a_round_too(self):
+        """On tree 3 nothing new was found, and still that state was held: the delta run there says that the first finding is open."""
+        for said, expected in (("fixed", []), ("open", ["review_missing"])):
+            self.setUp()
+            first = self.found()
+            uid = first["body"]["finding_index"][0]["uid"]
+            self.look(3, mode="delta", dispositions={uid: said}, outcome="changes_requested" if said == "open" else "approved")
+            self.settle(first)
+            self.assertEqual(self.held(first, lines=5), expected, said)
+        self.assertEqual(len(policy.Lineage(self.now(first)).blocking_trees()), 1, "for the cap only what is found anew counts, as before")
+        self.look(2)
+        self.assertEqual(self.held(first, lines=5), [])
 
     def test_it_hides_no_gap_of_a_blind_approval(self):
         first = self.found()
@@ -1634,8 +1658,16 @@ class Gates(unittest.TestCase):
         self.assertEqual(missing(floor=HIGH), ())
 
 
+def merge_diffs(files, moved, tip=150, there=None, since=None):
+    """What git tells of the merge of tree 1 with a target that has changed the files `moved` since the change began. `there` is where that merge
+    has the change, when something was renamed, and `since` has for an earlier tip what differs on the merge with that one."""
+    there = frozenset(files if there is None else there)
+    found = {oid(tip): there, oid(100): there | moved, subject(1)["head_tree"]: frozenset(moved)}
+    return dict(found, **{merged_tree(subject(1, tip=then)): paths for then, paths in (since or {}).items()})
+
+
 class ScopedGates(unittest.TestCase):
-    """Gates with `paths`. These say which changes a gate is for, and which moves of the target."""
+    """Gates with `paths`. These say which changes a gate is for, and which merges a run of it speaks for."""
 
     CORE = {"core": dict(UNIT, paths=["Src/Core/**", "*.lock"])}
     E2E = {"e2e": dict(SLOW, paths=["web/**"])}
@@ -1649,6 +1681,10 @@ class ScopedGates(unittest.TestCase):
     def now(self, *files, tip=None, gates=None, **more):
         """The situation of a change to these files that has both approvals."""
         return situation(self.history, subject(1, tip=tip, files=files or ("src/b.py",)), gates=self.CORE if gates is None else gates, **more)
+
+    def moved(self, paths, *files, tip=150, there=None, since=None, **more):
+        """The same after the target has changed these paths, with what git tells of the merge."""
+        return self.now(*files, tip=tip, merge_diffs=merge_diffs(files or ("src/b.py",), paths, tip, there, since), **more)
 
     def check(self, held, idle, now):
         """Which gates hold the change, and which the note names."""
@@ -1694,135 +1730,143 @@ class ScopedGates(unittest.TestCase):
         self.check([], ["core", "e2e"], self.now(**known))
 
     def test_a_target_that_moves_elsewhere_wants_no_more_gates(self):
-        gates, moves = {**self.CORE, **self.E2E, "unit": UNIT}, {oid(100): self.ELSEWHERE}
-        self.check([], ["core"], self.now(tip=150, target_moves=moves))
-        self.check(["unit"], ["core", "e2e"], self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves))
+        self.check([], ["core"], self.moved(self.ELSEWHERE))
+        self.check(["unit"], ["core", "e2e"], self.moved(self.ELSEWHERE, gates={**self.CORE, **self.E2E, "unit": UNIT}, floor=HIGH))
 
     def test_a_target_that_moves_into_the_paths_wants_the_gate_on_the_merge(self):
         """Also when it has only renamed a file of this change into them: then the merge changes what the gate is for."""
+        gates = {**self.CORE, **self.E2E}
         for paths in (self.INSIDE, self.INSIDE | self.ELSEWHERE, frozenset(("yarn.lock",))):
-            now = self.now(tip=150, gates={**self.CORE, **self.E2E}, target_moves={oid(100): paths})
+            now = self.moved(paths, gates=gates)
             self.check(["core"], [], now)
             [step] = policy.next_actions(now)
             self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core"], "gate --merged"), paths)
             # An unrelated target commit in a gate's paths must not lift no_base_gates on a high-risk change that no gate covers.
-            untested = self.now(tip=150, gates={**self.CORE, **self.E2E}, floor=HIGH, target_moves={oid(100): paths})
+            untested = self.moved(paths, gates=gates, floor=HIGH)
             self.check(["*"], ["e2e"], untested)
             self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(untested)], [("escalate_human", "no_base_gates")])
-        renamed = self.now(tip=150, gates={**self.CORE, **self.E2E}, floor=HIGH, target_moves={oid(100): frozenset(("src/b.py", "src/core/b.py"))},
-                           merged_changed=frozenset(("src/core/b.py",)))
+        renamed = self.moved(frozenset(("src/b.py", "src/core/b.py")), there=("src/core/b.py",), gates=gates, floor=HIGH)
         self.check(["core"], ["e2e"], renamed)
         [step] = policy.next_actions(renamed)
         self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core"], "gate --merged"))
 
     def test_what_tests_the_change_itself_goes_by_where_it_is_on_the_merge(self):
         """The target has worked at the file of the change too, and elsewhere in the `paths` of a gate. That gate sees nothing of the change."""
-        gates, moves = {**self.CORE, **self.E2E}, {oid(100): frozenset(("src/b.py", "web/a.ts"))}
-        for there in (frozenset(("src/b.py",)), None):  # None for a conflict
-            now = self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves, merged_changed=there)
-            self.check(["*"], ["core"], now)
-            self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(now)], [("escalate_human", "no_base_gates")], there)
-        self.check(["e2e"], ["core"], self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves, merged_changed=frozenset(("web/b.ts",))))
+        gates, paths = {**self.CORE, **self.E2E}, frozenset(("src/b.py", "web/a.ts"))
+        now = self.moved(paths, gates=gates, floor=HIGH)
+        self.check(["*"], ["core"], now)
+        self.assertEqual([(one["action"], one["reason"]) for one in policy.next_actions(now)], [("escalate_human", "no_base_gates")])
+        self.check(["e2e"], ["core"], self.moved(paths, there=("web/b.ts",), gates=gates, floor=HIGH))
 
     def test_a_gate_for_where_only_the_merge_has_the_change(self):
-        """The target has renamed a directory, and git takes a new file along to where the target itself has none. No run but one on this very
-        merge has seen it there."""
-        gates, moves = {"deep": dict(UNIT, paths=["src/core/sub/**"])}, {oid(100): frozenset(("lib/a.py", "src/core/a.py")), oid(150): self.ELSEWHERE}
-        known = {"gates": gates, "target_moves": moves, "merged_changed": frozenset(("src/core/sub/b.py",))}
-        self.history.gate(subject(1), name="deep")
-        self.history.gate(subject(1, tip=150), name="deep", scope="merged")
-        for floor in (("routine", []), HIGH):
-            self.check(["deep"], [], self.now("lib/sub/b.py", tip=160, floor=floor, **known))
-        self.history.gate(subject(1, tip=160), name="deep", scope="merged")
-        for floor in (("routine", []), HIGH):
-            self.check([], [], self.now("lib/sub/b.py", tip=160, floor=floor, **known))
+        """The target has renamed a directory, and git takes a new file along to where neither HEAD nor the target itself has one. Only a run on a
+        merge that has it there too has seen it."""
+        both = frozenset(("lib/sub/b.py", "src/core/sub/b.py"))
 
-    def test_every_gate_is_wanted_when_nobody_can_tell_where_the_target_has_moved(self):
-        """It was rewritten, or its objects are not here."""
-        gates, moved = {**self.CORE, **self.E2E}, subject(1, tip=150, files=("src/b.py",))
+        def check(held, since):
+            for floor in (("routine", []), HIGH):
+                self.check(held, [], self.moved(both, "lib/sub/b.py", tip=160, there=("src/core/sub/b.py",), since={150: since}, floor=floor,
+                                                gates={"deep": dict(UNIT, paths=["src/core/sub/**"])}))
+
+        self.history.gate(subject(1), name="deep")
+        check(["deep"], self.ELSEWHERE)
+        self.history.gate(subject(1, tip=150), name="deep", scope="merged")
+        check(["deep"], both)
+        check([], self.ELSEWHERE)
+        self.history.gate(subject(1, tip=160), name="deep", scope="merged")
+        check([], both)
+
+    def test_every_gate_is_wanted_when_nobody_can_tell_what_the_merge_is(self):
+        """The two conflict, or the objects of one are not here. Each gate is named, for to run one shows which of these it is. When they have all
+        passed on that merge, those with `paths` still do not show that one of them tests the change."""
+        gates, own = {**self.CORE, **self.E2E}, frozenset(("src/b.py",))
         self.history.gate(subject(1), name="core")
-        for moves in ({}, {oid(100): None}, {oid(140): self.ELSEWHERE}):
-            self.check(["core"], [], self.now(tip=150, gates=gates, target_moves=moves))
-            self.check(["core", "e2e"], [], self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves))
-            [step] = policy.next_actions(self.now(tip=150, gates=gates, floor=HIGH, target_moves=moves))
+        for known in ({}, {oid(150): own}, {oid(100): own}):
+            self.check(["core"], [], self.now(tip=150, gates=gates, merge_diffs=known))
+            now = self.now(tip=150, gates=gates, floor=HIGH, merge_diffs=known)
+            self.check(["core", "e2e"], [], now)
+            [step] = policy.next_actions(now)
             self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core", "e2e"], "gate --merged"))
-        for name, argv in (("core", UNIT["argv"]), ("e2e", SLOW["argv"])):
-            self.history.gate(moved, name=name, argv=argv, scope="merged")
-        self.check([], [], self.now(tip=150, gates=gates, floor=HIGH))
+        for name, argv in (("core", UNIT["argv"]), ("e2e", SLOW["argv"]), ("unit", UNIT["argv"])):
+            self.history.gate(subject(1, tip=150), name=name, argv=argv, scope="merged")
+        self.check([], [], self.now(tip=150, gates=gates))
+        self.check(["*"], [], self.now(tip=150, gates=gates, floor=HIGH))
+        self.check([], [], self.now(tip=150, gates={**gates, "unit": UNIT}, floor=HIGH))
+
+    def test_a_conflict_is_what_comes_next(self):
+        gates = {**self.CORE, **self.E2E}
+        self.history.gate(subject(1, tip=150), name="core", scope="merged", outcome="conflict")
+        for floor in (("routine", []), HIGH):
+            [step] = policy.next_actions(self.now(tip=150, gates=gates, floor=floor))
+            self.assertEqual((step["action"], step["gates"]), ("resolve_conflict", ["core"]), floor)
 
     def test_a_pass_outlives_a_target_that_moves_elsewhere(self):
         """On HEAD, or on a merge with the target of then, whatever that had changed before."""
         for floor in (("routine", []), HIGH):
-            for scope, tip, moves in (("head", 100, {oid(100): self.ELSEWHERE}), ("merged", 100, {oid(100): self.ELSEWHERE}),
-                                      ("merged", 150, {oid(100): self.INSIDE, oid(150): self.ELSEWHERE})):
+            for scope, tip, paths, since in (("head", 100, self.ELSEWHERE, {}), ("merged", 100, self.ELSEWHERE, {}),
+                                             ("merged", 150, self.INSIDE, {150: self.ELSEWHERE})):
                 self.setUp()
                 run = self.history.gate(subject(1, tip=tip), name="core", scope=scope)
-                now = self.now("src/core/a.py", tip=160, floor=floor, target_moves=moves)
+                now = self.moved(paths, "src/core/a.py", tip=160, since=since, floor=floor)
                 self.check([], [], now)
                 self.assertEqual(policy.gate_evidence(now, floor[0]), [run["id"]], "what holds no longer and what a delivery names are one")
                 self.assertEqual(policy.next_actions(now), [{"action": "ready_to_ship"}])
 
     def test_which_run_ends_with_a_move_of_the_target(self):
         moved, none = "the target has moved; run it with --merged", "it did not run on this tree"
-        for scope, tip, outcome, moves, text in (
-            ("head", 100, "passed", {oid(100): self.INSIDE}, moved), ("head", 100, "passed", {oid(100): None}, moved), ("head", 100, "passed", {}, moved),
-            ("head", 100, "failed", {oid(100): self.ELSEWHERE}, moved), ("merged", 150, "passed", {oid(100): self.ELSEWHERE, oid(150): self.INSIDE}, none),
-            ("merged", 150, "passed", {oid(100): self.ELSEWHERE, oid(150): None}, none), ("merged", 150, "passed", {oid(100): self.ELSEWHERE}, none),
-            ("merged", 150, "passed", {oid(100): None, oid(150): self.ELSEWHERE}, none), ("merged", 150, "passed", {oid(150): self.ELSEWHERE}, none),
+        for scope, tip, outcome, paths, since, text in (
+            ("head", 100, "passed", self.INSIDE, {}, moved), ("head", 100, "failed", self.ELSEWHERE, {}, moved),
+            ("merged", 100, "passed", self.INSIDE, {}, none), ("merged", 150, "passed", self.ELSEWHERE, {150: self.INSIDE}, none),
+            ("merged", 150, "passed", self.ELSEWHERE, {}, none),  # git does not come to that merge any more
+            ("merged", 150, "failed", self.ELSEWHERE, {150: frozenset()}, none), ("merged", 150, "conflict", self.ELSEWHERE, {}, none),
         ):
             self.setUp()
             self.history.gate(subject(1, tip=tip), name="core", outcome=outcome, scope=scope)
-            now = self.now("src/core/a.py", tip=160, target_moves=moves)
-            self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: " + text, (scope, outcome, moves))
-            self.assertEqual(policy.gate_evidence(now, "routine"), [])
-            [step] = policy.next_actions(now)
-            self.assertEqual((step["action"], step["command"]), ("run_gate", "gate --merged"))
+            for now in (self.moved(paths, "src/core/a.py", tip=160, since=since), self.now("src/core/a.py", tip=160)):  # in the second nobody can tell
+                self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: " + text, (scope, tip, outcome))
+                self.assertEqual(policy.gate_evidence(now, "routine"), [])
+                [step] = policy.next_actions(now)
+                self.assertEqual((step["action"], step["command"]), ("run_gate", "gate --merged"))
 
-    def test_a_failure_on_an_earlier_merge_stands_as_well(self):
-        """Or a pass from before it would count again; on a newer target tip next_actions reruns on the merge before asking to fix."""
-        self.history.gate(subject(1), name="core", scope="merged")
-        self.history.gate(subject(1, tip=150), name="core", scope="merged", outcome="failed")
-        now = self.now("src/core/a.py", tip=160, target_moves={oid(100): self.ELSEWHERE, oid(150): self.ELSEWHERE})
-        self.assertIn("its last run on the merged tree ended with failed", self.check(["core"], [], now).holds[0].text)
-        self.assertEqual([(one["action"], one["command"]) for one in policy.next_actions(now)], [("run_gate", "gate --merged")])
+    def test_which_of_two_merges_was_tested_later_tells_nothing(self):
+        """A failure on one of them wants another run, also when a pass on the other came in after it. It ends with a pass on that same merge, and
+        until then next_actions runs the gate on the present one before it asks for a fix."""
+        for ran in (((100, "passed"), (150, "failed")), ((150, "failed"), (100, "passed")), ((150, "passed"), (150, "failed"), (140, "passed"))):
+            self.setUp()
+            for tip, outcome in ran:
+                self.history.gate(subject(1, tip=tip), name="core", scope="merged", outcome=outcome)
+            now = self.moved(self.ELSEWHERE, "src/core/a.py", tip=160, since={140: self.ELSEWHERE, 150: self.ELSEWHERE})
+            self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: it did not run on this tree", ran)
+            self.assertEqual([(one["action"], one["command"]) for one in policy.next_actions(now)], [("run_gate", "gate --merged")])
+            self.history.gate(subject(1, tip=150), name="core", scope="merged")
+            self.check([], [], now)
 
-    def test_a_file_that_the_target_has_renamed_by_two_commits(self):
-        """It was copied into the `paths`, and the gate ran on that merge. Then the old name went, and only since then git takes the change along."""
-        self.history.gate(subject(1, tip=150), name="core", scope="merged")
-        for since, held in (("src/b.py", ["core"]), ("src/z.py", [])):
-            moves = {oid(100): frozenset(("src/core/b.py", since)), oid(150): frozenset((since,))}
-            self.check(held, [], self.now(tip=160, target_moves=moves))
-
-    def test_a_file_that_the_change_has_renamed_into_the_paths(self):
-        """git takes along what the target has done to it, or put beside it, under the old name. That is none of the `paths`."""
-        self.history.gate(subject(1), name="core")
-        for path, held in (("lib/b.py", ["core"]), ("lib/new.py", ["core"]), ("lib/sub/new.py", ["core"]), ("lib2/new.py", []), ("docs/a.md", [])):
-            now = self.now("lib/b.py", "src/core/b.py", tip=150, target_moves={oid(100): frozenset((path,))})
-            self.check([], [], now)  # as long as both files have only changed
-            for row, status in zip(now.subject["changed"], "DA"):
-                row["status"] = status
-            self.check(held, [], now)
-        parent = self.now("lib/sub/b.py", "src/core/sub/b.py", tip=150, target_moves={oid(100): frozenset(("lib/new.py",))})
-        for row, status in zip(parent.subject["changed"], "DA"):
-            row["status"] = status
-        self.check(["core"], [], parent)
+    def test_a_pass_on_head_says_nothing_any_more_once_the_gate_ran_on_a_merge(self):
+        """Whatever came of that, for as long as the target is not back where the change began."""
+        for outcome in ("failed", "conflict", "timeout"):
+            self.setUp()
+            self.history.gate(subject(1), name="core")
+            now = self.moved(self.ELSEWHERE, "src/core/a.py", tip=160, since={150: self.ELSEWHERE})
+            self.check([], [], now)
+            self.history.gate(subject(1, tip=150), name="core", scope="merged", outcome=outcome)
+            self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: the target has moved; run it with --merged", outcome)
+            self.check([], [], self.now("src/core/a.py"))
 
     def test_a_gate_without_paths_goes_by_the_rules_from_before(self):
-        moves = {oid(100): self.ELSEWHERE, oid(150): self.ELSEWHERE}
         self.history.gate(subject(1))
         for floor, held in ((("routine", []), []), (HIGH, ["unit"])):
-            self.check(held, [], self.now(tip=160, gates={"unit": UNIT}, floor=floor, target_moves=moves))
+            self.check(held, [], self.now(tip=160, gates={"unit": UNIT}, floor=floor))
         self.history.gate(subject(1, tip=150), scope="merged")
-        self.check([], [], self.now(tip=150, gates={"unit": UNIT}, floor=HIGH, target_moves=moves))
-        self.check(["unit"], [], self.now(tip=160, gates={"unit": UNIT}, floor=HIGH, target_moves=moves))
+        self.check([], [], self.now(tip=150, gates={"unit": UNIT}, floor=HIGH))
+        self.check(["unit"], [], self.now(tip=160, gates={"unit": UNIT}, floor=HIGH))
 
     def test_a_waiver_of_none_lets_no_named_gate_go(self):
         """The user let it go that no gate was for the change. The waiver stands when the target moves elsewhere, and lets no gate go that is
         for the change by then."""
         self.history.waive(subject(1), "gates_missing", gates=["*"])
         self.check([], ["core"], self.now(floor=HIGH))
-        self.check([], ["core"], self.now(tip=150, floor=HIGH, target_moves={oid(100): self.ELSEWHERE}))
-        moved = self.now(tip=150, floor=HIGH, target_moves={oid(100): self.INSIDE})
+        self.check([], ["core"], self.moved(self.ELSEWHERE, floor=HIGH, target_moves={oid(100): self.ELSEWHERE}))
+        moved = self.moved(self.INSIDE, floor=HIGH, target_moves={oid(100): self.INSIDE})
         self.assertEqual(policy.waived_gates(policy.Lineage(moved)), {"*"}, "it did not end with the move")
         self.check(["core"], [], moved)
         self.history.waive(moved.subject, "gates_missing", gates=["core"])
@@ -1830,19 +1874,18 @@ class ScopedGates(unittest.TestCase):
 
     def test_a_broken_target_wants_every_gate_on_the_merge_with_it_as_it_is(self):
         """Waived or not. No run from before it moved counts, wherever it moved."""
-        known = {"tip": 150, "target_moves": {oid(100): self.ELSEWHERE}}
         self.history.gate(subject(1), name="core")
         self.history.gate(subject(1), name="core", scope="merged")
-        self.check([], [], self.now("src/core/a.py", **known))
+        self.check([], [], self.moved(self.ELSEWHERE, "src/core/a.py"))
         self.history.add("main_broken", None, Repair.ARMED)
         self.history.gate(subject(1), name="core", scope="merged")
         for files in (("src/core/a.py",), ("src/b.py",)):
-            self.assertEqual(policy.gates_for_repair(self.now(*files, **known)), ("core",), files)
+            self.assertEqual(policy.gates_for_repair(self.moved(self.ELSEWHERE, *files)), ("core",), files)
         self.history.waive(subject(1, tip=150), "main_broken")
         for files in (("src/core/a.py",), ("src/b.py",)):
-            self.check(["core"], [], self.now(*files, **known))
+            self.check(["core"], [], self.moved(self.ELSEWHERE, *files))
         self.history.gate(subject(1, tip=150), name="core", scope="merged")
-        self.check([], [], self.now(**known))
+        self.check([], [], self.moved(self.ELSEWHERE))
 
     def test_no_paths_count_while_the_target_is_broken(self):
         self.history.add("main_broken", None, Repair.ARMED)
@@ -3205,7 +3248,8 @@ class V11Policy(unittest.TestCase):
         self.assertEqual(holds(h1, after, gates=gates), ["gates_missing"])
         self.assertEqual(policy.gate_evidence(situation(h1, after, gates=gates), "routine"), [])
         for path, held in (("src/core/b.py", ["gates_missing"]), ("docs/b.md", [])):
-            self.assertEqual(holds(h1, after, gates=gates, target_moves={before["target_tip"]: frozenset((path,))}), held, path)
+            known = merge_diffs(("src/core/a.py", "src/app.py"), frozenset((path,)), tip=101)
+            self.assertEqual(holds(h1, after, gates=gates, merge_diffs=known), held, path)
         # F2: Waiving only main_broken while target is still armed must NOT drop a failing path-scoped gate into out-of-scope.
         web_gates = {"web": {"argv": ["npm", "test"], "required_for": "all", "paths": ["web/**"]}}
         now = subject(2, files=("src/app.py",))

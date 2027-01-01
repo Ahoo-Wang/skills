@@ -84,7 +84,10 @@ fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
    **Rework:** two deltas on `high` risk, or one on `routine`, do only up to 10
    production or risk-ruled lines (`high_risk_paths` too) since each anchor;
    otherwise one vote is a fresh whole blind one. After `redesign_required` or
-   a second blocking round it always is, on `high` risk by the CLI.
+   a second blocking round it always is, on `high` risk by the CLI. For the lone
+   delta on `routine` a redesign that any run ever asked for counts, a state
+   where a delta left a finding open is a round too, and a binary file is told by
+   its bytes.
    Anti-churn rules, which the prompts and the critic ask of every reviewer: a
    blocker cites the invariant that it breaks; deliberate evasion of an advisory
    guard, same-user local files, untouched pre-existing defects not worsened
@@ -103,9 +106,11 @@ fall back to retired `ahoo-swarm` state, config, view, or repo-config paths.
    skills allow different gate/review orders; the gates are those that
    `.cofleet.json` of the target branch declares or, when it declares none, the
    usual test commands found by the root files of that branch, and nothing set on
-   a computer adds or drops one; one with `paths` is wanted when the change or
-   the target since then touches them, and every one while the target is broken
-   or nobody knows what it changed): targeted checks before commit, then parallel
+   a computer adds or drops one; one with `paths` is wanted when the merge with
+   the target differs there from the merge base or the target, and keeps a pass
+   only from a tree that has the same in all of them, never by which run ended
+   last; every one is wanted while the target is broken or git cannot tell what
+   the merge is): targeted checks before commit, then parallel
    blind reviews + full/merged gates, then one consolidated `implement` pass.
 3. **In-flight self-correction & 3-party consensus before human escalation:**
    Verify after `implement` before another `implement` (workflow discipline);

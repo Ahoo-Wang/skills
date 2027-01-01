@@ -255,9 +255,9 @@ satisfies no gate.
 mending, then run `gate` on the final commit (manual runs never satisfy it).
 
 **Path-scoped gates.** When a gate's [`paths`](./references/workflow.md#declare-the-gates) match no changed file, `gate` skips it
-and `verify` notes `gates_out_of_scope: …` (mention this when reporting ready). Across target moves, it stays out or keeps its
-pass while new target commits touch none of its `paths`; when target changes are unknown or `main_broken` is armed, every gate
-for the risk is required.
+and `verify` notes `gates_out_of_scope: …` (mention this when reporting ready). Once the target has moved, it goes by the merge: it
+keeps a pass while that merge has the same files in all of its `paths` as the tree that it tested. When git cannot tell what the
+merge is, as for a conflict, or `main_broken` is armed, every gate for the risk is required.
 
 [workflow.md](./references/workflow.md) shows how to declare gates, and how to run reviews and gates side by side.
 

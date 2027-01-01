@@ -45,9 +45,9 @@ first (no CLI slot); if `active_runs_all_repos >= 3`, wait and re-check, else st
 | `escalate_human` | One [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user) to the user, once. |
 | `ready_to_ship` | Ask for the `ship` slot. `verify` with exit 0 releases a change, and nothing else does. |
 
-**Who works.** Claude Opus 5.6 at `xhigh` designs, implements what is complex, and reviews. Codex `gpt-6.3-astra` at `xhigh`
-reviews as the second family. Gemini workers run what has to be run (failing test first, consumer sweep of half a minute,
-builds, gates, `ship`, CI, `retro`) and take docs, pure tests and single-file edits of up to 10 lines themselves.
+**Who works.** Claude Opus 5.6 at `xhigh` designs, implements what is complex, and reviews. Codex `gpt-6.3-astra` at `xhigh` reviews
+where `next_actions` names it: as the second family on `high` risk, or as the lone vote for Claude's code. Gemini workers run the
+failing test first, quick consumer sweeps, builds, gates, `ship`, CI and `retro`, and take docs, pure tests and single-file edits of up to 10 lines.
 
 ## 2. Topology: one lane per PR
 

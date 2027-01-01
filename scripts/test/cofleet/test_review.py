@@ -80,7 +80,7 @@ class Links(RepoCase):
 
 
 class Moves(RepoCase):
-    """What the target has changed since this change began, and since a gate ran on its tree. By that a gate with `paths` is wanted again, or not."""
+    """What git tells of the merge with a target that has moved. By that a gate with `paths` is wanted again, or not."""
 
     def declared(**more):
         return {".cofleet.json": json.dumps({"schema_version": 1, "gates": {"core": dict({"argv": ["true"]}, **more)}})}
@@ -101,54 +101,73 @@ class Moves(RepoCase):
         self.on_target(files)
         return self.git("rev-parse", "origin/main")
 
-    def test_since_the_change_began_and_since_each_run_of_a_gate(self):
+    def _tested(self):
+        """The tree that the last run of a gate has tested."""
+        return self.receipts().of("gate")[-1]["body"]["tested_tree"]
+
+    def test_what_the_merge_differs_in(self):
+        """From the target, from where the change began, from HEAD, and from each earlier merge on which a gate has passed."""
         self.ok("gate")
-        self.assertEqual(self.look().target_moves, {}, "the target is where it was")
+        head, own = self._tested(), {"src/app.py"}
+        self.assertEqual(self.look().merge_diffs, {}, "the target is where it was")
         first = self.tip({"other.txt": "o\n"})
-        self.assertEqual(self.look().target_moves, {self.start: {"other.txt"}})
+        since = {first: own, self.start: own | {"other.txt"}, head: {"other.txt"}}
+        self.assertEqual(self.look().merge_diffs, since)
         self.ok("gate", "--id", "core", "--merged")
-        self.assertEqual(self.look().target_moves, {self.start: {"other.txt"}}, "since this run nothing has changed")
+        then, moved = self._tested(), {"README.md", "docs/b.md"}
+        self.assertEqual(self.look().merge_diffs, since, "that was the present merge itself")
         second = self.tip({"README.md": None, "docs/b.md": self.base_files["README.md"]})
-        self.assertEqual(self.look().target_moves, {
-            self.start: {"other.txt", "README.md", "docs/b.md"}, first: {"README.md", "docs/b.md"}}, "what is renamed has both names")
+        self.assertEqual(self.look().merge_diffs, {
+            second: own, self.start: own | moved | {"other.txt"}, head: moved | {"other.txt"}, then: moved}, "what is renamed has both names")
         self.assertEqual(policy.missing_gates(self.look()), ())
         self.ok("gate", "--id", "core", "--merged")
+        later = self._tested()
         self.publish(first)
-        self.assertEqual(self.look().target_moves, {self.start: {"other.txt"}, second: None}, "the target went back, so nobody can tell")
+        self.assertEqual(self.look().merge_diffs, dict(since, **{later: moved}), "trees are compared, also when the target went back")
+        self.assertEqual(self.look().target_moves, {}, "only a waiver goes by these")
 
     def test_a_run_on_another_tree_tells_nothing(self):
-        first = self.tip({"other.txt": "o\n"})
+        self.tip({"other.txt": "o\n"})
         self.ok("gate", "--id", "core", "--merged")
         self.commit("more", {"src/b.py": "b = 1\n"})
         self.tip({"docs/b.md": "b\n"})
-        self.assertNotIn(first, self.look().target_moves)
+        self.assertEqual(len(self.look().merge_diffs), 3)
+        self.assertNotIn(self._tested(), self.look().merge_diffs)
         self.assertEqual(policy.missing_gates(self.look()), ("core",))
 
     def test_objects_that_are_not_here(self):
         self.ok("gate")
         self.tip({"other.txt": "o\n"})
         self.assertEqual(policy.missing_gates(self.look()), ())
-        with mock.patch.object(gitio, "advanced", lambda *_: None):
+        with mock.patch.object(gitio, "differing", lambda *_: None):
             now = self.look()
-        self.assertEqual((now.target_moves, policy.missing_gates(now)), ({self.start: None}, ("core",)))
+        self.assertEqual((now.merge_diffs, policy.missing_gates(now)), ({}, ("core",)))
 
     def test_what_the_change_touches_on_the_merge(self):
         """git makes the merge for that, and `status` asks it too. So nothing of it may stay in the repository, or anywhere else."""
-        self.assertIsNone(self.look().merged_changed, "the target is where it was")
         for files, expected in (
             ({"other.txt": "o\n"}, {"src/app.py"}), ({"src/app.py": None, "lib/app.py": self.base_files["src/app.py"]}, {"lib/app.py"}),
             ({"lib/app.py": "def one():\n    return 3\n"}, None),  # a conflict
         ):
-            self.tip(files)
-            before = tree_hash(self.tmp)
-            self.assertEqual(self.look().merged_changed, expected, files)
+            tip, before = self.tip(files), tree_hash(self.tmp)
+            found = self.look().merge_diffs
+            self.assertEqual((found.get(tip), bool(found)), (expected, expected is not None), files)
             self.assertEqual(tree_hash(self.tmp), before, files)
+
+    def test_the_settings_of_the_repository_have_no_say_in_it(self):
+        """The gate runs in a clone, which has none of them, so what is known of the merge must not go by them either."""
+        tip = self.tip({"src/app.py": None, "lib/app.py": self.base_files["src/app.py"]})
+        known = self.look().merge_diffs
+        self.assertEqual(known[tip], {"lib/app.py"})
+        for key, value in {"merge.renames": "false", "diff.renames": "false", "merge.directoryRenames": "false"}.items():
+            self.git("config", key, value)
+        self.assertEqual(self.look().merge_diffs, known)
 
     def test_without_paths_nobody_has_to_know(self):
         self.tip(self.PLAIN)
         self.ok("gate", "--id", "core", "--merged")
         self.tip({"other.txt": "o\n"})
-        self.assertEqual((self.look().target_moves, self.look().merged_changed), ({}, None))
+        self.assertEqual((self.look().target_moves, self.look().merge_diffs), ({}, {}))
         self.assertEqual(policy.missing_gates(self.look()), ("core",), "a run on an earlier merge is none on this one")
 
 

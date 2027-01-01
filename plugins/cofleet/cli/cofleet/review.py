@@ -25,7 +25,6 @@ MAX_INPUT = 1024 * 1024
 MAX_REPORT = 4 * 1024 * 1024
 FENCED = re.compile(r"\A[^`]*```(?:json)?[ \t]*\n(.*?)\n```[^`]*\Z", re.DOTALL)
 PROMPTS = os.path.join(PLUGIN_DIR, "skills", "cross-review", "prompts")
-SUBMODULE = "160000"
 
 
 @dataclass
@@ -78,7 +77,7 @@ def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> tuple:
         anchor = line.blind_anchor(family)
         since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
         changes = since or ()
-        modules = {c.path for c in changes if SUBMODULE in (c.old_mode, c.new_mode)}
+        modules = {c.path for c in changes if gitio.SUBMODULE in (c.old_mode, c.new_mode)}
         unlined = modules.union(c.path for c in changes if c.binary)
         counted = {c.path: c.added + c.deleted for c in changes if c.path in modules or risk.is_production(c.path)
                    or risk.is_ruled(c.path, situation.high_risk_paths)}
@@ -89,28 +88,22 @@ def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> tuple:
 
 
 def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
-    """{earlier tip of the target: the paths that have changed there since, None when nobody can tell}. Of interest are those at which the user
-    let a gate of this tree go and, as soon as a gate has `paths`, where this change began and those at which a gate ran on this tree."""
+    """{tip of the target at which the user let a gate of this tree go: the paths that have changed there since, None when nobody can tell}"""
+    tips = {waiver["subject"]["target_tip"] for waiver in policy.Lineage(situation).waived("gates_missing")}
+    return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
+
+
+def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> dict:
+    """{commit or tree: the paths in which the merge with the target as it is differs from it}, for the target, for where this change began, for
+    HEAD, and for each earlier merge on which a gate has passed. Only a gate with `paths` goes by that, and only once the target has moved."""
     line, now = policy.Lineage(situation), situation.subject
-    tips = {waiver["subject"]["target_tip"] for waiver in line.waived("gates_missing")}
-    if any("paths" in gate for gate in situation.gates.values()):
-        ran = {r["subject"]["target_tip"] for r in line.all
-               if r["kind"] == "gate" and line.same_tree(r) and r["subject"]["merge_base"] == now["merge_base"]}
-        tips |= (ran | {now["merge_base"]}) - {now["target_tip"]}
-    return {tip: gitio.advanced(repo.root, tip, now["target_tip"]) for tip in tips}
-
-
-def _merged_changed(repo: gitio.Repo, situation: policy.Situation) -> frozenset | None:
-    """The paths that this change touches on the merge with the target as it is, wherever a rename has taken them, or None for a conflict or
-    when git cannot tell. What git writes for that goes to a directory of its own: `status` asks this too, and leaves nothing behind."""
-    now = situation.subject
-    with tempfile.TemporaryDirectory(prefix="cofleet-merge-") as folder:
-        apart = {"GIT_OBJECT_DIRECTORY": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(repo.common_dir, "objects")}
-        code, out, _ = gitio.attempt(repo.root, "merge-tree", "--write-tree", now["target_tip"], now["head_sha"], extra=apart)
-        if code == 0:
-            span = now["target_tip"], gitio.text(out).partition("\n")[0]
-            code, out, _ = gitio.attempt(repo.root, "diff-tree", "-r", "-z", "--name-only", "--no-renames", *span, extra=apart)
-    return frozenset(map(gitio.text, out.split(b"\0")[:-1])) if code == 0 else None
+    tip, base = now["target_tip"], now["merge_base"]
+    if tip == base or not any("paths" in gate for gate in situation.gates.values()):
+        return {}
+    passed = [r for r in line.all if r["kind"] == "gate" and (r["body"]["scope"], r["body"]["outcome"]) == ("merged", "passed")]
+    made = {(r["subject"]["target_tip"], r["body"]["tested_tree"]) for r in passed
+            if line.same_tree(r) and r["subject"]["merge_base"] == base and r["subject"]["target_tip"] != tip}
+    return gitio.merge_diffs(repo, tip, now["head_sha"], {tip, base, now["head_tree"]}, made)
 
 
 def _outside_paths(reviews: list, now_paths: set) -> set:
@@ -156,10 +149,8 @@ def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
 
 def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
     """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
-    now, is_scoped = situation.subject, any("paths" in gate for gate in situation.gates.values())
     situation.delta_spans, situation.delta_binaries = _delta_spans(repo, situation)
-    situation.target_moves = _target_moves(repo, situation)
-    situation.merged_changed = _merged_changed(repo, situation) if is_scoped and now["target_tip"] != now["merge_base"] else None
+    situation.target_moves, situation.merge_diffs = _target_moves(repo, situation), _merge_diffs(repo, situation)
     situation.file_blobs = _file_blobs(repo, situation)
 
 

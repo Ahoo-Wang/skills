@@ -224,6 +224,12 @@ class InARepository(RepoCase):
         self.assertEqual(found["risk"], "high")
         self.assertIn("binary_code: src/new.py", found["reasons"])
 
+    def test_nor_does_one_make_a_text_of_a_program(self):
+        """With `diff` git counts lines in it, as if somebody could read them."""
+        self.commit("hide", {".gitattributes": "*.bin diff\n", "src/tool.bin": b"a\0b\n"})
+        found = self.swarm("verify", "--json").result()
+        self.assertEqual((found["risk"], found["reasons"]), ("high", ["binary_code: src/tool.bin"]))
+
     def test_the_target_says_what_else_is_high_and_the_change_does_not(self):
         self.commit("rules", {".cofleet.json": '{"schema_version":1,"high_risk_paths":["docs/**"]}'})
         self.publish()

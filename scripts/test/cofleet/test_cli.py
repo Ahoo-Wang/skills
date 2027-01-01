@@ -70,12 +70,14 @@ class Review(RepoCase):
         self.assertEqual(self.ok("verify").done, {"command": "verify", "outcome": "ok", "retryable": False, "exit": 0, "receipt": None})
 
     def test_a_small_fix_that_brings_a_picture_along(self):
-        """Nobody has to read a picture, so the delta run approves without a gap. Alone it does for the vote only once the picture is gone."""
+        """Nobody has to read a picture, so the delta run approves without a gap. Alone it does for the vote only once the picture is gone, also
+        where an attribute has git count the lines of it."""
         def known():
             repo = gitio.open_repo(self.repo)
             now = review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
             return now.delta_spans, now.delta_binaries
 
+        self.commit("attributes", {".gitattributes": "*.png diff\n"})
         self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
         self.ok(*REVIEW, code=10)
         anchor = self.receipts().of("review")[0]["id"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -15,6 +16,7 @@ from cofleet.risk import Change
 
 MIN_GIT = (2, 39)  # for `patch-id --verbatim`
 MAX_COMMITS, MAX_PATHS = 500, 100  # of one change that are looked at one by one
+SUBMODULE = "160000"  # the mode of one: its id is that of a commit elsewhere, and no object here
 LITERAL = {"GIT_LITERAL_PATHSPECS": "1"}  # a path is a name, whatever signs it has
 CONFIG_KEYS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
 AUTH_KEYS = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS")
@@ -263,17 +265,25 @@ def delivered(root: str, now: dict, receipts: list) -> frozenset:
     return frozenset(name for name, then in about if (then["head_sha"], then["merge_base"]) in taken)
 
 
+def _has_nul(blobs: Blobs, change: RawChange) -> bool:
+    """Whether a side of a change is binary by what is in it, as view.py takes it: an attribute can have git count the lines of a picture."""
+    sides = (change.old_mode, change.old_oid), (change.new_mode, change.new_oid)
+    return any(oid and mode != SUBMODULE and b"\0" in blobs.read(oid, 8000) for mode, oid in sides)
+
+
 def _counted(root: str, raw: tuple, base: str, head: str) -> list:
-    """These changes between two states as risk.py looks at them, with the lines of each."""
+    """These changes between two states as risk.py looks at them, with the lines of each. What is binary has none."""
     counts = {}
     for row in git(root, "diff-tree", "-r", "-z", "--numstat", "--no-renames", base, head).split(b"\0")[:-1]:
         added, deleted, path = row.split(b"\t", 2)
         counts[text(path)] = (added, deleted)
     found = []
-    for change in raw:
-        added, deleted = counts.get(change.path, (b"0", b"0"))
-        lines = (0, 0) if added == b"-" else (int(added), int(deleted))
-        found.append(Change(change.path, change.status, change.old_mode, change.new_mode, *lines, added == b"-"))
+    with Blobs(root) as blobs:
+        for change in raw:
+            added, deleted = counts.get(change.path, (b"0", b"0"))
+            is_binary = added == b"-" or _has_nul(blobs, change)
+            lines = (0, 0) if is_binary else (int(added), int(deleted))
+            found.append(Change(change.path, change.status, change.old_mode, change.new_mode, *lines, is_binary))
     return found
 
 
@@ -290,11 +300,36 @@ def changes_between(root: str, base: str, head: str) -> list | None:
         return None
 
 
+def differing(root: str, one: str, other: str, extra: dict | None = None) -> frozenset | None:
+    """The paths in which two commits or trees differ, both names of what is renamed, or None when git cannot tell. No file is read for it."""
+    flags = ("-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none")
+    code, out, _ = attempt(root, "diff-tree", *flags, one, other, extra=extra)
+    return frozenset(map(text, out.split(b"\0")[:-1])) if code == 0 else None
+
+
 def advanced(root: str, old: str, new: str) -> frozenset | None:
     """The paths that a branch has changed on its way between two commits, or None when it did not go on from the old one or git cannot tell."""
     went_on = attempt(root, "merge-base", "--is-ancestor", old, new)[0] == 0
-    since = changes_between(root, old, new) if went_on else None
-    return None if since is None else frozenset(change.path for change in since)
+    return differing(root, old, new) if went_on else None
+
+
+def merge_diffs(repo: Repo, tip: str, head: str, states, made) -> dict:
+    """{state: the paths in which the merge of these two commits differs from it}, for these commits or trees. `made` are (tip of then, tree that was
+    tested) of earlier merges with the same HEAD: each is made again, and its tree is a state too when it is the same one. What git cannot tell is
+    left out, so a conflict leaves nothing. It is done in an empty repository that borrows the objects, as the clone of a gate does: neither
+    the settings nor the attributes of this one have a say, and nothing is left behind."""
+    def merged(target: str) -> str | None:
+        code, out, _ = attempt(repo.root, "merge-tree", "--write-tree", target, head, extra=apart)
+        return text(out).partition("\n")[0] if code == 0 else None
+
+    with tempfile.TemporaryDirectory(prefix="cofleet-merge-") as folder:
+        apart = {"GIT_DIR": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(repo.common_dir, "objects")}
+        kind = "sha1" if len(head) == 40 else "sha256"
+        attempt(repo.root, "init", "--quiet", "--bare", "--template=", "--object-format=" + kind, folder)
+        now = merged(tip)
+        again = {tree for target, tree in made if now and merged(target) == tree}
+        found = {state: differing(repo.root, state, now, apart) for state in {*states, *again}} if now else {}
+    return {state: paths for state, paths in found.items() if paths is not None}
 
 
 def merged_in(root: str, base: str, head: str) -> frozenset:

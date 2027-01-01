@@ -9,7 +9,7 @@
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
 | Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
-| Gates | the target branch declares them, or [its files speak for them](./workflow.md#gates-that-nobody-declares) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, on the merge with it, but for a gate whose `paths` the target has not touched |
+| Gates | the target branch declares them, or [its files speak for them](./workflow.md#gates-that-nobody-declares) | every gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree; when the target has moved, on the merge with it, but for a gate with `paths` that has passed on a tree where all of these are as on that merge |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
 
@@ -109,8 +109,9 @@ On `routine` risk one clean CLI delta run, of Claude Code or of Codex, is the wh
 - It meets the conditions above for a delta vote: the same tree, every changed file read, nothing open, no material gap, and an
   eligible blind review of its own family to build on.
 - At most 10 of the lines that are counted above have changed since that blind review, with no binary file or submodule change
-  anywhere in the diff since that review.
-- No review of any mode has said `redesign_required` since, and only one state of the work had findings that block.
+  anywhere in the diff since that review. What is binary shows in the file itself, whatever `.gitattributes` says of it.
+- No review of any mode has ever said `redesign_required` of this work. A later look at the same tree does not take that back.
+- Only one state of the work was held: by findings that block, or by a delta run that left an old one `open`.
 
 Otherwise, and for every delta run of the host, a fresh blind review is needed. `next_actions` asks for the run with
 `mode: "delta"` where it can be the vote, and for a blind one where it cannot, also after a delta run that left a gap.

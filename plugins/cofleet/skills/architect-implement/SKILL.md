@@ -16,9 +16,10 @@ through `implement` under a strict path contract. Every run writes an immutable 
 for shipping. Only [`--mode align`](#stage-a-settle-the-boundaries-with-opus) is a talk in the repository itself, and writes none.
 
 **Who does what.** Claude Opus 5.6 at `xhigh` designs and writes what is complex, on a blank slate and without a shell. Codex
-`gpt-6.3-astra` at `xhigh` reviews it as the second family. The host (Gemini) routes by complexity: it edits by itself what is a
-deterministic change of up to 10 lines in one file, a document or a pure test, hands on everything else, and runs all that has
-to be run: the failing test before the fix, builds, gates, and the delivery.
+`gpt-6.3-astra` at `xhigh` reviews where `next_actions` names it: as the second family on `high` risk, or as the lone vote for
+Claude's code. The host (Gemini) routes by complexity: it edits by itself what is a deterministic change of up to 10 lines in one
+file, a document or a pure test, hands on everything else, and runs all that has to be run: the failing test before the fix,
+builds, gates, and the delivery.
 
 ## The command
 

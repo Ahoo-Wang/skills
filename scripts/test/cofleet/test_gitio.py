@@ -188,8 +188,36 @@ class Change(RepoCase):
         for name, old, new in (("a target that was set back", second, first), ("one that was rewritten", first, own),
                                ("an old tip that is gone", gone, second), ("a new one that is not here", first, gone)):
             self.assertIsNone(gitio.advanced(self.repo, old, new), name)
-        with mock.patch.object(gitio, "changes_between", lambda *_: None):
+        with mock.patch.object(gitio, "differing", lambda *_: None):
             self.assertIsNone(gitio.advanced(self.repo, first, second), "an ancestor whose files nobody can read")
+
+    def test_an_attribute_does_not_make_a_text_of_what_is_binary(self):
+        """Nor the other way round: what git itself takes for binary stays so, as it has no lines to count."""
+        base = self.git("rev-parse", "HEAD")
+        files = {".gitattributes": "*.png diff\n*.py -diff\n", "a.png": b"a\0b\n", "b.png": b"a\n" * 4001 + b"\0", "src/c.py": "c = 1\n"}
+        found = gitio.changes_between(self.repo, base, self.commit("attributes", files))
+        self.assertEqual([(c.path, c.added, c.binary) for c in found], [
+            (".gitattributes", 2, False), ("a.png", 0, True), ("b.png", 4002, False), ("src/c.py", 0, True)], "only how it begins counts, as for git")
+        before, after = self.git("rev-parse", "HEAD"), self.commit("gone", {"a.png": None})
+        self.assertEqual([(c.path, c.deleted, c.binary) for c in gitio.changes_between(self.repo, before, after)], [("a.png", 0, True)])
+        # A submodule is a commit of another repository, which nobody can read here.
+        self.git("update-index", "--add", "--cacheinfo", "160000,%s,lib" % ("0" * 39 + "1"))
+        self.git("commit", "-q", "-m", "module")
+        self.assertEqual([(c.path, c.added, c.binary) for c in gitio.changes_between(self.repo, after, "HEAD")], [("lib", 1, False)])
+
+    def test_what_a_merge_differs_in(self):
+        repo, start, head = gitio.open_repo(self.repo), self.git("rev-parse", "main"), self.git("rev-parse", "HEAD")
+        self.on_target({"other.txt": "o\n"})
+        first = self.git("rev-parse", "origin/main")
+        self.on_target({"docs/a.md": "b\n"})
+        second = self.git("rev-parse", "origin/main")
+        then, other = self.git("merge-tree", "--write-tree", first, head), self.git("rev-parse", "HEAD^{tree}")
+        own, gone = {"src/app.py", "new.txt", "README.md"}, "0" * 39 + "1"
+        self.assertEqual(gitio.merge_diffs(repo, second, head, {second, start, gone}, {(first, then), (first, other), (gone, then)}), {
+            second: own, start: own | {"other.txt", "docs/a.md"}, then: {"docs/a.md"}}, "a tree that this merge does not come to is left out")
+        self.assertEqual(gitio.merge_diffs(repo, gone, head, {start}, {(first, then)}), {}, "nobody can tell what the merge is")
+        self.on_target({"src/app.py": "def one():\n    return 3\n"})
+        self.assertEqual(gitio.merge_diffs(repo, self.git("rev-parse", "origin/main"), head, {start}, {(first, then)}), {}, "a conflict")
 
     def test_no_patch_id_stands_for_a_diff_with_a_nul(self):
         self.commit("nul", {".gitattributes": "*.dat diff\n", "a.dat": b"a\0b\n"})
