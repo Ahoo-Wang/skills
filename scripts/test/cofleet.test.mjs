@@ -454,7 +454,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("the page is one file that loads nothing, and no text in it becomes markup", () => {
     const page = read("cli/ui/dashboard.html");
-    assert.ok(linesOf(page) <= 753, `${linesOf(page)} lines`);
+    assert.ok(linesOf(page) <= 754, `${linesOf(page)} lines`);
     for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "http://", "https://"]) {
       assert.ok(!page.includes(banned), banned);
     }
@@ -537,7 +537,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("what a server from before an update counts of gates is shown nowhere", async () => {
     const former = { gate_runs: 4, gate_passed: 3, gate_ms_p50: 1600, gate_ms_p95: 65000 };
-    const kept = { code: "timeout_rate", severity: "warning", message: "timeout_rate 10.0% exceeds 5% (1/10; review=1)", by_kind: { review: 1 } };
+    const kept = { code: "churn_rounds", severity: "warning", message: "blocking_trees=4 reached churn threshold >=4" };
     const gateOnlyTimeout = { code: "timeout_rate", severity: "warning", message: "timeout_rate 10.0% exceeds 5% (1/10; gate=1)", by_kind: { gate: 1 } };
     const retired = [
       { code: "gate_fail_rate", severity: "warning", message: "gate_fail_rate 80% (4/5)" },
@@ -556,12 +556,24 @@ describe("cofleet: its dashboard in Antigravity", () => {
       ]);
       assert.equal(then.text(), now.text(), view);
       assert.doesNotMatch(then.text(), /gates? (?:pass|duration|run|fail|spawn|mutated|escape|missing)|gate=|75%|80%/i, view);
-      if (view === "pane") assert.match(then.text(), /timeout_rate 10\.0% exceeds 5% \(1\/10; review=1\)/);
+      if (view === "pane") assert.match(then.text(), /blocking_trees=4 reached churn threshold >=4/);
     }
+    const reviewTimeout = { code: "timeout_rate", severity: "warning", message: "timeout_rate 10.0% exceeds 5% (1/10; review=1)", by_kind: { review: 1 } };
     const mixed = { code: "timeout_rate", severity: "warning", message: "timeout_rate 30.0% exceeds 5% (3/10; gate=1, review=2)", by_kind: { gate: 1, review: 2 } };
-    const mixedPage = await openWith(answer({ ...busy, health: { anomalies: [mixed] } }, former, { view: "pane", cwd: "/w/a", base: null }));
+    const redacted = { code: "timeout_rate", severity: "warning", value: 0.1111 };
+    const [currentPage, dilutedPage, mixedPage, redactedPage] = await Promise.all([
+      openWith(answer({ ...busy, health: { anomalies: [reviewTimeout] } }, {}, { view: "pane", cwd: "/w/a", base: null })),
+      openWith(answer({ ...busy, health: { anomalies: [reviewTimeout] } }, former, { view: "pane", cwd: "/w/a", base: null })),
+      openWith(answer({ ...busy, health: { anomalies: [mixed] } }, former, { view: "pane", cwd: "/w/a", base: null })),
+      openWith(answer({ ...busy, health: { anomalies: [redacted] } }, former, { view: "pane", cwd: "/w/a", base: null })),
+    ]);
+    assert.match(currentPage.text(), /timeout_rate 10\.0% exceeds 5% \(1\/10; review=1\)/);
+    assert.match(dilutedPage.text(), /timeout_rate \(review=1\)/);
+    assert.doesNotMatch(dilutedPage.text(), /10\.0%|1\/10|gate=/);
     assert.match(mixedPage.text(), /timeout_rate \(review=2\)/);
     assert.doesNotMatch(mixedPage.text(), /gate=|30\.0%|3\/10/);
+    assert.match(redactedPage.text(), /timeout_rate unavailable until server restarts/);
+    assert.doesNotMatch(redactedPage.text(), /warning timeout rate(?:\s|$)/);
   });
 
   test("an error is told, and can be tried again", async () => {
