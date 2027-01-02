@@ -238,18 +238,12 @@ def is_same_spot(file: str, a: dict, b: dict, blobs: dict | None = None) -> bool
 _is_same_spot = is_same_spot
 
 
-def _is_none(finding: dict, said: list, own: str, authors, reachable) -> bool:
-    """Whether a dispute has shown that a finding is none. A serious one takes the family that raised it and one more that did not write the
-    change, or two of these when the first cannot be asked here, and it stays for as long as anybody leaves it open: no majority may overrule
-    who still sees a defect. For one of medium weight its own family or one non-author does, or an author in a fresh session when no other
-    non-author can be asked here."""
+def _is_none(said: list, own: str, authors, reachable) -> bool:
+    """Whether a dispute has shown that a finding is none. That takes the family that raised it and one more that did not write the change, or
+    two of these when the first cannot be asked here, and it stays for as long as anybody leaves it open: no majority may overrule who still
+    sees a defect."""
     closers = {word.speaker[0] for word in said if word.is_dispute and word.said == "withdrawn"} - {"other"}
     others = closers - {own, *authors}
-    if finding["severity"] not in SERIOUS:
-        if own in closers or bool(others):
-            return True
-        no_other = reachable is not None and not (set(reachable) - {own, *authors})
-        return no_other and bool(closers - {own})
     is_away = reachable is not None and own not in reachable
     return all(word.said != "open" for word in said) and len(others) > (1 if is_away and own not in closers else 0) and (is_away or own in closers)
 
@@ -267,13 +261,12 @@ def _dispute_words(file: str, words: list, now: dict, blobs: dict | None) -> dic
 
 def _taken_back(uid: str, raised: dict, words: list, now: dict, authors, reachable, blobs: dict | None = None) -> Word | None:
     """The latest word by which a finding is none in the very code that it is about, or None. Once that code is another one, somebody has to
-    look again. A serious "open" on the current tree or any "open" after the dispute counts; a later plain delta confirmation never takes a
+    look again. An "open" on the current tree or any "open" after the dispute counts; a later plain delta confirmation never takes a
     dispute vote away."""
-    finding = dict(blocking(raised))[uid]
-    if finding["severity"] in SERIOUS and any(word.said == "open" for word in _on_tree(words, now["head_tree"])):
+    if any(word.said == "open" for word in _on_tree(words, now["head_tree"])):
         return None
-    said = _dispute_words(finding["file"], words, now, blobs)
-    if not _is_none(finding, list(said.values()), raised["body"]["family"], authors, reachable):
+    said = _dispute_words(dict(blocking(raised))[uid]["file"], words, now, blobs)
+    if not _is_none(list(said.values()), raised["body"]["family"], authors, reachable):
         return None
     return next(word for word in said.values() if word.is_dispute and word.said == "withdrawn")
 
@@ -340,21 +333,6 @@ def is_taken_back(uid: str, raised: dict, receipts: list, authors, reachable=Non
     added there, so it says nothing about this one."""
     here = [word for word in _words(uid, raised, receipts) if word.said == "open" or not changed(word.subject, raised["subject"])]
     return _taken_back(uid, raised, here, raised["subject"], authors, reachable, blobs) is not None
-
-
-def session_only_dispute(uid: str, raised: dict, receipts: list, authors, now: dict, reachable, blobs: dict | None = None) -> str | None:
-    """Author family name(s) that withdrew a medium finding when no non-author other than the raiser could be asked, else None."""
-    finding, own = dict(blocking(raised))[uid], raised["body"]["family"]
-    if finding["severity"] in SERIOUS:
-        return None
-    words = _words(uid, raised, receipts)
-    if _taken_back(uid, raised, words, now, authors, reachable, blobs) is None:
-        return None
-    said = list(_dispute_words(finding["file"], words, now, blobs).values())
-    closers = {word.speaker[0] for word in said if word.is_dispute and word.said == "withdrawn"} - {"other"}
-    if own in closers or bool(closers - {own, *authors}):
-        return None
-    return ", ".join(sorted(closers - {own})) or None
 
 
 def said_here(uid: str, raised: dict, receipts: list, now: dict) -> dict:

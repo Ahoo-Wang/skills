@@ -359,12 +359,11 @@ def _one_backend_stats(bodies: list, backend: str = "") -> dict:
     """What a backend finds goes by the runs that gave an answer: one that was refused at once found nothing, and proves nothing."""
     valid, stats = _run_stats(bodies)
     r1 = [b for b in valid if b["mode"] == "blind"]
-    r1_blockers = sum(1 for b in r1 for f in b["finding_index"] if f["blocking"])
     approved_blind = [b for b in r1 if b["outcome"] == "approved"]
     return dict(
         stats, invalid_runs=sum(1 for b in bodies if b.get("outcome") == "invalid"),
-        blocking_findings=sum(1 for b in valid for f in b["finding_index"] if f["blocking"]),
-        blockers_per_r1=round(r1_blockers / len(r1), 3) if r1 else None,
+        blocking_findings=sum(b["blockers"] for b in valid),
+        blockers_per_r1=round(sum(b["blockers"] for b in r1) / len(r1), 3) if r1 else None,
         cache_hit_pct=_cache_hit_pct(valid, inclusive=(backend == "codex")),
         material_coverage_gap_rate=_rate(sum(1 for b in approved_blind if _has_material_gap(b)), len(approved_blind)),
     )
@@ -373,7 +372,7 @@ def _one_backend_stats(bodies: list, backend: str = "") -> dict:
 def _backend_metrics(core: list, all_core: list | None = None) -> dict:
     started_backend = {r["id"]: r["body"]["backend"] for r in (all_core if all_core is not None else core) if r["kind"] == "started"}
     grouped: dict = {}
-    for b in (r["body"] for r in core if r["kind"] == "review"):
+    for b in (dict(r["body"], blockers=len(receipts.blocking(r))) for r in core if r["kind"] == "review"):
         fallback = "host" if b["source"] == "host" else ("codex" if b["family"] == "openai" or b.get("read_evidence") == "shell_heuristic" else "claude")
         grouped.setdefault(started_backend.get(b["run_id"]) or fallback, []).append(b)
     return {name: _one_backend_stats(bodies, backend=name) for name, bodies in sorted(grouped.items())}

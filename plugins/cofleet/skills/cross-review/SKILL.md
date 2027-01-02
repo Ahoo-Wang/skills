@@ -195,7 +195,6 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
 | Severity | What settles it as `withdrawn` |
 |---|---|
 | `critical`, `high` | the raiser **and** one non-author (two non-authors when the raiser cannot be asked here) |
-| `medium` | the raiser, one non-author, or (when no other non-author exists) an author in a fresh session (`dispute_session_only`) |
 
 - An `open` on a `critical` or `high` finding is never outvoted. Then mend it, or take it to the user as a
   [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user).
@@ -218,10 +217,6 @@ Three rules keep a change from going in circles:
 3. **Stop the line** after four states with findings that block (`rework_cap`), or when more than 15% of a file that was just
    reworked is written anew. `verify` warns before that (`stop_the_line: 2/4`, `3/4`). While `rework_cap` holds, the CLI starts
    no review and exports no snapshot, but for a dispute.
-
-One more is a convention for you, the host, and nothing in the CLI holds you to it: **no third patch for a `medium` finding in the
-same file.** `next_actions` goes on naming `fix_findings` then. [Dispute](#when-a-finding-is-wrong) the finding when it is wrong, and
-otherwise rethink the approach as below.
 
 To rethink the approach:
 

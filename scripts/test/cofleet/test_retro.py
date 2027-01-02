@@ -168,7 +168,8 @@ class Failures(sup.RepoCase):
         codex = self.evaluate()[0]["backends"]["codex"]
         self.assertEqual((codex["runs"], codex["ok_runs"], codex["blockers_per_r1"], codex["duration_ms_p50"]), (1, 0, None, None))
 
-        _review_pair(self.store, sup.subject(1), backend="codex", outcome_val="changes_requested", findings=[sup.finding("F1"), sup.finding("F2")],
+        _review_pair(self.store, sup.subject(1), backend="codex", outcome_val="changes_requested",
+                     findings=[sup.finding("F1"), sup.finding("F2"), sup.finding("F3", severity="medium")],
                      cost=None, duration_ms=240000, created_ns=self.now - 2000)
         report, alerts = self.evaluate()
         codex = report["backends"]["codex"]
